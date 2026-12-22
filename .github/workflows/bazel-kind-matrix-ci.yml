@@ -208,13 +208,8 @@ jobs:
         env:
           SPACE_REPO_ROOT: ${{ github.workspace }}
           SPACE_KIND_SKIP_TEARDOWN: "1"
-          SPACE_KIND_CLUSTER: space-local
-          SPACE_KIND_SUBSTRATE: kubernetes
-          SPACE_KIND_STORAGE_CREDENTIALS: exchange
-          SPACE_KIND_OBSERVABILITY_LAYOUT: ci
-          SPACE_KIND_TELEMETRY_MODE: otel
-          SPACE_CI_IMAGE_MIRROR: ghcr
-          SPACE_SDK_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
+          # Only the target's env_inherit names reach the test; fixture
+          # settings live on the kind_cluster target in bazel/systemtest.
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles bazel-kind-diagnostics
@@ -333,14 +328,8 @@ jobs:
         env:
           SPACE_REPO_ROOT: ${{ github.workspace }}
           SPACE_KIND_SKIP_TEARDOWN: "1"
-          SPACE_KIND_CLUSTER: space-local
-          SPACE_KIND_SUBSTRATE: kubernetes
-          SPACE_KIND_RUST_BUILD: test-hooks
-          SPACE_KIND_STORAGE_CREDENTIALS: exchange
-          SPACE_KIND_OBSERVABILITY_LAYOUT: ci
-          SPACE_KIND_TELEMETRY_MODE: off
-          SPACE_CI_IMAGE_MIRROR: ghcr
-          SPACE_SDK_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
+          # Only the target's env_inherit names reach the test; fixture
+          # settings live on the kind_cluster target in bazel/systemtest.
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles bazel-kind-diagnostics

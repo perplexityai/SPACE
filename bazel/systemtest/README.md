@@ -193,6 +193,18 @@ from runfiles and passes it to `infra/space/kind/scripts/install-shim.sh` as
 without the plugin still builds the shim from `shim/` with the host Go
 toolchain.
 
+The guest binaries (`guest_bins`), the shim and the seed rootfs (`seed_rootfs`
+with its `debugfs` and `e2fsck`) are required fields of the images manifest:
+the plugin rejects a manifest without them, including under
+`SPACE_SYSTEMTEST_DRY_RUN=1`, and always hands them to bring-up. There is no
+fallback that takes Rust binaries from a `space-rust-build-kind:local` image.
+
+A workflow step's `env` reaches a Kind test only for names in the target's
+`env_inherit` (`SPACE_REPO_ROOT`, `SPACE_KIND_SKIP_TEARDOWN` and the precreate
+handshake). Cluster name, substrate, storage credentials, telemetry and
+observability settings come from the `kind_cluster` target, so the workflows do
+not set them on the `bazel test` step.
+
 ### Result caching
 
 A passing Kind test result can be reused. A run whose inputs match an earlier
@@ -223,9 +235,8 @@ result. Three things keep it that way:
   (`//space_smoke:space_smoke_bin`, `//docker:space_cluster_smoke`) set
   `stamp = 0`, because a stamped `py_binary` records the build time.
 - The commit must not decide a test's outcome. Bring-up still reads
-  `git rev-parse HEAD` from the checkout, for the workloads' `service.version`
-  and the Rust artifact handoff; that names the run in telemetry and is not a
-  declared input.
+  `git rev-parse HEAD` from the checkout, for the workloads' `service.version`;
+  that names the run in telemetry and is not a declared input.
 
 The unstamped worker image has no guest-update catalog, which only stamped
 builds mint. The legacy Kind lanes have none either, and only `manual`-tier

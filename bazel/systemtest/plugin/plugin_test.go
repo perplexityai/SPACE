@@ -19,18 +19,30 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// testProvisionConfig returns a config carrying every Bazel-built artifact
+// buildProvisionPlan requires.
+func testProvisionConfig() provisionConfig {
+	return provisionConfig{
+		ClusterName:      "space-local",
+		Substrate:        "direct",
+		RustBuild:        "release",
+		StorageCreds:     "static",
+		TelemetryMode:    "otel",
+		ObsLayout:        "ci",
+		BootstrapTimeout: "1800",
+		SeedGuestBinDir:  "/tmp/guest-bins",
+		ShimBin:          "/abs/containerd-shim-space-v2",
+		SeedRootfs: &seedRootfsPaths{
+			RootfsPath:  "/abs/rootfs.ext4",
+			DebugfsPath: "/abs/debugfs",
+			E2fsckPath:  "/abs/e2fsck",
+			SHA256:      "deadbeef0123456789abcdef",
+		},
+	}
+}
+
 func TestBuildProvisionAndTeardownPlans(t *testing.T) {
-	steps, env, err := buildProvisionPlan(provisionConfig{
-		ClusterName:         "space-local",
-		Substrate:           "direct",
-		RustBuild:           "release",
-		StorageCreds:        "static",
-		TelemetryMode:       "otel",
-		ObsLayout:           "ci",
-		BootstrapTimeout:    "1800",
-		PrebuiltRustImageID: "sha256:deadbeef",
-		PrebuiltRustSHA:     "0123456789abcdef",
-	})
+	steps, env, err := buildProvisionPlan(testProvisionConfig())
 	if err != nil {
 		t.Fatalf("buildProvisionPlan failed: %v", err)
 	}
@@ -43,17 +55,29 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 		t.Fatalf("steps = %#v, want %#v", steps, wantSteps)
 	}
 
-	offSteps, _, err := buildProvisionPlan(provisionConfig{
-		ClusterName:         "space-local",
-		Substrate:           "direct",
-		RustBuild:           "release",
-		StorageCreds:        "static",
-		TelemetryMode:       "off",
-		ObsLayout:           "ci",
-		BootstrapTimeout:    "1800",
-		PrebuiltRustImageID: "sha256:deadbeef",
-		PrebuiltRustSHA:     "0123456789abcdef",
-	})
+	wantEnv := map[string]string{
+		"SPACE_KIND_CLUSTER":                     "space-local",
+		"SPACE_KIND_SUBSTRATE":                   "direct",
+		"SPACE_KIND_RUST_BUILD":                  "release",
+		"SPACE_KIND_STORAGE_CREDENTIALS":         "static",
+		"SPACE_BOOTSTRAP_TIMEOUT":                "1800",
+		"SPACE_KIND_TELEMETRY_MODE":              "otel",
+		"SPACE_KIND_OBSERVABILITY_LAYOUT":        "ci",
+		"SPACE_KIND_PREBUILT_SERVICE_IMAGES":     "1",
+		"SPACE_SEED_GUEST_BIN_DIR":               "/tmp/guest-bins",
+		"SPACE_SHIM_BIN":                         "/abs/containerd-shim-space-v2",
+		"SPACE_KIND_PREBUILT_SEED_ROOTFS":        "/abs/rootfs.ext4",
+		"SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256": "deadbeef0123456789abcdef",
+		"SPACE_KIND_PREBUILT_SEED_DEBUGFS":       "/abs/debugfs",
+		"SPACE_KIND_PREBUILT_SEED_E2FSCK":        "/abs/e2fsck",
+	}
+	if !reflect.DeepEqual(env, wantEnv) {
+		t.Fatalf("env = %#v, want %#v", env, wantEnv)
+	}
+
+	offCfg := testProvisionConfig()
+	offCfg.TelemetryMode = "off"
+	offSteps, _, err := buildProvisionPlan(offCfg)
 	if err != nil {
 		t.Fatalf("buildProvisionPlan(TelemetryMode=off) failed: %v", err)
 	}
@@ -65,19 +89,10 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 		t.Fatalf("offSteps = %#v, want %#v", offSteps, wantOffSteps)
 	}
 
-	preSteps, preEnv, err := buildProvisionPlan(provisionConfig{
-		ClusterName:              "space-local",
-		Substrate:                "direct",
-		RustBuild:                "release",
-		StorageCreds:             "static",
-		TelemetryMode:            "otel",
-		ObsLayout:                "ci",
-		BootstrapTimeout:         "1800",
-		PrebuiltRustImageID:      "sha256:deadbeef",
-		PrebuiltRustSHA:          "0123456789abcdef",
-		PrebuiltTarballsManifest: "/tmp/prebuilt-tarballs.json",
-		PrecreatedCluster:        true,
-	})
+	preCfg := testProvisionConfig()
+	preCfg.PrebuiltTarballsManifest = "/tmp/prebuilt-tarballs.json"
+	preCfg.PrecreatedCluster = true
+	preSteps, preEnv, err := buildProvisionPlan(preCfg)
 	if err != nil {
 		t.Fatalf("buildProvisionPlan(PrecreatedCluster=true) failed: %v", err)
 	}
@@ -91,88 +106,27 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 		t.Fatalf("SPACE_KIND_PREBUILT_TARBALLS_MANIFEST = %q, want /tmp/prebuilt-tarballs.json", got)
 	}
 
-	wantEnv := map[string]string{
-		"SPACE_KIND_CLUSTER":                 "space-local",
-		"SPACE_KIND_SUBSTRATE":               "direct",
-		"SPACE_KIND_RUST_BUILD":              "release",
-		"SPACE_KIND_STORAGE_CREDENTIALS":     "static",
-		"SPACE_BOOTSTRAP_TIMEOUT":            "1800",
-		"SPACE_KIND_TELEMETRY_MODE":          "otel",
-		"SPACE_KIND_OBSERVABILITY_LAYOUT":    "ci",
-		"SPACE_KIND_RUST_ARTIFACTS":          "prebuilt",
-		"SPACE_KIND_PREBUILT_RUST_IMAGE_ID":  "sha256:deadbeef",
-		"SPACE_KIND_PREBUILT_RUST_SHA":       "0123456789abcdef",
-		"SPACE_KIND_PREBUILT_SERVICE_IMAGES": "1",
+	noSHA := testProvisionConfig()
+	noSHA.SeedRootfs.SHA256 = ""
+	_, noSHAEnv, err := buildProvisionPlan(noSHA)
+	if err != nil {
+		t.Fatalf("buildProvisionPlan(no seed sha) failed: %v", err)
 	}
-	if !reflect.DeepEqual(env, wantEnv) {
-		t.Fatalf("env = %#v, want %#v", env, wantEnv)
+	if _, ok := noSHAEnv["SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256"]; ok {
+		t.Fatal("expected SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256 to be omitted without a digest")
 	}
 
-	guestSteps, guestEnv, err := buildProvisionPlan(provisionConfig{
-		ClusterName:              "space-local",
-		Substrate:                "direct",
-		RustBuild:                "release",
-		StorageCreds:             "static",
-		TelemetryMode:            "off",
-		ObsLayout:                "ci",
-		BootstrapTimeout:         "1800",
-		PrebuiltTarballsManifest: "/tmp/prebuilt-tarballs.json",
-		SeedGuestBinDir:          "/tmp/guest-bins",
-		ShimBin:                  "/abs/containerd-shim-space-v2",
-		PrecreatedCluster:        true,
-	})
-	if err != nil {
-		t.Fatalf("buildProvisionPlan(SeedGuestBinDir) failed: %v", err)
-	}
-	if !reflect.DeepEqual(guestSteps, wantPreSteps) {
-		t.Fatalf("guestSteps = %#v, want %#v", guestSteps, wantPreSteps)
-	}
-	if got := guestEnv["SPACE_SEED_GUEST_BIN_DIR"]; got != "/tmp/guest-bins" {
-		t.Fatalf("SPACE_SEED_GUEST_BIN_DIR = %q, want /tmp/guest-bins", got)
-	}
-	if got := guestEnv["SPACE_SHIM_BIN"]; got != "/abs/containerd-shim-space-v2" {
-		t.Fatalf("SPACE_SHIM_BIN = %q, want /abs/containerd-shim-space-v2", got)
-	}
-	for _, legacyKey := range []string{"SPACE_KIND_RUST_ARTIFACTS", "SPACE_KIND_PREBUILT_RUST_IMAGE_ID", "SPACE_KIND_PREBUILT_RUST_SHA"} {
-		if _, ok := guestEnv[legacyKey]; ok {
-			t.Fatalf("expected %s to be omitted when SeedGuestBinDir is set", legacyKey)
+	for name, mutate := range map[string]func(*provisionConfig){
+		"SeedGuestBinDir": func(c *provisionConfig) { c.SeedGuestBinDir = "" },
+		"ShimBin":         func(c *provisionConfig) { c.ShimBin = " " },
+		"SeedRootfs":      func(c *provisionConfig) { c.SeedRootfs = nil },
+		"RootfsPath":      func(c *provisionConfig) { c.SeedRootfs.RootfsPath = "" },
+	} {
+		cfg := testProvisionConfig()
+		mutate(&cfg)
+		if _, _, err := buildProvisionPlan(cfg); err == nil {
+			t.Fatalf("expected error when %s is missing", name)
 		}
-	}
-
-	_, seedEnv, err := buildProvisionPlan(provisionConfig{
-		ClusterName:  "space-local",
-		Substrate:    "direct",
-		RustBuild:    "release",
-		StorageCreds: "static",
-		SeedRootfs: &seedRootfsPaths{
-			RootfsPath:  "/abs/rootfs.ext4",
-			DebugfsPath: "/abs/debugfs",
-			E2fsckPath:  "/abs/e2fsck",
-			SHA256:      "deadbeef0123456789abcdef",
-		},
-		PrecreatedCluster: true,
-	})
-	if err != nil {
-		t.Fatalf("buildProvisionPlan(SeedRootfs) failed: %v", err)
-	}
-	if got := seedEnv["SPACE_KIND_PREBUILT_SEED_ROOTFS"]; got != "/abs/rootfs.ext4" {
-		t.Fatalf("SPACE_KIND_PREBUILT_SEED_ROOTFS = %q, want /abs/rootfs.ext4", got)
-	}
-	if got := seedEnv["SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256"]; got != "deadbeef0123456789abcdef" {
-		t.Fatalf("SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256 = %q, want deadbeef0123456789abcdef", got)
-	}
-	if got := seedEnv["SPACE_KIND_PREBUILT_SEED_DEBUGFS"]; got != "/abs/debugfs" {
-		t.Fatalf("SPACE_KIND_PREBUILT_SEED_DEBUGFS = %q, want /abs/debugfs", got)
-	}
-	if got := seedEnv["SPACE_KIND_PREBUILT_SEED_E2FSCK"]; got != "/abs/e2fsck" {
-		t.Fatalf("SPACE_KIND_PREBUILT_SEED_E2FSCK = %q, want /abs/e2fsck", got)
-	}
-
-	if _, _, err := buildProvisionPlan(provisionConfig{PrebuiltRustSHA: "abc"}); err == nil {
-		t.Fatal("expected error when PrebuiltRustImageID is empty")
-	}
-	if _, _, err := buildProvisionPlan(provisionConfig{PrebuiltRustImageID: "sha256:1"}); err == nil {
-		t.Fatal("expected error when PrebuiltRustSHA is empty")
 	}
 
 	tdArgv, tdEnv := buildTeardownPlan("/repo", "space-local")
@@ -199,12 +153,12 @@ func TestKindPluginDryRunLifecycle(t *testing.T) {
 		t.Fatalf("unexpected DescribePlugin response: %+v", desc)
 	}
 
-	manifestBytes, err := json.Marshal(imagesManifest{
+	manifestBytes, err := json.Marshal(withRequiredArtifacts(imagesManifest{
 		RustBuild: "release",
 		Images: []imageEntry{
 			{Tag: "space-api:local", Rlocation: "_main/docker/kind_api_load/tarball.tar", SHA256: "abc123"},
 		},
-	})
+	}))
 	if err != nil {
 		t.Fatalf("marshal manifest: %v", err)
 	}
@@ -274,6 +228,41 @@ func TestKindPluginDryRunLifecycle(t *testing.T) {
 	}
 }
 
+// fakeLoadedImages returns a load result whose guest binaries exist, so
+// CreateFixture can stage them.
+func fakeLoadedImages(t *testing.T) *loadedImagesResult {
+	t.Helper()
+	dir := t.TempDir()
+	res := &loadedImagesResult{
+		SpacedPath:    filepath.Join(dir, "spaced"),
+		SpacedSvcPath: filepath.Join(dir, "spaced-svc"),
+		ShimPath:      filepath.Join(dir, "containerd-shim-space-v2"),
+		SeedRootfs:    &seedRootfsPaths{RootfsPath: filepath.Join(dir, "rootfs.ext4")},
+	}
+	for _, p := range []string{res.SpacedPath, res.SpacedSvcPath, res.ShimPath} {
+		if err := os.WriteFile(p, []byte("bin"), 0o755); err != nil {
+			t.Fatalf("write fake %s: %v", p, err)
+		}
+	}
+	return res
+}
+
+// withRequiredArtifacts fills in the guest binaries, shim and seed rootfs
+// that parseImagesManifest requires.
+func withRequiredArtifacts(m imagesManifest) imagesManifest {
+	m.GuestBins = &guestBinsEntry{
+		Spaced:    "_main/spaced/spaced",
+		SpacedSvc: "_main/spaced/spaced-svc",
+	}
+	m.Shim = "_main/shim/containerd-shim-space-v2_/containerd-shim-space-v2"
+	m.SeedRootfs = &seedRootfsEntry{
+		Rootfs:  "_main/docker/seed_rootfs/rootfs.ext4",
+		Debugfs: "_main/docker/seed_rootfs/debugfs",
+		E2fsck:  "_main/docker/seed_rootfs/e2fsck",
+	}
+	return m
+}
+
 func makeFakeRepoRoot(t *testing.T) string {
 	t.Helper()
 	repoRoot := t.TempDir()
@@ -305,7 +294,7 @@ func TestKindPluginRefusesExistingCluster(t *testing.T) {
 			loadCalled = true
 			return &loadedImagesResult{}, nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, string, *seedRootfsPaths, bool) (bool, error) {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, *seedRootfsPaths, bool) (bool, error) {
 			provisionCalled = true
 			return false, nil
 		},
@@ -315,10 +304,10 @@ func TestKindPluginRefusesExistingCluster(t *testing.T) {
 		},
 	}
 
-	manifestBytes, err := json.Marshal(imagesManifest{
+	manifestBytes, err := json.Marshal(withRequiredArtifacts(imagesManifest{
 		RustBuild: "release",
 		Images:    []imageEntry{{Tag: "space-api:local", Rlocation: "_main/docker/kind_api_load/tarball.tar"}},
-	})
+	}))
 	if err != nil {
 		t.Fatalf("marshal manifest: %v", err)
 	}
@@ -354,9 +343,9 @@ func TestKindPluginRollsBackOnProvisionFailure(t *testing.T) {
 		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
 		loadImagesFn: func(context.Context, *imagesManifest) (*loadedImagesResult, error) {
-			return &loadedImagesResult{RustImageID: "sha256:abc"}, nil
+			return fakeLoadedImages(t), nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, string, *seedRootfsPaths, bool) (bool, error) {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, *seedRootfsPaths, bool) (bool, error) {
 			cancel()
 			return true, errors.New("tilt up timed out")
 		},
@@ -369,10 +358,10 @@ func TestKindPluginRollsBackOnProvisionFailure(t *testing.T) {
 		},
 	}
 
-	manifestBytes, err := json.Marshal(imagesManifest{
+	manifestBytes, err := json.Marshal(withRequiredArtifacts(imagesManifest{
 		RustBuild: "release",
 		Images:    []imageEntry{{Tag: "space-api:local", Rlocation: "_main/docker/kind_api_load/tarball.tar"}},
-	})
+	}))
 	if err != nil {
 		t.Fatalf("marshal manifest: %v", err)
 	}
@@ -416,7 +405,7 @@ func TestKindPluginFailsOnClusterLookupError(t *testing.T) {
 			loadCalled = true
 			return &loadedImagesResult{}, nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, string, *seedRootfsPaths, bool) (bool, error) {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, *seedRootfsPaths, bool) (bool, error) {
 			provisionCalled = true
 			return false, nil
 		},
@@ -426,10 +415,10 @@ func TestKindPluginFailsOnClusterLookupError(t *testing.T) {
 		},
 	}
 
-	manifestBytes, err := json.Marshal(imagesManifest{
+	manifestBytes, err := json.Marshal(withRequiredArtifacts(imagesManifest{
 		RustBuild: "release",
 		Images:    []imageEntry{{Tag: "space-api:local", Rlocation: "_main/docker/kind_api_load/tarball.tar"}},
-	})
+	}))
 	if err != nil {
 		t.Fatalf("marshal manifest: %v", err)
 	}
@@ -470,18 +459,16 @@ func TestKindPluginSkipsRollbackBeforeClusterCreation(t *testing.T) {
 	t.Setenv("SPACE_REPO_ROOT", makeFakeRepoRoot(t))
 
 	var observedKubeconfigDir string
-	var observedRustImageID string
 	teardownCalled := false
 	p := &kindPlugin{
 		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
 		loadImagesFn: func(context.Context, *imagesManifest) (*loadedImagesResult, error) {
-			return &loadedImagesResult{RustImageID: "sha256:loaded"}, nil
+			return fakeLoadedImages(t), nil
 		},
-		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, rustImageID, _, _, _ string, _ *seedRootfsPaths, _ bool) (bool, error) {
+		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, _, _, _ string, _ *seedRootfsPaths, _ bool) (bool, error) {
 			observedKubeconfigDir = filepath.Dir(kubeconfigPath)
-			observedRustImageID = rustImageID
-			return false, errors.New("inspecting space-rust-build-kind:local image ID: not found")
+			return false, errors.New("waiting for precreated cluster: not ready")
 		},
 		teardownFn: func(context.Context, string, string, string) error {
 			teardownCalled = true
@@ -489,10 +476,10 @@ func TestKindPluginSkipsRollbackBeforeClusterCreation(t *testing.T) {
 		},
 	}
 
-	manifestBytes, err := json.Marshal(imagesManifest{
+	manifestBytes, err := json.Marshal(withRequiredArtifacts(imagesManifest{
 		RustBuild: "release",
 		Images:    []imageEntry{{Tag: "space-api:local", Rlocation: "_main/docker/kind_api_load/tarball.tar"}},
-	})
+	}))
 	if err != nil {
 		t.Fatalf("marshal manifest: %v", err)
 	}
@@ -503,17 +490,14 @@ func TestKindPluginSkipsRollbackBeforeClusterCreation(t *testing.T) {
 			"images_manifest": {Value: &systemtestpb.Value_Data{Data: manifestBytes}},
 		},
 	})
-	if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "space-rust-build-kind:local") {
-		t.Fatalf("expected Internal inspection error, got %v", err)
+	if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "not ready") {
+		t.Fatalf("expected Internal pre-cluster error, got %v", err)
 	}
 	if teardownCalled {
 		t.Fatal("expected teardown rollback NOT to run when failure occurs before cluster creation")
 	}
 	if observedKubeconfigDir == "" {
 		t.Fatal("expected provisionFn to receive a private kubeconfig path")
-	}
-	if observedRustImageID != "sha256:loaded" {
-		t.Fatalf("expected loaded rust image ID to propagate to provisionFn, got %q", observedRustImageID)
 	}
 	if _, statErr := os.Stat(observedKubeconfigDir); !os.IsNotExist(statErr) {
 		t.Fatalf("expected private kubeconfig dir %s to be cleaned up on pre-cluster failure", observedKubeconfigDir)
@@ -559,7 +543,7 @@ func TestExtractDockerTarballDiffIDs(t *testing.T) {
 	cfgJSON := `{"rootfs":{"type":"layers","diff_ids":["` + want[0] + `"]}}`
 
 	dockerSaveTar := writeTestTar(t, map[string]string{
-		"manifest.json":     `[{"Config":"` + hexDigest + `.json","RepoTags":["space-rust-build-kind:local"]}]`,
+		"manifest.json":     `[{"Config":"` + hexDigest + `.json","RepoTags":["space-kind-node:local"]}]`,
 		hexDigest + ".json": cfgJSON,
 	})
 	got, err := extractDockerTarballDiffIDs(dockerSaveTar)
@@ -568,7 +552,7 @@ func TestExtractDockerTarballDiffIDs(t *testing.T) {
 	}
 
 	ociTar := writeTestTar(t, map[string]string{
-		"manifest.json":             `[{"Config":"blobs/sha256/` + hexDigest + `","RepoTags":["space-rust-build-kind:local"]}]`,
+		"manifest.json":             `[{"Config":"blobs/sha256/` + hexDigest + `","RepoTags":["space-kind-node:local"]}]`,
 		"blobs/sha256/" + hexDigest: cfgJSON,
 	})
 	got, err = extractDockerTarballDiffIDs(ociTar)
@@ -685,12 +669,12 @@ func TestDestroyFixtureSkipsTeardownWhenConfigured(t *testing.T) {
 func TestLoadOCIImagesParallel(t *testing.T) {
 	images := []imageEntry{
 		{Tag: "space-api:local"},
-		{Tag: rustBuildKindTag},
+		{Tag: "space-kind-node:local"},
 		{Tag: "space-data-plane:local"},
 	}
 	paths := []string{"/a.tar", "/b.tar", "/c.tar"}
 
-	// Verify concurrent execution and rust image ID propagation.
+	// Verify concurrent execution and node image ID propagation.
 	var inFlight atomic.Int32
 	allStarted := make(chan struct{})
 	ids, err := loadOCIImagesParallel(context.Background(), images, paths, func(_ context.Context, img imageEntry, _ string) (string, error) {
@@ -698,16 +682,16 @@ func TestLoadOCIImagesParallel(t *testing.T) {
 			close(allStarted)
 		}
 		<-allStarted
-		if img.Tag == rustBuildKindTag {
-			return "sha256:rust-id", nil
+		if img.Tag == "space-kind-node:local" {
+			return "sha256:node-id", nil
 		}
 		return "", nil
 	})
 	if err != nil {
 		t.Fatalf("loadOCIImagesParallel failed: %v", err)
 	}
-	if id := ids[rustBuildKindTag]; id != "sha256:rust-id" {
-		t.Fatalf("got rust image ID %q, want sha256:rust-id", id)
+	if id := ids["space-kind-node:local"]; id != "sha256:node-id" {
+		t.Fatalf("got node image ID %q, want sha256:node-id", id)
 	}
 
 	// Verify the originating failure is not masked by a sibling killed on cancel
@@ -730,10 +714,10 @@ func TestKindPluginPrecreatedCluster(t *testing.T) {
 	t.Setenv("SPACE_KIND_PRECREATED_CLUSTER", "1")
 	t.Setenv("SPACE_REPO_ROOT", makeFakeRepoRoot(t))
 
-	manifestBytes, err := json.Marshal(imagesManifest{
+	manifestBytes, err := json.Marshal(withRequiredArtifacts(imagesManifest{
 		RustBuild: "release",
 		Images:    []imageEntry{{Tag: "space-api:local", Rlocation: "_main/docker/kind_api_load/tarball.tar"}},
-	})
+	}))
 	if err != nil {
 		t.Fatalf("marshal manifest: %v", err)
 	}
@@ -788,7 +772,7 @@ func TestKindPluginPrecreatedCluster(t *testing.T) {
 				},
 			}, nil
 		},
-		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, _, tarballsManifest, seedGuestBinDir, shimBin string, seedRootfs *seedRootfsPaths, precreated bool) (bool, error) {
+		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, tarballsManifest, seedGuestBinDir, shimBin string, seedRootfs *seedRootfsPaths, precreated bool) (bool, error) {
 			sawPrecreated = precreated
 			sawShimBin = shimBin
 			sawTarballsManifest = tarballsManifest
@@ -880,17 +864,38 @@ func TestWaitPrecreateDone(t *testing.T) {
 	}
 }
 
-func TestParseImagesManifestReadsShim(t *testing.T) {
-	const shimRlocation = "_main/shim/containerd-shim-space-v2_/containerd-shim-space-v2"
-	m, err := parseImagesManifest(map[string]*systemtestpb.Value{
-		"images_manifest": {Value: &systemtestpb.Value_Data{Data: []byte(
-			`{"rust_build": "release", "shim": "` + shimRlocation + `", "images": []}`,
-		)}},
-	})
+func TestParseImagesManifestRequiresArtifacts(t *testing.T) {
+	parse := func(m imagesManifest) (*imagesManifest, error) {
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatalf("marshal manifest: %v", err)
+		}
+		return parseImagesManifest(map[string]*systemtestpb.Value{
+			"images_manifest": {Value: &systemtestpb.Value_Data{Data: raw}},
+		})
+	}
+	m, err := parse(withRequiredArtifacts(imagesManifest{RustBuild: "release"}))
 	if err != nil {
 		t.Fatalf("parseImagesManifest failed: %v", err)
 	}
-	if m.Shim != shimRlocation {
-		t.Fatalf("Shim = %q, want %q", m.Shim, shimRlocation)
+	if m.Shim != "_main/shim/containerd-shim-space-v2_/containerd-shim-space-v2" {
+		t.Fatalf("Shim = %q", m.Shim)
+	}
+	if m.GuestBins.SpacedSvc != "_main/spaced/spaced-svc" || m.SeedRootfs.E2fsck != "_main/docker/seed_rootfs/e2fsck" {
+		t.Fatalf("unexpected parsed manifest: %+v %+v", m.GuestBins, m.SeedRootfs)
+	}
+
+	for name, mutate := range map[string]func(*imagesManifest){
+		"guest_bins":          func(m *imagesManifest) { m.GuestBins = nil },
+		"guest_bins.spaced":   func(m *imagesManifest) { m.GuestBins.Spaced = "" },
+		"shim":                func(m *imagesManifest) { m.Shim = "" },
+		"seed_rootfs":         func(m *imagesManifest) { m.SeedRootfs = nil },
+		"seed_rootfs.debugfs": func(m *imagesManifest) { m.SeedRootfs.Debugfs = "" },
+	} {
+		broken := withRequiredArtifacts(imagesManifest{RustBuild: "release"})
+		mutate(&broken)
+		if _, err := parse(broken); err == nil {
+			t.Fatalf("expected parseImagesManifest to reject a manifest without %s", name)
+		}
 	}
 }

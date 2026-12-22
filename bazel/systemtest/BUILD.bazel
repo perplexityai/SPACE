@@ -104,10 +104,6 @@ sh_binary(
         "//docker:kind_service_images_manifest",
         "//space_smoke:space_smoke_bin",
     ],
-    env = {
-        "IMAGES_MANIFEST_RLOCATION": "$(rlocationpath //docker:kind_service_images_manifest)",
-        "SPACE_SMOKE_BIN_RLOCATION": "$(rlocationpath //space_smoke:space_smoke_bin)",
-    },
     tags = ["manual"],
     target_compatible_with = [
         "@platforms//os:linux",
@@ -250,10 +246,6 @@ sh_binary(
         "//docker:kind_service_images_manifest",
         "//space_smoke:space_smoke_bin",
     ],
-    env = {
-        "IMAGES_MANIFEST_RLOCATION": "$(rlocationpath //docker:kind_service_images_manifest)",
-        "SPACE_SMOKE_BIN_RLOCATION": "$(rlocationpath //space_smoke:space_smoke_bin)",
-    },
     tags = ["manual"],
     target_compatible_with = [
         "@platforms//os:linux",
