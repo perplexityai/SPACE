@@ -1,14 +1,10 @@
-// Build ui/ first, then run: node --test ui/tests/record-pages.test.mjs
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright';
+import { openPage } from './browser.ts';
 
 test('activity and rate limits keep one page of results across layout changes', async t => {
-  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
-  t.after(() => browser.close());
-  const page = await browser.newPage({ serviceWorkers: 'block', reducedMotion: 'reduce' });
-  page.setDefaultTimeout(5000);
+  const page = await openPage(t, { reducedMotion: 'reduce' });
   const origin = 'https://console.example.test';
   const org = { id: 'org-a', name: 'Example', slug: 'example' };
   const user = { id: 'operator', email: 'admin@example.test', org_id: org.id, role: 'organization_admin' };
@@ -18,9 +14,13 @@ test('activity and rate limits keep one page of results across layout changes', 
   const limitsPath = '/admin/api/v1/rate-limits';
   const policy = { 'GET /custom': 10 };
   const ecw = 'GET /sandboxes/{sandboxID}';
-  let update;
+  const limits = {
+    default_rps: 100, limits: JSON.stringify(policy), version: '1',
+    routes: [ecw, 'POST /e2b/api/v2/sandboxes/{sandboxID}/connect', 'GET /new-operation'],
+  };
+  let update: { limits: string; version: string } | undefined;
   let specRequests = 0;
-  const responses = new Map([
+  const responses = new Map<string, unknown>([
     ['/auth/v1/config', { mode: 'external' }],
     ['/auth/v1/me', { user, org, substrate: 'space' }],
     ['/auth/v1/cluster', { id: 'cluster', managing_org_id: org.id }],
@@ -32,10 +32,7 @@ test('activity and rate limits keep one page of results across layout changes', 
     ['/admin/api/v1/audit-events', { events: records.map(r => ({
       ...r, method: 'POST', path: '/templates/' + r.id, success: true, status_code: 201, duration_ms: 5,
     })) }],
-    [limitsPath, {
-      default_rps: 100, limits: JSON.stringify(policy), version: '1',
-      routes: [ecw, 'POST /e2b/api/v2/sandboxes/{sandboxID}/connect', 'GET /new-operation'],
-    }],
+    [limitsPath, limits],
     ['/api/openapi.json', { paths: Object.fromEntries(records.slice(0, 14).map(r => ['/items/' + r.id, { get: {} }])) }],
   ]);
   await page.route('**/*', route => {
@@ -43,9 +40,13 @@ test('activity and rate limits keep one page of results across layout changes', 
     const url = new URL(req.url());
     if (url.origin !== origin) return route.abort();
     if (url.pathname === limitsPath && req.method() === 'PUT') {
-      update = req.postDataJSON();
+      const body: unknown = req.postDataJSON();
+      assert.ok(body && typeof body === 'object' &&
+        'limits' in body && typeof body.limits === 'string' &&
+        'version' in body && typeof body.version === 'string');
+      update = { ...body, limits: body.limits, version: body.version };
       return route.fulfill({ json: {
-        ...responses.get(limitsPath), limits: update.limits, version: '2', routes: [ecw, 'GET /auth/v1/me'],
+        ...limits, limits: update.limits, version: '2', routes: [ecw, 'GET /auth/v1/me'],
       } });
     }
     if (req.method() !== 'GET') return route.abort();
@@ -64,20 +65,23 @@ test('activity and rate limits keep one page of results across layout changes', 
     if (route === 'rate-limits') {
       const search = page.getByRole('textbox', { name: 'Search routes' });
       // Only the server knows new operations. Don't supplement its catalog with OpenAPI.
-      assert.deepEqual(await rows.evaluateAll(els => els.map(el => el.dataset.rowKey)),
-        [...Object.keys(policy), ...responses.get(limitsPath).routes]);
+      assert.deepEqual(await rows.evaluateAll(els => els.map(el => el.getAttribute('data-row-key'))),
+        [...Object.keys(policy), ...limits.routes]);
       await search.fill(ecw);
+      await rows.nth(1).waitFor({ state: 'hidden' });
       assert.equal(await rows.count(), 1);
       await rows.getByText('Set limit').click();
       await rows.getByLabel('RPS for ' + ecw, { exact: true }).fill('225');
       await page.getByText('Review changes').click();
       await page.getByText('Save and rotate pods').click();
       await page.getByText('Saved. API pod rotation requested.').waitFor();
+      assert.ok(update);
       assert.deepEqual(Object.keys(update).sort(), ['limits', 'version']);
       assert.equal(update.version, '1');
       assert.deepEqual(JSON.parse(update.limits), { ...policy, [ecw]: 225 });
       await search.clear();
-      assert.deepEqual(await rows.evaluateAll(els => els.map(el => el.dataset.rowKey)),
+      await rows.nth(2).waitFor();
+      assert.deepEqual(await rows.evaluateAll(els => els.map(el => el.getAttribute('data-row-key'))),
         [...Object.keys(policy), ecw, 'GET /auth/v1/me']);
       assert.equal(specRequests, 0);
       // Older servers omit the catalog. Paginate the native OpenAPI fallback.
@@ -100,6 +104,7 @@ test('activity and rate limits keep one page of results across layout changes', 
     assert.equal(await rows.count(), 3);
     const first = await rows.first().boundingBox();
     const header = await page.getByRole('banner').boundingBox();
+    assert.ok(first && header);
     assert.ok(first.y >= header.y + header.height && first.y < 800, 'next page starts below the header');
 
     await page.setViewportSize({ width: 390, height: 844 });

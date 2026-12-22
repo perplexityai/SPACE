@@ -1,0 +1,64 @@
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
+load("@rules_python//python:defs.bzl", "py_binary")
+load("//bazel:ts.bzl", "space_ts_library", "space_ts_test")
+
+# The pinned Jammy library closure is built for Linux x86_64.
+_BROWSER_PLATFORM = [
+    "@platforms//os:linux",
+    "@platforms//cpu:x86_64",
+]
+
+py_binary(
+    name = "stage_chromium",
+    srcs = ["stage_chromium.py"],
+)
+
+run_binary(
+    name = "chromium",
+    srcs = [
+        "@chromium_headless_shell_1248_linux_x86_64//file",
+        "@ui_chromium_apt//:flat",
+    ],
+    args = [
+        "$(execpath @chromium_headless_shell_1248_linux_x86_64//file)",
+        "$(execpath @ui_chromium_apt//:flat)",
+        "$(RULEDIR)/browser_runtime",
+        "$(execpath @patchelf//:patchelf)",
+    ],
+    exec_compatible_with = _BROWSER_PLATFORM,
+    out_dirs = ["browser_runtime"],
+    target_compatible_with = _BROWSER_PLATFORM,
+    tool = ":stage_chromium",
+    tools = ["@patchelf"],
+)
+
+space_ts_library(
+    name = "tests",
+    srcs = ["browser.ts"],
+    tsconfig_types = ["node"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:node_modules/@types/node",
+        "//:node_modules/playwright",
+    ],
+)
+
+space_ts_test(
+    name = "tests_test",
+    srcs = [
+        "record-pages.test.ts",
+        "release-coverage.test.ts",
+        "sandbox-pagination.test.ts",
+    ],
+    data = [
+        ":chromium",  # keep
+        "//ui:dist",  # keep
+    ],
+    target_compatible_with = _BROWSER_PLATFORM,
+    tsconfig_types = ["node"],
+    deps = [
+        ":tests",
+        "//:node_modules/@types/node",
+        "//:node_modules/playwright",
+    ],
+)
