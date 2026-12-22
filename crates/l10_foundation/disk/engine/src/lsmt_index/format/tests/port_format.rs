@@ -30,8 +30,8 @@ fn verify_magic_needs_both_fields() {
     assert!(!t.verify_magic());
 }
 
-/// Each setter sets its own flag and no other, and the flag stays set when the
-/// setter runs twice. `set_trailer` and `set_index_file` clear only theirs.
+/// On a new header each setter sets its own flag and no other, and the flag stays
+/// set when the setter runs twice. `set_trailer` and `set_index_file` clear theirs.
 #[test]
 fn header_flags_set_and_clear_one_bit_each() {
     let checks: [fn(&HeaderTrailer) -> bool; 5] = [
@@ -67,6 +67,29 @@ fn header_flags_set_and_clear_one_bit_each() {
     assert!(t.is_trailer());
     t.set_unsealed_index_offset();
     assert_eq!(t.index_offset.get(), 4096);
+}
+
+/// A setter changes its own bit and keeps the 31 others, whatever they hold: on a
+/// word with every bit set but its own the five setters give the full word, and
+/// from the full word `set_trailer` and `set_index_file` take one bit each.
+#[test]
+fn header_flag_setters_keep_the_other_bits() {
+    type Set = fn(&mut HeaderTrailer);
+    let cases: [(Set, u32, u32); 7] = [
+        (HeaderTrailer::set_header, !0b00_0001, u32::MAX),
+        (HeaderTrailer::set_data_file, !0b00_0010, u32::MAX),
+        (HeaderTrailer::set_sealed, !0b00_0100, u32::MAX),
+        (HeaderTrailer::set_sparse_rw, !0b01_0000, u32::MAX),
+        (HeaderTrailer::set_hybrid_rw, !0b10_0000, u32::MAX),
+        (HeaderTrailer::set_trailer, u32::MAX, !0b00_0001),
+        (HeaderTrailer::set_index_file, u32::MAX, !0b00_0010),
+    ];
+    for (i, (set, before, after)) in cases.into_iter().enumerate() {
+        let mut t = HeaderTrailer::new();
+        t.flags.set(before);
+        set(&mut t);
+        assert_eq!(t.flags.get(), after, "case {i}");
+    }
 }
 
 /// The `Debug` text of a header names its fields and flags.
