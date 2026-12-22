@@ -3,7 +3,7 @@
 import os
 import subprocess
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from unittest.mock import patch
 
 import deploy
@@ -24,7 +24,8 @@ class DeploymentTest(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=6) as pool:
             for release, objects in zip(plan, pool.map(render, plan), strict=True):
                 groups.setdefault(release.chart, []).extend(objects)
-        groups.pop("space-seed-publish")
+        staged = Future()
+        staged.set_result(None)
         events = []
 
         def kubectl(*args, payload=None):
@@ -39,7 +40,15 @@ class DeploymentTest(unittest.TestCase):
             patch.object(deploy, "job", lambda name: events.append(("complete", name))),
             patch.object(deploy, "shell", lambda *args: events.append(args)),
         ):
-            deploy.deploy(groups)
+            deploy.deploy(groups, staged)
+        for gate in (
+            ("ready", "deployment/space-internal-api"),
+            ("complete", "space-object-store-bucket-init"),
+        ):
+            self.assertLess(
+                events.index(gate), events.index(("apply", "Job", "space-seed-publish"))
+            )
+        self.assertIn(("complete", "space-seed-publish"), events)
         self.assertLess(
             events.index(("apply", "Job", "space-db-migrate")),
             events.index(("complete", "space-db-migrate")),

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 from releases import KIND, SCRIPTS, prepare
@@ -161,9 +161,16 @@ def prepare_stack(scratch: Path) -> dict[str, list[dict]]:
     return prepare(config["helm_set"], checksum, scratch)
 
 
-def deploy(groups: dict[str, list[dict]]) -> None:
+def stage_seed() -> None:
+    sandbox_key()
+    shell("build-seed.sh")
+    shell("stage-seed-on-infra.sh")
+
+
+def deploy(groups: dict[str, list[dict]], staged: Future[None]) -> None:
     """Split the API chart so its consumers cannot start ahead of migrations."""
     api = groups.pop("space-api-local")
+    seed = groups.pop("space-seed-publish")
     serving = [o for o in api if o["kind"] in {"Deployment", "HorizontalPodAutoscaler"}]
     migration = [o for o in api if o not in serving]
     base = [
@@ -192,6 +199,15 @@ def deploy(groups: dict[str, list[dict]]) -> None:
         internal = groups.pop("space-internal-api-local")
         apply(internal)
         internal_ready = pool.submit(rollout, internal)
+
+        def publish() -> None:
+            staged.result()
+            internal_ready.result()
+            bucket.result()
+            apply(seed)
+            job("space-seed-publish")
+
+        published = pool.submit(publish)
         infrastructure.result()
         apply(serving)
         rollout(serving)
@@ -200,8 +216,7 @@ def deploy(groups: dict[str, list[dict]]) -> None:
         apply(remaining)
         rollout(remaining)
         console.result()
-        internal_ready.result()
-        bucket.result()
+        published.result()
     if os.environ["SPACE_KIND_SUBSTRATE"] == "direct":
         shell("register-direct-nodes.sh", "register")
     shell("wait-node-publication.sh", os.environ["SPACE_BOOTSTRAP_TIMEOUT"])
