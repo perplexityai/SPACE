@@ -1,3 +1,4 @@
+load("//bazel:pytest.bzl", "space_py_test")
 load(
     ":defs.bzl",
     "system_tools_helm",
@@ -16,6 +17,46 @@ exports_files(
     visibility = ["//visibility:public"],
 )
 
+config_setting(
+    name = "linux_x86_64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+config_setting(
+    name = "linux_aarch64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+config_setting(
+    name = "darwin_x86_64",
+    constraint_values = [
+        "@platforms//os:macos",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+config_setting(
+    name = "darwin_arm64",
+    constraint_values = [
+        "@platforms//os:macos",
+        "@platforms//cpu:arm64",
+    ],
+)
+
+_SUPPORTED_HOST_PLATFORMS = select({
+    ":linux_x86_64": [],
+    ":linux_aarch64": [],
+    ":darwin_x86_64": [],
+    ":darwin_arm64": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
 system_tools_helm(
     name = "helm",
     visibility = ["//visibility:public"],
@@ -23,6 +64,51 @@ system_tools_helm(
 
 system_tools_jq(
     name = "jq",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "_kind_bin",
+    actual = select({
+        ":linux_x86_64": "@kind_linux_x86_64//file",
+        ":linux_aarch64": "@kind_linux_aarch64//file",
+        ":darwin_x86_64": "@kind_darwin_x86_64//file",
+        ":darwin_arm64": "@kind_darwin_arm64//file",
+        "//conditions:default": "@kind_linux_x86_64//file",
+    }),
+    visibility = ["//visibility:private"],
+)
+
+system_tools_tree(
+    name = "kind",
+    target_compatible_with = _SUPPORTED_HOST_PLATFORMS,
+    tools = {"kind": ":_kind_bin"},
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "_kubectl_bin",
+    actual = select({
+        ":linux_x86_64": "@kubectl_linux_x86_64//file",
+        ":linux_aarch64": "@kubectl_linux_aarch64//file",
+        ":darwin_x86_64": "@kubectl_darwin_x86_64//file",
+        ":darwin_arm64": "@kubectl_darwin_arm64//file",
+        "//conditions:default": "@kubectl_linux_x86_64//file",
+    }),
+    visibility = ["//visibility:private"],
+)
+
+system_tools_tree(
+    name = "kubectl",
+    target_compatible_with = _SUPPORTED_HOST_PLATFORMS,
+    tools = {"kubectl": ":_kubectl_bin"},
+    visibility = ["//visibility:public"],
+)
+
+system_tools_tree(
+    name = "grpcurl",
+    target_compatible_with = _SUPPORTED_HOST_PLATFORMS,
+    tools = {"grpcurl": "//bazel:grpcurl_bin"},
     visibility = ["//visibility:public"],
 )
 
@@ -47,4 +133,14 @@ system_tools_rust(
     rustc = "@rules_rust//rust/toolchain:current_rustc_files",
     rustfmt = "@rules_rust//rust/toolchain:current_rustfmt_files",
     visibility = ["//visibility:public"],
+)
+
+space_py_test(
+    name = "test_prereq_pins",
+    size = "small",
+    srcs = ["test_prereq_pins.py"],
+    data = [
+        "//:MODULE.bazel",
+        "//:infra/space/kind/scripts/install-prereqs.sh",
+    ],
 )

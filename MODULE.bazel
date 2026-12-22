@@ -419,6 +419,73 @@ http_file(
     urls = ["https://github.com/DataDog/helm-charts/releases/download/datadog-3.233.0/datadog-3.233.0.tgz"],
 )
 
+# Pinned Kind CLI v0.30.0 (matches KIND_DEFAULT_VERSION and digests in
+# infra/space/kind/scripts/install-prereqs.sh; guarded by
+# //bazel/system_tools:test_prereq_pins).
+http_file(
+    name = "kind_linux_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "kind",
+    executable = True,
+    sha256 = "517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889",
+    urls = ["https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64"],
+)
+
+http_file(
+    name = "kind_linux_aarch64",
+    dev_dependency = True,
+    downloaded_file_path = "kind",
+    executable = True,
+    sha256 = "7ea2de9d2d190022ed4a8a4e3ac0636c8a455e460b9a13ccf19f15d07f4f00eb",
+    urls = ["https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-arm64"],
+)
+
+http_file(
+    name = "kind_darwin_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "kind",
+    executable = True,
+    sha256 = "4f0b6e3b88bdc66d922c08469f05ef507d4903dd236e6319199bb9c868eed274",
+    urls = ["https://kind.sigs.k8s.io/dl/v0.30.0/kind-darwin-amd64"],
+)
+
+http_file(
+    name = "kind_darwin_arm64",
+    dev_dependency = True,
+    downloaded_file_path = "kind",
+    executable = True,
+    sha256 = "ceaf40df1d1551c481fb50e3deb5c3deecad5fd599df5469626b70ddf52a1518",
+    urls = ["https://kind.sigs.k8s.io/dl/v0.30.0/kind-darwin-arm64"],
+)
+
+# Match kubectl_linux_x86_64 above. Kind runs Kubernetes 1.34.0.
+http_file(
+    name = "kubectl_linux_aarch64",
+    dev_dependency = True,
+    downloaded_file_path = "kubectl",
+    executable = True,
+    sha256 = "58f82f9fe796c375c5c4b8439850b0f3f4d401a52434052f2df46035a8789e25",
+    urls = ["https://dl.k8s.io/release/v1.35.0/bin/linux/arm64/kubectl"],
+)
+
+http_file(
+    name = "kubectl_darwin_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "kubectl",
+    executable = True,
+    sha256 = "2447cb78911b10a667202b078eeb30541ec78d1280c3682921dc81607e148d96",
+    urls = ["https://dl.k8s.io/release/v1.35.0/bin/darwin/amd64/kubectl"],
+)
+
+http_file(
+    name = "kubectl_darwin_arm64",
+    dev_dependency = True,
+    downloaded_file_path = "kubectl",
+    executable = True,
+    sha256 = "cf699c56340dc775230fde4ef84237d27563ea6ef52164c7d078072b586c3918",
+    urls = ["https://dl.k8s.io/release/v1.35.0/bin/darwin/arm64/kubectl"],
+)
+
 # OpenAPI Generator v7.25.0, the release scripts/check-sdk-generation.sh
 # takes as a container image. The digest matches Maven Central's published
 # SHA-1 for the same file (56a9bb79e3bb565f477eddca2c6daa288a9c6f35).
