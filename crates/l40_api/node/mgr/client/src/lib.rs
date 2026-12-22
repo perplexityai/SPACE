@@ -344,6 +344,50 @@ fn validate_resource_status_response(
 /// (`resume_refused_before_start_returns_to_paused_without_a_state_read`).
 pub const SANDBOX_CLAIM_WAIT_LIMIT: Duration = Duration::from_secs(30);
 
+/// `ResumeSandbox` was refused because its claim wait ran out, and for the
+/// whole wait nothing held the sandbox but artifact work, which never changes
+/// Firecracker's pause or run state and never changes the sandbox's slot
+/// lease. Only this refusal tells the caller it may keep the state it had
+/// before asking without reading the VM: the generic
+/// [`pplx_space_common_grpc::refused_before_start`] mark it also carries says
+/// only that the resume did nothing, not that no other holder did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResumeRefusedBehindArtifactWork;
+
+// A second key, so `space-error-reason` keeps the generic mark that hops and
+// binaries without this reason act on.
+const NODE_MGR_ERROR_METADATA: &str = "space-node-mgr-error";
+const RESUME_REFUSED_BEHIND_ARTIFACT_WORK: &str = "resume_refused_behind_artifact_work";
+
+impl ResumeRefusedBehindArtifactWork {
+    /// An `UNAVAILABLE` with the generic mark and this reason; any other code,
+    /// or either one missing, is not this refusal.
+    pub fn from_status(status: &tonic::Status) -> Option<Self> {
+        (status.code() == tonic::Code::Unavailable
+            && pplx_space_common_grpc::is_refused_before_start(status)
+            && status
+                .metadata()
+                .get(NODE_MGR_ERROR_METADATA)
+                .and_then(|value| value.to_str().ok())
+                == Some(RESUME_REFUSED_BEHIND_ARTIFACT_WORK))
+        .then_some(Self)
+    }
+
+    /// `UNAVAILABLE`, refused before start with `try_again` as its hint, and
+    /// carrying this reason.
+    pub fn into_status(self, message: impl Into<String>, try_again: Duration) -> tonic::Status {
+        let mut status = pplx_space_common_grpc::refused_before_start(
+            tonic::Status::unavailable(message.into()),
+            try_again,
+        );
+        status.metadata_mut().insert(
+            NODE_MGR_ERROR_METADATA,
+            tonic::metadata::MetadataValue::from_static(RESUME_REFUSED_BEHIND_ARTIFACT_WORK),
+        );
+        status
+    }
+}
+
 /// Unix socket path for the node-manager gRPC service.
 pub const SOCKET_PATH: &str = pplx_space_host_layout::paths::NODE_MANAGER_SOCKET;
 const LOCAL_ENDPOINT_URI: &str = "http://[::]:50051";

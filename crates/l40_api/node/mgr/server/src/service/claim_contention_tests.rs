@@ -658,9 +658,10 @@ async fn startup_rpcs_time_out_behind_cleanup_without_taking_ownership() {
 }
 
 /// Behind artifact work for the whole wait, ResumeSandbox is refused before
-/// start, with the refused-work retry hint: it never reached the VM, and
-/// nothing else changed it. Every other RPC sharing the wait keeps the plain
-/// refusal, since its callers retry differently on the mark.
+/// start and behind artifact work, with the refused-work retry hint: it
+/// never reached the VM, and nothing else changed it. Every other RPC sharing
+/// the wait keeps the plain refusal, since its callers retry differently on
+/// the mark.
 #[tokio::test(start_paused = true)]
 async fn only_resume_is_refused_before_start_behind_artifact_work() {
     for case in waiting_work_rpcs() {
@@ -672,7 +673,12 @@ async fn only_resume_is_refused_before_start_behind_artifact_work() {
         let marked = result
             .as_ref()
             .is_err_and(pplx_space_common_grpc::is_refused_before_start);
-        assert_eq!(marked, case.rpc == "ResumeSandbox", "{context}: {result:?}");
+        let resume = case.rpc == "ResumeSandbox";
+        assert_eq!(
+            (marked, refused_behind_artifact_work(&result)),
+            (resume, resume),
+            "{context}: {result:?}"
+        );
         if marked {
             assert_eq!(
                 result
@@ -716,9 +722,7 @@ async fn every_resume_waiting_behind_artifact_work_is_refused_before_start() {
         };
         for result in results {
             assert!(
-                result
-                    .as_ref()
-                    .is_err_and(pplx_space_common_grpc::is_refused_before_start),
+                refused_behind_artifact_work(&result),
                 "{context}: {result:?}"
             );
             assert_refused(result, ARTIFACT_WAIT_TIMED_OUT, &context);
@@ -752,6 +756,15 @@ async fn a_resume_waiting_behind_artifact_work_at_shutdown_is_not_marked() {
     release.send(()).unwrap();
     artifact_work.await.unwrap().unwrap();
     assert_unowned(&service, &sandbox_id, "ResumeSandbox");
+}
+
+/// Whether `result` is the refusal that lets the resume's caller keep the
+/// state it had before asking. It requires the generic refused-before-start
+/// mark too, so a result without that mark is never it.
+fn refused_behind_artifact_work(result: &Result<(), Status>) -> bool {
+    result.as_ref().is_err_and(|status| {
+        pplx_space_node_mgr_client::ResumeRefusedBehindArtifactWork::from_status(status).is_some()
+    })
 }
 
 /// Artifact work admitted through [`NodeManagerService::run_artifact_mutation`]
