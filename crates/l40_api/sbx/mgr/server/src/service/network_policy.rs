@@ -143,6 +143,79 @@ fn network_policy_ref(
     })
 }
 
+/// The policy reference a request expects, or `None` for an unguarded
+/// request.
+pub(crate) fn expected_policy_ref(
+    value: &str,
+) -> Result<Option<EffectiveNetworkPolicyRef>, Status> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    value
+        .parse()
+        .map(Some)
+        .map_err(|error| Status::invalid_argument(format!("expected_policy_ref: {error}")))
+}
+
+/// A guarded Create's reference names the policy the request carries: its
+/// override as the row will store it, owned by the requested sandbox.
+pub(super) fn require_create_policy_ref(
+    req: &pplx_space_sbx_mgr_client::proto::CreateRequest,
+    requested_id: Option<uuid::Uuid>,
+    reference: &EffectiveNetworkPolicyRef,
+) -> Result<(), Status> {
+    let Some(policy) = optional_network_policy_from_proto(req.network_policy.as_ref())? else {
+        return Ok(());
+    };
+    let authority = crate::db::PolicyAuthority::try_from(req.network_policy_authority)
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+    let generation = super::network_runtime::create_network_policy_generation(
+        Some(&policy),
+        req.network_policy_generation,
+        authority,
+    );
+    let Some(id) = requested_id else {
+        return Err(Status::invalid_argument(
+            "expected_policy_ref on a create with a network policy needs sandbox_id",
+        ));
+    };
+    let policy = EffectiveNetworkPolicy::new(policy, generation, authority, false);
+    // A cluster override at generation 0 seeds the template's effective
+    // policy below the sandbox's lineage. A reference to that template's
+    // default is compared by digest: the seed doesn't carry the default's
+    // generation or authority.
+    let expected = if authority == crate::db::PolicyAuthority::Cluster
+        && generation == 0
+        && reference.scope() == Some(EffectiveNetworkPolicyRefScope::Template)
+    {
+        let template = EffectiveNetworkPolicyRefScope::Template;
+        match reference.generation() {
+            Some(generation) => EffectiveNetworkPolicyRef::cluster(
+                template,
+                &req.template,
+                generation,
+                &policy.policy_hash,
+            ),
+            None => EffectiveNetworkPolicyRef::local(template, &req.template, &policy.policy_hash),
+        }
+        .map_err(|error| Status::invalid_argument(format!("template: {error}")))?
+    } else {
+        network_policy_ref(
+            EffectiveNetworkPolicyRefScope::Sandbox,
+            &id.to_string(),
+            &policy,
+        )?
+    };
+    if expected != *reference {
+        return Err(pplx_space_sbx_mgr_client::policy_ref_mismatch_status(
+            Status::failed_precondition(
+                "expected_policy_ref doesn't name the create's network policy",
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Checks `default`, which Template Manager gave as `template`'s default,
 /// against the reference it gave with it. A Template Manager that predates
 /// references gives none, as does one naming a cluster default at generation

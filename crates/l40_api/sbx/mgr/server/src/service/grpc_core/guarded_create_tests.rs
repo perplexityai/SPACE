@@ -1,0 +1,291 @@
+//! Create with an expected policy reference: the reference must name the
+//! policy the request carries before Create inserts a row or adopts a donor.
+
+use super::create_after_lookup_tests::{
+    BUILD, Fixture, TEMPLATE, TemplateBuild, create_request, enter_isolated_test_process,
+};
+use super::*;
+use crate::db::PolicyAuthority;
+use crate::node_manager_transport::fake::FakeNodeManager;
+use pplx_space_net_common::{
+    EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope, NetworkPolicyV1, network_policy_hash,
+};
+
+fn policy(allowed: &str) -> NetworkPolicyV1 {
+    serde_json::from_value(serde_json::json!({
+        "version": "v1",
+        "egress": {"default_action": "deny", "allow": [{"domain": allowed}]}
+    }))
+    .unwrap()
+}
+
+fn policy_proto(policy: &NetworkPolicyV1) -> pplx_space_net_common::proto::NetworkPolicyV1 {
+    policy.into()
+}
+
+/// A Create the insert fence answers reached the row insert; any other
+/// error is Create's own answer.
+fn reached_insert(error: &Status) -> bool {
+    error.message().contains("create fence refused row: ")
+}
+
+#[tokio::test]
+async fn a_guarded_override_create_inserts_only_the_policy_its_reference_names() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    use EffectiveNetworkPolicyRefScope::{Sandbox, Template};
+    let id = SandboxId::new().to_string();
+    let requested = policy("api.example.test");
+    let hash = network_policy_hash(&requested);
+    let other_hash = network_policy_hash(&policy("other.example.test"));
+    let cluster = |scope, owner: &str, generation, hash: &str| {
+        EffectiveNetworkPolicyRef::cluster(scope, owner, generation, hash)
+            .unwrap()
+            .to_string()
+    };
+    let local = |scope, owner: &str, hash: &str| {
+        EffectiveNetworkPolicyRef::local(scope, owner, hash)
+            .unwrap()
+            .to_string()
+    };
+    let other_id = SandboxId::new().to_string();
+    // (case, authority, requested generation, reference, matches)
+    let cases = [
+        (
+            "cluster",
+            PolicyAuthority::Cluster,
+            5,
+            cluster(Sandbox, &id, 5, &hash),
+            true,
+        ),
+        // A local override created at generation 0 is stored at 1; a local
+        // reference carries no generation.
+        (
+            "local",
+            PolicyAuthority::Local,
+            0,
+            local(Sandbox, &id, &hash),
+            true,
+        ),
+        (
+            "digest",
+            PolicyAuthority::Cluster,
+            5,
+            cluster(Sandbox, &id, 5, &other_hash),
+            false,
+        ),
+        (
+            "generation",
+            PolicyAuthority::Cluster,
+            5,
+            cluster(Sandbox, &id, 4, &hash),
+            false,
+        ),
+        (
+            "owner",
+            PolicyAuthority::Cluster,
+            5,
+            cluster(Sandbox, &other_id, 5, &hash),
+            false,
+        ),
+        (
+            "scope",
+            PolicyAuthority::Cluster,
+            5,
+            cluster(Template, &id, 5, &hash),
+            false,
+        ),
+        (
+            "authority",
+            PolicyAuthority::Cluster,
+            5,
+            local(Sandbox, &id, &hash),
+            false,
+        ),
+        (
+            "no identity",
+            PolicyAuthority::Cluster,
+            5,
+            "no-identity".to_owned(),
+            false,
+        ),
+    ];
+    for (case, authority, generation, reference, matches) in cases {
+        let build = TemplateBuild::new();
+        let fixture = Fixture::new(
+            crate::db::test_conn(),
+            build.resolver(BUILD),
+            FakeNodeManager::default(),
+        );
+
+        let error = fixture
+            .create(CreateRequest {
+                sandbox_id: Some(id.clone()),
+                network_policy: Some(policy_proto(&requested)),
+                network_policy_authority: authority.as_proto_i32(),
+                network_policy_generation: generation,
+                expected_policy_ref: reference,
+                ..create_request()
+            })
+            .await
+            .unwrap_err();
+
+        if matches {
+            assert!(reached_insert(&error), "{case}: {error}");
+        } else {
+            assert_eq!(
+                error.code(),
+                tonic::Code::FailedPrecondition,
+                "{case}: {error}"
+            );
+            assert!(
+                pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+                "{case}: {error}"
+            );
+        }
+        assert_eq!(fixture.row_count(), 0, "{case}");
+        assert!(fixture.node_manager.calls().is_empty(), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_guarded_override_create_needs_a_sandbox_id() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let build = TemplateBuild::new();
+    let fixture = Fixture::new(
+        crate::db::test_conn(),
+        build.resolver(BUILD),
+        FakeNodeManager::default(),
+    );
+    let requested = policy("api.example.test");
+    let reference = EffectiveNetworkPolicyRef::cluster(
+        EffectiveNetworkPolicyRefScope::Sandbox,
+        SandboxId::new().to_string(),
+        5,
+        network_policy_hash(&requested),
+    )
+    .unwrap();
+
+    let error = fixture
+        .create(CreateRequest {
+            network_policy: Some(policy_proto(&requested)),
+            network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+            network_policy_generation: 5,
+            expected_policy_ref: reference.to_string(),
+            ..create_request()
+        })
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert_eq!(fixture.row_count(), 0);
+}
+
+#[tokio::test]
+async fn a_malformed_expected_policy_ref_is_invalid_before_template_lookup() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let build = TemplateBuild::new();
+    let fixture = Fixture::new(
+        crate::db::test_conn(),
+        build.resolver(BUILD),
+        FakeNodeManager::default(),
+    );
+
+    let error = fixture
+        .create(CreateRequest {
+            sandbox_id: Some(SandboxId::new().to_string()),
+            network_policy: Some(policy_proto(&policy("api.example.test"))),
+            network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+            network_policy_generation: 5,
+            expected_policy_ref: "cluster:sandbox".into(),
+            ..create_request()
+        })
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert!(error.message().contains("expected_policy_ref"), "{error}");
+    assert!(fixture.templates.requests().is_empty());
+}
+
+/// A cluster override at generation 0 seeds the template's effective policy
+/// below the sandbox's lineage, so a template-scope reference to that default
+/// is compared by digest; a sandbox-scope reference at generation 0 names the
+/// seed itself.
+#[tokio::test]
+async fn a_guarded_seed_create_is_checked_by_its_digest() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    use EffectiveNetworkPolicyRefScope::{Sandbox, Template};
+    let id = SandboxId::new().to_string();
+    let seed = policy("api.example.test");
+    let hash = network_policy_hash(&seed);
+    let other_hash = network_policy_hash(&policy("other.example.test"));
+    let cluster = |scope, owner: &str, generation, hash: &str| {
+        EffectiveNetworkPolicyRef::cluster(scope, owner, generation, hash)
+            .unwrap()
+            .to_string()
+    };
+    let cases = [
+        (
+            "template default",
+            cluster(Template, TEMPLATE, 7, &hash),
+            true,
+        ),
+        (
+            "local template default",
+            EffectiveNetworkPolicyRef::local(Template, TEMPLATE, &hash)
+                .unwrap()
+                .to_string(),
+            true,
+        ),
+        ("sandbox seed", cluster(Sandbox, &id, 0, &hash), true),
+        ("digest", cluster(Template, TEMPLATE, 7, &other_hash), false),
+        (
+            "template",
+            cluster(Template, "other-template", 7, &hash),
+            false,
+        ),
+    ];
+    for (case, reference, matches) in cases {
+        let build = TemplateBuild::new();
+        let fixture = Fixture::new(
+            crate::db::test_conn(),
+            build.resolver(BUILD),
+            FakeNodeManager::default(),
+        );
+
+        let error = fixture
+            .create(CreateRequest {
+                sandbox_id: Some(id.clone()),
+                network_policy: Some(policy_proto(&seed)),
+                network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+                network_policy_generation: 0,
+                expected_policy_ref: reference,
+                ..create_request()
+            })
+            .await
+            .unwrap_err();
+
+        if matches {
+            assert!(reached_insert(&error), "{case}: {error}");
+        } else {
+            assert_eq!(
+                error.code(),
+                tonic::Code::FailedPrecondition,
+                "{case}: {error}"
+            );
+            assert!(
+                pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+                "{case}: {error}"
+            );
+        }
+        assert_eq!(fixture.row_count(), 0, "{case}");
+    }
+}

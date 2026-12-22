@@ -260,6 +260,8 @@ impl SandboxManagerService {
                     pplx_space_net_common::EGRESS_FORWARD_RULES_NOT_SUPPORTED,
                 ));
             }
+            let expected_policy_ref =
+                super::network_policy::expected_policy_ref(&req.expected_policy_ref)?;
             if req.auto_lifecycle.is_some() {
                 let authority =
                     crate::db::PolicyAuthority::try_from(req.auto_lifecycle_authority)
@@ -335,6 +337,9 @@ impl SandboxManagerService {
                 self.template_network_policies
                     .require_hint(template, &policy, req.network_policy.is_none())
                     .await?;
+            }
+            if let Some(reference) = &expected_policy_ref {
+                super::network_policy::require_create_policy_ref(req, requested_id, reference)?;
             }
             reject_incompatible_template_arch(
                 template,
@@ -1314,6 +1319,8 @@ mod create_environment_tests;
 mod create_required_environment_tests;
 #[cfg(test)]
 mod create_template_lookup_tests;
+#[cfg(test)]
+mod guarded_create_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
