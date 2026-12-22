@@ -451,13 +451,13 @@ DDL that works under them.
 Each test should take up to 2 s. The per-test-case duration budget the legacy
 Rust tests job enforced (a 10 s ceiling per test from nextest's JUnit report)
 is retired. Bazel's per-target test timeouts replace it: a Rust test target
-gets Bazel's `short` timeout (60 s) unless `bazel/rust.bzl` lists it, and
+gets Bazel's `short` timeout (60 s) unless its BUILD file sets `timeout`, and
 `test:ci` passes `--test_verbose_timeout_warnings`, which warns about a test
 target whose timeout is far above its measured run time. A test over the 2 s
 limit is still too slow even when its target passes: test the behaviour at a
-smaller size, against an injected clock, or without a fixed wait. Do not list
-a target to make a slow test pass; split, shard or speed it up, and never
-raise a listed target's timeout.
+smaller size, against an injected clock, or without a fixed wait. Do not set
+`timeout` to make a slow test pass; split, shard or speed it up, and never
+raise a target's existing timeout.
 
 ## Privileged tests and the CI host
 

@@ -256,6 +256,10 @@ space_rust_test(
     ],
     crate_name = "pplx_space_node_runtime_core",
     crate_root = "src/lib.rs",
+    # deps holds a select(), from which the doctest cannot drop :build_script
+    # and :lib_test_hooks; no documentation example needs more than the
+    # library yet.
+    doc_test_deps = [],
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/node/runtime/core",

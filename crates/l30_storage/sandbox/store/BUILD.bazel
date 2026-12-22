@@ -185,6 +185,7 @@ space_rust_library(
 
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
         "src/action_stamp.rs",
         "src/action_stamp/tests.rs",

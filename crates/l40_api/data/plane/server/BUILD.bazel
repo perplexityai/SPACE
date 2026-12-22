@@ -146,6 +146,7 @@ space_rust_library(
 
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
         "src/cluster_api_retry.rs",
         "src/cluster_api_retry/tests.rs",

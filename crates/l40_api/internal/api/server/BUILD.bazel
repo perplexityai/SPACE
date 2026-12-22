@@ -226,6 +226,7 @@ filegroup(
 
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
         "src/adapter.rs",
         "src/auto_lifecycle_delete_completions.rs",

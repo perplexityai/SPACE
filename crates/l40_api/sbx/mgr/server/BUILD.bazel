@@ -399,6 +399,7 @@ _PRIVILEGED_FILTERS = [
 
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
         "src/activation_seal.rs",
         "src/activation_seal/tests.rs",

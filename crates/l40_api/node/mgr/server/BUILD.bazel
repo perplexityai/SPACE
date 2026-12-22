@@ -265,6 +265,7 @@ space_rust_library(
 
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
         "src/cache_ownership.rs",
         "src/clone_cleanup.rs",

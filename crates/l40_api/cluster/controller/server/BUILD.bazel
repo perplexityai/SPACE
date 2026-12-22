@@ -296,6 +296,7 @@ space_rust_library(
 
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
         "src/admin_audit_retention.rs",
         "src/admin_audit_retention/tests.rs",

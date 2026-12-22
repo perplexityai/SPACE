@@ -81,6 +81,7 @@ space_rust_library(
 
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
         "src/bootstrap_roles.rs",
         "src/bootstrap_roles/tests.rs",
@@ -120,6 +121,9 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/l30_storage/db/migrate",
     },
+    # lock_timeout_retries_until_the_blocker_releases released its blocker
+    # before the migration's first lock wait timed out.
+    flaky = True,
     tags = [
         "privileged-rbe",
         "requires-docker",

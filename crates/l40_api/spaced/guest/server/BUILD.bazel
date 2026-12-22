@@ -226,6 +226,10 @@ space_rust_test(
     ],
     crate_name = "pplx_space_spaced_guest_server",
     crate_root = "src/lib.rs",
+    # deps holds a select(), from which the doctest cannot drop :build_script
+    # and :lib_test_hooks; no documentation example needs more than the
+    # library yet.
+    doc_test_deps = [],
     edition = "2024",
     rustc_env = {
         "CARGO_PKG_VERSION": "0.8.2",
