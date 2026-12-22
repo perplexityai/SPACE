@@ -57,6 +57,9 @@ fn snapshot_identity_inventory_survives_failed_or_exhausted_measurements() {
                 .iter()
                 .all(|snapshot| snapshot.exclusive_bytes.is_none())
         );
+        // A failed or vanished measurement has no size, never zero.
+        assert!(inventory[0].referenced_bytes.is_none());
+        assert!(inventory[1].referenced_bytes.is_none());
         assert_eq!(
             inventory[2].referenced_bytes,
             (!budget.is_zero()).then_some(12)
