@@ -235,38 +235,43 @@ ensure() {
       [[ "${status}" -ne 124 && "${status}" -ne 137 ]] \
         || error="no answer within ${SPACE_DOCKER_PULL_TIMEOUT_SECONDS:-300} s"
       log "${ref} is not published or not reachable: ${error%%$'\n'*}"
-      # Only bootstrap can re-render both references. The service-image
-      # builder does not choose the node image's: Bazel is the only one. A
+      # Bazel is the only builder, whichever one the service images use.
+      # `blocker` is the one reason this call cannot run it: only the
+      # bring-up of a new cluster can re-render both references, an override
+      # left in place names an image that build would not produce, and a
       # systemtest supplies finished images and never runs a nested Bazel.
-      if [[ "${1:-}" == --bootstrap && -z "${GITHUB_ACTIONS:-}" &&
-            -z "${SPACE_KIND_NODE_IMAGE:-}${SPACE_KIND_BASE_NODE_IMAGE:-}" &&
-            -z "${SPACE_KIND_NODE_IMAGE_REPOSITORY:-}" && "$(uname -sm)" == "Linux x86_64" ]]; then
-        local builder
+      local blocker="" builder
+      if [[ "${1:-}" != --bootstrap ]]; then
+        blocker="only the bring-up of a new cluster builds the node images"
+      elif [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+        blocker="a GitHub Actions job is handed its node images and does not build them here"
+      elif [[ -n "${SPACE_KIND_NODE_IMAGE:-}" ]]; then
+        blocker="SPACE_KIND_NODE_IMAGE names it, and a supplied image is never built"
+      elif [[ -n "${SPACE_KIND_NODE_IMAGE_REPOSITORY:-}" ]]; then
+        blocker="SPACE_KIND_NODE_IMAGE_REPOSITORY is set, and a build does not fill another repository"
+      elif [[ -n "${SPACE_KIND_BASE_NODE_IMAGE:-}" ]]; then
+        blocker="SPACE_KIND_BASE_NODE_IMAGE is set, and a build replaces both node images"
+      else
         builder="$(bash "$SCRIPT_DIR/../lib/rust-build.sh" --image-builder)" || return 1
-        if [[ "$builder" != prebuilt ]] && command -v bazel >/dev/null 2>&1; then
-          bazel_images load
-          return
+        if [[ "$builder" == prebuilt ]]; then
+          blocker="SPACE_KIND_PREBUILT_SERVICE_IMAGES=1 supplies finished images"
+        elif [[ "$(uname -sm)" != "Linux x86_64" ]]; then
+          blocker="Bazel builds the node images on Linux x86_64 only"
+        elif ! command -v bazel >/dev/null 2>&1; then
+          blocker="Bazelisk is not installed as bazel"
         fi
       fi
-      log "ERROR: ${ref} is not available and nothing here can build it."
+      if [[ -z "$blocker" ]]; then
+        bazel_images load
+        return
+      fi
+      log "ERROR: ${ref} is not available and nothing here can build it: ${blocker}."
       if [[ -n "${SPACE_KIND_NODE_IMAGE:-}" ]]; then
-        log "  SPACE_KIND_NODE_IMAGE names it: load or pull that image, or unset it to use the published one."
-        return 1
+        log "  Load or pull that image, or unset SPACE_KIND_NODE_IMAGE to use the published one."
+      else
+        log "  Pull it: log in to ${REPOSITORY%%/*} (or set GHCR_TOKEN) with an account that can read the package."
+        log "  Or load an image under that reference into Docker yourself."
       fi
-      log "  Pull it: log in to ${REPOSITORY%%/*} (or set GHCR_TOKEN) with an account that can read the package."
-      # A bring-up builds only the pair it can name itself, so any override
-      # left in place rules the build out.
-      local override
-      for override in SPACE_KIND_NODE_IMAGE_REPOSITORY SPACE_KIND_BASE_NODE_IMAGE; do
-        if [[ -n "${!override:-}" ]]; then
-          log "  ${override} is set, so a bring-up does not build the node images:"
-          log "  supply ${ref} yourself, or unset the variable."
-          return 1
-        fi
-      done
-      log "  Or build it: on Linux x86_64 with Bazelisk installed as bazel, infra/space/kind/scripts/up.sh"
-      log "  builds and loads the node images with Bazel (//bazel/kind_node:image), unless"
-      log "  SPACE_KIND_PREBUILT_SERVICE_IMAGES=1 hands it finished images."
       return 1
     fi
   fi

@@ -218,19 +218,21 @@ no_docker_build() {
   if grep -q "^build " "$work/calls"; then fail "$1 ran docker build"; fi
 }
 refused() {
-  grep -q "nothing here can build it" "$work/err" || fail "$1 did not fail with the remedy: $(cat "$work/err")"
+  grep -q "nothing here can build it: $2" "$work/err" || fail "$1 did not fail with its reason and the remedy: $(cat "$work/err")"
+  # The remedy never sends the caller to a command that cannot help it.
+  if grep -q "up\.sh\|Or build it" "$work/err"; then fail "$1 offered a build: $(cat "$work/err")"; fi
   no_docker_build "$1"
   grep -q "^bazel " "$work/calls" && fail "$1 ran Bazel"
   [[ ! -s "$work/out" ]] || fail "$1 printed a reference it could not provide: $(cat "$work/out")"
 }
 if miss bash "$image_script" ensure; then fail "a miss outside bootstrap succeeded"; fi
-refused "a miss outside bootstrap"
+refused "a miss outside bootstrap" "only the bring-up of a new cluster"
 if miss GITHUB_ACTIONS=true bash "$image_script" ensure --bootstrap; then fail "a miss in GitHub CI succeeded"; fi
-refused "a miss in GitHub CI"
+refused "a miss in GitHub CI" "a GitHub Actions job"
 if miss SPACE_KIND_PREBUILT_SERVICE_IMAGES=1 bash "$image_script" ensure --bootstrap; then
   fail "a miss with prebuilt service images succeeded"
 fi
-refused "a miss with prebuilt service images"
+refused "a miss with prebuilt service images" "SPACE_KIND_PREBUILT_SERVICE_IMAGES=1"
 # An operator-supplied image is the one the config names: a local one passes
 # without the publication, and a missing one is refused, never built.
 supplied=example.test/space-kind-node:supplied
@@ -243,17 +245,13 @@ if grep -q "^pull \|^bazel " "$work/calls"; then fail "a local supplied node ima
 if miss SPACE_KIND_NODE_IMAGE="$supplied" bash "$image_script" ensure --bootstrap; then
   fail "a missing supplied node image succeeded"
 fi
-refused "a missing supplied node image"
-grep -q "SPACE_KIND_NODE_IMAGE names it" "$work/err" || fail "a missing supplied node image did not name the override"
+refused "a missing supplied node image" "SPACE_KIND_NODE_IMAGE names it"
 # A bring-up builds only the pair it names itself. With another repository or
-# another base left in place, a miss is refused, and the remedy names the
-# override instead of offering a build it rules out.
+# another base left in place, a miss is refused and names the override.
 for override in SPACE_KIND_NODE_IMAGE_REPOSITORY=example.test/space-kind-node \
   SPACE_KIND_BASE_NODE_IMAGE=example.test/kindest-node:custom; do
   if miss "$override" bash "$image_script" ensure --bootstrap; then fail "a miss with ${override%%=*} succeeded"; fi
-  refused "a miss with ${override%%=*}"
-  grep -q "${override%%=*} is set" "$work/err" || fail "a miss with ${override%%=*} did not name the override"
-  if grep -q "Or build it" "$work/err"; then fail "a miss with ${override%%=*} offered a build"; fi
+  refused "a miss with ${override%%=*}" "${override%%=*} is set"
 done
 if [[ "$(uname -sm)" == "Linux x86_64" ]]; then
   for builder in bazel docker; do
