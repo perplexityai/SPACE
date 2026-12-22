@@ -526,6 +526,111 @@ fn insert_sandbox_extra_paths(paths: &mut Map<String, Value>) {
         }),
     );
     paths.insert(
+        "/sandboxes/{sandbox_id}/guest-config/ssh".to_string(),
+        json!({
+            "put": {
+                "summary": "Enable, disable, or clear the sandbox owner SSH access override",
+                "description": "Set exactly one of `enabled` and `inherit_template_default: true`. `timeout` and `allow_root` are accepted only with `enabled: true`.",
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                    "enabled": { "type": "boolean" },
+                                    "timeout": {
+                                        "description": "Seconds until SSH closes, or `none` for permanent access. Omitted, SSH closes after 300 seconds.",
+                                        "oneOf": [
+                                            { "type": "integer", "minimum": 1, "maximum": 86400 },
+                                            { "type": "string", "enum": ["none"] }
+                                        ]
+                                    },
+                                    "allow_root": { "type": "boolean" },
+                                    "inherit_template_default": { "type": "boolean" }
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": { "description": "Updated effective guest configuration and apply status" },
+                    "400": { "description": "Invalid SSH access request or unsupported guest environment" },
+                    "404": { "description": "Sandbox not found" }
+                }
+            }
+        }),
+    );
+    paths.insert(
+        "/sandboxes/{sandbox_id}/ssh-sessions".to_string(),
+        json!({
+            "post": {
+                "summary": "Mint a short-lived OpenSSH user certificate for sandbox SSH access",
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "required": ["public_key"],
+                                "additionalProperties": false,
+                                "properties": {
+                                    "public_key": { "type": "string", "description": "OpenSSH public key to sign" },
+                                    "user": { "type": "string", "description": "Guest user to log in as; `user` when omitted" },
+                                    "ttl_seconds": {
+                                        "type": "integer",
+                                        "description": "Certificate lifetime, 300 when omitted, kept between 1 and 3600 and never past the end of the SSH window"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Signed short-lived OpenSSH user certificate and pinned host key identity",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["session_id", "certificate", "user", "expires_at", "relay_url"],
+                                    "properties": {
+                                        "session_id": { "type": "string" },
+                                        "certificate": { "type": "string", "description": "OpenSSH user certificate" },
+                                        "user": { "type": "string" },
+                                        "expires_at": { "type": "string", "format": "date-time" },
+                                        "host_key_public": { "type": "string" },
+                                        "host_key_fingerprint": { "type": "string" },
+                                        "relay_url": { "type": "string", "description": "Path of the WebSocket relay" }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "400": { "description": "Invalid public key or username" },
+                    "403": { "description": "Requested SSH user is not permitted" },
+                    "404": { "description": "Sandbox not found" },
+                    "409": { "description": "SSH access is disabled, expired or not applied yet for this sandbox" },
+                    "503": { "description": "SSH access is not configured on this deployment" }
+                }
+            }
+        }),
+    );
+    paths.insert(
+        "/sandboxes/{sandbox_id}/ssh/relay".to_string(),
+        json!({
+            "get": {
+                "summary": "Upgrade to an authenticated WebSocket SSH byte relay to the sandbox",
+                "responses": {
+                    "101": { "description": "Switched to SSH binary WebSocket relay" },
+                    "404": { "description": "Sandbox not found" },
+                    "409": { "description": "SSH access is disabled for this sandbox" }
+                }
+            }
+        }),
+    );
+    paths.insert(
         "/sandboxes/{sandbox_id}/network-policy".to_string(),
         json!({
             "get": {

@@ -153,6 +153,15 @@ fn mounted_operations() -> Vec<(NativeOperation, MethodRouter<AppState>)> {
             guest_config::set_sandbox_privilege_elevation,
         ),
         mount(
+            native::SET_SANDBOX_SSH_ACCESS,
+            guest_config::set_sandbox_ssh_access,
+        ),
+        mount(
+            native::CREATE_SANDBOX_SSH_SESSION,
+            guest_config::create_sandbox_ssh_session,
+        ),
+        mount(native::RELAY_SANDBOX_SSH, guest_config::relay_sandbox_ssh),
+        mount(
             native::GET_SANDBOX_NETWORK_POLICY,
             network_policy::get_sandbox_network_policy,
         ),

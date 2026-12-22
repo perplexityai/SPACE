@@ -52,6 +52,24 @@ impl SandboxController {
             .await
     }
 
+    /// Forwards to `GuestAccess::relay_ssh`.
+    pub async fn relay_ssh<S>(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        metric_identity: SandboxApiMetricIdentity,
+        inbound: S,
+    ) -> Result<tonic::Streaming<pplx_space_sbx_mgr_client::proto::SshRelayChunk>, ControllerError>
+    where
+        S: futures_core::Stream<Item = pplx_space_sbx_mgr_client::proto::SshRelayChunk>
+            + Send
+            + 'static,
+    {
+        self.guest_access()
+            .relay_ssh(db, sandbox, metric_identity, inbound)
+            .await
+    }
+
     /// Forwards to `GuestAccess::spaced_stat`.
     pub async fn spaced_stat(
         &self,
