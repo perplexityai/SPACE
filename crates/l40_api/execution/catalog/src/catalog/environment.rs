@@ -206,7 +206,7 @@ const CERTIFIED_UPGRADE_EDGES: &[(&str, &str)] = &[
 ];
 
 /// Compiled environments kept only for nodes that already hold their artifacts,
-/// by name: runtime-manager's source no longer offers one of them. When a
+/// by name: runtime-manager's built-in source no longer offers one of them. When a
 /// source drops an artifact, list the environments that need it here instead of
 /// removing them, so stored references keep resolving. Runtime-manager's tests
 /// check this list against its Cloud Hypervisor kernel source.

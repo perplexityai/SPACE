@@ -268,8 +268,10 @@ installs, while the verified 2026-11-25 rebuild carries the distinct
 When a source stops offering a kernel, keep its pins and add each environment
 that needs it to `EXISTING_INSTALLS_ONLY` in
 `crates/l40_api/execution/catalog/src/catalog/environment.rs`. Node-ctl then
-stops requesting it, and nodes that hold it are unaffected. A runtime-manager
-test fails when that list and the Cloud Hypervisor kernel source disagree.
+stops requesting it, and nodes that hold it are unaffected. The list describes
+the built-in sources: node-ctl doesn't request the environment even where a
+custom source still offers the kernel, so install it there explicitly. A
+runtime-manager test fails when that list and the Cloud Hypervisor kernel source disagree.
 It can't check Firecracker kernels, whose source is a live bucket listing.
 
 The HTTPS source uses the same bounded transport as release downloads;

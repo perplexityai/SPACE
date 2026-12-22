@@ -313,8 +313,8 @@ impl InstallationPlan {
                 continue;
             };
             // The recipe lists every unretired environment this build knows,
-            // including ones it keeps only for existing installs. No source
-            // offers those, so asking would fail on every pass.
+            // including ones it keeps only for existing installs. No built-in
+            // source offers those, so asking would keep failing.
             if !environment.is_provisionable() {
                 continue;
             }
