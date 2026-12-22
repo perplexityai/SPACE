@@ -9,7 +9,6 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -306,9 +305,8 @@ pub struct SandboxLifecycle {
     /// The SPACE network policy every create sends.
     network_policy: NetworkPolicyV1,
     pairings: Mutex<Pairings>,
-    /// Whether SPACE has been listed since this process started. Until then a
-    /// missing pairing says nothing.
-    reconciled: AtomicBool,
+    /// Only cold cache readers wait here; explicit listings can still race.
+    initial_scan: tokio::sync::Mutex<()>,
 }
 
 impl SandboxLifecycle {
@@ -319,7 +317,7 @@ impl SandboxLifecycle {
             timing,
             network_policy: NetworkPolicyV1::deny_all(),
             pairings: Mutex::new(Pairings::default()),
-            reconciled: AtomicBool::new(false),
+            initial_scan: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -344,7 +342,6 @@ impl SandboxLifecycle {
         let bound = bound_sandboxes(listing);
         self.pairings()
             .relist(started, BindingIndex::from_bound(&bound))?;
-        self.reconciled.store(true, Ordering::Release);
         Ok(bound)
     }
 
@@ -824,8 +821,16 @@ impl SandboxLifecycle {
 
     /// Lists SPACE if this process has not done so yet.
     async fn list_once(&self) -> Result<(), InventoryError> {
-        if !self.reconciled.load(Ordering::Acquire) {
-            self.list().await?;
+        if self.pairings().listing_applied != 0 {
+            return Ok(());
+        }
+        let _scan = self.initial_scan.lock().await;
+        if self.pairings().listing_applied == 0 {
+            // Superseded means a concurrent explicit list already populated the cache.
+            match self.list().await {
+                Ok(_) | Err(InventoryError::Superseded) => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }

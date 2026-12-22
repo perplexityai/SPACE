@@ -549,6 +549,21 @@ async fn only_delete_lists_space_again_for_an_id_the_cache_does_not_know() {
 }
 
 #[tokio::test]
+async fn concurrent_first_creates_share_one_inventory_scan() {
+    let space = FakeSpace::new();
+    let lifecycle = driver(&space);
+    let late = space.delay_next_listing();
+    let mut first = Box::pin(lifecycle.create(binding("sb-1")));
+    let mut second = Box::pin(lifecycle.create(binding("sb-2")));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    late.release();
+    let (a, b) = tokio::try_join!(first, second).unwrap();
+    assert_ne!(a.sandbox.id, b.sandbox.id);
+    assert_eq!(space.listings(), 1);
+}
+
+#[tokio::test]
 async fn a_listing_that_answers_late_does_not_replace_what_a_newer_one_showed() {
     let space = FakeSpace::new();
     let lifecycle = Arc::new(driver(&space));
