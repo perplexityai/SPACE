@@ -66,7 +66,15 @@ impl FromStr for ReleaseUrl {
         {
             return Err(invalid());
         }
-        Ok(Self(value.to_string()))
+        let rest = value
+            .get("https://".len()..)
+            .filter(|_| {
+                value
+                    .get(.."https://".len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+            })
+            .ok_or_else(invalid)?;
+        Ok(Self(format!("https://{rest}")))
     }
 }
 

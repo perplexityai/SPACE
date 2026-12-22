@@ -32,6 +32,14 @@ fn compiled_pins() -> Result<&'static BTreeMap<Digest, VerityDigest>, &'static s
             "sha256:26a86972db2461c90fea9945b577e24734f4ec7fcb9e4060c2dba401e5832176",
         ),
         (
+            "sha256:d18d6c3ba91d24e9d7776d2d69afc475674b3a2149bd610304acf9cd2ad4b315",
+            "sha256:5d242151b40391dc51b150971e2b018755e5177c5a662dc4c0f9b4c9525288ba",
+        ),
+        (
+            "sha256:04ecc5b92bb62049053cf5815078bb00eaf9b79dc6593c225caf91051681f75c",
+            "sha256:46470d292910d1e8cd5bd1c545b14b545ce40cf5bc70e00dbc443014d2893dca",
+        ),
+        (
             "sha256:e8a6d9786ea678e739f1a386682846e93742dcb9c7b6e3e0c62e3bda6cff0ef3",
             "sha256:083395c407a8e266798efa98f33f4ec259d2df93b2b3197456d1792f9f38e2cd",
         ),

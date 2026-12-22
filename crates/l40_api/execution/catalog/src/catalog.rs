@@ -261,6 +261,15 @@ struct CompiledKernel {
 
 /// Reviewed upstream direct-boot images; download transport is independent
 /// of the node-manager content pins.
+///
+/// The original `7.2.8+` pins from the 2026-10-09 publication of
+/// `ch-release-v7.2.8-20261009` remain retained so existing on-disk installs,
+/// fs-verity verification, and artifact identities are never silently
+/// reassigned. Upstream rebuilt that non-immutable tag on 2026-11-25 from the
+/// same commit (`639d0886248cd90799b0b590f7a62a1a3565a815`), changing only
+/// build metadata (runner hostname, UTS timestamp, GNU Build-ID, and initramfs
+/// CPIO timestamps); those verified bytes carry the distinct `7.2.8+-20261125`
+/// version identity.
 const CLOUD_HYPERVISOR_KERNELS: &[CompiledKernel] = &[
     CompiledKernel {
         version: "7.2.8+",
@@ -275,6 +284,20 @@ const CLOUD_HYPERVISOR_KERNELS: &[CompiledKernel] = &[
         architecture: "aarch64",
         size: 24_177_152,
         sha256: "8f8f3d5a983809f87a4e1e9a13053a3361fda47ef04e09c771a41c5e037cb6c2",
+    },
+    CompiledKernel {
+        version: "7.2.8+-20261125",
+        runtime_line: "54.0",
+        architecture: "x86_64",
+        size: 48_205_848,
+        sha256: "d18d6c3ba91d24e9d7776d2d69afc475674b3a2149bd610304acf9cd2ad4b315",
+    },
+    CompiledKernel {
+        version: "7.2.8+-20261125",
+        runtime_line: "54.0",
+        architecture: "aarch64",
+        size: 24_177_152,
+        sha256: "04ecc5b92bb62049053cf5815078bb00eaf9b79dc6593c225caf91051681f75c",
     },
 ];
 
