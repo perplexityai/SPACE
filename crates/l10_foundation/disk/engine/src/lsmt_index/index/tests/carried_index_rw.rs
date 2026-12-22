@@ -8,8 +8,9 @@
 //! three edits: the three helpers are `pub(super)` so `carried_combo.rs` can use
 //! them; one line, marked `Edit:`, says `x.unwrap_err()` for
 //! `assert!(x.is_err())` (clippy `assertions_on_result_states`); and each call of
-//! `ReadOnlyIndex::new` and `MutableIndex::insert` ends in `.unwrap()`, because
-//! both return a `Result` here.
+//! `ReadOnlyIndex::new`, `ReadOnlyIndex::merge` and `MutableIndex::insert` ends in
+//! `.unwrap()`, because all three return a `Result` here, and rustfmt lays out
+//! one such line anew.
 
 use crate::lsmt_index::format::NO_PHYSICAL_OFFSET;
 use crate::lsmt_index::index::{LogIndex, MutableIndex, ReadOnlyIndex, Segment, SegmentMapping};
@@ -142,11 +143,14 @@ fn test_stack_onto_matches_merge_of_all_layers() {
 
     // Restack one layer at a time onto the bottom, as a sequence of
     // snapshots does, and compare each stack with a fresh merge.
-    let mut stacked = ReadOnlyIndex::merge(&[&layers[3]]);
+    let mut stacked = ReadOnlyIndex::merge(&[&layers[3]]).unwrap();
     for top in (0..3).rev() {
         stacked = layers[top].stack_onto(&stacked).expect("stack layer");
         let refs: Vec<&ReadOnlyIndex> = layers[top..].iter().collect();
-        assert_mappings_eq(stacked.mappings(), ReadOnlyIndex::merge(&refs).mappings());
+        assert_mappings_eq(
+            stacked.mappings(),
+            ReadOnlyIndex::merge(&refs).unwrap().mappings(),
+        );
     }
 }
 
@@ -192,7 +196,7 @@ fn test_readonly_index_normalizes_zeros_before_merge_and_lookup() {
     let old_zero = SegmentMapping::new(10, 20, 100, true, 0);
     let lower = ReadOnlyIndex::new(vec![old_zero]).unwrap();
     let top = ReadOnlyIndex::new(vec![sm(15, 5, 500)]).unwrap();
-    let merged = ReadOnlyIndex::merge(&[&top, &lower]);
+    let merged = ReadOnlyIndex::merge(&[&top, &lower]).unwrap();
     let mut out = Vec::new();
     merged.lookup(Segment::new(12, 12), &mut out);
     assert_eq!(

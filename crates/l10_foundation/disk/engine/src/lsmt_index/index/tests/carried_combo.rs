@@ -3,10 +3,10 @@
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 //! Upstream tests that need ComboIndex (2 of 18, plus their helper), carried
-//! with one edit: each call of `ReadOnlyIndex::new` and `MutableIndex::insert`
-//! ends in `.unwrap()`, because both return a `Result` here, and rustfmt lays
-//! out the lines of those calls anew. The rest is byte-identical (indentation
-//! moved out of the inline module).
+//! with one edit: each call of `ReadOnlyIndex::new`, `ReadOnlyIndex::merge`,
+//! `ComboIndex::new` and `MutableIndex::insert` ends in `.unwrap()`, because all
+//! four return a `Result` here, and rustfmt lays out the lines of those calls
+//! anew. The rest is byte-identical (indentation moved out of the inline module).
 
 use super::carried_index_rw::{assert_mappings_eq, sm, sm_tag};
 use crate::lsmt_index::index::{
@@ -26,13 +26,13 @@ fn run_merge_combo_test(indexes: &[&ReadOnlyIndex], expected: &[SegmentMapping])
     }
 
     let mi = if n > 1 {
-        Some(Arc::new(ReadOnlyIndex::merge(&indexes[1..])))
+        Some(Arc::new(ReadOnlyIndex::merge(&indexes[1..]).unwrap()))
     } else {
         None
     };
 
     let ro_layers_count = (n - 1) as u8;
-    let ci = ComboIndex::new(idx0, mi, ro_layers_count);
+    let ci = ComboIndex::new(idx0, mi, ro_layers_count).unwrap();
 
     let mut out = Vec::new();
     let count = ci.lookup(Segment::new(0, 10000), &mut out);
@@ -156,7 +156,7 @@ fn test_combo_index_gaps() {
     upper.insert(sm(5, 5, 500)).unwrap();
     upper.insert(sm(25, 5, 600)).unwrap();
 
-    let ci = ComboIndex::new(upper, Some(lower), 1);
+    let ci = ComboIndex::new(upper, Some(lower), 1).unwrap();
     let mut out = Vec::new();
     ci.lookup(Segment::new(0, 50), &mut out);
 

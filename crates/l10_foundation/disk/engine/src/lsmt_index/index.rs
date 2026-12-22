@@ -258,6 +258,14 @@ pub enum IndexError {
     },
     #[error("lower index tag {tag} has no room under a new top layer")]
     LowerTagFull { tag: u8 },
+    /// [`ReadOnlyIndex::merge`] got more than 256 indexes: a tag holds the number of a
+    /// layer in 8 bits.
+    #[error("{count} indexes to merge, and a tag can name 256 layers")]
+    TooManyLayers { count: usize },
+    /// [`ComboIndex::new`]: the count of read-only layers takes an upper tag past
+    /// `u8::MAX`.
+    #[error("upper tag {tag} plus {layers} read-only layers is past 255")]
+    UpperTagFull { tag: u8, layers: u8 },
     /// The list given to [`ReadOnlyIndex::new`] is not one that `lookup` can search.
     /// [`MutableIndex::insert`] gives it too, with position 0, for a mapping that
     /// ends past `u64::MAX`.
@@ -304,9 +312,16 @@ impl ReadOnlyIndex {
         Ok(Self { mappings })
     }
 
-    /// Known quirk, kept from upstream: the tag is the position in `indexes` cut to
-    /// its low 8 bits, so with more than 256 indexes two layers share a tag.
-    pub fn merge(indexes: &[&ReadOnlyIndex]) -> Self {
+    /// The tag of a mapping is the position of its index in `indexes`. Not in the
+    /// ported source, which cuts the position to its low 8 bits, so that two layers
+    /// share a tag: more than 256 indexes are refused with
+    /// [`IndexError::TooManyLayers`].
+    pub fn merge(indexes: &[&ReadOnlyIndex]) -> Result<Self, IndexError> {
+        if indexes.len() > usize::from(u8::MAX) + 1 {
+            return Err(IndexError::TooManyLayers {
+                count: indexes.len(),
+            });
+        }
         let mut mi = MutableIndex::new();
 
         for (i, idx) in indexes.iter().enumerate().rev() {
@@ -320,9 +335,9 @@ impl ReadOnlyIndex {
         }
 
         // Every mapping came out of a `ReadOnlyIndex`: normalized and checked.
-        Self {
+        Ok(Self {
             mappings: mi.dump(),
-        }
+        })
     }
 
     /// Stack `self`, a single layer, as the new top (tag 0) of `lower`, an
@@ -528,23 +543,32 @@ pub struct ComboIndex {
 }
 
 impl ComboIndex {
+    /// Not in the ported source, whose `tag += ro_layers_count` is unchecked: an upper
+    /// tag that the count takes past `u8::MAX` is refused with
+    /// [`IndexError::UpperTagFull`], before the upper index is rebuilt. `upper` is
+    /// taken by value and is not handed back with the error.
     pub fn new(
         mut upper: MutableIndex,
         lower: Option<Arc<ReadOnlyIndex>>,
         ro_layers_count: u8,
-    ) -> Self {
-        // Known quirk, kept from upstream: `tag += ro_layers_count` is unchecked. Past
-        // `u8::MAX` it panics when overflow checks are on and wraps when they are off.
+    ) -> Result<Self, IndexError> {
         if ro_layers_count > 0 {
             // FIXME: why do not alter upper directly?
             let old_mappings: Vec<_> = upper.mappings.iter().cloned().collect();
+            let room = u8::MAX - ro_layers_count;
+            if let Some(m) = old_mappings.iter().find(|m| m.tag > room) {
+                return Err(IndexError::UpperTagFull {
+                    tag: m.tag,
+                    layers: ro_layers_count,
+                });
+            }
             upper.mappings.clear();
             for mut m in old_mappings {
                 m.tag += ro_layers_count;
                 upper.mappings.insert(m);
             }
         }
-        Self { upper, lower }
+        Ok(Self { upper, lower })
     }
 
     /// Known quirk, kept from upstream: `m.tag` is stored as given. Only `new` adds

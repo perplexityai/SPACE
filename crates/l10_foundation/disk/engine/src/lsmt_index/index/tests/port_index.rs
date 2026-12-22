@@ -19,18 +19,20 @@ fn read_only_index_new_refuses_a_list_out_of_order() {
     assert_eq!(ReadOnlyIndex::new(list).unwrap_err(), bad(2));
 }
 
-/// Known quirk: `merge` tags a mapping with its layer number cut to 8 bits, so
-/// layer 256 gets tag 0, the tag of the top layer.
+/// Not in the ported source, which cuts the layer number to 8 bits, so that layer
+/// 256 gets tag 0, the tag of the top layer: `merge` takes 256 indexes and gives
+/// each its own tag, and refuses 257.
 #[test]
-fn merge_cuts_the_layer_number_to_8_bits() {
+fn merge_takes_256_indexes_and_refuses_257() {
     let layers: Vec<ReadOnlyIndex> = (0..257)
         .map(|i| ReadOnlyIndex::new(vec![sm(i * 8, 8, 0)]).unwrap())
         .collect();
     let refs: Vec<&ReadOnlyIndex> = layers.iter().collect();
-    let merged = ReadOnlyIndex::merge(&refs);
+    let merged = ReadOnlyIndex::merge(&refs[..256]).unwrap();
     let tags: Vec<u8> = merged.mappings().iter().map(|m| m.tag).collect();
-    assert_eq!(tags.len(), 257);
-    assert_eq!(tags[255..], [255, 0]);
+    assert_eq!(tags, (0..=u8::MAX).collect::<Vec<u8>>());
+    let refused = IndexError::TooManyLayers { count: 257 };
+    assert_eq!(ReadOnlyIndex::merge(&refs).unwrap_err(), refused);
 }
 
 #[test]
@@ -142,7 +144,7 @@ fn read_only_index_new_accepts_the_lists_the_indexes_give() {
         let (mut hits, mut packed) = (Vec::new(), mi.dump());
         mi.lookup(Segment::new(0, 600), &mut hits);
         crate::lsmt_index::index::compress_raw_index(&mut packed);
-        let merged = ReadOnlyIndex::merge(&[&top, &lower]);
+        let merged = ReadOnlyIndex::merge(&[&top, &lower]).unwrap();
         let stack = top.stack_onto(&lower).unwrap().mappings().to_vec();
         for list in [mi.dump(), hits, packed, merged.mappings().to_vec(), stack] {
             (lists, mappings) = (lists + 2, mappings + 2 * list.len());
@@ -336,7 +338,7 @@ fn mutable_insert_refuses_an_end_past_u64_max_and_keeps_the_index() {
 /// refuses too, and keeps its upper index as it was.
 #[test]
 fn combo_insert_refuses_an_end_past_u64_max_and_a_data_mapping_at_the_marker() {
-    let mut ci = ComboIndex::new(upper_of(&[(0, 0)]), None, 0);
+    let mut ci = ComboIndex::new(upper_of(&[(0, 0)]), None, 0).unwrap();
     assert_eq!(ci.insert(sm(u64::MAX - 1, 2, 0)), Err(bad(0)));
     let refused = IndexError::PhysicalRangePastMarker {
         moffset: NO_PHYSICAL_OFFSET,
@@ -399,15 +401,15 @@ fn mutable_lookup_of_a_query_past_u64_max_returns_the_sectors_below_it() {
 fn combo_lookup_of_a_query_past_u64_max_returns_the_sectors_below_it() {
     let mut upper = MutableIndex::new();
     upper.insert(sm(u64::MAX - 2, 2, 4)).unwrap();
-    assert_finds_the_top(&ComboIndex::new(upper, None, 0));
+    assert_finds_the_top(&ComboIndex::new(upper, None, 0).unwrap());
 
     let lower = Arc::new(ReadOnlyIndex::new(vec![sm(u64::MAX - 2, 2, 4)]).unwrap());
-    assert_finds_the_top(&ComboIndex::new(MutableIndex::new(), Some(lower), 0));
+    assert_finds_the_top(&ComboIndex::new(MutableIndex::new(), Some(lower), 0).unwrap());
 
     let lower = Arc::new(ReadOnlyIndex::new(vec![sm(u64::MAX - 8, 8, 100)]).unwrap());
     let mut upper = MutableIndex::new();
     upper.insert(sm(u64::MAX - 4, 2, 4)).unwrap();
-    let ci = ComboIndex::new(upper, Some(lower), 0);
+    let ci = ComboIndex::new(upper, Some(lower), 0).unwrap();
     let mut out = Vec::new();
     assert_eq!(ci.lookup(Segment::new(u64::MAX - 6, 100), &mut out), 3);
     assert_eq!(
@@ -420,16 +422,6 @@ fn combo_lookup_of_a_query_past_u64_max_returns_the_sectors_below_it() {
     );
 }
 
-fn caught<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> Option<T> {
-    std::panic::catch_unwind(f).ok()
-}
-
-/// Plain `a + b` under this build's overflow setting: `None` where it panics
-/// (overflow checks on), the wrapped sum where they are off.
-fn plain_add(a: u8, b: u8) -> Option<u8> {
-    caught(|| std::hint::black_box(a) + std::hint::black_box(b))
-}
-
 fn upper_of(mappings: &[(u64, u8)]) -> MutableIndex {
     let mut upper = MutableIndex::new();
     for &(offset, tag) in mappings {
@@ -438,25 +430,18 @@ fn upper_of(mappings: &[(u64, u8)]) -> MutableIndex {
     upper
 }
 
-/// Known quirk: `new` adds the layer count to each upper tag with a plain `+`,
-/// so past `u8::MAX` it panics or wraps as `+` does, never saturates.
+/// Not in the ported source, whose plain `+` panics or wraps past `u8::MAX`: `new`
+/// takes a count that brings the largest upper tag to 255, and refuses a larger
+/// one with the first tag that has no room.
 #[test]
-fn combo_new_adds_the_layer_count_as_plain_addition() {
-    let upper = upper_of(&[(0, 200)]);
-    match std::panic::catch_unwind(move || ComboIndex::new(upper, None, 100)) {
-        Ok(index) => {
-            assert_eq!(index.upper.dump()[0].tag, 44);
-            assert_eq!(plain_add(200, 100), Some(44));
-        }
-        Err(payload) => {
-            // Any other panic is not the quirk and fails the test.
-            let message = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
-            assert_eq!(message, Some("attempt to add with overflow"));
-            assert_eq!(plain_add(200, 100), None);
-        }
+fn combo_new_takes_a_tag_sum_of_255_and_refuses_256() {
+    let upper = || upper_of(&[(0, 3), (8, 200), (16, 199)]);
+    let ci = ComboIndex::new(upper(), None, 55).unwrap();
+    let tags: Vec<u8> = ci.upper.dump().iter().map(|m| m.tag).collect();
+    assert_eq!(tags, [58, 255, 254]);
+    for layers in [56, 100] {
+        let refused = IndexError::UpperTagFull { tag: 200, layers };
+        assert_eq!(ComboIndex::new(upper(), None, layers).err(), Some(refused));
     }
 }
 
@@ -464,7 +449,7 @@ fn combo_new_adds_the_layer_count_as_plain_addition() {
 /// count.
 #[test]
 fn combo_insert_keeps_the_tag_as_given() {
-    let mut ci = ComboIndex::new(upper_of(&[(0, 0)]), None, 3);
+    let mut ci = ComboIndex::new(upper_of(&[(0, 0)]), None, 3).unwrap();
     ci.insert(sm_tag(8, 8, 8, 0)).unwrap();
     assert_eq!(ci.upper_len(), 2);
     assert_eq!(ci.upper.dump(), [sm_tag(0, 8, 0, 3), sm_tag(8, 8, 8, 0)]);
@@ -473,7 +458,7 @@ fn combo_insert_keeps_the_tag_as_given() {
 /// Not in the ported source: `insert` refuses what `MutableIndex::insert` refuses.
 #[test]
 fn combo_insert_refuses_a_mapping_that_reaches_the_marker() {
-    let mut ci = ComboIndex::new(upper_of(&[(0, 0)]), None, 0);
+    let mut ci = ComboIndex::new(upper_of(&[(0, 0)]), None, 0).unwrap();
     let refused = IndexError::PhysicalRangePastMarker {
         moffset: NO_PHYSICAL_OFFSET - 1,
         length: 2,
@@ -497,7 +482,7 @@ fn combo_lookup_counts_only_the_mappings_it_adds() {
         (None, vec![sm(4, 8, 4), sm(16, 8, 16)]),
         (Some(lower), with_lower),
     ] {
-        let ci = ComboIndex::new(upper_of(&[(4, 0), (16, 0)]), lower, 0);
+        let ci = ComboIndex::new(upper_of(&[(4, 0), (16, 0)]), lower, 0).unwrap();
         let mut out = vec![sm(999, 1, 0)];
         assert_eq!(ci.lookup(Segment::new(2, 28), &mut out), expected.len());
         assert_eq!(out[1..], expected);
