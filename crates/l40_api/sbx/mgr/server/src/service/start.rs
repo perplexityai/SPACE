@@ -927,6 +927,12 @@ impl SandboxManagerService {
         ctx: &mut StartSandboxContext,
         first_materialization: Option<&WriteAdmission>,
     ) -> Result<StartSandboxLookup, Status> {
+        if let Some((target, pin)) = ctx.verified_target_checkpoint {
+            return Err(Status::failed_precondition(format!(
+                "sandbox {sandbox_id} no longer holds the runtime upgrade's decided target \
+                 {target} and artifact pin {pin}"
+            )));
+        }
         // Even without a URI in the request, resolve the latest ready backup from
         // cluster-api: run_cross_node_restore with a None URI performs the
         // GetSuspendSnapshotLocation lookup. A sandbox with no registered ready
@@ -1194,7 +1200,7 @@ impl SandboxManagerService {
     /// the seal counts in flight until it returns, and the upgrade's fence
     /// decides again under the artifact lock. The resume of an interrupted
     /// stage is admitted sealed too, since a drain already waits on its row.
-    pub(super) async fn stage_missing_checkpoint(&self, req: StartRequest) -> Result<(), Status> {
+    pub(super) async fn stage_missing_checkpoint(&self, req: StartRequest) -> Result<bool, Status> {
         let mut start_ctx = StartSandboxContext::from_request(&req)?;
         // A cold boot won't consume a checkpoint handoff. Retire the exact
         // transfer at publication: a retry leaves an already suspended row alone.
@@ -1226,14 +1232,14 @@ impl SandboxManagerService {
                 // artifact lock; the upgrade decides what the row it left
                 // means.
                 if !sandbox.state.is_unowned(SandboxState::Restoring) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let runtime_live = (self.sandbox_runtime_live)(&sandbox.id);
                 match checkpoint_restore_retry_action(&sandbox, SandboxState::Started, runtime_live)
                 {
                     CheckpointRestoreRetryAction::ResumeRestoring => {
                         Box::pin(self.resume_interrupted_stage(&sandbox, &mut start_ctx)).await?;
-                        Ok(())
+                        Ok(true)
                     }
                     // Only a restore's own retry, or the transient-lifecycle
                     // sweep, retires one with runtime, pin or cleanup
@@ -1246,7 +1252,7 @@ impl SandboxManagerService {
                 }
             }
             // Another activation created the row since the caller looked.
-            StartSandboxTarget::Local(_) => Ok(()),
+            StartSandboxTarget::Local(_) => Ok(false),
             StartSandboxTarget::MissingCheckpointRestore { sandbox_id } => {
                 // Counted until the stage returns: it adopts the row only
                 // once it has pulled the metadata, so until then a drain has
@@ -1254,17 +1260,18 @@ impl SandboxManagerService {
                 let stage = self
                     .write_gate
                     .admit(&sandbox_id, UnlockedWriter::FirstMaterialization)?;
-                self.materialize_missing_checkpoint_restore(
-                    &sandbox_id,
-                    &mut start_ctx,
-                    Some(&stage),
-                )
-                .instrument(tracing::info_span!(
-                    "sbxmgr.start.runtime_upgrade_stage",
-                    sandbox_id = %sandbox_id
-                ))
-                .await?;
-                Ok(())
+                let lookup = self
+                    .materialize_missing_checkpoint_restore(
+                        &sandbox_id,
+                        &mut start_ctx,
+                        Some(&stage),
+                    )
+                    .instrument(tracing::info_span!(
+                        "sbxmgr.start.runtime_upgrade_stage",
+                        sandbox_id = %sandbox_id
+                    ))
+                    .await?;
+                Ok(lookup.restored_snapshot.storage_uri.is_some())
             }
         }
     }
@@ -1368,6 +1375,16 @@ impl SandboxManagerService {
         // runtime upgrade inserts its fence under this lock.
         self.refuse_unretired_runtime_upgrade(&sandbox.id)?;
         let mut sandbox = self.lookup_sandbox(&sandbox.id)?;
+        if let Some((target, pin)) = ctx.verified_target_checkpoint
+            && (!sandbox.state.is_unowned(SandboxState::Suspended)
+                || sandbox.current_local_artifact_id != Some(pin))
+        {
+            return Err(Status::failed_precondition(format!(
+                "sandbox {}'s checkpoint no longer matches the runtime upgrade's decided target \
+                 {target} and artifact pin {pin}",
+                sandbox.id
+            )));
+        }
         let mut remote_stage_completed = false;
 
         if sandbox.state.is_unowned(SandboxState::Restoring) {
@@ -1541,7 +1558,56 @@ impl SandboxManagerService {
         )
         .await?;
 
-        if !remote_stage_completed && restored_snapshot.preparation.is_none() {
+        if let Some((target, pin)) = ctx.verified_target_checkpoint {
+            // AlreadyOnTarget proved this node's local canonical checkpoint `pin`;
+            // refuse any remote/in-place restage or prepared restore before it can
+            // overwrite canonical checkpoint bytes or repin the row.
+            let refuses_verified_target = sandbox.current_local_artifact_id != Some(pin)
+                || remote_stage_completed
+                || restored_snapshot.preparation.is_some()
+                || restored_snapshot.storage_uri.is_some()
+                || matches!(
+                    ctx.restore_placement,
+                    SuspendRestorePlacement::OtherNode | SuspendRestorePlacement::RemoteOnly
+                )
+                || !restore_staging::local_suspend_snapshot_materialized(
+                    self.cache_root(),
+                    &sandbox.id,
+                );
+            // Plaintext snapshots require the retained `instance/rootfs.ext4`
+            // alongside `snapshot/{vmstate,memory}`; without it,
+            // `template_source_for_sandbox_prepare_in` would fall back to
+            // cloning a fresh template rootfs underneath saved VM memory.
+            let plaintext_rootfs_missing = if refuses_verified_target || sandbox.volume_encryption {
+                false
+            } else {
+                start_stage_timeout(
+                    "restore.repair_retained_instance",
+                    START_TEMPLATE_RESOLUTION_TIMEOUT,
+                    &sandbox.id,
+                    super::create_support::repair_retained_instance_traversal(
+                        &self.node_manager,
+                        self.cache_root(),
+                        &sandbox.id,
+                    ),
+                )
+                .await?;
+                !super::create_support::sandbox_rootfs_exists_in(self.cache_root(), &sandbox.id)
+                    .map_err(|error| {
+                        Status::failed_precondition(format!(
+                            "inspect retained rootfs for {}: {error}",
+                            sandbox.id
+                        ))
+                    })?
+            };
+            if refuses_verified_target || plaintext_rootfs_missing {
+                return Err(Status::failed_precondition(format!(
+                    "cannot stage a remote suspend checkpoint over the runtime upgrade's decided \
+                     target {target} and artifact pin {pin} for sandbox {}",
+                    sandbox.id
+                )));
+            }
+        } else if !remote_stage_completed && restored_snapshot.preparation.is_none() {
             let staging_lock = self.auto_lifecycle.staging_lock(&sandbox.id);
             let staging_guard = start_stage(
                 "restore.staging_lock_wait",

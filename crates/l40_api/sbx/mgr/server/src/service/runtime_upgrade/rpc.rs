@@ -420,7 +420,7 @@ impl crate::service::SandboxManagerService {
                 // from copies and transfers the upgrade doesn't own, some of
                 // which clear on their own (a canonical root another stage
                 // still publishes, say).
-                self.stage_missing_checkpoint(staging).await?;
+                let _ = self.stage_missing_checkpoint(staging).await?;
             }
         }
         // An operation done with the sandbox stages nothing, so once the node

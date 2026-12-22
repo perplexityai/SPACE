@@ -448,3 +448,288 @@ async fn already_on_target_restore_fence_directional_and_pin_contracts() {
         "{err_downgrade}"
     );
 }
+
+#[tokio::test]
+async fn pin_check_precedes_execution_resolution_for_v2_without_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let sid = SandboxId::new().to_string();
+    let other_sid = SandboxId::new().to_string();
+    let actual_pin = LocalArtifactId::new();
+    let expected_pin = LocalArtifactId::new();
+
+    let mut meta = sm(V2, None);
+    meta.sandbox_id = sid.clone();
+    meta.local_artifact_id = Some(actual_pin);
+    meta.artifact_kind = Some(ArtifactKind::Full);
+    meta.artifact_origin = Some(ArtifactOrigin::Suspend);
+    wj(dir.path(), "snapshot.json", &meta);
+
+    let read = |opts: Opts| {
+        read_checkpoint_execution_and_memory_with_options(dir.path(), &[], &opts, false)
+    };
+
+    // Wrong pin on a V2 sidecar without `execution` must return retryable `WrongPin`, not `Invalid`.
+    let mut req_wrong_pin = Opts::for_suspend_sandbox(&row_of(None), false);
+    req_wrong_pin.required_pin = Some((sid.clone(), expected_pin));
+    assert!(matches!(read(req_wrong_pin), Err(SidecarErr::WrongPin(_))));
+
+    let mut req_wrong_sid = Opts::for_suspend_sandbox(&row_of(None), false);
+    req_wrong_sid.required_pin = Some((other_sid.clone(), actual_pin));
+    assert!(matches!(read(req_wrong_sid), Err(SidecarErr::WrongPin(_))));
+
+    let mut retry_wrong_pin = Opts::for_suspend_sandbox(&row_of(None), false);
+    retry_wrong_pin.allow_absent_dir = true;
+    retry_wrong_pin.retry_pin = Some((
+        sid.clone(),
+        Some(expected_pin),
+        Some(ArtifactOrigin::Suspend),
+    ));
+    assert!(matches!(
+        read(retry_wrong_pin),
+        Err(SidecarErr::WrongPin(_))
+    ));
+
+    // Matching pin/identity on the same V2 sidecar without `execution` stays final `Invalid`.
+    let mut req_matching_pin = Opts::for_suspend_sandbox(&row_of(None), false);
+    req_matching_pin.required_pin = Some((sid.clone(), actual_pin));
+    assert!(matches!(
+        read(req_matching_pin),
+        Err(SidecarErr::Invalid(_))
+    ));
+
+    let mut retry_matching_pin = Opts::for_suspend_sandbox(&row_of(None), false);
+    retry_matching_pin.allow_absent_dir = true;
+    retry_matching_pin.retry_pin = Some((sid, Some(actual_pin), Some(ArtifactOrigin::Suspend)));
+    assert!(matches!(
+        read(retry_matching_pin),
+        Err(SidecarErr::Invalid(_))
+    ));
+}
+
+#[tokio::test]
+async fn verified_target_checkpoint_refuses_remote_staging_before_touching_checkpoint_or_pin() {
+    let cat =
+        CompiledEnvironment::cached_for_architecture(pplx_space_cpu_arch::Arch::X86_64).unwrap();
+    let e1_def = cat
+        .first()
+        .expect("compiled catalog must contain an environment")
+        .definition()
+        .clone();
+    let e1_exec = e1_def.execution_requirements().unwrap();
+    let e1_ref = e1_exec.environment().unwrap();
+    let (_tmp, svc, s) = mk_svc(SandboxState::Suspended, Some(&e1_exec), None);
+    let pin = LocalArtifactId::new();
+    let root = svc.cache_root().join(&s);
+    let snap = root.join("snapshot");
+    fs::create_dir_all(root.join("instance")).unwrap();
+    w(&root.join("instance"), "rootfs.ext4", b"x");
+    fs::create_dir_all(&snap).unwrap();
+    w(&snap, "vmstate", b"vmstate-bytes");
+    w(&snap, "memory", &[0u8; 4096]);
+    let mut meta = sm(V2, Some(sem(&e1_exec)));
+    (meta.sandbox_id, meta.local_artifact_id) = (s.clone(), Some(pin));
+    (meta.artifact_kind, meta.artifact_origin) =
+        (Some(ArtifactKind::Full), Some(ArtifactOrigin::Suspend));
+    let original_snapshot_json = jb(&meta);
+    w(&snap, "snapshot.json", &original_snapshot_json);
+    svc.local_artifacts
+        .adopt_suspended(&s, pin, &snap.to_string_lossy())
+        .unwrap();
+
+    let mut row = svc.lookup_sandbox(&s).unwrap();
+    assert_eq!(row.current_local_artifact_id, Some(pin));
+    row.template_hash = Some(format!("sha256:{}", "a".repeat(64)));
+    row.pool_template = Some("seed".into());
+    let md = crate::service::tail_support::sandbox_artifact_metadata_json(
+        &row,
+        e1_exec.clone(),
+        None,
+        None,
+    )
+    .unwrap();
+    w(&root, "metadata.json", md.as_bytes());
+
+    let call = |uri: Option<&str>, source_node: Option<&str>, admitted_pin: LocalArtifactId| {
+        let req = crate::proto::StartRequest {
+            sandbox_id: s.clone(),
+            checkpoint: Some("suspend".to_string()),
+            suspend_restore_storage_uri: uri.map(ToOwned::to_owned),
+            suspend_restore_source_node: source_node.map(ToOwned::to_owned),
+            ..Default::default()
+        };
+        let auth =
+            crate::service::activation_support::IdentityFreeDirectActivationAuthority::LocalProducer;
+        svc.start_sandbox_with_upgrade_authority(
+            req,
+            false,
+            auth,
+            crate::service::start::StartAdmission {
+                verified_target_checkpoint: Some((e1_ref, admitted_pin)),
+                ..Default::default()
+            },
+        )
+    };
+
+    let remote_uri = format!("s3://space-test/suspend_snapshots/{s}/other?region=us-east-1");
+    for (uri, source_node, admitted_pin, expected_msg) in [
+        (
+            Some(remote_uri.as_str()),
+            Some("other-node"),
+            pin,
+            "cannot stage a remote suspend checkpoint",
+        ),
+        (
+            Some(remote_uri.as_str()),
+            None,
+            pin,
+            "cannot stage a remote suspend checkpoint",
+        ),
+        (
+            None,
+            None,
+            LocalArtifactId::new(),
+            "no longer matches the runtime upgrade's decided target",
+        ),
+    ] {
+        let err = call(uri, source_node, admitted_pin).await.unwrap_err();
+        assert_eq!(err.code(), FP, "{err}");
+        assert!(err.message().contains(expected_msg), "{err}");
+        assert_eq!(
+            fs::read(snap.join("snapshot.json")).unwrap(),
+            original_snapshot_json
+        );
+        let after = svc.lookup_sandbox(&s).unwrap();
+        assert_eq!(after.current_local_artifact_id, Some(pin));
+        assert!(after.state.is_unowned(SandboxState::Suspended));
+    }
+
+    // When a suspended row already exists, `stage_missing_checkpoint` must report that it did not
+    // stage for this Wake (`Ok(false)`), and a Direct Wake with `OtherNode` remote placement must
+    // preserve that placement and fail closed after `AlreadyOnTarget` instead of restoring residual
+    // local disk state.
+    assert!(
+        !svc.stage_missing_checkpoint(crate::proto::StartRequest {
+            sandbox_id: s.clone(),
+            checkpoint: Some("suspend".into()),
+            suspend_restore_storage_uri: Some(remote_uri.clone()),
+            suspend_restore_source_node: Some("other-node".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+    );
+    let this_node = crate::service::test_options::test_node_id().to_string();
+    let other_node = format!("other-node-{}", uuid::Uuid::now_v7());
+    let direct_wake = |storage_uri: Option<&str>, source_node: Option<&str>| {
+        let direct_identity = crate::proto::SpaceApiRouteIdentity {
+            sandbox_id: Some(s.clone()),
+            route_generation: Some(1),
+            current_node_id: Some(this_node.clone()),
+            substrate_kind: crate::proto::SandboxSubstrateKind::Direct as i32,
+            execution_generation: Some(1),
+            pod_uid: None,
+            activation_attempt_id: None,
+        };
+        crate::service::activation_support::internal_request(crate::proto::WakeRequest {
+            sandbox_id: s.clone(),
+            blocking: true,
+            start_context: Some(crate::proto::WakeStartContext {
+                route_identity: Some(direct_identity),
+                suspend_restore_storage_uri: storage_uri.map(str::to_owned),
+                suspend_restore_source_node: source_node.map(str::to_owned),
+                ..Default::default()
+            }),
+            runtime_upgrade: Some(crate::proto::WakeRuntimeUpgrade {
+                operation_id: crate::db::RuntimeUpgradeOperationId::from_uuid(uuid::Uuid::now_v7())
+                    .to_string(),
+                target_environment: e1_ref.to_string(),
+                authorization: Some(crate::proto::RuntimeUpgradeAuthorization {
+                    authorization_id: "auth-1".to_string(),
+                    reason: "test".to_string(),
+                    memory_loss: true,
+                }),
+                checkpoint_local_artifact_id: Some(pin.to_string()),
+            }),
+            ..Default::default()
+        })
+    };
+    let wake_other_node = svc
+        .wake(direct_wake(Some(&remote_uri), Some(&other_node)))
+        .await
+        .unwrap_err();
+    assert_eq!(wake_other_node.code(), FP, "{wake_other_node}");
+    assert!(
+        wake_other_node
+            .message()
+            .contains("cannot stage a remote suspend checkpoint"),
+        "{wake_other_node}"
+    );
+    assert_eq!(
+        fs::read(snap.join("snapshot.json")).unwrap(),
+        original_snapshot_json
+    );
+    assert_eq!(
+        svc.lookup_sandbox(&s).unwrap().current_local_artifact_id,
+        Some(pin)
+    );
+
+    // Under hermetic local (`Legacy`) placement with the retained plaintext disk and VM snapshot
+    // both present, `start_sandbox_inner` advances past its verified-target guard and
+    // `require_published_checkpoint` into `start_from_checkpoint` (`create.rs`), where
+    // `effective_network_policy` hits the unbound test template-manager socket.
+    let wake_local = svc.wake(direct_wake(None, None)).await.unwrap_err();
+    assert_eq!(wake_local.code(), Code::Internal, "{wake_local}");
+    assert!(
+        wake_local
+            .message()
+            .contains("template-manager GetTemplate"),
+        "{wake_local}"
+    );
+    assert_eq!(
+        fs::read(snap.join("snapshot.json")).unwrap(),
+        original_snapshot_json
+    );
+    assert_eq!(
+        svc.lookup_sandbox(&s).unwrap().current_local_artifact_id,
+        Some(pin)
+    );
+
+    // Removing the retained plaintext `instance/rootfs.ext4` while `snapshot/{vmstate,memory}`
+    // remain must fail closed before `start_from_checkpoint` can fall back to cloning a fresh
+    // template rootfs underneath saved VM memory.
+    let rootfs = root.join("instance").join("rootfs.ext4");
+    fs::remove_file(&rootfs).unwrap();
+    let wake_missing_disk = svc.wake(direct_wake(None, None)).await.unwrap_err();
+    assert_eq!(wake_missing_disk.code(), FP, "{wake_missing_disk}");
+    assert!(
+        wake_missing_disk
+            .message()
+            .contains("cannot stage a remote suspend checkpoint"),
+        "{wake_missing_disk}"
+    );
+    assert_eq!(
+        fs::read(snap.join("snapshot.json")).unwrap(),
+        original_snapshot_json
+    );
+    assert_eq!(
+        svc.lookup_sandbox(&s).unwrap().current_local_artifact_id,
+        Some(pin)
+    );
+    w(&root.join("instance"), "rootfs.ext4", b"x");
+
+    // Missing local canonical checkpoint files under Legacy placement must also fail closed
+    // before any remote fallback staging can overwrite or repin the sandbox.
+    fs::remove_file(snap.join("vmstate")).unwrap();
+    let err_missing = call(None, None, pin).await.unwrap_err();
+    assert_eq!(err_missing.code(), FP, "{err_missing}");
+    assert!(
+        err_missing
+            .message()
+            .contains("cannot stage a remote suspend checkpoint"),
+        "{err_missing}"
+    );
+    assert_eq!(
+        svc.lookup_sandbox(&s).unwrap().current_local_artifact_id,
+        Some(pin)
+    );
+}

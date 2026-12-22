@@ -715,6 +715,7 @@ impl SandboxManagerService {
             // abandon is ordered against. Each failure carries the reason its
             // event names.
             const STAGING: &str = "stage_from_checkpoint";
+            let mut staged_for_this_wake = false;
             let staged = if let Some(upgrade) = &start.runtime_upgrade {
                 match self.abandoned_runtime_upgrade_refusal(upgrade.operation_id(), &sandbox_id) {
                     Ok(None) => match self
@@ -725,6 +726,9 @@ impl SandboxManagerService {
                         // staging future would grow every Wake's state machine.
                         Ok(false) => Box::pin(self.stage_missing_checkpoint(staging_start))
                             .await
+                            .map(|staged_now| {
+                                staged_for_this_wake = staged_now;
+                            })
                             .map_err(|error| (error, STAGING)),
                         Err(error) => Err((error, STAGING)),
                     },
@@ -753,6 +757,13 @@ impl SandboxManagerService {
                         .error(error.to_string()),
                 );
                 return Err(error);
+            }
+            if staged_for_this_wake {
+                // This Wake just materialized the caller's selected remote checkpoint into the
+                // canonical path; clear the remote placement hints so a subsequent AlreadyOnTarget
+                // local restore uses the freshly staged bytes instead of refusing OtherNode/RemoteOnly.
+                start.suspend_restore_storage_uri = None;
+                start.suspend_restore_source_node = None;
             }
         }
 

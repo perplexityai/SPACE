@@ -962,8 +962,18 @@ fn resolve_snapshot_meta_execution(
 
 enum SnapshotJson {
     Absent,
-    DiskOnly,
-    Memory(Box<(SnapshotMeta, u64, SnapshotExecutionMetadata)>),
+    DiskOnly(Box<SnapshotMeta>),
+    Memory(Box<(SnapshotMeta, u64)>),
+}
+
+impl SnapshotJson {
+    fn meta(&self) -> Option<&SnapshotMeta> {
+        match self {
+            Self::Absent => None,
+            Self::DiskOnly(m) => Some(m),
+            Self::Memory(b) => Some(&b.0),
+        }
+    }
 }
 
 fn read_snapshot_json_at(dir_fd: &std::fs::File) -> Result<SnapshotJson, SidecarErr> {
@@ -972,17 +982,9 @@ fn read_snapshot_json_at(dir_fd: &std::fs::File) -> Result<SnapshotJson, Sidecar
     };
     match serde_json::from_slice::<SnapshotMeta>(&bytes) {
         Ok(m) if m.artifact_kind == Some(pplx_space_snapshot_model::ArtifactKind::Disk) => {
-            Ok(SnapshotJson::DiskOnly)
+            Ok(SnapshotJson::DiskOnly(Box::new(m)))
         }
-        Ok(m) => {
-            let arch = host_architecture().map_err(|e| SidecarErr::Invalid(e.to_string()))?;
-            let exec = resolve_snapshot_meta_execution(&m, arch).map_err(SidecarErr::Invalid)?;
-            Ok(SnapshotJson::Memory(Box::new((
-                m,
-                bytes.len() as u64,
-                exec,
-            ))))
-        }
+        Ok(m) => Ok(SnapshotJson::Memory(Box::new((m, bytes.len() as u64)))),
         Err(e)
             if e.is_data()
                 && serde_json::from_slice(&bytes)
@@ -1176,9 +1178,9 @@ fn read_checkpoint_execution_and_memory_with_options(
         }
     } else if opts.allow_absent_dir
         && let Some((ref expected_sid, Some(expected_pin), _)) = opts.retry_pin
-        && let SnapshotJson::Memory(b) = &snap
-        && (b.0.sandbox_id != *expected_sid
-            || b.0
+        && let Some(meta) = snap.meta()
+        && (meta.sandbox_id != *expected_sid
+            || meta
                 .local_artifact_id
                 .is_some_and(|found| found != expected_pin))
     {
@@ -1186,6 +1188,13 @@ fn read_checkpoint_execution_and_memory_with_options(
             "checkpoint snapshot.json does not match the checkpoint it pins ({expected_pin})"
         )));
     }
+    let snap_exec = match &snap {
+        SnapshotJson::Memory(b) => {
+            let arch = host_architecture().map_err(|e| E::Invalid(e.to_string()))?;
+            Some(resolve_snapshot_meta_execution(&b.0, arch).map_err(E::Invalid)?)
+        }
+        SnapshotJson::Absent | SnapshotJson::DiskOnly(_) => None,
+    };
     let remote = opts.remote_staged
         || match &snap {
             SnapshotJson::Memory(b) => {
@@ -1202,19 +1211,20 @@ fn read_checkpoint_execution_and_memory_with_options(
             })
             .transpose()?
     };
-    let resolved = match (rt, snap) {
-        (Some(rt), SnapshotJson::Memory(b)) => {
-            reconcile_sidecar_pair(&label, rt, b.2).map_err(E::Invalid)?
+    let resolved = match (rt, snap, snap_exec) {
+        (Some(rt), SnapshotJson::Memory(_), Some(exec)) => {
+            reconcile_sidecar_pair(&label, rt, exec).map_err(E::Invalid)?
         }
-        (Some(rt), SnapshotJson::Absent | SnapshotJson::DiskOnly) => rt,
-        (None, SnapshotJson::Memory(b)) => b.2,
-        (None, SnapshotJson::DiskOnly) => {
+        (Some(rt), SnapshotJson::Absent | SnapshotJson::DiskOnly(_), _) => rt,
+        (None, SnapshotJson::Memory(_), Some(exec)) => exec,
+        (None, SnapshotJson::DiskOnly(_), _) => {
             return Err(E::Invalid("disk snapshot not checkpoint".into()));
         }
-        (None, SnapshotJson::Absent) if remote => {
+        (None, SnapshotJson::Absent, _) if remote => {
             return Err(E::Invalid("remote missing snapshot.json".into()));
         }
-        (None, SnapshotJson::Absent) => initial_fc_snapshot()?,
+        (None, SnapshotJson::Absent, _) => initial_fc_snapshot()?,
+        (_, SnapshotJson::Memory(_), None) => unreachable!("memory snapshot always resolves exec"),
     };
     if verify_memory {
         let mib = match open_regular_file_at(&dir_fd, "memory")? {
