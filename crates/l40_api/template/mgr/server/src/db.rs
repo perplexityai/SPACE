@@ -670,8 +670,8 @@ pub(crate) use pplx_space_template_mgr_store::template_settings::{
     update_template_snapshot_policy,
 };
 use pplx_space_template_mgr_store::template_settings::{
-    default_network_policy_has_forward_rules, try_update_template_network_policy_tx,
-    upsert_template_settings_tx,
+    default_network_policy_has_forward_rules, get_template_network_policy,
+    try_update_template_network_policy_tx, upsert_template_settings_tx,
 };
 
 pub fn upsert_template_settings(
@@ -830,20 +830,20 @@ pub fn update_template_settings_with_outbox(
             Err(error) => return Err(error.into()),
         }
     }
-    // A row that doesn't read leaves only the acknowledgement out: the
-    // caller then handles the decision as from a Template Manager that
-    // predates references.
-    let stored_network_policy_ref = update
-        .default_network_policy
-        .and_then(|_| get_template_settings(&tx, update.template).ok().flatten())
-        .and_then(|row| {
-            template_network_policy_ref(
-                &row.template,
-                &row.default_network_policy,
-                row.default_network_policy_generation,
-                row.default_network_policy_authority,
-            )
-        });
+    // The acknowledgement reads only the policy columns. A guarded update
+    // whose stored policy doesn't read fails rather than answer without
+    // one, which its caller would take for a Template Manager that predates
+    // references; an unguarded update then answers without one.
+    let stored_network_policy_ref = match update.default_network_policy {
+        None => None,
+        Some(_) => match get_template_network_policy(&tx, update.template) {
+            Ok(stored) => stored.and_then(|(policy, generation, authority)| {
+                template_network_policy_ref(update.template, &policy, generation, authority)
+            }),
+            Err(error) if update.network_policy_guarded => return Err(error.into()),
+            Err(_) => None,
+        },
+    };
     tx.commit()?;
     Ok(TemplateSettingsUpdateOutcome {
         auto_lifecycle_applied,

@@ -332,3 +332,44 @@ async fn the_template_policy_notification_names_the_defaults_reference() {
     assert_eq!(request.generation, 4);
     assert_eq!(request.policy_ref, template_reference("seed", &policy, 4));
 }
+
+/// A guarded settings update acknowledges the reference it stored even when
+/// another settings column of the template doesn't read: the
+/// acknowledgement reads only the policy columns.
+#[tokio::test]
+async fn a_guarded_settings_update_acknowledges_past_an_unreadable_lifecycle_default() {
+    let conn = crate::db::test_conn();
+    crate::db::try_upsert_template_network_policy(
+        &conn,
+        "seed",
+        &NetworkPolicyV1::deny_all(),
+        1,
+        crate::db::PolicyAuthority::Cluster,
+    )
+    .unwrap();
+    let svc = TemplateManagerService::new(conn).unwrap();
+    svc.db
+        .lock()
+        .unwrap()
+        .raw()
+        .execute(
+            "UPDATE template_settings SET default_auto_lifecycle_json = 'true' WHERE template = 'seed'",
+            [],
+        )
+        .unwrap();
+    assert!(crate::db::get_template_settings(&svc.db.lock().unwrap(), "seed").is_err());
+    let policy = NetworkPolicyV1::allow_all();
+    let reference = template_reference("seed", &policy, 2);
+
+    let response = svc
+        .update_template_settings(settings_update("seed", &policy, 2, reference.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+
+    assert_eq!(
+        response.network_policy_apply_decision,
+        NetworkPolicyApplyDecision::Apply as i32
+    );
+    assert_eq!(response.network_policy_ref, reference);
+}
