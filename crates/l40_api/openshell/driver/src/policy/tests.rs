@@ -5,6 +5,11 @@ use pplx_space_openshell_protocol::openshell::sandbox::v1::{
 
 use super::*;
 
+/// Translation without an operator baseline, as most deployments run.
+fn translate(policy: Option<&SandboxPolicy>) -> Result<Translation, Untranslatable> {
+    super::translate(policy, &[])
+}
+
 fn endpoint(host: &str, port: u32) -> NetworkEndpoint {
     NetworkEndpoint {
         host: host.to_owned(),
@@ -432,4 +437,37 @@ fn translated_http_policies_pass_space_validation() {
         let decoded: NetworkPolicyV1 = serde_json::from_value(json(&translation)).unwrap();
         assert_eq!(decoded, translation.policy);
     }
+}
+
+fn baseline() -> Vec<DomainName> {
+    vec!["tools.example.com".parse().unwrap()]
+}
+
+#[test]
+fn the_baseline_and_resolvers_are_allowed_even_by_an_empty_policy() {
+    let translation = super::translate(None, &baseline()).unwrap();
+
+    assert_eq!(
+        json(&translation)["egress"]["allow"],
+        serde_json::json!([
+            {"ip": "8.8.8.8"},
+            {"ip": "1.1.1.1"},
+            {"domain": "tools.example.com"},
+        ])
+    );
+}
+
+#[test]
+fn the_baseline_is_left_out_of_http_rule_policies_with_a_note() {
+    let policy = with_rule("github", vec![rest("api.github.com", &[("GET", "/zen")])]);
+
+    let translation = super::translate(Some(&policy), &baseline()).unwrap();
+
+    assert!(translation.policy.egress.allow.is_empty());
+    assert!(
+        translation
+            .notes
+            .iter()
+            .any(|note| note.contains("tools.example.com"))
+    );
 }

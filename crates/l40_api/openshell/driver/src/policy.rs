@@ -11,12 +11,17 @@
 //!   SPACE gateway learns which IPs belong to an allowed domain from the DNS
 //!   answers the guest receives, and the guest image resolves through
 //!   [`GUEST_DNS_RESOLVERS`].
+//! - The operator's baseline domains, if any, are allowed in every policy
+//!   without HTTP rules, including an empty one, along with the resolvers.
+//!   Sandbox tools that download their binaries on first use otherwise hang
+//!   on dropped DNS and TCP under deny-all.
 //!
 //! HTTP rules: a `protocol: rest`, enforce-mode endpoint on port
 //! 443 with `rules: [{allow: {method, path}}]` becomes one SPACE exact
 //! endpoint per rule (GET or POST, literal path), with TLS interception on.
 //! SPACE resolves exact-endpoint hosts itself, so no resolver is opened. A
-//! SPACE policy with exact endpoints admits no other grants, so:
+//! SPACE policy with exact endpoints admits no other grants, so the baseline
+//! is left out with a note, and:
 //! - an L4 allow for a host that also has HTTP rules is dropped with a note;
 //!   the HTTP rules win and the host is not opened wholesale;
 //! - an L4 allow for any other host alongside HTTP rules rejects the policy.
@@ -69,8 +74,11 @@ pub struct Translation {
 pub struct Untranslatable(pub String);
 
 /// Translates `policy`; no policy, or one without network rules, denies all
-/// egress.
-pub fn translate(policy: Option<&SandboxPolicy>) -> Result<Translation, Untranslatable> {
+/// egress except `baseline`.
+pub fn translate(
+    policy: Option<&SandboxPolicy>,
+    baseline: &[DomainName],
+) -> Result<Translation, Untranslatable> {
     let mut notes = Vec::new();
     let mut grants = Grants::default();
     if let Some(policy) = policy {
@@ -85,7 +93,7 @@ pub fn translate(policy: Option<&SandboxPolicy>) -> Result<Translation, Untransl
     if grants.exact.is_empty() {
         network.egress = EgressPolicyV1::new(
             EgressDefaultAction::Deny,
-            host_allows(grants.hosts, &mut notes),
+            host_allows(grants.hosts, baseline, &mut notes),
             Vec::new(),
         )
         .map_err(|error| Untranslatable(error.to_string()))?;
@@ -115,6 +123,12 @@ pub fn translate(policy: Option<&SandboxPolicy>) -> Result<Translation, Untransl
                 grants.exact.len()
             )));
         }
+        if !baseline.is_empty() {
+            notes.push(format!(
+                "baseline domains {baseline:?} not allowed: SPACE cannot combine host allows \
+                 with HTTP rules"
+            ));
+        }
         network.egress.exact_endpoints = grants.exact;
         network.tls_interception = TlsInterception::On;
     }
@@ -133,19 +147,21 @@ struct Grants {
     exact: Vec<ExactEndpointV1>,
 }
 
-/// The allow list for a policy with only host allows: the hosts, plus the
-/// guest resolvers when a domain must resolve.
+/// The allow list for a policy with only host allows: the guest resolvers
+/// when a domain must resolve, the baseline, then the hosts.
 fn host_allows(
     hosts: Vec<(String, EgressDestinationV1)>,
+    baseline: &[DomainName],
     notes: &mut Vec<String>,
 ) -> Vec<EgressDestinationV1> {
     let mut allow: Vec<EgressDestinationV1> = Vec::new();
-    if hosts.iter().any(|(_, host)| is_domain(host)) {
+    if !baseline.is_empty() || hosts.iter().any(|(_, host)| is_domain(host)) {
         notes.push(format!(
             "allowing the guest DNS resolvers {GUEST_DNS_RESOLVERS:?} so allowed domains resolve"
         ));
         allow.extend(GUEST_DNS_RESOLVERS.map(EgressDestinationV1::Ip));
     }
+    allow.extend(baseline.iter().cloned().map(EgressDestinationV1::Domain));
     for (_, host) in hosts {
         if !allow.contains(&host) {
             allow.push(host);

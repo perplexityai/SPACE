@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use pplx_space_net_common::NetworkPolicyV1;
+use pplx_space_net_common::{DomainName, NetworkPolicyV1};
 use pplx_space_template_model::TemplateReference;
 use url::Url;
 
@@ -141,6 +141,9 @@ pub struct DriverConfig {
     pub session_store: Option<crate::session_store::SessionStore>,
     /// Static policy for deployments without configuration sync.
     pub network_policy: NetworkPolicyV1,
+    /// Domains every synced policy without HTTP rules allows, such as where
+    /// the sandbox image's tools download their binaries.
+    pub baseline_allow_domains: Vec<DomainName>,
 }
 
 impl DriverConfig {
@@ -156,6 +159,7 @@ impl DriverConfig {
             gateway_endpoint: None,
             session_store: None,
             network_policy: NetworkPolicyV1::deny_all(),
+            baseline_allow_domains: Vec::new(),
         }
     }
 

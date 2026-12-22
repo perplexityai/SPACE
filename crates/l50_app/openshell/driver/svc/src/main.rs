@@ -8,7 +8,7 @@ use clap::Parser;
 use pplx_space_openshell_driver::admission::{GatewayTls, gateway_endpoint};
 use pplx_space_openshell_driver::config::DEFAULT_SANDBOX_IMAGE;
 use pplx_space_openshell_driver::{
-    DriverConfig, HttpSpaceApi, NetworkPolicyV1, SpaceApiEndpoint, SpaceApiToken,
+    DomainName, DriverConfig, HttpSpaceApi, NetworkPolicyV1, SpaceApiEndpoint, SpaceApiToken,
     parse_network_policy, serve,
 };
 
@@ -84,6 +84,15 @@ struct Cli {
     /// Static policy when sync is disabled. Sync requires deny-all at create.
     #[arg(long, env = "OPENSHELL_DRIVER_NETWORK_POLICY")]
     network_policy: Option<String>,
+
+    /// Domains every synced policy without HTTP rules allows, comma-separated.
+    #[arg(
+        long,
+        env = "OPENSHELL_DRIVER_BASELINE_ALLOW_DOMAINS",
+        value_delimiter = ',',
+        num_args = 0..
+    )]
+    baseline_allow_domains: Vec<String>,
 }
 
 fn driver_config(cli: Cli) -> anyhow::Result<DriverConfig> {
@@ -95,6 +104,17 @@ fn driver_config(cli: Cli) -> anyhow::Result<DriverConfig> {
         Some(raw) => parse_network_policy(raw)
             .context("invalid --network-policy / OPENSHELL_DRIVER_NETWORK_POLICY")?,
     };
+    let baseline_allow_domains = cli
+        .baseline_allow_domains
+        .iter()
+        .map(|domain| domain.trim())
+        .filter(|domain| !domain.is_empty())
+        .map(|domain| {
+            domain.parse::<DomainName>().with_context(|| {
+                format!("invalid OPENSHELL_DRIVER_BASELINE_ALLOW_DOMAINS entry {domain:?}")
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let gateway = cli
         .gateway_endpoint
         .as_deref()
@@ -139,6 +159,7 @@ fn driver_config(cli: Cli) -> anyhow::Result<DriverConfig> {
         default_image: cli.default_image,
         gateway_manages_lifecycle: cli.gateway_manages_lifecycle,
         network_policy,
+        baseline_allow_domains,
     })
 }
 
