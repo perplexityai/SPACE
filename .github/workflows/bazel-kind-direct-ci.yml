@@ -87,15 +87,25 @@ jobs:
             fi
           done
 
-          # Install Kind/Tilt/kubectl/helm prerequisites via SPACE's existing scripts.
+          # The fixture supplies its own clients. Keep only host prerequisites.
           sudo install -d -m 0755 -o "${USER}" -g "$(id -gn)" /home/dev
-          install -d -m 0755 "${HOME}/.local/bin"
-          INSTALL_DIR="${HOME}/.local/bin" bash infra/space/kind/scripts/install-prereqs.sh
-          echo "${HOME}/.local/bin" >>"${GITHUB_PATH}"
+          if ! command -v lsof >/dev/null || ! command -v unzip >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends lsof unzip
+          fi
+          export SPACE_AWS_CLI_BIN_DIR="${HOME}/.local/bin"
+          export SPACE_AWS_CLI_INSTALL_DIR="${HOME}/.local/aws-cli"
+          source scripts/lib/space-smoke-prereqs.sh
+          if ! space_smoke_aws_cli_at_pin "$(command -v aws || true)"; then
+            install -d -m 0755 "$SPACE_AWS_CLI_BIN_DIR"
+            # Install under HOME with an empty privilege prefix, never sudo.
+            # shellcheck disable=SC2119
+            space_smoke_install_aws_cli
+            echo "$SPACE_AWS_CLI_BIN_DIR" >>"${GITHUB_PATH}"
+          fi
           sudo bash infra/space/kind/scripts/host-udev-mask.sh
 
           # Load host device-mapper targets for BYOK snapshot smoke scenarios.
-          source scripts/lib/space-smoke-prereqs.sh
           space_smoke_prepare_encrypted_targets
 
       - uses: ./.github/actions/setup-buildbuddy
@@ -117,19 +127,21 @@ jobs:
 
           # Load first so cluster creation can overlap service builds.
           source bazel/systemtest/load-kind-nodes.sh --config="$KIND_BAZEL_CONFIG"
+          bazel run --config="$KIND_BAZEL_CONFIG" --remote_download_outputs=toplevel \
+            --script_path="$RUNNER_TEMP/precreate" //bazel/systemtest:precreate
           bash ci/scripts/background-step.sh start kind-precreate bash -c '
             set -euo pipefail
             precreate_done="$1"
             exec >bazel-kind-diagnostics/precreate-cluster.log 2>&1
             trap '\''rc=$?; printf "%s\n" "${rc}" >"${precreate_done}.tmp" && mv -f "${precreate_done}.tmp" "${precreate_done}"'\'' EXIT
             t0=$SECONDS
-            bash infra/space/kind/scripts/prepare-cluster.sh
-            echo "=== [$(date -u +%FT%TZ)] precreate: prepare-cluster.sh finished ($((SECONDS - t0))s) ==="
+            "$RUNNER_TEMP/precreate"
+            echo "[kind-stage] precreate seconds=$((SECONDS - t0))"
           ' _ "${precreate_done}"
 
       - name: Run Bazel-native Kind Direct systemtest
         env:
-          SPACE_REPO_ROOT: ${{ github.workspace }}
+
           SPACE_KIND_SKIP_TEARDOWN: "1"
           # Only the target's env_inherit names reach the test; fixture
           # settings live on the kind_cluster target in bazel/systemtest.
@@ -163,21 +175,22 @@ jobs:
         continue-on-error: true
         run: |
           mkdir -p bazel-kind-diagnostics
-          # Copy only provisioning/Tilt logs (never SSH private keys or seed disk images).
-          for f in "${HOME}/.space-devbox/kind"/plugin-provision-*.log "${HOME}/.space-devbox/kind"/tilt-*.log; do
+          # Copy only provisioning logs (never SSH private keys or seed disk images).
+          for f in "${HOME}/.space-devbox/kind"/plugin-provision-*.log; do
             if [[ -f "$f" ]]; then
               cp -a "$f" bazel-kind-diagnostics/ || true
             fi
           done
           if [[ "${{ job.status }}" == "failure" ]]; then
-            for f in bazel-kind-diagnostics/precreate-cluster.log bazel-kind-diagnostics/plugin-provision-*.log bazel-kind-diagnostics/tilt-*.log; do
+            for f in bazel-kind-diagnostics/precreate-cluster.log bazel-kind-diagnostics/plugin-provision-*.log; do
               if [[ -f "$f" ]]; then
                 echo "=== tail -n 120 $f ==="
                 tail -n 120 "$f" || true
               fi
             done
-            if command -v kubectl >/dev/null 2>&1; then
-              kubectl --context kind-space-local get pods -A -o wide >bazel-kind-diagnostics/pods.txt 2>&1 || true
+            kubectl=bazel-bin/bazel/system_tools/kubectl/bin/kubectl
+            if [[ -x "$kubectl" ]]; then
+              "$kubectl" --context kind-space-local get pods -A -o wide >bazel-kind-diagnostics/pods.txt 2>&1 || true
             fi
           fi
 

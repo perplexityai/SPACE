@@ -74,7 +74,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 SEED_DIR="$REPO_ROOT/templates/firecracker/seed"
 SEED_RECIPE="$REPO_ROOT/templates/firecracker/recipes/seed.toml"
 OUT_DIR="${SPACE_SEED_OUTPUT_DIR:-$HOME/.space-devbox/kind/seed/build}"
-SSH_DIR="$HOME/.space-devbox/kind/ssh"
+# The fixture stages a private pair beside its kubeconfig. The local bench
+# continues to reuse its developer key across builds.
+SSH_DIR="${SPACE_SANDBOX_SSH_DIR:-$HOME/.space-devbox/kind/ssh}"
 RUST_BUILD_IMAGE="${SPACE_RUST_BUILD_IMAGE:-space-rust-build-kind:local}"
 # Same defaults as templates/firecracker/seed/build.sh — the Firecracker
 # version pinned by install-fc-vendor.sh and its snapshot state format.

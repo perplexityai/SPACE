@@ -190,7 +190,7 @@ case "$action" in
     # Do not advance source cursors while a brand-new Loki is still starting.
     if [[ $existing == absent ]]; then
       # A concurrent same-name install must fail, not become an adoption.
-      helm install "$release" "$chart_dir" --kube-context "$context" \
+      helm install "$release" "${chart_ref:-$chart_dir}" --kube-context "$context" \
         --namespace "$namespace" --wait --timeout 5m \
         -f "$chart_dir/profiles/kind.yaml" "${helm_options[@]}" --set alloy.enabled=false \
         --set "$builders"

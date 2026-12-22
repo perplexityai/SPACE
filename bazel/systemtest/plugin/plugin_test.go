@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hermeticbuild/rules_systemtest/src/proto/systemtestpb"
 	"google.golang.org/grpc/codes"
@@ -41,6 +42,72 @@ func testProvisionConfig() provisionConfig {
 	}
 }
 
+func TestProvisionFailureBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name, commands string
+	}{
+		{"concurrent", ""},
+		{"precreate", "precreate\n"},
+		{"registration", "precreate\nregistration\n"},
+		{"stack", "precreate\nregistration\nstack\n"},
+		{"observability", "precreate\nregistration\nstack\n"},
+		{"deadline", "precreate\nregistration\nstack\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("TEST_UNDECLARED_OUTPUTS_DIR", root)
+			for name, path := range map[string]string{
+				"precreate":     "bazel/systemtest/precreate",
+				"registration":  "infra/space/kind/scripts/check-kind-node-image.sh",
+				"observability": "infra/space/kind/scripts/install-observability.sh",
+				"stack":         "bazel/systemtest/stack",
+			} {
+				path = filepath.Join(root, path)
+				if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+					t.Fatal(err)
+				}
+				body := "#!/bin/sh\necho " + name + " >>commands\n"
+				if name == tc.name {
+					body += "exit 42\n"
+				}
+				if name == "stack" && tc.name == "deadline" {
+					body += "exec sleep 60\n"
+				}
+				if tc.name == "observability" {
+					switch name {
+					case "stack":
+						body += "touch stack-started\nexec sleep 60\n"
+					case "observability":
+						body = "while [[ ! -e stack-started ]]; do sleep 0.01; done\necho 'release failed'\nexit 42\n"
+					}
+				}
+				if err := os.WriteFile(path, []byte(body), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p := kindPlugin{clusterExistsFn: func(context.Context, string) (bool, error) { return tc.name == "concurrent", nil }}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			cfg := testProvisionConfig()
+			if tc.name != "observability" {
+				cfg.TelemetryMode = "off"
+			}
+			touched, err := p.provisionKindCluster(ctx, root, filepath.Join(root, "config"), cfg, nil)
+			if tc.name == "observability" && (err == nil || !strings.Contains(err.Error(), "install-observability.sh") ||
+				!strings.Contains(err.Error(), "exit status 42") || !strings.Contains(err.Error(), "release failed")) {
+				t.Fatalf("expected installer failure, not a canceled stack: %v", err)
+			}
+			got, readErr := os.ReadFile(filepath.Join(root, "commands"))
+			if err == nil || touched != (tc.commands != "") || string(got) != tc.commands {
+				t.Fatalf("touched=%t, err=%v, got %q (%v)", touched, err, got, readErr)
+			}
+			if (tc.name == "deadline") != errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 	steps, env, err := buildProvisionPlan(testProvisionConfig())
 	if err != nil {
@@ -48,22 +115,22 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 	}
 
 	wantSteps := [][]string{
-		{"bash", "infra/space/kind/scripts/prepare-cluster.sh", "--observability"},
-		{"bash", "infra/space/kind/scripts/up.sh"},
+		{"bazel/systemtest/precreate"},
+		{"bazel/systemtest/stack"},
 	}
 	if !reflect.DeepEqual(steps, wantSteps) {
 		t.Fatalf("steps = %#v, want %#v", steps, wantSteps)
 	}
 
 	wantEnv := map[string]string{
-		"SPACE_KIND_CLUSTER":                     "space-local",
-		"SPACE_KIND_SUBSTRATE":                   "direct",
-		"SPACE_KIND_RUST_BUILD":                  "release",
-		"SPACE_KIND_STORAGE_CREDENTIALS":         "static",
-		"SPACE_BOOTSTRAP_TIMEOUT":                "1800",
-		"SPACE_KIND_TELEMETRY_MODE":              "otel",
-		"SPACE_KIND_OBSERVABILITY_LAYOUT":        "ci",
-		"SPACE_KIND_PREBUILT_SERVICE_IMAGES":     "1",
+		"SPACE_KIND_CLUSTER":              "space-local",
+		"SPACE_KIND_SUBSTRATE":            "direct",
+		"SPACE_KIND_RUST_BUILD":           "release",
+		"SPACE_KIND_STORAGE_CREDENTIALS":  "static",
+		"SPACE_BOOTSTRAP_TIMEOUT":         "1800",
+		"SPACE_KIND_TELEMETRY_MODE":       "otel",
+		"SPACE_KIND_OBSERVABILITY_LAYOUT": "ci",
+
 		"SPACE_SEED_GUEST_BIN_DIR":               "/tmp/guest-bins",
 		"SPACE_SHIM_BIN":                         "/abs/containerd-shim-space-v2",
 		"SPACE_KIND_PREBUILT_SEED_ROOTFS":        "/abs/rootfs.ext4",
@@ -82,8 +149,8 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 		t.Fatalf("buildProvisionPlan(TelemetryMode=off) failed: %v", err)
 	}
 	wantOffSteps := [][]string{
-		{"bash", "infra/space/kind/scripts/prepare-cluster.sh"},
-		{"bash", "infra/space/kind/scripts/up.sh"},
+		{"bazel/systemtest/precreate"},
+		{"bazel/systemtest/stack"},
 	}
 	if !reflect.DeepEqual(offSteps, wantOffSteps) {
 		t.Fatalf("offSteps = %#v, want %#v", offSteps, wantOffSteps)
@@ -97,7 +164,7 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 		t.Fatalf("buildProvisionPlan(PrecreatedCluster=true) failed: %v", err)
 	}
 	wantPreSteps := [][]string{
-		{"bash", "infra/space/kind/scripts/up.sh"},
+		{"bazel/systemtest/stack"},
 	}
 	if !reflect.DeepEqual(preSteps, wantPreSteps) {
 		t.Fatalf("precreated steps = %#v, want %#v", preSteps, wantPreSteps)
@@ -150,11 +217,11 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 	}
 
 	tdArgv, tdEnv := buildTeardownPlan("/repo", "space-local")
-	wantTDArgv := []string{"bash", "/repo/infra/space/kind/scripts/teardown.sh"}
+	wantTDArgv := []string{"kind", "delete", "cluster", "--name", "space-local"}
 	if !reflect.DeepEqual(tdArgv, wantTDArgv) {
 		t.Fatalf("teardown argv = %#v, want %#v", tdArgv, wantTDArgv)
 	}
-	if !reflect.DeepEqual(tdEnv, map[string]string{"SPACE_KIND_CLUSTER": "space-local"}) {
+	if !reflect.DeepEqual(tdEnv, map[string]string{"KUBECONFIG": "/repo"}) {
 		t.Fatalf("teardown env = %#v", tdEnv)
 	}
 }
@@ -282,28 +349,15 @@ func withRequiredArtifacts(m imagesManifest) imagesManifest {
 	return m
 }
 
-func makeFakeRepoRoot(t *testing.T) string {
-	t.Helper()
-	repoRoot := t.TempDir()
-	scriptPath := filepath.Join(repoRoot, "infra", "space", "kind", "scripts", "up.sh")
-	if err := os.MkdirAll(filepath.Dir(scriptPath), 0o755); err != nil {
-		t.Fatalf("mkdir fake repo root: %v", err)
-	}
-	if err := os.WriteFile(scriptPath, []byte("#!/usr/bin/env bash\n"), 0o755); err != nil {
-		t.Fatalf("write fake up.sh: %v", err)
-	}
-	return repoRoot
-}
-
 func TestKindPluginRefusesExistingCluster(t *testing.T) {
 	t.Setenv("SPACE_SYSTEMTEST_DRY_RUN", "")
-	t.Setenv("SPACE_REPO_ROOT", makeFakeRepoRoot(t))
 
 	clusterExistsCalled := false
 	loadCalled := false
 	provisionCalled := false
 	teardownCalled := false
 	p := &kindPlugin{
+		root:          t.TempDir(),
 		lockClusterFn: func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) {
 			clusterExistsCalled = true
@@ -350,7 +404,6 @@ func TestKindPluginRefusesExistingCluster(t *testing.T) {
 
 func TestKindPluginRollsBackOnProvisionFailure(t *testing.T) {
 	t.Setenv("SPACE_SYSTEMTEST_DRY_RUN", "")
-	t.Setenv("SPACE_REPO_ROOT", makeFakeRepoRoot(t))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	teardownCalled := false
@@ -359,6 +412,7 @@ func TestKindPluginRollsBackOnProvisionFailure(t *testing.T) {
 	var teardownCluster string
 
 	p := &kindPlugin{
+		root:            t.TempDir(),
 		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
 		loadImagesFn: func(context.Context, *imagesManifest) (*loadedImagesResult, error) {
@@ -366,7 +420,7 @@ func TestKindPluginRollsBackOnProvisionFailure(t *testing.T) {
 		},
 		provisionFn: func(context.Context, string, string, provisionConfig) (bool, error) {
 			cancel()
-			return true, errors.New("tilt up timed out")
+			return true, errors.New("stack timed out")
 		},
 		teardownFn: func(rbCtx context.Context, _ string, clusterName string, _ string) error {
 			teardownCalled = true
@@ -391,7 +445,7 @@ func TestKindPluginRollsBackOnProvisionFailure(t *testing.T) {
 			"images_manifest": {Value: &systemtestpb.Value_Data{Data: manifestBytes}},
 		},
 	})
-	if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "tilt up timed out") {
+	if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "stack timed out") {
 		t.Fatalf("expected original provisioning error, got %v", err)
 	}
 	if !teardownCalled {
@@ -410,12 +464,12 @@ func TestKindPluginRollsBackOnProvisionFailure(t *testing.T) {
 
 func TestKindPluginFailsOnClusterLookupError(t *testing.T) {
 	t.Setenv("SPACE_SYSTEMTEST_DRY_RUN", "")
-	t.Setenv("SPACE_REPO_ROOT", makeFakeRepoRoot(t))
 
 	loadCalled := false
 	provisionCalled := false
 	teardownCalled := false
 	p := &kindPlugin{
+		root:          t.TempDir(),
 		lockClusterFn: func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) {
 			return false, errors.New("docker daemon unavailable")
@@ -475,11 +529,11 @@ func TestEmptyInstanceDataDuringCreation(t *testing.T) {
 
 func TestKindPluginSkipsRollbackBeforeClusterCreation(t *testing.T) {
 	t.Setenv("SPACE_SYSTEMTEST_DRY_RUN", "")
-	t.Setenv("SPACE_REPO_ROOT", makeFakeRepoRoot(t))
 
 	var observedKubeconfigDir string
 	teardownCalled := false
 	p := &kindPlugin{
+		root:            t.TempDir(),
 		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
 		loadImagesFn: func(context.Context, *imagesManifest) (*loadedImagesResult, error) {
@@ -522,11 +576,11 @@ func TestKindPluginSkipsRollbackBeforeClusterCreation(t *testing.T) {
 		t.Fatalf("expected private kubeconfig dir %s to be cleaned up on pre-cluster failure", observedKubeconfigDir)
 	}
 
-	if !isClusterCreatingStep([]string{"bash", "infra/space/kind/scripts/prepare-cluster.sh", "--observability"}) {
-		t.Fatal("prepare-cluster.sh must be treated as a cluster-creating step")
+	if !isClusterCreatingStep([]string{"bazel/systemtest/precreate"}) {
+		t.Fatal("precreate must be treated as a cluster-creating step")
 	}
-	if !isClusterCreatingStep([]string{"bash", "infra/space/kind/scripts/up.sh"}) {
-		t.Fatal("up.sh must be treated as a cluster-creating step")
+	if isClusterCreatingStep([]string{"bazel/systemtest/stack"}) {
+		t.Fatal("stack must not be treated as a cluster-creating step")
 	}
 }
 
@@ -662,6 +716,7 @@ func TestDestroyFixtureSkipsTeardownWhenConfigured(t *testing.T) {
 	teardownCalled := false
 	lockCalled := false
 	p := &kindPlugin{
+		root: t.TempDir(),
 		lockClusterFn: func(string) (func(), error) {
 			lockCalled = true
 			return func() {}, nil
@@ -728,10 +783,83 @@ func TestLoadOCIImagesParallel(t *testing.T) {
 	}
 }
 
+func successfulPrecreate(t *testing.T) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "precreate.done")
+	if err := os.WriteFile(path, []byte("0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SPACE_KIND_PRECREATE_DONE_FILE", path)
+}
+
+func TestPrecreatedClusterFailurePreservesFirstAttempt(t *testing.T) {
+	t.Setenv("SPACE_SYSTEMTEST_DRY_RUN", "")
+	t.Setenv("SPACE_KIND_PRECREATED_CLUSTER", "1")
+	successfulPrecreate(t)
+	root := t.TempDir()
+	t.Setenv("TEST_UNDECLARED_OUTPUTS_DIR", root)
+	t.Setenv("PATH", root+":"+os.Getenv("PATH"))
+	for name, body := range map[string]string{
+		"kind": "echo config",
+		"infra/space/kind/scripts/check-kind-node-image.sh": "exit 0",
+		"bazel/systemtest/stack": `printf '%80000s\n' x
+printf 'invalid byte: \377\nfirst stack failure\n'
+exit 42`,
+	} {
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest, err := json.Marshal(withRequiredArtifacts(imagesManifest{
+		RustBuild: "release",
+		Images:    []imageEntry{{Tag: "space-api:local", Rlocation: "_main/docker/kind_api_load/tarball.tar"}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &systemtestpb.CreateRequest{
+		Metadata: &systemtestpb.CreationMetadata{FixtureId: "fixture"},
+		Inputs: map[string]*systemtestpb.Value{
+			"images_manifest": {Value: &systemtestpb.Value_Data{Data: manifest}},
+			"telemetry_mode":  {Value: &systemtestpb.Value_Str{Str: "off"}},
+		},
+	}
+	images := fakeLoadedImages(t)
+	var loads int
+	p := &kindPlugin{
+		root:            root,
+		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
+		clusterExistsFn: func(context.Context, string) (bool, error) { return true, nil },
+		loadImagesFn: func(context.Context, *imagesManifest) (*loadedImagesResult, error) {
+			loads++
+			return images, nil
+		},
+	}
+	logPath := filepath.Join(root, "plugin-provision-space-local.log")
+	for i, code := range []codes.Code{codes.Internal, codes.FailedPrecondition} {
+		req.Metadata.Attempt = uint32(i)
+		_, err := p.CreateFixture(context.Background(), req)
+		msg := status.Convert(err).Message()
+		if status.Code(err) != code || len(msg) > 4096 || !utf8.ValidString(msg) ||
+			!strings.Contains(msg, "bazel/systemtest/stack") || !strings.Contains(msg, logPath) ||
+			!strings.Contains(msg, "exit status 42") || !strings.HasSuffix(msg, "\nfirst stack failure\n") ||
+			strings.Count(msg, "first stack failure") != 1 || strings.Contains(msg, "    x") {
+			t.Fatalf("attempt %d: unexpected status (%d bytes): %.512s", i, len(msg), msg)
+		}
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil || loads != 1 || len(log) < 80000 || strings.Count(string(log), "first stack failure") != 1 {
+		t.Fatalf("expected one complete failed handoff: %d loads, %d log bytes, %v", loads, len(log), err)
+	}
+}
+
 func TestKindPluginPrecreatedCluster(t *testing.T) {
 	t.Setenv("SPACE_SYSTEMTEST_DRY_RUN", "")
 	t.Setenv("SPACE_KIND_PRECREATED_CLUSTER", "1")
-	t.Setenv("SPACE_REPO_ROOT", makeFakeRepoRoot(t))
 
 	manifestBytes, err := json.Marshal(withRequiredArtifacts(imagesManifest{
 		RustBuild: "release",
@@ -741,17 +869,31 @@ func TestKindPluginPrecreatedCluster(t *testing.T) {
 		t.Fatalf("marshal manifest: %v", err)
 	}
 
-	// Missing precreated cluster fails with FailedPrecondition.
+	// Refuse receipt-free adoption before looking for a cluster or loading images.
+	t.Setenv("SPACE_KIND_PRECREATE_DONE_FILE", "")
 	pMissing := &kindPlugin{
-		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
-		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
+		lockClusterFn: func(string) (func(), error) { return func() {}, nil },
+		clusterExistsFn: func(context.Context, string) (bool, error) {
+			t.Fatal("unexpected cluster lookup")
+			return false, nil
+		},
 	}
-	_, err = pMissing.CreateFixture(context.Background(), &systemtestpb.CreateRequest{
+	req := &systemtestpb.CreateRequest{
 		Inputs: map[string]*systemtestpb.Value{
 			"cluster_name":    {Value: &systemtestpb.Value_Str{Str: "space-local"}},
 			"images_manifest": {Value: &systemtestpb.Value_Data{Data: manifestBytes}},
 		},
-	})
+	}
+	_, err = pMissing.CreateFixture(context.Background(), req)
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "SPACE_KIND_PRECREATE_DONE_FILE") {
+		t.Fatalf("expected refusal without a precreation receipt, got %v", err)
+	}
+
+	// A successful receipt still requires a live cluster.
+	successfulPrecreate(t)
+	pMissing.clusterExistsFn = func(context.Context, string) (bool, error) { return false, nil }
+	pMissing.loadImagesFn = func(context.Context, *imagesManifest) (*loadedImagesResult, error) { return nil, nil }
+	_, err = pMissing.CreateFixture(context.Background(), req)
 	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "does not exist") {
 		t.Fatalf("expected FailedPrecondition for missing precreated cluster, got %v", err)
 	}

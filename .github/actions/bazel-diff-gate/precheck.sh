@@ -74,6 +74,15 @@ if [[ -z "${base_sha}" ]]; then
   emit_fail_open "missing pull_request base SHA"
 fi
 
+# The checkout holds the merge commit and its two parents. A base taken from
+# the event instead (see above) may be outside it; fetch that one commit with
+# its files, since the base worktree checks it out.
+if ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
+  echo "bazel-diff precheck: base commit ${base_sha} is not in the clone; fetching it"
+  timeout 120 git -c protocol.version=2 fetch --quiet --no-tags --no-write-fetch-head \
+    --depth=1 origin "${base_sha}" || true
+fi
+
 if ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
   emit_fail_open "base commit ${base_sha} unavailable in local git history"
 fi

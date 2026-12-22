@@ -79,9 +79,12 @@ jobs:
       artifacts: ${{ steps.selection.outputs.artifacts }}
       probe: ${{ steps.selection.outputs.probe }}
     steps:
+      # The merge commit and both parents are all the gate reads: the base
+      # worktree and pull-ci-reuse.py use HEAD^1, precheck.sh checks HEAD^2.
+      # run-gate.sh and precheck.sh fetch any other commit they need by SHA.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 2
           persist-credentials: false
       # Named here, where the synthetic merge is checked out; space-pull-ci
       # records it once every check passed (ci/scripts/pull-ci-reuse.py).

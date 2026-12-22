@@ -211,6 +211,10 @@ and Bazel CI workflows in SPACE.
 # rustfmt aspects by default)
 bazel test --config=ci --build_tests_only=false --test_output=errors //...
 
+# Refresh MODULE.bazel.lock after changing MODULE.bazel, Cargo.lock or another
+# module extension input; CI runs every command with --lockfile_mode=error
+bazel mod deps --lockfile_mode=update
+
 # Regenerate or verify Gazelle-managed BUILD.bazel files (Go, Python, Rust, TS)
 bazel run //bazel/gazelle:gazelle
 bazel run //bazel/gazelle:gazelle -- -mode=diff

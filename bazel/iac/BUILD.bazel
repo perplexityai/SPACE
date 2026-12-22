@@ -5,7 +5,10 @@
 # and never fall back to the host PATH.
 
 exports_files(
-    ["static_check.sh"],
+    [
+        "iac_run.sh",
+        "static_check.sh",
+    ],
     visibility = ["//infra/space:__subpackages__"],
 )
 
@@ -63,5 +66,15 @@ alias(
         "//conditions:default": "@packer_plugin_amazon_1_8_2_linux_x86_64//:packer-plugin-amazon_v1.8.2_x5.0_linux_amd64",
     }),
     target_compatible_with = _PINNED_PLATFORMS,
+    visibility = ["//infra/space:__subpackages__"],
+)
+
+alias(
+    name = "kubectl",
+    actual = "@kubectl_linux_x86_64//file",
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
     visibility = ["//infra/space:__subpackages__"],
 )

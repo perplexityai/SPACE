@@ -14,7 +14,12 @@ from io import StringIO
 from pathlib import Path
 from unittest import mock
 
-from space_smoke.__main__ import _apply_substrate, _failure_detail, _run_all
+from space_smoke.__main__ import (
+    _apply_substrate,
+    _apply_telemetry_mode,
+    _failure_detail,
+    _run_all,
+)
 from space_smoke.adapters import KindConfig, KindHarness
 from space_smoke.registry import ScenarioRegistry
 from space_smoke.runtime import CommandResult
@@ -30,6 +35,23 @@ from space_smoke.suite import (
 
 
 class SmokeSuiteTests(unittest.TestCase):
+    def test_only_telemetry_selections_need_the_fixture_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "observability.status"
+            services = mock.Mock()
+            services.telemetry_mode.return_value = "otel"
+            selection = (mock.Mock(telemetry_mode="otel"),)
+            with mock.patch.dict(os.environ, SPACE_KIND_BACKENDS_STATUS=str(receipt),
+                                 SPACE_KIND_TELEMETRY_MODE="otel"):
+                plain = (mock.Mock(telemetry_mode=None),)
+                self.assertEqual(_apply_telemetry_mode(plain, services), (plain, None))
+                for state in ("", "failed: interrupted"):
+                    receipt.write_text(state, encoding="utf-8")
+                    self.assertIsNotNone(_apply_telemetry_mode(selection, services)[1])
+                services.telemetry_mode.assert_not_called()
+                receipt.write_text("ready\n", encoding="utf-8")
+                self.assertEqual(_apply_telemetry_mode(selection, services), (selection, None))
+
     def test_category_with_no_scenarios_for_the_template_fails_before_bootstrap(
         self,
     ) -> None:
