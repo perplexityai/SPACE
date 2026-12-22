@@ -570,6 +570,18 @@ pub(super) async fn read_stream_parent_uuid_within(
     stream_path: &Path,
     budget: std::time::Duration,
 ) -> Option<uuid::Uuid> {
+    read_stream_parent_uuid_with_worker(sandbox_id, stream_path, budget, stream_parent_within).await
+}
+
+pub(super) async fn read_stream_parent_uuid_with_worker<F>(
+    sandbox_id: &str,
+    stream_path: &Path,
+    budget: std::time::Duration,
+    worker: F,
+) -> Option<uuid::Uuid>
+where
+    F: FnOnce(&Path, &dyn Fn() -> bool) -> std::io::Result<Option<uuid::Uuid>> + Send + 'static,
+{
     // The budget counts from here, queueing included, and bounds the await
     // itself. On timeout or drop, `stop` is cancelled so a queued worker skips
     // opening the file and a running worker stops before its next read.
@@ -582,7 +594,7 @@ pub(super) async fn read_stream_parent_uuid_within(
     let worker_stop = stop.clone();
     let path = stream_path.to_path_buf();
     let handle = tokio::task::spawn_blocking(move || {
-        stream_parent_within(&path, &|| {
+        worker(&path, &|| {
             worker_stop.is_cancelled() || std::time::Instant::now() >= deadline
         })
     });

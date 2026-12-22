@@ -2161,6 +2161,9 @@ fn a_stopped_parent_lookup_searches_no_further() {
 
 #[tokio::test]
 async fn read_stream_parent_uuid_within_bounds_await_on_budget_expiry() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let parent = uuid::Uuid::from_bytes([7; 16]);
     let intact = write_btrfs_send_stream(Some(parent));
     // A zero budget expires immediately before the blocking worker completes.
@@ -2171,6 +2174,49 @@ async fn read_stream_parent_uuid_within_bounds_await_on_budget_expiry() {
     )
     .await;
     assert_eq!(result, None);
+
+    // With a positive budget and a synchronized blocked worker, the await
+    // returns None when the budget expires before the worker is released.
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let worker_finished = Arc::new(AtomicBool::new(false));
+    let worker_finished_clone = Arc::clone(&worker_finished);
+    let stopped_observed = Arc::new(AtomicBool::new(false));
+    let stopped_observed_clone = Arc::clone(&stopped_observed);
+
+    let result = btrfs_staging::read_stream_parent_uuid_with_worker(
+        "sbx-blocked-timeout",
+        intact.path(),
+        std::time::Duration::from_millis(50),
+        move |_path, stopped| {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            stopped_observed_clone.store(stopped(), Ordering::Release);
+            worker_finished_clone.store(true, Ordering::Release);
+            Ok(Some(parent))
+        },
+    )
+    .await;
+
+    // Confirm the worker actually started and was still blocked when the await
+    // returned on budget expiry.
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("worker started");
+    assert_eq!(result, None);
+    assert!(
+        !worker_finished.load(Ordering::Acquire),
+        "await must return before the blocked worker is released"
+    );
+
+    // Release the worker and verify it sees the stop signal after timeout.
+    let _ = release_tx.send(());
+    let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !worker_finished.load(Ordering::Acquire) && std::time::Instant::now() < wait_until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(worker_finished.load(Ordering::Acquire));
+    assert!(stopped_observed.load(Ordering::Acquire));
 }
 
 fn build_dir_for(partition: pplx_space_template_model::TemplateCachePartition) -> String {
