@@ -442,6 +442,7 @@ rusqlite = { version = "0.41.1", features = ["bundled", "trace"] }
 russh = { version = "0.66.2", default-features = false, features = ["aws-lc-rs", "cipher-aes-ctr", "cipher-aes-gcm", "flate2", "kex-mlkem", "key-ecdsa"] }
 russh-sftp = "3.0"
 rustls = { version = "0.23.46", default-features = false }
+ssh-key = { version = "0.7", default-features = false, features = ["alloc", "ed25519", "rand_core", "std"] }
 schemars = "1"
 serde = "1"
 serde_json = "1"

@@ -610,6 +610,8 @@ calls.
 | `SPACE_API_ROUTE_GENERATION_FENCE_ENABLED` | on | |
 | `SPACE_ECW_CREDENTIAL_KEY_PATH` | **required** on api and internal-api | |
 | `SPACE_ECW_CREDENTIAL_PREVIOUS_KEY_PATH` | unset | Set only while rotating. |
+| `SPACE_SSH_USER_CA_PRIVATE_KEY_FILE` | unset = no SSH sessions | API: path of the OpenSSH private key that signs sandbox SSH certificates, the same on every replica. Create it with `ssh-keygen -t ed25519 -N ""`; a key with a passphrase cannot sign. While this and `SPACE_SSH_USER_CA_PRIVATE_KEY` are both unset, `POST /v1/sandboxes/{sandbox_id}/ssh-sessions` answers 503. The latter takes the key itself and wins over the path. A replica reads the key once, so restart every replica after changing it. Set it only once every internal-API replica runs a release with this setting, and unset both before rolling one back: an older replica discards a sandbox's recorded SSH host key when it stores that node's next report. |
+| `SPACE_SSH_USER_CA_PUBLIC_KEY` | unset = no SSH logins | Sandbox manager: the public half, in `authorized_keys` format. Guests accept certificates only from these keys. Put one key per line to rotate: add the new key on every worker, switch the API and restart all its replicas, then remove the old key once the certificates it signed (one hour at most) have expired. A running guest gets the new list at its node's next reconcile after the sandbox manager restarts; let that finish everywhere before the next step. |
 | `SPACE_CREDMGR_ENDPOINT`, `SPACE_CREDMGR_TLS_CA` | local Unix socket | `https` needs the CA. |
 | `SPACE_CREDMGR_K8S_AUTH_ENABLED` | off | |
 | `SPACE_CREDMGR_K8S_AUTH_NAMESPACE` | pod namespace | Namespace of the ServiceAccounts credmgr accepts. |

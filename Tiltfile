@@ -730,6 +730,15 @@ kubectl --context kind-{cluster} -n {ns} create secret generic space-sandbox-ssh
   --from-file=sandbox_ed25519="$dir/sandbox_ed25519" \\
   --from-file=sandbox_ed25519.pub="$dir/sandbox_ed25519.pub" \\
   --dry-run=client -o yaml | kubectl --context kind-{cluster} apply -f -
+# The key the API signs sandbox SSH certificates with. Its public half is a
+# Secret of its own: a node can read every key of a Secret its pods use.
+[ -f "$dir/user_ca" ] || ssh-keygen -q -t ed25519 -N '' -C space-ssh-user-ca-local -f "$dir/user_ca"
+kubectl --context kind-{cluster} -n {ns} create secret generic space-ssh-user-ca \\
+  --from-file=user_ca="$dir/user_ca" \\
+  --dry-run=client -o yaml | kubectl --context kind-{cluster} apply -f -
+kubectl --context kind-{cluster} -n {ns} create secret generic space-ssh-user-ca-public \\
+  --from-file=user_ca.pub="$dir/user_ca.pub" \\
+  --dry-run=client -o yaml | kubectl --context kind-{cluster} apply -f -
 """.format(cluster = KIND_CLUSTER, ns = NAMESPACE),
     labels = ["bootstrap"],
 )

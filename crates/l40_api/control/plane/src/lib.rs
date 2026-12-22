@@ -29,6 +29,7 @@ pub mod middleware;
 pub mod models;
 pub mod native_file_access;
 pub mod native_sandbox_limits;
+pub mod ssh_ca;
 pub use pplx_space_public_operation_engine::public_operation_driver;
 pub use pplx_space_public_operation_engine::public_operations;
 

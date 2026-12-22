@@ -1458,6 +1458,132 @@ impl SetSandboxPrivilegeElevationRequest {
     }
 }
 
+/// Request body for `PUT /v1/sandboxes/{sandbox_id}/guest-config/ssh`.
+///
+/// Exactly one of `enabled` or `inherit_template_default: true` must be set.
+/// When `enabled` is `true`, `timeout` defaults to 300 seconds when omitted,
+/// accepts a finite duration in seconds (`1..=86400`), or `"none"` for a
+/// permanent grant. Passing `timeout` or `allow_root` when `enabled` is
+/// `false` or when `inherit_template_default` is `true` is rejected.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SetSandboxSshAccessRequest {
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub enabled: Option<bool>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub timeout: Option<pplx_space_guest_config::EscalationTimeout>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub allow_root: Option<bool>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub inherit_template_default: Option<bool>,
+}
+
+impl SetSandboxSshAccessRequest {
+    /// Validate and translate into a [`pplx_space_guest_config::GuestConfigPatch`].
+    pub fn into_patch(self) -> Result<pplx_space_guest_config::GuestConfigPatch, &'static str> {
+        use pplx_space_guest_config::{
+            GuestAccessConfigPatch, GuestConfigPatch, SettingPatch, SshAccess, SshAccessPolicy,
+        };
+
+        let patch = match (self.enabled, self.inherit_template_default) {
+            (Some(_), Some(_)) => {
+                return Err("enabled and inherit_template_default are mutually exclusive");
+            }
+            (None, Some(true)) => {
+                if self.timeout.is_some() || self.allow_root.is_some() {
+                    return Err("timeout and allow_root are only valid when enabled is true");
+                }
+                SettingPatch::InheritTemplateDefault
+            }
+            (Some(true), None) => SettingPatch::Set {
+                value: SshAccessPolicy {
+                    state: SshAccess::Enabled,
+                    allow_root: self.allow_root.unwrap_or(false),
+                },
+                timeout: self.timeout,
+            },
+            (Some(false), None) => {
+                if self.timeout.is_some() || self.allow_root.is_some() {
+                    return Err("timeout and allow_root are only valid when enabled is true");
+                }
+                SettingPatch::Set {
+                    value: SshAccessPolicy {
+                        state: SshAccess::Disabled,
+                        allow_root: false,
+                    },
+                    timeout: None,
+                }
+            }
+            (None, None | Some(false)) => {
+                return Err("must specify either enabled or inherit_template_default: true");
+            }
+        };
+
+        Ok(GuestConfigPatch {
+            access: Some(GuestAccessConfigPatch {
+                ssh: Some(patch),
+                ..Default::default()
+            }),
+        })
+    }
+}
+
+/// Request body for `POST /v1/sandboxes/{sandbox_id}/ssh-sessions`.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreateSandboxSshSessionRequest {
+    /// Guest OS username to log in as (defaults to `"user"`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub user: Option<String>,
+    /// Client's ephemeral OpenSSH public key (`ssh-ed25519 AAAA...`) to sign.
+    pub public_key: String,
+    /// Optional certificate lifetime in seconds (defaults to 300s, max 3600s,
+    /// clamped to the sandbox's SSH policy expiry when time-bound).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub ttl_seconds: Option<u64>,
+}
+
+/// Response body for `POST /v1/sandboxes/{sandbox_id}/ssh-sessions`.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreateSandboxSshSessionResponse {
+    pub session_id: String,
+    pub certificate: String,
+    pub user: String,
+    pub expires_at: String,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub host_key_public: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub host_key_fingerprint: Option<String>,
+    pub relay_url: String,
+}
+
 /// Effective guest configuration and apply status returned by
 /// `GET /v1/sandboxes/{sandbox_id}/guest-config` and
 /// `PUT /v1/sandboxes/{sandbox_id}/guest-config/privilege-elevation`.
@@ -1488,6 +1614,16 @@ pub struct SandboxGuestConfigResponse {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub service_generation: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub ssh_host_key_public: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub ssh_host_key_fingerprint: Option<String>,
 }
 
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
