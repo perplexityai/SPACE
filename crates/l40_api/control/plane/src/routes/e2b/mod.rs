@@ -51,7 +51,7 @@ use fork::*;
 pub(crate) use hosts::EcwHostConfig;
 use hosts::*;
 use lifecycle::*;
-pub(crate) use router::{dedicated_host_router, path_root_router};
+pub(crate) use router::{dedicated_host_router, operations, path_root_router};
 #[cfg(test)]
 use router::{
     dedicated_host_router_with_ecw_hosts, e2b_api_routes, path_root_router_with_ecw_hosts,

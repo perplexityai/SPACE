@@ -13,6 +13,8 @@ export interface StoredLimits {
   updated_by: string | null;
   updated_at: string | null;
   default_rps: number;
+  // Absent on servers predating the route catalog.
+  routes?: string[];
 }
 
 export function validRate(value: string): boolean {
@@ -88,6 +90,7 @@ export function limitChanges(saved: Limits, draft: Limits) {
     !saved.has(key) || !validRate(draft.get(key) ?? '') || Number(saved.get(key)) !== Number(draft.get(key)));
 }
 
+// Legacy discovery for servers without a catalog.
 // Both native mounts have independent buckets. Session attach/proxy requests
 // go to the data plane, outside the API rate limiter.
 export function publicRoutes(spec: { paths: Record<string, object> }): string[] {

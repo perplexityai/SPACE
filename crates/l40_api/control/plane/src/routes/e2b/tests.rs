@@ -1680,16 +1680,59 @@ async fn one_token_limiter(
 }
 
 fn rate_limited_test_router(state: AppState) -> axum::Router {
-    let public = crate::routes::rate_limited(
-        &state,
-        crate::routes::public_api_router(state.clone()).nest(
-            crate::routes::E2B_API_PATH_ROOT,
-            crate::routes::e2b_path_router(state.clone()),
-        ),
-    );
     crate::routes::service_router()
-        .merge(public)
+        .merge(crate::routes::shared_host_public_router(&state))
         .with_state(state)
+}
+
+/// Exercise Axum's actual matched paths without running auth or a backing
+/// store. The limiter uses the original URI as well as the matched path to
+/// distinguish actions on the same resource.
+#[tokio::test]
+async fn editor_keys_match_the_rate_limiter_on_the_shared_router() -> TestResult {
+    use crate::routes::rate_limit::{request_route, route_catalog};
+    use axum::{extract::MatchedPath, middleware};
+
+    async fn key(matched: MatchedPath, request: Request<Body>, _: middleware::Next) -> String {
+        request_route(
+            request.method(),
+            request.uri().path(),
+            Some(matched.as_str()),
+        )
+        .unwrap()
+    }
+
+    let state = test_state().await;
+    let app = crate::routes::shared_host_public_router(&state)
+        .route_layer(middleware::from_fn(key))
+        .with_state(state);
+    let routes = route_catalog();
+    let keys: std::collections::HashSet<_> = routes.iter().map(String::as_str).collect();
+    assert_eq!(keys.len(), routes.len(), "duplicate route keys");
+    for expected in [
+        "GET /v1/sandboxes/{sandbox_id}",
+        "POST /api/v1/sandboxes/{sandbox_id}:wake",
+        "GET /sandboxes/{sandboxID}",
+        "POST /e2b/api/v2/sandboxes/{sandboxID}/connect",
+        "PUT /v1/internal/e2b-files/{templateID}/{filesHash}",
+        "GET /auth/v1/config",
+        "DELETE /auth/v1/session",
+        "GET /api/openapi.json",
+        "GET /openapi-full.json",
+    ] {
+        assert!(keys.contains(expected), "missing {expected}");
+    }
+    assert!(!keys.contains("POST /v1/volumes"));
+    assert!(!keys.contains("POST /api/v1/sandboxes/{sandbox_id}:checkpoint"));
+    assert!(!keys.iter().any(|key| key.contains("/v1/sessions/")));
+    for expected in keys {
+        let (method, template) = expected.split_once(' ').unwrap();
+        let uri = template.replace(['{', '}'], "");
+        let response = send_unauthenticated(&app, method.parse()?, uri).await?;
+        let actual = to_bytes(response.into_body(), 1024).await?;
+        assert_eq!(actual, expected, "wrong rate-limit key for {expected}");
+    }
+    Ok(())
 }
 
 /// An enforced, spent limit refuses its route before auth runs: the answer
