@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Create only the fresh cluster. No Tilt daemon, Helm releases or test
+# credentials belong to this step: the fixture owns them after handoff.
+set -euo pipefail
+
+root="${RUNFILES_DIR:-$0.runfiles}/_main"
+cd "$root"
+REPO_ROOT=$PWD
+for tool in kind kubectl helm jq python3; do
+  bin="$REPO_ROOT/bazel/system_tools/$tool/bin"
+  [[ -x "$bin/$tool" ]] || { echo "missing tool: $bin/$tool" >&2; exit 1; }
+  export PATH="$bin:$PATH"
+done
+export API_URL=http://localhost:8080
+# shellcheck source=../../infra/space/kind/lib/cluster-name.sh
+source infra/space/kind/lib/cluster-name.sh
+space_kind_resolve_cluster_name
+# shellcheck source=../../scripts/tests/lib/bootstrap-kind-stack.sh
+source scripts/tests/lib/bootstrap-kind-stack.sh
+
+# Reject a warm cluster, even in the workflow's early precreate process
+# (where the plugin has not taken the cluster lock yet).
+clusters="$(kind get clusters)"
+if grep -Fxq -- "$KIND_CLUSTER" <<<"$clusters"; then
+  echo "refusing to reuse Kind cluster $KIND_CLUSTER" >&2
+  exit 1
+fi
+: "${SPACE_KIND_NODE_IMAGE:?expected a Bazel-built Kind node image}"
+: "${SPACE_KIND_BASE_NODE_IMAGE:?expected a Bazel-built base image}"
+export SPACE_KIND_PREBUILT_NODES=1
+
+# Pull third-party images while Kind boots. Installation is a distinct
+# fixture task: nothing here waits on a backend becoming healthy.
+pull_pid=""
+if [[ "${SPACE_KIND_TELEMETRY_MODE:-off}" == otel ]]; then
+  bash infra/space/kind/scripts/install-observability.sh --pull-only &
+  pull_pid=$!
+fi
+# Keep the local host boundary shared: udev, mount paths, Firecracker
+# vendor staging, sysctl floors, node image inspection and mirror loads.
+kind_stack_prepare_cluster ""
+if [[ -n "$pull_pid" ]]; then
+  wait "$pull_pid"
+fi

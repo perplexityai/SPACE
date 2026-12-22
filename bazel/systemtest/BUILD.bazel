@@ -35,6 +35,17 @@ filegroup(
     visibility = ["//bazel/systemtest:__subpackages__"],
 )
 
+# A small target CI can start while the rest of the test is still building.
+# The plugin invokes the same runfile on local, non-precreated runs.
+sh_binary(
+    name = "precreate",
+    srcs = ["precreate.sh"],
+    data = [
+        ":kind_tools",
+        "//:kind_host_inputs",
+    ],
+)
+
 # Everything a Kind test reads that is not a Bazel output. The tests run on the
 # host against the checkout (`SPACE_REPO_ROOT`), so these are declared here to
 # keep the dependency graph honest rather than read through runfiles.

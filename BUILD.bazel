@@ -524,6 +524,7 @@ filegroup(
             "**/__pycache__/**",
         ],
     ) + [
+        "Cargo.toml",
         "Tiltfile",
         "examples/first_sandbox.py",
         "//bazel/kind_node:key_only_inputs",
@@ -534,7 +535,9 @@ filegroup(
         "//infra/space/observability/charts",
         "//scripts:kind_host_inputs",
         "//scripts/tests:kind_host_inputs",
+        "//templates/firecracker/recipes:seed.toml",
         "//templates/firecracker/seed:Dockerfile",
+        "//templates/firecracker/seed:rootfs-builder.sh",
     ],
     visibility = ["//bazel/systemtest:__pkg__"],
 )
