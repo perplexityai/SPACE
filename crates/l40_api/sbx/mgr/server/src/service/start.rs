@@ -1565,6 +1565,12 @@ impl SandboxManagerService {
                 None
             };
             if restored_snapshot.preparation.is_none() {
+                let enforce_remote_supersession = !sandbox.volume_encryption
+                    && sandbox.execution_metadata.is_some()
+                    && !matches!(
+                        ctx.restore_placement,
+                        SuspendRestorePlacement::OtherNode | SuspendRestorePlacement::RemoteOnly
+                    );
                 start_stage(
                     "restore.remote_suspend_stage",
                     &sandbox.id,
@@ -1583,6 +1589,7 @@ impl SandboxManagerService {
                                 ctx.execution_generation,
                                 ctx.space_api_route_identity.activation_attempt_id,
                                 claim,
+                                enforce_remote_supersession,
                             )
                         },
                     ),
@@ -1848,9 +1855,7 @@ impl SandboxManagerService {
                 )));
             }
 
-            // Validate `<id>/snapshot` with `O_NOFOLLOW` before any mutation so
-            // a symlinked checkpoint directory can never redirect manifest
-            // removal or base-snapshot writes outside the sandbox root.
+            // Validate `<id>/snapshot` with `O_NOFOLLOW` before any mutation.
             super::runtime_upgrade::node_effects::check_rollback_destination_snapshot_dir_for_sandbox(
                 self.cache_root(),
                 &sandbox.id,
@@ -1859,19 +1864,19 @@ impl SandboxManagerService {
             std::fs::create_dir_all(&snapshot_dir)
                 .map_err(|e| Status::internal(format!("create snapshot dir: {e}")))?;
 
-            // A plaintext template base snapshot has no per-sandbox
-            // `snapshot.json`; remove any stale manifest before staging the
-            // base, while leaving volume-encrypted suspend manifests untouched.
-            if !sandbox.volume_encryption {
-                match std::fs::remove_file(snapshot_dir.join("snapshot.json")) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(Status::internal(format!(
-                            "remove stale snapshot.json before base snapshot staging: {error}"
-                        )));
-                    }
+            let unlink_if_exists = |path: &std::path::Path| -> Result<(), Status> {
+                match std::fs::remove_file(path) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(Status::internal(format!(
+                        "remove stale {}: {e}",
+                        path.display()
+                    ))),
                 }
+            };
+            // A plaintext template base snapshot has no per-sandbox `snapshot.json`.
+            if !sandbox.volume_encryption {
+                unlink_if_exists(&snapshot_dir.join("snapshot.json"))?;
             }
 
             // Publish metadata before vmstate: an interrupted copy must not make
@@ -1882,18 +1887,8 @@ impl SandboxManagerService {
                 resolved_template.snapshot_vcpu,
             )?;
 
-            for leaf in [&vmstate_path, &snapshot_dir.join("memory")] {
-                match std::fs::remove_file(leaf) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(Status::internal(format!(
-                            "remove stale {}: {error}",
-                            leaf.display()
-                        )));
-                    }
-                }
-            }
+            unlink_if_exists(&vmstate_path)?;
+            unlink_if_exists(&snapshot_dir.join("memory"))?;
 
             pplx_space_node_runtime_core::reflink_copy(
                 std::path::Path::new(&base_vmstate),

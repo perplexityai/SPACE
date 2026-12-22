@@ -1429,6 +1429,10 @@ pub async fn prepare_restore_dir_from_uri(
     node_manager: &crate::node_manager_transport::NodeManagerConnector,
     templates: &dyn crate::template_resolver::TemplateResolver,
 ) -> Result<RestorePrepared, RestoreError> {
+    #[cfg(test)]
+    if tests::SCOPED_RECEIVE.try_with(|_| ()).is_ok() {
+        return Err(RestoreError::Other("blocked in-place test receive".into()));
+    }
     let config = SnapshotUploadConfig::from_uri(storage_uri)
         .map_err(|e| RestoreError::Other(format!("parse storage_uri: {e}")))?;
     let staged = restore_pull_metadata_from_source(
@@ -1893,6 +1897,27 @@ pub(crate) fn validate_restore_metadata_identity(
     Ok(())
 }
 
+pub(crate) const MAX_SIDECAR_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_bounded_metadata(path: &Path) -> Result<Vec<u8>, RestoreError> {
+    use std::io::Read as _;
+    let err = |e| RestoreError::Other(format!("read {}: {e}", path.display()));
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .map_err(err)?
+        .take(MAX_SIDECAR_JSON_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(err)?;
+    (buf.len() as u64 <= MAX_SIDECAR_JSON_BYTES)
+        .then_some(buf)
+        .ok_or_else(|| {
+            RestoreError::AdmissionRejected(tonic::Status::failed_precondition(format!(
+                "read {}: exceeds {MAX_SIDECAR_JSON_BYTES}B",
+                path.display()
+            )))
+        })
+}
+
 async fn restore_pull_metadata_from_source_for_identity(
     sandbox_id: &str,
     expected_source_sandbox_id: &str,
@@ -1988,8 +2013,7 @@ async fn restore_pull_metadata_from_source_for_identity(
     // key and turned a clear "sidecar broken" into a confusing
     // wrong-blob fetch.
     let meta_path = snapshot_dir.join("snapshot.json");
-    let meta_bytes = std::fs::read(&meta_path)
-        .map_err(|e| RestoreError::Other(format!("read {}: {e}", meta_path.display())))?;
+    let meta_bytes = read_bounded_metadata(&meta_path)?;
     let mut meta: crate::snapshot_upload::SnapshotMeta = serde_json::from_slice(&meta_bytes)
         .map_err(|e| RestoreError::Other(format!("parse {}: {e}", meta_path.display())))?;
     // A retained source identity is node-local. Uploads no longer carry one,

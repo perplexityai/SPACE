@@ -1398,27 +1398,19 @@ impl SandboxManagerService {
                     "snapshot not found: {snapshot_name}"
                 )));
             }
-            // Before stopping the VM or rewriting disk, verify the rollback
-            // destination `snapshot/` layout for every encryption mode (so the
-            // post-rollback staging symlink check cannot fail after rewriting
-            // disk) and verify plaintext full-snapshot restart admission
-            // (sidecars/memory, runtime & guest, node-approved restore consumer,
-            // and supersession). Volume-encrypted producer checks stay on main's
-            // path unchanged.
+            // Pre-stop check: verify rollback destination `snapshot/` layout and
+            // plaintext full-snapshot restart admission (sidecars/memory,
+            // runtime/guest, node-approved restore consumer, supersession).
             if auto_restart {
-                super::runtime_upgrade::node_effects::check_rollback_destination_snapshot_dir_for_sandbox(
-                    self.cache_root(),
-                    &id,
-                )
-                .await?;
+                use super::runtime_upgrade::node_effects as ne;
+                let root = self.cache_root();
+                ne::check_rollback_destination_snapshot_dir_for_sandbox(root, &id).await?;
                 if !sandbox.volume_encryption {
-                    super::runtime_upgrade::node_effects::check_rollback_full_snapshot_restore_with_client(
+                    let segs = [id.as_str(), "snapshots", snapshot_name.as_str()];
+                    ne::check_rollback_full_snapshot_restore_with_client(
                         &mut node_client,
                         &sandbox,
-                        (
-                            self.cache_root(),
-                            &[id.as_str(), "snapshots", snapshot_name.as_str()],
-                        ),
+                        (root, &segs),
                     )
                     .await?;
                 }

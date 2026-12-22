@@ -44,14 +44,77 @@ pub(in crate::service) fn local_suspend_snapshot_materialized(
     plaintext_snapshot || same_node_encrypted_snapshot || cross_node_encrypted_snapshot
 }
 
-pub(super) async fn prepare_suspend_restore_dir(
+struct PreflightDirGuard(Option<std::path::PathBuf>);
+impl Drop for PreflightDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+async fn preflight_remote_supersession(
+    service: &SandboxManagerService,
+    sandbox: &crate::db::SandboxRow,
+    storage_uri: Option<&str>,
+    execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
+    activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+) -> Result<String, crate::snapshot_restore::RestoreError> {
+    use crate::snapshot_restore::{self as sr, RestoreError};
+    use pplx_space_host_layout::paths::sandbox_restore_staging_dir_in;
+    let scope_id = pplx_space_snapshot_model::TransferScopeId::new();
+    let scope_str = scope_id.to_string();
+    let staging_dir = sr::remote_restore_metadata_staging_dir(&sandbox.id, scope_id)
+        .to_string_lossy()
+        .into_owned();
+    let dir = sandbox_restore_staging_dir_in(service.cache_root(), &sandbox.id, &scope_str);
+    let mut guard = PreflightDirGuard(Some(dir));
+    let pulled = match storage_uri {
+        Some(uri) => sr::restore_pull_metadata_from_uri_scoped(&sandbox.id, uri, scope_id).await,
+        None => sr::restore_pull_metadata_scoped(&sandbox.id, scope_id).await,
+    };
+    let staged = match pulled {
+        Ok(staged) => {
+            drop(guard);
+            staged
+        }
+        Err(stage_error) => {
+            guard.0 = None;
+            let scope = crate::db::RestoreTransferScopeRow {
+                transfer_scope_id: scope_id,
+                execution_generation,
+                activation_attempt_id,
+                staging_dir,
+            };
+            service
+                .cancel_restore_transfer_scope_and_remove_staging(&sandbox.id, &scope)
+                .await
+                .map_err(|e| {
+                    RestoreError::Other(format!("{stage_error}; cancel preflight {scope_id}: {e}"))
+                })?;
+            return Err(stage_error);
+        }
+    };
+    crate::service::runtime_upgrade::node_effects::refuse_superseded_snapshot_meta_with_node(
+        &service.node_manager,
+        sandbox,
+        &staged.meta,
+    )
+    .await
+    .map_err(RestoreError::AdmissionRejected)?;
+    Ok(staged.storage_uri)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::service) async fn prepare_suspend_restore_dir(
     service: &SandboxManagerService,
     sandbox: &crate::db::SandboxRow,
     sandbox_id: String,
-    storage_uri: Option<String>,
+    mut storage_uri: Option<String>,
     execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
     activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     claim: Option<&crate::db::route_activation_claims::OpenRouteActivationClaim>,
+    enforce_supersession: bool,
 ) -> Result<RestoredSnapshotProvenance, crate::snapshot_restore::RestoreError> {
     use crate::snapshot_restore::RestoreError;
     let existing_scope = {
@@ -103,14 +166,30 @@ pub(super) async fn prepare_suspend_restore_dir(
                 "restore execution identity is missing".into(),
             )
         })?;
-    if sandbox.node_execution_id != Some(execution_fence.current())
-        || !crate::db::begin_in_place_restore(
-            &*service.db_conn().map_err(RestoreError::AdmissionRejected)?,
-            sandbox,
-            existing_scope.as_ref(),
-            &scope,
-        )
-        .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
+    if sandbox.node_execution_id != Some(execution_fence.current()) {
+        return Err(RestoreError::AdmissionRejected(Status::aborted(
+            "restore execution changed before staging",
+        )));
+    }
+    if enforce_supersession {
+        storage_uri = Some(
+            preflight_remote_supersession(
+                service,
+                sandbox,
+                storage_uri.as_deref(),
+                execution_generation,
+                activation_attempt_id,
+            )
+            .await?,
+        );
+    }
+    if !crate::db::begin_in_place_restore(
+        &*service.db_conn().map_err(RestoreError::AdmissionRejected)?,
+        sandbox,
+        existing_scope.as_ref(),
+        &scope,
+    )
+    .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
     {
         return Err(RestoreError::AdmissionRejected(Status::aborted(
             "restore execution changed before staging",
