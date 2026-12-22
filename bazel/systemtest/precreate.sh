@@ -29,8 +29,8 @@ fi
 : "${SPACE_KIND_BASE_NODE_IMAGE:?expected a Bazel-built base image}"
 export SPACE_KIND_PREBUILT_NODES=1
 
-# Pull third-party images while Kind boots. Installation is a distinct
-# fixture task: nothing here waits on a backend becoming healthy.
+# CI opts into pulling while Kind boots. Keep plugin-driven pulls in the
+# foreground so cancellation reaches every worker in the plugin's group.
 pull_pid=""
 cleanup_pull() {
   if [[ -n "$pull_pid" ]]; then
@@ -40,7 +40,7 @@ cleanup_pull() {
     wait "$pull_pid" 2>/dev/null || true
   fi
 }
-if [[ "${SPACE_KIND_TELEMETRY_MODE:-off}" == otel ]]; then
+if [[ "${SPACE_KIND_TELEMETRY_MODE:-off}" == otel && "${SPACE_KIND_PREPULL_OBSERVABILITY:-0}" == 1 ]]; then
   trap cleanup_pull EXIT
   setsid bash infra/space/kind/scripts/install-observability.sh --pull-only &
   pull_pid=$!
@@ -51,10 +51,12 @@ kind_stack_prepare_cluster "" "$REPO_ROOT/bazel/systemtest/kind-cluster.yaml.tmp
 if [[ -n "$pull_pid" ]]; then
   wait "$pull_pid"
   pull_pid=""
+fi
+if [[ "${SPACE_KIND_TELEMETRY_MODE:-off}" == otel ]]; then
   started=$SECONDS
   if [[ "${SPACE_KIND_OBSERVABILITY_LAYOUT:-full}" == ci ]]; then
     kind_stack_wait_for_infra_nodes >/dev/null
   fi
-  SPACE_KIND_PREPULL_OBSERVABILITY=1 bash infra/space/kind/scripts/install-observability.sh --load-only
+  bash infra/space/kind/scripts/install-observability.sh --load-only
   echo "[kind-stage] observability-load seconds=$((SECONDS - started))"
 fi
