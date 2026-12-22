@@ -129,7 +129,12 @@ def sync_cargo_lock(text: str, version: str, members: set[str]) -> str:
 
 
 def _replace_file(target: Path, original: str, content: str) -> None:
-    """Atomically replaces target, unless it no longer holds the text content was derived from."""
+    """Atomically replaces target, refusing if it no longer matches original.
+
+    Detecting concurrent edits is best effort: one that lands between the final
+    comparison and the rename is overwritten. Cargo and editors share no lock
+    with this tool, so don't run it while something else writes these files.
+    """
     fd, name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
     temporary = Path(name)
     try:

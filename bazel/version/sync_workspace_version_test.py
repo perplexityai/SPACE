@@ -154,6 +154,29 @@ class SyncWorkspaceVersionTest(unittest.TestCase):
 
             self.assertEqual({path: path.read_text() for path in root.rglob("*") if path.is_file()}, before)
 
+    def test_rerun_completes_a_partial_bump(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo(root)
+            replace = Path.replace
+            calls = []
+
+            def interrupt_second_replace(source: Path, target: Path) -> Path:
+                calls.append(target)
+                if len(calls) == 2:
+                    raise KeyboardInterrupt
+                return replace(source, target)
+
+            with mock.patch.object(Path, "replace", interrupt_second_replace):
+                with self.assertRaises(KeyboardInterrupt):
+                    sync.sync(root, "0.2.0", check=False)
+            self.assertNotEqual(sync.sync(root, None, check=True), [])
+
+            sync.sync(root, None, check=False)
+
+            self.assertEqual(sync.read_workspace_version((root / sync.VERSION_BZL).read_text()), "0.2.0")
+            self.assertEqual(sync.sync(root, None, check=True), [])
+
     def test_repository_is_in_sync(self) -> None:
         if "VERSION_BZL" not in os.environ:
             self.skipTest("requires Bazel runfiles")
