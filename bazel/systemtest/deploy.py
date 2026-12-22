@@ -77,7 +77,10 @@ def job(name: str) -> None:
         "--watch",
         "--request-timeout=" + os.environ["SPACE_BOOTSTRAP_TIMEOUT"] + "s",
         "-o",
-        'jsonpath={range .status.conditions[?(@.status=="True")]}{.type}{"\\n"}{end}',
+        # A new Job has no conditions yet. A go-template range over the absent
+        # list prints nothing and keeps watching; a JSONPath filter ends it.
+        'go-template={{range .status.conditions}}{{if eq .status "True"}}'
+        '{{.type}}{{"\\n"}}{{end}}{{end}}',
     ]
     with subprocess.Popen(command, text=True, stdout=subprocess.PIPE) as proc:
         assert proc.stdout is not None
