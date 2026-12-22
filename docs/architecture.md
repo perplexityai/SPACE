@@ -254,10 +254,12 @@ The supervisor observes a VM's counters once per
 `SPACE_RUNTIME_SUPERVISOR_USAGE_INTERVAL_SECS` if they changed, at a
 resident pause, and a final time when the epoch ends. The interval is
 spread over the node's VMs. An observation holds the epoch's totals up to
-the last confirmed time, not up to the moment it is written, so one that is
-lost or repeated changes nothing. A VM found gone adds nothing after that
-time, CPU included. Each has a unique ID. Totals of different epochs add
-up.
+the last confirmed time, not up to the moment it is written. A repeated one
+changes nothing, and the next one makes up for a lost one. A final has no
+next: if it is lost, usage since the last observation that arrived is
+missing, and so is the sign that the epoch ended. A VM found gone adds
+nothing after its last confirmed time, CPU included. Each has a unique ID.
+Totals of different epochs add up.
 
 A final says that the epoch is over. The VM can run on under a new one, for
 example after the supervisor restarts. If the supervisor crashes there is no

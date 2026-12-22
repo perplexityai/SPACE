@@ -8,9 +8,10 @@ use super::meter::Counters;
 
 /// The cumulative counters of one epoch at one instant.
 ///
-/// Each observation replaces the ones before it with the same epoch, so a lost
-/// or repeated one costs nothing. Totals of different epochs are independent
-/// and add up.
+/// Each observation replaces the ones before it with the same epoch, so a
+/// repeated one costs nothing and the next makes up for a lost one. Nothing
+/// makes up for a lost final. Totals of different epochs are independent and
+/// add up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Observation {
     pub(crate) event_id: Uuid,
