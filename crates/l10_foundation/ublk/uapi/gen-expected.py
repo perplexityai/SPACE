@@ -4,7 +4,8 @@ usage: gen-expected.py ublk_cmd.h > src/expected-v6.18.txt
 
 The names come from the header: every `#define` that has a value, and every
 struct with its fields, members of anonymous unions included. The values and
-the layout come from a C program that gcc compiles against that same file.
+the layout come from a C program that gcc compiles against a copy of the
+bytes whose sha256 was checked.
 """
 import collections
 import hashlib
@@ -35,10 +36,15 @@ raw = open(header, "rb").read()
 if hashlib.sha256(raw).hexdigest() != SHA256:
     sys.exit(f"{header}: sha256 is not {SHA256}")
 text = raw.decode()
+# gcc gets these bytes, not the path: the file there can change after the check.
+work = tempfile.TemporaryDirectory()
+copy = f"{work.name}/ublk_cmd.h"
+with open(copy, "wb") as out:
+    out.write(raw)
 
 defines = re.findall(r"^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]+\S", re.sub(r"/\*.*?\*/", " ", text, flags=re.S), flags=re.M)
 structs = collections.OrderedDict()  # struct name -> [(field name, inside an anonymous union)]
-for name, body in re.findall(r"^struct (ublk\w*) \{(.*?)^\};", gcc("-E", "-P", *FLAGS, header), flags=re.M | re.S):
+for name, body in re.findall(r"^struct (ublk\w*) \{(.*?)^\};", gcc("-E", "-P", *FLAGS, copy), flags=re.M | re.S):
     depth, fields = 0, []
     for statement in body.split(";"):
         depth += statement.count("{") - statement.count("}")
@@ -48,7 +54,7 @@ for name, body in re.findall(r"^struct (ublk\w*) \{(.*?)^\};", gcc("-E", "-P", *
     structs[name] = fields
 
 program = ["#include <errno.h>", "#include <stddef.h>", "#include <stdio.h>", "#include <linux/ioctl.h>"]
-program += [f'#include "{header}"', "int main(void) {"]
+program += [f'#include "{copy}"', "int main(void) {"]
 for d in defines:
     program.append(f'    printf("const {d} 0x%016llx\\n", (unsigned long long)(long long)({d}));')
 for s, fields in structs.items():
@@ -57,7 +63,7 @@ for s, fields in structs.items():
         sizes = f"offsetof(struct {s}, {f}), sizeof(((struct {s} *)0)->{f})"
         program.append(f'    printf("offset {s}.{f} %zu\\nfsize {s}.{f} %zu\\n", {sizes});')
 program += ["    return 0;", "}"]
-with tempfile.TemporaryDirectory() as tmp:
+with work as tmp:
     open(f"{tmp}/dump.c", "w").write("\n".join(program) + "\n")
     gcc(*FLAGS, "-o", f"{tmp}/dump", f"{tmp}/dump.c")
     records = sorted(subprocess.run([f"{tmp}/dump"], capture_output=True, check=True).stdout.splitlines())
