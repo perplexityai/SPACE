@@ -21,12 +21,14 @@ use time::OffsetDateTime;
 
 use crate::StoredSandboxLifecycle;
 
-/// The `lifecycle_changed_at` values around one
-/// [`mark_deleting_with_undo`], which [`restore_after_failed_delete`] needs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What one [`mark_deleting_with_undo`] overwrote and the stamp it left, for
+/// [`restore_after_failed_delete`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletingMark {
     /// The row's stamp before the delete.
     pub previous_changed_at: OffsetDateTime,
+    /// The row's `evacuation_restore_target` before the delete.
+    pub previous_evacuation_target: Option<String>,
     /// The stamp this delete left, which identifies its mark.
     pub marked_at: OffsetDateTime,
 }
@@ -61,46 +63,13 @@ pub async fn mark_deleting<C>(tx: &mut C, sandbox_id: SandboxId) -> Result<(), D
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET lifecycle = 'deleting',
-             lifecycle_changed_at = CASE
-                 WHEN lifecycle = 'deleting'
-                 THEN GREATEST(NOW(), lifecycle_changed_at + INTERVAL '1 microsecond')
-                 ELSE NOW()
-             END
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(tx.into_sqlx())
-    .await?;
+    write_deleting(tx, sandbox_id).await?;
     Ok(())
 }
 
-/// [`mark_deleting`] for a delete that may have to be undone: also returns the
-/// stamps [`restore_after_failed_delete`] needs, or `None` for a missing row.
-///
-/// The caller must pass its open transaction. The first read locks the row
-/// until it ends, so both stamps belong to this delete.
-pub async fn mark_deleting_with_undo<C>(
-    tx: &mut C,
-    sandbox_id: SandboxId,
-) -> Result<Option<DeletingMark>, DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    let Some(previous_changed_at) = lock_lifecycle_changed_at(tx, sandbox_id).await? else {
-        return Ok(None);
-    };
-    mark_deleting(tx, sandbox_id).await?;
-    let marked_at = lock_lifecycle_changed_at(tx, sandbox_id).await?;
-    Ok(marked_at.map(|marked_at| DeletingMark {
-        previous_changed_at,
-        marked_at,
-    }))
-}
-
-async fn lock_lifecycle_changed_at<C>(
+/// The [`mark_deleting`] write. Returns the stamp it left, or `None` for a
+/// missing row.
+async fn write_deleting<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
 ) -> Result<Option<OffsetDateTime>, DbError>
@@ -108,11 +77,49 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query_scalar(sql!(
-        "SELECT lifecycle_changed_at FROM sandboxes WHERE id = $1 FOR UPDATE"
+        "UPDATE sandboxes
+         SET lifecycle = 'deleting',
+             lifecycle_changed_at = CASE
+                 WHEN lifecycle = 'deleting'
+                 THEN GREATEST(NOW(), lifecycle_changed_at + INTERVAL '1 microsecond')
+                 ELSE NOW()
+             END
+         WHERE id = $1
+         RETURNING lifecycle_changed_at"
     ))
     .bind(sandbox_id)
     .fetch_optional(tx.into_sqlx())
     .await?)
+}
+
+/// [`mark_deleting`] for a delete that may have to be undone: also returns
+/// what [`restore_after_failed_delete`] needs, or `None` for a missing row.
+///
+/// The caller must pass its open transaction. The read locks the row until it
+/// ends, so everything returned belongs to this delete.
+pub async fn mark_deleting_with_undo<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+) -> Result<Option<DeletingMark>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let previous: Option<(OffsetDateTime, Option<String>)> = sqlx::query_as(sql!(
+        "SELECT lifecycle_changed_at, evacuation_restore_target
+           FROM sandboxes WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(tx.into_sqlx())
+    .await?;
+    let Some((previous_changed_at, previous_evacuation_target)) = previous else {
+        return Ok(None);
+    };
+    let marked_at = write_deleting(tx, sandbox_id).await?;
+    Ok(marked_at.map(|marked_at| DeletingMark {
+        previous_changed_at,
+        previous_evacuation_target,
+        marked_at,
+    }))
 }
 
 #[derive(sqlx::FromRow)]
@@ -214,9 +221,15 @@ pub async fn restore_lifecycle_from_deleting(
 /// `sandboxes_lifecycle_changed_at` trigger stamps that column when the
 /// lifecycle is put back, so a capture from before the delete would never
 /// count again. The previous stamp therefore goes back too, in a second write
-/// that leaves the lifecycle alone and so doesn't fire the trigger.
+/// that leaves the lifecycle alone, which the trigger doesn't restamp.
 ///
-/// The new stamp stays when:
+/// `evacuation_restore_target`, which `deleting` cleared, goes back with it. A
+/// forced drain fails a `suspending` row past its age limit, and spares one
+/// with a recoverable capture only while that marker is set
+/// ([`crate::drain::abandon_stale_resident_sandboxes`]), so the old stamp alone
+/// could fail a sandbox the drain was about to finish suspending.
+///
+/// The new stamp stays, without the marker, when:
 /// - `lifecycle` isn't `started`, `paused`, `suspending` or `suspended`.
 ///   `restoring` in particular lost its lease to the delete, so an old stamp
 ///   could let the transient sweeper revert a live wake.
@@ -238,6 +251,10 @@ pub async fn restore_after_failed_delete(
     .bind(sandbox_id)
     .fetch_optional((&mut tx).into_sqlx())
     .await?;
+    // Nothing is locked here, so the write below could reach a newer delete.
+    let Some(marked_at) = marked_at else {
+        return Ok(false);
+    };
     let restored = restore_lifecycle_from_deleting(&mut tx, sandbox_id, lifecycle).await?;
     let capture_counts = matches!(
         lifecycle,
@@ -246,16 +263,19 @@ pub async fn restore_after_failed_delete(
             | SandboxLifecycle::Suspending
             | SandboxLifecycle::Suspended
     );
-    let own_mark = mark.filter(|mark| marked_at == Some(mark.marked_at));
+    let own_mark = mark.filter(|mark| marked_at == mark.marked_at);
     if let Some(mark) = own_mark
         && restored
         && capture_counts
     {
         sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle_changed_at = $2 WHERE id = $1"
+            "UPDATE sandboxes
+                SET lifecycle_changed_at = $2, evacuation_restore_target = $3
+              WHERE id = $1"
         ))
         .bind(sandbox_id)
         .bind(mark.previous_changed_at)
+        .bind(mark.previous_evacuation_target)
         .execute((&mut tx).into_sqlx())
         .await?;
     }

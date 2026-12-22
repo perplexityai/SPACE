@@ -1,8 +1,10 @@
 //! What a failed delete puts back on the sandbox row: always its lifecycle,
-//! and its `lifecycle_changed_at` only where a suspend capture is compared
-//! with it.
+//! and its `lifecycle_changed_at` and evacuation marker only where a suspend
+//! capture is compared with that stamp.
 use super::*;
 use crate::delete::{DeletingMark, mark_deleting_with_undo, restore_after_failed_delete};
+use pplx_space_durations::PositiveDuration;
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::Db;
 use time::OffsetDateTime;
 
@@ -17,6 +19,15 @@ async fn lifecycle_and_stamp(
     .fetch_one(pool)
     .await?;
     Ok((lifecycle.parse()?, stamp))
+}
+
+async fn evacuation_target(pool: &PgPool, id: SandboxId) -> TestResult<Option<String>> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT evacuation_restore_target FROM sandboxes WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_one(pool)
+    .await?)
 }
 
 async fn mark(pool: &PgPool, id: SandboxId) -> TestResult<DeletingMark> {
@@ -50,6 +61,8 @@ async fn failed_deletes_keep_the_stamp_only_where_a_capture_is_compared_with_it(
 
         let (restored, after) = lifecycle_and_stamp(pool, id).await?;
         assert_eq!(restored, lifecycle);
+        // No evacuation claimed the row, so the undo must not say one did.
+        assert_eq!(evacuation_target(pool, id).await?, None);
         let keeps = matches!(
             lifecycle,
             SandboxLifecycle::Started
@@ -113,5 +126,65 @@ async fn a_failed_delete_leaves_a_row_that_left_deleting() -> TestResult {
     assert!(!restore_after_failed_delete(&db, id, SandboxLifecycle::Started, Some(mark)).await?);
 
     assert_eq!(lifecycle_and_stamp(pool, id).await?, before);
+    Ok(())
+}
+
+/// A forced drain's evacuation is past the drain's age limit but has a
+/// capture that can still finish it, so the drain spares it. A failed delete
+/// must not change that.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_delete_leaves_an_aged_evacuation_with_a_capture_to_the_drain() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node_id = NodeId::new();
+    insert_ready_worker_node(pool, node_id).await?;
+    sqlx::query(sql!(
+        "UPDATE nodes SET drain_phase = 'draining' WHERE id = $1"
+    ))
+    .bind(node_id)
+    .execute(pool)
+    .await?;
+    let id = SandboxId::from_uuid(insert_sandbox(pool, None, "suspending").await?);
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET active_node_id = $2, placement = 'placed',
+                evacuation_restore_target = 'started',
+                lifecycle_changed_at = NOW() - INTERVAL '1 hour'
+          WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(node_id)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp)
+         VALUES (gen_random_uuid(), $1, 'full', 'ready', NOW() - INTERVAL '30 minutes')"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    let age = PositiveDuration::new(std::time::Duration::from_secs(600)).ok_or("a zero age")?;
+    let abandon =
+        || crate::drain::abandon_stale_resident_sandboxes(pool, node_id, age, &["suspending"]);
+    assert_eq!(abandon().await?, []);
+
+    let mark = mark(pool, id).await?;
+    assert!(
+        restore_after_failed_delete(
+            &Db::from(pool.clone()),
+            id,
+            SandboxLifecycle::Suspending,
+            Some(mark),
+        )
+        .await?
+    );
+
+    assert_eq!(abandon().await?, []);
+    assert_eq!(
+        evacuation_target(pool, id).await?.as_deref(),
+        Some("started")
+    );
     Ok(())
 }

@@ -220,7 +220,7 @@ pub(crate) struct IdleDeleteGuard {
 }
 
 /// What a failed delete puts back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PreDelete {
     lifecycle: SandboxLifecycle,
     /// `None` when an idle delete adopted a mark already in place.

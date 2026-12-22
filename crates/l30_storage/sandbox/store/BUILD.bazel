@@ -367,6 +367,7 @@ space_rust_test(
         "src/tests/activity_tests.rs",
         "src/tests/create_finish_tests.rs",
         "src/tests/direct_tests.rs",
+        "src/tests/failed_delete_tests.rs",
         "src/tests/insert_unplaced_tests.rs",
         "src/tests/read_modules_tests.rs",
         "src/tests/row_locks_tests.rs",

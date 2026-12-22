@@ -790,6 +790,11 @@ async fn overlapping_failed_deletes_restore_the_lifecycle_with_a_new_stamp(
     let second = begin_delete_against_active_fork(&db, sandbox_id, None)
         .await?
         .ok_or("the sandbox is missing")?;
+    let second_marked_at = second
+        .mark
+        .as_ref()
+        .ok_or("the second delete left no mark")?
+        .marked_at;
     assert_eq!(first.lifecycle, SandboxLifecycle::Paused);
     assert_eq!(second.lifecycle, SandboxLifecycle::Deleting);
 
@@ -810,16 +815,18 @@ async fn overlapping_failed_deletes_restore_the_lifecycle_with_a_new_stamp(
         .await?
         .ok_or("the sandbox is missing")?;
     assert_eq!(after.lifecycle, "paused");
-    let second_mark = second.mark.ok_or("the second delete left no mark")?;
-    assert!(after.lifecycle_changed_at > second_mark.marked_at);
+    assert!(after.lifecycle_changed_at > second_marked_at);
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn finalize_failure_restores_the_previous_lifecycle() -> TestResult {
+async fn finalize_failure_restores_the_previous_lifecycle_and_stamp() -> TestResult {
     let db = pg_test_db_with_max_connections(3).await?;
     let sandbox_id = SandboxId::new();
     insert_pooled_sandbox(&db.pool, sandbox_id, "space", None, None, None).await?;
+    let before = sandbox_store::get(&db.pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox is missing")?;
 
     let previous =
         begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id, None).await?;
@@ -830,8 +837,11 @@ async fn finalize_failure_restores_the_previous_lifecycle() -> TestResult {
     )
     .await?;
 
-    let lifecycle = lifecycle_of(&db.pool, sandbox_id).await?;
-    assert_eq!(lifecycle, "paused");
+    let after = sandbox_store::get(&db.pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox is missing")?;
+    assert_eq!(after.lifecycle, "paused");
+    assert_eq!(after.lifecycle_changed_at, before.lifecycle_changed_at);
     Ok(())
 }
 
