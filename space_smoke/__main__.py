@@ -628,7 +628,7 @@ def _run_all(
         # caller's environment says; its scenarios rely on that. The only
         # exception is SPACE_SMOKE_FIXTURE_VERIFIED=1 with SKIP_BOOTSTRAP=1,
         # set by the Bazel rules_systemtest Kind wrapper immediately after
-        # up.sh verified a freshly provisioned cluster and its image provenance.
+        # the fixture verified a fresh cluster and its live image provenance.
         suite_environment = dict(os.environ)
         suite_environment.pop(SUITE_BOOTSTRAPPED_ENV, None)
         suite_environment.pop(SUITE_ECW_API_KEY_ENV, None)

@@ -503,12 +503,8 @@ filegroup(
     visibility = ["//scripts/tests:__pkg__"],
 )
 
-# Checkout files the Kind lanes read from the host through `SPACE_REPO_ROOT`
-# (Tilt, Helm charts, bring-up scripts) instead of from runfiles. Declaring them
-# as `data` of the Kind tests makes the test deps the single source of truth for
-# what a Kind run depends on, so `bazel-diff` can gate the lanes and the test
-# action key covers them. The list is measured, not guessed: see "Declared host
-# inputs" in bazel/systemtest/README.md.
+# Shared Kind runfiles. Keep developer-only launchers out of the fixture
+# and its bazel-diff selection; see "Declared host inputs" in the guide.
 filegroup(
     name = "kind_host_inputs",
     srcs = glob(
@@ -521,11 +517,14 @@ filegroup(
             # secrets that bring-up writes into the checkout.
             "infra/space/kind/charts/datadog-agent-local/charts/**",
             "infra/space/kind/private.env",
+            "infra/space/kind/scripts/install-prereqs.sh",
+            "infra/space/kind/scripts/prepare-cluster.sh",
+            "infra/space/kind/scripts/teardown.sh",
+            "infra/space/kind/scripts/up.sh",
             "**/__pycache__/**",
         ],
     ) + [
         "Cargo.toml",
-        "Tiltfile",
         "examples/first_sandbox.py",
         "//bazel/kind_node:key_only_inputs",
         "//ci:kind-direct-known-failures.txt",

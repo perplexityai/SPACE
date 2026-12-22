@@ -92,7 +92,7 @@ The Kind systemtest targets live in [`BUILD.bazel`](./BUILD.bazel) and build on
   `substrate`, `storage_credentials`, `telemetry_mode`,
   `observability_layout`, the bring-up tuning `api_max_surge`,
   `nodectl_poll_interval_secs`, `skip_ui` and `ci_image_mirror` (passed to
-  `up.sh` as `SPACE_KIND_API_MAX_SURGE`, `SPACE_KIND_NODECTL_POLL_INTERVAL_SECS`,
+  `:stack` as `SPACE_KIND_API_MAX_SURGE`, `SPACE_KIND_NODECTL_POLL_INTERVAL_SECS`,
   `SPACE_KIND_SKIP_UI` and `SPACE_CI_IMAGE_MIRROR`), and `images_manifest`
   (`//docker:kind_service_images_manifest`). The Rust build mode is not an
   attribute: the plugin reads it from the manifest's `rust_build`, the mode its
@@ -108,16 +108,19 @@ The Kind systemtest targets live in [`BUILD.bazel`](./BUILD.bazel) and build on
     `SPACE_SEED_GUEST_BIN_DIR`.
   - Loads the [node tarballs](../kind_node/BUILD.bazel) by manifest-derived
     tag and pins the live cluster check to both verified Docker image IDs.
-  - Runs `infra/space/kind/scripts/prepare-cluster.sh` (with `--observability`
-    when `telemetry_mode != "off"`), then [`up.sh`](../../infra/space/kind/scripts/up.sh)
-    with `SPACE_KIND_PREBUILT_SERVICE_IMAGES=1` and
-    `SPACE_KIND_PREBUILT_TARBALLS_MANIFEST` pointing to the Bazel tarballs.
+  - Runs [`:precreate`](precreate.sh) unless CI already did. After node
+    registration, [`:stack`](stack.py) renders packaged charts with Helm,
+    imports the verified images, applies objects with kubectl and waits on
+    rollouts, migration, seed publication, node publication and live checks.
+  - Installs observability alongside the stack. Only tests that query these
+    backends wait on the private readiness receipt. Compare `[kind-stage]`
+    lines in the precreation and provisioning logs; stages can overlap.
   - Emits two schema blobs: `systemtest.ports` (API and data-plane host/port)
     and `space.kind.cluster` (`cluster_name`, `substrate`, `rust_build`,
     `storage_credentials`, `telemetry_mode`, `kubeconfig`, `api_url`,
     `data_plane_url`).
-  - Rolls back on provisioning failure and runs
-    `infra/space/kind/scripts/teardown.sh` on `DestroyFixture` unless
+  - Rolls back on provisioning failure. On `DestroyFixture` it stops its own
+    subprocesses and runs `kind delete cluster` unless
     `SPACE_KIND_SKIP_TEARDOWN=1` is set (used on ephemeral CI runners to save
     teardown time and preserve logs for diagnostic collection).
 - **Custom runner ([`runner/main.go`](./runner/main.go)).** Wraps the upstream
@@ -150,13 +153,11 @@ for Kubernetes). On failure, they collect node diagnostics into
 
 ### Declared host inputs
 
-The Kind tests are not hermetic: they run on the host, `cd` into the checkout
-(`SPACE_REPO_ROOT`), and let Tilt, Helm, and the bring-up scripts read files
-from it directly. Those files are still declared to Bazel. Both inner test
-binaries list `_KIND_HOST_DATA` as `data`:
+The Kind tests need host Docker, KVM and system tools, but execute from
+runfiles rather than a checkout. Both inner test binaries list
+`_KIND_HOST_DATA` as `data`:
 
-- [`//:kind_host_inputs`](../../BUILD.bazel) is everything the lanes read from
-  the checkout that is not already a Bazel dependency: `Tiltfile`,
+- [`//:kind_host_inputs`](../../BUILD.bazel) supplies shared runtime inputs:
   `infra/space/kind/**`, `infra/space/observability/**`, the smoke entry scripts
   and their libraries, and the CI helper scripts the jobs call.
 - [`kind_host_salt.txt`](./kind_host_salt.txt) is either a legacy manual salt
@@ -214,7 +215,7 @@ the plugin rejects a manifest without them, including under
 fallback that takes Rust binaries from a `space-rust-build-kind:local` image.
 
 A workflow step's `env` reaches a Kind test only for names in the target's
-`env_inherit` (`SPACE_REPO_ROOT`, `SPACE_KIND_SKIP_TEARDOWN` and the precreate
+`env_inherit` (`SPACE_KIND_SKIP_TEARDOWN` and the precreate
 handshake). Cluster name, substrate, storage credentials, telemetry and
 observability settings come from the `kind_cluster` target, so the workflows do
 not set them on the `bazel test` step.
@@ -296,9 +297,9 @@ the step before it had filled.
 
 ### Image loading (`kind-load-image.py`)
 
-Every `custom_build` in [`Tiltfile`](../../Tiltfile) loads images through
+The fixture and the local developer loop share
 [`infra/space/kind/scripts/kind-load-image.py`](../../infra/space/kind/scripts/kind-load-image.py)
-rather than Tilt's built-in `kind load docker-image` step:
+for these operations:
 
 - **Content-addressed config-digest tags.** On Docker's containerd image store,
   Docker reports the manifest digest as the image ID while each Kind node's CRI
@@ -308,7 +309,7 @@ rather than Tilt's built-in `kind load docker-image` step:
   `docker save`'s `manifest.json`), tags the image
   `<name>:tilt-<first 16 hex digits of config digest>`, and skips any node whose
   CRI already holds that config digest.
-- **Placement-aware node targeting.** The `Tiltfile` records each pod
+- **Placement-aware node targeting.** [`releases.py`](releases.py) records each pod
   template's `nodeSelector`, required node affinity, and `nodeName` in
   `SPACE_KIND_IMAGE_PLACEMENT`, so `kind-load-image.py` imports an image only
   onto Kind nodes that can actually schedule it.
@@ -526,15 +527,15 @@ Two reusable workflows run the Bazel Kind lanes on
     matrix).
 
 Both workflows build and load the two node images with
-[`load-kind-nodes.sh`](load-kind-nodes.sh) before starting `prepare-cluster.sh`
+[`load-kind-nodes.sh`](load-kind-nodes.sh) before starting `:precreate`
 in the background alongside `bazel test`. With `SPACE_KIND_PRECREATED_CLUSTER=1`
 the plugin checks both loaded images against its tarballs without loading
-them again and waits for `SPACE_KIND_PRECREATE_DONE_FILE` before running Tilt.
+them again and waits for `SPACE_KIND_PRECREATE_DONE_FILE` before deploying.
 
 Pull CI evaluates the three target groups in a single Bazel diff gate.
 Unlabelled drafts defer affected groups; `kind-smoke` forces the smoke and
 allows other affected groups to run. Selected pull request and main jobs
-are blocking. Neither workflow runs in the merge queue. See
+are blocking except for the advisory firewall lane. Neither workflow runs in the merge queue. See
 [Target-impact gating for `no-remote-exec` workflows (`bazel-diff`)](../PERF_NOTES.md#target-impact-gating-for-no-remote-exec-workflows-bazel-diff)
 in `bazel/PERF_NOTES.md`.
 
@@ -561,8 +562,7 @@ in `bazel/PERF_NOTES.md`.
 2. **Run a Direct substrate smoke shard:**
 
    ```bash
-   SPACE_REPO_ROOT="$PWD" \
-     bazel test --config=kind-direct --test_output=streamed \
+   bazel test --config=kind-direct --test_output=streamed \
      //bazel/systemtest:kind_direct_smoke_shard_1_test
    ```
 
@@ -570,13 +570,11 @@ in `bazel/PERF_NOTES.md`.
 
    ```bash
    # Release binaries (default Kind config)
-   SPACE_REPO_ROOT="$PWD" \
-     bazel test --config=kind --test_output=streamed \
+   bazel test --config=kind --test_output=streamed \
      //bazel/systemtest:kind_smoke_shard_1_test
 
    # With workspace test-hooks enabled (required for rollout_proves_and_adopts)
-   SPACE_REPO_ROOT="$PWD" \
-     bazel test --config=kind-test-hooks --test_output=streamed \
+   bazel test --config=kind-test-hooks --test_output=streamed \
      //bazel/systemtest:kind_firewall_rules_rollout_proves_and_adopts_test
    ```
 
