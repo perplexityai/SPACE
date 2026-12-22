@@ -7,6 +7,7 @@ units, guest binaries, CA bundle, and /dev/vsock.
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import posixpath
@@ -14,6 +15,7 @@ import re
 import stat
 import subprocess
 import tarfile
+import tempfile
 import unittest
 
 try:
@@ -153,6 +155,8 @@ class VerifySeedRootfsTest(unittest.TestCase):
         }
         tar_tree: dict[str, tuple[int, int, int, int]] = {}
         tar_links: dict[str, set[str]] = {}
+        tar_symlinks: dict[str, str] = {}
+        tar_hashes: dict[str, str] = {}
         dirs: list[str] = []
         with tarfile.open(_resolve_runfile(os.environ["SEED_ROOTFS_TAR"]), "r:") as tf:
             for member in tf:
@@ -162,10 +166,19 @@ class VerifySeedRootfsTest(unittest.TestCase):
                     target = posixpath.normpath("/" + member.linkname)
                     tar_tree[path] = tar_tree[target]
                     tar_links.setdefault(target, {target}).add(path)
+                    if target in tar_hashes:
+                        tar_hashes[path] = tar_hashes[target]
                     continue
                 size = len(member.linkname.encode()) if member.issym() else member.size
                 mode = type_bits[member.type] | member.mode
                 tar_tree[path] = (mode, member.uid, member.gid, size)
+                if member.issym():
+                    tar_symlinks[path] = member.linkname
+                elif member.isreg():
+                    extracted = tf.extractfile(member)
+                    self.assertIsNotNone(extracted, f"missing regular file payload for {path}")
+                    assert extracted is not None
+                    tar_hashes[path] = hashlib.sha256(extracted.read()).hexdigest()
                 if member.isdir():
                     dirs.append(path)
 
@@ -198,6 +211,26 @@ class VerifySeedRootfsTest(unittest.TestCase):
         self.assertCountEqual(
             tar_links.values(), [paths for paths in inode_paths.values() if len(paths) > 1]
         )
+
+        with tempfile.TemporaryDirectory(prefix="verify-seed-ext4-dump-") as dump_tmp:
+            dump_root = Path(dump_tmp)
+            subprocess.run(
+                [self.debugfs, "-R", f"rdump / {dump_root}", self.rootfs],
+                env=_tool_env(),
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+            ext4_symlinks = {
+                path: os.readlink(dump_root / path.lstrip("/")) for path in tar_symlinks
+            }
+            self.assertEqual(tar_symlinks, ext4_symlinks)
+
+            ext4_hashes = {
+                path: hashlib.sha256((dump_root / path.lstrip("/")).read_bytes()).hexdigest()
+                for path in tar_hashes
+            }
+            self.assertEqual(tar_hashes, ext4_hashes)
 
     def test_critical_permissions_and_ownership(self) -> None:
         checks = [
