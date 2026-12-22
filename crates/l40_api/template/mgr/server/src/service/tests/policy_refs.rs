@@ -243,6 +243,35 @@ async fn a_template_update_with_an_unusable_expected_reference_is_invalid() {
     );
 }
 
+/// Template Manager stores a generation no larger than `i64::MAX`, so a
+/// guarded update above it is refused as invalid rather than checked
+/// against one reference and acknowledged with another, and nothing is
+/// written.
+#[tokio::test]
+async fn a_guarded_template_update_above_the_stored_generation_range_is_invalid() {
+    let service = TemplateManagerService::new(crate::db::test_conn()).unwrap();
+    let policy = NetworkPolicyV1::allow_all();
+    let generation = u64::MAX;
+
+    let error = service
+        .update_template_settings(settings_update(
+            "seed",
+            &policy,
+            generation,
+            template_reference("seed", &policy, generation),
+        ))
+        .await
+        .expect_err("the generation can't be stored as checked");
+
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert!(
+        crate::db::get_template_settings(&service.db.lock().unwrap(), "seed")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(queued_notifications(&service), 0);
+}
+
 /// The answer names the default stored after the call, whatever the
 /// decision: an update older than the stored default is skipped and answers
 /// the stored default's reference, not the request's.

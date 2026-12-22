@@ -626,6 +626,13 @@ impl TemplateManagerService {
                     "expected_policy_ref needs a network policy to check",
                 ));
             };
+            // The store saturates a generation at i64::MAX, which would
+            // store the policy under another reference than the one checked.
+            if i64::try_from(req.network_policy_generation).is_err() {
+                return Err(Status::invalid_argument(
+                    "network_policy_generation is above what template-manager stores",
+                ));
+            }
             let expected = req
                 .expected_policy_ref
                 .parse::<pplx_space_net_common::EffectiveNetworkPolicyRef>()
