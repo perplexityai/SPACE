@@ -755,6 +755,74 @@ async fn a_guarded_reuse_answers_the_default_its_sandbox_holds_after_the_wake_lo
     assert_eq!(created.accepted_policy_ref, reference(4, &advanced));
 }
 
+/// A guarded Create whose answer can't be read after it committed still
+/// queues the sandbox for node-state publication, and reports the error.
+#[tokio::test]
+async fn a_guarded_create_queues_publication_when_its_answer_fails() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    crate::db::seed_historical_lifecycle_rows(&conn, |conn| {
+        super::create_after_lookup_tests::insert_created_row(
+            conn,
+            &id,
+            SandboxState::Created,
+            BUILD,
+            &SandboxOwner::parse(super::create_after_lookup_tests::OWNER.to_owned()).unwrap(),
+            None,
+        );
+    });
+    let build = TemplateBuild::new();
+    let served = build.response(BUILD);
+    // Create's template lookup is answered; the inherited default the reuse
+    // answers with can't be read.
+    let answered = std::sync::atomic::AtomicUsize::new(0);
+    let resolver = std::sync::Arc::new(crate::template_resolver::fake::FakeTemplateResolver::new(
+        move || {
+            if answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                return Err(crate::template_resolver::TemplateLookupError::Rpc(
+                    Status::unavailable("template-manager is restarting"),
+                ));
+            }
+            let mut response = tonic::Response::new(served.clone());
+            pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+                .receipt(&mut response);
+            Ok(response)
+        },
+    ));
+    let fixture = Fixture::new(conn, resolver, FakeNodeManager::default());
+    let requested = policy("api.example.test");
+    let reference = EffectiveNetworkPolicyRef::cluster(
+        EffectiveNetworkPolicyRefScope::Sandbox,
+        &id,
+        5,
+        network_policy_hash(&requested),
+    )
+    .unwrap();
+
+    let result = fixture
+        .create(CreateRequest {
+            sandbox_id: Some(id.clone()),
+            network_policy: Some(policy_proto(&requested)),
+            network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+            network_policy_generation: 5,
+            expected_policy_ref: reference.to_string(),
+            ..create_request()
+        })
+        .await;
+
+    assert!(result.is_err(), "{result:?}");
+    let dirty: Vec<String> =
+        crate::db::list_node_dirty_refs(&fixture.service.db_conn().unwrap(), 100)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.element_value)
+            .collect();
+    assert!(dirty.contains(&id), "{dirty:?}");
+}
+
 /// A guarded Create refuses a cluster generation the store can't keep, as
 /// SetNetworkPolicy does: the stored reference would name another
 /// generation.

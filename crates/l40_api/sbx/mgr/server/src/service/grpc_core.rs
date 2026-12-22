@@ -650,6 +650,11 @@ impl SandboxManagerService {
         }
         .instrument(span)
         .await;
+        // What Create committed is published even when its guarded answer
+        // can't be read below.
+        if publish_node_state && let Ok(response) = result.as_ref() {
+            mark_sandbox_dirty(&self.db, &response.get_ref().sandbox_id);
+        }
         if guarded
             && let Ok(response) = result.as_ref()
             && response.get_ref().accepted_policy_ref.is_empty()
@@ -670,9 +675,6 @@ impl SandboxManagerService {
         }
         if let Ok(response) = result.as_mut() {
             response.get_mut().environment = environment.map(|reference| reference.to_string());
-        }
-        if publish_node_state && let Ok(response) = result.as_ref() {
-            mark_sandbox_dirty(&self.db, &response.get_ref().sandbox_id);
         }
         result
     }
