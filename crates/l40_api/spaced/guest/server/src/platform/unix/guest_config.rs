@@ -26,6 +26,8 @@ pub(super) struct GuestConfigController {
     sudo_timestamp_dirs: Vec<PathBuf>,
     workload_user: GuestUserName,
     applied_generation: Arc<AtomicU64>,
+    /// Newest generation that started to apply, even if it failed.
+    attempted_generation: Arc<AtomicU64>,
     apply_lock: Arc<Mutex<()>>,
 }
 
@@ -51,20 +53,38 @@ impl GuestConfigController {
             sudo_timestamp_dirs,
             workload_user,
             applied_generation: Arc::new(AtomicU64::new(0)),
+            attempted_generation: Arc::new(AtomicU64::new(0)),
             apply_lock: Arc::new(Mutex::new(())),
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn apply_privilege_elevation(
         &self,
         privilege_elevation: PrivilegeElevation,
         generation: u64,
+    ) -> Result<u64, Status> {
+        self.apply(privilege_elevation, generation, |_| Ok(()))
+            .await
+    }
+
+    /// Apply every guest setting of `generation` under one lock, or none of
+    /// them when a newer generation came first. `apply_rest` covers the
+    /// settings other than `privilege_elevation`. It is told whether elevation
+    /// was changed: if not, it may take access away but not give any. Returns
+    /// the generation in effect.
+    pub(super) async fn apply(
+        &self,
+        privilege_elevation: PrivilegeElevation,
+        generation: u64,
+        apply_rest: impl FnOnce(bool) -> Result<(), Status> + Send + 'static,
     ) -> Result<u64, Status> {
         let guard = Arc::clone(&self.apply_lock).lock_owned().await;
         let sudoers_dir = self.sudoers_dir.clone();
         let sudo_timestamp_dirs = self.sudo_timestamp_dirs.clone();
         let workload_user = self.workload_user.clone();
         let applied_generation = Arc::clone(&self.applied_generation);
+        let attempted_generation = Arc::clone(&self.attempted_generation);
 
         let applied = tokio::task::spawn_blocking(move || {
             let _guard = guard;
@@ -72,13 +92,18 @@ impl GuestConfigController {
             if generation < current {
                 return Ok::<u64, Status>(current);
             }
-            apply_blocking(
+            if generation < attempted_generation.fetch_max(generation, Ordering::AcqRel) {
+                return Err(Status::aborted("a newer guest config came first"));
+            }
+            let elevation = apply_blocking(
                 &sudoers_dir,
                 &sudo_timestamp_dirs,
                 &workload_user,
                 privilege_elevation,
                 generation,
-            )?;
+            );
+            let rest = apply_rest(elevation.is_ok());
+            elevation.and(rest)?;
             applied_generation.store(generation, Ordering::Release);
             Ok::<u64, Status>(generation)
         })
@@ -251,5 +276,71 @@ mod tests {
             .expect("second disable succeeds");
         assert!(!dropin.exists());
         assert_eq!(controller.applied_generation(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_rest_learns_of_a_failed_sudo_change() {
+        let file = tempfile::NamedTempFile::new().expect("tempfile");
+        let controller = GuestConfigController::with_paths(
+            // Not a directory, so nothing in it can be written or removed.
+            file.path().to_path_buf(),
+            Vec::new(),
+            GuestUserName::parse("user").expect("valid user"),
+        );
+        for (elevation, generation, told) in [
+            (PrivilegeElevation::Enabled, 1, Some(false)),
+            (PrivilegeElevation::Disabled, 3, Some(false)),
+            // Late: generation 3 failed, but it was newer.
+            (PrivilegeElevation::Disabled, 2, None),
+        ] {
+            let elevation_changed = Arc::new(std::sync::Mutex::new(None));
+            let seen = Arc::clone(&elevation_changed);
+            controller
+                .apply(elevation, generation, move |changed| {
+                    *seen.lock().expect("lock") = Some(changed);
+                    Ok(())
+                })
+                .await
+                .expect_err("sudo cannot be changed");
+            assert_eq!(
+                *elevation_changed.lock().expect("lock"),
+                told,
+                "generation {generation}"
+            );
+            assert_eq!(controller.applied_generation(), 0);
+        }
+    }
+
+    /// A disable that overtook a slower enable must win: the older request may
+    /// touch neither sudo nor the settings applied with it.
+    #[tokio::test]
+    async fn an_older_generation_changes_nothing() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let controller = GuestConfigController::with_paths(
+            root.path().to_path_buf(),
+            Vec::new(),
+            GuestUserName::parse("user").expect("valid user"),
+        );
+        let ssh_enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let set_ssh = |enabled| {
+            let ssh_enabled = Arc::clone(&ssh_enabled);
+            move |_| {
+                ssh_enabled.store(enabled, Ordering::Release);
+                Ok(())
+            }
+        };
+
+        for (privilege, generation, ssh) in [
+            (PrivilegeElevation::Disabled, 2, false),
+            (PrivilegeElevation::Enabled, 1, true),
+        ] {
+            let applied = controller
+                .apply(privilege, generation, set_ssh(ssh))
+                .await
+                .expect("apply succeeds");
+            assert_eq!(applied, 2);
+        }
+        assert!(!ssh_enabled.load(Ordering::Acquire));
+        assert!(!root.path().join(SPACE_SUDOERS_DROPIN).exists());
     }
 }

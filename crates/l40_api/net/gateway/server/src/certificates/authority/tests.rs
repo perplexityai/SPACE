@@ -447,6 +447,10 @@ async fn owner_issues_over_host_control_after_assignment_and_stops_on_shutdown()
     }
     #[tonic::async_trait]
     impl HostControl for Manager {
+        async fn report_ssh_presence(&self, _: Request<()>) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("SSH"))
+        }
+
         async fn issue_gateway_intermediate_certificate(
             &self,
             request: Request<IssueGatewayIntermediateCertificateRequest>,

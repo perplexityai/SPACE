@@ -1000,8 +1000,8 @@ pub async fn request_delete(
 
 /// Delete up to `max_records` deleted templates whose delete was requested
 /// (or, without a request, that were last updated or created) more than
-/// `retention_secs` before the database's `NOW()`, once no release and
-/// no node's inventory names them, oldest first. The number deleted; a
+/// `retention_secs` before the database's `NOW()`, once no release, node
+/// inventory or sandbox names them, oldest first. The number deleted; a
 /// deleted template still held or within retention is left in place.
 pub async fn prune_deleted(
     executor: impl Executor<'_>,
@@ -1024,6 +1024,12 @@ pub async fn prune_deleted(
                         SELECT 1
                           FROM node_template_inventory i
                          WHERE i.template_name = t.name
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                          FROM sandboxes s
+                         WHERE s.template_id = t.name
+                           AND s.lifecycle <> 'deleted'
                     )
                   ORDER BY COALESCE(t.delete_requested_at, t.updated_at, t.created_at) ASC,
                            t.name ASC

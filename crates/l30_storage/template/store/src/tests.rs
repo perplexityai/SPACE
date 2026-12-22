@@ -1122,26 +1122,36 @@ async fn a_delete_request_replaces_only_the_stale_operation_and_skips_a_deleted_
 #[tokio::test(flavor = "current_thread")]
 async fn tombstone_retention_deletes_only_unheld_deleted_templates_past_retention() -> TestResult {
     let db = pg_test_db().await?;
-    for template in ["expired", "recent", "released", "held", "present"] {
+    for template in ["expired", "recent", "released", "held", "used", "present"] {
         register(&db.pool, template, None).await?;
     }
-    for template in ["expired", "recent", "released", "held"] {
+    for template in ["expired", "recent", "released", "held", "used"] {
         set_desired_state(&db.pool, template, "deleted").await?;
     }
     sqlx::query(
         "UPDATE templates SET delete_requested_at = NOW() - INTERVAL '2 hours'
-         WHERE name IN ('expired', 'released', 'held', 'present')",
+         WHERE name IN ('expired', 'released', 'held', 'used', 'present')",
     )
     .execute(&db.pool)
     .await?;
     insert_release(&db.pool, "released").await?;
     insert_inventory(&db.pool, "held").await?;
+    sqlx::query(
+        "INSERT INTO sandboxes
+             (id, user_id, org_id, template_id, lifecycle, network_policy_generation)
+         SELECT space_uuid_v7(), $1, $2, name, state, 1
+         FROM (VALUES ('used', 'suspended'), ('expired', 'deleted')) AS t(name, state)",
+    )
+    .bind(pplx_space_db_test_fixtures::SEED_USER_ID)
+    .bind(SEED_ORG_ID)
+    .execute(&db.pool)
+    .await?;
 
     assert_eq!(templates::prune_deleted(&db.pool, 3600, 10).await?, 1);
     let left: Vec<String> = sqlx::query_scalar("SELECT name FROM templates ORDER BY name")
         .fetch_all(&db.pool)
         .await?;
-    assert_eq!(left, ["held", "present", "recent", "released"]);
+    assert_eq!(left, ["held", "present", "recent", "released", "used"]);
     assert_eq!(
         templates::prune_deleted(&db.pool, 3600, 10).await?,
         0,

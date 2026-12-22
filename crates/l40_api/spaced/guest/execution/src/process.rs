@@ -24,7 +24,8 @@ mod spawn_stage;
 pub(crate) use spawn_stage::SpawnProgress;
 use spawn_stage::SpawnStage;
 
-const DEFAULT_LOGIN_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+pub(crate) const DEFAULT_LOGIN_PATH: &str =
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const DEFAULT_PTY_ROWS: u32 = 24;
 const DEFAULT_PTY_COLS: u32 = 80;
 
@@ -1026,7 +1027,7 @@ fn with_start_reason(mut status: Status, reason: &'static str) -> Status {
     status
 }
 
-fn spawn_child(command: &mut Command) -> io::Result<tokio::process::Child> {
+pub(crate) fn spawn_child(command: &mut Command) -> io::Result<tokio::process::Child> {
     #[cfg(not(target_os = "linux"))]
     let _inheritance_guard = PTY_INHERITANCE_LOCK
         .lock()
@@ -1051,7 +1052,7 @@ fn prepare_pty(size: Option<PtySize>) -> Result<PreparedPty, Status> {
 /// Fails closed, like cgroup placement: a workload must not run with
 /// spaced's protection.
 #[cfg(target_os = "linux")]
-fn reset_workload_oom_score(command: &mut Command) {
+pub(crate) fn reset_workload_oom_score(command: &mut Command) {
     // SAFETY: the closure runs in the forked child before `exec`. It calls only
     // `open`, `write` and `close` (rustix, on a static NUL-terminated path and
     // a fixed buffer): async-signal-safe, no allocation, no locks.
@@ -1071,7 +1072,7 @@ fn reset_workload_oom_score(command: &mut Command) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn reset_workload_oom_score(_command: &mut Command) {}
+pub(crate) fn reset_workload_oom_score(_command: &mut Command) {}
 
 fn pty_winsize(size: Option<PtySize>) -> Result<libc::winsize, Status> {
     let rows = size.as_ref().map_or(DEFAULT_PTY_ROWS, |size| size.rows);

@@ -149,7 +149,6 @@ macro_rules! restart_rpcs {
                         | Self::SandboxSpacedConnectProcess
                         | Self::SandboxScanCleanupTargets
                         | Self::SandboxServicePortIngress
-                        | Self::SandboxRelaySsh
                 )
             }
 
@@ -237,7 +236,6 @@ restart_rpcs! {
     SandboxListSnapshots => ("/space.sandbox.manager.v1.SandboxManager/ListSnapshots", ReadOnly),
     SandboxDeleteSnapshots => ("/space.sandbox.manager.v1.SandboxManager/DeleteSnapshots", StateWriter),
     SandboxRollback => ("/space.sandbox.manager.v1.SandboxManager/Rollback", StateWriter),
-    SandboxRelaySsh => ("/space.sandbox.manager.v1.SandboxManager/RelaySsh", ReadOnly),
     // Container stats polls read cgroup and gateway counters. The only write
     // raises the persisted network counters monotonically, so polls neither
     // take nor wait for a lifecycle state-writer slot.
@@ -284,6 +282,7 @@ restart_rpcs! {
     SandboxResolveSandboxMemory => ("/space.sandbox.manager.v1.SandboxManager/ResolveSandboxMemory", ReadOnly),
     SandboxServicePortIngress => ("/space.sandbox.manager.v1.SandboxManager/ServicePortIngress", ReadOnlyWithNarrowStateWrites),
     HostSetActivityState => ("/space.spaced.host.control.v1.HostControl/SetActivityState", StateWriter),
+    HostReportSshPresence => ("/space.spaced.host.control.v1.HostControl/ReportSshPresence", StateWriter),
     HostRequestActiveFor => ("/space.spaced.host.control.v1.HostControl/RequestActiveFor", StateWriter),
     HostRequestShutdown => ("/space.spaced.host.control.v1.HostControl/RequestShutdown", ReadOnly),
     HostGetNetworkPolicy => ("/space.spaced.host.control.v1.HostControl/GetNetworkPolicy", ReadOnlyWithNarrowStateWrites),

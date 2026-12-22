@@ -46,6 +46,7 @@ pub type RawSpacedHostProcessClient =
     proto::process_client::ProcessClient<tonic::transport::Channel>;
 pub type RawSpacedHostNetworkingClient =
     proto::networking_client::NetworkingClient<tonic::transport::Channel>;
+pub type RawSpacedHostSshClient = proto::ssh_client::SshClient<tonic::transport::Channel>;
 pub type RawSpacedHostGuestUpdateClient =
     proto::guest_update_client::GuestUpdateClient<tonic::transport::Channel>;
 
@@ -75,6 +76,7 @@ pub struct SpacedHostClient {
     filesystem: RawSpacedHostFilesystemClient,
     process: RawSpacedHostProcessClient,
     networking: RawSpacedHostNetworkingClient,
+    ssh: RawSpacedHostSshClient,
     guest_update: RawSpacedHostGuestUpdateClient,
     config: SpacedHostClientConfig,
 }
@@ -220,6 +222,7 @@ impl SpacedHostClient {
         let filesystem = RawSpacedHostFilesystemClient::new(channel.clone());
         let process = RawSpacedHostProcessClient::new(channel.clone());
         let networking = RawSpacedHostNetworkingClient::new(channel.clone());
+        let ssh = RawSpacedHostSshClient::new(channel.clone());
         let guest_update = RawSpacedHostGuestUpdateClient::new(channel)
             .max_decoding_message_size(128 * 1024)
             .max_encoding_message_size(128 * 1024);
@@ -228,9 +231,30 @@ impl SpacedHostClient {
             filesystem,
             process,
             networking,
+            ssh,
             guest_update,
             config,
         }
+    }
+
+    pub async fn relay_ssh<S>(
+        &self,
+        sandbox_id: &str,
+        inbound: S,
+    ) -> Result<tonic::Streaming<proto::SshRelayFrame>, tonic::Status>
+    where
+        S: tonic::codegen::tokio_stream::Stream<Item = proto::SshRelayFrame> + Send + 'static,
+    {
+        let mut client = self.ssh.clone();
+        let mut request = tonic::Request::new(inbound);
+        request.metadata_mut().insert(
+            "space-ssh-sandbox",
+            sandbox_id
+                .parse()
+                .map_err(|_| tonic::Status::invalid_argument("invalid SSH grant"))?,
+        );
+        let response = client.relay(request).await?;
+        Ok(response.into_inner())
     }
 
     /// Single-attempt maintenance calls over this client's already-attested

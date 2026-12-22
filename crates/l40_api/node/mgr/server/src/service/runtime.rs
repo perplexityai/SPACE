@@ -900,6 +900,7 @@ impl NodeManagerService {
                 .expect("validated gateway socket value") =
                 paths::isolated_net_gateway_control_socket(&req.sandbox_id);
         }
+        let is_spaced_host = req.program == paths::SPACED_HOST_SVC_BIN;
         let gateway_sandbox_id = req.sandbox_id.clone();
         let run_dir = format!("{RUN_DIR}/{}", req.sandbox_id);
         self.adopt_validated_lease(&req.sandbox_id, &lease)
@@ -910,6 +911,9 @@ impl NodeManagerService {
             std::fs::create_dir_all(&run_dir)?;
             chown_path_blocking(&run_dir, sandbox_uid, sandbox_uid)?;
             ensure_sidecar_run_dir_permissions(&run_dir)?;
+            if is_spaced_host {
+                prepare_ssh_relay_dir(&gateway_sandbox_id, sandbox_uid)?;
+            }
             if is_gateway {
                 ensure_sandbox_artifact_dir_permissions(paths::sandbox_cache_dir(
                     &gateway_sandbox_id,

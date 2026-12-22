@@ -155,7 +155,9 @@ pub async fn partition(
                     CASE WHEN s.active_node_id = $2
                          THEN s.guest_config_override END AS guest_config_override,
                     CASE WHEN s.active_node_id = $2
-                         THEN s.guest_config_generation END AS guest_config_generation
+                         THEN s.guest_config_generation + CASE WHEN (t.guest_config->'template_revision')::text ~ '^[0-9]{1,15}$'
+                              THEN (t.guest_config->>'template_revision')::bigint ELSE 0 END
+                         END AS guest_config_generation
              FROM sandboxes s
              LEFT JOIN templates t ON t.name = s.template_id
              WHERE s.id = ANY($1)"
