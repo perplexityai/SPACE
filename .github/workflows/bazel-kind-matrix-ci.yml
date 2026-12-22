@@ -111,6 +111,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # One job per kind_smoke_shard_<n>_test; the count is
+        # KIND_SMOKE_SHARD_COUNT in bazel/systemtest/kind_matrix.bzl, and
+        # //bazel/systemtest:kind_matrix_workflows_test keeps them equal.
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     steps:
       - &kind-checkout
@@ -205,13 +208,8 @@ jobs:
         env:
           SPACE_REPO_ROOT: ${{ github.workspace }}
           SPACE_KIND_SKIP_TEARDOWN: "1"
-          SPACE_KIND_CLUSTER: space-local
-          SPACE_KIND_SUBSTRATE: kubernetes
-          SPACE_KIND_STORAGE_CREDENTIALS: exchange
-          SPACE_KIND_OBSERVABILITY_LAYOUT: ci
-          SPACE_KIND_TELEMETRY_MODE: otel
-          SPACE_CI_IMAGE_MIRROR: ghcr
-          SPACE_SDK_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
+          # Only the target's env_inherit names reach the test; fixture
+          # settings live on the kind_cluster target in bazel/systemtest.
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles bazel-kind-diagnostics
@@ -288,6 +286,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # KIND_FIREWALL_RULES_SCENARIOS in bazel/systemtest/kind_matrix.bzl,
+        # checked by //bazel/systemtest:kind_matrix_workflows_test.
         scenario:
           - rollout_proves_and_adopts
           - refused_install_stops_rollout
@@ -328,14 +328,8 @@ jobs:
         env:
           SPACE_REPO_ROOT: ${{ github.workspace }}
           SPACE_KIND_SKIP_TEARDOWN: "1"
-          SPACE_KIND_CLUSTER: space-local
-          SPACE_KIND_SUBSTRATE: kubernetes
-          SPACE_KIND_RUST_BUILD: test-hooks
-          SPACE_KIND_STORAGE_CREDENTIALS: exchange
-          SPACE_KIND_OBSERVABILITY_LAYOUT: ci
-          SPACE_KIND_TELEMETRY_MODE: off
-          SPACE_CI_IMAGE_MIRROR: ghcr
-          SPACE_SDK_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
+          # Only the target's env_inherit names reach the test; fixture
+          # settings live on the kind_cluster target in bazel/systemtest.
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles bazel-kind-diagnostics

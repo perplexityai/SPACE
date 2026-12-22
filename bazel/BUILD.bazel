@@ -15,11 +15,7 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//bazel:cargo_vet.bzl", "cargo_deny_test", "cargo_vet_test")
 load("//bazel:feature_flags.bzl", "feature_flags_graph_test")
 load("//bazel:go_proto.bzl", "executable_file")
-load(
-    "//bazel:main_ci_artifacts.bzl",
-    "MAIN_CI_BUNDLE_IMAGES",
-    "MAIN_CI_NON_BAZEL_FEATURES",
-)
+load("//bazel:main_ci_artifacts.bzl", "MAIN_CI_BUNDLE_IMAGES")
 load("//bazel:pytest.bzl", "space_py_test")
 load("//bazel:rust.bzl", "archcheck_workspace_test", "kind_test_hooks_filegroup")
 load("//bazel:rust_graph.bzl", "release_features_filegroup", "rust_graph_test", "rust_image_graph", "rust_shipped_graph")
@@ -634,21 +630,6 @@ sh_binary(
     deps = ["@rules_shell//shell/runfiles"],
 )
 
-sh_binary(
-    name = "cargo_env_runner",
-    srcs = ["cargo_env_runner.sh"],
-    args = [
-        "$(rlocationpath @rules_rust//rust/toolchain:current_cargo_files)",
-        "$(rlocationpath @rules_rust//rust/toolchain:current_rustc_files)",
-    ],
-    data = [
-        "@rules_rust//rust/toolchain:current_cargo_files",
-        "@rules_rust//rust/toolchain:current_rustc_files",
-    ],
-    visibility = ["//visibility:public"],
-    deps = ["@rules_shell//shell/runfiles"],
-)
-
 _SBX_GRAPHS = [
     "//crates/l50_app/sbx/mgr/svc:service_graph",
     "//crates/l50_app/sbx/mgr/svc:migration_graph",
@@ -803,9 +784,8 @@ service_test(
 )
 
 # ---------------------------------------------------------------------------
-# Main CI artifacts parity (`main-ci.yml` / `artifact-ci.yml` coverage)
+# Main CI artifacts and runtime verification
 # ---------------------------------------------------------------------------
-
 filegroup(
     name = "main_ci_artifacts",
     srcs = [
@@ -871,32 +851,6 @@ test_suite(
         "//crates/l10_foundation/feature/flags:image_provider_test",
         "//docker:worker_runtime_base_test",
         "//shim/tests:shim_elf_test",
-    ],
-)
-
-py_test(
-    name = "main_ci_artifact_parity_test",
-    size = "small",
-    srcs = ["verify_main_ci_artifacts.py"],
-    args = [
-        "--artifact-ci-yml",
-        "$(rlocationpath //:.github/workflows/artifact-ci.yml)",
-    ] + [
-        arg
-        for feat in sorted(MAIN_CI_BUNDLE_IMAGES.keys())
-        for arg in ("--bazel-feature", feat)
-    ] + [
-        arg
-        for feat in sorted(MAIN_CI_NON_BAZEL_FEATURES)
-        for arg in ("--non-bazel-feature", feat)
-    ],
-    data = [
-        "//:.github/workflows/artifact-ci.yml",
-    ],
-    main = "verify_main_ci_artifacts.py",
-    deps = [
-        "@pip//pyyaml",
-        "@rules_python//python/runfiles",
     ],
 )
 

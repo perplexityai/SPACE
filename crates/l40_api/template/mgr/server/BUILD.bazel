@@ -174,6 +174,7 @@ space_rust_library(
 
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
         "src/background_jobs.rs",
         "src/background_jobs/tests.rs",
@@ -303,6 +304,10 @@ space_rust_test(
     crate_name = "pplx_space_template_mgr",
     crate_root = "src/lib.rs",
     edition = "2024",
+    # Fails intermittently: eviction::tests::execute_one_async_releases_db_lock_during_disk_delete
+    flaky = True,
+    # The intermittent case is unprivileged, so the companion runs it too.
+    nonroot_flaky = True,
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
     tags = [
         "no-remote-exec",

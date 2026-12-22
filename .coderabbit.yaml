@@ -570,8 +570,8 @@ reviews:
             .gitleaks.toml, an `allow` list or `[rules.layers.unmoved]` in
             ARCHITECTURE.toml, architecture-baseline.toml, or
             ci/kind-direct-known-failures.txt;
-          - raises a Bazel test `timeout` or `size`, or adds a target to the
-            timeout overrides in bazel/rust.bzl;
+          - raises a Bazel test `timeout` or `size`, or adds a `timeout` to a
+            Rust test target;
           - adds `continue-on-error: true` to a workflow step;
           - removes or narrows a Kind target group in `kind_gate` in
             .github/workflows/pull-ci.yml, or removes an input from

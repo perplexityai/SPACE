@@ -818,10 +818,10 @@ does on its own. Each scenario that did not pass prints a `rerun:` command.
 Bazel Kind Matrix CI runs firewall scenarios nightly, on affected pull
 requests and on dispatch with `run_kind_firewall_rules=true`. To run just
 firewall, disable `run_kind_smoke`. Pull CI defers affected drafts unless
-labelled `kind-smoke`. The PR gate matches source-only `kind_firewall_inputs`
-filegroups rather than shared service images. Add one when introducing a
-new firewall package; globs in existing packages cannot see across that
-boundary. Nightly runs do not depend on that selection. The four scenarios:
+labelled `kind-smoke`. The PR gate matches the Bazel targets
+`//bazel/systemtest:kind_firewall_rules_*_test`, so changes to shared service
+images can select this lane too. Nightly runs do not depend on that selection.
+The four scenarios:
 
 - `local.firewall_rules_rollout_proves_and_adopts`
 - `local.firewall_rules_refused_install_stops_rollout`

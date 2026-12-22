@@ -13,16 +13,18 @@ source "${RUNFILES_DIR:-/dev/null}/$f" 2>/dev/null || \
   { echo>&2 "ERROR: cannot find $f"; exit 1; }; f=; set -e
 # --- end runfiles.bash initialization v3 ---
 
-: "${IMAGES_MANIFEST_RLOCATION:=@@IMAGES_MANIFEST_RLOCATION@@}"
-: "${SPACE_SMOKE_BIN_RLOCATION:=@@SPACE_SMOKE_BIN_RLOCATION@@}"
+# Substituted by expand_template; the systemtest launcher does not apply the
+# inner sh_binary's env, so the rlocations are baked into the script.
+IMAGES_MANIFEST_RLOCATION="@@IMAGES_MANIFEST_RLOCATION@@"
+SPACE_SMOKE_BIN_RLOCATION="@@SPACE_SMOKE_BIN_RLOCATION@@"
 
-manifest_path="$(rlocation "${IMAGES_MANIFEST_RLOCATION:?IMAGES_MANIFEST_RLOCATION must be set}")"
+manifest_path="$(rlocation "${IMAGES_MANIFEST_RLOCATION}")"
 if [[ ! -f "${manifest_path}" ]]; then
   echo "ERROR: Kind service image manifest not found at ${manifest_path}" >&2
   exit 1
 fi
 
-smoke_bin="$(rlocation "${SPACE_SMOKE_BIN_RLOCATION:?SPACE_SMOKE_BIN_RLOCATION must be set}")"
+smoke_bin="$(rlocation "${SPACE_SMOKE_BIN_RLOCATION}")"
 if [[ ! -x "${smoke_bin}" ]]; then
   echo "ERROR: space_smoke binary not found or not executable at ${smoke_bin}" >&2
   exit 1

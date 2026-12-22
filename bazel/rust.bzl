@@ -450,154 +450,37 @@ def _without_test_support_feature(kwargs):
     updated["crate_features"] = [f for f in features if f != "test-support"]
     return updated
 
-_TEST_SUPPORT_STRIPPED_PACKAGES = (
-    "crates/l30_storage/sbx/mgr/store",
-    "crates/l40_api/api",
-    "crates/l40_api/control/plane",
-)
-
 # Wall-time budget for Rust test targets: Bazel's own per-target test timeout,
 # which replaced the former per-test-case duration budget. Bazel's default
 # for a test that sets neither `size` nor `timeout` is 300 s; a Rust test here
-# gets `short` (60 s) unless it is listed below, and fails when its total run
-# time exceeds that timeout; nothing compares it with a baseline. `test:ci`
-# also passes `--test_verbose_timeout_warnings`, which reports a listed target
-# whose timeout is far above its measured run time.
+# gets `short` (60 s) unless its BUILD file passes `timeout`, and fails when its
+# total run time exceeds that timeout; nothing compares it with a baseline.
+# `test:ci` also passes `--test_verbose_timeout_warnings`, which reports a
+# target whose timeout is far above its measured run time.
 #
-# List a target only when its measured run time on RBE is 10 s or more, and
-# prefer splitting or sharding it over raising the budget again.
+# Pass `timeout = "moderate"` only when the target's measured run time on RBE
+# is 10 s or more, and prefer splitting or sharding it over raising the budget
+# again. Per-target `flaky`, `data` and `args` go in the BUILD file the same
+# way; Gazelle leaves those attributes alone.
 _DEFAULT_TEST_TIMEOUT = "short"
 
-_TEST_TIMEOUTS = {
-    ("crates/l10_foundation/btrfs", "unit_test"): "moderate",
-    ("crates/l30_storage/db/migrate", "unit_test"): "moderate",
-    ("crates/l30_storage/sandbox/store", "unit_test"): "moderate",
-    ("crates/l30_storage/sbx/mgr/store", "unit_test"): "moderate",
-    ("crates/l40_api/cluster/controller/server", "unit_test"): "moderate",
-    ("crates/l40_api/control/plane", "unit_test"): "moderate",
-    ("crates/l40_api/credmgr/server", "unit_test"): "moderate",
-    ("crates/l40_api/data/plane/server", "unit_test"): "moderate",
-    ("crates/l40_api/internal/api/server", "unit_test"): "moderate",
-    ("crates/l40_api/node/mgr/server", "unit_test"): "moderate",
-    ("crates/l40_api/sbx/mgr/server", "unit_test"): "moderate",
-    ("crates/l40_api/spaced/guest/execution", "unit_test"): "moderate",
-    ("crates/l40_api/substrate/kubernetes", "unit_test"): "moderate",
-    ("crates/l40_api/template/mgr/server", "unit_test"): "moderate",
-    # Five process handoffs, each waiting on real instances of the service.
-    ("crates/l50_app/node/ctl/svc", "integration_handoff"): "moderate",
-}
-
-# Files a Rust test reads at run time, keyed by (package, target). This table
-# and the next are here rather than as `# keep` lines in the Gazelle-managed
-# BUILD files.
-_TEST_DATA = {
-    # otlp_names_stay_unique_across_the_catalog reads every crate's metric
-    # names from the sources under crates/.
-    ("crates/l10_foundation/observability", "unit_test"): ["//:workspace_crate_sources"],
-}
-
-# Tests whose cases depend on process-wide state and so cannot share libtest's
-# threads, keyed by (package, target). Legacy CI runs every case in a process
-# of its own.
-_SERIAL_CASE_TESTS = {
-    # Two sqlx_otel cases pin `off,[grpc.server]=warn` keeping an INFO span.
-    # EnvFilter keeps it only while every live tracing dispatcher in the
-    # process answers "always" for that callsite; a subscriber another case
-    # holds at the same moment turns the cached answer into "sometimes", and
-    # `EnvFilter::enabled` then refuses the span. One case at a time, no two
-    # subscribers overlap.
-    #
-    # This also relies on case order: the test_capture cases leave two inert
-    # dispatchers alive for the rest of the process, which has the same
-    # effect, and libtest runs them after sqlx_otel because it sorts by name.
-    ("crates/l10_foundation/observability", "unit_test"): True,
-}
-
-# Tests with a case that has failed in CI for a reason the change under test
-# did not cause, keyed by (package, target). `flaky = True` reruns a failed
-# shard, and Bazel reports a rerun that passes as FLAKY rather than PASSED, so
-# the failure stays visible. `test:ci` already gives every test one rerun, as
-# the retired Cargo Rust tests job did with `--retries 1`; this table is the record
-# of which targets are known to need it, and it gives them their reruns in a
-# local `bazel test` too.
-#
-# Say what fails, and remove the entry once the cause is fixed and the target
-# has stopped reporting FLAKY.
-_FLAKY_TESTS = {
-    # lock_timeout_retries_until_the_blocker_releases released its blocker
-    # before the migration's first lock wait timed out.
-    ("crates/l30_storage/db/migrate", "unit_test"): True,
-    # A scratch-output case failed to execute a script it had just written;
-    # the cause was not confirmed.
-    ("crates/l40_api/build/mgr/engine", "unit_test"): True,
-    # Runtime-upgrade cases read a sandbox row while the cleanup that reverts
-    # it was still running, and a wait_ready case ran out a 2 s wait while the
-    # shard's Postgres stalled.
-    ("crates/l40_api/substrate/kubernetes", "unit_test"): True,
-}
-
-def _with_flaky(name, kwargs):
-    if kwargs.get("flaky") != None or not _FLAKY_TESTS.get((native.package_name(), name)):
-        return kwargs
-    updated = dict(kwargs)
-    updated["flaky"] = True
-    return updated
-
-def _with_test_timeout(name, kwargs):
+def _with_test_timeout(kwargs):
     if kwargs.get("timeout") or kwargs.get("size"):
         return kwargs
-    updated = dict(kwargs)
-    updated["timeout"] = _TEST_TIMEOUTS.get((native.package_name(), name), _DEFAULT_TEST_TIMEOUT)
-    return updated
+    return dict(kwargs, timeout = _DEFAULT_TEST_TIMEOUT)
 
-def _with_test_data(name, kwargs):
-    key = (native.package_name(), name)
-    extra = _TEST_DATA.get(key)
-    serial = _SERIAL_CASE_TESTS.get(key)
-    if not extra and not serial:
-        return kwargs
-    updated = dict(kwargs)
-    if extra:
-        updated["data"] = list(kwargs.get("data") or []) + extra
-    if serial:
-        updated["args"] = list(kwargs.get("args") or []) + ["--test-threads=1"]
-    return updated
-
-# Packages whose `unit_test` deps hold a `select()`, which a macro cannot
-# filter, and name a build script or a `:lib_test_hooks` variant. Their
-# documentation examples get the crates listed here beside the library; neither
-# package has an example yet.
-_DOC_TEST_DEPS = {
-    "crates/l40_api/node/runtime/core": [],
-    "crates/l40_api/spaced/guest/server": [],
-}
-
-# Cargo dev-dependencies only a documentation example uses, so no `unit_test`
-# names them.
-_DOC_TEST_EXTRA_DEPS = {
-    "crates/l10_foundation/uuid/id": [
-        "//crates/l10_foundation/sql/codec:lib",
-        "@crates//:rusqlite-0.41.1",
-        "@crates//:serde-1.0.229",
-    ],
-    "crates/l20_domain/accounts": ["@crates//:uuid-1.26.1"],
-    "crates/l20_domain/artifact/model": ["@crates//:uuid-1.26.1"],
-}
-
-def _doc_test_deps(deps):
+def _doc_test_deps(deps, override, extra):
     # A library and its `:lib_test_hooks` variant are one crate name; the
     # library under test already brings the plain one. A build script is not a
     # crate, and the library carries what its own script emits.
-    override = _DOC_TEST_DEPS.get(native.package_name())
     if override != None:
         return override
     if type(deps) != "list":
         return deps
-    extra = _DOC_TEST_EXTRA_DEPS.get(native.package_name(), [])
     kept = [dep for dep in deps if not dep.endswith((":lib_test_hooks", ":build_script"))]
-    return kept + [dep for dep in extra if dep not in kept]
+    return kept + [dep for dep in (extra or []) if dep not in kept]
 
-def _space_rust_doc_tests(unit_test_kwargs, doc_test_flags, variant_doc_test_visibility):
+def _space_rust_doc_tests(unit_test_kwargs, doc_test_flags, variant_doc_test_visibility, doc_test_deps, doc_test_extra_deps):
     """Runs the package's documentation examples, as `cargo test --doc` does.
 
     Declared with `unit_test`, which every library has and which follows it in
@@ -609,6 +492,10 @@ def _space_rust_doc_tests(unit_test_kwargs, doc_test_flags, variant_doc_test_vis
       unit_test_kwargs: The attributes of the package's `unit_test`.
       doc_test_flags: Extra rustdoc flags for the main doctest.
       variant_doc_test_visibility: Visibility overrides keyed by variant suffix.
+      doc_test_deps: Replaces the doctests' deps, for a `unit_test` whose deps
+        hold a `select()` the macro cannot filter.
+      doc_test_extra_deps: Cargo dev-dependencies only a documentation
+        example uses, so `unit_test` does not name them.
     """
     lib = native.existing_rule("lib")
     if not lib:
@@ -620,7 +507,7 @@ def _space_rust_doc_tests(unit_test_kwargs, doc_test_flags, variant_doc_test_vis
         crate_features = lib.get("crate_features"),
         rustdoc_flags = doc_test_flags,
         proc_macro_deps = unit_test_kwargs.get("proc_macro_deps") or [],
-        deps = _doc_test_deps(unit_test_kwargs.get("deps") or []),
+        deps = _doc_test_deps(unit_test_kwargs.get("deps") or [], doc_test_deps, doc_test_extra_deps),
     )
     for suffix, features, excluded_dep_prefixes in _ISOLATED_FEATURE_VARIANTS.get((native.package_name(), "lib"), ()):
         variant = _with_isolated_feature_variant(unit_test_kwargs, features, excluded_dep_prefixes)
@@ -631,10 +518,10 @@ def _space_rust_doc_tests(unit_test_kwargs, doc_test_flags, variant_doc_test_vis
             crate = ":lib_" + suffix,
             crate_features = list(features),
             proc_macro_deps = variant.get("proc_macro_deps") or [],
-            deps = _doc_test_deps(variant.get("deps") or []),
+            deps = _doc_test_deps(variant.get("deps") or [], doc_test_deps, doc_test_extra_deps),
         )
 
-def space_rust_library(name, context_crate_features = None, context_excluded_dep_prefixes = None, optional_variant = None, **kwargs):
+def space_rust_library(name, context_crate_features = None, context_excluded_dep_prefixes = None, optional_variant = None, strip_test_support = False, **kwargs):
     """Declares a Rust library target with workspace lint, isolated-feature, and Kind test-hook variants.
 
     Args:
@@ -645,11 +532,14 @@ def space_rust_library(name, context_crate_features = None, context_excluded_dep
         available to the isolated feature and test variants.
       optional_variant: Suffix, extra features, dependency labels and visibility for an
         opt-in sibling. Gazelle keeps the full dependency and alias lists.
+      strip_test_support: Leave the `test-support` feature, which Gazelle
+        lists for the package's tests, out of `:lib`. `:lib_test_hooks` and
+        the isolated-feature variants keep the listed features.
       **kwargs: Additional attributes forwarded to `rust_library`.
     """
     _register_crate_sources()
     linted = _with_lint_config(kwargs)
-    lib_kwargs = _without_test_support_feature(linted) if (name == "lib" and native.package_name() in _TEST_SUPPORT_STRIPPED_PACKAGES) else linted
+    lib_kwargs = _without_test_support_feature(linted) if strip_test_support else linted
     if optional_variant:
         suffix, extra_features, extra_deps, visibility = optional_variant
         features = lib_kwargs.get("crate_features", [])
@@ -694,14 +584,7 @@ kind_test_hooks_filegroup, _test_hooks_filegroup_internal = (
         .build()
 )
 
-# Integration tests that launch their package's binary and need it built with
-# `test-hooks`, which Cargo's `required-features` gives them.
-_TEST_HOOKS_BINARY_TESTS = {
-    ("crates/l50_app/node/ctl/svc", "integration_handoff"): "space-nodectl-svc",
-}
-
-def _with_test_hooks_binary(name, kwargs):
-    binary = _TEST_HOOKS_BINARY_TESTS.get((native.package_name(), name))
+def _with_test_hooks_binary(binary, kwargs):
     if not binary:
         return kwargs
     plain = ":" + binary
@@ -840,6 +723,9 @@ def _nonroot_test(name, binary, kwargs, companion, services = None, data = None,
         "data": inputs + list(data or []),
         "env": _prefix_manifest_dir(_unprivileged_env(env or kwargs.get("env"))),
         "exec_properties": props,
+        # Set per package with nonroot_flaky: the companion skips the
+        # privileged cases, so a rerun for the root half may not apply here.
+        "flaky": companion.flaky,
         "tags": ["unprivileged-rust"],
         "timeout": kwargs.get("timeout") or _DEFAULT_TEST_TIMEOUT,
         "visibility": kwargs.get("visibility"),
@@ -1144,7 +1030,7 @@ def space_rust_path_test(name, test, path_tools, args, env = None, **kwargs):
         **kwargs
     )
 
-def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = False, nonroot_path_tools = (), doc_test_flags = [], variant_doc_test_visibility = {}, privileged_filters = (), path_tools = (), **kwargs):
+def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = False, nonroot_path_tools = (), nonroot_flaky = False, doc_test_flags = [], variant_doc_test_visibility = {}, doc_test_deps = None, doc_test_extra_deps = None, test_hooks_binary = None, privileged_filters = (), path_tools = (), **kwargs):
     """Declares a Rust test target, wrapping service-backed and Firecracker RBE tests.
 
     Args:
@@ -1154,10 +1040,20 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
       nonroot_install_root: Prepare an empty root-owned /space in disposable
         OCI isolation, then drop privileges before running the companion.
       nonroot_path_tools: Tool labels to add to the companion's PATH in order.
+      nonroot_flaky: Rerun the unprivileged companion once in CI. Set it only
+        when a case that fails intermittently runs in the companion; `flaky`
+        covers the root half and is not inherited.
       doc_test_flags: Extra rustdoc flags for the package doctest generated
         by unit_test.
       variant_doc_test_visibility: Map from isolated feature variant suffix
         to a visibility list for its otherwise private doctest.
+      doc_test_deps: Replaces the deps of the doctests generated by
+        unit_test, for a unit_test whose deps hold a `select()`.
+      doc_test_extra_deps: Cargo dev-dependencies only a documentation
+        example uses, added to the doctests generated by unit_test.
+      test_hooks_binary: Name of this package's binary that the test launches
+        and that must be built with `test-hooks` (Cargo's
+        `required-features`); its label in `data` is replaced by that build.
       privileged_filters: Libtest substrings reserved for a separate privileged
         wrapper and restored by the local privileged runner.
       path_tools: Executable labels whose runfile directories are prepended
@@ -1169,9 +1065,11 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
     """
     _register_crate_sources()
     if name == "unit_test":
-        _space_rust_doc_tests(kwargs, doc_test_flags, variant_doc_test_visibility)
-    kwargs = _with_test_hooks_binary(name, kwargs)
-    kwargs = _with_flaky(name, _with_test_timeout(name, _with_test_data(name, _with_test_hooks_deps(_with_lint_config(kwargs)))))
+        _space_rust_doc_tests(kwargs, doc_test_flags, variant_doc_test_visibility, doc_test_deps, doc_test_extra_deps)
+    elif doc_test_deps != None or doc_test_extra_deps:
+        fail("doc_test_deps and doc_test_extra_deps apply only to unit_test")
+    kwargs = _with_test_hooks_binary(test_hooks_binary, kwargs)
+    kwargs = _with_test_timeout(_with_test_hooks_deps(_with_lint_config(kwargs)))
     tags = list(kwargs.get("tags") or [])
     needs_pg = "service-postgres" in tags
     needs_redis = "service-redis" in tags
@@ -1212,6 +1110,7 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
         return
     companion = struct(
         firecracker = nonroot_firecracker,
+        flaky = nonroot_flaky,
         install_root = nonroot_install_root,
         path_tools = nonroot_path_tools,
     )

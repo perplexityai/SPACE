@@ -6,7 +6,7 @@ load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "pkg_mkdirs"
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_python//python:defs.bzl", "py_binary")
 load("@rules_python//python:py_test.bzl", _py_test = "py_test")
-load("//bazel:main_ci_artifacts.bzl", "MAIN_CI_BUNDLE_IMAGES")
+load("//bazel:main_ci_artifacts.bzl", "MAIN_CI_BUNDLE_IMAGES", "verify_main_ci_artifacts")
 load("//bazel:oci.bzl", "guest_update_catalog_dir", "oci_py_binary", "space_oci_image_test")
 load(":venv_python_launcher.bzl", "venv_python_launcher")
 
@@ -708,7 +708,7 @@ filegroup(
 
 # `bazel run //docker:push_<feature> -- --repository <registry>/space/<feature>
 # --tag <commit>` pushes the feature's image by digest, then tags it. The
-# publish job in bazel-main-artifacts-ci.yml runs one per feature on main.
+# publish job in main-ci.yml runs one per feature on main.
 [
     oci_push(
         name = "push_" + feature,
@@ -716,6 +716,12 @@ filegroup(
     )
     for feature, image in MAIN_CI_BUNDLE_IMAGES.items()
 ]
+
+verify_main_ci_artifacts(
+    name = "verify_main_ci_artifacts",
+    images = MAIN_CI_BUNDLE_IMAGES,
+    prefix = "push_",
+)
 
 [
     (
@@ -838,23 +844,6 @@ oci_image(
         ":kind_rust_artifacts_etc_layer",
     ],
     visibility = ["//visibility:public"],
-)
-
-oci_load(
-    name = "kind_rust_artifacts_load",
-    image = ":kind_rust_artifacts_image",
-    repo_tags = ["space-rust-build-kind:local"],
-    tags = ["manual"],
-    target_compatible_with = ["@platforms//os:linux"],
-)
-
-filegroup(
-    name = "kind_rust_artifacts_tarball",
-    srcs = [":kind_rust_artifacts_load"],
-    output_group = "tarball",
-    tags = ["manual"],
-    target_compatible_with = ["@platforms//os:linux"],
-    visibility = ["//visibility:private"],
 )
 
 # ---------------------------------------------------------------------------

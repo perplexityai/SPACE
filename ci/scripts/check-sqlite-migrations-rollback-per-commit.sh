@@ -6,7 +6,8 @@
 # a change against the release before it: across a batch, a table one PR
 # creates and the next drops with a marker shows no drop, and that marker
 # then fails as stale. So each landed commit is checked against its first
-# parent, with that commit's copy of the guard, in its own detached worktree.
+# parent in its own detached worktree. Use the current guard so earlier
+# commits in a batch also honor the pinned base without fetching.
 # A commit from before the guard existed is skipped.
 set -euo pipefail
 
@@ -55,7 +56,7 @@ for commit in "${commits[@]}"; do
     fi
     worktree="${worktree_root}/${commit}"
     git worktree add --quiet --detach "${worktree}" "${commit}"
-    if ! MIGRATION_SQLITE_ROLLBACK_BASE_REF="${parent}" bash "${worktree}/${guard}"; then
+    if ! SPACE_MIGRATION_GUARD_BASE="${parent}" bash "${guard}" "${worktree}"; then
         failed+=("${commit}")
     fi
     git worktree remove --force "${worktree}"

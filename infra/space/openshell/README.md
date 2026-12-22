@@ -36,7 +36,7 @@ the kubelet restarts it in place and it reclaims its socket.
 
 | Image | Source | Pin |
 | --- | --- | --- |
-| `space-openshell-driver` | `docker/Dockerfile.openshell-driver`; `artifact-ci.yml` builds it as the `openshell-driver` feature and publishes `space/openshell-driver:<commit sha>` from `main` | the SPACE commit |
+| `space-openshell-driver` | `//docker:openshell_driver_image`; `main-ci.yml` publishes `space/openshell-driver:<commit sha>` from `main` | the SPACE commit |
 | `quay.io/ai-openshell/gateway` | upstream release | `gateway.image.tag` and `gateway.image.digest` |
 
 ### Gateway pin

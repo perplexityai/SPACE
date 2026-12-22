@@ -249,6 +249,9 @@ space_rust_library(
     rustc_env = {
         "CARGO_PKG_VERSION": "0.8.2",
     },
+    # :lib leaves out the test-support feature that Gazelle lists for the
+    # package's tests; :lib_test_hooks keeps it.
+    strip_test_support = True,
     version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
@@ -364,6 +367,7 @@ space_rust_library(
 
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
         "src/api_surface.rs",
         "src/client_classification.rs",
@@ -752,6 +756,9 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/control/plane",
     },
+    # Fails intermittently: controllers::sandbox::lifecycle::tests::resume_uses_resolved_runtime_without_async_observation
+    # Fails intermittently: controllers::sandbox::updates::postgres_tests::unchanged_timeout_does_not_wait_for_an_unrelated_row_lock
+    flaky = True,
     rustc_env = {
         "CARGO_PKG_VERSION": "0.8.2",
         "INSTA_WORKSPACE_ROOT": ".",

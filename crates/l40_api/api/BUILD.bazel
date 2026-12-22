@@ -183,6 +183,9 @@ space_rust_library(
     rustc_env = {
         "CARGO_PKG_VERSION": "0.8.2",
     },
+    # :lib leaves out the test-support feature that Gazelle lists for the
+    # package's tests; :lib_test_hooks keeps it.
+    strip_test_support = True,
     version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
@@ -837,13 +840,4 @@ space_rust_binary(
     version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [":lib"],
-)
-
-# Source-only Kind firewall PR gate; do not pull in service dependencies.
-filegroup(
-    name = "kind_firewall_inputs",
-    srcs = glob([
-        "**/*firewall*.rs",
-        "**/*firewall*/**/*.rs",
-    ]),
 )

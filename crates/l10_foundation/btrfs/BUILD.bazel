@@ -35,6 +35,7 @@ space_rust_library(
 
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
         "src/fd.rs",
         "src/fd/send_signals.rs",

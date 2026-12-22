@@ -24,7 +24,7 @@ assert_base() {
     local expected="$3"
     local actual
 
-    actual="$(cd "${fixture}" && bash "${resolver}" "${candidate}" 2>"${tmp_dir}/${name}.stderr")"
+    actual="$(cd "${fixture}" && bash "${resolver}" "${4:-push}" "${candidate}" 2>"${tmp_dir}/${name}.stderr")"
     if [[ "${actual}" != "${expected}" ]]; then
         echo "${name}: expected ${expected}, got ${actual}" >&2
         cat "${tmp_dir}/${name}.stderr" >&2
@@ -36,7 +36,7 @@ assert_rejected() {
     local name="$1"
     local candidate="$2"
 
-    if (cd "${fixture}" && bash "${resolver}" "${candidate}" >"${tmp_dir}/${name}.stdout" 2>"${tmp_dir}/${name}.stderr"); then
+    if (cd "${fixture}" && bash "${resolver}" "${3:-push}" "${candidate}" >"${tmp_dir}/${name}.stdout" 2>"${tmp_dir}/${name}.stderr"); then
         echo "${name}: expected migration base resolution to fail" >&2
         cat "${tmp_dir}/${name}.stdout" >&2
         cat "${tmp_dir}/${name}.stderr" >&2
@@ -44,10 +44,10 @@ assert_rejected() {
     fi
 }
 
-assert_base root-empty "" HEAD
-assert_base root-all-zero 0000000000000000000000000000000000000000 HEAD
-assert_base root-missing 1111111111111111111111111111111111111111 HEAD
-assert_base root-unrelated "${unrelated_base}" HEAD
+assert_base root-empty "" "${root}"
+assert_base root-all-zero 0000000000000000000000000000000000000000 "${root}"
+assert_base root-missing 1111111111111111111111111111111111111111 "${root}"
+assert_base root-unrelated "${unrelated_base}" "${root}"
 
 git -C "${fixture}" commit -q --allow-empty -m head
 head="$(git -C "${fixture}" rev-parse HEAD)"
@@ -64,4 +64,21 @@ if [[ "$(git -C "${fixture}" rev-parse HEAD)" != "${head}" ]]; then
     exit 1
 fi
 
+assert_rejected not-merge "${head}" pull_request
+assert_rejected missing-group "" merge_group
+assert_base group "${root}" "${root}" merge_group
+git -C "${fixture}" update-ref refs/remotes/origin/main "${root}"
+git -C "${fixture}" branch origin/main HEAD
+assert_base shadow "" "${root}" local
+git -C "${fixture}" switch -q -c feature "${root}"
+git -C "${fixture}" commit --allow-empty -q -m feature
+feature="$(git -C "${fixture}" rev-parse HEAD)"
+git -C "${fixture}" switch -q main
+git -C "${fixture}" merge -q --no-ff -m synthetic "${feature}"
+assert_base synthetic "${feature}" "${head}" pull_request
+assert_rejected wrong-parent "${root}" pull_request
+
+git -C "${fixture}" rev-parse HEAD >"${fixture}/.git/shallow"
+assert_rejected shallow ""
+assert_rejected shallow-pr "${feature}" pull_request
 echo "Migration base resolution scenarios passed."

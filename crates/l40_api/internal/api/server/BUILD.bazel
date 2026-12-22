@@ -215,17 +215,9 @@ space_rust_library(
     ],
 )
 
-# Source-only Kind firewall PR gate; do not pull in service dependencies.
-filegroup(
-    name = "kind_firewall_inputs",
-    srcs = glob([
-        "**/*firewall*.rs",
-        "**/*firewall*/**/*.rs",
-    ]),
-)
-
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
         "src/adapter.rs",
         "src/auto_lifecycle_delete_completions.rs",

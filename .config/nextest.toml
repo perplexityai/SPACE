@@ -3,7 +3,7 @@ experimental = ["setup-scripts"]
 # Each test's time, for local runs. nextest writes it under its store, in the
 # workspace's target/ whatever CARGO_TARGET_DIR says:
 # target/nextest/default/junit.xml. CI holds Rust tests to per-target Bazel
-# timeouts instead (bazel/rust.bzl).
+# timeouts instead (bazel/rust.bzl and `timeout` in BUILD files).
 [store]
 dir = "target/nextest"
 

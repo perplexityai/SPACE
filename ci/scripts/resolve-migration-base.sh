@@ -1,49 +1,45 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-candidate="${1:-}"
-pull_request_head="${2:-}"
+# Resolve the event against the checked-out history, never a moving remote.
+# A PR's synthetic merge can use a newer base than the event's base SHA.
+event="${1:?expected local, pull_request, merge_group or push}"
+candidate="${2:-}"
+head="$(git rev-parse --verify HEAD)"
+case "${event}" in
+    pull_request)
+        read -r base_parent head_parent extra_parents < <(git show -s --format=%P HEAD)
+        if [[ -z "${candidate}" || -z "${base_parent}" || -z "${head_parent}" || -n "${extra_parents}" ]] \
+            || [[ "${head_parent}" != "${candidate}" ]]; then
+            echo "Expected the synthetic merge of the supplied PR head." >&2
+            exit 1
+        fi
+        candidate="${base_parent}"
+        ;;
+    merge_group) ;;
+    push)
+        # A shallow boundary is not a root. Check the commit's actual headers.
+        headers="$(git cat-file commit HEAD | sed '/^$/,$d')"
+        if ! grep -q '^parent ' <<<"${headers}"; then
+            printf '%s\n' "${head}"
+            exit 0
+        fi
+        ;;
+    local)
+        candidate="${candidate:-refs/remotes/origin/main}"
+        if [[ "${candidate}" == origin/* ]]; then
+            candidate="refs/remotes/${candidate}"
+        fi
+        ;;
+    *) echo "Unexpected comparison event: ${event}" >&2; exit 1 ;;
+esac
 
-# Pull CI tests GitHub's synthetic merge, whose base can be newer than the
-# event's pull_request.base.sha. Comparing that merge with the stale event SHA
-# counts already-landed base migrations as PR changes. Use the checked-out
-# merge's base only after proving its second parent is this PR's exact head.
-# Push and merge-group callers omit the head and keep their supplied baseline.
-if [[ -n "${pull_request_head}" ]]; then
-    read -r base_parent head_parent extra_parents < <(git show -s --format=%P HEAD)
-    if ! resolved_head="$(git rev-parse --verify "${pull_request_head}^{commit}" 2>/dev/null)" \
-        || [[ -z "${base_parent}" || -z "${head_parent}" || -n "${extra_parents}" ]] \
-        || [[ "${head_parent}" != "${resolved_head}" ]]; then
-        echo "Pull-request migration checks require the synthetic merge of the expected PR head." >&2
-        exit 1
-    fi
-    candidate="${base_parent}"
-fi
-
-# A repository's first retained commit can arrive with an all-zero predecessor
-# or one from discarded history. Only a root commit is allowed to use itself as
-# the approved baseline; later commits must retain the guards' fail-closed
-# behavior when their predecessor is unavailable.
-if ! git rev-parse --verify HEAD^ >/dev/null 2>&1; then
-    echo "Initial root commit has no migration base; using HEAD as the baseline." >&2
-    printf '%s\n' HEAD
-    exit 0
-fi
-
-if [[ -z "${candidate}" ]]; then
-    echo "Migration base is required for a non-root commit." >&2
+if [[ -z "${candidate}" ]] || ! base="$(git rev-parse --verify --end-of-options "${candidate}^{commit}")"; then
+    echo "Comparison base '${candidate}' is unavailable; provide complete history." >&2
     exit 1
 fi
-
-if ! resolved_candidate="$(git rev-parse --verify "${candidate}^{commit}" 2>/dev/null)"; then
-    echo "Migration base ${candidate} does not resolve to a commit." >&2
+if [[ "${event}" != local ]] && { [[ "${base}" == "${head}" ]] || ! git merge-base --is-ancestor "${base}" HEAD; }; then
+    echo "Comparison base must be a proper ancestor of HEAD." >&2
     exit 1
 fi
-
-head="$(git rev-parse HEAD)"
-if [[ "${resolved_candidate}" == "${head}" ]] || ! git merge-base --is-ancestor "${resolved_candidate}" HEAD; then
-    echo "Migration base ${candidate} must be a proper ancestor of HEAD." >&2
-    exit 1
-fi
-
-printf '%s\n' "${resolved_candidate}"
+printf '%s\n' "${base}"

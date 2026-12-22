@@ -4,7 +4,7 @@ load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 # gazelle:prefix github.com/perplexityai/SPACE/shim
 # gazelle:proto disable_global
 # Disambiguate checked-in go_library targets from //shim/proto:*_go_proto
-# drift-check targets while legacy CI still requires checked-in .pb.go files.
+# drift-check targets for the checked-in .pb.go files.
 # gazelle:resolve go github.com/perplexityai/SPACE/shim/proto/execution/v1 //shim/proto/execution/v1:execution
 # gazelle:resolve go github.com/perplexityai/SPACE/shim/proto/net/gateway/v1 //shim/proto/net/gateway/v1:gateway
 # gazelle:resolve go github.com/perplexityai/SPACE/shim/proto/net/policy/v1 //shim/proto/net/policy/v1:policy
@@ -134,8 +134,7 @@ go_binary(
     visibility = ["//visibility:public"],
 )
 
-# Deployable static Linux/amd64 containerd shim binary matching
-# `.github/workflows/artifact-ci.yml`.
+# Deployable static Linux/amd64 containerd shim binary for Main CI.
 go_binary(
     name = "containerd-shim-space-v2",
     embed = [":shim_lib"],

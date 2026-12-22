@@ -22,9 +22,9 @@ base_copy() {
 }
 
 case "${SPACE_ARCHCHECK_EVENT:-}" in
-  pull_request) base_cmd=(bash ci/scripts/resolve-migration-base.sh "" "${PULL_REQUEST_HEAD}") ;;
-  merge_group) base_cmd=(bash ci/scripts/resolve-migration-base.sh "${MERGE_GROUP_BASE}" "") ;;
-  "") base_cmd=(git merge-base HEAD origin/main) ;;
+  pull_request) base_cmd=(bash ci/scripts/resolve-migration-base.sh pull_request "${PULL_REQUEST_HEAD}") ;;
+  merge_group) base_cmd=(bash ci/scripts/resolve-migration-base.sh merge_group "${MERGE_GROUP_BASE}") ;;
+  "") base_cmd=(git merge-base HEAD refs/remotes/origin/main) ;;
   *) echo "Unsupported archcheck event: ${SPACE_ARCHCHECK_EVENT}" >&2; exit 1 ;;
 esac
 

@@ -54,10 +54,7 @@ jobs:
           reused="$(python3 -I ci/scripts/pull-ci-reuse.py lookup "${BASE_SHA}" "${HEAD_SHA}")"
           printf 'reused=%s\n' "${reused}" >>"${GITHUB_OUTPUT}"
 
-  # Artifact images build on main only. Any crate change recompiles every
-  # image's crates from scratch, which made them the queue's slowest job, and
-  # nothing consumes the images before main. A branch that changes packaging
-  # can run Artifact CI by hand.
+  # bazel-main-artifacts-ci.yml handles merge_group independently.
   bazel_rust_static:
     needs: reuse
     # A failed lookup runs the checks.

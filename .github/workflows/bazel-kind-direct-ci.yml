@@ -32,9 +32,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # One job per kind_direct_smoke_shard_<n>_test; the count is
+        # KIND_DIRECT_SHARD_COUNT in bazel/systemtest/kind_matrix.bzl, and
+        # //bazel/systemtest:kind_matrix_workflows_test keeps them equal.
         shard: [1, 2, 3, 4, 5]
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
+      # Match the retired Direct producer: without hooks the typed smoke
+      # skips scenarios that require them. The matrix has a separate
+      # on-demand no-hook release smoke on Kubernetes.
       KIND_BAZEL_CONFIG: kind-test-hooks
       BB_READ_ONLY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '0' || '1' }}
       BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
@@ -125,17 +131,8 @@ jobs:
         env:
           SPACE_REPO_ROOT: ${{ github.workspace }}
           SPACE_KIND_SKIP_TEARDOWN: "1"
-          SPACE_SMOKE_SHARD: "${{ matrix.shard }}/5"
-          SPACE_KIND_CLUSTER: space-local
-          SPACE_KIND_SUBSTRATE: direct
-          # Match the retired Direct producer: without hooks the typed smoke
-          # skips scenarios that require them. The matrix has a separate
-          # on-demand no-hook release smoke on Kubernetes.
-          SPACE_KIND_RUST_BUILD: test-hooks
-          SPACE_KIND_STORAGE_CREDENTIALS: static
-          SPACE_KIND_TELEMETRY_MODE: off
-          SPACE_CI_IMAGE_MIRROR: ghcr
-          SPACE_SDK_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
+          # Only the target's env_inherit names reach the test; fixture
+          # settings live on the kind_cluster target in bazel/systemtest.
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles bazel-kind-diagnostics
@@ -149,7 +146,7 @@ jobs:
               --remote_download_outputs=toplevel \
               --test_output=streamed \
               --profile=bazel-profiles/kind-direct.profile.gz \
-              //bazel/systemtest:kind_direct_smoke_test || test_rc=$?
+              "//bazel/systemtest:kind_direct_smoke_shard_${{ matrix.shard }}_test" || test_rc=$?
 
           prep_rc=0
           bash ci/scripts/background-step.sh wait kind-precreate || prep_rc=$?
@@ -194,5 +191,5 @@ jobs:
           if-no-files-found: ignore
           path: |
             bazel-profiles/*.profile.gz
-            bazel-testlogs/bazel/systemtest/kind_direct_smoke_test/
+            bazel-testlogs/bazel/systemtest/kind_direct_smoke_shard_${{ matrix.shard }}_test/
             bazel-kind-diagnostics/

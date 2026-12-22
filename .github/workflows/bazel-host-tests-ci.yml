@@ -2,6 +2,19 @@ name: Bazel Host Tests CI
 
 on:
   workflow_call:
+    inputs:
+      skip_btrfs:
+        type: boolean
+        default: false
+      skip_ext4:
+        type: boolean
+        default: false
+      skip_host_tools:
+        type: boolean
+        default: false
+      skip_fuzz:
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
@@ -19,39 +32,14 @@ env:
   BB_READ_ONLY: "1"
 
 jobs:
-  diff-gate:
-    name: Bazel diff gate
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    outputs:
-      run_btrfs: ${{ fromJSON(steps.gate.outputs.groups_json).run_btrfs }}
-      run_ext4: ${{ fromJSON(steps.gate.outputs.groups_json).run_ext4 }}
-      run_publish: ${{ fromJSON(steps.gate.outputs.groups_json).run_publish }}
-      run_fuzz: ${{ fromJSON(steps.gate.outputs.groups_json).run_fuzz }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
-          persist-credentials: false
-      - id: gate
-        uses: ./.github/actions/bazel-diff-gate
-        with:
-          mode: gate
-          groups: |
-            run_btrfs=//bazel:privileged_btrfs_rust_tests,//bazel:run_privileged_test,//ci/scripts:with-nocow-test-filesystem.sh,//scripts:lib/space-smoke-prereqs.sh
-            run_ext4=//templates/firecracker/seed/tests:test_ext4_population,//bazel:run_privileged_test
-            run_publish=//ci/scripts:test_guest_kernel_publish
-            run_fuzz=//fuzz:slot_dhcp_fuzz_test
-
   privileged-btrfs-rust:
     name: Bazel privileged btrfs Rust tests
-    needs: [diff-gate]
     if: >-
       !cancelled() &&
-      (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_btrfs != 'false' ||
-       needs.diff-gate.outputs.run_ext4 != 'false' || needs.diff-gate.outputs.run_publish != 'false' ||
+      (!inputs.skip_btrfs ||
+       !inputs.skip_ext4 || !inputs.skip_host_tools ||
        ((github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') &&
-        needs.diff-gate.outputs.run_fuzz != 'false'))
+        !inputs.skip_fuzz))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # Non-btrfs privileged tests run on BuildBuddy Firecracker RBE in
@@ -64,7 +52,7 @@ jobs:
         with:
           repo-cache: "false"
       - name: Install privileged btrfs test host dependencies
-        if: needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_btrfs != 'false'
+        if: ${{ !inputs.skip_btrfs }}
         shell: bash
         run: |
           set -euo pipefail
@@ -83,7 +71,7 @@ jobs:
             echo "SPACE_RUNNER_FINGERPRINT=${runner_fp}" >> "${GITHUB_ENV}"
           fi
       - name: Run privileged btrfs Rust tests
-        if: needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_btrfs != 'false'
+        if: ${{ !inputs.skip_btrfs }}
         shell: bash
         env:
           SPACE_CI_REQUIRE_TEST_PRIVILEGE: "1"
@@ -118,7 +106,7 @@ jobs:
                 --test_output=errors \
                 //bazel:privileged_btrfs_rust_tests
       - name: Test seed ext4 population
-        if: needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_ext4 != 'false'
+        if: ${{ !inputs.skip_ext4 }}
         shell: bash
         run: |
           set -euo pipefail
@@ -133,28 +121,37 @@ jobs:
             --output_groups=-clippy_checks,-rustfmt_checks \
             --test_tag_filters=privileged-ext4 --run_under=//bazel:run_privileged_test \
             --test_output=errors //templates/firecracker/seed/tests:test_ext4_population
-      # The guest kernel publisher's test checks the AWS CLI and curl it signs
-      # uploads with, so it runs here on the host, with the runner's own
-      # tools, rather than on RBE (it is tagged external, local and
-      # no-remote).
-      - name: Test the guest kernel publisher
-        if: needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_publish != 'false'
+      # Tests that need the runner's own tools run here on the host rather
+      # than on RBE: the guest kernel publisher's test checks the AWS CLI and
+      # curl it signs uploads with (tagged external, local and no-remote), and
+      # the functional_test shell tests in //scripts/tests need the runner's
+      # gpg and squashfs-tools (see _FUNCTIONAL_SH_TESTS there).
+      - name: Run host functional tests
+        if: ${{ !inputs.skip_host_tools }}
         shell: bash
         run: |
           set -euo pipefail
+          if ! command -v mksquashfs >/dev/null || ! command -v unsquashfs >/dev/null \
+            || ! command -v gpg >/dev/null || ! command -v gpgv >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends squashfs-tools gnupg gpgv
+          fi
           mkdir -p bazel-profiles
           # Weakened Safeguards Are Justified: bazel-rust-static-ci.yml enforces Clippy and rustfmt.
-          bazel test --config=ci --profile=bazel-profiles/guest-kernel-publish.profile.gz \
+          # The external filter selects the publisher test and the
+          # functional_test targets, which are all tagged external.
+          bazel test --config=ci --profile=bazel-profiles/host-functional.profile.gz \
             --output_groups=-clippy_checks,-rustfmt_checks \
-            --test_tag_filters=external --test_output=all \
-            //ci/scripts:test_guest_kernel_publish
+            --test_tag_filters=external --test_output=errors \
+            //ci/scripts:test_guest_kernel_publish \
+            //scripts/tests:test_seed_download_verification
       - name: Run DHCP parser fuzz test
         id: dhcp-fuzz
         # The diff gate intentionally fails open on non-PR events. Do not
         # install the nightly toolchain on every main push or queue run.
         if: >-
           (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') &&
-          (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_fuzz != 'false')
+          !inputs.skip_fuzz
         shell: bash
         run: |
           set -euo pipefail

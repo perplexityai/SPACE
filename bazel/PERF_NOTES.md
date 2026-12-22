@@ -166,13 +166,13 @@ Evaluated on SPACE `main` (`ae8fd88`) on a 4 vCPU / 7.8 GiB RAM Linux runner
    `MODULE.bazel.lock`) and saves `base_pg.json` to `actions/cache` under
    `bazel-diff-v83-${{ github.sha }}`.
 2. **Pre-flight `diff-gate` job (`ubuntu-24.04`, ~15–30 s when the head
-   hashes derive without Bazel).** Each of the 4
-   PR-triggered `no-remote-exec` workflows invokes
+   hashes derive without Bazel).** Pull CI invokes
    [`.github/actions/bazel-diff-gate/action.yml`](../.github/actions/bazel-diff-gate/action.yml)
-   before provisioning heavy 16-core or host-privileged runners:
-   - [Pull CI](../.github/workflows/pull-ci.yml): one gate with separate groups for
-     `//bazel/systemtest:kind_direct_smoke_test`, `kind_smoke_shard_*_test`
-     and source-only `//*:kind_firewall_inputs`. The `kind-smoke` label forces smoke
+   once, with separate decisions for each group. It selects whole lanes or
+   passes skip flags to reusable workflows before provisioning heavy runners:
+   - [Pull CI](../.github/workflows/pull-ci.yml): separate Kind groups for
+     `//bazel/systemtest:kind_direct_smoke_shard_*_test`, `kind_smoke_shard_*_test`
+     and `kind_firewall_rules_*_test`. The `kind-smoke` label forces smoke
      and lifts draft deferral for affected lanes.
    - [`.github/workflows/bazel-guest-kernel-ci.yml`](../.github/workflows/bazel-guest-kernel-ci.yml):
      `//bazel/guest_kernel:guest_kernel_smoke_x86_64_test`,
@@ -181,11 +181,13 @@ Evaluated on SPACE `main` (`ae8fd88`) on a 4 vCPU / 7.8 GiB RAM Linux runner
      `//ci/scripts:test_guest_kernel_ci`
    - [`.github/workflows/bazel-host-tests-ci.yml`](../.github/workflows/bazel-host-tests-ci.yml):
      `//bazel:privileged_btrfs_rust_tests` + `//bazel:run_privileged_test` +
-     `//ci/scripts:with-nocow-test-filesystem.sh` (`run_btrfs`)
+     `//ci/scripts:with-nocow-test-filesystem.sh` + `//scripts:lib/space-smoke-prereqs.sh`
+     (`run_btrfs`), plus separate ext4, host tool and fuzz groups
    - [`.github/workflows/bazel-gateway-traffic-ci.yml`](../.github/workflows/bazel-gateway-traffic-ci.yml):
      `//bazel:gateway_traffic_bins` + `//bazel:gateway_traffic_test` +
-     `//bazel/gateway:*_test` +
-     `//ci/scripts:ensure-uv.sh`
+     `//bazel/gateway:*_test`
+   - [Main artifacts](../.github/workflows/bazel-main-artifacts-ci.yml):
+     separate bundle verification and image execution probe groups.
 3. **Why RBE-cached lanes are intentionally NOT gated.** Standard Bazel lanes
    (`bazel-ci.yml` `bazel test --config=ci //...` and `lint`) already rely on
    BuildBuddy RBE action and test caching (~98–99% cache hit rate on warm PRs)
@@ -221,7 +223,7 @@ skip a required test:
   defines. An edit that leaves the resolved repositories unchanged (a comment
   in `Cargo.lock`) impacts only the targets that name the file.
 - **Scripts a workflow runs around `bazel test` are named in its groups.**
-  `bazel-host-tests-ci.yml` lists `//ci/scripts:with-nocow-test-filesystem.sh`
+  `pull-ci.yml` lists `//ci/scripts:with-nocow-test-filesystem.sh`
   and `//ci/scripts:ensure-uv.sh` next to the tests they wrap.
 - **Cache-miss worktree fallback.** If `bazel-diff-v83-${BASE_SHA}` is not yet
   cached, the gate computes `BASE_SHA` hashes in a temporary detached git
