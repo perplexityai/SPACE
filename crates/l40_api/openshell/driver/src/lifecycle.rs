@@ -286,6 +286,8 @@ enum Held {
 pub struct SandboxLifecycle {
     api: Arc<dyn SpaceApi>,
     timing: LifecycleTiming,
+    /// The SPACE network policy every create sends.
+    network_policy: NetworkPolicyV1,
     pairings: Mutex<Pairings>,
     /// Whether SPACE has been listed since this process started. Until then a
     /// missing pairing says nothing.
@@ -298,9 +300,17 @@ impl SandboxLifecycle {
         Self {
             api,
             timing,
+            network_policy: NetworkPolicyV1::deny_all(),
             pairings: Mutex::new(Pairings::default()),
             reconciled: AtomicBool::new(false),
         }
+    }
+
+    /// Creates sandboxes with `network_policy` instead of deny-all.
+    #[must_use]
+    pub fn with_network_policy(mut self, network_policy: NetworkPolicyV1) -> Self {
+        self.network_policy = network_policy;
+        self
     }
 
     /// Lists every sandbox this driver created, and rebuilds the cached
@@ -437,7 +447,7 @@ impl SandboxLifecycle {
         }
 
         let key = create_key(&binding.sandbox_id);
-        let request = space_request(&binding);
+        let request = space_request(&binding, &self.network_policy);
         let first = {
             let mut pairs = self.pairings();
             if pairs
@@ -625,10 +635,10 @@ impl SandboxLifecycle {
                 let unresolved = self.pairings().submitting.get(sandbox_id).cloned();
                 if let Some(binding) = unresolved {
                     let accepted = wait
-                        .call(
-                            self.api
-                                .lookup_create(&create_key(sandbox_id), &space_request(&binding)),
-                        )
+                        .call(self.api.lookup_create(
+                            &create_key(sandbox_id),
+                            &space_request(&binding, &self.network_policy),
+                        ))
                         .await
                         .map_err(stopped)?;
                     if let Some(accepted) = accepted {
@@ -810,9 +820,11 @@ impl SandboxLifecycle {
 
 /// The SPACE sandbox to create for `binding`.
 ///
-/// Built from the binding alone, so repeating a create sends an identical
-/// request and SPACE answers it as a repeat.
-fn space_request(binding: &Binding) -> CreateSandboxRequest {
+/// Built from the binding and the driver's fixed network policy alone, so
+/// repeating a create sends an identical request and SPACE answers it as a
+/// repeat. A restart with a different policy makes an unfinished create's
+/// repeat an idempotency conflict.
+fn space_request(binding: &Binding, network_policy: &NetworkPolicyV1) -> CreateSandboxRequest {
     CreateSandboxRequest {
         template: binding.template.clone(),
         runtime: Some(RuntimeKind::Firecracker),
@@ -820,8 +832,9 @@ fn space_request(binding: &Binding) -> CreateSandboxRequest {
         env: Default::default(),
         metadata: binding.to_metadata(),
         resources: None,
-        // No egress until a translated OpenShell policy is applied.
-        network_policy: Some(NetworkPolicyV1::deny_all()),
+        // The operator's fixed policy (deny-all by default), never a
+        // translated OpenShell policy (PLA-8991).
+        network_policy: Some(network_policy.clone()),
         auto_lifecycle: None,
         idle_timeout: None,
         idle_action: None,
