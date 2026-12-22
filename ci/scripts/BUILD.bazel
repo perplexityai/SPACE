@@ -197,6 +197,7 @@ assert_sh_test_parity(
         ),
         tags = [
             "external",
+            "functional_test",
             "local",
             "no-remote",
         ] if src in _EXTERNAL_SH_TESTS else [],

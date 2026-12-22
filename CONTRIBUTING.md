@@ -72,6 +72,11 @@ because diff scans can miss edits inside existing multiline keys.
 
 ## Run the tests
 
+`bazel test //...` runs the tests a plain Linux host can run. It leaves out those
+that need root, KVM, Docker, host tools or remote execution; the defaults in
+`.bazelrc` list their tags. To run one, use its lane's config or pass
+`--test_tag_filters=`, because the defaults also drop targets you name.
+
 CI builds and tests through Bazel, not Cargo. `bazel test --config=ci //...`
 runs every test target except those whose tags `test:ci` in `.bazelrc` leaves
 to another lane, and each `.github/workflows/bazel-*-ci.yml` workflow shows the

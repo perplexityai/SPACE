@@ -117,8 +117,10 @@ and Bazel CI workflows in SPACE.
   and keep targets alongside their sources.
 - **Local git hooks (`lefthook.yaml`)**: Install hooks with `lefthook install`.
   `pre-commit` auto-fixes `buildifier` and `rustfmt` (`stage_fixed: true`) and
-  checks shell syntax (`bash -n`), while `pre-push` runs Gazelle drift,
-  `repo_structure_test`, and Rust/Go static checks. `Bazel lint` enforces
+  checks shell syntax (`bash -n`), while `pre-push` only checks: Gazelle and
+  Buildifier drift, `repo_structure_test`, archcheck, migration guards, and
+  Rust/Go static checks, all with Bazel's pinned toolchains. Do not call a host
+  `cargo`, `go` or `rustfmt` from a hook. `Bazel lint` enforces
   zero drift in CI (`lefthook validate` and
   `lefthook run pre-commit --all-files --command buildifier --command shell-syntax`).
 - **Infrastructure checks**: Terraform, Packer, Helm and ShellCheck static
@@ -145,7 +147,10 @@ and Bazel CI workflows in SPACE.
   `bazel/*.bzl` macros (Gazelle generates Rust, Go, Python and TypeScript
   targets). `bazel-ci.yml` runs `bazel test --config=ci //...`, so a new target
   runs in Pull and Main CI unless a tag that `test:ci` in `.bazelrc` excludes
-  routes it to its host lane. A new tag needs that lane.
+  routes it to its host lane. A new tag needs that lane. If the test cannot run
+  on a plain Linux host, also exclude the tag in the default `test` filter
+  there. The defaults apply to explicitly named targets as well, so a lane
+  without a config must pass `--test_tag_filters=`.
 - **Windows guest tests (exception)**: Bazel cross-compiles the Windows guest
   test binaries, but the `windows-guest` job in `bazel-ci.yml` runs them with
   PowerShell on a Windows runner, because there is no Windows execution
