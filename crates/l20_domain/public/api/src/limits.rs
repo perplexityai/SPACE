@@ -59,6 +59,16 @@ pub const MAX_SANDBOX_DISK_MIB: u32 = (MAX_SANDBOX_ROOTFS_BYTES / (1024 * 1024))
 /// Largest volume a native create request can ask for (512 GiB).
 pub const MAX_VOLUME_MIB: u64 = 512 * 1024;
 
+/// Maximum UTF-8 byte length of the `host_path` of a local mount source.
+pub const MAX_MOUNT_HOST_PATH_BYTES: usize = 4096;
+/// Maximum UTF-8 byte length of the `bucket` of an object store mount source.
+pub const MAX_MOUNT_BUCKET_BYTES: usize = 63;
+/// Maximum UTF-8 byte length of the `prefix` of an object store mount source.
+pub const MAX_MOUNT_PREFIX_BYTES: usize = 1024;
+/// Maximum UTF-8 byte length of the `credential_reference_id` of an object
+/// store mount source.
+pub const MAX_MOUNT_CREDENTIAL_REFERENCE_ID_BYTES: usize = 64;
+
 /// Maximum byte length of a native `Idempotency-Key` header, which the API
 /// checks with `IdempotencyKey::parse_header`.
 pub const MAX_IDEMPOTENCY_KEY_BYTES: usize =
