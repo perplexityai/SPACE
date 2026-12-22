@@ -10,7 +10,7 @@ use pplx_space_byte_size::DiskSize;
 
 use super::{Attachment, DriveBackend, DriveError, SECTOR_BYTES};
 
-mod model;
+pub(crate) mod model;
 
 /// What a backend's tests give the contract: one endpoint, reached by routes
 /// that do not go through the backend.

@@ -2,9 +2,13 @@ load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 
 space_rust_library(
     name = "lib",
-    srcs = ["src/lib.rs"],
+    srcs = [
+        "src/file.rs",
+        "src/lib.rs",
+    ],
     aliases = {
         "//crates/l10_foundation/byte/size:lib": "pplx_space_byte_size",
+        "//crates/l10_foundation/nofollow/fs:lib": "pplx_space_nofollow_fs",
     },
     crate_features = ["default"],
     crate_name = "pplx_space_drive_backend",
@@ -13,6 +17,8 @@ space_rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/byte/size:lib",
+        "//crates/l10_foundation/nofollow/fs:lib",
+        "@crates//:nix-0.31.3",
         "@crates//:thiserror-2.0.20",
     ],
 )
@@ -20,12 +26,15 @@ space_rust_library(
 space_rust_test(
     name = "unit_test",
     srcs = [
+        "src/file.rs",
+        "src/file/tests.rs",
         "src/lib.rs",
         "src/tests.rs",
         "src/tests/model.rs",
     ],
     aliases = {
         "//crates/l10_foundation/byte/size:lib": "pplx_space_byte_size",
+        "//crates/l10_foundation/nofollow/fs:lib": "pplx_space_nofollow_fs",
     },
     crate_features = ["default"],
     crate_name = "pplx_space_drive_backend",
@@ -34,6 +43,9 @@ space_rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/byte/size:lib",
+        "//crates/l10_foundation/nofollow/fs:lib",
+        "@crates//:nix-0.31.3",
+        "@crates//:tempfile-3.27.0",
         "@crates//:thiserror-2.0.20",
     ],
 )
