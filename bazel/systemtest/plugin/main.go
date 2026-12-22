@@ -1199,6 +1199,17 @@ func provisionKindCluster(
 	if err != nil {
 		return false, err
 	}
+	if cfg.TelemetryMode != "off" {
+		rf, err := runfiles.New()
+		if err != nil {
+			return false, err
+		}
+		metrics, err := absRunfile(rf, "_main/infra/space/observability/charts/metrics.tgz", "metrics chart")
+		if err != nil {
+			return false, err
+		}
+		extraEnv["SPACE_OBSERVABILITY_PACKAGED_CHARTS_DIR"] = filepath.Dir(metrics)
+	}
 	env := mergeEnv(mergeEnv(os.Environ(), extraEnv), nodeEnv)
 
 	logPath := provisionLogPath(clusterName)

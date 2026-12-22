@@ -29,6 +29,7 @@
 load("@aspect_rules_js//js:defs.bzl", "js_library")
 load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
 load("@npm//:defs.bzl", "npm_link_all_packages")
+load("//bazel/helm:helm_chart.bzl", "space_helm_packaged_chart")
 
 npm_link_all_packages(name = "node_modules")
 
@@ -425,6 +426,20 @@ copy_file(
     src = "@datadog_helm_chart//file",
     out = "infra/space/kind/charts/datadog-agent-local/charts/datadog-3.233.0.tgz",
     visibility = ["//scripts/tests:__pkg__"],
+)
+
+space_helm_packaged_chart(
+    name = "kind_datadog_agent_local_packaged",
+    srcs = glob(
+        ["infra/space/kind/charts/datadog-agent-local/**"],
+        exclude = [
+            "infra/space/kind/charts/datadog-agent-local/charts/**",
+        ],
+    ),
+    out = "datadog-agent-local.tgz",
+    chart_yaml = "infra/space/kind/charts/datadog-agent-local/Chart.yaml",
+    visibility = ["//visibility:public"],
+    deps = ["@datadog_helm_chart//file"],
 )
 
 filegroup(
