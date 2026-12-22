@@ -4,6 +4,7 @@ load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_executable_info.bzl", "PyExecutableInfo")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("@with_cfg.bzl", "with_cfg")
+load("//bazel/core:version.bzl", "WORKSPACE_VERSION")
 
 # Build image inputs with the guest feature context without changing the rest of
 # the build. rust_graph.bzl follows this filegroup to check the guest crates.
@@ -78,7 +79,7 @@ guest_update_catalog_dir = rule(
         "required_since": attr.label(allow_single_file = True, mandatory = True),
         "spaced": attr.label(allow_single_file = True, mandatory = True),
         "spaced_svc": attr.label(allow_single_file = True, mandatory = True),
-        "version": attr.string(mandatory = True),
+        "version": attr.string(default = WORKSPACE_VERSION),
         "_tool": attr.label(
             cfg = "exec",
             default = Label("//bazel:guest_update_catalog"),

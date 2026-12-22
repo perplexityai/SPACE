@@ -275,10 +275,6 @@ space_rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
-    rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.3",
-    },
-    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/btrfs:lib",
@@ -813,14 +809,12 @@ space_rust_test(
     privileged_filters = _PRIVILEGED_FILTERS,
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.3",
         "INSTA_WORKSPACE_ROOT": ".",
     },
     tags = [
         "exclusive",
         "no-remote-exec",
     ],
-    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/bearer/token:lib",
