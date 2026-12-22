@@ -824,7 +824,7 @@ fn received_stream_parent_lookup_respects_stop_and_does_not_salvage_non_stream_e
         false
     })
     .unwrap_err();
-    assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+    assert_eq!(err.raw_os_error(), Some(nix::libc::EBADF));
     assert_eq!(
         calls.get(),
         1,
