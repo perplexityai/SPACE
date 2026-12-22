@@ -815,16 +815,42 @@ impl SandboxManagerService {
             ALLOW_SANDBOX_OPERATOR_OR_TMPLMGR,
         )?;
         let req = request.get_ref();
-        let template = req.template.trim();
-        if template.is_empty() {
+        // The name is used as Template Manager stores and sends it; it is
+        // trimmed only to refuse an empty one.
+        let template = req.template.as_str();
+        if template.trim().is_empty() {
             return Err(Status::invalid_argument("template is required"));
         }
-        req.policy
+        let policy = req
+            .policy
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("policy is required"))
             .and_then(network_policy_from_proto)?;
-        crate::db::PolicyAuthority::try_from(req.authority)
+        let authority = crate::db::PolicyAuthority::try_from(req.authority)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        // The notification only triggers: the cached default is dropped and
+        // the live inheriting gateways are queued, and they read the default
+        // again through a checked read. So a reference that doesn't parse or
+        // doesn't match the notified policy holds none of that back. It is
+        // reported once the work is done, and Template Manager keeps the
+        // notification and sends it again.
+        let reference_check = (|| {
+            if !req.policy_ref.is_empty() {
+                req.policy_ref
+                    .parse::<pplx_space_net_common::EffectiveNetworkPolicyRef>()
+                    .map_err(|error| Status::invalid_argument(format!("policy_ref: {error}")))?;
+            }
+            crate::service::network_policy::check_template_default_reference(
+                template,
+                &crate::service::network_policy::EffectiveNetworkPolicy::new(
+                    policy,
+                    req.generation,
+                    authority,
+                    true,
+                ),
+                &req.policy_ref,
+            )
+        })();
         self.template_network_policies
             .template_changed(template)
             .await;
@@ -871,6 +897,7 @@ impl SandboxManagerService {
             }
         }
 
+        reference_check?;
         Ok(Response::new(TemplateNetworkPolicyUpdatedResponse {
             matched_sandboxes: sandboxes.len() as u32,
             notified_gateways: queued_gateways,

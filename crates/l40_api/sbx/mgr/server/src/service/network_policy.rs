@@ -119,6 +119,14 @@ pub(crate) fn effective_network_policy_ref(
     } else {
         sandbox.id.as_str()
     };
+    network_policy_ref(scope, owner, policy)
+}
+
+fn network_policy_ref(
+    scope: EffectiveNetworkPolicyRefScope,
+    owner: &str,
+    policy: &EffectiveNetworkPolicy,
+) -> Result<EffectiveNetworkPolicyRef, Status> {
     let policy_hash = policy.policy_hash.as_str();
     match policy.authority {
         crate::db::PolicyAuthority::Cluster => {
@@ -133,6 +141,42 @@ pub(crate) fn effective_network_policy_ref(
             "effective network policy ref construction failed: {error}"
         ))
     })
+}
+
+/// Checks `default`, which Template Manager gave as `template`'s default,
+/// against the reference it gave with it. A Template Manager that predates
+/// references gives none, as does one naming a cluster default at generation
+/// 0: a default without forward rules is then used as before, and one with
+/// them is refused.
+pub(crate) fn check_template_default_reference(
+    template: &str,
+    default: &EffectiveNetworkPolicy,
+    reference: &str,
+) -> Result<(), Status> {
+    if reference.is_empty() {
+        if default.policy.has_egress_forward_rules() {
+            return Err(Status::failed_precondition(format!(
+                "template-manager's default for {template} has forward rules and no policy reference"
+            )));
+        }
+        return Ok(());
+    }
+    let reference = reference
+        .parse::<EffectiveNetworkPolicyRef>()
+        .map_err(|error| {
+            Status::failed_precondition(format!(
+                "template-manager's policy reference for {template} doesn't parse: {error}"
+            ))
+        })?;
+    if network_policy_ref(EffectiveNetworkPolicyRefScope::Template, template, default)? != reference
+    {
+        return Err(pplx_space_sbx_mgr_client::policy_ref_mismatch_status(
+            Status::failed_precondition(format!(
+                "template-manager's default for {template} doesn't match its policy reference"
+            )),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn network_policy_override_from_set_request(
@@ -191,12 +235,10 @@ pub(crate) async fn fetch_template_default_network_policy(
     let policy = network_policy_from_proto(policy_proto)?;
     let authority = crate::db::PolicyAuthority::try_from(response.network_policy_authority)
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
-    Ok(EffectiveNetworkPolicy::new(
-        policy,
-        response.network_policy_generation,
-        authority,
-        true,
-    ))
+    let default =
+        EffectiveNetworkPolicy::new(policy, response.network_policy_generation, authority, true);
+    check_template_default_reference(template, &default, &response.network_policy_ref)?;
+    Ok(default)
 }
 
 /// Template Manager's current default for `template`, read from its
@@ -229,7 +271,7 @@ pub(crate) async fn read_template_default_network_policy(
             )));
         }
     };
-    template_network_policy_from_proto(
+    let default = template_network_policy_from_proto(
         response.network_policy.as_ref(),
         response.network_policy_generation,
         response.network_policy_authority,
@@ -238,8 +280,9 @@ pub(crate) async fn read_template_default_network_policy(
         Status::internal(format!(
             "template-manager GetTemplateNetworkPolicy({template}) returned no network policy"
         ))
-    })
-    .map(Some)
+    })?;
+    check_template_default_reference(template, &default, &response.network_policy_ref)?;
+    Ok(Some(default))
 }
 
 #[derive(Clone)]
@@ -317,11 +360,15 @@ impl TemplateNetworkPolicyCache {
             template,
             |template| async move {
                 // The read needs no build. GetTemplate, which resolves one,
-                // answers when the read can't.
+                // answers when the read can't, but not in place of a default
+                // that answered and doesn't match its reference.
                 match read_template_default_network_policy(templates.as_ref(), &template).await {
                     Ok(Some(policy)) => Ok(policy),
                     Ok(None) => {
                         fetch_template_default_network_policy(templates.as_ref(), &template).await
+                    }
+                    Err(error) if pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error) => {
+                        Err(error)
                     }
                     Err(error) => {
                         tracing::debug!(%error, template, "template policy read failed; asking GetTemplate");
