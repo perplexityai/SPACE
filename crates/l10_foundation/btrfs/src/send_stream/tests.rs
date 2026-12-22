@@ -810,6 +810,26 @@ fn received_stream_parent_lookup_respects_stop_and_does_not_salvage_non_stream_e
             "stop_at={stop_at} (total={total})"
         );
     }
+
+    // A non-stream read error (EBADF on a write-only descriptor) must return
+    // the raw OS error without starting a salvage search. Counting `stopped`
+    // calls proves only the check before the first read ran.
+    let write_only = std::fs::OpenOptions::new()
+        .write(true)
+        .open(restarted.path())
+        .unwrap();
+    let calls = std::cell::Cell::new(0usize);
+    let err = received_stream_parent_and_offset(&write_only, &|| {
+        calls.set(calls.get() + 1);
+        false
+    })
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+    assert_eq!(
+        calls.get(),
+        1,
+        "non-stream error must not enter salvage search"
+    );
 }
 
 #[test]

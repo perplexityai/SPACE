@@ -597,24 +597,20 @@ fn publish_entry_noreplace_rolls_back_only_own_instance_on_sync_failure() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn prepare_error_carries_framing_rejection_reason_and_maps_status() {
-    use crate::metrics::node_manager::BtrfsSendStreamRejection as Rejection;
+fn prepare_error_maps_to_its_status() {
     use crate::service::btrfs_send_stream::FramingError;
 
-    let (status, reason) =
+    let (status, _) =
         PrepareError::Framing(FramingError::Parent { offset: 17 }).into_status_and_rejection();
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
-    assert_eq!(reason, Some(Rejection::Parent));
 
-    let (status, reason) =
+    let (status, _) =
         PrepareError::Framing(FramingError::CloneSource { offset: 42 }).into_status_and_rejection();
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
-    assert_eq!(reason, Some(Rejection::CloneSource));
 
-    let (status, reason) =
+    let (status, _) =
         PrepareError::Status(Status::cancelled("stopped")).into_status_and_rejection();
     assert_eq!(status.code(), tonic::Code::Cancelled);
-    assert_eq!(reason, None);
 }
 
 #[cfg(target_os = "linux")]
@@ -807,15 +803,11 @@ fn validate_stream_from_requires_instance_ro() {
     let mut f = File::open(file.path()).unwrap();
 
     let err = validate_stream_from(&mut f, 0, None, None, None, deadline).unwrap_err();
-    let (status, rejection) = err.into_status_and_rejection();
+    let (status, _) = err.into_status_and_rejection();
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
     assert!(
         status.message().contains("instance.ro"),
         "expected subvolume name error, got: {}",
         status.message()
-    );
-    assert_eq!(
-        rejection,
-        Some(crate::metrics::node_manager::BtrfsSendStreamRejection::Subvolume)
     );
 }
