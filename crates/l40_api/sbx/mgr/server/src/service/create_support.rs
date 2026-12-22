@@ -874,22 +874,33 @@ pub(super) async fn resolve_template_paths_requiring(
     })
 }
 
-/// The producer a template base snapshot records. Snapshots predating the
-/// record were captured under the initial environment.
+/// Compute the exact `SnapshotExecutionMetadata` that staging a template base
+/// snapshot will publish: the base snapshot's recorded metadata with legacy
+/// absent `cpu_budget` filled from the selected snapshot dimensions.
 pub(super) fn read_base_snapshot_execution_metadata(
     source_dir: &std::path::Path,
 ) -> Result<pplx_space_execution_spec::SnapshotExecutionMetadata, Status> {
+    effective_base_snapshot_runtime_metadata(source_dir, None)
+}
+
+pub(super) fn effective_base_snapshot_runtime_metadata(
+    source_dir: &std::path::Path,
+    snapshot_vcpu: Option<pplx_space_execution_spec::VcpuCount>,
+) -> Result<pplx_space_execution_spec::SnapshotExecutionMetadata, Status> {
     use pplx_space_execution_spec::{ExecutionMetadata, SnapshotExecutionMetadata};
 
-    let metadata = match std::fs::read(source_dir.join("metadata.json")) {
-        Ok(bytes) => {
+    let metadata = match super::runtime_upgrade::node_effects::read_bounded_regular_file(
+        source_dir,
+        "metadata.json",
+    ) {
+        Ok(Some(bytes)) => {
             serde_json::from_slice::<SnapshotExecutionMetadata>(&bytes).map_err(|error| {
                 Status::failed_precondition(format!(
                     "invalid base snapshot runtime metadata: {error}"
                 ))
             })?
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Ok(None) => {
             let architecture = std::env::consts::ARCH.parse().map_err(
                 |error: pplx_space_cpu_arch::ArchParseError| {
                     Status::failed_precondition(error.to_string())
@@ -902,12 +913,29 @@ pub(super) fn read_base_snapshot_execution_metadata(
             .map_err(|error| Status::failed_precondition(error.to_string()))?
         }
         Err(error) => {
-            return Err(Status::internal(format!(
+            return Err(Status::failed_precondition(format!(
                 "read base snapshot runtime metadata: {error}"
             )));
         }
     };
-    Ok(metadata)
+    // Captured allocation wins; selected dimensions fill only legacy absence.
+    let cpu_budget = metadata.cpu_budget().or(snapshot_vcpu);
+    Ok(metadata.with_cpu_budget(cpu_budget))
+}
+
+pub(super) fn write_staged_base_snapshot_runtime_metadata(
+    metadata: &pplx_space_execution_spec::SnapshotExecutionMetadata,
+    destination_dir: &std::path::Path,
+) -> Result<(), Status> {
+    let bytes = serde_json::to_vec_pretty(metadata).map_err(|error| {
+        Status::internal(format!("serialize base snapshot runtime metadata: {error}"))
+    })?;
+    crate::snapshot_scheduler::write_file_atomic(destination_dir.join("runtime.json"), &bytes)
+        .map_err(|error| {
+            Status::internal(format!(
+                "write sandbox checkpoint runtime metadata: {error}"
+            ))
+        })
 }
 
 /// Stage the exact base snapshot's runtime and allocation evidence together.
@@ -918,19 +946,8 @@ pub(super) fn stage_base_snapshot_runtime_metadata(
     destination_dir: &std::path::Path,
     snapshot_vcpu: Option<pplx_space_execution_spec::VcpuCount>,
 ) -> Result<(), Status> {
-    let metadata = read_base_snapshot_execution_metadata(source_dir)?;
-    // Captured allocation wins; selected dimensions fill only legacy absence.
-    let cpu_budget = metadata.cpu_budget().or(snapshot_vcpu);
-    let bytes =
-        serde_json::to_vec_pretty(&metadata.with_cpu_budget(cpu_budget)).map_err(|error| {
-            Status::internal(format!("serialize base snapshot runtime metadata: {error}"))
-        })?;
-    crate::snapshot_scheduler::write_file_atomic(destination_dir.join("runtime.json"), &bytes)
-        .map_err(|error| {
-            Status::internal(format!(
-                "write sandbox checkpoint runtime metadata: {error}"
-            ))
-        })
+    let metadata = effective_base_snapshot_runtime_metadata(source_dir, snapshot_vcpu)?;
+    write_staged_base_snapshot_runtime_metadata(&metadata, destination_dir)
 }
 
 pub(super) async fn resolve_template_paths_for_start(

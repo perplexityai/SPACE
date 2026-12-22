@@ -18,10 +18,11 @@ use super::create::StartFromCheckpointLaunch;
 use super::create_support::{
     CheckpointRestoreRetryAction, RestoredSnapshotProvenance, RuntimeActivatedEvent,
     SUSPEND_CHECKPOINT, admit_warm_start, checkpoint_restore_retry_action,
-    checkpoint_start_response_for_existing_started_sandbox, emit_runtime_activated_event,
+    checkpoint_start_response_for_existing_started_sandbox,
+    effective_base_snapshot_runtime_metadata, emit_runtime_activated_event,
     guest_console_logs_enabled, resolve_template_paths_for_start,
-    stage_base_snapshot_runtime_metadata, template_runtime_defaults_for_sandbox_start,
-    template_source_for_sandbox_prepare, write_warm_start_restaged,
+    template_runtime_defaults_for_sandbox_start, template_source_for_sandbox_prepare,
+    write_staged_base_snapshot_runtime_metadata, write_warm_start_restaged,
 };
 use super::network_runtime::{
     launch_net_gateway_via_node, net_gateway_launch_config, register_net_gateway_launch,
@@ -1583,6 +1584,11 @@ impl SandboxManagerService {
                                 ctx.execution_generation,
                                 ctx.space_api_route_identity.activation_attempt_id,
                                 claim,
+                                !matches!(
+                                    ctx.restore_placement,
+                                    SuspendRestorePlacement::OtherNode
+                                        | SuspendRestorePlacement::RemoteOnly
+                                ),
                             )
                         },
                     ),
@@ -1623,7 +1629,8 @@ impl SandboxManagerService {
                     super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
                         &self.node_manager,
                         &sandbox,
-                        &local_snapshot_dir,
+                        self.cache_root(),
+                        &[&sandbox.id, "snapshot"],
                         sidecar_source,
                         !restored_snapshot.remote_replaces_residual_binding,
                     )
@@ -1842,30 +1849,31 @@ impl SandboxManagerService {
                     sandbox.template
                 )));
             }
-            // Validate the prospective base runtime against any residual
-            // `snapshot.json` and the saved row before copying files or
-            // dropping the stopped disk pin in `write_warm_start_restaged`.
-            let base_meta = super::create_support::read_base_snapshot_execution_metadata(
-                std::path::Path::new(&snap_dir),
-            )?;
+            // Compute the exact metadata staging will publish off-worker, then
+            // validate it against any residual `snapshot.json` and the saved row
+            // before copying files or dropping the stopped disk pin.
+            let base_snap_dir = std::path::PathBuf::from(&snap_dir);
+            let base_snapshot_vcpu = resolved_template.snapshot_vcpu;
+            let base_meta = tokio::task::spawn_blocking(move || {
+                effective_base_snapshot_runtime_metadata(&base_snap_dir, base_snapshot_vcpu)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("base metadata read task failed: {e}")))??;
             super::runtime_upgrade::node_effects::refuse_superseded_prospective_checkpoint_with_node(
                 &self.node_manager,
                 sandbox,
-                base_meta,
-                &snapshot_dir,
+                base_meta.clone(),
+                self.cache_root(),
+                &[&sandbox.id, "snapshot"],
             )
             .await?;
 
             std::fs::create_dir_all(&snapshot_dir)
                 .map_err(|e| Status::internal(format!("create snapshot dir: {e}")))?;
 
-            // Publish metadata before vmstate: an interrupted copy must not make
-            // a retry observe a checkpoint without its allocation evidence.
-            stage_base_snapshot_runtime_metadata(
-                std::path::Path::new(&snap_dir),
-                &snapshot_dir,
-                resolved_template.snapshot_vcpu,
-            )?;
+            // Publish the exact preflighted metadata before vmstate: an interrupted
+            // copy must not make a retry observe a checkpoint without its allocation evidence.
+            write_staged_base_snapshot_runtime_metadata(&base_meta, &snapshot_dir)?;
 
             pplx_space_node_runtime_core::reflink_copy(
                 std::path::Path::new(&base_vmstate),
@@ -1883,7 +1891,8 @@ impl SandboxManagerService {
             super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
                 &self.node_manager,
                 sandbox,
-                &snapshot_dir,
+                self.cache_root(),
+                &[&sandbox.id, "snapshot"],
                 super::runtime_upgrade::node_effects::CheckpointSidecarSource::Local,
                 true,
             )

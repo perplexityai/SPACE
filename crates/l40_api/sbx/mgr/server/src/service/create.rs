@@ -796,9 +796,12 @@ impl SandboxManagerService {
         } else {
             super::runtime_upgrade::node_effects::CheckpointSidecarSource::Local
         };
+        let sidecar_root = cache_root.to_path_buf();
+        let sidecar_id = id.to_owned();
         let snapshot_execution = tokio::task::spawn_blocking(move || {
-            super::runtime_upgrade::node_effects::checkpoint_producer_snapshot_execution(
-                &snapshot_dir_path,
+            super::runtime_upgrade::node_effects::checkpoint_producer_snapshot_execution_under(
+                &sidecar_root,
+                &[&sidecar_id, "snapshot"],
                 sidecar_source,
             )
         })
@@ -817,20 +820,36 @@ impl SandboxManagerService {
                 "checkpoint runtime or guest differs from the sandbox binding",
             ));
         }
-        let requested_execution = start_stage_timeout(
-            "restore.select_consumer",
-            START_NODE_METADATA_TIMEOUT,
-            id,
-            super::environment_selection::select_with_client(
-                &mut node_client,
-                &producer_execution,
-                pplx_space_node_mgr_client::proto::ExecutionEnvironmentSelection::Restore,
-            ),
-        )
-        .await?;
+        let restore_selection = if producer_execution.environment().is_some() {
+            start_stage_timeout(
+                "restore.select_consumer",
+                START_NODE_METADATA_TIMEOUT,
+                id,
+                super::environment_selection::select_restore_with_client(
+                    &mut node_client,
+                    &producer_execution,
+                ),
+            )
+            .await?
+        } else {
+            None
+        };
+        let requested_execution = restore_selection
+            .as_ref()
+            .map(|selected| selected.execution.clone())
+            .unwrap_or_else(|| producer_execution.clone());
         if sandbox.execution_metadata.is_some()
             && !restored_snapshot.remote_replaces_residual_binding
         {
+            let prior = match restore_selection.as_ref() {
+                Some(selected) => {
+                    super::runtime_upgrade::node_effects::PriorRestoreSelection::Selected(selected)
+                }
+                None if producer_execution.environment().is_some() => {
+                    super::runtime_upgrade::node_effects::PriorRestoreSelection::Unsupported
+                }
+                None => super::runtime_upgrade::node_effects::PriorRestoreSelection::Unchecked,
+            };
             start_stage_timeout(
                 "restore.check_checkpoint_supersession",
                 START_NODE_METADATA_TIMEOUT,
@@ -839,7 +858,7 @@ impl SandboxManagerService {
                     &mut node_client,
                     sandbox,
                     &producer_execution,
-                    Some(&requested_execution),
+                    prior,
                 ),
             )
             .await?;
