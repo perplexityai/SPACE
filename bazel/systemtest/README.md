@@ -33,9 +33,8 @@ and reproducible:
    requires host KVM (`/dev/kvm`), Docker, device-mapper targets, and elevated
    `inotify`/`aio` sysctl limits, so the `systemtest` targets carry the
    `no-remote-exec` and `no-sandbox` tags and run with
-   `--strategy=TestRunner=local` under `--config=kind`. They are not tagged
-   `local`, which would also forbid caching their results (see
-   [Result caching](#result-caching)). Bazel downloads the top-level OCI tarballs and binaries
+   `--strategy=TestRunner=local` under `--config=kind`. They are uncached
+   [functional tests](#result-caching). Bazel downloads the OCI tarballs and binaries
    (`--remote_download_outputs=toplevel`), and the `rules_systemtest` fixture
    plugin loads them into the local Kind cluster without rebuilding inside
    Docker.
@@ -178,9 +177,8 @@ runfiles rather than a checkout. Both inner test binaries list
   `/etc/space-runner-fingerprint` if stamped, or computing it live via
   `ci/scripts/runner-fingerprint.sh`), logs the canonical version manifest and
   `ImageOS`/`ImageVersion`, and `tools/ci/bazel.sh` tags BuildBuddy invocations
-  with `RUNNER_FINGERPRINT` and `RUNNER_IMAGE_VERSION`. Every `no-remote-exec`
-  host test includes `SPACE_RUNNER_FINGERPRINT` in `env_inherit`, so live host
-  runtime drift on GitHub-hosted runners automatically busts the Bazel cache.
+  with `RUNNER_FINGERPRINT` and `RUNNER_IMAGE_VERSION`. The Kind tests inherit
+  `SPACE_RUNNER_FINGERPRINT` for diagnostics, not as a substitute for running.
   When `kind_host_salt.txt` holds a 64-character SHA-256, `setup-buildbuddy`
   verifies the measured runtime fingerprint before Bazel runs and bumping it in
   a PR forces `bazel-diff` to re-run every Kind lane.
@@ -233,24 +231,14 @@ not set them on the `bazel test` step.
 
 ### Result caching
 
-A passing Kind test result can be reused. A run whose inputs match an earlier
-passing run reports `(cached) PASSED` and never brings a cluster up. Pass
-`--nocache_test_results` when you need the test to run, for example to inspect
-a live cluster.
+Every selected Kind smoke, Direct and firewall target runs against the current
+host. Each is tagged `functional_test`, `external` and `no-cache`: the runner
+fingerprint does not describe live Docker, KVM or cluster state. Keep declaring
+host inputs so `bazel-diff` can select the affected tests.
 
-What decides a hit:
-
-- Every declared input: the images, binaries and seed that Bazel builds,
-  `_KIND_HOST_DATA` above, and `//:bazel_ci_config`, because the workflows
-  prepare the host the tests run on.
-- The test's `env` and the values of its `env_inherit` variables, which
-  include `SPACE_RUNNER_FINGERPRINT` and `PATH`. Each shard is its own target,
-  with its `SMOKE_SHARD` in `env`.
-
-The commit is not an input. `--config=kind` sets `--nostamp`, so the images
+Build outputs remain reusable. `--config=kind` sets `--nostamp`, so the images
 carry `org.opencontainers.image.revision=unknown` and `/etc/space/build-git-sha`
-holds `unknown`, and a commit that changes none of the inputs above reuses the
-result. Three things keep it that way:
+holds `unknown`. The following keep build inputs independent of the commit:
 
 - [`image-provenance.py`](../../infra/space/kind/scripts/image-provenance.py)
   accepts an unstamped image when it is a tarball from the plugin's manifest
@@ -270,41 +258,6 @@ scenarios need it.
 
 Stamped images are still built and checked by
 `bazel-main-artifacts-ci.yml` (`--config=release`).
-
-What is in the key for the host runtime: `SPACE_RUNNER_FINGERPRINT` (computed
-live by `ci/scripts/runner-fingerprint.sh`, or read from
-`/etc/space-runner-fingerprint` if present), which hashes the OS release,
-kernel, Docker, containerd, and host tool versions. On GitHub-hosted runners,
-live computation automatically busts the cache on runtime drift, while
-`setup-buildbuddy` logs the manifest and `tools/ci/bazel.sh` records
-`RUNNER_FINGERPRINT` and `RUNNER_IMAGE_VERSION` in BuildBuddy metadata.
-Optionally pinning a 64-character SHA-256 in
-[`kind_host_salt.txt`](./kind_host_salt.txt) enforces that measured runtime
-fingerprint before Bazel runs and turns a runner rollout into a git-tracked PR
-that triggers `bazel-diff`.
-
-Who writes a result: only a job that holds the BuildBuddy writer key, which
-is bound to pushes to `main`. Kind Direct writes there; pull requests and
-merge-queue runs read what `main` wrote. The Kind matrix and firewall shards
-are read-only by design, so their results are never uploaded.
-
-What a hit costs: Bazel has to assemble the service and node tarballs locally
-before it can look the test up, because `OCITarball` is `no-remote-cache`.
-Measured on one Kind Direct shard with a fresh Bazel server and output base,
-where only the test result was in a local cache and every build action came
-from BuildBuddy
-([first run](https://github.com/perplexityai/SPACE/actions/runs/49837846245),
-[second run](https://github.com/perplexityai/SPACE/actions/runs/49841552081)):
-
-| Build | Same commit | New commit, identical tree |
-| --- | --- | --- |
-| Stamped, stamped `py_binary` | test ran again, 252.6 s | not measured |
-| Stamped, `stamp = 0` | `(cached)`, 49.6 s | test ran again |
-| Unstamped, `stamp = 0` (what `--config=kind` builds) | `(cached)`, 44.5 s and 38.2 s | `(cached)`, 30.7 s and 24.5 s |
-
-The uncached test took 248.7 s to 272.9 s in the same jobs. The new-commit
-figures are a lower bound: that step reused the Bazel server and a disk cache
-the step before it had filled.
 
 ### Image loading (`kind-load-image.py`)
 
@@ -611,8 +564,7 @@ in `bazel/PERF_NOTES.md`.
    - `SPACE_KIND_SKIP_TEARDOWN=1`: leaves the Kind cluster running after the
      test exits so you can inspect pods and logs with `kubectl --context
      kind-space-local`. Tear it down afterward with
-     `bash infra/space/kind/scripts/teardown.sh`. Add `--nocache_test_results`:
-     a cached pass starts no cluster, so there is nothing to leave running.
+     `bash infra/space/kind/scripts/teardown.sh`.
 
 ## Troubleshooting and common pitfalls
 
