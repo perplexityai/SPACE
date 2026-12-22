@@ -1907,3 +1907,58 @@ async fn a_mismatched_policy_read_answers_its_mismatch_without_get_template() {
     );
     assert_eq!(templates.lookups().len(), 1);
 }
+
+/// Nothing vouches that an unguarded Create's forward rules reached Sandbox
+/// Manager whole, so it is refused when its override or template hint has
+/// any. Decoding refuses them first while Sandbox Manager doesn't accept them.
+#[test]
+fn an_unguarded_create_with_forward_rules_is_refused() {
+    let with_rules: NetworkPolicyV1 = serde_json::from_value(serde_json::json!({
+        "version": "v1",
+        "tls_interception": "on",
+        "egress": {
+            "default_action": "deny",
+            "allow": [{"domain": "api.example.test"}],
+            "forward_rules": [{
+                "rule_id": "r1",
+                "destination": {"exact_host": "api.example.test"},
+                "target": {"host": "proxy.example.net"}
+            }]
+        }
+    }))
+    .unwrap();
+    let without_rules = NetworkPolicyV1::deny_all();
+    let hint = |policy: &NetworkPolicyV1| {
+        EffectiveNetworkPolicy::new(policy.clone(), 3, crate::db::PolicyAuthority::Cluster, true)
+    };
+    // (case, guarded, override, hint, refused)
+    let cases = [
+        ("override", false, Some(&with_rules), None, true),
+        ("hint", false, None, Some(hint(&with_rules)), true),
+        ("guarded override", true, Some(&with_rules), None, false),
+        ("guarded hint", true, None, Some(hint(&with_rules)), false),
+        (
+            "no rules",
+            false,
+            Some(&without_rules),
+            Some(hint(&without_rules)),
+            false,
+        ),
+        ("nothing", false, None, None, false),
+    ];
+    for (case, guarded, policy_override, hint, refused) in cases {
+        let result = refuse_unguarded_create_forward_rules(guarded, policy_override, hint.as_ref());
+
+        match result {
+            Err(error) => {
+                assert!(refused, "{case}: {error}");
+                assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{case}");
+                assert!(
+                    pplx_space_sbx_mgr_client::is_unguarded_forward_rules_refusal(&error),
+                    "{case}: {error}"
+                );
+            }
+            Ok(()) => assert!(!refused, "{case}"),
+        }
+    }
+}

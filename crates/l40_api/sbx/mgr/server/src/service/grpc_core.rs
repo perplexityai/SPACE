@@ -343,6 +343,14 @@ impl SandboxManagerService {
                 req.template_network_policy_generation,
                 req.template_network_policy_authority,
             )?;
+            super::network_policy::refuse_unguarded_create_forward_rules(
+                expected_policy_ref.is_some(),
+                super::network_policy::optional_network_policy_from_proto(
+                    req.network_policy.as_ref(),
+                )?
+                .as_ref(),
+                template_hint.as_ref(),
+            )?;
             if let Some(policy) = &template_hint {
                 *checked_default_slot = self
                     .template_network_policies

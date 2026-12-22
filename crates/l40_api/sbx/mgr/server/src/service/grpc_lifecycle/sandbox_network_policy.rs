@@ -110,11 +110,6 @@ fn refuse_synchronous_update_of_pool_member(
     Ok(())
 }
 
-/// The refusal of a write involving forward rules from a request without an
-/// expected policy reference.
-const UNGUARDED_FORWARD_RULES: &str =
-    "a network policy change involving forward rules needs an expected policy reference";
-
 impl SandboxManagerService {
     /// What an update without an expected reference tells the store about
     /// forward rules: whether the template default it reads has them (see
@@ -525,11 +520,15 @@ impl SandboxManagerService {
                 &sandbox.id,
                 SandboxEventType::NetworkPolicyUpdateFailed,
                 SandboxEventSource::SbxManager,
-                event_details().error(UNGUARDED_FORWARD_RULES).routine(),
+                event_details()
+                    .error(crate::service::network_policy::UNGUARDED_FORWARD_RULES)
+                    .routine(),
             );
             return Err(
                 pplx_space_sbx_mgr_client::unguarded_forward_rules_refusal_status(
-                    Status::failed_precondition(UNGUARDED_FORWARD_RULES),
+                    Status::failed_precondition(
+                        crate::service::network_policy::UNGUARDED_FORWARD_RULES,
+                    ),
                 ),
             );
         }
