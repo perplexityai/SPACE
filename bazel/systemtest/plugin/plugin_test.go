@@ -766,6 +766,48 @@ func TestLoadOCIImagesParallel(t *testing.T) {
 	}
 }
 
+func TestPrecreatedClusterFailurePreservesFirstAttempt(t *testing.T) {
+	t.Setenv("SPACE_SYSTEMTEST_DRY_RUN", "")
+	t.Setenv("SPACE_KIND_PRECREATED_CLUSTER", "1")
+	t.Setenv("SPACE_KIND_PRECREATE_DONE_FILE", "")
+	manifest, err := json.Marshal(withRequiredArtifacts(imagesManifest{
+		RustBuild: "release",
+		Images:    []imageEntry{{Tag: "space-api:local", Rlocation: "_main/docker/kind_api_load/tarball.tar"}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &systemtestpb.CreateRequest{
+		Metadata: &systemtestpb.CreationMetadata{FixtureId: "fixture"},
+		Inputs: map[string]*systemtestpb.Value{
+			"images_manifest": {Value: &systemtestpb.Value_Data{Data: manifest}},
+		},
+	}
+	var loads, launches int
+	p := &kindPlugin{
+		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
+		clusterExistsFn: func(context.Context, string) (bool, error) { return true, nil },
+		loadImagesFn: func(context.Context, *imagesManifest) (*loadedImagesResult, error) {
+			loads++
+			return nil, nil
+		},
+		provisionFn: func(context.Context, string, string, provisionConfig) (bool, error) {
+			launches++
+			return false, errors.New("first stack failure")
+		},
+	}
+	for i, code := range []codes.Code{codes.Internal, codes.FailedPrecondition} {
+		req.Metadata.Attempt = uint32(i)
+		_, err := p.CreateFixture(context.Background(), req)
+		if status.Code(err) != code || !strings.Contains(err.Error(), "first stack failure") {
+			t.Fatalf("attempt %d: %v", i, err)
+		}
+	}
+	if loads != 1 || launches != 1 {
+		t.Fatalf("replayed handoff: %d loads, %d launches", loads, launches)
+	}
+}
+
 func TestKindPluginPrecreatedCluster(t *testing.T) {
 	t.Setenv("SPACE_SYSTEMTEST_DRY_RUN", "")
 	t.Setenv("SPACE_KIND_PRECREATED_CLUSTER", "1")

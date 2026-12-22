@@ -83,6 +83,7 @@ space_py_test(
     system_tools = [
         "//bazel/system_tools:helm",
         "//bazel/system_tools:kubectl",
+        "//bazel/system_tools:python3",
     ],
     deps = [
         ":deploy",

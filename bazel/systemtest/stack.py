@@ -4,7 +4,15 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from deploy import deploy, initialize, prepare_stack, shell, stage_seed, verify
+from deploy import (
+    deploy,
+    initialize,
+    prepare_stack,
+    shell,
+    stage_seed,
+    telemetry_settings,
+    verify,
+)
 
 
 def main() -> None:
@@ -27,6 +35,7 @@ def main() -> None:
         SPACE_KIND_API_URL="http://localhost:8080",
     )
     shell("check-disk-headroom.sh")
+    telemetry = telemetry_settings()
     initialize()
     # The SSH key, seed staging, shim and internal certificates do not
     # depend on chart rendering or image import. Join them at their users.
@@ -34,7 +43,7 @@ def main() -> None:
         tls = pool.submit(shell, "internal-rpc-tls.sh")
         shim = pool.submit(shell, "install-shim.sh")
         staged = pool.submit(stage_seed)
-        groups = prepare_stack(scratch)
+        groups = prepare_stack(scratch, telemetry)
         tls.result()
         shim.result()
         deploy(groups, staged)

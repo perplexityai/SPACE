@@ -149,6 +149,9 @@ type kindPlugin struct {
 	mu       sync.Mutex
 	root     string
 	services map[string]*fixtureServices
+	// Protected by mu. A CI handoff belongs to this plugin's lifetime, not
+	// to an individual CreateFixture RPC. Never replay a failed deployment.
+	failedHandoffs map[string]error
 
 	// Optional test hooks; nil falls back to the real host implementations.
 	lockClusterFn   func(clusterName string) (func(), error)
@@ -292,6 +295,10 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 
 		precreatedCluster := os.Getenv("SPACE_KIND_PRECREATED_CLUSTER") == "1"
 		precreateDoneFile := strings.TrimSpace(os.Getenv("SPACE_KIND_PRECREATE_DONE_FILE"))
+		if cause := p.failedHandoffs[clusterName]; precreatedCluster && cause != nil {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"refusing to redeploy precreated Kind cluster %q after failed provisioning; first error: %v", clusterName, cause)
+		}
 
 		var loaded *loadedImagesResult
 		if precreatedCluster && precreateDoneFile != "" {
@@ -419,6 +426,15 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 		}, nodeEnv)
 		log.Printf("provisioned Kind cluster %q (precreated=%t) in %s (err=%v)", clusterName, precreatedCluster, time.Since(provisionStart).Round(time.Millisecond), err)
 		if err != nil {
+			// The coordinator retries CreateFixture once. Unlike a cluster we
+			// created and can roll back, this external cluster may already have
+			// Jobs, CA material and an SSH secret for the discarded seed.
+			if precreatedCluster {
+				if p.failedHandoffs == nil {
+					p.failedHandoffs = make(map[string]error)
+				}
+				p.failedHandoffs[clusterName] = err
+			}
 			if clusterTouched {
 				rollbackCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 				defer cancel()
@@ -1182,7 +1198,7 @@ func (p *kindPlugin) provisionKindCluster(ctx context.Context, root, kubeconfig 
 	if err := os.MkdirAll(filepath.Dir(logPath), 0755); err != nil {
 		return false, err
 	}
-	output, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	output, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		return false, err
 	}

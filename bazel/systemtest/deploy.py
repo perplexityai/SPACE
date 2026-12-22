@@ -96,7 +96,10 @@ def job(name: str) -> None:
 def initialize() -> None:
     cluster = os.environ["SPACE_KIND_CLUSTER"]
     shell("check-node-vendor.sh", cluster)
-    for filename in ("namespace", "runtimeclass", "priorityclasses"):
+    # This stack owns a fresh cluster. Never mix credentials and staged seed
+    # data with a previous stack, even if the coordinator process restarted.
+    kubectl("create", "--save-config", "-f", str(KIND / "manifests/namespace.yaml"))
+    for filename in ("runtimeclass", "priorityclasses"):
         kubectl("apply", "-f", str(KIND / "manifests" / (filename + ".yaml")))
     for pool, label in (
         ("infra", "space.pplx.net/infra"),
@@ -145,7 +148,7 @@ def sandbox_key() -> None:
     )
 
 
-def prepare_stack(scratch: Path) -> dict[str, list[dict]]:
+def telemetry_settings() -> list[str]:
     config = json.loads(
         subprocess.check_output(
             ["python3", SCRIPTS / "datadog_backend.py", "preflight", "--for-deployment"]
@@ -153,12 +156,16 @@ def prepare_stack(scratch: Path) -> dict[str, list[dict]]:
     )
     if config["backend"] != "off" or config["mode"] not in {"otel", "off"}:
         raise ValueError("the CI fixture supports only local OTel or telemetry off")
+    return config["helm_set"]
+
+
+def prepare_stack(scratch: Path, telemetry: list[str]) -> dict[str, list[dict]]:
     checksum = subprocess.check_output(
         ["bash", SCRIPTS / "sts-bridge-secret.sh"], text=True
     ).strip()
     if not checksum:
         raise ValueError("missing STS bridge secret checksum")
-    return prepare(config["helm_set"], checksum, scratch)
+    return prepare(telemetry, checksum, scratch)
 
 
 def stage_seed() -> None:

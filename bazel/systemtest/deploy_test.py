@@ -13,6 +13,40 @@ from releases import releases, render
 class DeploymentTest(unittest.TestCase):
     @patch.dict(
         os.environ,
+        PYTHONSAFEPATH="1",
+        PYTHONPATH="",
+        SPACE_KIND_CLUSTER="space-local",
+        SPACE_KIND_OBSERVABILITY_LAYOUT="ci",
+    )
+    def test_safe_path_preflight_and_observability_guard(self):
+        for mode in ("off", "otel"):
+            with (
+                self.subTest(mode=mode),
+                patch.dict(os.environ, SPACE_KIND_TELEMETRY_MODE=mode),
+            ):
+                self.assertIn(
+                    "telemetry.cluster=space-local", deploy.telemetry_settings()
+                )
+                subprocess.run(
+                    ["python3", deploy.SCRIPTS / "datadog_backend.py", "guard-owner"],
+                    check=True,
+                )
+
+    @patch.dict(os.environ, SPACE_KIND_CLUSTER="space-local")
+    def test_existing_namespace_stops_initialization(self):
+        with patch("deploy.shell"), patch("deploy.kubectl") as client:
+            client.side_effect = subprocess.CalledProcessError(1, "kubectl")
+            with self.assertRaises(subprocess.CalledProcessError):
+                deploy.initialize()
+            client.assert_called_once_with(
+                "create",
+                "--save-config",
+                "-f",
+                "infra/space/kind/manifests/namespace.yaml",
+            )
+
+    @patch.dict(
+        os.environ,
         SPACE_KIND_SUBSTRATE="direct",
         SPACE_KIND_RUST_BUILD="release",
         SPACE_KIND_STORAGE_CREDENTIALS="static",
