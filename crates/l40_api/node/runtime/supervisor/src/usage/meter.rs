@@ -195,13 +195,14 @@ impl Meter {
         }
     }
 
-    /// The VM was confirmed running at `at`. No effect unless `Running`.
+    /// The VM was confirmed running at `at`. No effect unless `Running`, or when
+    /// `at` precedes a limit change, whose time it cannot vouch for.
     pub fn confirm_running(
         &mut self,
         at: Instant,
         cpu_usage_usec: Option<u64>,
     ) -> Result<(), CounterRegressed> {
-        if self.phase == Phase::Running {
+        if self.phase == Phase::Running && at >= self.accrued_through {
             self.cpu.check(cpu_usage_usec)?;
             self.advance(at);
             self.confirmed = self.provisional;

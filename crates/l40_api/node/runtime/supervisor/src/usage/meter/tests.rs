@@ -313,3 +313,21 @@ fn a_resize_alone_does_not_confirm_the_vm_was_running() {
         }
     }
 }
+
+/// A confirmation can be stamped before a limit write and applied after it. It
+/// says nothing about the time between the two.
+#[test]
+fn a_confirmation_from_before_a_resize_leaves_the_time_up_to_it_unconfirmed() {
+    let mut vm = Vm::ready(1, 100);
+    let start = vm.now;
+    vm.pass(20, 50);
+    vm.meter.limit_applied(vm.now, AppliedLimit::Vcpu(2));
+    vm.meter
+        .confirm_running(start + Duration::from_secs(10), Some(vm.raw_cpu))
+        .unwrap();
+    assert_eq!(vm.meter.counters(), counters(0, 0, 0, 0, 0));
+
+    // The next one in order recovers it, each stretch at its own rate.
+    vm.pass(10, 0);
+    assert_eq!(vm.totals(), counters(0, 50, 40_000, 100 * 30_000, 30_000));
+}
