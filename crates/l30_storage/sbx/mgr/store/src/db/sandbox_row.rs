@@ -80,7 +80,6 @@ pub struct SandboxRow {
     pub current_local_artifact_kind: Option<ArtifactKind>,
     pub current_local_artifact_origin: Option<ArtifactOrigin>,
     pub execution_metadata: Option<ExecutionMetadata>,
-    pub execution_metadata_undecodable: bool,
     pub space_api_route_identity: SpaceApiRouteIdentity,
     pub spaced_endpoint_proof: Option<SpacedEndpointProof>,
 }
@@ -236,21 +235,19 @@ pub(super) fn row_to_sandbox(row: &rusqlite::Row) -> rusqlite::Result<SandboxRow
             AutoLifecycleRuntimeState::default()
         }
     };
-    let (execution_metadata, execution_metadata_undecodable) = match row
-        .get::<_, Option<String>>("execution_metadata_json")?
-    {
+    let execution_metadata = match row.get::<_, Option<String>>("execution_metadata_json")? {
         Some(json) => match serde_json::from_str::<ExecutionMetadata>(&json) {
-            Ok(metadata) => (Some(metadata), false),
+            Ok(metadata) => Some(metadata),
             Err(error) => {
                 tracing::warn!(
                     sandbox_id = %id,
                     %error,
                     "failed to parse sandbox execution metadata; omitting execution metadata from state"
                 );
-                (None, true)
+                None
             }
         },
-        None => (None, false),
+        None => None,
     };
     let route_generation = row
         .get::<_, Option<i64>>("space_api_route_generation")?
@@ -476,7 +473,6 @@ pub(super) fn row_to_sandbox(row: &rusqlite::Row) -> rusqlite::Result<SandboxRow
         current_local_artifact_kind: optional_text(row, "current_local_artifact_kind")?,
         current_local_artifact_origin: optional_text(row, "current_local_artifact_origin")?,
         execution_metadata,
-        execution_metadata_undecodable,
         space_api_route_identity: SpaceApiRouteIdentity {
             sandbox_id: route_sandbox_id,
             route_generation,

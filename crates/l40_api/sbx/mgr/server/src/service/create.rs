@@ -795,16 +795,17 @@ impl SandboxManagerService {
             .join("snapshot")
             .to_string_lossy()
             .into_owned();
-        let mut opts = ne::CheckpointSidecarOptions::for_suspend_sandbox(
-            sandbox,
-            restored_snapshot.remote_snapshot_staged,
-        );
-        opts.required_pin = restored_snapshot
-            .verified_target_checkpoint
-            .map(|(_, pin)| (id.to_owned(), pin));
-        let se =
+        let se = if sandbox.volume_encryption {
+            checkpoint_execution_metadata(&snapshot_dir)
+                .map_err(|error| Status::failed_precondition(error.to_string()))?
+        } else {
+            let opts = ne::CheckpointSidecarOptions::for_suspend_sandbox(
+                sandbox,
+                restored_snapshot.remote_snapshot_staged,
+            );
             ne::read_checkpoint_snapshot_execution(id, cache_root, &[id, "snapshot"], opts, false)
-                .await?;
+                .await?
+        };
         let (captured_vcpu, captured_memory) = (se.cpu_budget(), se.guest_memory());
         let cpu_budget = restore_cpu_budget(vcpu, captured_vcpu)?;
         let prod = se.into_execution();
@@ -825,19 +826,8 @@ impl SandboxManagerService {
         let requested_execution = restore_selection
             .as_ref()
             .map_or_else(|| prod.clone(), |s| s.execution.clone());
-        if let Some((target, pin)) = restored_snapshot.verified_target_checkpoint {
-            if prod.environment() != Some(target) || sandbox.current_local_artifact_id != Some(pin)
-            {
-                return Err(Status::failed_precondition(format!(
-                    "sandbox {id}'s checkpoint no longer matches the runtime upgrade's decided \
-                     target {target} and artifact pin {pin}"
-                )));
-            }
-            super::runtime_upgrade::residual_saved_binding_admits_target_checkpoint(
-                sandbox, target, &prod,
-            )
-            .map_err(super::runtime_upgrade::Refusal::into_status)?;
-        } else if sandbox.execution_metadata.is_some()
+        if !sandbox.volume_encryption
+            && sandbox.execution_metadata.is_some()
             && !restored_snapshot.remote_replaces_residual_binding
         {
             let prior = match restore_selection.as_ref() {

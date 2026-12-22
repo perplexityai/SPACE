@@ -620,7 +620,6 @@ pub(in crate::service) struct CheckpointSidecarOptions {
     pub(in crate::service) remote_staged: bool,
     pub(in crate::service) allow_instance_only_encrypted: bool,
     pub(in crate::service) require_memory_file: bool,
-    pub(in crate::service) required_pin: Option<(String, LocalArtifactId)>,
     allow_absent_dir: bool,
     retry_pin: Option<(String, Option<LocalArtifactId>, Option<ArtifactOrigin>)>,
 }
@@ -636,7 +635,6 @@ impl CheckpointSidecarOptions {
             remote_staged: remote,
             allow_instance_only_encrypted: s.volume_encryption && !remote,
             require_memory_file: false,
-            required_pin: None,
             allow_absent_dir: false,
             retry_pin: Some(pin),
         }
@@ -1149,11 +1147,6 @@ fn read_checkpoint_execution_and_memory_with_options(
     let absent = (opts.allow_instance_only_encrypted || opts.allow_absent_dir)
         .then_some(opts.allow_absent_dir);
     let Some(dir_fd) = open_pinned_sidecar_dir(root, segs, absent)? else {
-        if opts.required_pin.is_some() {
-            return Err(E::Invalid(
-                "required checkpoint pin is missing snapshot directory".into(),
-            ));
-        }
         if opts.allow_absent_dir && !opts.allow_instance_only_encrypted {
             return initial_fc_snapshot();
         }
@@ -1169,21 +1162,7 @@ fn read_checkpoint_execution_and_memory_with_options(
         return initial_fc_snapshot();
     };
     let snap = read_snapshot_json_at(&dir_fd)?;
-    if let Some((ref expected_sid, pin)) = opts.required_pin {
-        let matched = matches!(
-            &snap,
-            SnapshotJson::Memory(b)
-                if b.0.sandbox_id == *expected_sid
-                    && b.0.local_artifact_id == Some(pin)
-                    && b.0.artifact_kind == Some(pplx_space_snapshot_model::ArtifactKind::Full)
-                    && b.0.artifact_origin == Some(ArtifactOrigin::Suspend)
-        );
-        if !matched {
-            return Err(E::WrongPin(format!(
-                "checkpoint snapshot.json does not match required suspend artifact pin {pin}"
-            )));
-        }
-    } else if opts.allow_absent_dir
+    if opts.allow_absent_dir
         && let Some((ref expected_sid, Some(expected_pin), _)) = opts.retry_pin
         && let Some(meta) = snap.meta()
         && (meta.sandbox_id != *expected_sid
@@ -1306,16 +1285,6 @@ async fn timeout_supersession<T>(
     tokio::time::timeout(SUPERSESSION_NODE_TIMEOUT, fut)
         .await
         .map_err(|_| Status::deadline_exceeded(format!("checkpoint check timed out for {id}")))?
-}
-
-pub(in crate::service) fn require_decodable_execution(sbx: &SandboxRow) -> Result<(), Status> {
-    if sbx.execution_metadata_undecodable {
-        return Err(Status::failed_precondition(format!(
-            "{} execution undecodable",
-            sbx.id
-        )));
-    }
-    Ok(())
 }
 
 fn check_local_supersession(sbx: &SandboxRow, prod: &ExecutionMetadata) -> Result<bool, Status> {

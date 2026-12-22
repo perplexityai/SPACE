@@ -1397,17 +1397,12 @@ impl SandboxManagerService {
                     "snapshot not found: {snapshot_name}"
                 )));
             }
-            // Before stopping the VM or rewriting disk, verify full-snapshot
-            // restart admission (plaintext layout, sidecars/memory, runtime &
+            // Before stopping the VM or rewriting disk, verify plaintext
+            // full-snapshot restart admission (sidecars/memory, runtime &
             // guest, node-approved restore consumer, and supersession) so a
-            // refusal never strands the sandbox in `Suspended`.
-            if auto_restart {
-                if sandbox.volume_encryption {
-                    return Err(Status::failed_precondition(
-                        "full-snapshot rollback with auto-restart is not supported for \
-                         volume-encrypted sandboxes",
-                    ));
-                }
+            // refusal never strands the sandbox in `Suspended`. Volume-encrypted
+            // rollbacks stay on main's path unchanged.
+            if auto_restart && !sandbox.volume_encryption {
                 super::runtime_upgrade::node_effects::check_rollback_full_snapshot_restore_with_client(
                     &mut node_client,
                     &sandbox,

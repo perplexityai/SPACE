@@ -499,7 +499,6 @@ impl crate::service::SandboxManagerService {
                     extensions,
                     operation_id,
                     start,
-                    target,
                     decided_checkpoint,
                 ))
                 .await?,
@@ -534,7 +533,6 @@ impl crate::service::SandboxManagerService {
         extensions: Extensions,
         operation_id: crate::db::RuntimeUpgradeOperationId,
         start: StartRequest,
-        target: pplx_space_execution_spec::EnvironmentReference,
         decided_checkpoint: Option<pplx_space_snapshot_model::LocalArtifactId>,
     ) -> Result<StartResponse, Refusal> {
         let claim = match crate::db::read::runtime_upgrade_report(&*self.db_conn()?, operation_id)
@@ -600,11 +598,6 @@ impl crate::service::SandboxManagerService {
             }
             return Ok(running);
         };
-        let verified_target_checkpoint = sandbox
-            .state
-            .is_unowned(SandboxState::Suspended)
-            .then(|| sandbox.current_local_artifact_id.map(|pin| (target, pin)))
-            .flatten();
         if claim.is_none()
             && !self.claim_activation(
                 operation_id,
@@ -623,7 +616,6 @@ impl crate::service::SandboxManagerService {
             start.clone(),
             sandbox.state.lifecycle(),
             from_execution,
-            verified_target_checkpoint,
         )
         .await
         .map_err(Refusal::Final)?;
@@ -740,10 +732,6 @@ impl crate::service::SandboxManagerService {
         mut start: StartRequest,
         state: SandboxState,
         from_execution: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
-        verified_target_checkpoint: Option<(
-            pplx_space_execution_spec::EnvironmentReference,
-            pplx_space_snapshot_model::LocalArtifactId,
-        )>,
     ) -> Result<StartResponse, Status> {
         if state == SandboxState::Suspended {
             start.checkpoint = Some(crate::service::create_support::SUSPEND_CHECKPOINT.to_string());
@@ -757,7 +745,6 @@ impl crate::service::SandboxManagerService {
                 // The claim's execution: another activation since moved the
                 // sandbox off it, and this start was decided without it.
                 expected_node_execution: Some(from_execution),
-                verified_target_checkpoint,
             },
         )
         .await

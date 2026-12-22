@@ -83,32 +83,6 @@ fn write_seed_metadata(root: &Path, row: &SandboxRow, exec: &ExecutionMetadata) 
             .unwrap();
     w(root, "metadata.json", md.as_bytes());
 }
-async fn verified_start(
-    svc: &SandboxManagerService,
-    id: &str,
-    uri: Option<&str>,
-    source_node: Option<&str>,
-    target: EnvironmentReference,
-    pin: LocalArtifactId,
-) -> tonic::Status {
-    Box::pin(svc.start_sandbox_with_upgrade_authority(
-        crate::proto::StartRequest {
-            sandbox_id: id.to_owned(),
-            checkpoint: Some("suspend".to_owned()),
-            suspend_restore_storage_uri: uri.map(ToOwned::to_owned),
-            suspend_restore_source_node: source_node.map(ToOwned::to_owned),
-            ..Default::default()
-        },
-        false,
-        crate::service::activation_support::IdentityFreeDirectActivationAuthority::LocalProducer,
-        crate::service::start::StartAdmission {
-            verified_target_checkpoint: Some((target, pin)),
-            ..Default::default()
-        },
-    ))
-    .await
-    .unwrap_err()
-}
 fn sm(v: u32, e: Option<SnapshotExecutionMetadata>) -> SnapshotMeta {
     let mut m: SnapshotMeta = serde_json::from_value(serde_json::json!({
         "version": v, "sandbox_id": SandboxId::new().to_string(), "size_bytes": 16,
@@ -169,7 +143,7 @@ fn row_of(b: Option<&ExecutionMetadata>) -> SandboxRow {
 }
 
 #[tokio::test]
-async fn sidecar_decoding_symlink_provenance_and_required_pin() {
+async fn sidecar_decoding_symlink_and_provenance() {
     let (e0, e1) = environments();
     let e1e = e1.environment();
     let rs = |r: &Path, s: &[&str], o| {
@@ -262,14 +236,8 @@ async fn sidecar_decoding_symlink_provenance_and_required_pin() {
     wpv("snapshot.json", Art::Metadata, len);
     wpv("vmstate", Art::VmState, 1);
     wpv("memory", Art::Memory, 1);
-    let mut opts = Opts::for_suspend_sandbox(&rr, false);
-    opts.required_pin = Some((rr.id.clone(), aid));
-    assert_eq!(env(rs(root.path(), &rp, opts.clone()).unwrap()), e1e);
-    opts.required_pin = Some((rr.id.clone(), LocalArtifactId::new()));
-    assert!(matches!(
-        rs(root.path(), &rp, opts),
-        Err(SidecarErr::WrongPin(_))
-    ));
+    let opts = Opts::for_suspend_sandbox(&rr, false);
+    assert_eq!(env(rs(root.path(), &rp, opts).unwrap()), e1e);
     let upg = checkpoint_execution_metadata_for_sandbox(&rr, root.path())
         .await
         .unwrap();
@@ -321,10 +289,8 @@ async fn supersession_node_selection_and_v_prefixed_legacy_symmetry() {
     chk(&r0, true).await.unwrap();
     fp(chk(&r1, true).await);
     chk(&r1, false).await.unwrap();
-    let mut ru_bad = ru;
-    ru_bad.execution_metadata_undecodable = true;
-    // Ordinary non-upgrade restore/adoption ignores unparseable saved execution metadata (matching main).
-    chk(&ru_bad, true).await.unwrap();
+    // Missing/unparseable saved execution metadata is ignored on ordinary restore/adoption (matching main).
+    chk(&ru, true).await.unwrap();
 
     let mut v1_v9 = sm(1, None);
     v1_v9.source.runtime_version = Some(e0.runtime().version.clone());
@@ -359,30 +325,15 @@ async fn supersession_node_selection_and_v_prefixed_legacy_symmetry() {
 }
 
 #[tokio::test]
-async fn already_on_target_restore_fence_directional_and_pin_contracts() {
-    let cat =
-        CompiledEnvironment::cached_for_architecture(pplx_space_cpu_arch::Arch::X86_64).unwrap();
-    let (e0_entry, e1_entry) = cat
-        .iter()
-        .find_map(|f| {
-            f.upgrade_targets().iter().find_map(|t| {
-                let to = cat.iter().find(|e| e.definition().reference() == *t)?;
-                (f.runtime_ordering_key() < to.runtime_ordering_key()).then_some((f, to))
-            })
-        })
-        .expect("compiled catalog must contain a forward certified upgrade edge");
-    let (e0, e1) = (
-        e0_entry.definition().execution_requirements().unwrap(),
-        e1_entry.definition().execution_requirements().unwrap(),
-    );
-    let (e0_ref, e1_ref) = (e0.environment().unwrap(), e1.environment().unwrap());
-    let (e0_d2, e0_2, e1_d2, e1_2) = (
-        e0_entry.definition().clone(),
+async fn ordinary_restore_fence_and_volume_encrypted_non_interference() {
+    let (e0, e1) = environments();
+    let cat = CompiledEnvironment::cached_for_architecture(e0.guest().architecture).unwrap();
+    let (e0_d, e1_d) = (cat[0].definition().clone(), cat[1].definition().clone());
+    let (e0_s, e0_2, e1_2) = (
+        e0.environment().unwrap().to_string(),
         e0.clone(),
-        e1_entry.definition().clone(),
         e1.clone(),
     );
-    let e0_s = e0_ref.to_string();
     let node = FakeNodeManager::default()
         .unary("GetNetworkPoolStatus", |_: NetworkPoolStatusRequest| {
             Ok(NetworkPoolStatusResponse {
@@ -396,9 +347,9 @@ async fn already_on_target_restore_fence_directional_and_pin_contracts() {
             "ResolveExecutionEnvironment",
             move |req: ResolveExecutionEnvironmentRequest| {
                 let (d, e) = if req_env(&req) == Some(e0_s.as_str()) {
-                    (&e0_d2, &e0_2)
+                    (&e0_d, &e0_2)
                 } else {
-                    (&e1_d2, &e1_2)
+                    (&e1_d, &e1_2)
                 };
                 Ok(resolve_resp(d, e, ExecutionEnvironmentSelection::Restore))
             },
@@ -422,13 +373,8 @@ async fn already_on_target_restore_fence_directional_and_pin_contracts() {
         Some(pin),
     );
     write_seed_metadata(&root, &row, &e0);
-    let md = fs::read(root.join("metadata.json")).unwrap();
 
-    async fn launch(
-        svc: &SandboxManagerService,
-        sbx: &SandboxRow,
-        vtc: Option<(EnvironmentReference, LocalArtifactId)>,
-    ) -> tonic::Status {
+    async fn launch(svc: &SandboxManagerService, sbx: &SandboxRow) -> tonic::Status {
         svc.start_from_checkpoint(crate::service::create::StartFromCheckpointLaunch {
             vcpu: None,
             activation_auto_lifecycle: None,
@@ -442,96 +388,95 @@ async fn already_on_target_restore_fence_directional_and_pin_contracts() {
             route_identity_provenance:
                 crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::Unfenced,
             open_activation_claim_eligible: false,
-            restored_snapshot: crate::service::create_support::RestoredSnapshotProvenance {
-                verified_target_checkpoint: vtc,
-                ..Default::default()
-            },
+            restored_snapshot: crate::service::create_support::RestoredSnapshotProvenance::default(
+            ),
             expected_node_execution: None,
         })
         .await
         .unwrap_err()
     }
 
-    assert_err(launch(&svc, &row, None).await, FP, "superseded");
-    assert_err(
-        launch(&svc, &row, Some((e1_ref, LocalArtifactId::new()))).await,
-        FP,
-        "required suspend artifact pin",
-    );
-    assert_err(
-        launch(&svc, &row, Some((e1_ref, pin))).await,
-        Code::Aborted,
-        "sentinel-past-supersession-fence",
-    );
-
-    // Same environment reference with a differing pinned kernel digest must still be refused.
-    let mut comps = e1.components().to_vec();
-    comps[0].digest = Some(format!("sha256:{}", "c".repeat(64)).parse().unwrap());
-    let custom_e1 = ExecutionMetadata::new(
-        e1.runtime().clone(),
-        e1.guest(),
-        e1.state_format().cloned(),
-        comps,
-    )
-    .unwrap()
-    .with_environment(e1_ref);
-    let mut row_custom_e1 = row.clone();
-    row_custom_e1.execution_metadata = Some(custom_e1.clone());
-    write_seed_metadata(&root, &row_custom_e1, &custom_e1);
-    assert!(matches!(
-        super::super::residual_saved_binding_admits_target_checkpoint(&row_custom_e1, e1_ref, &e1),
-        Err(Refusal::FinalOn(..))
-    ));
-    assert_err(
-        launch(&svc, &row_custom_e1, Some((e1_ref, pin))).await,
-        FP,
-        "incompatible execution components",
-    );
-    w(&root, "metadata.json", &md);
-
-    // Reverse downgrade (`saved = E1`, pinned `E0` checkpoint, `target = E0`) must be refused.
+    // Plaintext ordinary restore refuses superseded checkpoints in both directions.
+    assert_err(launch(&svc, &row).await, FP, "superseded");
     let (_, _, _) = seed_local_checkpoint(&svc, &s, pin, &e0);
     wj(&snap, "runtime.json", &sem(&e0));
     let mut row_e1 = row.clone();
     row_e1.execution_metadata = Some(e1.clone());
-    assert!(matches!(
-        super::super::residual_saved_binding_admits_target_checkpoint(&row_e1, e0_ref, &e0),
-        Err(Refusal::FinalOn(..))
-    ));
-    assert_err(
-        launch(&svc, &row_e1, Some((e0_ref, pin))).await,
-        FP,
-        "certified upgrade edge",
-    );
-    assert_err(launch(&svc, &row_e1, None).await, FP, "superseded");
+    write_seed_metadata(&root, &row_e1, &e1);
+    assert_err(launch(&svc, &row_e1).await, FP, "superseded");
 
-    // Unparseable saved execution metadata is ignored on ordinary local restore (matching main),
-    // while `AlreadyOnTarget` / `verified_target_checkpoint == Some` still refuses it.
+    // Volume-encrypted rows skip the new checkpoint sidecar and supersession checks
+    // in both `create.rs` and `start.rs` adoption so encrypted rollback restarts
+    // behave identically to main and cannot be stranded by a late refusal.
+    let mut row_enc = row_e1.clone();
+    row_enc.volume_encryption = true;
+    assert_err(
+        launch(&svc, &row_enc).await,
+        Code::Aborted,
+        "sentinel-past-supersession-fence",
+    );
+    let (_te, svce, se) = mk_svc(SandboxState::Suspended, Some(&e1), Some(node.connector()));
+    let (roote, snape, _) = seed_local_checkpoint(&svce, &se, LocalArtifactId::new(), &e0);
+    wj(&snape, "runtime.json", &sem(&e0));
+    svce.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE sandboxes SET volume_encryption = 1, current_local_artifact_id = NULL, \
+             template_hash = ?2, pool_template = 'seed' WHERE id = ?1",
+            [&se, &format!("sha256:{}", "a".repeat(64))],
+        )
+        .unwrap();
+    let row_e_db = svce.lookup_sandbox(&se).unwrap();
+    write_seed_metadata(&roote, &row_e_db, &e1);
+    let start_err = Box::pin(svce.start_sandbox_with_upgrade_authority(
+        crate::proto::StartRequest {
+            sandbox_id: se.clone(),
+            checkpoint: Some("suspend".to_owned()),
+            ..Default::default()
+        },
+        false,
+        crate::service::activation_support::IdentityFreeDirectActivationAuthority::LocalProducer,
+        crate::service::start::StartAdmission::default(),
+    ))
+    .await
+    .unwrap_err();
+    // Adoption and `start_from_checkpoint` both skip supersession for volume-encrypted
+    // rows, adopting the checkpoint and reaching the `Allocate` sentinel.
+    assert_err(start_err, Code::Aborted, "sentinel-past-supersession-fence");
+    assert!(
+        svce.lookup_sandbox(&se)
+            .unwrap()
+            .current_local_artifact_id
+            .is_some()
+    );
+
+    // Unparseable saved execution metadata is ignored on ordinary local restore (matching main).
     let (_t2, svc2, s2) = mk_svc(SandboxState::Suspended, None, Some(node.connector()));
+    svc2.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE sandboxes SET execution_metadata_json = '{not-json' WHERE id = ?1",
+            [&s2],
+        )
+        .unwrap();
     let pin2 = LocalArtifactId::new();
     let (root2, _, _) = seed_local_checkpoint(&svc2, &s2, pin2, &e0);
     let mut row_u = svc2.lookup_sandbox(&s2).unwrap();
+    assert!(row_u.execution_metadata.is_none());
     (
         row_u.template_hash,
         row_u.pool_template,
         row_u.current_local_artifact_id,
-        row_u.execution_metadata,
-        row_u.execution_metadata_undecodable,
     ) = (
         Some(format!("sha256:{}", "a".repeat(64))),
         Some("seed".into()),
         Some(pin2),
-        None,
-        true,
     );
     write_seed_metadata(&root2, &row_u, &e0);
     assert_err(
-        launch(&svc2, &row_u, Some((e0_ref, pin2))).await,
-        FP,
-        "execution undecodable",
-    );
-    assert_err(
-        launch(&svc2, &row_u, None).await,
+        launch(&svc2, &row_u).await,
         Code::Aborted,
         "sentinel-past-supersession-fence",
     );
@@ -644,14 +589,7 @@ async fn full_snapshot_rollback_refuses_superseded_before_stop_or_disk_rewrite()
     );
     assert!(!root.join("snapshot").exists());
 
-    // Volume-encrypted and revoked-consumer full rollbacks are also refused before stop.
-    set_enc(&svc, &s, 1);
-    assert_err(
-        rb(&svc, &s, "f-e1-snap", true).await,
-        FP,
-        "volume-encrypted",
-    );
-    set_enc(&svc, &s, 0);
+    // Revoked-consumer plaintext full rollbacks are also refused before stop.
     reject_e1.store(true, Ordering::SeqCst);
     assert_err(rb(&svc, &s, "f-e1-snap", true).await, FP, "revoked");
     reject_e1.store(false, Ordering::SeqCst);
@@ -664,6 +602,33 @@ async fn full_snapshot_rollback_refuses_superseded_before_stop_or_disk_rewrite()
         "sentinel-stop",
     );
     assert_eq!(cleanups.load(Ordering::SeqCst), 1);
+
+    // Volume-encrypted full rollbacks skip the new pre-stop fence and proceed
+    // directly into VM stop (matching main), even for a mismatched sidecar.
+    for snap_name in ["f-e0-snap", "f-e1-snap"] {
+        let (_te, svce, se) = mk_svc(SandboxState::Started, Some(&e1), Some(node.connector()));
+        db::update_user(
+            &svce.db.lock().unwrap(),
+            &se,
+            &pplx_space_accounts::ROOT_SANDBOX_OWNER,
+        )
+        .unwrap();
+        set_enc(&svce, &se, 1);
+        let roote = svce.cache_root().join(&se);
+        fs::create_dir_all(roote.join("instance")).unwrap();
+        w(&roote.join("instance"), "rootfs.ext4", b"live-e1-disk");
+        seed_snap(
+            &roote,
+            snap_name,
+            if snap_name == "f-e0-snap" { &e0 } else { &e1 },
+        );
+        assert_err(
+            rb(&svce, &se, snap_name, true).await,
+            Code::Aborted,
+            "sentinel-stop",
+        );
+    }
+    assert_eq!(cleanups.load(Ordering::SeqCst), 3);
 
     // Non-restarting rollback (`auto_restart = false`) skips memory-checkpoint pre-check.
     let (_t2, svc2, s2) = mk_svc(SandboxState::Started, Some(&e1), Some(node.connector()));
@@ -682,7 +647,7 @@ async fn full_snapshot_rollback_refuses_superseded_before_stop_or_disk_rewrite()
         Code::Aborted,
         "sentinel-stop",
     );
-    assert_eq!(cleanups.load(Ordering::SeqCst), 2);
+    assert_eq!(cleanups.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test]
@@ -699,241 +664,21 @@ async fn pin_check_precedes_execution_resolution_for_v2_without_execution() {
         (Some(ArtifactKind::Full), Some(ArtifactOrigin::Suspend));
     wj(dir.path(), "snapshot.json", &meta);
 
-    let read = |req: Option<(&str, LocalArtifactId)>, retry: Option<(&str, LocalArtifactId)>| {
+    let read = |s: &str, p: LocalArtifactId| {
         let mut o = Opts::for_suspend_sandbox(&row_of(None), false);
-        o.required_pin = req.map(|(s, p)| (s.to_owned(), p));
-        if let Some((s, p)) = retry {
-            o.allow_absent_dir = true;
-            o.retry_pin = Some((s.to_owned(), Some(p), Some(ArtifactOrigin::Suspend)));
-        }
+        o.allow_absent_dir = true;
+        o.retry_pin = Some((s.to_owned(), Some(p), Some(ArtifactOrigin::Suspend)));
         read_checkpoint_execution_and_memory_with_options(dir.path(), &[], &o, false)
     };
     // Wrong pin/identity returns retryable `WrongPin`; matching pin stays final `Invalid`.
-    for (req, retry) in [
-        (Some((sid.as_str(), expected_pin)), None),
-        (Some((other_sid.as_str(), actual_pin)), None),
-        (None, Some((sid.as_str(), expected_pin))),
+    for (s, p) in [
+        (sid.as_str(), expected_pin),
+        (other_sid.as_str(), actual_pin),
     ] {
-        assert!(matches!(read(req, retry), Err(SidecarErr::WrongPin(_))));
+        assert!(matches!(read(s, p), Err(SidecarErr::WrongPin(_))));
     }
-    for (req, retry) in [
-        (Some((sid.as_str(), actual_pin)), None),
-        (None, Some((sid.as_str(), actual_pin))),
-    ] {
-        assert!(matches!(read(req, retry), Err(SidecarErr::Invalid(_))));
-    }
-}
-
-#[tokio::test]
-async fn verified_target_checkpoint_refuses_remote_staging_before_touching_checkpoint_or_pin() {
-    let (_e0, e1_exec) = environments();
-    let e1_ref = e1_exec.environment().unwrap();
-    let (_tmp, svc, s) = mk_svc(SandboxState::Suspended, None, None);
-    let pin = LocalArtifactId::new();
-    let (root, snap, orig) = seed_local_checkpoint(&svc, &s, pin, &e1_exec);
-    svc.local_artifacts
-        .adopt_suspended(&s, pin, &snap.to_string_lossy())
-        .unwrap();
-    let row = svc.lookup_sandbox(&s).unwrap();
-    assert_eq!(row.current_local_artifact_id, Some(pin));
-    write_seed_metadata(&root, &row, &e1_exec);
-    let ruri = format!("s3://space-test/suspend_snapshots/{s}/other?region=us-east-1");
-    let all_hints = [
-        (Some(ruri.as_str()), Some("other-node")),
-        (Some(ruri.as_str()), None),
-        (None, None),
-    ];
-    let two_hints = [(Some(ruri.as_str()), Some("other-node")), (None, None)];
-    let check_all =
-        async |hints: &[(Option<&str>, Option<&str>)], p: LocalArtifactId, c: Code, msg: &str| {
-            for &(u, src) in hints {
-                assert_err(verified_start(&svc, &s, u, src, e1_ref, p).await, c, msg);
-                assert_eq!(fs::read(snap.join("snapshot.json")).unwrap(), orig);
-                let after = svc.lookup_sandbox(&s).unwrap();
-                assert!(
-                    after.current_local_artifact_id == Some(pin)
-                        && after.state.is_unowned(SandboxState::Suspended)
-                );
-            }
-        };
-
-    let (tm, ok) = ("GetTemplate", Code::Internal);
-    check_all(&all_hints, LocalArtifactId::new(), FP, "decided target").await;
-    check_all(&all_hints, pin, ok, tm).await;
-    fs::remove_file(root.join("instance/rootfs.ext4")).unwrap();
-    check_all(&two_hints, pin, FP, "cannot stage").await;
-    w(&root.join("instance"), "rootfs.ext4", b"x");
-    fs::remove_file(snap.join("vmstate")).unwrap();
-    for a in crate::snapshot_upload::encrypted_vm_artifacts() {
-        w(&root.join("instance"), a.local_name, b"luks");
-    }
-    check_all(&two_hints, pin, FP, "cannot stage").await;
-
-    let absent = SandboxId::new().to_string();
-    assert_err(
-        verified_start(&svc, &absent, Some(&ruri), Some("other-node"), e1_ref, pin).await,
-        FP,
-        "decided target",
-    );
-    assert!(matches!(svc.lookup_sandbox(&absent), Err(st) if st.code() == Code::NotFound));
-}
-
-#[tokio::test]
-async fn retried_remote_direct_wake_after_interrupted_staging_restores_locally() {
-    let (_e0, e1_exec) = environments();
-    let e1_ref = e1_exec.environment().unwrap();
-    let (_tmp, svc, s) = mk_svc(SandboxState::Restoring, None, None);
-    let pin = LocalArtifactId::new();
-    let (root, snap, orig) = seed_local_checkpoint(&svc, &s, pin, &e1_exec);
-    db::publish_restored_suspended_artifact(
-        &svc.db.lock().unwrap(),
-        &s,
-        pin,
-        &snap.to_string_lossy(),
-    )
-    .unwrap();
-    let row = svc.lookup_sandbox(&s).unwrap();
-    assert!(
-        row.state.is_unowned(SandboxState::Suspended) && row.current_local_artifact_id == Some(pin)
-    );
-    write_seed_metadata(&root, &row, &e1_exec);
-
-    let ruri = format!("s3://space-test/suspend_snapshots/{s}/staged?region=us-east-1");
-    let this_node = crate::service::test_options::test_node_id().to_string();
-    let other_node = format!("other-node-{}", uuid::Uuid::now_v7());
-    let op_id = crate::db::RuntimeUpgradeOperationId::from_uuid(uuid::Uuid::now_v7()).to_string();
-    Box::pin(svc.stage_missing_checkpoint(crate::proto::StartRequest {
-        sandbox_id: s.clone(),
-        checkpoint: Some("suspend".into()),
-        suspend_restore_storage_uri: Some(ruri.clone()),
-        suspend_restore_source_node: Some(other_node.clone()),
-        ..Default::default()
-    }))
-    .await
-    .unwrap();
-
-    let wake_err = |src: Option<&str>, cp: Option<LocalArtifactId>| {
-        let req = crate::service::activation_support::internal_request(crate::proto::WakeRequest {
-            sandbox_id: s.clone(),
-            blocking: true,
-            start_context: Some(crate::proto::WakeStartContext {
-                route_identity: Some(crate::proto::SpaceApiRouteIdentity {
-                    sandbox_id: Some(s.clone()),
-                    route_generation: Some(1),
-                    current_node_id: Some(this_node.clone()),
-                    substrate_kind: crate::proto::SandboxSubstrateKind::Direct as i32,
-                    execution_generation: Some(1),
-                    ..Default::default()
-                }),
-                suspend_restore_storage_uri: Some(ruri.clone()),
-                suspend_restore_source_node: src.map(ToOwned::to_owned),
-                ..Default::default()
-            }),
-            runtime_upgrade: Some(crate::proto::WakeRuntimeUpgrade {
-                operation_id: op_id.clone(),
-                target_environment: e1_ref.to_string(),
-                authorization: Some(crate::proto::RuntimeUpgradeAuthorization {
-                    authorization_id: "auth-1".into(),
-                    reason: "test".into(),
-                    memory_loss: true,
-                }),
-                checkpoint_local_artifact_id: cp.map(|id| id.to_string()),
-            }),
-            ..Default::default()
-        });
-        let (svc, s, snap, orig) = (&svc, &s, &snap, &orig);
-        async move {
-            let err = Box::pin(svc.wake(req)).await.unwrap_err();
-            assert_eq!(fs::read(snap.join("snapshot.json")).unwrap(), *orig);
-            assert_eq!(
-                svc.lookup_sandbox(s).unwrap().current_local_artifact_id,
-                Some(pin)
-            );
-            err
-        }
-    };
-
-    let (tm, ok) = ("GetTemplate", Code::Internal);
-    assert!(svc.lookup_sandbox(&s).unwrap().node_execution_id.is_some());
-    for src in [Some(other_node.as_str()), None] {
-        assert_err(wake_err(src, Some(pin)).await, ok, tm);
-    }
-    crate::db::test_fixtures::other_release::failure_reason(
-        &svc.db.lock().unwrap(),
-        &s,
-        "cross-node restore artifact staging failed: transient s3 error",
-    );
-    assert_err(wake_err(Some(&other_node), Some(pin)).await, ok, tm);
-    for wp in [Some(LocalArtifactId::new()), None] {
-        assert_eq!(wake_err(Some(&other_node), wp).await.code(), FP);
-    }
-    {
-        let db = svc.db.lock().unwrap();
-        let ms = db::CleanupCompletion::MarkSuspended;
-        db::upsert_sandbox_execution_metadata(&db, &s, &e1_exec).unwrap();
-        db::mark_cleanup_required(&db, &s, true, ms, "restore readiness failed").unwrap();
-        db::complete_row_intent_cleanup(&db, &s, ms, None).unwrap();
-    }
-    let rb = svc.lookup_sandbox(&s).unwrap();
-    assert!(
-        rb.state.is_unowned(SandboxState::Suspended)
-            && rb.current_local_artifact_id == Some(pin)
-            && rb.failure_reason.is_none()
-            && rb.execution_metadata.is_some()
-    );
-    for src in [Some(other_node.as_str()), None] {
-        assert_err(wake_err(src, Some(pin)).await, FP, "cannot stage");
-    }
-    assert_err(
-        verified_start(&svc, &s, None, None, e1_ref, pin).await,
-        ok,
-        tm,
-    );
-}
-
-#[test]
-fn local_suspend_snapshot_materialized_rejects_mixed_encrypted_dirs_symlinks_and_hardlinks() {
-    use crate::service::start::restore_staging::local_suspend_snapshot_materialized_for_encryption as chk;
-    let tmp = tempfile::tempdir().unwrap();
-    let sid = "sbx-enc-check";
-    let (snap, inst) = (
-        tmp.path().join(sid).join("snapshot"),
-        tmp.path().join(sid).join("instance"),
-    );
-    fs::create_dir_all(&snap).unwrap();
-    fs::create_dir_all(&inst).unwrap();
-    let c = |enc| chk(tmp.path(), sid, enc);
-    w(&inst, "cow.luks", b"cow");
-    w(&inst, "snapshot.luks", b"snap");
-    assert!(c(true) && !c(false));
-    w(&inst, "snapshot.luks", b"");
-    assert!(!c(true));
-    w(&inst, "snapshot.luks", b"snap");
-    w(&snap, "cow.luks", b"partial-cow");
-    assert!(!c(true));
-    w(&snap, "snapshot.luks", b"");
-    assert!(!c(true));
-    w(&snap, "snapshot.luks", b"staged-snap");
-    assert!(c(true));
-    w(&snap, "vmstate", b"v");
-    w(&snap, "memory", b"");
-    assert!(!c(false));
-    w(&snap, "memory", b"m");
-    assert!(c(false));
-    #[cfg(unix)]
-    {
-        let alias = tmp.path().join("memory-hardlink");
-        fs::hard_link(snap.join("memory"), &alias).unwrap();
-        assert!(!c(false));
-        fs::remove_file(&alias).unwrap();
-        assert!(c(false));
-        let real = tmp.path().join("real-vmstate");
-        w(tmp.path(), "real-vmstate", b"v");
-        fs::remove_file(snap.join("vmstate")).unwrap();
-        std::os::unix::fs::symlink(&real, snap.join("vmstate")).unwrap();
-        assert!(!c(false));
-    }
-    fs::remove_dir_all(&snap).unwrap();
-    fs::write(&snap, b"not-a-dir").unwrap();
-    assert!(!c(true));
+    assert!(matches!(
+        read(sid.as_str(), actual_pin),
+        Err(SidecarErr::Invalid(_))
+    ));
 }

@@ -460,7 +460,6 @@ async fn a_refused_activation_is_recorded_only_on_the_sandbox_it_was_decided_on(
             tonic::Extensions::new(),
             operation_id,
             start.clone(),
-            target.environment().unwrap(),
             None,
         )
     };
