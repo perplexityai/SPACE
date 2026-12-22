@@ -365,6 +365,8 @@ impl BridgeGuestMeta for SpacedGuestService {
         Ok(Response::new(ConfigureGuestResponse {
             applied_generation,
             service_generation: self.inner.service_generation.clone(),
+            ssh_host_key_public: String::new(),
+            ssh_host_key_fingerprint: String::new(),
         }))
     }
 

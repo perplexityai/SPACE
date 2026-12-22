@@ -555,3 +555,66 @@ async fn apply_state_reports_update_only_sandboxes_active_on_the_reporting_node(
     );
     Ok(())
 }
+
+/// The first reported SSH host key is pinned inside the update itself: a
+/// report that raced it, read before the pin existed, still cannot replace it.
+#[tokio::test(flavor = "multi_thread")]
+async fn first_reported_ssh_host_key_stays_pinned() -> TestResult {
+    use pplx_space_guest_config::{ApplyState, ObservedGuestCapabilities};
+
+    use crate::guest_config::{self, GuestConfigApplyReport};
+
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let node = insert_node(&db.pool).await?;
+    let id = insert_sandbox(&db.pool, None, "started").await?;
+    place_on(&db.pool, id, node).await?;
+    let sandbox_id = SandboxId::from_uuid(id);
+    let caps = |key: Option<&str>| ObservedGuestCapabilities {
+        ssh_host_key_public: key.map(|key| format!("ssh-ed25519 {key}")),
+        ssh_host_key_fingerprint: key.map(|key| format!("SHA256:{key}")),
+        ..ObservedGuestCapabilities::default_hardware_vm_linux()
+    };
+    let report = async |key: Option<&str>| {
+        guest_config::record_apply_states(
+            &db.pool,
+            node,
+            &[GuestConfigApplyReport {
+                sandbox_id,
+                attempted_generation: 0,
+                applied_generation: 0,
+                apply_state: ApplyState::Applied,
+                error: None,
+                service_generation: None,
+                guest_capabilities: Some(&caps(key)),
+            }],
+        )
+        .await
+    };
+
+    let (a, b) = tokio::join!(report(Some("a")), report(Some("b")));
+    let missed = [a?, b?];
+    assert_eq!(
+        missed.iter().filter(|missed| missed.is_empty()).count(),
+        1,
+        "exactly one of two concurrent first reports wins: {missed:?}"
+    );
+    let winner = if missed[0].is_empty() { "a" } else { "b" };
+
+    assert!(
+        report(None).await?.is_empty(),
+        "a report without a key lands"
+    );
+    assert_eq!(
+        report(Some("c")).await?,
+        [sandbox_id],
+        "a changed key is refused"
+    );
+    let stored = guest_config::get(&db.pool, sandbox_id)
+        .await?
+        .and_then(|row| row.guest_capabilities)
+        .expect("capabilities stored");
+    assert_eq!(stored, caps(Some(winner)));
+    Ok(())
+}

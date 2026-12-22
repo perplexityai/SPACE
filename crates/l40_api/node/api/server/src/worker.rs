@@ -497,6 +497,27 @@ where
     }
 }
 
+async fn next_ssh_relay_chunk(
+    (mut inbound, shutdown_token): (
+        tonic::Streaming<pplx_space_sbx_mgr_client::proto::SshRelayChunk>,
+        CancellationToken,
+    ),
+) -> Option<(
+    pplx_space_sbx_mgr_client::proto::SshRelayChunk,
+    (
+        tonic::Streaming<pplx_space_sbx_mgr_client::proto::SshRelayChunk>,
+        CancellationToken,
+    ),
+)> {
+    tokio::select! {
+        result = inbound.message() => match result {
+            Ok(Some(chunk)) => Some((chunk, (inbound, shutdown_token))),
+            Ok(None) | Err(_) => None,
+        },
+        () = shutdown_token.cancelled() => None,
+    }
+}
+
 async fn next_service_port_ingress_frame(
     (mut inbound, sandbox_id, shutdown_token): ServicePortIngressForwardState,
 ) -> Option<(ServicePortIngressFrame, ServicePortIngressForwardState)> {
@@ -832,6 +853,7 @@ impl WorkerApi for WorkerApiService {
     type SpacedConnectProcessStream =
         PinnedResponseStream<pplx_space_sbx_mgr_client::proto::SpacedProcessEvent>;
     type ServicePortIngressStream = PinnedResponseStream<ServicePortIngressFrame>;
+    type RelaySshStream = PinnedResponseStream<pplx_space_sbx_mgr_client::proto::SshRelayChunk>;
 
     // ── Sandbox lifecycle (sandbox-manager) ──────────────────────────────────
 
@@ -1382,6 +1404,43 @@ impl WorkerApi for WorkerApiService {
             spaced_close_loopback_bridge,
             r
         )
+    }
+
+    async fn relay_ssh(
+        &self,
+        r: Request<tonic::Streaming<pplx_space_sbx_mgr_client::proto::SshRelayChunk>>,
+    ) -> Result<Response<Self::RelaySshStream>, Status> {
+        let metadata = pplx_space_api_route::space_api_route_token_metadata(r.metadata());
+        let mut inbound = r.into_inner();
+        let first = match timeout(SERVICE_PORT_INGRESS_FIRST_FRAME_TIMEOUT, inbound.message()).await
+        {
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => {
+                return Err(Status::invalid_argument(
+                    "ssh relay first chunk with sandbox_id is required",
+                ));
+            }
+            Ok(Err(status)) => return Err(status),
+            Err(_) => {
+                return Err(Status::deadline_exceeded("ssh relay first chunk timed out"));
+            }
+        };
+        let sandbox_id = first
+            .sandbox_id
+            .parse::<SandboxId>()
+            .map_err(|_| Status::invalid_argument("sandbox_id is invalid"))?;
+        let sandbox_id_string = sandbox_id.to_string();
+        record_sandbox_id(&tracing::Span::current(), &sandbox_id_string);
+        let permit = self
+            .acquire_service_port_ingress_permit(&sandbox_id_string)
+            .await?;
+        let shutdown_token = self.shutdown_token.child_token();
+        let rest = futures_util::stream::unfold((inbound, shutdown_token), next_ssh_relay_chunk);
+        let request_stream = tokio_stream::iter(std::iter::once(first)).chain(rest);
+        let mut request = Request::new(request_stream);
+        *request.metadata_mut() = metadata;
+        let response = self.clients.sbx_streams().relay_ssh(request).await?;
+        Ok(response.map(|stream| guard_stream(stream, permit)))
     }
 
     async fn service_port_ingress(

@@ -6875,6 +6875,7 @@ dependencies = [
 name = "pplx-space-internal-api-server"
 version = "0.8.2"
 dependencies = [
+ "base64 0.23.1",
  "futures-util",
  "hex",
  "insta",

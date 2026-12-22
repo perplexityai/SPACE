@@ -143,8 +143,13 @@ pub struct GuestConfigApplyReport<'a> {
 
 /// Record node-reported guest configuration apply outcomes, fenced on the
 /// sandbox being assigned to `node_id` and guarded against stale generation
-/// regressions. Returns sandbox IDs that were not updated (missing or not
-/// assigned to `node_id`).
+/// regressions. Returns sandbox IDs that were not updated: missing, not
+/// assigned to `node_id`, stale, or reporting another SSH host key.
+///
+/// The first reported SSH host key is pinned. The comparison is part of the
+/// `UPDATE`, which PostgreSQL re-evaluates against the row a concurrent report
+/// just wrote, so two first reports cannot replace each other. A report without
+/// a key keeps the pinned one.
 pub async fn record_apply_states(
     executor: impl Executor<'_>,
     node_id: NodeId,
@@ -194,7 +199,20 @@ pub async fn record_apply_states(
              END,
              guest_capabilities = CASE
                  WHEN i.attempted_generation >= s.guest_config_generation
-                 THEN COALESCE(i.guest_capabilities, s.guest_capabilities)
+                 THEN COALESCE(
+                     i.guest_capabilities || jsonb_strip_nulls(jsonb_build_object(
+                         'ssh_host_key_public', CASE
+                             WHEN s.guest_capabilities->>'ssh_host_key_fingerprint' IS NULL
+                             THEN i.guest_capabilities->>'ssh_host_key_public'
+                             ELSE s.guest_capabilities->>'ssh_host_key_public'
+                         END,
+                         'ssh_host_key_fingerprint', COALESCE(
+                             s.guest_capabilities->>'ssh_host_key_fingerprint',
+                             i.guest_capabilities->>'ssh_host_key_fingerprint'
+                         )
+                     )),
+                     s.guest_capabilities
+                 )
                  ELSE s.guest_capabilities
              END,
              updated_at = NOW()
@@ -205,6 +223,10 @@ pub async fn record_apply_states(
            AND i.applied_generation <= s.guest_config_generation
            AND i.attempted_generation <= s.guest_config_generation
            AND (i.apply_state <> 'applied' OR i.applied_generation = i.attempted_generation)
+           AND COALESCE(
+                 i.guest_capabilities->>'ssh_host_key_fingerprint'
+                     = s.guest_capabilities->>'ssh_host_key_fingerprint',
+                 TRUE)
          RETURNING s.id"
     ))
     .bind(node_id)
