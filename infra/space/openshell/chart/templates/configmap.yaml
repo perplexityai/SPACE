@@ -15,6 +15,9 @@ data:
     {{- if .Values.gateway.tls.disabled }}
     disable_tls = true
     {{- end }}
+    {{- with .Values.gateway.imagePreparationTimeoutSeconds }}
+    image_preparation_timeout_seconds = {{ int . }}
+    {{- end }}
 
     [openshell.gateway.auth]
     allow_unauthenticated_users = {{ .Values.gateway.auth.allowUnauthenticatedUsers | ternary "true" "false" }}

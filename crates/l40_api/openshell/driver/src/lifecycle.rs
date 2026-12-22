@@ -120,6 +120,23 @@ pub enum DeleteError {
     TimedOut { waited: Duration },
 }
 
+/// A network policy operation failed.
+#[derive(Debug, thiserror::Error)]
+pub enum NetworkPolicyError {
+    #[error("SPACE did not accept the network policy")]
+    Space(#[source] SpaceApiError),
+    #[error("SPACE network policy operation {operation_id} ended as {state}")]
+    OperationFailed {
+        operation_id: OperationId,
+        state: OperationState,
+    },
+    #[error("SPACE network policy update exceeded {waited:?}")]
+    TimedOut { waited: Duration },
+}
+
+/// Budget for one network policy update.
+const NETWORK_POLICY_DEADLINE: Duration = Duration::from_secs(60);
+
 /// What a delete found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteOutcome {
@@ -749,7 +766,40 @@ impl SandboxLifecycle {
         Ok(DeleteOutcome::Released)
     }
 
-    /// Polls an accepted operation until it settles.
+    /// Wait for the network policy operation, not a host enforcement signal.
+    ///
+    /// Each call is a new update with a fresh idempotency key: setting a
+    /// policy twice has the same effect as once, and a failed attempt must
+    /// not be replayed to the caller's retry.
+    pub async fn set_network_policy(
+        &self,
+        space_id: PublicSandboxId,
+        policy: &NetworkPolicyV1,
+    ) -> Result<(), NetworkPolicyError> {
+        let waited = NETWORK_POLICY_DEADLINE;
+        let wait = Wait::start(self.timing.poll_interval, waited);
+        let stopped = |error| match error {
+            WaitError::Expired => NetworkPolicyError::TimedOut { waited },
+            WaitError::Space(error) => NetworkPolicyError::Space(error),
+        };
+        let key = idempotency_key(&format!("openshell-policy-{}", uuid::Uuid::now_v7()));
+        let accepted = wait
+            .call(self.api.set_network_policy(&key, space_id, policy))
+            .await
+            .map_err(stopped)?;
+        let operation = self
+            .await_operation(accepted, &wait)
+            .await
+            .map_err(stopped)?;
+        match settled(Some(&operation)) {
+            Some(Settled::Succeeded) => Ok(()),
+            _ => Err(NetworkPolicyError::OperationFailed {
+                operation_id: operation.id,
+                state: operation.state,
+            }),
+        }
+    }
+
     async fn await_operation(
         &self,
         accepted: SandboxOperationResponse,
@@ -832,8 +882,7 @@ fn space_request(binding: &Binding, network_policy: &NetworkPolicyV1) -> CreateS
         env: Default::default(),
         metadata: binding.to_metadata(),
         resources: None,
-        // The operator's fixed policy (deny-all by default), never a
-        // translated OpenShell policy (PLA-8991).
+        // Configuration sync always starts with deny-all.
         network_policy: Some(network_policy.clone()),
         auto_lifecycle: None,
         idle_timeout: None,

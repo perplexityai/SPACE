@@ -33,6 +33,13 @@ pub mod openshell {
         }
     }
 
+    /// The gateway RPCs a sandbox supervisor uses
+    /// for configuration admission (`proto/openshell/demo`), not the full
+    /// upstream `openshell.v1` service.
+    pub mod v1 {
+        tonic::include_proto!("openshell.v1");
+    }
+
     pub mod compute {
         // Upstream comments and prost's generated oneof layout are not hand-edited.
         #[allow(clippy::doc_lazy_continuation, clippy::large_enum_variant)]

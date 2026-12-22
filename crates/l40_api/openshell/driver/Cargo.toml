@@ -22,9 +22,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "sync", "rt", "time"] }
 tokio-stream = { workspace = true, features = ["net", "sync"] }
 tokio-util = { workspace = true }
-tonic = { workspace = true }
+tonic = { workspace = true, features = ["tls-aws-lc"] }
 tracing = { workspace = true }
 url = { workspace = true }
+uuid = { workspace = true }
 
 # internal
 pplx-space-execution-spec = { workspace = true }

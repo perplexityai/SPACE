@@ -22,37 +22,55 @@ const REASON_FAILED: &str = "SandboxFailed";
 const REASON_NOT_RUNNING: &str = "SandboxNotRunning";
 const REASON_DELETING: &str = "Deleting";
 
+#[derive(Clone, Debug, Default)]
+pub enum Admission {
+    #[default]
+    Pending,
+    Accepted,
+    Rejected(String),
+}
+
 /// The sandbox OpenShell sees for a bound SPACE sandbox.
 #[must_use]
-pub fn driver_sandbox(bound: &BoundSandbox) -> DriverSandbox {
+pub fn driver_sandbox(bound: &BoundSandbox, admission: &Admission) -> DriverSandbox {
     DriverSandbox {
         id: bound.binding.sandbox_id.as_str().to_owned(),
         name: bound.binding.name.clone(),
         namespace: String::new(),
         spec: None,
-        status: Some(driver_status(&bound.binding.name, &bound.sandbox)),
+        status: Some(driver_status(
+            &bound.binding.name,
+            &bound.sandbox,
+            admission,
+        )),
         workspace: bound.binding.workspace.clone(),
     }
 }
 
 /// Reports the SPACE sandbox ID as the instance and a single `Ready`
 /// condition.
-///
-/// DEMO SHORTCUT (not PLA-8984): `Ready` is true as soon as SPACE reports
-/// the sandbox running. The only policy is the fixed one the driver sets at
-/// create, and nothing here confirms that the host enforces it; PLA-8984
-/// replaces this with Ready gated on confirmed enforcement.
-fn driver_status(name: &str, sandbox: &PublicSandbox) -> DriverSandboxStatus {
+fn driver_status(
+    name: &str,
+    sandbox: &PublicSandbox,
+    admission: &Admission,
+) -> DriverSandboxStatus {
     use SandboxLifecycleState as State;
 
     let (status, reason, message) = match &sandbox.state {
-        State::Running => (
-            CONDITION_TRUE,
-            REASON_RUNNING,
-            "SPACE sandbox is running with the network policy fixed at create; \
-             enforcement is not independently confirmed"
-                .to_owned(),
-        ),
+        State::Running => match admission {
+            Admission::Pending => (
+                CONDITION_FALSE,
+                REASON_DEPENDENCIES_NOT_READY,
+                "Waiting for network policy update and gateway admission".to_owned(),
+            ),
+            Admission::Accepted => (
+                CONDITION_TRUE,
+                REASON_RUNNING,
+                "SPACE policy operation succeeded and gateway configuration was accepted"
+                    .to_owned(),
+            ),
+            Admission::Rejected(message) => (CONDITION_FALSE, "PolicyRejected", message.clone()),
+        },
         State::Creating
         | State::Starting
         | State::Resuming

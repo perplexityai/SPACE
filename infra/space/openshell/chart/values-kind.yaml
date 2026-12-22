@@ -5,6 +5,7 @@
 nodeSelector:
   kubernetes.io/arch: null
 driver:
+  gatewayEndpoint: http://127.0.0.1:8080
   spaceApiEndpoint: http://space-api:8080
   allowInsecureHttp: true
   # Created by hand from a local session token; see the README.

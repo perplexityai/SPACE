@@ -1,0 +1,84 @@
+// Wire-compatible subset of OpenShell v0.1.13
+// proto/openshell.proto (NVIDIA/OpenShell 18fae6bd0f145b6dcff94069478f2f5163e4f3de):
+// only the supervisor-to-gateway RPCs the SPACE driver calls to stand in for
+// the in-guest supervisor's configuration admission and policy
+// load reports. Package, service,
+// method, message and field names and numbers are copied verbatim; nothing
+// else from openshell.proto is vendored, and the authorization options are
+// omitted because only the gateway evaluates them.
+
+syntax = "proto3";
+
+package openshell.v1;
+
+import "sandbox.proto";
+
+service OpenShell {
+  // Get sandbox settings by id. Sandbox principals use it to learn the
+  // effective configuration generation they acknowledge.
+  rpc GetSandboxConfig(openshell.sandbox.v1.GetSandboxConfigRequest)
+      returns (openshell.sandbox.v1.GetSandboxConfigResponse);
+
+  // Register startup and acknowledge an exact validated runtime configuration.
+  rpc ReportSandboxConfiguration(ReportSandboxConfigurationRequest)
+      returns (ReportSandboxConfigurationResponse);
+
+  // Report policy load result (called by sandbox after reload attempt).
+  rpc ReportPolicyStatus(ReportPolicyStatusRequest)
+      returns (ReportPolicyStatusResponse);
+}
+
+enum ConfigurationAdmissionState {
+  CONFIGURATION_ADMISSION_STATE_UNSPECIFIED = 0;
+  CONFIGURATION_ADMISSION_STATE_PENDING = 1;
+  CONFIGURATION_ADMISSION_STATE_ACCEPTED = 2;
+  CONFIGURATION_ADMISSION_STATE_REJECTED = 3;
+}
+
+message SandboxConfigurationAdmission {
+  string instance_id = 1;
+  ConfigurationAdmissionState state = 2;
+  uint32 policy_version = 3;
+  string policy_hash = 4;
+  uint64 config_revision = 5;
+  uint64 provider_env_revision = 6;
+  string error = 7;
+}
+
+message ReportSandboxConfigurationRequest {
+  string sandbox_id = 1;
+  SandboxConfigurationAdmission admission = 2;
+  // Pending registration replaces only this previously observed instance.
+  string expected_instance_id = 3;
+}
+
+message ReportSandboxConfigurationResponse {}
+
+// Report policy load status (called by sandbox runtime after reload attempt).
+message ReportPolicyStatusRequest {
+  // Sandbox id.
+  string sandbox_id = 1;
+  // The policy version that was attempted.
+  uint32 version = 2;
+  // Load result status.
+  PolicyStatus status = 3;
+  // Error message if status is FAILED.
+  string load_error = 4;
+}
+
+// Report policy status response.
+message ReportPolicyStatusResponse {}
+
+enum PolicyStatus {
+  POLICY_STATUS_UNSPECIFIED = 0;
+  // Server received the update; sandbox has not yet loaded it.
+  POLICY_STATUS_PENDING = 1;
+  // Sandbox successfully applied this policy version.
+  POLICY_STATUS_LOADED = 2;
+  // Sandbox attempted to apply but failed; LKG policy remains active.
+  // ListSandboxPolicies also uses FAILED for historical payloads that are
+  // invalid under the current schema; load_error contains the diagnostic.
+  POLICY_STATUS_FAILED = 3;
+  // A newer version was persisted before the sandbox loaded this one.
+  POLICY_STATUS_SUPERSEDED = 4;
+}

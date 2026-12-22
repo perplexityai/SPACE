@@ -5,11 +5,12 @@
 //! types [`crate::lifecycle`] works on and turns lifecycle errors into gRPC
 //! statuses.
 
+use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use futures_util::StreamExt;
-use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_openshell_protocol::openshell::compute::v1::{
     AuthenticateSandboxRequest, AuthenticateSandboxResponse, CreateSandboxRequest,
     CreateSandboxResponse, DeleteSandboxRequest, DeleteSandboxResponse, DeleteWorkspaceRequest,
@@ -21,7 +22,7 @@ use pplx_space_openshell_protocol::openshell::compute::v1::{
     WatchSandboxesEvent, WatchSandboxesRequest, WatchSandboxesSandboxEvent,
     compute_driver_server::ComputeDriver, watch_sandboxes_event::Payload,
 };
-use pplx_space_public_api::PublicErrorCode;
+use pplx_space_public_api::{PublicErrorCode, SandboxLifecycleState};
 use pplx_space_template_model::TemplateReference;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
@@ -29,29 +30,69 @@ use tokio_stream::{Stream, wrappers::BroadcastStream};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
-use crate::binding::{Binding, BindingError, OpenShellSandboxId};
+use crate::admission::{
+    Acknowledged, AdmissionError, ConfigurationSync, SandboxPrincipal, SandboxPrincipalClient,
+};
+use crate::binding::{Binding, BindingError, BoundSandbox, OpenShellSandboxId};
 use crate::capabilities::{build_capabilities_response, validate_gateway_metadata};
 use crate::config::DriverConfig;
 use crate::lifecycle::{
     CreateError, DeleteError, DeleteOutcome, InventoryError, LifecycleTiming, SandboxLifecycle,
 };
+use crate::policy::translate;
 use crate::space_api::{SpaceApi, SpaceApiError};
-use crate::status::driver_sandbox;
+use crate::status::{Admission, driver_sandbox};
+use pplx_space_openshell_protocol::openshell::sandbox::v1::GetSandboxConfigResponse;
+use pplx_space_public_api::PublicSandboxId;
 
 /// SPACE external compute driver service.
 ///
 /// Serves the `GetCapabilities` handshake and sandbox create, get, list,
 /// delete and watch against the SPACE native API. Stop, start, workspace and
 /// policy validation RPCs fail closed with `UNIMPLEMENTED`.
+/// With a gateway endpoint, each created sandbox's OpenShell
+/// network policy is translated by [`crate::policy`] and kept in force in
+/// SPACE.
 #[derive(Debug, Clone)]
 pub struct SpaceComputeDriver {
     config: Arc<DriverConfig>,
     lifecycle: Arc<SandboxLifecycle>,
     events: broadcast::Sender<WatchSandboxesEvent>,
     shutdown_token: CancellationToken,
+    /// The gateway's gRPC listener, for configuration
+    /// admission on behalf of created sandboxes. `None` leaves them pending.
+    gateway: Option<tonic::transport::Channel>,
+    sessions: Arc<Mutex<HashMap<PublicSandboxId, Session>>>,
+}
+
+/// How long admission waits for a created SPACE
+/// sandbox to run, and how it retries the gateway.
+const ADMISSION_RUNNING_DEADLINE: Duration = Duration::from_secs(180);
+const ADMISSION_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How often policy sync reads the gateway's
+/// configuration generation.
+const POLICY_SYNC_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Debug)]
+struct Session {
+    sandbox_id: OpenShellSandboxId,
+    admission: Admission,
+    cancel: CancellationToken,
 }
 
 impl SpaceComputeDriver {
+    fn sessions(&self) -> MutexGuard<'_, HashMap<PublicSandboxId, Session>> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn snapshot(&self, bound: &BoundSandbox) -> DriverSandbox {
+        let sessions = self.sessions();
+        let admission = sessions
+            .get(&bound.sandbox.id)
+            .map_or(&Admission::Pending, |session| &session.admission);
+        driver_sandbox(bound, admission)
+    }
+
     /// Creates a new [`SpaceComputeDriver`] from a validated [`DriverConfig`]
     /// that runs sandboxes through `space_api`.
     #[must_use]
@@ -61,13 +102,21 @@ impl SpaceComputeDriver {
         shutdown_token: CancellationToken,
     ) -> Self {
         let (events, _) = broadcast::channel(64);
-        let lifecycle = SandboxLifecycle::new(space_api, LifecycleTiming::default())
-            .with_network_policy(config.network_policy.clone());
+        let gateway = config
+            .gateway_endpoint
+            .as_ref()
+            .map(tonic::transport::Endpoint::connect_lazy);
+        let mut lifecycle = SandboxLifecycle::new(space_api, LifecycleTiming::default());
+        if gateway.is_none() {
+            lifecycle = lifecycle.with_network_policy(config.network_policy.clone());
+        }
         Self {
+            sessions: Arc::default(),
             config: Arc::new(config),
             lifecycle: Arc::new(lifecycle),
             events,
             shutdown_token,
+            gateway,
         }
     }
 
@@ -80,21 +129,67 @@ impl SpaceComputeDriver {
     /// Rebuilds the driver's view of its sandboxes from SPACE and returns how
     /// many it found. Reads only; nothing is created or deleted.
     pub async fn reconcile(&self) -> Result<usize, InventoryError> {
-        self.lifecycle.list().await.map(|bound| bound.len())
+        let bound = self.lifecycle.list().await?;
+        for sandbox in &bound {
+            if !self.sessions().contains_key(&sandbox.sandbox.id) {
+                tracing::warn!(openshell_sandbox_id = %sandbox.binding.sandbox_id,
+                    "no sandbox token after restart; cannot sync policy or confirm readiness; recreate the sandbox");
+            }
+        }
+        Ok(bound.len())
     }
 
-    /// Tells Gateway watchers about a sandbox change. Having no watcher is
-    /// normal: the Gateway also reads the full inventory periodically.
+    /// Tells Gateway watchers about a sandbox change.
     fn publish(&self, payload: Payload) {
-        if self
-            .events
-            .send(WatchSandboxesEvent {
-                payload: Some(payload),
-            })
-            .is_err()
+        publish(&self.events, payload);
+    }
+
+    /// Once the SPACE sandbox runs, keeps
+    /// its SPACE network policy in step with the gateway's configuration and
+    /// acknowledges each generation as its supervisor would. The token lives
+    /// only in this task.
+    fn spawn_admission(&self, bound: &BoundSandbox, sandbox_token: &str) {
+        let Some(channel) = self.gateway.clone() else {
+            return;
+        };
+        let binding = &bound.binding;
+        let Some(principal) = SandboxPrincipal::new(
+            binding.sandbox_id.as_str(),
+            &binding.name,
+            &binding.workspace,
+            sandbox_token,
+        ) else {
+            tracing::warn!(
+                openshell_sandbox_id = %binding.sandbox_id,
+                "gateway sent no sandbox token; the sandbox stays ConfigurationPending"
+            );
+            return;
+        };
+        let sandbox_id = binding.sandbox_id.clone();
+        let client = SandboxPrincipalClient::new(channel, principal);
+        let shutdown = self.shutdown_token.child_token();
         {
-            tracing::debug!("no WatchSandboxes subscriber for a sandbox event");
+            let mut sessions = self.sessions();
+            if sessions.contains_key(&bound.sandbox.id) {
+                return;
+            }
+            sessions.insert(
+                bound.sandbox.id,
+                Session {
+                    sandbox_id: sandbox_id.clone(),
+                    admission: Admission::Pending,
+                    cancel: shutdown.clone(),
+                },
+            );
         }
+        let driver = self.clone();
+        let space_id = bound.sandbox.id;
+        tokio::spawn(async move {
+            tokio::select! {
+                () = shutdown.cancelled() => {}
+                () = admit_and_sync(&driver, &sandbox_id, space_id, client) => {}
+            }
+        });
     }
 
     /// Parses the sandbox the Gateway asks to create.
@@ -190,6 +285,232 @@ enum InvalidCreate {
     TemplateNotAllowed,
     #[error(transparent)]
     Binding(#[from] BindingError),
+}
+
+/// Tells Gateway watchers about a sandbox change. Having no watcher is
+/// normal: the Gateway also reads the full inventory periodically.
+fn publish(events: &broadcast::Sender<WatchSandboxesEvent>, payload: Payload) {
+    if events
+        .send(WatchSandboxesEvent {
+            payload: Some(payload),
+        })
+        .is_err()
+    {
+        tracing::debug!("no WatchSandboxes subscriber for a sandbox event");
+    }
+}
+
+/// Wait for Running, then publish readiness only after a completed SPACE
+/// policy operation and gateway acceptance. Operation completion does not
+/// independently verify that a host has installed the policy.
+///
+/// The gateway demotes a `Ready` snapshot to `Provisioning` while admission
+/// is pending, and recording an acceptance never promotes it back; only a
+/// later driver snapshot does. The snapshot is therefore republished after
+/// each acceptance so clients see `READY` at once, not at the gateway's next
+/// inventory pass (up to a minute later).
+async fn admit_and_sync(
+    driver: &SpaceComputeDriver,
+    sandbox_id: &OpenShellSandboxId,
+    space_id: PublicSandboxId,
+    client: SandboxPrincipalClient,
+) {
+    let lifecycle = &driver.lifecycle;
+    let Some(bound) = wait_running(lifecycle, sandbox_id).await else {
+        return;
+    };
+    if bound.sandbox.id != space_id {
+        return;
+    }
+    let mut sync = ConfigurationSync::new(client);
+    loop {
+        match sync.changed().await {
+            Ok(Some(snapshot)) => {
+                match apply(lifecycle, &mut sync, sandbox_id, space_id, &snapshot).await {
+                    Applied::Stop => return,
+                    Applied::Publish(admission) => {
+                        {
+                            let mut sessions = driver.sessions();
+                            let Some(session) = sessions.get_mut(&space_id) else {
+                                return;
+                            };
+                            session.admission = admission;
+                        }
+                        if let Ok(Some(current)) = lifecycle.get(sandbox_id).await
+                            && current.sandbox.id == space_id
+                        {
+                            driver.publish(Payload::Sandbox(WatchSandboxesSandboxEvent {
+                                sandbox: Some(driver.snapshot(&current)),
+                            }));
+                        }
+                    }
+                    Applied::Continue => {}
+                }
+            }
+            Ok(None) => {}
+            Err(AdmissionError::Rpc(status))
+                if matches!(
+                    status.code(),
+                    tonic::Code::NotFound
+                        | tonic::Code::Unauthenticated
+                        | tonic::Code::PermissionDenied
+                ) =>
+            {
+                tracing::warn!(
+                    openshell_sandbox_id = %sandbox_id,
+                    code = %status.code(),
+                    "gateway unavailable for sandbox or token expired; policy sync stops, last policy remains; recreate sandbox"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::debug!(openshell_sandbox_id = %sandbox_id, error = %error, "configuration read failed");
+            }
+        }
+        tokio::time::sleep(POLICY_SYNC_INTERVAL).await;
+    }
+}
+
+/// What [`apply`] did with one configuration generation.
+#[derive(Debug)]
+enum Applied {
+    /// The gateway recorded a configuration decision.
+    Publish(Admission),
+    /// Not loaded, or left for the next poll.
+    Continue,
+    /// The SPACE sandbox is gone; sync should stop.
+    Stop,
+}
+
+/// Submit one generation and acknowledge the operation. Any failure
+/// other than a missing SPACE sandbox leaves the generation unacknowledged
+/// for the next poll.
+async fn apply(
+    lifecycle: &SandboxLifecycle,
+    sync: &mut ConfigurationSync,
+    sandbox_id: &OpenShellSandboxId,
+    space_id: PublicSandboxId,
+    snapshot: &GetSandboxConfigResponse,
+) -> Applied {
+    let acknowledged = match translate(snapshot.policy.as_ref()) {
+        Err(untranslatable) => {
+            tracing::warn!(
+                openshell_sandbox_id = %sandbox_id,
+                policy_version = snapshot.version,
+                error = %untranslatable,
+                "refusing an OpenShell policy SPACE cannot enforce"
+            );
+            sync.refuse(snapshot, untranslatable.to_string()).await
+        }
+        Ok(translation) => {
+            for note in &translation.notes {
+                tracing::info!(
+                    openshell_sandbox_id = %sandbox_id,
+                    policy_version = snapshot.version,
+                    note = %note,
+                    "OpenShell policy translation"
+                );
+            }
+            if let Err(error) = lifecycle
+                .set_network_policy(space_id, &translation.policy)
+                .await
+            {
+                tracing::warn!(
+                    openshell_sandbox_id = %sandbox_id,
+                    space_sandbox_id = %space_id,
+                    policy_version = snapshot.version,
+                    error = %describe(&error),
+                    "SPACE network policy update failed; retrying"
+                );
+                let gone = matches!(
+                    &error,
+                    crate::lifecycle::NetworkPolicyError::Space(cause)
+                        if cause.code() == Some(&PublicErrorCode::NotFound)
+                );
+                return if gone {
+                    Applied::Stop
+                } else {
+                    Applied::Continue
+                };
+            }
+            tracing::info!(
+                openshell_sandbox_id = %sandbox_id,
+                space_sandbox_id = %space_id,
+                policy_version = snapshot.version,
+                egress = %serde_json::to_string(&translation.policy.egress).unwrap_or_default(),
+                "SPACE network policy operation succeeded"
+            );
+            sync.accept(snapshot).await
+        }
+    };
+    match acknowledged {
+        Ok(Acknowledged::Accepted(accepted)) => {
+            tracing::info!(
+                openshell_sandbox_id = %sandbox_id,
+                instance_id = %accepted.instance_id,
+                policy_version = accepted.policy_version,
+                config_revision = accepted.config_revision,
+                "driver accepted the gateway configuration on behalf of the SPACE sandbox"
+            );
+            return Applied::Publish(Admission::Accepted);
+        }
+        Ok(Acknowledged::Rejected(rejected)) => {
+            return Applied::Publish(Admission::Rejected(rejected.error));
+        }
+        Ok(Acknowledged::LoadFailed { policy_version }) => tracing::warn!(
+            openshell_sandbox_id = %sandbox_id,
+            policy_version,
+            "policy not loaded; the previous SPACE network policy stays in force"
+        ),
+        Err(error) => tracing::warn!(
+            openshell_sandbox_id = %sandbox_id,
+            error = %error,
+            "configuration acknowledgement failed; retrying"
+        ),
+    }
+    Applied::Continue
+}
+
+async fn wait_running(
+    lifecycle: &SandboxLifecycle,
+    sandbox_id: &OpenShellSandboxId,
+) -> Option<BoundSandbox> {
+    use SandboxLifecycleState as State;
+
+    let deadline = tokio::time::Instant::now() + ADMISSION_RUNNING_DEADLINE;
+    loop {
+        match lifecycle.get(sandbox_id).await {
+            Ok(Some(bound)) => match bound.sandbox.state {
+                State::Running => return Some(bound),
+                State::Creating
+                | State::Starting
+                | State::Resuming
+                | State::Restoring
+                | State::Migrating
+                | State::Other(_) => {}
+                ref state => {
+                    tracing::warn!(
+                        openshell_sandbox_id = %sandbox_id,
+                        state = state.as_str(),
+                        "SPACE sandbox will not run; skipping configuration admission"
+                    );
+                    return None;
+                }
+            },
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::debug!(openshell_sandbox_id = %sandbox_id, error = %describe(&error), "SPACE read failed");
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(
+                openshell_sandbox_id = %sandbox_id,
+                "SPACE sandbox did not run in time; skipping configuration admission"
+            );
+            return None;
+        }
+        tokio::time::sleep(ADMISSION_POLL_INTERVAL).await;
+    }
 }
 
 /// Renders an error and its causes as one line for a gRPC status message.
@@ -315,7 +636,7 @@ impl ComputeDriver for SpaceComputeDriver {
             .map_err(|error| inventory_status(&error))?
             .ok_or_else(|| Status::not_found("no SPACE sandbox is bound to this sandbox id"))?;
         Ok(Response::new(GetSandboxResponse {
-            sandbox: Some(driver_sandbox(&bound)),
+            sandbox: Some(self.snapshot(&bound)),
         }))
     }
 
@@ -329,7 +650,7 @@ impl ComputeDriver for SpaceComputeDriver {
             .await
             .map_err(|error| inventory_status(&error))?;
         Ok(Response::new(ListSandboxesResponse {
-            sandboxes: bound.iter().map(driver_sandbox).collect(),
+            sandboxes: bound.iter().map(|sandbox| self.snapshot(sandbox)).collect(),
         }))
     }
 
@@ -338,29 +659,32 @@ impl ComputeDriver for SpaceComputeDriver {
         request: Request<CreateSandboxRequest>,
     ) -> Result<Response<CreateSandboxResponse>, Status> {
         let sandbox = request.into_inner().sandbox;
-        let policy_sent = sandbox
+        if self.gateway.is_none()
+            && sandbox
+                .as_ref()
+                .and_then(|s| s.spec.as_ref())
+                .is_some_and(|spec| spec.policy.is_some())
+        {
+            tracing::warn!(
+                "gateway sync disabled; OpenShell policy not applied; sandbox will not report Ready"
+            );
+        }
+        let sandbox_token = sandbox
             .as_ref()
             .and_then(|sandbox| sandbox.spec.as_ref())
-            .is_some_and(|spec| spec.policy.is_some());
+            .map(|spec| spec.sandbox_token.clone())
+            .unwrap_or_default();
         let create = self
             .parse_create(sandbox)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        if policy_sent {
-            // DEMO SHORTCUT (not PLA-8991): say so at every create, so the
-            // operator's fixed policy is not mistaken for the one asked for.
-            tracing::warn!(
-                sandbox_id = %create.sandbox_id,
-                operator_policy_is_deny_all = self.config.network_policy == NetworkPolicyV1::deny_all(),
-                "OpenShell spec.policy received and not applied; the sandbox gets the driver's fixed SPACE network policy"
-            );
-        }
         let bound = self.lifecycle.create(create).await.map_err(|error| {
             tracing::warn!(error = %describe(&error), "CreateSandbox failed");
             create_status(&error)
         })?;
         self.publish(Payload::Sandbox(WatchSandboxesSandboxEvent {
-            sandbox: Some(driver_sandbox(&bound)),
+            sandbox: Some(self.snapshot(&bound)),
         }));
+        self.spawn_admission(&bound, &sandbox_token);
         Ok(Response::new(CreateSandboxResponse {
             runtime_identity: bound.sandbox.id.to_string(),
         }))
@@ -406,6 +730,13 @@ impl ComputeDriver for SpaceComputeDriver {
             );
             delete_status(&error)
         })?;
+        self.sessions().retain(|_, session| {
+            if session.sandbox_id == sandbox_id {
+                session.cancel.cancel();
+                return false;
+            }
+            true
+        });
         if outcome != DeleteOutcome::NotBound {
             self.publish(Payload::Deleted(WatchSandboxesDeletedEvent {
                 sandbox_id: sandbox_id.as_str().to_owned(),

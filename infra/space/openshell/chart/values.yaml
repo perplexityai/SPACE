@@ -49,12 +49,18 @@ driver:
   # OPENSHELL_GATEWAY_MANAGES_LIFECYCLE. Leave off until the driver implements
   # StartSandbox and StopSandbox.
   gatewayManagesLifecycle: false
-  # DEMO SHORTCUT (not PLA-8991): SPACE NetworkPolicyV1, as an object, that
-  # every sandbox is created with (OPENSHELL_DRIVER_NETWORK_POLICY). Unset
-  # (null) means deny-all. The OpenShell spec.policy is neither translated
-  # nor applied, and the driver fails to start on a policy SPACE refuses.
-  # Example: {version: v1, egress: {default_action: deny, allow: [{domain: pypi.org}], deny: []}}
+  # Static NetworkPolicyV1 for deployments without gateway sync.
+  # Sync requires this to be unset or deny-all.
   networkPolicy: null
+  # OPENSHELL_GATEWAY_ENDPOINT. Empty disables sync; sandboxes stay pending.
+  gatewayEndpoint: ""
+  # HTTPS requires a trusted server CA. Client identity is optional.
+  gatewayTls:
+    caSecretName: ""
+    caCert: /etc/openshell-gateway-ca/ca.crt
+    clientSecretName: ""
+    clientCert: /etc/openshell-gateway-client/tls.crt
+    clientKey: /etc/openshell-gateway-client/tls.key
   # RUST_LOG filter.
   logLevel: info
   # Extra environment entries, in Kubernetes form. Deliver secrets with
@@ -132,6 +138,11 @@ gateway:
     existingClaim: ""
     # Disposable local tests only. Loses gateway records on pod replacement.
     allowEphemeral: false
+
+  # Seconds a new sandbox may stay unadmitted (no supervisor configuration
+  # report) before the gateway marks it ERROR. Empty keeps the gateway default
+  # (1800); the gateway accepts 1-86400.
+  imagePreparationTimeoutSeconds: ""
 
   # TOML appended to the rendered gateway.toml, for tables this chart does
   # not render (for example [openshell.gateway.oidc]).

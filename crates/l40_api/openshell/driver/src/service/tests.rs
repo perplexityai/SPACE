@@ -197,10 +197,8 @@ async fn next_event(
         .unwrap()
 }
 
-// DEMO SHORTCUT (not PLA-8991): the operator's policy, not the one the
-// OpenShell spec carries, is what SPACE is asked to enforce.
 #[tokio::test]
-async fn creates_send_the_operator_network_policy_whatever_the_spec_asks() {
+async fn without_sync_the_operator_policy_applies_but_running_is_not_ready() {
     let space = FakeSpace::new();
     let operator: NetworkPolicyV1 = serde_json::from_str(
         r#"{"version":"v1","egress":{"default_action":"deny","allow":[{"domain":"example.com"}],"deny":[]}}"#,
@@ -215,6 +213,16 @@ async fn creates_send_the_operator_network_policy_whatever_the_spec_asks() {
     create(&driver, sandbox).await.unwrap();
 
     assert_eq!(space.create_requests()[0].network_policy, Some(operator));
+    assert_eq!(
+        get(&driver, "sb-1")
+            .await
+            .unwrap()
+            .status
+            .unwrap()
+            .conditions[0]
+            .status,
+        "False"
+    );
 }
 
 #[tokio::test]
