@@ -2568,10 +2568,11 @@ type sandboxNetworkPolicyConfig struct {
 }
 
 type egressPolicyJSON struct {
-	DefaultAction string                  `json:"default_action"`
-	Allow         []egressDestinationJSON `json:"allow"`
-	Deny          []egressDestinationJSON `json:"deny"`
-	ForwardRules  json.RawMessage         `json:"forward_rules"`
+	DefaultAction  string                   `json:"default_action"`
+	Allow          []egressDestinationJSON  `json:"allow"`
+	Deny           []egressDestinationJSON  `json:"deny"`
+	ForwardRules   json.RawMessage          `json:"forward_rules"`
+	ExactEndpoints []*netpb.ExactEndpointV1 `json:"exact_endpoints"`
 }
 
 type egressDestinationJSON struct {
@@ -3166,6 +3167,7 @@ func parseNetworkPolicyJSON(raw string) (*netpb.NetworkPolicyV1, error) {
 		TlsInterceptionExemptions: exemptions,
 		NetworkCredentialRules:    credentialRules,
 		EgressForwardRules:        forwardRules,
+		ExactEndpoints:            decoded.Egress.ExactEndpoints,
 	}, nil
 }
 

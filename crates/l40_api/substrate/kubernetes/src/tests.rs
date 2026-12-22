@@ -11335,6 +11335,7 @@ mod kubernetes_tests {
                     .collect(),
                 deny: Vec::new(),
                 forward_rules: Vec::new(),
+                exact_endpoints: Vec::new(),
             },
             ..Default::default()
         };
