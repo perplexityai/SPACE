@@ -506,7 +506,8 @@ function NodeSnapshotsTable({
         return <Tooltip title={target.row.timestamp}>{at === null ? '—' : formatAge(new Date(at).toISOString(), nowMs)}</Tooltip>;
       },
     },
-    { title: 'Size', key: 'size', width: 100, render: (_, target) => formatBytes(target.row.size_bytes) },
+    // The node inventory stores an unmeasured size as 0; named btrfs snapshots are never sized.
+    { title: 'Size', key: 'size', width: 100, render: (_, target) => formatBytes(target.row.size_bytes || null) },
     {
       title: 'Action', key: 'action', width: 130,
       render: (_, target) => (
