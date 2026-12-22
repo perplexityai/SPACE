@@ -6,12 +6,13 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import tarfile
 from typing import Any
 
 import pytest
 
-from bazel.verify_oci_image import verify_oci_image
+from bazel.verify_oci_image import verify_oci_image, zstd_binary
 
 
 def _write_blob(image_dir: Path, payload: bytes) -> tuple[str, int]:
@@ -660,3 +661,54 @@ fileContentTests:
     )
     assert verify_oci_image(image, [spec]) == []
 
+
+def test_zstd_layer(tmp_path: Path) -> None:
+    layer = _make_layer(
+        [
+            {"name": "usr/bin/tool", "data": "zstd-tool", "mode": 0o755},
+            {"name": "usr/bin/alias", "kind": "hardlink", "linkname": "usr/bin/tool"},
+        ]
+    )
+    compressed = subprocess.run(
+        [zstd_binary(), "-qc"], input=layer, stdout=subprocess.PIPE, check=True
+    ).stdout
+    upper = _make_layer([{"name": "etc/upper", "data": "upper"}])
+    image = _make_oci_image(tmp_path / "img", config_obj={}, layers=[compressed, upper])
+    spec = tmp_path / "spec.yaml"
+    spec.write_text(
+        """
+schemaVersion: "2.0.0"
+fileExistenceTests:
+  - path: "/usr/bin/tool"
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
+fileContentTests:
+  - path: "/usr/bin/alias"
+    expectedContents: ["^zstd-tool$"]
+""",
+        encoding="utf-8",
+    )
+    assert verify_oci_image(image, [spec]) == []
+
+
+def test_zstd_skippable_frame_layer(tmp_path: Path) -> None:
+    layer = _make_layer([{"name": "etc/skippable", "data": "after-skip"}])
+    compressed = subprocess.run(
+        [zstd_binary(), "-qc"], input=layer, stdout=subprocess.PIPE, check=True
+    ).stdout
+    # Valid 0-byte zstd skippable frame (magic 0x184D2A50 little-endian + 4-byte length 0).
+    skippable_prefixed = b"\x50\x2a\x4d\x18\x00\x00\x00\x00" + compressed
+    image = _make_oci_image(
+        tmp_path / "img", config_obj={}, layers=[skippable_prefixed]
+    )
+    spec = tmp_path / "spec.yaml"
+    spec.write_text(
+        """
+schemaVersion: "2.0.0"
+fileContentTests:
+  - path: "/etc/skippable"
+    expectedContents: ["^after-skip$"]
+""",
+        encoding="utf-8",
+    )
+    assert verify_oci_image(image, [spec]) == []

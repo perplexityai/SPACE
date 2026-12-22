@@ -140,6 +140,7 @@ def space_oci_image_test(
         data = [
             image,
             ":" + configs_group,
+            "@zstd//:zstd_cli",
         ],
         main = "//bazel:verify_oci_image.py",
         deps = [
