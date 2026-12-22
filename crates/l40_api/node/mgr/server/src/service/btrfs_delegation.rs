@@ -1628,10 +1628,7 @@ impl NodeManagerService {
             let stopped = || is_cancelled() || worker_stop.is_cancelled() || is_timed_out();
             if stopped() {
                 return Err(map_parent_lookup_error(
-                    std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "parent lookup stopped",
-                    ),
+                    std::io::Error::new(std::io::ErrorKind::Interrupted, "parent lookup stopped"),
                     is_cancelled(),
                     is_timed_out(),
                 ));
@@ -2303,8 +2300,14 @@ mod parent_lookup_tests {
         use crate::service::btrfs_send_stream::FramingError;
         use crate::service::btrfs_send_transport::framing_rejection;
 
-        assert_eq!(framing_rejection(&FramingError::BadMagic), Rejection::BadMagic);
-        assert_eq!(framing_rejection(&FramingError::Version(2)), Rejection::Version);
+        assert_eq!(
+            framing_rejection(&FramingError::BadMagic),
+            Rejection::BadMagic
+        );
+        assert_eq!(
+            framing_rejection(&FramingError::Version(2)),
+            Rejection::Version
+        );
         assert_eq!(
             framing_rejection(&FramingError::Command { offset: 0, cmd: 25 }),
             Rejection::Command

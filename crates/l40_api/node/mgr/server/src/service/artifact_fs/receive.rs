@@ -54,27 +54,25 @@ impl ReceiveRoot {
                 }
             };
         }
-        let (failure, first_rejection) = match self.receive_with_rejection(self.stream()?, parent, cancel) {
-            Ok(()) => return Ok(None),
-            Err((status, _))
-                if matches!(
-                    status.code(),
-                    tonic::Code::Cancelled | tonic::Code::DeadlineExceeded
-                ) =>
-            {
-                return Err(status);
-            }
-            Err(failed) => failed,
-        };
+        let (failure, first_rejection) =
+            match self.receive_with_rejection(self.stream()?, parent, cancel) {
+                Ok(()) => return Ok(None),
+                Err((status, _))
+                    if matches!(
+                        status.code(),
+                        tonic::Code::Cancelled | tonic::Code::DeadlineExceeded
+                    ) =>
+                {
+                    return Err(status);
+                }
+                Err(failed) => failed,
+            };
         let mut stream = self.stream()?;
         let cancelled = || cancel.is_some_and(CancellationToken::is_cancelled);
-        let complete =
-            crate::service::btrfs_send_stream::last_complete_stream_expecting_parent(
-                &stream,
-                parent,
-                &cancelled,
-            )
-            .map_err(error)?;
+        let complete = crate::service::btrfs_send_stream::last_complete_stream_expecting_parent(
+            &stream, parent, &cancelled,
+        )
+        .map_err(error)?;
         if cancelled() {
             return Err(Status::cancelled(
                 "btrfs receive cancelled while looking for a complete stream",
@@ -103,6 +101,7 @@ impl ReceiveRoot {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::service) fn receive(
         &self,
         stream: File,
@@ -123,7 +122,13 @@ impl ReceiveRoot {
         stream: File,
         parent: Option<uuid::Uuid>,
         cancel: Option<&CancellationToken>,
-    ) -> Result<(), (Status, Option<crate::metrics::node_manager::BtrfsSendStreamRejection>)> {
+    ) -> Result<
+        (),
+        (
+            Status,
+            Option<crate::metrics::node_manager::BtrfsSendStreamRejection>,
+        ),
+    > {
         let deadline = std::time::Instant::now() + crate::host_command::MUTATION_BUDGET;
         let stream = ValidatedStream::prepare(&self.directory, &stream, parent, cancel, deadline)
             .map_err(PrepareError::into_status_and_rejection)?;
