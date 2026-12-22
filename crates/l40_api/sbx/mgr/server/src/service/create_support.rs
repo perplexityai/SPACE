@@ -243,6 +243,10 @@ pub(super) struct RestoredSnapshotProvenance {
     pub(super) local_artifact_id: Option<String>,
     pub(super) remote_snapshot_staged: bool,
     pub(super) remote_replaces_residual_binding: bool,
+    pub(super) verified_target_checkpoint: Option<(
+        pplx_space_execution_spec::EnvironmentReference,
+        pplx_space_snapshot_model::LocalArtifactId,
+    )>,
 }
 
 pub(super) fn mark_restore_storage_uri_present(

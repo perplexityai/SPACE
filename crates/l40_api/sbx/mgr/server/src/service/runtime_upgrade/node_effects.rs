@@ -670,8 +670,8 @@ fn execution_components_compatible(l: &ExecutionMetadata, r: &ExecutionMetadata)
         return cat.is_empty()
             || (empty.runtime().kind == pop.runtime().kind
                 && empty.guest() == pop.guest()
-                && CompiledEnvironment::of_execution(cat, pop).is_some_and(|e| {
-                    e.is_initial() && e.definition().check_execution(pop).is_ok()
+                && compiled_entry_for_restore(cat, pop).is_some_and(|e| {
+                    e.is_initial() && definition_accepts_execution(e.definition(), pop)
                 }));
     }
     l.components().len() == r.components().len()
@@ -689,12 +689,45 @@ fn execution_components_compatible(l: &ExecutionMetadata, r: &ExecutionMetadata)
         })
 }
 
-fn definition_accepts_execution(def: &EnvironmentDefinition, exec: &ExecutionMetadata) -> bool {
-    if exec.environment().is_none() && exec.components().is_empty() {
-        def.check_runtime(exec).is_ok()
-    } else {
-        def.check_execution(exec).is_ok()
+fn normalize_unbound_legacy_execution(exec: &ExecutionMetadata) -> Option<ExecutionMetadata> {
+    if exec.environment().is_some() || exec.runtime().kind != RuntimeKind::Firecracker {
+        return None;
     }
+    let sf = exec.state_format()?;
+    let stripped = sf.version.as_str().strip_prefix('v')?;
+    let version = pplx_space_execution_spec::StateFormatVersion::parse(stripped).ok()?;
+    let state_format = pplx_space_execution_spec::StateFormatIdentity {
+        format: sf.format.clone(),
+        version,
+    };
+    ExecutionMetadata::new(
+        exec.runtime().clone(),
+        exec.guest(),
+        Some(state_format),
+        exec.components().to_vec(),
+    )
+    .ok()
+}
+
+fn compiled_entry_for_restore<'a>(
+    cat: &'a [CompiledEnvironment],
+    exec: &ExecutionMetadata,
+) -> Option<&'a CompiledEnvironment> {
+    CompiledEnvironment::of_execution(cat, exec).or_else(|| {
+        normalize_unbound_legacy_execution(exec)
+            .and_then(|norm| CompiledEnvironment::of_execution(cat, &norm))
+    })
+}
+
+fn definition_accepts_execution(def: &EnvironmentDefinition, exec: &ExecutionMetadata) -> bool {
+    let check = |e: &ExecutionMetadata| {
+        if e.environment().is_none() && e.components().is_empty() {
+            def.check_runtime(e).is_ok()
+        } else {
+            def.check_execution(e).is_ok()
+        }
+    };
+    check(exec) || normalize_unbound_legacy_execution(exec).is_some_and(|norm| check(&norm))
 }
 
 fn definitions_restore_compatible(
@@ -756,14 +789,14 @@ fn local_restore_compatibility(prod: &ExecutionMetadata, cons: &ExecutionMetadat
         return Some(true);
     }
     let cat = CompiledEnvironment::cached_for_architecture(prod.guest().architecture).ok()?;
-    let cand = CompiledEnvironment::of_execution(cat, cons)?;
+    let cand = compiled_entry_for_restore(cat, cons)?;
     if !compiled_entry_accepts_restore(cand, cons) {
         return Some(false);
     }
     if prod.environment().is_none() && !is_non_default_execution(prod) && cand.is_initial() {
         return Some(true);
     }
-    let src = CompiledEnvironment::of_execution(cat, prod)?;
+    let src = compiled_entry_for_restore(cat, prod)?;
     if !compiled_entry_accepts_restore(src, prod) {
         return Some(false);
     }

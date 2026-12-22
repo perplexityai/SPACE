@@ -822,8 +822,16 @@ impl SandboxManagerService {
         let requested_execution = restore_selection
             .as_ref()
             .map_or_else(|| prod.clone(), |s| s.execution.clone());
+        let replaces_residual_binding = restored_snapshot.remote_replaces_residual_binding
+            || (!sandbox.execution_metadata_undecodable
+                && restored_snapshot
+                    .verified_target_checkpoint
+                    .is_some_and(|(target, pin)| {
+                        prod.environment() == Some(target)
+                            && sandbox.current_local_artifact_id == Some(pin)
+                    }));
         if (sandbox.execution_metadata.is_some() || sandbox.execution_metadata_undecodable)
-            && !restored_snapshot.remote_replaces_residual_binding
+            && !replaces_residual_binding
         {
             let prior = match restore_selection.as_ref() {
                 Some(s) => ne::PriorRestoreSelection::Selected(s),

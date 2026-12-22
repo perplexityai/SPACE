@@ -134,6 +134,12 @@ struct StartSandboxContext {
     /// Set only by the runtime upgrade operation, never from the wire; see
     /// [`StartAdmission::expected_node_execution`].
     expected_node_execution: Option<Option<pplx_space_sandbox_model::SandboxActivationAttemptId>>,
+    /// Set only by `AlreadyOnTarget` activation, never from the wire; see
+    /// [`StartAdmission::verified_target_checkpoint`].
+    verified_target_checkpoint: Option<(
+        pplx_space_execution_spec::EnvironmentReference,
+        pplx_space_snapshot_model::LocalArtifactId,
+    )>,
 }
 
 /// What a `Start` from inside sandbox-manager may claim beyond the wire
@@ -146,6 +152,12 @@ pub(super) struct StartAdmission {
     /// claim refuses a sandbox another activation moved off it since.
     pub(super) expected_node_execution:
         Option<Option<pplx_space_sandbox_model::SandboxActivationAttemptId>>,
+    /// The `(target, pinned_artifact_id)` proven by `AlreadyOnTarget` on a
+    /// suspended sandbox so its restore activates over a residual row binding.
+    pub(super) verified_target_checkpoint: Option<(
+        pplx_space_execution_spec::EnvironmentReference,
+        pplx_space_snapshot_model::LocalArtifactId,
+    )>,
 }
 
 struct StartSandboxLookup {
@@ -468,6 +480,7 @@ impl StartSandboxContext {
             identity_free_direct_authority: IdentityFreeDirectActivationAuthority::Denied,
             runtime_upgrade: None,
             expected_node_execution: None,
+            verified_target_checkpoint: None,
         })
     }
 }
@@ -1603,6 +1616,9 @@ impl SandboxManagerService {
                 ctx.restore_placement,
                 SuspendRestorePlacement::OtherNode | SuspendRestorePlacement::RemoteOnly
             );
+        restored_snapshot.verified_target_checkpoint = ctx
+            .verified_target_checkpoint
+            .filter(|_| !restored_snapshot.remote_snapshot_staged);
 
         // Do not check out a stale pin on a source-local or legacy start.
         // A prepared start instead owns the scope until it consumes it.
@@ -2000,6 +2016,7 @@ impl SandboxManagerService {
         let StartAdmission {
             runtime_upgrade,
             expected_node_execution,
+            verified_target_checkpoint,
         } = admission;
         let sandbox_id = &req.sandbox_id;
         let mut start_ctx = StartSandboxContext::from_request(&req)?;
@@ -2016,6 +2033,7 @@ impl SandboxManagerService {
         }
         start_ctx.runtime_upgrade = runtime_upgrade;
         start_ctx.expected_node_execution = expected_node_execution;
+        start_ctx.verified_target_checkpoint = verified_target_checkpoint;
         let req_vcpu = start_ctx.req_vcpu;
         let req_memory_mib = start_ctx.req_memory_mib;
         let checkpoint = start_ctx.checkpoint.clone();

@@ -288,6 +288,15 @@ async fn supersession_node_selection_and_warm_base_preflight() {
     v1_v9.source.state_format_version = Some("v9.0.0".parse().unwrap());
     let v9 = resolve_snapshot_meta_execution(&v1_v9, e0.guest().architecture).unwrap();
     assert_eq!(local_restore_compatibility(v9.execution(), &e0), Some(true));
+    assert_eq!(local_restore_compatibility(&e0, v9.execution()), Some(true));
+    assert_eq!(
+        local_restore_compatibility(&e1, v9.execution()),
+        Some(false)
+    );
+    assert_eq!(
+        local_restore_compatibility(v9.execution(), &e1),
+        Some(false)
+    );
     for (a, b) in [(sem(&e0), v9.clone()), (v9, sem(&e0))] {
         assert_eq!(env(reconcile_sidecar_pair(d.path(), a, b).unwrap()), e0e);
     }
@@ -422,4 +431,106 @@ async fn rollback_rpc_refuses_superseded_memory_mismatch_and_stalled_node_before
         let st = svc.lookup_sandbox(&s).unwrap().state;
         assert_eq!(st, SandboxState::Started.into());
     }
+}
+
+#[tokio::test]
+async fn already_on_target_restores_pinned_target_checkpoint_over_residual_binding() {
+    let (e0, e1) = environments();
+    let e1_ref = e1.environment().unwrap();
+    let cat = CompiledEnvironment::cached_for_architecture(e1.guest().architecture).unwrap();
+    let e1_d = CompiledEnvironment::of_execution(cat, &e1)
+        .unwrap()
+        .definition()
+        .clone();
+    let (e1_d2, e1_2) = (e1_d.clone(), e1.clone());
+    let node = FakeNodeManager::default()
+        .unary(
+            "GetNetworkPoolStatus",
+            |_: pplx_space_node_mgr_client::proto::NetworkPoolStatusRequest| {
+                Ok(
+                    pplx_space_node_mgr_client::proto::NetworkPoolStatusResponse {
+                        sandbox_cgroup_memory_mib: 4096,
+                        sandbox_memory_headroom_mib: 256,
+                        sandbox_guest_memory_max_mib: 3840,
+                        ..Default::default()
+                    },
+                )
+            },
+        )
+        .unary(
+            "ResolveExecutionEnvironment",
+            move |_: ResolveExecutionEnvironmentRequest| {
+                Ok(ResolveExecutionEnvironmentResponse {
+                    definition: Some((&e1_d2).into()),
+                    execution: Some((&e1_2).into()),
+                    accepted_selection: ExecutionEnvironmentSelection::Restore as i32,
+                })
+            },
+        )
+        .serve();
+    let (_t, svc, s) = mk_svc(SandboxState::Suspended, Some(&e0), Some(node.connector()));
+    let pin = LocalArtifactId::new();
+    let root = svc.cache_root().join(&s);
+    let snap = root.join("snapshot");
+    fs::create_dir_all(root.join("instance")).unwrap();
+    w(&root.join("instance"), "rootfs.ext4", b"x");
+    let mut row = svc.lookup_sandbox(&s).unwrap();
+    row.template_hash = Some(format!("sha256:{}", "a".repeat(64)));
+    row.pool_template = Some("seed".into());
+    row.current_local_artifact_id = Some(pin);
+    let md =
+        crate::service::tail_support::sandbox_artifact_metadata_json(&row, e0.clone(), None, None)
+            .unwrap();
+    w(&root, "metadata.json", md.as_bytes());
+    fs::create_dir_all(&snap).unwrap();
+    w(&snap, "memory", &[0u8; 4096]);
+    wj(&snap, "runtime.json", &sem(&e1));
+    let mut meta = sm(V2, Some(sem(&e1)));
+    meta.local_artifact_id = Some(pin);
+    wj(&snap, "snapshot.json", &meta);
+    async fn launch(
+        svc: &SandboxManagerService,
+        sbx: &SandboxRow,
+        vtc: Option<(EnvironmentReference, LocalArtifactId)>,
+    ) -> tonic::Status {
+        svc.start_from_checkpoint(crate::service::create::StartFromCheckpointLaunch {
+            vcpu: None,
+            activation_auto_lifecycle: None,
+            operation_activation_attempt_id: None,
+            sandbox: sbx,
+            blocking: false,
+            netns_path: None,
+            target_state: SandboxState::Started,
+            execution_generation: None,
+            space_api_route_identity: Default::default(),
+            route_identity_provenance:
+                crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::Unfenced,
+            open_activation_claim_eligible: false,
+            restored_snapshot: crate::service::create_support::RestoredSnapshotProvenance {
+                verified_target_checkpoint: vtc,
+                ..Default::default()
+            },
+            expected_node_execution: None,
+        })
+        .await
+        .unwrap_err()
+    }
+    let err_plain = launch(&svc, &row, None).await;
+    assert_eq!(err_plain.code(), FP, "{err_plain}");
+    assert!(err_plain.message().contains("superseded"), "{err_plain}");
+    let err_wrong_pin = launch(&svc, &row, Some((e1_ref, LocalArtifactId::new()))).await;
+    assert_eq!(err_wrong_pin.code(), FP, "{err_wrong_pin}");
+    assert!(
+        err_wrong_pin.message().contains("superseded"),
+        "{err_wrong_pin}"
+    );
+    let err_verified = launch(&svc, &row, Some((e1_ref, pin))).await;
+    assert!(
+        !err_verified.message().contains("superseded"),
+        "verified AlreadyOnTarget checkpoint must pass supersession fence: {err_verified}"
+    );
+    let mut bad = row.clone();
+    bad.execution_metadata_undecodable = true;
+    let err_bad = launch(&svc, &bad, Some((e1_ref, pin))).await;
+    assert_eq!(err_bad.code(), FP, "{err_bad}");
 }

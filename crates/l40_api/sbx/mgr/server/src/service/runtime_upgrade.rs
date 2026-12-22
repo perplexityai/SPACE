@@ -1016,6 +1016,8 @@ impl<E: RuntimeUpgradeEffects> RuntimeUpgrader<E> {
                 .await
                 .map_err(|refusal| Self::final_unless_changed(&sandbox, refusal))?;
             if checkpoint.environment() == Some(request.target) {
+                node_effects::require_decodable_execution(&sandbox)
+                    .map_err(|status| Refusal::final_on(&sandbox, status))?;
                 self.effects.require_pinned_checkpoint(&sandbox).await?;
                 return self
                     .already_on_target(request, &sandbox)
@@ -1063,6 +1065,8 @@ impl<E: RuntimeUpgradeEffects> RuntimeUpgrader<E> {
                 .and_then(ExecutionMetadata::environment)
                 == Some(request.target)
         {
+            node_effects::require_decodable_execution(&sandbox)
+                .map_err(|status| Refusal::final_on(&sandbox, status))?;
             self.effects.require_pinned_checkpoint(&sandbox).await?;
             return self
                 .already_on_target(request, &sandbox)
