@@ -635,6 +635,23 @@ impl SandboxManagerService {
                 } else {
                     None
                 };
+                // A guarded adoption answers the reference of the policy the
+                // adopted sandbox holds, under the donor's ID for its own.
+                let accepted_policy_ref = match (&expected_policy_sha256, &effective_policy) {
+                    (None, _) => String::new(),
+                    (Some(_), Some(policy)) => {
+                        effective_network_policy_ref(&adopted, policy)?.to_string()
+                    }
+                    (Some(_), None) => {
+                        let policy = self
+                            .effective_network_policy_with_default(
+                                &adopted,
+                                owner_template_policy.clone(),
+                            )
+                            .await?;
+                        effective_network_policy_ref(&adopted, &policy)?.to_string()
+                    }
+                };
                 if let Some(effective_policy) = effective_policy {
                     recheck_hydration_policy(
                         adopted_policy.as_ref(),
@@ -685,7 +702,7 @@ impl SandboxManagerService {
                 }
 
                 Ok(Response::new(AdoptPoolSandboxResponse {
-                    accepted_policy_ref: String::new(),
+                    accepted_policy_ref,
                     sandbox_id: id.clone(),
                     route_identity: space_api_route_identity_to_wire(
                         &adopted.space_api_route_identity,

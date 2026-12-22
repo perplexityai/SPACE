@@ -186,3 +186,65 @@ async fn a_malformed_expected_policy_digest_is_invalid() {
     );
     assert!(donor_is_in_the_pool(&service, &id));
 }
+
+/// A guarded adoption answers the reference of the policy the adopted
+/// sandbox holds, under the donor's ID when it is the sandbox's own; an
+/// unguarded one answers none.
+#[tokio::test]
+async fn a_guarded_adoption_answers_the_reference_the_sandbox_holds() {
+    use pplx_space_net_common::{EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope};
+    let requested = policy("api.example.test");
+    let digest = network_policy_hash(&requested);
+    let with_override = |digest: &str| AdoptPoolSandboxRequest {
+        network_policy: Some((&requested).into()),
+        network_policy_generation: 5,
+        ..adoption(digest.to_owned())
+    };
+    let template_ref = EffectiveNetworkPolicyRef::cluster(
+        EffectiveNetworkPolicyRefScope::Template,
+        "seed",
+        3,
+        &digest,
+    )
+    .unwrap()
+    .to_string();
+    // (case, request, Template Manager's default, accepted for donor `id`)
+    let cases: [(
+        &str,
+        AdoptPoolSandboxRequest,
+        Option<&NetworkPolicyV1>,
+        &dyn Fn(&str) -> String,
+    ); 3] = [
+        ("override", with_override(&digest), None, &|id| {
+            EffectiveNetworkPolicyRef::cluster(
+                EffectiveNetworkPolicyRefScope::Sandbox,
+                id,
+                5,
+                &digest,
+            )
+            .unwrap()
+            .to_string()
+        }),
+        (
+            "default",
+            adoption(digest.clone()),
+            Some(&requested),
+            &|_| template_ref.clone(),
+        ),
+        ("unguarded", with_override(""), None, &|_| String::new()),
+    ];
+    for (case, request, default, accepted) in cases {
+        let conn = crate::db::test_conn();
+        let id = insert_pool_donor(&conn);
+        let service = service(conn, default);
+
+        let response = service
+            .adopt_pool_sandbox(internal_request(request))
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {error}"))
+            .into_inner();
+
+        assert_eq!(response.sandbox_id, id, "{case}");
+        assert_eq!(response.accepted_policy_ref, accepted(&id), "{case}");
+    }
+}
