@@ -315,16 +315,9 @@ _MODERATE_SH_TESTS = {
 
 # Non-hermetic shell tests: tagged functional_test, external and no-cache, and
 # run on the host by the "Run host functional tests" step of
-# bazel-host-tests-ci.yml. no-remote-exec keeps them on that runner, each for a
-# stated reason:
-# - the migration version and Squawk guard tests drive the guards' shallow
-#   checkout fetch (`--deepen`) with the executor's own git, and on the RBE
-#   image that fetch does not deepen;
-# - the seed download test needs gpg, gpgv, mksquashfs and unsquashfs, which
-#   have no hermetic //bazel/system_tools target.
+# bazel-host-tests-ci.yml. The seed test needs gpg, gpgv, mksquashfs and
+# unsquashfs, which have no hermetic //bazel/system_tools target.
 _FUNCTIONAL_SH_TESTS = {
-    "test-check-migration-versions.sh": True,
-    "test-check-postgres-migrations-squawk.sh": True,
     "test-seed-download-verification.sh": True,
 }
 

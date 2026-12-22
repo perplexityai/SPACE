@@ -2,66 +2,12 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "${repo_root}"
-
-if [[ "${BUILDKITE_BRANCH:-}" == trunk-merge/* ]]; then
-  echo "Trunk merge queue PRs were checked individually; migration isolation check passed."
-  exit 0
-fi
+# A batched push checks a detached worktree for each landed commit.
+cd "${1:-${repo_root}}"
 
 # shellcheck source=lib/migration-base.sh
 source "${repo_root}/scripts/lib/migration-base.sh"
-# Its own pin first, then the version guard's. A Buildkite PR build names its
-# target branch, which may be a stacked PR's parent rather than main. Merge-queue
-# builds exit above, so the `exempt` policy is never reached here.
-migration_base_configure \
-  "${MIGRATION_ISOLATION_BASE_REF:-${MIGRATION_VERSION_GUARD_BASE_REF:-}}" \
-  "${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-main}" exempt
-
-# Fail closed in CI when no base ref could be established. Without one the diff
-# narrows to HEAD's own commit, so a PR whose earlier commit adds a migration and whose
-# later commit edits runtime app code slips through the isolation gate.
-# A guard that cannot compare must not report success. Scoped to CI: offline
-# local runs still degrade to migration_base_ensure's WARNs and stay usable.
-#
-# Called from the main shell on purpose — the consumer below runs inside a
-# process substitution, where a non-zero return could not stop the script.
-require_base_ref_in_ci() {
-  is_git_worktree || return 0
-  migration_base_fails_closed || return 0
-
-  local ref name
-  ref="$(migration_base_ref)"
-  name="$(migration_base_name)"
-  git rev-parse --verify --quiet "${ref}^{commit}" >/dev/null && return 0
-
-  echo "ERROR: no base ref to compare against; wanted ${name}." >&2
-  echo "  Refusing to report success in CI with no base: the diff would narrow" >&2
-  echo "  to HEAD alone and miss anything added in an earlier commit." >&2
-  echo "  If a WARN above names a fetch failure, that is the cause; otherwise no" >&2
-  echo "  remote is configured in this checkout." >&2
-  echo "  To pin a base explicitly, set MIGRATION_ISOLATION_BASE_REF to a ref" >&2
-  echo "  that resolves in this checkout." >&2
-  exit 1
-}
-
-is_git_worktree() {
-  git rev-parse --is-inside-work-tree >/dev/null 2>&1
-}
-
-sapling_changed_files() {
-  if ! command -v sl >/dev/null 2>&1 || ! sl root >/dev/null 2>&1; then
-    echo "WARN: not in a Git worktree and Sapling is unavailable; cannot discover changed files." >&2
-    return 0
-  fi
-
-  sl status \
-    | while read -r status file; do
-        if [[ "${status}" == "?" || "${status}" == "A" || "${status}" == "M" || "${status}" == "R" || "${status}" == "!" ]]; then
-          printf '%s\n' "${file}"
-        fi
-      done
-}
+comparison_base_commit="$(migration_fork_point)"
 
 git_status_changed_files() {
   git status --porcelain --no-renames \
@@ -75,47 +21,8 @@ git_status_changed_files() {
       done
 }
 
-comparison_base_commit=""
-comparison_uses_merge_base=false
-
-resolve_changed_files_base() {
-  local ref
-  ref="$(migration_base_ref)"
-
-  if git rev-parse --verify --quiet "${ref}^{commit}" >/dev/null; then
-    if comparison_base_commit="$(git merge-base "${ref}" HEAD 2>/dev/null)"; then
-      comparison_uses_merge_base=true
-    else
-      comparison_base_commit="$(git rev-parse "${ref}^{commit}")"
-    fi
-    return 0
-  fi
-
-  git rev-parse --verify --quiet HEAD^ >/dev/null || return 1
-  comparison_base_commit="$(git rev-parse HEAD^)"
-}
-
 changed_files() {
-  if ! is_git_worktree; then
-    sapling_changed_files
-    return 0
-  fi
-
-  if [[ -n "${comparison_base_commit}" ]]; then
-    if [[ "${comparison_uses_merge_base}" == true ]]; then
-      git diff --name-only --no-renames --diff-filter=ACMRTD "${comparison_base_commit}...HEAD"
-    else
-      echo "WARN: no merge-base with $(migration_base_name); using a direct tree diff for changed files." >&2
-      echo "      That diff reports every difference between the two trees, not" >&2
-      echo "      what this branch added, so it can name files inherited from the" >&2
-      echo "      base. A shallow checkout whose fork point is deeper than the" >&2
-      echo "      fetch reached is the usual cause." >&2
-      git diff --name-only --no-renames --diff-filter=ACMRTD "${comparison_base_commit}" HEAD
-    fi
-  else
-    echo "WARN: could not establish a committed diff base for changed files." >&2
-  fi
-
+  git diff --name-only --no-renames --diff-filter=ACMRTD "${comparison_base_commit}" HEAD || return 1
   git_status_changed_files
 }
 
@@ -311,14 +218,6 @@ is_credential_tables_only_change() {
   local denylist_change
   local result=1
 
-  if ! is_git_worktree; then
-    echo "ERROR: the CREDENTIAL_TABLES exemption requires a Git worktree." >&2
-    return 1
-  fi
-  if [[ -z "${comparison_base_commit}" ]]; then
-    echo "ERROR: the CREDENTIAL_TABLES exemption requires a resolvable diff base." >&2
-    return 1
-  fi
   if [[ ! -f "${file}" ]]; then
     echo "ERROR: the CREDENTIAL_TABLES exemption does not permit deleting ${file}." >&2
     return 1
@@ -438,7 +337,7 @@ is_postgres_migration() {
 # deploy DDL, while string literals and SQLx's transaction directive still count.
 is_comment_only_migration() {
   local file="$1" uv_bin
-  [[ "${comparison_uses_merge_base}" == true && -f "${file}" ]] || return 1
+  [[ -f "${file}" ]] || return 1
   git cat-file -e "${comparison_base_commit}:${file}" 2>/dev/null || return 1
   uv_bin="$(bash "${repo_root}/ci/scripts/ensure-uv.sh")" || return 1
   source "${repo_root}/ci/scripts/lib/uv-run.sh"
@@ -518,26 +417,11 @@ is_runtime_app_change() {
   return 1
 }
 
-# Freshen before the gate below reads the result. Both must happen in the main
-# shell: the consumer runs inside a process substitution, so a fetch from there
-# would land after the gate had already decided the base was unrecoverable.
-if is_git_worktree; then
-  if ! migration_base_ensure; then
-    exit 1
-  fi
-fi
-
-require_base_ref_in_ci
-
-if is_git_worktree; then
-  resolve_changed_files_base || true
-fi
-
 postgres_migrations=()
 runtime_changes=()
 all_changed_files=()
 export UV_CACHE_DIR="${UV_CACHE_DIR:-${TMPDIR:-/tmp}/space-uv-cache}"
-
+changes="$(changed_files | sort -u)"
 while IFS= read -r file; do
   [[ -n "${file}" ]] || continue
   all_changed_files+=("${file}")
@@ -548,7 +432,7 @@ while IFS= read -r file; do
     fi
     postgres_migrations+=("${file}")
   fi
-done < <(changed_files | sort -u)
+done <<<"${changes}"
 
 if ((${#postgres_migrations[@]} == 0)); then
   echo "No Postgres migrations changed; migration isolation check passed."

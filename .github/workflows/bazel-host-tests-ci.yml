@@ -40,7 +40,7 @@ jobs:
           groups: |
             run_btrfs=//bazel:privileged_btrfs_rust_tests,//bazel:run_privileged_test,//ci/scripts:with-nocow-test-filesystem.sh,//scripts:lib/space-smoke-prereqs.sh
             run_ext4=//templates/firecracker/seed/tests:test_ext4_population,//bazel:run_privileged_test
-            run_host_tools=//ci/scripts:test_guest_kernel_publish,//scripts/tests:test_check_migration_versions,//scripts/tests:test_check_postgres_migrations_squawk,//scripts/tests:test_seed_download_verification
+            run_host_tools=//ci/scripts:test_guest_kernel_publish,//scripts/tests:test_seed_download_verification
             run_fuzz=//fuzz:slot_dhcp_fuzz_test
 
   privileged-btrfs-rust:
@@ -137,7 +137,7 @@ jobs:
       # than on RBE: the guest kernel publisher's test checks the AWS CLI and
       # curl it signs uploads with (tagged external, local and no-remote), and
       # the functional_test shell tests in //scripts/tests need the runner's
-      # git, gpg and squashfs-tools (see _FUNCTIONAL_SH_TESTS there).
+      # gpg and squashfs-tools (see _FUNCTIONAL_SH_TESTS there).
       - name: Run host functional tests
         if: needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_host_tools != 'false'
         shell: bash
@@ -156,8 +156,6 @@ jobs:
             --output_groups=-clippy_checks,-rustfmt_checks \
             --test_tag_filters=external --test_output=errors \
             //ci/scripts:test_guest_kernel_publish \
-            //scripts/tests:test_check_migration_versions \
-            //scripts/tests:test_check_postgres_migrations_squawk \
             //scripts/tests:test_seed_download_verification
       - name: Run DHCP parser fuzz test
         id: dhcp-fuzz
