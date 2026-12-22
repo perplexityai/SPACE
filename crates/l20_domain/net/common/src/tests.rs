@@ -80,6 +80,35 @@ fn effective_network_policy_ref_round_trips_local_and_no_identity() {
     );
 }
 
+/// Two references name the same content when their scope, owner and digest
+/// agree, whatever authority or generation each names it under.
+#[test]
+fn refs_name_the_same_content_across_authority_and_generation() {
+    use EffectiveNetworkPolicyRefScope::{Sandbox, Template};
+    let cluster = |scope, owner: &str, generation, digit: &str| {
+        EffectiveNetworkPolicyRef::cluster(scope, owner, generation, digit.repeat(64)).unwrap()
+    };
+    let local = |scope, owner: &str, digit: &str| {
+        EffectiveNetworkPolicyRef::local(scope, owner, digit.repeat(64)).unwrap()
+    };
+    let named = cluster(Template, "base", 2, "a");
+    for (other, same) in [
+        (cluster(Template, "base", 2, "A"), true),
+        (cluster(Template, "base", 3, "a"), true),
+        (local(Template, "base", "a"), true),
+        (cluster(Template, "base", 2, "b"), false),
+        (local(Template, "base", "b"), false),
+        (local(Template, "other", "a"), false),
+        (local(Sandbox, "base", "a"), false),
+        (EffectiveNetworkPolicyRef::no_identity(), false),
+    ] {
+        assert_eq!(named.names_same_content(&other), same, "{other}");
+        assert_eq!(other.names_same_content(&named), same, "{other}");
+    }
+    let none = EffectiveNetworkPolicyRef::no_identity();
+    assert!(!none.names_same_content(&none));
+}
+
 #[test]
 fn effective_network_policy_ref_rejects_malformed_values() {
     let hash = "a".repeat(64);

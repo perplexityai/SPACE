@@ -1236,6 +1236,31 @@ impl EffectiveNetworkPolicyRef {
         }
     }
 
+    /// Whether both refs name the same policy content for the same owner,
+    /// whatever authority or generation each names it under. A no-identity
+    /// ref names no content, so it never does.
+    pub fn names_same_content(&self, other: &Self) -> bool {
+        fn content(
+            reference: &EffectiveNetworkPolicyRef,
+        ) -> Option<(EffectiveNetworkPolicyRefScope, &str, &str)> {
+            match &reference.kind {
+                EffectiveNetworkPolicyRefKind::Cluster {
+                    scope,
+                    owner,
+                    sha256,
+                    ..
+                }
+                | EffectiveNetworkPolicyRefKind::Local {
+                    scope,
+                    owner,
+                    sha256,
+                } => Some((*scope, owner, sha256)),
+                EffectiveNetworkPolicyRefKind::NoIdentity => None,
+            }
+        }
+        content(self).is_some_and(|named| content(other) == Some(named))
+    }
+
     /// Whether this ref is the placeholder `no-identity`, i.e. it names no
     /// concrete installed policy revision.
     pub fn is_no_identity(&self) -> bool {

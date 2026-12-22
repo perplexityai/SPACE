@@ -1,6 +1,7 @@
 //! The network-policy facet: inbound refresh and apply, and outbound publish.
 
 use super::*;
+use pplx_space_net_common::{EffectiveNetworkPolicyRef, effective_network_policy_refs_match};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
@@ -918,20 +919,20 @@ where
                 let unsupported = answer.decision == NetworkPolicyApplyDecision::Unsupported;
                 let reason = "template-manager answered unsupported";
                 note_forward_rules(&item, unsupported, node_id, template.generation, reason);
-                match template_answer_error(&answer, &template.expected_policy_ref) {
-                    Some(error) => record_element_error(element_errors, &item, &error),
-                    None => {
-                        if apply_decision_counts_as_applied(answer.decision) {
-                            stats.templates_applied = stats.templates_applied.saturating_add(1);
-                        }
-                        pass.template_defaults.insert(
-                            template.template.clone(),
-                            AppliedTemplateDefault {
-                                policy,
-                                generation: template.generation,
-                            },
-                        );
-                    }
+                let error = template_answer_error(&answer, &template.expected_policy_ref);
+                if let Some(error) = &error {
+                    record_element_error(element_errors, &item, &error.message);
+                } else if apply_decision_counts_as_applied(answer.decision) {
+                    stats.templates_applied = stats.templates_applied.saturating_add(1);
+                }
+                if error.is_none_or(|error| !error.holds_inheritors) {
+                    pass.template_defaults.insert(
+                        template.template.clone(),
+                        AppliedTemplateDefault {
+                            policy,
+                            generation: template.generation,
+                        },
+                    );
                 }
             }
             Err(error) => {
@@ -1348,26 +1349,48 @@ fn template_decision_error(decision: NetworkPolicyApplyDecision) -> Option<&'sta
     }
 }
 
-/// Why `answer` leaves a template's default unapplied, if it does: its
-/// decision, or a stored default other than the one the cluster expects.
-/// Unlike an unreferenced skip, a skip that names another stored default is
-/// an error, since inheritors would take that default. A Template Manager
-/// that predates references names none, and its decision stands alone.
+/// Why Template Manager's answer is a template's item error.
+struct TemplateAnswerError {
+    message: String,
+    /// Whether the template's inheritors wait. They don't when Template
+    /// Manager stores the content the cluster expects under another
+    /// authority or generation: they take the expected content, and one whose
+    /// override the cluster cleared would keep that override by waiting.
+    holds_inheritors: bool,
+}
+
+/// The item error in `answer`, if any: its decision, or a stored default
+/// other than the one the cluster expects. Unlike an unreferenced skip, a
+/// skip that names another stored default is an error. Sandbox Manager
+/// accepts a local or newer default whatever its content, so inheritors of
+/// other content are held here. A Template Manager that predates references
+/// names none, and its decision stands alone.
 fn template_answer_error(
     answer: &TemplatePolicyAnswer,
     expected_policy_ref: &str,
-) -> Option<String> {
+) -> Option<TemplateAnswerError> {
     if let Some(error) = template_decision_error(answer.decision) {
-        return Some(error.to_owned());
+        return Some(TemplateAnswerError {
+            message: error.to_owned(),
+            holds_inheritors: true,
+        });
     }
-    let differs = !expected_policy_ref.is_empty()
-        && !answer.stored_policy_ref.is_empty()
-        && answer.stored_policy_ref != expected_policy_ref;
-    differs.then(|| {
-        format!(
-            "template-manager stores {}, not the expected {expected_policy_ref}",
-            answer.stored_policy_ref
-        )
+    let stored = answer.stored_policy_ref.as_str();
+    if stored.is_empty() || effective_network_policy_refs_match(stored, expected_policy_ref) {
+        return None;
+    }
+    let same_content = match (
+        stored.parse::<EffectiveNetworkPolicyRef>(),
+        expected_policy_ref.parse::<EffectiveNetworkPolicyRef>(),
+    ) {
+        (Ok(stored), Ok(expected)) => stored.names_same_content(&expected),
+        _ => false,
+    };
+    Some(TemplateAnswerError {
+        message: format!(
+            "template-manager stores {stored}, not the expected {expected_policy_ref}"
+        ),
+        holds_inheritors: !same_content,
     })
 }
 

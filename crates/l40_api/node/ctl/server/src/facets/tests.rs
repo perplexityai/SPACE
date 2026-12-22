@@ -2754,139 +2754,183 @@ async fn an_inheritor_is_sent_with_the_default_this_pass_applied() {
     assert!(element_errors[&later].contains("earlier in this pass"));
 }
 
-/// Each template default goes to Template Manager with the reference the
-/// cluster expects it to be stored under. An answer that names another stored
-/// default, whatever its decision, is an item error that holds back the
-/// template's inheritors, while an override goes ahead. An answer without a
-/// reference, or a default the cluster sent without one, is judged by its
-/// decision alone.
-#[tokio::test]
-async fn a_template_stored_under_another_reference_holds_back_its_inheritors() {
-    use network_policy::ForwardRuleReaders;
-    use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
-    let expected = "cluster:template:base:generation:2:sha256:expected";
-    let newer = "cluster:template:base:generation:3:sha256:newer";
-    let local = "local:template:base:sha256:other";
-    let cases = [
-        (
-            "matching",
-            expected,
-            NetworkPolicyApplyDecision::Apply,
-            expected,
-            None,
-        ),
-        (
-            "matching-skip",
-            expected,
-            NetworkPolicyApplyDecision::Skip,
-            expected,
-            None,
-        ),
-        (
-            "differs",
-            expected,
-            NetworkPolicyApplyDecision::Apply,
-            newer,
-            Some(newer),
-        ),
-        (
-            "newer-skip",
-            expected,
-            NetworkPolicyApplyDecision::Skip,
-            newer,
-            Some(newer),
-        ),
-        (
-            "local-skip",
-            expected,
-            NetworkPolicyApplyDecision::Skip,
-            local,
-            Some(local),
-        ),
-        (
-            "conflict",
-            expected,
-            NetworkPolicyApplyDecision::Conflict,
-            newer,
-            Some("different policy at this generation"),
-        ),
-        (
-            "no-answer",
-            expected,
-            NetworkPolicyApplyDecision::Apply,
-            "",
-            None,
-        ),
-        (
-            "no-answer-skip",
-            expected,
-            NetworkPolicyApplyDecision::Skip,
-            "",
-            None,
-        ),
-        (
-            "not-expected",
-            "",
-            NetworkPolicyApplyDecision::Skip,
-            newer,
-            None,
-        ),
-    ];
-    for (case, expected_ref, decision, stored_ref, error) in cases {
-        let sandbox = |source: NetworkPolicySource| SandboxNetworkPolicyState {
-            sandbox_id: SandboxId::new().to_string(),
-            source: source as i32,
-            policy: Some(ProtoNetworkPolicyV1::default()),
-            generation: 2,
-            template: "base".to_owned(),
-            expected_policy_ref: String::new(),
-        };
-        let inheritor = sandbox(NetworkPolicySource::Template);
-        let override_ = sandbox(NetworkPolicySource::Override);
-        let mut managers = FakeManagers::default();
-        managers.templates.insert("base".to_owned(), Ok(decision));
-        managers
-            .stored_template_refs
-            .insert("base".to_owned(), stored_ref.to_owned());
-        let mut stats = ReconcileStats::default();
-        let mut element_errors = BTreeMap::new();
-        network_policy::apply_network_policy_state(
-            GetNodeNetworkPolicyStateResponse {
-                templates: vec![TemplateNetworkPolicyState {
+/// A reference naming template `base`'s default, whose digest repeats
+/// `digit`: a cluster one at `generation`, or a local one without it.
+fn template_ref(generation: Option<u64>, digit: char) -> String {
+    use pplx_space_net_common::{EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope};
+    let scope = EffectiveNetworkPolicyRefScope::Template;
+    let digest = digit.to_string().repeat(64);
+    match generation {
+        Some(generation) => EffectiveNetworkPolicyRef::cluster(scope, "base", generation, digest),
+        None => EffectiveNetworkPolicyRef::local(scope, "base", digest),
+    }
+    .unwrap()
+    .to_string()
+}
+
+/// A sandbox of template `base` that the cluster gives `source`'s policy.
+fn sandbox_of_base(source: NetworkPolicySource) -> SandboxNetworkPolicyState {
+    SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: source as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: "base".to_owned(),
+        expected_policy_ref: String::new(),
+    }
+}
+
+/// Runs a pass over template `base`, expected under `expected_ref`, and
+/// `sandboxes`. Returns its item errors and how many templates it applied.
+async fn pass_over_base(
+    managers: &mut FakeManagers,
+    expected_ref: &str,
+    sandboxes: Vec<SandboxNetworkPolicyState>,
+) -> (BTreeMap<String, String>, u64) {
+    let mut stats = ReconcileStats::default();
+    let mut element_errors = BTreeMap::new();
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: vec![
+                pplx_space_node_api_client::proto::TemplateNetworkPolicyState {
                     template: "base".to_owned(),
                     policy: Some(ProtoNetworkPolicyV1::default()),
                     generation: 2,
                     expected_policy_ref: expected_ref.to_owned(),
-                }],
-                sandboxes: vec![inheritor.clone(), override_.clone()],
-            },
-            &mut stats,
-            "node-1",
+                },
+            ],
+            sandboxes,
+        },
+        &mut stats,
+        "node-1",
+        managers,
+        &mut network_policy::ForwardRuleReaders::new(|_| std::future::ready(true)),
+        &mut network_policy::PassRecord::default(),
+        &mut element_errors,
+    )
+    .await
+    .expect("another stored default doesn't fail the pass");
+    (element_errors, stats.templates_applied)
+}
+
+/// Each template default goes to Template Manager with the reference the
+/// cluster expects it to be stored under. An answer that names another stored
+/// default, whatever its decision, is an item error. It holds back the
+/// template's inheritors, while an override goes ahead, unless the stored
+/// content is the one expected. An answer without a reference, or a default
+/// the cluster sent without one, is judged by its decision alone.
+#[tokio::test]
+async fn a_template_stored_under_another_reference_holds_back_inheritors_of_other_content() {
+    use NetworkPolicyApplyDecision::{Apply, Conflict, Skip};
+    let expected = template_ref(Some(2), 'a');
+    let uppercase = template_ref(Some(2), 'a').replace(&"a".repeat(64), &"A".repeat(64));
+    let newer = template_ref(Some(3), 'b');
+    let local = template_ref(None, 'b');
+    let newer_same_content = template_ref(Some(3), 'a');
+    let local_same_content = template_ref(None, 'a');
+    let another_owner = local_same_content.replace("base", "other");
+    let none = String::new();
+    let conflict = "different policy at this generation";
+    // The case, the expected reference, Template Manager's decision and
+    // stored reference, the template's error, and whether inheritors wait.
+    let cases = [
+        ("matching", &expected, Apply, &expected, None, false),
+        ("matching skip", &expected, Skip, &expected, None, false),
+        (
+            "matching in uppercase",
+            &expected,
+            Apply,
+            &uppercase,
+            None,
+            false,
+        ),
+        (
+            "differs",
+            &expected,
+            Apply,
+            &newer,
+            Some(newer.as_str()),
+            true,
+        ),
+        ("newer", &expected, Skip, &newer, Some(newer.as_str()), true),
+        ("local", &expected, Skip, &local, Some(local.as_str()), true),
+        (
+            "newer, same content",
+            &expected,
+            Skip,
+            &newer_same_content,
+            Some(newer_same_content.as_str()),
+            false,
+        ),
+        (
+            "local, same content",
+            &expected,
+            Skip,
+            &local_same_content,
+            Some(local_same_content.as_str()),
+            false,
+        ),
+        (
+            "same content of another template",
+            &expected,
+            Skip,
+            &another_owner,
+            Some(another_owner.as_str()),
+            true,
+        ),
+        (
+            "conflict",
+            &expected,
+            Conflict,
+            &newer,
+            Some(conflict),
+            true,
+        ),
+        (
+            "conflict, same content",
+            &expected,
+            Conflict,
+            &local_same_content,
+            Some(conflict),
+            true,
+        ),
+        ("no answer", &expected, Apply, &none, None, false),
+        ("no answer, skip", &expected, Skip, &none, None, false),
+        ("not expected", &none, Skip, &newer, None, false),
+    ];
+    for (case, expected_ref, decision, stored_ref, error, held) in cases {
+        let inheritor = sandbox_of_base(NetworkPolicySource::Template);
+        let override_ = sandbox_of_base(NetworkPolicySource::Override);
+        let mut managers = FakeManagers::default();
+        managers.templates.insert("base".to_owned(), Ok(decision));
+        managers
+            .stored_template_refs
+            .insert("base".to_owned(), stored_ref.clone());
+        let (element_errors, templates_applied) = pass_over_base(
             &mut managers,
-            &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
-            &mut network_policy::PassRecord::default(),
-            &mut element_errors,
+            expected_ref,
+            vec![inheritor.clone(), override_.clone()],
         )
-        .await
-        .expect("another stored default doesn't fail the pass");
+        .await;
 
         assert_eq!(
             managers.expected_template_refs,
-            [("base".to_owned(), expected_ref.to_owned())],
+            [("base".to_owned(), expected_ref.clone())],
             "{case}"
         );
         let mut sent = vec![(override_.sandbox_id, false)];
         let mut errors = Vec::new();
-        match error {
-            Some(error) => {
-                errors.push(format!("sandbox:{}", inheritor.sandbox_id));
-                errors.push("template:base".to_owned());
-                assert!(
-                    element_errors["template:base"].contains(error),
-                    "{case}: {element_errors:?}"
-                );
-            }
-            None => sent.insert(0, (inheritor.sandbox_id, true)),
+        if held {
+            errors.push(format!("sandbox:{}", inheritor.sandbox_id));
+        } else {
+            sent.insert(0, (inheritor.sandbox_id, true));
+        }
+        if let Some(error) = error {
+            errors.push("template:base".to_owned());
+            assert!(
+                element_errors["template:base"].contains(error),
+                "{case}: {element_errors:?}"
+            );
         }
         assert_eq!(managers.applied_sandboxes, sent, "{case}");
         assert_eq!(
@@ -2895,10 +2939,72 @@ async fn a_template_stored_under_another_reference_holds_back_its_inheritors() {
             "{case}"
         );
         assert_eq!(
-            stats.templates_applied,
-            u64::from(error.is_none() && decision == NetworkPolicyApplyDecision::Apply),
+            templates_applied,
+            u64::from(error.is_none() && decision == Apply),
             "{case}"
         );
+    }
+}
+
+/// The cluster clears a sandbox's override while the node keeps a locally set
+/// default for its template. With the expected content, the clear is sent
+/// each pass, and the template stays an item error. With other content, the
+/// clear is held each pass, and the sandbox keeps its override.
+#[tokio::test]
+async fn a_cleared_override_is_sent_over_a_local_default_with_the_expected_content() {
+    let expected = template_ref(Some(2), 'a');
+    for (digit, sent) in [('a', true), ('b', false)] {
+        let mut cleared = sandbox_of_base(NetworkPolicySource::Template);
+        cleared.expected_policy_ref.clone_from(&expected);
+        let sandbox_id: SandboxId = cleared.sandbox_id.parse().unwrap();
+        let mut managers = FakeManagers::default();
+        managers
+            .templates
+            .insert("base".to_owned(), Ok(NetworkPolicyApplyDecision::Skip));
+        managers
+            .stored_template_refs
+            .insert("base".to_owned(), template_ref(None, digit));
+        managers.local_policies.insert(
+            sandbox_id,
+            NetworkPolicyDetail {
+                sandbox_id: cleared.sandbox_id.clone(),
+                effective_policy: Some(ProtoNetworkPolicyV1::default()),
+                effective_generation: 1,
+                applied_generation: 1,
+                applied_source: NetworkPolicySource::Override as i32,
+                authority: PolicyAuthority::Cluster.as_proto_i32(),
+                ..Default::default()
+            },
+        );
+        for pass in 1..=2 {
+            managers.applied_sandboxes.clear();
+            managers.expected_template_generations.clear();
+            let (element_errors, _) =
+                pass_over_base(&mut managers, &expected, vec![cleared.clone()]).await;
+
+            assert!(
+                element_errors["template:base"].contains("local:template:base"),
+                "{digit}, pass {pass}: {element_errors:?}"
+            );
+            let (clears, defaults) = if sent {
+                (
+                    vec![(cleared.sandbox_id.clone(), true)],
+                    vec![(cleared.sandbox_id.clone(), Some(2))],
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            assert_eq!(managers.applied_sandboxes, clears, "{digit}, pass {pass}");
+            assert_eq!(
+                managers.expected_template_generations, defaults,
+                "{digit}, pass {pass}"
+            );
+            assert_eq!(
+                element_errors.contains_key(&format!("sandbox:{}", cleared.sandbox_id)),
+                !sent,
+                "{digit}, pass {pass}"
+            );
+        }
     }
 }
 
