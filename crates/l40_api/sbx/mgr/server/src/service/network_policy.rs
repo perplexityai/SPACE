@@ -207,6 +207,33 @@ pub(crate) fn require_reference_to_hint(
     Ok(())
 }
 
+/// The policy digest an adoption expects, in lowercase hex, or `None` for an
+/// unguarded adoption.
+pub(crate) fn expected_policy_sha256(value: &str) -> Result<Option<String>, Status> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(Some(value.to_ascii_lowercase()));
+    }
+    Err(Status::invalid_argument(
+        "expected_policy_sha256 is not a hex SHA-256 digest",
+    ))
+}
+
+/// Refuses a guarded adoption whose network policy isn't the one its
+/// expected digest names.
+pub(crate) fn require_policy_digest(expected: &str, policy: &NetworkPolicy) -> Result<(), Status> {
+    if network_policy_hash(policy) != expected {
+        return Err(pplx_space_sbx_mgr_client::policy_ref_mismatch_status(
+            Status::failed_precondition(
+                "expected_policy_sha256 doesn't match the adoption's network policy",
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// A guarded Create's reference names the policy the request carries: its
 /// override as the row will store it, owned by the requested sandbox, or the
 /// template default it was sent as its hint.

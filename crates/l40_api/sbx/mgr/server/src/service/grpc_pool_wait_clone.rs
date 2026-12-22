@@ -350,6 +350,23 @@ impl SandboxManagerService {
         )?;
         let requested_route_identity =
             space_api_route_identity_from_wire(req.route_identity.as_ref())?;
+        // A guarded adoption's digest names the policy it carries: the
+        // override, else the template hint, which is then checked against the
+        // default Template Manager serves, else that default, checked below
+        // once it is resolved. Each check runs before any donor is claimed.
+        let expected_policy_sha256 =
+            super::network_policy::expected_policy_sha256(&req.expected_policy_sha256)?;
+        if let Some(expected) = &expected_policy_sha256 {
+            match (&network_policy_override, &template_network_policy) {
+                (Some(policy), _) => {
+                    super::network_policy::require_policy_digest(expected, policy)?
+                }
+                (None, Some(hint)) => {
+                    super::network_policy::require_policy_digest(expected, &hint.policy)?
+                }
+                (None, None) => {}
+            }
+        }
 
         // Restart admission keeps this handler running after its caller
         // disconnects, so the hint check ends at a disconnect, before any
@@ -425,14 +442,24 @@ impl SandboxManagerService {
                 adopted_policy = Some(match (&network_policy_override, &owner_template_policy) {
                     (Some(policy), _) => Some(policy.clone()),
                     (None, Some(owner)) => Some(owner.policy.clone()),
-                    (None, None) => inherited_policy_to_check(
-                        super::restart_admission::observe_unless_caller_cancelled(
-                            &candidate.id,
-                            self.template_network_policies.get_or_fetch(template),
-                        )
-                        .await?,
-                        Self::sandbox_has_live_net_gateway(&candidate),
-                    )?,
+                    (None, None) => {
+                        // A guarded adoption checks the default before the
+                        // claim, so it can't leave it to the gateway's start.
+                        let resolved = inherited_policy_to_check(
+                            super::restart_admission::observe_unless_caller_cancelled(
+                                &candidate.id,
+                                self.template_network_policies.get_or_fetch(template),
+                            )
+                            .await?,
+                            Self::sandbox_has_live_net_gateway(&candidate)
+                                || expected_policy_sha256.is_some(),
+                        )?;
+                        if let (Some(expected), Some(policy)) = (&expected_policy_sha256, &resolved)
+                        {
+                            super::network_policy::require_policy_digest(expected, policy)?;
+                        }
+                        resolved
+                    }
                 });
             }
             // Hold the same canonical fence as cloning through hydration and rollback.
@@ -1256,6 +1283,9 @@ fn pool_clone_template_ref(
     })
 }
 
+#[cfg(test)]
+#[path = "grpc_pool_wait_clone/guarded_adoption_tests.rs"]
+mod guarded_adoption_tests;
 #[cfg(test)]
 #[path = "grpc_pool_wait_clone/tests.rs"]
 mod tests;

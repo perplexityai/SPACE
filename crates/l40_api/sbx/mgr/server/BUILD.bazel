@@ -562,6 +562,7 @@ space_rust_test(
         "src/service/grpc_net_gateway.rs",
         "src/service/grpc_net_gateway/tests.rs",
         "src/service/grpc_pool_wait_clone.rs",
+        "src/service/grpc_pool_wait_clone/guarded_adoption_tests.rs",
         "src/service/grpc_pool_wait_clone/tests.rs",
         "src/service/grpc_spaced_files.rs",
         "src/service/grpc_spaced_files/tests.rs",
