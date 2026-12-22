@@ -58,11 +58,31 @@ impl HostBinding {
     }
 
     pub(super) async fn authorize(&self, host: &DomainName) -> Result<(), BindingOutcome> {
+        self.authorize_request(host, None).await
+    }
+
+    pub(super) async fn authorize_request(
+        &self,
+        host: &DomainName,
+        request: Option<(&http::Method, &http::Uri)>,
+    ) -> Result<(), BindingOutcome> {
         // Established requests retain the bounded PendingPolicy grace.
         let policy = match self.network_state.wait_for_tcp_policy().await {
             TrafficPolicy::Ready(policy) => policy,
             TrafficPolicy::NotReady(_) => return Err(BindingOutcome::PolicyUnavailable),
         };
+        if !policy.egress.exact_endpoints.is_empty()
+            && !request.is_some_and(|(method, uri)| {
+                policy.egress.exact_endpoints.iter().any(|ep| {
+                    ep.host == *host
+                        && ep.port == self.destination.port()
+                        && ep.method == method.as_str()
+                        && ep.path == uri.path()
+                })
+            })
+        {
+            return Err(BindingOutcome::ExactEndpointDenied);
+        }
         authorize_host(
             &policy,
             self.destination,
@@ -85,6 +105,7 @@ pub(super) enum BindingOutcome {
     HostNotAllowed,
     HostUnattributed,
     PolicyDenied,
+    ExactEndpointDenied,
     PolicyUnavailable,
     UpstreamFailed,
     UpgradeUnsupported,
@@ -98,7 +119,7 @@ impl BindingOutcome {
             Self::InvalidHeaders => "invalid_headers",
             Self::HostNotAllowed => "host_not_allowed",
             Self::HostUnattributed => "host_unattributed",
-            Self::PolicyDenied => "policy_denied",
+            Self::PolicyDenied | Self::ExactEndpointDenied => "policy_denied",
             Self::PolicyUnavailable => "policy_unavailable",
             Self::UpstreamFailed => "upstream_failed",
             Self::UpgradeUnsupported => "upgrade_unsupported",
@@ -114,6 +135,7 @@ impl BindingOutcome {
             | Self::HostNotAllowed
             | Self::HostUnattributed
             | Self::PolicyDenied
+            | Self::ExactEndpointDenied
             | Self::UpgradeUnsupported => StatusCode::FORBIDDEN,
         }
     }

@@ -9,7 +9,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use http::{Request, Response, StatusCode, Version, header};
-use http_body_util::{Either, Empty};
+#[cfg(test)]
+use http_body_util::Empty;
+use http_body_util::{Either, Full};
 use hyper::body::{Body as HttpBody, Bytes, Incoming};
 #[cfg(test)]
 use hyper::client::conn::{http1, http2};
@@ -39,7 +41,7 @@ mod error;
 mod forward;
 mod upgrade;
 
-type Body = Either<ForwardingBody, Empty<Bytes>>;
+type Body = Either<ForwardingBody, Full<Bytes>>;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const H2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const H2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -292,7 +294,7 @@ where
         status: StatusCode,
     ) -> Response<Body> {
         Self::record(protocol, reason, status);
-        let mut response = Response::new(Either::Right(Empty::new()));
+        let mut response = Response::new(Either::Right(Full::default()));
         *response.status_mut() = status;
         if protocol == HttpProtocol::Http1 {
             response

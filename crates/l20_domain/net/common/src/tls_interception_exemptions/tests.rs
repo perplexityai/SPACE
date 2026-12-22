@@ -76,6 +76,37 @@ fn composition_only_changes_on_mode_exemptions(
 }
 
 #[test]
+fn exact_grants_ignore_unreachable_exemptions_but_reject_conflicting_ones() {
+    let mut policy = NetworkPolicyV1::deny_all();
+    policy.tls_interception = TlsInterception::On;
+    policy.egress.exact_endpoints.push(crate::ExactEndpointV1 {
+        host: "api.example.test".parse().unwrap(),
+        port: 443,
+        method: "GET".into(),
+        path: "/status".into(),
+    });
+    let unrelated =
+        TlsInterceptionExemptions::from_config(r#"[{"wildcard_domain":"*.other.test"}]"#).unwrap();
+    assert_eq!(
+        compose_checked(Some(&unrelated), Some(policy.clone()), None).unwrap(),
+        Some(policy.clone())
+    );
+    assert_eq!(
+        compose_checked(Some(&unrelated), None, Some(&policy)).unwrap(),
+        None
+    );
+    let conflict =
+        TlsInterceptionExemptions::from_config(r#"[{"wildcard_domain":"*.example.test"}]"#)
+            .unwrap();
+    assert!(compose_checked(Some(&conflict), Some(policy.clone()), None).is_err());
+    policy
+        .egress
+        .allow
+        .push(EgressDestinationV1::Domain("other.test".parse().unwrap()));
+    assert!(compose_checked(None, Some(policy), None).is_err());
+}
+
+#[test]
 fn override_takes_precedence_over_template() {
     let configured =
         TlsInterceptionExemptions::from_config(r#"[{"wildcard_domain":"*.relay.example.test"}]"#)

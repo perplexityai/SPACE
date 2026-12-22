@@ -31,9 +31,30 @@ where
             authorization.finish(Outcome::Denied, reason.as_str());
             return self.refuse(protocol, reason.as_str(), StatusCode::FORBIDDEN);
         }
-        if let Err(reason) = self.binding.authorize(self.lease.host()).await {
+        let facts = handshake
+            .is_none()
+            .then(|| (request.method(), request.uri()));
+        if let Err(reason) = self
+            .binding
+            .authorize_request(self.lease.host(), facts)
+            .await
+        {
             authorization.finish(Outcome::Denied, reason.as_str());
-            return self.refuse(protocol, reason.as_str(), reason.refusal_status());
+            let mut response = self.refuse(protocol, reason.as_str(), reason.refusal_status());
+            if reason == super::super::http_host::BindingOutcome::ExactEndpointDenied {
+                let message = format!(
+                    "SPACE egress denied: method={} host={} path={}\n",
+                    request.method(),
+                    self.lease.host().as_str(),
+                    request.uri().path()
+                );
+                *response.body_mut() = Either::Right(Full::new(Bytes::from(message)));
+                response.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("text/plain; charset=utf-8"),
+                );
+            }
+            return response;
         }
         let credential_bearing = match credential_headers(&self.lease, &request) {
             Ok(headers) => !headers.is_empty(),
@@ -87,7 +108,7 @@ where
                     .in_current_span(),
                 );
                 forwarding.finish(Outcome::Success, "response_headers");
-                response.map(|_| Either::Right(Empty::new()))
+                response.map(|_| Either::Right(Full::default()))
             }
             response if response.status() != StatusCode::SWITCHING_PROTOCOLS => {
                 Self::record(protocol, "allowed", response.status());
