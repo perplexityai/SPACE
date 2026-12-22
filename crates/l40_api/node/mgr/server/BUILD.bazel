@@ -577,6 +577,9 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/node/mgr/server",
     },
+    # Fails intermittently: rootfs_dmcrypt::fork::tests::encrypted_disk_copy_is_independent_sparse_and_replay_safe
+    # Fails intermittently: service::artifact_fs::tests::btrfs_pinned_operations_survive_path_replacement_and_nested_cleanup
+    flaky = True,
     # Snapshot lookup requires the empty installation root. The ordinary
     # ext4 growth case operates on a regular file without a loop device.
     nonroot_install_root = True,

@@ -264,6 +264,8 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/node/runtime/core",
     },
+    # Fails intermittently: launch::os::linux::tests::jailer_execution_uses_the_opened_inode_after_path_replacement
+    flaky = True,
     tags = [
         "no-remote-exec",
         "privileged-btrfs",

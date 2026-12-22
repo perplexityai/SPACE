@@ -1070,6 +1070,9 @@ async fn get_streamed_to_writer_reorders_ranged_and_single_get_into_sink() {
                         .expect("range header");
                     // Delay the first chunk until a later chunk has arrived so
                     // the streamed sink must reorder out-of-order range completions.
+                    // A later chunk can arrive before chunk 0 starts waiting, so it
+                    // signals with `notify_one`, which keeps a permit for a waiter
+                    // that has not registered yet; `notify_waiters` would drop it.
                     if start == 0 {
                         let notified = tokio::time::timeout(
                             Duration::from_secs(2),
@@ -1082,7 +1085,7 @@ async fn get_streamed_to_writer_reorders_ranged_and_single_get_into_sink() {
                         );
                         first_delayed.store(true, Ordering::SeqCst);
                     } else {
-                        later_range_seen.notify_waiters();
+                        later_range_seen.notify_one();
                     }
                     let chunk = object.slice(start..=end);
                     let head = [

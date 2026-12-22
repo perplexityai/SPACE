@@ -48,11 +48,10 @@ test:ci --test_tag_filters=-external,-privileged-btrfs,-privileged-ext4,-gateway
 # `timeout` budgets in BUILD files stay close to what the tests need.
 test:ci --test_verbose_timeout_warnings
 
-# Rerun a failed test once, as the retired Cargo Rust tests job did with
-# nextest's `--retries 1`. A test that passes on the rerun is reported FLAKY, not PASSED.
-# The Kind lanes do not use `ci` and get no rerun. Targets known to need the
-# rerun say `flaky = True` in their BUILD file.
-test:ci --flaky_test_attempts=2
+# A failed test fails the run. Only a target that says `flaky = True` in its
+# BUILD file is rerun (Bazel's default: up to 3 attempts), and a pass on a
+# rerun is reported FLAKY, not PASSED. Mark a target flaky only with a comment
+# saying why, and remove the mark once the cause is fixed.
 
 # Run Clippy and rustfmt automatically on every Rust target built or tested.
 # rules_rust passes .rlib dependencies rather than .rmeta, which exposes extra

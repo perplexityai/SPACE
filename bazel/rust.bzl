@@ -723,6 +723,8 @@ def _nonroot_test(name, binary, kwargs, companion, services = None, data = None,
         "data": inputs + list(data or []),
         "env": _prefix_manifest_dir(_unprivileged_env(env or kwargs.get("env"))),
         "exec_properties": props,
+        # The companion runs the same cases, so it needs the same reruns.
+        "flaky": kwargs.get("flaky", False),
         "tags": ["unprivileged-rust"],
         "timeout": kwargs.get("timeout") or _DEFAULT_TEST_TIMEOUT,
         "visibility": kwargs.get("visibility"),
