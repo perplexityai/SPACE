@@ -32,8 +32,17 @@ export SPACE_KIND_PREBUILT_NODES=1
 # Pull third-party images while Kind boots. Installation is a distinct
 # fixture task: nothing here waits on a backend becoming healthy.
 pull_pid=""
+cleanup_pull() {
+  if [[ -n "$pull_pid" ]]; then
+    # The installer fans out into several pulls. Stop its entire group,
+    # or just the child if it hasn't reached setsid yet.
+    kill -- -"$pull_pid" 2>/dev/null || kill "$pull_pid" 2>/dev/null || true
+    wait "$pull_pid" 2>/dev/null || true
+  fi
+}
 if [[ "${SPACE_KIND_TELEMETRY_MODE:-off}" == otel ]]; then
-  bash infra/space/kind/scripts/install-observability.sh --pull-only &
+  trap cleanup_pull EXIT
+  setsid bash infra/space/kind/scripts/install-observability.sh --pull-only &
   pull_pid=$!
 fi
 # Keep the local host boundary shared: udev, mount paths, Firecracker
@@ -41,7 +50,11 @@ fi
 kind_stack_prepare_cluster "" "$REPO_ROOT/bazel/systemtest/kind-cluster.yaml.tmpl"
 if [[ -n "$pull_pid" ]]; then
   wait "$pull_pid"
+  pull_pid=""
   started=$SECONDS
+  if [[ "${SPACE_KIND_OBSERVABILITY_LAYOUT:-full}" == ci ]]; then
+    kind_stack_wait_for_infra_nodes >/dev/null
+  fi
   SPACE_KIND_PREPULL_OBSERVABILITY=1 bash infra/space/kind/scripts/install-observability.sh --load-only
   echo "[kind-stage] observability-load seconds=$((SECONDS - started))"
 fi

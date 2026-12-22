@@ -85,13 +85,8 @@ if [[ -n "${obs_pull_pid:-}" ]]; then
   obs_pull_pid=""
 fi
 status=0
-# The CI layout pins the backends to the infra node, which install-observability.sh
-# finds by its label; kind sets it as the node's kubelet registers.
-for _ in $(seq 1 30); do
-  [[ -z "$(kubectl --context "kind-$KIND_CLUSTER" get nodes -l space.pplx.net/node-pool=infra \
-    -o name 2>/dev/null)" ]] || break
-  sleep 2
-done
+# Leave the final placement decision to the installer for the selected layout.
+kind_stack_wait_for_infra_nodes >/dev/null || true
 cd "$REPO_ROOT"
 # A failed preflight fails the preparation, as it fails the Tiltfile.
 SPACE_KIND_CLUSTER="$KIND_CLUSTER" python3 "$REPO_ROOT/infra/space/kind/scripts/datadog_backend.py" \

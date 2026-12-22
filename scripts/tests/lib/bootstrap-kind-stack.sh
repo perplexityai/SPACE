@@ -1324,20 +1324,29 @@ bootstrap_kind_stack__pull_mirrored_chart_images() {
     rm -rf "$dir"
 }
 
+# Kind applies node labels at kubelet registration, which may lag cluster
+# creation. The installer still validates that exactly one infra node exists.
+kind_stack_wait_for_infra_nodes() {
+    local attempt nodes deadline=$((SECONDS + 60))
+    for ((attempt = 1; attempt <= 30 && SECONDS < deadline; attempt++)); do
+        if nodes="$(kubectl --context "kind-$KIND_CLUSTER" get nodes -l space.pplx.net/node-pool=infra \
+            --request-timeout=2s -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)" && [[ -n "$nodes" ]]; then
+            echo "$nodes"
+            return 0
+        fi
+        sleep 2
+    done
+    echo "Timed out waiting for an infra node in kind-$KIND_CLUSTER" >&2
+    return 1
+}
+
 bootstrap_kind_stack__load_mirrored_chart_images() {
     [[ -n "${SPACE_CI_IMAGE_MIRROR:-}" ]] || return 0
-    local image present=() nodes="" attempt
+    local image present=() nodes
     while IFS= read -r image; do
         docker image inspect "$image" >/dev/null 2>&1 && present+=("$image")
     done < <(bootstrap_kind_stack__chart_images)
-    # kind labels each node as its kubelet registers.
-    for ((attempt = 1; attempt <= 30 && ${#present[@]} > 0; attempt++)); do
-        nodes="$(kubectl --context "kind-$KIND_CLUSTER" get nodes -l space.pplx.net/node-pool=infra \
-            -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)"
-        [[ -z "$nodes" ]] || break
-        sleep 2
-    done
-    if [[ ${#present[@]} -eq 0 || -z "$nodes" ]]; then
+    if [[ ${#present[@]} -eq 0 ]] || ! nodes="$(kind_stack_wait_for_infra_nodes)"; then
         echo "::warning::Not loading the charts' images into kind; the kubelets pull them"
         return 0
     fi
