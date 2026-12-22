@@ -8734,7 +8734,7 @@ async fn ecw_agent_route_requires_agent_token_for_federated_sandbox() -> TestRes
             })
         };
 
-    // 1. Federated sandbox with matching org ECW API key only -> rejected.
+    // Federated sandbox with matching org ECW API key only -> rejected.
     let org_key_only = fixture
         .service
         .unstable_resolve_sandbox_service_route(agent_request(
@@ -8748,7 +8748,7 @@ async fn ecw_agent_route_requires_agent_token_for_federated_sandbox() -> TestRes
         .expect_err("org ECW API key alone must be rejected for a federated sandbox");
     assert_eq!(org_key_only.code(), Code::Unauthenticated);
 
-    // 2. Federated sandbox with valid sandbox agent token -> allowed.
+    // Federated sandbox with valid sandbox agent token -> allowed.
     let epoch_1 = EcwCredentialEpoch::new(1).expect("epoch 1 is valid");
     let subject_a_epoch_1_hash = sha256_hex(&ecw_test_token_at_epoch(
         subject_a_sandbox,
@@ -8769,7 +8769,31 @@ async fn ecw_agent_route_requires_agent_token_for_federated_sandbox() -> TestRes
     assert_eq!(allowed.sandbox_id, subject_a_sandbox.to_string());
     assert!(allowed.space_api_route_token.is_some());
 
-    // 3. Federated sandbox with invalid agent token + valid org ECW API key -> rejected.
+    // Federated sandbox with valid sandbox agent token + valid same-org ECW API key -> allowed.
+    let allowed_with_org_key = fixture
+        .service
+        .unstable_resolve_sandbox_service_route(agent_request(
+            subject_a_sandbox,
+            vec![
+                route_credential_proof(
+                    SandboxServiceRouteCredentialKind::SandboxAgentToken,
+                    subject_a_epoch_1_hash.clone(),
+                ),
+                route_credential_proof(
+                    SandboxServiceRouteCredentialKind::OrgApiKey,
+                    org_ecw_key_hash.clone(),
+                ),
+            ],
+        ))
+        .await?
+        .into_inner();
+    assert_eq!(
+        allowed_with_org_key.sandbox_id,
+        subject_a_sandbox.to_string()
+    );
+    assert!(allowed_with_org_key.space_api_route_token.is_some());
+
+    // Federated sandbox with invalid agent token + valid org ECW API key -> rejected.
     let invalid_token_with_org_key = fixture
         .service
         .unstable_resolve_sandbox_service_route(agent_request(
@@ -8789,7 +8813,7 @@ async fn ecw_agent_route_requires_agent_token_for_federated_sandbox() -> TestRes
         .expect_err("invalid agent token with org ECW API key must be rejected");
     assert_eq!(invalid_token_with_org_key.code(), Code::Unauthenticated);
 
-    // 5. Subject A's federated sandbox agent token against Subject B's federated sandbox -> rejected.
+    // Subject A's federated sandbox agent token against Subject B's federated sandbox -> rejected.
     let cross_subject = fixture
         .service
         .unstable_resolve_sandbox_service_route(agent_request(
@@ -8803,7 +8827,7 @@ async fn ecw_agent_route_requires_agent_token_for_federated_sandbox() -> TestRes
         .expect_err("agent token from another federated sandbox must be rejected");
     assert_eq!(cross_subject.code(), Code::Unauthenticated);
 
-    // 8. Traffic token used against agent endpoint on federated sandbox -> rejected.
+    // Traffic token used against agent endpoint on federated sandbox -> rejected.
     let federated_traffic_hash = sha256_hex(&ecw_test_token_at_epoch(
         subject_a_sandbox,
         epoch_1,
@@ -8822,8 +8846,8 @@ async fn ecw_agent_route_requires_agent_token_for_federated_sandbox() -> TestRes
         .expect_err("traffic token must be rejected on federated sandbox agent route");
     assert_eq!(traffic_on_agent.code(), Code::Unauthenticated);
 
-    // 4 & 10. Advance credential epoch (reconnect): old epoch token (with or without org API key)
-    // is rejected, and newly issued epoch token is allowed.
+    // After an explicit credential epoch advance, old epoch tokens (with or without org API key)
+    // are rejected and the newly issued epoch token is allowed.
     let epoch_2 = pplx_space_sandbox_store::ecw_credential_epochs::advance(
         &fixture.db.pool,
         subject_a_sandbox,
@@ -8861,7 +8885,9 @@ async fn ecw_agent_route_requires_agent_token_for_federated_sandbox() -> TestRes
             )],
         ))
         .await
-        .expect_err("previous epoch token alone must be rejected after reconnect");
+        .expect_err(
+            "previous epoch token alone must be rejected after an explicit credential epoch advance",
+        );
     assert_eq!(stale_epoch_only.code(), Code::Unauthenticated);
 
     let subject_a_epoch_2_hash = sha256_hex(&ecw_test_token_at_epoch(
@@ -8869,7 +8895,7 @@ async fn ecw_agent_route_requires_agent_token_for_federated_sandbox() -> TestRes
         epoch_2,
         EcwTestTokenKind::Envd,
     ));
-    let reconnected = fixture
+    let epoch_2_allowed = fixture
         .service
         .unstable_resolve_sandbox_service_route(agent_request(
             subject_a_sandbox,
@@ -8880,8 +8906,8 @@ async fn ecw_agent_route_requires_agent_token_for_federated_sandbox() -> TestRes
         ))
         .await?
         .into_inner();
-    assert_eq!(reconnected.sandbox_id, subject_a_sandbox.to_string());
-    assert!(reconnected.space_api_route_token.is_some());
+    assert_eq!(epoch_2_allowed.sandbox_id, subject_a_sandbox.to_string());
+    assert!(epoch_2_allowed.space_api_route_token.is_some());
     Ok(())
 }
 
