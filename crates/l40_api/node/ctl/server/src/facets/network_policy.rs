@@ -1,7 +1,10 @@
 //! The network-policy facet: inbound refresh and apply, and outbound publish.
 
 use super::*;
-use pplx_space_net_common::{EffectiveNetworkPolicyRef, effective_network_policy_refs_match};
+use pplx_space_net_common::{
+    EffectiveNetworkPolicyRef, NetworkPolicyV1, effective_network_policy_refs_match,
+    network_policy_hash,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
@@ -1352,19 +1355,33 @@ fn template_decision_error(decision: NetworkPolicyApplyDecision) -> Option<&'sta
 /// Why Template Manager's answer is a template's item error.
 struct TemplateAnswerError {
     message: String,
-    /// Whether the template's inheritors wait. They don't when Template
-    /// Manager stores the content the cluster expects under another
-    /// authority or generation: they take the expected content, and one whose
-    /// override the cluster cleared would keep that override by waiting.
+    /// Whether the template's inheritors wait. They don't when
+    /// [`inheritors_can_take`] the stored default: one whose override the
+    /// cluster cleared would keep that override by waiting.
     holds_inheritors: bool,
+}
+
+/// Whether a template's inheritors can take the `stored` default while the
+/// cluster expects another: it is the template's own and either has the
+/// expected content, under another authority or generation, or is deny-all,
+/// which admits no egress the expected default doesn't. Only
+/// [`NetworkPolicyV1::deny_all`] counts as deny-all. A policy that adds
+/// fields to it, such as deny rules, has another digest and is other content.
+fn inheritors_can_take(
+    stored: &EffectiveNetworkPolicyRef,
+    expected: &EffectiveNetworkPolicyRef,
+) -> bool {
+    stored.names_same_content(expected)
+        || (stored.names_same_owner(expected)
+            && stored.sha256() == Some(network_policy_hash(&NetworkPolicyV1::deny_all()).as_str()))
 }
 
 /// The item error in `answer`, if any: its decision, or a stored default
 /// other than the one the cluster expects. Unlike an unreferenced skip, a
 /// skip that names another stored default is an error. Sandbox Manager
-/// accepts a local or newer default whatever its content, so inheritors of
-/// other content are held here. A Template Manager that predates references
-/// names none, and its decision stands alone.
+/// accepts a local or newer default whatever its content, so inheritors are
+/// held here from one they can't take. A Template Manager that predates
+/// references names none, and its decision stands alone.
 fn template_answer_error(
     answer: &TemplatePolicyAnswer,
     expected_policy_ref: &str,
@@ -1379,18 +1396,18 @@ fn template_answer_error(
     if stored.is_empty() || effective_network_policy_refs_match(stored, expected_policy_ref) {
         return None;
     }
-    let same_content = match (
+    let can_take = match (
         stored.parse::<EffectiveNetworkPolicyRef>(),
         expected_policy_ref.parse::<EffectiveNetworkPolicyRef>(),
     ) {
-        (Ok(stored), Ok(expected)) => stored.names_same_content(&expected),
+        (Ok(stored), Ok(expected)) => inheritors_can_take(&stored, &expected),
         _ => false,
     };
     Some(TemplateAnswerError {
         message: format!(
             "template-manager stores {stored}, not the expected {expected_policy_ref}"
         ),
-        holds_inheritors: !same_content,
+        holds_inheritors: !can_take,
     })
 }
 

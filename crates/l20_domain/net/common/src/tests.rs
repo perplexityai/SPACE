@@ -92,20 +92,24 @@ fn refs_name_the_same_content_across_authority_and_generation() {
         EffectiveNetworkPolicyRef::local(scope, owner, digit.repeat(64)).unwrap()
     };
     let named = cluster(Template, "base", 2, "a");
-    for (other, same) in [
-        (cluster(Template, "base", 2, "A"), true),
-        (cluster(Template, "base", 3, "a"), true),
-        (local(Template, "base", "a"), true),
-        (cluster(Template, "base", 2, "b"), false),
-        (local(Template, "base", "b"), false),
-        (local(Template, "other", "a"), false),
-        (local(Sandbox, "base", "a"), false),
-        (EffectiveNetworkPolicyRef::no_identity(), false),
+    // The other ref, and whether it names the same owner and content.
+    for (other, same_owner, same) in [
+        (cluster(Template, "base", 2, "A"), true, true),
+        (cluster(Template, "base", 3, "a"), true, true),
+        (local(Template, "base", "a"), true, true),
+        (cluster(Template, "base", 2, "b"), true, false),
+        (local(Template, "base", "b"), true, false),
+        (local(Template, "other", "a"), false, false),
+        (local(Sandbox, "base", "a"), false, false),
+        (EffectiveNetworkPolicyRef::no_identity(), false, false),
     ] {
+        assert_eq!(named.names_same_owner(&other), same_owner, "{other}");
+        assert_eq!(other.names_same_owner(&named), same_owner, "{other}");
         assert_eq!(named.names_same_content(&other), same, "{other}");
         assert_eq!(other.names_same_content(&named), same, "{other}");
     }
     let none = EffectiveNetworkPolicyRef::no_identity();
+    assert!(!none.names_same_owner(&none));
     assert!(!none.names_same_content(&none));
 }
 

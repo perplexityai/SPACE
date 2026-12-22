@@ -2757,9 +2757,23 @@ async fn an_inheritor_is_sent_with_the_default_this_pass_applied() {
 /// A reference naming template `base`'s default, whose digest repeats
 /// `digit`: a cluster one at `generation`, or a local one without it.
 fn template_ref(generation: Option<u64>, digit: char) -> String {
+    template_ref_with_digest(generation, digit.to_string().repeat(64))
+}
+
+/// A [`template_ref`] naming `policy`.
+fn template_ref_to(
+    generation: Option<u64>,
+    policy: &pplx_space_net_common::NetworkPolicyV1,
+) -> String {
+    template_ref_with_digest(
+        generation,
+        pplx_space_net_common::network_policy_hash(policy),
+    )
+}
+
+fn template_ref_with_digest(generation: Option<u64>, digest: String) -> String {
     use pplx_space_net_common::{EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope};
     let scope = EffectiveNetworkPolicyRefScope::Template;
-    let digest = digit.to_string().repeat(64);
     match generation {
         Some(generation) => EffectiveNetworkPolicyRef::cluster(scope, "base", generation, digest),
         None => EffectiveNetworkPolicyRef::local(scope, "base", digest),
@@ -2817,8 +2831,9 @@ async fn pass_over_base(
 /// cluster expects it to be stored under. An answer that names another stored
 /// default, whatever its decision, is an item error. It holds back the
 /// template's inheritors, while an override goes ahead, unless the stored
-/// content is the one expected. An answer without a reference, or a default
-/// the cluster sent without one, is judged by its decision alone.
+/// default has the expected content or is the template's own deny-all. An
+/// answer without a reference, or a default the cluster sent without one, is
+/// judged by its decision alone.
 #[tokio::test]
 async fn a_template_stored_under_another_reference_holds_back_inheritors_of_other_content() {
     use NetworkPolicyApplyDecision::{Apply, Conflict, Skip};
@@ -2829,6 +2844,18 @@ async fn a_template_stored_under_another_reference_holds_back_inheritors_of_othe
     let newer_same_content = template_ref(Some(3), 'a');
     let local_same_content = template_ref(None, 'a');
     let another_owner = local_same_content.replace("base", "other");
+    let deny_all = pplx_space_net_common::NetworkPolicyV1::deny_all();
+    let mut deny_all_with_a_rule = deny_all.clone();
+    deny_all_with_a_rule
+        .egress
+        .deny
+        .push(pplx_space_net_common::EgressDestinationV1::Cidr(
+            "203.0.113.0/24".parse().unwrap(),
+        ));
+    let local_deny_all = template_ref_to(None, &deny_all);
+    let newer_deny_all = template_ref_to(Some(3), &deny_all);
+    let another_owner_deny_all = local_deny_all.replace("base", "other");
+    let local_deny_all_with_a_rule = template_ref_to(None, &deny_all_with_a_rule);
     let none = String::new();
     let conflict = "different policy at this generation";
     // The case, the expected reference, Template Manager's decision and
@@ -2876,6 +2903,46 @@ async fn a_template_stored_under_another_reference_holds_back_inheritors_of_othe
             Skip,
             &another_owner,
             Some(another_owner.as_str()),
+            true,
+        ),
+        (
+            "local deny-all",
+            &expected,
+            Skip,
+            &local_deny_all,
+            Some(local_deny_all.as_str()),
+            false,
+        ),
+        (
+            "newer deny-all",
+            &expected,
+            Skip,
+            &newer_deny_all,
+            Some(newer_deny_all.as_str()),
+            false,
+        ),
+        (
+            "deny-all of another template",
+            &expected,
+            Skip,
+            &another_owner_deny_all,
+            Some(another_owner_deny_all.as_str()),
+            true,
+        ),
+        (
+            "deny-all with a deny rule",
+            &expected,
+            Skip,
+            &local_deny_all_with_a_rule,
+            Some(local_deny_all_with_a_rule.as_str()),
+            true,
+        ),
+        (
+            "conflict, deny-all",
+            &expected,
+            Conflict,
+            &local_deny_all,
+            Some(conflict),
             true,
         ),
         (
@@ -2947,13 +3014,19 @@ async fn a_template_stored_under_another_reference_holds_back_inheritors_of_othe
 }
 
 /// The cluster clears a sandbox's override while the node keeps a locally set
-/// default for its template. With the expected content, the clear is sent
-/// each pass, and the template stays an item error. With other content, the
-/// clear is held each pass, and the sandbox keeps its override.
+/// default for its template. With the expected content or deny-all, the clear
+/// is sent with its reference each pass, and the template stays an item
+/// error. With other content, the clear is held each pass, and the sandbox
+/// keeps its override.
 #[tokio::test]
-async fn a_cleared_override_is_sent_over_a_local_default_with_the_expected_content() {
+async fn a_cleared_override_is_sent_over_a_local_default_with_the_expected_content_or_deny_all() {
     let expected = template_ref(Some(2), 'a');
-    for (digit, sent) in [('a', true), ('b', false)] {
+    let deny_all = pplx_space_net_common::NetworkPolicyV1::deny_all();
+    for (case, stored, sent) in [
+        ("same content", template_ref(None, 'a'), true),
+        ("other content", template_ref(None, 'b'), false),
+        ("deny-all", template_ref_to(None, &deny_all), true),
+    ] {
         let mut cleared = sandbox_of_base(NetworkPolicySource::Template);
         cleared.expected_policy_ref.clone_from(&expected);
         let sandbox_id: SandboxId = cleared.sandbox_id.parse().unwrap();
@@ -2963,7 +3036,7 @@ async fn a_cleared_override_is_sent_over_a_local_default_with_the_expected_conte
             .insert("base".to_owned(), Ok(NetworkPolicyApplyDecision::Skip));
         managers
             .stored_template_refs
-            .insert("base".to_owned(), template_ref(None, digit));
+            .insert("base".to_owned(), stored.clone());
         managers.local_policies.insert(
             sandbox_id,
             NetworkPolicyDetail {
@@ -2979,30 +3052,36 @@ async fn a_cleared_override_is_sent_over_a_local_default_with_the_expected_conte
         for pass in 1..=2 {
             managers.applied_sandboxes.clear();
             managers.expected_template_generations.clear();
+            managers.expected_policy_refs.clear();
             let (element_errors, _) =
                 pass_over_base(&mut managers, &expected, vec![cleared.clone()]).await;
 
             assert!(
-                element_errors["template:base"].contains("local:template:base"),
-                "{digit}, pass {pass}: {element_errors:?}"
+                element_errors["template:base"].contains(&stored),
+                "{case}, pass {pass}: {element_errors:?}"
             );
-            let (clears, defaults) = if sent {
+            let (clears, defaults, references) = if sent {
                 (
                     vec![(cleared.sandbox_id.clone(), true)],
                     vec![(cleared.sandbox_id.clone(), Some(2))],
+                    vec![(cleared.sandbox_id.clone(), expected.clone())],
                 )
             } else {
-                (Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), Vec::new())
             };
-            assert_eq!(managers.applied_sandboxes, clears, "{digit}, pass {pass}");
+            assert_eq!(managers.applied_sandboxes, clears, "{case}, pass {pass}");
             assert_eq!(
                 managers.expected_template_generations, defaults,
-                "{digit}, pass {pass}"
+                "{case}, pass {pass}"
+            );
+            assert_eq!(
+                managers.expected_policy_refs, references,
+                "{case}, pass {pass}"
             );
             assert_eq!(
                 element_errors.contains_key(&format!("sandbox:{}", cleared.sandbox_id)),
                 !sent,
-                "{digit}, pass {pass}"
+                "{case}, pass {pass}"
             );
         }
     }
