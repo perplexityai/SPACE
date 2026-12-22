@@ -387,7 +387,8 @@ fn a_report_that_expires_during_the_kernel_read_changes_nothing() {
         // A stalled machine can expire the report before the read; try again.
         let (node, before, result) = (0..3)
             .find_map(|_| {
-                let node = Node::new();
+                let mut node = Node::new();
+                node.start = Instant::now().checked_sub(MAX_AGE / 2).unwrap();
                 if metered {
                     node.report(0, VERIFIED);
                 }
