@@ -20,7 +20,7 @@
 //! sandbox it had admitted.
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use pplx_space_openshell_protocol::openshell::datamodel::v1::{
     WorkspaceSelector, workspace_selector::Selection,
@@ -29,8 +29,8 @@ use pplx_space_openshell_protocol::openshell::sandbox::v1::{
     GetSandboxConfigRequest, GetSandboxConfigResponse,
 };
 use pplx_space_openshell_protocol::openshell::v1::{
-    ConfigurationAdmissionState, PolicyStatus, ReportPolicyStatusRequest,
-    ReportSandboxConfigurationRequest, SandboxConfigurationAdmission,
+    ConfigurationAdmissionState, PolicyStatus, RefreshSandboxTokenRequest,
+    ReportPolicyStatusRequest, ReportSandboxConfigurationRequest, SandboxConfigurationAdmission,
     open_shell_client::OpenShellClient,
 };
 use tonic::metadata::AsciiMetadataValue;
@@ -115,6 +115,7 @@ impl fmt::Debug for SandboxPrincipal {
 pub struct SandboxPrincipalClient {
     client: OpenShellClient<Channel>,
     principal: SandboxPrincipal,
+    refresh_at: Option<tokio::time::Instant>,
 }
 
 impl SandboxPrincipalClient {
@@ -123,6 +124,9 @@ impl SandboxPrincipalClient {
         Self {
             client: OpenShellClient::new(channel),
             principal,
+            // The create RPC supplies no expiry. Renew early to learn the
+            // gateway's actual lifetime without parsing the bearer.
+            refresh_at: Some(tokio::time::Instant::now() + Duration::from_secs(30)),
         }
     }
 
@@ -132,6 +136,47 @@ impl SandboxPrincipalClient {
             .metadata_mut()
             .insert("authorization", self.principal.bearer.clone());
         request
+    }
+
+    async fn refresh_if_due(&mut self) {
+        if !self
+            .refresh_at
+            .is_some_and(|deadline| deadline <= tokio::time::Instant::now())
+        {
+            return;
+        }
+        // Retry promptly on transport failure, including a lost response.
+        // A failed renewal must not block use of a still-valid credential.
+        self.refresh_at = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+        let request = self.request(RefreshSandboxTokenRequest::default());
+        let response = match self.client.refresh_sandbox_token(request).await {
+            Ok(response) => response.into_inner(),
+            Err(status) => {
+                tracing::warn!(openshell_sandbox_id = %self.principal.sandbox_id,
+                    code = %status.code(), "sandbox credential renewal failed");
+                return;
+            }
+        };
+        let Some(next) = SandboxPrincipal::new(
+            &self.principal.sandbox_id,
+            &self.principal.name,
+            &self.principal.workspace,
+            &response.token,
+        ) else {
+            return;
+        };
+        self.principal = next;
+        self.refresh_at = response.expiration_time.map(|expiry| {
+            let remaining = SystemTime::try_from(expiry)
+                .ok()
+                .and_then(|end| end.duration_since(SystemTime::now()).ok())
+                .unwrap_or_default();
+            tokio::time::Instant::now()
+                + remaining
+                    .mul_f64(0.8)
+                    .clamp(Duration::from_secs(2), Duration::from_secs(3600))
+        });
+        tracing::info!(openshell_sandbox_id = %self.principal.sandbox_id, "renewed sandbox gateway credential");
     }
 
     /// The sandbox's effective configuration and its generation.
@@ -246,6 +291,7 @@ impl ConfigurationSync {
     /// The admitted configuration, when its generation is not the one last
     /// acknowledged.
     pub async fn changed(&mut self) -> Result<Option<GetSandboxConfigResponse>, AdmissionError> {
+        self.client.refresh_if_due().await;
         let snapshot = admitted(self.client.get_config().await?)?;
         if self.acknowledged.as_ref() == Some(&Generation::of(&snapshot)) {
             return Ok(None);

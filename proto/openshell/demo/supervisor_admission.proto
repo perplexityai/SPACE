@@ -12,8 +12,12 @@ syntax = "proto3";
 package openshell.v1;
 
 import "sandbox.proto";
+import "google/protobuf/timestamp.proto";
+import "options.proto";
 
 service OpenShell {
+  rpc RefreshSandboxToken(RefreshSandboxTokenRequest)
+      returns (RefreshSandboxTokenResponse);
   // Get sandbox settings by id. Sandbox principals use it to learn the
   // effective configuration generation they acknowledge.
   rpc GetSandboxConfig(openshell.sandbox.v1.GetSandboxConfigRequest)
@@ -26,6 +30,16 @@ service OpenShell {
   // Report policy load result (called by sandbox after reload attempt).
   rpc ReportPolicyStatus(ReportPolicyStatusRequest)
       returns (ReportPolicyStatusResponse);
+}
+
+message RefreshSandboxTokenRequest {
+  repeated string extension_service_names = 1;
+}
+
+// Only the gateway credential is used, not the sandbox protocol token.
+message RefreshSandboxTokenResponse {
+  string token = 1 [(openshell.options.v1.secret) = true];
+  google.protobuf.Timestamp expiration_time = 102;
 }
 
 enum ConfigurationAdmissionState {
