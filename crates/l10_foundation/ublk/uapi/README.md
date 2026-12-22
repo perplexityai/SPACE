@@ -19,9 +19,12 @@ file again, with gcc and python3:
 
     dir=$(mktemp -d) &&
     curl -fsSLo "$dir/ublk_cmd.h" 'https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/include/uapi/linux/ublk_cmd.h?h=v6.18' &&
-    python3 gen-expected.py "$dir/ublk_cmd.h" > src/expected-v6.18.txt
+    python3 gen-expected.py "$dir/ublk_cmd.h" > "$dir/expected-v6.18.txt" &&
+    mv "$dir/expected-v6.18.txt" src/expected-v6.18.txt &&
+    rm -rf "$dir"
 
-The script stops if the header's sha256 is not the value above. It takes the
+The script stops if the header's sha256 is not the value above. If it stops or
+an earlier step fails, `src/expected-v6.18.txt` is left as it was. It takes the
 names from the header, and the values and the layout from a C program that
 gcc compiles against it. The `# compiler:` line of the file names the gcc
 that made it.
