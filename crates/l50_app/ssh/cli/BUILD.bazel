@@ -2,9 +2,13 @@ load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
 
 space_rust_binary(
     name = "space-ssh",
-    srcs = ["src/main.rs"],
+    srcs = [
+        "src/main.rs",
+        "src/proxy.rs",
+    ],
     aliases = {
         "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l10_foundation/rustls/provider:lib": "pplx_space_rustls_provider",
         "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
         "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
         "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
@@ -17,13 +21,17 @@ space_rust_binary(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/common/cli:lib",
+        "//crates/l10_foundation/rustls/provider:lib",
         "//crates/l20_domain/execution/spec:lib",
         "//crates/l20_domain/guest/process:lib",
         "//crates/l20_domain/net/common:lib",
         "//crates/l20_domain/sandbox/model:lib",
         "//crates/l40_api/sbx/mgr/client:lib",
         "@crates//:clap-4.6.7",
+        "@crates//:futures-util-0.3.34",
+        "@crates//:nix-0.31.3",
         "@crates//:tokio-1.53.3",
+        "@crates//:tokio-tungstenite-0.29.0",
     ],
 )
 
@@ -31,10 +39,13 @@ space_rust_test(
     name = "space-ssh_test",
     srcs = [
         "src/main.rs",
+        "src/proxy.rs",
+        "src/proxy/tests.rs",
         "src/tests.rs",
     ],
     aliases = {
         "//crates/l10_foundation/common/cli:lib": "pplx_space_common_cli",
+        "//crates/l10_foundation/rustls/provider:lib": "pplx_space_rustls_provider",
         "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
         "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
         "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
@@ -47,13 +58,17 @@ space_rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/common/cli:lib",
+        "//crates/l10_foundation/rustls/provider:lib",
         "//crates/l20_domain/execution/spec:lib",
         "//crates/l20_domain/guest/process:lib",
         "//crates/l20_domain/net/common:lib",
         "//crates/l20_domain/sandbox/model:lib",
         "//crates/l40_api/sbx/mgr/client:lib",
         "@crates//:clap-4.6.7",
+        "@crates//:futures-util-0.3.34",
+        "@crates//:nix-0.31.3",
         "@crates//:tokio-1.53.3",
+        "@crates//:tokio-tungstenite-0.29.0",
     ],
 )
 
