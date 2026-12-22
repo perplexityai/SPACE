@@ -27,6 +27,8 @@ pub struct RuntimeSupervisorRunConfig {
     pub sidecar_launcher_fd: Option<RawFd>,
     /// How long one Firecracker jailer run may take before the launch fails.
     pub jailer_start_timeout: Duration,
+    /// How often each metered VM's usage is reported.
+    pub usage_observation_interval: Duration,
 }
 
 /// Why [`run`] returned without a clean shutdown.
@@ -72,7 +74,11 @@ pub fn run(config: RuntimeSupervisorRunConfig) -> Result<(), RunRuntimeSuperviso
         .enable_all()
         .build()
         .map_err(RunRuntimeSupervisorError::BuildRuntime)?
-        .block_on(run_service(config.socket_path, config.jailer_start_timeout))
+        .block_on(run_service(
+            config.socket_path,
+            config.jailer_start_timeout,
+            config.usage_observation_interval,
+        ))
 }
 
 #[cfg(test)]
@@ -81,6 +87,7 @@ mod tests;
 async fn run_service(
     socket: PathBuf,
     jailer_start_timeout: Duration,
+    usage_observation_interval: Duration,
 ) -> Result<(), RunRuntimeSupervisorError> {
     let telemetry = pplx_space_service_host::init_service(SERVICE_NAME)
         .map_err(RunRuntimeSupervisorError::Telemetry)?;
@@ -101,6 +108,7 @@ async fn run_service(
     service
         .spawn_tracked_child_reaper()
         .map_err(RunRuntimeSupervisorError::ChildReaper)?;
+    service.spawn_usage_observations(usage_observation_interval);
 
     tracing::info!(
         socket_path = %socket.display(),

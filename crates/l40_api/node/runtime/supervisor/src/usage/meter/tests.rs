@@ -246,13 +246,13 @@ fn an_unknown_allocation_does_not_hide_the_confirmed_total() {
 }
 
 #[test]
-fn a_lost_vm_keeps_its_cpu_but_not_unconfirmed_time() {
+fn a_closed_meter_leaves_out_what_was_not_confirmed() {
     let mut vm = Vm::ready(1, 100);
     vm.pass(10, 10);
     vm.totals();
     vm.pass(300, 40);
-    vm.meter.vm_lost(Some(vm.raw_cpu));
-    let last = counters(0, 50, 10_000, 1_000_000, 10_000);
+    vm.meter.close();
+    let last = counters(0, 10, 10_000, 1_000_000, 10_000);
     assert_eq!(vm.meter.counters(), last);
     // Nothing reopens a closed meter.
     vm.pass(10, 10);
@@ -275,7 +275,7 @@ fn a_counter_that_went_backwards_is_refused_without_accruing() {
             current: 3
         })
     );
-    vm.meter.vm_lost(Some(3));
+    vm.meter.close();
     assert_eq!(vm.meter.counters(), before);
 
     // Nor can a resumed segment adopt a counter that restarted while paused.
@@ -303,7 +303,7 @@ fn a_resize_alone_does_not_confirm_the_vm_was_running() {
         vm.meter.limit_applied(vm.now, AppliedLimit::Vcpu(4));
         assert_eq!(vm.meter.counters(), confirmed);
         if lost {
-            vm.meter.vm_lost(Some(vm.raw_cpu));
+            vm.meter.close();
             assert_eq!(vm.meter.counters(), confirmed);
         } else {
             vm.meter.paused(Some(vm.raw_cpu)).unwrap();

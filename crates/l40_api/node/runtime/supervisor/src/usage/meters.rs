@@ -10,13 +10,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use dashmap::DashMap;
+use jiff::Timestamp;
 use pplx_space_node_runtime_core::cgroup::{AppliedLimit, MemoryAllocation, applied_resources};
 use pplx_space_node_runtime_core::cgroup_paths::{CGROUP_BASE, jailer_cgroup_path_in};
 use pplx_space_node_runtime_core::usage_report::MAX_AGE;
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
 use uuid::Uuid;
 
-use super::meter::{Baseline, CounterRegressed, Meter, Phase};
+use super::meter::{Baseline, CounterRegressed, Counters, Meter, Phase};
+use super::observation::{LogSink, Observation, ObservationSink};
 
 #[cfg(test)]
 mod tests;
@@ -65,6 +67,12 @@ struct Metered {
     last_fact: Instant,
     continuity: Uuid,
     meter: Meter,
+    /// When `meter` was last brought up to date.
+    updated_at: Timestamp,
+    observed: Option<Counters>,
+    /// The final was sent. The closed meter stays until the VM is gone or a new
+    /// epoch starts, to refuse facts older than its last.
+    finished: bool,
 }
 
 /// What the VM's cgroup says now.
@@ -78,19 +86,21 @@ struct Reading {
 pub(crate) struct UsageMeters {
     vms: Arc<DashMap<SandboxId, Arc<Mutex<Metered>>>>,
     cgroup_base: Arc<Path>,
+    sink: Arc<dyn ObservationSink>,
 }
 
 impl Default for UsageMeters {
     fn default() -> Self {
-        Self::at(PathBuf::from(CGROUP_BASE))
+        Self::at(PathBuf::from(CGROUP_BASE), Arc::new(LogSink))
     }
 }
 
 impl UsageMeters {
-    pub(crate) fn at(cgroup_base: PathBuf) -> Self {
+    pub(crate) fn at(cgroup_base: PathBuf, sink: Arc<dyn ObservationSink>) -> Self {
         Self {
             vms: Arc::default(),
             cgroup_base: cgroup_base.into(),
+            sink,
         }
     }
 
@@ -111,9 +121,10 @@ impl UsageMeters {
         let mut metered = lock(&metered);
         metered.accept(fact)?;
         if metered.continuity != fact.continuity {
-            metered.meter.close();
+            metered.finish(sandbox, &*self.sink);
             return Ok(());
         }
+        let before = metered.meter.counters();
         let reading = self.read(sandbox);
         fact.still_awaited()?;
         match fact.transition {
@@ -133,6 +144,13 @@ impl UsageMeters {
             }
             Transition::VerifiedRunning { .. } => {}
         }
+        metered.updated_since(before, wall_time(fact.at));
+        match metered.meter.phase() {
+            Phase::Closed => metered.finish(sandbox, &*self.sink),
+            // Nothing more accrues until the VM resumes.
+            Phase::Paused => metered.observe(sandbox, &*self.sink),
+            Phase::Running | Phase::Held => {}
+        }
         Ok(())
     }
 
@@ -149,14 +167,21 @@ impl UsageMeters {
                 metered.accept(fact)?;
             }
             if metered.execution == execution && metered.continuity == fact.continuity {
+                let before = metered.meter.counters();
                 let reading = self.read(sandbox);
                 fact.still_awaited()?;
-                match reading.populated {
-                    Some(true) if metered.continue_running(fact.at, &reading) => return Ok(()),
-                    Some(true) => {}
-                    Some(false) => metered.meter.vm_lost(reading.cpu_usage_usec),
+                let continued = match reading.populated {
+                    Some(true) => metered.continue_running(fact.at, &reading),
+                    Some(false) => {
+                        metered.meter.close();
+                        false
+                    }
                     // The next report can still confirm the time since the last.
-                    None => return Ok(()),
+                    None => true,
+                };
+                metered.updated_since(before, wall_time(fact.at));
+                if continued {
+                    return Ok(());
                 }
             }
         }
@@ -181,6 +206,9 @@ impl UsageMeters {
             Arc::new(Mutex::new(Metered {
                 execution,
                 last_fact: fact.at,
+                updated_at: wall_time(fact.at),
+                observed: None,
+                finished: false,
                 continuity: fact.continuity,
                 meter,
             })),
@@ -203,18 +231,54 @@ impl UsageMeters {
         write(&mut |at, limit| metered.meter.limit_applied(at, limit))
     }
 
-    /// The VM is gone, or its counters cannot be continued.
+    /// The VM is gone, or a new epoch replaces its counters.
     pub(crate) fn ended(&self, sandbox: SandboxId) {
-        let Some((_, metered)) = self.vms.remove(&sandbox) else {
-            return;
-        };
-        let mut metered = lock(&metered);
-        metered.meter.close();
-        tracing::debug!(
-            sandbox_id = %sandbox,
-            execution_id = %metered.execution,
-            "sandbox usage epoch closed"
-        );
+        if let Some((_, metered)) = self.vms.remove(&sandbox) {
+            lock(&metered).finish(sandbox, &*self.sink);
+        }
+    }
+
+    /// The supervisor is exiting and its counters go with it, though the VMs
+    /// run on. Call once no operation or pass can still run.
+    pub(crate) fn ended_all(&self) {
+        let sandboxes: Vec<_> = self.vms.iter().map(|entry| *entry.key()).collect();
+        for sandbox in sandboxes {
+            self.ended(sandbox);
+        }
+    }
+
+    /// Report the VMs of one slot: those with newly confirmed usage, and those
+    /// found gone. Confirms no time itself.
+    pub(crate) fn observe_slot(&self, slot: u8, slots: u8) {
+        let due: Vec<_> = self
+            .vms
+            .iter()
+            .filter(|entry| entry.key().as_uuid().as_bytes()[15] % slots == slot)
+            .map(|entry| (*entry.key(), Arc::clone(entry.value())))
+            .collect();
+        for (sandbox, metered) in due {
+            if !self.observe_vm(sandbox, &metered) {
+                self.vms
+                    .remove_if(&sandbox, |_, current| Arc::ptr_eq(current, &metered));
+            }
+        }
+    }
+
+    /// False when the VM is gone.
+    fn observe_vm(&self, sandbox: SandboxId, metered: &Mutex<Metered>) -> bool {
+        let mut metered = lock(metered);
+        // Read with the meter locked, so no newer reading was applied yet.
+        if self.populated(sandbox) == Some(false) {
+            // The last confirmed counters stand. A pause may have gone
+            // unreported since then, for example with metering turned off, and
+            // a stop may be removing the cgroup right now.
+            metered.finish(sandbox, &*self.sink);
+            return false;
+        }
+        if metered.meter.phase() != Phase::Closed {
+            metered.observe(sandbox, &*self.sink);
+        }
+        true
     }
 
     #[cfg(test)]
@@ -240,21 +304,59 @@ impl UsageMeters {
     }
 
     fn read(&self, sandbox: SandboxId) -> Reading {
-        let path = self.vm_cgroup(sandbox);
-        let cpu_usage_usec = std::fs::read_to_string(path.join("cpu.stat"))
+        let cpu_usage_usec = std::fs::read_to_string(self.vm_cgroup(sandbox).join("cpu.stat"))
             .ok()
             .and_then(|stat| pplx_space_cgroup_v2::cpu::parse_cgroup_cpu_stat(&stat).usage_usec);
-        let populated = pplx_space_cgroup_v2::occupancy::cgroup_is_quiescent(&path)
-            .ok()
-            .map(|quiescent| !quiescent);
         Reading {
-            populated,
+            populated: self.populated(sandbox),
             cpu_usage_usec,
         }
+    }
+
+    fn populated(&self, sandbox: SandboxId) -> Option<bool> {
+        pplx_space_cgroup_v2::occupancy::cgroup_is_quiescent(&self.vm_cgroup(sandbox))
+            .ok()
+            .map(|quiescent| !quiescent)
     }
 }
 
 impl Metered {
+    /// Call after any step that may have changed the counters since `before`.
+    fn updated_since(&mut self, before: Counters, at: Timestamp) {
+        if self.meter.counters() != before {
+            self.updated_at = at;
+        }
+    }
+
+    /// Close the epoch and report its final counters, once.
+    fn finish(&mut self, sandbox: SandboxId, sink: &dyn ObservationSink) {
+        self.meter.close();
+        if !self.finished {
+            self.finished = true;
+            self.send(sandbox, sink, true);
+        }
+    }
+
+    /// Report the counters unless they were already.
+    fn observe(&mut self, sandbox: SandboxId, sink: &dyn ObservationSink) {
+        if self.observed != Some(self.meter.counters()) {
+            self.send(sandbox, sink, false);
+        }
+    }
+
+    fn send(&mut self, sandbox: SandboxId, sink: &dyn ObservationSink, is_final: bool) {
+        let counters = self.meter.counters();
+        self.observed = Some(counters);
+        sink.observe(Observation {
+            event_id: Uuid::now_v7(),
+            observed_at: self.updated_at,
+            is_final,
+            sandbox,
+            execution: self.execution,
+            counters,
+        });
+    }
+
     /// Facts apply in the order they held. An earlier one could otherwise start
     /// an epoch over time that is already counted.
     fn accept(&mut self, fact: Fact) -> Result<(), OutOfDate> {
@@ -286,7 +388,7 @@ impl Metered {
                 let result = self.meter.confirm_running(at, reading.cpu_usage_usec);
                 self.close_on_regression(result);
             }
-            Some(false) => self.meter.vm_lost(reading.cpu_usage_usec),
+            Some(false) => self.meter.close(),
             None => {}
         }
     }
@@ -297,7 +399,7 @@ impl Metered {
                 let result = self.meter.hold(at, reading.cpu_usage_usec);
                 self.close_on_regression(result);
             }
-            Some(false) => self.meter.vm_lost(reading.cpu_usage_usec),
+            Some(false) => self.meter.close(),
             // Without proof of running up to now there is nothing to resume from.
             None => {
                 if self.meter.phase() == Phase::Running {
@@ -313,6 +415,12 @@ impl Metered {
             self.meter.close();
         }
     }
+}
+
+/// The wall clock when `at` was now.
+fn wall_time(at: Instant) -> Timestamp {
+    let now = Timestamp::now();
+    now.checked_sub(at.elapsed()).unwrap_or(now)
 }
 
 fn lock(metered: &Mutex<Metered>) -> MutexGuard<'_, Metered> {

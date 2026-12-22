@@ -192,6 +192,15 @@ impl RuntimeSupervisorService {
         self
     }
 
+    /// Report each metered VM's usage once per `interval` until shutdown.
+    pub fn spawn_usage_observations(&self, interval: Duration) {
+        self.operations.spawn(crate::usage::periodic::run(
+            self.usage.clone(),
+            interval,
+            self.shutdown.clone(),
+        ));
+    }
+
     pub async fn drain(&self) {
         self.shutdown.cancel();
         self.operations.close();
@@ -200,6 +209,10 @@ impl RuntimeSupervisorService {
         self.reaper_shutdown.cancel();
         self.reaper_tasks.close();
         self.reaper_tasks.wait().await;
+        let usage = self.usage.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || usage.ended_all()).await {
+            tracing::warn!(%error, "final sandbox usage was not reported");
+        }
     }
 
     async fn run_owned_operation<T: Send + 'static>(
