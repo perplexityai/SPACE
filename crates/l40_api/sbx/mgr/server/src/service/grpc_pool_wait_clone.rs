@@ -367,6 +367,14 @@ impl SandboxManagerService {
                 (None, None) => {}
             }
         }
+        // Without one, its own override and hint are refused on their own
+        // before any donor is touched; the claim's transaction still checks
+        // the donor's stored override.
+        super::network_policy::refuse_unguarded_forward_rules(
+            expected_policy_sha256.is_some(),
+            req.network_policy.as_ref(),
+            template_network_policy.as_ref(),
+        )?;
 
         // Restart admission keeps this handler running after its caller
         // disconnects, so the hint check ends at a disconnect, before any
@@ -420,6 +428,12 @@ impl SandboxManagerService {
         let mut admissions = DonorAdmissions::default();
         let mut lost: Vec<String> = Vec::new();
         let mut adopted_policy = guarded_default;
+        // A guarded adoption that inherits answers a reference naming the
+        // template whose default it checked, so it takes only donors of that
+        // template. A row's template is written only at insert, so the
+        // claim's row is the one selected here.
+        let own_template_only =
+            expected_policy_sha256.is_some() && network_policy_override.is_none();
         let (sandbox, _wake) = loop {
             let candidates: Vec<_> = {
                 let db = self.db_conn()?;
@@ -434,6 +448,7 @@ impl SandboxManagerService {
             }
             .into_iter()
             .filter(|candidate| !lost.contains(&candidate.id))
+            .filter(|candidate| !own_template_only || candidate.template == *template)
             .collect();
             if candidates.is_empty() {
                 // None of this build, or every one taken while this call ran:
@@ -590,19 +605,19 @@ impl SandboxManagerService {
                             Status::internal(format!("db update_auto_lifecycle_state: {e}"))
                         })?;
                     // Without an expected digest, the adoption can't replace
-                    // a donor's override that has forward rules, or carry
-                    // rules in its own override or template hint. A request
-                    // with neither inherits Manager's own default, which it
+                    // forward rules the donor holds, in its override or in
+                    // the template default it inherits as the hint states it,
+                    // or carry rules in its own override or hint. A request
+                    // without a hint inherits Manager's own default, which it
                     // didn't carry. Decoding refuses rules first while
                     // Sandbox Manager doesn't accept them.
                     let forward_rules = if expected_policy_sha256.is_some() {
                         crate::db::ForwardRulesWrite::Guarded
                     } else {
                         crate::db::ForwardRulesWrite::Unguarded {
-                            template_default_has_rules: network_policy_override.is_none()
-                                && template_network_policy
-                                    .as_ref()
-                                    .is_some_and(|hint| hint.policy.has_egress_forward_rules()),
+                            template_default_has_rules: template_network_policy
+                                .as_ref()
+                                .is_some_and(|hint| hint.policy.has_egress_forward_rules()),
                         }
                     };
                     let wrote = crate::db::adopt_network_policy_fields(

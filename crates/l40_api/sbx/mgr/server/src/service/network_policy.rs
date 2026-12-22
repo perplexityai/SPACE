@@ -148,11 +148,12 @@ fn network_policy_ref(
 pub(crate) const UNGUARDED_FORWARD_RULES: &str =
     "a network policy change involving forward rules needs an expected policy reference";
 
-/// Refuses an unguarded Create whose override or template hint has forward
-/// rules: nothing vouches that they reached Sandbox Manager whole. Decoding
-/// refuses them first while [`ACCEPTS_EGRESS_FORWARD_RULES`] is false. The
-/// override is read undecoded, since a requested-ID reuse never applies it.
-pub(crate) fn refuse_unguarded_create_forward_rules(
+/// Refuses an unguarded Create or pool adoption whose override or template
+/// hint has forward rules, each checked on its own: nothing vouches that they
+/// reached Sandbox Manager whole. Decoding refuses them first while
+/// [`ACCEPTS_EGRESS_FORWARD_RULES`] is false. The override is read undecoded,
+/// since a requested-ID reuse never applies it.
+pub(crate) fn refuse_unguarded_forward_rules(
     guarded: bool,
     policy_override: Option<&NetworkPolicyProto>,
     hint: Option<&EffectiveNetworkPolicy>,

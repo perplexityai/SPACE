@@ -11672,12 +11672,17 @@ type AdoptPoolSandboxRequest struct {
 	AutoLifecycleAuthority          v11.PolicyAuthority    `protobuf:"varint,12,opt,name=auto_lifecycle_authority,json=autoLifecycleAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"auto_lifecycle_authority,omitempty"`
 	// Identity assigned to the claimed sandbox; idle pool donors have none.
 	RouteIdentity *v12.SpaceApiRouteIdentity `protobuf:"bytes,14,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
-	// Digest of the policy the adopted sandbox must hold: network_policy at
-	// its generation and authority, or the template default it inherits. The
-	// caller can't name the donor Sandbox Manager picks, so it sends the
-	// digest rather than a reference. A mismatch is refused before a donor is
-	// claimed. Empty means unguarded: such an adoption is refused when the
-	// donor's or the requested policy has forward rules.
+	// Digest of the policy the adoption carries, compared in this order:
+	// network_policy, else template_network_policy, else the template default
+	// the adoption resolves before it looks at any donor. A template hint must
+	// also meet the default Template Manager serves, which can be newer and is
+	// then the one adopted, so a caller reads accepted_policy_ref for the policy
+	// the sandbox holds. The caller can't name the donor Sandbox Manager picks,
+	// so it sends the digest rather than a reference. A mismatch is refused
+	// before a donor is claimed, and an adoption that inherits takes only
+	// donors of its own template. Empty means unguarded: such an adoption is
+	// refused when the donor's policy, network_policy or
+	// template_network_policy has forward rules.
 	ExpectedPolicySha256 string `protobuf:"bytes,15,opt,name=expected_policy_sha256,json=expectedPolicySha256,proto3" json:"expected_policy_sha256,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache

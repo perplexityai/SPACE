@@ -15,6 +15,11 @@ fn policy(allowed: &str) -> NetworkPolicyV1 {
 
 /// A paused pool donor of template `seed`, owned by Template Manager.
 fn insert_pool_donor(conn: &crate::db::Connection) -> String {
+    insert_pool_donor_of(conn, "seed")
+}
+
+/// A paused donor in pool `seed` whose own template is `template`.
+fn insert_pool_donor_of(conn: &crate::db::Connection, template: &str) -> String {
     let id = SandboxId::new();
     crate::db::insert_sandbox(
         conn,
@@ -23,7 +28,7 @@ fn insert_pool_donor(conn: &crate::db::Connection) -> String {
             id: &id.to_string(),
             uuid8: &SandboxRuntimeLabel::from_sandbox_id(id),
             state: SandboxState::Paused.into(),
-            template: "seed",
+            template,
             template_hash: Some("sha256:test"),
             user: &TEMPLATE_MANAGER_SANDBOX_OWNER,
             runtime: RuntimeKind::Firecracker.as_str(),
@@ -269,4 +274,39 @@ async fn a_guarded_inheriting_adoption_checks_the_default_before_any_donor() {
         pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
         "{error}"
     );
+}
+
+/// A guarded adoption that inherits takes only a donor of its own template:
+/// the reference it answers names the template whose default it checked. A
+/// donor of another template in the same pool stays there.
+#[tokio::test]
+async fn a_guarded_inheriting_adoption_skips_a_donor_of_another_template() {
+    let requested = policy("api.example.test");
+    let digest = network_policy_hash(&requested);
+    let with_hint = AdoptPoolSandboxRequest {
+        template_network_policy: Some((&requested).into()),
+        template_network_policy_generation: 3,
+        ..adoption(digest.clone())
+    };
+    for (case, request) in [("hint", with_hint), ("default", adoption(digest))] {
+        let conn = crate::db::test_conn();
+        let id = insert_pool_donor_of(&conn, "other");
+        let service = service(conn, Some(&requested));
+
+        let error = service
+            .adopt_pool_sandbox(internal_request(request))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.code(),
+            tonic::Code::ResourceExhausted,
+            "{case}: {error}"
+        );
+        let donor = crate::db::get_sandbox(&service.db_conn().unwrap(), &id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(donor.pool_template.as_deref(), Some("seed"), "{case}");
+        assert_eq!(donor.user, TEMPLATE_MANAGER_SANDBOX_OWNER, "{case}");
+    }
 }

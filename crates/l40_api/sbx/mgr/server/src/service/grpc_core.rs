@@ -358,7 +358,7 @@ impl SandboxManagerService {
                 req.template_network_policy_generation,
                 req.template_network_policy_authority,
             )?;
-            super::network_policy::refuse_unguarded_create_forward_rules(
+            super::network_policy::refuse_unguarded_forward_rules(
                 expected_policy_ref.is_some(),
                 req.network_policy.as_ref(),
                 template_hint.as_ref(),

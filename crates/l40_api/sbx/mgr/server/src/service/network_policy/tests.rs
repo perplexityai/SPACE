@@ -1912,7 +1912,7 @@ async fn a_mismatched_policy_read_answers_its_mismatch_without_get_template() {
 /// Manager whole, so it is refused when its override or template hint has
 /// any. Decoding refuses them first while Sandbox Manager doesn't accept them.
 #[test]
-fn an_unguarded_create_with_forward_rules_is_refused() {
+fn an_unguarded_request_with_forward_rules_is_refused() {
     let with_rules: NetworkPolicyV1 = serde_json::from_value(serde_json::json!({
         "version": "v1",
         "tls_interception": "on",
@@ -1954,10 +1954,18 @@ fn an_unguarded_create_with_forward_rules_is_refused() {
             Some(hint(&without_rules)),
             false,
         ),
+        // A rule-free override doesn't mask a hint that has rules.
+        (
+            "override and hint",
+            false,
+            Some(&without_rules_proto),
+            Some(hint(&with_rules)),
+            true,
+        ),
         ("nothing", false, None, None, false),
     ];
     for (case, guarded, policy_override, hint, refused) in cases {
-        let result = refuse_unguarded_create_forward_rules(guarded, policy_override, hint.as_ref());
+        let result = refuse_unguarded_forward_rules(guarded, policy_override, hint.as_ref());
 
         match result {
             Err(error) => {
