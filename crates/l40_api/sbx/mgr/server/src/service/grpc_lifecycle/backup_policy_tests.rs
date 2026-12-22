@@ -2096,6 +2096,7 @@ async fn a_change_notification_while_an_update_waits_for_the_wake_lock(
                 policy: Some(wire_policy(Egress::Deny)),
                 authority: wire_authority(PolicyAuthority::Cluster),
                 generation: 6,
+                policy_ref: String::new(),
             },
         ))
         .await
@@ -2287,6 +2288,7 @@ async fn a_change_notification_the_check_read_past_doesnt_refuse_the_update() {
                 policy: Some(wire_policy(Egress::Allow)),
                 authority: wire_authority(PolicyAuthority::Cluster),
                 generation: 5,
+                policy_ref: String::new(),
             },
         ))
         .await
