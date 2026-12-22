@@ -67,6 +67,28 @@ space_py_test(
     deps = [":releases"],
 )
 
+py_library(
+    name = "deploy",
+    srcs = ["deploy.py"],
+    data = ["verify-stack.sh"],
+    imports = ["."],
+    deps = [":releases"],
+)
+
+space_py_test(
+    name = "deploy_test",
+    size = "small",
+    srcs = ["deploy_test.py"],
+    system_tools = [
+        "//bazel/system_tools:helm",
+        "//bazel/system_tools:kubectl",
+    ],
+    deps = [
+        ":deploy",
+        ":releases",
+    ],
+)
+
 # Everything a Kind test reads that is not a Bazel output. The tests run on the
 # host against the checkout (`SPACE_REPO_ROOT`), so these are declared here to
 # keep the dependency graph honest rather than read through runfiles.
