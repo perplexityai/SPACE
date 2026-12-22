@@ -157,15 +157,42 @@ pub(crate) fn expected_policy_ref(
         .map_err(|error| Status::invalid_argument(format!("expected_policy_ref: {error}")))
 }
 
+/// An inheriting request's expected reference names the template default it
+/// was sent as its hint, which the default Sandbox Manager serves is checked
+/// against separately. A reference to another default, as when the template
+/// changed between the caller's reads of the cluster, is a template-policy
+/// dependency status the caller retries.
+pub(crate) fn require_reference_to_hint(
+    template: &str,
+    hint: Option<&EffectiveNetworkPolicy>,
+    reference: &EffectiveNetworkPolicyRef,
+) -> Result<(), Status> {
+    let Some(hint) = hint else {
+        return Err(Status::invalid_argument(
+            "expected_policy_ref on an inheriting request needs the expected template default",
+        ));
+    };
+    if network_policy_ref(EffectiveNetworkPolicyRefScope::Template, template, hint)? != *reference {
+        return Err(
+            pplx_space_sbx_mgr_client::template_policy_dependency_status(Status::unavailable(
+                "expected_policy_ref doesn't name the expected template default; retry",
+            )),
+        );
+    }
+    Ok(())
+}
+
 /// A guarded Create's reference names the policy the request carries: its
-/// override as the row will store it, owned by the requested sandbox.
+/// override as the row will store it, owned by the requested sandbox, or the
+/// template default it was sent as its hint.
 pub(super) fn require_create_policy_ref(
     req: &pplx_space_sbx_mgr_client::proto::CreateRequest,
     requested_id: Option<uuid::Uuid>,
+    hint: Option<&EffectiveNetworkPolicy>,
     reference: &EffectiveNetworkPolicyRef,
 ) -> Result<(), Status> {
     let Some(policy) = optional_network_policy_from_proto(req.network_policy.as_ref())? else {
-        return Ok(());
+        return require_reference_to_hint(&req.template, hint, reference);
     };
     let authority = crate::db::PolicyAuthority::try_from(req.network_policy_authority)
         .map_err(|error| Status::invalid_argument(error.to_string()))?;

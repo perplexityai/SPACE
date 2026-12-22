@@ -110,36 +110,6 @@ fn refuse_synchronous_update_of_pool_member(
     Ok(())
 }
 
-/// An inheriting update's expected reference names the template default the
-/// request expects, which the default Sandbox Manager serves is then checked
-/// against. A reference to another default, as when the template changed
-/// between the caller's reads of the cluster, is a template-policy dependency
-/// status the caller retries.
-fn require_reference_to_expected_default(
-    sandbox: &crate::db::SandboxRow,
-    req: &SetNetworkPolicyRequest,
-    reference: &pplx_space_net_common::EffectiveNetworkPolicyRef,
-) -> Result<(), Status> {
-    let Some(expected) = crate::service::network_policy::template_network_policy_from_proto(
-        req.template_network_policy.as_ref(),
-        req.template_network_policy_generation,
-        req.template_network_policy_authority,
-    )?
-    else {
-        return Err(Status::invalid_argument(
-            "expected_policy_ref on an inheriting update needs the expected template default",
-        ));
-    };
-    if effective_network_policy_ref(sandbox, &expected)? != *reference {
-        return Err(
-            pplx_space_sbx_mgr_client::template_policy_dependency_status(Status::unavailable(
-                "expected_policy_ref doesn't name the expected template default; retry",
-            )),
-        );
-    }
-    Ok(())
-}
-
 /// The refusal of a write involving forward rules from a request without an
 /// expected policy reference.
 const UNGUARDED_FORWARD_RULES: &str =
@@ -319,7 +289,16 @@ impl SandboxManagerService {
         if req.inherit_template
             && let Some(reference) = &expected_policy_ref
         {
-            require_reference_to_expected_default(&sandbox, req, reference)?;
+            let hint = crate::service::network_policy::template_network_policy_from_proto(
+                req.template_network_policy.as_ref(),
+                req.template_network_policy_generation,
+                req.template_network_policy_authority,
+            )?;
+            crate::service::network_policy::require_reference_to_hint(
+                &sandbox.template,
+                hint.as_ref(),
+                reference,
+            )?;
         }
         // The template check can wait on Template Manager, so it runs before
         // the wake lock instead of holding back a wake. Only the checked

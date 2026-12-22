@@ -329,17 +329,23 @@ impl SandboxManagerService {
             super::validation::validate_environment_create(
                 req, environment, &resolved_template.execution,
             )?;
-            if let Some(policy) = template_network_policy_from_proto(
+            let template_hint = template_network_policy_from_proto(
                 req.template_network_policy.as_ref(),
                 req.template_network_policy_generation,
                 req.template_network_policy_authority,
-            )? {
+            )?;
+            if let Some(policy) = &template_hint {
                 self.template_network_policies
-                    .require_hint(template, &policy, req.network_policy.is_none())
+                    .require_hint(template, policy, req.network_policy.is_none())
                     .await?;
             }
             if let Some(reference) = &expected_policy_ref {
-                super::network_policy::require_create_policy_ref(req, requested_id, reference)?;
+                super::network_policy::require_create_policy_ref(
+                    req,
+                    requested_id,
+                    template_hint.as_ref(),
+                    reference,
+                )?;
             }
             reject_incompatible_template_arch(
                 template,

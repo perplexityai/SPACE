@@ -289,3 +289,132 @@ async fn a_guarded_seed_create_is_checked_by_its_digest() {
         assert_eq!(fixture.row_count(), 0, "{case}");
     }
 }
+
+/// A resolver whose template serves `default` at cluster `generation`.
+fn serving_default(
+    build: &TemplateBuild,
+    default: &NetworkPolicyV1,
+    generation: u64,
+) -> std::sync::Arc<crate::template_resolver::fake::FakeTemplateResolver> {
+    let mut response = build.response(BUILD);
+    response.network_policy = Some(policy_proto(default));
+    response.network_policy_generation = generation;
+    response.network_policy_authority = PolicyAuthority::Cluster.as_proto_i32();
+    std::sync::Arc::new(crate::template_resolver::fake::FakeTemplateResolver::new(
+        move || {
+            let mut response = tonic::Response::new(response.clone());
+            pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+                .receipt(&mut response);
+            Ok(response)
+        },
+    ))
+}
+
+/// An inheriting Create's reference names the template default it was sent
+/// as its hint, as an inheriting SetNetworkPolicy's does.
+#[tokio::test]
+async fn a_guarded_inheriting_create_checks_its_reference_against_the_hint() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    use EffectiveNetworkPolicyRefScope::{Sandbox, Template};
+    let default = policy("api.example.test");
+    let hash = network_policy_hash(&default);
+    let other_hash = network_policy_hash(&policy("other.example.test"));
+    let cluster = |scope, owner: &str, generation, hash: &str| {
+        EffectiveNetworkPolicyRef::cluster(scope, owner, generation, hash)
+            .unwrap()
+            .to_string()
+    };
+    let id = SandboxId::new().to_string();
+    // (case, reference, outcome: None reaches the insert)
+    let cases = [
+        ("hint", cluster(Template, TEMPLATE, 3, &hash), None),
+        (
+            "digest",
+            cluster(Template, TEMPLATE, 3, &other_hash),
+            Some(tonic::Code::Unavailable),
+        ),
+        (
+            "generation",
+            cluster(Template, TEMPLATE, 2, &hash),
+            Some(tonic::Code::Unavailable),
+        ),
+        (
+            "template",
+            cluster(Template, "other-template", 3, &hash),
+            Some(tonic::Code::Unavailable),
+        ),
+        (
+            "sandbox scope",
+            cluster(Sandbox, &id, 3, &hash),
+            Some(tonic::Code::Unavailable),
+        ),
+    ];
+    for (case, reference, outcome) in cases {
+        let build = TemplateBuild::new();
+        let fixture = Fixture::new(
+            crate::db::test_conn(),
+            serving_default(&build, &default, 3),
+            FakeNodeManager::default(),
+        );
+
+        let error = fixture
+            .create(CreateRequest {
+                sandbox_id: Some(id.clone()),
+                template_network_policy: Some(policy_proto(&default)),
+                template_network_policy_generation: 3,
+                template_network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+                expected_policy_ref: reference,
+                ..create_request()
+            })
+            .await
+            .unwrap_err();
+
+        match outcome {
+            None => assert!(reached_insert(&error), "{case}: {error}"),
+            Some(code) => {
+                assert_eq!(error.code(), code, "{case}: {error}");
+                assert!(
+                    pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+                    "{case}: {error}"
+                );
+            }
+        }
+        assert_eq!(fixture.row_count(), 0, "{case}");
+        assert!(fixture.node_manager.calls().is_empty(), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_guarded_inheriting_create_needs_a_template_hint() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let default = policy("api.example.test");
+    let build = TemplateBuild::new();
+    let fixture = Fixture::new(
+        crate::db::test_conn(),
+        serving_default(&build, &default, 3),
+        FakeNodeManager::default(),
+    );
+    let reference = EffectiveNetworkPolicyRef::cluster(
+        EffectiveNetworkPolicyRefScope::Template,
+        TEMPLATE,
+        3,
+        network_policy_hash(&default),
+    )
+    .unwrap();
+
+    let error = fixture
+        .create(CreateRequest {
+            sandbox_id: Some(SandboxId::new().to_string()),
+            expected_policy_ref: reference.to_string(),
+            ..create_request()
+        })
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert_eq!(fixture.row_count(), 0);
+}
