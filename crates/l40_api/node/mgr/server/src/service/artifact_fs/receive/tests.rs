@@ -232,14 +232,15 @@ fn a_restarted_send_restores_from_its_complete_stream() {
             std::fs::create_dir_all(destination.join("snapshot")).unwrap();
             let staged_path = destination.join("snapshot/rootfs.btrfs-send");
             std::fs::write(&staged_path, &staged).unwrap();
-            let stream_parent = crate::service::btrfs_send_stream::received_stream_parent_uuid(
-                &File::open(&staged_path).unwrap(),
-                &|| false,
-            )
-            .unwrap();
+            let (stream_parent, salvaged_offset) =
+                crate::service::btrfs_send_stream::received_stream_parent_and_offset(
+                    &File::open(&staged_path).unwrap(),
+                    &|| false,
+                )
+                .unwrap();
             assert!(stream_parent.is_some(), "{case}");
             let receive = ReceiveRoot::open(&destination).unwrap();
-            let received = receive.receive_staged(stream_parent, None);
+            let received = receive.receive_staged(stream_parent, salvaged_offset, None);
             match expected {
                 Some(salvaged) => {
                     assert_eq!(received.unwrap(), salvaged, "{case}");
@@ -335,7 +336,10 @@ fn validation_pins_bytes_and_rejects_before_scrubbing() {
     )
     .err()
     .unwrap();
-    assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+    assert_eq!(
+        error.into_status_and_rejection().0.code(),
+        tonic::Code::DeadlineExceeded
+    );
 }
 
 fn replace_destination(destination: &Path, link: bool) -> std::io::Result<PathBuf> {
@@ -559,4 +563,46 @@ fn publish_entry_noreplace_rolls_back_only_own_instance_on_sync_failure() {
         b"pre-existing",
         "pre-existing instance must remain untouched"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prepare_error_carries_framing_rejection_reason_and_maps_status() {
+    use crate::metrics::node_manager::BtrfsSendStreamRejection as Rejection;
+    use crate::service::btrfs_send_stream::FramingError;
+
+    let (status, reason) =
+        PrepareError::Framing(FramingError::Parent { offset: 17 }).into_status_and_rejection();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert_eq!(reason, Some(Rejection::Parent));
+
+    let (status, reason) =
+        PrepareError::Framing(FramingError::CloneSource { offset: 42 }).into_status_and_rejection();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert_eq!(reason, Some(Rejection::CloneSource));
+
+    let (status, reason) =
+        PrepareError::Status(Status::cancelled("stopped")).into_status_and_rejection();
+    assert_eq!(status.code(), tonic::Code::Cancelled);
+    assert_eq!(reason, None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn receive_staged_with_salvaged_offset_still_enters_validation() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("snapshot")).unwrap();
+    let stream_path = temp.path().join("snapshot/rootfs.btrfs-send");
+    std::fs::write(&stream_path, b"0123456789not-a-valid-stream").unwrap();
+    let receive = ReceiveRoot::open(temp.path()).unwrap();
+
+    // Even when a caller supplies a recovered offset, `receive_staged` seeks
+    // and enters `ValidatedStream::prepare` (honoring cancellation before any
+    // scrub or receive).
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let status = receive
+        .receive_staged(None, Some(10), Some(&cancelled))
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Cancelled);
 }

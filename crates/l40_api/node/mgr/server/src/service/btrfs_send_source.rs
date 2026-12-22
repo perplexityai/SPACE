@@ -262,6 +262,12 @@ impl SendSource {
         })
     }
 
+    /// The received UUID stamped onto the send's wire parent and emitted as
+    /// `CLONE_UUID` in the stream's initial `SNAPSHOT` command.
+    pub(super) fn received_uuid(&self) -> Uuid {
+        self.received_uuid
+    }
+
     /// Length of the retained rootfs image. A send stream has its own length.
     pub(super) fn rootfs_bytes(&self) -> Result<u64, SourceError> {
         let metadata = nix::sys::stat::fstatat(

@@ -1416,8 +1416,21 @@ impl NodeManagerService {
         candidates: Vec<TemplateBuildTarget>,
         sandbox_root: PathBuf,
     ) -> Result<Response<BtrfsReceiveInstanceResponse>, Status> {
+        enum ParentProbe {
+            Resolved {
+                template: TemplateBuildTarget,
+                stream_parent: Option<uuid::Uuid>,
+                stream_len: Option<u64>,
+            },
+            NeedsRecovery {
+                passing: Vec<(TemplateBuildTarget, ())>,
+                first: std::io::Error,
+                stream_len: Option<u64>,
+            },
+        }
+
         let instance_path = sandbox_root.join("instance");
-        let (template, stream_parent, stream_len) = {
+        let probe = {
             let sandbox_root = sandbox_root.clone();
             let cancel = self
                 .artifact_work
@@ -1436,9 +1449,9 @@ impl NodeManagerService {
                 // that UUID, so any other candidate would fail it. With no such
                 // candidate the restore can't proceed on this node, which is a
                 // precondition failure too. A full stream takes the first
-                // candidate, as before. The receive is then prepared for that
-                // parent, so a stream whose parent can't be read, even from the
-                // complete stream a restarted send leaves, is refused here.
+                // candidate, as before. Only the first command is probed before
+                // disk admission; any full-file salvage scan runs after
+                // admission succeeds.
                 let candidates = with_cached_partitions(candidates);
                 let passing = checked_parent_candidates(candidates, |template| {
                     let template_dir = template.digest_dir();
@@ -1467,31 +1480,48 @@ impl NodeManagerService {
                 // pinned sandbox root, following no link, without blocking, and
                 // only if it is a regular file with one link.
                 let stream = artifact_fs::receive::ReceiveRoot::open(&sandbox_root)?.stream()?;
+                let stream_len = stream.metadata().ok().map(|metadata| metadata.len());
                 let cancelled = || {
                     cancel
                         .as_ref()
                         .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
                 };
-                let stream_parent =
-                    super::btrfs_send_stream::received_stream_parent_uuid(&stream, &cancelled)
-                        .map_err(|error| {
-                            if cancelled() {
-                                return Status::cancelled(
-                                    "btrfs receive cancelled while reading the stream's parent",
-                                );
-                            }
-                            Status::invalid_argument(format!(
-                                "staged btrfs send stream names no readable parent: {error}"
-                            ))
-                        })?;
-                let template = choose_stream_parent(passing, stream_parent)?;
-                Ok((
-                    template,
-                    stream_parent,
-                    stream.metadata().ok().map(|metadata| metadata.len()),
-                ))
+                match super::btrfs_send_stream::incremental_parent_uuid_within(&stream, &cancelled)
+                {
+                    Ok(stream_parent) => {
+                        let template = choose_stream_parent(passing, stream_parent)?;
+                        Ok(ParentProbe::Resolved {
+                            template,
+                            stream_parent,
+                            stream_len,
+                        })
+                    }
+                    Err(first)
+                        if matches!(
+                            first.kind(),
+                            std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+                        ) =>
+                    {
+                        Ok(ParentProbe::NeedsRecovery {
+                            passing,
+                            first,
+                            stream_len,
+                        })
+                    }
+                    Err(error) => {
+                        let status = map_parent_lookup_error(error, cancelled(), false);
+                        if should_record_receive_failure(&status) {
+                            crate::metrics::node_manager::btrfs_receive_failed();
+                        }
+                        Err(status)
+                    }
+                }
             })
             .await?
+        };
+        let stream_len = match &probe {
+            ParentProbe::Resolved { stream_len, .. }
+            | ParentProbe::NeedsRecovery { stream_len, .. } => *stream_len,
         };
         let restore_reservation_bytes = stream_len.map(|len| {
             len.saturating_add(self.disk_admission.config().allocation_reservation_bytes)
@@ -1501,15 +1531,39 @@ impl NodeManagerService {
             restore_reservation_bytes,
         )?;
 
+        let (template, stream_parent, salvaged_offset) = match probe {
+            ParentProbe::Resolved {
+                template,
+                stream_parent,
+                ..
+            } => (template, stream_parent, None),
+            ParentProbe::NeedsRecovery { passing, first, .. } => {
+                let (stream_parent, salvaged_offset) = self
+                    .recover_staged_stream_parent_and_offset(
+                        sandbox_id,
+                        sandbox_root.clone(),
+                        first,
+                        STREAM_PARENT_SEARCH_BUDGET,
+                    )
+                    .await?;
+                let template = choose_stream_parent(passing, stream_parent)?;
+                (template, stream_parent, salvaged_offset)
+            }
+        };
+
         let owner = self.artifact_work.clone();
         let salvaged = self
             .off_runtime("receive and publish btrfs stream", move || {
                 let receive = artifact_fs::receive::ReceiveRoot::open(&sandbox_root)?;
-                receive.receive_staged(stream_parent, owner.as_ref().map(|owner| &owner.cancel))
+                receive.receive_staged(
+                    stream_parent,
+                    salvaged_offset,
+                    owner.as_ref().map(|owner| &owner.cancel),
+                )
             })
             .await
             .inspect_err(|status| {
-                if status.code() != tonic::Code::Cancelled {
+                if should_record_receive_failure(status) {
                     crate::metrics::node_manager::btrfs_receive_failed();
                     tracing::warn!(
                         sandbox_id,
@@ -1546,6 +1600,74 @@ impl NodeManagerService {
             .release_after_success(disk_reservation)
             .await;
         Ok(Response::new(BtrfsReceiveInstanceResponse {}))
+    }
+
+    async fn recover_staged_stream_parent_and_offset(
+        &self,
+        sandbox_id: &str,
+        sandbox_root: PathBuf,
+        first: std::io::Error,
+        budget: std::time::Duration,
+    ) -> Result<(Option<uuid::Uuid>, Option<u64>), Status> {
+        let cancel = self
+            .artifact_work
+            .as_ref()
+            .map(|owner| owner.cancel.clone());
+        let deadline = std::time::Instant::now() + budget;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let _stop_on_drop = stop.clone().drop_guard();
+        let worker_stop = stop.clone();
+        let worker_cancel = cancel.clone();
+        let task = self.off_runtime("recover staged btrfs stream parent", move || {
+            let is_cancelled = || {
+                worker_cancel
+                    .as_ref()
+                    .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+            };
+            let is_timed_out = || std::time::Instant::now() >= deadline;
+            let stopped = || is_cancelled() || worker_stop.is_cancelled() || is_timed_out();
+            if stopped() {
+                return Err(map_parent_lookup_error(
+                    std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "parent lookup stopped",
+                    ),
+                    is_cancelled(),
+                    is_timed_out(),
+                ));
+            }
+            let stream = artifact_fs::receive::ReceiveRoot::open(&sandbox_root)?.stream()?;
+            super::btrfs_send_stream::recover_stream_parent_and_offset(&stream, first, &stopped)
+                .map_err(|error| map_parent_lookup_error(error, is_cancelled(), is_timed_out()))
+        });
+        let result = match tokio::time::timeout(budget, task).await {
+            Ok(result) => result,
+            Err(_) => {
+                stop.cancel();
+                let is_cancelled = cancel
+                    .as_ref()
+                    .is_some_and(tokio_util::sync::CancellationToken::is_cancelled);
+                Err(map_parent_lookup_error(
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out looking for staged stream parent",
+                    ),
+                    is_cancelled,
+                    true,
+                ))
+            }
+        };
+        result.inspect_err(|status| {
+            if should_record_receive_failure(status) {
+                crate::metrics::node_manager::btrfs_receive_failed();
+                tracing::warn!(
+                    sandbox_id,
+                    code = ?status.code(),
+                    error = status.message(),
+                    "btrfs-send codec: staged stream parent recovery failed"
+                );
+            }
+        })
     }
 
     pub(super) async fn btrfs_receive_stream(
@@ -2077,9 +2199,158 @@ fn create_sandbox_instance_subvolume(
     Ok(on_btrfs)
 }
 
+/// Longest search for the parent of a staged stream whose first command is
+/// unreadable, matching sandbox-manager's parent lookup budget.
+const STREAM_PARENT_SEARCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn map_parent_lookup_error(error: std::io::Error, cancelled: bool, timed_out: bool) -> Status {
+    if cancelled {
+        return Status::cancelled("btrfs receive cancelled while reading the stream's parent");
+    }
+    if timed_out {
+        return Status::deadline_exceeded(
+            "btrfs receive timed out while looking for the stream's parent",
+        );
+    }
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+    ) {
+        return Status::invalid_argument(format!(
+            "staged btrfs send stream names no readable parent: {error}"
+        ));
+    }
+    Status::internal(format!(
+        "failed to read staged btrfs send stream parent: {error}"
+    ))
+}
+
+fn should_record_receive_failure(status: &Status) -> bool {
+    !matches!(
+        status.code(),
+        tonic::Code::Cancelled | tonic::Code::FailedPrecondition
+    )
+}
+
 #[cfg(test)]
 #[path = "btrfs_delegation/create_instance_tests.rs"]
 mod create_instance_tests;
+
+#[cfg(test)]
+mod parent_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn parent_lookup_error_mapping_distinguishes_cancel_timeout_stream_and_io() {
+        let cancel = map_parent_lookup_error(
+            std::io::Error::new(std::io::ErrorKind::Interrupted, "stopped"),
+            true,
+            false,
+        );
+        assert_eq!(cancel.code(), tonic::Code::Cancelled);
+
+        // Cancellation takes precedence even if deadline also elapsed.
+        let cancel_and_timeout = map_parent_lookup_error(
+            std::io::Error::new(std::io::ErrorKind::Interrupted, "stopped"),
+            true,
+            true,
+        );
+        assert_eq!(cancel_and_timeout.code(), tonic::Code::Cancelled);
+
+        let timeout = map_parent_lookup_error(
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "budget expired"),
+            false,
+            true,
+        );
+        assert_eq!(timeout.code(), tonic::Code::DeadlineExceeded);
+
+        for kind in [
+            std::io::ErrorKind::InvalidData,
+            std::io::ErrorKind::UnexpectedEof,
+        ] {
+            let status = map_parent_lookup_error(std::io::Error::new(kind, "bad"), false, false);
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{kind:?}");
+        }
+
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Other,
+            std::io::ErrorKind::NotFound,
+        ] {
+            let status = map_parent_lookup_error(std::io::Error::new(kind, "io"), false, false);
+            assert_eq!(status.code(), tonic::Code::Internal, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn should_record_receive_failure_excludes_cancelled_and_failed_precondition() {
+        assert!(!should_record_receive_failure(&Status::cancelled("stop")));
+        assert!(!should_record_receive_failure(
+            &Status::failed_precondition("missing template")
+        ));
+        assert!(should_record_receive_failure(&Status::invalid_argument(
+            "bad stream"
+        )));
+        assert!(should_record_receive_failure(&Status::deadline_exceeded(
+            "timed out"
+        )));
+        assert!(should_record_receive_failure(&Status::internal("io error")));
+    }
+
+    #[test]
+    fn framing_rejection_maps_every_variant() {
+        use crate::metrics::node_manager::BtrfsSendStreamRejection as Rejection;
+        use crate::service::btrfs_send_stream::FramingError;
+        use crate::service::btrfs_send_transport::framing_rejection;
+
+        assert_eq!(framing_rejection(&FramingError::BadMagic), Rejection::BadMagic);
+        assert_eq!(framing_rejection(&FramingError::Version(2)), Rejection::Version);
+        assert_eq!(
+            framing_rejection(&FramingError::Command { offset: 0, cmd: 25 }),
+            Rejection::Command
+        );
+        assert_eq!(
+            framing_rejection(&FramingError::CommandTooLarge { offset: 0, len: 0 }),
+            Rejection::CommandTooLarge
+        );
+        assert_eq!(
+            framing_rejection(&FramingError::Crc { offset: 0, cmd: 1 }),
+            Rejection::Crc
+        );
+        assert_eq!(
+            framing_rejection(&FramingError::DataAfterEnd { offset: 0 }),
+            Rejection::DataAfterEnd
+        );
+        assert_eq!(
+            framing_rejection(&FramingError::Truncated { offset: 0 }),
+            Rejection::Truncated
+        );
+        assert_eq!(
+            framing_rejection(&FramingError::SpecialFile { offset: 0, cmd: 5 }),
+            Rejection::SpecialFile
+        );
+        assert_eq!(
+            framing_rejection(&FramingError::CloneSource { offset: 0 }),
+            Rejection::CloneSource
+        );
+        assert_eq!(
+            framing_rejection(&FramingError::ClonePath { offset: 0 }),
+            Rejection::ClonePath
+        );
+        assert_eq!(
+            framing_rejection(&FramingError::Attributes { offset: 0, cmd: 2 }),
+            Rejection::Attributes
+        );
+        assert_eq!(
+            framing_rejection(&FramingError::Subvolume { offset: 0, cmd: 1 }),
+            Rejection::Subvolume
+        );
+        assert_eq!(
+            framing_rejection(&FramingError::Parent { offset: 0 }),
+            Rejection::Parent
+        );
+    }
+}
 
 #[path = "btrfs_delegation/staged_disk.rs"]
 mod staged_disk;

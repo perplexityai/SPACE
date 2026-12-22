@@ -31,14 +31,32 @@ impl ReceiveRoot {
     ///
     /// `parent` is what the staged stream's first command names, matched to a
     /// template by the caller; every stream received here must name it too.
+    /// When `salvaged_offset` is `Some(offset)` (recovered during parent
+    /// lookup), seek directly to `offset` without re-scanning; the stream is
+    /// still cloned into a private inode and fully validated from `offset`.
     pub(in crate::service) fn receive_staged(
         &self,
         parent: Option<uuid::Uuid>,
+        salvaged_offset: Option<u64>,
         cancel: Option<&CancellationToken>,
     ) -> Result<Option<u64>, Status> {
-        let failure = match self.receive(self.stream()?, parent, cancel) {
+        if let Some(offset) = salvaged_offset.filter(|offset| *offset > 0) {
+            use std::io::{Seek, SeekFrom};
+            let mut stream = self.stream()?;
+            stream.seek(SeekFrom::Start(offset)).map_err(error)?;
+            return match self.receive_with_rejection(stream, parent, cancel) {
+                Ok(()) => Ok(Some(offset)),
+                Err((status, rejection)) => {
+                    if let Some(reason) = rejection {
+                        crate::metrics::node_manager::btrfs_receive_stream_rejected(reason);
+                    }
+                    Err(status)
+                }
+            };
+        }
+        let (failure, first_rejection) = match self.receive_with_rejection(self.stream()?, parent, cancel) {
             Ok(()) => return Ok(None),
-            Err(status)
+            Err((status, _))
                 if matches!(
                     status.code(),
                     tonic::Code::Cancelled | tonic::Code::DeadlineExceeded
@@ -46,11 +64,16 @@ impl ReceiveRoot {
             {
                 return Err(status);
             }
-            Err(status) => status,
+            Err(failed) => failed,
         };
         let mut stream = self.stream()?;
         let cancelled = || cancel.is_some_and(CancellationToken::is_cancelled);
-        let complete = crate::service::btrfs_send_stream::last_complete_stream(&stream, &cancelled)
+        let complete =
+            crate::service::btrfs_send_stream::last_complete_stream_expecting_parent(
+                &stream,
+                parent,
+                &cancelled,
+            )
             .map_err(error)?;
         if cancelled() {
             return Err(Status::cancelled(
@@ -61,10 +84,22 @@ impl ReceiveRoot {
             Some(offset) if offset > 0 => {
                 use std::io::{Seek, SeekFrom};
                 stream.seek(SeekFrom::Start(offset)).map_err(error)?;
-                self.receive(stream, parent, cancel)?;
-                Ok(Some(offset))
+                match self.receive_with_rejection(stream, parent, cancel) {
+                    Ok(()) => Ok(Some(offset)),
+                    Err((status, second_rejection)) => {
+                        if let Some(reason) = second_rejection.or(first_rejection) {
+                            crate::metrics::node_manager::btrfs_receive_stream_rejected(reason);
+                        }
+                        Err(status)
+                    }
+                }
             }
-            _ => Err(failure),
+            _ => {
+                if let Some(reason) = first_rejection {
+                    crate::metrics::node_manager::btrfs_receive_stream_rejected(reason);
+                }
+                Err(failure)
+            }
         }
     }
 
@@ -74,9 +109,26 @@ impl ReceiveRoot {
         parent: Option<uuid::Uuid>,
         cancel: Option<&CancellationToken>,
     ) -> Result<(), Status> {
+        self.receive_with_rejection(stream, parent, cancel)
+            .map_err(|(status, rejection)| {
+                if let Some(reason) = rejection {
+                    crate::metrics::node_manager::btrfs_receive_stream_rejected(reason);
+                }
+                status
+            })
+    }
+
+    fn receive_with_rejection(
+        &self,
+        stream: File,
+        parent: Option<uuid::Uuid>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(), (Status, Option<crate::metrics::node_manager::BtrfsSendStreamRejection>)> {
         let deadline = std::time::Instant::now() + crate::host_command::MUTATION_BUDGET;
-        let stream = ValidatedStream::prepare(&self.directory, &stream, parent, cancel, deadline)?;
+        let stream = ValidatedStream::prepare(&self.directory, &stream, parent, cancel, deadline)
+            .map_err(PrepareError::into_status_and_rejection)?;
         self.receive_validated(stream, cancel)
+            .map_err(|status| (status, None))
     }
 
     fn run_receiver(
@@ -337,12 +389,23 @@ impl ReceiveRoot {
                     }) {
                         Ok(()) => {}
                         Err(FilterError::Framing(framing_err)) => {
+                            if let crate::service::btrfs_send_stream::StreamFilterError::Framing(
+                                ref inner,
+                            ) = framing_err
+                            {
+                                crate::metrics::node_manager::btrfs_receive_stream_rejected(
+                                    crate::service::btrfs_send_transport::framing_rejection(inner),
+                                );
+                            }
                             feed_err = Some(Status::invalid_argument(format!(
                                 "invalid btrfs send stream: {framing_err}"
                             )));
                             break;
                         }
                         Err(FilterError::Emit(FeedEmitError::ExtraSubvolume)) => {
+                            crate::metrics::node_manager::btrfs_receive_stream_rejected(
+                                crate::metrics::node_manager::BtrfsSendStreamRejection::Subvolume,
+                            );
                             feed_err = Some(Status::invalid_argument(
                                 "invalid btrfs send stream: multiple subvolume commands are not permitted",
                             ));
@@ -367,6 +430,13 @@ impl ReceiveRoot {
                 && !receiver_failed.is_cancelled()
                 && let Err(framing_err) = filter.finish()
             {
+                if let crate::service::btrfs_send_stream::StreamFilterError::Framing(ref inner) =
+                    framing_err
+                {
+                    crate::metrics::node_manager::btrfs_receive_stream_rejected(
+                        crate::service::btrfs_send_transport::framing_rejection(inner),
+                    );
+                }
                 feed_err = Some(Status::invalid_argument(format!(
                     "invalid btrfs send stream: {framing_err}"
                 )));
@@ -464,6 +534,32 @@ fn publish_entry_noreplace(
     Ok(())
 }
 
+#[derive(Debug)]
+enum PrepareError {
+    Framing(crate::service::btrfs_send_stream::FramingError),
+    Status(Status),
+}
+
+impl PrepareError {
+    fn into_status_and_rejection(
+        self,
+    ) -> (
+        Status,
+        Option<crate::metrics::node_manager::BtrfsSendStreamRejection>,
+    ) {
+        match self {
+            Self::Framing(error) => {
+                let reason = crate::service::btrfs_send_transport::framing_rejection(&error);
+                (
+                    Status::invalid_argument(format!("btrfs send stream rejected: {error}")),
+                    Some(reason),
+                )
+            }
+            Self::Status(status) => (status, None),
+        }
+    }
+}
+
 /// The receiver consumes the same private inode that passed validation. An
 /// open source fd alone is insufficient: cache peers can still write that inode.
 struct ValidatedStream(File);
@@ -476,7 +572,7 @@ impl ValidatedStream {
         parent: Option<uuid::Uuid>,
         cancel: Option<&CancellationToken>,
         deadline: std::time::Instant,
-    ) -> Result<Self, Status> {
+    ) -> Result<Self, PrepareError> {
         use std::io::{Read, Seek};
 
         use nix::fcntl::{OFlag, openat};
@@ -486,20 +582,26 @@ impl ValidatedStream {
 
         let check_budget = || {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Err(Status::cancelled("btrfs receive validation cancelled"));
+                return Err(PrepareError::Status(Status::cancelled(
+                    "btrfs receive validation cancelled",
+                )));
             }
             if std::time::Instant::now() >= deadline {
-                return Err(Status::deadline_exceeded(
+                return Err(PrepareError::Status(Status::deadline_exceeded(
                     "btrfs receive validation timed out",
-                ));
+                )));
             }
             Ok(())
         };
         check_budget()?;
-        if !source.metadata().map_err(error)?.is_file() {
-            return Err(Status::invalid_argument(
+        if !source
+            .metadata()
+            .map_err(|err| PrepareError::Status(error(err)))?
+            .is_file()
+        {
+            return Err(PrepareError::Status(Status::invalid_argument(
                 "btrfs send input must be a regular file",
-            ));
+            )));
         }
         // No directory entry, even temporarily: a peer with write access to
         // the staging directory cannot replace or open this root-owned inode.
@@ -511,39 +613,41 @@ impl ValidatedStream {
                 OFlag::O_TMPFILE | OFlag::O_RDWR | OFlag::O_CLOEXEC,
                 Mode::S_IRUSR | Mode::S_IWUSR,
             )
-            .map_err(error)?,
+            .map_err(|err| PrepareError::Status(error(err)))?,
         );
-        pplx_space_reflink::preserve_nocow(source, &stream).map_err(error)?;
+        pplx_space_reflink::preserve_nocow(source, &stream)
+            .map_err(|err| PrepareError::Status(error(err)))?;
         // Both files live on the cache btrfs filesystem. Do not silently turn
         // failure into a potentially unbounded byte copy under the mutation lock.
-        rustix::fs::ioctl_ficlone(&stream, source).map_err(error)?;
+        rustix::fs::ioctl_ficlone(&stream, source)
+            .map_err(|err| PrepareError::Status(error(err)))?;
         // Recovery seeks past an interrupted send. Validate and receive that
         // same suffix of the private inode, never the discarded prefix.
-        let offset = source.stream_position().map_err(error)?;
+        let offset = source
+            .stream_position()
+            .map_err(|err| PrepareError::Status(error(err)))?;
         stream
             .seek(std::io::SeekFrom::Start(offset))
-            .map_err(error)?;
+            .map_err(|err| PrepareError::Status(error(err)))?;
         let mut framing = SendStreamFraming::expecting_parent(parent);
         let mut buffer = [0_u8; 128 * 1024];
         loop {
             check_budget()?;
-            let count = stream.read(&mut buffer).map_err(error)?;
+            let count = stream
+                .read(&mut buffer)
+                .map_err(|err| PrepareError::Status(error(err)))?;
             if count == 0 {
                 break;
             }
             let data = buffer
                 .get(..count)
-                .ok_or_else(|| error("invalid read length"))?;
-            framing.feed(data).map_err(|error| {
-                Status::invalid_argument(format!("btrfs send stream rejected: {error}"))
-            })?;
+                .ok_or_else(|| PrepareError::Status(error("invalid read length")))?;
+            framing.feed(data).map_err(PrepareError::Framing)?;
         }
-        framing.finish().map_err(|error| {
-            Status::invalid_argument(format!("btrfs send stream rejected: {error}"))
-        })?;
+        framing.finish().map_err(PrepareError::Framing)?;
         stream
             .seek(std::io::SeekFrom::Start(offset))
-            .map_err(error)?;
+            .map_err(|err| PrepareError::Status(error(err)))?;
         Ok(Self(stream))
     }
 
@@ -554,8 +658,8 @@ impl ValidatedStream {
         _parent: Option<uuid::Uuid>,
         _cancel: Option<&CancellationToken>,
         _deadline: std::time::Instant,
-    ) -> Result<Self, Status> {
-        Err(error("btrfs receive requires Linux"))
+    ) -> Result<Self, PrepareError> {
+        Err(PrepareError::Status(error("btrfs receive requires Linux")))
     }
 }
 
