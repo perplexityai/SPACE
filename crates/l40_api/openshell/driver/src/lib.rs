@@ -20,7 +20,7 @@ mod status;
 mod test_support;
 
 pub use config::{ConfigError, DriverConfig, SpaceApiEndpoint, parse_network_policy};
-pub use pplx_space_net_common::NetworkPolicyV1;
+pub use pplx_space_net_common::{DomainName, NetworkPolicyV1};
 pub use server::serve;
 pub use service::SpaceComputeDriver;
 pub use space_api::{HttpSpaceApi, SpaceApi, SpaceApiToken};

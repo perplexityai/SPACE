@@ -42,6 +42,7 @@ use crate::lifecycle::{
 use crate::policy::translate;
 use crate::space_api::{SpaceApi, SpaceApiError};
 use crate::status::{Admission, driver_sandbox};
+use pplx_space_net_common::DomainName;
 use pplx_space_openshell_protocol::openshell::sandbox::v1::GetSandboxConfigResponse;
 use pplx_space_public_api::PublicSandboxId;
 
@@ -351,7 +352,16 @@ async fn admit_and_sync(
     loop {
         match sync.changed().await {
             Ok(Some(snapshot)) => {
-                match apply(lifecycle, &mut sync, sandbox_id, space_id, &snapshot).await {
+                match apply(
+                    lifecycle,
+                    &driver.config.baseline_allow_domains,
+                    &mut sync,
+                    sandbox_id,
+                    space_id,
+                    &snapshot,
+                )
+                .await
+                {
                     Applied::Stop => return,
                     Applied::Publish(admission) => {
                         {
@@ -412,12 +422,13 @@ enum Applied {
 /// for the next poll.
 async fn apply(
     lifecycle: &SandboxLifecycle,
+    baseline: &[DomainName],
     sync: &mut ConfigurationSync,
     sandbox_id: &OpenShellSandboxId,
     space_id: PublicSandboxId,
     snapshot: &GetSandboxConfigResponse,
 ) -> Applied {
-    let acknowledged = match translate(snapshot.policy.as_ref()) {
+    let acknowledged = match translate(snapshot.policy.as_ref(), baseline) {
         Err(untranslatable) => {
             tracing::warn!(
                 openshell_sandbox_id = %sandbox_id,
