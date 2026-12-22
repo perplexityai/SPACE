@@ -63,7 +63,9 @@ Configured in [`.bazelrc`](../../.bazelrc):
   to compile workspace `test-hooks` features
   into Kind Rust binaries and label OCI images with
   `space.pplx.net/kind-rust-build=test-hooks`.
-- `--config=ci`: default shadow CI test filter (`test:ci`) that excludes
+- No config: the default filters in `.bazelrc` leave out every Kind target, even
+  one named on the command line. `--config=kind*` clears them.
+- `--config=ci`: CI test filter (`test:ci`) that excludes
   host-privileged tags (`-kind-direct`, `-kind-smoke`, `-kind-firewall-rules`,
   `-privileged-btrfs`, `-gateway-traffic`, `-guest-kernel`, `-external`) while
   keeping every public target visible to `bazel build //...` without `manual`
@@ -587,7 +589,7 @@ in `bazel/PERF_NOTES.md`.
 
 5. **Debugging flags:**
    - `--test_env=SPACE_SYSTEMTEST_DRY_RUN=1` (for example,
-     `bazel test --test_env=SPACE_SYSTEMTEST_DRY_RUN=1 //bazel/systemtest:kind_direct_smoke_shard_1_test`):
+     `bazel test --config=kind-direct --test_env=SPACE_SYSTEMTEST_DRY_RUN=1 //bazel/systemtest:kind_direct_smoke_shard_1_test`):
      verifies fixture wiring and environment injection without running the
      Kind cluster setup or smoke suite. Pass it via `--test_env` because
      `SPACE_SYSTEMTEST_DRY_RUN` is not in `env_inherit`.
