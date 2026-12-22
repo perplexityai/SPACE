@@ -103,13 +103,68 @@ impl fmt::Debug for RequestedMount<'_> {
     }
 }
 
-/// One admitted mount, with `path` and `subpath` in canonical form.
+/// One admitted mount, with its path and subpath in canonical form.
+///
+/// It is an entry of an [`AdmittedMounts`]. Its fields are private and read
+/// through the getters, so code outside this module can neither build an entry
+/// nor change one. An entry can be cloned out of its collection, and alone it
+/// does not say which other entries it was admitted with; only the collection
+/// does.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdmittedMount {
-    pub volume_id: PublicVolumeId,
-    pub path: GuestPath,
-    pub subpath: Option<RelativeGuestPath>,
-    pub access: MountAccess,
+    volume_id: PublicVolumeId,
+    path: GuestPath,
+    subpath: Option<RelativeGuestPath>,
+    access: MountAccess,
+}
+
+impl AdmittedMount {
+    pub fn volume_id(&self) -> PublicVolumeId {
+        self.volume_id
+    }
+
+    /// The mount path, in canonical form.
+    pub fn path(&self) -> &GuestPath {
+        &self.path
+    }
+
+    /// The directory inside the volume, in canonical form; `None` mounts the
+    /// volume root.
+    pub fn subpath(&self) -> Option<&RelativeGuestPath> {
+        self.subpath.as_ref()
+    }
+
+    pub fn access(&self) -> MountAccess {
+        self.access
+    }
+}
+
+/// The entries of one mount list that [`admit_volume_mounts`] admitted
+/// together in one call, under the policy given to that call.
+///
+/// A value comes from that function, or is a clone of one that did: the field
+/// is private, and there is no public constructor or conversion. Access is
+/// read-only: no public item adds, removes or changes an entry, or joins two
+/// collections. The policy is not kept, so a value does not say which policy
+/// its call was given.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdmittedMounts {
+    entries: Vec<AdmittedMount>,
+}
+
+impl AdmittedMounts {
+    /// The entries, in the order of the requested list.
+    pub fn iter(&self) -> std::slice::Iter<'_, AdmittedMount> {
+        self.entries.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }
 
 /// What a deployment forbids as a mount path. Data only: this crate has no
@@ -176,7 +231,7 @@ impl MountAdmissionError {
 pub fn admit_volume_mounts(
     requested: &[RequestedMount<'_>],
     policy: &MountAdmissionPolicy<'_>,
-) -> Result<Vec<AdmittedMount>, MountAdmissionError> {
+) -> Result<AdmittedMounts, MountAdmissionError> {
     use MountAdmissionError as Error;
 
     let mut subpaths = Vec::with_capacity(requested.len());
@@ -206,7 +261,7 @@ pub fn admit_volume_mounts(
             }
         })?;
 
-    Ok(requested
+    let entries = requested
         .iter()
         .zip(paths)
         .zip(subpaths)
@@ -216,7 +271,221 @@ pub fn admit_volume_mounts(
             subpath,
             access: mount.access,
         })
-        .collect())
+        .collect();
+    Ok(AdmittedMounts { entries })
+}
+
+/// What code outside this module cannot do with an admitted result, as doc
+/// tests: they compile as a caller of the crate does. Each `compile_fail`
+/// example ends with the line that must not compile; the example after it is
+/// the same text without that line, and it compiles and runs.
+#[cfg(doctest)]
+mod outside_callers {
+    /// An entry cannot be built from its fields.
+    ///
+    /// ```compile_fail,E0451
+    /// use pplx_space_public_api::PublicVolumeId;
+    /// use pplx_space_public_api::mounts::{
+    ///     AdmittedMount, MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    /// };
+    ///
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
+    /// let volume_id = PublicVolumeId::new();
+    /// let access = MountAccess::Write;
+    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
+    /// assert_eq!(admitted.len(), 1);
+    /// let _ = AdmittedMount { volume_id, path: "/etc".parse().unwrap(), subpath: None, access };
+    /// ```
+    ///
+    /// ```
+    /// use pplx_space_public_api::PublicVolumeId;
+    /// use pplx_space_public_api::mounts::{
+    ///     AdmittedMount, MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    /// };
+    ///
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
+    /// let volume_id = PublicVolumeId::new();
+    /// let access = MountAccess::Write;
+    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
+    /// assert_eq!(admitted.len(), 1);
+    /// ```
+    fn an_entry_cannot_be_built_from_its_fields() {}
+
+    /// The volume of an entry cannot be changed.
+    ///
+    /// ```compile_fail,E0616
+    /// use pplx_space_public_api::PublicVolumeId;
+    /// use pplx_space_public_api::mounts::{
+    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    /// };
+    ///
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
+    /// let volume_id = PublicVolumeId::new();
+    /// let access = MountAccess::Write;
+    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
+    /// assert_eq!(admitted.len(), 1);
+    /// let mut entry = admitted.iter().next().unwrap().clone();
+    /// entry.volume_id = PublicVolumeId::new();
+    /// ```
+    ///
+    /// ```
+    /// use pplx_space_public_api::PublicVolumeId;
+    /// use pplx_space_public_api::mounts::{
+    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    /// };
+    ///
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
+    /// let volume_id = PublicVolumeId::new();
+    /// let access = MountAccess::Write;
+    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
+    /// assert_eq!(admitted.len(), 1);
+    /// let mut entry = admitted.iter().next().unwrap().clone();
+    /// ```
+    fn the_volume_of_an_entry_cannot_be_changed() {}
+
+    /// The path of an entry cannot be changed, here to a protected one.
+    ///
+    /// ```compile_fail,E0616
+    /// use pplx_space_public_api::PublicVolumeId;
+    /// use pplx_space_public_api::mounts::{
+    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    /// };
+    ///
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
+    /// let volume_id = PublicVolumeId::new();
+    /// let access = MountAccess::Write;
+    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
+    /// assert_eq!(admitted.len(), 1);
+    /// let mut entry = admitted.iter().next().unwrap().clone();
+    /// entry.path = "/etc".parse().unwrap();
+    /// ```
+    ///
+    /// ```
+    /// use pplx_space_public_api::PublicVolumeId;
+    /// use pplx_space_public_api::mounts::{
+    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    /// };
+    ///
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
+    /// let volume_id = PublicVolumeId::new();
+    /// let access = MountAccess::Write;
+    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
+    /// assert_eq!(admitted.len(), 1);
+    /// let mut entry = admitted.iter().next().unwrap().clone();
+    /// ```
+    fn the_path_of_an_entry_cannot_be_changed() {}
+
+    /// The subpath of an entry cannot be changed.
+    ///
+    /// ```compile_fail,E0616
+    /// use pplx_space_public_api::PublicVolumeId;
+    /// use pplx_space_public_api::mounts::{
+    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    /// };
+    ///
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
+    /// let volume_id = PublicVolumeId::new();
+    /// let access = MountAccess::Write;
+    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
+    /// assert_eq!(admitted.len(), 1);
+    /// let mut entry = admitted.iter().next().unwrap().clone();
+    /// entry.subpath = None;
+    /// ```
+    ///
+    /// ```
+    /// use pplx_space_public_api::PublicVolumeId;
+    /// use pplx_space_public_api::mounts::{
+    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    /// };
+    ///
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
+    /// let volume_id = PublicVolumeId::new();
+    /// let access = MountAccess::Write;
+    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
+    /// assert_eq!(admitted.len(), 1);
+    /// let mut entry = admitted.iter().next().unwrap().clone();
+    /// ```
+    fn the_subpath_of_an_entry_cannot_be_changed() {}
+
+    /// The access of an entry cannot be changed.
+    ///
+    /// ```compile_fail,E0616
+    /// use pplx_space_public_api::PublicVolumeId;
+    /// use pplx_space_public_api::mounts::{
+    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    /// };
+    ///
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
+    /// let volume_id = PublicVolumeId::new();
+    /// let access = MountAccess::Write;
+    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
+    /// assert_eq!(admitted.len(), 1);
+    /// let mut entry = admitted.iter().next().unwrap().clone();
+    /// entry.access = MountAccess::Read;
+    /// ```
+    ///
+    /// ```
+    /// use pplx_space_public_api::PublicVolumeId;
+    /// use pplx_space_public_api::mounts::{
+    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    /// };
+    ///
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
+    /// let volume_id = PublicVolumeId::new();
+    /// let access = MountAccess::Write;
+    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
+    /// assert_eq!(admitted.len(), 1);
+    /// let mut entry = admitted.iter().next().unwrap().clone();
+    /// ```
+    fn the_access_of_an_entry_cannot_be_changed() {}
+
+    /// Two lists admitted apart cannot be joined into one admitted result.
+    ///
+    /// ```compile_fail,E0277
+    /// use pplx_space_public_api::PublicVolumeId;
+    /// use pplx_space_public_api::mounts::{
+    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    /// };
+    ///
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
+    /// let volume_id = PublicVolumeId::new();
+    /// let access = MountAccess::Write;
+    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let data_in = RequestedMount { volume_id, path: "/data/in", subpath: None, access };
+    /// // Admitted together, the two paths overlap.
+    /// assert!(admit_volume_mounts(&[data, data_in], &policy).is_err());
+    /// let mut both = admit_volume_mounts(&[data], &policy).unwrap();
+    /// let other = admit_volume_mounts(&[data_in], &policy).unwrap();
+    /// both = both.iter().chain(other.iter()).cloned().collect::<Vec<_>>().into();
+    /// ```
+    ///
+    /// ```
+    /// use pplx_space_public_api::PublicVolumeId;
+    /// use pplx_space_public_api::mounts::{
+    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    /// };
+    ///
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
+    /// let volume_id = PublicVolumeId::new();
+    /// let access = MountAccess::Write;
+    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let data_in = RequestedMount { volume_id, path: "/data/in", subpath: None, access };
+    /// // Admitted together, the two paths overlap.
+    /// assert!(admit_volume_mounts(&[data, data_in], &policy).is_err());
+    /// let mut both = admit_volume_mounts(&[data], &policy).unwrap();
+    /// let other = admit_volume_mounts(&[data_in], &policy).unwrap();
+    /// ```
+    fn two_admitted_results_cannot_be_joined() {}
 }
 
 #[cfg(test)]
