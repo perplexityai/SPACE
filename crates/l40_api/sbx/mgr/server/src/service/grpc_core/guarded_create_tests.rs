@@ -655,6 +655,148 @@ async fn a_guarded_reuse_answers_the_existing_reference_and_writes_no_policy() {
     );
 }
 
+/// A guarded reuse answers the reference its sandbox holds when Create
+/// answers, not the default the hint check read before Create waited for the
+/// sandbox's wake lock.
+#[tokio::test]
+async fn a_guarded_reuse_answers_the_default_its_sandbox_holds_after_the_wake_lock() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    use EffectiveNetworkPolicyRefScope::Template;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    // The row's lifecycle differs from the template's default, so the reuse
+    // takes the wake lock to update it.
+    crate::db::seed_historical_lifecycle_rows(&conn, |conn| {
+        super::create_after_lookup_tests::insert_created_row(
+            conn,
+            &id,
+            SandboxState::Created,
+            BUILD,
+            &SandboxOwner::parse(super::create_after_lookup_tests::OWNER.to_owned()).unwrap(),
+            None,
+        );
+    });
+    let hinted = policy("api.example.test");
+    let advanced = policy("advanced.example.test");
+    let build = TemplateBuild::new();
+    let serving = |default: &NetworkPolicyV1, generation| {
+        let mut response = build.response(BUILD);
+        response.network_policy = Some(policy_proto(default));
+        response.network_policy_generation = generation;
+        response.network_policy_authority = PolicyAuthority::Cluster.as_proto_i32();
+        response
+    };
+    let (before, after) = (serving(&hinted, 3), serving(&advanced, 4));
+    let advance = std::sync::Arc::new(AtomicBool::new(false));
+    let resolver =
+        std::sync::Arc::new(crate::template_resolver::fake::FakeTemplateResolver::new({
+            let advance = std::sync::Arc::clone(&advance);
+            move || {
+                let served = if advance.load(SeqCst) {
+                    &after
+                } else {
+                    &before
+                };
+                let mut response = tonic::Response::new(served.clone());
+                pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+                    .receipt(&mut response);
+                Ok(response)
+            }
+        }));
+    let fixture = Fixture::new(
+        conn,
+        std::sync::Arc::clone(&resolver),
+        FakeNodeManager::default(),
+    );
+    let reference = |generation, policy: &NetworkPolicyV1| {
+        EffectiveNetworkPolicyRef::cluster(
+            Template,
+            TEMPLATE,
+            generation,
+            network_policy_hash(policy),
+        )
+        .unwrap()
+        .to_string()
+    };
+    let wake_lock = fixture.service.auto_lifecycle.wake_lock(&id);
+    let held = wake_lock.lock().await;
+
+    let create = fixture.create(CreateRequest {
+        sandbox_id: Some(id.clone()),
+        template_network_policy: Some(policy_proto(&hinted)),
+        template_network_policy_generation: 3,
+        template_network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+        expected_policy_ref: reference(3, &hinted),
+        ..create_request()
+    });
+    tokio::pin!(create);
+    // Drive Create through its hint check until it waits for the wake lock.
+    for _ in 0..200 {
+        let waiting = tokio::time::timeout(std::time::Duration::from_millis(10), &mut create)
+            .await
+            .is_err();
+        if waiting && resolver.lookups().len() >= 2 {
+            break;
+        }
+    }
+    advance.store(true, SeqCst);
+    fixture
+        .service
+        .template_network_policies
+        .template_changed(TEMPLATE)
+        .await;
+    drop(held);
+    let created = create.await.unwrap();
+
+    assert!(created.reused_existing);
+    assert_eq!(created.accepted_policy_ref, reference(4, &advanced));
+}
+
+/// A guarded Create refuses a cluster generation the store can't keep, as
+/// SetNetworkPolicy does: the stored reference would name another
+/// generation.
+#[tokio::test]
+async fn a_guarded_create_refuses_a_generation_the_store_cannot_keep() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let id = SandboxId::new().to_string();
+    let requested = policy("api.example.test");
+    let generation = u64::try_from(i64::MAX).unwrap() + 1;
+    let reference = EffectiveNetworkPolicyRef::cluster(
+        EffectiveNetworkPolicyRefScope::Sandbox,
+        &id,
+        generation,
+        network_policy_hash(&requested),
+    )
+    .unwrap();
+    let build = TemplateBuild::new();
+    let fixture = Fixture::new(
+        crate::db::test_conn(),
+        build.resolver(BUILD),
+        FakeNodeManager::default(),
+    );
+
+    let error = fixture
+        .create(CreateRequest {
+            sandbox_id: Some(id),
+            network_policy: Some(policy_proto(&requested)),
+            network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+            network_policy_generation: generation,
+            expected_policy_ref: reference.to_string(),
+            ..create_request()
+        })
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert!(error.message().contains("largest generation"), "{error}");
+    assert_eq!(fixture.row_count(), 0);
+}
+
 /// An unguarded requested-ID retry reuses its sandbox without decoding the
 /// override, which reuse never applies.
 #[tokio::test]

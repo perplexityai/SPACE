@@ -254,6 +254,13 @@ pub(super) fn require_create_policy_ref(
         req.network_policy_generation,
         authority,
     );
+    // The store keeps a cluster generation as an `i64`, and a reference must
+    // name the generation it stores.
+    if authority == crate::db::PolicyAuthority::Cluster && i64::try_from(generation).is_err() {
+        return Err(Status::invalid_argument(
+            "network_policy_generation is beyond the largest generation Sandbox Manager stores",
+        ));
+    }
     let Some(id) = requested_id else {
         return Err(Status::invalid_argument(
             "expected_policy_ref on a create with a network policy needs sandbox_id",

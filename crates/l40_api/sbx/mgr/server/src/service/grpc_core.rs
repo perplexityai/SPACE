@@ -234,7 +234,7 @@ impl SandboxManagerService {
         let publish_node_state = !should_skip_node_publish(&request);
         let guarded = !request.get_ref().expected_policy_ref.is_empty();
         // The default the template hint was checked against, which a guarded
-        // Create answers for an inheriting sandbox without asking again.
+        // Create answers for a new inheriting sandbox without asking again.
         let mut checked_default = None;
         let checked_default_slot = &mut checked_default;
         let mut result = async move {
@@ -654,8 +654,14 @@ impl SandboxManagerService {
             && let Ok(response) = result.as_ref()
             && response.get_ref().accepted_policy_ref.is_empty()
         {
+            // A reuse answers the default its sandbox holds now: the one the
+            // hint check read can be older after the wake-lock wait.
+            let response = response.get_ref();
+            let template_default = (!response.reused_existing)
+                .then_some(checked_default)
+                .flatten();
             let accepted = self
-                .held_policy_ref(&response.get_ref().sandbox_id, checked_default)
+                .held_policy_ref(&response.sandbox_id, template_default)
                 .await;
             result = result.and_then(|mut response| {
                 response.get_mut().accepted_policy_ref = accepted?;
