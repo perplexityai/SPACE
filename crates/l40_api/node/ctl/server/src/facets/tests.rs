@@ -2776,6 +2776,61 @@ async fn a_sandbox_is_sent_with_its_expected_reference_and_a_mismatch_is_an_item
     );
 }
 
+/// Sandbox Manager's refusal of an update without an expected reference over
+/// stored forward rules is an item error for that sandbox, not a failure of
+/// the node's pass: the rest of the batch still goes.
+#[tokio::test]
+async fn an_unguarded_forward_rules_refusal_is_an_item_error() {
+    use network_policy::ForwardRuleReaders;
+    let sandbox = || SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Override as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: "base".to_owned(),
+        expected_policy_ref: String::new(),
+    };
+    let refused = sandbox();
+    let after = sandbox();
+    let mut managers = FakeManagers::default();
+    managers.sandbox_refusals.insert(
+        refused.sandbox_id.clone(),
+        pplx_space_sbx_mgr_client::unguarded_forward_rules_refusal_status(
+            tonic::Status::failed_precondition(
+                "a network policy change involving forward rules needs an expected policy reference",
+            ),
+        ),
+    );
+    let mut element_errors = BTreeMap::new();
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: Vec::new(),
+            sandboxes: vec![refused.clone(), after.clone()],
+        },
+        &mut ReconcileStats::default(),
+        "node-1",
+        &mut managers,
+        &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+        &mut network_policy::PassRecord::default(),
+        &mut element_errors,
+    )
+    .await
+    .expect("the refusal doesn't fail the pass");
+
+    assert_eq!(
+        managers
+            .expected_policy_refs
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>(),
+        [refused.sandbox_id.clone(), after.sandbox_id]
+    );
+    assert_eq!(
+        element_errors.keys().collect::<Vec<_>>(),
+        [&format!("sandbox:{}", refused.sandbox_id)]
+    );
+}
+
 /// An inheritor without a template identity has no default to be checked
 /// against, so it is never sent: it keeps its override and is an item error,
 /// and the rest of the batch still goes.

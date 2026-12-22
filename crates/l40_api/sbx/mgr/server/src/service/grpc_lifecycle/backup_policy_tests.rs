@@ -1067,6 +1067,41 @@ fn set_policy_request(
     })
 }
 
+/// An update without an expected reference that would replace a stored
+/// override with forward rules is refused, marked so node-controller holds
+/// back only this sandbox, and the override stays.
+#[tokio::test(start_paused = true)]
+async fn an_unguarded_update_over_stored_forward_rules_is_refused_for_this_sandbox_only() {
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+    let stored = crate::service::host_control::tests::forward_rule_policy();
+    crate::db::set_network_policy_fields(&conn, &id, Some(&stored), 2, PolicyAuthority::Cluster)
+        .unwrap();
+    let service = service_with_template_policy(conn, Egress::Deny, 3).await;
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+
+    let error = service
+        .set_network_policy(set_policy_request(
+            &id,
+            Some(Egress::Allow),
+            false,
+            3,
+            cluster,
+        ))
+        .await
+        .expect_err("an unguarded update can't replace stored forward rules");
+
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert!(
+        pplx_space_sbx_mgr_client::is_unguarded_forward_rules_refusal(&error),
+        "{error}"
+    );
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(row.network_policy_override, Some(stored));
+    drain_service_tasks(&service).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn set_network_policy_reports_the_committed_decision_and_effective_policy() {
     use pplx_space_net_common::proto::NetworkPolicyApplyDecision::{Apply, Skip};
