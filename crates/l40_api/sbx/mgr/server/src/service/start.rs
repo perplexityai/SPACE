@@ -22,7 +22,7 @@ use super::create_support::{
     effective_base_snapshot_runtime_metadata, emit_runtime_activated_event,
     guest_console_logs_enabled, resolve_template_paths_for_start,
     template_runtime_defaults_for_sandbox_start, template_source_for_sandbox_prepare,
-    write_staged_base_snapshot_runtime_metadata, write_warm_start_restaged,
+    write_staged_base_snapshot_runtime_metadata, write_warm_start_restaged_applied,
 };
 use super::network_runtime::{
     launch_net_gateway_via_node, net_gateway_launch_config, register_net_gateway_launch,
@@ -1613,26 +1613,26 @@ impl SandboxManagerService {
                 sandbox = self.lookup_sandbox(&sandbox.id)?;
             }
             if sandbox.current_local_artifact_id.is_none() {
-                let sandbox_dir = self.cache_root().join(&sandbox.id);
-                let local_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
-                if local_snapshot_dir.join("vmstate").exists() {
+                let snap_dir = canonical_suspend_snapshot_dir(&self.cache_root().join(&sandbox.id));
+                if snap_dir.join("vmstate").exists() {
                     use super::runtime_upgrade::node_effects as ne;
-                    let opts = ne::CheckpointSidecarOptions::for_suspend_sandbox(
-                        &sandbox,
+                    let (rem, rep) = (
                         restored_snapshot.remote_snapshot_staged,
+                        restored_snapshot.remote_replaces_residual_binding,
                     );
+                    let opts = ne::CheckpointSidecarOptions::for_suspend_sandbox(&sandbox, rem);
+                    let p = (self.cache_root(), &[sandbox.id.as_str(), "snapshot"][..]);
                     ne::refuse_superseded_checkpoint_with_node(
                         &self.node_manager,
                         &sandbox,
-                        (self.cache_root(), &[&sandbox.id, "snapshot"]),
+                        p,
                         opts,
-                        !restored_snapshot.remote_replaces_residual_binding,
+                        !rep,
                     )
                     .await?;
-                    let local_artifact_id = LocalArtifactId::new();
-                    let local_snapshot_path = local_snapshot_dir.to_string_lossy().into_owned();
+                    let path = snap_dir.to_string_lossy().into_owned();
                     self.local_artifacts
-                        .adopt_suspended(&sandbox.id, local_artifact_id, &local_snapshot_path)
+                        .adopt_suspended(&sandbox.id, LocalArtifactId::new(), &path)
                         .map_err(|err| {
                             Status::internal(format!("db artifact adoption failed: {err}"))
                         })?;
@@ -1750,6 +1750,7 @@ impl SandboxManagerService {
             return Ok(None);
         }
         admit_warm_start(sandbox)?;
+        super::runtime_upgrade::node_effects::require_decodable_execution(sandbox)?;
 
         self.ensure_snapshot_restore_supported("start_from_warm")?;
         // Staging writes the checkpoint directory and moves the row before the
@@ -1774,14 +1775,6 @@ impl SandboxManagerService {
         // pending.
         self.write_gate
             .check_activation(ActivationAdmissionKind::Restore, &sandbox.id)?;
-        let mut sandbox = self.lookup_sandbox(&sandbox.id)?;
-        admit_warm_start(&sandbox)?;
-        if sandbox.execution_metadata_undecodable {
-            return Err(Status::failed_precondition(format!(
-                "sandbox {} execution metadata is undecodable",
-                sandbox.id
-            )));
-        }
         tracing::Span::current().record(
             "start_execution_path",
             SandboxStartExecutionPath::WarmSnapshot.as_str(),
@@ -1790,7 +1783,7 @@ impl SandboxManagerService {
         let snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
         let vmstate_path = snapshot_dir.join("vmstate");
 
-        if !vmstate_path.exists() {
+        let mut sandbox = if !vmstate_path.exists() {
             // Prefer the base snapshot of the sandbox's own environment's
             // build; see `sandbox_template_preference`.
             let resolved_template = resolve_template_paths_for_start(
@@ -1799,9 +1792,9 @@ impl SandboxManagerService {
                     name: sandbox.template.clone(),
                     content_hash: sandbox.template_hash.clone(),
                     tag: None,
-                    environment: super::create_support::sandbox_template_preference(&sandbox),
+                    environment: super::create_support::sandbox_template_preference(sandbox),
                 },
-                &sandbox,
+                sandbox,
             )
             .await?;
             reject_incompatible_template_spaced_compatibility(
@@ -1830,6 +1823,9 @@ impl SandboxManagerService {
                     sandbox.template
                 )));
             }
+            let sandbox = self.lookup_sandbox(&sandbox.id)?;
+            admit_warm_start(&sandbox)?;
+            super::runtime_upgrade::node_effects::require_decodable_execution(&sandbox)?;
             // Restore selects its consumer from the snapshot's producer, so a
             // snapshot captured under another binding would move the sandbox.
             // Rows that predate saved bindings ran the initial environment.
@@ -1887,7 +1883,10 @@ impl SandboxManagerService {
                 &memory_path,
             )
             .map_err(|e| Status::internal(format!("reflink snapshot.base: {e}")))?;
+            sandbox
         } else {
+            let sandbox = self.lookup_sandbox(&sandbox.id)?;
+            admit_warm_start(&sandbox)?;
             use super::runtime_upgrade::node_effects as ne;
             ne::refuse_superseded_checkpoint_with_node(
                 &self.node_manager,
@@ -1897,17 +1896,21 @@ impl SandboxManagerService {
                 true,
             )
             .await?;
-        }
+            sandbox
+        };
 
         if !sandbox.state.is_unowned(SandboxState::Suspended) {
             let db = self.db_conn()?;
-            write_warm_start_restaged(&db, &sandbox.id)?;
-            sandbox.state = SandboxState::Suspended.into();
-            sandbox.failure_reason = None;
-            sandbox.restore_operation = None;
-            sandbox.current_local_artifact_id = None;
-            sandbox.current_local_artifact_kind = None;
-            sandbox.current_local_artifact_origin = None;
+            if write_warm_start_restaged_applied(&db, &sandbox.id)? {
+                sandbox.state = SandboxState::Suspended.into();
+                sandbox.failure_reason = None;
+                sandbox.restore_operation = None;
+                sandbox.current_local_artifact_id = None;
+                sandbox.current_local_artifact_kind = None;
+                sandbox.current_local_artifact_origin = None;
+            } else {
+                sandbox = self.lookup_sandbox(&sandbox.id)?;
+            }
         }
         drop(artifact_guard);
 

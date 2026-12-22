@@ -1180,9 +1180,7 @@ impl SandboxManagerService {
         };
         let expected_path = self
             .cache_root()
-            .join(sandbox_id)
-            .join("snapshots")
-            .join(snapshot_name)
+            .join(format!("{sandbox_id}/snapshots/{snapshot_name}"))
             .to_string_lossy()
             .into_owned();
         if publication.local_path != expected_path {
@@ -1309,9 +1307,7 @@ impl SandboxManagerService {
         }
         let transferred_path = self
             .cache_root()
-            .join(&sandbox.id)
-            .join("snapshots")
-            .join(snapshot_name);
+            .join(format!("{}/snapshots/{snapshot_name}", sandbox.id));
         // GC owns a catalog lease, not the per-sandbox artifact lock. Checkout
         // before any destructive RPC, and retain it through the last file read.
         let snapshot_lease = self.checkout_rollback_snapshot(&sandbox.id, snapshot_name)?;
@@ -1390,22 +1386,17 @@ impl SandboxManagerService {
         if is_full {
             let snap_path = self
                 .cache_root()
-                .join(&id)
-                .join("snapshots")
-                .join(snapshot_name);
+                .join(format!("{id}/snapshots/{snapshot_name}"));
             if !snap_path.is_dir() {
                 return Err(Status::not_found(format!(
                     "snapshot not found: {snapshot_name}"
                 )));
             }
             if auto_restart {
-                use super::runtime_upgrade::node_effects as ne;
-                ne::refuse_superseded_checkpoint_with_client(
+                super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_client(
                     &mut node_client,
                     &sandbox,
                     (self.cache_root(), &[&id, "snapshots", snapshot_name]),
-                    ne::CheckpointSidecarOptions::default(),
-                    true,
                 )
                 .await?;
             }

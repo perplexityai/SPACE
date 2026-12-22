@@ -417,19 +417,27 @@ pub(super) fn admit_warm_start(sandbox: &crate::db::SandboxRow) -> Result<(), St
 /// A transient row answers `FailedPrecondition`, where a cold Start answers
 /// `Unavailable`, deliberately: warm start does not wait out a transition, it
 /// refuses a row it cannot restage.
+#[cfg(test)]
 pub(super) fn write_warm_start_restaged(
     db: &crate::db::Connection,
     id: &str,
 ) -> Result<(), Status> {
+    write_warm_start_restaged_applied(db, id).map(drop)
+}
+
+pub(super) fn write_warm_start_restaged_applied(
+    db: &crate::db::Connection,
+    id: &str,
+) -> Result<bool, Status> {
     const CONTEXT: &str = "prepare recovered sandbox restore";
     let outcome = crate::db::restage_for_warm_start(db, id)
         .map_err(|error| Status::internal(format!("{CONTEXT}: {error}")))?;
     match state_write_result(outcome) {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(true),
         Err(StateWriteRejected::FromState { found })
             if found.is_unowned(SandboxState::Suspended) =>
         {
-            Ok(())
+            Ok(false)
         }
         Err(StateWriteRejected::FromState { found }) => Err(warm_start_refused(id, found)),
         Err(rejected) => Err(rejected.into_status(CONTEXT)),

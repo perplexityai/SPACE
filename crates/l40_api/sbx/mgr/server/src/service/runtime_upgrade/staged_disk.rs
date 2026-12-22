@@ -253,8 +253,7 @@ fn staged_disk_metadata_json(
     checkpoint: &Path,
 ) -> Result<String, super::Refusal> {
     let producer =
-        crate::service::tail_support::checkpoint_execution_metadata(&checkpoint.to_string_lossy())
-            .map_err(super::node_effects::artifact_read_refusal)?;
+        super::node_effects::checkpoint_execution_metadata_for_sandbox(sandbox, checkpoint)?;
     let (cpu_budget, guest_memory) = (producer.cpu_budget(), producer.guest_memory());
     Ok(
         crate::service::tail_support::sandbox_artifact_metadata_json(
