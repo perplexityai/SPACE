@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -161,17 +162,18 @@ func TestForkRestoreSeedsNetworkPolicy(t *testing.T) {
 	sourceID := "01900000-0000-7000-8000-000000000010"
 	snapID := "01900000-0000-7000-8000-000000000011"
 	validPolicy := `{"version":"v1","egress":{"default_action":"deny","allow":[{"domain":"api.example.test"}]}}`
-	forwardRulesPolicy := `{"version":"v1","egress":{"default_action":"deny","allow":[{"domain":"api.example.test"}],"forward_rules":[{"match_destination":{"domain":"api.example.test"},"forward_target":{"host":"proxy.example.test","port":8443}}]},"tls_interception":"on"}`
+	forwardRulesPolicy := `{"version":"v1","egress":{"default_action":"deny","allow":[{"domain":"api.example.test"}],"forward_rules":[{"destination":{"exact_host":"api.example.test"},"target":{"host":"proxy.example.test","port":8443}}]},"tls_interception":"on"}`
 
 	for _, tc := range []struct {
 		name          string
 		networkPolicy string
 		wantCode      codes.Code
+		wantErrSubstr string
 		wantGen       uint64
 	}{
-		{"valid_fork_policy", validPolicy, codes.OK, 1},
-		{"unsupported_fork_policy", unsupportedNetworkPolicy, codes.InvalidArgument, 0},
-		{"forward_rules_fork_policy", forwardRulesPolicy, codes.InvalidArgument, 0},
+		{"valid_fork_policy", validPolicy, codes.OK, "", 1},
+		{"unsupported_fork_policy", unsupportedNetworkPolicy, codes.InvalidArgument, "", 0},
+		{"forward_rules_fork_policy", forwardRulesPolicy, codes.InvalidArgument, egressForwardRulesNotSupported, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bundle := t.TempDir()
@@ -196,6 +198,9 @@ func TestForkRestoreSeedsNetworkPolicy(t *testing.T) {
 			_, err = svc.Create(context.Background(), &taskAPI.CreateTaskRequest{ID: "fork-netpol", Bundle: bundle})
 			if status.Code(err) != tc.wantCode {
 				t.Fatalf("Create: got %v, want %s", err, tc.wantCode)
+			}
+			if tc.wantErrSubstr != "" && !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Fatalf("Create: err %q does not contain %q", err.Error(), tc.wantErrSubstr)
 			}
 			if tc.wantCode != codes.OK {
 				return
