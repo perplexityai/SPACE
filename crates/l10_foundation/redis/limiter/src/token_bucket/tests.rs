@@ -330,7 +330,7 @@ async fn slow_to_connect_proxy(
 
 #[tokio::test]
 async fn a_cluster_setup_slower_than_a_take_still_connects() -> TestResult {
-    let Some((_node, url, _)) = try_cluster_bucket().await? else {
+    let Some((_node, url)) = try_redis_cluster_url().await? else {
         return Ok(());
     };
     let target = url
@@ -341,28 +341,44 @@ async fn a_cluster_setup_slower_than_a_take_still_connects() -> TestResult {
     // points the client straight at the node.
     let (proxied, _proxy) = slow_to_connect_proxy(target, SHORT_TIMEOUT * 3).await;
     let bucket = RedisTokenBucket::from_cluster_url(&proxied)?.with_timeout(SHORT_TIMEOUT);
-    let key = format!("test:slow-setup:{}", Uuid::now_v7());
-
-    let started = std::time::Instant::now();
-    let first = bucket.consume(&key, 100.0, 100.0, 1.0).await;
-    assert_timed_out(first, started);
-
-    // The setup outlives the take that started it. A setup restarted by each
-    // take would time out again here, every time.
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    let outcome = loop {
-        tokio::time::sleep(SHORT_TIMEOUT).await;
-        match bucket.consume(&key, 100.0, 100.0, 1.0).await {
-            Ok(outcome) => break outcome,
-            Err(_) if std::time::Instant::now() < deadline => {}
-            Err(error) => return Err(error.into()),
-        }
+    let Backend::Cluster(pool) = &bucket.backend else {
+        panic!("a cluster bucket");
     };
-    assert!(
-        matches!(outcome, ConsumeOutcome::Admitted { .. }),
-        "{outcome:?}"
-    );
-    bucket.clear(&key).await?;
+    // Cover both first use and growth while the only warm connection is busy.
+    for size in 1..=2 {
+        let _busy = if size == 2 {
+            Some(pool.get().await?)
+        } else {
+            None
+        };
+        let key = format!("test:slow-setup:{}", Uuid::now_v7());
+        let started = Instant::now();
+        let take = bucket.consume(&key, 0.001, 1.0, 1.0);
+        if size == 1 {
+            assert_timed_out(take.await, started);
+        } else {
+            let other = bucket.clone();
+            let (first, second) = tokio::join!(take, other.consume(&key, 0.001, 1.0, 1.0));
+            assert_timed_out(first, started);
+            assert_timed_out(second, started);
+        }
+
+        // One setup survives across clones, without a retry. Neither
+        // abandoned take may spend the only token when setup completes.
+        tokio::time::timeout(CLUSTER_SETUP_TIMEOUT, async {
+            while pool.status().available == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("pool failed to grow to {size}"));
+        assert_eq!(pool.status().size, size);
+        assert!(matches!(
+            bucket.consume(&key, 0.001, 1.0, 1.0).await?,
+            ConsumeOutcome::Admitted { .. }
+        ));
+        bucket.clear(&key).await?;
+    }
     Ok(())
 }
 
