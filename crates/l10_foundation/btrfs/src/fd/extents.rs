@@ -16,9 +16,9 @@
 //! Each search passes the cutoff as `min_transid`. The kernel then descends
 //! only into tree blocks written at or after the cutoff, skipping older
 //! subtrees by their parent's pointer generation without reading them, and
-//! applies the file's key range only to the leaves it reaches. One call ends
-//! when its 64 KiB buffer fills or at the first such leaf past the file's
-//! keys. Beyond the file's own newer leaves it reads at most that one leaf and
+//! enforces the file's upper key bound only at the leaves it reaches. One
+//! call ends when its 64 KiB buffer fills or at the first such leaf past the
+//! file's keys. Beyond the file's own newer leaves it reads at most that one leaf and
 //! the newer interior nodes on the way, which can cover unrelated files in the
 //! same subvolume when their remaining children are all older. Its work is
 //! therefore bounded by the subvolume's tree blocks written since the cutoff,
