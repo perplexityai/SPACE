@@ -43,7 +43,7 @@ fn mount(path: &str) -> RequestedMount<'_> {
 }
 
 fn admit(mounts: &[RequestedMount<'_>]) -> Result<Vec<AdmittedMount>, MountAdmissionError> {
-    admit_volume_mounts(mounts, &POLICY)
+    admit_volume_mounts(mounts, &POLICY).map(|admitted| admitted.iter().cloned().collect())
 }
 
 /// The error for `[/data, second]`. `[/data, /work]` is admitted, so `second`
@@ -54,7 +54,7 @@ fn rejection(second: RequestedMount<'_>) -> MountAdmissionError {
 }
 
 fn paths(admitted: &[AdmittedMount]) -> Vec<&str> {
-    admitted.iter().map(|mount| mount.path.expose()).collect()
+    admitted.iter().map(|mount| mount.path().expose()).collect()
 }
 
 #[test]
@@ -66,12 +66,12 @@ fn admit_returns_canonical_mounts_in_input_order() {
     };
     let admitted = admit(&[first, mount("/data")]).unwrap();
     assert_eq!(paths(&admitted), ["/work", "/data"]);
-    assert_eq!(admitted[0].volume_id, volume(2));
-    assert_eq!(admitted[1].volume_id, volume(1));
-    let subpath = admitted[0].subpath.as_ref().unwrap();
+    assert_eq!(admitted[0].volume_id(), volume(2));
+    assert_eq!(admitted[1].volume_id(), volume(1));
+    let subpath = admitted[0].subpath().unwrap();
     assert_eq!(subpath.expose(), "raw/in");
-    assert_eq!(admitted[1].subpath, None);
-    assert_eq!(admitted[0].access, MountAccess::Write);
+    assert_eq!(admitted[1].subpath(), None);
+    assert_eq!(admitted[0].access(), MountAccess::Write);
 
     assert_eq!(admit(&[]), Ok(Vec::new()));
 }
@@ -128,8 +128,8 @@ fn admit_counts_component_bytes_not_chars() {
     };
 
     let admitted = admit(&[mount(&format!("/data/{fits}")), subpath(&fits)]).unwrap();
-    assert_eq!(admitted[0].path.expose(), format!("/data/{fits}"));
-    assert_eq!(admitted[1].subpath.as_ref().unwrap().expose(), fits);
+    assert_eq!(admitted[0].path().expose(), format!("/data/{fits}"));
+    assert_eq!(admitted[1].subpath().unwrap().expose(), fits);
     assert_eq!(
         rejection(mount(&format!("/work/{over}"))),
         PathInvalid { index: 1 }
@@ -301,10 +301,10 @@ fn admit_allows_two_subpaths_of_one_volume_at_different_paths() {
         entry("/whole", None),
     ])
     .unwrap();
-    assert!(admitted.iter().all(|mount| mount.volume_id == volume(1)));
+    assert!(admitted.iter().all(|mount| mount.volume_id() == volume(1)));
     let subpaths: Vec<_> = admitted
         .iter()
-        .map(|mount| mount.subpath.as_ref().map(RelativeGuestPath::expose))
+        .map(|mount| mount.subpath().map(RelativeGuestPath::expose))
         .collect();
     assert_eq!(subpaths, [Some("raw"), Some("out"), Some("raw"), None]);
 }
@@ -425,4 +425,81 @@ fn admission_error_never_echoes_the_path_or_subpath() {
     );
     let admitted = admit(&[requested]).unwrap();
     assert!(!format!("{admitted:?}").contains("secret"));
+}
+
+/// What a caller reads from an admitted result: how many entries it has, and
+/// the entries in the order of the requested list.
+#[test]
+fn admitted_len_is_empty_and_iter_follow_the_requested_order() {
+    let entry = |number, path| RequestedMount {
+        volume_id: volume(number),
+        ..mount(path)
+    };
+    let requested = [entry(3, "/work"), entry(1, "/data"), entry(2, "/logs")];
+    let admitted = admit_volume_mounts(&requested, &POLICY).unwrap();
+    assert_eq!(admitted.len(), 3);
+    assert!(!admitted.is_empty());
+    let order: Vec<_> = admitted
+        .iter()
+        .map(|mount| (mount.volume_id(), mount.path().expose()))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (volume(3), "/work"),
+            (volume(1), "/data"),
+            (volume(2), "/logs")
+        ]
+    );
+}
+
+#[test]
+fn admitting_an_empty_list_gives_an_empty_collection() {
+    let admitted = admit_volume_mounts(&[], &POLICY).unwrap();
+    assert!(admitted.is_empty());
+    assert_eq!(admitted.len(), 0);
+    assert_eq!(admitted.iter().next(), None);
+}
+
+/// Each getter returns its own field. The entries are built here, inside the
+/// module: admission accepts only write access, so admitted entries alone
+/// could not tell `access()` from a constant.
+#[test]
+fn admitted_mount_getters_return_the_fields() {
+    let entry = AdmittedMount {
+        volume_id: volume(7),
+        path: "/work/in".parse().unwrap(),
+        subpath: Some("raw/in".parse().unwrap()),
+        access: MountAccess::Read,
+    };
+    assert_eq!(entry.volume_id(), volume(7));
+    assert_eq!(entry.path().expose(), "/work/in");
+    assert_eq!(
+        entry.subpath().map(RelativeGuestPath::expose),
+        Some("raw/in")
+    );
+    assert_eq!(entry.access(), MountAccess::Read);
+
+    let root = AdmittedMount {
+        volume_id: volume(8),
+        path: "/data".parse().unwrap(),
+        subpath: None,
+        access: MountAccess::Write,
+    };
+    assert_eq!(root.volume_id(), volume(8));
+    assert_eq!(root.path().expose(), "/data");
+    assert_eq!(root.subpath(), None);
+    assert_eq!(root.access(), MountAccess::Write);
+}
+
+/// The existing redaction test formats entries; this formats the collection.
+#[test]
+fn admitted_collection_debug_never_echoes_the_path_or_subpath() {
+    let requested = RequestedMount {
+        subpath: Some("customer-secret"),
+        ..mount("/customer-secret")
+    };
+    let admitted = admit_volume_mounts(&[requested], &POLICY).unwrap();
+    let text = format!("{admitted:?}");
+    assert!(!text.contains("secret"), "{text}");
 }
