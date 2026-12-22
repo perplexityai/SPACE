@@ -1,6 +1,7 @@
 """Fails when a required pull-request CI step has no local counterpart and no written CI-only reason."""
 
 import collections
+import itertools
 import os
 import re
 import shlex
@@ -302,6 +303,65 @@ def test_github_env_overrides_job_env_and_yields_to_step_env(tmp_path, monkeypat
     step = {"run": "true", "shell": "bash", "env": {"STEP": "step"}}
     preflight.run_step("s", "j", step, {"WF": "workflow"}, {"JOB": "job"}, ctx, {"WF": "earlier", "JOB": "earlier", "STEP": "earlier"}, [])
     assert (seen["WF"], seen["JOB"], seen["STEP"]) == ("earlier", "earlier", "step")
+
+
+UNKNOWN = "${{ vars.NOPE }}"
+
+
+def guard_and_run(tmp_path, monkeypatch, wenv, jenv, written, senv, drop=()):
+    """(guard problems, the env run_step builds, or the Unsupported it raises) for one step."""
+    step = {"run": "true", "shell": "bash", "env": senv}
+    plan = {"expressions": {"github.sha": "x"}, "runner": {"drop_env": list(drop)}}
+    found = preflight.check_expressions([("s", "j", step, wenv, jenv)], plan)
+    seen = {}
+    monkeypatch.setattr(preflight.subprocess, "run", lambda cmd, cwd, env: seen.update(env) or collections.namedtuple("d", "returncode")(0))
+    ctx = {"values": {"github.sha": "x"}, "drop_env": set(drop), "allow": {"PATH": ""}, "temp": tmp_path, "tree": tmp_path, "runner_env": {}}
+    try:
+        preflight.run_step("s", "j", step, wenv, jenv, ctx, dict(written), [])
+    except preflight.Unsupported as err:
+        return found, err
+    return found, seen
+
+
+@pytest.mark.parametrize("layer", ["workflow", "job"])
+def test_step_env_over_an_unknown_expression_passes_guard_and_run(tmp_path, monkeypatch, layer):
+    wenv, jenv = ({"X": UNKNOWN}, {}) if layer == "workflow" else ({}, {"X": UNKNOWN})
+    found, env = guard_and_run(tmp_path, monkeypatch, wenv, jenv, {}, {"X": "/tools"})
+    assert found == [] and env["X"] == "/tools"
+
+
+@pytest.mark.parametrize("workflow", ["static", "${{ github.sha }}"])
+def test_github_env_value_wins_over_workflow_env_and_stays_literal(tmp_path, monkeypatch, workflow):
+    found, env = guard_and_run(tmp_path, monkeypatch, {"X": workflow}, {}, {"X": "a ${{ written }}"}, {})
+    assert found == [] and env["X"] == "a ${{ written }}"
+
+
+def test_guard_is_stricter_than_the_run_for_a_value_github_env_replaces(tmp_path, monkeypatch):
+    # The guard runs before any step writes GITHUB_ENV, so it still checks the workflow value.
+    found, env = guard_and_run(tmp_path, monkeypatch, {"X": UNKNOWN}, {}, {"X": "written"}, {})
+    assert len(found) == 1 and "vars.NOPE" in found[0]
+    assert env["X"] == "written"
+
+
+@pytest.mark.parametrize("layers", [({"X": UNKNOWN}, {}, {}), ({}, {"X": UNKNOWN}, {}), ({}, {}, {"X": UNKNOWN}),
+                                    ({"X": "a"}, {}, {"X": UNKNOWN}), ({}, {"X": "a"}, {"X": UNKNOWN})])
+def test_unknown_expression_in_the_winning_env_value_fails_closed(tmp_path, monkeypatch, layers):
+    wenv, jenv, senv = layers
+    found, env = guard_and_run(tmp_path, monkeypatch, wenv, jenv, {}, senv)
+    assert len(found) == 1 and "vars.NOPE" in found[0] and isinstance(env, preflight.Unsupported)
+
+
+def test_guard_without_problems_means_run_step_builds_the_env(tmp_path, monkeypatch):
+    # Every combination of known, unknown and absent values in each layer, with and without drop_env.
+    choices = [None, "${{ github.sha }}", UNKNOWN, "lit"]
+    outcomes = set()
+    for w, j, g, st, drop in itertools.product(choices, choices, [None, "lit"], choices, [(), ("X",)]):
+        layers = [{"X": v} if v else {} for v in (w, j, g, st)]
+        found, env = guard_and_run(tmp_path, monkeypatch, *layers, drop=drop)
+        outcomes.add(bool(found))
+        if not found:
+            assert isinstance(env, dict), (w, j, g, st, drop, env)
+    assert outcomes == {False, True}
 
 
 @pytest.mark.parametrize("where", ["job", "workflow"])

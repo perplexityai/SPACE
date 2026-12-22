@@ -141,8 +141,9 @@ def check_expressions(local, plan: dict) -> list:
     values, drop, problems = dict.fromkeys(plan["expressions"], ""), set(plan["runner"]["drop_env"]), []
     for sid, _job, step, wenv, jenv in local:
         try:
-            for key, value in {**wenv, **jenv, **step.get("env", {})}.items():
-                if key not in drop:
+            # Nothing is written to GITHUB_ENV before the run, so this checks at least every value the run expands.
+            for key, (value, literal) in effective_env(wenv, jenv, {}, step.get("env", {}), drop).items():
+                if not literal:
                     expand(value, values, f"{sid} env {key}")
             expand(step["run"], values, sid)
             expand(step.get("working-directory", "."), values, f"{sid} working-directory")
@@ -151,6 +152,19 @@ def check_expressions(local, plan: dict) -> list:
         except Unsupported as err:
             problems.append(str(err))
     return problems
+
+
+def effective_env(wenv: dict, jenv: dict, written: dict, senv: dict, drop) -> dict:
+    """{name: (value, literal)} for a step, as on a runner: workflow and job `env:`, then
+    what earlier steps wrote to GITHUB_ENV, then the step's own `env:`, each overriding
+    the one before. drop_env names are skipped in the workflow layers only. Values
+    written to GITHUB_ENV are literal; the others still need expanding."""
+    env = {}
+    for literal, layer in ((False, wenv), (False, jenv), (True, written), (False, senv)):
+        for key, value in layer.items():
+            if literal or key not in drop:
+                env[key] = (value, literal)
+    return env
 
 
 def expand(text: str, values: dict, where: str) -> str:
@@ -378,15 +392,9 @@ def reached_last_step(local, ran, failed) -> bool:
 
 def run_step(sid, job, step, wenv, jenv, ctx, job_env, job_path) -> int:
     values = ctx["values"]
-    # As on a runner: workflow and job `env:`, then what earlier steps wrote to
-    # GITHUB_ENV, then the step's own `env:`, each overriding the one before.
     env = clean_env(ctx["allow"])
-    for written, layer in ((False, wenv), (False, jenv), (True, job_env), (False, step.get("env", {}))):
-        for key, value in layer.items():
-            if written:
-                env[key] = value
-            elif key not in ctx["drop_env"]:
-                env[key] = expand(value, values, sid)
+    for key, (value, literal) in effective_env(wenv, jenv, job_env, step.get("env", {}), ctx["drop_env"]).items():
+        env[key] = value if literal else expand(value, values, f"{sid} env {key}")
     env["PATH"] = os.pathsep.join(job_path + [env["PATH"]])
     files = {k: ctx["temp"] / f"{k.lower()}.txt" for k in ("GITHUB_ENV", "GITHUB_PATH", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY")}
     for key, path in files.items():
