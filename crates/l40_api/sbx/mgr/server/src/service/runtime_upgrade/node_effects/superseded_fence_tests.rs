@@ -189,14 +189,35 @@ async fn sidecar_decoding_symlink_encrypted_and_retry_provenance() {
         wpv(n, false, Some(a), a.file_name(), 1);
     }
     assert_eq!(env_of(root.path(), &rp, opts.clone()), e1e);
-    let upg = checkpoint_execution_metadata_for_sandbox(&rr, root.path()).unwrap();
+    let mp = pplx_space_volmgr_client::verified_replica_provenance_path("memory");
+    let mp = rdir.join(mp.file_name().unwrap());
+    std::fs::remove_file(&mp).unwrap();
+    std::fs::create_dir(&mp).unwrap();
+    assert!(matches!(
+        checkpoint_execution_metadata_for_sandbox(&rr, root.path()).await,
+        Err(Refusal::Retry(_))
+    ));
+    std::fs::remove_dir(&mp).unwrap();
+    wpv(
+        "memory",
+        false,
+        Some(Art::Memory),
+        Art::Memory.file_name(),
+        1,
+    );
+    let upg = checkpoint_execution_metadata_for_sandbox(&rr, root.path())
+        .await
+        .unwrap();
     assert_eq!(env(upg), e1e);
     let rw = |s: &[&str], o| rraw(root.path(), s, &o, true);
     assert_eq!(env(rw(&rp, wo(&rr)).unwrap()), e1e);
     let mut wpin = rr.clone();
     wpin.current_local_artifact_id = Some(LocalArtifactId::new());
     rw(&rp, wo(&wpin)).unwrap_err();
-    checkpoint_execution_metadata_for_sandbox(&wpin, root.path()).unwrap_err();
+    assert!(matches!(
+        checkpoint_execution_metadata_for_sandbox(&wpin, root.path()).await,
+        Err(Refusal::Final(_))
+    ));
     crate::snapshot_restore::replace_restored_sidecar(&rdir, &rm).unwrap();
     wpv(sj, false, Some(Art::Metadata), mj, len + 40);
     rs(root.path(), &rp, opts.clone()).unwrap_err();

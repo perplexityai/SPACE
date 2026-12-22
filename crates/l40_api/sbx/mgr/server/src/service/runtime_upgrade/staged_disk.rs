@@ -132,7 +132,7 @@ impl crate::service::SandboxManagerService {
         let metadata_json = if present(&sandbox_dir.join("metadata.json"))? {
             String::new()
         } else {
-            staged_disk_metadata_json(sandbox, self.cache_root())?
+            staged_disk_metadata_json(sandbox, self.cache_root()).await?
         };
         if metadata_json.is_empty() && !sandbox.volume_encryption {
             return Ok(());
@@ -248,12 +248,12 @@ impl crate::service::SandboxManagerService {
 /// retry, but one that reads and doesn't parse or validate answers every
 /// retry the same way, so it's final for the attempt, as the inspection's is
 /// ([`super::node_effects::artifact_read_refusal`]).
-fn staged_disk_metadata_json(
+async fn staged_disk_metadata_json(
     sandbox: &SandboxRow,
     cache_root: &Path,
 ) -> Result<String, super::Refusal> {
     let producer =
-        super::node_effects::checkpoint_execution_metadata_for_sandbox(sandbox, cache_root)?;
+        super::node_effects::checkpoint_execution_metadata_for_sandbox(sandbox, cache_root).await?;
     let (cpu_budget, guest_memory) = (producer.cpu_budget(), producer.guest_memory());
     Ok(
         crate::service::tail_support::sandbox_artifact_metadata_json(

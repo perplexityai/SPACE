@@ -255,7 +255,8 @@ impl RuntimeUpgradeEffects for NodeRuntimeUpgradeEffects {
         sandbox: &SandboxRow,
     ) -> Result<ExecutionMetadata, Refusal> {
         Ok(
-            checkpoint_execution_metadata_for_sandbox(sandbox, self.service.cache_root())?
+            checkpoint_execution_metadata_for_sandbox(sandbox, self.service.cache_root())
+                .await?
                 .into_execution(),
         )
     }
@@ -356,7 +357,11 @@ impl RuntimeUpgradeEffects for NodeRuntimeUpgradeEffects {
             )))
         })?;
         let checkpoint_execution = if sandbox.state.is_unowned(SandboxState::Suspended) {
-            Some(checkpoint_execution_metadata_for_sandbox(sandbox, cache_root)?.into_execution())
+            Some(
+                checkpoint_execution_metadata_for_sandbox(sandbox, cache_root)
+                    .await?
+                    .into_execution(),
+            )
         } else {
             None
         };
@@ -959,11 +964,18 @@ fn read_snapshot_json_at(dir_fd: &std::fs::File) -> Result<SnapshotJson, Sidecar
     }
 }
 
-fn regular_file_len_at(dir_fd: &std::fs::File, name: &str) -> Option<u64> {
-    use nix::{fcntl::AtFlags, sys::stat::*};
-    let st = fstatat(dir_fd, name, AtFlags::AT_SYMLINK_NOFOLLOW).ok()?;
-    ((SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT) == SFlag::S_IFREG)
-        .then(|| u64::try_from(st.st_size).ok())?
+fn regular_file_len_at(dir_fd: &std::fs::File, name: &str) -> Result<Option<u64>, SidecarErr> {
+    use nix::{errno::Errno::ENOENT, fcntl::AtFlags, sys::stat::*};
+    let st = match fstatat(dir_fd, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(ENOENT) => return Ok(None),
+        Err(e) => return Err(SidecarErr::Io(format!("stat {name}: {e}"))),
+    };
+    Ok(
+        ((SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT) == SFlag::S_IFREG)
+            .then(|| u64::try_from(st.st_size).ok())
+            .flatten(),
+    )
 }
 
 fn verified_replica_source_at(
@@ -972,21 +984,38 @@ fn verified_replica_source_at(
     art: pplx_space_artifact_model::SnapshotArtifact,
     sid: SandboxId,
     want_sz: Option<u64>,
-) -> Option<(pplx_space_artifact_model::ExactStorageUri, u64)> {
+) -> Result<Option<(pplx_space_artifact_model::ExactStorageUri, u64)>, SidecarErr> {
     use pplx_space_volmgr_client as vc;
     let pname = vc::verified_replica_provenance_path(name);
-    let b = read_optional_sidecar_at(fd, pname.file_name()?.to_str()?).ok()??;
-    let p: vc::VerifiedReplicaProvenance = serde_json::from_slice(&b).ok()?;
+    let Some(fname) = pname.file_name().and_then(|n| n.to_str()) else {
+        return Ok(None);
+    };
+    let Some(b) = (match read_optional_sidecar_at(fd, fname) {
+        Ok(b) => b,
+        Err(SidecarErr::Io(msg)) => return Err(SidecarErr::Io(msg)),
+        Err(SidecarErr::Invalid(_)) => return Ok(None),
+    }) else {
+        return Ok(None);
+    };
+    let Ok(p) = serde_json::from_slice::<vc::VerifiedReplicaProvenance>(&b) else {
+        return Ok(None);
+    };
     let ok = p.version == vc::VERIFIED_REPLICA_PROVENANCE_VERSION
         && !p.raw
         && p.snapshot_artifact.is_none_or(|a| a == art)
         && want_sz.is_none_or(|l| p.local_size == l)
         && p.subject_id.parse().ok() == Some(pplx_space_subject_model::SubjectId::Sandbox(sid));
-    let u = ok.then(|| pplx_space_artifact_model::ExactStorageUri::parse(&p.s3_uri).ok())??;
-    Some((
-        crate::snapshot_restore::restore_source_from_artifact_location(&u, art).ok()?,
-        p.local_size,
-    ))
+    let Some(u) = ok
+        .then(|| pplx_space_artifact_model::ExactStorageUri::parse(&p.s3_uri).ok())
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    Ok(
+        crate::snapshot_restore::restore_source_from_artifact_location(&u, art)
+            .ok()
+            .map(|s| (s, p.local_size)),
+    )
 }
 
 fn has_verified_remote_retry_provenance(
@@ -994,20 +1023,21 @@ fn has_verified_remote_retry_provenance(
     opts: &CheckpointSidecarOptions,
     m: &SnapshotMeta,
     slen: u64,
-) -> bool {
+) -> Result<bool, SidecarErr> {
     use pplx_space_artifact_model::SnapshotArtifact as A;
     let Some((id, Some(pin), Some(ArtifactOrigin::Suspend))) = opts.retry_pin.as_ref() else {
-        return false;
+        return Ok(false);
     };
     let Ok(sid) = id.parse::<SandboxId>() else {
-        return false;
+        return Ok(false);
     };
     let ok_id = m.sandbox_id == *id && m.local_artifact_id.is_none_or(|a| a == *pin);
-    let Some((base, plen)) = ok_id
-        .then(|| verified_replica_source_at(fd, "snapshot.json", A::Metadata, sid, None))
-        .flatten()
-    else {
-        return false;
+    let Some((base, plen)) = (if ok_id {
+        verified_replica_source_at(fd, "snapshot.json", A::Metadata, sid, None)?
+    } else {
+        None
+    }) else {
+        return Ok(false);
     };
     let send_rewritten = || {
         let pj = |v: &SnapshotMeta| serde_json::to_vec_pretty(v).ok().map(|b| b.len() as u64);
@@ -1023,7 +1053,9 @@ fn has_verified_remote_retry_provenance(
         orig.rootfs_send_source_id = Some(uuid::Uuid::nil());
         pj(&orig) == Some(plen) || cj(&orig) == Some(plen)
     };
-    let meta_ok = plen == slen || send_rewritten();
+    if plen != slen && !send_rewritten() {
+        return Ok(false);
+    }
     let sibs = if m.encrypted {
         [
             ("snapshot.luks", A::EncryptedSnapshotVolume),
@@ -1032,22 +1064,46 @@ fn has_verified_remote_retry_provenance(
     } else {
         [("vmstate", A::VmState), ("memory", A::Memory)]
     };
-    meta_ok
-        && sibs.into_iter().all(|(n, a)| {
-            regular_file_len_at(fd, n)
-                .and_then(|l| verified_replica_source_at(fd, n, a, sid, Some(l)))
-                .is_some_and(|(s, _)| s == base)
-        })
+    for (n, a) in sibs {
+        let Some(l) = regular_file_len_at(fd, n)? else {
+            return Ok(false);
+        };
+        let Some((s, _)) = verified_replica_source_at(fd, n, a, sid, Some(l))? else {
+            return Ok(false);
+        };
+        if s != base {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
-pub(super) fn checkpoint_execution_metadata_for_sandbox(
+pub(super) async fn checkpoint_execution_metadata_for_sandbox(
     sbx: &SandboxRow,
     cache_root: &Path,
 ) -> Result<SnapshotExecutionMetadata, Refusal> {
     let mut o = CheckpointSidecarOptions::for_suspend_sandbox(sbx, false);
     (o.allow_instance_only_encrypted, o.allow_absent_dir) = (false, true);
-    read_checkpoint_execution_and_memory_with_options(cache_root, &[&sbx.id, "snapshot"], &o, false)
-        .map_err(SidecarErr::refusal)
+    let (root, sid) = (cache_root.to_path_buf(), sbx.id.clone());
+    tokio::task::spawn_blocking(move || {
+        read_checkpoint_execution_and_memory_with_options(&root, &[&sid, "snapshot"], &o, false)
+            .map_err(SidecarErr::refusal)
+    })
+    .await
+    .map_err(|e| Refusal::Retry(Status::internal(format!("read checkpoint sidecar: {e}"))))?
+}
+
+#[cfg(test)]
+pub(in crate::service) fn read_checkpoint_execution_metadata_in_dir(
+    dir: &Path,
+) -> Result<SnapshotExecutionMetadata, String> {
+    read_checkpoint_execution_and_memory_with_options(
+        dir,
+        &[],
+        &CheckpointSidecarOptions::default(),
+        false,
+    )
+    .map_err(SidecarErr::msg)
 }
 
 fn initial_fc_snapshot() -> Result<SnapshotExecutionMetadata, SidecarErr> {
@@ -1077,13 +1133,18 @@ fn read_checkpoint_execution_and_memory_with_options(
         let ifd = open_pinned_sidecar_dir(root, &[sid, "instance"], None)?
             .ok_or_else(|| E::Io("no instance".into()))?;
         for n in ["cow.luks", "snapshot.luks"] {
-            regular_file_len_at(&ifd, n).ok_or_else(|| E::Io(format!("{n} not regular")))?;
+            regular_file_len_at(&ifd, n)?.ok_or_else(|| E::Io(format!("{n} not regular")))?;
         }
         return initial_fc_snapshot();
     };
     let snap = read_snapshot_json_at(&dir_fd)?;
     let remote = opts.remote_staged
-        || matches!(&snap, SnapshotJson::Memory(b) if has_verified_remote_retry_provenance(&dir_fd, opts, &b.0, b.1));
+        || match &snap {
+            SnapshotJson::Memory(b) => {
+                has_verified_remote_retry_provenance(&dir_fd, opts, &b.0, b.1)?
+            }
+            _ => false,
+        };
     let rt = if remote {
         None
     } else {
