@@ -43,6 +43,17 @@ pub(crate) enum Transition {
     PauseFailed,
 }
 
+impl Fact {
+    /// Fails once the sender has stopped waiting. Check before applying what
+    /// the kernel said, since reading it can take that long.
+    fn still_awaited(&self) -> Result<(), OutOfDate> {
+        if self.at.elapsed() > MAX_AGE {
+            return Err(OutOfDate);
+        }
+        Ok(())
+    }
+}
+
 /// The sender must treat the fact as lost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the usage report arrived too late or out of order")]
@@ -90,9 +101,7 @@ impl UsageMeters {
         execution: SandboxActivationAttemptId,
         fact: Fact,
     ) -> Result<(), OutOfDate> {
-        if fact.at.elapsed() > MAX_AGE {
-            return Err(OutOfDate);
-        }
+        fact.still_awaited()?;
         if let Transition::VerifiedRunning { memory } = fact.transition {
             return self.verified_running(sandbox, execution, fact, memory);
         }
@@ -106,6 +115,7 @@ impl UsageMeters {
             return Ok(());
         }
         let reading = self.read(sandbox);
+        fact.still_awaited()?;
         match fact.transition {
             // A second request means the first one's outcome was never reported.
             Transition::HaltRequested if metered.meter.phase() == Phase::Held => {
@@ -139,6 +149,7 @@ impl UsageMeters {
             }
             if metered.execution == execution && metered.continuity == fact.continuity {
                 let reading = self.read(sandbox);
+                fact.still_awaited()?;
                 match reading.populated {
                     Some(true) if metered.continue_running(fact.at, &reading) => return Ok(()),
                     Some(true) => {}
@@ -154,6 +165,7 @@ impl UsageMeters {
             return Ok(());
         }
         let applied = applied_resources(&self.vm_cgroup(sandbox), memory);
+        fact.still_awaited()?;
         let meter = Meter::start(
             Uuid::now_v7(),
             fact.at,

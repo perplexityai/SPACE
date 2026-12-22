@@ -1,3 +1,5 @@
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::time::Duration;
 
 use super::super::meter::Counters;
@@ -347,4 +349,55 @@ fn a_replaced_execution_never_adds_to_the_old_counters() {
         .unwrap();
     node.report(120, VERIFIED);
     assert_eq!(node.running_seconds(), 60);
+}
+
+/// Applies a report whose `cpu.stat` read ends only after it expired. `None`
+/// when it was refused before that read.
+fn expire_during_read(node: &Node, late: Fact) -> Option<Result<(), OutOfDate>> {
+    let stat = node.cgroup().join("cpu.stat");
+    std::fs::remove_file(&stat).unwrap();
+    nix::unistd::mkfifo(&stat, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    std::thread::scope(|scope| {
+        let record = scope.spawn(|| node.meters.record(node.sandbox, node.execution, late));
+        // Without O_NONBLOCK this would wait forever for a read that never comes.
+        let mut pipe = loop {
+            let opened = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&stat);
+            match opened {
+                Ok(pipe) => break pipe,
+                Err(_) if record.is_finished() => return None,
+                Err(error) => assert_eq!(error.raw_os_error(), Some(libc::ENXIO)),
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        while late.at.elapsed() <= MAX_AGE {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pipe.write_all(b"usage_usec 9000\n").unwrap();
+        drop(pipe);
+        Some(record.join().unwrap())
+    })
+}
+
+#[test]
+fn a_report_that_expires_during_the_kernel_read_changes_nothing() {
+    for metered in [false, true] {
+        // A stalled machine can expire the report before the read; try again.
+        let (node, before, result) = (0..3)
+            .find_map(|_| {
+                let node = Node::new();
+                if metered {
+                    node.report(0, VERIFIED);
+                }
+                let before = node.counters();
+                let mut late = node.fact(0, VERIFIED);
+                late.at += Duration::from_millis(100);
+                expire_during_read(&node, late).map(|result| (node, before, result))
+            })
+            .expect("the report never reached the cpu.stat read");
+        assert_eq!(result, Err(OutOfDate));
+        assert_eq!(node.counters(), before);
+    }
 }
