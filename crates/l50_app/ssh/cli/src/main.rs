@@ -1,3 +1,5 @@
+mod proxy;
+
 use pplx_space_sbx_mgr_client::proto::{GetEnvRequest, StateRequest};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,8 +26,8 @@ struct Cli {
     #[arg(short = 'v', long = "version", action = clap::ArgAction::Version)]
     _version: (),
 
-    /// Sandbox ID, long UUID prefix, or short random label
-    id: SandboxSelector,
+    /// Sandbox ID (`sbx_...` in --proxy mode, or UUID prefix / short random label)
+    id: String,
 
     /// SSH user (Linux: user; Windows: Administrator; otherwise SSH configuration)
     #[arg(long)]
@@ -35,6 +37,15 @@ struct Cli {
     #[arg(short = 'i', long)]
     identity_file: Option<PathBuf>,
 
+    /// Run as an OpenSSH ProxyCommand over the SPACE Public API WebSocket SSH relay
+    /// (reads SPACE_API_KEY from the environment; never accepts secrets on argv)
+    #[arg(long)]
+    proxy: bool,
+
+    /// SPACE Public API base URL for --proxy mode (or set SPACE_API_URL)
+    #[arg(long)]
+    api_url: Option<String>,
+
     /// Command to run (default: interactive shell)
     #[arg(trailing_var_arg = true)]
     command: Vec<String>,
@@ -42,13 +53,47 @@ struct Cli {
 
 #[tokio::main]
 async fn main() {
-    pplx_space_common_cli::init_logging("space-ssh");
     let cli = Cli::parse();
+
+    if cli.proxy {
+        // Install the workspace rustls crypto provider so `wss://` works even
+        // in standalone `space-ssh` builds, and intentionally skip `init_logging`
+        // so `RUST_LOG=tungstenite=trace` can never emit the `Authorization`
+        // header to stderr during the WebSocket handshake.
+        pplx_space_rustls_provider::install_default_rustls_crypto_provider();
+        let api_url = cli.api_url.or_else(|| {
+            std::env::var("SPACE_API_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
+        let Some(api_url) = api_url.as_deref() else {
+            eprintln!("ERROR: --api-url or SPACE_API_URL is required in --proxy mode");
+            exit(1);
+        };
+        if let Err(err) = proxy::run_proxy(api_url, cli.id.trim()).await {
+            eprintln!("ERROR: {err}");
+            exit(1);
+        }
+        // Exit explicitly so a pending blocking `tokio::io::stdin()` read on
+        // the runtime's blocking pool cannot keep the process alive after the
+        // relay closes.
+        exit(0);
+    }
+
+    pplx_space_common_cli::init_logging("space-ssh");
 
     let mut client = pplx_space_common_cli::unwrap_or_exit(
         pplx_space_sbx_mgr_client::connect().await,
         "cannot connect to sbx-manager (is space-sbx-manager running?)",
     );
+
+    let selector: SandboxSelector = match cli.id.parse() {
+        Ok(sel) => sel,
+        Err(err) => {
+            eprintln!("ERROR: invalid sandbox selector '{}': {err}", cli.id);
+            exit(1);
+        }
+    };
 
     let sandboxes = pplx_space_sbx_mgr_client::list_all_sandboxes(&mut client)
         .await
@@ -58,7 +103,7 @@ async fn main() {
         pplx_space_common_cli::exit_message("No sandboxes found.");
     }
 
-    let listed = match cli.id.find(sandboxes.iter(), |sandbox| {
+    let listed = match selector.find(sandboxes.iter(), |sandbox| {
         sandbox
             .sandbox_id
             .parse::<SandboxId>()
