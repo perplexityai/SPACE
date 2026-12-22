@@ -776,10 +776,10 @@ impl SandboxManagerService {
                         outcome,
                         super::runtime_upgrade::RuntimeUpgradeOutcome::AlreadyOnTarget
                     ) {
-                        let current = self.lookup_sandbox(&sandbox.id)?;
-                        if current.state.is_unowned(SandboxState::Suspended) {
-                            verified_target_checkpoint = current
-                                .current_local_artifact_id
+                        if sandbox.state.is_unowned(SandboxState::Suspended) {
+                            verified_target_checkpoint = upgrade
+                                .checkpoint_local_artifact_id()
+                                .or(sandbox.current_local_artifact_id)
                                 .map(|pin| (upgrade.target(), pin));
                         }
                         // Nothing was fenced or booted; the next pass starts or
@@ -792,7 +792,9 @@ impl SandboxManagerService {
                     }
                 }
                 SandboxState::Suspended => {
-                    self.start_sandbox_with_upgrade_authority(
+                    // Keep the large start/restore future boxed off Wake's stack
+                    // frame, matching `start_sandbox_with_authority`.
+                    Box::pin(self.start_sandbox_with_upgrade_authority(
                         start.start_request(
                             &sandbox.id,
                             true,
@@ -808,7 +810,7 @@ impl SandboxManagerService {
                             verified_target_checkpoint: verified_target_checkpoint.take(),
                             ..Default::default()
                         },
-                    )
+                    ))
                     .await?;
                 }
                 SandboxState::Created | SandboxState::Stopped => {

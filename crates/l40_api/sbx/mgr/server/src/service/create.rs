@@ -834,7 +834,7 @@ impl SandboxManagerService {
                 )));
             }
             super::runtime_upgrade::residual_saved_binding_admits_target_checkpoint(
-                sandbox, target,
+                sandbox, target, &prod,
             )
             .map_err(super::runtime_upgrade::Refusal::into_status)?;
         } else if (sandbox.execution_metadata.is_some() || sandbox.execution_metadata_undecodable)

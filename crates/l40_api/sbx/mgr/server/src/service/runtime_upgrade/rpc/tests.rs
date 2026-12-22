@@ -1035,7 +1035,14 @@ async fn a_checkpoint_on_the_target_counts_only_if_it_is_the_pinned_one() {
             );
             sidecar
         };
-        f.write_sidecar(target_sidecar(LocalArtifactId::new()));
+        // Deliberately write a wrong-artifact sidecar carrying the old producer
+        // alongside target `runtime.json`: pin mismatch must stay retryable and
+        // record no final refusal before the pinned checkpoint is restored.
+        f.write_sidecar(checkpoint_sidecar(
+            &f,
+            encrypted,
+            Some(LocalArtifactId::new()),
+        ));
         let operation_id = operation();
         let request = || {
             let mut request = pod_upgrade(
@@ -1044,6 +1051,7 @@ async fn a_checkpoint_on_the_target_counts_only_if_it_is_the_pinned_one() {
                 operation_id,
                 WakeTargetState::Stopped,
             );
+            request.attempt_id = Some("wrong-pin-retry-attempt".to_string());
             request.checkpoint_local_artifact_id = Some(pinned.to_string());
             request
         };

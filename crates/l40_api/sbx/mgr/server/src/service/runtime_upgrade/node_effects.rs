@@ -643,7 +643,10 @@ impl CheckpointSidecarOptions {
     }
 }
 
-fn execution_components_compatible(l: &ExecutionMetadata, r: &ExecutionMetadata) -> bool {
+pub(super) fn execution_components_compatible(
+    l: &ExecutionMetadata,
+    r: &ExecutionMetadata,
+) -> bool {
     let (le, re) = (l.components().is_empty(), r.components().is_empty());
     if le && re {
         return true;
@@ -807,11 +810,12 @@ fn local_restore_compatibility(prod: &ExecutionMetadata, cons: &ExecutionMetadat
 enum SidecarErr {
     Io(String),
     Invalid(String),
+    WrongPin(String),
 }
 impl SidecarErr {
     fn refusal(self) -> Refusal {
         match self {
-            Self::Io(m) => Refusal::Retry(Status::failed_precondition(m)),
+            Self::Io(m) | Self::WrongPin(m) => Refusal::Retry(Status::failed_precondition(m)),
             Self::Invalid(m) => Refusal::Final(Status::failed_precondition(m)),
         }
     }
@@ -1019,7 +1023,7 @@ fn verified_replica_source_at(
     let Some(b) = (match read_optional_sidecar_at(fd, fname) {
         Ok(b) => b,
         Err(SidecarErr::Io(msg)) => return Err(SidecarErr::Io(msg)),
-        Err(SidecarErr::Invalid(_)) => return Ok(None),
+        Err(SidecarErr::Invalid(_) | SidecarErr::WrongPin(_)) => return Ok(None),
     }) else {
         return Ok(None);
     };
@@ -1166,10 +1170,21 @@ fn read_checkpoint_execution_and_memory_with_options(
                     && b.0.artifact_origin == Some(ArtifactOrigin::Suspend)
         );
         if !matched {
-            return Err(E::Invalid(format!(
+            return Err(E::WrongPin(format!(
                 "checkpoint snapshot.json does not match required suspend artifact pin {pin}"
             )));
         }
+    } else if opts.allow_absent_dir
+        && let Some((ref expected_sid, Some(expected_pin), _)) = opts.retry_pin
+        && let SnapshotJson::Memory(b) = &snap
+        && (b.0.sandbox_id != *expected_sid
+            || b.0
+                .local_artifact_id
+                .is_some_and(|found| found != expected_pin))
+    {
+        return Err(E::WrongPin(format!(
+            "checkpoint snapshot.json does not match the checkpoint it pins ({expected_pin})"
+        )));
     }
     let remote = opts.remote_staged
         || match &snap {
@@ -1463,7 +1478,7 @@ pub(in crate::service) async fn read_checkpoint_snapshot_execution(
         SidecarErr::Io(msg) => {
             Status::unavailable(format!("unreadable checkpoint for {id}: {msg}"))
         }
-        SidecarErr::Invalid(msg) => {
+        SidecarErr::Invalid(msg) | SidecarErr::WrongPin(msg) => {
             Status::failed_precondition(format!("unreadable checkpoint for {id}: {msg}"))
         }
     })

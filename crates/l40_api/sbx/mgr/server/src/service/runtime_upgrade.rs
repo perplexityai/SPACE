@@ -437,26 +437,32 @@ pub(super) enum Settled {
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
 const SETTLE_POLL: Duration = Duration::from_millis(250);
 
-/// Refuse a move that isn't a certified cold-boot upgrade edge from the
-/// compiled environment `source` ran under.
-/// The edge is a property of the node's compiled catalog, so its absence is
-/// final. A catalog that can't be loaded is this binary's fault, not the
-/// request's: the failure is cached until sbx-manager restarts, which may load
-/// it, so it's left retryable.
 pub(in crate::service) fn residual_saved_binding_admits_target_checkpoint(
     sandbox: &SandboxRow,
     target: EnvironmentReference,
+    producer: &ExecutionMetadata,
 ) -> Result<(), Refusal> {
     node_effects::require_decodable_execution(sandbox)
         .map_err(|status| Refusal::final_on(sandbox, status))?;
     let Some(saved) = sandbox.execution_metadata.as_ref() else {
         return Ok(());
     };
-    if saved.environment() == Some(target) {
-        return Ok(());
-    }
     let normalized = node_effects::normalize_unbound_legacy_execution(saved);
     let source = normalized.as_ref().unwrap_or(saved);
+    let component_mismatch = || {
+        Refusal::final_on(
+            sandbox,
+            Status::failed_precondition(format!(
+                "already-on-target checkpoint for {target} has incompatible execution components for sandbox {}",
+                sandbox.id
+            )),
+        )
+    };
+    if saved.environment() == Some(target) {
+        return node_effects::execution_components_compatible(producer, source)
+            .then_some(())
+            .ok_or_else(component_mismatch);
+    }
     let catalog =
         pplx_space_node_runtime_core::catalog::CompiledEnvironment::cached_for_architecture(
             source.guest().architecture,
@@ -477,7 +483,9 @@ pub(in crate::service) fn residual_saved_binding_admits_target_checkpoint(
         ));
     };
     if from.definition().reference() == target {
-        return Ok(());
+        return node_effects::execution_components_compatible(producer, source)
+            .then_some(())
+            .ok_or_else(component_mismatch);
     }
     let Some(to) = catalog
         .iter()
@@ -501,9 +509,23 @@ pub(in crate::service) fn residual_saved_binding_admits_target_checkpoint(
             )),
         ));
     }
-    Ok(())
+    let expected_components = if source.components().is_empty() && from.is_initial() {
+        to.definition().execution_requirements().ok()
+    } else {
+        None
+    };
+    let expected = expected_components.as_ref().unwrap_or(source);
+    node_effects::execution_components_compatible(producer, expected)
+        .then_some(())
+        .ok_or_else(component_mismatch)
 }
 
+/// Refuse a move that isn't a certified cold-boot upgrade edge from the
+/// compiled environment `source` ran under.
+/// The edge is a property of the node's compiled catalog, so its absence is
+/// final. A catalog that can't be loaded is this binary's fault, not the
+/// request's: the failure is cached until sbx-manager restarts, which may load
+/// it, so it's left retryable.
 fn require_certified_upgrade_edge(
     source: &ExecutionMetadata,
     target: EnvironmentReference,
@@ -1077,8 +1099,12 @@ impl<E: RuntimeUpgradeEffects> RuntimeUpgrader<E> {
                 .await
                 .map_err(|refusal| Self::final_unless_changed(&sandbox, refusal))?;
             if checkpoint.environment() == Some(request.target) {
-                residual_saved_binding_admits_target_checkpoint(&sandbox, request.target)?;
                 self.effects.require_pinned_checkpoint(&sandbox).await?;
+                residual_saved_binding_admits_target_checkpoint(
+                    &sandbox,
+                    request.target,
+                    &checkpoint,
+                )?;
                 return self
                     .already_on_target(request, &sandbox)
                     .map(|()| Fence::AlreadyOnTarget);
@@ -1119,14 +1145,13 @@ impl<E: RuntimeUpgradeEffects> RuntimeUpgrader<E> {
             Err(refusal) => return Err(Self::final_unless_changed(&sandbox, refusal)),
         };
         if sandbox.state.is_unowned(SandboxState::Suspended)
-            && disk
+            && let Some(checkpoint) = disk
                 .checkpoint_execution
                 .as_ref()
-                .and_then(ExecutionMetadata::environment)
-                == Some(request.target)
+                .filter(|exec| exec.environment() == Some(request.target))
         {
-            residual_saved_binding_admits_target_checkpoint(&sandbox, request.target)?;
             self.effects.require_pinned_checkpoint(&sandbox).await?;
+            residual_saved_binding_admits_target_checkpoint(&sandbox, request.target, checkpoint)?;
             return self
                 .already_on_target(request, &sandbox)
                 .map(|()| Fence::AlreadyOnTarget);

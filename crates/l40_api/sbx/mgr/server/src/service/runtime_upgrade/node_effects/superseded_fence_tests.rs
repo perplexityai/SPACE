@@ -169,7 +169,7 @@ async fn sidecar_decoding_symlink_provenance_and_required_pin() {
     opts.required_pin = Some((rr.id.clone(), LocalArtifactId::new()));
     assert!(matches!(
         rs(root.path(), &rp, opts),
-        Err(SidecarErr::Invalid(_))
+        Err(SidecarErr::WrongPin(_))
     ));
     let upg = checkpoint_execution_metadata_for_sandbox(&rr, root.path())
         .await
@@ -396,6 +396,41 @@ async fn already_on_target_restore_fence_directional_and_pin_contracts() {
         "{err_verified}"
     );
 
+    // Same environment reference with a differing pinned kernel digest must still be refused.
+    let mut custom_e1_components = e1.components().to_vec();
+    custom_e1_components[0].digest = Some(format!("sha256:{}", "c".repeat(64)).parse().unwrap());
+    let custom_e1 = ExecutionMetadata::new(
+        e1.runtime().clone(),
+        e1.guest(),
+        e1.state_format().cloned(),
+        custom_e1_components,
+    )
+    .unwrap()
+    .with_environment(e1_ref);
+    let mut row_custom_e1 = row.clone();
+    row_custom_e1.execution_metadata = Some(custom_e1.clone());
+    let custom_md = crate::service::tail_support::sandbox_artifact_metadata_json(
+        &row_custom_e1,
+        custom_e1,
+        None,
+        None,
+    )
+    .unwrap();
+    w(&root, "metadata.json", custom_md.as_bytes());
+    assert!(matches!(
+        super::super::residual_saved_binding_admits_target_checkpoint(&row_custom_e1, e1_ref, &e1),
+        Err(Refusal::FinalOn(..))
+    ));
+    let err_kernel_mismatch = launch(&svc, &row_custom_e1, Some((e1_ref, pin))).await;
+    assert_eq!(err_kernel_mismatch.code(), FP, "{err_kernel_mismatch}");
+    assert!(
+        err_kernel_mismatch
+            .message()
+            .contains("incompatible execution components"),
+        "{err_kernel_mismatch}"
+    );
+    w(&root, "metadata.json", md.as_bytes());
+
     // Reverse downgrade (`saved = E1`, pinned `E0` checkpoint, `target = E0`) must be refused.
     wj(&snap, "runtime.json", &sem(&e0));
     meta.execution = Some(sem(&e0));
@@ -403,7 +438,7 @@ async fn already_on_target_restore_fence_directional_and_pin_contracts() {
     let mut row_e1 = row.clone();
     row_e1.execution_metadata = Some(e1.clone());
     assert!(matches!(
-        super::super::residual_saved_binding_admits_target_checkpoint(&row_e1, e0_ref),
+        super::super::residual_saved_binding_admits_target_checkpoint(&row_e1, e0_ref, &e0),
         Err(Refusal::FinalOn(..))
     ));
     let err_downgrade = launch(&svc, &row_e1, Some((e0_ref, pin))).await;
