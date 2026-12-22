@@ -29,9 +29,27 @@ impl DiskSegmentMapping {
     const ZEROED_MASK: u64 = 1;
     const TAG_MASK: u64 = 0xFF; // 8 bits
 
-    /// Known quirk, kept from upstream: a value too large for its field (offset 50
-    /// bits, length 14, physical offset 55) is cut to its low bits without an error.
-    pub fn from_memory(m: &SegmentMapping) -> Self {
+    /// Not in the ported source, which cuts a value too large for its field to its
+    /// low bits: refuses, with [`IndexError::RecordFieldOverflow`], an offset that
+    /// needs more than 50 bits, a length that needs more than 14 or a physical offset
+    /// that needs more than 55. `NO_PHYSICAL_OFFSET` fits its field. It also refuses
+    /// a data mapping that [`Self::to_memory`] refuses, with the same error, so every
+    /// record it returns decodes to the mapping it was given. A mapping that it takes
+    /// gives the record that the source gives.
+    pub fn from_memory(m: &SegmentMapping) -> Result<Self, IndexError> {
+        if m.offset() > Self::OFFSET_MASK
+            || u64::from(m.length()) > Self::LENGTH_MASK
+            || m.moffset > Self::MOFFSET_MASK
+        {
+            return Err(IndexError::RecordFieldOverflow {
+                offset: m.offset(),
+                length: m.length(),
+                moffset: m.moffset,
+            });
+        }
+        if !m.zeroed {
+            m.check_backing()?;
+        }
         let offset = m.offset() & Self::OFFSET_MASK;
         let length = (m.length() as u64) & Self::LENGTH_MASK;
 
@@ -45,10 +63,10 @@ impl DiskSegmentMapping {
         // High: moffset(0..55) | zeroed(55..56) | tag(56..64)
         let high = moffset | (zeroed << 55) | (tag << 56);
 
-        Self {
+        Ok(Self {
             data_low: U64::new(low),
             data_high: U64::new(high),
-        }
+        })
     }
 
     /// The fields as stored, without a check.

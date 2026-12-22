@@ -1,9 +1,9 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/format.rs L258-293 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
-//! Upstream tests of format.rs, carried with one edit: `to_memory` returns a `Result` here, so the
-//! roundtrip test compares with `Ok(mapping)`. The other bodies are byte-identical (indentation moved
-//! out of the inline module).
+//! Upstream tests of format.rs, carried with two edits: `to_memory` returns a `Result` here, so the
+//! roundtrip test compares with `Ok(mapping)`, and `from_memory` returns one too, so its call ends
+//! in `.unwrap()`. The other bodies are byte-identical (indentation moved out of the inline module).
 
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::SegmentMapping;
@@ -17,7 +17,7 @@ fn test_mapping_physical_offset_roundtrip() {
         SegmentMapping::new(2048, 8, NO_PHYSICAL_OFFSET, true, 7),
         SegmentMapping::new(0, 1, NO_PHYSICAL_OFFSET - 1, false, 0),
     ] {
-        let disk = DiskSegmentMapping::from_memory(&mapping);
+        let disk = DiskSegmentMapping::from_memory(&mapping).unwrap();
         assert_eq!(disk.to_memory(), Ok(mapping));
     }
 }

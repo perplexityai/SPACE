@@ -1,6 +1,6 @@
 //! Tests of the format records beyond the carried upstream ones: the magic
-//! check, the flag setters, the UUID text, the `Debug` output, the kept quirk
-//! of `DiskSegmentMapping::from_memory` and the check in `to_memory`.
+//! check, the flag setters, the UUID text, the `Debug` output, the check of
+//! `DiskSegmentMapping::from_memory` and the check in `to_memory`.
 
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{IndexError, Segment, SegmentMapping};
@@ -84,25 +84,89 @@ fn header_debug_shows_the_fields() {
 /// The `Debug` text of an on-disk record shows the decoded fields.
 #[test]
 fn disk_record_debug_shows_the_fields() {
-    let d = DiskSegmentMapping::from_memory(&SegmentMapping::new(3, 2, 9, true, 5));
+    let d = DiskSegmentMapping::from_memory(&SegmentMapping::new(3, 2, 9, true, 5)).unwrap();
     assert_eq!(
         format!("{d:?}"),
         "DiskMapping { offset: 3, len: 2, moffset: 9, zeroed: true, tag: 5 }"
     );
 }
 
-/// Known quirk: `from_memory` cuts a value too large for its field to the low
-/// bits (offset 50, length 14, physical offset 55) and leaves the others intact.
+/// Each field at its limit, zeroed and not: `from_memory` takes the mapping and the
+/// record decodes to it. The largest physical offset of a data mapping is the one
+/// whose range ends at the marker; a zeroed mapping can hold the marker itself, and
+/// then every bit of the record but those of the tag is set.
 #[test]
-fn from_memory_cuts_out_of_range_values_to_their_fields() {
-    let m = SegmentMapping::new((1 << 50) + 5, (1 << 14) + 2, (1 << 55) + 7, false, 0xA5);
-    let back = DiskSegmentMapping::from_memory(&m).to_memory();
-    assert_eq!(back, Ok(SegmentMapping::new(5, 2, 7, false, 0xA5)));
+fn from_memory_round_trips_each_field_at_its_limit() {
+    const TOP: u64 = (1 << 50) - 1;
+    const L: u32 = Segment::MAX_LENGTH;
+    const M: u64 = NO_PHYSICAL_OFFSET;
+    for (offset, length, tag) in [(0, 0, 0), (TOP, 0, u8::MAX), (0, L, u8::MAX), (TOP, L, 0)] {
+        for (zeroed, top) in [(true, M), (false, M - u64::from(length.max(1)))] {
+            for moffset in [0, top] {
+                let m = SegmentMapping::new(offset, length, moffset, zeroed, tag);
+                let record = DiskSegmentMapping::from_memory(&m).unwrap();
+                assert_eq!(record.to_memory(), Ok(m));
+            }
+        }
+    }
+    let m = SegmentMapping::new(TOP, L, M, true, 0xA5);
+    let record = DiskSegmentMapping::from_memory(&m).unwrap();
+    assert_eq!(record.data_low.get(), u64::MAX);
+    assert_eq!(record.data_high.get(), !(0x5A << 56));
 }
 
-/// What `to_memory` gives for the record of a mapping at virtual offset 0.
+/// Not in the ported source, which cuts the value to the low bits of its field:
+/// `from_memory` refuses a value one above the largest of its field (offset 50
+/// bits, length 14, physical offset 55), and a mapping with all three too large.
+#[test]
+fn from_memory_refuses_a_value_that_does_not_fit_its_field() {
+    const TOP: (u64, u32, u64) = ((1 << 50) - 1, Segment::MAX_LENGTH, NO_PHYSICAL_OFFSET);
+    for (offset, length, moffset) in [
+        (TOP.0 + 1, TOP.1, TOP.2),
+        (TOP.0, TOP.1 + 1, TOP.2),
+        (TOP.0, TOP.1, TOP.2 + 1),
+        ((1 << 50) + 5, (1 << 14) + 2, (1 << 55) + 7),
+    ] {
+        let refused = IndexError::RecordFieldOverflow {
+            offset,
+            length,
+            moffset,
+        };
+        let m = SegmentMapping::new(offset, length, moffset, true, 0xA5);
+        assert_eq!(DiskSegmentMapping::from_memory(&m).err(), Some(refused));
+    }
+}
+
+/// The record of a mapping at virtual offset 0, made without the checks that
+/// `from_memory` makes for a data mapping: the zeroed mapping is encoded, and for a
+/// data record the zeroed bit is cleared.
+fn record(length: u32, moffset: u64, zeroed: bool) -> DiskSegmentMapping {
+    let m = SegmentMapping::new(0, length, moffset, true, 0);
+    let mut d = DiskSegmentMapping::from_memory(&m).unwrap();
+    if !zeroed {
+        d.data_high.set(d.data_high.get() & !(1 << 55));
+    }
+    d
+}
+
+/// What `to_memory` gives for that record.
 fn decode(length: u32, moffset: u64, zeroed: bool) -> Result<SegmentMapping, IndexError> {
-    DiskSegmentMapping::from_memory(&SegmentMapping::new(0, length, moffset, zeroed, 0)).to_memory()
+    record(length, moffset, zeroed).to_memory()
+}
+
+/// Not in the ported source: `from_memory` refuses each data mapping whose record
+/// `to_memory` refuses, with the same error: at the marker, and with a physical
+/// range that reaches it by one sector.
+#[test]
+fn from_memory_refuses_a_data_mapping_that_to_memory_refuses() {
+    const L: u32 = Segment::MAX_LENGTH;
+    const M: u64 = NO_PHYSICAL_OFFSET;
+    for (length, moffset) in [(1, M), (0, M), (2, M - 1), (L, M - u64::from(L) + 1)] {
+        let refused = IndexError::PhysicalRangePastMarker { moffset, length };
+        let data = SegmentMapping::new(0, length, moffset, false, 0);
+        assert_eq!(DiskSegmentMapping::from_memory(&data).err(), Some(refused));
+        assert_eq!(decode(length, moffset, false), Err(refused));
+    }
 }
 
 /// Not in the ported source: `to_memory` refuses a data record whose physical range
@@ -113,7 +177,7 @@ fn to_memory_refuses_a_data_record_that_reaches_the_marker() {
     const M: u64 = NO_PHYSICAL_OFFSET;
     let refused = |moffset, length| Err(IndexError::PhysicalRangePastMarker { moffset, length });
     assert_eq!(decode(2, M - 1, false), refused(M - 1, 2));
-    let d = DiskSegmentMapping::from_memory(&SegmentMapping::new(0, 2, M - 1, false, 0));
+    let d = record(2, M - 1, false);
     assert!(
         format!("{d:?}").ends_with("len: 2, moffset: 36028797018963966, zeroed: false, tag: 0 }")
     );
@@ -145,7 +209,7 @@ fn to_memory_refuses_a_data_record_at_the_marker_and_takes_a_zeroed_one() {
             Ok(SegmentMapping::new(0, length, M, true, 0))
         );
     }
-    let d = DiskSegmentMapping::from_memory(&SegmentMapping::new(0, 1, M, false, 0));
+    let d = record(1, M, false);
     assert!(
         format!("{d:?}").ends_with("len: 1, moffset: 36028797018963967, zeroed: false, tag: 0 }")
     );

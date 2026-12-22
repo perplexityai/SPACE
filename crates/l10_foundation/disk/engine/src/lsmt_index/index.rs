@@ -248,6 +248,14 @@ pub enum IndexError {
     /// mapping (not zeroed) has the marker as its physical offset.
     #[error("physical range of {length} sectors at {moffset} is not below the no-backing marker")]
     PhysicalRangePastMarker { moffset: u64, length: u32 },
+    /// `DiskSegmentMapping::from_memory` got a value that does not fit its field of
+    /// the record: offset 50 bits, length 14, physical offset 55.
+    #[error("offset {offset}, length {length} or physical offset {moffset} does not fit its field")]
+    RecordFieldOverflow {
+        offset: u64,
+        length: u32,
+        moffset: u64,
+    },
     #[error("lower index tag {tag} has no room under a new top layer")]
     LowerTagFull { tag: u8 },
     /// The list given to [`ReadOnlyIndex::new`] is not one that `lookup` can search.

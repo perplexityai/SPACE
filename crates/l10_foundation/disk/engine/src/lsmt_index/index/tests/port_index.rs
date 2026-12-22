@@ -112,8 +112,8 @@ fn read_only_index_new_refuses_an_end_past_u64_max() {
 #[test]
 fn read_only_index_new_refuses_a_padding_record() {
     let padding = SegmentMapping::new((1 << 50) - 1, 0, 0, false, 0);
-    let stored = DiskSegmentMapping::from_memory(&padding).to_memory();
-    let list = vec![sm(0, 4, 0), stored.unwrap()];
+    let stored = DiskSegmentMapping::from_memory(&padding).unwrap();
+    let list = vec![sm(0, 4, 0), stored.to_memory().unwrap()];
     assert_eq!(ReadOnlyIndex::new(list).unwrap_err(), bad(1));
 }
 
@@ -126,7 +126,10 @@ fn read_only_index_new_accepts_the_lists_the_indexes_give() {
         state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
         (state >> 33) % below
     };
-    let disk = |m: &SegmentMapping| DiskSegmentMapping::from_memory(m).to_memory().unwrap();
+    let disk = |m: &SegmentMapping| {
+        let record = DiskSegmentMapping::from_memory(m).unwrap();
+        record.to_memory().unwrap()
+    };
     let (mut lower, mut lists, mut mappings) = (ReadOnlyIndex::default(), 0, 0);
     for _ in 0..150 {
         let mut mi = MutableIndex::new();
