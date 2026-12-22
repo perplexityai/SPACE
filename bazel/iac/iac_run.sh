@@ -120,6 +120,11 @@ for spec in "${tool_specs[@]}"; do
   fi
 done
 
+if [[ "${#resolved_tools[@]}" -eq 0 ]]; then
+  echo "ERROR: no tools configured" >&2
+  exit 2
+fi
+
 export PATH="${tool_bin}:${PATH}"
 
 if [[ -n "${work_dir_override}" ]]; then
