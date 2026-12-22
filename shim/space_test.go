@@ -1252,6 +1252,20 @@ func TestParseNetworkPolicyJSONDecodesRustFixture(t *testing.T) {
 	}
 }
 
+func TestExactEndpointAnnotation(t *testing.T) {
+	policy, err := parseNetworkPolicyJSON(`{"version":"v1","egress":{"default_action":"deny","allow":[],"deny":[],"exact_endpoints":[{"host":"api.example.test","port":443,"method":"GET","path":"/v2/read"}]},"tls_interception":"on"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(policy.GetExactEndpoints()) != 1 {
+		t.Fatalf("missing endpoint: %v", policy)
+	}
+	ep := policy.GetExactEndpoints()[0]
+	if ep.GetHost() != "api.example.test" || ep.GetPort() != 443 || ep.GetMethod() != "GET" || ep.GetPath() != "/v2/read" || len(policy.GetAllow()) != 0 {
+		t.Fatalf("lost endpoint restriction: %v", policy)
+	}
+}
+
 // The Rust serializer renders this fixture and its protobuf encoding; the shim
 // must decode the JSON to exactly that protobuf.
 func TestParseNetworkPolicyJSONDecodesRustForwardRulesFixture(t *testing.T) {
