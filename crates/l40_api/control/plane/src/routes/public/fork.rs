@@ -48,7 +48,8 @@ pub(super) async fn fork_replay_in_owner_scope(
     // conflict). Only operations belonging to the caller's owner scope pass
     // through; `fork_sandbox` then checks the exact request fingerprint under
     // the admission lock (returning 202 on match or 409 on mismatch).
-    let probe = RequestFingerprint::parse("0".repeat(64)).map_err(|_| PublicApiError::internal())?;
+    let probe =
+        RequestFingerprint::parse("0".repeat(64)).map_err(|_| PublicApiError::internal())?;
     let observation = store
         .observe_operation_idempotency(
             org_id,
@@ -69,8 +70,7 @@ pub(super) async fn fork_replay_in_owner_scope(
         } => operation_id,
         ObservePublicOperationIdempotency::Missing
         | ObservePublicOperationIdempotency::Conflict {
-            operation_id: None,
-            ..
+            operation_id: None, ..
         } => return Ok(false),
     };
     Ok(store

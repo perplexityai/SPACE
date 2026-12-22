@@ -231,13 +231,8 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
                     })
                     .transpose()?;
                 let headers = namespaced.as_ref().unwrap_or(&parts.headers);
-                if super::fork::fork_replay_in_owner_scope(
-                    &state.pool,
-                    org_id,
-                    subject_id,
-                    headers,
-                )
-                .await?
+                if super::fork::fork_replay_in_owner_scope(&state.pool, org_id, subject_id, headers)
+                    .await?
                 {
                     if let Some(headers) = namespaced {
                         parts.headers = headers;
