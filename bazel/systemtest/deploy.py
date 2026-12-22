@@ -127,25 +127,18 @@ def initialize() -> None:
         shell("register-direct-nodes.sh", "seed-ids")
 
 
+def _keygen(key: Path, comment: str) -> None:
+    subprocess.run(
+        ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", key],
+        check=True,
+    )
+
+
 def sandbox_key() -> None:
     ssh = Path(os.environ["SPACE_SANDBOX_SSH_DIR"])
     ssh.mkdir(parents=True, mode=0o700)
     key = ssh / "sandbox_ed25519"
-    subprocess.run(
-        [
-            "ssh-keygen",
-            "-q",
-            "-t",
-            "ed25519",
-            "-N",
-            "",
-            "-C",
-            "space-sandbox-local",
-            "-f",
-            key,
-        ],
-        check=True,
-    )
+    _keygen(key, "space-sandbox-local")
     kubectl(
         "-n",
         "space",
@@ -156,6 +149,25 @@ def sandbox_key() -> None:
         "--from-file=" + str(key),
         "--from-file=" + str(key) + ".pub",
     )
+    # The key the API signs sandbox SSH certificates with. Its public half is
+    # a Secret of its own: a node can read every key of a Secret its pods use.
+    # Both references are optional, so the Secrets must exist before the API
+    # and the node services start.
+    ca = ssh / "user_ca"
+    _keygen(ca, "space-ssh-user-ca-local")
+    for name, source in (
+        ("space-ssh-user-ca", ca),
+        ("space-ssh-user-ca-public", Path(str(ca) + ".pub")),
+    ):
+        kubectl(
+            "-n",
+            "space",
+            "create",
+            "secret",
+            "generic",
+            name,
+            "--from-file=" + str(source),
+        )
 
 
 def telemetry_settings() -> list[str]:
