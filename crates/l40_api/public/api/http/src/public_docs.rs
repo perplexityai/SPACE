@@ -649,7 +649,7 @@ fn insert_volume_paths(paths: &mut Map<String, Value>, idempotency_key_parameter
         json!({
             "post": {
                 "summary": "Create a volume",
-                "description": "Within 24 hours of the volume's `created_at`, a retry of a volume create with the same key and body returns the same 201 as the first request. The retry must come from the same organization and, when the request has an asserted owner, the same owner; the same key from another owner is another request. The reply is built from the record of the first request and does not read the volume, so it is the same when the volume no longer exists.",
+                "description": "Within 24 hours of the volume's `created_at`, a retry of a volume create with the same key and body returns the same 201 as the first request. The retry must come from the same organization and, when the request has an asserted owner, the same owner; the same key from another owner is another request. The reply is built from the record of the first request and does not read the volume, so it is the same when the volume no longer exists. A body with `lifetime` set to `sandbox` and a body without `lifetime` are the same body.",
                 "parameters": [idempotency_key_parameter.clone()],
                 "requestBody": {
                     "required": true,
@@ -664,6 +664,10 @@ fn insert_volume_paths(paths: &mut Map<String, Value>, idempotency_key_parameter
                                         "type": "integer",
                                         "minimum": 1,
                                         "maximum": pplx_space_public_api::limits::MAX_VOLUME_MIB
+                                    },
+                                    "lifetime": {
+                                        "const": "sandbox",
+                                        "description": "Leave the field out or send `sandbox`: the volume is the same. Every other value is refused, and so is `null`."
                                     }
                                 }
                             }
