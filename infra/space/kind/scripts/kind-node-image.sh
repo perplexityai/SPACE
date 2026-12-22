@@ -254,13 +254,19 @@ ensure() {
         return 1
       fi
       log "  Pull it: log in to ${REPOSITORY%%/*} (or set GHCR_TOKEN) with an account that can read the package."
-      if [[ -n "${SPACE_KIND_NODE_IMAGE_REPOSITORY:-}" ]]; then
-        log "  SPACE_KIND_NODE_IMAGE_REPOSITORY names that repository, so a bring-up does not build the image:"
-        log "  publish it there, or unset the variable to use the default repository."
-        return 1
-      fi
+      # A bring-up builds only the pair it can name itself, so any override
+      # left in place rules the build out.
+      local override
+      for override in SPACE_KIND_NODE_IMAGE_REPOSITORY SPACE_KIND_BASE_NODE_IMAGE; do
+        if [[ -n "${!override:-}" ]]; then
+          log "  ${override} is set, so a bring-up does not build the node images:"
+          log "  supply ${ref} yourself, or unset the variable."
+          return 1
+        fi
+      done
       log "  Or build it: on Linux x86_64 with Bazelisk installed as bazel, infra/space/kind/scripts/up.sh"
-      log "  builds and loads the node images with Bazel (//bazel/kind_node:image)."
+      log "  builds and loads the node images with Bazel (//bazel/kind_node:image), unless"
+      log "  SPACE_KIND_PREBUILT_SERVICE_IMAGES=1 hands it finished images."
       return 1
     fi
   fi
