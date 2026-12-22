@@ -138,8 +138,8 @@ fn federated_subject_is_part_of_the_idempotency_fingerprint() -> TestResult {
     let second = UpstreamSubjectId::parse("subject-two")?;
 
     assert_ne!(
-        fork_request_fingerprint(source, request, Some(&first), &Default::default())?,
-        fork_request_fingerprint(source, request, Some(&second), &Default::default())?
+        fork_request_fingerprint(source, &request, Some(&first), &Default::default())?,
+        fork_request_fingerprint(source, &request, Some(&second), &Default::default())?
     );
     Ok(())
 }
@@ -153,11 +153,11 @@ fn egress_profile_additions_are_part_of_the_idempotency_fingerprint() -> TestRes
         r#"{"sensor":{"allow":[{"domain":"sensor.example.test"}]}}"#,
     )?;
     let additions = profiles.parse_fork_additions(Some("+sensor"))?;
-    let without = fork_request_fingerprint(source, request, Some(&subject), &Default::default())?;
+    let without = fork_request_fingerprint(source, &request, Some(&subject), &Default::default())?;
 
     assert_ne!(
         without,
-        fork_request_fingerprint(source, request, Some(&subject), &additions)?
+        fork_request_fingerprint(source, &request, Some(&subject), &additions)?
     );
     // A fork without additions must keep the fingerprint it had before
     // additions existed, so retries spanning an upgrade still replay.
@@ -203,7 +203,7 @@ fn egress_profile_selection_json_and_fork_fingerprint_are_stable() -> TestResult
         serde_json::to_string(&source)?
     );
     assert_eq!(
-        fork_request_fingerprint(source, request, Some(&subject), &selection)?.to_string(),
+        fork_request_fingerprint(source, &request, Some(&subject), &selection)?.to_string(),
         hex::encode(Sha256::digest(bytes))
     );
     Ok(())
@@ -662,7 +662,7 @@ async fn fork_admission_waits_for_source_lifecycle_guard() -> TestResult {
         &store,
         OrgId::from_uuid(org_id),
         source_sandbox_id,
-        request,
+        &request,
         None,
         &idempotency_key,
         &Default::default(),
@@ -677,7 +677,7 @@ async fn fork_admission_waits_for_source_lifecycle_guard() -> TestResult {
                 org_id: OrgId::from_uuid(org_id),
                 actor_user_id: Some(UserId::from_uuid(actor_user_id)),
                 source_sandbox_id,
-                request,
+                request: request.clone(),
                 ecw_host_domain: "e2b.example.test",
                 hard_deadline: std::time::Duration::from_secs(240),
                 federated_owner: None,
@@ -699,7 +699,7 @@ async fn fork_admission_waits_for_source_lifecycle_guard() -> TestResult {
         &store,
         OrgId::from_uuid(org_id),
         source_sandbox_id,
-        request,
+        &request,
         None,
         &missing_key,
         &Default::default(),
@@ -741,6 +741,7 @@ fn test_target_config() -> ForkTargetConfig {
         disk_mib: None,
         auto_lifecycle: AutoLifecyclePolicy::disabled(),
         network_policy: None,
+        replace_network_policy: false,
     }
 }
 
@@ -763,7 +764,7 @@ async fn admission_reuses_matching_request_and_preserves_original_targets() -> T
             org_id: OrgId::from_uuid(org_id),
             actor_user_id: Some(UserId::from_uuid(actor_user_id)),
             source_sandbox_id,
-            request,
+            request: request.clone(),
             ecw_host_domain: "e2b.example.test",
             hard_deadline: std::time::Duration::from_secs(240),
             federated_owner: None,
@@ -828,7 +829,7 @@ async fn admitted_replay_survives_a_missing_source_sandbox() -> TestResult {
             org_id: OrgId::from_uuid(org_id),
             actor_user_id: Some(UserId::from_uuid(actor_user_id)),
             source_sandbox_id,
-            request,
+            request: request.clone(),
             ecw_host_domain: "e2b.example.test",
             hard_deadline: std::time::Duration::from_secs(240),
             federated_owner: None,
@@ -846,7 +847,7 @@ async fn admitted_replay_survives_a_missing_source_sandbox() -> TestResult {
         &store,
         OrgId::from_uuid(org_id),
         source_sandbox_id,
-        request,
+        &request,
         None,
         &idempotency_key,
         &Default::default(),
@@ -999,6 +1000,36 @@ fn a_fork_payload_carries_its_activating_client() -> TestResult {
     assert_eq!(
         decode_fork_payload(old)?.activating_client(),
         ActivationClient::Inherit
+    );
+    Ok(())
+}
+
+#[test]
+fn requested_network_policy_changes_fingerprint_and_round_trips_payload() -> TestResult {
+    let source = SandboxId::new();
+    let plain = ForkRequest::from_wire(Some(300), Some(1))?;
+    let deny_all = pplx_space_net_common::NetworkPolicyV1::deny_all();
+    let with_policy = plain.clone().with_network_policy(Some(deny_all.clone()));
+
+    assert_ne!(
+        fork_request_fingerprint(source, &plain, None, &Default::default())?,
+        fork_request_fingerprint(source, &with_policy, None, &Default::default())?,
+    );
+
+    let plain_payload = ForkSandboxPayloadV1::new(source, plain, "e2b.example.test".into());
+    let plain_json = serde_json::to_value(ForkSandboxPayload::v1(plain_payload))?;
+    assert!(
+        plain_json
+            .pointer("/payload/requested_network_policy")
+            .is_none(),
+        "omitted requested_network_policy must not appear in serialized payloads"
+    );
+
+    let policy_payload = ForkSandboxPayloadV1::new(source, with_policy, "e2b.example.test".into());
+    let policy_json = serde_json::to_value(ForkSandboxPayload::v1(policy_payload))?;
+    assert_eq!(
+        decode_fork_payload(policy_json)?.requested_network_policy(),
+        Some(&deny_all)
     );
     Ok(())
 }

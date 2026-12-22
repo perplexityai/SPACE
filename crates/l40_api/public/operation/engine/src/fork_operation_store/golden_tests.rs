@@ -66,6 +66,7 @@ async fn capture_leader_lock_keeps_its_key() -> TestResult {
             disk_mib: None,
             auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
             network_policy: None,
+            replace_network_policy: false,
         },
         None,
     );

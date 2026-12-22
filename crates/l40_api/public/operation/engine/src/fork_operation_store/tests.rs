@@ -56,6 +56,7 @@ fn published_artifact_leader_is_not_a_capture_candidate() {
             disk_mib: None,
             auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
             network_policy: None,
+            replace_network_policy: false,
         },
         None,
     );
@@ -92,6 +93,7 @@ fn capture_candidate_must_match_the_frozen_source_lifecycle() {
             disk_mib: None,
             auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
             network_policy: None,
+            replace_network_policy: false,
         },
         None,
     );
@@ -132,6 +134,7 @@ fn capture_leader_must_still_match_the_followers_frozen_source() {
             disk_mib: None,
             auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
             network_policy: None,
+            replace_network_policy: false,
         },
         None,
     );
@@ -421,6 +424,7 @@ async fn capture_leader_election_spans_both_target_id_forms() {
                 disk_mib: None,
                 auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
                 network_policy: None,
+                replace_network_policy: false,
             },
             None,
         );

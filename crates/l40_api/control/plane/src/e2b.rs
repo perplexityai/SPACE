@@ -213,6 +213,23 @@ pub mod schema {
         /// form; absent, the target keeps the source's.
         #[serde(default, rename = "space.delete_after")]
         pub delete_after: Option<String>,
+        /// Replacement internet-access default for the target; absent (with no
+        /// `network` or `network.policy`), the target keeps the source's policy.
+        #[serde(default, alias = "allowInternetAccess")]
+        pub allow_internet_access: Option<bool>,
+        /// Replacement E2B network configuration (`allowOut`/`denyOut`/
+        /// `allowPublicTraffic`) for the target.
+        #[serde(default)]
+        pub network: Option<Value>,
+        /// Full replacement `NetworkPolicyV1` for the target, as a JSON object
+        /// or JSON string (matching create's `network.policy` metadata key).
+        #[serde(default, rename = "network.policy")]
+        pub network_policy: Option<Value>,
+        /// TLS interception mode (`off` or `on`) paired with `network` or
+        /// `allow_internet_access`, matching create's `network.tls_interception`
+        /// metadata key.
+        #[serde(default, rename = "network.tls_interception")]
+        pub tls_interception: Option<String>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

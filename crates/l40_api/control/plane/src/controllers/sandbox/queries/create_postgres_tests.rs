@@ -3707,7 +3707,7 @@ async fn postgres_federated_restore_inserts_restore_ownership() -> TestResult {
             &req,
             SandboxApiMetricIdentity::native("fork"),
             RestoreForkDiskAsNewContext {
-                added_egress_profiles: &Default::default(),
+                added_egress_profiles: Some(&Default::default()),
                 volume_encryption: false,
                 sandbox_id: SandboxId::new(),
                 federated: FederatedSandboxCreateContext::new(
@@ -3804,7 +3804,7 @@ async fn postgres_federated_fork_restore_composes_only_added_profiles() -> TestR
             &req,
             SandboxApiMetricIdentity::native("fork"),
             RestoreForkDiskAsNewContext {
-                added_egress_profiles: &added,
+                added_egress_profiles: Some(&added),
                 volume_encryption: false,
                 sandbox_id: SandboxId::new(),
                 federated: FederatedSandboxCreateContext::new(
@@ -3829,6 +3829,102 @@ async fn postgres_federated_fork_restore_composes_only_added_profiles() -> TestR
     assert!(
         error.to_string().contains("observed composed fork policy"),
         "fork restore did not compose the added profile: {error}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn postgres_federated_fork_restore_replacement_policy_composes_all_profiles() -> TestResult {
+    let db = pg_test_db().await?;
+    let actor = insert_actor(&db.pool).await?;
+    let release_id =
+        insert_template_release(&db.pool, "seed", "sha256:fork-replacement-policy").await?;
+    insert_template_release_tag(&db.pool, release_id, "seed", "latest").await?;
+
+    sqlx::query(sql!(
+        "CREATE OR REPLACE FUNCTION verify_fork_replacement_policy_insert() RETURNS trigger
+             LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF NEW.lifecycle = 'restoring'
+                    AND NEW.egress_profiles = ARRAY['audit', 'sensor']::text[]
+                    AND NEW.network_policy_override_json->'egress'->>'default_action' = 'deny'
+                    AND NEW.network_policy_override_json->'egress'->'allow' @> '[{\"domain\":\"audit.example.test\"}]'::jsonb
+                    AND NEW.network_policy_override_json->'egress'->'allow' @> '[{\"domain\":\"sensor-current.example.test\"}]'::jsonb
+                    AND NEW.network_policy_override_json->'egress'->'allow' @> '[{\"domain\":\"fork-target.example.test\"}]'::jsonb THEN
+                     RAISE EXCEPTION 'observed composed replacement fork policy';
+                 END IF;
+                 RAISE EXCEPTION 'replacement fork policy missing expected profile rules: %', NEW.network_policy_override_json;
+             END
+             $$"
+    ))
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "CREATE TRIGGER verify_fork_replacement_policy_insert
+             BEFORE INSERT ON sandboxes
+             FOR EACH ROW
+             EXECUTE FUNCTION verify_fork_replacement_policy_insert()"
+    ))
+    .execute(&db.pool)
+    .await?;
+
+    let current = crate::egress_profiles::EgressProfiles::from_config(
+        r#"{
+            "sensor":{"allow":[{"domain":"sensor-current.example.test"}]},
+            "audit":{"allow":[{"domain":"audit.example.test"}]}
+        }"#,
+    )?;
+    let source_selection = current.select(Some("+sensor"), true)?;
+    let (selection, _added) =
+        source_selection.extend_with(&current.parse_fork_additions(Some("+audit"))?);
+    let controller = direct_sandbox_controller(&db.pool).with_egress_profiles(current);
+    let replacement: pplx_space_net_common::NetworkPolicyV1 =
+        serde_json::from_value(serde_json::json!({
+            "version": "v1",
+            "egress": {
+                "default_action": "deny",
+                "allow": [{"domain": "fork-target.example.test"}]
+            }
+        }))?;
+    let mut req = pooled_create_request("fork-replacement-policy-sandbox", Some(replacement));
+    req.boot_mode = Some("cold".to_string());
+    req.template = Some("seed:latest".parse()?);
+    let owner = test_federated_owner("federated-fork-replacement-policy-org")?;
+    let grant = test_service_grant()?;
+    let error = controller
+        .restore_fork_disk_as_new(
+            &Db::from(db.pool.clone()),
+            &actor,
+            &req,
+            SandboxApiMetricIdentity::native("fork"),
+            RestoreForkDiskAsNewContext {
+                added_egress_profiles: None,
+                volume_encryption: false,
+                sandbox_id: SandboxId::new(),
+                federated: FederatedSandboxCreateContext::new(
+                    Some(&owner),
+                    Some(&grant),
+                    Tenant::Unset,
+                )
+                .with_egress_profiles(Some(&selection)),
+                operation_id: pplx_space_public_api::OperationId::new(),
+                restore_lease_seconds: 300,
+                snapshot: crate::controllers::substrate::SnapshotRef {
+                    snapshot_id: "snapshot-1",
+                    storage_uri: Some("s3://bucket/snapshot-1"),
+                    source_sandbox_id: SandboxId::new(),
+                },
+                activating_client: crate::controllers::substrate::ActivationClient::Inherit,
+            },
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("observed composed replacement fork policy"),
+        "fork restore with replacement policy did not compose full egress profiles: {error}"
     );
     Ok(())
 }

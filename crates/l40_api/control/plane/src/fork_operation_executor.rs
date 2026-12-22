@@ -486,6 +486,10 @@ impl ForkSandboxOperationExecutor {
             Some(additions) => source_egress_profiles.extend_with(additions),
             None => (source_egress_profiles, Default::default()),
         };
+        let (network_policy, replace_network_policy) = match payload.requested_network_policy() {
+            Some(policy) => (Some(policy.clone()), true),
+            None => (source.network_policy, false),
+        };
         let target_config = ForkTargetConfig {
             volume_encryption: source.volume_encryption,
             egress_profiles,
@@ -501,7 +505,8 @@ impl ForkSandboxOperationExecutor {
                 .and_then(|value| u32::try_from(value).ok()),
             disk_mib: source.disk_mib.and_then(|value| u32::try_from(value).ok()),
             auto_lifecycle: source.auto_lifecycle,
-            network_policy: source.network_policy,
+            network_policy,
+            replace_network_policy,
         };
         // Refuse a window the source can't take before anything is copied.
         target_auto_lifecycle(
@@ -1031,7 +1036,8 @@ impl ForkSandboxOperationExecutor {
                         RestoreForkDiskAsNewContext {
                             activating_client: payload.activating_client(),
                             volume_encryption: config.volume_encryption,
-                            added_egress_profiles: &config.added_egress_profiles,
+                            added_egress_profiles: (!config.replace_network_policy)
+                                .then_some(&config.added_egress_profiles),
                             sandbox_id: target_id,
                             federated,
                             operation_id: operation.id,

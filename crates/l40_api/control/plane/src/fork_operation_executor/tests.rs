@@ -380,6 +380,7 @@ fn target_config() -> ForkTargetConfig {
         disk_mib: None,
         auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
         network_policy: None,
+        replace_network_policy: false,
     }
 }
 

@@ -36,6 +36,7 @@ fn base_payload() -> TestResult<ForkSandboxPayloadV1> {
         requested_timeout_seconds: ForkSandboxLifetimeSeconds::try_from(300)?,
         requested_count: ForkCount::try_from(1)?,
         requested_delete_after_seconds: None,
+        requested_network_policy: None,
         hard_deadline_seconds: 240,
         ecw_host_domain: Some("e2b.example.test".to_string()),
         federated_create: None,
@@ -61,6 +62,7 @@ fn target_config() -> TestResult<ForkTargetConfig> {
         disk_mib: None,
         auto_lifecycle: AutoLifecyclePolicy::disabled(),
         network_policy: None,
+        replace_network_policy: false,
     })
 }
 
@@ -369,21 +371,21 @@ fn fork_request_fingerprints_keep_their_digests() -> TestResult {
     let none = crate::egress_profiles::EgressProfileSelection::default();
     let cases = [
         (
-            plain,
+            plain.clone(),
             None,
             &none,
             r#"{"source_sandbox_id":"01930000-0000-7000-8000-000000000001","requested_timeout_seconds":300,"requested_count":1}"#,
             "af14a0a8ef98c944ddcef956a4bbe2795425354f96ad21d529448f0f4b6bb061",
         ),
         (
-            plain,
+            plain.clone(),
             Some(&subject),
             &none,
             r#"{"source_sandbox_id":"01930000-0000-7000-8000-000000000001","requested_timeout_seconds":300,"requested_count":1,"federated_subject_id":"upstream-user"}"#,
             "c058a8a0ba6924dc6254502c50f603fb35df48149483a3ed82c0b07a34929959",
         ),
         (
-            plain,
+            plain.clone(),
             Some(&subject),
             &additions,
             r#"{"source_sandbox_id":"01930000-0000-7000-8000-000000000001","requested_timeout_seconds":300,"requested_count":1,"federated_subject_id":"upstream-user","egress_profile_additions":["alpha","sensor"]}"#,
@@ -400,7 +402,7 @@ fn fork_request_fingerprints_keep_their_digests() -> TestResult {
     for (request, subject, additions, preimage, digest) in cases {
         assert_eq!(hex::encode(Sha256::digest(preimage)), digest, "{preimage}");
         assert_eq!(
-            fork_request_fingerprint(SOURCE, request, subject, additions)?,
+            fork_request_fingerprint(SOURCE, &request, subject, additions)?,
             RequestFingerprint::parse(digest)?,
             "{preimage}"
         );

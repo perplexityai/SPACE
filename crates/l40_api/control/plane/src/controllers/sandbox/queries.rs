@@ -448,9 +448,11 @@ pub struct RestoreForkDiskAsNewContext<'a> {
     pub operation_id: OperationId,
     pub restore_lease_seconds: u32,
     pub volume_encryption: bool,
-    /// Profiles the fork added beyond the source's selection; composed onto the
-    /// source's saved effective policy.
-    pub(crate) added_egress_profiles: &'a crate::egress_profiles::EgressProfileSelection,
+    /// Profiles the fork added beyond the source's selection when inheriting
+    /// the source's saved effective policy. `None` when the fork supplied a
+    /// replacement network policy, in which case restore composes the full
+    /// `federated.egress_profiles` selection onto it.
+    pub(crate) added_egress_profiles: Option<&'a crate::egress_profiles::EgressProfileSelection>,
     /// Whose fork this is, from the persisted operation.
     pub activating_client: ActivationClient,
 }
@@ -1074,7 +1076,7 @@ fn pool_slot_claimed_event_details(
 struct ForkDiskRestore<'a> {
     snapshot: crate::controllers::substrate::SnapshotRef<'a>,
     volume_encryption: bool,
-    added_egress_profiles: &'a crate::egress_profiles::EgressProfileSelection,
+    added_egress_profiles: Option<&'a crate::egress_profiles::EgressProfileSelection>,
 }
 
 struct SandboxCreateExecutionMode<'a> {
@@ -1415,7 +1417,7 @@ impl SandboxController {
             .map(|restore| restore.volume_encryption);
         let fork_added_egress_profiles = restore_from
             .as_ref()
-            .map(|restore| restore.added_egress_profiles);
+            .and_then(|restore| restore.added_egress_profiles);
         let restore_from = restore_from.map(|restore| restore.snapshot);
         let egress_profiles = if let Some(selected) = federated.egress_profiles {
             selected.clone()
