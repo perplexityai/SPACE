@@ -212,7 +212,7 @@ is unknown and the CPU observation remains independent.
 For live updates, the VM cgroup writer calls a typed callback immediately
 after each successful CPU quota or memory limit write. Each change has its
 own monotonic timestamp, even when the next write fails. The supervisor
-passes a no-op callback; it does not buffer or publish changes. Memory shrink
+charges a metered VM at each limit from that instant. Memory shrink
 and quota increases beyond the admitted budget are refused before writing.
 Node-manager passes the headroom scale on the existing update RPC. An old
 sender without that field leaves the memory delta unknown. CPU weight,
@@ -220,6 +220,32 @@ PID limits, sidecar and parent cgroups, and out-of-band controller changes
 are not allocation updates. A collector needs a verified baseline and
 continuous coverage. Exclude uninstrumented paths and invalidate intervals
 after a gap or restart rather than extending a stale rate.
+
+### Sandbox usage accounting
+
+With `SPACE_SANDBOX_USAGE_ACCOUNTING` on, the runtime supervisor keeps
+cumulative running time, allocated vCPU time, allocated guest memory time and
+host CPU time for each VM. It is the only owner of these counters. They live
+in its memory and are not published yet.
+
+- Sandbox-manager reports a sandbox to node-manager once it is started for a
+  user, and every running one again each minute. A pooled VM is not reported.
+- Node-manager checks the execution and probes that the VM runs, holding the
+  gate that pause and limit changes take, and then tells the supervisor.
+- Node-manager also reports each resident pause or stop before it asks for
+  it, and a pause's outcome. Once a resident pause is reported, every counter
+  stops, memory included, and that period cannot be recovered later.
+- Reports about one VM carry a continuity ID, which node-manager changes when
+  one may not have arrived or when it restarts. The supervisor counts running
+  time only between two reports with the same ID, up to the later one, while
+  the VM's cgroup is still populated. Neither a limit change nor a runtime stop
+  confirms time by itself.
+
+A restart of node-manager or the supervisor, a replaced execution, a
+changed continuity ID or a CPU counter that went backwards starts new
+counters under a new epoch; totals are never carried or subtracted across
+epochs. Time that cannot be confirmed is left out, and a quantity that
+cannot be measured is unknown, not zero.
 
 By default, sandboxes created through the SPACE API suspend after six hours without access or command activity. This is an idle limit, not a maximum lifetime.
 

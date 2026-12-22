@@ -25,6 +25,8 @@ pub mod launch_admission;
 pub mod metrics;
 pub mod runtime_inventory;
 pub mod selection;
+#[cfg(feature = "host-runtime")]
+pub mod usage_report;
 pub use pplx_space_fs_verity as verity;
 
 pub mod snapshot_files;

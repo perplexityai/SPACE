@@ -27,7 +27,7 @@ subtle = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 libc = { workspace = true }
 rustix = { workspace = true, features = ["thread"], optional = true }
-nix = { workspace = true, features = ["fs", "sched", "process", "resource", "user"], optional = true }
+nix = { workspace = true, features = ["fs", "sched", "process", "resource", "time", "user"], optional = true }
 serde = { workspace = true, features = ["derive"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util = { workspace = true }

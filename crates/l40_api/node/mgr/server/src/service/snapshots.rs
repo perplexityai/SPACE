@@ -405,20 +405,28 @@ impl NodeManagerService {
         let service = self.clone();
         self.run_claimed_sandbox_work(claim, async move {
             let _gate = service.lock_sandbox_vm_cgroup_launch(&sandbox_id).await;
-            service.check_execution(&sandbox_id, fence.as_ref(), false)?;
+            let bound = service.check_execution(&sandbox_id, fence.as_ref(), false)?;
             let execution = service.recorded_execution(sandbox_id.clone()).await?;
             let runtime = execution.as_ref().map_or(
                 pplx_space_execution_spec::RuntimeKind::Firecracker,
                 |execution| execution.runtime().kind,
             );
             if runtime == pplx_space_execution_spec::RuntimeKind::Firecracker {
-                let api_socket =
-                    format!("{JAIL_DIR}/firecracker/{sandbox_id}/root/firecracker.sock");
-                let client = crate::fc_api::FcApiClient::new(api_socket);
+                let client =
+                    crate::fc_api::FcApiClient::new(super::usage::firecracker_socket(&sandbox_id));
                 if let Some(hint_timeout) = balloon_hint_timeout {
                     prepare_balloon_for_snapshot(&client, &sandbox_id, hint_timeout).await;
                 }
-                return set_firecracker_paused(&client, paused, VM_PAUSE_STATE_TIMEOUT).await;
+                let change = set_firecracker_paused(&client, paused, VM_PAUSE_STATE_TIMEOUT);
+                if !paused {
+                    // Sandbox-manager reports the resumed VM once it is ready.
+                    return change.await;
+                }
+                let execution_id =
+                    bound.map_or_else(String::new, |fence| fence.current().to_string());
+                return service
+                    .pause_reported(&client, &sandbox_id, &execution_id, change)
+                    .await;
             }
             let client = service.runtime_control(runtime, &sandbox_id).await?;
             tokio::time::timeout(VM_PAUSE_STATE_TIMEOUT, client.set_paused(paused))

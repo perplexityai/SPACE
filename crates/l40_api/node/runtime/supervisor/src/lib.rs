@@ -7,7 +7,7 @@ mod process;
 mod run;
 mod service;
 mod sidecar_launcher;
-pub mod usage;
+mod usage;
 mod verified_launch;
 
 pub use pplx_space_node_runtime_core::launch::DEFAULT_JAILER_START_TIMEOUT;
