@@ -17,8 +17,8 @@ The header is not in this repository. `src/expected-v6.18.txt` lists what gcc
 reports for it, and the tests compare the crate with that list. To make the
 file again, with gcc and python3:
 
-    dir=$(mktemp -d)
-    curl -fsSLo "$dir/ublk_cmd.h" 'https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/include/uapi/linux/ublk_cmd.h?h=v6.18'
+    dir=$(mktemp -d) &&
+    curl -fsSLo "$dir/ublk_cmd.h" 'https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/include/uapi/linux/ublk_cmd.h?h=v6.18' &&
     python3 gen-expected.py "$dir/ublk_cmd.h" > src/expected-v6.18.txt
 
 The script stops if the header's sha256 is not the value above. It takes the

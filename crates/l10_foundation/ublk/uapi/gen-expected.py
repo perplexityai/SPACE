@@ -54,7 +54,7 @@ for name, body in re.findall(r"^struct (ublk\w*) \{(.*?)^\};", gcc("-E", "-P", *
     structs[name] = fields
 
 program = ["#include <errno.h>", "#include <stddef.h>", "#include <stdio.h>", "#include <linux/ioctl.h>"]
-program += [f'#include "{copy}"', "int main(void) {"]
+program += ['#include "ublk_cmd.h"', "int main(void) {"]
 for d in defines:
     program.append(f'    printf("const {d} 0x%016llx\\n", (unsigned long long)(long long)({d}));')
 for s, fields in structs.items():
