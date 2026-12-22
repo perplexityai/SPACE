@@ -315,6 +315,18 @@ metric_vocabulary!(
         DataAfterEnd => "data_after_end",
         /// The stream ended inside an item, before its END command.
         Truncated => "truncated",
+        /// A command creates a device node, FIFO or socket.
+        SpecialFile => "special_file",
+        /// A CLONE names a source other than the stream's parent or itself.
+        CloneSource => "clone_source",
+        /// A CLONE's source path leaves its source subvolume.
+        ClonePath => "clone_path",
+        /// The first command or a CLONE carries a malformed or repeated attribute.
+        Attributes => "attributes",
+        /// The stream does not start with its one SUBVOL or SNAPSHOT.
+        Subvolume => "subvolume",
+        /// The stream names a parent other than the one the receive was prepared for.
+        Parent => "parent",
     }
 );
 
@@ -326,6 +338,18 @@ metric_vocabulary!(
 pub fn btrfs_send_stream_rejected(reason: BtrfsSendStreamRejection) {
     counter(
         "node_mgr.btrfs_send.stream_rejected",
+        1,
+        &[tag("reason", reason)],
+    );
+}
+
+/// `node_mgr.btrfs_receive.stream_rejected`: node-manager refused a btrfs send
+/// stream at restore-side framing validation (`InvalidArgument`), including
+/// after any salvage attempt failed. Emitted once per rejected restore; tagged
+/// with the check that failed; no lease or sandbox tag.
+pub fn btrfs_receive_stream_rejected(reason: BtrfsSendStreamRejection) {
+    counter(
+        "node_mgr.btrfs_receive.stream_rejected",
         1,
         &[tag("reason", reason)],
     );

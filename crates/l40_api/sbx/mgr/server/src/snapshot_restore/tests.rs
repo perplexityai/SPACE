@@ -2082,14 +2082,15 @@ fn other_environment() -> pplx_space_execution_spec::EnvironmentReference {
 }
 
 /// Write a minimal `btrfs-send` v1 stream file that
-/// `pplx_space_btrfs::send_stream::incremental_parent_uuid` parses:
+/// `pplx_space_btrfs::send_stream::received_stream_parent_uuid` parses:
 /// `None` writes a full `SUBVOL` stream, `Some(uuid)` writes an incremental
-/// `SNAPSHOT` stream carrying `CLONE_UUID = uuid`.
+/// `SNAPSHOT` stream carrying `CLONE_UUID = uuid`; both end with `END`.
 fn write_btrfs_send_stream(parent_uuid: Option<uuid::Uuid>) -> tempfile::NamedTempFile {
     const MAGIC: &[u8] = b"btrfs-stream\0";
     const SUBVOL_COMMAND: u16 = 1;
     const SNAPSHOT_COMMAND: u16 = 2;
     const CLONE_UUID_ATTR: u16 = 20;
+    const END_COMMAND: u16 = 21;
 
     let (cmd, payload) = match parent_uuid {
         None => (SUBVOL_COMMAND, Vec::new()),
@@ -2103,13 +2104,119 @@ fn write_btrfs_send_stream(parent_uuid: Option<uuid::Uuid>) -> tempfile::NamedTe
     };
     let mut bytes = MAGIC.to_vec();
     bytes.extend_from_slice(&1u32.to_le_bytes());
-    bytes.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
-    bytes.extend_from_slice(&cmd.to_le_bytes());
-    bytes.extend_from_slice(&0u32.to_le_bytes());
-    bytes.extend_from_slice(&payload);
+    for (cmd, payload) in [(cmd, payload.as_slice()), (END_COMMAND, &[][..])] {
+        let mut header = [0u8; 10];
+        header[..4].copy_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        header[4..6].copy_from_slice(&cmd.to_le_bytes());
+        let crc = btrfs_send_crc(&header, payload);
+        header[6..].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(payload);
+    }
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), bytes).unwrap();
     file
+}
+
+/// CRC-32C over a command header (CRC field zero) and payload, as `btrfs
+/// send` computes it: Castagnoli polynomial, reflected, seed and final XOR 0.
+fn btrfs_send_crc(header: &[u8], payload: &[u8]) -> u32 {
+    header.iter().chain(payload).fold(0u32, |crc, &byte| {
+        (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+            (crc >> 1) ^ (0x82f6_3b78 & 0u32.wrapping_sub(crc & 1))
+        })
+    })
+}
+
+/// A stopped lookup, such as a cancelled restore's, does no open or read on
+/// either an intact first command or a restarted stream.
+#[test]
+fn a_stopped_parent_lookup_searches_no_further() {
+    let parent = uuid::Uuid::from_bytes([7; 16]);
+    let intact = write_btrfs_send_stream(Some(parent));
+    assert_eq!(
+        btrfs_staging::stream_parent_within(intact.path(), &|| false).unwrap(),
+        Some(parent)
+    );
+    let intact_err = btrfs_staging::stream_parent_within(intact.path(), &|| true).unwrap_err();
+    assert_eq!(intact_err.kind(), std::io::ErrorKind::Interrupted);
+
+    let bytes = std::fs::read(intact.path()).unwrap();
+    let restarted = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(restarted.path(), [&bytes[..20], &bytes[..]].concat()).unwrap();
+    assert_eq!(
+        btrfs_staging::stream_parent_within(restarted.path(), &|| false).unwrap(),
+        Some(parent)
+    );
+    let restarted_err =
+        btrfs_staging::stream_parent_within(restarted.path(), &|| true).unwrap_err();
+    assert_eq!(restarted_err.kind(), std::io::ErrorKind::Interrupted);
+
+    // Stopped before opening: even a missing path yields Interrupted rather
+    // than NotFound.
+    let missing = restarted.path().with_extension("missing");
+    let missing_err = btrfs_staging::stream_parent_within(&missing, &|| true).unwrap_err();
+    assert_eq!(missing_err.kind(), std::io::ErrorKind::Interrupted);
+}
+
+#[tokio::test]
+async fn read_stream_parent_uuid_within_bounds_await_on_budget_expiry() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let parent = uuid::Uuid::from_bytes([7; 16]);
+    let intact = write_btrfs_send_stream(Some(parent));
+    // A zero budget expires immediately before the blocking worker completes.
+    let result = btrfs_staging::read_stream_parent_uuid_within(
+        "sbx-timeout",
+        intact.path(),
+        std::time::Duration::ZERO,
+    )
+    .await;
+    assert_eq!(result, None);
+
+    // With a positive budget and a synchronized blocked worker, the await
+    // returns None when the budget expires before the worker is released.
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let worker_finished = Arc::new(AtomicBool::new(false));
+    let worker_finished_clone = Arc::clone(&worker_finished);
+    let stopped_observed = Arc::new(AtomicBool::new(false));
+    let stopped_observed_clone = Arc::clone(&stopped_observed);
+
+    let result = btrfs_staging::read_stream_parent_uuid_with_worker(
+        "sbx-blocked-timeout",
+        intact.path(),
+        std::time::Duration::from_millis(50),
+        move |_path, stopped| {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+            stopped_observed_clone.store(stopped(), Ordering::Release);
+            worker_finished_clone.store(true, Ordering::Release);
+            Ok(Some(parent))
+        },
+    )
+    .await;
+
+    // Confirm the worker actually started and was still blocked when the await
+    // returned on budget expiry.
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("worker started");
+    assert_eq!(result, None);
+    assert!(
+        !worker_finished.load(Ordering::Acquire),
+        "await must return before the blocked worker is released"
+    );
+
+    // Release the worker and verify it sees the stop signal after timeout.
+    let _ = release_tx.send(());
+    let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !worker_finished.load(Ordering::Acquire) && std::time::Instant::now() < wait_until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(worker_finished.load(Ordering::Acquire));
+    assert!(stopped_observed.load(Ordering::Acquire));
 }
 
 fn build_dir_for(partition: pplx_space_template_model::TemplateCachePartition) -> String {

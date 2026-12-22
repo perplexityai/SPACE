@@ -387,7 +387,7 @@ pub(super) async fn ensure_stream_parent_template(
     initial_template_dir: String,
     stream_path: &Path,
 ) -> Result<String, RestoreError> {
-    let stream_parent = read_stream_parent_uuid(sandbox_id, stream_path);
+    let stream_parent = read_stream_parent_uuid(sandbox_id, stream_path).await;
     let required = match required_parent_partition(
         template_name,
         content_hash,
@@ -557,10 +557,60 @@ fn find_matching_cached_partition_dir(
     None
 }
 
-fn read_stream_parent_uuid(sandbox_id: &str, stream_path: &Path) -> Option<uuid::Uuid> {
-    match std::fs::File::open(stream_path)
-        .and_then(|file| pplx_space_btrfs::send_stream::incremental_parent_uuid(&file))
-    {
+/// Longest search for the parent of a staged stream whose first command is
+/// unreadable; past it the lookup falls back to the binding-based one.
+const STREAM_PARENT_SEARCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn read_stream_parent_uuid(sandbox_id: &str, stream_path: &Path) -> Option<uuid::Uuid> {
+    read_stream_parent_uuid_within(sandbox_id, stream_path, STREAM_PARENT_SEARCH_BUDGET).await
+}
+
+pub(super) async fn read_stream_parent_uuid_within(
+    sandbox_id: &str,
+    stream_path: &Path,
+    budget: std::time::Duration,
+) -> Option<uuid::Uuid> {
+    read_stream_parent_uuid_with_worker(sandbox_id, stream_path, budget, stream_parent_within).await
+}
+
+pub(super) async fn read_stream_parent_uuid_with_worker<F>(
+    sandbox_id: &str,
+    stream_path: &Path,
+    budget: std::time::Duration,
+    worker: F,
+) -> Option<uuid::Uuid>
+where
+    F: FnOnce(&Path, &dyn Fn() -> bool) -> std::io::Result<Option<uuid::Uuid>> + Send + 'static,
+{
+    // The budget counts from here, queueing included, and bounds the await
+    // itself. On timeout or drop, `stop` is cancelled so a queued worker skips
+    // opening the file and a running worker stops before its next read.
+    // Staging cleanup remains safe if a worker detaches after timeout: the
+    // worker only opens read-only and never writes or creates entries, so
+    // unlinking the file and removing its directory succeed on Linux.
+    let deadline = std::time::Instant::now() + budget;
+    let stop = tokio_util::sync::CancellationToken::new();
+    let _stop_on_drop = stop.clone().drop_guard();
+    let worker_stop = stop.clone();
+    let path = stream_path.to_path_buf();
+    let handle = tokio::task::spawn_blocking(move || {
+        worker(&path, &|| {
+            worker_stop.is_cancelled() || std::time::Instant::now() >= deadline
+        })
+    });
+    let parent = match tokio::time::timeout(budget, handle).await {
+        Ok(joined) => joined
+            .map_err(std::io::Error::other)
+            .and_then(std::convert::identity),
+        Err(_) => {
+            stop.cancel();
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out inspecting btrfs-send stream parent UUID",
+            ))
+        }
+    };
+    match parent {
         Ok(parent) => parent,
         Err(error) => {
             tracing::warn!(
@@ -573,6 +623,30 @@ fn read_stream_parent_uuid(sandbox_id: &str, stream_path: &Path) -> Option<uuid:
             None
         }
     }
+}
+
+/// The parent the staged stream at `path` names, for a blocking thread: the
+/// file is opened without following a link or blocking and must be regular;
+/// `stopped` is checked before opening and before every read.
+pub(super) fn stream_parent_within(
+    path: &Path,
+    stopped: &dyn Fn() -> bool,
+) -> std::io::Result<Option<uuid::Uuid>> {
+    if stopped() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "parent lookup stopped",
+        ));
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("staged stream is not a regular file"));
+    }
+    pplx_space_btrfs::send_stream::received_stream_parent_uuid(&file, stopped)
 }
 
 fn strict_lookup_environment(
