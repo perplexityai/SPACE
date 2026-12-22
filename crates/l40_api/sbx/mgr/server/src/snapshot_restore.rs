@@ -1381,29 +1381,6 @@ fn replacement_for_pull(local_path: &Path, s3_uri: &str, adopted: bool) -> PullR
 /// Look up the latest suspend-snapshot storage location for `sandbox_id` and
 /// pull each artifact into `/space/cache/sandboxes/<sandbox_id>/snapshot/`.
 ///
-/// Pull only the remote `snapshot.json` manifest for an in-place restore so
-/// callers can fence superseded checkpoints before rootfs download or repinning.
-pub async fn pull_in_place_restore_metadata(
-    sandbox_id: &str,
-    storage_uri: Option<&str>,
-    transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
-) -> Result<RestoreMetadataStaged, RestoreError> {
-    let source = match storage_uri {
-        Some(uri) => LatestReadySnapshot {
-            config: SnapshotUploadConfig::from_uri(uri)
-                .map_err(|e| RestoreError::Other(format!("parse storage_uri: {e}")))?,
-            storage_uri: uri.to_string(),
-        },
-        None => latest_ready_snapshot(sandbox_id).await?,
-    };
-    restore_pull_metadata_from_source(
-        sandbox_id,
-        source,
-        RestoreMetadataDestination::InPlace(transfer_scope_id),
-    )
-    .await
-}
-
 /// This is the single-call wrapper for callers where the sandbox row
 /// already exists in sbxmgr's SQLite (in-place restage after local-file
 /// loss). The cross-node restore path uses the two-phase API

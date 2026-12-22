@@ -510,25 +510,15 @@ pub(super) fn base_snapshot_matches_execution(
 }
 
 pub(super) fn base_snapshot_execution_matches(
-    snapshot_dir: &str,
     producer: &pplx_space_execution_spec::ExecutionMetadata,
     execution: &pplx_space_execution_spec::ExecutionMetadata,
 ) -> bool {
-    let ok = if !is_non_default_execution(execution) {
+    if !is_non_default_execution(execution) {
         !is_non_default_execution(producer)
     } else {
         producer.environment() == execution.environment()
             && boot_components_match(producer, execution)
-    };
-    if !ok {
-        tracing::info!(
-            snapshot_dir,
-            producer = ?producer.environment(),
-            consumer = ?execution.environment(),
-            "base snapshot was captured under another execution binding; booting cold"
-        );
     }
-    ok
 }
 
 fn boot_components_match(

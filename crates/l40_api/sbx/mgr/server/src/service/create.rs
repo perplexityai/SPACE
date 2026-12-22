@@ -789,37 +789,29 @@ impl SandboxManagerService {
             Self::node_sandbox_memory_policy(&mut node_client),
         )
         .await?;
-        let snapshot_dir_path = cache_root.join(id).join("snapshot");
-        let snapshot_dir = snapshot_dir_path.to_string_lossy().into_owned();
-        let sidecar_root = cache_root.to_path_buf();
-        let sidecar_id = id.to_owned();
-        let sidecar_opts =
-            super::runtime_upgrade::node_effects::CheckpointSidecarOptions::for_suspend_sandbox(
-                sandbox,
-                restored_snapshot.remote_snapshot_staged,
-            );
-        let snapshot_execution = tokio::task::spawn_blocking(move || {
-            super::runtime_upgrade::node_effects::checkpoint_producer_snapshot_execution_with_options(
-                &sidecar_root,
-                &[&sidecar_id, "snapshot"],
-                sidecar_opts,
-            )
-        })
-        .await
-        .map_err(|e| Status::internal(format!("checkpoint sidecar read task failed: {e}")))?
-        .map_err(Status::failed_precondition)?;
+        use super::runtime_upgrade::node_effects as ne;
+        let snapshot_dir = cache_root
+            .join(id)
+            .join("snapshot")
+            .to_string_lossy()
+            .into_owned();
+        let sidecar_opts = ne::CheckpointSidecarOptions::for_suspend_sandbox(
+            sandbox,
+            restored_snapshot.remote_snapshot_staged,
+        );
+        let snapshot_execution = ne::read_checkpoint_snapshot_execution(
+            id,
+            cache_root,
+            &[id, "snapshot"],
+            sidecar_opts,
+            false,
+        )
+        .await?;
         let captured_vcpu = snapshot_execution.cpu_budget();
         let cpu_budget = restore_cpu_budget(vcpu, captured_vcpu)?;
         let captured_memory = snapshot_execution.guest_memory();
         let producer_execution = snapshot_execution.into_execution();
-        if sandbox.execution_metadata.as_ref().is_some_and(|saved| {
-            saved.runtime().kind != producer_execution.runtime().kind
-                || saved.guest() != producer_execution.guest()
-        }) {
-            return Err(Status::failed_precondition(
-                "checkpoint runtime or guest differs from the sandbox binding",
-            ));
-        }
+        ne::check_sandbox_runtime_and_guest(sandbox, &producer_execution)?;
         let restore_selection = if producer_execution.environment().is_some() {
             start_stage_timeout(
                 "restore.select_consumer",
@@ -836,25 +828,22 @@ impl SandboxManagerService {
         };
         let requested_execution = restore_selection
             .as_ref()
-            .map(|selected| selected.execution.clone())
-            .unwrap_or_else(|| producer_execution.clone());
+            .map_or_else(|| producer_execution.clone(), |s| s.execution.clone());
         if sandbox.execution_metadata.is_some()
             && !restored_snapshot.remote_replaces_residual_binding
         {
             let prior = match restore_selection.as_ref() {
-                Some(selected) => {
-                    super::runtime_upgrade::node_effects::PriorRestoreSelection::Selected(selected)
-                }
+                Some(s) => ne::PriorRestoreSelection::Selected(s),
                 None if producer_execution.environment().is_some() => {
-                    super::runtime_upgrade::node_effects::PriorRestoreSelection::Unsupported
+                    ne::PriorRestoreSelection::Unsupported
                 }
-                None => super::runtime_upgrade::node_effects::PriorRestoreSelection::Unchecked,
+                None => ne::PriorRestoreSelection::Unchecked,
             };
             start_stage_timeout(
                 "restore.check_checkpoint_supersession",
                 START_NODE_METADATA_TIMEOUT,
                 id,
-                super::runtime_upgrade::node_effects::refuse_superseded_execution_with_client(
+                ne::refuse_superseded_execution_with_client(
                     &mut node_client,
                     sandbox,
                     &producer_execution,

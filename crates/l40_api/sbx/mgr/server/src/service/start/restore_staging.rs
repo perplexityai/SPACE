@@ -44,7 +44,6 @@ pub(in crate::service) fn local_suspend_snapshot_materialized(
     plaintext_snapshot || same_node_encrypted_snapshot || cross_node_encrypted_snapshot
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_suspend_restore_dir(
     service: &SandboxManagerService,
     sandbox: &crate::db::SandboxRow,
@@ -53,7 +52,6 @@ pub(super) async fn prepare_suspend_restore_dir(
     execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
     activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     claim: Option<&crate::db::route_activation_claims::OpenRouteActivationClaim>,
-    enforce_binding: bool,
 ) -> Result<RestoredSnapshotProvenance, crate::snapshot_restore::RestoreError> {
     use crate::snapshot_restore::RestoreError;
     let existing_scope = {
@@ -119,46 +117,35 @@ pub(super) async fn prepare_suspend_restore_dir(
         )));
     }
     let owner = &sandbox.user;
-    let prepared = async {
-        let staged = crate::snapshot_restore::pull_in_place_restore_metadata(
-            &sandbox_id,
-            storage_uri.as_deref(),
-            transfer_scope_id,
-        )
-        .await
-        .map_err(Ok)?;
-        super::super::runtime_upgrade::node_effects::refuse_superseded_snapshot_meta_with_node(
-            &service.node_manager,
-            sandbox,
-            &staged.meta,
-            enforce_binding,
-        )
-        .await
-        .map_err(Err)?;
-        crate::snapshot_restore::restore_pull_rootfs(
-            &staged,
-            owner,
-            execution_fence,
-            &service.node_manager,
-            service.template_resolver.as_ref(),
-            crate::snapshot_restore::InstanceRequirement::Bootable,
-        )
-        .await
-        .map_err(Ok)?;
-        Ok::<_, Result<RestoreError, Status>>(crate::snapshot_restore::RestorePrepared {
-            snapshot_dir: staged.snapshot_dir,
-            storage_uri: staged.storage_uri,
-            local_artifact_id: staged.meta.local_artifact_id,
-            artifact_kind: staged.meta.artifact_kind,
-            meta: staged.meta,
-        })
-    }
-    .await;
+    let prepared = match storage_uri.as_deref() {
+        Some(storage_uri) => {
+            crate::snapshot_restore::prepare_restore_dir_from_uri(
+                &sandbox_id,
+                owner,
+                execution_fence,
+                storage_uri,
+                transfer_scope_id,
+                &service.node_manager,
+                service.template_resolver.as_ref(),
+            )
+            .await
+        }
+        None => {
+            crate::snapshot_restore::prepare_restore_dir(
+                &sandbox_id,
+                owner,
+                execution_fence,
+                transfer_scope_id,
+                &service.node_manager,
+                service.template_resolver.as_ref(),
+            )
+            .await
+        }
+    };
 
     let prepared = match prepared {
         Ok(prepared) => prepared,
-        Err(Err(status)) => return Err(RestoreError::AdmissionRejected(status)),
-        Err(Ok(stage_error)) => {
+        Err(stage_error) => {
             service
                 .cancel_restore_transfer_scope_and_remove_staging(&sandbox_id, &scope)
                 .await

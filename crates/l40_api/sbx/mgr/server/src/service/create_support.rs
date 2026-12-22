@@ -241,12 +241,7 @@ pub(super) struct RestoredSnapshotProvenance {
     pub(super) preparation: Option<super::restore_preparation::Preparation>,
     pub(super) storage_uri: Option<String>,
     pub(super) local_artifact_id: Option<String>,
-    /// True only when remote staging actually pulled a snapshot into `snapshot/`
-    /// for this restore (S3 never ships `runtime.json`, so `snapshot.json` is
-    /// the sole authoritative sidecar).
     pub(super) remote_snapshot_staged: bool,
-    /// True when the planner selected a remote checkpoint for an `OtherNode` or
-    /// `RemoteOnly` restore, replacing any stale residual local binding on this node.
     pub(super) remote_replaces_residual_binding: bool,
 }
 
@@ -874,18 +869,10 @@ pub(super) async fn resolve_template_paths_requiring(
     })
 }
 
-/// Compute the exact `SnapshotExecutionMetadata` that staging a template base
-/// snapshot will publish: the base snapshot's recorded metadata with legacy
-/// absent `cpu_budget` filled from the selected snapshot dimensions.
+/// The producer a template base snapshot records. Snapshots predating the
+/// record were captured under the initial environment.
 pub(super) fn read_base_snapshot_execution_metadata(
     source_dir: &std::path::Path,
-) -> Result<pplx_space_execution_spec::SnapshotExecutionMetadata, Status> {
-    effective_base_snapshot_runtime_metadata(source_dir, None)
-}
-
-pub(super) fn effective_base_snapshot_runtime_metadata(
-    source_dir: &std::path::Path,
-    snapshot_vcpu: Option<pplx_space_execution_spec::VcpuCount>,
 ) -> Result<pplx_space_execution_spec::SnapshotExecutionMetadata, Status> {
     use pplx_space_execution_spec::{ExecutionMetadata, SnapshotExecutionMetadata};
 
@@ -918,7 +905,14 @@ pub(super) fn effective_base_snapshot_runtime_metadata(
             )));
         }
     };
-    // Captured allocation wins; selected dimensions fill only legacy absence.
+    Ok(metadata)
+}
+
+pub(super) fn effective_base_snapshot_runtime_metadata(
+    source_dir: &std::path::Path,
+    snapshot_vcpu: Option<pplx_space_execution_spec::VcpuCount>,
+) -> Result<pplx_space_execution_spec::SnapshotExecutionMetadata, Status> {
+    let metadata = read_base_snapshot_execution_metadata(source_dir)?;
     let cpu_budget = metadata.cpu_budget().or(snapshot_vcpu);
     Ok(metadata.with_cpu_budget(cpu_budget))
 }

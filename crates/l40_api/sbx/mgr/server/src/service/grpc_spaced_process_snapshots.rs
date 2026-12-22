@@ -1404,7 +1404,7 @@ impl SandboxManagerService {
                     &sandbox,
                     self.cache_root(),
                     &[&id, "snapshots", snapshot_name],
-                    super::runtime_upgrade::node_effects::CheckpointSidecarOptions::local_only(),
+                    super::runtime_upgrade::node_effects::CheckpointSidecarOptions::default(),
                     true,
                 )
                 .await?;
