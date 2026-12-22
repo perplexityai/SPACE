@@ -807,7 +807,7 @@ mod json {
     use super::*;
 
     const VOLUME_ENTRY: &str = r#"{"path": "/data", "access": "write", "source": {"type": "volume", "volume_id": "vol_00000000-0000-0000-0000-000000000001"}}"#;
-    const LOCAL_ENTRY: &str = r#"{"path": "/home/user/downloads", "access": "read", "source": {"type": "local", "host_path": "/srv/downloads"}}"#;
+    const LOCAL_ENTRY: &str = r#"{"path": "/home/user/downloads", "access": "read", "source": {"type": "local", "host_path": "/srv/Downloads"}}"#;
     const OBJECT_STORE_ENTRY: &str = r#"{"path": "/mnt/memory", "access": "read", "subpath": "2026", "source": {"type": "object_store", "bucket": "example-bucket", "prefix": "org-1/", "credential_reference_id": "0193b2f5-0000-7000-8000-000000000001"}}"#;
 
     /// Each source type with its fields, as a JSON name and a JSON value.
@@ -879,7 +879,7 @@ mod json {
                 path: "/home/user/downloads".to_owned(),
                 access: MountAccess::Read,
                 subpath: None,
-                source: local("/srv/downloads"),
+                source: local("/srv/Downloads"),
             }
         );
         let object_store = object_store(
