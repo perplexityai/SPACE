@@ -582,6 +582,35 @@ fn a_repeated_or_malformed_attribute_is_rejected() {
         ],
     );
     incremental_parent_uuid(&std::fs::File::open(repeated.path()).unwrap()).unwrap_err();
+    let short_subvol_uuid =
+        stream_starting_with(SUBVOL_COMMAND, &[(15, b"subvol"), (UUID_ATTR, &[1; 15])]);
+    assert_eq!(
+        incremental_parent_uuid(&std::fs::File::open(short_subvol_uuid.path()).unwrap())
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    let short_snapshot_uuid = stream_starting_with(
+        SNAPSHOT_COMMAND,
+        &[
+            (15, b"subvol"),
+            (UUID_ATTR, &[1; 15]),
+            (CLONE_UUID_ATTR, PARENT),
+        ],
+    );
+    assert_eq!(
+        incremental_parent_uuid(&std::fs::File::open(short_snapshot_uuid.path()).unwrap())
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    // An absent A_UUID remains accepted by both readers.
+    let no_uuid_subvol = stream_starting_with(SUBVOL_COMMAND, &[(15, b"subvol")]);
+    assert_eq!(
+        incremental_parent_uuid(&std::fs::File::open(no_uuid_subvol.path()).unwrap()).unwrap(),
+        None
+    );
+    check(&[&stream_of(&[(SUBVOL_COMMAND, &[(15, b"subvol")])])]).unwrap();
 }
 
 #[test]
@@ -746,10 +775,41 @@ fn received_stream_parent_lookup_respects_stop_and_does_not_salvage_non_stream_e
         received_stream_parent_and_offset(&restarted_file, &|| false).unwrap(),
         (Some(parent), Some(cut as u64))
     );
-    // Stopping during the salvaged stream's first-command read returns
-    // `Interrupted` rather than falling back to the initial stream error.
+    // Immediate stop returns Interrupted before reading.
     let err = received_stream_parent_and_offset(&restarted_file, &|| true).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+
+    // Stopping after `last_complete_stream` finds the salvaged offset — once
+    // recovery enters the salvaged reader's first-command reads — must still
+    // return `Interrupted` rather than falling back to the initial stream error.
+    let total_calls = std::cell::Cell::new(0usize);
+    assert_eq!(
+        received_stream_parent_and_offset(&restarted_file, &|| {
+            total_calls.set(total_calls.get() + 1);
+            false
+        })
+        .unwrap(),
+        (Some(parent), Some(cut as u64))
+    );
+    let total = total_calls.get();
+    assert!(
+        total >= 3,
+        "expected initial read, salvage scan, and salvaged reader checks"
+    );
+    for stop_at in [total - 1, total] {
+        let calls = std::cell::Cell::new(0usize);
+        let err = received_stream_parent_and_offset(&restarted_file, &|| {
+            let next = calls.get() + 1;
+            calls.set(next);
+            next >= stop_at
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::Interrupted,
+            "stop_at={stop_at} (total={total})"
+        );
+    }
 }
 
 #[test]
@@ -831,7 +891,7 @@ fn validating_command_filter_withholds_corrupt_or_disallowed_commands() {
         .unwrap_err();
     assert!(matches!(
         err,
-        FilterError::Framing(StreamFilterError::Framing(FramingError::Crc { .. }))
+        FilterError::Framing(FramingError::Crc { .. })
     ));
     assert_eq!(emitted.len(), STREAM.len() - 10);
 
@@ -848,13 +908,11 @@ fn validating_command_filter_withholds_corrupt_or_disallowed_commands() {
         .unwrap_err();
     assert!(matches!(
         err,
-        FilterError::Framing(StreamFilterError::Framing(
-            FramingError::DataAfterEnd { .. }
-        ))
+        FilterError::Framing(FramingError::DataAfterEnd { .. })
     ));
     assert!(matches!(
         filter.finish().unwrap_err(),
-        StreamFilterError::Framing(FramingError::DataAfterEnd { .. })
+        FramingError::DataAfterEnd { .. }
     ));
     assert_eq!(emitted, STREAM);
 
@@ -916,15 +974,11 @@ fn validating_command_filter_withholds_corrupt_or_disallowed_commands() {
             .unwrap_err();
         assert!(matches!(
             err,
-            FilterError::Framing(StreamFilterError::Framing(ref framing))
-                if framing == &expected_framing
+            FilterError::Framing(ref framing) if framing == &expected_framing
         ));
         assert_eq!(filter.parent_uuid(), None);
         assert_eq!(emitted, &bad_stream[..17]);
-        assert_eq!(
-            filter.finish().unwrap_err(),
-            StreamFilterError::Framing(expected_framing)
-        );
+        assert_eq!(filter.finish().unwrap_err(), expected_framing);
     }
 
     // Disallowed v2 opcode (23 = ENCODED_WRITE) is rejected before emission.
@@ -942,10 +996,7 @@ fn validating_command_filter_withholds_corrupt_or_disallowed_commands() {
         .unwrap_err();
     assert!(matches!(
         err,
-        FilterError::Framing(StreamFilterError::Framing(FramingError::Command {
-            cmd: 23,
-            ..
-        }))
+        FilterError::Framing(FramingError::Command { cmd: 23, .. })
     ));
     assert_eq!(emitted, &STREAM[..17]);
 
@@ -956,6 +1007,6 @@ fn validating_command_filter_withholds_corrupt_or_disallowed_commands() {
         .expect("partial feed");
     assert!(matches!(
         filter.finish().unwrap_err(),
-        StreamFilterError::Framing(FramingError::Truncated { .. })
+        FramingError::Truncated { .. }
     ));
 }

@@ -19,12 +19,15 @@
 //! A SPACE send carries one subvolume of regular files and clones only from
 //! its parent or itself. The gate requires the stream to start with its one
 //! `SUBVOL` or `SNAPSHOT`, reads that command's and each `CLONE`'s attributes
-//! strictly, refuses commands that create other file types, and refuses a
-//! `CLONE` with any source other than the parent or own UUID the first command
-//! names, or with a path that leaves its source subvolume. A receiver prepared
-//! for a parent also requires the stream to name that parent
-//! ([`SendStreamFraming::expecting_parent`]). The gate does not authenticate
-//! streams or validate destination paths.
+//! strictly, refuses commands that create special files (while still allowing
+//! `SYMLINK`), and refuses a `CLONE` with any source other than the parent or
+//! own UUID the first command names, or with a `CLONE_PATH` whose path text
+//! escapes via leading `/` or `..`. Because `CLONE_PATH` is checked on the
+//! path text only and `btrfs receive` opens the clone source following links,
+//! symlink resolution stays within the receive root (`--chroot`), not strictly
+//! within the subvolume. A receiver prepared for a parent also requires the
+//! stream to name that parent ([`SendStreamFraming::expecting_parent`]). The
+//! gate does not authenticate streams or validate destination paths.
 
 const MAGIC: &[u8; 13] = b"btrfs-stream\0";
 /// `BTRFS_SEND_C_END`.
@@ -151,6 +154,14 @@ impl SendStreamFraming {
             expected: Some(parent.map(uuid::Uuid::into_bytes)),
             ..Self::new()
         }
+    }
+
+    /// Parent UUID named by the validated first command: `Some(Some(uuid))` for
+    /// `SNAPSHOT`, `Some(None)` for `SUBVOL`, and `None` before the first
+    /// command has been validated.
+    pub fn first_command_parent(&self) -> Option<Option<uuid::Uuid>> {
+        self.passed_first_command()
+            .then(|| self.parent.map(uuid::Uuid::from_bytes))
     }
 
     pub fn feed(&mut self, mut data: &[u8]) -> Result<(), FramingError> {
@@ -289,23 +300,8 @@ impl SendStreamFraming {
         let first = !self.passed_first_command();
         match cmd {
             SUBVOL_COMMAND | SNAPSHOT_COMMAND if first => {
-                let attributes =
-                    attributes(payload).ok_or(FramingError::Attributes { offset, cmd })?;
-                let own = match attribute(&attributes, UUID_ATTR) {
-                    Some(value) => Some(
-                        <[u8; 16]>::try_from(value)
-                            .map_err(|_| FramingError::Attributes { offset, cmd })?,
-                    ),
-                    None => None,
-                };
-                let parent = if cmd == SNAPSHOT_COMMAND {
-                    let value = attribute(&attributes, CLONE_UUID_ATTR)
-                        .and_then(|value| <[u8; 16]>::try_from(value).ok())
-                        .ok_or(FramingError::Attributes { offset, cmd })?;
-                    Some(value)
-                } else {
-                    None
-                };
+                let FirstCommandUuids { own, parent } = parse_first_command_uuids(cmd, payload)
+                    .map_err(|_| FramingError::Attributes { offset, cmd })?;
                 if self.expected.is_some_and(|expected| expected != parent) {
                     return Err(FramingError::Parent { offset });
                 }
@@ -367,9 +363,45 @@ fn attribute<'a>(attributes: &[(u16, &'a [u8])], kind: u16) -> Option<&'a [u8]> 
         .map(|(_, value)| *value)
 }
 
-/// Whether a `CLONE_PATH` names a non-root entry inside the subvolume it is
-/// relative to: it is non-empty, relative, holds no NUL, has no `..` component,
-/// and has at least one real path component (not `.` or empty).
+struct FirstCommandUuids {
+    own: Option<[u8; 16]>,
+    parent: Option<[u8; 16]>,
+}
+
+/// Validate the first command's attributes (`SUBVOL` or `SNAPSHOT`) and return
+/// its `A_UUID` and (for `SNAPSHOT`) `A_CLONE_UUID`. An absent `A_UUID` is
+/// accepted; a present `A_UUID` must be 16 bytes; on `SNAPSHOT`,
+/// `A_CLONE_UUID` must be present and 16 bytes.
+fn parse_first_command_uuids(cmd: u16, payload: &[u8]) -> Result<FirstCommandUuids, &'static str> {
+    let attributes = attributes(payload)
+        .ok_or("send stream's first command carries a malformed or repeated attribute")?;
+    let own = match attribute(&attributes, UUID_ATTR) {
+        Some(value) => {
+            Some(<[u8; 16]>::try_from(value).map_err(|_| "send stream's UUID isn't 16 bytes")?)
+        }
+        None => None,
+    };
+    let parent = if cmd == SNAPSHOT_COMMAND {
+        match attribute(&attributes, CLONE_UUID_ATTR) {
+            Some(value) => Some(
+                <[u8; 16]>::try_from(value)
+                    .map_err(|_| "send stream's CLONE_UUID isn't 16 bytes")?,
+            ),
+            None => return Err("send stream's SNAPSHOT command carries no CLONE_UUID"),
+        }
+    } else {
+        None
+    };
+    Ok(FirstCommandUuids { own, parent })
+}
+
+/// Lexical check on `CLONE_PATH`: non-empty, relative, no NUL, no `..`
+/// component, and at least one real component (not `.` or empty).
+///
+/// This inspects only the path text. Because `SYMLINK` commands are still
+/// allowed and `btrfs receive` opens the clone source following symlinks,
+/// resolution stays within the receive root (`--chroot`), not strictly within
+/// the subvolume.
 fn stays_within_subvolume(path: &[u8]) -> bool {
     !path.is_empty()
         && !path.starts_with(b"/")
@@ -592,33 +624,6 @@ const CLONE_PATH_ATTR: u16 = 22;
 /// A command header: length, command and CRC.
 const COMMAND_HEADER: usize = 10;
 
-fn parse_first_command_parent(
-    cmd: u16,
-    payload: &[u8],
-) -> Result<Option<uuid::Uuid>, &'static str> {
-    if cmd == SUBVOL_COMMAND {
-        return Ok(None);
-    }
-    if cmd != SNAPSHOT_COMMAND {
-        return Err("send stream starts with neither SUBVOL nor SNAPSHOT");
-    }
-    let mut rest = payload;
-    while let [t0, t1, l0, l1, tail @ ..] = rest {
-        let attr = u16::from_le_bytes([*t0, *t1]);
-        let attr_len = usize::from(u16::from_le_bytes([*l0, *l1]));
-        let Some((value, after)) = tail.split_at_checked(attr_len) else {
-            break;
-        };
-        if attr == CLONE_UUID_ATTR {
-            return uuid::Uuid::from_slice(value)
-                .map(Some)
-                .map_err(|_| "send stream's CLONE_UUID isn't 16 bytes");
-        }
-        rest = after;
-    }
-    Err("send stream's SNAPSHOT command carries no CLONE_UUID")
-}
-
 /// The UUID an incremental stream at the start of `file` needs its parent to
 /// carry as its received UUID: the `CLONE_UUID` of its first command,
 /// `SNAPSHOT`. `None` for a full stream, whose first command is `SUBVOL`.
@@ -748,33 +753,14 @@ fn incremental_parent_uuid_at(
     if digest.finalize() != u32::from_le_bytes([s0, s1, s2, s3]) {
         return Err(invalid("send stream's first command fails its CRC"));
     }
-    let attributes = attributes(&payload).ok_or_else(|| {
-        invalid("send stream's first command carries a malformed or repeated attribute")
-    })?;
-    if cmd == SUBVOL_COMMAND {
-        return Ok(None);
-    }
-    match attribute(&attributes, CLONE_UUID_ATTR) {
-        Some(value) => uuid::Uuid::from_slice(value)
-            .map(Some)
-            .map_err(|_| invalid("send stream's CLONE_UUID isn't 16 bytes")),
-        None => Err(invalid(
-            "send stream's SNAPSHOT command carries no CLONE_UUID",
-        )),
-    }
-}
-
-#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
-pub enum StreamFilterError {
-    #[error(transparent)]
-    Framing(#[from] FramingError),
-    #[error("invalid first send command at offset {offset}: {detail}")]
-    InvalidFirstCommand { offset: u64, detail: &'static str },
+    let FirstCommandUuids { parent, .. } =
+        parse_first_command_uuids(cmd, &payload).map_err(invalid)?;
+    Ok(parent.map(uuid::Uuid::from_bytes))
 }
 
 #[derive(Debug)]
 pub enum FilterError<E> {
-    Framing(StreamFilterError),
+    Framing(FramingError),
     Emit(E),
 }
 
@@ -790,16 +776,14 @@ enum FilterPhase {
 /// Buffers at most one complete item (the 17-byte stream header, or one command
 /// header plus its <= 1 MiB payload), verifies it with [`SendStreamFraming`]
 /// (magic, v1, allowed command opcodes 1..=22, length cap, per-command CRC-32C,
-/// exact `END`, no trailing bytes), validates the first command's parent UUID
+/// exact `END`, no trailing bytes), exposes the first command's parent UUID
 /// (`SUBVOL` or `SNAPSHOT` with a 16-byte `CLONE_UUID`), and only then passes
 /// the verified bytes to `emit`. No unvalidated byte ever reaches `btrfs receive`.
 pub struct ValidatingCommandFilter {
     framing: SendStreamFraming,
     phase: FilterPhase,
     buf: Vec<u8>,
-    first_command_parent: Option<Option<uuid::Uuid>>,
-    first_command_seen: bool,
-    failed: Option<StreamFilterError>,
+    failed: Option<FramingError>,
 }
 
 impl ValidatingCommandFilter {
@@ -812,14 +796,11 @@ impl ValidatingCommandFilter {
             framing: SendStreamFraming::new(),
             phase: FilterPhase::StreamHeader,
             buf: Vec::with_capacity(64 * 1024),
-            first_command_parent: None,
-            first_command_seen: false,
             failed: None,
         }
     }
 
-    fn record_failure<E>(&mut self, err: impl Into<StreamFilterError>) -> FilterError<E> {
-        let err = err.into();
+    fn record_failure<E>(&mut self, err: FramingError) -> FilterError<E> {
         self.failed = Some(err.clone());
         FilterError::Framing(err)
     }
@@ -828,7 +809,7 @@ impl ValidatingCommandFilter {
     /// for a valid `SNAPSHOT` command, `Some(None)` for `SUBVOL`, and `None`
     /// before the first command has been validated.
     pub fn parent_uuid(&self) -> Option<Option<uuid::Uuid>> {
-        self.first_command_parent
+        self.framing.first_command_parent()
     }
 
     /// Feed arbitrary incoming bytes and emit every complete, CRC-verified item
@@ -887,24 +868,8 @@ impl ValidatingCommandFilter {
                         }
                         let expected_total = COMMAND_HEADER + (len as usize);
                         if len == 0 {
-                            let cmd_offset = self.framing.offset;
                             if let Err(err) = self.framing.feed(&self.buf) {
                                 return Err(self.record_failure(err));
-                            }
-                            if !self.first_command_seen {
-                                let parent = match parse_first_command_parent(cmd, &[]) {
-                                    Ok(parent) => parent,
-                                    Err(detail) => {
-                                        return Err(self.record_failure(
-                                            StreamFilterError::InvalidFirstCommand {
-                                                offset: cmd_offset,
-                                                detail,
-                                            },
-                                        ));
-                                    }
-                                };
-                                self.first_command_seen = true;
-                                self.first_command_parent = Some(parent);
                             }
                             emit(&self.buf).map_err(FilterError::Emit)?;
                             self.buf.clear();
@@ -933,25 +898,8 @@ impl ValidatingCommandFilter {
                     self.buf.extend_from_slice(head);
                     data = tail;
                     if self.buf.len() == expected_total {
-                        let cmd_offset = self.framing.offset;
                         if let Err(err) = self.framing.feed(&self.buf) {
                             return Err(self.record_failure(err));
-                        }
-                        if !self.first_command_seen {
-                            let payload = self.buf.get(COMMAND_HEADER..).unwrap_or(&[]);
-                            let parent = match parse_first_command_parent(cmd, payload) {
-                                Ok(parent) => parent,
-                                Err(detail) => {
-                                    return Err(self.record_failure(
-                                        StreamFilterError::InvalidFirstCommand {
-                                            offset: cmd_offset,
-                                            detail,
-                                        },
-                                    ));
-                                }
-                            };
-                            self.first_command_seen = true;
-                            self.first_command_parent = Some(parent);
                         }
                         emit(&self.buf).map_err(FilterError::Emit)?;
                         self.buf.clear();
@@ -974,17 +922,16 @@ impl ValidatingCommandFilter {
 
     /// Require that the stream ended cleanly at its `END` command with no
     /// trailing partial bytes or prior framing failure.
-    pub fn finish(&self) -> Result<(), StreamFilterError> {
+    pub fn finish(&self) -> Result<(), FramingError> {
         if let Some(err) = self.failed.clone() {
             return Err(err);
         }
         if !self.buf.is_empty() {
             return Err(FramingError::Truncated {
                 offset: self.framing.offset,
-            }
-            .into());
+            });
         }
-        self.framing.finish().map_err(Into::into)
+        self.framing.finish()
     }
 }
 
