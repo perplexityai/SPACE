@@ -2,11 +2,12 @@
 //! escalations across all policy domains indexed by
 //! `sandboxes.next_policy_escalation_expires_at`.
 //!
-//! Each tick claims a bounded batch of due `sandboxes` rows (`FOR UPDATE SKIP
-//! LOCKED`), revokes expired grants (starting with `guest_config`
+//! Each tick claims a bounded batch of due `sandboxes` rows (`FOR NO KEY UPDATE
+//! OF s SKIP LOCKED`), revokes expired grants (starting with `guest_config`
 //! `privilege_elevation`), recomputes `next_policy_escalation_expires_at` from
 //! any remaining future expiries across domains, and enqueues node
-//! reconciliation triggers for active hosting nodes.
+//! reconciliation triggers for active hosting worker/builder nodes of
+//! non-terminal sandboxes.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -317,6 +318,170 @@ mod tests {
         .await?;
         assert_eq!(unplaced_gen, 2);
         assert!(unplaced_expiry.is_none());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sweep_once_skips_unnotifiable_nodes_without_rolling_back_batch() -> TestResult {
+        let Some(test_db) = try_pg_test_db().await? else {
+            return Ok(());
+        };
+        let db = Db::from(test_db.pool.clone());
+        let node_dead = NodeId::new();
+        let node_cluster = NodeId::new();
+        let node_live = NodeId::new();
+        insert_ready_worker_node(&test_db.pool, node_dead).await?;
+        insert_ready_worker_node(&test_db.pool, node_cluster).await?;
+        insert_ready_worker_node(&test_db.pool, node_live).await?;
+        sqlx::query(sql!("UPDATE nodes SET role = 'cluster' WHERE id = $1"))
+            .bind(node_cluster)
+            .execute(&test_db.pool)
+            .await?;
+
+        // Head-of-line poison row: failed sandbox whose hosting node is deleted.
+        let dangling_failed_id = seed_sandbox(
+            &db,
+            SandboxSeed {
+                lifecycle: SandboxLifecycle::Failed.into(),
+                placement: Placement::OnNode,
+                active_node_id: Some(node_dead),
+                ..SandboxSeed::default()
+            },
+        )
+        .await?;
+        // Terminal sandboxes still referencing a live worker node must be
+        // revoked in Postgres without enqueueing node reconcile work.
+        let failed_on_live_id = seed_sandbox(
+            &db,
+            SandboxSeed {
+                lifecycle: SandboxLifecycle::Failed.into(),
+                placement: Placement::OnNode,
+                active_node_id: Some(node_live),
+                ..SandboxSeed::default()
+            },
+        )
+        .await?;
+        let deleted_on_live_id = seed_sandbox(
+            &db,
+            SandboxSeed {
+                lifecycle: pplx_space_sandbox_test_fixtures::Lifecycle::Stored(
+                    pplx_space_sandbox_store::StoredSandboxLifecycle::Deleted,
+                ),
+                placement: Placement::OnNode,
+                active_node_id: Some(node_live),
+                ..SandboxSeed::default()
+            },
+        )
+        .await?;
+        // Non-worker/builder node cannot receive reconcile triggers and must
+        // not roll back eligible sandboxes in the same batch.
+        let non_worker_id = seed_sandbox(
+            &db,
+            SandboxSeed {
+                lifecycle: SandboxLifecycle::Started.into(),
+                placement: Placement::OnNode,
+                active_node_id: Some(node_cluster),
+                ..SandboxSeed::default()
+            },
+        )
+        .await?;
+        // Healthy live sandbox queued behind all unnotifiable rows.
+        let live_id = seed_sandbox(
+            &db,
+            SandboxSeed {
+                lifecycle: SandboxLifecycle::Started.into(),
+                placement: Placement::OnNode,
+                active_node_id: Some(node_live),
+                ..SandboxSeed::default()
+            },
+        )
+        .await?;
+
+        for (sandbox_id, age_secs) in [
+            (dangling_failed_id, 90),
+            (failed_on_live_id, 75),
+            (deleted_on_live_id, 60),
+            (non_worker_id, 45),
+            (live_id, 30),
+        ] {
+            let expired_at = OffsetDateTime::now_utc() - TimeDuration::seconds(age_secs);
+            let expired_override = serde_json::from_value(serde_json::json!({
+                "access": {
+                    "privilege_elevation": "enabled",
+                    "privilege_elevation_expires_at": expired_at.format(&time::format_description::well_known::Rfc3339)?,
+                }
+            }))?;
+            let generation = pplx_space_sandbox_store::guest_config::set_override(
+                &db,
+                sandbox_id,
+                Some(&expired_override),
+            )
+            .await?;
+            assert_eq!(generation, Some(1));
+        }
+
+        // Delete the drained worker node, leaving `dangling_failed_id.active_node_id`
+        // pointing at a non-existent row in `nodes`.
+        sqlx::query(sql!("DELETE FROM nodes WHERE id = $1"))
+            .bind(node_dead)
+            .execute(&test_db.pool)
+            .await?;
+
+        sweep_once(&db, 100).await;
+
+        for sandbox_id in [
+            dangling_failed_id,
+            failed_on_live_id,
+            deleted_on_live_id,
+            non_worker_id,
+            live_id,
+        ] {
+            let (generation, apply_state, next_expiry): (i64, String, Option<OffsetDateTime>) =
+                sqlx::query_as(sql!(
+                    "SELECT guest_config_generation,
+                            guest_config_apply_state,
+                            next_policy_escalation_expires_at
+                     FROM sandboxes
+                     WHERE id = $1"
+                ))
+                .bind(sandbox_id)
+                .fetch_one(&test_db.pool)
+                .await?;
+            assert_eq!(generation, 2, "sandbox {sandbox_id} escalation must revoke");
+            assert_eq!(apply_state, "pending");
+            assert!(
+                next_expiry.is_none(),
+                "sandbox {sandbox_id} expiry index must clear"
+            );
+        }
+
+        let refs = node_refs(&test_db.pool, node_live).await?;
+        assert_eq!(
+            refs.len(),
+            1,
+            "only the live non-terminal sandbox should enqueue a reconcile ref"
+        );
+        assert_eq!(
+            refs[0].facet,
+            ReconcileRef::sandbox_desired_state(live_id).facet_str()
+        );
+        assert_eq!(refs[0].element, Some(live_id.to_string()));
+
+        let triggers = queued_triggers(&test_db.pool, &[node_live]).await?;
+        assert_eq!(triggers.len(), 1);
+        assert_eq!(triggers[0].node_id, node_live);
+        assert_eq!(
+            triggers[0].reasons,
+            vec![ReconcileReason::SandboxDesiredStateUpdated.as_str()]
+        );
+
+        assert!(node_refs(&test_db.pool, node_cluster).await?.is_empty());
+        assert!(
+            queued_triggers(&test_db.pool, &[node_cluster])
+                .await?
+                .is_empty()
+        );
 
         Ok(())
     }
