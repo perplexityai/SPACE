@@ -13,6 +13,13 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::{ArtifactKind, SnapshotId};
 use sha2::{Digest, Sha256};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RestoreNetworkPolicySeed {
+    pub(super) policy: pplx_space_net_common::NetworkPolicyV1,
+    pub(super) generation: u64,
+    pub(super) authority: crate::db::PolicyAuthority,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct RestoreArtifactAsNewContext {
     pub(super) source_sandbox_id: SandboxId,
@@ -21,6 +28,7 @@ pub(super) struct RestoreArtifactAsNewContext {
     pub(super) artifact_kind: ArtifactKind,
     pub(super) target_disk_io_limits: Option<pplx_space_execution_spec::DiskIoLimits>,
     pub(super) volume_encryption: bool,
+    pub(super) target_network_policy: Option<RestoreNetworkPolicySeed>,
 }
 
 impl RestoreArtifactAsNewContext {
@@ -87,6 +95,27 @@ impl RestoreArtifactAsNewContext {
             ));
         }
 
+        let target_network_policy = super::network_policy::optional_network_policy_from_proto(
+            context.network_policy.as_ref(),
+        )?;
+        let target_network_policy_authority =
+            super::network_runtime::create_network_policy_authority(
+                target_network_policy.as_ref(),
+                context.network_policy_authority,
+                crate::db::PolicyAuthority::Cluster,
+            )?;
+        let target_network_policy_generation =
+            super::network_runtime::create_network_policy_generation(
+                target_network_policy.as_ref(),
+                context.network_policy_generation,
+                target_network_policy_authority,
+            );
+        let target_network_policy = target_network_policy.map(|policy| RestoreNetworkPolicySeed {
+            policy,
+            generation: target_network_policy_generation,
+            authority: target_network_policy_authority,
+        });
+
         Ok(Self {
             source_sandbox_id,
             artifact_snapshot_id,
@@ -94,6 +123,7 @@ impl RestoreArtifactAsNewContext {
             artifact_kind,
             target_disk_io_limits,
             volume_encryption: context.volume_encryption,
+            target_network_policy,
         })
     }
 }
@@ -662,6 +692,7 @@ struct RestoringRowInput<'a> {
     meta: &'a crate::snapshot_upload::SnapshotMeta,
     restore_source: &'a pplx_space_artifact_model::ExactStorageUri,
     disk_io_limits_override: Option<pplx_space_execution_spec::DiskIoLimits>,
+    network_policy_seed: Option<&'a RestoreNetworkPolicySeed>,
 }
 
 impl<'a> RestoringRowInput<'a> {
@@ -669,11 +700,13 @@ impl<'a> RestoringRowInput<'a> {
         meta: &'a crate::snapshot_upload::SnapshotMeta,
         restore_source: &'a pplx_space_artifact_model::ExactStorageUri,
         disk_io_limits_override: Option<pplx_space_execution_spec::DiskIoLimits>,
+        network_policy_seed: Option<&'a RestoreNetworkPolicySeed>,
     ) -> Self {
         Self {
             meta,
             restore_source,
             disk_io_limits_override,
+            network_policy_seed,
         }
     }
 }
@@ -699,6 +732,7 @@ fn adopt_restoring_row_under_recovery_claim(
         meta,
         restore_source,
         disk_io_limits_override,
+        network_policy_seed,
     } = row;
     // The ordinary retry writes nothing: with no recovery context there is no
     // CAS, and a retry does not re-insert the row, so all that is left is an
@@ -767,12 +801,13 @@ fn adopt_restoring_row_under_recovery_claim(
             );
         }
     } else {
-        insert_restoring_sandbox_row_from_snapshot(
+        insert_restoring_sandbox_row_from_snapshot_with_policy(
             &tx,
             canonical_id,
             meta,
             restore_source,
             disk_io_limits_override,
+            network_policy_seed,
         )?;
     }
     // The row has to exist before this CAS: it updates `sandboxes` and requires
@@ -810,12 +845,31 @@ fn adopt_restoring_row_under_recovery_claim(
 /// `conn` must already be inside a transaction: the caller adopts the row and
 /// advances the recovery generation together, so this uses the in-transaction
 /// variant rather than opening and committing its own.
+#[cfg(test)]
 pub(super) fn insert_restoring_sandbox_row_from_snapshot(
     conn: &crate::db::Connection,
     canonical_id: &str,
     meta: &crate::snapshot_upload::SnapshotMeta,
     restore_source: &pplx_space_artifact_model::ExactStorageUri,
     disk_io_limits_override: Option<pplx_space_execution_spec::DiskIoLimits>,
+) -> Result<(), crate::snapshot_restore::RestoreError> {
+    insert_restoring_sandbox_row_from_snapshot_with_policy(
+        conn,
+        canonical_id,
+        meta,
+        restore_source,
+        disk_io_limits_override,
+        None,
+    )
+}
+
+pub(super) fn insert_restoring_sandbox_row_from_snapshot_with_policy(
+    conn: &crate::db::Connection,
+    canonical_id: &str,
+    meta: &crate::snapshot_upload::SnapshotMeta,
+    restore_source: &pplx_space_artifact_model::ExactStorageUri,
+    disk_io_limits_override: Option<pplx_space_execution_spec::DiskIoLimits>,
+    network_policy_seed: Option<&RestoreNetworkPolicySeed>,
 ) -> Result<(), crate::snapshot_restore::RestoreError> {
     let sandbox_id = SandboxId::from_str(canonical_id).map_err(|source| {
         crate::snapshot_restore::RestoreError::InvalidSandboxId {
@@ -837,6 +891,11 @@ pub(super) fn insert_restoring_sandbox_row_from_snapshot(
     })?;
     if let Some(disk_io_limits) = disk_io_limits_override {
         recovered_row.disk_io_limits = disk_io_limits;
+    }
+    if let Some(seed) = network_policy_seed {
+        recovered_row.network_policy_override = Some(seed.policy.clone());
+        recovered_row.network_policy_generation = seed.generation;
+        recovered_row.network_policy_authority = seed.authority;
     }
     let restore_operation =
         crate::restore_operation::RemoteRestoreOperation::metadata_staging(restore_source.clone());
@@ -1970,6 +2029,8 @@ impl SandboxManagerService {
                     &staged.meta,
                     &restore_source,
                     restore_artifact_as_new.and_then(|context| context.target_disk_io_limits),
+                    restore_artifact_as_new
+                        .and_then(|context| context.target_network_policy.as_ref()),
                 ),
                 recovery.as_ref(),
                 retrying_interrupted_restore,

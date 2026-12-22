@@ -10,6 +10,7 @@ import (
 	"time"
 
 	taskAPI "github.com/containerd/containerd/api/runtime/task/v3"
+	netpb "github.com/perplexityai/SPACE/shim/proto/net/policy/v1"
 	pb "github.com/perplexityai/SPACE/shim/proto/sandbox/manager/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -24,6 +25,7 @@ type activationPolicyClient struct {
 	installedSeconds int64
 	runningSeconds   int64
 	supportsPolicy   bool
+	lastStartRequest *pb.StartRequest
 }
 
 func (c *activationPolicyClient) Close() error { return nil }
@@ -38,6 +40,7 @@ func (c *activationPolicyClient) Invoke(_ context.Context, method string, reques
 	return nil
 }
 func (c *activationPolicyClient) Start(_ context.Context, r *pb.StartRequest, _ ...grpc.CallOption) (*pb.StartResponse, error) {
+	c.lastStartRequest = r
 	if r.ActivationAutoLifecycle != nil {
 		c.installedSeconds = r.ActivationAutoLifecycle.Stages[0].At.Seconds
 	}
@@ -151,5 +154,62 @@ func TestCapabilityProbeRateLimitedPastDeadline(t *testing.T) {
 	err := requireCreateRequiredEnvironmentSupport(ctx, conn)
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("err = %v, want Unavailable", err)
+	}
+}
+
+func TestForkRestoreSeedsNetworkPolicy(t *testing.T) {
+	sourceID := "01900000-0000-7000-8000-000000000010"
+	snapID := "01900000-0000-7000-8000-000000000011"
+	validPolicy := `{"version":"v1","egress":{"default_action":"deny","allow":[{"domain":"api.example.test"}]}}`
+	forwardRulesPolicy := `{"version":"v1","egress":{"default_action":"deny","allow":[{"domain":"api.example.test"}],"forward_rules":[{"match_destination":{"domain":"api.example.test"},"forward_target":{"host":"proxy.example.test","port":8443}}]},"tls_interception":"on"}`
+
+	for _, tc := range []struct {
+		name          string
+		networkPolicy string
+		wantCode      codes.Code
+		wantGen       uint64
+	}{
+		{"valid_fork_policy", validPolicy, codes.OK, 1},
+		{"unsupported_fork_policy", unsupportedNetworkPolicy, codes.InvalidArgument, 0},
+		{"forward_rules_fork_policy", forwardRulesPolicy, codes.InvalidArgument, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bundle := t.TempDir()
+			annotations := map[string]string{
+				sandboxIDAnnotation:                       "01900000-0000-7000-8000-000000000012",
+				sandboxOwnerAnnotation:                    "review@example.test",
+				sandboxSuspendRestoreStorageURIAnnotation: "s3://snapshots/suspend/" + sourceID + "/" + snapID + "?region=us-east-1",
+				sandboxArtifactRestoreAsNewAnnotation:     `{"sourceSandboxId":"` + sourceID + `","artifactSnapshotId":"` + snapID + `","targetOwner":"user:01900000-0000-7000-8000-000000000013","artifactKind":"disk"}`,
+				sandboxNetworkPolicyAnnotation:            tc.networkPolicy,
+				sandboxNetworkPolicyGenerationAnnotation:  "1",
+				sandboxNetworkPolicyAuthorityAnnotation:   "cluster",
+			}
+			raw, err := json.Marshal(map[string]any{"annotations": annotations})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(filepath.Join(bundle, "config.json"), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			client := &activationPolicyClient{supportsPolicy: true}
+			svc := &spaceTaskService{tasks: map[string]*task{}, sandboxManagerClientFactory: func() (pb.SandboxManagerClient, io.Closer, error) { return client, client, nil }}
+			_, err = svc.Create(context.Background(), &taskAPI.CreateTaskRequest{ID: "fork-netpol", Bundle: bundle})
+			if status.Code(err) != tc.wantCode {
+				t.Fatalf("Create: got %v, want %s", err, tc.wantCode)
+			}
+			if tc.wantCode != codes.OK {
+				return
+			}
+			restore := client.lastStartRequest.GetRestoreArtifactAsNew()
+			if restore == nil || restore.GetNetworkPolicy() == nil {
+				t.Fatalf("RestoreArtifactAsNew.NetworkPolicy = nil, want seeded policy")
+			}
+			if restore.GetNetworkPolicyGeneration() != tc.wantGen {
+				t.Fatalf("NetworkPolicyGeneration = %d, want %d", restore.GetNetworkPolicyGeneration(), tc.wantGen)
+			}
+			if restore.GetNetworkPolicy().GetEgressDefaultAction() != netpb.EgressDefaultAction_EGRESS_DEFAULT_ACTION_DENY {
+				t.Fatalf("EgressDefaultAction = %v, want DENY", restore.GetNetworkPolicy().GetEgressDefaultAction())
+			}
+		})
 	}
 }

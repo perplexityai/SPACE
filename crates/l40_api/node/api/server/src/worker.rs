@@ -971,7 +971,14 @@ impl WorkerApi for WorkerApiService {
             &r.get_ref().checkpoint,
             &r.get_ref().cold_boot_target_environment,
         )?;
-        if r.get_ref().activation_auto_lifecycle.is_some() {
+        if r.get_ref().activation_auto_lifecycle.is_some()
+            || r.get_ref()
+                .restore_artifact_as_new
+                .as_ref()
+                .is_some_and(|ctx| {
+                    ctx.network_policy.is_some() || ctx.network_policy_generation != 0
+                })
+        {
             require_policy_mutation_authority(&r)?;
         }
         self.ensure_disk_allocation_open("StartSandbox").await?;
