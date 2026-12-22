@@ -1937,7 +1937,7 @@ impl SandboxManagerService {
     ) -> Result<Response<StartResponse>, Status> {
         let mut accepted_policy_ref = None;
         let mut response = self
-            .start_sandbox_checking_policy_ref(
+            .boxed_start_checking_policy_ref(
                 req,
                 restrict_to_template_manager_owned,
                 identity_free_direct_authority,
@@ -1949,6 +1949,27 @@ impl SandboxManagerService {
             response.get_mut().accepted_policy_ref = accepted;
         }
         Ok(response)
+    }
+
+    /// Boxes [`Self::start_sandbox_checking_policy_ref`] in a frame of its
+    /// own. The start future is large; an unoptimized build constructs it on
+    /// the stack before moving it into the box, and building it here keeps
+    /// that copy out of the frame that polls it.
+    fn boxed_start_checking_policy_ref<'a>(
+        &'a self,
+        req: StartRequest,
+        restrict_to_template_manager_owned: bool,
+        identity_free_direct_authority: IdentityFreeDirectActivationAuthority,
+        admission: StartAdmission,
+        accepted_policy_ref: &'a mut Option<String>,
+    ) -> futures_util::future::BoxFuture<'a, Result<Response<StartResponse>, Status>> {
+        Box::pin(self.start_sandbox_checking_policy_ref(
+            req,
+            restrict_to_template_manager_owned,
+            identity_free_direct_authority,
+            admission,
+            accepted_policy_ref,
+        ))
     }
 
     /// [`Self::start_sandbox_with_upgrade_authority`], leaving in
@@ -2088,7 +2109,9 @@ impl SandboxManagerService {
         // checked against the persisted policy first. The answer names the
         // policy read here; a network policy update that lands before the
         // launch replaces it, and the gateway then enforces the newer one.
-        *accepted_policy_ref = self.check_start_policy_ref(&sandbox, &start_ctx).await?;
+        *accepted_policy_ref = self
+            .boxed_check_start_policy_ref(&sandbox, &start_ctx)
+            .await?;
         // The hypervisor boundary for an evacuated stopped sandbox. The local
         // row now carries the materialized disk artifact and its pin, which is
         // the whole of what `stopped` means on a node: a rootfs and a row, no

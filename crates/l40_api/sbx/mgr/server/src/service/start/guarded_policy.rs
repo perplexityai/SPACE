@@ -11,11 +11,21 @@ use crate::service::network_policy::{
 };
 
 impl SandboxManagerService {
+    /// Boxes [`Self::check_start_policy_ref`] in a frame of its own, so the
+    /// start future's frame holds neither the check's future nor a copy of it.
+    pub(super) fn boxed_check_start_policy_ref<'a>(
+        &'a self,
+        sandbox: &'a crate::db::SandboxRow,
+        ctx: &'a StartSandboxContext,
+    ) -> futures_util::future::BoxFuture<'a, Result<Option<String>, Status>> {
+        Box::pin(self.check_start_policy_ref(sandbox, ctx))
+    }
+
     /// Checks `sandbox`'s persisted effective policy against the Start's
     /// expected reference, answering the reference it holds. Without an
     /// expected reference nothing is answered, and the Start RPC is refused
     /// when that policy is a cluster policy with forward rules.
-    pub(super) async fn check_start_policy_ref(
+    async fn check_start_policy_ref(
         &self,
         sandbox: &crate::db::SandboxRow,
         ctx: &StartSandboxContext,
