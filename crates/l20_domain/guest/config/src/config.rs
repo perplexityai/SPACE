@@ -472,6 +472,13 @@ impl GuestAccessConfigV1 {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GuestConfigV1 {
+    /// Advanced under the template row lock, including removal of the last
+    /// setting. Only the template layer contributes to the projected revision.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub template_revision: Option<u64>,
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")
@@ -620,6 +627,7 @@ impl GuestConfigV1 {
     /// `timeout: "none"`.
     #[must_use]
     pub fn for_create_at(mut self, now: OffsetDateTime) -> Self {
+        self.template_revision = None;
         if let Some(access) = self.access.as_mut()
             && access.ssh_expires_at.is_none()
             && access
@@ -632,40 +640,7 @@ impl GuestConfigV1 {
         self
     }
 
-    /// Apply a partial patch to a baseline document (such as a template
-    /// default), where settings are permanent and carry no expiry timestamp.
-    pub fn apply_patch(&mut self, patch: GuestConfigPatch) {
-        if let Some(access_patch) = patch.access {
-            let access = self.access.get_or_insert_with(GuestAccessConfigV1::default);
-            if let Some(elevation_patch) = access_patch.privilege_elevation {
-                access.privilege_elevation = match elevation_patch {
-                    SettingPatch::Set { value, .. } => Some(value),
-                    SettingPatch::InheritTemplateDefault => None,
-                };
-                access.privilege_elevation_expires_at = None;
-            }
-            if let Some(ssh_patch) = access_patch.ssh {
-                match ssh_patch {
-                    SettingPatch::Set { value, .. } => {
-                        if let Some(existing) = access.ssh.as_mut() {
-                            existing.apply_policy(value);
-                        } else {
-                            access.ssh = Some(SshAccessConfigV1::from(value));
-                        }
-                    }
-                    SettingPatch::InheritTemplateDefault => {
-                        access.ssh = None;
-                    }
-                }
-                access.ssh_expires_at = None;
-            }
-            if access.is_empty() {
-                self.access = None;
-            }
-        }
-    }
-
-    /// Apply a partial patch to a sandbox override document at `now`.
+    /// Apply a partial patch to a template or sandbox document at `now`.
     ///
     /// Escalations (`privilege_elevation = enabled` or `ssh.state = enabled`)
     /// default to [`DEFAULT_ESCALATION_TIMEOUT_SECS`] (5 minutes) unless the
@@ -721,9 +696,10 @@ impl GuestConfigV1 {
 
 /// A [`GuestConfigV1`] as read from storage.
 ///
-/// Releases without `access.ssh` stored whatever a caller put there. Rows are
-/// read in batches, so failing on one would hold back the others. An SSH
-/// setting that cannot be read is disabled instead. Requests are still strict.
+/// Releases without `access.ssh` and `template_revision` stored whatever a
+/// caller put there. Rows are read in batches, so failing on one would hold back
+/// the others. If either cannot be read, SSH is disabled and the revision
+/// dropped. Requests are still strict.
 #[cfg(feature = "serde")]
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(try_from = "serde_json::Value")]
@@ -734,18 +710,20 @@ impl TryFrom<serde_json::Value> for StoredGuestConfigV1 {
     type Error = serde_json::Error;
 
     fn try_from(mut document: serde_json::Value) -> Result<Self, Self::Error> {
-        let error = match GuestConfigV1::deserialize(&document) {
-            Ok(config) => return Ok(Self(config)),
-            Err(error) => error,
-        };
-        let Some(access) = document
-            .get_mut("access")
-            .and_then(serde_json::Value::as_object_mut)
-        else {
-            return Err(error);
-        };
-        access.remove("ssh_expires_at");
-        access.insert("ssh".to_owned(), serde_json::json!({ "state": "disabled" }));
+        if let Ok(mut config) = GuestConfigV1::deserialize(&document) {
+            // Longer than the 15 digits that the store's queries accept.
+            config
+                .template_revision
+                .take_if(|revision| *revision >= 10_u64.pow(15));
+            return Ok(Self(config));
+        }
+        if let Some(fields) = document.as_object_mut() {
+            fields.remove("template_revision");
+            if let Some(access) = fields.get_mut("access").and_then(|a| a.as_object_mut()) {
+                access.remove("ssh_expires_at");
+                access.insert("ssh".to_owned(), serde_json::json!({ "state": "disabled" }));
+            }
+        }
         serde_json::from_value(document).map(Self)
     }
 }

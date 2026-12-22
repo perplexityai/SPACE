@@ -24,6 +24,7 @@ use pplx_space_spaced_guest_protocol::proto::bridge_guest::filesystem_client::Fi
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::meta_client::MetaClient as BridgeGuestClient;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::networking_client::NetworkingClient as BridgeGuestNetworkingClient;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_client::ProcessClient as BridgeGuestProcessClient;
+use pplx_space_spaced_guest_protocol::proto::bridge_guest::ssh_client::SshClient as BridgeGuestSshClient;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
     ConfigureGuestRequest as BridgeGuestConfigureGuestRequest,
     ConfigureProcessEnvRequest as BridgeGuestConfigureProcessEnvRequest,
@@ -66,6 +67,9 @@ use proto::filesystem_server::{Filesystem, FilesystemServer};
 use proto::meta_server::{Meta, MetaServer};
 use proto::networking_server::{Networking, NetworkingServer};
 use proto::process_server::{Process, ProcessServer};
+use proto::ssh_server::Ssh;
+#[cfg(target_os = "linux")]
+use proto::ssh_server::SshServer;
 use proto::{
     CloseStdinRequest, CloseStdinResponse, ConfigureGuestRequest, ConfigureGuestResponse,
     ConfigureProcessEnvRequest, ConfigureProcessEnvResponse, ConnectProcessRequest,
@@ -102,6 +106,7 @@ mod networking;
 mod process;
 mod protocol;
 mod run;
+mod ssh_grant;
 
 pub use pplx_space_execution_spec::guest_image::QualifiedGuestAgent;
 pub use run::{RunSpacedHostError, SERVICE_NAME, SpacedHostBootType, SpacedHostRunConfig, run};
@@ -245,6 +250,9 @@ impl GuestReadinessCoordinator {
 }
 
 struct SpacedHostServiceInner {
+    ssh_grant: ssh_grant::Grants,
+    ssh_host_instance: uuid::Uuid,
+    ssh_listening: std::sync::atomic::AtomicBool,
     update: update::HostUpdate,
     guest_agent: pplx_space_execution_spec::guest_image::QualifiedGuestAgent,
     shutdown: CancellationToken,

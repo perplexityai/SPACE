@@ -206,6 +206,7 @@ space_rust_library(
         "//crates/l20_domain/execution/spec:lib",
         "//crates/l20_domain/firewall/rules/model:lib",
         "//crates/l20_domain/firewall/rules/protocol:lib",
+        "//crates/l20_domain/guest/config:lib",
         "//crates/l20_domain/guest/process:lib",
         "//crates/l20_domain/node/drain:lib",
         "//crates/l20_domain/node/model:lib",

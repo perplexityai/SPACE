@@ -312,7 +312,10 @@ pub struct ObservedGuestCapabilities {
     pub isolation_class: IsolationClass,
     pub guest_os: Option<GuestOperatingSystem>,
     pub supported_settings: Vec<GuestSettingKey>,
-    /// Persistent per-sandbox OpenSSH Ed25519 host public key reported by `spaced`.
+    /// Trusted host process that attested this key, independent of guest disk.
+    pub ssh_host_instance: Option<String>,
+    pub ssh_identity_conflict: bool,
+    /// OpenSSH Ed25519 public key for this sandbox runtime.
     pub ssh_host_key_public: Option<String>,
     /// SHA-256 fingerprint of `ssh_host_key_public` (`SHA256:...`).
     pub ssh_host_key_fingerprint: Option<String>,
@@ -321,6 +324,10 @@ pub struct ObservedGuestCapabilities {
 #[cfg(feature = "serde")]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ObservedGuestCapabilitiesWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ssh_host_instance: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ssh_identity_conflict: bool,
     isolation_class: IsolationClass,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     guest_os: Option<GuestOperatingSystem>,
@@ -347,6 +354,8 @@ impl From<ObservedGuestCapabilities> for ObservedGuestCapabilitiesWire {
                 .map(|setting| setting.as_str().to_owned())
                 .collect(),
             ssh_host_key_public: caps.ssh_host_key_public,
+            ssh_host_instance: caps.ssh_host_instance,
+            ssh_identity_conflict: caps.ssh_identity_conflict,
             ssh_host_key_fingerprint: caps.ssh_host_key_fingerprint,
         }
     }
@@ -374,6 +383,8 @@ impl From<ObservedGuestCapabilitiesWire> for ObservedGuestCapabilities {
             guest_os: wire.guest_os,
             supported_settings,
             ssh_host_key_public: wire.ssh_host_key_public,
+            ssh_host_instance: wire.ssh_host_instance,
+            ssh_identity_conflict: wire.ssh_identity_conflict,
             ssh_host_key_fingerprint: wire.ssh_host_key_fingerprint,
         }
     }
@@ -398,6 +409,8 @@ impl ObservedGuestCapabilities {
             guest_os: Some(GuestOperatingSystem::Linux),
             supported_settings: HARDWARE_VM_LINUX_SETTINGS.to_vec(),
             ssh_host_key_public: None,
+            ssh_host_instance: None,
+            ssh_identity_conflict: false,
             ssh_host_key_fingerprint: None,
         }
     }

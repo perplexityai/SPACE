@@ -1,6 +1,5 @@
 //! `SetGuestConfig` RPC handler on `SandboxManagerService`.
 
-use pplx_space_execution_spec::{GuestOperatingSystem, IsolationClass};
 use pplx_space_guest_config::{ApplyState, GuestConfigV1, ObservedGuestCapabilities};
 use pplx_space_sbx_mgr_store::db;
 use pplx_space_sbx_mgr_store::state::{SandboxState, SandboxStatus};
@@ -14,11 +13,8 @@ use super::peer_allow_lists::ALLOW_SANDBOX_GUEST_CONFIG_OPERATOR;
 /// Capabilities of a guest whose agent has no `ConfigureGuest` at all.
 fn unsupported_capabilities_json() -> Option<String> {
     let caps = ObservedGuestCapabilities {
-        isolation_class: IsolationClass::HardwareVm,
-        guest_os: Some(GuestOperatingSystem::Linux),
         supported_settings: Vec::new(),
-        ssh_host_key_public: None,
-        ssh_host_key_fingerprint: None,
+        ..ObservedGuestCapabilities::default_hardware_vm_linux()
     };
     serde_json::to_string(&caps).ok()
 }
@@ -43,7 +39,7 @@ impl SandboxManagerService {
 
         let _apply_guard = crate::guest_config::lock_sandbox_guest_config(&req.sandbox_id).await;
 
-        let (is_running, cached_not_applicable) = {
+        let (sandbox, is_running, cached_not_applicable) = {
             let conn = self.db_conn()?;
             let sandbox = db::read::sandbox(&conn, &req.sandbox_id)
                 .map_err(|error| Status::internal(format!("db error: {error}")))?
@@ -81,7 +77,7 @@ impl SandboxManagerService {
                     && existing.config_json.as_deref() == Some(req.config_json.as_str())
                     && existing.apply_state.as_deref() == Some("not_applicable")
             });
-            (is_running, cached_not_applicable)
+            (sandbox, is_running, cached_not_applicable)
         };
 
         if let Some(existing) = cached_not_applicable {
@@ -156,12 +152,29 @@ impl SandboxManagerService {
             }));
         }
 
-        let outcome = crate::guest_config::apply_guest_config_to_spaced(
-            &req.sandbox_id,
-            &config,
-            req.generation,
-        )
-        .await;
+        let client = self.connect_spaced_host(&sandbox).await?;
+        let mut outcome =
+            crate::guest_config::apply_to_host(&client, &req.sandbox_id, &config, req.generation)
+                .await;
+        if outcome.apply_state == ApplyState::Applied
+            && config
+                .effective_ssh_now()
+                .is_some_and(|policy| policy.state.is_enabled())
+            && let Err(error) = self
+                .publish_ssh_route(
+                    &sandbox,
+                    outcome
+                        .guest_capabilities
+                        .as_ref()
+                        .and_then(|caps| caps.ssh_host_instance.as_deref()),
+                )
+                .await
+        {
+            outcome.guest_capabilities = None;
+            outcome.apply_state = ApplyState::Failed;
+            outcome.applied_generation = existing_applied;
+            outcome.error = Some(error.message().to_owned());
+        }
         crate::guest_config::remember_applied(
             &req.sandbox_id,
             req.generation,
@@ -205,7 +218,7 @@ impl SandboxManagerService {
         task_tracker: &tokio_util::task::TaskTracker,
     ) {
         const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
-        let db = self.db.clone();
+        let service = self.clone();
         task_tracker.spawn(async move {
             let mut interval = tokio::time::interval(POLL_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -213,7 +226,8 @@ impl SandboxManagerService {
                 tokio::select! {
                     () = shutdown_token.cancelled() => break,
                     _ = interval.tick() => {
-                        crate::guest_config::enforce_expired_guest_configs_once(&db).await;
+                        crate::guest_config::enforce_expired_guest_configs_once(&service.db).await;
+                        service.publish_missing_ssh_routes().await;
                     }
                 }
             }

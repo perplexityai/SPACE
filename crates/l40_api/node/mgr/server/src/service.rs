@@ -155,6 +155,24 @@ fn ensure_sidecar_run_dir_permissions(path: &str) -> Result<(), Status> {
     cleanup_helpers::chmod_path_blocking(path, 0o2770)
 }
 
+/// Node-api connects here without being able to enter the control directory.
+/// Only root creates names in the parent, so one sandbox cannot take another's.
+fn prepare_ssh_relay_dir(sandbox_id: &str, sandbox_uid: u32) -> Result<(), Status> {
+    use pplx_space_host_layout::paths;
+    let directory = paths::ssh_relay_run_dir(sandbox_id);
+    for (path, uid, mode) in [
+        (paths::SSH_RELAY_RUN_DIR, 0, 0o755),
+        (directory.as_str(), sandbox_uid, 0o711),
+    ] {
+        validate_sandbox_artifact_dir_shape(Path::new(path))?;
+        std::fs::create_dir_all(path)
+            .map_err(|error| Status::internal(format!("create SSH relay directory: {error}")))?;
+        cleanup_helpers::chown_path_blocking(path, uid, uid)?;
+        cleanup_helpers::chmod_path_blocking(path, mode)?;
+    }
+    Ok(())
+}
+
 fn validate_sandbox_artifact_dir_shape(path: &Path) -> Result<(), Status> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(Status::invalid_argument(

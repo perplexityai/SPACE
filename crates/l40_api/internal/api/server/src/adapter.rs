@@ -1895,8 +1895,7 @@ fn ssh_host_key_matches_fingerprint(
     match (&caps.ssh_host_key_public, &caps.ssh_host_key_fingerprint) {
         (None, None) => true,
         (Some(public), Some(fingerprint)) => public
-            .split_whitespace()
-            .nth(1)
+            .strip_prefix("ssh-ed25519 ")
             .and_then(|blob| STANDARD.decode(blob).ok())
             .filter(|blob| blob.len() == ED25519_PREFIX.len() + 32)
             .filter(|blob| blob.starts_with(ED25519_PREFIX))

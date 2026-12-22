@@ -438,6 +438,9 @@ rstest = { version = "0.27", default-features = false }
 rtnetlink = "0.23"
 # Keep the bundled SQLite above the WAL page-size memory-disclosure fix.
 rusqlite = { version = "0.41.1", features = ["bundled", "trace"] }
+# The modern algorithms only: AES-CTR is for clients without an AEAD cipher.
+russh = { version = "0.66.2", default-features = false, features = ["aws-lc-rs", "cipher-aes-ctr", "cipher-aes-gcm", "flate2", "kex-mlkem", "key-ecdsa"] }
+russh-sftp = "3.0"
 rustls = { version = "0.23.46", default-features = false }
 schemars = "1"
 serde = "1"

@@ -351,22 +351,53 @@ impl BridgeGuestMeta for SpacedGuestService {
                     ));
                 }
             };
+        // A manager that predates SSH omits it and could never revoke it.
+        let ssh_config = access.ssh.unwrap_or_else(|| {
+            pplx_space_spaced_guest_protocol::proto::bridge_guest::SshAccessConfig {
+                state:
+                    pplx_space_spaced_guest_protocol::proto::bridge_guest::SshAccessState::Disabled
+                        as i32,
+                ..Default::default()
+            }
+        });
+        let ssh = std::sync::Arc::clone(&self.inner.ssh);
         let applied_generation = self
             .inner
             .guest_config
-            .apply_privilege_elevation(privilege_elevation, request.generation)
+            .apply(
+                privilege_elevation,
+                request.generation,
+                move |elevation_changed| {
+                    if elevation_changed {
+                        ssh.apply_config(&ssh_config)
+                    } else {
+                        ssh.apply_revocations(&ssh_config)
+                    }
+                },
+            )
             .await?;
+        // Already applied, so a missing key is not a failure. An enabled policy
+        // has one; the node keeps the identity it pinned when this has none.
+        let ssh_identity = match self.inner.ssh.ensure_host_key() {
+            Ok((_, identity)) => identity,
+            Err(error) => {
+                tracing::warn!(%error, "no SSH host key to report");
+                Default::default()
+            }
+        };
         tracing::info!(
             command = "bridge_guest_configure_guest",
             privilege_elevation = privilege_elevation.as_str(),
+            ssh_enabled = self.inner.ssh.is_enabled(),
+            ssh_host_key_fingerprint = %ssh_identity.fingerprint_sha256,
             applied_generation,
             "configured sandbox guest settings"
         );
         Ok(Response::new(ConfigureGuestResponse {
             applied_generation,
             service_generation: self.inner.service_generation.clone(),
-            ssh_host_key_public: String::new(),
-            ssh_host_key_fingerprint: String::new(),
+            ssh_host_key_public: ssh_identity.public_key_openssh,
+            ssh_host_key_fingerprint: ssh_identity.fingerprint_sha256,
         }))
     }
 

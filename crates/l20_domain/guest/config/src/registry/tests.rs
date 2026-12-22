@@ -114,6 +114,8 @@ fn observed_guest_capabilities_round_trip_and_drive_admission() {
         guest_os: Some(GuestOperatingSystem::Linux),
         supported_settings: Vec::new(),
         ssh_host_key_public: None,
+        ssh_host_instance: None,
+        ssh_identity_conflict: false,
         ssh_host_key_fingerprint: None,
     };
     assert_eq!(

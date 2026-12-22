@@ -30,10 +30,6 @@ service SandboxManager {
   // to an existing sandbox via spaced.
   rpc SetGuestConfig(SetGuestConfigRequest) returns (SetGuestConfigResponse);
 
-  // Bidirectional SSH protocol byte relay to a sandbox's embedded russh server
-  // inside spaced over vsock. First chunk carries `sandbox_id`.
-  rpc RelaySsh(stream SshRelayChunk) returns (stream SshRelayChunk);
-
   // Start a sandbox: fresh boot, or restore from checkpoint/suspend state.
   rpc Start(StartRequest) returns (StartResponse);
 

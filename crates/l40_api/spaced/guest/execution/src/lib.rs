@@ -32,6 +32,7 @@ type GuestFileChunkStream =
 const IDEMPOTENCY_RECORD_TTL: Duration = Duration::from_secs(60);
 const MAX_PROCESS_TAG_BYTES: usize = 4 * 1024;
 
+mod attached;
 mod execution;
 mod filesystem;
 pub use filesystem::router::FilesystemHandle;
@@ -45,6 +46,7 @@ mod payload;
 mod placement;
 mod process;
 mod worker_executable;
+pub use attached::{AttachedCommand, AttachedProgram};
 pub use execution::{CreateExecutionServiceError, ExecutionService, ExecutionServiceConfig};
 use idempotency::IdempotencyStore;
 pub use identity_policy::IdentityPolicy;

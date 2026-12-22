@@ -632,6 +632,7 @@ impl NodeManagerService {
         } else {
             for path in [
                 paths::isolated_net_gateway_run_dir(sandbox_id),
+                paths::ssh_relay_run_dir(sandbox_id),
                 format!("{RUN_DIR}/{sandbox_id}"),
                 format!("{CACHE_DIR}/{sandbox_id}"),
                 format!("{JAIL_DIR}/firecracker/{sandbox_id}"),

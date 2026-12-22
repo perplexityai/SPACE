@@ -96,33 +96,39 @@ fn patch_sets_and_clears_section_independently() {
     let mut config = GuestConfigV1::default();
     assert!(config.is_empty());
 
-    config.apply_patch(GuestConfigPatch {
-        access: Some(GuestAccessConfigPatch {
-            privilege_elevation: Some(SettingPatch::Set {
-                value: PrivilegeElevation::Enabled,
-                timeout: None,
+    config.apply_patch_at(
+        GuestConfigPatch {
+            access: Some(GuestAccessConfigPatch {
+                privilege_elevation: Some(SettingPatch::Set {
+                    value: PrivilegeElevation::Enabled,
+                    timeout: None,
+                }),
+                ..Default::default()
             }),
-            ..Default::default()
-        }),
-    });
+        },
+        OffsetDateTime::UNIX_EPOCH,
+    );
     assert_eq!(
         config.privilege_elevation(),
         Some(PrivilegeElevation::Enabled)
     );
 
     // Empty patch preserves existing override.
-    config.apply_patch(GuestConfigPatch::default());
+    config.apply_patch_at(GuestConfigPatch::default(), OffsetDateTime::UNIX_EPOCH);
     assert_eq!(
         config.privilege_elevation(),
         Some(PrivilegeElevation::Enabled)
     );
 
-    config.apply_patch(GuestConfigPatch {
-        access: Some(GuestAccessConfigPatch {
-            privilege_elevation: Some(SettingPatch::InheritTemplateDefault),
-            ..Default::default()
-        }),
-    });
+    config.apply_patch_at(
+        GuestConfigPatch {
+            access: Some(GuestAccessConfigPatch {
+                privilege_elevation: Some(SettingPatch::InheritTemplateDefault),
+                ..Default::default()
+            }),
+        },
+        OffsetDateTime::UNIX_EPOCH,
+    );
     assert!(config.is_empty());
     assert!(config.access.is_none());
 }
@@ -162,15 +168,18 @@ fn serde_round_trip_forward_compat_and_strict_patch_rejection() {
     );
 
     // Patching a known setting must preserve unknown fields at both levels.
-    forward.apply_patch(GuestConfigPatch {
-        access: Some(GuestAccessConfigPatch {
-            privilege_elevation: Some(SettingPatch::Set {
-                value: PrivilegeElevation::Disabled,
-                timeout: None,
+    forward.apply_patch_at(
+        GuestConfigPatch {
+            access: Some(GuestAccessConfigPatch {
+                privilege_elevation: Some(SettingPatch::Set {
+                    value: PrivilegeElevation::Disabled,
+                    timeout: None,
+                }),
+                ..Default::default()
             }),
-            ..Default::default()
-        }),
-    });
+        },
+        OffsetDateTime::UNIX_EPOCH,
+    );
     let reserialized: serde_json::Value =
         serde_json::to_value(&forward).expect("reserialize patched forward document");
     assert_eq!(
@@ -188,12 +197,15 @@ fn serde_round_trip_forward_compat_and_strict_patch_rejection() {
 
     // Clearing the known setting must not drop `access` or report `is_empty()` while
     // unknown fields remain in either `access` or the top-level document.
-    forward.apply_patch(GuestConfigPatch {
-        access: Some(GuestAccessConfigPatch {
-            privilege_elevation: Some(SettingPatch::InheritTemplateDefault),
-            ..Default::default()
-        }),
-    });
+    forward.apply_patch_at(
+        GuestConfigPatch {
+            access: Some(GuestAccessConfigPatch {
+                privilege_elevation: Some(SettingPatch::InheritTemplateDefault),
+                ..Default::default()
+            }),
+        },
+        OffsetDateTime::UNIX_EPOCH,
+    );
     assert!(!forward.is_empty());
     assert!(forward.access.is_some());
     let after_inherit: serde_json::Value =
@@ -417,15 +429,18 @@ fn stored_ssh_policy_preserves_unknown_fields_while_patch_rejects_them() {
     assert_eq!(doc.ssh(), Some(SshAccessPolicy::enabled(false)));
 
     // Updating ssh via patch preserves unknown future fields on write-back.
-    doc.apply_patch(GuestConfigPatch {
-        access: Some(GuestAccessConfigPatch {
-            privilege_elevation: None,
-            ssh: Some(SettingPatch::Set {
-                value: SshAccessPolicy::disabled(),
-                timeout: None,
+    doc.apply_patch_at(
+        GuestConfigPatch {
+            access: Some(GuestAccessConfigPatch {
+                privilege_elevation: None,
+                ssh: Some(SettingPatch::Set {
+                    value: SshAccessPolicy::disabled(),
+                    timeout: None,
+                }),
             }),
-        }),
-    });
+        },
+        OffsetDateTime::UNIX_EPOCH,
+    );
     let reserialized: serde_json::Value =
         serde_json::to_value(&doc).expect("reserialize stored doc");
     assert_eq!(reserialized["access"]["ssh"]["state"], "disabled");
@@ -498,4 +513,16 @@ fn stored_ssh_setting_that_cannot_be_read_is_disabled_and_keeps_the_rest() {
         Some(SshAccessPolicy::enabled(true))
     );
     read(serde_json::json!({ "privilege_elevation": 5 })).expect_err("not an SSH problem");
+    for revision in [serde_json::json!("old"), serde_json::json!(u64::MAX)] {
+        let stored: crate::StoredGuestConfigV1 = serde_json::from_value(serde_json::json!({
+            "template_revision": revision,
+            "access": { "privilege_elevation": "disabled" },
+        }))
+        .expect("readable");
+        assert_eq!(stored.0.template_revision, None);
+        assert_eq!(
+            stored.0.privilege_elevation(),
+            Some(PrivilegeElevation::Disabled)
+        );
+    }
 }

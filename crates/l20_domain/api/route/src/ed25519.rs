@@ -483,6 +483,52 @@ pub struct SpaceApiRouteEd25519VerificationKey {
     pub public_key: Vec<u8>,
 }
 
+/// Read-only routing evidence published by the manager after attesting a
+/// running endpoint. Carries public verification keys, never a signing key.
+#[derive(Serialize, Deserialize, PartialEq)]
+pub struct SshRoute {
+    pub instance: String,
+    pub identity: SandboxRouteIdentity,
+    pub pid: i32,
+    pub uid: u32,
+    pub issuer: String,
+    pub cluster_id: ClusterId,
+    pub keys: Vec<(String, Vec<u8>)>,
+}
+
+impl SshRoute {
+    pub fn authorize(&self, metadata: &MetadataMap) -> Result<(), tonic::Status> {
+        let denied = || tonic::Status::permission_denied("SSH route not authorized");
+        let token = space_api_route_ed25519_token_from_metadata(metadata)
+            .map_err(|_| denied())?
+            .ok_or_else(denied)?;
+        let keys = self
+            .keys
+            .iter()
+            .map(|(id, bytes)| {
+                Ok(SpaceApiRouteEd25519VerificationKey {
+                    key_id: SpaceApiRouteEd25519KeyId::parse(id.clone())?,
+                    public_key: bytes.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, SpaceApiRouteEd25519Error>>()
+            .map_err(|_| denied())?;
+        let verifier = SpaceApiRouteEd25519Verifier::new(
+            SpaceApiRouteEd25519Issuer::parse(self.issuer.clone()).map_err(|_| denied())?,
+            self.cluster_id.clone(),
+            keys,
+        )
+        .map_err(|_| denied())?;
+        let claims = verifier.verify(&token).map_err(|_| denied())?;
+        if claims.purpose != SpaceApiRoutePurpose::SpaceApiBridge
+            || claims.route_identity != self.identity
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SpaceApiRouteEd25519VerificationBundle {
     pub generation: SpaceApiRouteEd25519VerificationGeneration,

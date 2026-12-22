@@ -111,9 +111,20 @@ impl Meta for SpacedHostService {
             .access
             .ok_or_else(|| Status::invalid_argument("guest config access section is required"))?;
         let privilege_elevation = access.privilege_elevation;
+        let mut update = self
+            .inner
+            .ssh_grant
+            .begin(request.generation, access.ssh.as_ref())
+            .await?;
+        let refused = update.refused().cloned();
         let ssh = access.ssh.map(|ssh| {
             pplx_space_spaced_guest_protocol::proto::bridge_guest::SshAccessConfig {
-                state: ssh.state,
+                state: if refused.is_some() {
+                    pplx_space_spaced_guest_protocol::proto::bridge_guest::SshAccessState::Disabled
+                        as i32
+                } else {
+                    ssh.state
+                },
                 allow_root: ssh.allow_root,
                 user_ca_public_key: ssh.user_ca_public_key,
                 sandbox_id: ssh.sandbox_id,
@@ -145,7 +156,20 @@ impl Meta for SpacedHostService {
                 },
             )
             .await?;
+        if response.applied_generation != generation {
+            return Err(Status::aborted("guest configuration generation changed"));
+        }
+        if let Some(refused) = refused {
+            return Err(refused);
+        }
+        let ssh_grant_enforced = self
+            .inner
+            .ssh_listening
+            .load(std::sync::atomic::Ordering::Acquire)
+            && update.commit()?;
         Ok(Response::new(ConfigureGuestResponse {
+            ssh_host_instance: self.inner.ssh_host_instance.to_string(),
+            ssh_grant_enforced,
             applied_generation: response.applied_generation,
             service_generation: response.service_generation,
             ssh_host_key_public: response.ssh_host_key_public,

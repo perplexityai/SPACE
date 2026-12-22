@@ -15,6 +15,7 @@ use futures_util::StreamExt as _;
 use pplx_space_build_mgr_client::proto as build_proto;
 use pplx_space_cluster_pool::WarmPoolStore;
 use pplx_space_cluster_trigger_queue::enqueue_triggers_tx;
+use pplx_space_guest_config::GuestConfigV1;
 use pplx_space_guest_process::IdempotencyKey;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_node_registration_store::direct::registry as direct_registry;
@@ -623,6 +624,17 @@ pub async fn update_template(
     {
         return api_error(StatusCode::BAD_REQUEST, message).into_response();
     }
+    if let Some(patch) = &request.guest_config {
+        let mut requested = GuestConfigV1::default();
+        requested.apply_patch_at(patch.clone(), OffsetDateTime::now_utc());
+        if requested.next_escalation_expires_at().is_some() {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "template guest_config is permanent; set timeout to \"none\"",
+            )
+            .into_response();
+        }
+    }
     let expected_generation = if request.network_policy.is_some() {
         match parse_if_match_generation(&headers) {
             Ok(value) => value,
@@ -709,7 +721,16 @@ pub async fn update_template(
                 .await
                 .map_err(|error| (scope, error))?
                 .unwrap_or_default();
-            config.apply_patch(patch.clone());
+            let old_ssh = config.ssh();
+            config.apply_patch_at(patch.clone(), OffsetDateTime::now_utc());
+            if old_ssh != config.ssh() {
+                config.template_revision = Some(
+                    config
+                        .template_revision
+                        .unwrap_or_default()
+                        .saturating_add(1),
+                );
+            }
             let updated = pplx_space_template_store::guest_config::set_if_present(
                 &mut tx,
                 &template_name,

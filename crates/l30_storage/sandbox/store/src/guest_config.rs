@@ -74,7 +74,8 @@ pub async fn get(
     let row = sqlx::query_as::<_, RawGuestConfigRow>(sql!(
         "SELECT t.guest_config AS template_config,
                 s.guest_config_override AS sandbox_override,
-                s.guest_config_generation AS generation,
+                s.guest_config_generation + CASE WHEN (t.guest_config->'template_revision')::text ~ '^[0-9]{1,15}$'
+                    THEN (t.guest_config->>'template_revision')::bigint ELSE 0 END AS generation,
                 s.guest_config_applied_generation AS applied_generation,
                 s.guest_config_apply_state AS apply_state,
                 s.guest_config_apply_error AS apply_error,
@@ -93,7 +94,12 @@ pub async fn get(
         sandbox_override: row.sandbox_override.map(|json| json.0.0),
         generation: row.generation,
         applied_generation: row.applied_generation,
-        apply_state: row.apply_state.as_deref().and_then(parse_apply_state),
+        apply_state: match row.apply_state.as_deref().and_then(parse_apply_state) {
+            Some(ApplyState::Applied) | None if row.applied_generation < row.generation => {
+                Some(ApplyState::Pending)
+            }
+            state => state,
+        },
         apply_error: row.apply_error,
         service_generation: row.service_generation,
         guest_capabilities: row.guest_capabilities.map(|json| json.0),
@@ -176,43 +182,53 @@ pub async fn record_apply_states(
 
     let updated: Vec<SandboxId> = sqlx::query_scalar::<_, SandboxId>(sql!(
         "WITH input AS (
-             SELECT *
+             SELECT u.*, CASE WHEN (t.guest_config->'template_revision')::text ~ '^[0-9]{1,15}$'
+                    THEN (t.guest_config->>'template_revision')::bigint ELSE 0 END AS template_revision
              FROM UNNEST($2::uuid[], $3::bigint[], $4::bigint[], $5::text[], $6::text[], $7::text[], $8::jsonb[])
                  AS u(sandbox_id, attempted_generation, applied_generation, apply_state, apply_error, service_generation, guest_capabilities)
+             JOIN sandboxes current_row ON current_row.id = u.sandbox_id
+             LEFT JOIN templates t ON t.name = current_row.template_id
          )
          UPDATE sandboxes s
          SET guest_config_applied_generation = GREATEST(s.guest_config_applied_generation, i.applied_generation),
              guest_config_apply_state = CASE
-                 WHEN i.attempted_generation >= s.guest_config_generation
+                 WHEN i.attempted_generation >= s.guest_config_generation + i.template_revision
                  THEN i.apply_state
                  ELSE s.guest_config_apply_state
              END,
              guest_config_apply_error = CASE
-                 WHEN i.attempted_generation >= s.guest_config_generation
+                 WHEN i.attempted_generation >= s.guest_config_generation + i.template_revision
                  THEN i.apply_error
                  ELSE s.guest_config_apply_error
              END,
              guest_config_service_generation = CASE
-                 WHEN i.attempted_generation >= s.guest_config_generation
+                 WHEN i.attempted_generation >= s.guest_config_generation + i.template_revision
                  THEN COALESCE(i.service_generation, s.guest_config_service_generation)
                  ELSE s.guest_config_service_generation
              END,
              guest_capabilities = CASE
-                 WHEN i.attempted_generation >= s.guest_config_generation
-                 THEN COALESCE(
-                     i.guest_capabilities || jsonb_strip_nulls(jsonb_build_object(
-                         'ssh_host_key_public', CASE
-                             WHEN s.guest_capabilities->>'ssh_host_key_fingerprint' IS NULL
-                             THEN i.guest_capabilities->>'ssh_host_key_public'
-                             ELSE s.guest_capabilities->>'ssh_host_key_public'
-                         END,
-                         'ssh_host_key_fingerprint', COALESCE(
-                             s.guest_capabilities->>'ssh_host_key_fingerprint',
-                             i.guest_capabilities->>'ssh_host_key_fingerprint'
-                         )
-                     )),
-                     s.guest_capabilities
-                 )
+                 WHEN i.attempted_generation >= s.guest_config_generation + i.template_revision
+                 THEN CASE
+                     WHEN i.guest_capabilities IS NULL THEN s.guest_capabilities
+                     WHEN s.guest_capabilities->>'ssh_host_key_fingerprint' IS NULL
+                       OR (i.guest_capabilities->>'ssh_host_key_fingerprint' IS NOT NULL
+                           AND i.guest_capabilities->>'ssh_host_instance' >
+                               COALESCE(s.guest_capabilities->>'ssh_host_instance', ''))
+                     THEN i.guest_capabilities
+                     ELSE i.guest_capabilities || jsonb_strip_nulls(jsonb_build_object(
+                         'ssh_host_key_public', s.guest_capabilities->>'ssh_host_key_public',
+                         'ssh_host_key_fingerprint', s.guest_capabilities->>'ssh_host_key_fingerprint',
+                         'ssh_host_instance', s.guest_capabilities->>'ssh_host_instance',
+                         'ssh_identity_conflict', CASE
+                             WHEN i.guest_capabilities->>'ssh_host_key_fingerprint' IS NULL
+                               OR COALESCE(i.guest_capabilities->>'ssh_host_instance','') <
+                                  COALESCE(s.guest_capabilities->>'ssh_host_instance','')
+                             THEN s.guest_capabilities->'ssh_identity_conflict'
+                             ELSE to_jsonb(i.guest_capabilities->>'ssh_host_key_fingerprint'
+                                    <> s.guest_capabilities->>'ssh_host_key_fingerprint')
+                         END
+                     ))
+                 END
                  ELSE s.guest_capabilities
              END,
              updated_at = NOW()
@@ -220,13 +236,9 @@ pub async fn record_apply_states(
          WHERE s.id = i.sandbox_id
            AND s.active_node_id = $1
            AND i.applied_generation >= s.guest_config_applied_generation
-           AND i.applied_generation <= s.guest_config_generation
-           AND i.attempted_generation <= s.guest_config_generation
+           AND i.applied_generation <= s.guest_config_generation + i.template_revision
+           AND i.attempted_generation <= s.guest_config_generation + i.template_revision
            AND (i.apply_state <> 'applied' OR i.applied_generation = i.attempted_generation)
-           AND COALESCE(
-                 i.guest_capabilities->>'ssh_host_key_fingerprint'
-                     = s.guest_capabilities->>'ssh_host_key_fingerprint',
-                 TRUE)
          RETURNING s.id"
     ))
     .bind(node_id)

@@ -963,6 +963,13 @@ fn install_authoritative_route_epoch(
     sandbox_id: SandboxId,
     identity: RouteStreamEpochIdentity,
 ) {
+    if epochs
+        .get(&sandbox_id)
+        .is_none_or(|current| current.identity != identity)
+    {
+        // The route file outlives a manager restart; the epochs do not.
+        ssh_route::retire(sandbox_id);
+    }
     match epochs.get_mut(&sandbox_id) {
         Some(current) if current.identity == identity => {}
         Some(current) => {
@@ -1597,16 +1604,19 @@ impl SandboxManagerService {
         let should_cancel =
             epochs
                 .get(&sandbox_id)
-                .is_some_and(|epoch| match execution_generation {
+                .is_none_or(|epoch| match execution_generation {
                     Some(execution_generation) => {
                         Some(execution_generation) == epoch.identity.execution_generation()
                     }
                     None => true,
                 });
-        if should_cancel && let Some(epoch) = epochs.remove(&sandbox_id) {
-            epoch
-                .fence
-                .cancel(crate::metrics::sandbox::worker::RouteStreamCloseReason::LifecycleTeardown);
+        if should_cancel {
+            ssh_route::retire(sandbox_id);
+            if let Some(epoch) = epochs.remove(&sandbox_id) {
+                epoch.fence.cancel(
+                    crate::metrics::sandbox::worker::RouteStreamCloseReason::LifecycleTeardown,
+                );
+            }
         }
         Ok(())
     }
@@ -1615,6 +1625,7 @@ impl SandboxManagerService {
         let mut epochs = self.route_stream_epochs.lock().map_err(|error| {
             Status::internal(format!("route stream epoch mutex poisoned: {error}"))
         })?;
+        ssh_route::retire(sandbox_id);
         if let Some(epoch) = epochs.remove(&sandbox_id) {
             epoch
                 .fence
@@ -2115,6 +2126,7 @@ mod external_addresses;
 mod grpc_auto_lifecycle_delete_receipts;
 mod grpc_core;
 mod grpc_lifecycle;
+mod ssh_route;
 /// Answers one gRPC request with a handler, for test stubs served as a
 /// `tower::Service`.
 #[cfg(test)]

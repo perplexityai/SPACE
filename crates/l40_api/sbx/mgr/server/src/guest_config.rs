@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use pplx_space_execution_spec::{GuestOperatingSystem, IsolationClass};
 use pplx_space_guest_config::{
     ApplyState, GuestConfigV1, GuestSettingKey, ObservedGuestCapabilities, PrivilegeElevation,
 };
@@ -119,10 +118,24 @@ pub(crate) fn repeat_apply_capabilities(
         .map(|seen| seen.capabilities.clone())
 }
 
-fn ssh_enabled(config: &GuestConfigV1) -> bool {
-    config
-        .effective_ssh_now()
-        .is_some_and(|ssh| ssh.state == pplx_space_guest_config::SshAccess::Enabled)
+/// The SSH host instance to publish a route for when `state` opened SSH during
+/// activation. `None` unless this process saw that exact config applied, so a
+/// route is never published from a stale report.
+pub(crate) fn activated_ssh_instance(
+    sandbox_id: &str,
+    state: &db::guest_config::SandboxGuestConfigLocalState,
+) -> Option<String> {
+    let config_json = state.config_json.as_deref()?;
+    let config = serde_json::from_str::<GuestConfigV1>(config_json).ok()?;
+    if state.apply_state.as_deref() != Some(ApplyState::Applied.as_str())
+        || !config.effective_ssh_now()?.state.is_enabled()
+    {
+        return None;
+    }
+    applied_evidence()
+        .get(sandbox_id)
+        .filter(|seen| seen.generation == state.generation && seen.config_json == config_json)
+        .and_then(|seen| seen.capabilities.ssh_host_instance.clone())
 }
 
 /// Probe the sandbox's running `spaced` guest version string for
@@ -154,27 +167,6 @@ pub(crate) async fn apply_guest_config_to_spaced(
     config: &GuestConfigV1,
     generation: u64,
 ) -> GuestConfigApplyOutcome {
-    // Match the control-plane platform default (`Enabled` until the image
-    // default flip) if an older control plane sends an empty `GuestConfigV1`.
-    // Expired time-bound grants immediately evaluate to `Disabled`.
-    let privilege_elevation = config
-        .effective_privilege_elevation_now()
-        .unwrap_or(PrivilegeElevation::Enabled);
-    let ssh_policy = config.effective_ssh_now().unwrap_or_default();
-    let ssh_proto = pplx_space_spaced_host_client::proto::SshAccessConfig {
-        state: match ssh_policy.state {
-            pplx_space_guest_config::SshAccess::Disabled => {
-                pplx_space_spaced_host_client::proto::SshAccessState::Disabled as i32
-            }
-            pplx_space_guest_config::SshAccess::Enabled => {
-                pplx_space_spaced_host_client::proto::SshAccessState::Enabled as i32
-            }
-        },
-        allow_root: ssh_policy.allow_root,
-        user_ca_public_key: std::env::var("SPACE_SSH_USER_CA_PUBLIC_KEY").unwrap_or_default(),
-        sandbox_id: sandbox_id.to_string(),
-    };
-
     let socket_path = pplx_space_host_layout::paths::spaced_host_socket(sandbox_id);
     let client_config = pplx_space_spaced_host_client::SpacedHostClientConfig::default()
         .with_socket_path(socket_path);
@@ -205,6 +197,38 @@ pub(crate) async fn apply_guest_config_to_spaced(
         }
     };
 
+    apply_to_host(&client, sandbox_id, config, generation).await
+}
+
+pub(crate) async fn apply_to_host(
+    client: &pplx_space_spaced_host_client::SpacedHostClient,
+    sandbox_id: &str,
+    config: &GuestConfigV1,
+    generation: u64,
+) -> GuestConfigApplyOutcome {
+    // Match the control-plane platform default (`Enabled` until the image
+    // default flip) if an older control plane sends an empty `GuestConfigV1`.
+    // Expired time-bound grants immediately evaluate to `Disabled`.
+    let privilege_elevation = config
+        .effective_privilege_elevation_now()
+        .unwrap_or(PrivilegeElevation::Enabled);
+    let ssh_policy = config.effective_ssh_now().unwrap_or_default();
+    let ssh_proto = pplx_space_spaced_host_client::proto::SshAccessConfig {
+        expires_at: config
+            .ssh_expires_at()
+            .map(|at| prost_types::Timestamp::from(std::time::SystemTime::from(at))),
+        state: match ssh_policy.state {
+            pplx_space_guest_config::SshAccess::Disabled => {
+                pplx_space_spaced_host_client::proto::SshAccessState::Disabled as i32
+            }
+            pplx_space_guest_config::SshAccess::Enabled => {
+                pplx_space_spaced_host_client::proto::SshAccessState::Enabled as i32
+            }
+        },
+        allow_root: ssh_policy.allow_root,
+        user_ca_public_key: std::env::var("SPACE_SSH_USER_CA_PUBLIC_KEY").unwrap_or_default(),
+        sandbox_id: sandbox_id.to_string(),
+    };
     let call = tokio::time::timeout(
         GUEST_CONFIG_RPC_TIMEOUT,
         client.configure_guest_with_ssh(privilege_elevation, Some(ssh_proto), generation),
@@ -220,18 +244,20 @@ pub(crate) async fn apply_guest_config_to_spaced(
             let ssh_host_key_fingerprint = bounded(response.ssh_host_key_fingerprint);
             // A guest that predates SSH ignores the section and still reports
             // success. Only a host key shows the policy was understood.
-            if ssh_enabled(config) && ssh_host_key_fingerprint.is_none() {
+            if ssh_policy.state.is_enabled()
+                && (!response.ssh_grant_enforced
+                    || response.ssh_host_instance.is_empty()
+                    || ssh_host_key_public.is_none()
+                    || ssh_host_key_fingerprint.is_none())
+            {
                 return GuestConfigApplyOutcome {
                     applied_generation: 0,
                     apply_state: ApplyState::Failed,
                     error: Some("the running guest agent does not support access.ssh".to_string()),
                     service_generation: None,
                     guest_capabilities: Some(ObservedGuestCapabilities {
-                        isolation_class: IsolationClass::HardwareVm,
-                        guest_os: Some(GuestOperatingSystem::Linux),
                         supported_settings: vec![GuestSettingKey::PrivilegeElevation],
-                        ssh_host_key_public: None,
-                        ssh_host_key_fingerprint: None,
+                        ..ObservedGuestCapabilities::default_hardware_vm_linux()
                     }),
                 };
             }
@@ -246,11 +272,13 @@ pub(crate) async fn apply_guest_config_to_spaced(
                 service_generation: (!response.service_generation.is_empty())
                     .then_some(response.service_generation),
                 guest_capabilities: Some(ObservedGuestCapabilities {
-                    isolation_class: IsolationClass::HardwareVm,
-                    guest_os: Some(GuestOperatingSystem::Linux),
                     supported_settings,
+                    ssh_host_instance: (!response.ssh_host_instance.is_empty()
+                        && ssh_host_key_public.is_some())
+                    .then_some(response.ssh_host_instance),
                     ssh_host_key_public,
                     ssh_host_key_fingerprint,
+                    ..ObservedGuestCapabilities::default_hardware_vm_linux()
                 }),
             }
         }
@@ -270,11 +298,8 @@ pub(crate) async fn apply_guest_config_to_spaced(
                 error: Some(status.message().to_string()),
                 service_generation: guest_version,
                 guest_capabilities: Some(ObservedGuestCapabilities {
-                    isolation_class: IsolationClass::HardwareVm,
-                    guest_os: Some(GuestOperatingSystem::Linux),
                     supported_settings: Vec::new(),
-                    ssh_host_key_public: None,
-                    ssh_host_key_fingerprint: None,
+                    ..ObservedGuestCapabilities::default_hardware_vm_linux()
                 }),
             }
         }
@@ -424,5 +449,55 @@ pub(crate) async fn enforce_expired_guest_configs_once(db: &db::SharedConnection
                 "failed to revoke expired guest_config escalation locally; will retry"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_route_follows_only_the_config_this_process_saw_open_ssh() {
+        const OPEN: &str = r#"{"access":{"ssh":{"state":"enabled"}}}"#;
+        const CLOSED: &str = r#"{"access":{"ssh":{"state":"disabled"}}}"#;
+        // Also open, but not what was applied.
+        const OTHER: &str = r#"{"access":{"ssh":{"state":"enabled","allow_root":true}}}"#;
+        let id = "activated-ssh-instance";
+        let state = |config: &str, generation, apply_state: &str| {
+            db::guest_config::SandboxGuestConfigLocalState {
+                config_json: Some(config.to_owned()),
+                generation,
+                applied_generation: generation,
+                apply_state: Some(apply_state.to_owned()),
+                apply_error: None,
+                service_generation: None,
+            }
+        };
+        let observe = |config| {
+            let outcome = GuestConfigApplyOutcome {
+                applied_generation: 2,
+                apply_state: ApplyState::Applied,
+                error: None,
+                service_generation: None,
+                guest_capabilities: Some(ObservedGuestCapabilities {
+                    ssh_host_instance: Some("host".to_owned()),
+                    ..ObservedGuestCapabilities::default_hardware_vm_linux()
+                }),
+            };
+            remember_applied(id, 2, config, &outcome);
+        };
+        assert_eq!(activated_ssh_instance(id, &state(OPEN, 2, "applied")), None);
+        observe(OPEN);
+        for (state, instance) in [
+            (state(OPEN, 2, "applied"), Some("host")),
+            (state(OPEN, 2, "failed"), None),
+            (state(OPEN, 3, "applied"), None),
+            (state(CLOSED, 2, "applied"), None),
+            (state(OTHER, 2, "applied"), None),
+        ] {
+            assert_eq!(activated_ssh_instance(id, &state).as_deref(), instance);
+        }
+        observe(CLOSED);
+        assert_eq!(activated_ssh_instance(id, &state(OPEN, 2, "applied")), None);
     }
 }
