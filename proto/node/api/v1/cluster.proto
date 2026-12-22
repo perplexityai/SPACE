@@ -649,8 +649,10 @@ message TemplateNetworkPolicyState {
   uint64 generation = 3;
   // The reference Template Manager is expected to store the default under
   // (`EffectiveNetworkPolicyRef`): the template at `generation` with the
-  // policy's digest. Empty when the cluster sends none, as one that predates
-  // the field or doesn't emit guarded writes does, and at generation 0.
+  // policy's digest. A default with egress forward rules carries one whether
+  // or not the cluster emits guarded writes; any other only while it does.
+  // Empty at generation 0, for a template name the reference can't carry, and
+  // from a cluster API that predates the field.
   string expected_policy_ref = 4;
 }
 
