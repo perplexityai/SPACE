@@ -3288,3 +3288,52 @@ async fn teardown_suspend_waits_while_a_stay_stopped_upgrade_runs() {
         "the job stays for a later drive"
     );
 }
+
+/// A template notification checks, drops and refreshes the template it
+/// names, as Template Manager stores the name: it trims the name only to
+/// refuse an empty one.
+#[tokio::test]
+async fn a_template_notification_acts_on_the_name_it_was_sent() {
+    use crate::db::PolicyAuthority::Cluster;
+    use crate::service::activation_support::internal_request;
+    use crate::service::network_policy::EffectiveNetworkPolicy;
+    use pplx_space_net_common::{
+        EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope, NetworkPolicy,
+        network_policy_hash,
+    };
+    let svc = crate::service::SandboxManagerService::for_test(crate::db::test_conn());
+    let cached = EffectiveNetworkPolicy::new(NetworkPolicy::deny_all(), 1, Cluster, true);
+    for name in [" seed ", "seed"] {
+        let policy = cached.clone();
+        svc.template_network_policies
+            .get_or_fetch_with(name, move |_| async move { Ok(policy) })
+            .await
+            .unwrap();
+    }
+    let policy = NetworkPolicy::allow_all();
+
+    svc.template_network_policy_updated(internal_request(
+        crate::proto::TemplateNetworkPolicyUpdatedRequest {
+            template: " seed ".into(),
+            policy: Some(crate::service::network_policy::network_policy_to_proto(
+                &policy,
+            )),
+            generation: 2,
+            authority: Cluster.as_proto_i32(),
+            policy_ref: EffectiveNetworkPolicyRef::cluster(
+                EffectiveNetworkPolicyRefScope::Template,
+                " seed ",
+                2,
+                network_policy_hash(&policy),
+            )
+            .unwrap()
+            .to_string(),
+        },
+    ))
+    .await
+    .unwrap();
+
+    let cache = &svc.template_network_policies;
+    assert!(!cache.still_holds(" seed ", &cached).await);
+    assert!(cache.still_holds("seed", &cached).await);
+}

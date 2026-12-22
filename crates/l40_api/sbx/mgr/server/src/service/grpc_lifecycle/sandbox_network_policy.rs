@@ -815,8 +815,10 @@ impl SandboxManagerService {
             ALLOW_SANDBOX_OPERATOR_OR_TMPLMGR,
         )?;
         let req = request.get_ref();
-        let template = req.template.trim();
-        if template.is_empty() {
+        // The name is used as Template Manager stores and sends it; it is
+        // trimmed only to refuse an empty one.
+        let template = req.template.as_str();
+        if template.trim().is_empty() {
             return Err(Status::invalid_argument("template is required"));
         }
         let policy = req
@@ -831,8 +833,7 @@ impl SandboxManagerService {
         // again through a checked read. So a reference that doesn't parse or
         // doesn't match the notified policy holds none of that back. It is
         // reported once the work is done, and Template Manager keeps the
-        // notification and sends it again. The reference names the template
-        // as Template Manager stores it, untrimmed.
+        // notification and sends it again.
         let reference_check = (|| {
             if !req.policy_ref.is_empty() {
                 req.policy_ref
@@ -840,7 +841,7 @@ impl SandboxManagerService {
                     .map_err(|error| Status::invalid_argument(format!("policy_ref: {error}")))?;
             }
             crate::service::network_policy::check_template_default_reference(
-                &req.template,
+                template,
                 &crate::service::network_policy::EffectiveNetworkPolicy::new(
                     policy,
                     req.generation,

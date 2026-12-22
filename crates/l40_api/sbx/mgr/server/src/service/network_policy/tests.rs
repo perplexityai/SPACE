@@ -1872,3 +1872,38 @@ fn a_template_default_with_forward_rules_needs_its_reference() {
     check_template_default_reference("seed", &rules, "not-a-reference")
         .expect_err("an unreadable reference names nothing");
 }
+
+/// A policy read that doesn't match Template Manager's reference answers
+/// that mismatch: GetTemplate, which answers when the read can't, isn't
+/// asked, so its own failure can't replace the mismatch.
+#[tokio::test]
+async fn a_mismatched_policy_read_answers_its_mismatch_without_get_template() {
+    use crate::db::PolicyAuthority::Cluster;
+    let named = EffectiveNetworkPolicy::new(NetworkPolicyV1::allow_all(), 5, Cluster, true);
+    let answered = std::sync::atomic::AtomicUsize::new(0);
+    let templates = FakeTemplateResolver::new(move || {
+        if answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+            return Err(crate::template_resolver::TemplateLookupError::Rpc(
+                Status::not_found("no build"),
+            ));
+        }
+        Ok(tonic::Response::new(
+            pplx_space_template_mgr_client::proto::GetTemplateResponse {
+                network_policy: Some(network_policy_to_proto(&NetworkPolicyV1::deny_all())),
+                network_policy_generation: 5,
+                network_policy_authority: Cluster.as_proto_i32(),
+                network_policy_ref: template_default_reference("seed", &named),
+                ..Default::default()
+            },
+        ))
+    });
+    let (cache, templates) = cache_with(templates);
+
+    let error = cache.get_or_fetch("seed").await.unwrap_err();
+
+    assert!(
+        pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+        "{error:?}"
+    );
+    assert_eq!(templates.lookups().len(), 1);
+}

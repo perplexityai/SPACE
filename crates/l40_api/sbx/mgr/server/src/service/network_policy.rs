@@ -360,11 +360,15 @@ impl TemplateNetworkPolicyCache {
             template,
             |template| async move {
                 // The read needs no build. GetTemplate, which resolves one,
-                // answers when the read can't.
+                // answers when the read can't, but not in place of a default
+                // that answered and doesn't match its reference.
                 match read_template_default_network_policy(templates.as_ref(), &template).await {
                     Ok(Some(policy)) => Ok(policy),
                     Ok(None) => {
                         fetch_template_default_network_policy(templates.as_ref(), &template).await
+                    }
+                    Err(error) if pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error) => {
+                        Err(error)
                     }
                     Err(error) => {
                         tracing::debug!(%error, template, "template policy read failed; asking GetTemplate");
