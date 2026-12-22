@@ -980,7 +980,7 @@ impl SandboxManagerService {
                         error.message()
                     ))
                 })?;
-                let codec = codec_from_local_sidecar(self.cache_root(), &sandbox).await;
+                let codec = codec_from_local_sidecar(&sandbox);
                 cross_node_start.emit(sandbox.volume_encryption);
                 crate::metrics::snapshot::restore_completed(
                     "cross_node",
@@ -1565,12 +1565,6 @@ impl SandboxManagerService {
                 None
             };
             if restored_snapshot.preparation.is_none() {
-                let enforce_remote_supersession = !sandbox.volume_encryption
-                    && sandbox.execution_metadata.is_some()
-                    && !matches!(
-                        ctx.restore_placement,
-                        SuspendRestorePlacement::OtherNode | SuspendRestorePlacement::RemoteOnly
-                    );
                 start_stage(
                     "restore.remote_suspend_stage",
                     &sandbox.id,
@@ -1589,7 +1583,6 @@ impl SandboxManagerService {
                                 ctx.execution_generation,
                                 ctx.space_api_route_identity.activation_attempt_id,
                                 claim,
-                                enforce_remote_supersession,
                             )
                         },
                     ),
@@ -1677,7 +1670,7 @@ impl SandboxManagerService {
             None
         };
         let restore_started_at = std::time::Instant::now();
-        let codec = codec_from_local_sidecar(self.cache_root(), &sandbox).await;
+        let codec = codec_from_local_sidecar(&sandbox);
         crate::metrics::snapshot::restore_started("in_place", codec, sandbox.volume_encryption);
         // Placement alone cannot distinguish a local checkpoint from a remote
         // snapshot staged on the same node. Record provenance after staging;
@@ -1782,6 +1775,9 @@ impl SandboxManagerService {
         // pending.
         self.write_gate
             .check_activation(ActivationAdmissionKind::Restore, &sandbox.id)?;
+        let sandbox = self.lookup_sandbox(&sandbox.id)?;
+        let sandbox = &sandbox;
+        admit_warm_start(sandbox)?;
         tracing::Span::current().record(
             "start_execution_path",
             SandboxStartExecutionPath::WarmSnapshot.as_str(),
@@ -1852,19 +1848,29 @@ impl SandboxManagerService {
                 )));
             }
 
+            // Validate `<id>/snapshot` with `O_NOFOLLOW` before any mutation so
+            // a symlinked checkpoint directory can never redirect manifest
+            // removal or base-snapshot writes outside the sandbox root.
+            super::runtime_upgrade::node_effects::check_rollback_destination_snapshot_dir_for_sandbox(
+                self.cache_root(),
+                &sandbox.id,
+            )
+            .await?;
             std::fs::create_dir_all(&snapshot_dir)
                 .map_err(|e| Status::internal(format!("create snapshot dir: {e}")))?;
 
-            // A template base snapshot has no per-sandbox `snapshot.json`; remove
-            // any stale manifest left by a prior suspend so the sidecar reader
-            // cannot see conflicting producer metadata when staging the base.
-            match std::fs::remove_file(snapshot_dir.join("snapshot.json")) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(Status::internal(format!(
-                        "remove stale snapshot.json before base snapshot staging: {error}"
-                    )));
+            // A plaintext template base snapshot has no per-sandbox
+            // `snapshot.json`; remove any stale manifest before staging the
+            // base, while leaving volume-encrypted suspend manifests untouched.
+            if !sandbox.volume_encryption {
+                match std::fs::remove_file(snapshot_dir.join("snapshot.json")) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(Status::internal(format!(
+                            "remove stale snapshot.json before base snapshot staging: {error}"
+                        )));
+                    }
                 }
             }
 
@@ -1875,6 +1881,19 @@ impl SandboxManagerService {
                 &snapshot_dir,
                 resolved_template.snapshot_vcpu,
             )?;
+
+            for leaf in [&vmstate_path, &snapshot_dir.join("memory")] {
+                match std::fs::remove_file(leaf) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(Status::internal(format!(
+                            "remove stale {}: {error}",
+                            leaf.display()
+                        )));
+                    }
+                }
+            }
 
             pplx_space_node_runtime_core::reflink_copy(
                 std::path::Path::new(&base_vmstate),

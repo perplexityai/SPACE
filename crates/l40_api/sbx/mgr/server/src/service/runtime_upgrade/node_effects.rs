@@ -16,8 +16,8 @@ use pplx_space_node_mgr_client::proto::{
     CreateBtrfsSnapshotRequest, DeleteBtrfsSnapshotRequest, RestoreInstanceSnapshotRequest,
 };
 use pplx_space_node_runtime_core::catalog::CompiledEnvironment;
-use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
-use pplx_space_snapshot_model::{ArtifactOrigin, LocalArtifactId};
+use pplx_space_sandbox_model::SandboxActivationAttemptId;
+use pplx_space_snapshot_model::LocalArtifactId;
 use tonic::metadata::MetadataMap;
 use tonic::{Extensions, Request, Status};
 
@@ -619,20 +619,15 @@ const SUPERSESSION_NODE_TIMEOUT: std::time::Duration = std::time::Duration::from
 pub(in crate::service) struct CheckpointSidecarOptions {
     pub(in crate::service) remote_staged: bool,
     allow_absent_dir: bool,
-    retry_pin: Option<(String, Option<LocalArtifactId>, Option<ArtifactOrigin>)>,
+    expected_pin: Option<(String, LocalArtifactId)>,
 }
 
 impl CheckpointSidecarOptions {
     pub(in crate::service) fn for_suspend_sandbox(s: &SandboxRow, remote: bool) -> Self {
-        let pin = (
-            s.id.clone(),
-            s.current_local_artifact_id,
-            s.current_local_artifact_origin,
-        );
         Self {
             remote_staged: remote,
             allow_absent_dir: false,
-            retry_pin: Some(pin),
+            expected_pin: s.current_local_artifact_id.map(|pin| (s.id.clone(), pin)),
         }
     }
 }
@@ -964,7 +959,7 @@ fn resolve_snapshot_meta_execution(
 enum SnapshotJson {
     Absent,
     DiskOnly,
-    Memory(Box<(SnapshotMeta, u64)>),
+    Memory(Box<SnapshotMeta>),
 }
 
 fn snapshot_json_wrong_pin_value(
@@ -1008,7 +1003,7 @@ fn read_snapshot_json_at(
             if m.artifact_kind == Some(pplx_space_snapshot_model::ArtifactKind::Disk) {
                 Ok(SnapshotJson::DiskOnly)
             } else {
-                Ok(SnapshotJson::Memory(Box::new((m, bytes.len() as u64))))
+                Ok(SnapshotJson::Memory(Box::new(m)))
             }
         }
         Err(e) if e.is_data() => {
@@ -1028,120 +1023,6 @@ fn read_snapshot_json_at(
         }
         Err(e) => Err(SidecarErr::Invalid(format!("parse snapshot.json: {e}"))),
     }
-}
-
-fn regular_file_len_at(dir_fd: &std::fs::File, name: &str) -> Result<Option<u64>, SidecarErr> {
-    use nix::{errno::Errno::ENOENT, fcntl::AtFlags, sys::stat::*};
-    let st = match fstatat(dir_fd, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
-        Ok(st) => st,
-        Err(ENOENT) => return Ok(None),
-        Err(e) => return Err(SidecarErr::Io(format!("stat {name}: {e}"))),
-    };
-    Ok(
-        ((SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT) == SFlag::S_IFREG)
-            .then(|| u64::try_from(st.st_size).ok())
-            .flatten(),
-    )
-}
-
-fn verified_replica_source_at(
-    fd: &std::fs::File,
-    name: &str,
-    art: pplx_space_artifact_model::SnapshotArtifact,
-    sid: SandboxId,
-    want_sz: Option<u64>,
-) -> Result<Option<(pplx_space_artifact_model::ExactStorageUri, u64)>, SidecarErr> {
-    use pplx_space_volmgr_client as vc;
-    let pname = vc::verified_replica_provenance_path(name);
-    let Some(fname) = pname.file_name().and_then(|n| n.to_str()) else {
-        return Ok(None);
-    };
-    let Some(b) = (match read_optional_sidecar_at(fd, fname) {
-        Ok(b) => b,
-        Err(SidecarErr::Io(msg)) => return Err(SidecarErr::Io(msg)),
-        Err(SidecarErr::Invalid(_) | SidecarErr::WrongPin(_)) => return Ok(None),
-    }) else {
-        return Ok(None);
-    };
-    let Ok(p) = serde_json::from_slice::<vc::VerifiedReplicaProvenance>(&b) else {
-        return Ok(None);
-    };
-    let ok = p.version == vc::VERIFIED_REPLICA_PROVENANCE_VERSION
-        && !p.raw
-        && p.snapshot_artifact.is_none_or(|a| a == art)
-        && want_sz.is_none_or(|l| p.local_size == l)
-        && p.subject_id.parse().ok() == Some(pplx_space_subject_model::SubjectId::Sandbox(sid));
-    let Some(u) = ok
-        .then(|| pplx_space_artifact_model::ExactStorageUri::parse(&p.s3_uri).ok())
-        .flatten()
-    else {
-        return Ok(None);
-    };
-    Ok(
-        crate::snapshot_restore::restore_source_from_artifact_location(&u, art)
-            .ok()
-            .map(|s| (s, p.local_size)),
-    )
-}
-
-fn has_verified_remote_retry_provenance(
-    fd: &std::fs::File,
-    opts: &CheckpointSidecarOptions,
-    m: &SnapshotMeta,
-    slen: u64,
-) -> Result<bool, SidecarErr> {
-    use pplx_space_artifact_model::SnapshotArtifact as A;
-    let Some((id, Some(pin), Some(ArtifactOrigin::Suspend))) = opts.retry_pin.as_ref() else {
-        return Ok(false);
-    };
-    let Ok(sid) = id.parse::<SandboxId>() else {
-        return Ok(false);
-    };
-    let ok_id = m.sandbox_id == *id && m.local_artifact_id.is_none_or(|a| a == *pin);
-    let Some((base, plen)) = (if ok_id {
-        verified_replica_source_at(fd, "snapshot.json", A::Metadata, sid, None)?
-    } else {
-        None
-    }) else {
-        return Ok(false);
-    };
-    let send_rewritten = || {
-        let pj = |v: &SnapshotMeta| serde_json::to_vec_pretty(v).ok().map(|b| b.len() as u64);
-        let cj = |v: &SnapshotMeta| serde_json::to_vec(v).ok().map(|b| b.len() as u64);
-        if m.rootfs_diff_format.as_deref() != Some("btrfs-send-v1")
-            || m.encrypted
-            || m.rootfs_send_source_id.is_some()
-            || pj(m) != Some(slen)
-        {
-            return false;
-        }
-        let mut orig = m.clone();
-        orig.rootfs_send_source_id = Some(uuid::Uuid::nil());
-        pj(&orig) == Some(plen) || cj(&orig) == Some(plen)
-    };
-    if plen != slen && !send_rewritten() {
-        return Ok(false);
-    }
-    let sibs = if m.encrypted {
-        [
-            ("snapshot.luks", A::EncryptedSnapshotVolume),
-            ("cow.luks", A::EncryptedRootfsCow),
-        ]
-    } else {
-        [("vmstate", A::VmState), ("memory", A::Memory)]
-    };
-    for (n, a) in sibs {
-        let Some(l) = regular_file_len_at(fd, n)? else {
-            return Ok(false);
-        };
-        let Some((s, _)) = verified_replica_source_at(fd, n, a, sid, Some(l))? else {
-            return Ok(false);
-        };
-        if s != base {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 pub(super) async fn checkpoint_execution_metadata_for_sandbox(
@@ -1190,26 +1071,20 @@ fn read_checkpoint_execution_and_memory_with_options(
     let expected_pin = opts
         .allow_absent_dir
         .then(|| {
-            opts.retry_pin
+            opts.expected_pin
                 .as_ref()
-                .and_then(|(sid, pin, _)| pin.map(|pin| (sid.as_str(), pin)))
+                .map(|(sid, pin)| (sid.as_str(), *pin))
         })
         .flatten();
     let snap = read_snapshot_json_at(&dir_fd, expected_pin)?;
     let snap_exec = match &snap {
-        SnapshotJson::Memory(b) => {
+        SnapshotJson::Memory(m) => {
             let arch = host_architecture().map_err(|e| E::Invalid(e.to_string()))?;
-            Some(resolve_snapshot_meta_execution(&b.0, arch).map_err(E::Invalid)?)
+            Some(resolve_snapshot_meta_execution(m, arch).map_err(E::Invalid)?)
         }
         SnapshotJson::Absent | SnapshotJson::DiskOnly => None,
     };
-    let remote = opts.remote_staged
-        || match &snap {
-            SnapshotJson::Memory(b) => {
-                has_verified_remote_retry_provenance(&dir_fd, opts, &b.0, b.1)?
-            }
-            _ => false,
-        };
+    let remote = opts.remote_staged;
     let rt = if remote {
         None
     } else {
@@ -1507,47 +1382,6 @@ pub(in crate::service) async fn refuse_superseded_checkpoint_with_node(
     Ok(())
 }
 
-pub(in crate::service) async fn read_local_sidecar_codec(root: &Path, id: &str) -> &'static str {
-    let root = root.to_path_buf();
-    let id = id.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let Ok(Some(dir_fd)) = open_pinned_sidecar_dir(&root, &[&id, "snapshot"], Some(true))
-        else {
-            return crate::metrics::snapshot::CODEC_FULL;
-        };
-        let Ok(Some(bytes)) = read_optional_sidecar_at(&dir_fd, "snapshot.json") else {
-            return crate::metrics::snapshot::CODEC_FULL;
-        };
-        let Ok(meta) = serde_json::from_slice::<SnapshotMeta>(&bytes) else {
-            return crate::metrics::snapshot::CODEC_FULL;
-        };
-        crate::metrics::snapshot::codec_tag_from_diff_format(meta.rootfs_diff_format.as_deref())
-    })
-    .await
-    .unwrap_or(crate::metrics::snapshot::CODEC_FULL)
-}
-
-pub(in crate::service) async fn refuse_superseded_snapshot_meta_with_node(
-    nm: &NodeManagerConnector,
-    sbx: &SandboxRow,
-    meta: &SnapshotMeta,
-) -> Result<(), Status> {
-    if meta.artifact_kind == Some(pplx_space_snapshot_model::ArtifactKind::Disk) {
-        return Err(Status::failed_precondition(format!(
-            "unreadable checkpoint for {}: disk snapshot not checkpoint",
-            sbx.id
-        )));
-    }
-    let arch = host_architecture().map_err(|e| Status::failed_precondition(e.to_string()))?;
-    let prod = resolve_snapshot_meta_execution(meta, arch)
-        .map_err(|e| {
-            Status::failed_precondition(format!("unreadable checkpoint for {}: {e}", sbx.id))
-        })?
-        .into_execution();
-    check_sandbox_runtime_and_guest(sbx, &prod)?;
-    refuse_superseded_execution_with_node(nm, sbx, &prod).await
-}
-
 fn check_rollback_destination_snapshot_dir(root: &Path, id: &str) -> Result<(), SidecarErr> {
     use nix::{
         errno::Errno::ENOENT,
@@ -1602,7 +1436,6 @@ pub(in crate::service) async fn check_rollback_full_snapshot_restore_with_client
     (root, segs): (&Path, &[&str]),
 ) -> Result<(), Status> {
     use crate::service::start_support::{START_NODE_METADATA_TIMEOUT, start_stage_timeout};
-    check_rollback_destination_snapshot_dir_for_sandbox(root, &sbx.id).await?;
     let prod = read_checkpoint_snapshot_execution(
         &sbx.id,
         root,

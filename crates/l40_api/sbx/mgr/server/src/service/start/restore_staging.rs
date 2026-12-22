@@ -44,8 +44,7 @@ pub(in crate::service) fn local_suspend_snapshot_materialized(
     plaintext_snapshot || same_node_encrypted_snapshot || cross_node_encrypted_snapshot
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(in crate::service) async fn prepare_suspend_restore_dir(
+pub(super) async fn prepare_suspend_restore_dir(
     service: &SandboxManagerService,
     sandbox: &crate::db::SandboxRow,
     sandbox_id: String,
@@ -53,7 +52,6 @@ pub(in crate::service) async fn prepare_suspend_restore_dir(
     execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
     activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     claim: Option<&crate::db::route_activation_claims::OpenRouteActivationClaim>,
-    enforce_supersession: bool,
 ) -> Result<RestoredSnapshotProvenance, crate::snapshot_restore::RestoreError> {
     use crate::snapshot_restore::RestoreError;
     let existing_scope = {
@@ -85,85 +83,6 @@ pub(in crate::service) async fn prepare_suspend_restore_dir(
             })?;
     }
 
-    // Capture authority before downloads, never refresh it when a stale request retries.
-    let execution_fence = read_node_execution_fence(&service.db, &sandbox_id)
-        .map_err(|error| crate::snapshot_restore::RestoreError::Other(error.to_string()))?
-        .ok_or_else(|| {
-            crate::snapshot_restore::RestoreError::Other(
-                "restore execution identity is missing".into(),
-            )
-        })?;
-    if sandbox.node_execution_id != Some(execution_fence.current()) {
-        return Err(RestoreError::AdmissionRejected(Status::aborted(
-            "restore execution changed before staging",
-        )));
-    }
-    let mut effective_storage_uri = storage_uri;
-    if enforce_supersession {
-        // Pull only metadata into a disposable transfer-scoped staging directory
-        // and verify supersession *before* persisting an in-place restore scope,
-        // touching `instance/`, or repinning the sandbox row. A refusal leaves
-        // any retained disk, pin, and prior replacement fence untouched.
-        let preflight_scope_id = pplx_space_snapshot_model::TransferScopeId::new();
-        let preflight_scope = crate::db::RestoreTransferScopeRow {
-            transfer_scope_id: preflight_scope_id,
-            execution_generation,
-            activation_attempt_id,
-            staging_dir: crate::snapshot_restore::remote_restore_metadata_staging_dir(
-                &sandbox_id,
-                preflight_scope_id,
-            )
-            .to_string_lossy()
-            .into_owned(),
-        };
-        let staged_meta = match effective_storage_uri.as_deref() {
-            Some(uri) => {
-                crate::snapshot_restore::restore_pull_metadata_from_uri_scoped(
-                    &sandbox_id,
-                    uri,
-                    preflight_scope_id,
-                )
-                .await
-            }
-            None => {
-                crate::snapshot_restore::restore_pull_metadata_scoped(
-                    &sandbox_id,
-                    preflight_scope_id,
-                )
-                .await
-            }
-        };
-        let staged_meta = match staged_meta {
-            Ok(staged) => {
-                let _ = std::fs::remove_dir_all(&preflight_scope.staging_dir);
-                staged
-            }
-            Err(stage_error) => {
-                service
-                    .cancel_restore_transfer_scope_and_remove_staging(&sandbox_id, &preflight_scope)
-                    .await
-                    .map_err(|cleanup_error| {
-                        RestoreError::Other(format!(
-                            "{stage_error}; cancel failed metadata preflight transfer scope \
-                             {preflight_scope_id}: {cleanup_error}"
-                        ))
-                    })?;
-                return Err(stage_error);
-            }
-        };
-        if let Err(status) = crate::service::runtime_upgrade::node_effects::
-            refuse_superseded_snapshot_meta_with_node(
-                &service.node_manager,
-                sandbox,
-                &staged_meta.meta,
-            )
-            .await
-        {
-            return Err(RestoreError::AdmissionRejected(status));
-        }
-        effective_storage_uri = Some(staged_meta.storage_uri);
-    }
-
     let transfer_scope_id = pplx_space_snapshot_model::TransferScopeId::new();
     let scope = crate::db::RestoreTransferScopeRow {
         transfer_scope_id,
@@ -176,20 +95,29 @@ pub(in crate::service) async fn prepare_suspend_restore_dir(
         .to_string_lossy()
         .into_owned(),
     };
-    if !crate::db::begin_in_place_restore(
-        &*service.db_conn().map_err(RestoreError::AdmissionRejected)?,
-        sandbox,
-        existing_scope.as_ref(),
-        &scope,
-    )
-    .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
+    // Capture authority before downloads, never refresh it when a stale request retries.
+    let execution_fence = read_node_execution_fence(&service.db, &sandbox_id)
+        .map_err(|error| crate::snapshot_restore::RestoreError::Other(error.to_string()))?
+        .ok_or_else(|| {
+            crate::snapshot_restore::RestoreError::Other(
+                "restore execution identity is missing".into(),
+            )
+        })?;
+    if sandbox.node_execution_id != Some(execution_fence.current())
+        || !crate::db::begin_in_place_restore(
+            &*service.db_conn().map_err(RestoreError::AdmissionRejected)?,
+            sandbox,
+            existing_scope.as_ref(),
+            &scope,
+        )
+        .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
     {
         return Err(RestoreError::AdmissionRejected(Status::aborted(
             "restore execution changed before staging",
         )));
     }
     let owner = &sandbox.user;
-    let prepared = match effective_storage_uri.as_deref() {
+    let prepared = match storage_uri.as_deref() {
         Some(storage_uri) => {
             crate::snapshot_restore::prepare_restore_dir_from_uri(
                 &sandbox_id,

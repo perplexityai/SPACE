@@ -3,7 +3,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{fs, path::Path, sync::Arc};
 
-use pplx_space_artifact_model::SnapshotArtifact as Art;
 use pplx_space_execution_common::environment::EnvironmentDefinition;
 use pplx_space_execution_spec::*;
 use pplx_space_node_mgr_client::environment_selection::SelectedEnvironment;
@@ -11,8 +10,6 @@ use pplx_space_node_mgr_client::proto::{resolve_execution_environment_request::C
 use pplx_space_node_runtime_core::catalog::CompiledEnvironment;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
-use pplx_space_subject_model::SubjectId;
-use pplx_space_volmgr_client::*;
 use tonic::Code;
 
 use super::{
@@ -165,11 +162,7 @@ async fn sidecar_decoding_symlink_and_provenance() {
     assert_eq!(sc(true, &e0, &v2_1).unwrap(), e1e);
     assert_eq!(sc(true, &e1, &v1).unwrap(), None);
 
-    let (root, rsid, aid) = (
-        tempfile::tempdir().unwrap(),
-        SandboxId::new(),
-        LocalArtifactId::new(),
-    );
+    let (root, rsid) = (tempfile::tempdir().unwrap(), SandboxId::new());
     let rdir = root.path().join(rsid.to_string()).join("snapshot");
     fs::create_dir_all(&rdir).unwrap();
     std::os::unix::fs::symlink(&rdir, root.path().join("link")).unwrap();
@@ -205,43 +198,6 @@ async fn sidecar_decoding_symlink_and_provenance() {
             FP
         );
     }
-
-    let mut rm = sm(V2, Some(sem(&e1)));
-    (rm.sandbox_id, rm.local_artifact_id) = (rsid.to_string(), Some(aid));
-    (rm.artifact_kind, rm.artifact_origin) =
-        (Some(ArtifactKind::Full), Some(ArtifactOrigin::Suspend));
-    let sbytes = jb(&rm);
-    let len = sbytes.len() as u64;
-    wj(&rdir, "runtime.json", &sem(&e0));
-    w(&rdir, "snapshot.json", &sbytes);
-    w(&rdir, "vmstate", b"v");
-    w(&rdir, "memory", b"m");
-    let wpv = |n, art: Art, sz| {
-        let p = verified_replica_provenance_path(n);
-        let pn = p.file_name().unwrap().to_str().unwrap();
-        let v = serde_json::json!({
-            "version": VERIFIED_REPLICA_PROVENANCE_VERSION, "raw": false, "snapshot_artifact": art,
-            "subject_id": SubjectId::Sandbox(rsid).to_string(), "object_size": sz, "local_size": sz,
-            "s3_uri": format!("s3://bucket/suspend_snapshots/{rsid}/{}?region=us-east-1", art.file_name()),
-        });
-        wj(&rdir, pn, &v);
-    };
-    let mut rr = row_of(Some(&e1));
-    (
-        rr.id,
-        rr.current_local_artifact_id,
-        rr.current_local_artifact_origin,
-    ) = (rsid.to_string(), Some(aid), Some(ArtifactOrigin::Suspend));
-    let rp = [rr.id.as_str(), "snapshot"];
-    wpv("snapshot.json", Art::Metadata, len);
-    wpv("vmstate", Art::VmState, 1);
-    wpv("memory", Art::Memory, 1);
-    let opts = Opts::for_suspend_sandbox(&rr, false);
-    assert_eq!(env(rs(root.path(), &rp, opts).unwrap()), e1e);
-    let upg = checkpoint_execution_metadata_for_sandbox(&rr, root.path())
-        .await
-        .unwrap();
-    assert_eq!(env(upg), e1e);
 }
 
 #[tokio::test]
@@ -551,18 +507,22 @@ async fn full_snapshot_rollback_refuses_superseded_before_stop_or_disk_rewrite()
         });
         svc.rollback(req).await.unwrap_err()
     }
-    let set_enc = |svc: &SandboxManagerService, sid: &str, v: i32| {
-        let q = format!("UPDATE sandboxes SET volume_encryption = {v} WHERE id = ?1");
-        svc.db.lock().unwrap().execute(&q, [sid]).unwrap();
+    let mk_rb = |enc: bool| {
+        let (t, svc, s) = mk_svc(SandboxState::Started, Some(&e1), Some(node.connector()));
+        let db = svc.db.lock().unwrap();
+        db::update_user(&db, &s, &pplx_space_accounts::ROOT_SANDBOX_OWNER).unwrap();
+        if enc {
+            db.execute(
+                "UPDATE sandboxes SET volume_encryption = 1 WHERE id = ?1",
+                [&s],
+            )
+            .unwrap();
+        }
+        drop(db);
+        (t, svc, s)
     };
 
-    let (_t, svc, s) = mk_svc(SandboxState::Started, Some(&e1), Some(node.connector()));
-    db::update_user(
-        &svc.db.lock().unwrap(),
-        &s,
-        &pplx_space_accounts::ROOT_SANDBOX_OWNER,
-    )
-    .unwrap();
+    let (_t, svc, s) = mk_rb(false);
     let root = svc.cache_root().join(&s);
     fs::create_dir_all(root.join("instance")).unwrap();
     w(&root.join("instance"), "rootfs.ext4", b"live-e1-disk");
@@ -605,23 +565,12 @@ async fn full_snapshot_rollback_refuses_superseded_before_stop_or_disk_rewrite()
 
     // Volume-encrypted full rollbacks skip the new pre-stop fence and proceed
     // directly into VM stop (matching main), even for a mismatched sidecar.
-    for snap_name in ["f-e0-snap", "f-e1-snap"] {
-        let (_te, svce, se) = mk_svc(SandboxState::Started, Some(&e1), Some(node.connector()));
-        db::update_user(
-            &svce.db.lock().unwrap(),
-            &se,
-            &pplx_space_accounts::ROOT_SANDBOX_OWNER,
-        )
-        .unwrap();
-        set_enc(&svce, &se, 1);
+    for (snap_name, exec) in [("f-e0-snap", &e0), ("f-e1-snap", &e1)] {
+        let (_te, svce, se) = mk_rb(true);
         let roote = svce.cache_root().join(&se);
         fs::create_dir_all(roote.join("instance")).unwrap();
         w(&roote.join("instance"), "rootfs.ext4", b"live-e1-disk");
-        seed_snap(
-            &roote,
-            snap_name,
-            if snap_name == "f-e0-snap" { &e0 } else { &e1 },
-        );
+        seed_snap(&roote, snap_name, exec);
         assert_err(
             rb(&svce, &se, snap_name, true).await,
             Code::Aborted,
@@ -631,13 +580,7 @@ async fn full_snapshot_rollback_refuses_superseded_before_stop_or_disk_rewrite()
     assert_eq!(cleanups.load(Ordering::SeqCst), 3);
 
     // Non-restarting rollback (`auto_restart = false`) skips memory-checkpoint pre-check.
-    let (_t2, svc2, s2) = mk_svc(SandboxState::Started, Some(&e1), Some(node.connector()));
-    db::update_user(
-        &svc2.db.lock().unwrap(),
-        &s2,
-        &pplx_space_accounts::ROOT_SANDBOX_OWNER,
-    )
-    .unwrap();
+    let (_t2, svc2, s2) = mk_rb(false);
     let root2 = svc2.cache_root().join(&s2);
     fs::create_dir_all(root2.join("instance")).unwrap();
     w(&root2.join("instance"), "rootfs.ext4", b"live-e1-disk");
@@ -648,10 +591,27 @@ async fn full_snapshot_rollback_refuses_superseded_before_stop_or_disk_rewrite()
         "sentinel-stop",
     );
     assert_eq!(cleanups.load(Ordering::SeqCst), 4);
+
+    // Symlinked rollback destination `<id>/snapshot` is rejected pre-stop for
+    // both plaintext and volume-encrypted full rollbacks.
+    for enc in [false, true] {
+        let (_ts, svcs, ss) = mk_rb(enc);
+        let roots = svcs.cache_root().join(&ss);
+        seed_snap(&roots, "f-e1-snap", &e1);
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), roots.join("snapshot")).unwrap();
+        assert_err(
+            rb(&svcs, &ss, "f-e1-snap", true).await,
+            FP,
+            "rollback destination",
+        );
+    }
+    assert_eq!(cleanups.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test]
 async fn pin_check_precedes_execution_resolution_for_v2_without_execution() {
+    let (e0, e1) = environments();
     let (dir, sid, other_sid) = (
         tempfile::tempdir().unwrap(),
         SandboxId::new().to_string(),
@@ -667,10 +627,9 @@ async fn pin_check_precedes_execution_resolution_for_v2_without_execution() {
     let read = |s: &str, p: LocalArtifactId| {
         let mut o = Opts::for_suspend_sandbox(&row_of(None), false);
         o.allow_absent_dir = true;
-        o.retry_pin = Some((s.to_owned(), Some(p), Some(ArtifactOrigin::Suspend)));
+        o.expected_pin = Some((s.to_owned(), p));
         read_checkpoint_execution_and_memory_with_options(dir.path(), &[], &o, false)
     };
-    // Wrong pin/identity returns retryable `WrongPin`; matching pin stays final `Invalid`.
     for (s, p) in [
         (sid.as_str(), expected_pin),
         (other_sid.as_str(), actual_pin),
@@ -704,32 +663,39 @@ async fn pin_check_precedes_execution_resolution_for_v2_without_execution() {
         read(sid.as_str(), actual_pin),
         Err(SidecarErr::Invalid(_))
     ));
+
+    // Legacy `snapshot.json` missing `local_artifact_id` under a pinned upgrade
+    // is retryable `WrongPin`, while volume-encrypted inspection reads `runtime.json`.
+    for (enc, pin_in_meta) in [(false, None), (true, Some(expected_pin))] {
+        let id = SandboxId::new().to_string();
+        let snap = dir.path().join(&id).join("snapshot");
+        fs::create_dir_all(&snap).unwrap();
+        wj(&snap, "runtime.json", &sem(&e0));
+        let mut m = sm(V2, Some(sem(&e1)));
+        (m.sandbox_id, m.local_artifact_id) = (id.clone(), pin_in_meta);
+        wj(&snap, "snapshot.json", &m);
+        let mut row = row_of(Some(&e0));
+        (row.id, row.volume_encryption, row.current_local_artifact_id) =
+            (id, enc, Some(expected_pin));
+        let res = checkpoint_execution_metadata_for_sandbox(&row, dir.path()).await;
+        if enc {
+            assert_eq!(res.unwrap().execution(), &e0);
+        } else {
+            assert!(matches!(res, Err(Refusal::Retry(s)) if s.code() == FP));
+        }
+    }
 }
 
 #[tokio::test]
-async fn hardened_local_codec_ignores_fifo_and_warm_start_fences_before_restage() {
+async fn warm_start_fences_before_restage() {
     let (e0, e1) = environments();
     let (_t, svc, id) = mk_svc(SandboxState::Stopped, Some(&e1), None);
     let snap = svc.cache_root().join(&id).join("snapshot");
+    let disk_dir = svc.cache_root().join(&id).join("instance");
     fs::create_dir_all(&snap).unwrap();
-
-    // A FIFO `snapshot.json` must not block the async worker during codec lookup.
-    nix::unistd::mkfifo(&snap.join("snapshot.json"), nix::sys::stat::Mode::S_IRWXU).unwrap();
-    let codec = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        read_local_sidecar_codec(svc.cache_root(), &id),
-    )
-    .await
-    .expect("codec lookup must not block on FIFO");
-    assert_eq!(codec, crate::metrics::snapshot::CODEC_FULL);
-    fs::remove_file(snap.join("snapshot.json")).unwrap();
-
-    // Stopped sandbox with a disk pin and a retained superseded checkpoint:
-    // warm Start must refuse BEFORE `write_warm_start_restaged` mutates the row.
+    fs::create_dir_all(&disk_dir).unwrap();
     let disk_pin = LocalArtifactId::new();
     let execution = svc.lookup_sandbox(&id).unwrap().node_execution_id;
-    let disk_dir = svc.cache_root().join(&id).join("instance");
-    fs::create_dir_all(&disk_dir).unwrap();
     w(&disk_dir, "rootfs.ext4", b"e1-disk");
     svc.local_artifacts()
         .publish_stopped(&id, execution, disk_pin, &disk_dir.to_string_lossy())
@@ -748,197 +714,9 @@ async fn hardened_local_codec_ignores_fifo_and_warm_start_fences_before_restage(
             false,
         )
         .await
-        .expect_err("superseded retained checkpoint must be refused before restaging");
-    assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
+        .unwrap_err();
+    assert_eq!(err.code(), FP, "{err}");
     let row = svc.lookup_sandbox(&id).unwrap();
     assert!(row.state.is_unowned(SandboxState::Stopped));
     assert_eq!(row.current_local_artifact_id, Some(disk_pin));
-}
-
-#[tokio::test]
-async fn rollback_destination_symlink_rejected_pre_stop_and_remote_meta_fenced() {
-    use crate::snapshot_restore::{
-        RestoreError,
-        tests::{SCOPED_RECEIVE, ScopedReceive},
-    };
-    let (e0, e1) = environments();
-    let cleanups = Arc::new(AtomicUsize::new(0));
-    let cc = Arc::clone(&cleanups);
-    let node = FakeNodeManager::default()
-        .unary("CleanupSandbox", move |_: CleanupSandboxRequest| {
-            cc.fetch_add(1, Ordering::SeqCst);
-            Err::<CleanupSandboxResponse, _>(tonic::Status::aborted("sentinel-stop"))
-        })
-        .serve();
-
-    // Verify both plaintext and volume-encrypted full rollbacks reject a
-    // symlinked destination `<id>/snapshot` pre-stop, after source rootfs
-    // validation has already passed.
-    for encrypted in [false, true] {
-        let (_t, svc, id) = mk_svc(SandboxState::Started, Some(&e1), Some(node.connector()));
-        db::update_user(
-            &svc.db.lock().unwrap(),
-            &id,
-            &pplx_space_accounts::ROOT_SANDBOX_OWNER,
-        )
-        .unwrap();
-        if encrypted {
-            svc.db
-                .lock()
-                .unwrap()
-                .execute(
-                    "UPDATE sandboxes SET volume_encryption = 1 WHERE id = ?1",
-                    [&id],
-                )
-                .unwrap();
-        }
-        let root = svc.cache_root().join(&id);
-        let src_snap = root.join("snapshots").join("f-e1-snap");
-        fs::create_dir_all(&src_snap).unwrap();
-        w(&src_snap, "rootfs.ext4", &[0u8; 64]);
-        w(&src_snap, "vmstate", b"vm");
-        w(&src_snap, "memory", &[0u8; 64]);
-        wj(&src_snap, "runtime.json", &sem(&e1));
-
-        let outside = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(outside.path(), root.join("snapshot")).unwrap();
-        let err = svc
-            .rollback(crate::service::activation_support::internal_request(
-                crate::proto::RollbackRequest {
-                    sandbox_id: id.clone(),
-                    snapshot_name: "f-e1-snap".into(),
-                    auto_restart: true,
-                    ..Default::default()
-                },
-            ))
-            .await
-            .expect_err("symlinked destination snapshot dir must fail pre-stop");
-        assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
-        assert!(
-            err.message().contains("rollback destination"),
-            "expected rollback destination diagnostic, got: {err}"
-        );
-        assert_eq!(cleanups.load(Ordering::SeqCst), 0);
-    }
-
-    // End-to-end pre-stage remote metadata fence: refusing a superseded E0
-    // remote checkpoint in `prepare_suspend_restore_dir` must NOT persist an
-    // `in_place_restore` SQLite scope and must preserve retained rootfs & pin.
-    let (_t, svc, id) = mk_svc(SandboxState::Suspended, Some(&e1), None);
-    let pin = pplx_space_snapshot_model::LocalArtifactId::new();
-    let root = svc.cache_root().join(&id);
-    fs::create_dir_all(root.join("instance")).unwrap();
-    w(&root.join("instance"), "rootfs.ext4", b"retained-rootfs");
-    svc.db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET current_local_artifact_id = ?1, \
-             current_local_artifact_kind = 'full', current_local_artifact_origin = 'suspend' \
-             WHERE id = ?2",
-            [pin.to_string().as_str(), id.as_str()],
-        )
-        .unwrap();
-    let row = svc.lookup_sandbox(&id).unwrap();
-    let download = tempfile::tempdir().unwrap();
-    fs::create_dir_all(download.path().join("snapshot")).unwrap();
-    let mut meta_e0 = sm(V2, Some(sem(&e0)));
-    meta_e0.sandbox_id = id.clone();
-    meta_e0.artifact_kind = Some(ArtifactKind::Full);
-    wj(&download.path().join("snapshot"), "snapshot.json", &meta_e0);
-
-    let transfer = ScopedReceive {
-        canonical: root.clone(),
-        download: download.path().to_path_buf(),
-    };
-    let uri = "s3://snapshots/suspend/superseded?region=us-east-1".to_string();
-    let err = SCOPED_RECEIVE
-        .scope(
-            transfer,
-            crate::service::start::restore_staging::prepare_suspend_restore_dir(
-                &svc,
-                &row,
-                id.clone(),
-                Some(uri),
-                None,
-                None,
-                None,
-                true,
-            ),
-        )
-        .await
-        .expect_err("superseded remote checkpoint must be refused before staging");
-    match err {
-        RestoreError::AdmissionRejected(status) => {
-            assert_eq!(status.code(), Code::FailedPrecondition, "{status}");
-        }
-        other => panic!("expected AdmissionRejected, got {other:?}"),
-    }
-    assert!(
-        crate::db::restore_transfer_scope(&svc.db_conn().unwrap(), &id)
-            .unwrap()
-            .is_none(),
-        "remote preflight refusal must not leave a stale in_place_restore scope"
-    );
-    assert_eq!(
-        fs::read(root.join("instance/rootfs.ext4")).unwrap(),
-        b"retained-rootfs"
-    );
-    assert_eq!(
-        svc.lookup_sandbox(&id).unwrap().current_local_artifact_id,
-        Some(pin)
-    );
-
-    // Matching remote metadata is admitted by the remote fence helper.
-    let mut meta_e1 = sm(V2, Some(sem(&e1)));
-    meta_e1.sandbox_id = id.clone();
-    meta_e1.artifact_kind = Some(ArtifactKind::Full);
-    refuse_superseded_snapshot_meta_with_node(&svc.node_manager, &row, &meta_e1)
-        .await
-        .expect("matching remote meta must be admitted");
-}
-
-#[tokio::test]
-async fn pinned_upgrade_legacy_missing_artifact_id_is_retryable_and_encrypted_uses_runtime_json() {
-    let (e0, e1) = environments();
-    let root = tempfile::tempdir().unwrap();
-    let pin = pplx_space_snapshot_model::LocalArtifactId::new();
-
-    // Legacy `snapshot.json` missing `local_artifact_id` under a pinned upgrade
-    // must be classified as retryable `WrongPin`, never final `Invalid`, even
-    // when `runtime.json` disagrees.
-    let sid = SandboxId::new().to_string();
-    let snap = root.path().join(&sid).join("snapshot");
-    fs::create_dir_all(&snap).unwrap();
-    wj(&snap, "runtime.json", &sem(&e1));
-    let mut legacy_meta = sm(V2, Some(sem(&e0)));
-    legacy_meta.sandbox_id = sid.clone();
-    legacy_meta.local_artifact_id = None;
-    wj(&snap, "snapshot.json", &legacy_meta);
-    let mut row = row_of(Some(&e0));
-    row.id = sid.clone();
-    row.current_local_artifact_id = Some(pin);
-    match checkpoint_execution_metadata_for_sandbox(&row, root.path()).await {
-        Err(Refusal::Retry(status)) => assert_eq!(status.code(), Code::FailedPrecondition),
-        other => panic!("expected retryable WrongPin refusal, got {other:?}"),
-    }
-
-    // Volume-encrypted upgrade inspection reads `runtime.json` consistently
-    // with `start_from_checkpoint`, ignoring conflicting `snapshot.json`.
-    let esid = SandboxId::new().to_string();
-    let esnap = root.path().join(&esid).join("snapshot");
-    fs::create_dir_all(&esnap).unwrap();
-    wj(&esnap, "runtime.json", &sem(&e0));
-    let mut meta_e1 = sm(V2, Some(sem(&e1)));
-    meta_e1.sandbox_id = esid.clone();
-    meta_e1.local_artifact_id = Some(pin);
-    wj(&esnap, "snapshot.json", &meta_e1);
-    let mut erow = row_of(Some(&e0));
-    erow.id = esid.clone();
-    erow.volume_encryption = true;
-    erow.current_local_artifact_id = Some(pin);
-    let resolved = checkpoint_execution_metadata_for_sandbox(&erow, root.path())
-        .await
-        .expect("encrypted inspection must read runtime.json");
-    assert_eq!(resolved.execution(), &e0);
 }
