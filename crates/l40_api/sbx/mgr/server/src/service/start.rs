@@ -1200,7 +1200,7 @@ impl SandboxManagerService {
     /// the seal counts in flight until it returns, and the upgrade's fence
     /// decides again under the artifact lock. The resume of an interrupted
     /// stage is admitted sealed too, since a drain already waits on its row.
-    pub(super) async fn stage_missing_checkpoint(&self, req: StartRequest) -> Result<bool, Status> {
+    pub(super) async fn stage_missing_checkpoint(&self, req: StartRequest) -> Result<(), Status> {
         let mut start_ctx = StartSandboxContext::from_request(&req)?;
         // A cold boot won't consume a checkpoint handoff. Retire the exact
         // transfer at publication: a retry leaves an already suspended row alone.
@@ -1232,14 +1232,14 @@ impl SandboxManagerService {
                 // artifact lock; the upgrade decides what the row it left
                 // means.
                 if !sandbox.state.is_unowned(SandboxState::Restoring) {
-                    return Ok(false);
+                    return Ok(());
                 }
                 let runtime_live = (self.sandbox_runtime_live)(&sandbox.id);
                 match checkpoint_restore_retry_action(&sandbox, SandboxState::Started, runtime_live)
                 {
                     CheckpointRestoreRetryAction::ResumeRestoring => {
                         Box::pin(self.resume_interrupted_stage(&sandbox, &mut start_ctx)).await?;
-                        Ok(true)
+                        Ok(())
                     }
                     // Only a restore's own retry, or the transient-lifecycle
                     // sweep, retires one with runtime, pin or cleanup
@@ -1252,7 +1252,7 @@ impl SandboxManagerService {
                 }
             }
             // Another activation created the row since the caller looked.
-            StartSandboxTarget::Local(_) => Ok(false),
+            StartSandboxTarget::Local(_) => Ok(()),
             StartSandboxTarget::MissingCheckpointRestore { sandbox_id } => {
                 // Counted until the stage returns: it adopts the row only
                 // once it has pulled the metadata, so until then a drain has
@@ -1260,18 +1260,17 @@ impl SandboxManagerService {
                 let stage = self
                     .write_gate
                     .admit(&sandbox_id, UnlockedWriter::FirstMaterialization)?;
-                let lookup = self
-                    .materialize_missing_checkpoint_restore(
-                        &sandbox_id,
-                        &mut start_ctx,
-                        Some(&stage),
-                    )
-                    .instrument(tracing::info_span!(
-                        "sbxmgr.start.runtime_upgrade_stage",
-                        sandbox_id = %sandbox_id
-                    ))
-                    .await?;
-                Ok(lookup.restored_snapshot.storage_uri.is_some())
+                self.materialize_missing_checkpoint_restore(
+                    &sandbox_id,
+                    &mut start_ctx,
+                    Some(&stage),
+                )
+                .instrument(tracing::info_span!(
+                    "sbxmgr.start.runtime_upgrade_stage",
+                    sandbox_id = %sandbox_id
+                ))
+                .await?;
+                Ok(())
             }
         }
     }
@@ -1559,20 +1558,37 @@ impl SandboxManagerService {
         .await?;
 
         if let Some((target, pin)) = ctx.verified_target_checkpoint {
-            // AlreadyOnTarget proved this node's local canonical checkpoint `pin`;
-            // refuse any remote/in-place restage or prepared restore before it can
-            // overwrite canonical checkpoint bytes or repin the row.
+            // AlreadyOnTarget proved this node's local canonical checkpoint `pin`.
+            // Clean cross-node staging leaves `execution_metadata_json` NULL until
+            // `start_from_checkpoint` commits the restore consumer before
+            // `prepare_sandbox` or `resume_sandbox` can touch the disk
+            // (`create.rs`). Once a restore activation has entered
+            // `start_from_checkpoint` and rolled back to `Suspended` via
+            // `MarkSuspended`, `execution_metadata` remains populated and the
+            // retained disk may carry guest writes that no longer match the saved
+            // VM memory, so remote-placement retries must refuse reuse.
+            let is_remote_placement = matches!(
+                ctx.restore_placement,
+                SuspendRestorePlacement::OtherNode | SuspendRestorePlacement::RemoteOnly
+            );
+            let remote_staged_disk_consumed = is_remote_placement
+                && (sandbox.execution_metadata.is_some() || sandbox.execution_metadata_undecodable);
+            // When the row still pins `pin`, no remote staging or preparation ran
+            // for this start, a remote-staged disk has not been consumed by an
+            // activation attempt, and its matching-encryption local checkpoint
+            // files are non-empty single-link regular files on disk, treat remote
+            // placement hints as already satisfied (ignore placement) and complete
+            // the local restore without re-staging or mutating the pin. Otherwise
+            // refuse before touching any checkpoint file or DB pin.
             let refuses_verified_target = sandbox.current_local_artifact_id != Some(pin)
                 || remote_stage_completed
                 || restored_snapshot.preparation.is_some()
                 || restored_snapshot.storage_uri.is_some()
-                || matches!(
-                    ctx.restore_placement,
-                    SuspendRestorePlacement::OtherNode | SuspendRestorePlacement::RemoteOnly
-                )
-                || !restore_staging::local_suspend_snapshot_materialized(
+                || remote_staged_disk_consumed
+                || !restore_staging::local_suspend_snapshot_materialized_for_encryption(
                     self.cache_root(),
                     &sandbox.id,
+                    sandbox.volume_encryption,
                 );
             // Plaintext snapshots require the retained `instance/rootfs.ext4`
             // alongside `snapshot/{vmstate,memory}`; without it,

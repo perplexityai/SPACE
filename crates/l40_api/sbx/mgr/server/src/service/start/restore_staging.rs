@@ -25,6 +25,43 @@ fn snapshot_artifacts_materialized(
         .all(|artifact| dir.join(artifact.local_name).exists())
 }
 
+fn unlinked_regular_snapshot_artifact(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path)
+            .map(|meta| meta.file_type().is_file() && meta.len() > 0 && meta.nlink() == 1)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::symlink_metadata(path)
+            .map(|meta| meta.file_type().is_file() && meta.len() > 0)
+            .unwrap_or(false)
+    }
+}
+
+fn regular_snapshot_artifacts_materialized(
+    dir: &std::path::Path,
+    artifacts: &[crate::snapshot_upload::Artifact],
+) -> bool {
+    artifacts
+        .iter()
+        .all(|artifact| unlinked_regular_snapshot_artifact(&dir.join(artifact.local_name)))
+}
+
+fn all_snapshot_artifacts_absent(
+    dir: &std::path::Path,
+    artifacts: &[crate::snapshot_upload::Artifact],
+) -> bool {
+    artifacts.iter().all(|artifact| {
+        matches!(
+            crate::rootfs_encryption::path_present(&dir.join(artifact.local_name)),
+            Ok(false)
+        )
+    })
+}
+
 pub(in crate::service) fn local_suspend_snapshot_materialized(
     cache_dir: &std::path::Path,
     sandbox_id: &str,
@@ -42,6 +79,34 @@ pub(in crate::service) fn local_suspend_snapshot_materialized(
         snapshot_artifacts_materialized(&snapshot_dir, &encrypted_artifacts);
 
     plaintext_snapshot || same_node_encrypted_snapshot || cross_node_encrypted_snapshot
+}
+
+pub(in crate::service) fn local_suspend_snapshot_materialized_for_encryption(
+    cache_dir: &std::path::Path,
+    sandbox_id: &str,
+    volume_encryption: bool,
+) -> bool {
+    let sandbox_dir = cache_dir.join(sandbox_id);
+    let snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
+    let instance_dir = sandbox_dir.join(LOCAL_INSTANCE_DIR);
+
+    if volume_encryption {
+        let encrypted_artifacts = crate::snapshot_upload::encrypted_vm_artifacts();
+        if all_snapshot_artifacts_absent(&snapshot_dir, &encrypted_artifacts) {
+            regular_snapshot_artifacts_materialized(&instance_dir, &encrypted_artifacts)
+        } else {
+            // `reconstruct_encrypted_restore_devices` picks each encrypted file from
+            // `snapshot/` independently when present, so any present or unreadable
+            // entry there requires the complete regular non-empty pair in `snapshot/`
+            // rather than mixing with `instance/`.
+            regular_snapshot_artifacts_materialized(&snapshot_dir, &encrypted_artifacts)
+        }
+    } else {
+        regular_snapshot_artifacts_materialized(
+            &snapshot_dir,
+            crate::snapshot_upload::COMMON_VM_ARTIFACTS,
+        )
+    }
 }
 
 pub(super) async fn prepare_suspend_restore_dir(
