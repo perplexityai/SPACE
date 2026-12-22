@@ -127,10 +127,12 @@ fn pv(id: SandboxId, raw: bool, art: Art, uri: &str, sz: u64) -> Vec<u8> {
 async fn sidecar_decoding_symlink_encrypted_and_retry_provenance() {
     let (e0, e1) = environments();
     let (v2_1, v2_0) = (jb(&sm(V2, Some(sem(&e1)))), jb(&sm(V2, Some(sem(&e0)))));
-    let sched = br#"{"name":"f","type":"full","timestamp":"2026-01-01T00:00:00Z","label":"pre"}"#;
+    let sched = jb(&serde_json::json!({
+        "name": "f", "type": "full", "timestamp": "2026-01-01T00:00:00Z", "label": "x".repeat(2 << 20)
+    }));
     assert_eq!(sc(false, &e1, &v2_1).unwrap(), e1.environment());
     sc(false, &e1, &v2_0).unwrap_err();
-    assert_eq!(sc(false, &e1, sched).unwrap(), e1.environment());
+    assert_eq!(sc(false, &e1, &sched).unwrap(), e1.environment());
     assert_eq!(sc(true, &e0, &v2_1).unwrap(), e1.environment());
     assert_eq!(sc(true, &e1, &jb(&sm(1, None))).unwrap(), None);
 
@@ -193,7 +195,21 @@ async fn sidecar_decoding_symlink_encrypted_and_retry_provenance() {
     let mut unpin = rr.clone();
     unpin.current_local_artifact_id = None;
     rs(root.path(), &rp, Opts::for_suspend_sandbox(&unpin, false)).unwrap_err();
-    assert_eq!(r_env(root.path(), &rp, opts), e1.environment());
+    assert_eq!(r_env(root.path(), &rp, opts.clone()), e1.environment());
+    // Legacy remote manifest rewritten by replace_restored_sidecar to strip rootfs_send_source_id.
+    let mut leg = rm.clone();
+    leg.rootfs_send_source_id = Some(uuid::Uuid::now_v7());
+    let orig_len = serde_json::to_vec_pretty(&leg).unwrap().len() as u64;
+    crate::snapshot_restore::replace_restored_sidecar(&rdir, &rm).unwrap();
+    w(
+        &rdir,
+        pname,
+        &pv(rsid, false, Art::Metadata, &ok_u, orig_len),
+    );
+    assert_eq!(r_env(root.path(), &rp, opts.clone()), e1.environment());
+    // Plaintext warm preflight requires `memory`; encrypted warm stays exempt.
+    read_raw(root.path(), &["real"], &Opts::for_warm_existing(&rr), true).unwrap_err();
+    read_raw(root.path(), &["real"], &Opts::for_warm_existing(&enc), true).unwrap();
 }
 
 #[tokio::test]
@@ -207,8 +223,10 @@ async fn supersession_node_selection_and_warm_base_preflight() {
     let [(p_d, p), (x_d, x), (cb_d, cb)] = ["a", "9", "1"].map(|rc| clone_def(&e0_d, rc));
     let resolves = Arc::new(AtomicUsize::new(0));
     let rc = resolves.clone();
-    let sr = ExecutionEnvironmentSelection::Restore as i32;
-    let scb = ExecutionEnvironmentSelection::ColdBoot as i32;
+    let (sr, scb) = (
+        ExecutionEnvironmentSelection::Restore as i32,
+        ExecutionEnvironmentSelection::ColdBoot as i32,
+    );
     let tbl = [
         (
             p_d.reference().to_string(),
@@ -270,13 +288,16 @@ async fn supersession_node_selection_and_warm_base_preflight() {
     w(base.path(), "snapshot.base", &[0u8; 64]);
     let v2 = VcpuCount::new(NonZeroU32::new(2).unwrap());
     let eff = effective_base_snapshot_runtime_metadata(base.path(), Some(v2)).unwrap();
-    prosp_nd(&conn, &r1, eff.clone(), dst.path(), &["snapshot"], &bmem)
+    let (ps, ss) = ([r1.id.as_str(), "snapshot"], ["sym", "snapshot"]);
+    prosp_nd(&conn, &r1, eff.clone(), dst.path(), &ps, &bmem)
         .await
         .unwrap();
-    let snap = dst.path().join("snapshot");
+    std::os::unix::fs::symlink(base.path(), dst.path().join("sym")).unwrap();
+    fp(prosp_nd(&conn, &r1, eff.clone(), dst.path(), &ss, &bmem).await);
+    let snap = dst.path().join(&r1.id).join("snapshot");
     fs::create_dir_all(&snap).unwrap();
     w(&snap, "snapshot.json", &jb(&sm_mib(&e1, 2048)));
-    fp(prosp_nd(&conn, &r1, eff, dst.path(), &["snapshot"], &bmem).await);
+    fp(prosp_nd(&conn, &r1, eff, dst.path(), &ps, &bmem).await);
 }
 
 #[tokio::test(start_paused = true)]

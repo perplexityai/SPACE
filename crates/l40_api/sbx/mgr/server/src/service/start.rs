@@ -1766,6 +1766,7 @@ impl SandboxManagerService {
             ),
         )
         .await?;
+        self.refuse_unretired_runtime_upgrade(&sandbox.id)?;
         // The staging below moves a stopped row onto a restaged checkpoint
         // before the restore's activation admission. A sealed node refuses
         // that activation, so it refuses the warm start here, under the
@@ -1774,14 +1775,6 @@ impl SandboxManagerService {
         // pending.
         self.write_gate
             .check_activation(ActivationAdmissionKind::Restore, &sandbox.id)?;
-        let mut sandbox = {
-            let db = self.db_conn()?;
-            super::runtime_upgrade::refuse_unretired_runtime_upgrade_in(&db, &sandbox.id)?;
-            crate::db::read::sandbox(&db, &sandbox.id)
-                .map_err(|error| Status::internal(format!("lookup sandbox: {error}")))?
-                .ok_or_else(|| Status::not_found(format!("sandbox not found: {}", sandbox.id)))?
-        };
-        admit_warm_start(&sandbox)?;
         tracing::Span::current().record(
             "start_execution_path",
             SandboxStartExecutionPath::WarmSnapshot.as_str(),
@@ -1799,9 +1792,9 @@ impl SandboxManagerService {
                     name: sandbox.template.clone(),
                     content_hash: sandbox.template_hash.clone(),
                     tag: None,
-                    environment: super::create_support::sandbox_template_preference(&sandbox),
+                    environment: super::create_support::sandbox_template_preference(sandbox),
                 },
-                &sandbox,
+                sandbox,
             )
             .await?;
             reject_incompatible_template_spaced_compatibility(
@@ -1864,7 +1857,7 @@ impl SandboxManagerService {
             }
             super::runtime_upgrade::node_effects::refuse_superseded_prospective_checkpoint_with_node(
                 &self.node_manager,
-                &sandbox,
+                sandbox,
                 base_meta.clone(),
                 self.cache_root(),
                 &[&sandbox.id, "snapshot"],
@@ -1894,10 +1887,12 @@ impl SandboxManagerService {
         } else {
             super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
                 &self.node_manager,
-                &sandbox,
+                sandbox,
                 self.cache_root(),
                 &[&sandbox.id, "snapshot"],
-                super::runtime_upgrade::node_effects::CheckpointSidecarOptions::default(),
+                super::runtime_upgrade::node_effects::CheckpointSidecarOptions::for_warm_existing(
+                    sandbox,
+                ),
                 true,
             )
             .await?;
@@ -1906,13 +1901,10 @@ impl SandboxManagerService {
         if !sandbox.state.is_unowned(SandboxState::Suspended) {
             let db = self.db_conn()?;
             write_warm_start_restaged(&db, &sandbox.id)?;
-            sandbox.state = SandboxStatus::from(SandboxState::Suspended);
-            sandbox.current_local_artifact_id = None;
-            sandbox.current_local_artifact_kind = None;
-            sandbox.current_local_artifact_origin = None;
         }
         drop(artifact_guard);
 
+        let sandbox = self.lookup_sandbox(&sandbox.id)?;
         self.resolve_start_context_route_identity(&sandbox, ctx)?;
         let space_api_route_identity = ctx.space_api_route_identity.clone();
         let response = self
