@@ -41,4 +41,7 @@ fi
 kind_stack_prepare_cluster "" "$REPO_ROOT/bazel/systemtest/kind-cluster.yaml.tmpl"
 if [[ -n "$pull_pid" ]]; then
   wait "$pull_pid"
+  started=$SECONDS
+  SPACE_KIND_PREPULL_OBSERVABILITY=1 bash infra/space/kind/scripts/install-observability.sh --load-only
+  echo "[kind-stage] observability-load seconds=$((SECONDS - started))"
 fi

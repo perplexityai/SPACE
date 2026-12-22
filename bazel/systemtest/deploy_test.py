@@ -1,13 +1,17 @@
 """Exercise the deployment graph with real manifests and a recording API."""
 
+import json
 import os
 import subprocess
 import unittest
 from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import patch
 
 import deploy
-from releases import releases, render
+from releases import RUST_IMAGES, image_uses, prepare
 
 
 class DeploymentTest(unittest.TestCase):
@@ -51,30 +55,80 @@ class DeploymentTest(unittest.TestCase):
         SPACE_KIND_RUST_BUILD="release",
         SPACE_KIND_STORAGE_CREDENTIALS="static",
         SPACE_BOOTSTRAP_TIMEOUT="1200",
+        SPACE_KIND_SKIP_UI="0",
     )
     def test_migration_gates_api_and_registration_follows_node_rollouts(self):
-        plan = releases([], "b" * 16)
-        groups = {}
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            for release, objects in zip(plan, pool.map(render, plan), strict=True):
-                groups.setdefault(release.chart, []).extend(objects)
         staged = Future()
         staged.set_result(None)
         events = []
+        postgres_started = Event()
+        migration_started = Event()
+        nodes_started = Event()
+
+        def load(image, uses, scratch):
+            if image == "space-api":
+                self.assertTrue(postgres_started.wait(5))
+            if image == "space-worker":
+                self.assertTrue(migration_started.wait(5))
+            return image + ":loaded"
+
+        def job(name):
+            if name == "space-db-migrate":
+                # The worker import overlaps migration. Nodes must not wait
+                # for the serving API (or even the end of migration).
+                migration_started.set()
+                self.assertTrue(nodes_started.wait(5))
+            events.append(("complete", name))
 
         def kubectl(*args, payload=None):
             if payload:
+                self.assertFalse(image_uses(payload["items"]))
                 for item in payload["items"]:
                     events.append(("apply", item["kind"], item["metadata"]["name"]))
+                    if item["kind"] == "StatefulSet":
+                        postgres_started.set()
+                    if item["kind"] == "DaemonSet":
+                        nodes_started.set()
             else:
                 events.append(("ready", args[4]))
 
         with (
+            TemporaryDirectory() as tmp,
+            patch.dict(
+                os.environ, SPACE_KIND_PREBUILT_TARBALLS_MANIFEST=tmp + "/images"
+            ),
+            patch("releases.load_image", load),
             patch.object(deploy, "kubectl", kubectl),
-            patch.object(deploy, "job", lambda name: events.append(("complete", name))),
+            patch.object(deploy, "job", job),
             patch.object(deploy, "shell", lambda *args: events.append(args)),
+            ThreadPoolExecutor(max_workers=8) as pool,
         ):
-            deploy.deploy(groups, staged)
+            images = RUST_IMAGES | {
+                "space-ui",
+                "space-kind-sts-bridge",
+                "space-kind-fake-ec2",
+                "space-seed-publish",
+            }
+            (Path(tmp) / "images").write_text(json.dumps(dict.fromkeys(images)))
+            groups, imports = prepare([], "b" * 16, Path(tmp), pool)
+            deploy.deploy(groups, imports, staged)
+        for service in (
+            "space-cluster-controller",
+            "space-credmgr-authority",
+            "space-data-plane",
+        ):
+            self.assertLess(
+                events.index(("ready", "deployment/space-api")),
+                events.index(("apply", "Deployment", service)),
+            )
+        self.assertLess(
+            events.index(("ready", "deployment/space-internal-api")),
+            events.index(("apply", "Deployment", "space-data-plane")),
+        )
+        self.assertLess(
+            events.index(("provision-local-console.sh",)),
+            events.index(("apply", "Deployment", "space-ui")),
+        )
         for gate in (
             ("ready", "deployment/space-internal-api"),
             ("complete", "space-object-store-bucket-init"),
@@ -96,7 +150,10 @@ class DeploymentTest(unittest.TestCase):
                 events.index(("ready", "daemonset/" + service)),
                 events.index(("register-direct-nodes.sh", "register")),
             )
-        self.assertEqual(events[-1], ("wait-node-publication.sh", "1200"))
+        self.assertLess(
+            events.index(("register-direct-nodes.sh", "register")),
+            events.index(("wait-node-publication.sh", "1200")),
+        )
 
     @patch.dict(os.environ, SPACE_KIND_CLUSTER="test", SPACE_BOOTSTRAP_TIMEOUT="1200")
     def test_job_watch_does_not_accept_a_failed_job_or_eof(self):

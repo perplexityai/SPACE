@@ -267,6 +267,21 @@ class HelperGuardTests(unittest.TestCase):
                 for mutation in ("helm upgrade", "helm install", "apply -f", "docker pull"):
                     self.assertNotIn(mutation, log)
 
+    def test_fixture_preloads_before_installing_once(self):
+        script = KIND_DIR / "scripts/install-observability.sh"
+        settings = dict(SPACE_KIND_TELEMETRY_MODE="otel", SPACE_KIND_OBSERVABILITY_LAYOUT="ci",
+                        STUB_DYNAMIC_OWNER="1")
+        result, log = self.run_script(script, "logs", "--load-only", **settings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("kind load docker-image", log)
+        self.assertNotIn("helm ", log)
+        self.assertNotIn("create namespace", log)
+        result, log = self.run_script(script, "logs", "--install-only", **settings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("kind load", log)
+        self.assertIn("helm install space-logs", log)
+        self.assertIn(r"scheduling.nodeSelector.space\.pplx\.net/node-pool=infra", log)
+
     def test_otel_installs_only_selected_local_receivers(self):
         for external, layout in ((False, "full"), (True, "full"), (False, "ci")):
             with self.subTest(external=external, layout=layout):

@@ -8,6 +8,7 @@ from deploy import (
     deploy,
     initialize,
     prepare_stack,
+    sandbox_key,
     shell,
     stage_seed,
     telemetry_settings,
@@ -39,14 +40,16 @@ def main() -> None:
     initialize()
     # The SSH key, seed staging, shim and internal certificates do not
     # depend on chart rendering or image import. Join them at their users.
-    with ThreadPoolExecutor() as pool:
+    with ThreadPoolExecutor(max_workers=12) as pool:
         tls = pool.submit(shell, "internal-rpc-tls.sh")
         shim = pool.submit(shell, "install-shim.sh")
-        staged = pool.submit(stage_seed)
-        groups = prepare_stack(scratch, telemetry)
+        key = pool.submit(sandbox_key)
+        staged = pool.submit(stage_seed, key)
+        groups, imports = prepare_stack(scratch, telemetry, pool)
+        key.result()
         tls.result()
         shim.result()
-        deploy(groups, staged)
+        deploy(groups, imports, staged)
     verify()
 
 

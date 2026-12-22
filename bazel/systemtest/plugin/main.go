@@ -1273,7 +1273,7 @@ func (p *kindPlugin) provisionKindCluster(ctx context.Context, root, kubeconfig 
 			}
 			if cfg.TelemetryMode == "otel" {
 				if err := svc.startObservability(dir, time.Minute, func() error {
-					return run("observability", "bash", "infra/space/kind/scripts/install-observability.sh")
+					return run("observability", "bash", "infra/space/kind/scripts/install-observability.sh", "--install-only")
 				}); err != nil {
 					return touched, err
 				}

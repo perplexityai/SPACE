@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -131,7 +133,20 @@ def image_uses(objects: list[dict]) -> dict[str, list[tuple[dict, dict]]]:
     return uses
 
 
-def load_image(image: str, uses: list[tuple[dict, dict]], scratch: Path) -> None:
+@contextmanager
+def stage(name: str):
+    started = time.time()
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        elapsed = time.monotonic() - start
+        print(
+            f"[kind-stage] {name} seconds={elapsed:.3f} start={started:.3f}", flush=True
+        )
+
+
+def load_image(image: str, uses: list[tuple[dict, dict]], scratch: Path) -> str:
     """Validate build labels, then stream the verified archive into containerd."""
     manifest = os.environ["SPACE_KIND_PREBUILT_TARBALLS_MANIFEST"]
     common = ["--cluster", os.environ["SPACE_KIND_CLUSTER"], "--image", image]
@@ -173,32 +188,30 @@ def load_image(image: str, uses: list[tuple[dict, dict]], scratch: Path) -> None
     resolved = ref.read_text().strip()
     if not resolved.startswith(image + ":") or resolved.endswith(":local"):
         raise ValueError(f"unexpected loaded image reference for {image}: {resolved}")
-    for container, _ in uses:
-        container["image"] = resolved
+    return resolved
 
 
 def prepare(
-    telemetry: list[str], checksum: str, scratch: Path
-) -> dict[str, list[dict]]:
+    telemetry: list[str], checksum: str, scratch: Path, pool: ThreadPoolExecutor
+) -> tuple[dict[str, list[dict]], dict[str, Future[str]]]:
     plan = releases(telemetry, checksum)
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        rendered = list(pool.map(render, plan))
-        uses = image_uses([obj for group in rendered for obj in group])
-        manifest = json.loads(
-            Path(os.environ["SPACE_KIND_PREBUILT_TARBALLS_MANIFEST"]).read_text()
-        )
-        expected = set(manifest)
-        if os.getenv("SPACE_KIND_SKIP_UI") == "1":
-            expected.discard("space-ui")
-        if set(uses) != expected:
-            raise ValueError(f"chart/archive mismatch: {set(uses) ^ expected}")
-        imports = [
-            pool.submit(load_image, image, consumers, scratch)
-            for image, consumers in uses.items()
-        ]
-        for future in imports:
-            future.result()
+    rendered = list(pool.map(render, plan))
+    uses = image_uses([obj for group in rendered for obj in group])
+    manifest = json.loads(
+        Path(os.environ["SPACE_KIND_PREBUILT_TARBALLS_MANIFEST"]).read_text()
+    )
+    expected = set(manifest)
+    if os.getenv("SPACE_KIND_SKIP_UI") == "1":
+        expected.discard("space-ui")
+    if set(uses) != expected:
+        raise ValueError(f"chart/archive mismatch: {set(uses) ^ expected}")
+
+    def load(image: str) -> str:
+        with stage("image-load-" + image):
+            return load_image(image, uses[image], scratch)
+
+    imports = {image: pool.submit(load, image) for image in uses}
     groups: dict[str, list[dict]] = {}
     for release, objects in zip(plan, rendered, strict=True):
         groups.setdefault(release.chart, []).extend(objects)
-    return groups
+    return groups, imports

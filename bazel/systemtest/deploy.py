@@ -5,11 +5,10 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
-from releases import KIND, SCRIPTS, prepare
+from releases import KIND, SCRIPTS, image_uses, prepare, stage
 
 
 def shell(name: str, *args: str) -> None:
@@ -25,9 +24,15 @@ def kubectl(*args: str, payload: dict | None = None) -> None:
     )
 
 
-def apply(objects: list[dict]) -> None:
+def apply(objects: list[dict], imports: dict[str, Future[str]]) -> None:
     if not objects:
         raise ValueError("empty Kubernetes resource group")
+    # Only this batch writes its manifests. Imports share placement information
+    # across releases but never mutate containers while we inspect them.
+    for image, uses in image_uses(objects).items():
+        ref = imports[image].result()
+        for container, _ in uses:
+            container["image"] = ref
     kubectl(
         "apply",
         "-f",
@@ -79,8 +84,10 @@ def job(name: str) -> None:
         "-o",
         # A new Job has no conditions yet. A go-template range over the absent
         # list prints nothing and keeps watching; a JSONPath filter ends it.
-        'go-template={{range .status.conditions}}{{if eq .status "True"}}'
-        '{{.type}}{{"\\n"}}{{end}}{{end}}',
+        (
+            'go-template={{range .status.conditions}}{{if eq .status "True"}}'
+            '{{.type}}{{"\\n"}}{{end}}{{end}}'
+        ),
     ]
     with subprocess.Popen(command, text=True, stdout=subprocess.PIPE) as proc:
         assert proc.stdout is not None
@@ -162,27 +169,33 @@ def telemetry_settings() -> list[str]:
     return config["helm_set"]
 
 
-def prepare_stack(scratch: Path, telemetry: list[str]) -> dict[str, list[dict]]:
+def prepare_stack(
+    scratch: Path, telemetry: list[str], pool: ThreadPoolExecutor
+) -> tuple[dict[str, list[dict]], dict[str, Future[str]]]:
     checksum = subprocess.check_output(
         ["bash", SCRIPTS / "sts-bridge-secret.sh"], text=True
     ).strip()
     if not checksum:
         raise ValueError("missing STS bridge secret checksum")
-    return prepare(telemetry, checksum, scratch)
+    return prepare(telemetry, checksum, scratch, pool)
 
 
-def stage_seed() -> None:
-    sandbox_key()
+def stage_seed(key: Future[None]) -> None:
+    key.result()
     shell("build-seed.sh")
     shell("stage-seed-on-infra.sh")
 
 
-def deploy(groups: dict[str, list[dict]], staged: Future[None]) -> None:
-    """Split the API chart so its consumers cannot start ahead of migrations."""
+def deploy(
+    groups: dict[str, list[dict]],
+    imports: dict[str, Future[str]],
+    staged: Future[None],
+) -> None:
     api = groups.pop("space-api-local")
     seed = groups.pop("space-seed-publish")
+    internal = groups.pop("space-internal-api-local")
     serving = [o for o in api if o["kind"] in {"Deployment", "HorizontalPodAutoscaler"}]
-    migration = [o for o in api if o not in serving]
+    migration = [o for o in api if o["kind"] == "Job"]
     base = [
         obj
         for chart in (
@@ -190,52 +203,94 @@ def deploy(groups: dict[str, list[dict]], staged: Future[None]) -> None:
             "space-postgres",
             "space-redis-local",
             "space-object-store",
-            "space-kind-sts-bridge",
-            "space-kind-key-broker",
-            "space-kind-fake-ec2",
             "space-metrics-server",
         )
         for obj in groups.pop(chart)
     ]
-    # A fresh cluster has neither earlier releases nor a reconciler. Every
-    # object is applied once and each Job is watched from its first state.
-    apply(base)
-    apply([obj for obj in migration if obj["kind"] != "Job"])
-    apply([obj for obj in migration if obj["kind"] == "Job"])
-    with ThreadPoolExecutor() as pool:
-        infrastructure = pool.submit(rollout, base)
+    # Node releases can start without the APIs. Include their RBAC,
+    # Services and admission policies in the same apply as their DaemonSets.
+    nodes = []
+    for chart, objects in list(groups.items()):
+        if any(o["kind"] == "DaemonSet" for o in objects):
+            nodes.extend(groups.pop(chart))
+
+    def launch(name: str, objects: list[dict]) -> None:
+        with stage(name):
+            apply(objects, imports)
+            rollout(objects)
+
+    def base_ready() -> None:
+        with stage("base-rollout"):
+            rollout(base)
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        # Start the mirror-backed services while the local imports run.
+        with stage("base"):
+            apply(base, imports)
+        infrastructure = pool.submit(base_ready)
         bucket = pool.submit(job, "space-object-store-bucket-init")
-        job("space-db-migrate")
-        internal = groups.pop("space-internal-api-local")
-        apply(internal)
-        internal_ready = pool.submit(rollout, internal)
+        helpers = [
+            pool.submit(launch, chart, groups.pop(chart))
+            for chart in (
+                "space-kind-sts-bridge",
+                "space-kind-key-broker",
+                "space-kind-fake-ec2",
+            )
+        ]
+        # Includes the internal token Secret read by node-api.
+        apply([o for o in api if o not in serving and o not in migration], imports)
+        nodes_ready = pool.submit(launch, "node-charts", nodes)
+        with stage("migrate"):
+            apply(migration, imports)
+            job("space-db-migrate")
+        internal_ready = pool.submit(launch, "internal-api", internal)
 
         def publish() -> None:
             staged.result()
             internal_ready.result()
             bucket.result()
-            start = time.monotonic()
-            apply(seed)
-            job("space-seed-publish")
-            print(
-                f"[kind-stage] seed-publish seconds={time.monotonic() - start:.3f}",
-                flush=True,
-            )
+            # The serial bring-up had the base services and credential helpers
+            # rolled out before the publisher started. Keep that order.
+            infrastructure.result()
+            for helper in helpers:
+                helper.result()
+            with stage("seed-publish"):
+                apply(seed, imports)
+                job("space-seed-publish")
 
         published = pool.submit(publish)
         infrastructure.result()
-        apply(serving)
-        rollout(serving)
+        for helper in helpers:
+            helper.result()
+        launch("serving-rollout", serving)
         console = pool.submit(shell, "provision-local-console.sh")
-        remaining = [obj for group in groups.values() for obj in group]
-        apply(remaining)
-        rollout(remaining)
+        # Keep Tilt's API readiness gates. Only the data plane needs both
+        # APIs, and only the UI depends on provisioning the console.
+        ui = groups.pop("space-ui-local", None)
+        data_plane = groups.pop("space-data-plane-local")
+        followers = {
+            chart: pool.submit(launch, chart, objects)
+            for chart, objects in groups.items()
+        }
+        internal_ready.result()
+        followers["data-plane"] = pool.submit(launch, "data-plane", data_plane)
         console.result()
+        if ui:
+            followers["ui"] = pool.submit(launch, "ui", ui)
+        nodes_ready.result()
+        direct = os.environ["SPACE_KIND_SUBSTRATE"] == "direct"
+        if not direct:
+            # Kubernetes registration is the controller's responsibility.
+            followers["space-cluster-controller-local"].result()
+        with stage("node-publication"):
+            if direct:
+                shell("register-direct-nodes.sh", "register")
+            shell("wait-node-publication.sh", os.environ["SPACE_BOOTSTRAP_TIMEOUT"])
+        for follower in followers.values():
+            follower.result()
         published.result()
-    if os.environ["SPACE_KIND_SUBSTRATE"] == "direct":
-        shell("register-direct-nodes.sh", "register")
-    shell("wait-node-publication.sh", os.environ["SPACE_BOOTSTRAP_TIMEOUT"])
 
 
 def verify() -> None:
-    subprocess.run(["bash", "bazel/systemtest/verify-stack.sh"], check=True)
+    with stage("verify"):
+        subprocess.run(["bash", "bazel/systemtest/verify-stack.sh"], check=True)

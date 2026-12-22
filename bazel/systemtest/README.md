@@ -108,14 +108,18 @@ The Kind systemtest targets live in [`BUILD.bazel`](./BUILD.bazel) and build on
     `SPACE_SEED_GUEST_BIN_DIR`.
   - Loads the [node tarballs](../kind_node/BUILD.bazel) by manifest-derived
     tag and pins the live cluster check to both verified Docker image IDs.
-  - Runs [`:precreate`](precreate.sh) unless CI already did. After node
+  - Runs [`:precreate`](precreate.sh) unless CI already did. For OTel
+    fixtures this also loads the pinned backend images onto the nodes. After node
     registration, [`:stack`](stack.py) renders packaged charts with Helm,
-    imports the verified images, applies objects with kubectl and waits on
+    imports the verified images, applies each batch as its own images and
+    prerequisites become ready, and waits on
     rollouts, migration, seed publication, node publication and live checks.
   - Installs observability alongside the stack and requires both to succeed
     before granting the lease. Only tests that query these backends wait
     on the private port-forward readiness receipt. Compare `[kind-stage]`
     lines in the precreation and provisioning logs; stages can overlap.
+    Stack substeps log Unix start times and elapsed seconds, including any
+    wait for the images in that batch.
   - Both precreation paths reserve loopback ports 8333 (S3) and 3000 (UI)
     on the infra node alongside 8080 and 8090. The fixture maps them to
     NodePort Services so connections follow replacement pods. The developer
