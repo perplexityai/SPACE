@@ -161,6 +161,7 @@ pub(super) fn resumed_pool_create_response(
 
 pub(super) fn pool_adoption_request(
     req: &CreateRequest,
+    expected_policy_ref: Option<&pplx_space_net_common::EffectiveNetworkPolicyRef>,
     template: String,
     owner: String,
     auto_lifecycle: crate::proto::AutoLifecyclePolicy,
@@ -168,7 +169,10 @@ pub(super) fn pool_adoption_request(
     content_hash: Option<String>,
 ) -> AdoptPoolSandboxRequest {
     AdoptPoolSandboxRequest {
-        expected_policy_sha256: String::new(),
+        expected_policy_sha256: expected_policy_ref
+            .and_then(|reference| reference.sha256())
+            .unwrap_or_default()
+            .to_owned(),
         template,
         owner,
         env: req.env.clone(),
@@ -404,6 +408,7 @@ impl SandboxManagerService {
                 super::validation::validate_execution_lifecycle_policy(Some(&resolved_template.execution), &auto_lifecycle)?;
                 let adopt_req = internal_request(pool_adoption_request(
                     req,
+                    expected_policy_ref.as_ref(),
                     template.clone(),
                     sandbox_owner.to_string(),
                     policy_to_proto(&auto_lifecycle),

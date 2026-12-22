@@ -705,6 +705,7 @@ pub(crate) mod service_tests {
 
         let adopt = super::grpc_core::pool_adoption_request(
             &create,
+            None,
             "seed".to_string(),
             DEPLOY_SANDBOX_OWNER.to_string(),
             crate::proto::AutoLifecyclePolicy::default(),

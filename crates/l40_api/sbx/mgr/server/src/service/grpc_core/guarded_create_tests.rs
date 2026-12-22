@@ -606,3 +606,33 @@ async fn a_guarded_reuse_answers_the_existing_reference_and_writes_no_policy() {
         before.network_policy_authority
     );
 }
+
+/// Create's pool path hands the reference's digest to the adoption, which
+/// checks the adopted policy against it before claiming a donor.
+#[test]
+fn a_guarded_pool_create_sends_its_reference_digest_to_adoption() {
+    let default = policy("api.example.test");
+    let reference = EffectiveNetworkPolicyRef::cluster(
+        EffectiveNetworkPolicyRefScope::Template,
+        TEMPLATE,
+        3,
+        network_policy_hash(&default),
+    )
+    .unwrap();
+    for (case, reference, digest) in [
+        ("guarded", Some(&reference), reference.sha256().unwrap()),
+        ("unguarded", None, ""),
+    ] {
+        let adopt = super::pool_adoption_request(
+            &create_request(),
+            reference,
+            TEMPLATE.to_owned(),
+            super::create_after_lookup_tests::OWNER.to_owned(),
+            crate::proto::AutoLifecyclePolicy::default(),
+            PolicyAuthority::Cluster.as_proto_i32(),
+            Some(BUILD.to_owned()),
+        );
+
+        assert_eq!(adopt.expected_policy_sha256, digest, "{case}");
+    }
+}
