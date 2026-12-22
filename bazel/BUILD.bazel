@@ -908,6 +908,7 @@ py_test(
     precompile = "disabled",
     tags = [
         "external",
+        "functional_test",
         "local",
         "no-cache",
         "no-remote",

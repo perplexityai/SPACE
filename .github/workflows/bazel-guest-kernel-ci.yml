@@ -50,9 +50,11 @@ jobs:
             --experimental_profile_additional_tasks=remote_download
             --experimental_profile_additional_tasks=remote_cache_check
           )
-          # Rust lint is owned by bazel-rust-static-ci.yml.
+          # Rust lint is owned by bazel-rust-static-ci.yml. Clear the default
+          # filters in .bazelrc, which leave out guest-kernel targets.
           bazel test "${PROFILE_FLAGS[@]}" \
             --profile=bazel-profiles/guest-kernel.profile.gz \
+            --build_tag_filters= --test_tag_filters= \
             --output_groups=-clippy_checks,-rustfmt_checks \
             --test_output=errors \
             //scripts/tests:test_firecracker_kernel_build \
