@@ -312,6 +312,12 @@ impl InstallationPlan {
                 unsupported.push(reference);
                 continue;
             };
+            // The recipe lists every unretired environment this build knows,
+            // including ones it keeps only for existing installs. No built-in
+            // source offers those, so asking would keep failing.
+            if !environment.is_provisionable() {
+                continue;
+            }
             let spec = environment.definition().descriptor().spec();
             let RuntimeBinding::ManagedRelease(release) = &spec.runtime;
             let required = std::iter::once(runtime::artifact_identity::Artifact::Runtime(
