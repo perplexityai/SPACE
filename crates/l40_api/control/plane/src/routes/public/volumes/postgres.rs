@@ -21,7 +21,7 @@
 //!
 //! Nothing outside tests constructs this store yet.
 
-use pplx_space_accounts::OrgId;
+use pplx_space_accounts::{OrgId, SandboxOwnerSource};
 use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_public_api::PublicVolumeId;
 use pplx_space_public_operation_store::idempotency::{self, IdempotencyKeyRef};
@@ -149,16 +149,18 @@ fn record_of(row: LiveVolume) -> Result<VolumeRecord, String> {
         row.upstream_org_id,
         row.upstream_subject_id,
     );
-    let owner = match (row.owner_source.as_str(), upstream) {
-        ("local", _) => VolumeOwner::Local,
-        ("federated_identity", (Some(issuer), Some(org_id), Some(subject_id))) => {
+    let owner = match (row.owner_source, upstream) {
+        (SandboxOwnerSource::Local, _) => VolumeOwner::Local,
+        (SandboxOwnerSource::FederatedIdentity, (Some(issuer), Some(org_id), Some(subject_id))) => {
             VolumeOwner::FederatedIdentity(FederatedOwner {
                 issuer: issuer.parse().map_err(|_| "invalid issuer")?,
                 org_id: org_id.parse().map_err(|_| "invalid upstream org")?,
                 subject_id: subject_id.parse().map_err(|_| "invalid subject")?,
             })
         }
-        (source, _) => return Err(format!("owner source {source} lacks an upstream identity")),
+        (source @ SandboxOwnerSource::FederatedIdentity, _) => {
+            return Err(format!("owner source {source} lacks an upstream identity"));
+        }
     };
     Ok(VolumeRecord {
         id: PublicVolumeId::from_uuid(row.id),

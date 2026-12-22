@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_accounts::{OrgId, SandboxOwnerSource, UserId};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db};
 use pplx_space_postgres_pool::{DbError, DbErrorKind, Executor};
 use pplx_space_public_api::limits::MAX_VOLUME_MIB;
@@ -689,7 +689,7 @@ async fn owner_of(
     pool: &sqlx::PgPool,
     org_id: Uuid,
     volume: Uuid,
-) -> TestResult<(String, [Option<String>; 3])> {
+) -> TestResult<(SandboxOwnerSource, [Option<String>; 3])> {
     let read = volume_by_id(pool, OrgId::from_uuid(org_id), volume).await?;
     let read = read.expect("a live volume");
     let upstream = [
@@ -740,7 +740,7 @@ async fn volume_by_id_joins_a_federated_owner_from_its_user_and_its_organization
             created_by: some("subject-1"),
             limit_mib: 51_200,
             created_at,
-            owner_source: "federated_identity".to_owned(),
+            owner_source: SandboxOwnerSource::FederatedIdentity,
             upstream_issuer: some(ISSUER),
             upstream_subject_id: some("subject-1"),
             upstream_org_id: some("upstream-a"),
@@ -748,7 +748,7 @@ async fn volume_by_id_joins_a_federated_owner_from_its_user_and_its_organization
     );
     let federated = |subject, upstream_org| {
         let upstream = [some(ISSUER), some(subject), some(upstream_org)];
-        ("federated_identity".to_owned(), upstream)
+        (SandboxOwnerSource::FederatedIdentity, upstream)
     };
     assert_eq!(
         owner_of(&db.pool, org, id(2)).await?,
@@ -771,7 +771,7 @@ async fn volume_by_id_reads_a_local_owner_without_an_issuer_or_a_subject() -> Te
     insert(&db.pool, id(1)).await?;
     assert_eq!(
         owner_of(&db.pool, SEED_ORG_ID, id(1)).await?,
-        ("local".to_owned(), [None, None, None])
+        (SandboxOwnerSource::Local, [None, None, None])
     );
 
     let org = id(100);
@@ -781,12 +781,12 @@ async fn volume_by_id_reads_a_local_owner_without_an_issuer_or_a_subject() -> Te
     insert_for(&db.pool, id(3), org, id(201)).await?;
     assert_eq!(
         owner_of(&db.pool, org, id(2)).await?,
-        ("local".to_owned(), [None, None, some("upstream-a")])
+        (SandboxOwnerSource::Local, [None, None, some("upstream-a")])
     );
     assert_eq!(
         owner_of(&db.pool, org, id(3)).await?,
         (
-            "federated_identity".to_owned(),
+            SandboxOwnerSource::FederatedIdentity,
             [some(ISSUER), some("subject-1"), some("upstream-a")]
         )
     );
@@ -839,11 +839,47 @@ async fn volume_by_id_is_none_when_the_user_of_the_row_is_of_another_organizatio
     let upstream = [some(ISSUER), some("subject-1"), some("upstream-a")];
     assert_eq!(
         owner_of(&db.pool, org, id(1)).await?,
-        ("federated_identity".to_owned(), upstream)
+        (SandboxOwnerSource::FederatedIdentity, upstream)
     );
     for reader in [org, other_org] {
         let read = volume_by_id(&db.pool, OrgId::from_uuid(reader), id(2)).await?;
         assert_eq!(read, None, "{reader}");
     }
+    Ok(())
+}
+
+/// A `users` row whose `owner_source` is not one of the two that the enum has
+/// is not read as a volume: the read is an error of kind `Decode`. The schema
+/// refuses such a row, so the test drops the two `CHECK`s of `users` that
+/// name the column, in its own database. The volume of the seed user is the
+/// control: it still reads.
+#[tokio::test]
+async fn volume_by_id_is_a_decode_error_when_the_owner_source_is_not_one_the_enum_has() -> TestResult
+{
+    let db = pg_test_db().await?;
+    sqlx::query(sql!(
+        "ALTER TABLE users
+           DROP CONSTRAINT users_owner_source_check,
+           DROP CONSTRAINT users_owner_identity_shape_check"
+    ))
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO users (id, email, password_hash, display_name, org_id, role, owner_source)
+         VALUES ($1, 'other-source@example.com', 'unused', 'other source', $2, 'member', 'other')"
+    ))
+    .bind(id(201))
+    .bind(SEED_ORG_ID)
+    .execute(&db.pool)
+    .await?;
+    insert(&db.pool, id(1)).await?;
+    insert_for(&db.pool, id(2), SEED_ORG_ID, id(201)).await?;
+
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    assert!(volume_by_id(&db.pool, org, id(1)).await?.is_some());
+    let error = volume_by_id(&db.pool, org, id(2))
+        .await
+        .expect_err("a volume of a user with an owner source the enum does not have was read");
+    assert_eq!(error.kind(), DbErrorKind::Decode, "{error}");
     Ok(())
 }
