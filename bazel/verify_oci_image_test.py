@@ -689,3 +689,26 @@ fileContentTests:
         encoding="utf-8",
     )
     assert verify_oci_image(image, [spec]) == []
+
+
+def test_zstd_skippable_frame_layer(tmp_path: Path) -> None:
+    layer = _make_layer([{"name": "etc/skippable", "data": "after-skip"}])
+    compressed = subprocess.run(
+        [zstd_binary(), "-qc"], input=layer, stdout=subprocess.PIPE, check=True
+    ).stdout
+    # Valid 0-byte zstd skippable frame (magic 0x184D2A50 little-endian + 4-byte length 0).
+    skippable_prefixed = b"\x50\x2a\x4d\x18\x00\x00\x00\x00" + compressed
+    image = _make_oci_image(
+        tmp_path / "img", config_obj={}, layers=[skippable_prefixed]
+    )
+    spec = tmp_path / "spec.yaml"
+    spec.write_text(
+        """
+schemaVersion: "2.0.0"
+fileContentTests:
+  - path: "/etc/skippable"
+    expectedContents: ["^after-skip$"]
+""",
+        encoding="utf-8",
+    )
+    assert verify_oci_image(image, [spec]) == []

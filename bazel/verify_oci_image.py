@@ -216,7 +216,10 @@ def _detect_tar_mode(layer_path: Path) -> str:
         return "r:bz2"
     if magic[:6] == b"\xfd7zXZ\x00":
         return "r:xz"
-    if magic[:4] == b"\x28\xb5\x2f\xfd":
+    if len(magic) >= 4 and (
+        magic[:4] == b"\x28\xb5\x2f\xfd"
+        or (0x50 <= magic[0] <= 0x5F and magic[1:4] == b"\x2a\x4d\x18")
+    ):
         return _ZSTD_MODE
     return "r:"
 
