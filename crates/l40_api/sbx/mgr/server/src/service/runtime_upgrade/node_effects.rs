@@ -865,22 +865,29 @@ fn open_regular_file_at(
 ) -> Result<Option<(std::fs::File, std::fs::Metadata)>, SidecarErr> {
     use nix::{
         errno::Errno::{ELOOP, ENOENT},
-        fcntl::*,
-        sys::stat::Mode,
+        fcntl::{AtFlags, OFlag, openat},
+        sys::stat::{Mode, SFlag, fstatat},
     };
     let ff = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
     let file = match openat(dir_fd, name, ff, Mode::empty()) {
         Ok(fd) => std::fs::File::from(fd),
         Err(ENOENT) => return Ok(None),
         Err(ELOOP) => return Err(SidecarErr::Invalid(format!("open {name}: ELOOP"))),
-        Err(e) => return Err(SidecarErr::Io(format!("open {name}: {e}"))),
+        Err(e) => {
+            if fstatat(dir_fd, name, AtFlags::AT_SYMLINK_NOFOLLOW).is_ok_and(|st| {
+                (SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT) != SFlag::S_IFREG
+            }) {
+                return Err(SidecarErr::Invalid(format!("{name} is not a regular file")));
+            }
+            return Err(SidecarErr::Io(format!("open {name}: {e}")));
+        }
     };
     let meta = file
         .metadata()
         .map_err(|e| SidecarErr::Io(format!("stat {name}: {e}")))?;
     meta.is_file()
         .then_some(Some((file, meta)))
-        .ok_or_else(|| SidecarErr::Io(format!("{name} is not a regular file")))
+        .ok_or_else(|| SidecarErr::Invalid(format!("{name} is not a regular file")))
 }
 
 fn read_optional_sidecar_at(
@@ -1312,7 +1319,6 @@ pub(in crate::service) fn require_decodable_execution(sbx: &SandboxRow) -> Resul
 }
 
 fn check_local_supersession(sbx: &SandboxRow, prod: &ExecutionMetadata) -> Result<bool, Status> {
-    require_decodable_execution(sbx)?;
     let Some(saved) = sbx.execution_metadata.as_ref() else {
         return Ok(true);
     };
@@ -1507,6 +1513,50 @@ pub(in crate::service) async fn refuse_superseded_checkpoint_with_node(
     check_sandbox_runtime_and_guest(sbx, &p)?;
     if enforce {
         refuse_superseded_execution_with_node(nm, sbx, &p).await?;
+    }
+    Ok(())
+}
+
+pub(in crate::service) async fn check_rollback_full_snapshot_restore_with_client(
+    client: &mut NodeManagerGrpcClient,
+    sbx: &SandboxRow,
+    (root, segs): (&Path, &[&str]),
+) -> Result<(), Status> {
+    use crate::service::start_support::{START_NODE_METADATA_TIMEOUT, start_stage_timeout};
+    let prod = read_checkpoint_snapshot_execution(
+        &sbx.id,
+        root,
+        segs,
+        CheckpointSidecarOptions::default(),
+        true,
+    )
+    .await?
+    .into_execution();
+    check_sandbox_runtime_and_guest(sbx, &prod)?;
+    let sel = if prod.environment().is_some() {
+        start_stage_timeout(
+            "rollback.select_consumer",
+            START_NODE_METADATA_TIMEOUT,
+            &sbx.id,
+            select_restore_with_client(client, &prod),
+        )
+        .await?
+    } else {
+        None
+    };
+    if sbx.execution_metadata.is_some() {
+        let prior = match sel.as_ref() {
+            Some(s) => PriorRestoreSelection::Selected(s),
+            None if prod.environment().is_some() => PriorRestoreSelection::Unsupported,
+            None => PriorRestoreSelection::Unchecked,
+        };
+        start_stage_timeout(
+            "rollback.check_checkpoint_supersession",
+            START_NODE_METADATA_TIMEOUT,
+            &sbx.id,
+            refuse_superseded_execution_with_client(client, sbx, &prod, prior),
+        )
+        .await?;
     }
     Ok(())
 }

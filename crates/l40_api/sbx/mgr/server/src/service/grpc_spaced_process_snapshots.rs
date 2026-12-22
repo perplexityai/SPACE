@@ -1302,8 +1302,12 @@ impl SandboxManagerService {
                  been restored",
             ));
         }
-        let transferred_path =
-            pplx_space_host_layout::paths::sandbox_snapshot_dir(&sandbox.id, snapshot_name);
+        let cache_root_str = self.cache_root().to_string_lossy();
+        let transferred_path = pplx_space_host_layout::paths::sandbox_snapshot_dir_in(
+            &cache_root_str,
+            &sandbox.id,
+            snapshot_name,
+        );
         // GC owns a catalog lease, not the per-sandbox artifact lock. Checkout
         // before any destructive RPC, and retain it through the last file read.
         let snapshot_lease = self.checkout_rollback_snapshot(&sandbox.id, snapshot_name)?;
@@ -1383,11 +1387,36 @@ impl SandboxManagerService {
 
         // Validate snapshot exists — check btrfs subvolumes for d-*, directories for f-*
         if is_full {
-            let snap_path = format!("{CACHE_DIR}/{id}/snapshots/{snapshot_name}");
+            let snap_path = pplx_space_host_layout::paths::sandbox_snapshot_dir_in(
+                &self.cache_root().to_string_lossy(),
+                &id,
+                snapshot_name,
+            );
             if !std::path::Path::new(&snap_path).is_dir() {
                 return Err(Status::not_found(format!(
                     "snapshot not found: {snapshot_name}"
                 )));
+            }
+            // Before stopping the VM or rewriting disk, verify full-snapshot
+            // restart admission (plaintext layout, sidecars/memory, runtime &
+            // guest, node-approved restore consumer, and supersession) so a
+            // refusal never strands the sandbox in `Suspended`.
+            if auto_restart {
+                if sandbox.volume_encryption {
+                    return Err(Status::failed_precondition(
+                        "full-snapshot rollback with auto-restart is not supported for \
+                         volume-encrypted sandboxes",
+                    ));
+                }
+                super::runtime_upgrade::node_effects::check_rollback_full_snapshot_restore_with_client(
+                    &mut node_client,
+                    &sandbox,
+                    (
+                        self.cache_root(),
+                        &[id.as_str(), "snapshots", snapshot_name.as_str()],
+                    ),
+                )
+                .await?;
             }
         } else {
             let sandbox_id = id
@@ -1549,8 +1578,13 @@ impl SandboxManagerService {
             applied_route_identity = space_api_route_identity_to_wire(&route_identity);
             if is_full {
                 // Full snapshot: restore VM state from snapshot files instead of fresh boot
-                let snap_dir = format!("{CACHE_DIR}/{id}/snapshots/{snapshot_name}");
-                let snapshot_dir = format!("{CACHE_DIR}/{id}/snapshot");
+                let cache_root = self.cache_root().to_string_lossy();
+                let snap_dir = pplx_space_host_layout::paths::sandbox_snapshot_dir_in(
+                    &cache_root,
+                    &id,
+                    snapshot_name,
+                );
+                let snapshot_dir = format!("{cache_root}/{id}/snapshot");
                 let copy_id = id.clone();
                 let writer = self.state_writer_lease("Rollback")?;
                 let _artifact_guard = self

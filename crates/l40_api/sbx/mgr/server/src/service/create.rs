@@ -837,7 +837,7 @@ impl SandboxManagerService {
                 sandbox, target, &prod,
             )
             .map_err(super::runtime_upgrade::Refusal::into_status)?;
-        } else if (sandbox.execution_metadata.is_some() || sandbox.execution_metadata_undecodable)
+        } else if sandbox.execution_metadata.is_some()
             && !restored_snapshot.remote_replaces_residual_binding
         {
             let prior = match restore_selection.as_ref() {
