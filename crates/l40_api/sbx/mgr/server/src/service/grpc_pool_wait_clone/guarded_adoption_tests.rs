@@ -353,6 +353,7 @@ async fn a_guarded_inheriting_adoption_answers_a_default_mismatch_with_its_marke
         .await
         .unwrap_err();
 
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error:?}");
     assert!(
         pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error)
             && pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
