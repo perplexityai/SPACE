@@ -15,10 +15,16 @@ name = "space-ssh"
 path = "src/main.rs"
 
 [dependencies]
+base64 = { workspace = true }
 futures-util = { workspace = true }
 nix = { workspace = true, features = ["poll"] }
 pplx-space-net-common = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
+reqwest = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+time = { workspace = true, features = ["serde-human-readable"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-std", "io-util", "time"] }
 tokio-tungstenite = { workspace = true }
 

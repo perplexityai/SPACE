@@ -48,9 +48,9 @@ space_rust_library(
     edition = "2024",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l10_foundation/observability",
-        "CARGO_PKG_VERSION": "0.8.2",
+        "CARGO_PKG_VERSION": "0.8.3",
     },
-    version = "0.8.2",
+    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "@crates//:datadog-opentelemetry-0.5.2",
@@ -134,9 +134,9 @@ space_rust_test(
     },
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l10_foundation/observability",
-        "CARGO_PKG_VERSION": "0.8.2",
+        "CARGO_PKG_VERSION": "0.8.3",
     },
-    version = "0.8.2",
+    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "@crates//:datadog-opentelemetry-0.5.2",
@@ -177,9 +177,9 @@ space_rust_test(
     },
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l10_foundation/observability",
-        "CARGO_PKG_VERSION": "0.8.2",
+        "CARGO_PKG_VERSION": "0.8.3",
     },
-    version = "0.8.2",
+    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         ":lib",
