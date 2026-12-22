@@ -977,7 +977,11 @@ async fn a_suspended_sandbox_already_on_its_target_is_restored_in_place() {
     )
     .unwrap();
     let checkpoint = f.adopt_checkpoint();
-    f.write_sidecar(checkpoint_sidecar(&f, false, Some(checkpoint)));
+    let mut sidecar = checkpoint_sidecar(&f, false, Some(checkpoint));
+    sidecar.version = crate::snapshot_upload::SNAPSHOT_METADATA_VERSION;
+    sidecar.execution =
+        Some(pplx_space_execution_spec::SnapshotExecutionMetadata::new(target.clone()).unwrap());
+    f.write_sidecar(sidecar);
     f.materialize_local_snapshot();
     let operation_id = operation();
     let mut request = pod_upgrade(
@@ -1023,11 +1027,15 @@ async fn a_checkpoint_on_the_target_counts_only_if_it_is_the_pinned_one() {
         )
         .unwrap();
         let pinned = f.adopt_checkpoint();
-        f.write_sidecar(checkpoint_sidecar(
-            &f,
-            encrypted,
-            Some(LocalArtifactId::new()),
-        ));
+        let target_sidecar = |artifact| {
+            let mut sidecar = checkpoint_sidecar(&f, encrypted, Some(artifact));
+            sidecar.version = crate::snapshot_upload::SNAPSHOT_METADATA_VERSION;
+            sidecar.execution = Some(
+                pplx_space_execution_spec::SnapshotExecutionMetadata::new(target.clone()).unwrap(),
+            );
+            sidecar
+        };
+        f.write_sidecar(target_sidecar(LocalArtifactId::new()));
         let operation_id = operation();
         let request = || {
             let mut request = pod_upgrade(
@@ -1054,7 +1062,7 @@ async fn a_checkpoint_on_the_target_counts_only_if_it_is_the_pinned_one() {
         );
         assert_eq!(f.row().current_local_artifact_id, Some(pinned));
 
-        f.write_sidecar(checkpoint_sidecar(&f, encrypted, Some(pinned)));
+        f.write_sidecar(target_sidecar(pinned));
         upgrade(&f.service, request()).await.unwrap();
         assert_eq!(
             report(&f.service, &f.sandbox_id, operation_id).status,

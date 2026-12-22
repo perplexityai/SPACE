@@ -1823,9 +1823,6 @@ impl SandboxManagerService {
                     sandbox.template
                 )));
             }
-            let sandbox = self.lookup_sandbox(&sandbox.id)?;
-            admit_warm_start(&sandbox)?;
-            super::runtime_upgrade::node_effects::require_decodable_execution(&sandbox)?;
             // Restore selects its consumer from the snapshot's producer, so a
             // snapshot captured under another binding would move the sandbox.
             // Rows that predate saved bindings ran the initial environment.
@@ -1848,12 +1845,24 @@ impl SandboxManagerService {
             })
             .await
             .map_err(|e| Status::internal(format!("base metadata read task failed: {e}")))??;
-            if !super::validation::base_snapshot_execution_matches(base_meta.execution(), execution)
-            {
-                return Err(Status::failed_precondition(format!(
+            let mismatch_err = || {
+                Status::failed_precondition(format!(
                     "base snapshot for template '{}' was captured under another execution environment; start cold instead",
                     sandbox.template
-                )));
+                ))
+            };
+            if !super::validation::base_snapshot_execution_matches(base_meta.execution(), execution)
+            {
+                return Err(mismatch_err());
+            }
+            let sandbox = self.lookup_sandbox(&sandbox.id)?;
+            admit_warm_start(&sandbox)?;
+            super::runtime_upgrade::node_effects::require_decodable_execution(&sandbox)?;
+            if !super::validation::base_snapshot_execution_matches(
+                base_meta.execution(),
+                sandbox.execution_metadata.as_ref().unwrap_or(execution),
+            ) {
+                return Err(mismatch_err());
             }
             use super::runtime_upgrade::node_effects as ne;
             ne::refuse_superseded_prospective_checkpoint_with_node(
@@ -1900,17 +1909,21 @@ impl SandboxManagerService {
         };
 
         if !sandbox.state.is_unowned(SandboxState::Suspended) {
-            let db = self.db_conn()?;
-            if write_warm_start_restaged_applied(&db, &sandbox.id)? {
-                sandbox.state = SandboxState::Suspended.into();
-                sandbox.failure_reason = None;
-                sandbox.restore_operation = None;
-                sandbox.current_local_artifact_id = None;
-                sandbox.current_local_artifact_kind = None;
-                sandbox.current_local_artifact_origin = None;
-            } else {
-                sandbox = self.lookup_sandbox(&sandbox.id)?;
+            let applied = {
+                let db = self.db_conn()?;
+                write_warm_start_restaged_applied(&db, &sandbox.id)?
+            };
+            if !applied {
+                return Err(Status::aborted(
+                    "sandbox state changed during warm-start restaging; retry",
+                ));
             }
+            sandbox.state = SandboxState::Suspended.into();
+            sandbox.failure_reason = None;
+            sandbox.restore_operation = None;
+            sandbox.current_local_artifact_id = None;
+            sandbox.current_local_artifact_kind = None;
+            sandbox.current_local_artifact_origin = None;
         }
         drop(artifact_guard);
 

@@ -108,9 +108,13 @@ async fn sidecar_decoding_symlink_encrypted_and_retry_provenance() {
     let sched = jb(&serde_json::json!({
         "name": "f", "type": "full", "timestamp": "2026-01-01T00:00:00Z", "label": "x".repeat(2 << 20)
     }));
+    let inv = jb(&serde_json::json!({
+        "name": "f", "timestamp": "t", "sandbox_id": "s", "label": "l",
+        "source": {"template_id": "tpl", "content_hash": "abc"}
+    }));
     assert_eq!(sc(false, &e1, &v2_1).unwrap(), e1e);
     sc(false, &e1, &v2_0).unwrap_err();
-    for s in [&sched[..], br#"{"label":"m"}"#] {
+    for s in [&sched[..], &inv[..], br#"{"label":"m"}"#] {
         assert_eq!(sc(false, &e1, s).unwrap(), e1e);
     }
     assert_eq!(sc(true, &e0, &v2_1).unwrap(), e1e);
@@ -185,15 +189,23 @@ async fn sidecar_decoding_symlink_encrypted_and_retry_provenance() {
         wpv(n, false, Some(a), a.file_name(), 1);
     }
     assert_eq!(env_of(root.path(), &rp, opts.clone()), e1e);
-    let upg = checkpoint_execution_metadata_for_sandbox(&rr, &rdir).unwrap();
+    let upg = checkpoint_execution_metadata_for_sandbox(&rr, root.path()).unwrap();
     assert_eq!(env(upg), e1e);
     let rw = |s: &[&str], o| rraw(root.path(), s, &o, true);
     assert_eq!(env(rw(&rp, wo(&rr)).unwrap()), e1e);
     let mut wpin = rr.clone();
     wpin.current_local_artifact_id = Some(LocalArtifactId::new());
     rw(&rp, wo(&wpin)).unwrap_err();
+    checkpoint_execution_metadata_for_sandbox(&wpin, root.path()).unwrap_err();
     crate::snapshot_restore::replace_restored_sidecar(&rdir, &rm).unwrap();
     wpv(sj, false, Some(Art::Metadata), mj, len + 40);
+    rs(root.path(), &rp, opts.clone()).unwrap_err();
+    rm.rootfs_diff_format = Some("btrfs-send-v1".into());
+    let mut orig_send = rm.clone();
+    orig_send.rootfs_send_source_id = Some(uuid::Uuid::now_v7());
+    let orig_len = serde_json::to_vec_pretty(&orig_send).unwrap().len() as u64;
+    crate::snapshot_restore::replace_restored_sidecar(&rdir, &rm).unwrap();
+    wpv(sj, false, Some(Art::Metadata), mj, orig_len);
     assert_eq!(env_of(root.path(), &rp, opts.clone()), e1e);
     w(&rdir, "vmstate", b"re-staged");
     rs(root.path(), &rp, opts).unwrap_err();
@@ -295,6 +307,56 @@ async fn supersession_node_selection_and_warm_base_preflight() {
     assert_eq!(env(rd().unwrap()), e1e);
     wj(&snap, "snapshot.json", &sm(V2, Some(mm)));
     fp(pr(&ps).await);
+    // Forced CAS-miss on raced warm-start restage returns Aborted without self-deadlocking.
+    let slot = Arc::new(std::sync::OnceLock::<(Arc<SandboxManagerService>, String)>::new());
+    let (sl, p_d3, p3, e0_d2, e0_2) = (
+        slot.clone(),
+        sel.definition,
+        sel.execution.clone(),
+        e0_d.clone(),
+        e0.clone(),
+    );
+    let race_node = FakeNodeManager::default()
+        .unary(
+            "ResolveExecutionEnvironment",
+            move |req: ResolveExecutionEnvironmentRequest| {
+                let (svc, id) = sl.get().unwrap();
+                let _ = db::restage_for_warm_start(&svc.db_conn().unwrap(), id).unwrap();
+                let env = match &req.compatible {
+                    Some(Compatible::RestoreSource(s)) => s.environment.as_deref(),
+                    _ => req.reference.as_deref(),
+                };
+                let (d, e) = if env == Some(p_d3.reference().to_string().as_str()) {
+                    (&p_d3, &p3)
+                } else {
+                    (&e0_d2, &e0_2)
+                };
+                Ok(ResolveExecutionEnvironmentResponse {
+                    definition: Some(d.into()),
+                    execution: Some(e.into()),
+                    accepted_selection: ExecutionEnvironmentSelection::Restore as i32,
+                })
+            },
+        )
+        .serve();
+    let (_t, svc, s) = mk_svc(
+        SandboxState::Stopped,
+        Some(&e0),
+        Some(race_node.connector()),
+    );
+    let svc = Arc::new(svc);
+    let _ = slot.set((svc.clone(), s.clone()));
+    let ws = svc.cache_root().join(&s).join("snapshot");
+    fs::create_dir_all(&ws).unwrap();
+    let _ = ["vmstate", "memory"].map(|f| w(&ws, f, b"x"));
+    wj(&ws, "runtime.json", &sem(&sel.execution));
+    let req = crate::proto::StartRequest {
+        sandbox_id: s,
+        from_warm: true,
+        ..Default::default()
+    };
+    let err = svc.start_sandbox(req, false).await.unwrap_err();
+    assert_eq!(err.code(), Code::Aborted, "{err}");
 }
 
 #[tokio::test(start_paused = true)]

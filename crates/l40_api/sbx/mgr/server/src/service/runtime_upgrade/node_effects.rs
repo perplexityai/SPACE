@@ -34,8 +34,7 @@ use crate::service::suspend_snapshot_publication::{
     suspend_snapshot_staging_parent_dir,
 };
 use crate::service::tail_support::{
-    RuntimeArtifactReadError, checkpoint_execution_metadata, connect_node, host_architecture,
-    sandbox_execution_metadata_in,
+    RuntimeArtifactReadError, connect_node, host_architecture, sandbox_execution_metadata_in,
 };
 use crate::service::validation::is_non_default_execution;
 use crate::service::write_gate::{DrainCompatible, LockedWriter};
@@ -255,9 +254,10 @@ impl RuntimeUpgradeEffects for NodeRuntimeUpgradeEffects {
         &self,
         sandbox: &SandboxRow,
     ) -> Result<ExecutionMetadata, Refusal> {
-        let checkpoint =
-            canonical_suspend_snapshot_dir(&self.service.cache_root().join(&sandbox.id));
-        Ok(checkpoint_execution_metadata_for_sandbox(sandbox, &checkpoint)?.into_execution())
+        Ok(
+            checkpoint_execution_metadata_for_sandbox(sandbox, self.service.cache_root())?
+                .into_execution(),
+        )
     }
 
     async fn require_pinned_checkpoint(&self, sandbox: &SandboxRow) -> Result<(), Status> {
@@ -356,7 +356,7 @@ impl RuntimeUpgradeEffects for NodeRuntimeUpgradeEffects {
             )))
         })?;
         let checkpoint_execution = if sandbox.state.is_unowned(SandboxState::Suspended) {
-            Some(checkpoint_execution_metadata_for_sandbox(sandbox, &checkpoint)?.into_execution())
+            Some(checkpoint_execution_metadata_for_sandbox(sandbox, cache_root)?.into_execution())
         } else {
             None
         };
@@ -615,6 +615,7 @@ pub(in crate::service) struct CheckpointSidecarOptions {
     pub(in crate::service) remote_staged: bool,
     pub(in crate::service) allow_instance_only_encrypted: bool,
     pub(in crate::service) require_memory_file: bool,
+    allow_absent_dir: bool,
     retry_pin: Option<(String, Option<LocalArtifactId>, Option<ArtifactOrigin>)>,
 }
 
@@ -629,6 +630,7 @@ impl CheckpointSidecarOptions {
             remote_staged: remote,
             allow_instance_only_encrypted: s.volume_encryption && !remote,
             require_memory_file: false,
+            allow_absent_dir: false,
             retry_pin: Some(pin),
         }
     }
@@ -768,31 +770,51 @@ fn local_restore_compatibility(prod: &ExecutionMetadata, cons: &ExecutionMetadat
     )
 }
 
+#[derive(Debug)]
+enum SidecarErr {
+    Io(String),
+    Invalid(String),
+}
+impl SidecarErr {
+    fn msg(self) -> String {
+        match self {
+            Self::Io(m) | Self::Invalid(m) => m,
+        }
+    }
+    fn refusal(self) -> Refusal {
+        match self {
+            Self::Io(m) => Refusal::Retry(Status::failed_precondition(m)),
+            Self::Invalid(m) => Refusal::Final(Status::failed_precondition(m)),
+        }
+    }
+}
+
 fn open_pinned_sidecar_dir(
     root: &Path,
     segs: &[&str],
     allow_absent: Option<bool>,
-) -> Result<Option<std::fs::File>, String> {
+) -> Result<Option<std::fs::File>, SidecarErr> {
     use nix::{errno::Errno::ENOENT, fcntl::*, sys::stat::Mode};
     #[cfg(target_os = "linux")]
     let base = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
     #[cfg(not(target_os = "linux"))]
     let base = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
     let mut cur = std::fs::File::from(
-        open(root, base, Mode::empty()).map_err(|e| format!("open {}: {e}", root.display()))?,
+        open(root, base, Mode::empty())
+            .map_err(|e| SidecarErr::Io(format!("open {}: {e}", root.display())))?,
     );
     for (idx, seg) in segs.iter().enumerate() {
         let mut c = Path::new(seg).components();
         if !matches!((c.next(), c.next()), (Some(std::path::Component::Normal(s)), None) if s == *seg)
         {
-            return Err(format!("invalid path segment {seg:?}"));
+            return Err(SidecarErr::Io(format!("invalid path segment {seg:?}")));
         }
         match openat(&cur, *seg, base | OFlag::O_NOFOLLOW, Mode::empty()) {
             Ok(fd) => cur = std::fs::File::from(fd),
             Err(ENOENT) if allow_absent.is_some_and(|any| any || idx + 1 == segs.len()) => {
                 return Ok(None);
             }
-            Err(e) => return Err(format!("open {seg}: {e}")),
+            Err(e) => return Err(SidecarErr::Io(format!("open {seg}: {e}"))),
         }
     }
     Ok(Some(cur))
@@ -801,43 +823,51 @@ fn open_pinned_sidecar_dir(
 fn open_regular_file_at(
     dir_fd: &std::fs::File,
     name: &str,
-) -> Result<Option<(std::fs::File, std::fs::Metadata)>, String> {
+) -> Result<Option<(std::fs::File, std::fs::Metadata)>, SidecarErr> {
     use nix::{errno::Errno::ENOENT, fcntl::*, sys::stat::Mode};
     let ff = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
     let file = match openat(dir_fd, name, ff, Mode::empty()) {
         Ok(fd) => std::fs::File::from(fd),
         Err(ENOENT) => return Ok(None),
-        Err(e) => return Err(format!("open {name}: {e}")),
+        Err(e) => return Err(SidecarErr::Io(format!("open {name}: {e}"))),
     };
-    let meta = file.metadata().map_err(|e| format!("stat {name}: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| SidecarErr::Io(format!("stat {name}: {e}")))?;
     meta.is_file()
         .then_some(Some((file, meta)))
-        .ok_or_else(|| format!("{name} is not a regular file"))
+        .ok_or_else(|| SidecarErr::Io(format!("{name} is not a regular file")))
 }
 
-fn read_optional_sidecar_at(dir_fd: &std::fs::File, name: &str) -> Result<Option<Vec<u8>>, String> {
+fn read_optional_sidecar_at(
+    dir_fd: &std::fs::File,
+    name: &str,
+) -> Result<Option<Vec<u8>>, SidecarErr> {
     use std::io::Read as _;
     let Some((file, meta)) = open_regular_file_at(dir_fd, name)? else {
         return Ok(None);
     };
     if meta.len() > MAX_SIDECAR_JSON_BYTES {
-        return Err(format!("{name} exceeds max sidecar size"));
+        return Err(SidecarErr::Invalid(format!(
+            "{name} exceeds max sidecar size"
+        )));
     }
     let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     file.take(MAX_SIDECAR_JSON_BYTES + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("read {name}: {e}"))?;
+        .map_err(|e| SidecarErr::Io(format!("read {name}: {e}")))?;
     (buf.len() as u64 <= MAX_SIDECAR_JSON_BYTES)
         .then_some(Some(buf))
-        .ok_or_else(|| format!("{name} grew past max sidecar size"))
+        .ok_or_else(|| SidecarErr::Invalid(format!("{name} grew past max sidecar size")))
 }
 
 pub(in crate::service) fn read_bounded_regular_file(
     dir: &Path,
     name: &str,
 ) -> Result<Option<Vec<u8>>, String> {
-    open_pinned_sidecar_dir(dir, &[], None)?
-        .map_or(Ok(None), |fd| read_optional_sidecar_at(&fd, name))
+    open_pinned_sidecar_dir(dir, &[], None)
+        .and_then(|d| d.map_or(Ok(None), |fd| read_optional_sidecar_at(&fd, name)))
+        .map_err(SidecarErr::msg)
 }
 
 fn merge_agreeing(
@@ -901,7 +931,7 @@ enum SnapshotJson {
     Memory(Box<(SnapshotMeta, u64, SnapshotExecutionMetadata)>),
 }
 
-fn read_snapshot_json_at(dir_fd: &std::fs::File) -> Result<SnapshotJson, String> {
+fn read_snapshot_json_at(dir_fd: &std::fs::File) -> Result<SnapshotJson, SidecarErr> {
     let Some(bytes) = read_optional_sidecar_at(dir_fd, "snapshot.json")? else {
         return Ok(SnapshotJson::Absent);
     };
@@ -910,8 +940,8 @@ fn read_snapshot_json_at(dir_fd: &std::fs::File) -> Result<SnapshotJson, String>
             Ok(SnapshotJson::DiskOnly)
         }
         Ok(m) => {
-            let arch = host_architecture().map_err(|e| e.to_string())?;
-            let exec = resolve_snapshot_meta_execution(&m, arch)?;
+            let arch = host_architecture().map_err(|e| SidecarErr::Invalid(e.to_string()))?;
+            let exec = resolve_snapshot_meta_execution(&m, arch).map_err(SidecarErr::Invalid)?;
             Ok(SnapshotJson::Memory(Box::new((
                 m,
                 bytes.len() as u64,
@@ -925,7 +955,7 @@ fn read_snapshot_json_at(dir_fd: &std::fs::File) -> Result<SnapshotJson, String>
         {
             Ok(SnapshotJson::Absent)
         }
-        Err(e) => Err(format!("parse snapshot.json: {e}")),
+        Err(e) => Err(SidecarErr::Invalid(format!("parse snapshot.json: {e}"))),
     }
 }
 
@@ -979,9 +1009,21 @@ fn has_verified_remote_retry_provenance(
     else {
         return false;
     };
-    let meta_ok = plen == slen
-        || (m.rootfs_send_source_id.is_none()
-            && serde_json::to_vec_pretty(m).ok().map(|b| b.len() as u64) == Some(slen));
+    let send_rewritten = || {
+        let pj = |v: &SnapshotMeta| serde_json::to_vec_pretty(v).ok().map(|b| b.len() as u64);
+        let cj = |v: &SnapshotMeta| serde_json::to_vec(v).ok().map(|b| b.len() as u64);
+        if m.rootfs_diff_format.as_deref() != Some("btrfs-send-v1")
+            || m.encrypted
+            || m.rootfs_send_source_id.is_some()
+            || pj(m) != Some(slen)
+        {
+            return false;
+        }
+        let mut orig = m.clone();
+        orig.rootfs_send_source_id = Some(uuid::Uuid::nil());
+        pj(&orig) == Some(plen) || cj(&orig) == Some(plen)
+    };
+    let meta_ok = plen == slen || send_rewritten();
     let sibs = if m.encrypted {
         [
             ("snapshot.luks", A::EncryptedSnapshotVolume),
@@ -1000,22 +1042,18 @@ fn has_verified_remote_retry_provenance(
 
 pub(super) fn checkpoint_execution_metadata_for_sandbox(
     sbx: &SandboxRow,
-    checkpoint: &Path,
+    cache_root: &Path,
 ) -> Result<SnapshotExecutionMetadata, Refusal> {
-    let opts = CheckpointSidecarOptions::for_suspend_sandbox(sbx, false);
-    if let Ok(Some(fd)) = open_pinned_sidecar_dir(checkpoint, &[], None)
-        && let Ok(SnapshotJson::Memory(b)) = read_snapshot_json_at(&fd)
-        && has_verified_remote_retry_provenance(&fd, &opts, &b.0, b.1)
-    {
-        return Ok(b.2);
-    }
-    checkpoint_execution_metadata(&checkpoint.to_string_lossy()).map_err(artifact_read_refusal)
+    let mut o = CheckpointSidecarOptions::for_suspend_sandbox(sbx, false);
+    (o.allow_instance_only_encrypted, o.allow_absent_dir) = (false, true);
+    read_checkpoint_execution_and_memory_with_options(cache_root, &[&sbx.id, "snapshot"], &o, false)
+        .map_err(SidecarErr::refusal)
 }
 
-fn initial_fc_snapshot() -> Result<SnapshotExecutionMetadata, String> {
-    let arch = host_architecture().map_err(|e| e.to_string())?;
+fn initial_fc_snapshot() -> Result<SnapshotExecutionMetadata, SidecarErr> {
+    let arch = host_architecture().map_err(|e| SidecarErr::Invalid(e.to_string()))?;
     SnapshotExecutionMetadata::new(ExecutionMetadata::initial_firecracker(arch, vec![]))
-        .map_err(|e| e.to_string())
+        .map_err(|e| SidecarErr::Invalid(e.to_string()))
 }
 
 fn read_checkpoint_execution_and_memory_with_options(
@@ -1023,14 +1061,23 @@ fn read_checkpoint_execution_and_memory_with_options(
     segs: &[&str],
     opts: &CheckpointSidecarOptions,
     verify_memory: bool,
-) -> Result<SnapshotExecutionMetadata, String> {
+) -> Result<SnapshotExecutionMetadata, SidecarErr> {
+    use SidecarErr as E;
     let label = segs.iter().fold(root.to_path_buf(), |a, s| a.join(s));
-    let absent = opts.allow_instance_only_encrypted.then_some(false);
+    let absent = (opts.allow_instance_only_encrypted || opts.allow_absent_dir)
+        .then_some(opts.allow_absent_dir);
     let Some(dir_fd) = open_pinned_sidecar_dir(root, segs, absent)? else {
-        let sid = segs.first().copied().ok_or("missing sandbox dir")?;
-        let ifd = open_pinned_sidecar_dir(root, &[sid, "instance"], None)?.ok_or("no instance")?;
+        if opts.allow_absent_dir && !opts.allow_instance_only_encrypted {
+            return initial_fc_snapshot();
+        }
+        let sid = segs
+            .first()
+            .copied()
+            .ok_or_else(|| E::Io("no sandbox".into()))?;
+        let ifd = open_pinned_sidecar_dir(root, &[sid, "instance"], None)?
+            .ok_or_else(|| E::Io("no instance".into()))?;
         for n in ["cow.luks", "snapshot.luks"] {
-            regular_file_len_at(&ifd, n).ok_or_else(|| format!("{n} not regular"))?;
+            regular_file_len_at(&ifd, n).ok_or_else(|| E::Io(format!("{n} not regular")))?;
         }
         return initial_fc_snapshot();
     };
@@ -1041,37 +1088,54 @@ fn read_checkpoint_execution_and_memory_with_options(
         None
     } else {
         read_optional_sidecar_at(&dir_fd, "runtime.json")?
-            .map(|b| serde_json::from_slice(&b).map_err(|e| format!("parse runtime.json: {e}")))
+            .map(|b| {
+                serde_json::from_slice(&b).map_err(|e| E::Invalid(format!("runtime.json: {e}")))
+            })
             .transpose()?
     };
     let resolved = match (rt, snap) {
-        (Some(rt), SnapshotJson::Memory(b)) => reconcile_sidecar_pair(&label, rt, b.2)?,
+        (Some(rt), SnapshotJson::Memory(b)) => {
+            reconcile_sidecar_pair(&label, rt, b.2).map_err(E::Invalid)?
+        }
         (Some(rt), SnapshotJson::Absent | SnapshotJson::DiskOnly) => rt,
         (None, SnapshotJson::Memory(b)) => b.2,
-        (None, SnapshotJson::DiskOnly) => return Err("disk snapshot is not a checkpoint".into()),
-        (None, SnapshotJson::Absent) if remote => return Err("remote missing snapshot.json".into()),
+        (None, SnapshotJson::DiskOnly) => {
+            return Err(E::Invalid("disk snapshot not checkpoint".into()));
+        }
+        (None, SnapshotJson::Absent) if remote => {
+            return Err(E::Invalid("remote missing snapshot.json".into()));
+        }
         (None, SnapshotJson::Absent) => initial_fc_snapshot()?,
     };
     if verify_memory {
         let mib = match open_regular_file_at(&dir_fd, "memory")? {
-            Some((_, m)) if m.len() == 0 => return Err("memory is empty".into()),
+            Some((_, m)) if m.len() == 0 => return Err(E::Invalid("memory is empty".into())),
             Some((_, m)) => Some(m.len().div_ceil(1024 * 1024)),
-            None if opts.require_memory_file => return Err("memory is missing".into()),
+            None if opts.require_memory_file => return Err(E::Io("memory is missing".into())),
             None => None,
         };
         crate::service::create::restored_guest_memory_mib(resolved.guest_memory(), mib)
-            .map_err(|e| e.message().to_owned())?;
+            .map_err(|e| E::Invalid(e.message().to_owned()))?;
     }
     Ok(resolved)
 }
 
 fn is_scheduled_snapshot_sidecar(value: &serde_json::Value) -> bool {
-    const KEYS: &str = "name type timestamp sandbox_id retention_tier label";
+    const KEYS: &str = "name type timestamp sandbox_id retention_tier label created_at";
+    const SRC_KEYS: &str = "template_id content_hash";
     value.as_object().is_some_and(|o| {
         (o.len() == 1 && o.get("label").is_some_and(serde_json::Value::is_string))
-            || (KEYS.split(' ').take(3).all(|k| o.contains_key(k))
-                && o.iter()
-                    .all(|(k, v)| v.is_string() && KEYS.split(' ').any(|x| x == k)))
+            || (o.contains_key("name")
+                && o.contains_key("timestamp")
+                && o.iter().all(|(k, v)| {
+                    (v.is_string() && KEYS.split(' ').any(|x| x == k))
+                        || (k == "source"
+                            && v.as_object().is_some_and(|s| {
+                                s.iter().all(|(sk, sv)| {
+                                    sv.is_string() && SRC_KEYS.split(' ').any(|x| x == sk)
+                                })
+                            }))
+                }))
     })
 }
 
@@ -1307,6 +1371,7 @@ pub(in crate::service) async fn read_checkpoint_snapshot_execution(
     read_sidecar_async(id, move || {
         let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
         read_checkpoint_execution_and_memory_with_options(&root, &refs, &opts, verify_memory)
+            .map_err(SidecarErr::msg)
     })
     .await
 }
@@ -1356,13 +1421,14 @@ pub(in crate::service) async fn refuse_superseded_prospective_checkpoint_with_no
     let prod = read_sidecar_async(&sbx.id, move || {
         let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
         let label = refs.iter().fold(root.clone(), |a, s| a.join(s));
-        let merged = match open_pinned_sidecar_dir(&root, &refs, Some(true))? {
-            Some(fd) => match read_snapshot_json_at(&fd)? {
-                SnapshotJson::Memory(b) => reconcile_sidecar_pair(&label, prosp_rt, b.2)?,
-                SnapshotJson::Absent | SnapshotJson::DiskOnly => prosp_rt,
-            },
-            None => prosp_rt,
-        };
+        let merged =
+            match open_pinned_sidecar_dir(&root, &refs, Some(true)).map_err(SidecarErr::msg)? {
+                Some(fd) => match read_snapshot_json_at(&fd).map_err(SidecarErr::msg)? {
+                    SnapshotJson::Memory(b) => reconcile_sidecar_pair(&label, prosp_rt, b.2)?,
+                    SnapshotJson::Absent | SnapshotJson::DiskOnly => prosp_rt,
+                },
+                None => prosp_rt,
+            };
         let fmib =
             crate::service::create::memory_file_mib(&mem).map_err(|e| e.message().to_owned())?;
         crate::service::create::restored_guest_memory_mib(merged.guest_memory(), fmib)

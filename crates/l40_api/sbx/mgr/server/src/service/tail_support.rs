@@ -314,6 +314,7 @@ fn initial_firecracker_execution_metadata()
     )
 }
 
+#[cfg(test)]
 fn legacy_snapshot_execution_metadata()
 -> Result<pplx_space_execution_spec::SnapshotExecutionMetadata, RuntimeArtifactReadError> {
     Ok(pplx_space_execution_spec::SnapshotExecutionMetadata::new(
@@ -321,6 +322,7 @@ fn legacy_snapshot_execution_metadata()
     )?)
 }
 
+#[cfg(test)]
 pub(super) fn checkpoint_execution_metadata(
     snapshot_dir: &str,
 ) -> Result<pplx_space_execution_spec::SnapshotExecutionMetadata, RuntimeArtifactReadError> {
