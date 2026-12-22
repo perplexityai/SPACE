@@ -520,6 +520,58 @@ async fn open_streams_keep_the_whole_drain_without_a_grace() {
     assert!(!drain.is_cancelled());
 }
 
+/// node-api advertises guarded policy delivery as not serving until its
+/// Sandbox Manager serves it, then follows it.
+#[tokio::test]
+async fn node_api_guarded_policy_delivery_tracks_sandbox_manager_support() {
+    let capability = pplx_space_sbx_mgr_client::GUARDED_POLICY_DELIVERY_HEALTH_SERVICE;
+    let dir = tempfile::tempdir().unwrap();
+    let sandbox_manager_socket = dir.path().join("sandbox-manager.sock");
+    let (manager_reporter, manager_shutdown, manager_server) =
+        spawn_sandbox_manager_health(&sandbox_manager_socket, true, false).await;
+    let node_health_socket = dir.path().join("node-api-health.sock");
+    let node_shutdown = CancellationToken::new();
+    let node_health = spawn_local_health(Some(&node_health_socket), node_shutdown.clone())
+        .await
+        .unwrap();
+    let node_reporter = node_health.as_ref().unwrap().0.clone();
+    let bridges = spawn_withheld_sandbox_manager_capability_bridges(
+        &node_reporter,
+        &sandbox_manager_socket,
+        &node_shutdown,
+    )
+    .await;
+
+    assert_eq!(
+        local_health_status(&node_health_socket, capability).await,
+        tonic_health::pb::health_check_response::ServingStatus::NotServing,
+        "withheld while Sandbox Manager doesn't serve it"
+    );
+    manager_reporter
+        .set_service_status(capability, ReporterServingStatus::Serving)
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            if local_health_status(&node_health_socket, capability).await
+                == tonic_health::pb::health_check_response::ServingStatus::Serving
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("node-api must advertise guarded policy delivery after sandbox-manager does");
+
+    node_shutdown.cancel();
+    for bridge in bridges {
+        bridge.await.unwrap();
+    }
+    stop_local_health(node_health).await;
+    manager_shutdown.cancel();
+    manager_server.await.unwrap();
+}
+
 /// node-api passes a policy with egress forward rules to Sandbox Manager only
 /// while it advertises enforcing them; a rule-free policy is never checked.
 #[tokio::test]

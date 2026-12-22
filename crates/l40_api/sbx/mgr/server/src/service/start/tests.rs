@@ -2246,6 +2246,7 @@ async fn cold_boot_is_admitted_as_a_cold_activation() {
 }
 
 mod encrypted_cold_start;
+mod guarded_policy;
 
 /// A guest gets the smallest of its request, `sandbox.toml`'s maximum and the
 /// node's guest maximum, and the clamp names which limit cut it, so a drift

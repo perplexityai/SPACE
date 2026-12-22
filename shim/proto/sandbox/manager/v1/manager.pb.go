@@ -3364,8 +3364,23 @@ type StartRequest struct {
 	// or default shape. Only a declared size can be refused for exceeding the
 	// node's guest memory policy; anything else is clamped as before.
 	MemoryDeclared bool `protobuf:"varint,22,opt,name=memory_declared,json=memoryDeclared,proto3" json:"memory_declared,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// The cluster's reference for the policy the sandbox holds, as in
+	// SetNetworkPolicyRequest.expected_policy_ref. Start carries no policy, so
+	// the reference is compared with the sandbox's persisted effective policy
+	// (its override, else its template's default), read after a restore
+	// materializes the sandbox and before anything launches. The persisted
+	// reference must equal it, or be a cluster reference with the same scope
+	// and owner at a newer generation: a later write, which the gateway takes
+	// from its own policy pull. A cluster override at generation 0 matches a
+	// template-scope reference to the sandbox's template by digest, as on
+	// Create. A mismatch is FAILED_PRECONDITION with the
+	// policy-reference-mismatch marker, and a pool member, which holds no
+	// policy until adoption, is INVALID_ARGUMENT. Empty means unguarded: such a
+	// Start is refused when the sandbox's persisted cluster policy has forward
+	// rules, unless Template Manager sends it.
+	ExpectedPolicyRef string `protobuf:"bytes,23,opt,name=expected_policy_ref,json=expectedPolicyRef,proto3" json:"expected_policy_ref,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *StartRequest) Reset() {
@@ -3524,6 +3539,13 @@ func (x *StartRequest) GetMemoryDeclared() bool {
 	return false
 }
 
+func (x *StartRequest) GetExpectedPolicyRef() string {
+	if x != nil {
+		return x.ExpectedPolicyRef
+	}
+	return ""
+}
+
 type StartResponse struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId    string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
@@ -3537,8 +3559,13 @@ type StartResponse struct {
 	// when the activation installed no route identity.
 	RouteIdentity  *v12.SpaceApiRouteIdentity `protobuf:"bytes,8,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
 	EffectiveShape *SandboxEffectiveShape     `protobuf:"bytes,9,opt,name=effective_shape,json=effectiveShape,proto3,oneof" json:"effective_shape,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// On a Start with expected_policy_ref, the reference of the persisted
+	// policy the Start checked, which can be newer than the expected one.
+	// Empty otherwise, and from a Sandbox Manager that predates the field,
+	// which a guarded caller treats as not guarded.
+	AcceptedPolicyRef string `protobuf:"bytes,10,opt,name=accepted_policy_ref,json=acceptedPolicyRef,proto3" json:"accepted_policy_ref,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *StartResponse) Reset() {
@@ -3632,6 +3659,13 @@ func (x *StartResponse) GetEffectiveShape() *SandboxEffectiveShape {
 		return x.EffectiveShape
 	}
 	return nil
+}
+
+func (x *StartResponse) GetAcceptedPolicyRef() string {
+	if x != nil {
+		return x.AcceptedPolicyRef
+	}
+	return ""
 }
 
 type StopRequest struct {
@@ -14545,8 +14579,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\t_log_pathB\x11\n" +
 	"\x0f_vsock_uds_pathB\x11\n" +
 	"\x0f_route_identityB\x12\n" +
-	"\x10_effective_shape\"\xec\n" +
-	"\n" +
+	"\x10_effective_shape\"\x9c\v\n" +
 	"\fStartRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x17\n" +
@@ -14572,7 +14605,8 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"R\x17activationAutoLifecycle\x88\x01\x01\x12@\n" +
 	"\x1aexpected_local_artifact_id\x18\x14 \x01(\tH\vR\x17expectedLocalArtifactId\x88\x01\x01\x12D\n" +
 	"\x1ccold_boot_target_environment\x18\x15 \x01(\tH\fR\x19coldBootTargetEnvironment\x88\x01\x01\x12'\n" +
-	"\x0fmemory_declared\x18\x16 \x01(\bR\x0ememoryDeclaredB\a\n" +
+	"\x0fmemory_declared\x18\x16 \x01(\bR\x0ememoryDeclared\x12.\n" +
+	"\x13expected_policy_ref\x18\x17 \x01(\tR\x11expectedPolicyRefB\a\n" +
 	"\x05_vcpuB\r\n" +
 	"\v_memory_mibB\r\n" +
 	"\v_checkpointB\r\n" +
@@ -14585,7 +14619,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	" _operation_activation_attempt_idB\x1c\n" +
 	"\x1a_activation_auto_lifecycleB\x1d\n" +
 	"\x1b_expected_local_artifact_idB\x1f\n" +
-	"\x1d_cold_boot_target_environment\"\xbe\x03\n" +
+	"\x1d_cold_boot_target_environment\"\xee\x03\n" +
 	"\rStartResponse\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x10\n" +
@@ -14596,7 +14630,9 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\blog_path\x18\x06 \x01(\tR\alogPath\x12$\n" +
 	"\x0evsock_uds_path\x18\a \x01(\tR\fvsockUdsPath\x12W\n" +
 	"\x0eroute_identity\x18\b \x01(\v2+.space.net.gateway.v1.SpaceApiRouteIdentityH\x00R\rrouteIdentity\x88\x01\x01\x12]\n" +
-	"\x0feffective_shape\x18\t \x01(\v2/.space.sandbox.manager.v1.SandboxEffectiveShapeH\x01R\x0eeffectiveShape\x88\x01\x01B\x11\n" +
+	"\x0feffective_shape\x18\t \x01(\v2/.space.sandbox.manager.v1.SandboxEffectiveShapeH\x01R\x0eeffectiveShape\x88\x01\x01\x12.\n" +
+	"\x13accepted_policy_ref\x18\n" +
+	" \x01(\tR\x11acceptedPolicyRefB\x11\n" +
 	"\x0f_route_identityB\x12\n" +
 	"\x10_effective_shape\"\xb1\x01\n" +
 	"\vStopRequest\x12\x1d\n" +

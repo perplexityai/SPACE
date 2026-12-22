@@ -545,7 +545,7 @@ pub(crate) mod service_tests {
         request
     }
 
-    fn tmplmgr_request<T>(message: T) -> Request<T> {
+    pub(crate) fn tmplmgr_request<T>(message: T) -> Request<T> {
         let mut request = Request::new(message);
         request.extensions_mut().insert(PeerIdentity::new(
             users::SPACE_TMPLMGR.uid,
@@ -10180,6 +10180,7 @@ pub(crate) mod service_tests {
         route_identity: Option<crate::proto::SpaceApiRouteIdentity>,
     ) -> StartRequest {
         StartRequest {
+            expected_policy_ref: String::new(),
             activation_auto_lifecycle: None,
             operation_activation_attempt_id: None,
             sandbox_id: sandbox_id.into(),
@@ -23562,6 +23563,7 @@ pub(crate) mod service_tests {
     #[test]
     fn start_path_classifies_request_shape() {
         let mut req = StartRequest {
+            expected_policy_ref: String::new(),
             activation_auto_lifecycle: None,
             operation_activation_attempt_id: None,
             restore_artifact_as_new: None,

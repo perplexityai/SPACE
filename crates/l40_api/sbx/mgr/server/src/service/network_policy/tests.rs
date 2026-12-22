@@ -1679,6 +1679,27 @@ async fn forward_rule_policy_capability_matches_what_the_decoder_accepts() {
     assert_eq!(status, expected as i32);
 }
 
+/// Guarded policy delivery is advertised serving whether or not forward rules
+/// are accepted: it says only that Create, Start and pool adoption check an
+/// expected reference and answer the one they accepted.
+#[tokio::test]
+async fn guarded_policy_delivery_is_advertised_serving() {
+    use tonic_health::pb::health_check_response::ServingStatus;
+    use tonic_health::pb::health_server::Health;
+    let (reporter, _service) = pplx_space_grpc_server::grpc_health_service();
+    crate::gateway_capabilities::advertise_policy_acceptance(&reporter).await;
+    crate::gateway_capabilities::advertise_guarded_policy_delivery(&reporter).await;
+    let status = tonic_health::server::HealthService::from_health_reporter(reporter)
+        .check(tonic::Request::new(tonic_health::pb::HealthCheckRequest {
+            service: pplx_space_sbx_mgr_client::GUARDED_POLICY_DELIVERY_HEALTH_SERVICE.to_owned(),
+        }))
+        .await
+        .expect("the capability is registered")
+        .into_inner()
+        .status;
+    assert_eq!(status, ServingStatus::Serving as i32);
+}
+
 /// A fetch that outlasted its caller's wait is cached for the same thirty
 /// seconds as any other, so a template change whose notification is late is
 /// served no longer than usual.

@@ -268,31 +268,13 @@ pub(super) fn require_create_policy_ref(
         ));
     };
     let policy = EffectiveNetworkPolicy::new(policy, generation, authority, false);
-    // A cluster override at generation 0 seeds the template's effective
-    // policy below the sandbox's lineage. A reference to that template's
-    // default is compared by digest: the seed doesn't carry the default's
-    // generation or authority.
-    let expected = if authority == crate::db::PolicyAuthority::Cluster
-        && generation == 0
-        && reference.scope() == Some(EffectiveNetworkPolicyRefScope::Template)
-    {
-        let template = EffectiveNetworkPolicyRefScope::Template;
-        match reference.generation() {
-            Some(generation) => EffectiveNetworkPolicyRef::cluster(
-                template,
-                &req.template,
-                generation,
-                &policy.policy_hash,
-            ),
-            None => EffectiveNetworkPolicyRef::local(template, &req.template, &policy.policy_hash),
-        }
-        .map_err(|error| Status::invalid_argument(format!("template: {error}")))?
-    } else {
-        network_policy_ref(
+    let expected = match seed_template_ref(&req.template, &policy, reference)? {
+        Some(seed) => seed,
+        None => network_policy_ref(
             EffectiveNetworkPolicyRefScope::Sandbox,
             &id.to_string(),
             &policy,
-        )?
+        )?,
     };
     if expected != *reference {
         return Err(pplx_space_sbx_mgr_client::policy_ref_mismatch_status(
@@ -303,6 +285,110 @@ pub(super) fn require_create_policy_ref(
     }
     Ok(())
 }
+
+/// A cluster override at generation 0 seeds the template's effective policy
+/// below the sandbox's lineage. A template-scope reference is compared with
+/// the seed by digest, since the seed doesn't carry the default's generation
+/// or authority: this is the reference to `template`'s default with the
+/// seed's digest, or `None` when `policy` isn't a seed or `reference` doesn't
+/// name a template.
+fn seed_template_ref(
+    template: &str,
+    policy: &EffectiveNetworkPolicy,
+    reference: &EffectiveNetworkPolicyRef,
+) -> Result<Option<EffectiveNetworkPolicyRef>, Status> {
+    let scope = EffectiveNetworkPolicyRefScope::Template;
+    if policy.inherited
+        || policy.authority != crate::db::PolicyAuthority::Cluster
+        || policy.generation != 0
+        || reference.scope() != Some(scope)
+    {
+        return Ok(None);
+    }
+    match reference.generation() {
+        Some(generation) => {
+            EffectiveNetworkPolicyRef::cluster(scope, template, generation, &policy.policy_hash)
+        }
+        None => EffectiveNetworkPolicyRef::local(scope, template, &policy.policy_hash),
+    }
+    .map(Some)
+    .map_err(|error| Status::invalid_argument(format!("template: {error}")))
+}
+
+/// A guarded Start's reference is checked against the policy `sandbox`
+/// holds, `held`, since Start carries none, and the reference `held` has is
+/// answered. It passes when the two are equal, when `held` is a cluster
+/// policy with the same scope and owner at a newer generation (a later
+/// write, which the gateway takes from its own pull), or when `held` is a
+/// generation-0 seed of the template default the reference names, compared
+/// by digest as on Create.
+pub(crate) fn require_start_policy_ref(
+    sandbox: &crate::db::SandboxRow,
+    held: &EffectiveNetworkPolicy,
+    reference: &EffectiveNetworkPolicyRef,
+) -> Result<EffectiveNetworkPolicyRef, Status> {
+    let accepted = effective_network_policy_ref(sandbox, held)?;
+    if accepted == *reference || newer_generation_of(&accepted, held, sandbox, reference) {
+        return Ok(accepted);
+    }
+    if seed_template_ref(&sandbox.template, held, reference)?.as_ref() == Some(reference) {
+        return Ok(accepted);
+    }
+    Err(pplx_space_sbx_mgr_client::policy_ref_mismatch_status(
+        Status::failed_precondition(
+            "expected_policy_ref doesn't name the sandbox's network policy or an earlier generation of it",
+        ),
+    ))
+}
+
+/// Whether `held`, whose reference is `accepted`, is a later cluster
+/// generation of the policy `reference` names: same scope and owner, higher
+/// generation, any digest.
+fn newer_generation_of(
+    accepted: &EffectiveNetworkPolicyRef,
+    held: &EffectiveNetworkPolicy,
+    sandbox: &crate::db::SandboxRow,
+    reference: &EffectiveNetworkPolicyRef,
+) -> bool {
+    let (Some(scope), Some(held_generation), Some(expected_generation), Some(sha256)) = (
+        accepted.scope(),
+        accepted.generation(),
+        reference.generation(),
+        reference.sha256(),
+    ) else {
+        return false;
+    };
+    let owner = if held.inherited {
+        sandbox.template.as_str()
+    } else {
+        sandbox.id.as_str()
+    };
+    held_generation > expected_generation
+        && EffectiveNetworkPolicyRef::cluster(scope, owner, expected_generation, sha256)
+            .is_ok_and(|same_owner| same_owner == *reference)
+}
+
+/// Refuses a Start without an expected reference when `held`, the
+/// sandbox's persisted policy, is a cluster policy with forward rules: no
+/// reference ties the caller's view of the policy to it.
+pub(crate) fn refuse_unguarded_start(held: Option<&EffectiveNetworkPolicy>) -> Result<(), Status> {
+    if held.is_some_and(|held| {
+        held.authority == crate::db::PolicyAuthority::Cluster
+            && held.policy.has_egress_forward_rules()
+    }) {
+        return Err(
+            pplx_space_sbx_mgr_client::unguarded_forward_rules_refusal_status(
+                Status::failed_precondition(UNGUARDED_START_FORWARD_RULES),
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// The refusal of a Start without an expected reference of a sandbox whose
+/// persisted cluster policy has forward rules.
+pub(crate) const UNGUARDED_START_FORWARD_RULES: &str =
+    "starting a sandbox whose network policy has forward rules needs an expected policy reference";
 
 /// Checks `default`, which Template Manager gave as `template`'s default,
 /// against the reference it gave with it. A Template Manager that predates

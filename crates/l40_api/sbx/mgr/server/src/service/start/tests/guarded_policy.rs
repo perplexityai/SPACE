@@ -1,0 +1,515 @@
+//! Start with an expected policy reference: the reference must name the
+//! sandbox's persisted network policy, or an earlier cluster generation of
+//! it, before anything launches.
+
+use pplx_space_net_common::{
+    EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope, NetworkPolicyV1, network_policy_hash,
+};
+use pplx_space_sandbox_model::SandboxId;
+use tonic::Status;
+
+use super::{materialize_stopped_request_for, stop_pinning_disk_artifact};
+use crate::db::PolicyAuthority;
+use crate::proto::StartRequest;
+use crate::service::SandboxManagerService;
+use crate::service::network_policy::EffectiveNetworkPolicy;
+use crate::service::recovery::tests::insert_suspended_test_sandbox;
+use crate::state::SandboxState;
+
+const TEMPLATE: &str = "seed";
+
+fn policy(allowed: &str) -> NetworkPolicyV1 {
+    serde_json::from_value(serde_json::json!({
+        "version": "v1",
+        "egress": {"default_action": "deny", "allow": [{"domain": allowed}]}
+    }))
+    .unwrap()
+}
+
+fn cluster(
+    scope: EffectiveNetworkPolicyRefScope,
+    owner: &str,
+    generation: u64,
+    hash: &str,
+) -> String {
+    EffectiveNetworkPolicyRef::cluster(scope, owner, generation, hash)
+        .unwrap()
+        .to_string()
+}
+
+fn local(scope: EffectiveNetworkPolicyRefScope, owner: &str, hash: &str) -> String {
+    EffectiveNetworkPolicyRef::local(scope, owner, hash)
+        .unwrap()
+        .to_string()
+}
+
+/// A `Failed` row of `TEMPLATE` owned by `owner`, with `policy` as its
+/// override when given. Start answers a `Failed` row only after every check
+/// before a launch, with a refusal no launch precedes.
+fn insert_failed_sandbox(
+    conn: &crate::db::Connection,
+    owner: &str,
+    policy: Option<(&NetworkPolicyV1, u64, PolicyAuthority)>,
+) -> String {
+    let id = SandboxId::new().to_string();
+    let uuid8 = pplx_space_sandbox_model::SandboxRuntimeLabel::from_sandbox_id(id.parse().unwrap());
+    let user = pplx_space_accounts::SandboxOwner::parse(owner).unwrap();
+    crate::db::insert_sandbox(
+        conn,
+        crate::db::InsertSandboxParams {
+            guest_image: Default::default(),
+            id: &id,
+            uuid8: &uuid8,
+            state: SandboxState::Failed.into(),
+            template: TEMPLATE,
+            template_hash: Some("hash"),
+            user: &user,
+            runtime: "fc",
+            snapshots_enabled: false,
+            rootfs_size_mb: None,
+            disk_io_limits: Default::default(),
+            pool_template: None,
+            volume_encryption: false,
+            process_env: &std::collections::BTreeMap::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override: None,
+            network_policy_generation: 0,
+            network_policy_authority: PolicyAuthority::Cluster,
+            auto_lifecycle_authority: PolicyAuthority::Cluster,
+        },
+    )
+    .unwrap();
+    if let Some((policy, generation, authority)) = policy {
+        crate::db::set_network_policy_fields(conn, &id, Some(policy), generation, authority)
+            .unwrap();
+    }
+    id
+}
+
+/// A Start that got past every check before a launch.
+fn passed_the_checks(error: &Status) -> bool {
+    error
+        .message()
+        .contains("requires explicit deletion before cold start")
+}
+
+/// `TEMPLATE`'s default is `policy` at cluster `generation`, so inherited
+/// lookups never fetch from Template Manager.
+async fn seed_template_default(
+    service: &SandboxManagerService,
+    policy: &NetworkPolicyV1,
+    generation: u64,
+) {
+    let default =
+        EffectiveNetworkPolicy::new(policy.clone(), generation, PolicyAuthority::Cluster, true);
+    service
+        .template_network_policies
+        .get_or_fetch_with(TEMPLATE, move |_| async move { Ok(default) })
+        .await
+        .unwrap();
+}
+
+async fn start_expecting(service: &SandboxManagerService, id: &str, reference: &str) -> Status {
+    service
+        .start_sandbox(
+            StartRequest {
+                sandbox_id: id.to_string(),
+                expected_policy_ref: reference.to_string(),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .expect_err("a failed row never starts")
+}
+
+/// A reference passes when it names the persisted policy, or an earlier
+/// cluster generation of it with the same scope and owner. Anything else is
+/// refused as a policy reference mismatch before the row is looked at
+/// further.
+#[tokio::test(start_paused = true)]
+async fn a_guarded_start_passes_only_the_persisted_policy_or_an_earlier_generation_of_it() {
+    use EffectiveNetworkPolicyRefScope::{Sandbox, Template};
+    let stored = policy("api.example.test");
+    let hash = network_policy_hash(&stored);
+    let other_hash = network_policy_hash(&policy("other.example.test"));
+    let default = policy("default.example.test");
+    let default_hash = network_policy_hash(&default);
+    let other_id = SandboxId::new().to_string();
+
+    // (case, stored override, reference for the row's id, passes)
+    type Reference = fn(&str, &str, &str, &str, &str) -> String;
+    type Case = (
+        &'static str,
+        Option<(u64, PolicyAuthority)>,
+        Reference,
+        bool,
+    );
+    let cases: [Case; 16] = [
+        (
+            "equal",
+            Some((5, PolicyAuthority::Cluster)),
+            |id, hash, _, _, _| cluster(Sandbox, id, 5, hash),
+            true,
+        ),
+        (
+            "earlier generation, other digest",
+            Some((5, PolicyAuthority::Cluster)),
+            |id, _, other, _, _| cluster(Sandbox, id, 3, other),
+            true,
+        ),
+        (
+            "later generation",
+            Some((5, PolicyAuthority::Cluster)),
+            |id, hash, _, _, _| cluster(Sandbox, id, 6, hash),
+            false,
+        ),
+        (
+            "same generation, other digest",
+            Some((5, PolicyAuthority::Cluster)),
+            |id, _, other, _, _| cluster(Sandbox, id, 5, other),
+            false,
+        ),
+        (
+            "earlier generation, other owner",
+            Some((5, PolicyAuthority::Cluster)),
+            |_, hash, _, other_id, _| cluster(Sandbox, other_id, 3, hash),
+            false,
+        ),
+        (
+            "earlier generation, template scope",
+            Some((5, PolicyAuthority::Cluster)),
+            |_, hash, _, _, _| cluster(Template, TEMPLATE, 3, hash),
+            false,
+        ),
+        (
+            "local reference to a cluster policy",
+            Some((5, PolicyAuthority::Cluster)),
+            |id, hash, _, _, _| local(Sandbox, id, hash),
+            false,
+        ),
+        (
+            "local equal",
+            Some((1, PolicyAuthority::Local)),
+            |id, hash, _, _, _| local(Sandbox, id, hash),
+            true,
+        ),
+        (
+            "local other digest",
+            Some((1, PolicyAuthority::Local)),
+            |id, _, other, _, _| local(Sandbox, id, other),
+            false,
+        ),
+        (
+            "cluster reference to a local policy",
+            Some((1, PolicyAuthority::Local)),
+            |id, hash, _, _, _| cluster(Sandbox, id, 0, hash),
+            false,
+        ),
+        (
+            "inherited equal",
+            None,
+            |_, _, _, _, default| cluster(Template, TEMPLATE, 4, default),
+            true,
+        ),
+        (
+            "inherited earlier generation",
+            None,
+            |_, _, other, _, _| cluster(Template, TEMPLATE, 2, other),
+            true,
+        ),
+        (
+            "inherited, sandbox scope",
+            None,
+            |id, _, _, _, default| cluster(Sandbox, id, 2, default),
+            false,
+        ),
+        (
+            "seed, equal",
+            Some((0, PolicyAuthority::Cluster)),
+            |id, hash, _, _, _| cluster(Sandbox, id, 0, hash),
+            true,
+        ),
+        // A generation-0 cluster override seeds the template's default; a
+        // reference to that default is compared by digest.
+        (
+            "seed, template default with its digest",
+            Some((0, PolicyAuthority::Cluster)),
+            |_, hash, _, _, _| cluster(Template, TEMPLATE, 9, hash),
+            true,
+        ),
+        (
+            "seed, template default with another digest",
+            Some((0, PolicyAuthority::Cluster)),
+            |_, _, other, _, _| cluster(Template, TEMPLATE, 9, other),
+            false,
+        ),
+    ];
+    for (case, stored_override, reference, passes) in cases {
+        let conn = crate::db::test_conn();
+        let id = insert_failed_sandbox(
+            &conn,
+            "user",
+            stored_override.map(|(generation, authority)| (&stored, generation, authority)),
+        );
+        let service = SandboxManagerService::for_test(conn);
+        seed_template_default(&service, &default, 4).await;
+        let reference = reference(&id, &hash, &other_hash, &other_id, &default_hash);
+
+        let error = start_expecting(&service, &id, &reference).await;
+
+        if passes {
+            assert!(passed_the_checks(&error), "{case}: {error:?}");
+        } else {
+            assert!(
+                pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+                "{case}: {error:?}"
+            );
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{case}");
+        }
+    }
+}
+
+/// A seed of one template's default doesn't pass for a reference to
+/// another template's default with the same digest.
+#[tokio::test(start_paused = true)]
+async fn a_seed_passes_only_for_its_own_template() {
+    let stored = policy("api.example.test");
+    let conn = crate::db::test_conn();
+    let id = insert_failed_sandbox(&conn, "user", Some((&stored, 0, PolicyAuthority::Cluster)));
+    let service = SandboxManagerService::for_test(conn);
+    let reference = cluster(
+        EffectiveNetworkPolicyRefScope::Template,
+        "another-template",
+        9,
+        &network_policy_hash(&stored),
+    );
+
+    let error = start_expecting(&service, &id, &reference).await;
+
+    assert!(
+        pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+        "{error:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_malformed_reference_is_an_invalid_argument() {
+    let conn = crate::db::test_conn();
+    let id = insert_failed_sandbox(&conn, "user", None);
+    let service = SandboxManagerService::for_test(conn);
+
+    let error = start_expecting(&service, &id, "cluster:sandbox").await;
+
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error:?}");
+    assert!(error.message().contains("expected_policy_ref"), "{error:?}");
+}
+
+/// A pool member holds no policy until adoption, so a reference can't name
+/// it.
+#[tokio::test(start_paused = true)]
+async fn a_guarded_start_of_a_pool_member_is_an_invalid_argument() {
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_suspended_test_sandbox(&conn, &id);
+    let service = SandboxManagerService::for_test(conn);
+    let reference = cluster(
+        EffectiveNetworkPolicyRefScope::Sandbox,
+        &id,
+        1,
+        &network_policy_hash(&NetworkPolicyV1::deny_all()),
+    );
+
+    let error = start_expecting(&service, &id, &reference).await;
+
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error:?}");
+    assert!(error.message().contains("pool member"), "{error:?}");
+    assert_eq!(
+        service.lookup_sandbox(&id).unwrap().state,
+        crate::state::SandboxStatus::from(SandboxState::Suspended)
+    );
+}
+
+/// A Start that answers answers the reference it accepted, which is the
+/// persisted one even when the request named an earlier generation; a Start
+/// without a reference answers none.
+#[tokio::test]
+async fn a_guarded_start_answers_the_reference_it_accepted() {
+    let stored = policy("api.example.test");
+    let hash = network_policy_hash(&stored);
+    for expected_generation in [None, Some(5), Some(3)] {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_suspended_test_sandbox(&conn, &id);
+        crate::db::set_pool_template(&conn, &id, None).unwrap();
+        crate::db::set_network_policy_fields(
+            &conn,
+            &id,
+            Some(&stored),
+            5,
+            PolicyAuthority::Cluster,
+        )
+        .unwrap();
+        let pin = pplx_space_snapshot_model::LocalArtifactId::new();
+        stop_pinning_disk_artifact(&conn, &id, pin);
+        let service = SandboxManagerService::new_with_options(
+            conn,
+            crate::service::SandboxManagerServiceOptions {
+                sandbox_runtime_live: std::sync::Arc::new(|_| false),
+                sandbox_rootfs_present: std::sync::Arc::new(|_| Ok(true)),
+                ..crate::service::SandboxManagerServiceOptions::for_test()
+            },
+        );
+        let mut request = materialize_stopped_request_for(&id);
+        request.expected_local_artifact_id = Some(pin.to_string());
+        if let Some(generation) = expected_generation {
+            request.expected_policy_ref = cluster(
+                EffectiveNetworkPolicyRefScope::Sandbox,
+                &id,
+                generation,
+                &hash,
+            );
+        }
+
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            service.start_sandbox(request, false),
+        )
+        .await
+        .expect("a stopped target must not wait on a launch")
+        .expect("the stopped row is materialized")
+        .into_inner();
+
+        let accepted = match expected_generation {
+            Some(_) => cluster(EffectiveNetworkPolicyRefScope::Sandbox, &id, 5, &hash),
+            None => String::new(),
+        };
+        assert_eq!(
+            response.accepted_policy_ref, accepted,
+            "{expected_generation:?}"
+        );
+    }
+}
+
+/// The Start RPC without a reference is refused, marked for this sandbox,
+/// when the stored cluster override has forward rules, except from Template
+/// Manager for its own sandbox. A rule-free or local override, and a Start
+/// from inside Sandbox Manager, aren't refused.
+#[test]
+fn an_unguarded_start_rpc_over_stored_forward_rules_is_refused() {
+    if !crate::service::tests::enter_route_test_process(&[]) {
+        return;
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let rules = crate::service::host_control::tests::forward_rule_policy();
+            let rule_free = policy("api.example.test");
+            // (case, owner, override, from Template Manager, refused)
+            let cases = [
+                (
+                    "forward rules",
+                    "root@local",
+                    Some((&rules, PolicyAuthority::Cluster)),
+                    false,
+                    true,
+                ),
+                (
+                    "rule-free",
+                    "root@local",
+                    Some((&rule_free, PolicyAuthority::Cluster)),
+                    false,
+                    false,
+                ),
+                (
+                    "local forward rules",
+                    "root@local",
+                    Some((&rules, PolicyAuthority::Local)),
+                    false,
+                    false,
+                ),
+                ("inherited", "root@local", None, false, false),
+                (
+                    "template manager",
+                    "tmplmgr@local",
+                    Some((&rules, PolicyAuthority::Cluster)),
+                    true,
+                    false,
+                ),
+            ];
+            for (case, owner, stored, from_template_manager, refused) in cases {
+                let conn = crate::db::test_conn();
+                let id = insert_failed_sandbox(
+                    &conn,
+                    owner,
+                    stored.map(|(policy, authority)| (policy, 2, authority)),
+                );
+                let service = crate::service::tests::service_tests::service_for_teardown_test(conn);
+                let request = StartRequest {
+                    sandbox_id: id.clone(),
+                    ..Default::default()
+                };
+                let request = if from_template_manager {
+                    crate::service::tests::service_tests::tmplmgr_request(request)
+                } else {
+                    crate::service::activation_support::internal_request(request)
+                };
+
+                let error = service
+                    .start(request)
+                    .await
+                    .expect_err("a failed row never starts");
+
+                if refused {
+                    assert!(
+                        pplx_space_sbx_mgr_client::is_unguarded_forward_rules_refusal(&error),
+                        "{case}: {error:?}"
+                    );
+                    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{case}");
+                } else {
+                    assert!(passed_the_checks(&error), "{case}: {error:?}");
+                }
+                let internal = service
+                    .start_sandbox(
+                        StartRequest {
+                            sandbox_id: id,
+                            ..Default::default()
+                        },
+                        false,
+                    )
+                    .await
+                    .expect_err("a failed row never starts");
+                assert!(
+                    passed_the_checks(&internal),
+                    "{case} internal: {internal:?}"
+                );
+            }
+        });
+}
+
+/// Once Sandbox Manager accepts forward rules an inheriting sandbox's
+/// template default is read too; until then only a stored override is.
+#[tokio::test(start_paused = true)]
+async fn an_unguarded_start_reads_the_template_default_only_once_rules_are_accepted() {
+    let rules = crate::service::host_control::tests::forward_rule_policy();
+    let conn = crate::db::test_conn();
+    let id = insert_failed_sandbox(&conn, "user", None);
+    let service = SandboxManagerService::for_test(conn);
+    seed_template_default(&service, &rules, 3).await;
+    let sandbox = service.lookup_sandbox(&id).unwrap();
+
+    service
+        .refuse_unguarded_start_forward_rules(false, &sandbox)
+        .await
+        .expect("the default isn't read while rules aren't accepted");
+    let refused = service
+        .refuse_unguarded_start_forward_rules(true, &sandbox)
+        .await
+        .expect_err("the default has forward rules");
+    assert!(
+        pplx_space_sbx_mgr_client::is_unguarded_forward_rules_refusal(&refused),
+        "{refused:?}"
+    );
+}

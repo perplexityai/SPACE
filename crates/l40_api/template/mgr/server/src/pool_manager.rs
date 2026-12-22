@@ -517,6 +517,7 @@ async fn do_create_from_base(
     let result = async {
         sbx_client
             .start(pplx_space_sbx_mgr_client::proto::StartRequest {
+                expected_policy_ref: String::new(),
                 activation_auto_lifecycle: None,
                 operation_activation_attempt_id: None,
                 restore_artifact_as_new: None,
@@ -633,6 +634,7 @@ async fn do_clone_and_start(
     let result = async {
         sbx_client
             .start(pplx_space_sbx_mgr_client::proto::StartRequest {
+                expected_policy_ref: String::new(),
                 activation_auto_lifecycle: None,
                 operation_activation_attempt_id: None,
                 restore_artifact_as_new: None,

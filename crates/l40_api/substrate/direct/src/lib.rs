@@ -4796,6 +4796,7 @@ impl SubstrateAdapter for DirectSubstrate {
         };
         let start_result = client
             .start_sandbox(pplx_space_sbx_mgr_client::proto::StartRequest {
+                expected_policy_ref: String::new(),
                 activation_auto_lifecycle: None,
                 operation_activation_attempt_id: None,
                 restore_artifact_as_new: None,
@@ -4957,6 +4958,7 @@ impl SubstrateAdapter for DirectSubstrate {
         let vcpu = self.activation_vcpu(sandbox_id).await?;
         let response = client
             .start_sandbox(pplx_space_sbx_mgr_client::proto::StartRequest {
+                expected_policy_ref: String::new(),
                 activation_auto_lifecycle,
                 operation_activation_attempt_id: None,
                 restore_artifact_as_new: None,
