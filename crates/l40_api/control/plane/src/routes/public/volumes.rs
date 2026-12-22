@@ -135,6 +135,9 @@ pub enum VolumeState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredVolume {
     pub record: VolumeRecord,
+    /// The user of the volume. A read with an asserted owner needs it to be
+    /// the caller; the API never returns it.
+    pub owner_user_id: UserId,
     pub state: VolumeState,
 }
 
@@ -302,7 +305,7 @@ pub(super) struct AuthorizedVolume(StoredVolume);
 pub(super) async fn authorize_volume(
     state: &AppState,
     org_id: OrgId,
-    owner: Option<&FederatedOwner>,
+    owner: Option<(&FederatedOwner, UserId)>,
     raw: &str,
 ) -> Result<AuthorizedVolume, PublicApiError> {
     let id = parse_volume_id(raw)?;
@@ -315,13 +318,17 @@ pub(super) async fn authorize_volume(
                 && volume.record.id == id
                 && match (&volume.record.owner, owner) {
                     (VolumeOwner::Local, None) => true,
-                    (VolumeOwner::FederatedIdentity(stored), Some(owner)) => {
-                        crate::controllers::sandbox::matches_federated_owner(
-                            owner,
-                            Some(stored.issuer.as_str()),
-                            Some(stored.org_id.as_str()),
-                            Some(stored.subject_id.as_str()),
-                        )
+                    (VolumeOwner::FederatedIdentity(stored), Some((owner, user_id))) => {
+                        // Two users in two organizations can have one issuer
+                        // and one subject, so the three fields alone do not
+                        // tell that the volume's user is the caller.
+                        volume.owner_user_id == user_id
+                            && crate::controllers::sandbox::matches_federated_owner(
+                                owner,
+                                Some(stored.issuer.as_str()),
+                                Some(stored.org_id.as_str()),
+                                Some(stored.subject_id.as_str()),
+                            )
                     }
                     _ => false,
                 }

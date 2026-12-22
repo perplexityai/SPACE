@@ -745,10 +745,12 @@ async fn a_refused_volume_insert_is_unavailable_and_stores_nothing() -> TestDbRe
     Ok(())
 }
 
-/// What a read of a volume that the store just created must return.
-fn available(record: VolumeRecord) -> Option<StoredVolume> {
+/// What a read of a volume that the store just created for a user must
+/// return.
+fn available(record: VolumeRecord, owner_user_id: UserId) -> Option<StoredVolume> {
     Some(StoredVolume {
         record,
+        owner_user_id,
         state: VolumeState::Available {
             latest_operation_id: None,
         },
@@ -783,7 +785,8 @@ async fn a_read_of_a_federated_user_in_a_local_organization_is_unavailable() -> 
     let local = store.create_volume(local_input("read-placed", 4096)).await;
     let local = local.expect("created");
     let read = store.get_volume(org_id, local.id).await;
-    assert_eq!(read.expect("read"), available(local));
+    let seed_user = UserId::from_uuid(SEED_USER_ID);
+    assert_eq!(read.expect("read"), available(local, seed_user));
     Ok(())
 }
 
@@ -843,7 +846,10 @@ async fn a_read_of_a_local_user_in_a_federated_organization_is_a_local_owner() -
     let created = store.create_volume(input).await.expect("created");
     assert_eq!(created.owner, VolumeOwner::Local);
     let read = store.get_volume(created.org_id, created.id).await;
-    assert_eq!(read.expect("read"), available(created));
+    assert_eq!(
+        read.expect("read"),
+        available(created, UserId::from_uuid(user))
+    );
     Ok(())
 }
 
@@ -893,6 +899,139 @@ async fn an_http_read_hides_a_volume_from_720_hours_by_the_database_clock() -> T
     assert_eq!(age("0 seconds").await?.rows_affected(), 1);
     assert_eq!(read(id).await, missing);
     assert_eq!(counts(&db.pool).await, (1, 1));
+    Ok(())
+}
+
+/// Give a volume row another user and leave its organization as it is. No
+/// create writes a row whose user is of another organization, and the table
+/// does not forbid one.
+async fn set_user_of_row(
+    db: &TestDb,
+    volume: &Value,
+    from: UserId,
+    to: UserId,
+) -> TestDbResult<()> {
+    let id: PublicVolumeId = volume["id"].as_str().unwrap().parse().unwrap();
+    let update = sqlx::query(sql!(
+        "UPDATE volumes SET user_id = $1 WHERE id = $2 AND user_id = $3"
+    ));
+    let update = update.bind(to).bind(id.as_uuid()).bind(from);
+    assert_eq!(update.execute(&db.pool).await?.rows_affected(), 1);
+    Ok(())
+}
+
+/// The route's answer for a row with the organization of the user in A and
+/// with the user in B: the user in A reads it as the 404 of an unknown id,
+/// on GET and HEAD under both prefixes. The store's `volume_by_id` returns
+/// no row whose user is of another organization, so the store alone gives
+/// this answer on the Postgres store. The route's own check of the row's
+/// user has its test on the in-memory store, in the parent module:
+/// `a_read_with_an_asserted_owner_hides_a_row_of_another_user_that_the_store_returns`.
+#[tokio::test]
+async fn a_federated_read_of_a_row_of_the_same_subject_in_another_organization_reads_as_an_unknown_id()
+-> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let (store, app) = app_under_both_prefixes(&db, StoreKind::Postgres).await?;
+    let (volume, user_a, user_b) = one_subject_in_two_organizations(&db, &app).await?;
+    let caller = subject_of(UPSTREAM_ORG_A);
+    let unknown = PublicVolumeId::new().to_string();
+    let (missing, _) = read_each_way(&app, &store, "asserting", &caller, &unknown).await;
+    for (status, _) in &missing {
+        assert_eq!(*status, StatusCode::NOT_FOUND);
+    }
+
+    set_user_of_row(&db, &volume, user_a, user_b).await?;
+    let id = volume["id"].as_str().unwrap();
+    let (read, _) = read_each_way(&app, &store, "asserting", &caller, id).await;
+    assert_eq!(read, missing);
+    Ok(())
+}
+
+/// The control of the test above, with the row as the create wrote it: the
+/// asserted owner that created a volume reads it, on GET and HEAD under both
+/// prefixes.
+#[tokio::test]
+async fn a_federated_read_by_the_asserted_owner_that_created_the_volume_is_200() -> TestDbResult<()>
+{
+    let db = pg_test_db().await?;
+    let (store, app) = app_under_both_prefixes(&db, StoreKind::Postgres).await?;
+    let (volume, _, _) = one_subject_in_two_organizations(&db, &app).await?;
+    let caller = subject_of(UPSTREAM_ORG_A);
+    let id = volume["id"].as_str().unwrap();
+    let (read, _) = read_each_way(&app, &store, "asserting", &caller, id).await;
+    assert_eq!(read, shown_each_way(&volume));
+    Ok(())
+}
+
+/// The key of a local user creates a volume in the seed organization, and
+/// the key of a second local user of that organization is made. Returns the
+/// volume, as created.
+async fn a_volume_of_another_local_user(db: &TestDb, app: &Router) -> TestDbResult<Value> {
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    let first = seed_key(db, org, "first", false).await?;
+    let second = seed_key(db, org, "second", false).await?;
+    assert_ne!(first, second);
+    let (status, _, volume) = post(app, Some("first"), "of-first", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id: PublicVolumeId = volume["id"].as_str().unwrap().parse().unwrap();
+    let user: UserId = sqlx::query_scalar(sql!("SELECT user_id FROM volumes WHERE id = $1"))
+        .bind(id.as_uuid())
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(user, first);
+    Ok(volume)
+}
+
+/// A read with no asserted owner is scoped to the organization and not to
+/// the user. A local user reads the volume of another local user of its
+/// organization, and a local user of another organization reads it as the
+/// 404 of an unknown id, on GET and HEAD under both prefixes.
+#[tokio::test]
+async fn a_local_read_shows_a_volume_to_another_user_of_its_organization_and_to_no_other_organization()
+-> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let (store, app) = app_under_both_prefixes(&db, StoreKind::Postgres).await?;
+    let volume = a_volume_of_another_local_user(&db, &app).await?;
+    let other_org = OrgId::from_uuid(Uuid::from_u128(2));
+    seed_key(&db, other_org, "outside", false).await?;
+    let rid = [("x-request-id", "req-volume-local")];
+    let id = volume["id"].as_str().unwrap();
+    let (read, _) = read_each_way(&app, &store, "second", &rid, id).await;
+    assert_eq!(read, shown_each_way(&volume));
+
+    let unknown = PublicVolumeId::new().to_string();
+    let (missing, _) = read_each_way(&app, &store, "outside", &rid, &unknown).await;
+    for (status, _) in &missing {
+        assert_eq!(*status, StatusCode::NOT_FOUND);
+    }
+    let (read, _) = read_each_way(&app, &store, "outside", &rid, id).await;
+    assert_eq!(read, missing);
+    Ok(())
+}
+
+/// Each read of the three tests above calls the store once, on GET and HEAD
+/// under both prefixes: the owner's read, the read of an unknown id, the read
+/// of a row whose user is not the caller, and a local read.
+#[tokio::test]
+async fn a_read_calls_the_store_once_whether_or_not_the_user_of_the_row_is_the_caller()
+-> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let (store, app) = app_under_both_prefixes(&db, StoreKind::Postgres).await?;
+    let (volume, user_a, user_b) = one_subject_in_two_organizations(&db, &app).await?;
+    let local = a_volume_of_another_local_user(&db, &app).await?;
+    let caller = subject_of(UPSTREAM_ORG_A);
+    let unknown = PublicVolumeId::new().to_string();
+    let (id, local_id) = (
+        volume["id"].as_str().unwrap(),
+        local["id"].as_str().unwrap(),
+    );
+
+    let (_, owner) = read_each_way(&app, &store, "asserting", &caller, id).await;
+    let (_, missing) = read_each_way(&app, &store, "asserting", &caller, &unknown).await;
+    set_user_of_row(&db, &volume, user_a, user_b).await?;
+    let (_, another_user) = read_each_way(&app, &store, "asserting", &caller, id).await;
+    let (_, local) = read_each_way(&app, &store, "second", &[], local_id).await;
+    assert_eq!([owner, missing, another_user, local], [[1; 4]; 4]);
     Ok(())
 }
 

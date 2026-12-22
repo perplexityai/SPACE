@@ -72,6 +72,7 @@ impl VolumeStore for InMemoryVolumeStore {
                 (input.org_id, record.id),
                 StoredVolume {
                     record: record.clone(),
+                    owner_user_id: input.owner_user_id,
                     state: VolumeState::Available {
                         latest_operation_id: None,
                     },
@@ -373,6 +374,106 @@ async fn post(
         Some(r#"{"limit_mib":51200}"#),
     )
     .await
+}
+
+/// The public API under `/v1` and `/api/v1`, on one of the two stores, with
+/// owner assertions on.
+async fn app_under_both_prefixes(
+    db: &TestDb,
+    kind: StoreKind,
+) -> TestDbResult<(Arc<TestStore>, Router)> {
+    let store = TestStore::new(kind, db);
+    let mut state = AppState::from_pool(db.pool.clone()).await?;
+    state.native_hidden_operations = HiddenOperationsGate::listing(EnabledOrgs::All);
+    state.volume_store = Some(store.clone());
+    state.federated_identity = FederatedIdentityConfig {
+        enabled: true,
+        policy: FederatedIdentityPolicy::parse(Some("test-issuer"), None, Some(r#"["0"]"#))?,
+    };
+    let app = crate::routes::public_api_router(state.clone()).with_state(state);
+    Ok((store, app))
+}
+
+/// GET and HEAD of a volume under `/v1`, then under `/api/v1`: the status and
+/// the JSON body of each read, null for no body, and how many times each read
+/// called the store.
+async fn read_each_way(
+    app: &Router,
+    store: &TestStore,
+    key: &str,
+    headers: &[(&str, &str)],
+    id: &str,
+) -> (Vec<(StatusCode, Value)>, Vec<usize>) {
+    let (mut reads, mut store_calls) = (Vec::new(), Vec::new());
+    for prefix in ["/v1", "/api/v1"] {
+        for method in [Method::GET, Method::HEAD] {
+            let path = format!("{prefix}/volumes/{id}");
+            let before = store.get_calls.load(Ordering::SeqCst);
+            let (status, _, body) = send(app, method, &path, Some(key), None, headers, None).await;
+            reads.push((status, body));
+            store_calls.push(store.get_calls.load(Ordering::SeqCst) - before);
+        }
+    }
+    (reads, store_calls)
+}
+
+/// What `read_each_way` returns for a volume that the caller may read.
+fn shown_each_way(volume: &Value) -> Vec<(StatusCode, Value)> {
+    let (get, head) = (
+        (StatusCode::OK, volume.clone()),
+        (StatusCode::OK, Value::Null),
+    );
+    vec![get.clone(), head.clone(), get, head]
+}
+
+const UPSTREAM_ORG_A: &str = "8a3f64c2-1f2b-4c4e-9a90-1f0d4f6f5a01";
+const UPSTREAM_ORG_B: &str = "8a3f64c2-1f2b-4c4e-9a90-1f0d4f6f5a02";
+
+/// The headers with which the key `asserting` names the subject `123` of an
+/// upstream organization as the owner.
+fn subject_of(upstream_org: &'static str) -> [(&'static str, &'static str); 3] {
+    [
+        (FEDERATED_ORG_ID_HEADER, upstream_org),
+        (FEDERATED_USER_ID_HEADER, "123"),
+        ("x-request-id", "req-volume-user"),
+    ]
+}
+
+/// The subject `123` creates one volume in each of two upstream
+/// organizations, A and B. Its first request in an upstream organization
+/// makes that organization and the subject's user in it, so the two users
+/// have one issuer and one subject and differ in the organization, in the id
+/// and in the email, which holds the id. Returns the volume in A, as created,
+/// and the id of the user in A and of the user in B.
+async fn one_subject_in_two_organizations(
+    db: &TestDb,
+    app: &Router,
+) -> TestDbResult<(Value, UserId, UserId)> {
+    seed_key(db, OrgId::from_uuid(SEED_ORG_ID), "asserting", true).await?;
+    let mut made = Vec::new();
+    for upstream_org in [UPSTREAM_ORG_A, UPSTREAM_ORG_B] {
+        let (status, _, volume) = post(
+            app,
+            Some("asserting"),
+            "one-each",
+            &subject_of(upstream_org),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{upstream_org}");
+        let found = organizations::federated_organization_user(
+            &db.pool,
+            "test-issuer",
+            upstream_org,
+            "123",
+        )
+        .await?
+        .expect("the first request made the user");
+        made.push((volume, found.org.id, found.user.id));
+    }
+    let ((volume, org_a, user_a), (_, org_b, user_b)) = (made.remove(0), made.remove(0));
+    assert_ne!(org_a, org_b);
+    assert_ne!(user_a, user_b);
+    Ok((volume, user_a, user_b))
 }
 
 async fn create_volume_contract_replay_and_conflict(kind: StoreKind) -> TestDbResult<()> {
@@ -1482,5 +1583,74 @@ async fn get_volume_hides_a_row_of_another_organization_or_another_id_that_the_s
         store.volumes.lock().unwrap().insert((org, id), row);
         assert_eq!(read(id).await, expected, "{changed}");
     }
+    Ok(())
+}
+
+/// The in-memory store reads a volume with the user of its create, as the
+/// Postgres store reads one with the user of its row. A read with an asserted
+/// owner compares that user with the caller, on both stores.
+#[tokio::test]
+async fn the_in_memory_store_reads_a_volume_with_the_user_id_of_its_create() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    let creator = seed_key(&db, org, "owner", false).await?;
+    let store = Arc::new(InMemoryVolumeStore::default());
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
+    let (status, _, created) = post(&app, Some("owner"), "keeps-user", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id: PublicVolumeId = created["id"].as_str().unwrap().parse().unwrap();
+    let read = store.get_volume(org, id).await.expect("read");
+    assert_eq!(read.expect("stored").owner_user_id, creator);
+    Ok(())
+}
+
+/// The handler checks the user of the row that the store hands it. Under an
+/// asserted owner, a row whose owner has the caller's issuer, upstream
+/// organization and subject and whose user is another user reads as the 404
+/// of an unknown id, on GET and HEAD under both prefixes, with one store call
+/// for each read. The case changes one field of the created row: its user,
+/// to the user of the same subject in another organization.
+#[tokio::test]
+async fn a_read_with_an_asserted_owner_hides_a_row_of_another_user_that_the_store_returns()
+-> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let (store, app) = app_under_both_prefixes(&db, StoreKind::InMemory).await?;
+    let Backend::InMemory(rows) = &store.backend else {
+        panic!("the in-memory store");
+    };
+    let (volume, user_a, user_b) = one_subject_in_two_organizations(&db, &app).await?;
+    let caller = subject_of(UPSTREAM_ORG_A);
+    let id = volume["id"].as_str().unwrap();
+    let unknown = PublicVolumeId::new().to_string();
+    let (missing, _) = read_each_way(&app, &store, "asserting", &caller, &unknown).await;
+    for (status, _) in &missing {
+        assert_eq!(*status, StatusCode::NOT_FOUND);
+    }
+    let (read, _) = read_each_way(&app, &store, "asserting", &caller, id).await;
+    assert_eq!(read, shown_each_way(&volume));
+
+    {
+        let mut rows = rows.volumes.lock().unwrap();
+        let row = rows
+            .values_mut()
+            .find(|row| row.record.id.to_string() == id)
+            .expect("the created row");
+        assert_eq!(row.owner_user_id, user_a);
+        row.owner_user_id = user_b;
+        let VolumeOwner::FederatedIdentity(owner) = &row.record.owner else {
+            panic!("a federated owner");
+        };
+        assert_eq!(
+            [
+                owner.issuer.as_str(),
+                owner.org_id.as_str(),
+                owner.subject_id.as_str()
+            ],
+            ["test-issuer", UPSTREAM_ORG_A, "123"]
+        );
+    }
+    let (read, store_calls) = read_each_way(&app, &store, "asserting", &caller, id).await;
+    assert_eq!(read, missing);
+    assert_eq!(store_calls, [1; 4]);
     Ok(())
 }

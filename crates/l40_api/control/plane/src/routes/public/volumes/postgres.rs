@@ -276,12 +276,14 @@ impl VolumeStore for PostgresVolumeStore {
             let Some(row) = row else {
                 return Ok(None);
             };
+            let owner_user_id = row.user_id;
             let record = record_of(row).map_err(|reason| {
                 tracing::error!(reason, "volume read refused a stored row");
                 VolumeUnavailable
             })?;
             Ok(Some(StoredVolume {
                 record,
+                owner_user_id,
                 state: VolumeState::Available {
                     latest_operation_id: None,
                 },
