@@ -814,6 +814,47 @@ async fn a_local_credential_in_a_materialized_org_cannot_access_federated_resour
     Ok(())
 }
 
+// A local credential in a materialized federated org cannot recover a
+// federated create through the lookup, even with the key the create stored
+// and the same body: the lookup needs the same local owner as a create.
+#[tokio::test]
+async fn a_local_credential_in_a_materialized_org_cannot_look_up_a_federated_create()
+-> TestDbResult<()> {
+    let fixture = fixture().await?;
+    let created = create(&fixture, ORG, "101").await?;
+    let sandbox = seed_target(&fixture, &created).await?;
+    let operation_id: OperationId = created["operation_id"].as_str().unwrap().parse()?;
+    let actor = operations::fetch_admin(&fixture.db.pool, operation_id)
+        .await?
+        .ok_or("the create is recorded")?
+        .operation
+        .actor_user_id
+        .ok_or("the create has an actor")?;
+    let mut stored = HeaderMap::new();
+    stored.insert("idempotency-key", "same-key".parse()?);
+    namespace_idempotency_key(&mut stored, actor).unwrap();
+    const LOCAL_KEY: &str = "local-key-lookup-in-federated-org";
+    creatorless_api_key(
+        &fixture.db.pool,
+        sandbox_org(&fixture, sandbox).await?,
+        "local-lookup-regression",
+        LOCAL_KEY,
+    )
+    .await?;
+    let mut local = stored;
+    local.insert("authorization", format!("Bearer {LOCAL_KEY}").parse()?);
+    let (status, body) = send(
+        &fixture.app,
+        Method::POST,
+        pplx_space_public_api::routes::LOOKUP_SANDBOX_CREATE.path(),
+        local,
+        json!({"template":"seed:latest"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn queued_native_create_grant_renewal_is_monotone_and_terminal_payload_is_scrubbed()
 -> TestDbResult<()> {

@@ -109,10 +109,16 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
                 .ok_or_else(PublicApiError::internal)
         })
         .transpose()?;
+    // A create lookup reads what a create admitted, so it needs the same local
+    // owner as the create itself.
+    let create_lookup =
+        pplx_space_public_api::routes::LOOKUP_SANDBOX_CREATE.relative_runtime_path();
     if owner.is_none()
         && parts.method == axum::http::Method::POST
         && let Some(path) = parts.extensions.get::<axum::extract::MatchedPath>()
-        && (path.as_str().ends_with("/sandboxes") || path.as_str().ends_with("/volumes"))
+        && (path.as_str().ends_with("/sandboxes")
+            || path.as_str().ends_with("/volumes")
+            || path.as_str().ends_with(create_lookup))
         && !pplx_space_accounts_store::organizations::organization_has_local_owner(
             &state.pool,
             org_id,
@@ -123,6 +129,8 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
         return Err(PublicApiError::forbidden(
             if path.as_str().ends_with("/volumes") {
                 "federated volume creation requires an asserted owner"
+            } else if path.as_str().ends_with(create_lookup) {
+                "create lookup requires a local organization"
             } else {
                 "federated sandbox creation requires an asserted owner and grant"
             },

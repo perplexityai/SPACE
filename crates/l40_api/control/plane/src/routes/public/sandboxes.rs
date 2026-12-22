@@ -183,6 +183,13 @@ async fn lookup_native_create(
     admission.finish().await?;
     match observation {
         ObservePublicOperationIdempotency::Missing => Ok(None),
+        // As for the operation GET: an operation outside the local owner's
+        // scope is not found, whatever key and body find it.
+        ObservePublicOperationIdempotency::Existing(id)
+            if !store.operation_in_owner_scope(org_id, None, id).await? =>
+        {
+            Err(PublicApiError::not_found("operation not found"))
+        }
         ObservePublicOperationIdempotency::Existing(id) => {
             sandbox_operation_response(&store, org_id, id)
                 .await
