@@ -184,5 +184,8 @@ expression: paths_by_method
   ],
   "/volumes": [
     "post"
+  ],
+  "/volumes/{volume_id}": [
+    "get"
   ]
 }

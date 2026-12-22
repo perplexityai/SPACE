@@ -745,6 +745,157 @@ async fn a_refused_volume_insert_is_unavailable_and_stores_nothing() -> TestDbRe
     Ok(())
 }
 
+/// What a read of a volume that the store just created must return.
+fn available(record: VolumeRecord) -> Option<StoredVolume> {
+    Some(StoredVolume {
+        record,
+        state: VolumeState::Available {
+            latest_operation_id: None,
+        },
+    })
+}
+
+/// A row whose owner cannot be told is unavailable, not a volume of a local
+/// owner: a federated user in an organization that has no upstream id.
+#[tokio::test]
+async fn a_read_of_a_federated_user_in_a_local_organization_is_unavailable() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let store = store(&db);
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let user = users::upsert_federated_user(
+        &db.pool,
+        users::FederatedUser {
+            proposed_id: UserId::new(),
+            proposed_email: "misplaced@space.invalid",
+            display_name: "Misplaced",
+            org_id,
+            upstream_issuer: "test-issuer",
+            upstream_subject_id: "subject-7",
+        },
+    )
+    .await?;
+    let mut input = local_input("read-misplaced", 4096);
+    input.owner_user_id = user.id;
+    let created = store.create_volume(input).await.expect("created");
+    store.get_volume(org_id, created.id).await.unwrap_err();
+
+    // The same organization still reads the volume of its local user.
+    let local = store.create_volume(local_input("read-placed", 4096)).await;
+    let local = local.expect("created");
+    let read = store.get_volume(org_id, local.id).await;
+    assert_eq!(read.expect("read"), available(local));
+    Ok(())
+}
+
+/// A federated owner that the owner types refuse is unavailable too. An
+/// insert takes any text of 1 to 128 characters; the types also refuse a
+/// control character. Each case but the first has one such column.
+#[tokio::test]
+async fn a_read_of_an_owner_that_its_types_refuse_is_unavailable() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let store = store(&db);
+    for (issuer, upstream_org, subject, reads) in [
+        ("issuer", "org-0", "subject", true),
+        ("a\tb", "org-1", "subject", false),
+        ("issuer", "a\tb", "subject", false),
+        ("issuer", "org-3", "a\tb", false),
+    ] {
+        let (org, user) = (Uuid::now_v7(), Uuid::now_v7());
+        let insert = sqlx::query(sql!(
+            "WITH org AS (
+                 INSERT INTO organizations (id, name, slug, owner_source, upstream_issuer,
+                                            upstream_org_id)
+                 VALUES ($1, 'refused', $1::text, 'federated_identity', 'issuer', $4))
+             INSERT INTO users (id, email, password_hash, display_name, org_id, role,
+                                owner_source, upstream_issuer, upstream_subject_id)
+             VALUES ($2, $2::text, 'unused', 'refused', $1, 'member', 'federated_identity', $3, $5)"
+        ));
+        let insert = insert.bind(org).bind(user).bind(issuer).bind(upstream_org);
+        insert.bind(subject).execute(&db.pool).await?;
+        let mut input = local_input(upstream_org, 4096);
+        (input.org_id, input.owner_user_id) = (OrgId::from_uuid(org), UserId::from_uuid(user));
+        let created = store.create_volume(input).await.expect("created");
+        let read = store.get_volume(created.org_id, created.id).await;
+        assert_eq!(read.is_ok(), reads, "{upstream_org:?}");
+    }
+    Ok(())
+}
+
+/// A local user in an organization that has an upstream id is a local owner:
+/// the source is the user's, not the organization's. The first case of the
+/// test above is the control, a federated user in such an organization.
+#[tokio::test]
+async fn a_read_of_a_local_user_in_a_federated_organization_is_a_local_owner() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let store = store(&db);
+    let (org, user) = (Uuid::now_v7(), Uuid::now_v7());
+    let insert = sqlx::query(sql!(
+        "WITH org AS (
+             INSERT INTO organizations (id, name, slug, owner_source, upstream_issuer,
+                                        upstream_org_id)
+             VALUES ($1, 'federated', $1::text, 'federated_identity', 'issuer', 'upstream-org'))
+         INSERT INTO users (id, email, password_hash, display_name, org_id, role)
+         VALUES ($2, $2::text, 'unused', 'local', $1, 'member')"
+    ));
+    insert.bind(org).bind(user).execute(&db.pool).await?;
+    let mut input = local_input("read-local", 4096);
+    (input.org_id, input.owner_user_id) = (OrgId::from_uuid(org), UserId::from_uuid(user));
+    let created = store.create_volume(input).await.expect("created");
+    assert_eq!(created.owner, VolumeOwner::Local);
+    let read = store.get_volume(created.org_id, created.id).await;
+    assert_eq!(read.expect("read"), available(created));
+    Ok(())
+}
+
+/// A read over HTTP on the real store: the store hides a volume from 720
+/// hours by the database clock, and the handler adds no rule. One minute
+/// short of 720 hours the volume reads 200. At exactly 720 hours it reads the
+/// 404 of an unknown id, while its row is still in the table. The exact
+/// second is the store's test, `every_verb_expires_a_volume_at_exactly_720_hours`
+/// in `pplx-space-volume-store`: one transaction there seeds and reads, which
+/// a read over HTTP cannot do.
+#[tokio::test]
+async fn an_http_read_hides_a_volume_from_720_hours_by_the_database_clock() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    seed_key(&db, OrgId::from_uuid(SEED_ORG_ID), "age-key", false).await?;
+    let store = TestStore::new(StoreKind::Postgres, &db);
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
+    let (status, _, created) = post(&app, Some("age-key"), "age-1", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id: PublicVolumeId = created["id"].as_str().unwrap().parse().unwrap();
+    let rid = [("x-request-id", "req-volume-age")];
+    let read = async |id: PublicVolumeId| {
+        let path = format!("/v1/volumes/{id}");
+        let (status, _, body) =
+            send(&app, Method::GET, &path, Some("age-key"), None, &rid, None).await;
+        (status, body)
+    };
+    let missing = read(PublicVolumeId::new()).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    // Give the row an age of 720 hours less `short_by`, by the database clock.
+    let age = async |short_by: &str| {
+        sqlx::query(sql!(
+            "UPDATE volumes SET created_at = now() - INTERVAL '720 hours' + $1::INTERVAL"
+        ))
+        .bind(short_by)
+        .execute(&db.pool)
+        .await
+    };
+
+    assert_eq!(age("1 minute").await?.rows_affected(), 1);
+    let (status, body) = read(id).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut expected = created.clone();
+    expected["created_at"] = body["created_at"].clone();
+    assert_eq!(body, expected);
+    assert_ne!(body["created_at"], created["created_at"]);
+
+    assert_eq!(age("0 seconds").await?.rows_affected(), 1);
+    assert_eq!(read(id).await, missing);
+    assert_eq!(counts(&db.pool).await, (1, 1));
+    Ok(())
+}
+
 /// The service does not use the Postgres store yet: the state it builds for
 /// production has no volume store, so the route stays absent.
 #[tokio::test]
