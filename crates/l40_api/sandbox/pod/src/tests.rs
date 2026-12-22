@@ -4666,6 +4666,116 @@ fn gvisor_config_supports_custom_runtime_class_and_omits_unset_optional_gpu_fiel
 }
 
 #[test]
+fn gvisor_bootstrap_renders_init_container_empty_dir_and_command() {
+    let config = test_pod_config();
+    let sandbox_owner = test_sandbox_owner();
+    let auto_lifecycle_json = test_auto_lifecycle_json();
+    let network_policy_json = test_network_policy_json();
+    let env = BTreeMap::new();
+    let gvisor = SandboxGvisorPodConfig::new().with_bootstrap(SandboxGvisorBootstrapConfig::new(
+        "registry.example.com/space/spaced-init:v1",
+    ));
+
+    let pod = build_sandbox_pod(
+        &config,
+        SandboxPodRequest::OnDemand {
+            common: test_common("space-sbx-gvisor-boot-g1", TEST_SANDBOX_ID, 1, &env),
+            runtime: SandboxRuntimePodMetadata {
+                runtime_kind: Some(RuntimeKind::Gvisor),
+                gvisor: Some(&gvisor),
+                gpu: None,
+                ..test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json)
+            },
+            node_pool: None,
+            node_group_placement: None,
+        },
+    );
+
+    let spec = pod.spec.as_ref().expect("gvisor pod spec");
+    let init_containers = spec.init_containers.as_ref().expect("init containers");
+    assert_eq!(init_containers.len(), 1);
+    assert_eq!(init_containers[0].name, GVISOR_SPACED_INIT_CONTAINER_NAME);
+    assert_eq!(
+        init_containers[0].image.as_deref(),
+        Some("registry.example.com/space/spaced-init:v1")
+    );
+    let volumes = spec.volumes.as_ref().expect("volumes");
+    assert_eq!(volumes.len(), 1);
+    assert_eq!(volumes[0].name, GVISOR_SPACED_BIN_VOLUME_NAME);
+    assert!(volumes[0].empty_dir.is_some());
+
+    let main = &spec.containers[0];
+    assert_eq!(
+        main.command.as_deref(),
+        Some(&[format!("{GVISOR_SPACED_BIN_MOUNT_PATH}/spaced-svc")][..])
+    );
+    assert!(
+        main.ports.is_none(),
+        "must not expose unserved spaced-grpc TCP port before spaced-svc serves TCP"
+    );
+    let mounts = main.volume_mounts.as_ref().expect("main volume mounts");
+    assert_eq!(mounts.len(), 1);
+    assert_eq!(mounts[0].mount_path, GVISOR_SPACED_BIN_MOUNT_PATH);
+    assert_eq!(mounts[0].read_only, Some(true));
+}
+
+#[test]
+fn gvisor_bootstrap_renders_only_for_gvisor_runtime_kind() {
+    let config = test_pod_config();
+    let sandbox_owner = test_sandbox_owner();
+    let auto_lifecycle_json = test_auto_lifecycle_json();
+    let network_policy_json = test_network_policy_json();
+    let env = BTreeMap::new();
+    let gvisor = SandboxGvisorPodConfig::new().with_bootstrap(SandboxGvisorBootstrapConfig::new(
+        "registry.example.com/space/spaced-init:v1",
+    ));
+
+    let runtime_kinds: Vec<Option<RuntimeKind>> = std::iter::once(None)
+        .chain(RuntimeKind::all().into_iter().map(Some))
+        .collect();
+    for runtime_kind in runtime_kinds {
+        let expect_bootstrap = matches!(runtime_kind, Some(RuntimeKind::Gvisor));
+        let pod = build_sandbox_pod(
+            &config,
+            SandboxPodRequest::OnDemand {
+                common: test_common("space-sbx-boot-matrix-g1", TEST_SANDBOX_ID, 1, &env),
+                runtime: SandboxRuntimePodMetadata {
+                    runtime_kind,
+                    gvisor: Some(&gvisor),
+                    gpu: None,
+                    ..test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json)
+                },
+                node_pool: None,
+                node_group_placement: None,
+            },
+        );
+
+        let spec = pod.spec.as_ref().expect("pod spec");
+        assert_eq!(
+            spec.init_containers.is_some(),
+            expect_bootstrap,
+            "init_containers mismatch for runtime_kind={runtime_kind:?}"
+        );
+        assert_eq!(
+            spec.volumes.is_some(),
+            expect_bootstrap,
+            "volumes mismatch for runtime_kind={runtime_kind:?}"
+        );
+        assert_eq!(
+            spec.containers[0].command.is_some(),
+            expect_bootstrap,
+            "command mismatch for runtime_kind={runtime_kind:?}"
+        );
+        assert!(spec.containers[0].ports.is_none());
+        assert_eq!(
+            spec.containers[0].volume_mounts.is_some(),
+            expect_bootstrap,
+            "volume_mounts mismatch for runtime_kind={runtime_kind:?}"
+        );
+    }
+}
+
+#[test]
 fn gvisor_node_selector_does_not_overwrite_base_placement_constraints() {
     let mut extra = BTreeMap::new();
     extra.insert("space.pplx.net/tier".to_string(), "prod-only".to_string());
