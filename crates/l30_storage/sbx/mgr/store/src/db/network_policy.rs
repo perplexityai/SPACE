@@ -88,6 +88,37 @@ pub fn set_network_policy_fields(
     Ok(())
 }
 
+/// [`set_network_policy_fields`] for a pool adoption, unless `forward_rules`
+/// refuses replacing the donor's stored override with
+/// `network_policy_override`. Answers whether it wrote. Run it in the
+/// adoption's transaction, so the refusal is decided against the override the
+/// write replaces.
+pub fn adopt_network_policy_fields(
+    conn: &Connection,
+    id: &str,
+    network_policy_override: Option<&NetworkPolicy>,
+    network_policy_generation: u64,
+    network_policy_authority: PolicyAuthority,
+    forward_rules: ForwardRulesWrite,
+) -> Result<bool> {
+    let stored_json = conn.query_row(
+        "SELECT network_policy_override_json FROM sandboxes WHERE id = ?1",
+        params![id],
+        |row| row.get::<_, Option<String>>(0),
+    )?;
+    if forward_rules.refuses(stored_json.as_deref(), network_policy_override) {
+        return Ok(false);
+    }
+    set_network_policy_fields(
+        conn,
+        id,
+        network_policy_override,
+        network_policy_generation,
+        network_policy_authority,
+    )?;
+    Ok(true)
+}
+
 /// Whether a write may change a sandbox's policy when forward rules are
 /// involved.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]

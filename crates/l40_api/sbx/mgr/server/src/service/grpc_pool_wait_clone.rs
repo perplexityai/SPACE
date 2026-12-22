@@ -576,14 +576,38 @@ impl SandboxManagerService {
                         .map_err(|e| {
                             Status::internal(format!("db update_auto_lifecycle_state: {e}"))
                         })?;
-                    crate::db::set_network_policy_fields(
+                    // Without an expected digest, the adoption can't replace
+                    // a donor's override that has forward rules, or carry
+                    // rules in its own override or template hint. A request
+                    // with neither inherits Manager's own default, which it
+                    // didn't carry. Decoding refuses rules first while
+                    // Sandbox Manager doesn't accept them.
+                    let forward_rules = if expected_policy_sha256.is_some() {
+                        crate::db::ForwardRulesWrite::Guarded
+                    } else {
+                        crate::db::ForwardRulesWrite::Unguarded {
+                            template_default_has_rules: network_policy_override.is_none()
+                                && template_network_policy
+                                    .as_ref()
+                                    .is_some_and(|hint| hint.policy.has_egress_forward_rules()),
+                        }
+                    };
+                    let wrote = crate::db::adopt_network_policy_fields(
                         &transaction,
                         &id,
                         network_policy_override.as_ref(),
                         network_policy_generation,
                         network_policy_authority,
+                        forward_rules,
                     )
                     .map_err(|e| Status::internal(format!("db update_network_policy: {e}")))?;
+                    if !wrote {
+                        return Err(pplx_space_sbx_mgr_client::unguarded_forward_rules_refusal_status(
+                            Status::failed_precondition(
+                                super::network_policy::UNGUARDED_FORWARD_RULES,
+                            ),
+                        ));
+                    }
                     let retired_receipt =
                         crate::db::update_space_api_route_identity_in_transaction(
                         &transaction,
