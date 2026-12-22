@@ -817,7 +817,7 @@ does on its own. Each scenario that did not pass prints a `rerun:` command.
 
 Bazel Kind Matrix CI runs firewall scenarios nightly, on affected pull
 requests and on dispatch with `run_kind_firewall_rules=true`. To run just
-firewall, disable `run_kind_smoke`. Pull CI defers affected drafts unless
+firewall, disable `run_kind_smoke`. Pull CI skips the lane on drafts unless
 labelled `kind-smoke`. The PR gate matches the Bazel targets
 `//bazel/systemtest:kind_firewall_rules_*_test`, so changes to shared service
 images can select this lane too. Nightly runs do not depend on that selection.
@@ -835,8 +835,9 @@ and the public APIs to turn the firewall rules path on and back, and none can
 run beside another on one bench.
 
 Each scenario gets its own fresh bench, test hooks and a 240-minute job.
-The workflow uploads diagnostic logs and Bazel profiles. Selected firewall
-runs block Pull CI. The lane's owner is
+The workflow uploads diagnostic logs and Bazel profiles. On a pull request
+the lane is advisory: a failure shows on the pull request but the required
+`space-pull-ci` check does not wait for it. The lane's owner is
 [gilalon-pplx](https://github.com/gilalon-pplx); nightly failures are not yet
 routed to the owner, as GitHub emails a failed scheduled run only to whoever
 last edited the cron line.

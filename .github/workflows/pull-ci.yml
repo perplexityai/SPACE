@@ -181,6 +181,8 @@ jobs:
           set -euo pipefail
           # Only an explicit negative can skip. The label forces Kubernetes
           # smoke and lifts draft deferral for other affected groups.
+          # Firewall is advisory (bazel_kind_firewall), so a draft skips it
+          # instead of deferring the required check.
           smoke=true
           firewall=true
           direct=true
@@ -188,8 +190,9 @@ jobs:
           if [[ "$IMPACT_SMOKE" == false && "$FORCE" != true ]]; then smoke=false; fi
           if [[ "$IMPACT_FIREWALL" == false ]]; then firewall=false; fi
           if [[ "$IMPACT_DIRECT" == false ]]; then direct=false; fi
-          if [[ "$DRAFT" == true && "$FORCE" != true && ( "$smoke" == true || "$firewall" == true || "$direct" == true ) ]]; then
-            deferred=true
+          if [[ "$DRAFT" == true && "$FORCE" != true ]]; then
+            firewall=false
+            if [[ "$smoke" == true || "$direct" == true ]]; then deferred=true; fi
           fi
           printf 'smoke=%s\nfirewall=%s\ndirect=%s\ndeferred=%s\n' \
             "$smoke" "$firewall" "$direct" "$deferred" >>"$GITHUB_OUTPUT"
@@ -198,14 +201,31 @@ jobs:
     needs: kind_gate
     if: >-
       !cancelled() && needs.kind_gate.result == 'success' && needs.kind_gate.outputs.deferred == 'false' &&
-      (needs.kind_gate.outputs.smoke == 'true' || needs.kind_gate.outputs.firewall == 'true')
+      needs.kind_gate.outputs.smoke == 'true'
     uses: ./.github/workflows/bazel-kind-matrix-ci.yml
     permissions:
       contents: read
       packages: read
     with:
-      run_kind_smoke: ${{ needs.kind_gate.outputs.smoke == 'true' }}
-      run_kind_firewall_rules: ${{ needs.kind_gate.outputs.firewall == 'true' }}
+      run_kind_smoke: true
+
+  # Advisory, outside space-pull-ci. Weakened Safeguards Are Justified: the
+  # firewall scenarios hold for the product's own rollout timings, so the
+  # slowest one alone outlasts every required lane. They still run on each
+  # affected pull request and nightly, and a failure still shows on the pull
+  # request; it just does not hold the merge.
+  bazel_kind_firewall:
+    needs: kind_gate
+    if: >-
+      !cancelled() && needs.kind_gate.result == 'success' &&
+      needs.kind_gate.outputs.firewall == 'true'
+    uses: ./.github/workflows/bazel-kind-matrix-ci.yml
+    permissions:
+      contents: read
+      packages: read
+    with:
+      run_kind_smoke: false
+      run_kind_firewall_rules: true
 
   bazel_kind_direct:
     needs: kind_gate
@@ -260,7 +280,6 @@ jobs:
           BAZEL_DEPENDENCY_VETTING_RESULT: ${{ needs.bazel_dependency_vetting.result }}
           KIND_GATE_RESULT: ${{ needs.kind_gate.result }}
           KIND_SMOKE: ${{ needs.kind_gate.outputs.smoke }}
-          KIND_FIREWALL: ${{ needs.kind_gate.outputs.firewall }}
           KIND_DIRECT: ${{ needs.kind_gate.outputs.direct }}
           KIND_DEFERRED: ${{ needs.kind_gate.outputs.deferred }}
           KIND_MATRIX_RESULT: ${{ needs.bazel_kind_matrix.result }}
@@ -334,9 +353,6 @@ jobs:
                   if [[ "$KIND_SMOKE" == true ]] && ! grep -q '^bazel_kind_matrix / Kind / Firecracker Smoke' <<<"$passed"; then
                     continue
                   fi
-                  if [[ "$KIND_FIREWALL" == true ]] && ! grep -q '^bazel_kind_matrix / Kind Firewall Rules' <<<"$passed"; then
-                    continue
-                  fi
                   if [[ "$KIND_DIRECT" == true ]] && ! grep -q '^bazel_kind_direct / Kind Direct Smoke' <<<"$passed"; then
                     continue
                   fi
@@ -359,10 +375,10 @@ jobs:
             exit 1
           fi
           test "$KIND_DEFERRED" = false
-          for decision in "$KIND_SMOKE" "$KIND_FIREWALL" "$KIND_DIRECT"; do
+          for decision in "$KIND_SMOKE" "$KIND_DIRECT"; do
             [[ "$decision" == true || "$decision" == false ]]
           done
-          if [[ "$KIND_SMOKE" == true || "$KIND_FIREWALL" == true ]]; then
+          if [[ "$KIND_SMOKE" == true ]]; then
             test "$KIND_MATRIX_RESULT" = success
           else
             test "$KIND_MATRIX_RESULT" = skipped

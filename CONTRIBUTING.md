@@ -148,6 +148,8 @@ push while it stays ready; converting it back to a draft defers it again. To
 run it on a draft, or on a pull request whose changes do not select it, someone
 with triage access adds the `kind-smoke` label, and it runs from the next push.
 The label forces the smoke and allows other affected Kind lanes on drafts.
+The firewall scenarios are advisory: they run when affected on a ready pull
+request, or on a labelled draft, and `space-pull-ci` does not wait for them.
 A run that starts with the label requires the smoke to pass.
 A rerun keeps the labels its run started with: after removing the label, push again.
 

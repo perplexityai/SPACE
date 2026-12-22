@@ -515,7 +515,8 @@ Two reusable workflows run the Bazel Kind lanes on
     fast Kind profile. Images remain unstamped. Firewall tests always use hooks.
   - `kind-firewall-rules-smoke`: per-scenario firewall-rules matrix
     (`//bazel/systemtest:kind_firewall_rules_<scenario>_test`,
-    `telemetry_mode="off"`) on affected pull requests, nightly and `workflow_dispatch`
+    `telemetry_mode="off"`) on affected pull requests (advisory, outside
+    `space-pull-ci`), nightly and `workflow_dispatch`
     (`run_kind_firewall_rules` defaults to `false`, so enable
     `run_kind_firewall_rules=true` when manually dispatching the firewall
     matrix).
