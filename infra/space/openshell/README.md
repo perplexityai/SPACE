@@ -98,7 +98,9 @@ Other templates are rejected even if the shared token can access them. Validatio
 does not provision a sandbox. Custom commands, environment, resources and
 template labels are unsupported. The driver reports the SPACE sandbox ID as
 `instance_id` (gateway `agent_pod`), not a runtime generation. Egress is
-denied and the driver does not report policy readiness.
+denied. As a demo shortcut the driver reports `Ready` once SPACE reports the
+sandbox running, without confirming that the host enforces its policy
+(PLA-8984 gates `Ready` on confirmed enforcement).
 
 ### Recovering interrupted creates and deletes
 
@@ -227,7 +229,7 @@ Replace the scenario name in the command to run each check independently:
 
 | Scenario | What it verifies |
 | --- | --- |
-| `native.openshell_lifecycle` | Default and explicit creates, get/list, native bindings, and removal from both APIs. Native `running` does not imply policy readiness. |
+| `native.openshell_lifecycle` | Default and explicit creates, get/list, native bindings, and removal from both APIs. Native `running` is reported as `Ready` (demo shortcut). |
 | `native.openshell_admission` | Invalid or unapproved templates and caller driver configuration leave no binding in either inventory. |
 | `native.openshell_name_reuse` | A duplicate live name fails without replacing the original. After deletion, a repeated delete with `allow_missing` succeeds and the name gets fresh IDs on reuse. |
 | `native.openshell_isolation` | Two live sandboxes appear exactly once across one-item pages. Deleting one preserves the other's running VM and binding. Requires two free slots. |

@@ -1,3 +1,5 @@
+import time
+
 from space_smoke.native_hardening import NativeHardeningFixture
 from space_smoke.openshell_gateway import ENDPOINT, WORKSPACE, OwnedSandbox
 from space_smoke.registry import scenario
@@ -11,7 +13,8 @@ from space_smoke.registry import scenario
     manual_reason="Requires the OpenShell SDK and a port-forward to the Kind gateway.",
 )
 def openshell_lifecycle(test: NativeHardeningFixture) -> None:
-    """Default and explicit SDK creates bind to running SPACE sandboxes.
+    """Default and explicit SDK creates bind to running SPACE sandboxes and
+    report Ready once they run.
     Deleting through the gateway removes both the binding and the native sandbox."""
     from openshell import SandboxClient
     from openshell._proto import openshell_pb2 as pb
@@ -33,13 +36,19 @@ def openshell_lifecycle(test: NativeHardeningFixture) -> None:
                 listed == [created_id] and observed.id == created_id,
                 "OpenShell create, get and list disagree",
             )
-            test.context.verify(
-                not any(
-                    c.type == "Ready" and c.status == "True"
-                    for c in observed.status.conditions
-                ),
-                "native running must not imply policy readiness",
-            )
+            # Demo shortcut: the driver reports Ready once SPACE runs the VM,
+            # without confirmed policy enforcement (PLA-8984 replaces this).
+            deadline = time.monotonic() + 60
+            while not any(
+                c.type == "Ready" and c.status == "True"
+                for c in observed.status.conditions
+            ):
+                test.context.verify(
+                    time.monotonic() < deadline,
+                    "running SPACE sandbox never reported Ready",
+                )
+                time.sleep(1)
+                observed = client.get(owned.name, workspace=WORKSPACE)
             owned.delete(client)
             test.context.verify(
                 all(

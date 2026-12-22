@@ -8,6 +8,7 @@ use pplx_space_public_api::{PublicSandbox, SandboxLifecycleState};
 use crate::binding::BoundSandbox;
 
 const READY_CONDITION: &str = "Ready";
+const CONDITION_TRUE: &str = "True";
 const CONDITION_FALSE: &str = "False";
 
 // The Gateway reads a false `Ready` condition as still provisioning only for
@@ -16,6 +17,7 @@ const CONDITION_FALSE: &str = "False";
 const REASON_STARTING: &str = "Starting";
 /// A Gateway-recognized reason: the sandbox waits on something outside it.
 const REASON_DEPENDENCIES_NOT_READY: &str = "DependenciesNotReady";
+const REASON_RUNNING: &str = "Running";
 const REASON_FAILED: &str = "SandboxFailed";
 const REASON_NOT_RUNNING: &str = "SandboxNotRunning";
 const REASON_DELETING: &str = "Deleting";
@@ -36,26 +38,32 @@ pub fn driver_sandbox(bound: &BoundSandbox) -> DriverSandbox {
 /// Reports the SPACE sandbox ID as the instance and a single `Ready`
 /// condition.
 ///
-/// `Ready` is never true here. A running VM is not proof that its network
-/// policy is enforced, and the driver has no such proof to offer yet, so a
-/// running sandbox is reported as waiting on a dependency.
+/// DEMO SHORTCUT (not PLA-8984): `Ready` is true as soon as SPACE reports
+/// the sandbox running. The only policy is the fixed one the driver sets at
+/// create, and nothing here confirms that the host enforces it; PLA-8984
+/// replaces this with Ready gated on confirmed enforcement.
 fn driver_status(name: &str, sandbox: &PublicSandbox) -> DriverSandboxStatus {
     use SandboxLifecycleState as State;
 
-    let (reason, message) = match &sandbox.state {
+    let (status, reason, message) = match &sandbox.state {
         State::Running => (
-            REASON_DEPENDENCIES_NOT_READY,
-            "SPACE sandbox is running; network policy enforcement is not yet confirmed".to_owned(),
+            CONDITION_TRUE,
+            REASON_RUNNING,
+            "SPACE sandbox is running with the network policy fixed at create; \
+             enforcement is not independently confirmed"
+                .to_owned(),
         ),
         State::Creating
         | State::Starting
         | State::Resuming
         | State::Restoring
         | State::Migrating => (
+            CONDITION_FALSE,
             REASON_STARTING,
             format!("SPACE sandbox is {}", sandbox.state.as_str()),
         ),
         State::Failed => (
+            CONDITION_FALSE,
             REASON_FAILED,
             match &sandbox.failure_code {
                 Some(code) => format!("SPACE sandbox failed: {}", code.as_str()),
@@ -70,16 +78,19 @@ fn driver_status(name: &str, sandbox: &PublicSandbox) -> DriverSandboxStatus {
         | State::Paused
         | State::Suspending
         | State::Suspended => (
+            CONDITION_FALSE,
             REASON_NOT_RUNNING,
             format!("SPACE sandbox is {}", sandbox.state.as_str()),
         ),
         State::Deleting | State::Deleted => (
+            CONDITION_FALSE,
             REASON_DELETING,
             format!("SPACE sandbox is {}", sandbox.state.as_str()),
         ),
         // A state this driver predates says nothing about failure, so keep
         // the sandbox provisioning rather than condemn it.
         State::Other(_) => (
+            CONDITION_FALSE,
             REASON_DEPENDENCIES_NOT_READY,
             format!(
                 "SPACE sandbox is in unrecognized state {}",
@@ -92,7 +103,7 @@ fn driver_status(name: &str, sandbox: &PublicSandbox) -> DriverSandboxStatus {
         instance_id: sandbox.id.to_string(),
         conditions: vec![DriverCondition {
             r#type: READY_CONDITION.to_owned(),
-            status: CONDITION_FALSE.to_owned(),
+            status: status.to_owned(),
             reason: reason.to_owned(),
             message,
             transition_time: Some(prost_types::Timestamp {
