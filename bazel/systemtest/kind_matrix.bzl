@@ -17,6 +17,7 @@ KIND_DIRECT_SHARD_COUNT = 5
 # (`SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_REPORT`).
 KIND_FIREWALL_RULES_SCENARIOS = {
     "controller_and_wakeup_faults_are_safe": "local.firewall_rules_controller_and_wakeup_faults_are_safe",
+    "held_wakeup_fails_at_max_attempts": "local.firewall_rules_held_wakeup_fails_at_max_attempts",
     "node_manager_crashes_are_safe": "local.firewall_rules_node_manager_crashes_are_safe",
     "refused_install_stops_rollout": "local.firewall_rules_refused_install_stops_rollout",
     "rollout_proves_and_adopts": "local.firewall_rules_rollout_proves_and_adopts",
