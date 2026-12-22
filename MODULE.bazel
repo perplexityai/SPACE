@@ -591,6 +591,15 @@ node = use_extension("@rules_nodejs//nodejs:extensions.bzl", "node", dev_depende
 node.toolchain(node_version = "22.23.3")
 use_repo(node, "nodejs_toolchains")
 
+# Match chromium-headless-shell in playwright-core 1.64.1 browsers.json.
+http_file(
+    name = "chromium_headless_shell_1248_linux_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "chrome-headless-shell-linux64.zip",
+    sha256 = "c3e50596aef52c58f8fda3c6b3411c33d34c88b177b3ed1c2243359fd3b8ba20",
+    urls = ["https://cdn.playwright.dev/builds/cft/156.0.8078.4/linux64/chrome-headless-shell-linux64.zip"],
+)
+
 pnpm = use_extension("@aspect_rules_js//npm:extensions.bzl", "pnpm", dev_dependency = True)
 use_repo(pnpm, "pnpm")
 
@@ -1133,3 +1142,28 @@ apt.install(
     ],
 )
 use_repo(apt, "guest_kernel_qemu_apt", "guest_kernel_toolchain_apt")
+
+# Standalone UI test runtime using the Jammy amd64 snapshot above.
+apt.install(
+    dependency_set = "ui_chromium_apt",
+    packages = [
+        "fonts-liberation",
+        # Pin ALSA itself, not liboss4-salsa-asound2's virtual Provides.
+        "libasound2 (= 1.2.6.1-1ubuntu1.1)",
+        "libatk-bridge2.0-0",
+        "libgbm1",
+        "libnss3",
+        "libudev1",
+        "libxcomposite1",
+        "libxdamage1",
+        "libxfixes3",
+        "libxkbcommon0",
+        "libxrandr2",
+    ],
+    suites = [
+        "jammy",
+        "jammy-updates",
+        "jammy-security",
+    ],
+)
+use_repo(apt, "ui_chromium_apt")

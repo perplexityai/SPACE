@@ -1,8 +1,8 @@
-// Build ui/ first, then run: node --test ui/tests/release-coverage.test.mjs
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright';
+import type { Route } from 'playwright';
+import { openPage } from './browser.ts';
 
 const org = { id: 'org-a', name: 'Example', slug: 'example' };
 const user = { id: 'operator', email: 'operator@example.test', org_id: org.id, role: 'organization_admin' };
@@ -15,7 +15,7 @@ const worker = {
   node: { id: 'worker-a', role: 'worker' }, reachable: true, error: null,
   builds: [{ ...template, snapshots: [{ vcpu: 1, memory_mib: 512 }] }],
 };
-const responses = new Map([
+const responses = new Map<string, unknown>([
   ['/auth/v1/config', { mode: 'external' }],
   ['/auth/v1/me', { user, org, substrate: 'space' }],
   ['/auth/v1/cluster', { id: 'cluster', managing_org_id: org.id }],
@@ -26,11 +26,8 @@ const responses = new Map([
   ['/admin/api/v1/template-releases', [release]],
 ]);
 
-async function openReleases(t, inventory) {
-  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
-  t.after(() => browser.close());
-  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });
-  page.setDefaultTimeout(5_000);
+async function openReleases(t: TestContext, inventory: (route: Route) => Promise<void>) {
+  const page = await openPage(t, { viewport: { width: 390, height: 844 } });
   const origin = 'https://console.example.test';
   await page.route('**/*', route => {
     const req = route.request();
@@ -69,7 +66,7 @@ test('release coverage can recover from an outage and disclose snapshots on obse
 });
 
 test('returning to Releases hides old coverage until inventory answers', async t => {
-  const pending = Promise.withResolvers();
+  const pending = Promise.withResolvers<void>();
   let returning = false;
   const page = await openReleases(t, async route => {
     if (!returning) return route.fulfill({ json: [worker] });

@@ -1,20 +1,16 @@
-// With workspace dependencies and Playwright Chromium installed, build ui/
-// and run: node --test ui/tests/sandbox-pagination.test.mjs
 // Serve only the local build and synthetic responses. No API server is used.
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright';
+import type { Route } from 'playwright';
+import { openPage } from './browser.ts';
 
-async function openSandboxes(t, secondPage, query = '') {
-  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
-  t.after(() => browser.close());
-  const page = await browser.newPage({ serviceWorkers: 'block' });
-  page.setDefaultTimeout(5_000);
+async function openSandboxes(t: TestContext, secondPage: Parameters<Route['fulfill']>[0], query = '') {
+  const page = await openPage(t);
   const origin = 'https://console.example.test';
   const org = { id: 'org-a', name: 'Example A', slug: 'example-a' };
   const user = { id: 'operator', email: 'operator@example.test', org_id: org.id, role: 'organization_admin' };
-  const responses = new Map([
+  const responses = new Map<string, unknown>([
     ['/auth/v1/config', { mode: 'external' }],
     ['/auth/v1/me', { user, org, substrate: 'space' }],
     ['/auth/v1/cluster', { id: 'cluster', managing_org_id: org.id }],
@@ -45,7 +41,8 @@ async function openSandboxes(t, secondPage, query = '') {
   return page;
 }
 
-test('a failed Next read hides stale rows but permits returning to the previous page', { timeout: 25_000 }, async t => {
+// The outer deadline must cover cold navigation as well as the pagination checks.
+test('a failed Next read hides stale rows but permits returning to the previous page', { timeout: 60_000 }, async t => {
   const page = await openSandboxes(t, { status: 503, json: { error: 'Page unavailable' } });
   const row = page.getByRole('row').filter({ hasText: 'first-page' });
   const next = page.getByRole('button', { name: 'Next', exact: true });
@@ -121,7 +118,7 @@ test('Back restores the lower search results after the supplemental read finishe
   assert.ok(top > 0);
   await row.getByRole('link').first().click();
   await page.waitForURL('**/dashboard/sandboxes/*');
-  const delayed = Promise.withResolvers();
+  const delayed = Promise.withResolvers<void>();
   await page.route('**/admin/api/v1/sandboxes?*', async route => {
     if (new URL(route.request().url()).searchParams.get('search') === 'cafe') await delayed.promise;
     return route.fallback();
