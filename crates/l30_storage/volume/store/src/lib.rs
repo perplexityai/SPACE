@@ -15,7 +15,7 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_accounts::{OrgId, SandboxOwnerSource, UserId};
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_public_api::limits::MAX_VOLUME_MIB;
 use pplx_space_sql_locator::sql;
@@ -120,9 +120,9 @@ fn expired_sql() -> String {
 /// the `users` row of `user_id`, which is a user of `org_id`: the read
 /// returns `None` when the row's user is not a user of the row's
 /// organization. `upstream_org_id` is that of the `organizations` row of
-/// `org_id`. A `local` user has no issuer and no subject, also in an
-/// organization that has an upstream id. A `federated_identity` user has
-/// both.
+/// `org_id`. A [`SandboxOwnerSource::Local`] user has no issuer and no
+/// subject, also in an organization that has an upstream id. A
+/// [`SandboxOwnerSource::FederatedIdentity`] user has both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveVolume {
     pub id: Uuid,
@@ -132,7 +132,7 @@ pub struct LiveVolume {
     pub created_by: Option<String>,
     pub limit_mib: i64,
     pub created_at: OffsetDateTime,
-    pub owner_source: String,
+    pub owner_source: SandboxOwnerSource,
     pub upstream_issuer: Option<String>,
     pub upstream_subject_id: Option<String>,
     pub upstream_org_id: Option<String>,
@@ -145,6 +145,9 @@ pub struct LiveVolume {
 /// when the row's user is not a user of the row's organization, and when the
 /// row is expired. An expired volume is absent from this read from the
 /// instant it expires, before [`prune_expired_volumes`] deletes it.
+///
+/// An error of kind `Decode` when the `owner_source` of the row's user is not
+/// one that [`SandboxOwnerSource`] has. The schema refuses such a row.
 pub async fn volume_by_id(
     executor: impl Executor<'_>,
     org_id: OrgId,
