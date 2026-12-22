@@ -150,6 +150,67 @@ fn a_sandbox_policy_names_a_reference_only_with_an_owner_and_generation_to_name(
     }
 }
 
+/// A template default names its template at its generation, under the same
+/// rules: none at generation zero, where a template without a policy of its
+/// own is answered with deny-all, and none for a rule-free default while the
+/// setting is off.
+#[test]
+fn a_template_default_names_a_reference_only_with_a_generation_to_name() {
+    use GuardedClusterPolicyWrites::{Emit, Off};
+    let rule_free = NetworkPolicyV1::allow_all();
+    let rule_bearing = rule_bearing_policy();
+    let reference = |policy: &NetworkPolicyV1| {
+        Some(
+            EffectiveNetworkPolicyRef::cluster(
+                EffectiveNetworkPolicyRefScope::Template,
+                "base",
+                9,
+                network_policy_hash(policy),
+            )
+            .unwrap(),
+        )
+    };
+    let deny_all = NetworkPolicyV1::deny_all();
+    let cases = [
+        (
+            "a default while emitting",
+            Emit,
+            &rule_free,
+            9,
+            reference(&rule_free),
+        ),
+        ("the deny-all substitute", Emit, &deny_all, 0, None),
+        (
+            "a rule-free default with the setting off",
+            Off,
+            &rule_free,
+            9,
+            None,
+        ),
+        (
+            "a rule-bearing default with the setting off",
+            Off,
+            &rule_bearing,
+            9,
+            reference(&rule_bearing),
+        ),
+        (
+            "a rule-bearing default at generation zero",
+            Off,
+            &rule_bearing,
+            0,
+            None,
+        ),
+    ];
+    for (case, writes, policy, generation, expected) in cases {
+        assert_eq!(
+            expected_template_policy_ref("base", policy, generation, writes),
+            expected,
+            "{case}"
+        );
+    }
+}
+
 #[test]
 fn a_rule_bearing_policy_is_refused_to_a_reader_that_cant_carry_references() {
     let rule_free = NetworkPolicyV1::allow_all();
