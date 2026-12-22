@@ -7,11 +7,15 @@ units, guest binaries, CA bundle, and /dev/vsock.
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import posixpath
 import re
+import stat
 import subprocess
+import tarfile
+import tempfile
 import unittest
 
 try:
@@ -141,6 +145,92 @@ class VerifySeedRootfsTest(unittest.TestCase):
             0,
             f"e2fsck -fn failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}",
         )
+
+    def test_rootfs_tar_matches_ext4(self) -> None:
+        type_bits = {
+            tarfile.REGTYPE: stat.S_IFREG,
+            tarfile.DIRTYPE: stat.S_IFDIR,
+            tarfile.SYMTYPE: stat.S_IFLNK,
+            tarfile.CHRTYPE: stat.S_IFCHR,
+        }
+        tar_tree: dict[str, tuple[int, int, int, int]] = {}
+        tar_links: dict[str, set[str]] = {}
+        tar_symlinks: dict[str, str] = {}
+        tar_hashes: dict[str, str] = {}
+        dirs: list[str] = []
+        with tarfile.open(_resolve_runfile(os.environ["SEED_ROOTFS_TAR"]), "r:") as tf:
+            for member in tf:
+                path = posixpath.normpath("/" + member.name)
+                self.assertNotIn(path, tar_tree)
+                if member.islnk():
+                    target = posixpath.normpath("/" + member.linkname)
+                    tar_tree[path] = tar_tree[target]
+                    tar_links.setdefault(target, {target}).add(path)
+                    if target in tar_hashes:
+                        tar_hashes[path] = tar_hashes[target]
+                    continue
+                size = len(member.linkname.encode()) if member.issym() else member.size
+                mode = type_bits[member.type] | member.mode
+                tar_tree[path] = (mode, member.uid, member.gid, size)
+                if member.issym():
+                    tar_symlinks[path] = member.linkname
+                elif member.isreg():
+                    extracted = tf.extractfile(member)
+                    self.assertIsNotNone(extracted, f"missing regular file payload for {path}")
+                    assert extracted is not None
+                    tar_hashes[path] = hashlib.sha256(extracted.read()).hexdigest()
+                if member.isdir():
+                    dirs.append(path)
+
+        listing = subprocess.run(
+            [self.debugfs, "-f", "-", self.rootfs],
+            input="".join(f'ls -p "{d}"\n' for d in dirs),
+            env=_tool_env(),
+            check=True,
+            text=True,
+            capture_output=True,
+        ).stdout
+        ext4_tree: dict[str, tuple[int, int, int, int]] = {}
+        inode_paths: dict[str, set[str]] = {}
+        # Each command is echoed before its listing; entries are
+        # /inode/mode/uid/gid/name/size/ with an empty size for directories.
+        sections = re.split(r"^debugfs: +ls -p .*\n", listing, flags=re.MULTILINE)[1:]
+        for parent, section in zip(dirs, sections, strict=True):
+            for line in section.splitlines():
+                if not line:
+                    continue
+                _, inode, mode, uid, gid, name, size, _ = line.split("/")
+                if name == ".." or name == "lost+found" or inode == "0":
+                    continue
+                path = posixpath.normpath(posixpath.join(parent, name))
+                ext4_tree[path] = (int(mode, 8), int(uid), int(gid), int(size or 0))
+                if name != "." and not stat.S_ISDIR(int(mode, 8)):
+                    inode_paths.setdefault(inode, set()).add(path)
+
+        self.assertEqual(tar_tree, ext4_tree)
+        self.assertCountEqual(
+            tar_links.values(), [paths for paths in inode_paths.values() if len(paths) > 1]
+        )
+
+        with tempfile.TemporaryDirectory(prefix="verify-seed-ext4-dump-") as dump_tmp:
+            dump_root = Path(dump_tmp)
+            subprocess.run(
+                [self.debugfs, "-R", f"rdump / {dump_root}", self.rootfs],
+                env=_tool_env(),
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+            ext4_symlinks = {
+                path: os.readlink(dump_root / path.lstrip("/")) for path in tar_symlinks
+            }
+            self.assertEqual(tar_symlinks, ext4_symlinks)
+
+            ext4_hashes = {
+                path: hashlib.sha256((dump_root / path.lstrip("/")).read_bytes()).hexdigest()
+                for path in tar_hashes
+            }
+            self.assertEqual(tar_hashes, ext4_hashes)
 
     def test_critical_permissions_and_ownership(self) -> None:
         checks = [

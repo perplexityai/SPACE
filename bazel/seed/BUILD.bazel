@@ -1,6 +1,6 @@
-# Downstream-consumable seed rootfs (@space//bazel/seed:rootfs). Keep this
-# package free of dev_dependency loads; the OCI image lives in ./image and the
-# tests in ./tests. //bazel:downstream_load_guard_test enforces this.
+# Downstream-consumable seed rootfs (@space//bazel/seed:rootfs and :rootfs_tar).
+# Keep this package free of dev_dependency loads; the OCI image lives in ./image
+# and the tests in ./tests. //bazel:downstream_load_guard_test enforces this.
 
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
@@ -110,6 +110,14 @@ py_binary(
     deps = [":build_seed_rootfs_lib"],
 )
 
+# Separate from build_seed_rootfs_bin so the tar targets do not build e2fsprogs.
+py_binary(
+    name = "build_seed_rootfs_tar_bin",
+    srcs = ["build_seed_rootfs.py"],
+    main = "build_seed_rootfs.py",
+    deps = [":build_seed_rootfs_lib"],
+)
+
 # Stage 1a: Cached Ubuntu 26.04 base ext4 rootfs (apt packages + CA bundle +
 # static guest config). Has zero dependency on spaced/spaced-svc or Cargo.toml
 # so Rust edits reuse this cached base image without re-unpacking .debs.
@@ -210,6 +218,64 @@ run_binary(
         ":resize2fs",
         ":tune2fs",
     ],
+    visibility = ["//visibility:public"],
+)
+
+# The :base_rootfs tree as a deterministic tar, for consumers that compose their
+# own layers before packing a filesystem.
+run_binary(
+    name = "base_rootfs_tar",
+    srcs = [
+        "rootfs_files/etc/passwd",
+        ":rootfs_files",
+        ":seed_cacerts",
+        "@seed_resolute_apt//:flat",
+    ],
+    outs = ["base_rootfs.tar"],
+    args = [
+        "base-tar",
+        "--arch",
+    ] + SEED_ARCH_FLAG + [
+        "--apt-tar",
+        "$(execpath @seed_resolute_apt//:flat)",
+        "--cacerts-tar",
+        "$(execpath :seed_cacerts)",
+        "--rootfs-files-marker",
+        "$(execpath rootfs_files/etc/passwd)",
+        "--output",
+        "$(execpath base_rootfs.tar)",
+    ],
+    target_compatible_with = LINUX_SEED_COMPATIBLE,
+    tool = ":build_seed_rootfs_tar_bin",
+    visibility = ["//visibility:public"],
+)
+
+# The :rootfs tree as a deterministic tar. Adds the guest binaries to
+# :base_rootfs_tar, so Rust edits do not re-unpack .debs.
+run_binary(
+    name = "rootfs_tar",
+    srcs = [
+        ":base_rootfs_tar",
+        ":spaced_version",
+        "//bazel/guest:spaced",
+        "//bazel/guest:spaced-svc",
+    ],
+    outs = ["rootfs.tar"],
+    args = [
+        "overlay-tar",
+        "--base-tar",
+        "$(execpath :base_rootfs_tar)",
+        "--spaced-version-file",
+        "$(execpath :spaced_version)",
+        "--spaced",
+        "$(execpath //bazel/guest:spaced)",
+        "--spaced-svc",
+        "$(execpath //bazel/guest:spaced-svc)",
+        "--output",
+        "$(execpath rootfs.tar)",
+    ],
+    target_compatible_with = LINUX_SEED_COMPATIBLE,
+    tool = ":build_seed_rootfs_tar_bin",
     visibility = ["//visibility:public"],
 )
 
