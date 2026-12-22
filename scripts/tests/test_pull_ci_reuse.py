@@ -111,14 +111,16 @@ def test_a_passing_pull_ci_run_of_the_same_trees_is_reused(lookup):
 )
 def test_cancelled_run_checks_replacements_on_later_pages(replacement_base):
     workflow = yaml.safe_load((ROOT / ".github/workflows/pull-ci.yml").read_text())
-    step = workflow["jobs"]["space-pull-ci"]["steps"][0]
-    # All checks were cancelled before a merge record could be computed.
-    env = {key: "cancelled" if key.endswith("_RESULT") else "" for key in step["env"]}
+    job = workflow["jobs"]["space-pull-ci"]
+    step = job["steps"][0]
+    # All checks were cancelled before a merge record could be computed. The
+    # step also reads the results the job normalizes for certified skips.
+    names = [*job.get("env", {}), *step["env"]]
+    env = {key: "cancelled" if key.endswith("_RESULT") else "" for key in names}
     env.update(
         PATH=os.environ["PATH"],
         HOME=os.environ.get("HOME", ""),
         REPO=REPOSITORY,
-        BAZEL_GUEST_KERNEL_RESULT="cancelled",
         BASE_SHA=BASE,
         HEAD_SHA=HEAD,
         RUN_ID=str(RUN),
