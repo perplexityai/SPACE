@@ -101,6 +101,25 @@ jobs:
             //infra/space/aws:eks_cluster_module_test \
             //infra/space/packer:packer_fmt_test \
             //infra/space/packer:packer_validate_test
+          # Exercise the same build-and-dry-run launcher handoff the deployment
+          # jobs use (with --remote_download_outputs=toplevel overriding
+          # bb-workflow's minimal mode) on the already-warm Bazel server.
+          bazel build --config=ci --remote_download_outputs=toplevel \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            //infra/space/aws:reference_cluster_terraform \
+            //infra/space/aws:reference_cluster_check_nodes \
+            //infra/space/aws:reference_addons_terraform \
+            //infra/space/aws:reference_addons_verify
+          bazel_bin="$(bazel info --config=ci bazel-bin)"
+          refdeploy_bin="${bazel_bin}/infra/space/aws"
+          BUILD_WORKSPACE_DIRECTORY="${GITHUB_WORKSPACE}" IAC_RUN_DRY_RUN=1 \
+            "${refdeploy_bin}/reference_cluster_terraform" version >/dev/null
+          BUILD_WORKSPACE_DIRECTORY="${GITHUB_WORKSPACE}" IAC_RUN_DRY_RUN=1 \
+            "${refdeploy_bin}/reference_cluster_check_nodes" >/dev/null
+          BUILD_WORKSPACE_DIRECTORY="${GITHUB_WORKSPACE}" IAC_RUN_DRY_RUN=1 \
+            "${refdeploy_bin}/reference_addons_terraform" version >/dev/null
+          BUILD_WORKSPACE_DIRECTORY="${GITHUB_WORKSPACE}" IAC_RUN_DRY_RUN=1 \
+            "${refdeploy_bin}/reference_addons_verify" metrics-server >/dev/null
 
   apply:
     name: Plan and apply the reference cluster
@@ -149,22 +168,22 @@ jobs:
         with:
           repo-cache: "false"
 
-      # Materialize every runner before any mutating Terraform step so
-      # post-apply checks do not depend on Bazel or the remote cache.
+      # Materialize and dry-run every runner before any mutating Terraform step
+      # so post-apply checks do not depend on Bazel or the remote cache.
+      # --remote_download_outputs=toplevel overrides bb-workflow's minimal mode
+      # so the launchers and their runfiles are downloaded to local disk.
       - name: Build reference runners
         run: |
           set -euo pipefail
-          bazel build --config=ci \
+          bazel build --config=ci --remote_download_outputs=toplevel \
             //infra/space/aws:reference_cluster_terraform \
             //infra/space/aws:reference_cluster_check_nodes
           bazel_bin="$(bazel info --config=ci bazel-bin)"
           refdeploy_bin="${bazel_bin}/infra/space/aws"
-          for name in reference_cluster_terraform reference_cluster_check_nodes; do
-            launcher="${refdeploy_bin}/${name}"
-            test -x "${launcher}"
-            test -f "${launcher}.iac_run.cfg"
-            test -f "${launcher}.runfiles_manifest" -o -d "${launcher}.runfiles"
-          done
+          BUILD_WORKSPACE_DIRECTORY="${GITHUB_WORKSPACE}" IAC_RUN_DRY_RUN=1 \
+            "${refdeploy_bin}/reference_cluster_terraform" version >/dev/null
+          BUILD_WORKSPACE_DIRECTORY="${GITHUB_WORKSPACE}" IAC_RUN_DRY_RUN=1 \
+            "${refdeploy_bin}/reference_cluster_check_nodes" >/dev/null
           {
             echo "BUILD_WORKSPACE_DIRECTORY=${GITHUB_WORKSPACE}"
             echo "REFDEPLOY_BIN=${refdeploy_bin}"
@@ -269,22 +288,22 @@ jobs:
         with:
           repo-cache: "false"
 
-      # Materialize every runner before any mutating Terraform step so
-      # post-apply verification steps do not depend on Bazel or the remote cache.
+      # Materialize and dry-run every runner before any mutating Terraform step
+      # so post-apply verification steps do not depend on Bazel or the remote cache.
+      # --remote_download_outputs=toplevel overrides bb-workflow's minimal mode
+      # so the launchers and their runfiles are downloaded to local disk.
       - name: Build reference runners
         run: |
           set -euo pipefail
-          bazel build --config=ci \
+          bazel build --config=ci --remote_download_outputs=toplevel \
             //infra/space/aws:reference_addons_terraform \
             //infra/space/aws:reference_addons_verify
           bazel_bin="$(bazel info --config=ci bazel-bin)"
           refdeploy_bin="${bazel_bin}/infra/space/aws"
-          for name in reference_addons_terraform reference_addons_verify; do
-            launcher="${refdeploy_bin}/${name}"
-            test -x "${launcher}"
-            test -f "${launcher}.iac_run.cfg"
-            test -f "${launcher}.runfiles_manifest" -o -d "${launcher}.runfiles"
-          done
+          BUILD_WORKSPACE_DIRECTORY="${GITHUB_WORKSPACE}" IAC_RUN_DRY_RUN=1 \
+            "${refdeploy_bin}/reference_addons_terraform" version >/dev/null
+          BUILD_WORKSPACE_DIRECTORY="${GITHUB_WORKSPACE}" IAC_RUN_DRY_RUN=1 \
+            "${refdeploy_bin}/reference_addons_verify" metrics-server >/dev/null
           {
             echo "BUILD_WORKSPACE_DIRECTORY=${GITHUB_WORKSPACE}"
             echo "REFDEPLOY_BIN=${refdeploy_bin}"
