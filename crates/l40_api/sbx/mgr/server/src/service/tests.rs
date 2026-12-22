@@ -705,6 +705,7 @@ pub(crate) mod service_tests {
 
         let adopt = super::grpc_core::pool_adoption_request(
             &create,
+            None,
             "seed".to_string(),
             DEPLOY_SANDBOX_OWNER.to_string(),
             crate::proto::AutoLifecyclePolicy::default(),
@@ -1681,6 +1682,14 @@ pub(crate) mod service_tests {
 
         let error = super::grpc_pool_wait_clone::inherited_policy_to_check(unresolved(), true)
             .expect_err("a running gateway must not be claimed with an unknown policy");
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        // An unguarded adoption waits on a default that doesn't match its
+        // reference too; only a guarded one answers the mismatch.
+        let mismatch = Err(pplx_space_sbx_mgr_client::policy_ref_mismatch_status(
+            Status::failed_precondition("template-manager's default doesn't match its reference"),
+        ));
+        let error = super::grpc_pool_wait_clone::inherited_policy_to_check(mismatch, true)
+            .expect_err("a running gateway must not be claimed with a mismatched default");
         assert_eq!(error.code(), tonic::Code::Unavailable);
 
         assert_eq!(

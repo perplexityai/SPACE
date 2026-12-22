@@ -110,55 +110,6 @@ fn refuse_synchronous_update_of_pool_member(
     Ok(())
 }
 
-/// The policy reference a `SetNetworkPolicy` request expects to install, or
-/// `None` for an unguarded request.
-fn expected_policy_ref(
-    req: &SetNetworkPolicyRequest,
-) -> Result<Option<pplx_space_net_common::EffectiveNetworkPolicyRef>, Status> {
-    if req.expected_policy_ref.is_empty() {
-        return Ok(None);
-    }
-    req.expected_policy_ref
-        .parse()
-        .map(Some)
-        .map_err(|error| Status::invalid_argument(format!("expected_policy_ref: {error}")))
-}
-
-/// An inheriting update's expected reference names the template default the
-/// request expects, which the default Sandbox Manager serves is then checked
-/// against. A reference to another default, as when the template changed
-/// between the caller's reads of the cluster, is a template-policy dependency
-/// status the caller retries.
-fn require_reference_to_expected_default(
-    sandbox: &crate::db::SandboxRow,
-    req: &SetNetworkPolicyRequest,
-    reference: &pplx_space_net_common::EffectiveNetworkPolicyRef,
-) -> Result<(), Status> {
-    let Some(expected) = crate::service::network_policy::template_network_policy_from_proto(
-        req.template_network_policy.as_ref(),
-        req.template_network_policy_generation,
-        req.template_network_policy_authority,
-    )?
-    else {
-        return Err(Status::invalid_argument(
-            "expected_policy_ref on an inheriting update needs the expected template default",
-        ));
-    };
-    if effective_network_policy_ref(sandbox, &expected)? != *reference {
-        return Err(
-            pplx_space_sbx_mgr_client::template_policy_dependency_status(Status::unavailable(
-                "expected_policy_ref doesn't name the expected template default; retry",
-            )),
-        );
-    }
-    Ok(())
-}
-
-/// The refusal of a write involving forward rules from a request without an
-/// expected policy reference.
-const UNGUARDED_FORWARD_RULES: &str =
-    "a network policy change involving forward rules needs an expected policy reference";
-
 impl SandboxManagerService {
     /// What an update without an expected reference tells the store about
     /// forward rules: whether the template default it reads has them (see
@@ -328,11 +279,21 @@ impl SandboxManagerService {
         let policy_override =
             network_policy_override_from_set_request(req.inherit_template, req.policy.as_ref())?;
         refuse_synchronous_update_of_pool_member(&sandbox, req)?;
-        let expected_policy_ref = expected_policy_ref(req)?;
+        let expected_policy_ref =
+            crate::service::network_policy::expected_policy_ref(&req.expected_policy_ref)?;
         if req.inherit_template
             && let Some(reference) = &expected_policy_ref
         {
-            require_reference_to_expected_default(&sandbox, req, reference)?;
+            let hint = crate::service::network_policy::template_network_policy_from_proto(
+                req.template_network_policy.as_ref(),
+                req.template_network_policy_generation,
+                req.template_network_policy_authority,
+            )?;
+            crate::service::network_policy::require_reference_to_hint(
+                &sandbox.template,
+                hint.as_ref(),
+                reference,
+            )?;
         }
         // The template check can wait on Template Manager, so it runs before
         // the wake lock instead of holding back a wake. Only the checked
@@ -559,11 +520,15 @@ impl SandboxManagerService {
                 &sandbox.id,
                 SandboxEventType::NetworkPolicyUpdateFailed,
                 SandboxEventSource::SbxManager,
-                event_details().error(UNGUARDED_FORWARD_RULES).routine(),
+                event_details()
+                    .error(crate::service::network_policy::UNGUARDED_FORWARD_RULES)
+                    .routine(),
             );
             return Err(
                 pplx_space_sbx_mgr_client::unguarded_forward_rules_refusal_status(
-                    Status::failed_precondition(UNGUARDED_FORWARD_RULES),
+                    Status::failed_precondition(
+                        crate::service::network_policy::UNGUARDED_FORWARD_RULES,
+                    ),
                 ),
             );
         }

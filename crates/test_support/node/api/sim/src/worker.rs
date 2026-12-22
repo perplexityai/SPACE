@@ -524,6 +524,7 @@ impl WorkerApi for SimWorkerApiService {
                 .map_err(map_state_error)?;
         }
         Ok(Response::new(sbx::CreateResponse {
+            accepted_policy_ref: String::new(),
             environment: None,
             sandbox_id,
             pid: None,
@@ -2032,6 +2033,7 @@ impl WorkerApiInternal for SimWorkerApiInternalService {
             .await
             .map_err(map_state_error)?;
         Ok(Response::new(sbx::AdoptPoolSandboxResponse {
+            accepted_policy_ref: String::new(),
             sandbox_id: record.sandbox_id,
             route_identity: Some(identity),
         }))

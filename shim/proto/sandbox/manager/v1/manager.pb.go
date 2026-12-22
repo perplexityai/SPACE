@@ -2711,8 +2711,22 @@ type CreateRequest struct {
 	// for this sandbox and apply when the guest boots or restores.
 	GuestConfigJson       *string `protobuf:"bytes,32,opt,name=guest_config_json,json=guestConfigJson,proto3,oneof" json:"guest_config_json,omitempty"`
 	GuestConfigGeneration uint64  `protobuf:"varint,33,opt,name=guest_config_generation,json=guestConfigGeneration,proto3" json:"guest_config_generation,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// The cluster's reference for the policy the sandbox takes, as in
+	// SetNetworkPolicyRequest.expected_policy_ref. With network_policy, it names
+	// the sandbox: sandbox_id is required, the generation is the one the
+	// override is stored at, and the pool isn't used. A cluster override at
+	// generation 0 with a template-scope reference is the template's policy
+	// seeded below the sandbox, compared by digest. Without network_policy, it
+	// names the template default in template_network_policy, which is required
+	// and must also meet the default Template Manager serves. A pool adoption
+	// made for this create checks the reference's digest. A mismatch is refused
+	// before anything is written. A reused requested sandbox writes no policy
+	// and isn't checked; its response names its current reference. Empty means
+	// unguarded: such a create is refused when its policy or template default
+	// has forward rules.
+	ExpectedPolicyRef string `protobuf:"bytes,34,opt,name=expected_policy_ref,json=expectedPolicyRef,proto3" json:"expected_policy_ref,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *CreateRequest) Reset() {
@@ -2941,6 +2955,13 @@ func (x *CreateRequest) GetGuestConfigGeneration() uint64 {
 	return 0
 }
 
+func (x *CreateRequest) GetExpectedPolicyRef() string {
+	if x != nil {
+		return x.ExpectedPolicyRef
+	}
+	return ""
+}
+
 type SetGuestConfigRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
@@ -3145,8 +3166,16 @@ type CreateResponse struct {
 	RouteIdentity *v12.SpaceApiRouteIdentity `protobuf:"bytes,9,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
 	// Present when create also activated or returned an already-active runtime.
 	EffectiveShape *SandboxEffectiveShape `protobuf:"bytes,11,opt,name=effective_shape,json=effectiveShape,proto3,oneof" json:"effective_shape,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// On a create with expected_policy_ref, the reference of the policy the
+	// create left the sandbox holding: its override, or the template default
+	// the create checked or a newer one it took, which a later default
+	// replaces as it does for any inheriting sandbox. On reuse, the existing
+	// sandbox's current reference.
+	// Empty otherwise, and from a Sandbox Manager that predates the field,
+	// which a guarded caller treats as not guarded.
+	AcceptedPolicyRef string `protobuf:"bytes,12,opt,name=accepted_policy_ref,json=acceptedPolicyRef,proto3" json:"accepted_policy_ref,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *CreateResponse) Reset() {
@@ -3254,6 +3283,13 @@ func (x *CreateResponse) GetEffectiveShape() *SandboxEffectiveShape {
 		return x.EffectiveShape
 	}
 	return nil
+}
+
+func (x *CreateResponse) GetAcceptedPolicyRef() string {
+	if x != nil {
+		return x.AcceptedPolicyRef
+	}
+	return ""
 }
 
 type StartRequest struct {
@@ -11689,8 +11725,20 @@ type AdoptPoolSandboxRequest struct {
 	AutoLifecycleAuthority          v11.PolicyAuthority    `protobuf:"varint,12,opt,name=auto_lifecycle_authority,json=autoLifecycleAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"auto_lifecycle_authority,omitempty"`
 	// Identity assigned to the claimed sandbox; idle pool donors have none.
 	RouteIdentity *v12.SpaceApiRouteIdentity `protobuf:"bytes,14,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Digest of the policy the adoption carries, compared in this order:
+	// network_policy, else template_network_policy, else the template default
+	// the adoption resolves before it looks at any donor. A template hint must
+	// also meet the default Template Manager serves, which can be newer and is
+	// then the one adopted, so a caller reads accepted_policy_ref for the policy
+	// the sandbox holds. The caller can't name the donor Sandbox Manager picks,
+	// so it sends the digest rather than a reference. A mismatch is refused
+	// before a donor is claimed, and an adoption that inherits takes only
+	// donors of its own template. Empty means unguarded: such an adoption is
+	// refused when the donor's policy, network_policy or
+	// template_network_policy has forward rules.
+	ExpectedPolicySha256 string `protobuf:"bytes,15,opt,name=expected_policy_sha256,json=expectedPolicySha256,proto3" json:"expected_policy_sha256,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *AdoptPoolSandboxRequest) Reset() {
@@ -11814,13 +11862,27 @@ func (x *AdoptPoolSandboxRequest) GetRouteIdentity() *v12.SpaceApiRouteIdentity 
 	return nil
 }
 
+func (x *AdoptPoolSandboxRequest) GetExpectedPolicySha256() string {
+	if x != nil {
+		return x.ExpectedPolicySha256
+	}
+	return ""
+}
+
 type AdoptPoolSandboxResponse struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
 	// Authoritative identity installed while claiming the donor.
 	RouteIdentity *v12.SpaceApiRouteIdentity `protobuf:"bytes,2,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// On an adoption with expected_policy_sha256, the reference of the policy
+	// the adoption left the sandbox holding: its override, named under the
+	// sandbox's ID, or the template default the adoption checked or a newer
+	// one it took after the claim, which a later default replaces as it does
+	// for any inheriting sandbox. Empty otherwise, and from a Sandbox Manager
+	// that predates the field.
+	AcceptedPolicyRef string `protobuf:"bytes,3,opt,name=accepted_policy_ref,json=acceptedPolicyRef,proto3" json:"accepted_policy_ref,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *AdoptPoolSandboxResponse) Reset() {
@@ -11865,6 +11927,13 @@ func (x *AdoptPoolSandboxResponse) GetRouteIdentity() *v12.SpaceApiRouteIdentity
 		return x.RouteIdentity
 	}
 	return nil
+}
+
+func (x *AdoptPoolSandboxResponse) GetAcceptedPolicyRef() string {
+	if x != nil {
+		return x.AcceptedPolicyRef
+	}
+	return ""
 }
 
 type CloneFromDonorRequest struct {
@@ -14382,7 +14451,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x18_last_auto_transition_atB\x12\n" +
 	"\x10_last_auto_errorB\x11\n" +
 	"\x0f_last_access_atB\x12\n" +
-	"\x10_last_command_at\"\x8c\x10\n" +
+	"\x10_last_command_at\"\xbc\x10\n" +
 	"\rCreateRequest\x12R\n" +
 	"\venvironment\x18\x1e \x01(\v20.space.sandbox.manager.v1.EnvironmentCreateInputR\venvironment\x12\x1a\n" +
 	"\btemplate\x18\x01 \x01(\tR\btemplate\x12\x14\n" +
@@ -14414,7 +14483,8 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x14required_environment\x18\x1f \x01(\tH\n" +
 	"R\x13requiredEnvironment\x88\x01\x01\x12/\n" +
 	"\x11guest_config_json\x18  \x01(\tH\vR\x0fguestConfigJson\x88\x01\x01\x126\n" +
-	"\x17guest_config_generation\x18! \x01(\x04R\x15guestConfigGeneration\x1a6\n" +
+	"\x17guest_config_generation\x18! \x01(\x04R\x15guestConfigGeneration\x12.\n" +
+	"\x13expected_policy_ref\x18\" \x01(\tR\x11expectedPolicyRef\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x10\n" +
@@ -14451,7 +14521,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\rSshRelayChunk\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data\"\xa0\x05\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data\"\xd0\x05\n" +
 	"\x0eCreateResponse\x12%\n" +
 	"\venvironment\x18\n" +
 	" \x01(\tH\x00R\venvironment\x88\x01\x01\x12\x1d\n" +
@@ -14465,7 +14535,8 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x0eboot_mode_used\x18\a \x01(\x0e2\".space.sandbox.manager.v1.BootModeR\fbootModeUsed\x12'\n" +
 	"\x0freused_existing\x18\b \x01(\bR\x0ereusedExisting\x12W\n" +
 	"\x0eroute_identity\x18\t \x01(\v2+.space.net.gateway.v1.SpaceApiRouteIdentityH\x06R\rrouteIdentity\x88\x01\x01\x12]\n" +
-	"\x0feffective_shape\x18\v \x01(\v2/.space.sandbox.manager.v1.SandboxEffectiveShapeH\aR\x0eeffectiveShape\x88\x01\x01B\x0e\n" +
+	"\x0feffective_shape\x18\v \x01(\v2/.space.sandbox.manager.v1.SandboxEffectiveShapeH\aR\x0eeffectiveShape\x88\x01\x01\x12.\n" +
+	"\x13accepted_policy_ref\x18\f \x01(\tR\x11acceptedPolicyRefB\x0e\n" +
 	"\f_environmentB\x06\n" +
 	"\x04_pidB\v\n" +
 	"\t_guest_ipB\f\n" +
@@ -15305,7 +15376,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\aold_pid\x18\x01 \x01(\rR\x06oldPid\x12\x17\n" +
 	"\anew_pid\x18\x02 \x01(\rR\x06newPid\x12)\n" +
 	"\x11old_build_git_sha\x18\x03 \x01(\tR\x0eoldBuildGitSha\x12+\n" +
-	"\x11inherited_sockets\x18\x04 \x01(\rR\x10inheritedSockets\"\x82\t\n" +
+	"\x11inherited_sockets\x18\x04 \x01(\rR\x10inheritedSockets\"\xb8\t\n" +
 	"\x17AdoptPoolSandboxRequest\x12\x1a\n" +
 	"\btemplate\x18\x01 \x01(\tR\btemplate\x12\x14\n" +
 	"\x05owner\x18\x02 \x01(\tR\x05owner\x12L\n" +
@@ -15320,7 +15391,8 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	" \x01(\x04R\x1ftemplateNetworkPolicyGeneration\x12o\n" +
 	"!template_network_policy_authority\x18\v \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\x1etemplateNetworkPolicyAuthority\x12^\n" +
 	"\x18auto_lifecycle_authority\x18\f \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\x16autoLifecycleAuthority\x12W\n" +
-	"\x0eroute_identity\x18\x0e \x01(\v2+.space.net.gateway.v1.SpaceApiRouteIdentityH\x04R\rrouteIdentity\x88\x01\x01\x1a6\n" +
+	"\x0eroute_identity\x18\x0e \x01(\v2+.space.net.gateway.v1.SpaceApiRouteIdentityH\x04R\rrouteIdentity\x88\x01\x01\x124\n" +
+	"\x16expected_policy_sha256\x18\x0f \x01(\tR\x14expectedPolicySha256\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x11\n" +
@@ -15328,11 +15400,12 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x0f_network_policyB\x0f\n" +
 	"\r_content_hashB\x1a\n" +
 	"\x18_template_network_policyB\x11\n" +
-	"\x0f_route_identity\"\xa5\x01\n" +
+	"\x0f_route_identity\"\xd5\x01\n" +
 	"\x18AdoptPoolSandboxResponse\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12W\n" +
-	"\x0eroute_identity\x18\x02 \x01(\v2+.space.net.gateway.v1.SpaceApiRouteIdentityH\x00R\rrouteIdentity\x88\x01\x01B\x11\n" +
+	"\x0eroute_identity\x18\x02 \x01(\v2+.space.net.gateway.v1.SpaceApiRouteIdentityH\x00R\rrouteIdentity\x88\x01\x01\x12.\n" +
+	"\x13accepted_policy_ref\x18\x03 \x01(\tR\x11acceptedPolicyRefB\x11\n" +
 	"\x0f_route_identity\"\xaf\x01\n" +
 	"\x15CloneFromDonorRequest\x12(\n" +
 	"\x10donor_sandbox_id\x18\x01 \x01(\tR\x0edonorSandboxId\x12\x1a\n" +

@@ -620,6 +620,7 @@ pub(super) fn create_response_for_existing_sandbox(
 ) -> CreateResponse {
     let has_process = existing.pid.is_some();
     CreateResponse {
+        accepted_policy_ref: String::new(),
         environment: None,
         sandbox_id: existing.id.clone(),
         pid: existing.pid,

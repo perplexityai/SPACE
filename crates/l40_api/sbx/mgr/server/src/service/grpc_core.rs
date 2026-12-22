@@ -161,6 +161,7 @@ pub(super) fn resumed_pool_create_response(
 
 pub(super) fn pool_adoption_request(
     req: &CreateRequest,
+    expected_policy_ref: Option<&pplx_space_net_common::EffectiveNetworkPolicyRef>,
     template: String,
     owner: String,
     auto_lifecycle: crate::proto::AutoLifecyclePolicy,
@@ -168,6 +169,10 @@ pub(super) fn pool_adoption_request(
     content_hash: Option<String>,
 ) -> AdoptPoolSandboxRequest {
     AdoptPoolSandboxRequest {
+        expected_policy_sha256: expected_policy_ref
+            .and_then(|reference| reference.sha256())
+            .unwrap_or_default()
+            .to_owned(),
         template,
         owner,
         env: req.env.clone(),
@@ -227,6 +232,11 @@ impl SandboxManagerService {
             super::validation::required_environment(request.get_ref(), environment)?;
         let span = tracing::info_span!("sbxmgr.create", template = %request.get_ref().template);
         let publish_node_state = !should_skip_node_publish(&request);
+        let guarded = !request.get_ref().expected_policy_ref.is_empty();
+        // The default the template hint was checked against, which a guarded
+        // Create answers for a new inheriting sandbox without asking again.
+        let mut checked_default = None;
+        let checked_default_slot = &mut checked_default;
         let mut result = async move {
             let req = request.get_ref();
             let sandbox_owner = Self::authorize_create_sandbox_owner(&peer, req)?;
@@ -259,11 +269,28 @@ impl SandboxManagerService {
                     pplx_space_net_common::EGRESS_FORWARD_RULES_NOT_SUPPORTED,
                 ));
             }
+            let expected_policy_ref =
+                super::network_policy::expected_policy_ref(&req.expected_policy_ref)?;
             if req.auto_lifecycle.is_some() {
                 let authority =
                     crate::db::PolicyAuthority::try_from(req.auto_lifecycle_authority)
                         .map_err(|error| Status::invalid_argument(error.to_string()))?;
                 require_local_authority_peer(peer.principal(), authority)?;
+            }
+            // The reference is checked from the request alone, before any
+            // node-manager or Template Manager call.
+            if let Some(reference) = &expected_policy_ref {
+                super::network_policy::require_create_policy_ref(
+                    req,
+                    requested_id,
+                    template_network_policy_from_proto(
+                        req.template_network_policy.as_ref(),
+                        req.template_network_policy_generation,
+                        req.template_network_policy_authority,
+                    )?
+                    .as_ref(),
+                    reference,
+                )?;
             }
             let preflight = match environment {
                 Some(r) => Some(self.preflight_create_env(r, &mut request.get_mut().runtime).await?),
@@ -326,13 +353,20 @@ impl SandboxManagerService {
             super::validation::validate_environment_create(
                 req, environment, &resolved_template.execution,
             )?;
-            if let Some(policy) = template_network_policy_from_proto(
+            let template_hint = template_network_policy_from_proto(
                 req.template_network_policy.as_ref(),
                 req.template_network_policy_generation,
                 req.template_network_policy_authority,
-            )? {
-                self.template_network_policies
-                    .require_hint(template, &policy, req.network_policy.is_none())
+            )?;
+            super::network_policy::refuse_unguarded_forward_rules(
+                expected_policy_ref.is_some(),
+                req.network_policy.as_ref(),
+                template_hint.as_ref(),
+            )?;
+            if let Some(policy) = &template_hint {
+                *checked_default_slot = self
+                    .template_network_policies
+                    .require_hint(template, policy, req.network_policy.is_none())
                     .await?;
             }
             reject_incompatible_template_arch(
@@ -386,6 +420,7 @@ impl SandboxManagerService {
                 super::validation::validate_execution_lifecycle_policy(Some(&resolved_template.execution), &auto_lifecycle)?;
                 let adopt_req = internal_request(pool_adoption_request(
                     req,
+                    expected_policy_ref.as_ref(),
                     template.clone(),
                     sandbox_owner.to_string(),
                     policy_to_proto(&auto_lifecycle),
@@ -412,27 +447,32 @@ impl SandboxManagerService {
                 };
             }
             if let Some(resp) = resp_from_pool {
-                let sbx_id = resp.into_inner().sandbox_id;
+                let adopted = resp.into_inner();
 
-                if req.autostart {
+                let mut response = if req.autostart {
                     // Pool members were fully started and paused after readiness before
                     // adoption. Do not spend create --blocking latency on a fresh guest
                     // probe here; resume_sandbox is the handoff point.
                     let resumed = self.resume_with_row(internal_request(ResumeRequest {
                         activation_auto_lifecycle: None,
                         expected_execution_generation: None,
-                        sandbox_id: sbx_id,
+                        sandbox_id: adopted.sandbox_id,
                         blocking: false,
                         ready_timeout_secs: None,
                     }))
                     .await?;
-                    return Ok(Response::new(resumed_pool_create_response(resumed, effective_mode)));
-                }
-                return Ok(Response::new(CreateResponse {
-                    sandbox_id: sbx_id,
-                    boot_mode_used: effective_mode.into(),
-                    ..Default::default()
-                }));
+                    resumed_pool_create_response(resumed, effective_mode)
+                } else {
+                    CreateResponse {
+                        sandbox_id: adopted.sandbox_id,
+                        boot_mode_used: effective_mode.into(),
+                        ..Default::default()
+                    }
+                };
+                // The adoption checked the default itself, which may be newer
+                // than the one this Create checked.
+                response.accepted_policy_ref = adopted.accepted_policy_ref;
+                return Ok(Response::new(response));
             }
 
             let SandboxCreateIntent::Create { requested_id } = intent else {
@@ -610,13 +650,47 @@ impl SandboxManagerService {
         }
         .instrument(span)
         .await;
-        if let Ok(response) = result.as_mut() {
-            response.get_mut().environment = environment.map(|reference| reference.to_string());
-        }
+        // What Create committed is published even when its guarded answer
+        // can't be read below.
         if publish_node_state && let Ok(response) = result.as_ref() {
             mark_sandbox_dirty(&self.db, &response.get_ref().sandbox_id);
         }
+        if guarded
+            && let Ok(response) = result.as_ref()
+            && response.get_ref().accepted_policy_ref.is_empty()
+        {
+            // A reuse answers the default its sandbox holds now: the one the
+            // hint check read can be older after the wake-lock wait.
+            let response = response.get_ref();
+            let template_default = (!response.reused_existing)
+                .then_some(checked_default)
+                .flatten();
+            let accepted = self
+                .held_policy_ref(&response.sandbox_id, template_default)
+                .await;
+            result = result.and_then(|mut response| {
+                response.get_mut().accepted_policy_ref = accepted?;
+                Ok(response)
+            });
+        }
+        if let Ok(response) = result.as_mut() {
+            response.get_mut().environment = environment.map(|reference| reference.to_string());
+        }
         result
+    }
+
+    /// The reference of the effective policy `sandbox_id` holds, taking
+    /// `template_default`, when given, as its template's default.
+    async fn held_policy_ref(
+        &self,
+        sandbox_id: &str,
+        template_default: Option<super::network_policy::EffectiveNetworkPolicy>,
+    ) -> Result<String, Status> {
+        let sandbox = self.lookup_sandbox(sandbox_id)?;
+        let policy = self
+            .effective_network_policy_with_default(&sandbox, template_default)
+            .await?;
+        Ok(super::network_policy::effective_network_policy_ref(&sandbox, &policy)?.to_string())
     }
 
     pub(super) async fn start(
@@ -1313,6 +1387,8 @@ mod create_environment_tests;
 mod create_required_environment_tests;
 #[cfg(test)]
 mod create_template_lookup_tests;
+#[cfg(test)]
+mod guarded_create_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
