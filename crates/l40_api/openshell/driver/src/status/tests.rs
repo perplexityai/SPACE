@@ -66,8 +66,10 @@ fn every_space_state_reaches_the_gateway_as_the_matching_phase() {
             | State::Resuming
             | State::Restoring
             | State::Migrating => Phase::Provisioning,
-            // A running VM is not Ready: nothing has confirmed its policy.
-            State::Running | State::Other(_) => Phase::Provisioning,
+            // Demo shortcut: a running VM is Ready without confirmed policy
+            // enforcement (PLA-8984 replaces this).
+            State::Running => Phase::Ready,
+            State::Other(_) => Phase::Provisioning,
             State::Failed
             | State::Stopping
             | State::Stopped
