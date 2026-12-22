@@ -277,6 +277,21 @@ impl SandboxManagerService {
                         .map_err(|error| Status::invalid_argument(error.to_string()))?;
                 require_local_authority_peer(peer.principal(), authority)?;
             }
+            // The reference is checked from the request alone, before any
+            // node-manager or Template Manager call.
+            if let Some(reference) = &expected_policy_ref {
+                super::network_policy::require_create_policy_ref(
+                    req,
+                    requested_id,
+                    template_network_policy_from_proto(
+                        req.template_network_policy.as_ref(),
+                        req.template_network_policy_generation,
+                        req.template_network_policy_authority,
+                    )?
+                    .as_ref(),
+                    reference,
+                )?;
+            }
             let preflight = match environment {
                 Some(r) => Some(self.preflight_create_env(r, &mut request.get_mut().runtime).await?),
                 None => None,
@@ -353,14 +368,6 @@ impl SandboxManagerService {
                     .template_network_policies
                     .require_hint(template, policy, req.network_policy.is_none())
                     .await?;
-            }
-            if let Some(reference) = &expected_policy_ref {
-                super::network_policy::require_create_policy_ref(
-                    req,
-                    requested_id,
-                    template_hint.as_ref(),
-                    reference,
-                )?;
             }
             reject_incompatible_template_arch(
                 template,

@@ -3115,9 +3115,11 @@ type CreateResponse struct {
 	// Present when create also activated or returned an already-active runtime.
 	EffectiveShape *SandboxEffectiveShape `protobuf:"bytes,11,opt,name=effective_shape,json=effectiveShape,proto3,oneof" json:"effective_shape,omitempty"`
 	// On a create with expected_policy_ref, the reference of the policy the
-	// sandbox holds after it, or the existing sandbox's on reuse. Empty
-	// otherwise, and from a Sandbox Manager that predates the field, which a
-	// guarded caller treats as not guarded.
+	// create left the sandbox holding: its override, or the template default
+	// the create checked, which a later default replaces as it does for any
+	// inheriting sandbox. On reuse, the existing sandbox's current reference.
+	// Empty otherwise, and from a Sandbox Manager that predates the field,
+	// which a guarded caller treats as not guarded.
 	AcceptedPolicyRef string `protobuf:"bytes,12,opt,name=accepted_policy_ref,json=acceptedPolicyRef,proto3" json:"accepted_policy_ref,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
@@ -11815,8 +11817,10 @@ type AdoptPoolSandboxResponse struct {
 	// Authoritative identity installed while claiming the donor.
 	RouteIdentity *v12.SpaceApiRouteIdentity `protobuf:"bytes,2,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
 	// On an adoption with expected_policy_sha256, the reference of the policy
-	// the adopted sandbox holds, naming its ID. Empty otherwise, and from a
-	// Sandbox Manager that predates the field.
+	// the adoption left the sandbox holding: its override, named under the
+	// sandbox's ID, or the template default the adoption checked, which a
+	// later default replaces as it does for any inheriting sandbox. Empty
+	// otherwise, and from a Sandbox Manager that predates the field.
 	AcceptedPolicyRef string `protobuf:"bytes,3,opt,name=accepted_policy_ref,json=acceptedPolicyRef,proto3" json:"accepted_policy_ref,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache

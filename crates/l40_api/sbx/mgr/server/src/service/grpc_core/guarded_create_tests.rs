@@ -149,6 +149,54 @@ async fn a_guarded_override_create_inserts_only_the_policy_its_reference_names()
     }
 }
 
+/// A guarded Create's reference is checked from the request alone, before a
+/// selected environment is resolved through node-manager.
+#[tokio::test]
+async fn a_guarded_environment_create_checks_its_reference_before_node_manager() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let id = SandboxId::new().to_string();
+    let reference = EffectiveNetworkPolicyRef::cluster(
+        EffectiveNetworkPolicyRefScope::Sandbox,
+        &id,
+        5,
+        network_policy_hash(&policy("other.example.test")),
+    )
+    .unwrap();
+    let build = TemplateBuild::new();
+    let fixture = Fixture::new(
+        crate::db::test_conn(),
+        build.resolver(BUILD),
+        FakeNodeManager::default(),
+    );
+
+    let error = fixture
+        .create(CreateRequest {
+            template: String::new(),
+            runtime: String::new(),
+            environment: Some(crate::proto::EnvironmentCreateInput {
+                reference: format!("sha256:{}", "00".repeat(32)),
+                template: TEMPLATE.into(),
+            }),
+            sandbox_id: Some(id),
+            network_policy: Some(policy_proto(&policy("api.example.test"))),
+            network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+            network_policy_generation: 5,
+            expected_policy_ref: reference.to_string(),
+            ..create_request()
+        })
+        .await
+        .unwrap_err();
+
+    assert!(
+        pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+        "{error}"
+    );
+    assert!(fixture.node_manager.calls().is_empty());
+    assert_eq!(fixture.row_count(), 0);
+}
+
 #[tokio::test]
 async fn a_guarded_override_create_needs_a_sandbox_id() {
     if !enter_isolated_test_process() {

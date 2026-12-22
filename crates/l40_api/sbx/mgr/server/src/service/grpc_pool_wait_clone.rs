@@ -385,6 +385,29 @@ impl SandboxManagerService {
             }
             None => None,
         };
+        // A guarded adoption without a hint checks the default before it
+        // looks at any donor, so neither admission nor a claim comes first.
+        let guarded_default = match (
+            &expected_policy_sha256,
+            &network_policy_override,
+            &owner_template_policy,
+        ) {
+            (Some(expected), None, None) => {
+                let resolved = inherited_policy_to_check(
+                    super::restart_admission::observe_unless_caller_cancelled(
+                        template,
+                        self.template_network_policies.get_or_fetch(template),
+                    )
+                    .await?,
+                    true,
+                )?;
+                if let Some(policy) = &resolved {
+                    super::network_policy::require_policy_digest(expected, policy)?;
+                }
+                Some(resolved)
+            }
+            _ => None,
+        };
         let required_user = if Self::is_template_manager_peer(&peer) {
             Some(&TEMPLATE_MANAGER_SANDBOX_OWNER)
         } else {
@@ -396,7 +419,7 @@ impl SandboxManagerService {
         // remembered, so a retry asks the node nothing new.
         let mut admissions = DonorAdmissions::default();
         let mut lost: Vec<String> = Vec::new();
-        let mut adopted_policy = None;
+        let mut adopted_policy = guarded_default;
         let (sandbox, _wake) = loop {
             let candidates: Vec<_> = {
                 let db = self.db_conn()?;
@@ -442,24 +465,14 @@ impl SandboxManagerService {
                 adopted_policy = Some(match (&network_policy_override, &owner_template_policy) {
                     (Some(policy), _) => Some(policy.clone()),
                     (None, Some(owner)) => Some(owner.policy.clone()),
-                    (None, None) => {
-                        // A guarded adoption checks the default before the
-                        // claim, so it can't leave it to the gateway's start.
-                        let resolved = inherited_policy_to_check(
-                            super::restart_admission::observe_unless_caller_cancelled(
-                                &candidate.id,
-                                self.template_network_policies.get_or_fetch(template),
-                            )
-                            .await?,
-                            Self::sandbox_has_live_net_gateway(&candidate)
-                                || expected_policy_sha256.is_some(),
-                        )?;
-                        if let (Some(expected), Some(policy)) = (&expected_policy_sha256, &resolved)
-                        {
-                            super::network_policy::require_policy_digest(expected, policy)?;
-                        }
-                        resolved
-                    }
+                    (None, None) => inherited_policy_to_check(
+                        super::restart_admission::observe_unless_caller_cancelled(
+                            &candidate.id,
+                            self.template_network_policies.get_or_fetch(template),
+                        )
+                        .await?,
+                        Self::sandbox_has_live_net_gateway(&candidate),
+                    )?,
                 });
             }
             // Hold the same canonical fence as cloning through hydration and rollback.

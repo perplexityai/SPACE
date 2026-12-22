@@ -249,3 +249,24 @@ async fn a_guarded_adoption_answers_the_reference_the_sandbox_holds() {
         assert_eq!(response.accepted_policy_ref, accepted(&id), "{case}");
     }
 }
+
+/// A guarded adoption without a hint checks the template's default before it
+/// looks at any donor, so a mismatch is answered ahead of donor admission,
+/// even from an empty pool.
+#[tokio::test]
+async fn a_guarded_inheriting_adoption_checks_the_default_before_any_donor() {
+    let served = policy("api.example.test");
+    let service = service(crate::db::test_conn(), Some(&served));
+
+    let error = service
+        .adopt_pool_sandbox(internal_request(adoption(network_policy_hash(&policy(
+            "other.example.test",
+        )))))
+        .await
+        .unwrap_err();
+
+    assert!(
+        pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+        "{error}"
+    );
+}
