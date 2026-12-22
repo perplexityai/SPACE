@@ -14,6 +14,7 @@ pub mod lifecycle;
 pub mod policy;
 pub mod server;
 pub mod service;
+pub mod session_store;
 pub mod space_api;
 mod status;
 #[cfg(test)]

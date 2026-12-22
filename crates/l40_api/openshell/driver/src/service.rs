@@ -126,17 +126,32 @@ impl SpaceComputeDriver {
         &self.config
     }
 
-    /// Rebuilds the driver's view of its sandboxes from SPACE and returns how
-    /// many it found. Reads only; nothing is created or deleted.
+    /// Rebuild inventory and resume policy sync for matching sessions.
     pub async fn reconcile(&self) -> Result<usize, InventoryError> {
         let bound = self.lifecycle.list().await?;
-        for sandbox in &bound {
-            if !self.sessions().contains_key(&sandbox.sandbox.id) {
-                tracing::warn!(openshell_sandbox_id = %sandbox.binding.sandbox_id,
-                    "no sandbox token after restart; cannot sync policy or confirm readiness; recreate the sandbox");
+        self.restore_sessions(&bound).await;
+        Ok(bound.len())
+    }
+
+    async fn restore_sessions(&self, bound: &[BoundSandbox]) {
+        let Some(store) = &self.config.session_store else {
+            return;
+        };
+        if bound
+            .iter()
+            .all(|b| self.sessions().contains_key(&b.sandbox.id))
+        {
+            return;
+        }
+        let Ok(saved) = store.load().await else {
+            tracing::warn!("could not read driver sessions; retrying on next inventory");
+            return;
+        };
+        for sandbox in bound {
+            if let Some(token) = saved.token(sandbox) {
+                self.spawn_admission(sandbox, &token, true);
             }
         }
-        Ok(bound.len())
     }
 
     /// Tells Gateway watchers about a sandbox change.
@@ -146,9 +161,8 @@ impl SpaceComputeDriver {
 
     /// Once the SPACE sandbox runs, keeps
     /// its SPACE network policy in step with the gateway's configuration and
-    /// acknowledges each generation as its supervisor would. The token lives
-    /// only in this task.
-    fn spawn_admission(&self, bound: &BoundSandbox, sandbox_token: &str) {
+    /// acknowledges each generation as its supervisor would.
+    fn spawn_admission(&self, bound: &BoundSandbox, sandbox_token: &str, restored: bool) {
         let Some(channel) = self.gateway.clone() else {
             return;
         };
@@ -166,7 +180,10 @@ impl SpaceComputeDriver {
             return;
         };
         let sandbox_id = binding.sandbox_id.clone();
-        let client = SandboxPrincipalClient::new(channel, principal);
+        let mut client = SandboxPrincipalClient::new(channel, principal);
+        if let Some(store) = &self.config.session_store {
+            client.enable_recovery(store.clone(), bound, restored);
+        }
         let shutdown = self.shutdown_token.child_token();
         {
             let mut sessions = self.sessions();
@@ -184,6 +201,9 @@ impl SpaceComputeDriver {
         }
         let driver = self.clone();
         let space_id = bound.sandbox.id;
+        if restored {
+            tracing::info!(openshell_sandbox_id = %sandbox_id, "resuming sandbox policy sync");
+        }
         tokio::spawn(async move {
             tokio::select! {
                 () = shutdown.cancelled() => {}
@@ -313,8 +333,13 @@ async fn admit_and_sync(
     driver: &SpaceComputeDriver,
     sandbox_id: &OpenShellSandboxId,
     space_id: PublicSandboxId,
-    client: SandboxPrincipalClient,
+    mut client: SandboxPrincipalClient,
 ) {
+    // Never report Ready for a new session until its initial credential is durable.
+    while client.checkpoint().await.is_err() {
+        tracing::warn!(openshell_sandbox_id = %sandbox_id, "could not save initial driver session; retrying");
+        tokio::time::sleep(POLICY_SYNC_INTERVAL).await;
+    }
     let lifecycle = &driver.lifecycle;
     let Some(bound) = wait_running(lifecycle, sandbox_id).await else {
         return;
@@ -649,6 +674,7 @@ impl ComputeDriver for SpaceComputeDriver {
             .list()
             .await
             .map_err(|error| inventory_status(&error))?;
+        self.restore_sessions(&bound).await;
         Ok(Response::new(ListSandboxesResponse {
             sandboxes: bound.iter().map(|sandbox| self.snapshot(sandbox)).collect(),
         }))
@@ -684,7 +710,7 @@ impl ComputeDriver for SpaceComputeDriver {
         self.publish(Payload::Sandbox(WatchSandboxesSandboxEvent {
             sandbox: Some(self.snapshot(&bound)),
         }));
-        self.spawn_admission(&bound, &sandbox_token);
+        self.spawn_admission(&bound, &sandbox_token, false);
         Ok(Response::new(CreateSandboxResponse {
             runtime_identity: bound.sandbox.id.to_string(),
         }))
@@ -730,13 +756,22 @@ impl ComputeDriver for SpaceComputeDriver {
             );
             delete_status(&error)
         })?;
-        self.sessions().retain(|_, session| {
+        let mut removed = Vec::new();
+        self.sessions().retain(|id, session| {
             if session.sandbox_id == sandbox_id {
                 session.cancel.cancel();
+                removed.push(*id);
                 return false;
             }
             true
         });
+        if let Some(store) = &self.config.session_store {
+            for id in removed {
+                if store.patch(id, None).await.is_err() {
+                    tracing::warn!(space_sandbox_id = %id, "could not remove deleted driver session");
+                }
+            }
+        }
         if outcome != DeleteOutcome::NotBound {
             self.publish(Payload::Deleted(WatchSandboxesDeletedEvent {
                 sandbox_id: sandbox_id.as_str().to_owned(),

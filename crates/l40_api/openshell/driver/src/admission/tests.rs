@@ -355,6 +355,127 @@ fn a_principal_needs_a_token_and_never_prints_it() {
 }
 
 #[tokio::test]
+async fn restarted_driver_revalidates_policy_and_recovers_the_rotated_session() {
+    use crate::{
+        DriverConfig, SpaceComputeDriver, session_store::SessionStore, test_support::FakeSpace,
+    };
+    use axum::{Json, Router, routing::get};
+    use pplx_space_openshell_protocol::openshell::compute::v1::{
+        CreateSandboxRequest, DeleteSandboxRequest, DriverSandbox, DriverSandboxSpec,
+        WatchSandboxesRequest, compute_driver_server::ComputeDriver,
+        watch_sandboxes_event::Payload,
+    };
+    use tokio_stream::StreamExt;
+    use tokio_util::sync::CancellationToken;
+
+    let secret = Arc::new(Mutex::new(serde_json::json!({
+        "apiVersion": "v1", "kind": "Secret", "metadata": {"name": "sessions"}, "data": {}
+    })));
+    let read = secret.clone();
+    let write = secret.clone();
+    let api = Router::new().route(
+        "/api/v1/namespaces/demo/secrets/sessions",
+        get(move || async move { Json(read.lock().unwrap().clone()) }).patch(
+            move |Json(patch): Json<serde_json::Value>| async move {
+                let mut value = write.lock().unwrap();
+                for (key, data) in patch["data"].as_object().unwrap() {
+                    if data.is_null() {
+                        value["data"].as_object_mut().unwrap().remove(key);
+                    } else {
+                        value["data"][key] = data.clone();
+                    }
+                }
+                Json(value.clone())
+            },
+        ),
+    );
+    let store = SessionStore {
+        api: kube::Api::default_namespaced(kube::Client::new(api, "demo")),
+        name: "sessions".into(),
+    };
+    let (gateway, seen) = FakeGateway::new(true);
+    let mut config = DriverConfig::new(
+        "driver.sock".into(),
+        "http://127.0.0.1:8080".parse().unwrap(),
+    );
+    config.gateway_endpoint = Some(serve_gateway(gateway).await);
+    config.session_store = Some(store.clone());
+    let space = FakeSpace::new();
+    for version in 1..=3 {
+        seen.lock().unwrap().version = version;
+        let shutdown = CancellationToken::new();
+        let driver = SpaceComputeDriver::new(config.clone(), space.api(), shutdown.clone());
+        let mut watch = driver
+            .watch_sandboxes(Request::new(WatchSandboxesRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        if version == 1 {
+            driver
+                .create_sandbox(Request::new(CreateSandboxRequest {
+                    sandbox: Some(DriverSandbox {
+                        id: "sb-1".into(),
+                        name: "demo".into(),
+                        workspace: "default".into(),
+                        spec: Some(DriverSandboxSpec {
+                            sandbox_token: "jwt-1".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                }))
+                .await
+                .unwrap();
+            watch.next().await.unwrap().unwrap();
+        } else {
+            assert_eq!(driver.reconcile().await.unwrap(), 1);
+        }
+        let event = tokio::time::timeout(Duration::from_secs(4), watch.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Some(Payload::Sandbox(event)) = event.payload else {
+            panic!("expected recovered sandbox")
+        };
+        assert_eq!(
+            event.sandbox.unwrap().status.unwrap().conditions[0].status,
+            "True"
+        );
+        let report = seen.lock().unwrap().policy_reports.last().unwrap().clone();
+        assert_eq!(report.0.version, version);
+        assert_eq!(report.0.status(), PolicyStatus::Loaded);
+        assert_eq!(report.1, format!("Bearer jwt-{version}"));
+        assert_eq!(space.network_policies().len(), version as usize);
+        if version == 3 {
+            let mut bound = crate::binding::bound_sandboxes(space.sandboxes())
+                .pop()
+                .unwrap();
+            bound.binding.workspace = "other".into();
+            assert!(store.load().await.unwrap().token(&bound).is_none());
+            driver
+                .delete_sandbox(Request::new(DeleteSandboxRequest {
+                    sandbox_id: "sb-1".into(),
+                    name: "demo".into(),
+                }))
+                .await
+                .unwrap();
+            assert!(
+                secret.lock().unwrap()["data"]
+                    .as_object()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        shutdown.cancel();
+    }
+    assert_eq!(
+        seen.lock().unwrap().refreshes,
+        ["Bearer jwt-1", "Bearer jwt-2"]
+    );
+}
+
+#[tokio::test]
 async fn watch_and_inventory_require_the_policy_operation_and_admission() {
     use crate::{DriverConfig, SpaceComputeDriver, test_support::FakeSpace};
     use pplx_space_openshell_protocol::openshell::compute::v1::{

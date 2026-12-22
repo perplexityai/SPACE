@@ -29,6 +29,22 @@ fn advertised_lifecycle(extra: &[&str]) -> bool {
 }
 
 #[test]
+fn session_recovery_is_opt_in_and_requires_a_gateway() {
+    assert!(
+        driver_config(parse(ENDPOINT, &[]).unwrap())
+            .unwrap()
+            .session_store
+            .is_none()
+    );
+    assert_eq!(
+        parse(ENDPOINT, &["--session-secret", "sessions"])
+            .unwrap_err()
+            .kind(),
+        clap::error::ErrorKind::MissingRequiredArgument
+    );
+}
+
+#[test]
 fn lifecycle_management_is_not_advertised_by_default() {
     assert!(!advertised_lifecycle(&[]));
 }

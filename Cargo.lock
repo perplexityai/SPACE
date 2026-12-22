@@ -8928,6 +8928,8 @@ dependencies = [
  "axum",
  "futures-util",
  "hyper-util",
+ "k8s-openapi",
+ "kube",
  "pplx-space-execution-spec",
  "pplx-space-guest-config",
  "pplx-space-net-common",

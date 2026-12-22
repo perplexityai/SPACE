@@ -69,7 +69,7 @@ and this pin change together.
 
 ## Configuration and secrets
 
-The chart creates no Secret. Create the ones below in the release's namespace
+The chart creates no Secret by default. Create the ones below in the release's namespace
 and pass their names; values never go in a values file.
 
 ### Driver
@@ -84,12 +84,26 @@ and pass their names; values never go in a values file.
 | Socket path | `socket.directory`, `socket.name` | `OPENSHELL_DRIVER_SOCKET_PATH` | Also written to `gateway.toml`. |
 | Log filter | `driver.logLevel` | `RUST_LOG` | |
 
-The driver keeps no state of its own. It records which OpenShell sandbox a
+The driver records which OpenShell sandbox a
 SPACE sandbox serves in that sandbox's metadata (`openshell.sandbox_id`,
 `openshell.sandbox_name`, `openshell.workspace` and
 `openshell.template`) and treats every sandbox in the token's organization
 that carries those keys as its own. Give the driver an organization of its
 own: anyone who can create sandboxes there can write that metadata.
+
+Set `driver.sessionRecovery.enabled: true` with `driver.gatewayEndpoint` to
+resume policy sync after a restart. The chart creates an empty Opaque Secret
+named `<service.name>-driver-sessions` and sets `OPENSHELL_DRIVER_SESSION_SECRET`.
+Only the driver mounts the projected API credential. Its service account can
+get and patch that one Secret. Protect it as bearer credentials: restrict
+namespace access, use encryption at rest and keep the release single-writer.
+Each sandbox consumes one key; the Kubernetes Secret size limit applies.
+
+Use durable gateway state and a stable gateway signing identity. The driver
+renews credentials while running, saves rotations and revalidates the live
+configuration before reporting Ready. Recreate sandboxes that predate this
+setting or whose credentials expired during an outage. Disabling recovery
+or uninstalling the release removes the chart-managed Secret.
 
 Caller driver configuration stays disabled. Do not send an owner: the driver
 ignores legacy `openshell.owner` metadata. Validation and create accept a
@@ -114,9 +128,9 @@ unset. Ready requires Running, a successful SPACE PATCH operation and gateway
 acceptance. The operation does not prove host enforcement. Empty network rules
 deny all. L4 host rules allow every port and ignore binary selectors; domain
 rules add the guest DNS resolvers. Unsupported rules reject the initial policy
-or fail a later load without a PATCH. Tokens are memory-only; recreate the
-sandbox after driver restart or token expiry to resume sync. The last submitted
-policy is not revoked by expiry.
+or fail a later load without a PATCH. The driver renews gateway credentials
+while polling. Without session recovery, recreate the sandbox after a driver
+restart to resume sync. Expiry does not revoke the last submitted policy.
 
 ### Recovering interrupted creates and deletes
 
