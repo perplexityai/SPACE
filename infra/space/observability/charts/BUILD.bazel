@@ -89,7 +89,7 @@ space_py_test(
         ":packaged_charts",
         ":traces_chart",
     ],
-    system_tools = ["//bazel/system_tools:helm"],
+    system_tools = ["//bazel/system_tools:kind_helm"],
 )
 
 filegroup(

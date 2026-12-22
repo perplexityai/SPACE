@@ -1337,9 +1337,10 @@ func fixtureRoot() (string, error) {
 	}
 	root := filepath.Dir(filepath.Dir(filepath.Dir(stack)))
 	var path []string
-	for _, name := range []string{"kind", "kubectl", "helm", "grpcurl", "jq", "python3"} {
-		bin := filepath.Join(root, "bazel/system_tools", name, "bin")
-		if !fileExists(filepath.Join(bin, name)) {
+	for _, target := range []string{"kind", "kubectl", "kind_helm", "grpcurl", "jq", "python3"} {
+		name := strings.TrimPrefix(target, "kind_")
+		bin := filepath.Join(root, "bazel/system_tools", target, "bin")
+		if _, err := exec.LookPath(filepath.Join(bin, name)); err != nil {
 			return "", fmt.Errorf("missing pinned %s under %s", name, bin)
 		}
 		path = append(path, bin)

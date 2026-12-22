@@ -27,9 +27,9 @@ filegroup(
     name = "kind_tools",
     srcs = [
         "//bazel/system_tools:grpcurl",
-        "//bazel/system_tools:helm",
         "//bazel/system_tools:jq",
         "//bazel/system_tools:kind",
+        "//bazel/system_tools:kind_helm",
         "//bazel/system_tools:kubectl",
         "//bazel/system_tools:python3",
     ],
@@ -54,7 +54,7 @@ py_library(
     data = [
         "//:kind_host_inputs",
         "//:kind_packaged_charts",
-        "//bazel/system_tools:helm",
+        "//bazel/system_tools:kind_helm",
     ],
     imports = ["."],
     deps = ["@pip//pyyaml"],
@@ -64,7 +64,7 @@ space_py_test(
     name = "releases_test",
     size = "small",
     srcs = ["releases_test.py"],
-    system_tools = ["//bazel/system_tools:helm"],
+    system_tools = ["//bazel/system_tools:kind_helm"],
     deps = [":releases"],
 )
 
@@ -81,7 +81,7 @@ space_py_test(
     size = "small",
     srcs = ["deploy_test.py"],
     system_tools = [
-        "//bazel/system_tools:helm",
+        "//bazel/system_tools:kind_helm",
         "//bazel/system_tools:kubectl",
         "//bazel/system_tools:python3",
     ],

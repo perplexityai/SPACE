@@ -6,9 +6,9 @@ set -euo pipefail
 root="${RUNFILES_DIR:-$0.runfiles}/_main"
 cd "$root"
 REPO_ROOT=$PWD
-for tool in kind kubectl helm jq python3; do
+for tool in kind kubectl kind_helm jq python3; do
   bin="$REPO_ROOT/bazel/system_tools/$tool/bin"
-  [[ -x "$bin/$tool" ]] || { echo "missing tool: $bin/$tool" >&2; exit 1; }
+  [[ -x "$bin/${tool#kind_}" ]] || { echo "missing pinned tool: $tool" >&2; exit 1; }
   export PATH="$bin:$PATH"
 done
 export API_URL=http://localhost:8080

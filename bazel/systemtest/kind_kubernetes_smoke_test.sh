@@ -64,8 +64,10 @@ if [[ "${SPACE_SYSTEMTEST_DRY_RUN:-0}" == "1" ]]; then
 fi
 
 cd "${RUNFILES_DIR:?}/_main"
-for tool in kind kubectl grpcurl helm jq python3; do
-  export PATH="$PWD/bazel/system_tools/$tool/bin:$PATH"
+for tool in kind kubectl grpcurl kind_helm jq python3; do
+  bin="$PWD/bazel/system_tools/$tool/bin"
+  [[ -x "$bin/${tool#kind_}" ]] || { echo "missing pinned tool: $tool" >&2; exit 1; }
+  export PATH="$bin:$PATH"
 done
 export SPACE_TILT_STATE_DIR="${KUBECONFIG%/*}"
 if [[ -f "$SPACE_TILT_STATE_DIR/observability.status" ]]; then

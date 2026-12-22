@@ -5,6 +5,17 @@ files, without running Helm dependency build or writing to charts/. Keep
 this narrower than a rules_helm release: no repository or registry access.
 """
 
+load("@with_cfg.bzl", "with_cfg")
+
+# The local release helpers use Helm 3's list --all. Select its checked
+# toolchain only for Kind; other Helm consumers retain their own version.
+# buildifier: disable=unused-variable
+kind_helm_filegroup, _kind_helm_filegroup_internal = (
+    with_cfg(native.filegroup)
+        .set(Label("@rules_helm//helm/settings:version"), "3.18.0")
+        .build()
+)
+
 def _space_helm_packaged_chart_impl(ctx):
     helm_bin = ctx.file._helm
     out_name = ctx.attr.out or (ctx.label.name + ".tgz")
@@ -52,7 +63,7 @@ space_helm_packaged_chart = rule(
             doc = "Chart source files (excluding untracked charts/ output).",
         ),
         "_helm": attr.label(
-            default = Label("//bazel/system_tools:helm"),
+            default = Label("//bazel/system_tools:kind_helm"),
             allow_single_file = True,
             cfg = "exec",
         ),
