@@ -7,14 +7,15 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_guest_config::GuestConfigV1;
+use pplx_space_node_model::NodeRole as SpaceNodeRole;
 use pplx_space_postgres_pool::{Db, Executor};
-use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sql_locator::sql;
 use sqlx::FromRow;
 use sqlx::types::Json;
 use time::OffsetDateTime;
 
-use crate::SandboxStoreError;
+use crate::{SandboxStoreError, StoredSandboxLifecycle};
 
 /// Compute the soonest active escalation expiry across all policy documents on
 /// a sandbox row. Future policy domains (e.g. network or volume escalations)
@@ -28,6 +29,13 @@ pub fn next_policy_escalation_expires_at(
 
 /// Summary of one sandbox whose expired escalation(s) were revoked during a
 /// sweep tick.
+///
+/// `active_node_id` is populated only when the sandbox is in a non-terminal
+/// lifecycle (neither `failed` nor `deleted`) and its `active_node_id` still
+/// resolves to a live `worker` or `builder` row in `nodes`. Terminal rows and
+/// rows pointing at deleted or non-reconcilable nodes still have their expired
+/// overrides revoked and expiry timestamps cleared, with `active_node_id: None`
+/// so callers do not attempt to enqueue reconcile work for them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevokedPolicyEscalation {
     pub sandbox_id: SandboxId,
@@ -45,9 +53,10 @@ struct DuePolicyEscalationRow {
 /// Claim and revoke up to `limit` sandboxes whose
 /// `next_policy_escalation_expires_at <= now` inside one transaction.
 ///
-/// Uses `FOR UPDATE SKIP LOCKED` so concurrent or overlapping ticks never
-/// double-process the same row. Callers that need to enqueue node reconcile
-/// refs and triggers atomically with the revocation should call
+/// Uses `FOR NO KEY UPDATE OF s SKIP LOCKED` so concurrent or overlapping ticks
+/// never double-process the same row and do not block `FOR KEY SHARE` foreign
+/// key checks on `sandboxes`. Callers that need to enqueue node reconcile refs
+/// and triggers atomically with the revocation should call
 /// [`sweep_expired_escalations_tx`] inside their own transaction.
 pub async fn sweep_expired_escalations(
     db: &Db,
@@ -75,18 +84,28 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     let due_rows = sqlx::query_as::<_, DuePolicyEscalationRow>(sql!(
-        "SELECT id AS sandbox_id,
-                active_node_id,
-                guest_config_override
-         FROM sandboxes
-         WHERE next_policy_escalation_expires_at IS NOT NULL
-           AND next_policy_escalation_expires_at <= $1
-         ORDER BY next_policy_escalation_expires_at ASC
+        "SELECT s.id AS sandbox_id,
+                CASE
+                    WHEN LOWER(TRIM(s.lifecycle)) IN ($3, $4) THEN NULL
+                    ELSE n.id
+                END AS active_node_id,
+                s.guest_config_override
+         FROM sandboxes s
+         LEFT JOIN nodes n
+           ON n.id = s.active_node_id
+          AND n.role IN ($5, $6)
+         WHERE s.next_policy_escalation_expires_at IS NOT NULL
+           AND s.next_policy_escalation_expires_at <= $1
+         ORDER BY s.next_policy_escalation_expires_at ASC
          LIMIT $2
-         FOR UPDATE SKIP LOCKED"
+         FOR NO KEY UPDATE OF s SKIP LOCKED"
     ))
     .bind(now)
     .bind(limit)
+    .bind(SandboxLifecycle::Failed.as_str())
+    .bind(StoredSandboxLifecycle::Deleted.as_str())
+    .bind(SpaceNodeRole::Worker)
+    .bind(SpaceNodeRole::Builder)
     .fetch_all((&mut *tx).into_sqlx())
     .await?;
 
