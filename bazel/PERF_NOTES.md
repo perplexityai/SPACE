@@ -172,7 +172,7 @@ Evaluated on SPACE `main` (`ae8fd88`) on a 4 vCPU / 7.8 GiB RAM Linux runner
    passes skip flags to reusable workflows before provisioning heavy runners:
    - [Pull CI](../.github/workflows/pull-ci.yml): separate Kind groups for
      `//bazel/systemtest:kind_direct_smoke_shard_*_test`, `kind_smoke_shard_*_test`
-     and source-only `//*:kind_firewall_inputs`. The `kind-smoke` label forces smoke
+     and `kind_firewall_rules_*_test`. The `kind-smoke` label forces smoke
      and lifts draft deferral for affected lanes.
    - [`.github/workflows/bazel-guest-kernel-ci.yml`](../.github/workflows/bazel-guest-kernel-ci.yml):
      `//bazel/guest_kernel:guest_kernel_smoke_x86_64_test`,

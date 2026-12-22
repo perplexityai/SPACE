@@ -172,17 +172,14 @@ binaries list `_KIND_HOST_DATA` as `data`:
   toolchain resolution.
 - [`load-kind-nodes.sh`](./load-kind-nodes.sh), which the workflows `source`
   to load the Bazel-built node images before a test starts, so a change to it
-  selects the Kind lanes (it is in `:kind_firewall_inputs` too) and reruns them.
+  selects the Kind lanes and reruns them.
 
 This makes `deps(//bazel/systemtest:<test>)` the single answer to "what does a
 Kind run depend on". The `bazel-diff` gate uses those dependencies for
-Kubernetes smoke and Direct. Firewall scenarios share the smoke images, so
-their PR gate instead matches `//*:kind_firewall_inputs`: source-only
-filegroups in the packages that own the firewall crates, modules, migrations,
-scenarios and lane wiring. A shared Rust dependency alone does not select
-firewall. Common CI configuration, global seeds and fail-open behavior still
-apply. Add a filegroup with that name in any new firewall package; globs do
-not cross Bazel package boundaries. Nightly runs exercise all scenarios.
+Kubernetes smoke, Direct and the `kind_firewall_rules_*_test` scenarios.
+Changes to shared service images or the Kubernetes harness can select both
+smoke and firewall. Declare new runtime inputs on the targets that consume
+them. Nightly runs exercise all scenarios regardless of PR selection.
 
 The list is measured. To re-measure it, age the access time of every checkout
 file before the job starts, run the lane, and list the files whose access time

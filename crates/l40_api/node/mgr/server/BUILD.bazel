@@ -788,12 +788,3 @@ exports_files(
     ["src/fixtures/live_inbound_reply_chain.json"],
     visibility = ["//scripts/tests:__pkg__"],
 )
-
-# Source-only Kind firewall PR gate; do not pull in service dependencies.
-filegroup(
-    name = "kind_firewall_inputs",
-    srcs = glob([
-        "**/*firewall*.rs",
-        "**/*firewall*/**/*.rs",
-    ]),
-)

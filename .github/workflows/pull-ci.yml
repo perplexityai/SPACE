@@ -109,7 +109,7 @@ jobs:
             run_fuzz=//fuzz:slot_dhcp_fuzz_test
             gateway=//bazel:gateway_traffic_bins,//bazel:gateway_traffic_test,//bazel/gateway:*_test
             smoke=//bazel/systemtest:kind_smoke_shard_*_test
-            firewall=//*:kind_firewall_inputs
+            firewall=//bazel/systemtest:kind_firewall_rules_*_test
             direct=//bazel/systemtest:kind_direct_smoke_shard_*_test
       - id: selection
         env:
