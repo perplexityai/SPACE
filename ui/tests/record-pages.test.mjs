@@ -27,7 +27,10 @@ test('activity and rate limits keep one page of results across layout changes', 
     ['/admin/api/v1/audit-events', { events: records.map(r => ({
       ...r, method: 'POST', path: '/templates/' + r.id, success: true, status_code: 201, duration_ms: 5,
     })) }],
-    ['/admin/api/v1/rate-limits', { default_rps: 100, limits: null, version: null }],
+    ['/admin/api/v1/rate-limits', {
+      default_rps: 100, limits: null, version: null,
+      routes: ['GET /sandboxes/{sandboxID}', 'POST /e2b/api/v2/sandboxes/{sandboxID}/connect', 'GET /new-operation'],
+    }],
     ['/api/openapi.json', { paths: Object.fromEntries(records.slice(0, 14).map(r => ['/items/' + r.id, { get: {} }])) }],
   ]);
   await page.route('**/*', route => {
@@ -47,13 +50,14 @@ test('activity and rate limits keep one page of results across layout changes', 
     await rows.first().waitFor();
     if (route === 'rate-limits') {
       const search = page.getByRole('textbox', { name: 'Search routes' });
-      // The native spec has no E2B paths and the policy has no saved overrides.
-      for (const key of ['GET /sandboxes/{sandboxID}', 'POST /e2b/api/v2/sandboxes/{sandboxID}/connect']) {
-        await search.fill(key);
-        assert.deepEqual(await rows.evaluateAll(els => els.map(el => el.dataset.rowKey)), [key]);
-      }
-      // Paginate just the synthetic native records, as on the other pages.
-      await search.fill('/items/');
+      // Only the server knows new operations. Don't supplement its catalog with OpenAPI.
+      assert.deepEqual(await rows.evaluateAll(els => els.map(el => el.dataset.rowKey)),
+        responses.get('/admin/api/v1/rate-limits').routes);
+      await search.fill('GET /sandboxes/{sandboxID}');
+      assert.equal(await rows.count(), 1);
+      // Older servers omit the catalog. Paginate the native OpenAPI fallback.
+      responses.set('/admin/api/v1/rate-limits', { default_rps: 100, limits: null, version: null });
+      await page.reload();
       await rows.nth(24).waitFor();
     }
     assert.equal(await rows.count(), 25);

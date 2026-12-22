@@ -15,6 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use pplx_space_http_server::HttpSpanMetadata;
+use pplx_space_public_api::routes::{NATIVE_V1_OPERATIONS, NativeSurface};
 use pplx_space_public_api_http::{PublicApiError, respond_with_public_request_id};
 use pplx_space_rate_limit::{Taken, charge};
 #[cfg(not(feature = "kubernetes"))]
@@ -31,6 +32,29 @@ use crate::e2b::errors::E2bApiError;
 const KEY_PREFIX: &str = "space:rate_limit";
 /// A take slower than this fails open.
 const TAKE_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Suggested override keys for the admin editor, not an allowlist. Preserve
+/// the native public spec's visibility, exclude data-plane operations, and
+/// keep action suffixes that Axum folds into the same runtime path.
+pub fn route_catalog() -> Vec<String> {
+    let mut routes = Vec::new();
+    for prefix in ["/v1", super::PUBLIC_API_SHARED_ROOT] {
+        for operation in NATIVE_V1_OPERATIONS {
+            if operation.surface() == NativeSurface::ControlPlane
+                && !operation.status().is_hidden_by_default()
+            {
+                let method = operation.method().openapi_name().to_ascii_uppercase();
+                routes.push(format!("{method} {prefix}{}", operation.relative_path()));
+            }
+        }
+    }
+    for prefix in ["", super::E2B_API_PATH_ROOT] {
+        for (method, path) in super::e2b::operations() {
+            routes.push(format!("{method} {prefix}{path}"));
+        }
+    }
+    routes
+}
 
 /// space-api's request-rate limiter. Off unless the mode is set and the
 /// store URL is.

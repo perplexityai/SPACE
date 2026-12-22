@@ -6,6 +6,39 @@ use http_body_util::BodyExt as _;
 use pplx_space_request_rate_limits::{RateLimitMode, RequestRateLimitConfig};
 
 #[test]
+fn editor_offers_the_keys_charged_on_each_api_mount() {
+    let routes = super::route_catalog();
+    for (method, path, matched) in [
+        (Method::GET, "/sandboxes/abc", "/sandboxes/{sandboxID}"),
+        (
+            Method::GET,
+            "/v1/sandboxes/sbx_1",
+            "/v1/sandboxes/{sandbox_id}",
+        ),
+        (
+            Method::POST,
+            "/api/v1/sandboxes/sbx_1:wake",
+            "/api/v1/sandboxes/{sandbox_id}",
+        ),
+        (
+            Method::POST,
+            "/e2b/api/v2/sandboxes/abc/connect",
+            "/e2b/api/v2/sandboxes/{sandboxID}/connect",
+        ),
+        (
+            Method::PUT,
+            "/v1/internal/e2b-files/t/h",
+            "/v1/internal/e2b-files/{templateID}/{filesHash}",
+        ),
+    ] {
+        let key = request_route(&method, path, Some(matched)).expect("matched route");
+        assert!(routes.contains(&key), "missing {key}");
+    }
+    assert!(!routes.iter().any(|key| key.contains("/v1/sessions/")));
+    assert!(!routes.iter().any(|key| key.ends_with("/v1/volumes")));
+}
+
+#[test]
 fn requests_are_keyed_by_their_span_http_route() {
     for (method, raw, matched, expected) in [
         (

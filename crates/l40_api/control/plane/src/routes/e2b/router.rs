@@ -252,77 +252,55 @@ pub(super) fn e2b_api_routes() -> Router<AppState> {
     with_tenant(authenticated_e2b_api_routes()).merge(with_tenant(file_upload_routes()))
 }
 
+// Keep the router and the rate-limit editor on the same method/path declarations.
+// The two groups still receive different authentication layers.
+macro_rules! e2b_routes {
+    ($router:ident, $operations:ident; $($path:literal => $($method:ident($handler:ident)),+;)+) => {
+        const $operations: &[(&str, &str)] = &[
+            $($( (stringify!($method), $path), )+)+
+        ];
+
+        fn $router() -> Router<AppState> {
+            Router::new()
+                $(.route($path, axum::routing::MethodRouter::new()
+                    $(.on(axum::routing::MethodFilter::$method, $handler))+))+
+        }
+    };
+}
+
+e2b_routes! {
+    api_routes, API_OPERATIONS;
+    "/sandboxes" => GET(list_sandboxes), POST(create_sandbox);
+    "/v2/sandboxes" => GET(list_sandboxes), POST(create_sandbox);
+    // Do not interpret the unsupported static "metrics" endpoint as a sandbox ID.
+    "/sandboxes/metrics" => GET(unsupported_e2b_endpoint);
+    "/sandboxes/{sandboxID}" => GET(get_sandbox), DELETE(delete_sandbox);
+    "/sandboxes/{sandboxID}/pause" => POST(pause_sandbox_e2b);
+    "/sandboxes/{sandboxID}/fork" => POST(fork_sandbox);
+    "/sandboxes/{sandboxID}/resume" => POST(resume_sandbox_e2b);
+    "/sandboxes/{sandboxID}/connect" => POST(connect_sandbox);
+    "/v2/sandboxes/{sandboxID}/connect" => POST(connect_sandbox_v2);
+    "/sandboxes/{sandboxID}/timeout" => POST(timeout_sandbox);
+    "/sandboxes/{sandboxID}/refreshes" => POST(refresh_sandbox);
+    // E2B template builders use these paths; see template_build/mod.rs.
+    "/v3/templates" => POST(create_template_v3);
+    "/templates/aliases/{alias}" => GET(check_alias);
+    "/templates/{templateID}/files/{filesHash}" => GET(get_file_upload);
+    "/v2/templates/{templateID}/builds/{buildID}" => POST(start_build);
+    "/templates/{templateID}/builds/{buildID}/status" => GET(get_build_status);
+}
+
+e2b_routes! {
+    file_upload_routes, UPLOAD_OPERATIONS;
+    "/v1/internal/e2b-files/{templateID}/{filesHash}" => PUT(put_uploaded_file);
+}
+
+pub(crate) fn operations() -> impl Iterator<Item = (&'static str, &'static str)> {
+    API_OPERATIONS.iter().chain(UPLOAD_OPERATIONS).copied()
+}
+
 fn authenticated_e2b_api_routes() -> Router<AppState> {
-    Router::new()
-        .route(
-            "/sandboxes",
-            axum::routing::get(list_sandboxes).post(create_sandbox),
-        )
-        .route(
-            "/v2/sandboxes",
-            axum::routing::get(list_sandboxes).post(create_sandbox),
-        )
-        // Declare the unsupported static collection endpoint before the
-        // `{sandboxID}` route so Axum does not interpret "metrics" as an ID
-        // and return the misleading "invalid sandbox ID" error.
-        .route(
-            "/sandboxes/metrics",
-            axum::routing::get(unsupported_e2b_endpoint),
-        )
-        .route(
-            "/sandboxes/{sandboxID}",
-            axum::routing::get(get_sandbox).delete(delete_sandbox),
-        )
-        .route(
-            "/sandboxes/{sandboxID}/pause",
-            axum::routing::post(pause_sandbox_e2b),
-        )
-        .route(
-            "/sandboxes/{sandboxID}/fork",
-            axum::routing::post(fork_sandbox),
-        )
-        .route(
-            "/sandboxes/{sandboxID}/resume",
-            axum::routing::post(resume_sandbox_e2b),
-        )
-        .route(
-            "/sandboxes/{sandboxID}/connect",
-            axum::routing::post(connect_sandbox),
-        )
-        .route(
-            "/v2/sandboxes/{sandboxID}/connect",
-            axum::routing::post(connect_sandbox_v2),
-        )
-        .route(
-            "/sandboxes/{sandboxID}/timeout",
-            axum::routing::post(timeout_sandbox),
-        )
-        .route(
-            "/sandboxes/{sandboxID}/refreshes",
-            axum::routing::post(refresh_sandbox),
-        )
-        // ── Template build (e2b SDK compatible) ─────────────────────────────
-        //
-        // Mirror the URLs the e2b Python/JS SDK actually calls so existing
-        // template builders work unmodified. Translation
-        // and snapshot caveats live in routes/e2b/template_build/mod.rs.
-        .route("/v3/templates", axum::routing::post(create_template_v3))
-        .route(
-            "/templates/aliases/{alias}",
-            axum::routing::get(check_alias),
-        )
-        .route(
-            "/templates/{templateID}/files/{filesHash}",
-            axum::routing::get(get_file_upload),
-        )
-        .route(
-            "/v2/templates/{templateID}/builds/{buildID}",
-            axum::routing::post(start_build),
-        )
-        .route(
-            "/templates/{templateID}/builds/{buildID}/status",
-            axum::routing::get(get_build_status),
-        )
+    api_routes()
         .method_not_allowed_fallback(unsupported_e2b_method)
         .fallback(unsupported_e2b_endpoint)
 }
@@ -338,11 +316,4 @@ async fn unsupported_e2b_method() -> Response {
 async fn unsupported_e2b_endpoint() -> Response {
     super::E2bApiError::not_implemented("This E2B API endpoint is not supported by SPACE ECW")
         .into_response()
-}
-
-fn file_upload_routes() -> Router<AppState> {
-    Router::new().route(
-        "/v1/internal/e2b-files/{templateID}/{filesHash}",
-        axum::routing::put(put_uploaded_file),
-    )
 }

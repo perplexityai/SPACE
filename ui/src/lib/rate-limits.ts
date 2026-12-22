@@ -13,6 +13,8 @@ export interface StoredLimits {
   updated_by: string | null;
   updated_at: string | null;
   default_rps: number;
+  // Absent on servers predating the route catalog.
+  routes?: string[];
 }
 
 export function validRate(value: string): boolean {
@@ -88,35 +90,7 @@ export function limitChanges(saved: Limits, draft: Limits) {
     !saved.has(key) || !validRate(draft.get(key) ?? '') || Number(saved.get(key)) !== Number(draft.get(key)));
 }
 
-// E2B is not part of the native OpenAPI document. Keep these method/template
-// pairs in sync with control/plane/src/routes/e2b/router.rs. The limiter uses
-// the exact matched path, including the mount and parameter spelling.
-const e2bOperations = [
-  ['GET', '/sandboxes'],
-  ['POST', '/sandboxes'],
-  ['GET', '/v2/sandboxes'],
-  ['POST', '/v2/sandboxes'],
-  ['GET', '/sandboxes/metrics'],
-  ['GET', '/sandboxes/{sandboxID}'],
-  ['DELETE', '/sandboxes/{sandboxID}'],
-  ['POST', '/sandboxes/{sandboxID}/pause'],
-  ['POST', '/sandboxes/{sandboxID}/fork'],
-  ['POST', '/sandboxes/{sandboxID}/resume'],
-  ['POST', '/sandboxes/{sandboxID}/connect'],
-  ['POST', '/v2/sandboxes/{sandboxID}/connect'],
-  ['POST', '/sandboxes/{sandboxID}/timeout'],
-  ['POST', '/sandboxes/{sandboxID}/refreshes'],
-  ['POST', '/v3/templates'],
-  ['GET', '/templates/aliases/{alias}'],
-  ['GET', '/templates/{templateID}/files/{filesHash}'],
-  ['POST', '/v2/templates/{templateID}/builds/{buildID}'],
-  ['GET', '/templates/{templateID}/builds/{buildID}/status'],
-  ['PUT', '/v1/internal/e2b-files/{templateID}/{filesHash}'],
-] as const;
-
-export const e2bRoutes = ['', '/e2b/api'].flatMap(prefix =>
-  e2bOperations.map(([method, path]) => `${method} ${prefix}${path}`));
-
+// Legacy discovery for servers without a catalog.
 // Both native mounts have independent buckets. Session attach/proxy requests
 // go to the data plane, outside the API rate limiter.
 export function publicRoutes(spec: { paths: Record<string, object> }): string[] {

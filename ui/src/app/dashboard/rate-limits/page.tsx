@@ -11,7 +11,7 @@ import { useRecordPage } from '@/components/responsive-records';
 import { ApiError, adminApi } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import {
-  type Limits, type StoredLimits, MIN_RPS, e2bRoutes, limitChanges, limitsDocument, limitsUpdate,
+  type Limits, type StoredLimits, MIN_RPS, limitChanges, limitsDocument, limitsUpdate,
   loadLimits, publicRoutes, repairError, requestGenerations, validRate,
 } from '@/lib/rate-limits';
 import styles from './rates.module.css';
@@ -100,6 +100,7 @@ export default function RateLimitsPage() {
   function accept(body: StoredLimits) {
     const next = loadLimits(body);
     setLoaded(next);
+    if (body.routes) setCatalog(body.routes);
     if (next.saved) setDraft(next.saved);
     else setReplacement(body.limits ?? '');
     setError(null);
@@ -108,17 +109,23 @@ export default function RateLimitsPage() {
   function load() {
     const current = generations.current.start();
     setLoading(true);
-    setCatalog(null);
-    fetch('/api/openapi.json', { cache: 'no-store', signal: AbortSignal.timeout(15000) })
-      .then(response => {
-        if (!response.ok) throw new Error();
-        return response.json();
-      })
-      .then(publicRoutes)
-      .then(routes => { if (current()) setCatalog(routes); })
-      .catch(() => { if (current()) setCatalog([]); });
     adminApi.get<StoredLimits>(endpoint)
-      .then(body => { if (current()) accept(body); })
+      .then(body => {
+        if (!current()) return;
+        accept(body);
+        if (body.routes) return;
+        // An older API may serve this GET during a rolling upgrade. A newer
+        // PUT response takes precedence over any fallback still in flight.
+        setCatalog(null);
+        fetch('/api/openapi.json', { cache: 'no-store', signal: AbortSignal.timeout(15000) })
+          .then(response => {
+            if (!response.ok) throw new Error();
+            return response.json();
+          })
+          .then(publicRoutes)
+          .catch(() => [])
+          .then(routes => { if (current()) setCatalog(previous => previous ?? routes); });
+      })
       .catch((err: unknown) => {
         if (!current()) return;
         const reason = err instanceof Error ? err.message : 'Failed to load rate limits';
@@ -171,7 +178,7 @@ export default function RateLimitsPage() {
   const fallback = String(stored?.default_rps ?? 1000);
   const defaultRate = draft.get('default') ?? fallback;
   const search = query.trim().toLowerCase();
-  const allRoutes = Array.from(new Set([...saved.keys(), ...(catalog ?? []), ...e2bRoutes, ...draft.keys()]))
+  const allRoutes = Array.from(new Set([...saved.keys(), ...(catalog ?? []), ...draft.keys()]))
     .filter(key => key !== 'default');
   const routeCounts = {
     'All routes': allRoutes.length,
@@ -352,7 +359,7 @@ export default function RateLimitsPage() {
 
             {catalog?.length === 0 && (
               <Alert type="warning" showIcon
-                title="Native route list unavailable. E2B routes and saved limits are still editable." />
+                title="Route list unavailable. Saved limits are still editable. Add other routes by method and path." />
             )}
 
             <div>
