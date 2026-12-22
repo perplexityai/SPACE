@@ -1388,7 +1388,7 @@ fn check_rollback_destination_snapshot_dir(root: &Path, id: &str) -> Result<(), 
         fcntl::AtFlags,
         sys::stat::{SFlag, fstatat},
     };
-    let Some(dest_fd) = open_pinned_sidecar_dir(root, &[id, "snapshot"], Some(false))? else {
+    let Some(dest_fd) = open_pinned_sidecar_dir(root, &[id, "snapshot"], Some(true))? else {
         return Ok(());
     };
     for name in ["vmstate", "memory", "runtime.json", "snapshot.json"] {
