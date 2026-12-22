@@ -562,21 +562,42 @@ fn find_matching_cached_partition_dir(
 const STREAM_PARENT_SEARCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 
 async fn read_stream_parent_uuid(sandbox_id: &str, stream_path: &Path) -> Option<uuid::Uuid> {
-    // The budget counts from here, queueing included, and a lookup dropped
-    // before it finishes, as a cancelled restore drops it, stops the search
-    // at its next read.
-    let deadline = std::time::Instant::now() + STREAM_PARENT_SEARCH_BUDGET;
+    read_stream_parent_uuid_within(sandbox_id, stream_path, STREAM_PARENT_SEARCH_BUDGET).await
+}
+
+pub(super) async fn read_stream_parent_uuid_within(
+    sandbox_id: &str,
+    stream_path: &Path,
+    budget: std::time::Duration,
+) -> Option<uuid::Uuid> {
+    // The budget counts from here, queueing included, and bounds the await
+    // itself. On timeout or drop, `stop` is cancelled so a queued worker skips
+    // opening the file and a running worker stops before its next read.
+    // Staging cleanup remains safe if a worker detaches after timeout: the
+    // worker only opens read-only and never writes or creates entries, so
+    // unlinking the file and removing its directory succeed on Linux.
+    let deadline = std::time::Instant::now() + budget;
     let stop = tokio_util::sync::CancellationToken::new();
     let _stop_on_drop = stop.clone().drop_guard();
+    let worker_stop = stop.clone();
     let path = stream_path.to_path_buf();
-    let parent = tokio::task::spawn_blocking(move || {
+    let handle = tokio::task::spawn_blocking(move || {
         stream_parent_within(&path, &|| {
-            stop.is_cancelled() || std::time::Instant::now() >= deadline
+            worker_stop.is_cancelled() || std::time::Instant::now() >= deadline
         })
-    })
-    .await
-    .map_err(std::io::Error::other)
-    .and_then(std::convert::identity);
+    });
+    let parent = match tokio::time::timeout(budget, handle).await {
+        Ok(joined) => joined
+            .map_err(std::io::Error::other)
+            .and_then(std::convert::identity),
+        Err(_) => {
+            stop.cancel();
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out inspecting btrfs-send stream parent UUID",
+            ))
+        }
+    };
     match parent {
         Ok(parent) => parent,
         Err(error) => {
@@ -594,12 +615,17 @@ async fn read_stream_parent_uuid(sandbox_id: &str, stream_path: &Path) -> Option
 
 /// The parent the staged stream at `path` names, for a blocking thread: the
 /// file is opened without following a link or blocking and must be regular;
-/// `stopped` ends the search for a complete stream behind an unreadable first
-/// command.
+/// `stopped` is checked before opening and before every read.
 pub(super) fn stream_parent_within(
     path: &Path,
     stopped: &dyn Fn() -> bool,
 ) -> std::io::Result<Option<uuid::Uuid>> {
+    if stopped() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "parent lookup stopped",
+        ));
+    }
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .read(true)

@@ -2128,19 +2128,49 @@ fn btrfs_send_crc(header: &[u8], payload: &[u8]) -> u32 {
     })
 }
 
-/// A stopped lookup, such as a cancelled restore's, searches no further for
-/// the complete stream behind an unreadable first command.
+/// A stopped lookup, such as a cancelled restore's, does no open or read on
+/// either an intact first command or a restarted stream.
 #[test]
 fn a_stopped_parent_lookup_searches_no_further() {
     let parent = uuid::Uuid::from_bytes([7; 16]);
-    let bytes = std::fs::read(write_btrfs_send_stream(Some(parent)).path()).unwrap();
+    let intact = write_btrfs_send_stream(Some(parent));
+    assert_eq!(
+        btrfs_staging::stream_parent_within(intact.path(), &|| false).unwrap(),
+        Some(parent)
+    );
+    let intact_err = btrfs_staging::stream_parent_within(intact.path(), &|| true).unwrap_err();
+    assert_eq!(intact_err.kind(), std::io::ErrorKind::Interrupted);
+
+    let bytes = std::fs::read(intact.path()).unwrap();
     let restarted = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(restarted.path(), [&bytes[..20], &bytes[..]].concat()).unwrap();
     assert_eq!(
         btrfs_staging::stream_parent_within(restarted.path(), &|| false).unwrap(),
         Some(parent)
     );
-    btrfs_staging::stream_parent_within(restarted.path(), &|| true).unwrap_err();
+    let restarted_err =
+        btrfs_staging::stream_parent_within(restarted.path(), &|| true).unwrap_err();
+    assert_eq!(restarted_err.kind(), std::io::ErrorKind::Interrupted);
+
+    // Stopped before opening: even a missing path yields Interrupted rather
+    // than NotFound.
+    let missing = restarted.path().with_extension("missing");
+    let missing_err = btrfs_staging::stream_parent_within(&missing, &|| true).unwrap_err();
+    assert_eq!(missing_err.kind(), std::io::ErrorKind::Interrupted);
+}
+
+#[tokio::test]
+async fn read_stream_parent_uuid_within_bounds_await_on_budget_expiry() {
+    let parent = uuid::Uuid::from_bytes([7; 16]);
+    let intact = write_btrfs_send_stream(Some(parent));
+    // A zero budget expires immediately before the blocking worker completes.
+    let result = btrfs_staging::read_stream_parent_uuid_within(
+        "sbx-timeout",
+        intact.path(),
+        std::time::Duration::ZERO,
+    )
+    .await;
+    assert_eq!(result, None);
 }
 
 fn build_dir_for(partition: pplx_space_template_model::TemplateCachePartition) -> String {
