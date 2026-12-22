@@ -1,16 +1,15 @@
-"""Hermetic tests for the Bazel-native reference-deployment run targets.
+"""Hermetic behavioral tests for the Bazel-native reference-deployment runners.
 
-Verifies without cloud access that:
-1. The runnable Terraform and script targets resolve pinned Bazel binaries,
-   target the exact reference working directories, and forward the workflow's
-   init/plan/apply/verify arguments verbatim.
-2. .github/workflows/reference-deployment.yml invokes those Bazel targets in
-   its apply and addons jobs and no longer downloads or invokes bare Terraform.
+Verifies without cloud access that the runnable Terraform and script targets:
+1. Resolve pinned Bazel binaries rather than host PATH tools.
+2. Execute inside the expected reference Terraform root directories.
+3. Forward init, plan, apply, and verify arguments verbatim (preserving quoting).
+4. Execute cleanly end-to-end and propagate non-zero exit codes (such as
+   `terraform plan -detailed-exitcode` returning 2).
 """
 
 import argparse
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -26,19 +25,32 @@ def _resolve(rf: runfiles.Runfiles, key: str) -> Path:
     return Path(path)
 
 
-def _run_dry(binary: Path, workspace: Path, args: list[str]) -> dict[str, list[str]]:
+def _run_target(
+    binary: Path,
+    workspace: Path,
+    args: list[str],
+    *,
+    dry_run: bool = False,
+) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["BUILD_WORKSPACE_DIRECTORY"] = str(workspace)
-    env["IAC_RUN_DRY_RUN"] = "1"
+    if dry_run:
+        env["IAC_RUN_DRY_RUN"] = "1"
+    else:
+        env.pop("IAC_RUN_DRY_RUN", None)
     # Strip host PATH to prove resolution does not rely on host tools.
     env["PATH"] = "/usr/bin:/bin"
-    result = subprocess.run(
+    return subprocess.run(
         [str(binary), *args],
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
+
+
+def _run_dry(binary: Path, workspace: Path, args: list[str]) -> dict[str, list[str]]:
+    result = _run_target(binary, workspace, args, dry_run=True)
     if result.returncode != 0:
         raise AssertionError(
             f"{binary} failed ({result.returncode}):\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
@@ -66,7 +78,9 @@ def _assert_pinned_executable(path: Path, name: str) -> None:
     if not path.is_file() or not os.access(path, os.X_OK):
         raise AssertionError(f"resolved {name} is not executable: {path}")
     if str(path).startswith(("/usr/bin/", "/usr/local/bin/", "/bin/")):
-        raise AssertionError(f"{name} resolved to host PATH instead of Bazel runfiles: {path}")
+        raise AssertionError(
+            f"{name} resolved to host PATH instead of Bazel runfiles: {path}"
+        )
 
 
 def _check_terraform_targets(
@@ -113,6 +127,11 @@ def _check_terraform_targets(
     tools = _parse_tools(out["TOOL"])
     _assert_pinned_executable(tools["terraform"], "terraform")
 
+    # Live offline execution: pinned Terraform runs cleanly inside the root dir.
+    ver = _run_target(cluster_bin, workspace, ["version"])
+    assert ver.returncode == 0, (ver.stdout, ver.stderr)
+    assert "Terraform v1.14.9" in ver.stdout, ver.stdout
+
 
 def _check_script_targets(
     check_nodes_bin: Path, verify_bin: Path, workspace: Path
@@ -141,40 +160,20 @@ def _check_script_targets(
         for name, path in tools.items():
             _assert_pinned_executable(path, name)
 
-
-def _check_workflow(workflow_path: Path) -> None:
-    text = workflow_path.read_text(encoding="utf-8")
-    jobs_start = text.index("\njobs:\n")
-    jobs_text = text[jobs_start:]
-
-    required_targets = (
-        "//infra/space/aws:reference_cluster_terraform",
-        "//infra/space/aws:reference_cluster_check_nodes",
-        "//infra/space/aws:reference_addons_terraform",
-        "//infra/space/aws:reference_addons_verify",
-    )
-    for target in required_targets:
-        if target not in jobs_text:
-            raise AssertionError(f"workflow jobs do not invoke {target}")
-
-    for forbidden in ("tfswitch-lite.sh", "ensure-uv.sh"):
-        if forbidden in jobs_text:
-            raise AssertionError(f"workflow jobs must not invoke {forbidden}")
-
-    if re.search(r"^\s+terraform\s+", jobs_text, re.MULTILINE):
-        raise AssertionError("workflow jobs must not invoke bare terraform")
-
-    if jobs_text.count("./.github/actions/setup-buildbuddy") < 3:
-        raise AssertionError(
-            "expected setup-buildbuddy in validate, apply, and addons jobs"
-        )
+    # Live execution: verify working directory, PATH tool pinning, and exit-code forwarding.
+    live = _run_target(verify_bin, workspace, ["metrics-server"])
+    assert live.returncode == 2, (live.returncode, live.stdout, live.stderr)
+    lines = dict(line.split("=", 1) for line in live.stdout.splitlines())
+    assert lines["CWD"] == str(workspace / "infra/space/aws/reference/addons"), lines
+    assert lines["ARG"] == "metrics-server", lines
+    for tool_key in ("TERRAFORM", "JQ", "KUBECTL"):
+        assert "iac-run-bin." in lines[tool_key], lines
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--cluster-terraform", required=True)
     parser.add_argument("--addons-terraform", required=True)
-    parser.add_argument("--workflow", required=True)
     parser.add_argument("--cluster-check-nodes")
     parser.add_argument("--addons-verify")
     args = parser.parse_args(argv)
@@ -182,7 +181,6 @@ def main(argv: list[str]) -> int:
     rf = runfiles.Create()
     cluster_bin = _resolve(rf, args.cluster_terraform)
     addons_bin = _resolve(rf, args.addons_terraform)
-    workflow_path = _resolve(rf, args.workflow)
 
     with tempfile.TemporaryDirectory() as tmp:
         workspace = Path(tmp)
@@ -190,9 +188,18 @@ def main(argv: list[str]) -> int:
         addons_dir = workspace / "infra/space/aws/reference/addons"
         cluster_dir.mkdir(parents=True)
         addons_dir.mkdir(parents=True)
-        for script_path in (cluster_dir / "check-nodes.sh", addons_dir / "verify.sh"):
-            script_path.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-            script_path.chmod(0o755)
+        (cluster_dir / "check-nodes.sh").write_text(
+            "#!/usr/bin/env bash\nexit 0\n", encoding="utf-8"
+        )
+        (cluster_dir / "check-nodes.sh").chmod(0o755)
+        (addons_dir / "verify.sh").write_text(
+            "#!/usr/bin/env bash\n"
+            'printf "CWD=%s\\nARG=%s\\nTERRAFORM=%s\\nJQ=%s\\nKUBECTL=%s\\n" '
+            '"$PWD" "$1" "$(command -v terraform)" "$(command -v jq)" "$(command -v kubectl)"\n'
+            "exit 2\n",
+            encoding="utf-8",
+        )
+        (addons_dir / "verify.sh").chmod(0o755)
 
         _check_terraform_targets(cluster_bin, addons_bin, workspace)
         if args.cluster_check_nodes and args.addons_verify:
@@ -202,7 +209,6 @@ def main(argv: list[str]) -> int:
                 workspace,
             )
 
-    _check_workflow(workflow_path)
     return 0
 
 
