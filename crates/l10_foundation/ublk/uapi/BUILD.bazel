@@ -1,4 +1,4 @@
-load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_library", "space_rust_test")
 
 space_rust_library(
     name = "lib",
@@ -13,6 +13,8 @@ space_rust_library(
 space_rust_test(
     name = "unit_test",
     srcs = [
+        "src/generator.rs",
+        "src/generator_tests.rs",
         "src/lib.rs",
         "src/tests.rs",
     ],
@@ -20,6 +22,19 @@ space_rust_test(
     crate_features = ["default"],
     crate_name = "pplx_space_ublk_uapi",
     crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+space_rust_binary(
+    name = "example_gen_expected",
+    srcs = [
+        "examples/gen_expected.rs",
+        "src/generator.rs",
+    ],
+    crate_features = ["default"],
+    crate_name = "gen_expected",
+    crate_root = "examples/gen_expected.rs",
     edition = "2024",
     visibility = ["//visibility:public"],
 )
