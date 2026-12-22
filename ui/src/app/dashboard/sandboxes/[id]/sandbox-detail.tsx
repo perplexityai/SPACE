@@ -657,7 +657,7 @@ function SnapshotsCard({
     },
     { title: 'State', dataIndex: 'state', width: 100, render: (v: string) => <StatusPill tone={snapshotStateTone(v)}>{v}</StatusPill> },
     { title: 'Timestamp', dataIndex: 'timestamp', width: 200, render: (v: string | null) => <span className="space-tabular">{v ?? '-'}</span> },
-    { title: 'Size', dataIndex: 'size_bytes', width: 100, render: (v: number) => <span className="space-tabular">{formatBytes(v)}</span> },
+    { title: 'Size', dataIndex: 'size_bytes', width: 100, render: (v: number | null) => <span className="space-tabular">{formatBytes(v)}</span> },
     {
       title: 'Storage', width: 220,
       render: (_, record) => snapshotStorageLabel(storageById.get(snapshotKey(record.id))) ?? '',

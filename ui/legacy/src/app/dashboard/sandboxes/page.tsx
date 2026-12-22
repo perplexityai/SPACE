@@ -656,7 +656,7 @@ function SnapshotsPanel({ sandboxId, ownOrg }: { sandboxId: string; ownOrg: bool
         return v;
       },
     },
-    { title: 'Size', dataIndex: 'size_bytes', width: 100, render: (v: number) => v ? formatSnapshotBytes(v) : '0' },
+    { title: 'Size', dataIndex: 'size_bytes', width: 100, render: (v: number | null) => v == null ? '—' : v ? formatSnapshotBytes(v) : '0' },
   ];
 
   if (snapshotsOff) {
