@@ -591,12 +591,6 @@ pub struct ForkTargetConfig {
     pub disk_mib: Option<u32>,
     pub auto_lifecycle: AutoLifecyclePolicy,
     pub network_policy: Option<NetworkPolicyV1>,
-    /// True when the fork request supplied a replacement network policy rather
-    /// than inheriting the source's saved effective policy. Restore then
-    /// composes the full `egress_profiles` selection onto `network_policy`
-    /// instead of only `added_egress_profiles`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub replace_network_policy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

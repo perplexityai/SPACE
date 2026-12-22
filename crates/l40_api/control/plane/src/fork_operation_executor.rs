@@ -486,10 +486,12 @@ impl ForkSandboxOperationExecutor {
             Some(additions) => source_egress_profiles.extend_with(additions),
             None => (source_egress_profiles, Default::default()),
         };
-        let (network_policy, replace_network_policy) = match payload.requested_network_policy() {
-            Some(policy) => (Some(policy.clone()), true),
-            None => (source.network_policy, false),
-        };
+        let (network_policy, added_egress_profiles) = resolve_target_network_policy_and_profiles(
+            payload.requested_network_policy(),
+            source.network_policy,
+            &egress_profiles,
+            added_egress_profiles,
+        );
         let target_config = ForkTargetConfig {
             volume_encryption: source.volume_encryption,
             egress_profiles,
@@ -506,7 +508,6 @@ impl ForkSandboxOperationExecutor {
             disk_mib: source.disk_mib.and_then(|value| u32::try_from(value).ok()),
             auto_lifecycle: source.auto_lifecycle,
             network_policy,
-            replace_network_policy,
         };
         // Refuse a window the source can't take before anything is copied.
         target_auto_lifecycle(
@@ -1036,8 +1037,7 @@ impl ForkSandboxOperationExecutor {
                         RestoreForkDiskAsNewContext {
                             activating_client: payload.activating_client(),
                             volume_encryption: config.volume_encryption,
-                            added_egress_profiles: (!config.replace_network_policy)
-                                .then_some(&config.added_egress_profiles),
+                            added_egress_profiles: &config.added_egress_profiles,
                             sandbox_id: target_id,
                             federated,
                             operation_id: operation.id,
@@ -1861,6 +1861,30 @@ impl ForkExecutionError {
 
     fn retry_error(error: impl std::fmt::Display) -> Self {
         Self::Retry(error.to_string())
+    }
+}
+
+/// Choose the target network policy and egress-profile set frozen into
+/// `ForkTargetConfig`.
+///
+/// Inherited forks reuse the source's already-composed effective policy and
+/// compose only fork-added profiles onto it. Replacement-policy forks start
+/// from the caller's policy, so every effective profile (inherited source
+/// profiles plus fork additions) must be composed onto it. Storing that full
+/// selection in `added_egress_profiles` keeps mixed-version handoffs exact if
+/// an older cluster-controller claims the frozen operation.
+fn resolve_target_network_policy_and_profiles(
+    requested_network_policy: Option<&pplx_space_net_common::NetworkPolicyV1>,
+    source_network_policy: Option<pplx_space_net_common::NetworkPolicyV1>,
+    egress_profiles: &crate::egress_profiles::EgressProfileSelection,
+    added_egress_profiles: crate::egress_profiles::EgressProfileSelection,
+) -> (
+    Option<pplx_space_net_common::NetworkPolicyV1>,
+    crate::egress_profiles::EgressProfileSelection,
+) {
+    match requested_network_policy {
+        Some(policy) => (Some(policy.clone()), egress_profiles.clone()),
+        None => (source_network_policy, added_egress_profiles),
     }
 }
 

@@ -3707,7 +3707,7 @@ async fn postgres_federated_restore_inserts_restore_ownership() -> TestResult {
             &req,
             SandboxApiMetricIdentity::native("fork"),
             RestoreForkDiskAsNewContext {
-                added_egress_profiles: Some(&Default::default()),
+                added_egress_profiles: &Default::default(),
                 volume_encryption: false,
                 sandbox_id: SandboxId::new(),
                 federated: FederatedSandboxCreateContext::new(
@@ -3804,7 +3804,7 @@ async fn postgres_federated_fork_restore_composes_only_added_profiles() -> TestR
             &req,
             SandboxApiMetricIdentity::native("fork"),
             RestoreForkDiskAsNewContext {
-                added_egress_profiles: Some(&added),
+                added_egress_profiles: &added,
                 volume_encryption: false,
                 sandbox_id: SandboxId::new(),
                 federated: FederatedSandboxCreateContext::new(
@@ -3898,7 +3898,7 @@ async fn postgres_federated_fork_restore_replacement_policy_composes_all_profile
             &req,
             SandboxApiMetricIdentity::native("fork"),
             RestoreForkDiskAsNewContext {
-                added_egress_profiles: None,
+                added_egress_profiles: &selection,
                 volume_encryption: false,
                 sandbox_id: SandboxId::new(),
                 federated: FederatedSandboxCreateContext::new(
