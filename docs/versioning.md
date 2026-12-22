@@ -146,7 +146,8 @@ regenerates the literals in `Cargo.toml`, `MODULE.bazel`, `Cargo.lock` and
 `fuzz/Cargo.lock`. `//bazel/version:sync_workspace_version_test` fails if any of
 them drift. Do not set `version` or `CARGO_PKG_VERSION` in `BUILD.bazel` files.
 Run the command when nothing else is writing those files in the checkout, and
-review the resulting diff. If it is interrupted, rerun it without `--set` to finish.
+review the resulting diff. If it is interrupted, rerun it with the same
+`--set X.Y.Z` to finish.
 Within the same recovery contract and architecture, never install a target
 catalog offering existing guests bytes different from an earlier target with
 the same workspace version. Different platform/architecture entries may share
