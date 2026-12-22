@@ -26,7 +26,7 @@ jobs:
     outputs:
       run_btrfs: ${{ fromJSON(steps.gate.outputs.groups_json).run_btrfs }}
       run_ext4: ${{ fromJSON(steps.gate.outputs.groups_json).run_ext4 }}
-      run_publish: ${{ fromJSON(steps.gate.outputs.groups_json).run_publish }}
+      run_host_tools: ${{ fromJSON(steps.gate.outputs.groups_json).run_host_tools }}
       run_fuzz: ${{ fromJSON(steps.gate.outputs.groups_json).run_fuzz }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,7 +40,7 @@ jobs:
           groups: |
             run_btrfs=//bazel:privileged_btrfs_rust_tests,//bazel:run_privileged_test,//ci/scripts:with-nocow-test-filesystem.sh,//scripts:lib/space-smoke-prereqs.sh
             run_ext4=//templates/firecracker/seed/tests:test_ext4_population,//bazel:run_privileged_test
-            run_publish=//ci/scripts:test_guest_kernel_publish
+            run_host_tools=//ci/scripts:test_guest_kernel_publish,//scripts/tests:test_check_migration_versions,//scripts/tests:test_check_postgres_migrations_squawk,//scripts/tests:test_seed_download_verification
             run_fuzz=//fuzz:slot_dhcp_fuzz_test
 
   privileged-btrfs-rust:
@@ -49,7 +49,7 @@ jobs:
     if: >-
       !cancelled() &&
       (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_btrfs != 'false' ||
-       needs.diff-gate.outputs.run_ext4 != 'false' || needs.diff-gate.outputs.run_publish != 'false' ||
+       needs.diff-gate.outputs.run_ext4 != 'false' || needs.diff-gate.outputs.run_host_tools != 'false' ||
        ((github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') &&
         needs.diff-gate.outputs.run_fuzz != 'false'))
     runs-on: ubuntu-24.04
@@ -133,21 +133,32 @@ jobs:
             --output_groups=-clippy_checks,-rustfmt_checks \
             --test_tag_filters=privileged-ext4 --run_under=//bazel:run_privileged_test \
             --test_output=errors //templates/firecracker/seed/tests:test_ext4_population
-      # The guest kernel publisher's test checks the AWS CLI and curl it signs
-      # uploads with, so it runs here on the host, with the runner's own
-      # tools, rather than on RBE (it is tagged external, local and
-      # no-remote).
-      - name: Test the guest kernel publisher
-        if: needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_publish != 'false'
+      # Tests that need the runner's own tools run here on the host rather
+      # than on RBE: the guest kernel publisher's test checks the AWS CLI and
+      # curl it signs uploads with (tagged external, local and no-remote), and
+      # the functional_test shell tests in //scripts/tests need the runner's
+      # git, gpg and squashfs-tools (see _FUNCTIONAL_SH_TESTS there).
+      - name: Run host functional tests
+        if: needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_host_tools != 'false'
         shell: bash
         run: |
           set -euo pipefail
+          if ! command -v mksquashfs >/dev/null || ! command -v unsquashfs >/dev/null \
+            || ! command -v gpg >/dev/null || ! command -v gpgv >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends squashfs-tools gnupg gpgv
+          fi
           mkdir -p bazel-profiles
           # Weakened Safeguards Are Justified: bazel-rust-static-ci.yml enforces Clippy and rustfmt.
-          bazel test --config=ci --profile=bazel-profiles/guest-kernel-publish.profile.gz \
+          # The external filter selects the publisher test and the
+          # functional_test targets, which are all tagged external.
+          bazel test --config=ci --profile=bazel-profiles/host-functional.profile.gz \
             --output_groups=-clippy_checks,-rustfmt_checks \
-            --test_tag_filters=external --test_output=all \
-            //ci/scripts:test_guest_kernel_publish
+            --test_tag_filters=external --test_output=errors \
+            //ci/scripts:test_guest_kernel_publish \
+            //scripts/tests:test_check_migration_versions \
+            //scripts/tests:test_check_postgres_migrations_squawk \
+            //scripts/tests:test_seed_download_verification
       - name: Run DHCP parser fuzz test
         id: dhcp-fuzz
         # The diff gate intentionally fails open on non-PR events. Do not

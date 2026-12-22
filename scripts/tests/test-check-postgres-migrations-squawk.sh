@@ -12,20 +12,17 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 script="${repo_root}/scripts/check-postgres-migrations-squawk.sh"
 base_helper="${repo_root}/scripts/lib/migration-base.sh"
 partial_index_checker="${repo_root}/scripts/check_postgres_partial_indexes.py"
-partial_index_checker_test="${repo_root}/scripts/tests/test_check_postgres_partial_indexes.py"
 fixture_dir="${repo_root}/scripts/tests/fixtures/postgres-partial-index"
-uv_bin="$(bash "${repo_root}/ci/scripts/ensure-uv.sh")"
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "${tmp_dir}"' EXIT
 
-# Run from the repository, uv would otherwise re-lock its project first. As in
-# ci/scripts/run-python-tests.sh, CI checks the lock is current (--locked) and
-# local runs use it as committed (--frozen).
-uv_lock_mode=--frozen
-if [ -n "${CI:-}" ]; then uv_lock_mode=--locked; fi
-# shellcheck source=../../ci/scripts/lib/uv-run.sh
-source "${repo_root}/ci/scripts/lib/uv-run.sh"
-space_uv_run "${uv_bin}" "${uv_lock_mode}" --with pglast==7.21 -- "${partial_index_checker_test}"
+# The guard's partial-index checker runs as a pinned Bazel py_binary through a
+# uv stand-in, so this test downloads neither uv nor pglast. The checker's own
+# cases are //scripts/tests:test_check_postgres_partial_indexes_test.
+export SPACE_TEST_PARTIAL_INDEX_CHECKER="${repo_root}/scripts/tests/partial_index_checker"
+uv_bin="${tmp_dir}/uv"
+cp "${repo_root}/scripts/tests/lib/uv-stand-in.sh" "${uv_bin}"
+chmod +x "${uv_bin}"
 
 write_migration_pair() {
   local repo="$1"

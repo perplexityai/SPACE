@@ -11,6 +11,10 @@ unset GIT_ASKPASS SSH_ASKPASS GIT_SSH GIT_SSH_COMMAND GIT_CONFIG_PARAMETERS
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 script="${repo_root}/scripts/check-postgres-migrations-isolated.sh"
 base_helper="${repo_root}/scripts/lib/migration-base.sh"
+# The guard's partial-index checker runs as a pinned Bazel py_binary through a
+# uv stand-in, so this test downloads neither uv nor pglast.
+uv_stand_in="${repo_root}/scripts/tests/lib/uv-stand-in.sh"
+export SPACE_TEST_PARTIAL_INDEX_CHECKER="${repo_root}/scripts/tests/partial_index_checker"
 bootstrap_roles_path="crates/l30_storage/db/migrate/src/bootstrap_roles.rs"
 postgres_bootstrap_test_path="crates/l30_storage/db/migrate/src/bootstrap_roles/tests/postgres_bootstrap_tests.rs"
 postgres_bootstrap_test_with_credential_table="fn new_credential_table_is_fenced() {}"
@@ -241,7 +245,13 @@ cp "${script}" "${work_repo}/scripts/check-postgres-migrations-isolated.sh"
 cp "${base_helper}" "${work_repo}/scripts/lib/migration-base.sh"
 cp "${repo_root}/scripts/check_postgres_partial_indexes.py" "${work_repo}/scripts/"
 mkdir -p "${work_repo}/ci/scripts"
-cp "${repo_root}/ci/scripts/ensure-uv.sh" "${work_repo}/ci/scripts/"
+cp "${uv_stand_in}" "${tmp_dir}/uv"
+chmod +x "${tmp_dir}/uv"
+cat >"${work_repo}/ci/scripts/ensure-uv.sh" <<SH
+#!/usr/bin/env bash
+printf '%s\n' '${tmp_dir}/uv'
+SH
+chmod +x "${work_repo}/ci/scripts/ensure-uv.sh"
 mkdir -p "${work_repo}/ci/scripts/lib"
 cp "${repo_root}/ci/scripts/lib/uv-run.sh" "${work_repo}/ci/scripts/lib/"
 
