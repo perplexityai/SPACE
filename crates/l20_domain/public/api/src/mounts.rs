@@ -1,9 +1,9 @@
-//! Admission of the volume mounts of one sandbox.
+//! Admission of the mounts of one sandbox.
 //!
 //! [`admit_volume_mounts`] takes the whole mount list a sandbox would have and
 //! returns it in canonical form, or the first reason to refuse it. It is pure:
 //! it looks up no volume and reads no policy of its own. The caller passes the
-//! protected paths.
+//! protected paths and the source types it serves.
 
 use std::fmt;
 use std::str::FromStr;
@@ -14,11 +14,18 @@ use pplx_space_guest_process::{
 };
 
 use crate::PublicVolumeId;
+use crate::limits::{
+    MAX_MOUNT_BUCKET_BYTES, MAX_MOUNT_CREDENTIAL_REFERENCE_ID_BYTES, MAX_MOUNT_HOST_PATH_BYTES,
+    MAX_MOUNT_PREFIX_BYTES,
+};
 
 /// The `reason` detail of a refused mount. [`MountRejectReason::as_str`] gives
 /// the wire string a client matches on.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MountRejectReason {
+    /// `mount_source_unsupported`: a source of a type the deployment does not
+    /// serve.
+    SourceUnsupported,
     /// `volume_path_invalid`: a mount path that is not a clean absolute path.
     PathInvalid,
     /// `volume_path_overlap`: a mount path that equals, contains or sits under
@@ -32,7 +39,8 @@ pub enum MountRejectReason {
 }
 
 impl MountRejectReason {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
+        Self::SourceUnsupported,
         Self::PathInvalid,
         Self::PathOverlap,
         Self::PathReserved,
@@ -41,6 +49,7 @@ impl MountRejectReason {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::SourceUnsupported => "mount_source_unsupported",
             Self::PathInvalid => "volume_path_invalid",
             Self::PathOverlap => "volume_path_overlap",
             Self::PathReserved => "volume_path_reserved",
@@ -71,34 +80,164 @@ impl FromStr for MountRejectReason {
     }
 }
 
-/// How a sandbox may use a mounted volume. Admission accepts only
-/// [`MountAccess::Write`] for now.
+/// How a sandbox may use a mount. In JSON it is `"read"` or `"write"`.
+/// Admission accepts only [`MountAccess::Write`] for now.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum MountAccess {
     Read,
     Write,
 }
 
-/// One entry of a sandbox's mount list, as the caller gave it. Its `Debug`
-/// shows `path` and `subpath` as `<redacted>`, because they are caller text.
-#[derive(Clone, Copy)]
-pub struct RequestedMount<'a> {
-    pub volume_id: PublicVolumeId,
-    pub path: &'a str,
-    /// A directory inside the volume; `None` mounts the volume root.
-    pub subpath: Option<&'a str>,
-    pub access: MountAccess,
+/// Where the data of a mount comes from. In JSON it is an object tagged by
+/// `"type"`.
+///
+/// Its `Debug` shows `host_path`, `bucket`, `prefix` and
+/// `credential_reference_id` as `<redacted>`, because they are caller text.
+#[derive(Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)
+)]
+pub enum MountSource {
+    /// A volume of the caller's organization.
+    Volume { volume_id: PublicVolumeId },
+    /// A directory of the host that runs the sandbox.
+    Local { host_path: String },
+    /// The objects of a bucket whose keys start with `prefix`; an empty
+    /// `prefix` is the whole bucket.
+    ObjectStore {
+        bucket: String,
+        prefix: String,
+        credential_reference_id: String,
+    },
 }
 
-impl fmt::Debug for RequestedMount<'_> {
+impl MountSource {
+    pub const fn source_type(&self) -> MountSourceType {
+        match self {
+            Self::Volume { .. } => MountSourceType::Volume,
+            Self::Local { .. } => MountSourceType::Local,
+            Self::ObjectStore { .. } => MountSourceType::ObjectStore,
+        }
+    }
+}
+
+impl fmt::Debug for MountSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = format_args!("<redacted>");
+        match self {
+            Self::Volume { volume_id } => formatter
+                .debug_struct("Volume")
+                .field("volume_id", volume_id)
+                .finish(),
+            Self::Local { .. } => formatter
+                .debug_struct("Local")
+                .field("host_path", &redacted)
+                .finish(),
+            Self::ObjectStore { .. } => formatter
+                .debug_struct("ObjectStore")
+                .field("bucket", &redacted)
+                .field("prefix", &redacted)
+                .field("credential_reference_id", &redacted)
+                .finish(),
+        }
+    }
+}
+
+/// The type of a [`MountSource`], without its fields.
+/// [`MountSourceType::as_str`] gives the value of `"type"` in JSON.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum MountSourceType {
+    Volume,
+    Local,
+    ObjectStore,
+}
+
+impl MountSourceType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Volume => "volume",
+            Self::Local => "local",
+            Self::ObjectStore => "object_store",
+        }
+    }
+}
+
+/// A text field of a [`MountSource`] that has a length cap.
+/// [`MountSourceField::as_str`] gives its name in JSON.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum MountSourceField {
+    HostPath,
+    Bucket,
+    Prefix,
+    CredentialReferenceId,
+}
+
+impl MountSourceField {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HostPath => "host_path",
+            Self::Bucket => "bucket",
+            Self::Prefix => "prefix",
+            Self::CredentialReferenceId => "credential_reference_id",
+        }
+    }
+
+    const fn max_bytes(self) -> usize {
+        match self {
+            Self::HostPath => MAX_MOUNT_HOST_PATH_BYTES,
+            Self::Bucket => MAX_MOUNT_BUCKET_BYTES,
+            Self::Prefix => MAX_MOUNT_PREFIX_BYTES,
+            Self::CredentialReferenceId => MAX_MOUNT_CREDENTIAL_REFERENCE_ID_BYTES,
+        }
+    }
+
+    const fn may_be_empty(self) -> bool {
+        matches!(self, Self::Prefix)
+    }
+}
+
+impl fmt::Display for MountSourceField {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// One entry of a sandbox's mount list, as the caller gave it.
+///
+/// Reading an entry from JSON checks its shape only. The length caps of the
+/// source fields are checked by [`admit_volume_mounts`], not by the read, so
+/// an entry that was read may still be over a cap.
+///
+/// Its `Debug` shows `path` and `subpath` as `<redacted>`, because they are
+/// caller text, and the source as [`MountSource`] shows itself.
+#[derive(Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct RequestedMount {
+    pub path: String,
+    pub access: MountAccess,
+    /// A directory inside the source; `None` mounts the root of the source.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub subpath: Option<String>,
+    pub source: MountSource,
+}
+
+impl fmt::Debug for RequestedMount {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let redacted = format_args!("<redacted>");
         formatter
             .debug_struct("RequestedMount")
-            .field("volume_id", &self.volume_id)
             .field("path", &redacted)
-            .field("subpath", &self.subpath.map(|_| redacted))
             .field("access", &self.access)
+            .field("subpath", &self.subpath.as_ref().map(|_| redacted))
+            .field("source", &self.source)
             .finish()
     }
 }
@@ -112,15 +251,16 @@ impl fmt::Debug for RequestedMount<'_> {
 /// does.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdmittedMount {
-    volume_id: PublicVolumeId,
+    source: MountSource,
     path: GuestPath,
     subpath: Option<RelativeGuestPath>,
     access: MountAccess,
 }
 
 impl AdmittedMount {
-    pub fn volume_id(&self) -> PublicVolumeId {
-        self.volume_id
+    /// The source, as the caller gave it.
+    pub fn source(&self) -> &MountSource {
+        &self.source
     }
 
     /// The mount path, in canonical form.
@@ -128,8 +268,8 @@ impl AdmittedMount {
         &self.path
     }
 
-    /// The directory inside the volume, in canonical form; `None` mounts the
-    /// volume root.
+    /// The directory inside the source, in canonical form; `None` mounts the
+    /// root of the source.
     pub fn subpath(&self) -> Option<&RelativeGuestPath> {
         self.subpath.as_ref()
     }
@@ -167,19 +307,40 @@ impl AdmittedMounts {
     }
 }
 
-/// What a deployment forbids as a mount path. Data only: this crate has no
-/// default list.
+/// What a deployment forbids as a mount path and which source types it serves.
+/// Data only: this crate has no default for either list.
 #[derive(Clone, Copy, Debug)]
 pub struct MountAdmissionPolicy<'a> {
     /// Absolute guest paths. A mount path may not equal one, sit under one, or
     /// contain one.
     pub protected_paths: &'a [&'a str],
+    /// The source types the deployment serves. An entry of any other type is
+    /// refused, so an empty list refuses every entry.
+    pub served_source_types: &'a [MountSourceType],
 }
 
 /// Why a mount list was refused. It names entries by zero-based index and never
-/// carries the path or subpath text.
+/// carries text of the caller: no path, subpath or source field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum MountAdmissionError {
+    #[error("mounts[{index}].source.{field} must not be empty")]
+    SourceFieldEmpty {
+        index: usize,
+        field: MountSourceField,
+    },
+    #[error("mounts[{index}].source.{field} exceeds {max_bytes} bytes")]
+    SourceFieldTooLong {
+        index: usize,
+        field: MountSourceField,
+        max_bytes: usize,
+    },
+    #[error("mounts[{index}].source.{field} must not contain NUL")]
+    SourceFieldContainsNul {
+        index: usize,
+        field: MountSourceField,
+    },
+    #[error("mounts[{index}].source.type is not supported")]
+    SourceUnsupported { index: usize },
     #[error("mounts[{index}].access must be write")]
     AccessUnsupported { index: usize },
     #[error("mounts[{index}].subpath is not a valid relative path")]
@@ -200,11 +361,16 @@ impl MountAdmissionError {
     /// The `reason` detail for the caller, where the rejection has one.
     pub const fn reason(&self) -> Option<MountRejectReason> {
         match self {
+            Self::SourceUnsupported { .. } => Some(MountRejectReason::SourceUnsupported),
             Self::PathInvalid { .. } => Some(MountRejectReason::PathInvalid),
             Self::PathReserved { .. } => Some(MountRejectReason::PathReserved),
             Self::PathOverlap { .. } => Some(MountRejectReason::PathOverlap),
             Self::SubpathInvalid { .. } => Some(MountRejectReason::SubpathInvalid),
-            Self::AccessUnsupported { .. } | Self::InvalidPolicy { .. } => None,
+            Self::SourceFieldEmpty { .. }
+            | Self::SourceFieldTooLong { .. }
+            | Self::SourceFieldContainsNul { .. }
+            | Self::AccessUnsupported { .. }
+            | Self::InvalidPolicy { .. } => None,
         }
     }
 
@@ -212,6 +378,12 @@ impl MountAdmissionError {
     /// the request is not at fault.
     pub fn field(&self) -> Option<String> {
         match *self {
+            Self::SourceFieldEmpty { index, field }
+            | Self::SourceFieldTooLong { index, field, .. }
+            | Self::SourceFieldContainsNul { index, field } => {
+                Some(format!("mounts[{index}].source.{field}"))
+            }
+            Self::SourceUnsupported { index } => Some(format!("mounts[{index}].source.type")),
             Self::AccessUnsupported { index } => Some(format!("mounts[{index}].access")),
             Self::SubpathInvalid { index } => Some(format!("mounts[{index}].subpath")),
             Self::PathInvalid { index }
@@ -224,22 +396,36 @@ impl MountAdmissionError {
 
 /// Checks the mount list of one sandbox and returns it in the same order.
 ///
-/// Access and subpath are checked entry by entry, first entry first. Then all
-/// paths are checked together by [`validate_volume_mount_paths`], which gives
-/// the rules for a path. Subpaths are not compared with each other, so one
-/// volume may be mounted at two paths.
+/// First the length caps of the source fields are checked for the whole list:
+/// a field is refused when it is empty and may not be, when it is over its
+/// cap in bytes, or when it holds a NUL byte, in that order. Then the source
+/// type, access and subpath are checked entry by entry, first entry first, and
+/// for one entry in that order. Then all paths are checked together by
+/// [`validate_volume_mount_paths`], which gives the rules for a path. Subpaths
+/// are not compared with each other, so one source may be mounted at two
+/// paths.
 pub fn admit_volume_mounts(
-    requested: &[RequestedMount<'_>],
+    requested: &[RequestedMount],
     policy: &MountAdmissionPolicy<'_>,
 ) -> Result<AdmittedMounts, MountAdmissionError> {
     use MountAdmissionError as Error;
 
+    for (index, mount) in requested.iter().enumerate() {
+        check_source_fields(index, &mount.source)?;
+    }
+
     let mut subpaths = Vec::with_capacity(requested.len());
     for (index, mount) in requested.iter().enumerate() {
+        if !policy
+            .served_source_types
+            .contains(&mount.source.source_type())
+        {
+            return Err(Error::SourceUnsupported { index });
+        }
         if mount.access != MountAccess::Write {
             return Err(Error::AccessUnsupported { index });
         }
-        let subpath = mount.subpath.map(normalize_volume_mount_subpath);
+        let subpath = mount.subpath.as_deref().map(normalize_volume_mount_subpath);
         subpaths.push(
             subpath
                 .transpose()
@@ -247,7 +433,7 @@ pub fn admit_volume_mounts(
         );
     }
 
-    let destinations: Vec<_> = requested.iter().map(|mount| mount.path).collect();
+    let destinations: Vec<_> = requested.iter().map(|mount| mount.path.as_str()).collect();
     let paths =
         validate_volume_mount_paths(&destinations, policy.protected_paths).map_err(|error| {
             match error {
@@ -266,13 +452,55 @@ pub fn admit_volume_mounts(
         .zip(paths)
         .zip(subpaths)
         .map(|((mount, path), subpath)| AdmittedMount {
-            volume_id: mount.volume_id,
+            source: mount.source.clone(),
             path,
             subpath,
             access: mount.access,
         })
         .collect();
     Ok(AdmittedMounts { entries })
+}
+
+fn check_source_fields(index: usize, source: &MountSource) -> Result<(), MountAdmissionError> {
+    use MountSourceField as Field;
+
+    match source {
+        MountSource::Volume { .. } => Ok(()),
+        MountSource::Local { host_path } => check_source_field(index, Field::HostPath, host_path),
+        MountSource::ObjectStore {
+            bucket,
+            prefix,
+            credential_reference_id,
+        } => {
+            check_source_field(index, Field::Bucket, bucket)?;
+            check_source_field(index, Field::Prefix, prefix)?;
+            check_source_field(index, Field::CredentialReferenceId, credential_reference_id)
+        }
+    }
+}
+
+fn check_source_field(
+    index: usize,
+    field: MountSourceField,
+    value: &str,
+) -> Result<(), MountAdmissionError> {
+    use MountAdmissionError as Error;
+
+    if value.is_empty() && !field.may_be_empty() {
+        return Err(Error::SourceFieldEmpty { index, field });
+    }
+    let max_bytes = field.max_bytes();
+    if value.len() > max_bytes {
+        return Err(Error::SourceFieldTooLong {
+            index,
+            field,
+            max_bytes,
+        });
+    }
+    if value.contains('\0') {
+        return Err(Error::SourceFieldContainsNul { index, field });
+    }
+    Ok(())
 }
 
 /// What code outside this module cannot do with an admitted result, as doc
@@ -286,79 +514,92 @@ mod outside_callers {
     /// ```compile_fail,E0451
     /// use pplx_space_public_api::PublicVolumeId;
     /// use pplx_space_public_api::mounts::{
-    ///     AdmittedMount, MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    ///     AdmittedMount, MountAccess, MountAdmissionPolicy, MountSource, MountSourceType,
+    ///     RequestedMount, admit_volume_mounts,
     /// };
     ///
-    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
-    /// let volume_id = PublicVolumeId::new();
+    /// let served_source_types = &[MountSourceType::Volume];
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"], served_source_types };
+    /// let source = MountSource::Volume { volume_id: PublicVolumeId::new() };
     /// let access = MountAccess::Write;
-    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let path = "/data".into();
+    /// let data = RequestedMount { path, access, subpath: None, source: source.clone() };
     /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
     /// assert_eq!(admitted.len(), 1);
-    /// let _ = AdmittedMount { volume_id, path: "/etc".parse().unwrap(), subpath: None, access };
+    /// let _ = AdmittedMount { source, path: "/etc".parse().unwrap(), subpath: None, access };
     /// ```
     ///
     /// ```
     /// use pplx_space_public_api::PublicVolumeId;
     /// use pplx_space_public_api::mounts::{
-    ///     AdmittedMount, MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    ///     AdmittedMount, MountAccess, MountAdmissionPolicy, MountSource, MountSourceType,
+    ///     RequestedMount, admit_volume_mounts,
     /// };
     ///
-    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
-    /// let volume_id = PublicVolumeId::new();
+    /// let served_source_types = &[MountSourceType::Volume];
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"], served_source_types };
+    /// let source = MountSource::Volume { volume_id: PublicVolumeId::new() };
     /// let access = MountAccess::Write;
-    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let path = "/data".into();
+    /// let data = RequestedMount { path, access, subpath: None, source: source.clone() };
     /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
     /// assert_eq!(admitted.len(), 1);
     /// ```
     fn an_entry_cannot_be_built_from_its_fields() {}
 
-    /// The volume of an entry cannot be changed.
+    /// The source of an entry cannot be changed, here to a type the policy does
+    /// not serve.
     ///
     /// ```compile_fail,E0616
     /// use pplx_space_public_api::PublicVolumeId;
     /// use pplx_space_public_api::mounts::{
-    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    ///     MountAccess, MountAdmissionPolicy, MountSource, MountSourceType, RequestedMount,
+    ///     admit_volume_mounts,
     /// };
     ///
-    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
-    /// let volume_id = PublicVolumeId::new();
+    /// let served_source_types = &[MountSourceType::Volume];
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"], served_source_types };
+    /// let source = MountSource::Volume { volume_id: PublicVolumeId::new() };
     /// let access = MountAccess::Write;
-    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let data = RequestedMount { path: "/data".into(), access, subpath: None, source };
     /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
     /// assert_eq!(admitted.len(), 1);
     /// let mut entry = admitted.iter().next().unwrap().clone();
-    /// entry.volume_id = PublicVolumeId::new();
+    /// entry.source = MountSource::Local { host_path: "/srv".into() };
     /// ```
     ///
     /// ```
     /// use pplx_space_public_api::PublicVolumeId;
     /// use pplx_space_public_api::mounts::{
-    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    ///     MountAccess, MountAdmissionPolicy, MountSource, MountSourceType, RequestedMount,
+    ///     admit_volume_mounts,
     /// };
     ///
-    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
-    /// let volume_id = PublicVolumeId::new();
+    /// let served_source_types = &[MountSourceType::Volume];
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"], served_source_types };
+    /// let source = MountSource::Volume { volume_id: PublicVolumeId::new() };
     /// let access = MountAccess::Write;
-    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let data = RequestedMount { path: "/data".into(), access, subpath: None, source };
     /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
     /// assert_eq!(admitted.len(), 1);
     /// let mut entry = admitted.iter().next().unwrap().clone();
     /// ```
-    fn the_volume_of_an_entry_cannot_be_changed() {}
+    fn the_source_of_an_entry_cannot_be_changed() {}
 
     /// The path of an entry cannot be changed, here to a protected one.
     ///
     /// ```compile_fail,E0616
     /// use pplx_space_public_api::PublicVolumeId;
     /// use pplx_space_public_api::mounts::{
-    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    ///     MountAccess, MountAdmissionPolicy, MountSource, MountSourceType, RequestedMount,
+    ///     admit_volume_mounts,
     /// };
     ///
-    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
-    /// let volume_id = PublicVolumeId::new();
+    /// let served_source_types = &[MountSourceType::Volume];
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"], served_source_types };
+    /// let source = MountSource::Volume { volume_id: PublicVolumeId::new() };
     /// let access = MountAccess::Write;
-    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let data = RequestedMount { path: "/data".into(), access, subpath: None, source };
     /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
     /// assert_eq!(admitted.len(), 1);
     /// let mut entry = admitted.iter().next().unwrap().clone();
@@ -368,13 +609,15 @@ mod outside_callers {
     /// ```
     /// use pplx_space_public_api::PublicVolumeId;
     /// use pplx_space_public_api::mounts::{
-    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    ///     MountAccess, MountAdmissionPolicy, MountSource, MountSourceType, RequestedMount,
+    ///     admit_volume_mounts,
     /// };
     ///
-    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
-    /// let volume_id = PublicVolumeId::new();
+    /// let served_source_types = &[MountSourceType::Volume];
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"], served_source_types };
+    /// let source = MountSource::Volume { volume_id: PublicVolumeId::new() };
     /// let access = MountAccess::Write;
-    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let data = RequestedMount { path: "/data".into(), access, subpath: None, source };
     /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
     /// assert_eq!(admitted.len(), 1);
     /// let mut entry = admitted.iter().next().unwrap().clone();
@@ -386,13 +629,15 @@ mod outside_callers {
     /// ```compile_fail,E0616
     /// use pplx_space_public_api::PublicVolumeId;
     /// use pplx_space_public_api::mounts::{
-    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    ///     MountAccess, MountAdmissionPolicy, MountSource, MountSourceType, RequestedMount,
+    ///     admit_volume_mounts,
     /// };
     ///
-    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
-    /// let volume_id = PublicVolumeId::new();
+    /// let served_source_types = &[MountSourceType::Volume];
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"], served_source_types };
+    /// let source = MountSource::Volume { volume_id: PublicVolumeId::new() };
     /// let access = MountAccess::Write;
-    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let data = RequestedMount { path: "/data".into(), access, subpath: None, source };
     /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
     /// assert_eq!(admitted.len(), 1);
     /// let mut entry = admitted.iter().next().unwrap().clone();
@@ -402,13 +647,15 @@ mod outside_callers {
     /// ```
     /// use pplx_space_public_api::PublicVolumeId;
     /// use pplx_space_public_api::mounts::{
-    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    ///     MountAccess, MountAdmissionPolicy, MountSource, MountSourceType, RequestedMount,
+    ///     admit_volume_mounts,
     /// };
     ///
-    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
-    /// let volume_id = PublicVolumeId::new();
+    /// let served_source_types = &[MountSourceType::Volume];
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"], served_source_types };
+    /// let source = MountSource::Volume { volume_id: PublicVolumeId::new() };
     /// let access = MountAccess::Write;
-    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let data = RequestedMount { path: "/data".into(), access, subpath: None, source };
     /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
     /// assert_eq!(admitted.len(), 1);
     /// let mut entry = admitted.iter().next().unwrap().clone();
@@ -420,13 +667,15 @@ mod outside_callers {
     /// ```compile_fail,E0616
     /// use pplx_space_public_api::PublicVolumeId;
     /// use pplx_space_public_api::mounts::{
-    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    ///     MountAccess, MountAdmissionPolicy, MountSource, MountSourceType, RequestedMount,
+    ///     admit_volume_mounts,
     /// };
     ///
-    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
-    /// let volume_id = PublicVolumeId::new();
+    /// let served_source_types = &[MountSourceType::Volume];
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"], served_source_types };
+    /// let source = MountSource::Volume { volume_id: PublicVolumeId::new() };
     /// let access = MountAccess::Write;
-    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let data = RequestedMount { path: "/data".into(), access, subpath: None, source };
     /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
     /// assert_eq!(admitted.len(), 1);
     /// let mut entry = admitted.iter().next().unwrap().clone();
@@ -436,13 +685,15 @@ mod outside_callers {
     /// ```
     /// use pplx_space_public_api::PublicVolumeId;
     /// use pplx_space_public_api::mounts::{
-    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    ///     MountAccess, MountAdmissionPolicy, MountSource, MountSourceType, RequestedMount,
+    ///     admit_volume_mounts,
     /// };
     ///
-    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
-    /// let volume_id = PublicVolumeId::new();
+    /// let served_source_types = &[MountSourceType::Volume];
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"], served_source_types };
+    /// let source = MountSource::Volume { volume_id: PublicVolumeId::new() };
     /// let access = MountAccess::Write;
-    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
+    /// let data = RequestedMount { path: "/data".into(), access, subpath: None, source };
     /// let admitted = admit_volume_mounts(&[data], &policy).unwrap();
     /// assert_eq!(admitted.len(), 1);
     /// let mut entry = admitted.iter().next().unwrap().clone();
@@ -454,16 +705,23 @@ mod outside_callers {
     /// ```compile_fail,E0277
     /// use pplx_space_public_api::PublicVolumeId;
     /// use pplx_space_public_api::mounts::{
-    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    ///     MountAccess, MountAdmissionPolicy, MountSource, MountSourceType, RequestedMount,
+    ///     admit_volume_mounts,
     /// };
     ///
-    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
-    /// let volume_id = PublicVolumeId::new();
+    /// let served_source_types = &[MountSourceType::Volume];
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"], served_source_types };
+    /// let source = MountSource::Volume { volume_id: PublicVolumeId::new() };
     /// let access = MountAccess::Write;
-    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
-    /// let data_in = RequestedMount { volume_id, path: "/data/in", subpath: None, access };
+    /// let entry = |path: &str| RequestedMount {
+    ///     path: path.into(),
+    ///     access,
+    ///     subpath: None,
+    ///     source: source.clone(),
+    /// };
+    /// let (data, data_in) = (entry("/data"), entry("/data/in"));
     /// // Admitted together, the two paths overlap.
-    /// assert!(admit_volume_mounts(&[data, data_in], &policy).is_err());
+    /// assert!(admit_volume_mounts(&[data.clone(), data_in.clone()], &policy).is_err());
     /// let mut both = admit_volume_mounts(&[data], &policy).unwrap();
     /// let other = admit_volume_mounts(&[data_in], &policy).unwrap();
     /// both = both.iter().chain(other.iter()).cloned().collect::<Vec<_>>().into();
@@ -472,16 +730,23 @@ mod outside_callers {
     /// ```
     /// use pplx_space_public_api::PublicVolumeId;
     /// use pplx_space_public_api::mounts::{
-    ///     MountAccess, MountAdmissionPolicy, RequestedMount, admit_volume_mounts,
+    ///     MountAccess, MountAdmissionPolicy, MountSource, MountSourceType, RequestedMount,
+    ///     admit_volume_mounts,
     /// };
     ///
-    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"] };
-    /// let volume_id = PublicVolumeId::new();
+    /// let served_source_types = &[MountSourceType::Volume];
+    /// let policy = MountAdmissionPolicy { protected_paths: &["/etc"], served_source_types };
+    /// let source = MountSource::Volume { volume_id: PublicVolumeId::new() };
     /// let access = MountAccess::Write;
-    /// let data = RequestedMount { volume_id, path: "/data", subpath: None, access };
-    /// let data_in = RequestedMount { volume_id, path: "/data/in", subpath: None, access };
+    /// let entry = |path: &str| RequestedMount {
+    ///     path: path.into(),
+    ///     access,
+    ///     subpath: None,
+    ///     source: source.clone(),
+    /// };
+    /// let (data, data_in) = (entry("/data"), entry("/data/in"));
     /// // Admitted together, the two paths overlap.
-    /// assert!(admit_volume_mounts(&[data, data_in], &policy).is_err());
+    /// assert!(admit_volume_mounts(&[data.clone(), data_in.clone()], &policy).is_err());
     /// let mut both = admit_volume_mounts(&[data], &policy).unwrap();
     /// let other = admit_volume_mounts(&[data_in], &policy).unwrap();
     /// ```
