@@ -180,6 +180,32 @@ pub(super) async fn select_with_client(
     }
 }
 
+/// Resolve a compatible Restore environment with node-manager. Returns
+/// `Ok(Some(selected))` when the node acknowledges compatible Restore selection,
+/// `Ok(None)` only for an older node that does not implement compatible
+/// selection (`SelectionResponseError::Unsupported`), and `Err` for any genuine
+/// node refusal or transport error.
+pub(super) async fn select_restore_with_client(
+    node: &mut NodeManagerGrpcClient,
+    source: &ExecutionMetadata,
+) -> Result<Option<SelectedEnvironment>, Status> {
+    let request = Compatible::RestoreSource(source.into());
+    let response = node
+        .resolve_execution_environment(ResolveExecutionEnvironmentRequest {
+            definition_schema_version: DEFINITION_SCHEMA,
+            reference: None,
+            compatible: Some(request.clone()),
+            boot_component: None,
+        })
+        .await?
+        .into_inner();
+    match decode(&request, response) {
+        Ok(selected) => Ok(Some(selected)),
+        Err(SelectionResponseError::Unsupported) => Ok(None),
+        Err(error) => Err(Status::failed_precondition(error.to_string())),
+    }
+}
+
 /// Resolve a bound source's exact environment and require the source's
 /// evidence to match the definition the node acknowledged.
 async fn resolve_exact_source(

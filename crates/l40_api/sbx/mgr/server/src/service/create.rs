@@ -809,12 +809,10 @@ impl SandboxManagerService {
         let cpu_budget = restore_cpu_budget(vcpu, captured_vcpu)?;
         let captured_memory = snapshot_execution.guest_memory();
         let producer_execution = snapshot_execution.into_execution();
-        if !restored_snapshot.remote_replaces_residual_binding
-            && sandbox.execution_metadata.as_ref().is_some_and(|saved| {
-                saved.runtime().kind != producer_execution.runtime().kind
-                    || saved.guest() != producer_execution.guest()
-            })
-        {
+        if sandbox.execution_metadata.as_ref().is_some_and(|saved| {
+            saved.runtime().kind != producer_execution.runtime().kind
+                || saved.guest() != producer_execution.guest()
+        }) {
             return Err(Status::failed_precondition(
                 "checkpoint runtime or guest differs from the sandbox binding",
             ));

@@ -5,10 +5,16 @@
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use pplx_space_execution_spec::{EnvironmentReference, ExecutionMetadata};
+use pplx_space_execution_common::environment::EnvironmentDefinition;
+use pplx_space_execution_spec::{
+    EnvironmentReference, ExecutionMetadata, FIRECRACKER_STATE_FORMAT, RuntimeKind,
+    SnapshotExecutionMetadata,
+};
+use pplx_space_node_mgr_client::NodeManagerGrpcClient;
 use pplx_space_node_mgr_client::proto::{
     CreateBtrfsSnapshotRequest, DeleteBtrfsSnapshotRequest, RestoreInstanceSnapshotRequest,
 };
+use pplx_space_node_runtime_core::catalog::CompiledEnvironment;
 use pplx_space_sandbox_model::SandboxActivationAttemptId;
 use pplx_space_snapshot_model::LocalArtifactId;
 use tonic::metadata::MetadataMap;
@@ -17,17 +23,22 @@ use tonic::{Extensions, Request, Status};
 use super::{LocalDisk, Refusal, RuntimeUpgradeEffects};
 use crate::db::{RuntimeUpgradeOperationId, RuntimeUpgradeRecord, SandboxRow};
 use crate::local_artifacts::CheckoutError;
+use crate::node_manager_transport::NodeManagerConnector;
 use crate::proto::{StartRequest, StartResponse};
 use crate::service::SandboxManagerService;
 use crate::service::cleanup_support::read_node_execution_fence;
+use crate::service::environment_selection::select_restore_with_client;
 use crate::service::suspend_snapshot_publication::{
     canonical_suspend_snapshot_dir, garbage_suspend_snapshot_dir,
     suspend_snapshot_staging_parent_dir,
 };
 use crate::service::tail_support::{
-    RuntimeArtifactReadError, checkpoint_execution_metadata, sandbox_execution_metadata_in,
+    RuntimeArtifactReadError, checkpoint_execution_metadata, connect_node, host_architecture,
+    sandbox_execution_metadata_in,
 };
+use crate::service::validation::is_non_default_execution;
 use crate::service::write_gate::{DrainCompatible, LockedWriter};
+use crate::snapshot_upload::SnapshotMeta;
 use crate::state::SandboxState;
 
 /// How long retirement, and a failed upgrade's restore of a suspended
@@ -609,66 +620,78 @@ pub(in crate::service) enum CheckpointSidecarSource {
     /// Local checkpoint directory where `runtime.json` and `snapshot.json`
     /// describe the same capture.
     Local,
-    /// Directory populated by remote snapshot staging, which pulls
-    /// `snapshot.json` from remote backup metadata and never transfers
-    /// `runtime.json`. Any pre-existing `runtime.json` is stale from an earlier
-    /// local checkpoint and must be ignored.
+    /// Directory populated by remote snapshot staging on this request:
+    /// `snapshot.json` is authoritative and must be present and valid; any
+    /// pre-existing `runtime.json` is ignored. Disk-side removal/replacement of
+    /// residual `runtime.json` is deferred to write-side follow-on work.
     RemoteStaged,
 }
 
-/// Compare boot components for restore compatibility.
-///
-/// When both sides record components, every component must match by kind, role,
-/// digest (or version when digest is absent), and compatible format. An empty
-/// component list on one side is accepted only when that side is legacy unbound
-/// default metadata (pre-component snapshots) and the other side is also default.
 fn execution_components_compatible(left: &ExecutionMetadata, right: &ExecutionMetadata) -> bool {
     let (l_empty, r_empty) = (left.components().is_empty(), right.components().is_empty());
     if l_empty && r_empty {
         return true;
     }
     if l_empty || r_empty {
-        let (empty, populated) = if l_empty {
+        let (empty, pop) = if l_empty {
             (left, right)
         } else {
             (right, left)
         };
-        return empty.environment().is_none()
-            && !crate::service::validation::is_non_default_execution(empty)
-            && !crate::service::validation::is_non_default_execution(populated);
+        if empty.environment().is_some()
+            || is_non_default_execution(empty)
+            || is_non_default_execution(pop)
+        {
+            return false;
+        }
+        return match CompiledEnvironment::cached_for_architecture(empty.guest().architecture) {
+            Ok(cat) if !cat.is_empty() => {
+                CompiledEnvironment::of_execution(cat, empty).is_some_and(|e| e.is_initial())
+                    && CompiledEnvironment::of_execution(cat, pop).is_some_and(|e| {
+                        e.is_initial() && e.definition().check_execution(pop).is_ok()
+                    })
+            }
+            _ => true,
+        };
     }
     left.components().len() == right.components().len()
-        && left.components().iter().all(|expected| {
+        && left.components().iter().all(|exp| {
             right
-                .component(expected.kind, expected.role.as_ref())
-                .is_some_and(|actual| {
-                    let fmt_ok = expected
+                .component(exp.kind, exp.role.as_ref())
+                .is_some_and(|act| {
+                    let fmt_ok = exp
                         .format
                         .as_ref()
-                        .zip(actual.format.as_ref())
+                        .zip(act.format.as_ref())
                         .is_none_or(|(l, r)| l == r);
-                    match expected.digest {
-                        Some(digest) => actual.digest == Some(digest) && fmt_ok,
-                        None => {
-                            actual.digest.is_none() && actual.version == expected.version && fmt_ok
+                    fmt_ok
+                        && match exp.digest {
+                            Some(d) => act.digest == Some(d),
+                            None => act.digest.is_none() && act.version == exp.version,
                         }
-                    }
                 })
         })
+}
+
+fn definition_accepts_execution(def: &EnvironmentDefinition, exec: &ExecutionMetadata) -> bool {
+    if exec.environment().is_none() && exec.components().is_empty() {
+        def.check_runtime(exec).is_ok()
+    } else {
+        def.check_execution(exec).is_ok()
+    }
 }
 
 /// Restore compatibility matching `selection::select(Restore)`, including
 /// pinned custom guest-kernel component verification.
 fn definitions_restore_compatible(
-    source_def: &pplx_space_execution_common::environment::EnvironmentDefinition,
+    source_def: &EnvironmentDefinition,
     producer: &ExecutionMetadata,
-    consumer_def: &pplx_space_execution_common::environment::EnvironmentDefinition,
+    consumer_def: &EnvironmentDefinition,
     consumer: &ExecutionMetadata,
 ) -> bool {
-    use pplx_space_execution_spec::RuntimeKind;
     if !execution_components_compatible(producer, consumer)
-        || source_def.check_execution(producer).is_err()
-        || consumer_def.check_execution(consumer).is_err()
+        || !definition_accepts_execution(source_def, producer)
+        || !definition_accepts_execution(consumer_def, consumer)
     {
         return false;
     }
@@ -709,35 +732,38 @@ fn state_format_restore_compatible(
     producer: &ExecutionMetadata,
     consumer: &ExecutionMetadata,
 ) -> bool {
-    use pplx_space_execution_spec::{FIRECRACKER_STATE_FORMAT, RuntimeKind};
-    if consumer.runtime().kind == RuntimeKind::Firecracker {
-        let (Some(prod_fmt), Some(cons_fmt)) = (producer.state_format(), consumer.state_format())
-        else {
-            return false;
-        };
-        if prod_fmt.format != cons_fmt.format
-            || cons_fmt.format.as_str() != FIRECRACKER_STATE_FORMAT
-        {
-            return false;
-        }
-        let (Some(prod_ver), Some(cons_ver)) = (
-            parse_state_version(prod_fmt.version.as_str()),
-            parse_state_version(cons_fmt.version.as_str()),
-        ) else {
-            return false;
-        };
-        cons_ver.major == prod_ver.major && prod_ver.minor <= cons_ver.minor
-    } else {
-        producer.state_format() == consumer.state_format()
+    if consumer.runtime().kind != RuntimeKind::Firecracker {
+        return producer.state_format() == consumer.state_format();
     }
+    let (Some(prod_fmt), Some(cons_fmt)) = (producer.state_format(), consumer.state_format())
+    else {
+        return false;
+    };
+    if prod_fmt.format != cons_fmt.format || cons_fmt.format.as_str() != FIRECRACKER_STATE_FORMAT {
+        return false;
+    }
+    let (Some(prod_ver), Some(cons_ver)) = (
+        parse_state_version(prod_fmt.version.as_str()),
+        parse_state_version(cons_fmt.version.as_str()),
+    ) else {
+        return false;
+    };
+    cons_ver.major == prod_ver.major && prod_ver.minor <= cons_ver.minor
+}
+
+fn compiled_entry_accepts_restore(entry: &CompiledEnvironment, exec: &ExecutionMetadata) -> bool {
+    entry.supports_memory_state()
+        && (entry.definition().check_execution(exec).is_ok()
+            || (entry.is_initial()
+                && exec.environment().is_none()
+                && exec.components().is_empty()
+                && entry.definition().check_runtime(exec).is_ok()))
 }
 
 fn local_restore_compatibility(
     producer: &ExecutionMetadata,
     consumer: &ExecutionMetadata,
 ) -> LocalRestoreCompatibility {
-    use pplx_space_execution_spec::RuntimeKind;
-    use pplx_space_node_runtime_core::catalog::CompiledEnvironment;
     if consumer.runtime().kind != producer.runtime().kind
         || consumer.guest() != producer.guest()
         || !state_format_restore_compatible(producer, consumer)
@@ -745,11 +771,10 @@ fn local_restore_compatibility(
     {
         return LocalRestoreCompatibility::Incompatible;
     }
-    if consumer.environment().is_some() && consumer.environment() == producer.environment() {
-        return LocalRestoreCompatibility::Compatible;
-    }
-    if !crate::service::validation::is_non_default_execution(consumer)
-        && !crate::service::validation::is_non_default_execution(producer)
+    if producer.environment().is_none()
+        && consumer.environment().is_none()
+        && !is_non_default_execution(consumer)
+        && !is_non_default_execution(producer)
     {
         return LocalRestoreCompatibility::Compatible;
     }
@@ -763,13 +788,17 @@ fn local_restore_compatibility(
     ) else {
         return LocalRestoreCompatibility::UnknownToLocalCatalog;
     };
-    if src.definition().reference() == cand.definition().reference() {
-        return LocalRestoreCompatibility::Compatible;
+    // Validate runtime, components, and memory-state capability against the
+    // known catalog definitions before accepting even matching references.
+    if !compiled_entry_accepts_restore(src, producer)
+        || !compiled_entry_accepts_restore(cand, consumer)
+    {
+        return LocalRestoreCompatibility::Incompatible;
     }
-    if cand.release().release.kind == RuntimeKind::Firecracker
-        && src.supports_memory_state()
-        && cand.supports_memory_state()
-        && definitions_restore_compatible(src.definition(), producer, cand.definition(), consumer)
+    let (sd, cd) = (src.definition(), cand.definition());
+    if sd.reference() == cd.reference()
+        || (cand.release().release.kind == RuntimeKind::Firecracker
+            && definitions_restore_compatible(sd, producer, cd, consumer))
     {
         LocalRestoreCompatibility::Compatible
     } else {
@@ -777,198 +806,192 @@ fn local_restore_compatibility(
     }
 }
 
-/// Read an optional sidecar file safely without following symlinks, blocking on
-/// non-regular files, or loading unbounded payloads into memory.
-fn read_optional_sidecar_file(
-    snapshot_dir: &Path,
-    filename: &str,
-) -> Result<Option<Vec<u8>>, String> {
-    use std::io::Read as _;
-
+fn read_optional_sidecar_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
+    use nix::errno::Errno::ENOENT;
     use nix::fcntl::{OFlag, open, openat};
     use nix::sys::stat::Mode;
+    use std::io::Read as _;
 
-    let path = snapshot_dir.join(filename);
-    let dir_fd = match open(
-        snapshot_dir,
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    ) {
+    let path = dir.join(name);
+    let df = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+    let dir_fd = match open(dir, df, Mode::empty()) {
         Ok(fd) => fd,
-        Err(nix::errno::Errno::ENOENT) => return Ok(None),
-        Err(e) => return Err(format!("open {}: {e}", snapshot_dir.display())),
+        Err(ENOENT) => return Ok(None),
+        Err(e) => return Err(format!("open {}: {e}", dir.display())),
     };
-    let file = match openat(
-        &dir_fd,
-        filename,
-        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    ) {
+    let ff = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let file = match openat(&dir_fd, name, ff, Mode::empty()) {
         Ok(fd) => std::fs::File::from(fd),
-        Err(nix::errno::Errno::ENOENT) => return Ok(None),
+        Err(ENOENT) => return Ok(None),
         Err(e) => return Err(format!("read {}: {e}", path.display())),
     };
     let meta = file
         .metadata()
         .map_err(|e| format!("stat {}: {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    if meta.len() > MAX_SIDECAR_JSON_BYTES {
-        return Err(format!(
-            "{} exceeds maximum sidecar size ({} > {MAX_SIDECAR_JSON_BYTES} bytes)",
-            path.display(),
-            meta.len(),
-        ));
+    if !meta.file_type().is_file() || meta.len() > MAX_SIDECAR_JSON_BYTES {
+        return Err(format!("{} is not a bounded regular file", path.display()));
     }
     let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     file.take(MAX_SIDECAR_JSON_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
     if buf.len() as u64 > MAX_SIDECAR_JSON_BYTES {
-        return Err(format!(
-            "{} grew beyond maximum sidecar size ({MAX_SIDECAR_JSON_BYTES} bytes)",
-            path.display(),
-        ));
+        return Err(format!("{} grew past max sidecar size", path.display()));
     }
     Ok(Some(buf))
 }
 
-/// Decode `SnapshotMeta`'s producer execution consistently across local and
-/// remote restore paths. Rejects contradictory `v1` metadata whose explicit
-/// `execution` disagrees with its legacy `source` execution, while accepting
-/// historical normalized `v1` payloads whose explicit `execution` agrees with
-/// legacy E0 and preserving their allocation fields.
+fn merge_agreeing_snapshot_executions(
+    a: SnapshotExecutionMetadata,
+    b: SnapshotExecutionMetadata,
+) -> SnapshotExecutionMetadata {
+    let key = |m: &SnapshotExecutionMetadata| {
+        (
+            m.execution().environment().is_some(),
+            !m.execution().components().is_empty(),
+        )
+    };
+    let (p, fb) = if key(&a) >= key(&b) { (a, b) } else { (b, a) };
+    let cpu = p.cpu_budget().or_else(|| fb.cpu_budget());
+    let mem = p.guest_memory().or_else(|| fb.guest_memory());
+    let host = p.host_cpu().or_else(|| fb.host_cpu()).cloned();
+    p.with_cpu_budget(cpu)
+        .with_guest_memory(mem)
+        .with_host_cpu(host)
+}
+
+fn reconcile_sidecar_pair(
+    dir: &Path,
+    rt: SnapshotExecutionMetadata,
+    snap: SnapshotExecutionMetadata,
+) -> Result<SnapshotExecutionMetadata, String> {
+    if !sidecar_executions_agree(rt.execution(), snap.execution()) {
+        return Err(format!("sidecars disagree in {}", dir.display()));
+    }
+    if rt
+        .cpu_budget()
+        .zip(snap.cpu_budget())
+        .is_some_and(|(a, b)| a != b)
+    {
+        return Err(format!(
+            "sidecars disagree on cpu_budget in {}",
+            dir.display()
+        ));
+    }
+    if rt
+        .guest_memory()
+        .zip(snap.guest_memory())
+        .is_some_and(|(a, b)| a != b)
+    {
+        return Err(format!(
+            "sidecars disagree on guest_memory in {}",
+            dir.display()
+        ));
+    }
+    if rt
+        .host_cpu()
+        .zip(snap.host_cpu())
+        .is_some_and(|(a, b)| a != b)
+    {
+        return Err(format!(
+            "sidecars disagree on host_cpu in {}",
+            dir.display()
+        ));
+    }
+    Ok(merge_agreeing_snapshot_executions(rt, snap))
+}
+
 fn resolve_snapshot_meta_execution(
-    meta: &crate::snapshot_upload::SnapshotMeta,
+    meta: &SnapshotMeta,
     arch: pplx_space_cpu_arch::Arch,
-) -> Result<pplx_space_execution_spec::SnapshotExecutionMetadata, String> {
+) -> Result<SnapshotExecutionMetadata, String> {
+    let declared = meta
+        .source
+        .runtime
+        .parse::<RuntimeKind>()
+        .map_err(|e| format!("invalid source.runtime {:?}: {e}", meta.source.runtime))?;
     let decoded = meta.execution_metadata(arch).map_err(|e| e.to_string())?;
+    if decoded.execution().runtime().kind != declared {
+        return Err(format!(
+            "source.runtime ({declared}) disagrees with execution ({})",
+            decoded.execution().runtime().kind,
+        ));
+    }
     if meta.version == 1
         && let Some(explicit) = meta.execution.as_ref()
     {
         if !sidecar_executions_agree(explicit.execution(), decoded.execution()) {
             return Err(format!(
-                "v1 snapshot metadata has contradictory explicit execution {:?} vs legacy {:?}",
+                "v1 snapshot explicit {:?} contradicts legacy {:?}",
                 explicit.execution().environment(),
                 decoded.execution().environment(),
             ));
         }
-        return Ok(explicit.clone());
+        return Ok(merge_agreeing_snapshot_executions(
+            explicit.clone(),
+            decoded,
+        ));
     }
     Ok(decoded)
 }
 
+fn read_snapshot_json_execution(
+    snapshot_dir: &Path,
+) -> Result<Option<SnapshotExecutionMetadata>, String> {
+    let snapshot_path = snapshot_dir.join("snapshot.json");
+    let Some(bytes) = read_optional_sidecar_file(snapshot_dir, "snapshot.json")? else {
+        return Ok(None);
+    };
+    match serde_json::from_slice::<SnapshotMeta>(&bytes) {
+        Ok(meta) => {
+            let arch = host_architecture().map_err(|e| e.to_string())?;
+            resolve_snapshot_meta_execution(&meta, arch)
+                .map(Some)
+                .map_err(|e| format!("decode {}: {e}", snapshot_path.display()))
+        }
+        // Scheduled sidecars carry `{name, type, timestamp}` and never `version`/`execution`/`source`.
+        Err(e)
+            if e.is_data()
+                && serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .is_ok_and(|v| is_scheduled_snapshot_sidecar(&v)) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(format!("parse {}: {e}", snapshot_path.display())),
+    }
+}
+
 /// Read the checkpoint's reconciled producer `SnapshotExecutionMetadata` across
-/// `runtime.json` and `snapshot.json`, preserving and validating allocation
-/// fields (`cpu_budget`, `guest_memory`, `host_cpu`) and failing closed on
-/// corrupt or conflicting sidecars.
+/// `runtime.json` and `snapshot.json`, preserving allocation fields and failing
+/// closed on corrupt or conflicting sidecars.
 pub(in crate::service) fn checkpoint_producer_snapshot_execution(
     snapshot_dir: &Path,
     source: CheckpointSidecarSource,
-) -> Result<pplx_space_execution_spec::SnapshotExecutionMetadata, String> {
-    use pplx_space_execution_spec::SnapshotExecutionMetadata;
-
+) -> Result<SnapshotExecutionMetadata, String> {
     let runtime_exec = match source {
         CheckpointSidecarSource::RemoteStaged => None,
         CheckpointSidecarSource::Local => {
             let runtime_path = snapshot_dir.join("runtime.json");
-            match read_optional_sidecar_file(snapshot_dir, "runtime.json")? {
-                Some(bytes) => Some(
+            read_optional_sidecar_file(snapshot_dir, "runtime.json")?
+                .map(|bytes| {
                     serde_json::from_slice::<SnapshotExecutionMetadata>(&bytes)
-                        .map_err(|e| format!("parse {}: {e}", runtime_path.display()))?,
-                ),
-                None => None,
-            }
+                        .map_err(|e| format!("parse {}: {e}", runtime_path.display()))
+                })
+                .transpose()?
         }
     };
-
-    let snapshot_path = snapshot_dir.join("snapshot.json");
-    let snapshot_exec = match read_optional_sidecar_file(snapshot_dir, "snapshot.json")? {
-        Some(bytes) => match serde_json::from_slice::<crate::snapshot_upload::SnapshotMeta>(&bytes)
-        {
-            Ok(meta) => {
-                let arch =
-                    crate::service::tail_support::host_architecture().map_err(|e| e.to_string())?;
-                Some(
-                    resolve_snapshot_meta_execution(&meta, arch)
-                        .map_err(|e| format!("decode {}: {e}", snapshot_path.display()))?,
-                )
-            }
-            // Scheduled sidecars carry `{name, type, timestamp}` and never `version`/`execution`/`source`.
-            Err(e)
-                if e.is_data()
-                    && serde_json::from_slice::<serde_json::Value>(&bytes)
-                        .is_ok_and(|v| is_scheduled_snapshot_sidecar(&v)) =>
-            {
-                None
-            }
-            Err(e) => return Err(format!("parse {}: {e}", snapshot_path.display())),
-        },
-        None => None,
-    };
+    let snapshot_exec = read_snapshot_json_execution(snapshot_dir)?;
 
     match (runtime_exec, snapshot_exec) {
-        (Some(rt), Some(snap)) => {
-            if !sidecar_executions_agree(rt.execution(), snap.execution()) {
-                return Err(format!(
-                    "checkpoint sidecars disagree in {}: runtime.json={:?} vs snapshot.json={:?}",
-                    snapshot_dir.display(),
-                    rt.execution().environment(),
-                    snap.execution().environment(),
-                ));
-            }
-            if let (Some(rt_cpu), Some(snap_cpu)) = (rt.cpu_budget(), snap.cpu_budget())
-                && rt_cpu != snap_cpu
-            {
-                return Err(format!(
-                    "checkpoint sidecars disagree on cpu_budget in {}: runtime.json={rt_cpu:?} vs snapshot.json={snap_cpu:?}",
-                    snapshot_dir.display(),
-                ));
-            }
-            if let (Some(rt_mem), Some(snap_mem)) = (rt.guest_memory(), snap.guest_memory())
-                && rt_mem != snap_mem
-            {
-                return Err(format!(
-                    "checkpoint sidecars disagree on guest_memory in {}: runtime.json={rt_mem:?} vs snapshot.json={snap_mem:?}",
-                    snapshot_dir.display(),
-                ));
-            }
-            if let (Some(rt_host_cpu), Some(snap_host_cpu)) = (rt.host_cpu(), snap.host_cpu())
-                && rt_host_cpu != snap_host_cpu
-            {
-                return Err(format!(
-                    "checkpoint sidecars disagree on host_cpu in {}: runtime.json={rt_host_cpu:?} vs snapshot.json={snap_host_cpu:?}",
-                    snapshot_dir.display(),
-                ));
-            }
-            let (mut primary, fallback) = if rt.execution().environment().is_some() {
-                (rt, snap)
-            } else {
-                (snap, rt)
-            };
-            if primary.cpu_budget().is_none()
-                && let Some(cpu_budget) = fallback.cpu_budget()
-            {
-                primary = primary.with_cpu_budget(Some(cpu_budget));
-            }
-            if primary.guest_memory().is_none()
-                && let Some(guest_memory) = fallback.guest_memory()
-            {
-                primary = primary.with_guest_memory(Some(guest_memory));
-            }
-            if primary.host_cpu().is_none()
-                && let Some(host_cpu) = fallback.host_cpu().cloned()
-            {
-                primary = primary.with_host_cpu(Some(host_cpu));
-            }
-            Ok(primary)
-        }
+        (Some(rt), Some(snap)) => reconcile_sidecar_pair(snapshot_dir, rt, snap),
         (Some(rt), None) => Ok(rt),
         (None, Some(snap)) => Ok(snap),
+        (None, None) if source == CheckpointSidecarSource::RemoteStaged => Err(format!(
+            "remote-staged checkpoint in {} is missing a valid snapshot.json manifest",
+            snapshot_dir.display(),
+        )),
         (None, None) => {
-            let arch =
-                crate::service::tail_support::host_architecture().map_err(|e| e.to_string())?;
+            let arch = host_architecture().map_err(|e| e.to_string())?;
             SnapshotExecutionMetadata::new(ExecutionMetadata::initial_firecracker(arch, vec![]))
                 .map_err(|e| e.to_string())
         }
@@ -980,7 +1003,7 @@ pub(in crate::service) fn checkpoint_producer_execution(
     source: CheckpointSidecarSource,
 ) -> Result<ExecutionMetadata, String> {
     checkpoint_producer_snapshot_execution(snapshot_dir, source)
-        .map(pplx_space_execution_spec::SnapshotExecutionMetadata::into_execution)
+        .map(SnapshotExecutionMetadata::into_execution)
 }
 
 fn is_scheduled_snapshot_sidecar(value: &serde_json::Value) -> bool {
@@ -1018,60 +1041,44 @@ fn sidecar_executions_agree(rt: &ExecutionMetadata, snap: &ExecutionMetadata) ->
 }
 
 fn superseded_error(
-    sandbox: &SandboxRow,
-    producer: &ExecutionMetadata,
+    sbx: &SandboxRow,
+    prod: &ExecutionMetadata,
     saved: &ExecutionMetadata,
 ) -> Status {
+    let (p, s) = (prod.environment(), saved.environment());
     Status::failed_precondition(format!(
-        "checkpoint execution ({:?}) was superseded by sandbox {} binding ({:?})",
-        producer.environment(),
-        sandbox.id,
-        saved.environment(),
+        "checkpoint ({p:?}) superseded by sandbox {} ({s:?})",
+        sbx.id
     ))
 }
 
 const SUPERSESSION_NODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn is_transient_node_status(status: &Status) -> bool {
+    use tonic::Code as C;
     matches!(
         status.code(),
-        tonic::Code::Unavailable
-            | tonic::Code::DeadlineExceeded
-            | tonic::Code::Aborted
-            | tonic::Code::ResourceExhausted
-            | tonic::Code::Cancelled
-            | tonic::Code::Unknown
-            | tonic::Code::Internal
+        C::Unavailable
+            | C::DeadlineExceeded
+            | C::Aborted
+            | C::ResourceExhausted
+            | C::Cancelled
+            | C::Unknown
+            | C::Internal
     )
 }
 
-async fn resolve_environment_definition(
-    client: &mut pplx_space_node_mgr_client::NodeManagerGrpcClient,
-    local_catalog: Option<&[pplx_space_node_runtime_core::catalog::CompiledEnvironment]>,
-    exec: &ExecutionMetadata,
-) -> Result<Option<pplx_space_execution_common::environment::EnvironmentDefinition>, Status> {
-    if let Some(catalog) = local_catalog
-        && let Some(entry) =
-            pplx_space_node_runtime_core::catalog::CompiledEnvironment::of_execution(catalog, exec)
-    {
-        return Ok(Some(entry.definition().clone()));
-    }
-    let Some(reference) = exec.environment() else {
-        return Ok(None);
-    };
-    let boot = match exec.components() {
-        [c] if c.kind == pplx_space_execution_spec::ArtifactComponentKind::Kernel => Some(c),
-        _ => None,
-    };
-    match crate::service::environment_selection::resolve_exact(client, reference, boot).await {
-        Ok(selected) => Ok(Some(selected.definition)),
-        Err(status) if is_transient_node_status(&status) => Err(status),
-        Err(_) => Ok(None),
-    }
+async fn timeout_supersession<T>(
+    id: &str,
+    fut: impl std::future::Future<Output = Result<T, Status>>,
+) -> Result<T, Status> {
+    tokio::time::timeout(SUPERSESSION_NODE_TIMEOUT, fut)
+        .await
+        .map_err(|_| {
+            Status::deadline_exceeded(format!("checkpoint verification timed out for {id}"))
+        })?
 }
 
-/// Check local catalog first; returns `Ok(true)` if decided compatible,
-/// `Ok(false)` if unknown locally, or `Err(FailedPrecondition)` if superseded.
 fn check_local_supersession(
     sandbox: &SandboxRow,
     producer: &ExecutionMetadata,
@@ -1095,13 +1102,12 @@ fn selected_consumer_matches_saved(sel: &ExecutionMetadata, saved: &ExecutionMet
 }
 
 /// Refuse a checkpoint whose `producer` execution is restore-incompatible with
-/// `sandbox.execution_metadata`, consulting node-manager via `client` only when
-/// an environment is unknown to this binary's compiled catalog. Callers that
-/// already resolved a `Restore` consumer can pass `selected_consumer` to avoid
-/// a duplicate RPC. Transient node failures surface as retryable statuses
-/// rather than permanent refusals.
+/// `sandbox.execution_metadata`, consulting node-manager's `Restore` selection
+/// via `client` only when an environment is unknown locally. Never calls
+/// cold-boot admission (`resolve_exact`); genuine `Restore` denials and
+/// transient node failures propagate directly.
 pub(in crate::service) async fn refuse_superseded_execution_with_client(
-    client: &mut pplx_space_node_mgr_client::NodeManagerGrpcClient,
+    client: &mut NodeManagerGrpcClient,
     sandbox: &SandboxRow,
     producer: &ExecutionMetadata,
     selected_consumer: Option<&ExecutionMetadata>,
@@ -1118,113 +1124,155 @@ pub(in crate::service) async fn refuse_superseded_execution_with_client(
         }
         return Ok(());
     }
-    if let Some(sel) = selected_consumer {
+    let prod_selected = if let Some(sel) = selected_consumer {
         if selected_consumer_matches_saved(sel, saved) {
             return Ok(());
         }
-    } else {
-        match crate::service::environment_selection::select_with_client(
-            client,
-            producer,
-            pplx_space_node_mgr_client::proto::ExecutionEnvironmentSelection::Restore,
-        )
-        .await
-        {
-            Ok(sel) if selected_consumer_matches_saved(&sel, saved) => return Ok(()),
-            Err(status) if is_transient_node_status(&status) => return Err(status),
-            _ => {}
+        None
+    } else if producer.environment().is_some() {
+        match select_restore_with_client(client, producer).await? {
+            Some(sel) if selected_consumer_matches_saved(&sel.execution, saved) => return Ok(()),
+            Some(sel) => Some(sel),
+            // Older node-manager without compatible Restore only restores exact refs.
+            None => {
+                return if selected_consumer_matches_saved(producer, saved) {
+                    Ok(())
+                } else {
+                    Err(superseded_error(sandbox, producer, saved))
+                };
+            }
         }
+    } else {
+        None
+    };
+
+    if saved.environment().is_none() {
+        return Err(superseded_error(sandbox, producer, saved));
     }
-    let local_catalog =
-        pplx_space_node_runtime_core::catalog::CompiledEnvironment::cached_for_architecture(
-            producer.guest().architecture,
-        )
-        .ok();
-    let src_def = resolve_environment_definition(client, local_catalog, producer).await?;
-    let cand_def = resolve_environment_definition(client, local_catalog, saved).await?;
-    if let (Some(src), Some(cand)) = (src_def, cand_def)
-        && definitions_restore_compatible(&src, producer, &cand, saved)
+    let saved_sel = match select_restore_with_client(client, saved).await {
+        Ok(Some(sel)) => sel,
+        Ok(None) => return Err(superseded_error(sandbox, producer, saved)),
+        Err(status) if is_transient_node_status(&status) => return Err(status),
+        Err(_) => return Err(superseded_error(sandbox, producer, saved)),
+    };
+    let prod_exec = prod_selected
+        .as_ref()
+        .map(|s| &s.execution)
+        .or(selected_consumer)
+        .unwrap_or(producer);
+    if selected_consumer_matches_saved(prod_exec, &saved_sel.execution) {
+        return Ok(());
+    }
+    let prod_def = if let Some(sel) = prod_selected.as_ref() {
+        sel.definition.clone()
+    } else if let Some(entry) =
+        CompiledEnvironment::cached_for_architecture(prod_exec.guest().architecture)
+            .ok()
+            .and_then(|c| CompiledEnvironment::of_execution(c, prod_exec))
     {
+        if !compiled_entry_accepts_restore(entry, prod_exec) {
+            return Err(superseded_error(sandbox, producer, saved));
+        }
+        entry.definition().clone()
+    } else if prod_exec.environment().is_some()
+        && let Some(sel) = select_restore_with_client(client, prod_exec).await?
+    {
+        sel.definition
+    } else {
+        return Err(superseded_error(sandbox, producer, saved));
+    };
+    let (sd, se) = (&saved_sel.definition, &saved_sel.execution);
+    if definitions_restore_compatible(&prod_def, prod_exec, sd, se) {
         return Ok(());
     }
     Err(superseded_error(sandbox, producer, saved))
 }
 
 pub(in crate::service) async fn refuse_superseded_execution_with_node(
-    node_manager: &crate::node_manager_transport::NodeManagerConnector,
+    node_manager: &NodeManagerConnector,
     sandbox: &SandboxRow,
     producer: &ExecutionMetadata,
 ) -> Result<(), Status> {
     if check_local_supersession(sandbox, producer)? {
         return Ok(());
     }
-    let lookup = async {
-        let mut client = crate::service::tail_support::connect_node(node_manager)
-            .await
-            .map_err(|e| {
-                Status::unavailable(format!(
-                    "cannot verify checkpoint compatibility for sandbox {}: {e}",
-                    sandbox.id
-                ))
-            })?;
-        refuse_superseded_execution_with_client(&mut client, sandbox, producer, None).await
-    };
-    tokio::time::timeout(SUPERSESSION_NODE_TIMEOUT, lookup)
-        .await
-        .map_err(|_| {
-            Status::deadline_exceeded(format!(
-                "timed out verifying checkpoint compatibility for sandbox {}",
+    timeout_supersession(&sandbox.id, async {
+        let mut client = connect_node(node_manager).await.map_err(|e| {
+            Status::unavailable(format!(
+                "cannot verify checkpoint compatibility for sandbox {}: {e}",
                 sandbox.id
             ))
-        })?
+        })?;
+        refuse_superseded_execution_with_client(&mut client, sandbox, producer, None).await
+    })
+    .await
 }
 
-async fn read_checkpoint_producer_async(
+async fn read_sidecar_async(
     sandbox_id: &str,
-    snapshot_dir: &Path,
-    source: CheckpointSidecarSource,
+    f: impl FnOnce() -> Result<ExecutionMetadata, String> + Send + 'static,
 ) -> Result<ExecutionMetadata, Status> {
-    let dir = snapshot_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || checkpoint_producer_execution(&dir, source))
+    tokio::task::spawn_blocking(f)
         .await
-        .map_err(|e| Status::internal(format!("checkpoint sidecar read task failed: {e}")))?
+        .map_err(|e| Status::internal(format!("sidecar read task failed: {e}")))?
         .map_err(|e| {
-            Status::failed_precondition(format!(
-                "refusing superseded or unreadable checkpoint for sandbox {sandbox_id}: {e}",
-            ))
+            Status::failed_precondition(format!("unreadable checkpoint for {sandbox_id}: {e}"))
         })
 }
 
-/// Always reads and validates checkpoint sidecars off the async executor so
-/// corrupt or conflicting sidecars fail closed even when the row has no
-/// execution binding yet; when `enforce_binding` is true and the row carries an
-/// execution binding, also refuses superseded checkpoints via `client`.
 pub(in crate::service) async fn refuse_superseded_checkpoint_with_client(
-    client: &mut pplx_space_node_mgr_client::NodeManagerGrpcClient,
+    client: &mut NodeManagerGrpcClient,
     sandbox: &SandboxRow,
     snapshot_dir: &Path,
     source: CheckpointSidecarSource,
     enforce_binding: bool,
 ) -> Result<(), Status> {
-    let producer = read_checkpoint_producer_async(&sandbox.id, snapshot_dir, source).await?;
+    let dir = snapshot_dir.to_path_buf();
+    let prod = read_sidecar_async(&sandbox.id, move || {
+        checkpoint_producer_execution(&dir, source)
+    })
+    .await?;
     if !enforce_binding || sandbox.execution_metadata.is_none() {
         return Ok(());
     }
-    refuse_superseded_execution_with_client(client, sandbox, &producer, None).await
+    let fut = refuse_superseded_execution_with_client(client, sandbox, &prod, None);
+    timeout_supersession(&sandbox.id, fut).await
 }
 
 pub(in crate::service) async fn refuse_superseded_checkpoint_with_node(
-    node_manager: &crate::node_manager_transport::NodeManagerConnector,
+    node_manager: &NodeManagerConnector,
     sandbox: &SandboxRow,
     snapshot_dir: &Path,
     source: CheckpointSidecarSource,
     enforce_binding: bool,
 ) -> Result<(), Status> {
-    let producer = read_checkpoint_producer_async(&sandbox.id, snapshot_dir, source).await?;
+    let dir = snapshot_dir.to_path_buf();
+    let prod = read_sidecar_async(&sandbox.id, move || {
+        checkpoint_producer_execution(&dir, source)
+    })
+    .await?;
     if !enforce_binding || sandbox.execution_metadata.is_none() {
         return Ok(());
     }
-    refuse_superseded_execution_with_node(node_manager, sandbox, &producer).await
+    refuse_superseded_execution_with_node(node_manager, sandbox, &prod).await
+}
+
+pub(in crate::service) async fn refuse_superseded_prospective_checkpoint_with_node(
+    node_manager: &NodeManagerConnector,
+    sandbox: &SandboxRow,
+    prospective_runtime: SnapshotExecutionMetadata,
+    snapshot_dir: &Path,
+) -> Result<(), Status> {
+    let dir = snapshot_dir.to_path_buf();
+    let prod = read_sidecar_async(&sandbox.id, move || {
+        let merged = match read_snapshot_json_execution(&dir)? {
+            Some(snap) => reconcile_sidecar_pair(&dir, prospective_runtime, snap)?,
+            None => prospective_runtime,
+        };
+        Ok(merged.into_execution())
+    })
+    .await?;
+    refuse_superseded_execution_with_node(node_manager, sandbox, &prod).await
 }
 
 #[cfg(test)]

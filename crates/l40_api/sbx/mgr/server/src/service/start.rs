@@ -1606,6 +1606,11 @@ impl SandboxManagerService {
         // Do not check out a stale pin on a source-local or legacy start.
         // A prepared start instead owns the scope until it consumes it.
         if restored_snapshot.preparation.is_none() {
+            // Refresh before adoption so an ordinary in-place remote restage
+            // that already repinned the row skips a redundant adopt transaction.
+            if restored_snapshot.storage_uri.is_some() {
+                sandbox = self.lookup_sandbox(&sandbox.id)?;
+            }
             if sandbox.current_local_artifact_id.is_none() {
                 let sandbox_dir = self.cache_root().join(&sandbox.id);
                 let local_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
@@ -1634,9 +1639,6 @@ impl SandboxManagerService {
                 }
             }
             self.require_published_checkpoint(&sandbox.id)?;
-            if restored_snapshot.storage_uri.is_some() {
-                sandbox = self.lookup_sandbox(&sandbox.id)?;
-            }
         }
         let restore_lease = if let Some(local_artifact_id) = sandbox.current_local_artifact_id {
             let span = tracing::info_span!(
@@ -1840,6 +1842,19 @@ impl SandboxManagerService {
                     sandbox.template
                 )));
             }
+            // Validate the prospective base runtime against any residual
+            // `snapshot.json` and the saved row before copying files or
+            // dropping the stopped disk pin in `write_warm_start_restaged`.
+            let base_meta = super::create_support::read_base_snapshot_execution_metadata(
+                std::path::Path::new(&snap_dir),
+            )?;
+            super::runtime_upgrade::node_effects::refuse_superseded_prospective_checkpoint_with_node(
+                &self.node_manager,
+                sandbox,
+                base_meta,
+                &snapshot_dir,
+            )
+            .await?;
 
             std::fs::create_dir_all(&snapshot_dir)
                 .map_err(|e| Status::internal(format!("create snapshot dir: {e}")))?;
