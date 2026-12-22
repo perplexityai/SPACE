@@ -4,9 +4,9 @@ This package builds the SPACE Firecracker guest seed rootfs (`//bazel/seed:rootf
 
 ## Downstream Consumption
 
-Other Bzlmod modules can build `@space//bazel/seed:rootfs`, `:base_rootfs`, `:seed_manifest` and the e2fsprogs aliases. The `rules_distroless` apt proxy for `seed_resolute_apt` is a non-dev dependency, and `//bazel:downstream_load_guard_test` keeps `//bazel/seed` free of dev-only loads. The OCI image (`//bazel/seed/image`) and the tests (`//bazel/seed/tests`) stay root-only. SPACE's `rules_distroless` `archive_override` applies only when SPACE is the root module, so consumers must provide their own `rules_distroless` override (0.11.2 is not on BCR).
+Other Bzlmod modules can build `@space//bazel/seed:rootfs`, `:base_rootfs`, `:rootfs_tar`, `:base_rootfs_tar`, `:seed_manifest` and the e2fsprogs aliases. The `rules_distroless` apt proxy for `seed_resolute_apt` is a non-dev dependency, and `//bazel:downstream_load_guard_test` keeps `//bazel/seed` free of dev-only loads. The OCI image (`//bazel/seed/image`) and the tests (`//bazel/seed/tests`) stay root-only. SPACE's `rules_distroless` `archive_override` applies only when SPACE is the root module, so consumers must provide their own `rules_distroless` override (0.11.2 is not on BCR).
 
-`:rootfs` and `:seed_manifest` also compile the guest Rust binaries. SPACE registers its toolchains as dev dependencies, and Bazel honors `inject_repo` only in the root module, so the consumer must provide both. `:base_rootfs` and the e2fsprogs aliases do not need this:
+`:rootfs`, `:rootfs_tar` and `:seed_manifest` also compile the guest Rust binaries. SPACE registers its toolchains as dev dependencies, and Bazel honors `inject_repo` only in the root module, so the consumer must provide both. `:base_rootfs`, `:base_rootfs_tar` and the e2fsprogs aliases do not need this:
 
 ```starlark
 bazel_dep(name = "rules_rs", version = "0.1.0")
@@ -39,6 +39,8 @@ SPACE's `.bazelrc` does not apply to consumers either, so a plain build compiles
 ```bash
 bazel build -c opt --@space//bazel/core:release_features=true @space//bazel/seed:rootfs
 ```
+
+To add layers before packing a filesystem, use the tarballs instead of the ext4 images: `:base_rootfs_tar` holds the `:base_rootfs` tree and `:rootfs_tar` holds the `:rootfs` tree. Both keep numeric ownership, setuid/setgid bits, hard links and `/dev/vsock`, and give every member the same fixed mtime. Unpacking them with ownership and the device node requires root; `mke2fs -d` built with libarchive can read a tarball unprivileged.
 
 ## Two-Stage Seed Architecture
 

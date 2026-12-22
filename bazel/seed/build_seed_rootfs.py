@@ -1,4 +1,4 @@
-"""Build a hermetic, unprivileged Firecracker seed ext4 rootfs image.
+"""Build a hermetic, unprivileged Firecracker seed rootfs (ext4 image or tar).
 
 Split into two cacheable stages:
 1. ``base`` (``//bazel/seed:base_rootfs``): assembles the Ubuntu 26.04 (resolute)
@@ -12,7 +12,10 @@ Split into two cacheable stages:
    ``/etc/spaced/compatibility-family`` via hermetic ``debugfs -w``,
    ``tune2fs -T``, and ``e2fsck -fn``.
 
-Both stages run completely unprivileged (no root, no loop mount, no fakeroot,
+``base-tar`` (``:base_rootfs_tar``) and ``overlay-tar`` (``:rootfs_tar``) write
+the same two trees as deterministic tarballs, with the same cache split.
+
+All stages run completely unprivileged (no root, no loop mount, no fakeroot,
 no network access) while preserving exact root/user ownership, setuid/setgid
 bits, special permissions, and ``/dev/vsock``.
 """
@@ -27,6 +30,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -64,6 +68,11 @@ _HEADROOM_BYTES = 100 * 1024 * 1024  # 100 MiB headroom (SSH host keys, logs, jo
 _BASE_REQUIRED_E2FSPROGS = frozenset({"mke2fs", "debugfs", "e2fsck", "resize2fs", "tune2fs"})
 _OVERLAY_REQUIRED_E2FSPROGS = frozenset({"debugfs", "dumpe2fs", "e2fsck", "resize2fs", "tune2fs"})
 _ALL_E2FSPROGS = _BASE_REQUIRED_E2FSPROGS | _OVERLAY_REQUIRED_E2FSPROGS
+
+# Static /dev/vsock character device.
+_VSOCK_MAJOR = 10
+_VSOCK_MINOR = 241
+_VSOCK_MODE = 0o666
 
 # Static guest configuration files checked in under bazel/seed/rootfs_files/.
 # Tuple fields: (guest_rel_path, mode, uid, gid).
@@ -547,11 +556,10 @@ def _quote_debugfs_path(path: str) -> str:
     return f'"{escaped}"'
 
 
-def generate_debugfs_fixups(staging: Path, meta: dict[str, InodeMeta]) -> list[str]:
-    """Generate debugfs -w commands to restore exact uid/gid/mode and /dev/vsock."""
-    cmds: list[str] = []
-    # Walk the actual staging tree so every inode written by mke2fs -d gets
-    # deterministic root/package ownership (never the build host's UID/GID).
+def _walk_staging(staging: Path, meta: dict[str, InodeMeta]) -> Iterator[tuple[str, InodeMeta]]:
+    """Yield every staged path with its guest ownership, mode and on-disk kind."""
+    # Walk the actual staging tree so every packed inode gets deterministic
+    # root/package ownership (never the build host's UID/GID).
     all_paths: list[tuple[str, str]] = []
     for root, dirs, files in os.walk(staging, followlinks=False):
         dirs.sort()
@@ -574,34 +582,53 @@ def generate_debugfs_fixups(staging: Path, meta: dict[str, InodeMeta]) -> list[s
     for rel, actual_kind in all_paths:
         entry = meta.get(rel)
         if entry is None:
-            uid, gid = 0, 0
-            st_mode = os.lstat(staging / rel).st_mode
-            mode = stat.S_IMODE(st_mode)
+            mode = stat.S_IMODE(os.lstat(staging / rel).st_mode)
+            yield rel, InodeMeta(uid=0, gid=0, mode=mode, kind=actual_kind)
         else:
-            uid, gid, mode = entry.uid, entry.gid, entry.mode
+            yield rel, InodeMeta(uid=entry.uid, gid=entry.gid, mode=entry.mode, kind=actual_kind)
 
+
+def generate_debugfs_fixups(staging: Path, meta: dict[str, InodeMeta]) -> list[str]:
+    """Generate debugfs -w commands to restore exact uid/gid/mode and /dev/vsock."""
+    cmds: list[str] = []
+    for rel, inode in _walk_staging(staging, meta):
         qpath = _quote_debugfs_path("/" + rel)
-        cmds.append(f"sif {qpath} uid {uid}")
-        cmds.append(f"sif {qpath} gid {gid}")
-        if actual_kind == "file":
-            full_mode = stat.S_IFREG | (mode & 0o7777)
+        cmds.append(f"sif {qpath} uid {inode.uid}")
+        cmds.append(f"sif {qpath} gid {inode.gid}")
+        if inode.kind == "file":
+            full_mode = stat.S_IFREG | (inode.mode & 0o7777)
             cmds.append(f"sif {qpath} mode 0{full_mode:o}")
-        elif actual_kind == "dir":
-            full_mode = stat.S_IFDIR | (mode & 0o7777)
+        elif inode.kind == "dir":
+            full_mode = stat.S_IFDIR | (inode.mode & 0o7777)
             cmds.append(f"sif {qpath} mode 0{full_mode:o}")
 
-    # Static /dev/vsock character device (major 10, minor 241, mode 0666).
     cmds.extend(
         [
             "cd /dev",
-            "mknod vsock c 10 241",
+            f"mknod vsock c {_VSOCK_MAJOR} {_VSOCK_MINOR}",
             "cd /",
             "sif /dev/vsock uid 0",
             "sif /dev/vsock gid 0",
-            "sif /dev/vsock mode 020666",
+            f"sif /dev/vsock mode 0{stat.S_IFCHR | _VSOCK_MODE:o}",
         ]
     )
     return cmds
+
+
+def _overlay_entries(
+    *,
+    spaced_bin: Path,
+    spaced_svc_bin: Path,
+    version_file: Path,
+    compat_family_file: Path,
+) -> tuple[tuple[Path, str, int], ...]:
+    """Return (host path, guest path, mode) for each root-owned overlay file."""
+    return (
+        (spaced_bin, "/usr/local/bin/spaced", 0o755),
+        (spaced_svc_bin, "/usr/local/bin/spaced-svc", 0o755),
+        (version_file, "/etc/spaced/version", 0o644),
+        (compat_family_file, "/etc/spaced/compatibility-family", 0o644),
+    )
 
 
 def generate_overlay_debugfs_commands(
@@ -612,14 +639,13 @@ def generate_overlay_debugfs_commands(
     compat_family_file: Path,
 ) -> list[str]:
     """Generate debugfs -w commands to inject spaced binaries and version metadata."""
-    entries = (
-        (spaced_bin, "/usr/local/bin/spaced", 0o755),
-        (spaced_svc_bin, "/usr/local/bin/spaced-svc", 0o755),
-        (version_file, "/etc/spaced/version", 0o644),
-        (compat_family_file, "/etc/spaced/compatibility-family", 0o644),
-    )
     cmds: list[str] = []
-    for host_path, guest_path, mode in entries:
+    for host_path, guest_path, mode in _overlay_entries(
+        spaced_bin=spaced_bin,
+        spaced_svc_bin=spaced_svc_bin,
+        version_file=version_file,
+        compat_family_file=compat_family_file,
+    ):
         qhost = _quote_debugfs_path(str(host_path))
         qguest = _quote_debugfs_path(guest_path)
         full_mode = stat.S_IFREG | (mode & 0o7777)
@@ -730,6 +756,23 @@ def mke2fs_command(mke2fs_bin: Path, staging: Path, img_path: Path) -> list[str]
     ]
 
 
+def _stage_base_tree(
+    staging: Path,
+    *,
+    apt_tar: Path,
+    cacerts_tar: Path,
+    rootfs_files_dir: Path | None,
+    arch: str,
+) -> dict[str, InodeMeta]:
+    """Assemble the base Ubuntu + static config tree and return its inode metadata."""
+    staging.mkdir(mode=0o755)
+    meta: dict[str, InodeMeta] = {}
+    extract_tar_usrmerge(apt_tar, staging, meta, apply_usrmerge=True, prune=True)
+    extract_tar_usrmerge(cacerts_tar, staging, meta, apply_usrmerge=False, prune=False)
+    populate_base_overlay(staging, meta, rootfs_files_dir=rootfs_files_dir, arch=arch)
+    return meta
+
+
 def build_base_ext4_image(
     *,
     apt_tar: Path,
@@ -747,12 +790,13 @@ def build_base_ext4_image(
     with tempfile.TemporaryDirectory(prefix="space-seed-base-rootfs-") as tmp:
         tmp_dir = Path(tmp)
         staging = tmp_dir / "rootfs"
-        staging.mkdir(mode=0o755)
-        meta: dict[str, InodeMeta] = {}
-
-        extract_tar_usrmerge(apt_tar, staging, meta, apply_usrmerge=True, prune=True)
-        extract_tar_usrmerge(cacerts_tar, staging, meta, apply_usrmerge=False, prune=False)
-        populate_base_overlay(staging, meta, rootfs_files_dir=rootfs_files_dir, arch=arch)
+        meta = _stage_base_tree(
+            staging,
+            apt_tar=apt_tar,
+            cacerts_tar=cacerts_tar,
+            rootfs_files_dir=rootfs_files_dir,
+            arch=arch,
+        )
 
         fixups_path = tmp_dir / "fixups.cmd"
         fixups_path.write_text(
@@ -794,6 +838,17 @@ def build_base_ext4_image(
         shutil.move(str(img_path), str(output_path))
 
 
+def _read_spaced_version(spaced_version_file: Path | None, cargo_toml: Path | None) -> str:
+    if spaced_version_file is not None:
+        spaced_version = spaced_version_file.read_text(encoding="utf-8").strip()
+        if not spaced_version:
+            raise ValueError(f"Empty spaced version file: {spaced_version_file}")
+        return spaced_version
+    if cargo_toml is not None:
+        return parse_workspace_version(cargo_toml.read_text(encoding="utf-8"))
+    raise ValueError("Either spaced_version_file or cargo_toml must be provided")
+
+
 def overlay_ext4_image(
     *,
     base_rootfs: Path,
@@ -806,14 +861,7 @@ def overlay_ext4_image(
     e2fsck_config: Path | None = None,
 ) -> None:
     """Copy base_rootfs, expand with headroom, and inject spaced binaries + version."""
-    if spaced_version_file is not None:
-        spaced_version = spaced_version_file.read_text(encoding="utf-8").strip()
-        if not spaced_version:
-            raise ValueError(f"Empty spaced version file: {spaced_version_file}")
-    elif cargo_toml is not None:
-        spaced_version = parse_workspace_version(cargo_toml.read_text(encoding="utf-8"))
-    else:
-        raise ValueError("Either spaced_version_file or cargo_toml must be provided")
+    spaced_version = _read_spaced_version(spaced_version_file, cargo_toml)
     spaced_compat = spaced_compatibility_family(spaced_version)
 
     env = mke2fs_env(e2fsck_config=e2fsck_config)
@@ -876,43 +924,174 @@ def overlay_ext4_image(
         shutil.move(str(img_path), str(output_path))
 
 
+def _tar_info(rel: str, *, mode: int, uid: int = 0, gid: int = 0) -> tarfile.TarInfo:
+    """Return a TarInfo for a guest path with the fixed timestamp and no host identity."""
+    info = tarfile.TarInfo(f"./{rel}" if rel else ".")
+    info.mode = mode
+    info.uid = uid
+    info.gid = gid
+    info.mtime = int(_FIXED_EXT4_TIME)
+    return info
+
+
+def build_base_tar(
+    *,
+    apt_tar: Path,
+    cacerts_tar: Path,
+    output_path: Path,
+    rootfs_files_dir: Path | None = None,
+    arch: str = "amd64",
+) -> None:
+    """Pack the tree of build_base_ext4_image as a deterministic, path-sorted tar."""
+    with tempfile.TemporaryDirectory(prefix="space-seed-base-rootfs-") as tmp:
+        staging = Path(tmp) / "rootfs"
+        meta = _stage_base_tree(
+            staging,
+            apt_tar=apt_tar,
+            cacerts_tar=cacerts_tar,
+            rootfs_files_dir=rootfs_files_dir,
+            arch=arch,
+        )
+
+        members = [_tar_info("", mode=0o755)]
+        members[0].type = tarfile.DIRTYPE
+        vsock = _tar_info("dev/vsock", mode=_VSOCK_MODE)
+        vsock.type = tarfile.CHRTYPE
+        vsock.devmajor = _VSOCK_MAJOR
+        vsock.devminor = _VSOCK_MINOR
+        members.append(vsock)
+
+        for rel, inode in _walk_staging(staging, meta):
+            info = _tar_info(rel, mode=inode.mode, uid=inode.uid, gid=inode.gid)
+            if inode.kind == "dir":
+                info.type = tarfile.DIRTYPE
+            elif inode.kind == "symlink":
+                info.type = tarfile.SYMTYPE
+                info.linkname = os.readlink(staging / rel)
+            members.append(info)
+        members.sort(key=lambda info: info.name)
+
+        first_link: dict[int, str] = {}
+        with tarfile.open(output_path, "w", format=tarfile.PAX_FORMAT) as tf:
+            for info in members:
+                if not info.isreg():
+                    tf.addfile(info)
+                    continue
+                src = staging / info.name
+                st = src.stat()
+                target = first_link.setdefault(st.st_ino, info.name)
+                if target != info.name:
+                    info.type = tarfile.LNKTYPE
+                    info.linkname = target
+                    tf.addfile(info)
+                    continue
+                info.size = st.st_size
+                with open(src, "rb") as f:
+                    tf.addfile(info, f)
+
+
+def overlay_tar(
+    *,
+    base_tar: Path,
+    spaced_bin: Path,
+    spaced_svc_bin: Path,
+    output_path: Path,
+    spaced_version_file: Path | None = None,
+    cargo_toml: Path | None = None,
+) -> None:
+    """Copy base_tar and add the files that overlay_ext4_image injects."""
+    spaced_version = _read_spaced_version(spaced_version_file, cargo_toml)
+    spaced_compat = spaced_compatibility_family(spaced_version)
+
+    with tempfile.TemporaryDirectory(prefix="space-seed-overlay-") as tmp:
+        version_file = Path(tmp) / "version"
+        version_file.write_text(f"{spaced_version}\n", encoding="utf-8")
+        compat_file = Path(tmp) / "compatibility-family"
+        compat_file.write_text(f"{spaced_compat}\n", encoding="utf-8")
+        overlay = {
+            f".{guest_path}": (host_path, mode)
+            for host_path, guest_path, mode in _overlay_entries(
+                spaced_bin=spaced_bin,
+                spaced_svc_bin=spaced_svc_bin,
+                version_file=version_file,
+                compat_family_file=compat_file,
+            )
+        }
+
+        with (
+            tarfile.open(base_tar, "r:") as base,
+            tarfile.open(output_path, "w", format=tarfile.PAX_FORMAT) as out,
+        ):
+            for member in base:
+                if member.name in overlay:
+                    continue
+                if member.islnk() and member.linkname in overlay:
+                    raise ValueError(f"{member.name} is a hard link to replaced {member.linkname}")
+                out.addfile(member, base.extractfile(member) if member.isreg() else None)
+            for name, (host_path, mode) in sorted(overlay.items()):
+                info = _tar_info(name.removeprefix("./"), mode=mode)
+                info.size = host_path.stat().st_size
+                with open(host_path, "rb") as f:
+                    out.addfile(info, f)
+
+
+def _add_base_inputs(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--arch", choices=("amd64", "arm64"), default="amd64")
+    parser.add_argument("--apt-tar", required=True, type=Path)
+    parser.add_argument("--cacerts-tar", required=True, type=Path)
+    parser.add_argument("--rootfs-files-dir", type=Path, default=None)
+    # A file inside rootfs_files/ locates the directory under both _main and
+    # external/<repo>/ execroots, which a fixed relative directory cannot.
+    parser.add_argument("--rootfs-files-marker", type=Path, default=None)
+    parser.add_argument("--output", required=True, type=Path)
+
+
+def _add_overlay_inputs(parser: argparse.ArgumentParser) -> None:
+    version_group = parser.add_mutually_exclusive_group(required=True)
+    version_group.add_argument("--spaced-version-file", type=Path, default=None)
+    version_group.add_argument("--cargo-toml", type=Path, default=None)
+    parser.add_argument("--spaced", required=True, type=Path)
+    parser.add_argument("--spaced-svc", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     base_parser = subparsers.add_parser("base", help="Build the cached base Ubuntu 26.04 ext4 image")
-    base_parser.add_argument("--arch", choices=("amd64", "arm64"), default="amd64")
-    base_parser.add_argument("--apt-tar", required=True, type=Path)
-    base_parser.add_argument("--cacerts-tar", required=True, type=Path)
-    base_parser.add_argument("--rootfs-files-dir", type=Path, default=None)
-    # A file inside rootfs_files/ locates the directory under both _main and
-    # external/<repo>/ execroots, which a fixed relative directory cannot.
-    base_parser.add_argument("--rootfs-files-marker", type=Path, default=None)
+    _add_base_inputs(base_parser)
     base_parser.add_argument("--mke2fs-config", type=Path, default=None)
     base_parser.add_argument("--e2fsck-config", type=Path, default=None)
     base_parser.add_argument("--e2fsprogs-bin", action="append", required=True)
-    base_parser.add_argument("--output", required=True, type=Path)
 
     overlay_parser = subparsers.add_parser(
         "overlay", help="Inject spaced binaries and version metadata onto base_rootfs"
     )
     overlay_parser.add_argument("--base-rootfs", required=True, type=Path)
-    version_group = overlay_parser.add_mutually_exclusive_group(required=True)
-    version_group.add_argument("--spaced-version-file", type=Path, default=None)
-    version_group.add_argument("--cargo-toml", type=Path, default=None)
-    overlay_parser.add_argument("--spaced", required=True, type=Path)
-    overlay_parser.add_argument("--spaced-svc", required=True, type=Path)
+    _add_overlay_inputs(overlay_parser)
     overlay_parser.add_argument("--e2fsck-config", type=Path, default=None)
     overlay_parser.add_argument("--e2fsprogs-bin", action="append", required=True)
-    overlay_parser.add_argument("--output", required=True, type=Path)
+
+    base_tar_parser = subparsers.add_parser(
+        "base-tar", help="Build the cached base Ubuntu 26.04 tree as a tar"
+    )
+    _add_base_inputs(base_tar_parser)
+
+    overlay_tar_parser = subparsers.add_parser(
+        "overlay-tar", help="Add spaced binaries and version metadata to the base tar"
+    )
+    overlay_tar_parser.add_argument("--base-tar", required=True, type=Path)
+    _add_overlay_inputs(overlay_tar_parser)
 
     args = parser.parse_args()
 
+    if args.command in ("base", "base-tar") and args.rootfs_files_marker is not None:
+        if args.rootfs_files_dir is not None:
+            parser.error("--rootfs-files-dir and --rootfs-files-marker are mutually exclusive")
+        args.rootfs_files_dir = args.rootfs_files_marker.parent.parent
+
     if args.command == "base":
-        if args.rootfs_files_marker is not None:
-            if args.rootfs_files_dir is not None:
-                parser.error("--rootfs-files-dir and --rootfs-files-marker are mutually exclusive")
-            args.rootfs_files_dir = args.rootfs_files_marker.parent.parent
         e2fsprogs_bins = _find_e2fsprogs_bins(
             args.e2fsprogs_bin, required=_BASE_REQUIRED_E2FSPROGS
         )
@@ -939,6 +1118,23 @@ def main() -> None:
             e2fsprogs_bins=e2fsprogs_bins,
             output_path=args.output,
             e2fsck_config=args.e2fsck_config,
+        )
+    elif args.command == "base-tar":
+        build_base_tar(
+            apt_tar=args.apt_tar,
+            cacerts_tar=args.cacerts_tar,
+            rootfs_files_dir=args.rootfs_files_dir,
+            output_path=args.output,
+            arch=args.arch,
+        )
+    elif args.command == "overlay-tar":
+        overlay_tar(
+            base_tar=args.base_tar,
+            spaced_version_file=args.spaced_version_file,
+            cargo_toml=args.cargo_toml,
+            spaced_bin=args.spaced,
+            spaced_svc_bin=args.spaced_svc,
+            output_path=args.output,
         )
 
 

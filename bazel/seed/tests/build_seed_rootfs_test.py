@@ -227,6 +227,108 @@ version = "0.8.2"
             self.assertIn("mknod vsock c 10 241", joined)
             self.assertIn("sif /dev/vsock mode 020666", joined)
 
+    def test_tar_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            apt_tar = tmp_path / "apt.tar"
+            with tarfile.open(apt_tar, "w") as tf:
+                for name, mode, gid in (
+                    ("./usr/lib/cargo/bin/sudo", 0o4755, 0),
+                    ("./usr/bin/ssh-agent", 0o2755, 101),
+                ):
+                    info = tarfile.TarInfo(name)
+                    info.size, info.mode, info.gid, info.mtime = 3, mode, gid, 12345
+                    tf.addfile(info, io.BytesIO(b"ELF"))
+                link = tarfile.TarInfo("./usr/bin/agent-link")
+                link.type = tarfile.LNKTYPE
+                link.linkname = "./usr/bin/ssh-agent"
+                tf.addfile(link)
+            cacerts_tar = tmp_path / "cacerts.tar"
+            with tarfile.open(cacerts_tar, "w"):
+                pass
+            spaced = tmp_path / "spaced-input"
+            spaced.write_bytes(b"spaced")
+            spaced_svc = tmp_path / "spaced-svc-input"
+            spaced_svc.write_bytes(b"spaced-svc")
+            version = tmp_path / "version-input"
+            version.write_text("0.8.2\n", encoding="utf-8")
+
+            outputs = []
+            for run in ("1", "2"):
+                base = tmp_path / f"base{run}.tar"
+                rootfs = tmp_path / f"rootfs{run}.tar"
+                build_seed_rootfs.build_base_tar(
+                    apt_tar=apt_tar, cacerts_tar=cacerts_tar, output_path=base
+                )
+                build_seed_rootfs.overlay_tar(
+                    base_tar=base,
+                    spaced_bin=spaced,
+                    spaced_svc_bin=spaced_svc,
+                    spaced_version_file=version,
+                    output_path=rootfs,
+                )
+                outputs.append((base.read_bytes(), rootfs.read_bytes()))
+                # Host timestamps and modes must not reach the archive.
+                for path in (spaced, spaced_svc):
+                    os.utime(path, (1, 1))
+                    path.chmod(0o600)
+            self.assertEqual(outputs[0], outputs[1])
+
+            with tarfile.open(base) as tf:
+                base_members = tf.getmembers()
+            names = [m.name for m in base_members]
+            self.assertEqual(names, sorted(set(names)))
+            self.assertEqual(
+                {(m.mtime, m.uname, m.gname) for m in base_members}, {(1700000000, "", "")}
+            )
+            by_name = {m.name: m for m in base_members}
+            sudo = by_name["./usr/lib/cargo/bin/sudo"]
+            self.assertEqual((sudo.mode, sudo.uid, sudo.gid), (0o4755, 0, 0))
+            # The first path in sort order carries the data of a hard-linked inode.
+            first = by_name["./usr/bin/agent-link"]
+            second = by_name["./usr/bin/ssh-agent"]
+            self.assertTrue(first.isreg())
+            self.assertEqual((first.mode, first.gid), (0o2755, 101))
+            self.assertTrue(second.islnk())
+            self.assertEqual(second.linkname, first.name)
+            home = by_name["./home/user"]
+            self.assertEqual((home.mode, home.uid, home.gid), (0o755, 2000, 2000))
+            self.assertEqual(by_name["./usr/bin/sudo"].linkname, "/etc/alternatives/sudo")
+            self.assertEqual(by_name["./etc/systemd/system/tmp.mount"].linkname, "/dev/null")
+            vsock = by_name["./dev/vsock"]
+            self.assertTrue(vsock.ischr())
+            self.assertEqual(
+                (vsock.devmajor, vsock.devminor, vsock.mode, vsock.uid, vsock.gid),
+                (10, 241, 0o666, 0, 0),
+            )
+
+            with tarfile.open(rootfs) as tf:
+                members = tf.getmembers()
+                self.assertEqual([m.name for m in members[: len(names)]], names)
+                self.assertEqual(
+                    {
+                        m.name: (m.mode, m.uid, m.gid, m.mtime, tf.extractfile(m).read())
+                        for m in members[len(names) :]
+                    },
+                    {
+                        "./usr/local/bin/spaced": (0o755, 0, 0, 1700000000, b"spaced"),
+                        "./usr/local/bin/spaced-svc": (0o755, 0, 0, 1700000000, b"spaced-svc"),
+                        "./etc/spaced/version": (0o644, 0, 0, 1700000000, b"0.8.2\n"),
+                        "./etc/spaced/compatibility-family": (0o644, 0, 0, 1700000000, b"0.8\n"),
+                    },
+                )
+
+            # Overlaying an already-overlaid tar replaces members, never duplicates them.
+            again = tmp_path / "again.tar"
+            build_seed_rootfs.overlay_tar(
+                base_tar=rootfs,
+                spaced_bin=spaced,
+                spaced_svc_bin=spaced_svc,
+                spaced_version_file=version,
+                output_path=again,
+            )
+            self.assertEqual(again.read_bytes(), rootfs.read_bytes())
+
     def test_populate_base_overlay_arm64_uses_ubuntu_ports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             staging = Path(tmp) / "staging"
