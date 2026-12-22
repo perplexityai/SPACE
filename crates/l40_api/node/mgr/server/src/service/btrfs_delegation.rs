@@ -1790,12 +1790,19 @@ impl NodeManagerService {
         }
 
         if stream_eof && filter.parent_uuid().is_none() {
+            crate::metrics::node_manager::btrfs_receive_stream_rejected(
+                crate::metrics::node_manager::BtrfsSendStreamRejection::Truncated,
+            );
             return Err(Status::invalid_argument(
                 "btrfs send stream ended before first command",
             ));
         }
 
-        validate_initial_stream_subvolume(&initial_validated)?;
+        validate_initial_stream_subvolume(&initial_validated).inspect_err(|_| {
+            crate::metrics::node_manager::btrfs_receive_stream_rejected(
+                crate::metrics::node_manager::BtrfsSendStreamRejection::Subvolume,
+            );
+        })?;
 
         let stream_parent = filter.parent_uuid().flatten();
         let template = self

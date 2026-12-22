@@ -286,11 +286,11 @@ fn validation_pins_bytes_and_rejects_before_scrubbing() {
     };
     let temp = tempfile::tempdir_in(fixture).unwrap();
     let root = ReceiveRoot::open(temp.path()).unwrap();
-    let bytes = include_bytes!("../../../fixtures/btrfs_send_v1.stream");
+    let bytes = build_test_send_stream(1, b"instance.ro", uuid::Uuid::from_bytes([1; 16]), None);
     let source_path = temp.path().join("stream");
-    std::fs::write(&source_path, bytes).unwrap();
+    std::fs::write(&source_path, &bytes).unwrap();
     let deadline = || std::time::Instant::now() + crate::host_command::MUTATION_BUDGET;
-    // The captured fixture is a full stream: no parent is expected.
+    // Full stream targeting `instance.ro`: no parent is expected.
     let mut prepared = ValidatedStream::prepare(
         &root.directory,
         &File::open(&source_path).unwrap(),
@@ -310,11 +310,11 @@ fn validation_pins_bytes_and_rejects_before_scrubbing() {
 
     std::fs::create_dir(temp.path().join("instance")).unwrap();
     std::fs::write(temp.path().join("instance/stale"), b"preserve").unwrap();
-    let mut v2 = bytes.to_vec();
+    let mut v2 = bytes.clone();
     v2[13..17].copy_from_slice(&2_u32.to_le_bytes());
     for input in [
         bytes[..bytes.len() / 2].to_vec(),
-        [bytes.as_slice(), bytes].concat(),
+        [bytes.as_slice(), bytes.as_slice()].concat(),
         v2,
     ] {
         std::fs::write(&source_path, input).unwrap();
@@ -329,6 +329,33 @@ fn validation_pins_bytes_and_rejects_before_scrubbing() {
         assert!(!temp.path().join("instance.ro").exists());
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 2);
     }
+
+    // Staged stream whose initial subvolume is not named `instance.ro` is
+    // refused with InvalidArgument before existing `instance` / `instance.ro`
+    // entries are touched.
+    let bad_name = build_test_send_stream(1, b"other.ro", uuid::Uuid::from_bytes([6; 16]), None);
+    std::fs::create_dir(temp.path().join("snapshot")).unwrap();
+    std::fs::write(temp.path().join("snapshot/rootfs.btrfs-send"), &bad_name).unwrap();
+    std::fs::create_dir(temp.path().join("instance.ro")).unwrap();
+    std::fs::write(temp.path().join("instance.ro/marker"), b"keep-instance-ro").unwrap();
+    let wrong_name_err = root
+        .receive_staged(None, None, Some(bad_name.len() as u64), None)
+        .unwrap_err();
+    assert_eq!(wrong_name_err.code(), tonic::Code::InvalidArgument);
+    assert!(
+        wrong_name_err.message().contains("instance.ro"),
+        "expected subvolume name error, got: {}",
+        wrong_name_err.message()
+    );
+    assert_eq!(
+        std::fs::read(temp.path().join("instance/stale")).unwrap(),
+        b"preserve"
+    );
+    assert_eq!(
+        std::fs::read(temp.path().join("instance.ro/marker")).unwrap(),
+        b"keep-instance-ro"
+    );
+
     let error = ValidatedStream::prepare(
         &root.directory,
         &File::open(&source_path).unwrap(),
@@ -771,7 +798,7 @@ fn validate_stream_from_refuses_private_copy_larger_than_admitted_length() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn validate_stream_from_requires_instance_ro_and_leaves_existing_entries_untouched() {
+fn validate_stream_from_requires_instance_ro() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let own_uuid = uuid::Uuid::from_bytes([6; 16]);
     let bad_name = build_test_send_stream(1, b"other.ro", own_uuid, None);
@@ -780,34 +807,15 @@ fn validate_stream_from_requires_instance_ro_and_leaves_existing_entries_untouch
     let mut f = File::open(file.path()).unwrap();
 
     let err = validate_stream_from(&mut f, 0, None, None, None, deadline).unwrap_err();
-    match err {
-        PrepareError::Status(status) => assert_eq!(status.code(), tonic::Code::InvalidArgument),
-        other => panic!("expected InvalidArgument status, got {other:?}"),
-    }
-
-    // Existing `instance` and `instance.ro` are never removed when validation
-    // refuses the staged stream before `receive_validated` runs.
-    let temp = tempfile::tempdir().unwrap();
-    std::fs::create_dir(temp.path().join("snapshot")).unwrap();
-    std::fs::write(temp.path().join("snapshot/rootfs.btrfs-send"), &bad_name).unwrap();
-    std::fs::create_dir(temp.path().join("instance")).unwrap();
-    std::fs::write(temp.path().join("instance/marker"), b"keep-instance").unwrap();
-    std::fs::create_dir(temp.path().join("instance.ro")).unwrap();
-    std::fs::write(temp.path().join("instance.ro/marker"), b"keep-instance-ro").unwrap();
-
-    let receive = ReceiveRoot::open(temp.path()).unwrap();
-    let err = receive
-        .receive_staged(None, None, Some(bad_name.len() as u64), None)
-        .unwrap_err();
-    assert_ne!(err.code(), tonic::Code::Ok);
-    assert_eq!(
-        std::fs::read(temp.path().join("instance/marker")).unwrap(),
-        b"keep-instance",
-        "existing instance must remain untouched on refusal"
+    let (status, rejection) = err.into_status_and_rejection();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert!(
+        status.message().contains("instance.ro"),
+        "expected subvolume name error, got: {}",
+        status.message()
     );
     assert_eq!(
-        std::fs::read(temp.path().join("instance.ro/marker")).unwrap(),
-        b"keep-instance-ro",
-        "existing instance.ro must remain untouched on refusal"
+        rejection,
+        Some(crate::metrics::node_manager::BtrfsSendStreamRejection::Subvolume)
     );
 }

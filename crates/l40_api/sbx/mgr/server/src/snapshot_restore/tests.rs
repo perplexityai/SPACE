@@ -2190,7 +2190,7 @@ async fn read_stream_parent_uuid_within_bounds_await_on_budget_expiry() {
         std::time::Duration::from_millis(50),
         move |_path, stopped| {
             let _ = started_tx.send(());
-            let _ = release_rx.recv();
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
             stopped_observed_clone.store(stopped(), Ordering::Release);
             worker_finished_clone.store(true, Ordering::Release);
             Ok(Some(parent))

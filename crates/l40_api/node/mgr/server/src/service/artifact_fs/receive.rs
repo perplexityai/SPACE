@@ -563,6 +563,10 @@ fn publish_entry_noreplace(
 #[derive(Debug)]
 enum PrepareError {
     Framing(crate::service::btrfs_send_stream::FramingError),
+    Rejected(
+        Status,
+        crate::metrics::node_manager::BtrfsSendStreamRejection,
+    ),
     Status(Status),
 }
 
@@ -581,6 +585,7 @@ impl PrepareError {
                     Some(reason),
                 )
             }
+            Self::Rejected(status, reason) => (status, Some(reason)),
             Self::Status(status) => (status, None),
         }
     }
@@ -679,7 +684,12 @@ fn validate_stream_from(
                 crate::service::btrfs_delegation::validate_initial_stream_subvolume(
                     first_cmd_bytes,
                 )
-                .map_err(PrepareError::Status)?;
+                .map_err(|status| {
+                    PrepareError::Rejected(
+                        status,
+                        crate::metrics::node_manager::BtrfsSendStreamRejection::Subvolume,
+                    )
+                })?;
                 initial_buf.clear();
                 checked_initial_subvol = true;
             }
@@ -687,9 +697,10 @@ fn validate_stream_from(
     }
     framing.finish().map_err(PrepareError::Framing)?;
     if !checked_initial_subvol {
-        return Err(PrepareError::Status(Status::invalid_argument(
-            "btrfs send stream missing initial subvolume command",
-        )));
+        return Err(PrepareError::Rejected(
+            Status::invalid_argument("btrfs send stream missing initial subvolume command"),
+            crate::metrics::node_manager::BtrfsSendStreamRejection::Truncated,
+        ));
     }
     stream
         .seek(std::io::SeekFrom::Start(offset))
