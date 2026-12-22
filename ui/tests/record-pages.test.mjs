@@ -45,6 +45,17 @@ test('activity and rate limits keep one page of results across layout changes', 
     await page.goto(origin + '/dashboard/' + route);
     const rows = page.locator('main tr[data-row-key]:visible');
     await rows.first().waitFor();
+    if (route === 'rate-limits') {
+      const search = page.getByRole('textbox', { name: 'Search routes' });
+      // The native spec has no E2B paths and the policy has no saved overrides.
+      for (const key of ['GET /sandboxes/{sandboxID}', 'POST /e2b/api/v2/sandboxes/{sandboxID}/connect']) {
+        await search.fill(key);
+        assert.deepEqual(await rows.evaluateAll(els => els.map(el => el.dataset.rowKey)), [key]);
+      }
+      // Paginate just the synthetic native records, as on the other pages.
+      await search.fill('/items/');
+      await rows.nth(24).waitFor();
+    }
     assert.equal(await rows.count(), 25);
     if (route === 'operations') {
       const badge = rows.first().getByText('succeeded', { exact: true });

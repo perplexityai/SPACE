@@ -11,7 +11,7 @@ import { useRecordPage } from '@/components/responsive-records';
 import { ApiError, adminApi } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import {
-  type Limits, type StoredLimits, MIN_RPS, limitChanges, limitsDocument, limitsUpdate,
+  type Limits, type StoredLimits, MIN_RPS, e2bRoutes, limitChanges, limitsDocument, limitsUpdate,
   loadLimits, publicRoutes, repairError, requestGenerations, validRate,
 } from '@/lib/rate-limits';
 import styles from './rates.module.css';
@@ -171,7 +171,7 @@ export default function RateLimitsPage() {
   const fallback = String(stored?.default_rps ?? 1000);
   const defaultRate = draft.get('default') ?? fallback;
   const search = query.trim().toLowerCase();
-  const allRoutes = Array.from(new Set([...saved.keys(), ...(catalog ?? []), ...draft.keys()]))
+  const allRoutes = Array.from(new Set([...saved.keys(), ...(catalog ?? []), ...e2bRoutes, ...draft.keys()]))
     .filter(key => key !== 'default');
   const routeCounts = {
     'All routes': allRoutes.length,
@@ -352,7 +352,7 @@ export default function RateLimitsPage() {
 
             {catalog?.length === 0 && (
               <Alert type="warning" showIcon
-                title="Route list unavailable. Saved limits are still editable. Add other routes by method and path." />
+                title="Native route list unavailable. E2B routes and saved limits are still editable." />
             )}
 
             <div>
