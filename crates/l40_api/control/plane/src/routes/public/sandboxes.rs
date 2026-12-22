@@ -999,10 +999,16 @@ pub async fn update_sandbox(
     Ok((StatusCode::ACCEPTED, Json(response)))
 }
 
+type SandboxActionAuth = (
+    Extension<AuthOrg>,
+    Extension<AuthUser>,
+    Option<Extension<crate::middleware::auth::AuthFederatedOwner>>,
+    Option<Extension<super::owner_scope::AuthorizedSandbox>>,
+);
+
 pub async fn apply_custom_sandbox_action(
     State(state): State<AppState>,
-    Extension(AuthOrg(org)): Extension<AuthOrg>,
-    Extension(AuthUser(actor)): Extension<AuthUser>,
+    (Extension(AuthOrg(org)), Extension(AuthUser(actor)), federated, authorized): SandboxActionAuth,
     headers: HeaderMap,
     Path(sandbox_id_and_action): Path<String>,
     body: Bytes,
@@ -1011,6 +1017,20 @@ pub async fn apply_custom_sandbox_action(
         return super::timeout::set_timeout(&state, org.id, sandbox_id, &headers, &body)
             .await
             .map(IntoResponse::into_response);
+    }
+    if let Some(sandbox_id) = sandbox_id_and_action.strip_suffix(":fork") {
+        return super::fork::fork_sandbox(
+            &state,
+            org.id,
+            actor.id,
+            federated.as_ref().map(|Extension(owner)| owner),
+            authorized,
+            sandbox_id,
+            &headers,
+            &body,
+        )
+        .await
+        .map(IntoResponse::into_response);
     }
     let (sandbox_id, action) = parse_action_segment(&sandbox_id_and_action, |operation| {
         crate::routes::hidden_operations::visible(&state, org.id, operation)

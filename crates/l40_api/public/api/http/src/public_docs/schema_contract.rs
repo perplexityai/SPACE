@@ -151,6 +151,7 @@ pub(super) fn insert_generated_stable_schemas(spec: &mut Value) {
     let mut request_generator = settings.clone().for_deserialize().into_generator();
     request_generator.subschema_for::<pplx_space_public_api::credential_references::RegisterCredentialReferenceRequest>();
     request_generator.subschema_for::<pplx_space_public_api::CreateSandboxRequest>();
+    request_generator.subschema_for::<pplx_space_public_api::ForkSandboxRequest>();
     request_generator.subschema_for::<pplx_space_public_api::SetSandboxTimeoutRequest>();
     request_generator.subschema_for::<pplx_space_public_api::CreateCommandRequest>();
     request_generator.subschema_for::<pplx_space_public_api::ProcessSignalRequest>();

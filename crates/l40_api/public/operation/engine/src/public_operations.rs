@@ -352,6 +352,23 @@ impl PublicOperationStore {
             .transpose()
     }
 
+    pub async fn fetch_fork_target_sandbox_id(
+        &self,
+        org_id: OrgId,
+        operation_id: OperationId,
+    ) -> Result<Option<SandboxId>, PublicOperationStoreError> {
+        let payload =
+            operation_store::operations::fork_payload(&self.db, org_id, operation_id).await?;
+
+        payload
+            .map(|payload| {
+                let payload = crate::fork_operations::decode_fork_payload(payload)
+                    .map_err(PublicOperationStoreError::InvalidStoredForkPayload)?;
+                Ok(payload.target_sandbox_id())
+            })
+            .transpose()
+    }
+
     /// The admin reads list every operation column and, for a sandbox
     /// create, the payload's `requested_by_user_id`, which only the admin
     /// record exposes. No other kind's payload defines that key, so they

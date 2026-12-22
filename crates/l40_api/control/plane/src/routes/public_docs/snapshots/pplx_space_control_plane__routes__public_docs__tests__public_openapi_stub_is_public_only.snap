@@ -145,6 +145,9 @@ expression: paths_by_method
   "/sandboxes/{sandbox_id}:enable_snapshots": [
     "post"
   ],
+  "/sandboxes/{sandbox_id}:fork": [
+    "post"
+  ],
   "/sandboxes/{sandbox_id}:kill": [
     "post"
   ],
