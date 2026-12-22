@@ -1069,9 +1069,11 @@ fn updates_of_volumes(code: &str) -> usize {
 }
 
 /// [`delete_volume`] does not check the owner of the row it deletes. That
-/// rests on one fact: no statement of this crate, which owns the table,
-/// changes a row after its insert, so the owner that a caller read is the
-/// owner at the delete. This test fails when the production file gains an
+/// rests on two facts, and this test guards the first one: no statement of
+/// this crate, which owns the table, changes a row after its insert, so a
+/// row keeps the owner that a caller read. The second fact, that an id is
+/// not used a second time, is in the doc of [`delete_volume`]. This test
+/// does not guard it. This test fails when the production file gains an
 /// `UPDATE` of `volumes`, or an upsert. A verb that changes `user_id` or
 /// `org_id` must then lock the row, and the delete must check the owner
 /// under that lock.
