@@ -132,7 +132,7 @@ The Kind systemtest targets live in [`BUILD.bazel`](./BUILD.bazel) and build on
 | --- | --- | --- | --- | --- |
 | `:kind_direct_cluster` | `direct` | `static` | `off` | `//bazel/systemtest:kind_direct_smoke_shard_{1..5}_test` (5 shards; the `:kind_direct_smoke_test` suite runs all five) |
 | `:kind_kubernetes_cluster` | `kubernetes` | `exchange` | `otel` | `//bazel/systemtest:kind_smoke_shard_{1..14}_test` (14 shards) |
-| `:kind_kubernetes_no_telemetry_cluster` | `kubernetes` | `exchange` | `off` | `//bazel/systemtest:kind_firewall_rules_*_test` (`controller_and_wakeup_faults_are_safe`, `node_manager_crashes_are_safe`, `refused_install_stops_rollout`, and `rollout_proves_and_adopts` with `--config=kind-test-hooks`) |
+| `:kind_kubernetes_no_telemetry_cluster` | `kubernetes` | `exchange` | `off` | `//bazel/systemtest:kind_firewall_rules_*_test` (`controller_and_wakeup_faults_are_safe`, `held_wakeup_fails_at_max_attempts`, `node_manager_crashes_are_safe`, `refused_install_stops_rollout`, and `rollout_proves_and_adopts` with `--config=kind-test-hooks`) |
 
 The inner test scripts ([`kind_direct_smoke_test.sh`](./kind_direct_smoke_test.sh)
 and [`kind_kubernetes_smoke_test.sh`](./kind_kubernetes_smoke_test.sh)) use the

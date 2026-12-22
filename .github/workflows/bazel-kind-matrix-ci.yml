@@ -292,6 +292,7 @@ jobs:
           - rollout_proves_and_adopts
           - refused_install_stops_rollout
           - controller_and_wakeup_faults_are_safe
+          - held_wakeup_fails_at_max_attempts
           - node_manager_crashes_are_safe
     steps:
       - *kind-checkout

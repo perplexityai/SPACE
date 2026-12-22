@@ -821,11 +821,12 @@ firewall, disable `run_kind_smoke`. Pull CI defers affected drafts unless
 labelled `kind-smoke`. The PR gate matches the Bazel targets
 `//bazel/systemtest:kind_firewall_rules_*_test`, so changes to shared service
 images can select this lane too. Nightly runs do not depend on that selection.
-The four scenarios:
+The five scenarios:
 
 - `local.firewall_rules_rollout_proves_and_adopts`
 - `local.firewall_rules_refused_install_stops_rollout`
 - `local.firewall_rules_controller_and_wakeup_faults_are_safe`
+- `local.firewall_rules_held_wakeup_fails_at_max_attempts`
 - `local.firewall_rules_node_manager_crashes_are_safe`
 
 They stay manual-tier, so the shards never select them. Each one rolls the
