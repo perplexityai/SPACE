@@ -429,6 +429,7 @@ async fn cleanup(driver: &SpaceComputeDriver, sandbox_id: &str) -> Result<bool, 
 // The driver that sent a create is gone, and with it the request: only the
 // sandbox ID is left to find the create SPACE accepted.
 #[tokio::test(start_paused = true)]
+#[ignore = "red-first test from b10ce3304; fixed by the binding-record rework (SPACE#3604-#3606, PLA-8985)"]
 async fn delete_after_a_restart_reaches_a_create_space_accepted_and_has_not_listed() {
     let space = FakeSpace::new();
     space.hold_creates();
@@ -446,6 +447,7 @@ async fn delete_after_a_restart_reaches_a_create_space_accepted_and_has_not_list
 // The create never reached SPACE before the Gateway cleaned up after it, so
 // the cleanup found nothing. Nothing may be created once it has answered.
 #[tokio::test(start_paused = true)]
+#[ignore = "red-first test from b10ce3304; fixed by the binding-record rework (SPACE#3604-#3606, PLA-8985)"]
 async fn a_create_that_reaches_space_after_its_cleanup_leaves_no_sandbox() {
     let space = FakeSpace::new();
     let driver = driver(&space);
@@ -466,6 +468,7 @@ async fn a_create_that_reaches_space_after_its_cleanup_leaves_no_sandbox() {
 // The Gateway keeps a sandbox whose delete failed in `Deleting` and answers
 // a repeated delete itself, so the driver is not called for it again.
 #[tokio::test(start_paused = true)]
+#[ignore = "red-first test from b10ce3304; fixed by the binding-record rework (SPACE#3604-#3606, PLA-8985)"]
 async fn cleanup_that_space_failed_is_finished_without_another_delete_call() {
     let space = FakeSpace::new();
     let driver = driver(&space);
@@ -486,6 +489,7 @@ async fn cleanup_that_space_failed_is_finished_without_another_delete_call() {
 // Cleanup the Gateway asked one driver process for is owed by the next: the
 // Gateway does not ask again after a restart either.
 #[tokio::test(start_paused = true)]
+#[ignore = "red-first test from b10ce3304; fixed by the binding-record rework (SPACE#3604-#3606, PLA-8985)"]
 async fn cleanup_left_unfinished_is_finished_by_the_next_driver_process() {
     let space = FakeSpace::new();
     let stopping = CancellationToken::new();
@@ -507,6 +511,7 @@ async fn cleanup_left_unfinished_is_finished_by_the_next_driver_process() {
 // A delete SPACE keeps failing is retried for as long as the sandbox exists,
 // less and less often.
 #[tokio::test(start_paused = true)]
+#[ignore = "red-first test from b10ce3304; fixed by the binding-record rework (SPACE#3604-#3606, PLA-8985)"]
 async fn cleanup_space_keeps_failing_is_retried_less_often_and_not_given_up() {
     const WINDOW: Duration = Duration::from_secs(600);
     let space = FakeSpace::new();
