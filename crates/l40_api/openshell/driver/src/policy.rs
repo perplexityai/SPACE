@@ -12,11 +12,20 @@
 //!   answers the guest receives, and the guest image resolves through
 //!   [`GUEST_DNS_RESOLVERS`].
 //!
+//! HTTP rules: a `protocol: rest`, enforce-mode endpoint on port
+//! 443 with `rules: [{allow: {method, path}}]` becomes one SPACE exact
+//! endpoint per rule (GET or POST, literal path), with TLS interception on.
+//! SPACE resolves exact-endpoint hosts itself, so no resolver is opened. A
+//! SPACE policy with exact endpoints admits no other grants, so:
+//! - an L4 allow for a host that also has HTTP rules is dropped with a note;
+//!   the HTTP rules win and the host is not opened wholesale;
+//! - an L4 allow for any other host alongside HTTP rules rejects the policy.
+//!
 //! Per-binary rules (`binaries`) cannot be expressed per sandbox and are
 //! ignored with a note; they are deferred. Everything else the SPACE policy
-//! cannot express (L7 protocols and rules, access presets, audit mode,
-//! credential injection, middlewares, Cedar) rejects the whole policy, so a
-//! policy is never silently widened.
+//! cannot express (other L7 protocols, globs, deny rules, access presets,
+//! audit mode, TLS skip on HTTP rules, credential injection, middlewares,
+//! Cedar) rejects the whole policy, so a policy is never silently widened.
 //!
 //! Filesystem, Landlock and process settings are not network policy; they
 //! are reported in the notes and not applied.
@@ -25,12 +34,20 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
 use pplx_space_net_common::{
-    DomainName, EgressDefaultAction, EgressDestinationV1, EgressPolicyV1, NetworkPolicyV1,
-    WildcardDomainName,
+    DomainName, EgressDefaultAction, EgressDestinationV1, EgressPolicyV1, ExactEndpointV1,
+    NetworkPolicyV1, TlsInterception, WildcardDomainName,
 };
 use pplx_space_openshell_protocol::openshell::sandbox::v1::{
-    NetworkEndpoint, NetworkEnforcementMode, NetworkPolicyRule, NetworkTlsMode, SandboxPolicy,
+    L7Allow, L7Rule, NetworkEndpoint, NetworkEnforcementMode, NetworkPolicyRule, NetworkTlsMode,
+    SandboxPolicy,
 };
+
+/// The most exact endpoints one SPACE policy admits.
+pub const MAX_EXACT_ENDPOINTS: usize = 64;
+/// The only port SPACE exact endpoints match.
+const HTTPS_PORT: u32 = 443;
+/// Longest path SPACE admits in an exact endpoint.
+const MAX_PATH_LEN: usize = 2048;
 
 /// The static resolvers in the SPACE guest images' `/etc/resolv.conf`.
 pub const GUEST_DNS_RESOLVERS: [IpAddr; 2] = [
@@ -55,36 +72,90 @@ pub struct Untranslatable(pub String);
 /// egress.
 pub fn translate(policy: Option<&SandboxPolicy>) -> Result<Translation, Untranslatable> {
     let mut notes = Vec::new();
-    let mut allow = Vec::new();
+    let mut grants = Grants::default();
     if let Some(policy) = policy {
         reject_unsupported_sections(policy)?;
         note_unapplied_sections(policy, &mut notes);
         let rules: BTreeMap<_, _> = policy.network_policies.iter().collect();
         for (key, rule) in rules {
-            translate_rule(key, rule, &mut allow, &mut notes)?;
-        }
-    }
-    if allow.iter().any(is_domain) {
-        notes.push(format!(
-            "allowing the guest DNS resolvers {GUEST_DNS_RESOLVERS:?} so allowed domains resolve"
-        ));
-        for resolver in GUEST_DNS_RESOLVERS.into_iter().rev() {
-            allow.insert(0, EgressDestinationV1::Ip(resolver));
-        }
-    }
-    let mut unique = Vec::with_capacity(allow.len());
-    for destination in allow {
-        if !unique.contains(&destination) {
-            unique.push(destination);
+            translate_rule(key, rule, &mut grants, &mut notes)?;
         }
     }
     let mut network = NetworkPolicyV1::deny_all();
-    network.egress = EgressPolicyV1::new(EgressDefaultAction::Deny, unique, Vec::new())
+    if grants.exact.is_empty() {
+        network.egress = EgressPolicyV1::new(
+            EgressDefaultAction::Deny,
+            host_allows(grants.hosts, &mut notes),
+            Vec::new(),
+        )
         .map_err(|error| Untranslatable(error.to_string()))?;
+    } else {
+        for (key, host) in grants.hosts {
+            match host {
+                EgressDestinationV1::Domain(domain)
+                    if grants.exact.iter().any(|endpoint| endpoint.host == domain) =>
+                {
+                    notes.push(format!(
+                        "network_policies.{key}: {domain} host allow dropped; its HTTP rules \
+                         decide what is allowed"
+                    ));
+                }
+                other => {
+                    return Err(Untranslatable(format!(
+                        "network_policies.{key}: SPACE cannot combine a host allow ({}) with \
+                         HTTP rules in one policy",
+                        destination_label(&other)
+                    )));
+                }
+            }
+        }
+        if grants.exact.len() > MAX_EXACT_ENDPOINTS {
+            return Err(Untranslatable(format!(
+                "{} HTTP rules exceed the SPACE limit of {MAX_EXACT_ENDPOINTS}",
+                grants.exact.len()
+            )));
+        }
+        network.egress.exact_endpoints = grants.exact;
+        network.tls_interception = TlsInterception::On;
+    }
     Ok(Translation {
         policy: network,
         notes,
     })
+}
+
+/// What the network rules grant, before they are combined.
+#[derive(Default)]
+struct Grants {
+    /// L4 allows with the rule key that asked for each.
+    hosts: Vec<(String, EgressDestinationV1)>,
+    /// HTTP rules, without duplicates.
+    exact: Vec<ExactEndpointV1>,
+}
+
+/// The allow list for a policy with only host allows: the hosts, plus the
+/// guest resolvers when a domain must resolve.
+fn host_allows(
+    hosts: Vec<(String, EgressDestinationV1)>,
+    notes: &mut Vec<String>,
+) -> Vec<EgressDestinationV1> {
+    let mut allow: Vec<EgressDestinationV1> = Vec::new();
+    if hosts.iter().any(|(_, host)| is_domain(host)) {
+        notes.push(format!(
+            "allowing the guest DNS resolvers {GUEST_DNS_RESOLVERS:?} so allowed domains resolve"
+        ));
+        allow.extend(GUEST_DNS_RESOLVERS.map(EgressDestinationV1::Ip));
+    }
+    for (_, host) in hosts {
+        if !allow.contains(&host) {
+            allow.push(host);
+        }
+    }
+    allow
+}
+
+fn destination_label(destination: &EgressDestinationV1) -> String {
+    serde_json::to_string(destination).unwrap_or_else(|_| format!("{destination:?}"))
 }
 
 fn reject_unsupported_sections(policy: &SandboxPolicy) -> Result<(), Untranslatable> {
@@ -129,7 +200,7 @@ fn note_unapplied_sections(policy: &SandboxPolicy, notes: &mut Vec<String>) {
 fn translate_rule(
     key: &str,
     rule: &NetworkPolicyRule,
-    allow: &mut Vec<EgressDestinationV1>,
+    grants: &mut Grants,
     notes: &mut Vec<String>,
 ) -> Result<(), Untranslatable> {
     if !rule.binaries.is_empty() {
@@ -137,16 +208,121 @@ fn translate_rule(
             "network_policies.{key}: binaries ignored; SPACE applies the rule to the whole sandbox"
         ));
     }
+    let refuse = |reason: String| Untranslatable(format!("network_policies.{key}: {reason}"));
     for endpoint in &rule.endpoints {
-        let destination = destination(endpoint)
-            .map_err(|reason| Untranslatable(format!("network_policies.{key}: {reason}")))?;
+        if endpoint.protocol == "rest" {
+            for exact in exact_endpoints(endpoint).map_err(refuse)? {
+                if !grants.exact.contains(&exact) {
+                    grants.exact.push(exact);
+                }
+            }
+            continue;
+        }
+        let destination = destination(endpoint).map_err(refuse)?;
         notes.push(format!(
             "network_policies.{key}: {} allowed on all ports; SPACE egress has no port selector",
             endpoint.host
         ));
-        allow.push(destination);
+        grants.hosts.push((key.to_owned(), destination));
     }
     Ok(())
+}
+
+/// The SPACE exact endpoints for a `protocol: rest` endpoint: one per allow
+/// rule. Anything beyond enforce mode, port 443, inspected TLS and literal
+/// GET/POST paths is refused.
+fn exact_endpoints(endpoint: &NetworkEndpoint) -> Result<Vec<ExactEndpointV1>, String> {
+    let host = endpoint.host.trim();
+    if endpoint.enforcement() != NetworkEnforcementMode::Enforce {
+        return Err(format!("{host}: HTTP rules need enforcement: enforce"));
+    }
+    if endpoint.tls() != NetworkTlsMode::Unspecified {
+        return Err(format!(
+            "{host}: HTTP rules need TLS inspection; tls must be unset"
+        ));
+    }
+    if endpoint.port != HTTPS_PORT || !endpoint.ports.iter().all(|port| *port == HTTPS_PORT) {
+        return Err(format!("{host}: HTTP rules are supported on port 443 only"));
+    }
+    let rules_only = NetworkEndpoint {
+        host: endpoint.host.clone(),
+        port: endpoint.port,
+        ports: endpoint.ports.clone(),
+        protocol: endpoint.protocol.clone(),
+        tls: endpoint.tls,
+        enforcement: endpoint.enforcement,
+        rules: endpoint.rules.clone(),
+        advisor_proposed: endpoint.advisor_proposed,
+        ..Default::default()
+    };
+    if *endpoint != rules_only {
+        return Err(format!(
+            "{host}: only host, port 443 and allow rules are supported for HTTP (no deny \
+             rules, access presets, allowed_ips, paths or credentials)"
+        ));
+    }
+    if endpoint.rules.is_empty() {
+        return Err(format!(
+            "{host}: an HTTP endpoint needs at least one allow rule"
+        ));
+    }
+    if host.parse::<IpAddr>().is_ok() || host.starts_with("*.") {
+        return Err(format!("{host}: HTTP rules need an exact domain name"));
+    }
+    let domain = host
+        .parse::<DomainName>()
+        .map_err(|error| format!("{host}: {error}"))?;
+    endpoint
+        .rules
+        .iter()
+        .map(|rule| {
+            let (method, path) = allow_rule(rule).map_err(|reason| format!("{host}: {reason}"))?;
+            Ok(ExactEndpointV1 {
+                host: domain.clone(),
+                port: 443,
+                method,
+                path,
+            })
+        })
+        .collect()
+}
+
+/// The method and path of one literal allow rule.
+fn allow_rule(rule: &L7Rule) -> Result<(String, String), String> {
+    let allow = rule.allow.as_ref().ok_or("a rule without allow")?;
+    let literal = L7Allow {
+        method: allow.method.clone(),
+        path: allow.path.clone(),
+        ..Default::default()
+    };
+    if *allow != literal {
+        return Err(
+            "only method and path are supported in an allow rule (no query, command or \
+             GraphQL matchers)"
+                .to_owned(),
+        );
+    }
+    let method = allow.method.trim();
+    if !matches!(method, "GET" | "POST") {
+        return Err(format!(
+            "method {method:?} is not supported; use GET or POST"
+        ));
+    }
+    let path = allow.path.as_str();
+    if !path.starts_with('/')
+        || path.len() > MAX_PATH_LEN
+        || path.contains("//")
+        || path.split('/').any(|segment| matches!(segment, "." | ".."))
+        || !path
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/._~-".contains(&byte))
+    {
+        return Err(format!(
+            "path {path:?} must be a literal absolute path of letters, digits and /._~- \
+             (no globs, query, empty or dot segments)"
+        ));
+    }
+    Ok((method.to_owned(), path.to_owned()))
 }
 
 /// The SPACE destination for an L4 endpoint. Anything beyond host, ports,
@@ -155,7 +331,7 @@ fn destination(endpoint: &NetworkEndpoint) -> Result<EgressDestinationV1, String
     let host = endpoint.host.trim();
     if !matches!(endpoint.protocol.as_str(), "" | "tcp") {
         return Err(format!(
-            "{host}: protocol {:?} needs L7 inspection, which SPACE does not do",
+            "{host}: protocol {:?} is not supported; use tcp or rest",
             endpoint.protocol
         ));
     }

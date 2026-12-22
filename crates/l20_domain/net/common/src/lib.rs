@@ -52,6 +52,8 @@ pub mod proto {
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkPolicyProtoError {
+    #[error("invalid exact endpoint or incompatible policy")]
+    InvalidEndpoint,
     #[error("network_policy.tls_interception must be unspecified, off, or on")]
     InvalidTlsInterception,
     #[error("network_policy.version must be v1")]
@@ -438,6 +440,7 @@ impl<'de> Deserialize<'de> for NetworkPolicyV1 {
         };
         validate_egress_forward_rules(&mut policy)
             .map_err(|failure| de::Error::custom(failure.error))?;
+        policy.validate_endpoint().map_err(de::Error::custom)?;
         Ok(policy)
     }
 }
@@ -467,6 +470,38 @@ pub fn network_policy_hash(policy: &NetworkPolicy) -> String {
 }
 
 impl NetworkPolicyV1 {
+    fn validate_endpoint(&self) -> Result<(), NetworkPolicyProtoError> {
+        let endpoints = &self.egress.exact_endpoints;
+        if endpoints.is_empty() {
+            return Ok(());
+        }
+        if endpoints.len() > 64
+            || self.tls_interception.is_off()
+            || self.default_action().allows_egress()
+            || !self.egress.allow.is_empty()
+            || !self.egress.deny.is_empty()
+            || self.has_egress_forward_rules()
+            || !self.tls_interception_exemptions.is_empty()
+            || !self.network_credential_rules.is_empty()
+            || endpoints.iter().any(|ep| {
+                let p = &ep.path;
+                ep.port != 443
+                    || ep.host.as_str().parse::<IpAddr>().is_ok()
+                    || !matches!(ep.method.as_str(), "GET" | "POST")
+                    || !p.starts_with('/')
+                    || p.len() > 2048
+                    || p.contains("//")
+                    || p.split('/').any(|s| matches!(s, "." | ".."))
+                    || !p
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"/._~-".contains(&b))
+            })
+        {
+            return Err(NetworkPolicyProtoError::InvalidEndpoint);
+        }
+        Ok(())
+    }
+
     pub fn allow_all() -> Self {
         Self {
             version: NetworkPolicyVersion::V1,
@@ -533,6 +568,11 @@ impl NetworkPolicyV1 {
         port: u16,
         dns_allowed_ip: bool,
     ) -> EgressDecision {
+        if !self.egress.exact_endpoints.is_empty() && port != 443 {
+            return EgressDecision::Deny {
+                reason: DenyReason::Rule,
+            };
+        }
         self.egress_decision(ip, Some(port), dns_allowed_ip)
     }
 
@@ -606,6 +646,13 @@ impl NetworkPolicyV1 {
     /// Whether an allow names `domain` on some port. DNS and attribution use
     /// this; TCP admission uses [`Self::explicitly_allows_domain_port`].
     pub fn matches_domain_allow_rule(&self, domain: &DomainName) -> bool {
+        if !self.egress.exact_endpoints.is_empty() {
+            return self
+                .egress
+                .exact_endpoints
+                .iter()
+                .any(|ep| ep.host == *domain);
+        }
         self.egress
             .allow
             .iter()
@@ -632,6 +679,13 @@ impl NetworkPolicyV1 {
     /// overlapping deny. Like [`Self::explicitly_allows_domain_name`], this is
     /// a permission predicate, not a verdict.
     pub fn explicitly_allows_domain_port(&self, domain: &DomainName, port: u16) -> bool {
+        if !self.egress.exact_endpoints.is_empty() {
+            return self
+                .egress
+                .exact_endpoints
+                .iter()
+                .any(|ep| ep.host == *domain && ep.port == port);
+        }
         !self.denies_domain(domain)
             && self.egress.allow.iter().any(|rule| {
                 rule.destination().matches_domain_name(domain) && rule.admits_port(port)
@@ -1489,8 +1543,27 @@ impl TryFrom<&proto::NetworkPolicyV1> for NetworkPolicyV1 {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let endpoints = policy
+            .exact_endpoints
+            .iter()
+            .map(|ep| {
+                Ok::<_, NetworkPolicyProtoError>(ExactEndpointV1 {
+                    host: ep
+                        .host
+                        .parse()
+                        .map_err(|_| NetworkPolicyProtoError::InvalidEndpoint)?,
+                    port: ep
+                        .port
+                        .try_into()
+                        .map_err(|_| NetworkPolicyProtoError::InvalidEndpoint)?,
+                    method: ep.method.clone(),
+                    path: ep.path.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let mut policy = EgressPolicyV1::new_with_allow(default_action, allow, deny)
             .map(|mut egress| {
+                egress.exact_endpoints = endpoints;
                 egress.forward_rules = forward_rules;
                 Self {
                     version: NetworkPolicyVersion::V1,
@@ -1508,6 +1581,7 @@ impl TryFrom<&proto::NetworkPolicyV1> for NetworkPolicyV1 {
                 None => NetworkPolicyProtoError::InvalidEgressForwardRules { message },
             }
         })?;
+        policy.validate_endpoint()?;
         Ok(policy)
     }
 }
@@ -1541,6 +1615,17 @@ impl From<&NetworkPolicyV1> for proto::NetworkPolicyV1 {
                 .map(Into::into)
                 .collect(),
             egress_forward_rules: policy.egress.forward_rules.iter().map(Into::into).collect(),
+            exact_endpoints: policy
+                .egress
+                .exact_endpoints
+                .iter()
+                .map(|ep| proto::ExactEndpointV1 {
+                    host: ep.host.to_string(),
+                    port: ep.port.into(),
+                    method: ep.method.clone(),
+                    path: ep.path.clone(),
+                })
+                .collect(),
         }
     }
 }
@@ -1768,6 +1853,24 @@ pub struct EgressPolicyV1 {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub forward_rules: Vec<EgressForwardRuleV1>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub exact_endpoints: Vec<ExactEndpointV1>,
+}
+
+#[cfg_attr(
+    feature = "serde",
+    derive(Serialize, Deserialize),
+    serde(deny_unknown_fields)
+)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExactEndpointV1 {
+    pub host: DomainName,
+    pub port: u16,
+    pub method: String,
+    pub path: String,
 }
 
 impl EgressPolicyV1 {
@@ -1794,6 +1897,7 @@ impl EgressPolicyV1 {
             allow,
             deny,
             forward_rules: Vec::new(),
+            exact_endpoints: Vec::new(),
         })
     }
 
@@ -1803,6 +1907,7 @@ impl EgressPolicyV1 {
             allow: Vec::new(),
             deny: Vec::new(),
             forward_rules: Vec::new(),
+            exact_endpoints: Vec::new(),
         }
     }
 
@@ -1812,6 +1917,7 @@ impl EgressPolicyV1 {
             allow: Vec::new(),
             deny: Vec::new(),
             forward_rules: Vec::new(),
+            exact_endpoints: Vec::new(),
         }
     }
 
@@ -1869,6 +1975,8 @@ impl<'de> Deserialize<'de> for EgressPolicyV1 {
             deny: Vec<EgressDestinationV1>,
             #[serde(default)]
             forward_rules: Vec<EgressForwardRuleV1>,
+            #[serde(default)]
+            exact_endpoints: Vec<ExactEndpointV1>,
         }
 
         let helper = Helper::deserialize(deserializer)?;
@@ -1876,6 +1984,7 @@ impl<'de> Deserialize<'de> for EgressPolicyV1 {
             EgressPolicyV1::new_with_allow(helper.default_action, helper.allow, helper.deny)
                 .map_err(de::Error::custom)?;
         egress.forward_rules = helper.forward_rules;
+        egress.exact_endpoints = helper.exact_endpoints;
         Ok(egress)
     }
 }

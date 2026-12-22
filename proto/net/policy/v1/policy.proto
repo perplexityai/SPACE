@@ -61,6 +61,15 @@ message NetworkPolicyV1 {
   // Each rule forwards every request for one admitted destination to one
   // target. Rules grant no access. Writers reject them until forwarding ships.
   repeated EgressForwardRuleV1 egress_forward_rules = 8;
+  // Mutually exclusive with legacy grants. Old decoders retain deny-all.
+  repeated ExactEndpointV1 exact_endpoints = 9;
+}
+
+message ExactEndpointV1 {
+  string host = 1;
+  uint32 port = 2;
+  string method = 3;
+  string path = 4;
 }
 
 message EgressForwardRuleV1 {
