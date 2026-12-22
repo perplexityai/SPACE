@@ -138,6 +138,7 @@ pub struct DriverConfig {
     pub gateway_manages_lifecycle: bool,
     /// Validated gateway transport. Absent means no configuration admission.
     pub gateway_endpoint: Option<tonic::transport::Endpoint>,
+    pub session_store: Option<crate::session_store::SessionStore>,
     /// Static policy for deployments without configuration sync.
     pub network_policy: NetworkPolicyV1,
 }
@@ -153,6 +154,7 @@ impl DriverConfig {
             default_image: DEFAULT_SANDBOX_IMAGE.to_owned(),
             gateway_manages_lifecycle: false,
             gateway_endpoint: None,
+            session_store: None,
             network_policy: NetworkPolicyV1::deny_all(),
         }
     }

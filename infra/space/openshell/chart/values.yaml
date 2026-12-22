@@ -54,6 +54,10 @@ driver:
   networkPolicy: null
   # OPENSHELL_GATEWAY_ENDPOINT. Empty disables sync; sandboxes stay pending.
   gatewayEndpoint: ""
+  # Persist renewable sandbox credentials in a dedicated release Secret.
+  # Requires a stable gateway identity and database across restarts.
+  sessionRecovery:
+    enabled: false
   # HTTPS requires a trusted server CA. Client identity is optional.
   gatewayTls:
     caSecretName: ""

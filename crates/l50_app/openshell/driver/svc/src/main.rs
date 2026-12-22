@@ -67,6 +67,13 @@ struct Cli {
     /// Gateway supervisor RPC listener. Plaintext is limited to loopback.
     #[arg(long, env = "OPENSHELL_GATEWAY_ENDPOINT", hide_env_values = true)]
     gateway_endpoint: Option<String>,
+    /// Dedicated Secret for renewable sandbox sessions, disabled by default.
+    #[arg(
+        long,
+        env = "OPENSHELL_DRIVER_SESSION_SECRET",
+        requires = "gateway_endpoint"
+    )]
+    session_secret: Option<String>,
     #[arg(long, env = "OPENSHELL_GATEWAY_CA_CERT")]
     gateway_ca_cert: Option<PathBuf>,
     #[arg(long, env = "OPENSHELL_GATEWAY_CLIENT_CERT")]
@@ -119,6 +126,10 @@ fn driver_config(cli: Cli) -> anyhow::Result<DriverConfig> {
         "OPENSHELL_DRIVER_NETWORK_POLICY must be unset or deny-all with gateway sync"
     );
     Ok(DriverConfig {
+        session_store: cli
+            .session_secret
+            .map(pplx_space_openshell_driver::session_store::SessionStore::in_cluster)
+            .transpose()?,
         gateway_endpoint: gateway
             .map(|url| gateway_endpoint(url.as_url(), tls))
             .transpose()

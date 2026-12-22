@@ -15,9 +15,8 @@
 //! accepted; afterwards the last accepted policy stays in force and only the
 //! policy load is reported as failed.
 //!
-//! Tokens are held in memory only, for the sandbox's lifetime in this
-//! process. A driver restart stops admission and policy sync for every
-//! sandbox it had admitted.
+//! Credentials stay in memory unless the operator enables recovery with
+//! a dedicated session Secret.
 
 use std::fmt;
 use std::time::{Duration, SystemTime};
@@ -116,6 +115,15 @@ pub struct SandboxPrincipalClient {
     client: OpenShellClient<Channel>,
     principal: SandboxPrincipal,
     refresh_at: Option<tokio::time::Instant>,
+    recovery: Option<Recovery>,
+}
+
+#[derive(Clone, Debug)]
+struct Recovery {
+    store: crate::session_store::SessionStore,
+    id: pplx_space_public_api::PublicSandboxId,
+    binding: crate::binding::Binding,
+    dirty: bool,
 }
 
 impl SandboxPrincipalClient {
@@ -127,7 +135,45 @@ impl SandboxPrincipalClient {
             // The create RPC supplies no expiry. Renew early to learn the
             // gateway's actual lifetime without parsing the bearer.
             refresh_at: Some(tokio::time::Instant::now() + Duration::from_secs(30)),
+            recovery: None,
         }
+    }
+
+    pub(crate) fn enable_recovery(
+        &mut self,
+        store: crate::session_store::SessionStore,
+        bound: &crate::binding::BoundSandbox,
+        restored: bool,
+    ) {
+        self.recovery = Some(Recovery {
+            store,
+            id: bound.sandbox.id,
+            binding: bound.binding.clone(),
+            dirty: !restored,
+        });
+        if restored {
+            self.refresh_at = Some(tokio::time::Instant::now());
+        }
+    }
+
+    pub(crate) async fn checkpoint(&mut self) -> Result<(), crate::session_store::StoreError> {
+        if let Some(state) = &mut self.recovery
+            && state.dirty
+        {
+            let token = self
+                .principal
+                .bearer
+                .to_str()
+                .ok()
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .ok_or(crate::session_store::StoreError)?;
+            state
+                .store
+                .patch(state.id, Some((&state.binding, token)))
+                .await?;
+            state.dirty = false;
+        }
+        Ok(())
     }
 
     fn request<T>(&self, message: T) -> tonic::Request<T> {
@@ -166,6 +212,9 @@ impl SandboxPrincipalClient {
             return;
         };
         self.principal = next;
+        if let Some(state) = &mut self.recovery {
+            state.dirty = true;
+        }
         self.refresh_at = response.expiration_time.map(|expiry| {
             let remaining = SystemTime::try_from(expiry)
                 .ok()
@@ -292,6 +341,10 @@ impl ConfigurationSync {
     /// acknowledged.
     pub async fn changed(&mut self) -> Result<Option<GetSandboxConfigResponse>, AdmissionError> {
         self.client.refresh_if_due().await;
+        if self.client.checkpoint().await.is_err() {
+            tracing::warn!(openshell_sandbox_id = %self.client.principal.sandbox_id,
+                "could not save renewed gateway session; retrying");
+        }
         let snapshot = admitted(self.client.get_config().await?)?;
         if self.acknowledged.as_ref() == Some(&Generation::of(&snapshot)) {
             return Ok(None);

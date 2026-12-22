@@ -89,6 +89,10 @@ spec:
               value: {{ .Values.driver.defaultImage | quote }}
             - name: OPENSHELL_GATEWAY_MANAGES_LIFECYCLE
               value: {{ .Values.driver.gatewayManagesLifecycle | ternary "true" "false" | quote }}
+            {{- if .Values.driver.sessionRecovery.enabled }}
+            - name: OPENSHELL_DRIVER_SESSION_SECRET
+              value: {{ printf "%s-driver-sessions" .Values.service.name | quote }}
+            {{- end }}
             {{- with .Values.driver.gatewayEndpoint }}
             - name: OPENSHELL_GATEWAY_ENDPOINT
               value: {{ . | quote }}
@@ -137,6 +141,11 @@ spec:
           volumeMounts:
             - name: driver-socket
               mountPath: {{ .Values.socket.directory | quote }}
+            {{- if .Values.driver.sessionRecovery.enabled }}
+            - name: session-api
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            {{- end }}
             {{- if .Values.driver.gatewayTls.clientSecretName }}
             - name: gateway-client
               mountPath: /etc/openshell-gateway-client
@@ -261,6 +270,25 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        {{- if .Values.driver.sessionRecovery.enabled }}
+        - name: session-api
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+        {{- end }}
         {{- with .Values.driver.gatewayTls.caSecretName }}
         - name: gateway-ca
           secret:

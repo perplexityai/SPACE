@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 async-trait = { workspace = true }
 futures-util = { workspace = true }
+k8s-openapi = { workspace = true, features = ["v1_32"] }
+kube = { workspace = true, features = ["aws-lc-rs", "client", "config", "rustls-tls"] }
 prost-types = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

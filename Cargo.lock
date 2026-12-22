@@ -8401,6 +8401,8 @@ dependencies = [
  "axum",
  "futures-util",
  "hyper-util",
+ "k8s-openapi",
+ "kube",
  "pplx-space-execution-spec",
  "pplx-space-net-common",
  "pplx-space-openshell-protocol",
