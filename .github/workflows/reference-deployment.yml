@@ -157,9 +157,17 @@ jobs:
           bazel build --config=ci \
             //infra/space/aws:reference_cluster_terraform \
             //infra/space/aws:reference_cluster_check_nodes
+          bazel_bin="$(bazel info --config=ci bazel-bin)"
+          refdeploy_bin="${bazel_bin}/infra/space/aws"
+          for name in reference_cluster_terraform reference_cluster_check_nodes; do
+            launcher="${refdeploy_bin}/${name}"
+            test -x "${launcher}"
+            test -f "${launcher}.iac_run.cfg"
+            test -f "${launcher}.runfiles_manifest" -o -d "${launcher}.runfiles"
+          done
           {
             echo "BUILD_WORKSPACE_DIRECTORY=${GITHUB_WORKSPACE}"
-            echo "REFDEPLOY_BIN=$(bazel info --config=ci bazel-bin)/infra/space/aws"
+            echo "REFDEPLOY_BIN=${refdeploy_bin}"
           } >>"${GITHUB_ENV}"
 
       - name: Assume the apply role
@@ -269,9 +277,17 @@ jobs:
           bazel build --config=ci \
             //infra/space/aws:reference_addons_terraform \
             //infra/space/aws:reference_addons_verify
+          bazel_bin="$(bazel info --config=ci bazel-bin)"
+          refdeploy_bin="${bazel_bin}/infra/space/aws"
+          for name in reference_addons_terraform reference_addons_verify; do
+            launcher="${refdeploy_bin}/${name}"
+            test -x "${launcher}"
+            test -f "${launcher}.iac_run.cfg"
+            test -f "${launcher}.runfiles_manifest" -o -d "${launcher}.runfiles"
+          done
           {
             echo "BUILD_WORKSPACE_DIRECTORY=${GITHUB_WORKSPACE}"
-            echo "REFDEPLOY_BIN=$(bazel info --config=ci bazel-bin)/infra/space/aws"
+            echo "REFDEPLOY_BIN=${refdeploy_bin}"
           } >>"${GITHUB_ENV}"
 
       - name: Assume the apply role
