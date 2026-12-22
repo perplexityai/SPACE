@@ -150,13 +150,14 @@ pub(crate) const UNGUARDED_FORWARD_RULES: &str =
 
 /// Refuses an unguarded Create whose override or template hint has forward
 /// rules: nothing vouches that they reached Sandbox Manager whole. Decoding
-/// refuses them first while [`ACCEPTS_EGRESS_FORWARD_RULES`] is false.
+/// refuses them first while [`ACCEPTS_EGRESS_FORWARD_RULES`] is false. The
+/// override is read undecoded, since a requested-ID reuse never applies it.
 pub(crate) fn refuse_unguarded_create_forward_rules(
     guarded: bool,
-    policy_override: Option<&NetworkPolicy>,
+    policy_override: Option<&NetworkPolicyProto>,
     hint: Option<&EffectiveNetworkPolicy>,
 ) -> Result<(), Status> {
-    let has_rules = policy_override.is_some_and(|policy| policy.has_egress_forward_rules())
+    let has_rules = policy_override.is_some_and(|policy| !policy.egress_forward_rules.is_empty())
         || hint.is_some_and(|hint| hint.policy.has_egress_forward_rules());
     if !guarded && has_rules {
         return Err(

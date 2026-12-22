@@ -345,10 +345,7 @@ impl SandboxManagerService {
             )?;
             super::network_policy::refuse_unguarded_create_forward_rules(
                 expected_policy_ref.is_some(),
-                super::network_policy::optional_network_policy_from_proto(
-                    req.network_policy.as_ref(),
-                )?
-                .as_ref(),
+                req.network_policy.as_ref(),
                 template_hint.as_ref(),
             )?;
             if let Some(policy) = &template_hint {
@@ -443,27 +440,32 @@ impl SandboxManagerService {
                 };
             }
             if let Some(resp) = resp_from_pool {
-                let sbx_id = resp.into_inner().sandbox_id;
+                let adopted = resp.into_inner();
 
-                if req.autostart {
+                let mut response = if req.autostart {
                     // Pool members were fully started and paused after readiness before
                     // adoption. Do not spend create --blocking latency on a fresh guest
                     // probe here; resume_sandbox is the handoff point.
                     let resumed = self.resume_with_row(internal_request(ResumeRequest {
                         activation_auto_lifecycle: None,
                         expected_execution_generation: None,
-                        sandbox_id: sbx_id,
+                        sandbox_id: adopted.sandbox_id,
                         blocking: false,
                         ready_timeout_secs: None,
                     }))
                     .await?;
-                    return Ok(Response::new(resumed_pool_create_response(resumed, effective_mode)));
-                }
-                return Ok(Response::new(CreateResponse {
-                    sandbox_id: sbx_id,
-                    boot_mode_used: effective_mode.into(),
-                    ..Default::default()
-                }));
+                    resumed_pool_create_response(resumed, effective_mode)
+                } else {
+                    CreateResponse {
+                        sandbox_id: adopted.sandbox_id,
+                        boot_mode_used: effective_mode.into(),
+                        ..Default::default()
+                    }
+                };
+                // The adoption checked the default itself, which may be newer
+                // than the one this Create checked.
+                response.accepted_policy_ref = adopted.accepted_policy_ref;
+                return Ok(Response::new(response));
             }
 
             let SandboxCreateIntent::Create { requested_id } = intent else {
@@ -641,7 +643,10 @@ impl SandboxManagerService {
         }
         .instrument(span)
         .await;
-        if guarded && let Ok(response) = result.as_ref() {
+        if guarded
+            && let Ok(response) = result.as_ref()
+            && response.get_ref().accepted_policy_ref.is_empty()
+        {
             let accepted = self
                 .held_policy_ref(&response.get_ref().sandbox_id, checked_default)
                 .await;

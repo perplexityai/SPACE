@@ -209,12 +209,13 @@ async fn a_guarded_adoption_answers_the_reference_the_sandbox_holds() {
     .unwrap()
     .to_string();
     // (case, request, Template Manager's default, accepted for donor `id`)
-    let cases: [(
-        &str,
+    type Case<'a> = (
+        &'a str,
         AdoptPoolSandboxRequest,
-        Option<&NetworkPolicyV1>,
-        &dyn Fn(&str) -> String,
-    ); 3] = [
+        Option<&'a NetworkPolicyV1>,
+        &'a dyn Fn(&str) -> String,
+    );
+    let cases: [Case<'_>; 3] = [
         ("override", with_override(&digest), None, &|id| {
             EffectiveNetworkPolicyRef::cluster(
                 EffectiveNetworkPolicyRefScope::Sandbox,

@@ -607,6 +607,109 @@ async fn a_guarded_reuse_answers_the_existing_reference_and_writes_no_policy() {
     );
 }
 
+/// An unguarded requested-ID retry reuses its sandbox without decoding the
+/// override, which reuse never applies.
+#[tokio::test]
+async fn an_unguarded_reuse_does_not_decode_its_override() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    crate::db::seed_historical_lifecycle_rows(&conn, |conn| {
+        super::create_after_lookup_tests::insert_created_row(
+            conn,
+            &id,
+            SandboxState::Created,
+            BUILD,
+            &SandboxOwner::parse(super::create_after_lookup_tests::OWNER.to_owned()).unwrap(),
+            None,
+        );
+    });
+    let build = TemplateBuild::new();
+    let fixture = Fixture::new(conn, build.resolver(BUILD), FakeNodeManager::default());
+
+    let created = fixture
+        .create(CreateRequest {
+            sandbox_id: Some(id.clone()),
+            // No version: the policy doesn't decode.
+            network_policy: Some(pplx_space_net_common::proto::NetworkPolicyV1::default()),
+            network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+            ..create_request()
+        })
+        .await
+        .unwrap();
+
+    assert!(created.reused_existing);
+    assert_eq!(created.sandbox_id, id);
+}
+
+/// A guarded pool Create answers the reference its adoption accepted, which
+/// names the default the adoption checked, even when Template Manager's
+/// default advanced after Create checked the hint.
+#[tokio::test]
+async fn a_guarded_pool_create_answers_the_reference_its_adoption_accepted() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    use EffectiveNetworkPolicyRefScope::Template;
+    let conn = crate::db::test_conn();
+    let donor = super::create_after_lookup_tests::insert_pool_donor(&conn, BUILD);
+    let hinted = policy("api.example.test");
+    let advanced = policy("advanced.example.test");
+    let build = TemplateBuild::new();
+    let serving = |default: &NetworkPolicyV1, generation| {
+        let mut response = build.response(BUILD);
+        response.network_policy = Some(policy_proto(default));
+        response.network_policy_generation = generation;
+        response.network_policy_authority = PolicyAuthority::Cluster.as_proto_i32();
+        response
+    };
+    let (before, after) = (serving(&hinted, 3), serving(&advanced, 4));
+    // Create's template lookup and its hint check see the hinted default;
+    // the adoption's hint check sees the advanced one.
+    let answered = std::sync::atomic::AtomicUsize::new(0);
+    let resolver = std::sync::Arc::new(crate::template_resolver::fake::FakeTemplateResolver::new(
+        move || {
+            let served = if answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                &before
+            } else {
+                &after
+            };
+            let mut response = tonic::Response::new(served.clone());
+            pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+                .receipt(&mut response);
+            Ok(response)
+        },
+    ));
+    let fixture = Fixture::new(conn, resolver, FakeNodeManager::default());
+    let reference = |generation, policy: &NetworkPolicyV1| {
+        EffectiveNetworkPolicyRef::cluster(
+            Template,
+            TEMPLATE,
+            generation,
+            network_policy_hash(policy),
+        )
+        .unwrap()
+        .to_string()
+    };
+
+    let created = fixture
+        .create(CreateRequest {
+            boot_mode: BootMode::Pool as i32,
+            template_network_policy: Some(policy_proto(&hinted)),
+            template_network_policy_generation: 3,
+            template_network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+            expected_policy_ref: reference(3, &hinted),
+            ..create_request()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(created.sandbox_id, donor);
+    assert_eq!(created.accepted_policy_ref, reference(4, &advanced));
+}
+
 /// Create's pool path hands the reference's digest to the adoption, which
 /// checks the adopted policy against it before claiming a donor.
 #[test]

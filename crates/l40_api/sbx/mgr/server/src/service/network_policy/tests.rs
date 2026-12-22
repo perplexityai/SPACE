@@ -1928,19 +1928,29 @@ fn an_unguarded_create_with_forward_rules_is_refused() {
     }))
     .unwrap();
     let without_rules = NetworkPolicyV1::deny_all();
+    let (with_rules_proto, without_rules_proto) = (
+        network_policy_to_proto(&with_rules),
+        network_policy_to_proto(&without_rules),
+    );
     let hint = |policy: &NetworkPolicyV1| {
         EffectiveNetworkPolicy::new(policy.clone(), 3, crate::db::PolicyAuthority::Cluster, true)
     };
     // (case, guarded, override, hint, refused)
     let cases = [
-        ("override", false, Some(&with_rules), None, true),
+        ("override", false, Some(&with_rules_proto), None, true),
         ("hint", false, None, Some(hint(&with_rules)), true),
-        ("guarded override", true, Some(&with_rules), None, false),
+        (
+            "guarded override",
+            true,
+            Some(&with_rules_proto),
+            None,
+            false,
+        ),
         ("guarded hint", true, None, Some(hint(&with_rules)), false),
         (
             "no rules",
             false,
-            Some(&without_rules),
+            Some(&without_rules_proto),
             Some(hint(&without_rules)),
             false,
         ),
