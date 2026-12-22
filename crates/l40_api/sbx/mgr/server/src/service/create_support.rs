@@ -908,6 +908,9 @@ pub(super) fn read_base_snapshot_execution_metadata(
     Ok(metadata)
 }
 
+/// Stage the exact base snapshot's runtime and allocation evidence together.
+/// Older metadata lacks CPU allocation; the selected snapshot dimensions are
+/// authoritative for that artifact, unlike mutable template boot defaults.
 pub(super) fn effective_base_snapshot_runtime_metadata(
     source_dir: &std::path::Path,
     snapshot_vcpu: Option<pplx_space_execution_spec::VcpuCount>,
@@ -932,9 +935,6 @@ pub(super) fn write_staged_base_snapshot_runtime_metadata(
         })
 }
 
-/// Stage the exact base snapshot's runtime and allocation evidence together.
-/// Older metadata lacks CPU allocation; the selected snapshot dimensions are
-/// authoritative for that artifact, unlike mutable template boot defaults.
 pub(super) fn stage_base_snapshot_runtime_metadata(
     source_dir: &std::path::Path,
     destination_dir: &std::path::Path,

@@ -1616,17 +1616,16 @@ impl SandboxManagerService {
                 let sandbox_dir = self.cache_root().join(&sandbox.id);
                 let local_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
                 if local_snapshot_dir.join("vmstate").exists() {
-                    let sidecar_opts =
-                        super::runtime_upgrade::node_effects::CheckpointSidecarOptions::for_suspend_sandbox(
-                            &sandbox,
-                            restored_snapshot.remote_snapshot_staged,
-                        );
-                    super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
+                    use super::runtime_upgrade::node_effects as ne;
+                    let opts = ne::CheckpointSidecarOptions::for_suspend_sandbox(
+                        &sandbox,
+                        restored_snapshot.remote_snapshot_staged,
+                    );
+                    ne::refuse_superseded_checkpoint_with_node(
                         &self.node_manager,
                         &sandbox,
-                        self.cache_root(),
-                        &[&sandbox.id, "snapshot"],
-                        sidecar_opts,
+                        (self.cache_root(), &[&sandbox.id, "snapshot"]),
+                        opts,
                         !restored_snapshot.remote_replaces_residual_binding,
                     )
                     .await?;
@@ -1775,6 +1774,8 @@ impl SandboxManagerService {
         // pending.
         self.write_gate
             .check_activation(ActivationAdmissionKind::Restore, &sandbox.id)?;
+        let sandbox = self.lookup_sandbox(&sandbox.id)?;
+        admit_warm_start(&sandbox)?;
         tracing::Span::current().record(
             "start_execution_path",
             SandboxStartExecutionPath::WarmSnapshot.as_str(),
@@ -1792,9 +1793,9 @@ impl SandboxManagerService {
                     name: sandbox.template.clone(),
                     content_hash: sandbox.template_hash.clone(),
                     tag: None,
-                    environment: super::create_support::sandbox_template_preference(sandbox),
+                    environment: super::create_support::sandbox_template_preference(&sandbox),
                 },
-                sandbox,
+                &sandbox,
             )
             .await?;
             reject_incompatible_template_spaced_compatibility(
@@ -1838,13 +1839,10 @@ impl SandboxManagerService {
                     &legacy
                 }
             };
-            // Compute the exact metadata staging will publish off-worker, verify
-            // environment match and any residual `snapshot.json` + prospective
-            // memory size against the saved row before copying or dropping pins.
             let base_snap_dir = std::path::PathBuf::from(&snap_dir);
-            let base_snapshot_vcpu = resolved_template.snapshot_vcpu;
+            let base_vcpu = resolved_template.snapshot_vcpu;
             let base_meta = tokio::task::spawn_blocking(move || {
-                effective_base_snapshot_runtime_metadata(&base_snap_dir, base_snapshot_vcpu)
+                effective_base_snapshot_runtime_metadata(&base_snap_dir, base_vcpu)
             })
             .await
             .map_err(|e| Status::internal(format!("base metadata read task failed: {e}")))??;
@@ -1855,12 +1853,12 @@ impl SandboxManagerService {
                     sandbox.template
                 )));
             }
-            super::runtime_upgrade::node_effects::refuse_superseded_prospective_checkpoint_with_node(
+            use super::runtime_upgrade::node_effects as ne;
+            ne::refuse_superseded_prospective_checkpoint_with_node(
                 &self.node_manager,
-                sandbox,
+                &sandbox,
                 base_meta.clone(),
-                self.cache_root(),
-                &[&sandbox.id, "snapshot"],
+                (self.cache_root(), &[&sandbox.id, "snapshot"]),
                 std::path::Path::new(&base_snapshot),
             )
             .await?;
@@ -1868,8 +1866,7 @@ impl SandboxManagerService {
             std::fs::create_dir_all(&snapshot_dir)
                 .map_err(|e| Status::internal(format!("create snapshot dir: {e}")))?;
 
-            // Publish the exact preflighted metadata before vmstate: an interrupted
-            // copy must not make a retry observe a checkpoint without its allocation evidence.
+            // Publish metadata before vmstate so an interrupted copy keeps allocation evidence.
             write_staged_base_snapshot_runtime_metadata(&base_meta, &snapshot_dir)?;
 
             pplx_space_node_runtime_core::reflink_copy(
@@ -1885,26 +1882,29 @@ impl SandboxManagerService {
             )
             .map_err(|e| Status::internal(format!("reflink snapshot.base: {e}")))?;
         } else {
-            super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
+            use super::runtime_upgrade::node_effects as ne;
+            ne::refuse_superseded_checkpoint_with_node(
                 &self.node_manager,
-                sandbox,
-                self.cache_root(),
-                &[&sandbox.id, "snapshot"],
-                super::runtime_upgrade::node_effects::CheckpointSidecarOptions::for_warm_existing(
-                    sandbox,
-                ),
+                &sandbox,
+                (self.cache_root(), &[&sandbox.id, "snapshot"]),
+                ne::CheckpointSidecarOptions::for_warm_existing(&sandbox),
                 true,
             )
             .await?;
         }
 
-        if !sandbox.state.is_unowned(SandboxState::Suspended) {
+        let restaged = !sandbox.state.is_unowned(SandboxState::Suspended);
+        if restaged {
             let db = self.db_conn()?;
             write_warm_start_restaged(&db, &sandbox.id)?;
         }
         drop(artifact_guard);
 
-        let sandbox = self.lookup_sandbox(&sandbox.id)?;
+        let sandbox = if restaged {
+            self.lookup_sandbox(&sandbox.id)?
+        } else {
+            sandbox
+        };
         self.resolve_start_context_route_identity(&sandbox, ctx)?;
         let space_api_route_identity = ctx.space_api_route_identity.clone();
         let response = self
@@ -1921,11 +1921,8 @@ impl SandboxManagerService {
                 route_identity_provenance: ctx.route_identity_provenance,
                 open_activation_claim_eligible: ctx.open_activation_claim_eligible,
                 restored_snapshot: RestoredSnapshotProvenance {
-                    preparation: None,
                     storage_uri: ctx.suspend_restore_storage_uri.clone(),
-                    local_artifact_id: None,
-                    remote_snapshot_staged: false,
-                    remote_replaces_residual_binding: false,
+                    ..Default::default()
                 },
                 expected_node_execution: ctx.expected_node_execution,
             })

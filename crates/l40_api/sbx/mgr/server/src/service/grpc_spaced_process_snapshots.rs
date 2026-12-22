@@ -1399,12 +1399,12 @@ impl SandboxManagerService {
                 )));
             }
             if auto_restart {
-                super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_client(
+                use super::runtime_upgrade::node_effects as ne;
+                ne::refuse_superseded_checkpoint_with_client(
                     &mut node_client,
                     &sandbox,
-                    self.cache_root(),
-                    &[&id, "snapshots", snapshot_name],
-                    super::runtime_upgrade::node_effects::CheckpointSidecarOptions::default(),
+                    (self.cache_root(), &[&id, "snapshots", snapshot_name]),
+                    ne::CheckpointSidecarOptions::default(),
                     true,
                 )
                 .await?;
