@@ -2096,7 +2096,10 @@ async fn delete_intent_and_its_compensations_over_every_stored_lifecycle() -> Te
                     restore_lifecycle_after_failed_delete(
                         &Db::from(pool.clone()),
                         sandbox_id,
-                        target,
+                        PreDelete {
+                            lifecycle: target,
+                            mark: None,
+                        },
                     )
                     .await,
                     target,
@@ -2105,7 +2108,10 @@ async fn delete_intent_and_its_compensations_over_every_stored_lifecycle() -> Te
                     restore_lifecycle_after_failed_finalize_delete(
                         &Db::from(pool.clone()),
                         sandbox_id,
-                        Some(target),
+                        Some(PreDelete {
+                            lifecycle: target,
+                            mark: None,
+                        }),
                     )
                     .await,
                     target,

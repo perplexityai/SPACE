@@ -41,7 +41,8 @@ use pplx_space_public_operation_store::operations::{
 use pplx_space_sandbox_store as sandbox_store;
 use pplx_space_sandbox_store::StoredSandboxLifecycle::Live;
 use pplx_space_sandbox_store::delete::{
-    has_active_execution, lock_delete_precondition, mark_deleting, restore_lifecycle_from_deleting,
+    DeletingMark, has_active_execution, lock_delete_precondition, mark_deleting_with_undo,
+    restore_after_failed_delete,
 };
 use pplx_space_sandbox_store::fork_source_lifecycle::{
     active_fork_source_operation_exists, lock_fork_source_lifecycle,
@@ -218,11 +219,19 @@ pub(crate) struct IdleDeleteGuard {
     pub(crate) operation_id: OperationId,
 }
 
+/// What a failed delete puts back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreDelete {
+    lifecycle: SandboxLifecycle,
+    /// `None` when an idle delete adopted a mark already in place.
+    mark: Option<DeletingMark>,
+}
+
 async fn begin_delete_against_active_fork(
     db: &Db,
     sandbox_id: SandboxId,
     idle_guard: Option<IdleDeleteGuard>,
-) -> Result<Option<pplx_space_sandbox_model::SandboxLifecycle>, ControllerError> {
+) -> Result<Option<PreDelete>, ControllerError> {
     let mut guard = db.begin().await.map_err(|error| {
         // Classified like the advisory-lock acquisition on the next line,
         // which would otherwise be unreachable on a contended `begin`. A
@@ -274,7 +283,10 @@ async fn begin_delete_against_active_fork(
                 .map_err(read_error)?
                 .is_none() =>
             {
-                return Ok(Some(SandboxLifecycle::Deleting));
+                return Ok(Some(PreDelete {
+                    lifecycle: SandboxLifecycle::Deleting,
+                    mark: None,
+                }));
             }
             (SubstrateKind::Kubernetes, Live(SandboxLifecycle::Suspended))
                 if row.lifecycle_changed_at == idle_since
@@ -327,22 +339,22 @@ async fn begin_delete_against_active_fork(
     {
         return Err(memory_drop_in_progress());
     }
-    mark_deleting(&mut guard, sandbox_id)
+    let mark = mark_deleting_with_undo(&mut guard, sandbox_id)
         .await
         .map_err(|error| db_contention_error("failed to persist sandbox delete intent", &error))?;
     guard
         .commit()
         .await
         .map_err(|error| db_contention_error("failed to release sandbox delete guard", &error))?;
-    Ok(previous_lifecycle)
+    Ok(previous_lifecycle.map(|lifecycle| PreDelete { lifecycle, mark }))
 }
 
 async fn restore_lifecycle_after_failed_delete(
     db: &Db,
     sandbox_id: SandboxId,
-    lifecycle: pplx_space_sandbox_model::SandboxLifecycle,
+    previous: PreDelete,
 ) -> Result<(), ControllerError> {
-    let restored = restore_lifecycle_from_deleting(db, sandbox_id, lifecycle)
+    let restored = restore_after_failed_delete(db, sandbox_id, previous.lifecycle, previous.mark)
         .await
         // This compensating UPDATE takes a row lock on `sandboxes`, so it can lose
         // a race with any concurrent writer of that row. Its caller uses `?`, so a
@@ -366,12 +378,12 @@ async fn restore_lifecycle_after_failed_delete(
 async fn restore_lifecycle_after_failed_finalize_delete(
     db: &Db,
     sandbox_id: SandboxId,
-    previous_lifecycle: Option<pplx_space_sandbox_model::SandboxLifecycle>,
+    previous: Option<PreDelete>,
 ) -> Result<(), ControllerError> {
-    let Some(previous_lifecycle) = previous_lifecycle else {
+    let Some(previous) = previous else {
         return Ok(());
     };
-    let restored = restore_lifecycle_from_deleting(db, sandbox_id, previous_lifecycle)
+    let restored = restore_after_failed_delete(db, sandbox_id, previous.lifecycle, previous.mark)
         .await
         // This compensating UPDATE takes a row lock on `sandboxes`, so it can lose
         // a race with any concurrent writer of that row. Its caller uses `?`, so a
@@ -1156,13 +1168,13 @@ impl super::lifecycle_controller::LifecycleController {
         let guarded = idle_guard.is_some();
         let delete_intent = begin_delete_against_active_fork(db, id, idle_guard).await;
         tracing::info!(sandbox_id = %id, phase = "persist_delete_intent", result = if delete_intent.is_ok() { "completed" } else { "failed" }, elapsed_ms = phase_started.elapsed().as_millis(), "sandbox delete phase completed");
-        let previous_lifecycle = delete_intent?;
-        if guarded && previous_lifecycle.is_none() {
+        let previous = delete_intent?;
+        if guarded && previous.is_none() {
             return Ok(());
         }
         // A guarded mark is durable intent. Only legacy unconditional deletes
         // restore their prior lifecycle after a post-mark failure.
-        let previous_lifecycle = previous_lifecycle.filter(|_| !guarded);
+        let previous = previous.filter(|_| !guarded);
         let phase_started = std::time::Instant::now();
         tracing::info!(sandbox_id = %id, phase = "substrate_teardown", result = "started", "sandbox delete phase started");
         let delete_result = self.delete(db, id, sandbox).await;
@@ -1180,8 +1192,8 @@ impl super::lifecycle_controller::LifecycleController {
                     .error(err.to_string())
                     .trigger(SandboxEventTrigger::User),
             );
-            if let Some(previous_lifecycle) = previous_lifecycle {
-                restore_lifecycle_after_failed_delete(db, id, previous_lifecycle).await?;
+            if let Some(previous) = previous {
+                restore_lifecycle_after_failed_delete(db, id, previous).await?;
             }
             return Err(err);
         }
@@ -1190,7 +1202,7 @@ impl super::lifecycle_controller::LifecycleController {
         let finalization = finalize_sandbox_db_delete_user_initiated_resilient(db, id).await;
         tracing::info!(sandbox_id = %id, phase = "database_finalization", result = if finalization.is_ok() { "completed" } else { "failed" }, elapsed_ms = phase_started.elapsed().as_millis(), "sandbox delete phase completed");
         if let Err(err) = finalization {
-            restore_lifecycle_after_failed_finalize_delete(db, id, previous_lifecycle).await?;
+            restore_lifecycle_after_failed_finalize_delete(db, id, previous).await?;
             return Err(match err {
                 // Mid-upload suspend caught at the locked check
                 // (a `BeginArtifactBackup` arrived between our

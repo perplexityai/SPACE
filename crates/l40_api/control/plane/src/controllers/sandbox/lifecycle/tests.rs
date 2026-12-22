@@ -742,6 +742,10 @@ async fn deferred_delete_restores_the_previous_lifecycle() -> TestResult {
     let db = pg_test_db_with_max_connections(3).await?;
     let sandbox_id = SandboxId::new();
     insert_pooled_sandbox(&db.pool, sandbox_id, "space", None, None, None).await?;
+    let before = sandbox_store::get(&db.pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox is missing")?
+        .lifecycle_changed_at;
 
     let previous =
         begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id, None).await?;
@@ -754,6 +758,60 @@ async fn deferred_delete_restores_the_previous_lifecycle() -> TestResult {
 
     let lifecycle = lifecycle_of(&db.pool, sandbox_id).await?;
     assert_eq!(lifecycle, "paused");
+    let after = sandbox_store::get(&db.pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox is missing")?
+        .lifecycle_changed_at;
+    assert_eq!(after, before);
+    Ok(())
+}
+
+/// Two deletes that overlap and both fail leave the lifecycle from before the
+/// first, whichever fails last, and never a row stuck in `deleting`. The
+/// second read `deleting` as its previous lifecycle, so its own undo changes
+/// nothing, and reports that the row moved when the first got there before it.
+/// The stamp stays new: the first delete's mark is gone, so it can't vouch for
+/// what happened since.
+#[rstest::rstest]
+#[case::the_first_fails_first(true)]
+#[case::the_second_fails_first(false)]
+#[tokio::test(flavor = "current_thread")]
+async fn overlapping_failed_deletes_restore_the_lifecycle_with_a_new_stamp(
+    #[case] first_fails_first: bool,
+) -> TestResult {
+    let test_db = pg_test_db_with_max_connections(3).await?;
+    let db = Db::from(test_db.pool.clone());
+    let sandbox_id = SandboxId::new();
+    insert_pooled_sandbox(&test_db.pool, sandbox_id, "space", None, None, None).await?;
+
+    let first = begin_delete_against_active_fork(&db, sandbox_id, None)
+        .await?
+        .ok_or("the sandbox is missing")?;
+    let second = begin_delete_against_active_fork(&db, sandbox_id, None)
+        .await?
+        .ok_or("the sandbox is missing")?;
+    assert_eq!(first.lifecycle, SandboxLifecycle::Paused);
+    assert_eq!(second.lifecycle, SandboxLifecycle::Deleting);
+
+    if first_fails_first {
+        restore_lifecycle_after_failed_delete(&db, sandbox_id, first).await?;
+        let error = restore_lifecycle_after_failed_delete(&db, sandbox_id, second)
+            .await
+            .err()
+            .ok_or("the second undo found the row still deleting")?;
+        assert!(error.to_string().contains("lifecycle changed"), "{error:?}");
+    } else {
+        restore_lifecycle_after_failed_delete(&db, sandbox_id, second).await?;
+        assert_eq!(lifecycle_of(&test_db.pool, sandbox_id).await?, "deleting");
+        restore_lifecycle_after_failed_delete(&db, sandbox_id, first).await?;
+    }
+
+    let after = sandbox_store::get(&test_db.pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox is missing")?;
+    assert_eq!(after.lifecycle, "paused");
+    let second_mark = second.mark.ok_or("the second delete left no mark")?;
+    assert!(after.lifecycle_changed_at > second_mark.marked_at);
     Ok(())
 }
 
@@ -784,7 +842,10 @@ async fn finalize_failure_accepts_an_already_deleted_row() -> TestResult {
     restore_lifecycle_after_failed_finalize_delete(
         &Db::from(db.pool.clone()),
         SandboxId::new(),
-        Some(SandboxLifecycle::Paused),
+        Some(PreDelete {
+            lifecycle: SandboxLifecycle::Paused,
+            mark: None,
+        }),
     )
     .await?;
 
@@ -1416,7 +1477,7 @@ async fn delete_of_a_row_a_memory_drop_holds_sealed_is_retryable() -> TestResult
     let previous =
         begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id, None).await?;
     assert_eq!(
-        previous,
+        previous.map(|previous| previous.lifecycle),
         Some(pplx_space_sandbox_model::SandboxLifecycle::Suspended)
     );
     Ok(())

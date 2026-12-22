@@ -12,7 +12,7 @@ use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 
-use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_postgres_pool::{Db, DbError, Executor};
 use pplx_space_sandbox_teardown::{
     delete_reconcile_state_for_elements, observed_states, sandbox_reconcile_cleanup_refs,
 };
@@ -20,6 +20,16 @@ use pplx_space_sql_locator::sql;
 use time::OffsetDateTime;
 
 use crate::StoredSandboxLifecycle;
+
+/// The `lifecycle_changed_at` values around one
+/// [`mark_deleting_with_undo`], which [`restore_after_failed_delete`] needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeletingMark {
+    /// The row's stamp before the delete.
+    pub previous_changed_at: OffsetDateTime,
+    /// The stamp this delete left, which identifies its mark.
+    pub marked_at: OffsetDateTime,
+}
 
 /// Record a caller's delete intent: set `sandboxes.lifecycle` to `deleting`.
 /// An **intent** write. A missing row writes nothing and is not an error.
@@ -65,6 +75,44 @@ where
     .execute(tx.into_sqlx())
     .await?;
     Ok(())
+}
+
+/// [`mark_deleting`] for a delete that may have to be undone: also returns the
+/// stamps [`restore_after_failed_delete`] needs, or `None` for a missing row.
+///
+/// The caller must pass its open transaction. The first read locks the row
+/// until it ends, so both stamps belong to this delete.
+pub async fn mark_deleting_with_undo<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+) -> Result<Option<DeletingMark>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let Some(previous_changed_at) = lock_lifecycle_changed_at(tx, sandbox_id).await? else {
+        return Ok(None);
+    };
+    mark_deleting(tx, sandbox_id).await?;
+    let marked_at = lock_lifecycle_changed_at(tx, sandbox_id).await?;
+    Ok(marked_at.map(|marked_at| DeletingMark {
+        previous_changed_at,
+        marked_at,
+    }))
+}
+
+async fn lock_lifecycle_changed_at<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+) -> Result<Option<OffsetDateTime>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT lifecycle_changed_at FROM sandboxes WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(tx.into_sqlx())
+    .await?)
 }
 
 #[derive(sqlx::FromRow)]
@@ -125,11 +173,10 @@ pub async fn has_active_execution(
 /// runtime-upgrade dispatch. Refusing to restore while a dispatch is unsettled
 /// prevents a failed unconditional delete (whose `mark_deleting` cleared the
 /// restore lease via trigger) from bouncing the row back to `restoring` with a
-/// `NULL` lease while an upgrade is still in flight. The API's compensations
-/// run it on the pool after the intent's transaction has committed, with no row
-/// lock held, so `false` means no row with this id is in `deleting` or an
-/// unsettled runtime-upgrade dispatch owns it. Telling those apart is the
-/// caller's job.
+/// `NULL` lease while an upgrade is still in flight. `false` means no row with
+/// this id is in `deleting` or an unsettled runtime-upgrade dispatch owns it.
+/// Telling those apart is the caller's job. The API's compensations run it
+/// through [`restore_after_failed_delete`].
 pub async fn restore_lifecycle_from_deleting(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -153,6 +200,67 @@ pub async fn restore_lifecycle_from_deleting(
     .await?
     .rows_affected();
     Ok(changed == 1)
+}
+
+/// [`restore_lifecycle_from_deleting`] for the delete that wrote `mark`, which
+/// also keeps the row's suspend capture current. Returns whether the row was
+/// restored.
+///
+/// A capture counts for the row's current suspend only if it registered at or
+/// after `lifecycle_changed_at`. The suspend projections read it that way
+/// ([`pplx_space_sandbox_portability::capture_registered_at`]), and so does a
+/// drain adopting the remote copy of a `suspended` row that names no artifact
+/// ([`crate::drain::adopt_remote_snapshot_on_gone_node`]). The
+/// `sandboxes_lifecycle_changed_at` trigger stamps that column when the
+/// lifecycle is put back, so a capture from before the delete would never
+/// count again. The previous stamp therefore goes back too, in a second write
+/// that leaves the lifecycle alone and so doesn't fire the trigger.
+///
+/// The new stamp stays when:
+/// - `lifecycle` isn't `started`, `paused`, `suspending` or `suspended`.
+///   `restoring` in particular lost its lease to the delete, so an old stamp
+///   could let the transient sweeper revert a live wake.
+/// - the row doesn't carry `mark`, or the caller has none. The row may have
+///   left `deleting` and been marked again since, so a capture older than that
+///   isn't evidence.
+pub async fn restore_after_failed_delete(
+    db: &Db,
+    sandbox_id: SandboxId,
+    lifecycle: SandboxLifecycle,
+    mark: Option<DeletingMark>,
+) -> Result<bool, DbError> {
+    let mut tx = db.begin().await?;
+    let marked_at: Option<OffsetDateTime> = sqlx::query_scalar(sql!(
+        "SELECT lifecycle_changed_at FROM sandboxes
+          WHERE id = $1 AND lifecycle = 'deleting'
+            FOR NO KEY UPDATE"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional((&mut tx).into_sqlx())
+    .await?;
+    let restored = restore_lifecycle_from_deleting(&mut tx, sandbox_id, lifecycle).await?;
+    let capture_counts = matches!(
+        lifecycle,
+        SandboxLifecycle::Started
+            | SandboxLifecycle::Paused
+            | SandboxLifecycle::Suspending
+            | SandboxLifecycle::Suspended
+    );
+    let own_mark = mark.filter(|mark| marked_at == Some(mark.marked_at));
+    if let Some(mark) = own_mark
+        && restored
+        && capture_counts
+    {
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET lifecycle_changed_at = $2 WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .bind(mark.previous_changed_at)
+        .execute((&mut tx).into_sqlx())
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(restored)
 }
 
 /// Delete a central sandbox and every non-FK reconcile row in one transaction.
