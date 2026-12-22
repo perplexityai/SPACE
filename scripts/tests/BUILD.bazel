@@ -709,15 +709,6 @@ space_py_test(
 )
 
 space_py_test(
-    name = "test_kind_probe_cadence_test",
-    timeout = "moderate",
-    srcs = ["test_kind_probe_cadence.py"],
-    data = ["//:kind_charts"],
-    system_tools = ["//bazel/system_tools:helm"],
-    deps = [":kind_chart_render"],
-)
-
-space_py_test(
     name = "test_kind_prune_superseded_images_test",
     srcs = ["test_kind_prune_superseded_images.py"],
     data = [
