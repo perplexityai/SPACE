@@ -4,16 +4,23 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
-func TestObservabilityDoesNotGateStack(t *testing.T) {
+func observabilityFixture(t *testing.T, install, forward string) (*fixtureServices, string) {
+	t.Helper()
 	dir := t.TempDir()
 	scripts := filepath.Join(dir, "infra/space/kind/scripts")
 	if err := os.MkdirAll(scripts, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(scripts, "install-observability.sh"), []byte("exit 1\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(scripts, "install-observability.sh"), []byte(install), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scripts, "port-forward.sh"), []byte(forward), 0600); err != nil {
 		t.Fatal(err)
 	}
 	output, err := os.CreateTemp(dir, "log")
@@ -21,14 +28,50 @@ func TestObservabilityDoesNotGateStack(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc := newServices(dir, nil, output, "fixture")
-	if err := svc.startObservability(dir); err != nil {
+	t.Cleanup(svc.stop)
+	// Unblock even a synchronous regression or a lost forward deadline.
+	watchdog := time.AfterFunc(10*time.Second, svc.cancel)
+	t.Cleanup(func() { watchdog.Stop() })
+	return svc, dir
+}
+
+func TestObservabilityDoesNotGateStack(t *testing.T) {
+	svc, dir := observabilityFixture(t, `
+while [[ ! -f stack-progress ]]; do sleep 0.01; done
+exit 1
+`, "")
+	if err := svc.startObservability(dir, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	receipt := filepath.Join(dir, "observability.status")
+	status, err := os.Open(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer status.Close()
+	// Startup must return with the installer pending and telemetry gated.
+	if err := syscall.Flock(int(status.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != syscall.EWOULDBLOCK {
+		t.Fatalf("expected pending observability lock, got %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "stack-progress"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
 	svc.wg.Wait()
-	svc.stop()
-	data, err := os.ReadFile(filepath.Join(dir, "observability.status"))
-	if err != nil || string(data) == "ready\n" || len(data) == 0 {
+	data, err := os.ReadFile(receipt)
+	if err != nil || string(data) != "failed: exit status 1\n" {
 		t.Fatalf("failed installation receipt: %q, %v", data, err)
+	}
+}
+
+func TestObservabilityForwardDeadline(t *testing.T) {
+	svc, dir := observabilityFixture(t, "exit 0", "exec tail -f /dev/null")
+	if err := svc.startObservability(dir, 100*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	svc.wg.Wait()
+	data, err := os.ReadFile(filepath.Join(dir, "observability.status"))
+	if err != nil || !strings.Contains(string(data), "prometheus forward (19090:9090): context deadline exceeded") || svc.ctx.Err() != nil {
+		t.Fatalf("expected failed readiness without fixture cancellation: %q, %v, %v", data, err, svc.ctx.Err())
 	}
 }
 

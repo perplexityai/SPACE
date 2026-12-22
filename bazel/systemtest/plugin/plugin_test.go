@@ -766,10 +766,19 @@ func TestLoadOCIImagesParallel(t *testing.T) {
 	}
 }
 
+func successfulPrecreate(t *testing.T) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "precreate.done")
+	if err := os.WriteFile(path, []byte("0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SPACE_KIND_PRECREATE_DONE_FILE", path)
+}
+
 func TestPrecreatedClusterFailurePreservesFirstAttempt(t *testing.T) {
 	t.Setenv("SPACE_SYSTEMTEST_DRY_RUN", "")
 	t.Setenv("SPACE_KIND_PRECREATED_CLUSTER", "1")
-	t.Setenv("SPACE_KIND_PRECREATE_DONE_FILE", "")
+	successfulPrecreate(t)
 	manifest, err := json.Marshal(withRequiredArtifacts(imagesManifest{
 		RustBuild: "release",
 		Images:    []imageEntry{{Tag: "space-api:local", Rlocation: "_main/docker/kind_api_load/tarball.tar"}},
@@ -820,17 +829,31 @@ func TestKindPluginPrecreatedCluster(t *testing.T) {
 		t.Fatalf("marshal manifest: %v", err)
 	}
 
-	// Missing precreated cluster fails with FailedPrecondition.
+	// Refuse receipt-free adoption before looking for a cluster or loading images.
+	t.Setenv("SPACE_KIND_PRECREATE_DONE_FILE", "")
 	pMissing := &kindPlugin{
-		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
-		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
+		lockClusterFn: func(string) (func(), error) { return func() {}, nil },
+		clusterExistsFn: func(context.Context, string) (bool, error) {
+			t.Fatal("unexpected cluster lookup")
+			return false, nil
+		},
 	}
-	_, err = pMissing.CreateFixture(context.Background(), &systemtestpb.CreateRequest{
+	req := &systemtestpb.CreateRequest{
 		Inputs: map[string]*systemtestpb.Value{
 			"cluster_name":    {Value: &systemtestpb.Value_Str{Str: "space-local"}},
 			"images_manifest": {Value: &systemtestpb.Value_Data{Data: manifestBytes}},
 		},
-	})
+	}
+	_, err = pMissing.CreateFixture(context.Background(), req)
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "SPACE_KIND_PRECREATE_DONE_FILE") {
+		t.Fatalf("expected refusal without a precreation receipt, got %v", err)
+	}
+
+	// A successful receipt still requires a live cluster.
+	successfulPrecreate(t)
+	pMissing.clusterExistsFn = func(context.Context, string) (bool, error) { return false, nil }
+	pMissing.loadImagesFn = func(context.Context, *imagesManifest) (*loadedImagesResult, error) { return nil, nil }
+	_, err = pMissing.CreateFixture(context.Background(), req)
 	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "does not exist") {
 		t.Fatalf("expected FailedPrecondition for missing precreated cluster, got %v", err)
 	}

@@ -301,7 +301,13 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 		}
 
 		var loaded *loadedImagesResult
-		if precreatedCluster && precreateDoneFile != "" {
+		if precreatedCluster {
+			// The producer runs host mount and storage preflight. Node
+			// image IDs alone do not establish that a cluster is safe to use.
+			if precreateDoneFile == "" {
+				return nil, status.Error(codes.FailedPrecondition,
+					"SPACE_KIND_PRECREATED_CLUSTER=1 requires SPACE_KIND_PRECREATE_DONE_FILE from this run's :precreate")
+			}
 			// Overlap verifying/loading OCI tarballs with waiting for the
 			// background cluster precreation to finish.
 			subCtx, subCancel := context.WithCancel(ctx)
@@ -358,18 +364,11 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 			if err != nil {
 				return nil, status.Errorf(codes.Internal, "checking existing Kind clusters: %v", err)
 			}
-			if exists && !precreatedCluster {
+			if exists {
 				return nil, status.Errorf(
 					codes.FailedPrecondition,
 					"Kind cluster %q already exists; refusing to hijack or reuse an unowned cluster (delete it first with 'kind delete cluster --name %s')",
 					clusterName,
-					clusterName,
-				)
-			}
-			if precreatedCluster && !exists {
-				return nil, status.Errorf(
-					codes.FailedPrecondition,
-					"SPACE_KIND_PRECREATED_CLUSTER=1 was set, but Kind cluster %q does not exist",
 					clusterName,
 				)
 			}
@@ -1254,7 +1253,7 @@ func (p *kindPlugin) provisionKindCluster(ctx context.Context, root, kubeconfig 
 				return touched, err
 			}
 			if cfg.TelemetryMode == "otel" {
-				if err := svc.startObservability(dir); err != nil {
+				if err := svc.startObservability(dir, time.Minute); err != nil {
 					return touched, err
 				}
 			}

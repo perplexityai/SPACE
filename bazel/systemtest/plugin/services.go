@@ -54,20 +54,26 @@ type forward struct {
 }
 
 func (s *fixtureServices) startForward(ctx context.Context, f forward) error {
-	cmd := ownedCommand(s.ctx, s.root, s.env, s.log, "bash", "infra/space/kind/scripts/port-forward.sh",
+	// Stop an unbound supervisor on timeout, but keep a successful one
+	// alive for the fixture, not just the readiness window.
+	lifetime, cancel := context.WithCancel(s.ctx)
+	cmd := ownedCommand(lifetime, s.root, s.env, s.log, "bash", "infra/space/kind/scripts/port-forward.sh",
 		"kind-"+s.cluster, f.namespace, "svc/"+f.service, f.mapping)
 	cmd.Stdout = nil
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
+		cancel()
 		return err
 	}
 	if err := cmd.Start(); err != nil {
+		cancel()
 		return err
 	}
 	ready := make(chan error, 1)
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		defer cancel()
 		scanner := bufio.NewScanner(pipe)
 		announced := false
 		for scanner.Scan() {
@@ -85,7 +91,8 @@ func (s *fixtureServices) startForward(ctx context.Context, f forward) error {
 	}()
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		cancel()
+		return fmt.Errorf("waiting for %s forward (%s): %w", f.service, f.mapping, ctx.Err())
 	case err := <-ready:
 		return err
 	}
@@ -104,7 +111,7 @@ func (s *fixtureServices) applicationForwards(ctx context.Context, skipUI bool) 
 // Hold an exclusive lock before starting the installation. A smoke selection
 // that queries the backends takes a shared lock; unrelated tests do not wait.
 // Early process exit releases the lock but never leaves a successful receipt.
-func (s *fixtureServices) startObservability(dir string) error {
+func (s *fixtureServices) startObservability(dir string, forwardTimeout time.Duration) error {
 	status, err := os.OpenFile(filepath.Join(dir, "observability.status"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
@@ -117,7 +124,7 @@ func (s *fixtureServices) startObservability(dir string) error {
 	go func() {
 		defer s.wg.Done()
 		defer status.Close()
-		err := s.installObservability()
+		err := s.installObservability(forwardTimeout)
 		if err != nil {
 			fmt.Fprintf(s.log, "observability setup: %v\n", err)
 			fmt.Fprintf(status, "failed: %v\n", err)
@@ -128,19 +135,23 @@ func (s *fixtureServices) startObservability(dir string) error {
 	return nil
 }
 
-func (s *fixtureServices) installObservability() error {
+func (s *fixtureServices) installObservability(forwardTimeout time.Duration) error {
 	start := time.Now()
 	err := ownedCommand(s.ctx, s.root, s.env, s.log, "bash", "infra/space/kind/scripts/install-observability.sh").Run()
 	fmt.Fprintf(s.log, "[kind-stage] observability seconds=%.3f\n", time.Since(start).Seconds())
 	if err != nil {
 		return err
 	}
+	// The supervisor retries forever on bind failure. Bound the entire
+	// batch after Helm finishes so a blocked port releases the receipt.
+	ready, cancel := context.WithTimeout(s.ctx, forwardTimeout)
+	defer cancel()
 	for _, f := range []forward{
 		{"space-metrics", "prometheus", "19090:9090"},
 		{"space-traces", "tempo", "13200:3200"},
 		{"space-logs", "loki", "13101:3100"},
 	} {
-		if err := s.startForward(s.ctx, f); err != nil {
+		if err := s.startForward(ready, f); err != nil {
 			return err
 		}
 	}

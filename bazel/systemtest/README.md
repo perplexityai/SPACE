@@ -101,7 +101,7 @@ The Kind systemtest targets live in [`BUILD.bazel`](./BUILD.bazel) and build on
 - **Coordinator plugin ([`plugin/main.go`](./plugin/main.go), `:kind_plugin`).**
   Implements `CreateFixture`, `GetFixtureInfo`, and `DestroyFixture`:
   - Acquires an exclusive per-cluster lock and refuses to hijack an existing
-    Kind cluster unless `SPACE_KIND_PRECREATED_CLUSTER=1` is set.
+    Kind cluster except through the CI precreation handoff described below.
   - Resolves `//docker:kind_service_images_manifest` from runfiles, verifies
     the SHA-256 digest of each OCI tarball, and stages the Bazel-built guest
     binaries (`spaced`, `spaced-svc`) into a directory passed via
@@ -119,7 +119,9 @@ The Kind systemtest targets live in [`BUILD.bazel`](./BUILD.bazel) and build on
     and `space.kind.cluster` (`cluster_name`, `substrate`, `rust_build`,
     `storage_credentials`, `telemetry_mode`, `kubeconfig`, `api_url`,
     `data_plane_url`).
-  - Rolls back on provisioning failure. On `DestroyFixture` it stops its own
+  - Rolls back provisioning failures on clusters it creates. A failed CI
+    handoff leaves the precreated cluster for diagnostics and refuses to
+    replay deployment on it. On `DestroyFixture` it stops its own
     subprocesses and runs `kind delete cluster` unless
     `SPACE_KIND_SKIP_TEARDOWN=1` is set (used on ephemeral CI runners to save
     teardown time and preserve logs for diagnostic collection).
@@ -530,7 +532,11 @@ Both workflows build and load the two node images with
 [`load-kind-nodes.sh`](load-kind-nodes.sh) before starting `:precreate`
 in the background alongside `bazel test`. With `SPACE_KIND_PRECREATED_CLUSTER=1`
 the plugin checks both loaded images against its tarballs without loading
-them again and waits for `SPACE_KIND_PRECREATE_DONE_FILE` before deploying.
+them again and requires a successful `SPACE_KIND_PRECREATE_DONE_FILE`
+receipt from that run before deploying. The workflow clears the old file
+and atomically publishes the exit status of `:precreate`, which checks host
+mounts and storage. Do not reuse a receipt or set these variables for a
+local run; the plugin runs `:precreate` itself.
 
 Pull CI evaluates the three target groups in a single Bazel diff gate.
 Unlabelled drafts defer affected groups; `kind-smoke` forces the smoke and
@@ -613,8 +619,7 @@ in `bazel/PERF_NOTES.md`.
   `strip_prefix.from_root(...)`. Add both the symlink and target binary to the
   image's `container-structure-test` YAML.
 - **Kind image loading or pre-existing cluster refusal.** `kind_plugin` refuses
-  to hijack an already-running `space-local` cluster unless
-  `SPACE_KIND_PRECREATED_CLUSTER=1` is set. If a previous run exited with
+  to adopt an already-running local `space-local` cluster. If a previous run exited with
   `SPACE_KIND_SKIP_TEARDOWN=1`, run `bash infra/space/kind/scripts/teardown.sh`
   before starting a fresh `bazel test`. If `kind-load-image.py` cannot read an
   image's config digest or loads onto the wrong nodes, check
