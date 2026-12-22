@@ -19,11 +19,29 @@ pub enum UdsConnectError {
 pub struct ExpectedUdsPeer {
     pub pid: i32,
     pub uid: u32,
+    hidden_pid_allowed: bool,
 }
 
 impl ExpectedUdsPeer {
     pub const fn new(pid: i32, uid: u32) -> Self {
-        Self { pid, uid }
+        Self {
+            pid,
+            uid,
+            hidden_pid_allowed: false,
+        }
+    }
+
+    /// Also accept a peer whose PID this process cannot see. The kernel then
+    /// reports PID 0, which no process in our own PID namespace can have, so
+    /// a visible peer must still match exactly. Use only when the socket path
+    /// itself identifies the peer.
+    pub const fn or_outside_pid_namespace(mut self) -> Self {
+        self.hidden_pid_allowed = true;
+        self
+    }
+
+    fn matches(self, pid: Option<i32>, uid: u32) -> bool {
+        uid == self.uid && (pid == Some(self.pid) || (self.hidden_pid_allowed && pid == Some(0)))
     }
 }
 
@@ -44,7 +62,13 @@ pub(crate) fn claim_single_connection(
 /// That channel cannot reconnect, so every RPC dispatched after the close
 /// fails. Replace the channel, re-attesting the peer, instead of using it.
 #[derive(Clone, Debug)]
-pub struct PinnedConnection(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub struct PinnedConnection(std::sync::Arc<PinnedState>);
+
+#[derive(Debug, Default)]
+struct PinnedState {
+    closed: std::sync::atomic::AtomicBool,
+    close: tokio_util::sync::CancellationToken,
+}
 
 impl PinnedConnection {
     pub(crate) fn new() -> Self {
@@ -52,29 +76,65 @@ impl PinnedConnection {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Acquire)
+        self.0.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Fail the transport and every RPC on it. Dropping a stream is not enough
+    /// when HTTP/2 flow control holds its last frame for a peer that no longer
+    /// reads.
+    pub fn close(&self) {
+        self.0.close.cancel();
     }
 }
 
 /// The transport side of a [`PinnedConnection`]. HTTP/2 drops its transport
 /// when the connection ends for any reason: EOF, I/O error, or GOAWAY.
-pub(crate) struct PinnedIo<S> {
+pub struct PinnedIo<S> {
     stream: S,
-    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    connection: PinnedConnection,
+    end: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
+    ended: bool,
 }
 
 impl<S> PinnedIo<S> {
     pub(crate) fn new(stream: S, connection: &PinnedConnection) -> Self {
         Self {
             stream,
-            closed: connection.0.clone(),
+            connection: connection.clone(),
+            end: Box::pin(connection.0.close.clone().cancelled_owned()),
+            ended: false,
         }
+    }
+
+    /// Fail the transport once `end` completes.
+    pub fn ending_with(stream: S, end: impl Future<Output = ()> + Send + 'static) -> Self {
+        let mut io = Self::new(stream, &PinnedConnection::new());
+        io.end = Box::pin(end);
+        io
+    }
+
+    fn check_open(&mut self, cx: &mut std::task::Context<'_>) -> std::io::Result<()> {
+        self.ended = self.ended || self.end.as_mut().poll(cx).is_ready();
+        if self.ended {
+            return Err(std::io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(())
+    }
+}
+
+impl<S: tonic::transport::server::Connected> tonic::transport::server::Connected for PinnedIo<S> {
+    type ConnectInfo = S::ConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.stream.connect_info()
     }
 }
 
 impl<S> Drop for PinnedIo<S> {
     fn drop(&mut self) {
-        self.closed
+        self.connection
+            .0
+            .closed
             .store(true, std::sync::atomic::Ordering::Release);
     }
 }
@@ -85,7 +145,9 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PinnedIo<S> {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+        let this = self.get_mut();
+        this.check_open(cx)?;
+        std::pin::Pin::new(&mut this.stream).poll_read(cx, buf)
     }
 }
 
@@ -95,7 +157,9 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PinnedIo<S> {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+        let this = self.get_mut();
+        this.check_open(cx)?;
+        std::pin::Pin::new(&mut this.stream).poll_write(cx, buf)
     }
 
     fn poll_write_vectored(
@@ -103,7 +167,9 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PinnedIo<S> {
         cx: &mut std::task::Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.get_mut().stream).poll_write_vectored(cx, bufs)
+        let this = self.get_mut();
+        this.check_open(cx)?;
+        std::pin::Pin::new(&mut this.stream).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -130,7 +196,7 @@ pub(crate) fn validate_expected_uds_peer(
     expected_peer: ExpectedUdsPeer,
 ) -> std::io::Result<()> {
     let credentials = stream.peer_cred()?;
-    if credentials.pid() == Some(expected_peer.pid) && credentials.uid() == expected_peer.uid {
+    if expected_peer.matches(credentials.pid(), credentials.uid()) {
         return Ok(());
     }
     Err(std::io::Error::new(

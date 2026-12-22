@@ -266,6 +266,50 @@ fn template_settings_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TemplateSe
     })
 }
 
+/// Whether `template`'s stored default network policy has egress forward
+/// rules. A stored policy that doesn't decode reads as having none, so it
+/// can't block the update that replaces it.
+pub fn default_network_policy_has_forward_rules(conn: &Connection, template: &str) -> Result<bool> {
+    let json = conn
+        .0
+        .prepare(sql!(
+            "SELECT default_network_policy_json FROM template_settings WHERE template = ?1"
+        ))?
+        .query_map(params![template], |row| row.get::<_, Option<String>>(0))?
+        .next()
+        .transpose()?
+        .flatten();
+    Ok(json
+        .and_then(|json| serde_json::from_str::<NetworkPolicyV1>(&json).ok())
+        .is_some_and(|policy| policy.has_egress_forward_rules()))
+}
+
+/// `template`'s stored default network policy with its generation and
+/// authority, read without the other settings columns, so a column that
+/// doesn't read elsewhere in the row can't hide it.
+pub fn get_template_network_policy(
+    conn: &Connection,
+    template: &str,
+) -> Result<Option<(NetworkPolicyV1, u64, PolicyAuthority)>> {
+    let mut stmt = conn.0.prepare(sql!(
+        "SELECT default_network_policy_json, default_network_policy_generation,
+                default_network_policy_authority
+         FROM template_settings WHERE template = ?1"
+    ))?;
+    let mut rows = stmt.query_map(params![template], |row| {
+        Ok((
+            parse_network_policy_json(row.get(0)?, 0)?,
+            nonnegative_i64_to_u64(row.get::<_, i64>(1)?, 1)?,
+            parse_policy_authority(row.get::<_, String>(2)?.as_str(), 2)?,
+        ))
+    })?;
+    match rows.next() {
+        Some(Ok(policy)) => Ok(Some(policy)),
+        Some(Err(error)) => Err(error.into()),
+        None => Ok(None),
+    }
+}
+
 pub fn get_template_settings(
     conn: &Connection,
     template: &str,

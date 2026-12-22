@@ -1073,16 +1073,16 @@ so a new table is declared by its owner before its migration lands (see
 
 ## Test features
 
-`test_features` keeps test-only features out of release binaries. Most
-release image builds run `cargo build --release` from the workspace root
-without `-p`, which selects every member, and Cargo unifies a package's
+`test_features` keeps test-only features out of release binaries. Running
+`cargo build --release` from the workspace root without `-p` selects
+every member, and Cargo unifies a package's
 features across the members a build selects, so a `test-support` that one
 member enables on a normal dependency of another workspace crate is in every
 binary those builds link with that crate. One enabled on a build dependency
 is in the copy of that crate that build scripts use: Cargo keeps
 build-dependency features apart from normal ones.
-`ci/scripts/check-release-build-features.sh` fails a release build selection
-in `docker/Dockerfile.rust-build-common` that resolves `test-hooks` or
+`//bazel:lint_release_features_test` and `//bazel:release_features_test` fail
+when the bundle image graph enables `test-hooks` or
 `test-support` on any package, or another `test-*` feature on a crate built
 from this checkout; this rule reports the dependency edge that enables one,
 in any member, on its manifest line.
@@ -1126,11 +1126,9 @@ the member's line. Allowed:
 Not checked: a workspace crate whose `default` feature enables a test-only
 feature, which every edge with default features then turns on, and a
 non-test feature of a member that forwards to one (`k8s =
-["b/test-support"]`). Neither happens today. For the release builds in
-`docker/Dockerfile.rust-build-common`,
-`ci/scripts/check-release-build-features.sh` fails either case whenever a
-build selection turns the feature on, since it reads the features each
-selection resolves. A test-only feature whose name does not start with
+["b/test-support"]`). Neither happens today. The Bazel release graph tests
+check the resolved features of the crates in the images rather than the
+manifest edges. A test-only feature whose name does not start with
 `test-` is not checked either. `conformance` in
 `pplx-space-credential-provider-proto`, a suite for broker implementations
 to run, is not a test-only feature of SPACE's own tests.
@@ -1227,8 +1225,9 @@ counted too: check `git status` before `--write-baseline`.
 ## In CI
 
 On pull requests and in the merge queue, the Rust clippy job in
-[`rust-static-ci.yml`](../../../.github/workflows/rust-static-ci.yml) runs
-[`run-archcheck.sh`](../../../ci/scripts/run-archcheck.sh), which runs `cargo
+[`bazel-rust-static-ci.yml`](../../../.github/workflows/bazel-rust-static-ci.yml)
+runs archcheck (`//bazel:archcheck_runner`) with the arguments
+[`archcheck_base.sh`](../../../bazel/archcheck_base.sh) passes to `cargo
 arch --base-baseline <file> --renames <file> --base-architecture <file>`. The
 files are the baseline and `ARCHITECTURE.toml` of a base commit, or an empty
 file for one the base lacks, and the renames git detects from that base to
@@ -1245,10 +1244,10 @@ file for one the base lacks, and the renames git detects from that base to
   pull request run already checked reuses that run (see
   [`merge-queue-ci.yml`](../../../.github/workflows/merge-queue-ci.yml)).
 
-To run it locally, as the merge queue does, commit your changes and run `bash
-ci/scripts/run-archcheck.sh "$(git merge-base main HEAD)" ""` from the
-repository root, passing the commit your branch is based on: it takes the
-renames from that commit to `HEAD`, so uncommitted ones are not seen. A base
+To run it locally, commit your changes and run `bash bazel/archcheck_base.sh`
+from the repository root. It compares with `git merge-base HEAD origin/main`
+and takes the renames from that commit to `HEAD`, so uncommitted ones are not
+seen. A base
 that is not an ancestor of `HEAD` skips the base comparisons, with a warning.
 The recipe in [Renamed files](#renamed-files) compares the tip of `main` with
 the working tree instead.
@@ -1292,27 +1291,6 @@ advisory ones `WARNING`.
   deleted file's stale entry, would be dropped and the job would pass. A
   required finding already on the base branch fails it too, as
   `tests/repository.rs` fails every pull request's tests then.
-- GitHub shows a step's first 10 warning annotations, and the report lists
-  findings rule by rule, not by pull request. So
-  [`order-archcheck-findings.sh`](../../../ci/scripts/order-archcheck-findings.sh)
-  hands the advisory run the pull request's own findings first, then the rest.
-  First come all `no_new_entries` and `no_raised_caps` findings: they compare
-  with the base's copy by table and key, so they include the entries of a
-  renamed or split pattern table even though those lines are unchanged.
-  `crate_names.policy_changed` and `layers.policy_changed` findings, which
-  compare with the base's `ARCHITECTURE.toml`, come with them, although the
-  report lists them last.
-  Then come findings in the files the pull request changes (old or new name),
-  and stale entries in the baseline for files it changes, such as files it
-  deletes, or, in `[crate_names]`, for a crate whose `Cargo.toml` it changes,
-  at the entry's member path. Each group keeps report order. With `file`, this
-  changes nothing that is shown. Required findings are annotated from the
-  report as it is, in their own run, in every file. The step logs how many own
-  advisory findings reviewdog will show under the step's filter mode (with
-  `file`, none in a file renamed without edits); with more than 10, it says in
-  the step summary that at most 10 are annotated. Annotations are not the full
-  inventory: every finding is in the step's log and its rdjson output, or run
-  `cargo arch`.
 
 A required finding, such as a new catch-all crate's on its own `Cargo.toml`,
 is annotated wherever it is, and its `ERROR` fails the job, including for a

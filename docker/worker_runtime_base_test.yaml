@@ -1,6 +1,10 @@
 schemaVersion: "2.0.0"
 
 fileExistenceTests:
+  - name: "sudo executable"
+    path: "/usr/bin/sudo"
+    shouldExist: true
+    permissions: "-rwsr-xr-x"
   - name: "node-identities.sh"
     path: "/opt/space/etc/node-identities.sh"
     shouldExist: true

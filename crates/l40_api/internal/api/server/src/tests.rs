@@ -1,4 +1,5 @@
 mod digest_original;
+mod policy_refs;
 mod prefetch_catalog;
 pub(crate) mod queued_ref;
 mod reconcile_claim_origins;
@@ -4213,7 +4214,7 @@ async fn seed_data_plane_session(
 /// `revoke_session` does: under the session's row lock, advancing the
 /// session's and the organization's revocation epochs only on its first
 /// revocation.
-async fn revoke_data_plane_session(
+pub(crate) async fn revoke_data_plane_session(
     pool: &sqlx::PgPool,
     session_id: &str,
     sandbox_id: SandboxId,
@@ -8907,6 +8908,7 @@ async fn node_template_and_policy_reads_follow_placement() -> TestResult {
                     templates: templates.clone(),
                     sandbox_ids: vec![sandbox_id.to_string()],
                     role,
+                    guarded_read: false,
                 },
                 node_ip,
             ))

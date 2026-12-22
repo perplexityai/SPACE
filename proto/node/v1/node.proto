@@ -331,6 +331,13 @@ service NodeManager {
   rpc BtrfsReceiveInstance(BtrfsReceiveInstanceRequest)
       returns (BtrfsReceiveInstanceResponse);
 
+  // Stream a `rootfs.btrfs-send` payload directly over UDS into `btrfs receive`
+  // without staging `rootfs.btrfs-send` on disk. The first message carries the
+  // request header; subsequent messages carry raw send-stream chunks validated
+  // command-by-command before reaching `btrfs receive`.
+  rpc BtrfsReceiveStream(stream BtrfsReceiveStreamRequest)
+      returns (BtrfsReceiveInstanceResponse);
+
   // Subvolume-aware delete for a sandbox's `instance/` (and any stray
   // `instance.ro` from a crashed prior btrfs-send encode). Used by
   // cleanup paths in the suspend / restore handlers. The required target has
@@ -764,9 +771,15 @@ message AllocateRequest {
   optional string netns_path = 2;
   // Effective runtime host cgroup memory.max needed for this new VM,
   // clamped to the node-manager's configured sandbox cgroup memory limit.
-  // Required (non-zero) when the request creates a new lease.
+  // Required (non-zero) when the request creates a new lease. Memory
+  // admission checks it against live node memory and, when set, against the
+  // [memory_admission] bound on summed reservations, alongside vcpu_count.
   uint64 sandbox_cgroup_memory_mib = 3;
   ExecutionFence execution_fence = 4;
+  // Configured vCPUs of the new VM, charged against the node's optional
+  // [vcpu_admission] bound. Unset charges the count LaunchSandbox applies
+  // when its vcpu_count is unset. Ignored for an existing lease.
+  optional uint32 vcpu_count = 5;
 }
 
 message AllocateResponse {
@@ -859,7 +872,11 @@ message NodeResourceStatusResponse {
   CacheDiskStatus cache_disk = 1;
 }
 
-message NetworkPoolStatusRequest {}
+message NetworkPoolStatusRequest {
+  // Also report the sandbox_*_capacity fields, which reads node memory. Off
+  // by default so the frequent status reads stay cheap.
+  bool include_sandbox_resource_capacity = 1;
+}
 
 message CloneCapabilitiesRequest {}
 message CloneCapabilitiesResponse {
@@ -911,6 +928,29 @@ message NetworkPoolStatusResponse {
   uint64 sandbox_guest_memory_max_mib = 17;
   uint64 sandbox_memory_headroom_mib = 18;
   uint64 sandbox_cgroup_total_memory_mib = 19;
+  // Opt-in headroom scaling: a VM's headroom is sandbox_memory_headroom_mib
+  // plus ceil(guest MiB / this). 0 keeps the fixed headroom.
+  // sandbox-manager sizes cgroups from it, and one that predates the field
+  // adds only the fixed headroom, so upgrade sandbox-manager before setting
+  // it. Before rolling sandbox-manager back, drain or recreate sandboxes
+  // that launched scaled: the older manager asks a same-size memory update
+  // for a lower memory.max, which is refused whether or not the setting is
+  // still set.
+  uint64 sandbox_memory_headroom_guest_mib_per_mib = 20;
+  // With include_sandbox_resource_capacity: the node's total capacity for
+  // sandbox configured vCPUs, vCPU admission's max_configured_vcpus. Absent
+  // when the node's vCPUs are unbounded or not asked for. A total, not what
+  // is free: Kubernetes subtracts the requests of the pods bound to a Node
+  // from its advertised extended-resource capacity itself.
+  optional uint32 sandbox_vcpu_capacity = 21;
+  // With include_sandbox_resource_capacity: the node's total capacity for
+  // sandbox memory in MiB, MemTotal less memory admission's reserve, capped
+  // at memory admission's max_configured_memory_mib when that is set. Absent
+  // when not asked for or when node memory can't be read.
+  optional uint64 sandbox_memory_capacity_mib = 22;
+  // With include_sandbox_resource_capacity: node memory could not be read,
+  // so sandbox_memory_capacity_mib is absent.
+  bool sandbox_memory_capacity_unreadable = 23;
 }
 
 message ListNetworkLeasesRequest {}
@@ -1648,6 +1688,23 @@ message BtrfsReceiveInstanceRequest {
   EnvironmentTemplateBuild environment_build = 5;
 }
 message BtrfsReceiveInstanceResponse {}
+
+message BtrfsReceiveStreamHeader {
+  string sandbox_id = 1;
+  string template_name = 2;
+  string content_hash = 3;
+  InstanceTarget target = 4;
+  EnvironmentTemplateBuild environment_build = 5;
+  // Wire or expected stream size in bytes used for disk-admission reservation.
+  uint64 expected_stream_bytes = 6;
+}
+
+message BtrfsReceiveStreamRequest {
+  oneof payload {
+    BtrfsReceiveStreamHeader header = 1;
+    bytes chunk = 2;
+  }
+}
 
 message PrepareEncryptedRootfsRequest {
   string sandbox_id = 1;

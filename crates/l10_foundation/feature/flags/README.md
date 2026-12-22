@@ -73,6 +73,9 @@ felt; `FeatureFlagProvider` promises reads served from local state.
 
 ### File resolver
 
+Standard release and Kind builds always omit flagd. Use a custom image built
+outside those settings with the `flagd` crate feature enabled.
+
 The smallest working setup, and the one to start with in Kind or local
 development. No daemon, no network:
 
@@ -142,6 +145,7 @@ can match on beyond the subject.
 | `space-snapshot-retention-config` | JSON object | cluster id | none | env-configured limits |
 | `space-idle-delete-enabled` | boolean | cluster id | none | off |
 | `space-template-sparse-aware-reads` | boolean | template name | none | on |
+| `space-sbx-mgr-reject-oversized-memory` | boolean | sandbox id | `cluster_id` | off |
 
 Each fallback is chosen so that losing the flag backend cannot turn a
 guardrail off: the limiters fall back **on**, and the flags

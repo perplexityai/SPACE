@@ -68,12 +68,16 @@ const CLEANUP_QUIESCENCE_TIMEOUT: Duration = Duration::from_secs(3);
 const CLEANUP_QUIESCENCE_POLL: Duration = Duration::from_millis(5);
 const FIRECRACKER_API_SOCKET_POLL: Duration = Duration::from_millis(5);
 const FIRECRACKER_API_SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
+const SPACED_HOST_SOCKET_TIMEOUT: Duration = Duration::from_secs(1);
 const FIRECRACKER_VM_STATE_TIMEOUT: Duration = Duration::from_millis(250);
 const FIRECRACKER_VSOCK_POLL: Duration = Duration::from_millis(50);
 const FIRECRACKER_VSOCK_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a call refused while cleanup or reset holds its sandbox is told to
 /// wait before it asks again.
 const SANDBOX_WORK_REFUSED_RETRY_AFTER: Duration = Duration::from_secs(1);
+const SANDBOX_WORK_WAIT_TIMED_OUT: &str = "timed out waiting for sandbox cleanup or reset; retry";
+const RESUME_WAIT_TIMED_OUT_BEHIND_ARTIFACT_WORK: &str =
+    "timed out waiting for sandbox artifact work; retry";
 const RUN_DIR: &str = pplx_space_host_layout::paths::SANDBOX_RUN_DIR;
 const CACHE_DIR: &str = pplx_space_host_layout::paths::SANDBOX_CACHE_DIR;
 const TEMPLATE_DIR: &str = pplx_space_host_layout::paths::TEMPLATE_DIR;
@@ -151,6 +155,24 @@ fn ensure_sidecar_run_dir_permissions(path: &str) -> Result<(), Status> {
     cleanup_helpers::chmod_path_blocking(path, 0o2770)
 }
 
+/// Node-api connects here without being able to enter the control directory.
+/// Only root creates names in the parent, so one sandbox cannot take another's.
+fn prepare_ssh_relay_dir(sandbox_id: &str, sandbox_uid: u32) -> Result<(), Status> {
+    use pplx_space_host_layout::paths;
+    let directory = paths::ssh_relay_run_dir(sandbox_id);
+    for (path, uid, mode) in [
+        (paths::SSH_RELAY_RUN_DIR, 0, 0o755),
+        (directory.as_str(), sandbox_uid, 0o711),
+    ] {
+        validate_sandbox_artifact_dir_shape(Path::new(path))?;
+        std::fs::create_dir_all(path)
+            .map_err(|error| Status::internal(format!("create SSH relay directory: {error}")))?;
+        cleanup_helpers::chown_path_blocking(path, uid, uid)?;
+        cleanup_helpers::chmod_path_blocking(path, mode)?;
+    }
+    Ok(())
+}
+
 fn validate_sandbox_artifact_dir_shape(path: &Path) -> Result<(), Status> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(Status::invalid_argument(
@@ -218,6 +240,8 @@ pub struct NodeManagerService {
     memory_admission_config: MemoryAdmissionConfig,
     memory_admission_sources: MemoryAdmissionSources,
     memory_admission_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    vcpu_admission_config: crate::vcpu_admission::VcpuAdmissionConfig,
+    vcpu_ledger: std::sync::Arc<crate::vcpu_admission::VcpuLedger>,
     sandbox_cgroup_gate_locks: SandboxCgroupGateLocks,
     sandbox_vm_cgroup_locks: SandboxCgroupFamilyLocks,
     sandbox_sidecar_cgroup_locks: SandboxCgroupFamilyLocks,
@@ -280,6 +304,12 @@ struct SandboxCgroupLaunchGuards {
 pub struct SandboxCgroupConfig {
     pub vcpu_count: Option<u32>,
     pub memory_mib: Option<u64>,
+    /// Opt-in headroom scaling: one more MiB of headroom per this many MiB of
+    /// guest RAM. `None` keeps the fixed headroom.
+    pub memory_headroom_guest_mib_per_mib: Option<std::num::NonZeroU64>,
+    /// Opt-in `cpu.weight` per configured vCPU. `None` keeps the kernel
+    /// default weight for every VM.
+    pub cpu_weight_per_vcpu: Option<std::num::NonZeroU32>,
 }
 
 impl Default for SandboxCgroupConfig {
@@ -287,6 +317,8 @@ impl Default for SandboxCgroupConfig {
         Self {
             vcpu_count: Some(crate::cgroup::DEFAULT_VCPU_COUNT),
             memory_mib: Some(crate::cgroup::DEFAULT_MEMORY_MAX_MIB),
+            memory_headroom_guest_mib_per_mib: None,
+            cpu_weight_per_vcpu: None,
         }
     }
 }
@@ -298,7 +330,12 @@ impl SandboxCgroupConfig {
     }
 
     pub fn guest_memory_max_mib(self) -> u64 {
-        crate::cgroup::sandbox_guest_memory_max_mib(self.memory_mib_or_default()).unwrap_or(0)
+        crate::cgroup::sandbox_guest_memory_max_scaled_mib(
+            self.memory_mib_or_default(),
+            crate::cgroup::DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB,
+            self.memory_headroom_guest_mib_per_mib,
+        )
+        .unwrap_or(0)
     }
 
     pub fn total_memory_mib(self, max_slots: u32) -> u64 {
@@ -317,6 +354,15 @@ impl SandboxCgroupConfig {
         requested
             .map(|requested| self.clamp_requested_memory_mib(requested))
             .or(self.memory_mib)
+    }
+
+    /// The VM's `cpu.weight` for `vcpu_count`, when weighting is on.
+    pub(crate) fn cpu_weight(self, vcpu_count: Option<u32>) -> Option<u32> {
+        let per_vcpu = self.cpu_weight_per_vcpu?;
+        Some(crate::cgroup::sandbox_cpu_weight(
+            vcpu_count?,
+            per_vcpu.get(),
+        ))
     }
 
     fn update_memory_mib(self, requested: Option<u64>) -> Option<u64> {
@@ -433,6 +479,8 @@ impl NodeManagerService {
             memory_admission_config,
             memory_admission_sources: settings.memory_admission_sources,
             memory_admission_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            vcpu_admission_config: Default::default(),
+            vcpu_ledger: Default::default(),
             sandbox_cgroup_gate_locks: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
@@ -548,10 +596,13 @@ impl NodeManagerService {
         &self,
         req: &LaunchSandboxRequest,
     ) -> pplx_space_node_runtime_core::proto::CgroupLimits {
+        let config = self.sandbox_cgroup_config;
+        let vcpu_count = req.vcpu_count.or(config.vcpu_count);
         pplx_space_node_runtime_core::proto::CgroupLimits {
-            vcpu_count: req.vcpu_count.or(self.sandbox_cgroup_config.vcpu_count),
-            memory_mib: self.sandbox_cgroup_config.launch_memory_mib(req.memory_mib),
+            vcpu_count,
+            memory_mib: config.launch_memory_mib(req.memory_mib),
             pids_max: req.pids_max,
+            cpu_weight: config.cpu_weight(vcpu_count),
         }
     }
 
@@ -653,8 +704,19 @@ impl NodeManagerService {
         &self,
         sandbox_id: &str,
     ) -> Result<std::sync::Arc<crate::slot_pool::SandboxMutationClaim>, Status> {
+        self.claim_sandbox_exclusive(
+            sandbox_id,
+            crate::slot_pool::ExclusiveClaimKind::MayChangeVm,
+        )
+    }
+
+    fn claim_sandbox_exclusive(
+        &self,
+        sandbox_id: &str,
+        kind: crate::slot_pool::ExclusiveClaimKind,
+    ) -> Result<std::sync::Arc<crate::slot_pool::SandboxMutationClaim>, Status> {
         self.pool
-            .try_claim_sandbox_mutation(sandbox_id)
+            .try_claim_exclusive(sandbox_id, kind)
             .ok_or_else(|| {
                 Status::unavailable(format!(
                     "sandbox host mutation or reset {}",
@@ -707,7 +769,38 @@ impl NodeManagerService {
         cleanup_inspect::wait_for_cleanup_phase(
             &self.pool.shutdown_token,
             self.pool.claim_sandbox_work(sandbox_id),
-            "timed out waiting for sandbox cleanup or reset; retry",
+            SANDBOX_WORK_WAIT_TIMED_OUT,
+        )
+        .await
+    }
+
+    /// [`Self::wait_for_sandbox_work`] for a resume. A wait that runs out while
+    /// only artifact work, which never changes the VM or its slot, held the
+    /// sandbox is refused before start
+    /// ([`pplx_space_common_grpc::refused_before_start`]): the resume did
+    /// nothing, and no other holder changed the VM, so its caller may keep
+    /// the state it had before asking. Any other holder, exclusive or shared,
+    /// or a shutdown, leaves the plain refusal.
+    async fn wait_for_resume_work(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<std::sync::Arc<crate::slot_pool::SandboxMutationClaim>, Status> {
+        let watch = self.pool.watch_sandbox_claims(sandbox_id);
+        cleanup_inspect::wait_for_cleanup_phase_or(
+            &self.pool.shutdown_token,
+            self.pool.claim_sandbox_work(sandbox_id),
+            || {
+                if watch.no_holder_but_artifact_work() {
+                    // The hint does not pace retries: each retry waits the
+                    // whole claim-wait limit again before it is refused.
+                    pplx_space_common_grpc::refused_before_start(
+                        Status::unavailable(RESUME_WAIT_TIMED_OUT_BEHIND_ARTIFACT_WORK),
+                        SANDBOX_WORK_REFUSED_RETRY_AFTER,
+                    )
+                } else {
+                    Status::unavailable(SANDBOX_WORK_WAIT_TIMED_OUT)
+                }
+            },
         )
         .await
     }
@@ -757,19 +850,30 @@ impl NodeManagerService {
         Ok(())
     }
 
-    fn authorize_peer<T>(
+    fn authorize_peer_identity<T>(
         &self,
         request: &Request<T>,
         operation: &'static str,
         allowed: &[UdsPeerPrincipal],
-    ) -> Result<(), Status> {
-        self.peer_authorizer
+    ) -> Result<pplx_space_uds_peer_auth::AuthorizedUdsPeer, Status> {
+        let peer = self
+            .peer_authorizer
             .authorize_request(request, operation, allowed)?;
         if self.pool.shutdown_token.is_cancelled() {
             return Err(Status::unavailable(
                 pplx_space_node_mgr_client::SHUTTING_DOWN_MESSAGE,
             ));
         }
+        Ok(peer)
+    }
+
+    fn authorize_peer<T>(
+        &self,
+        request: &Request<T>,
+        operation: &'static str,
+        allowed: &[UdsPeerPrincipal],
+    ) -> Result<(), Status> {
+        self.authorize_peer_identity(request, operation, allowed)?;
         Ok(())
     }
 }
@@ -780,6 +884,7 @@ pub(crate) mod artifact_fs;
 mod attempt_disk_gate;
 pub mod btrfs_balance;
 mod btrfs_delegation;
+pub(crate) use btrfs_delegation::BTRFS_RECEIVE_STREAM_BUDGET;
 mod btrfs_send_source;
 use pplx_space_btrfs::send_stream as btrfs_send_stream;
 mod attempt_discard;

@@ -1,0 +1,142 @@
+# OpenShell Gateway with the SPACE driver
+
+`chart/` runs two containers in one pod:
+
+- **`openshell-gateway`**: NVIDIA's upstream
+  [OpenShell](https://github.com/NVIDIA/OpenShell) Gateway image, unmodified
+  and pinned by digest.
+- **`space-openshell-driver`**: SPACE's external compute driver
+  (`space-openshell-driver-svc`), which serves OpenShell's `ComputeDriver` gRPC
+  service on a Unix socket and turns it into SPACE native API calls.
+
+The gateway does not start or supervise an external driver; it connects to a
+socket that must already be served. The chart therefore runs the driver as a
+sidecar (an init container with `restartPolicy: Always`): the kubelet starts
+it first, waits for its startup probe to connect to the socket, and only then
+starts the gateway. Both containers mount one `emptyDir` at `/run/openshell`,
+and the rendered `gateway.toml` names the driver and that socket:
+
+```toml
+[openshell.gateway]
+compute_driver = "space"
+
+[openshell.drivers."space"]
+socket_path = "/run/openshell/space.sock"
+```
+
+Both containers run as `1000:1000`, the upstream gateway image's account. The
+driver leaves its socket writable by its owner only, so the gateway has to
+open it as the same account.
+
+The pod is a single replica with the `Recreate` strategy: the socket is local
+to the pod, and the default SQLite state has one writer. If the driver exits,
+the kubelet restarts it in place and it reclaims its socket.
+
+## Images
+
+| Image | Source | Pin |
+| --- | --- | --- |
+| `space-openshell-driver` | `//docker:openshell_driver_image`; `main-ci.yml` publishes `space/openshell-driver:<commit sha>` from `main` | the SPACE commit |
+| `quay.io/ai-openshell/gateway` | upstream release | `gateway.image.tag` and `gateway.image.digest` |
+
+### Gateway pin
+
+The gateway is pinned to the release the driver's protocol bindings are
+generated from (`OPENSHELL_RELEASE_VERSION` in
+`crates/l20_domain/openshell/protocol`, vendored under `proto/openshell`).
+`gateway.image.tag` and the chart's `appVersion` name that release, and the
+chart refuses to render without a digest.
+
+| | |
+| --- | --- |
+| Release | `v0.1.13` (commit `18fae6bd0f145b6dcff94069478f2f5163e4f3de`) |
+| Image index | `sha256:63233dfd1b4b4bda687cadf8bc9948f90406eb5eda0efa901169faad518a006b` |
+| `linux/amd64` manifest | `sha256:3eed39d14b74ffad17a9c46efcc15d079be35915010154a3abc8b8d55c261ed0` |
+| `linux/arm64` manifest | `sha256:a49e623b532409a4b2384267747345f3967a198d3c78882a06ff20ea5942f826` |
+
+The chart pins the index, so either architecture resolves to the manifest
+above. The published driver image is `linux/amd64` only, so the chart's default
+`nodeSelector` keeps the pod on amd64 nodes; `values-kind.yaml` clears it so
+that a Kind node on an arm64 host can run the amd64 driver image under
+emulation. Read a release's digests with:
+
+```bash
+docker buildx imagetools inspect quay.io/ai-openshell/gateway:0.1.13
+```
+
+To move to another release, follow `proto/openshell/README.md`: the bindings
+and this pin change together.
+
+## Configuration and secrets
+
+The chart creates no Secret. Create the ones below in the release's namespace
+and pass their names; values never go in a values file.
+
+### Driver
+
+| Setting | Chart value | Reaches the driver as | Notes |
+| --- | --- | --- | --- |
+| SPACE API endpoint | `driver.spaceApiEndpoint` (required) | `SPACE_API_ENDPOINT` | Base URL of the SPACE native API. |
+| SPACE API token | `driver.extraEnv` with `valueFrom.secretKeyRef` | not read yet | The driver makes no authenticated SPACE call yet. The change that adds the calls defines the variable; deliver it from a Secret. |
+| Default sandbox template | `driver.defaultImage` | `SPACE_DEFAULT_IMAGE` | |
+| Gateway-managed lifecycle | `driver.gatewayManagesLifecycle` | `OPENSHELL_GATEWAY_MANAGES_LIFECYCLE` | Off until the driver implements `StartSandbox` and `StopSandbox`. |
+| Socket path | `socket.directory`, `socket.name` | `OPENSHELL_DRIVER_SOCKET_PATH` | Also written to `gateway.toml`. |
+| Log filter | `driver.logLevel` | `RUST_LOG` | |
+
+### Gateway
+
+| Material | Chart value | Contents | Notes |
+| --- | --- | --- | --- |
+| Listener TLS | `gateway.tls.secretName` (required unless `gateway.tls.disabled`) | `kubernetes.io/tls` Secret: `tls.crt`, `tls.key` | Certificate the gateway serves to CLI and API clients. |
+| Client CA | `gateway.tls.clientCaSecretName` (optional) | Secret: `ca.crt` | Verifies client certificates for mTLS user authentication. |
+| Sandbox signing bundle | `gateway.jwt.secretName` (required unless `gateway.localPki.generate`) | Secret: `signing.pem`, `public.pem`, `kid` | Signs the credentials the gateway mints for sandboxes. Separate from listener TLS. |
+| Database URL | `gateway.database.existingSecret.name` and `.key` (optional) | Secret key holding the URL, for example a Postgres URL with its credentials | Without it the gateway uses SQLite at `gateway.database.url`. |
+| State volume | `gateway.state.existingClaim` (optional) | PersistentVolumeClaim mounted at `/var/openshell` | Holds the SQLite database. Without a claim the volume is an `emptyDir`, and sandbox records are lost when the pod is replaced. |
+
+User authentication is the operator's choice and has no default that admits
+callers: the gateway needs mTLS (a client CA), OIDC, or another mechanism
+configured, or it refuses user calls. Add tables the chart does not render,
+such as `[openshell.gateway.oidc]`, through `gateway.extraConfig`.
+`gateway.auth.allowUnauthenticatedUsers` accepts every caller and is for local
+development only.
+
+`openshell-gateway generate-certs` creates a listener certificate, a client
+certificate and a signing bundle for an installation that has no PKI of its
+own.
+
+## Run it on Kind
+
+`values-kind.yaml` is for local development: a plaintext listener,
+unauthenticated user calls, and a throwaway signing bundle that an init
+container generates for each new pod.
+
+```bash
+# Build the driver image from this checkout. The build stage's tooling is
+# x86_64 only, so both builds name the platform; an arm64 host emulates it.
+docker build --platform linux/amd64 -f docker/Dockerfile.rust-build-common \
+  --target build-artifacts-openshell-driver \
+  --build-arg SPACE_RUST_ARTIFACT_SET=openshell-driver \
+  -t space-rust-build-openshell-driver:local .
+docker build --platform linux/amd64 -f docker/Dockerfile.openshell-driver \
+  -t space-openshell-driver:local .
+
+kind load docker-image space-openshell-driver:local --name space-local
+helm upgrade --install space-openshell-gateway infra/space/openshell/chart \
+  --kube-context kind-space-local --namespace space \
+  -f infra/space/openshell/chart/values-kind.yaml
+kubectl --context kind-space-local -n space rollout status deployment/space-openshell-gateway
+```
+
+`values-kind.yaml` points the driver at `http://space-api:8080`, the Kind
+stack's API Service; set `driver.spaceApiEndpoint` for another cluster.
+
+Check that the gateway negotiated with the driver, using the `openshell` CLI of
+the pinned release:
+
+```bash
+kubectl --context kind-space-local -n space port-forward svc/space-openshell-gateway 18080:8080 &
+openshell gateway info --gateway-endpoint http://127.0.0.1:18080
+```
+
+The output names `space` as the compute driver and lists the capabilities it
+negotiated.

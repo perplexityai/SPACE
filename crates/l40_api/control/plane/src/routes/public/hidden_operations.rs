@@ -4,9 +4,9 @@
 //! [`visible`] decides which orgs those are.
 //!
 //! Two places enforce the same marker. A hidden operation that owns its mount
-//! gets [`hide_unless_enabled`], wrapped around that mount's whole method
-//! router outside owner scoping, so it answers as an unmounted route whatever
-//! method or sandbox it names. Lifecycle actions share the
+//! goes through [`gated_methods`] outside owner scoping. Only enabled methods
+//! participate in dispatch, so a path with none answers as an unmounted route
+//! whatever method or sandbox it names. Lifecycle actions share the
 //! `/sandboxes/{sandbox_id}` mount with actions that stay visible, so
 //! `sandboxes::parse_action_segment` answers a hidden one as it answers an
 //! unknown action, after the same owner scoping. [`route_gates`] refuses to
@@ -14,8 +14,8 @@
 
 use axum::{
     extract::{Request, State},
-    middleware::Next,
-    response::{IntoResponse, Response},
+    response::IntoResponse,
+    routing::{MethodRouter, any},
 };
 use pplx_space_public_api::{
     SandboxLifecycleAction,
@@ -40,8 +40,8 @@ use crate::{
 /// - it shares its mount with other operations and is not a lifecycle action
 ///   `parse_action_segment` checks (`:set_timeout`, for one, is answered
 ///   before that parser runs);
-/// - its mount is gated but another method on the same path is mounted too,
-///   whose 405 and `Allow` header would still name the hidden method.
+/// - its mount is gated but another method on the same path bypasses the
+///   gate, so the two would compete for the path's fallback.
 pub(super) fn route_gates(mounts: &[&[NativeOperation]]) -> Vec<Option<NativeOperation>> {
     route_gates_marking(mounts, native::NATIVE_V1_OPERATIONS, |operation| {
         operation.status().is_hidden_by_default()
@@ -80,17 +80,14 @@ fn route_gates_marking(
         .collect::<Vec<_>>();
     for gated in gates.iter().flatten() {
         let path = gated.relative_runtime_path();
-        let methods = mounts
-            .iter()
-            .filter(|operations| {
-                operations
-                    .iter()
-                    .any(|operation| operation.relative_runtime_path() == path)
-            })
-            .count();
-        assert_eq!(
-            methods, 1,
-            "hidden operation {gated:?} shares its path with another method"
+        assert!(
+            mounts.iter().zip(&gates).all(|(operations, gate)| {
+                gate.is_some()
+                    || operations
+                        .iter()
+                        .all(|op| op.relative_runtime_path() != path)
+            }),
+            "hidden operation {gated:?} shares its path with an ungated method"
         );
     }
     gates
@@ -111,18 +108,30 @@ fn checked_as_action(operation: NativeOperation) -> bool {
             })
 }
 
-pub(super) async fn hide_unless_enabled(
-    State((state, operation)): State<(AppState, NativeOperation)>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let Some(AuthOrg(org)) = request.extensions().get::<AuthOrg>() else {
-        return PublicApiError::internal().into_response();
-    };
-    if !visible(&state, org.id, operation) {
-        return PublicApiError::not_found("route not found").into_response();
-    }
-    next.run(request).await
+/// Axum adds `Allow` after method middleware runs. Dispatch inside `any` so
+/// even the 405 fallback sees only methods enabled for this effective org.
+pub(super) fn gated_methods(
+    methods: Vec<(NativeOperation, MethodRouter)>,
+) -> MethodRouter<AppState> {
+    use tower::ServiceExt;
+
+    any(
+        move |State(state): State<AppState>, request: Request| async move {
+            let Some(AuthOrg(org)) = request.extensions().get::<AuthOrg>() else {
+                return PublicApiError::internal().into_response();
+            };
+            let Some(router) = methods
+                .into_iter()
+                .filter(|(op, _)| visible(&state, org.id, *op))
+                .map(|(_, router)| router)
+                .reduce(MethodRouter::merge)
+            else {
+                return PublicApiError::not_found("route not found").into_response();
+            };
+            let Ok(response) = router.oneshot(request).await;
+            response
+        },
+    )
 }
 
 #[cfg(test)]

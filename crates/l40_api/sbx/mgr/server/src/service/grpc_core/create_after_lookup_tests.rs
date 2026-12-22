@@ -515,8 +515,9 @@ async fn pool_create_adopts_a_donor_of_the_resolved_build_with_the_templates_def
         crate::db::PolicyAuthority::Local
     );
     // Create looks the template up, and adoption resolves the inherited
-    // network policy the request sent no hint for, as checking a hint would.
-    fixture.assert_lookups(2, "pool adoption");
+    // network policy the request sent no hint for. That lookup tries the
+    // policy read, which this build's answer can't satisfy, then GetTemplate.
+    fixture.assert_lookups(3, "pool adoption");
     assert!(fixture.node_manager.calls().is_empty());
     assert_eq!(fixture.row_count(), 1);
 }

@@ -95,7 +95,7 @@ export default function LoginPage() {
           style={{
             marginTop: 0,
             marginBottom: 18,
-            fontSize: 13.5,
+            fontSize: 'var(--type-body)',
             lineHeight: 1.5,
             color: 'var(--fg-secondary)',
             textAlign: 'center',
@@ -177,11 +177,11 @@ export default function LoginPage() {
     <div
       style={{
         position: 'relative',
-        minHeight: '100vh',
+        minHeight: '100dvh',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
-        paddingTop: 24,
+        paddingTop: 76,
         paddingBottom: 24,
         paddingLeft: 16,
         paddingRight: 16,
@@ -189,7 +189,7 @@ export default function LoginPage() {
         color: 'var(--fg-primary)',
       }}
     >
-      <div style={{ position: 'absolute', top: 20, right: 20 }}>
+      <div style={{ position: 'absolute', top: 14, right: 16 }}>
         <ThemeSwitcher mode={mode} onChange={setMode} />
       </div>
 
@@ -230,7 +230,7 @@ export default function LoginPage() {
             style={{
               margin: 0,
               fontFamily: 'var(--font-sans)',
-              fontSize: 24,
+              fontSize: 'var(--type-page)',
               lineHeight: 1.25,
               fontWeight: 'var(--fw-semibold)',
               letterSpacing: '-0.02em',
@@ -243,7 +243,7 @@ export default function LoginPage() {
             style={{
               marginTop: 6,
               marginBottom: 0,
-              fontSize: 13.5,
+              fontSize: 'var(--type-body)',
               color: 'var(--fg-secondary)',
             }}
           >

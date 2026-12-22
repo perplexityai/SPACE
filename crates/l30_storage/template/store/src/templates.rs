@@ -284,6 +284,7 @@ pub struct AdminTemplate<Snapshots> {
     pub network_policy: NetworkPolicyV1,
     pub observed_network_policy_generation: Option<i64>,
     pub observed_network_policy_authority: Option<String>,
+    pub guest_config: pplx_space_guest_config::GuestConfigV1,
 }
 
 #[derive(FromRow)]
@@ -313,6 +314,7 @@ struct AdminTemplateRow<Snapshots> {
     network_policy: Json<NetworkPolicyV1>,
     observed_network_policy_generation: Option<i64>,
     observed_network_policy_authority: Option<String>,
+    guest_config: Option<Json<pplx_space_guest_config::GuestConfigV1>>,
 }
 
 impl<Snapshots> From<AdminTemplateRow<Snapshots>> for AdminTemplate<Snapshots> {
@@ -343,6 +345,7 @@ impl<Snapshots> From<AdminTemplateRow<Snapshots>> for AdminTemplate<Snapshots> {
             network_policy: row.network_policy.0,
             observed_network_policy_generation: row.observed_network_policy_generation,
             observed_network_policy_authority: row.observed_network_policy_authority,
+            guest_config: row.guest_config.map(|json| json.0).unwrap_or_default(),
         }
     }
 }
@@ -433,7 +436,8 @@ where
                 ) AS default_auto_lifecycle,
                 COALESCE(t.network_policy_json, $1) AS network_policy,
                 network_policy_status.observed_network_policy_generation,
-                network_policy_status.observed_network_policy_authority
+                network_policy_status.observed_network_policy_authority,
+                t.guest_config
          FROM template_names names
          JOIN templates t ON t.name = names.name
          LEFT JOIN builder_metadata ON builder_metadata.template_name = names.name
@@ -889,7 +893,8 @@ where
                        NULL::JSONB AS default_auto_lifecycle,
                        network_policy_json AS network_policy,
                        NULL::BIGINT AS observed_network_policy_generation,
-                       NULL::TEXT AS observed_network_policy_authority"),
+                       NULL::TEXT AS observed_network_policy_authority,
+                       guest_config"),
     )
     .bind(template.id.as_uuid())
     .bind(template.name.as_str())
@@ -995,8 +1000,8 @@ pub async fn request_delete(
 
 /// Delete up to `max_records` deleted templates whose delete was requested
 /// (or, without a request, that were last updated or created) more than
-/// `retention_secs` before the database's `NOW()`, once no release and
-/// no node's inventory names them, oldest first. The number deleted; a
+/// `retention_secs` before the database's `NOW()`, once no release, node
+/// inventory or sandbox names them, oldest first. The number deleted; a
 /// deleted template still held or within retention is left in place.
 pub async fn prune_deleted(
     executor: impl Executor<'_>,
@@ -1019,6 +1024,12 @@ pub async fn prune_deleted(
                         SELECT 1
                           FROM node_template_inventory i
                          WHERE i.template_name = t.name
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                          FROM sandboxes s
+                         WHERE s.template_id = t.name
+                           AND s.lifecycle <> 'deleted'
                     )
                   ORDER BY COALESCE(t.delete_requested_at, t.updated_at, t.created_at) ASC,
                            t.name ASC

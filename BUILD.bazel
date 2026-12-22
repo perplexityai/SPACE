@@ -44,15 +44,12 @@ exports_files(
         ".cargo/config.toml",
         ".config/nextest.toml",
         ".dockerignore",
-        ".github/workflows/artifact-ci.yml",
-        ".github/workflows/common-ci.yml",
-        ".github/workflows/kind-ci.yml",
         ".github/workflows/main-ci.yml",
         ".github/workflows/pull-ci.yml",
-        ".github/workflows/rust-static-ci.yml",
         "ARCHITECTURE.toml",
         "Cargo.lock",
         "Cargo.toml",
+        "MODULE.bazel",
         "Tiltfile",
         "architecture-baseline.toml",
         "clippy.toml",
@@ -81,11 +78,13 @@ exports_files(
         "infra/space/kind/scripts/check-node-vendor.sh",
         "infra/space/kind/scripts/check-object-store-transition.sh",
         "infra/space/kind/scripts/check-postgres-data.sh",
+        "infra/space/kind/scripts/collect-failure-telemetry.py",
         "infra/space/kind/scripts/datadog_backend.py",
         "infra/space/kind/scripts/host-udev-mask.sh",
         "infra/space/kind/scripts/image-provenance.py",
         "infra/space/kind/scripts/install-fc-vendor.sh",
         "infra/space/kind/scripts/install-observability.sh",
+        "infra/space/kind/scripts/install-prereqs.sh",
         "infra/space/kind/scripts/kind-load-image.py",
         "infra/space/kind/scripts/kind-node-image.sh",
         "infra/space/kind/scripts/lib/kind-host-paths.sh",
@@ -109,6 +108,7 @@ exports_files(
         "pnpm-workspace.yaml",
         "pyproject.toml",
         "rust-toolchain.toml",
+        "templates/firecracker/kernel/build-kernel.sh",
         "uv.lock",
     ],
     visibility = ["//visibility:public"],
@@ -137,6 +137,7 @@ filegroup(
     srcs = [
         ".agents/plugins/pplx-space/skills/space-public-review/SKILL.md",
         ".config/nextest.toml",
+        ".github/actions/bazel-diff-gate/action.yml",
         ".github/pull_request_template.md",
         ".gitleaks.toml",
         "ARCHITECTURE.toml",
@@ -154,10 +155,7 @@ filegroup(
         "infra/space/kind/scripts/install-prereqs.sh",
         "infra/space/kind/scripts/up.sh",
         "templates/cloud-hypervisor/windows/README.md",
-        "//ci:check-scopes/README.md",
         "//ci:guest-update-required-since",
-        "//ci:kind-placement-paths.txt",
-        "//ci:kind-pull-paths.txt",
         "//crates/l10_foundation/observability:src/lib.rs",
         "//crates/l10_foundation/observability:src/sink/otlp.rs",
         "//crates/l10_foundation/observability:src/traces.rs",
@@ -382,8 +380,20 @@ filegroup(
     visibility = [
         "//bazel:__pkg__",
         "//crates/l10_foundation/observability:__pkg__",
+        "//crates/tools/archcheck:__pkg__",
         "//scripts/tests:__pkg__",
     ],
+)
+
+filegroup(
+    name = "fuzz_crate_sources",
+    srcs = [
+        "//crates/l10_foundation/common/proto/build:crate_sources",
+        "//crates/l10_foundation/domain/name:crate_sources",
+        "//crates/l10_foundation/ip/cidr:crate_sources",
+        "//crates/l20_domain/net/common:crate_sources",
+    ],
+    visibility = ["//fuzz:__pkg__"],
 )
 
 filegroup(
@@ -433,12 +443,7 @@ filegroup(
 
 filegroup(
     name = "observability_charts",
-    srcs = glob(
-        ["infra/space/observability/charts/**"],
-        exclude = [
-            "infra/space/observability/charts/*/charts/**",
-        ],
-    ),
+    srcs = ["//infra/space/observability/charts"],
     visibility = ["//scripts/tests:__pkg__"],
 )
 
@@ -455,10 +460,18 @@ filegroup(
     ],
 )
 
+exports_files(
+    glob(["infra/space/kind/node/**"]),
+    visibility = ["//bazel/kind_node:__pkg__"],
+)
+
 filegroup(
     name = "kind_node_files",
-    srcs = glob(["infra/space/kind/node/**"]),
-    visibility = ["//scripts/tests:__pkg__"],
+    srcs = glob(["infra/space/kind/node/**"]) + ["//bazel/kind_node:key_only_inputs"],
+    visibility = [
+        "//ci/scripts:__pkg__",
+        "//scripts/tests:__pkg__",
+    ],
 )
 
 filegroup(
@@ -490,16 +503,17 @@ filegroup(
             # secrets that bring-up writes into the checkout.
             "infra/space/kind/charts/datadog-agent-local/charts/**",
             "infra/space/kind/private.env",
-            "infra/space/observability/charts/*/charts/**",
             "**/__pycache__/**",
         ],
     ) + [
         "Tiltfile",
         "examples/first_sandbox.py",
+        "//bazel/kind_node:key_only_inputs",
         "//ci:kind-direct-known-failures.txt",
         "//ci:mirrored-images.txt",
         "//ci/scripts:kind_host_inputs",
         "//infra/space/identity:node-identities.sh",
+        "//infra/space/observability/charts",
         "//scripts:kind_host_inputs",
         "//scripts/tests:kind_host_inputs",
         "//templates/firecracker/seed:Dockerfile",
@@ -518,6 +532,8 @@ filegroup(
         ".github/actions/setup-buildbuddy/**",
         ".github/workflows/bazel-*.yml",
     ]) + [
+        ".github/workflows/main-ci.yml",
+        ".github/workflows/pull-ci.yml",
         "tools/ci/bazel.sh",
         "//bazel:workspace_status.sh",
         "//ci/scripts:runner_fingerprint",

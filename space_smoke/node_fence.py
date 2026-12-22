@@ -523,11 +523,17 @@ class NodeFenceAssertions:
         self._slots = slots
         self._fixture.record("slots_capacity", slots)
         # Strip as admin first so the SA's apply is a real key addition; armed before the write.
+        # node-ctl's periodic reconcile can race between the strip and the read-back; retry a few
+        # times before failing so a coincidental tick does not flake the run.
         self._slots_stripped = True
-        self._control.admin_remove_capacity(own, SLOTS_RESOURCE)
-        if self._control.node_capacity(own, SLOTS_RESOURCE):
+        for _ in range(3):
+            self._control.admin_remove_capacity(own, SLOTS_RESOURCE)
+            if not self._control.node_capacity(own, SLOTS_RESOURCE):
+                break
+        else:
             self._fixture.verify(
-                False, "node-ctl re-advertised network-slots before the apply could; that case would have passed vacuously"
+                False,
+                "node-ctl re-advertised network-slots before the apply could; that case would have passed vacuously",
             )
         ok(
             "re-advertising network-slots capacity (status apply)",

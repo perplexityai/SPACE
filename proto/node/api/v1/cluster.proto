@@ -177,6 +177,9 @@ service ClusterApi {
   // Publish the result of applying sandbox port-exposure desired-state items.
   rpc PublishSandboxPortExposureStates(PublishSandboxPortExposureStatesRequest) returns (PublishSandboxPortExposureStatesResponse);
 
+  // Publish the result of applying sandbox guest configuration desired-state items.
+  rpc PublishSandboxGuestConfigStates(PublishSandboxGuestConfigStatesRequest) returns (PublishSandboxGuestConfigStatesResponse);
+
   // Publish latest node-local observed state. Node-ctl sends coalesced state
   // snapshots built by reading the local managers at sync time.
   rpc PublishNodeState(PublishNodeStateRequest) returns (PublishNodeStateResponse);
@@ -632,6 +635,10 @@ message GetNodeNetworkPolicyStateRequest {
   repeated string templates = 2;
   repeated string sandbox_ids = 3;
   optional NodeRole role = 4;
+  // The caller carries each sandbox's expected_policy_ref into
+  // SetNetworkPolicy. A cluster API refuses a batch holding a policy with
+  // egress forward rules to a caller that doesn't set it.
+  bool guarded_read = 5;
 }
 
 message TemplateNetworkPolicyState {
@@ -646,6 +653,12 @@ message SandboxNetworkPolicyState {
   space.net.policy.v1.NetworkPolicyV1 policy = 3;
   uint64 generation = 4;
   string template = 5;
+  // The policy reference the sandbox's gateway is expected to install
+  // (`EffectiveNetworkPolicyRef`): for an inheritor its template at the
+  // template's generation, otherwise the sandbox at `generation`. Empty when
+  // the cluster sends none, as one that predates the field or doesn't emit
+  // guarded writes does, and for a policy with no owner generation to name.
+  string expected_policy_ref = 6;
 }
 
 message GetNodeNetworkPolicyStateResponse {
@@ -688,6 +701,7 @@ message TemplateDesiredState {
   optional space.sandbox.manager.v1.AutoLifecyclePolicy default_auto_lifecycle = 2;
   optional TemplatePoolPolicyState pool = 3;
   optional bool present = 4;
+  optional GuestConfigDesiredState default_guest_config = 5;
 }
 
 message GetNodeTemplateDesiredStateResponse {
@@ -742,6 +756,23 @@ message SandboxDesiredState {
   bool snapshots_enabled_desired = 2;
   repeated SandboxPortExposureDesiredState port_exposures = 3;
   optional space.sandbox.manager.v1.AutoLifecyclePolicy auto_lifecycle = 4;
+  optional GuestConfigDesiredState guest_config = 5;
+}
+
+// Declarative guest configuration desired state for a sandbox or template.
+// `config_json` holds a serialized `GuestConfigV1` JSON object.
+message GuestConfigDesiredState {
+  uint64 generation = 1;
+  string config_json = 2;
+}
+
+enum GuestConfigApplyStateKind {
+  GUEST_CONFIG_APPLY_STATE_KIND_UNSPECIFIED = 0;
+  GUEST_CONFIG_APPLY_STATE_KIND_PENDING = 1;
+  GUEST_CONFIG_APPLY_STATE_KIND_APPLIED = 2;
+  GUEST_CONFIG_APPLY_STATE_KIND_FAILED = 3;
+  GUEST_CONFIG_APPLY_STATE_KIND_NOT_APPLICABLE = 4;
+  GUEST_CONFIG_APPLY_STATE_KIND_PENDING_RESTART = 5;
 }
 
 enum SandboxPortProtocol {
@@ -1109,6 +1140,36 @@ message PublishSandboxPortExposureStatesResponse {
   repeated SandboxPortExposureApplyStateError errors = 2;
 }
 
+message SandboxGuestConfigApplyState {
+  string sandbox_id = 1;
+  uint64 applied_generation = 2;
+  GuestConfigApplyStateKind apply_state = 3;
+  optional string error = 4;
+  optional string service_generation = 5;
+  // Desired generation that this apply attempt targeted (distinct from
+  // applied_generation when apply_state is failed or pending).
+  uint64 attempted_generation = 6;
+  // Observed guest capabilities JSON (`ObservedGuestCapabilities`) reported by
+  // the hosting node for control-plane admission.
+  optional string guest_capabilities_json = 7;
+}
+
+message SandboxGuestConfigApplyStateError {
+  string sandbox_id = 1;
+  string error = 2;
+}
+
+message PublishSandboxGuestConfigStatesRequest {
+  string node_id = 1;
+  repeated SandboxGuestConfigApplyState states = 2;
+  optional NodeRole role = 3;
+}
+
+message PublishSandboxGuestConfigStatesResponse {
+  uint64 accepted = 1;
+  repeated SandboxGuestConfigApplyStateError errors = 2;
+}
+
 message PublishedSandboxState {
   string sandbox_id = 1;
   bool present = 2;
@@ -1176,6 +1237,10 @@ message PublishedSandboxState {
   // the idle suspend; absent when none is scheduled. It moves as the sandbox
   // is used.
   optional google.protobuf.Timestamp next_auto_event_at = 42;
+  // The reference, in its text form, to the policy the sandbox's gateway
+  // verifiably installed at `observed_network_policy_generation`. Empty when
+  // Sandbox Manager reports none, as when the gateway doesn't verify digests.
+  string observed_network_policy_ref = 43;
 }
 
 message PublishedTemplateState {

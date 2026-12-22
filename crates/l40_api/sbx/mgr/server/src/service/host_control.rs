@@ -240,6 +240,16 @@ impl SandboxManagerService {
 
 #[tonic::async_trait]
 impl HostControl for SandboxManagerService {
+    async fn report_ssh_presence(&self, request: Request<()>) -> Result<Response<()>, Status> {
+        let sandbox = self.authenticated_host_control_sandbox(&request)?;
+        self.touch_runtime_state_for_stream_presence(
+            &sandbox.id,
+            super::activation_support::GuestActivityKind::Access,
+        )
+        .await?;
+        Ok(Response::new(()))
+    }
+
     async fn issue_gateway_intermediate_certificate(
         &self,
         request: Request<IssueGatewayIntermediateCertificateRequest>,
@@ -328,4 +338,4 @@ impl HostControl for SandboxManagerService {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::service) mod tests;

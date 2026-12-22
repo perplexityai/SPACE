@@ -123,6 +123,7 @@ _DURATION_SECONDS = {
         "native.forced_drain_re_drains_re_placed_stopped_sandbox": 1,
         "native.forced_drain_re_drains_restarted_re_placed_stopped_sandbox": 1,
         "native.generated_sdk_conformance": 21,
+        "native.guest_config_live_update": 5,
         "native.network_policy_live_update": 5,
         "native.resident_pause": 2,
         "native.stopped_restart_preserves_rootfs": 27,

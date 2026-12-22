@@ -16,4 +16,5 @@ pub mod runtime_upgrade;
 pub mod sandbox;
 pub mod snapshot_storage_sweeper;
 pub mod tombstone;
+pub mod volume;
 pub mod warm_pool;

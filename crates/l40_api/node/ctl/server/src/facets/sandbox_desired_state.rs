@@ -1,6 +1,13 @@
 //! The sandbox desired-state facet and the local desired-state apply it drives.
 
+use futures_util::{StreamExt, stream};
+use pplx_space_node_api_client::proto::{
+    GuestConfigApplyStateKind, PublishSandboxGuestConfigStatesRequest, SandboxGuestConfigApplyState,
+};
+
 use super::*;
+
+const GUEST_CONFIG_APPLY_CONCURRENCY: usize = 8;
 
 pub(super) fn sandbox_desired_reconcile_action(
     has_local_state: bool,
@@ -22,6 +29,7 @@ pub(super) async fn refresh_sandbox_desired_state(
     node_id: &str,
     node_role: Option<NodeRole>,
     scope: FacetScope,
+    progress: crate::FacetProgress,
     sync_interval: std::time::Duration,
     sandbox_listing: &InboundSandboxListing,
 ) -> Result<InboundFacetResult, String> {
@@ -75,6 +83,9 @@ pub(super) async fn refresh_sandbox_desired_state(
     };
     let mut element_errors = BTreeMap::new();
     let mut exposure_apply_states = Vec::new();
+    let mut pending_guest_configs = Vec::new();
+    let mut guest_config_apply_states = Vec::new();
+    progress.touch();
     for sandbox in response.sandboxes {
         let sandbox_id = sandbox
             .sandbox_id
@@ -122,6 +133,9 @@ pub(super) async fn refresh_sandbox_desired_state(
                     &mut element_errors,
                 );
             }
+            if let Some(guest_config) = sandbox.guest_config {
+                pending_guest_configs.push((sandbox.sandbox_id.clone(), guest_config));
+            }
         } else {
             tracing::warn!(
                 sandbox_id = %sandbox.sandbox_id,
@@ -140,6 +154,73 @@ pub(super) async fn refresh_sandbox_desired_state(
                 &mut exposure_apply_states,
             )
             .await;
+        }
+        progress.touch();
+    }
+    if !pending_guest_configs.is_empty() {
+        let mut guest_config_results = stream::iter(pending_guest_configs)
+            .map(|(sandbox_id, guest_config)| {
+                let mut sbx = sbx.clone();
+                let attempted_generation = guest_config.generation;
+                async move {
+                    let result = sbx
+                        .set_guest_config(local_manager_request(
+                            pplx_space_sbx_mgr_client::proto::SetGuestConfigRequest {
+                                sandbox_id: sandbox_id.clone(),
+                                config_json: guest_config.config_json,
+                                generation: attempted_generation,
+                            },
+                            true,
+                        ))
+                        .await;
+                    (sandbox_id, attempted_generation, result)
+                }
+            })
+            .buffer_unordered(GUEST_CONFIG_APPLY_CONCURRENCY);
+
+        while let Some((sandbox_id, attempted_generation, result)) =
+            guest_config_results.next().await
+        {
+            progress.touch();
+            match result {
+                Ok(resp) => {
+                    let resp = resp.into_inner();
+                    let apply_state = match resp.apply_state.as_str() {
+                        "pending" => GuestConfigApplyStateKind::Pending,
+                        "applied" => GuestConfigApplyStateKind::Applied,
+                        "failed" => GuestConfigApplyStateKind::Failed,
+                        "not_applicable" => GuestConfigApplyStateKind::NotApplicable,
+                        "pending_restart" => GuestConfigApplyStateKind::PendingRestart,
+                        _ => GuestConfigApplyStateKind::Failed,
+                    };
+                    if matches!(apply_state, GuestConfigApplyStateKind::Failed) {
+                        record_element_error(
+                            &mut element_errors,
+                            &sandbox_id,
+                            &format!(
+                                "guest_config apply failed: {}",
+                                resp.error.as_deref().unwrap_or("unknown error")
+                            ),
+                        );
+                    }
+                    guest_config_apply_states.push(SandboxGuestConfigApplyState {
+                        sandbox_id,
+                        applied_generation: resp.applied_generation,
+                        apply_state: apply_state as i32,
+                        error: resp.error,
+                        service_generation: resp.service_generation,
+                        attempted_generation,
+                        guest_capabilities_json: resp.guest_capabilities_json,
+                    });
+                }
+                Err(error) => {
+                    record_element_error(
+                        &mut element_errors,
+                        &sandbox_id,
+                        &format!("set guest_config: {error}"),
+                    );
+                }
+            }
         }
     }
     if !exposure_apply_states.is_empty() {
@@ -175,6 +256,37 @@ pub(super) async fn refresh_sandbox_desired_state(
             Err(error) => {
                 return Err(format!(
                     "publish sandbox port exposure apply states: {error}"
+                ));
+            }
+        }
+    }
+    if !guest_config_apply_states.is_empty() {
+        match cluster
+            .publish_sandbox_guest_config_states(PublishSandboxGuestConfigStatesRequest {
+                node_id: node_id.to_string(),
+                states: guest_config_apply_states,
+                role: proto_node_role(node_role),
+            })
+            .await
+        {
+            Ok(response) => {
+                let response = response.into_inner();
+                for error in response.errors {
+                    tracing::warn!(
+                        sandbox_id = %error.sandbox_id,
+                        error = %error.error,
+                        "failed to publish sandbox guest_config apply state"
+                    );
+                    record_element_error(
+                        &mut element_errors,
+                        &error.sandbox_id,
+                        &format!("publish guest_config apply state: {}", error.error),
+                    );
+                }
+            }
+            Err(error) => {
+                return Err(format!(
+                    "publish sandbox guest_config apply states: {error}"
                 ));
             }
         }

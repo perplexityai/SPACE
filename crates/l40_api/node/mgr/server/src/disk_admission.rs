@@ -150,16 +150,26 @@ impl DiskAdmission {
         ));
     }
 
+    fn try_add_pending_bytes(&self, bytes: u64) -> Result<u64, Status> {
+        self.pending_reservation_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current.checked_add(bytes)
+            })
+            .map(|previous| previous + bytes)
+            .map_err(|_| {
+                Status::resource_exhausted(
+                    "node disk admission pending reservation counter overflow",
+                )
+            })
+    }
+
     pub fn reserve(
         &self,
         operation: DiskAllocationOperation,
         requested_bytes: Option<u64>,
     ) -> Result<DiskAdmissionReservation, Status> {
         let reservation_bytes = self.reservation_bytes(requested_bytes);
-        let pending_after = self
-            .pending_reservation_bytes
-            .fetch_add(reservation_bytes, Ordering::AcqRel)
-            .saturating_add(reservation_bytes);
+        let pending_after = self.try_add_pending_bytes(reservation_bytes)?;
         let decision = self.decision();
         crate::disk_admission::cache_handle::emit_cache_disk_admission_metrics(&decision);
 
@@ -190,6 +200,58 @@ impl DiskAdmission {
         );
         Err(Status::resource_exhausted(format!(
             "node disk admission rejected {}: {}",
+            operation.as_str(),
+            decision.reason
+        )))
+    }
+
+    /// Increase an active reservation as streaming input grows beyond its
+    /// initial estimate. Rolls back the increment and rejects with
+    /// `ResourceExhausted` when the cache filesystem crosses its admission
+    /// floor.
+    pub fn grow_reservation(
+        &self,
+        reservation: &mut DiskAdmissionReservation,
+        operation: DiskAllocationOperation,
+        additional_bytes: u64,
+    ) -> Result<(), Status> {
+        if additional_bytes == 0 {
+            return Ok(());
+        }
+        let next_reservation_amount = reservation
+            .amount
+            .checked_add(additional_bytes)
+            .ok_or_else(|| Status::resource_exhausted("disk reservation amount overflow"))?;
+        let pending_after = self.try_add_pending_bytes(additional_bytes)?;
+        let decision = self.decision();
+        crate::disk_admission::cache_handle::emit_cache_disk_admission_metrics(&decision);
+
+        if decision.admits(operation.allocation_class()) {
+            reservation.amount = next_reservation_amount;
+            tracing::debug!(
+                operation_class = operation.as_str(),
+                additional_bytes,
+                reservation_bytes = reservation.amount,
+                pending_after,
+                reason = %decision.reason,
+                "disk allocation reservation expanded"
+            );
+            return Ok(());
+        }
+
+        self.pending_reservation_bytes
+            .fetch_sub(additional_bytes, Ordering::AcqRel);
+        tracing::warn!(
+            operation_class = operation.as_str(),
+            additional_bytes,
+            reservation_bytes = reservation.amount,
+            pending_after,
+            reason = %decision.reason,
+            detail = %decision.detail,
+            "disk allocation expansion rejected"
+        );
+        Err(Status::resource_exhausted(format!(
+            "node disk admission rejected {} growth: {}",
             operation.as_str(),
             decision.reason
         )))

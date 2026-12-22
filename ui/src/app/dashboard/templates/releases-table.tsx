@@ -1,8 +1,8 @@
 import { useMemo } from 'react';
-import { Link } from 'wouter';
-import { Alert, Button, Input, Popconfirm, Space, Table, Tooltip, Typography } from 'antd';
+import { Alert, Button, Input, Space, Table, Tooltip, Typography } from 'antd';
+import { ConfirmAction } from '@/components/confirm-action';
 import { IconSearch, IconTrash } from '@tabler/icons-react';
-import { StatusPill } from '@/components/ui-primitives';
+import { SectionPanel, StatusPill } from '@/components/ui-primitives';
 import type { ColumnsType } from 'antd/es/table';
 import { shortHash } from '@/lib/template-format';
 import { releaseRowMatches, visibleTemplateTags } from '@/lib/template-list';
@@ -14,7 +14,7 @@ import {
 } from './template-cells';
 import type { TemplateActions } from './template-actions';
 import type { TemplatesData } from './use-templates-data';
-import { templateHref } from './links';
+import { BuildIdentity, useComparison } from './comparison';
 
 const { Text } = Typography;
 
@@ -54,82 +54,76 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
     [scoped],
   );
 
-  const columns: ColumnsType<TemplateRelease> = [
-    ...(templateName ? [] : [{
-      title: 'Template',
+  const { warning, tableClass, toggle, identityWidth, ratio, renderCoverage, summary, renderDetails, rowClass } = useComparison(data);
+  const releaseKey = (release: TemplateRelease) => `${release.template_name}:${release.content_hash}`;
+  // Ant retains the initially selected sorter, so keep the live ratio on the
+  // row rather than closing over an inventory that may still be loading.
+  const rows = shown.map((release) => ({ ...release, coverageRatio: ratio(releaseKey(release)) }));
+  const columns: ColumnsType<typeof rows[number]> = [
+    {
+      title: templateName ? 'Hash' : 'Template',
       dataIndex: 'template_name',
-      width: 260,
-      defaultSortOrder: 'ascend' as const,
-      filters: releaseTemplateFilters,
+      fixed: 'left',
+      width: templateName ? 134 : identityWidth,
+      filters: templateName ? undefined : releaseTemplateFilters,
       filterSearch: true,
-      onFilter: (value: unknown, record: TemplateRelease) => record.template_name === String(value),
-      sorter: (a: TemplateRelease, b: TemplateRelease) => a.template_name.localeCompare(b.template_name),
-      render: (value: string, record: TemplateRelease) => (
-        <Space orientation="vertical" size={0} style={{ width: '100%' }}>
-          <Link
-            href={templateHref(value, 'releases')}
-            style={{ fontWeight: 600, overflowWrap: 'anywhere', wordBreak: 'break-word' }}
-          >
-            {value}
-          </Link>
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            ({record.runtime || '-'})
-          </Text>
-        </Space>
+      onFilter: (value, record) => record.template_name === String(value),
+      sorter: templateName ? undefined : (a, b) => a.template_name.localeCompare(b.template_name),
+      render: (name, record) => (
+        <>
+          <BuildIdentity name={templateName ? undefined : name} hash={record.content_hash} section="releases" />
+          {!templateName && !summary && <Text type="secondary">{record.runtime || '-'}</Text>}
+          {record.id === highlight ? <StatusPill tone="warning">searched</StatusPill> : null}
+        </>
       ),
-    }]),
+    },
+    {
+      title: 'Coverage',
+      key: 'coverage',
+      width: 194,
+      defaultSortOrder: templateName ? undefined : 'ascend',
+      sorter: (a, b) => a.coverageRatio - b.coverageRatio,
+      render: (_, record) => renderCoverage(releaseKey(record)),
+    },
     {
       title: 'Tags',
       dataIndex: 'tags',
-      width: 250,
+      width: 184,
       filters: releaseTagFilters,
       filterSearch: true,
       onFilter: (value, record) =>
         visibleTemplateTags(record.tags, record.content_hash).includes(String(value)),
       onCell: () => ({ style: { overflow: 'hidden' } }),
-      render: (_tags: string[], record) => renderReleaseTagControls(record),
+      render: (_tags: string[], record) =>
+        renderDetails(record.id, releaseKey(record), () => renderReleaseTagControls(record, summary)),
     },
-    {
-      title: 'Hash',
-      dataIndex: 'content_hash',
-      width: 125,
-      render: (value: string, record) => (
-        <Space size={4}>
-          <Tooltip title={value}>
-            <code>{shortHash(value)}</code>
-          </Tooltip>
-          {record.id === highlight ? <StatusPill tone="warning">searched</StatusPill> : null}
-        </Space>
-      ),
-    },
-    ...(templateName ? [{
+    ...(templateName || summary ? [{
       title: 'Runtime',
+      className: 'comparison-detail',
       dataIndex: 'runtime',
-      width: 85,
-      render: (value: string) => value || '-',
+      width: 116,
+      render: (value: string) => <>{summary && 'Runtime: '}{value || '-'}</>,
     }] : []),
     {
       title: 'Created',
       dataIndex: 'created_at',
-      width: 130,
+      width: 146,
       sorter: (a, b) => Date.parse(a.created_at) - Date.parse(b.created_at),
       ...(templateName ? { defaultSortOrder: 'descend' as const } : {}),
-      render: (value: string) => <span className="space-tabular">{formatShortDateTime(value)}</span>,
+      render: (value: string) => <span className="space-tabular">{summary && 'Created: '}{formatShortDateTime(value)}</span>,
     },
     {
       title: 'Warm Pool',
       dataIndex: 'warm_pools',
+      hidden: !supportsClusterPools,
       width: 190,
-      filters: supportsClusterPools ? [
+      filters: [
         { text: 'Enabled', value: 'enabled' },
         { text: 'Disabled', value: 'disabled' },
         { text: 'No pool', value: 'none' },
-      ] : undefined,
-      onFilter: supportsClusterPools
-        ? (value, record) => matchesWarmPoolFilter(record.warm_pools, String(value))
-        : undefined,
+      ],
+      onFilter: (value, record) => matchesWarmPoolFilter(record.warm_pools, String(value)),
       render: (pools: TemplateReleaseWarmPool[], record) => {
-        if (!supportsClusterPools) return <Text type="secondary">Kubernetes only</Text>;
         if (pools.length === 0) return <Text type="secondary">No warm pool</Text>;
         return (
           <Space wrap size={4}>
@@ -171,44 +165,44 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
     },
     {
       title: 'Actions',
-      fixed: 'right',
+      className: 'comparison-actions',
+      hidden: !supportsClusterPools && !canManageTemplateReleases,
       width: 140,
       render: (_, record) => {
         const deleteReleaseRunning = templateOperationRunning(`delete-release:${record.id}`);
         return (
-          <Space size={4}>
+          <Space size={4} wrap>
             {supportsClusterPools ? (
               record.warm_pools.length === 0 ? (
                 <Button type="text" size="small" onClick={() => openClusterPoolModal(record)}>
                   Create Pool
                 </Button>
               ) : <Text type="secondary">Select pool</Text>
-            ) : (
-              <Text type="secondary">-</Text>
-            )}
-            {canManageTemplateReleases ? (
-              <Popconfirm
-                title={`Unpublish ${record.template_name}@${shortHash(record.content_hash)}?`}
-                description="Node-local cached copies are not deleted."
+            ) : null}
+            {canManageTemplateReleases && record.warm_pools.length > 0 ? (
+              <Tooltip title="Delete pool policy first">
+                <span style={{ display: 'inline-block' }}>
+                  <Button type="text" size="small" danger disabled icon={<IconTrash size={15} stroke={1.75} />} aria-label="Unpublish release" />
+                </span>
+              </Tooltip>
+            ) : canManageTemplateReleases ? (
+              <ConfirmAction
+                title="Unpublish release?"
+                description={`Unpublish ${record.template_name}@${shortHash(record.content_hash)}. Node-local cached copies are not deleted.`}
                 okText="Unpublish"
                 okType="danger"
-                disabled={record.warm_pools.length > 0 || deleteReleaseRunning}
                 onConfirm={() => handleDeleteRelease(record)}
               >
-                <Tooltip title={record.warm_pools.length > 0 ? 'Delete pool policy first' : 'Unpublish release'}>
-                  <span style={{ display: 'inline-block' }}>
-                    <Button
-                      type="text"
-                      size="small"
-                      danger
-                      disabled={record.warm_pools.length > 0 || deleteReleaseRunning}
-                      icon={<IconTrash size={15} stroke={1.75} />}
-                      loading={deleteReleaseRunning}
-                      aria-label="Unpublish release"
-                    />
-                  </span>
-                </Tooltip>
-              </Popconfirm>
+                <Button
+                  type="text"
+                  size="small"
+                  danger
+                  loading={deleteReleaseRunning}
+                  aria-label="Unpublish release"
+                >
+                  Unpublish
+                </Button>
+              </ConfirmAction>
             ) : null}
           </Space>
         );
@@ -218,6 +212,7 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
 
   return (
     <Space orientation="vertical" size={10} style={{ width: '100%' }}>
+      {warning}
       {readError ? (
         <ReadErrorAlert what="the releases" error={readError} data={data} />
       ) : null}
@@ -231,7 +226,7 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
           action={<Button size="small" onClick={onClearHighlight}>Show all releases</Button>}
         />
       ) : null}
-      <div className="space-filter-bar" style={{ backgroundColor: 'var(--bg-subtle)', border: 'none', marginBottom: 0 }}>
+      <div className="space-filter-bar" style={{ marginBottom: 0 }}>
         <Input
           disabled={focused}
           allowClear
@@ -242,18 +237,22 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
           aria-label="Search releases"
           style={{ maxWidth: 420, width: '100%' }}
         />
+        {toggle}
       </div>
-      <Table
-        columns={columns}
-        dataSource={shown}
-        rowKey="id"
-        loading={loadingReleases}
-        size="small"
-        tableLayout="fixed"
-        pagination={tablePagination('template releases')}
-        scroll={{ x: templateName ? 1020 : 1120 }}
-        rowClassName={(record) => (record.id === highlight ? 'template-release-highlight' : '')}
-      />
+      <SectionPanel noPadding>
+        <Table
+          className={tableClass}
+          columns={columns}
+          dataSource={rows}
+          rowKey="id"
+          loading={loadingReleases}
+          size="small"
+          tableLayout="fixed"
+          pagination={tablePagination('template releases')}
+          scroll={{ x: (templateName ? 250 : identityWidth) + 524 + (supportsClusterPools ? 190 : 0) + (supportsClusterPools || canManageTemplateReleases ? 140 : 0) }}
+          rowClassName={(record) => `${rowClass(record.id)} ${record.id === highlight ? 'template-release-highlight' : ''}`}
+        />
+      </SectionPanel>
     </Space>
   );
 }

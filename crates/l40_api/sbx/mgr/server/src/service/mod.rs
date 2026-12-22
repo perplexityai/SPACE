@@ -1,4 +1,5 @@
 mod environment_selection;
+mod guest_config;
 use pplx_space_accounts::NodeId;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -125,8 +126,8 @@ use crate::proto::{
     MissingDiskUsageReason as SbxMissingDiskUsageReason, NetworkPolicyDetail, PauseRequest,
     PauseResponse, PendingLocalBackup as ProtoPendingLocalBackup, PrepareTeardownSuspendRequest,
     PrepareTeardownSuspendResponse, ResolveSandboxMemoryRequest, ResolveSandboxMemoryResponse,
-    ResumeRequest, ResumeResponse, RollbackRequest, RollbackResponse, SandboxInfo,
-    SandboxListElement, SetAutoLifecyclePolicyRequest, SetAutoLifecyclePolicyResponse,
+    ResumeRequest, ResumeResponse, RollbackRequest, RollbackResponse, SandboxEffectiveShape,
+    SandboxInfo, SandboxListElement, SetAutoLifecyclePolicyRequest, SetAutoLifecyclePolicyResponse,
     SetNetworkPolicyRequest, SetNetworkPolicyResponse, SnapshotDetail,
     SpacedCloseLoopbackBridgeRequest, SpacedCloseLoopbackBridgeResponse, SpacedCloseStdinRequest,
     SpacedCloseStdinResponse, SpacedConnectProcessRequest, SpacedCreateWatcherRequest,
@@ -962,6 +963,13 @@ fn install_authoritative_route_epoch(
     sandbox_id: SandboxId,
     identity: RouteStreamEpochIdentity,
 ) {
+    if epochs
+        .get(&sandbox_id)
+        .is_none_or(|current| current.identity != identity)
+    {
+        // The route file outlives a manager restart; the epochs do not.
+        ssh_route::retire(sandbox_id);
+    }
     match epochs.get_mut(&sandbox_id) {
         Some(current) if current.identity == identity => {}
         Some(current) => {
@@ -1596,16 +1604,19 @@ impl SandboxManagerService {
         let should_cancel =
             epochs
                 .get(&sandbox_id)
-                .is_some_and(|epoch| match execution_generation {
+                .is_none_or(|epoch| match execution_generation {
                     Some(execution_generation) => {
                         Some(execution_generation) == epoch.identity.execution_generation()
                     }
                     None => true,
                 });
-        if should_cancel && let Some(epoch) = epochs.remove(&sandbox_id) {
-            epoch
-                .fence
-                .cancel(crate::metrics::sandbox::worker::RouteStreamCloseReason::LifecycleTeardown);
+        if should_cancel {
+            ssh_route::retire(sandbox_id);
+            if let Some(epoch) = epochs.remove(&sandbox_id) {
+                epoch.fence.cancel(
+                    crate::metrics::sandbox::worker::RouteStreamCloseReason::LifecycleTeardown,
+                );
+            }
         }
         Ok(())
     }
@@ -1614,6 +1625,7 @@ impl SandboxManagerService {
         let mut epochs = self.route_stream_epochs.lock().map_err(|error| {
             Status::internal(format!("route stream epoch mutex poisoned: {error}"))
         })?;
+        ssh_route::retire(sandbox_id);
         if let Some(epoch) = epochs.remove(&sandbox_id) {
             epoch
                 .fence
@@ -2105,13 +2117,16 @@ pub(crate) mod drain;
 mod eviction;
 pub(crate) mod snapshot_capture;
 pub(crate) mod write_gate;
-pub(crate) use eviction::{EvictionClaim, is_unrecorded_snapshot_refusal};
+pub(crate) use eviction::{
+    EvictionClaim, is_pre_claim_eviction_inspection_error, is_unrecorded_snapshot_refusal,
+};
 mod bounded_stream;
 mod drain_node;
 mod external_addresses;
 mod grpc_auto_lifecycle_delete_receipts;
 mod grpc_core;
 mod grpc_lifecycle;
+mod ssh_route;
 /// Answers one gRPC request with a handler, for test stubs served as a
 /// `tower::Service`.
 #[cfg(test)]

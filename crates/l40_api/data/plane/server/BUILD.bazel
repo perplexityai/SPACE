@@ -1,3 +1,6 @@
+# Only this server consumes the discovery-enabled node client.
+# gazelle:resolve rs pplx_space_node_api_client //crates/l40_api/node/api/client:lib_discovery
+
 load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 
 space_rust_library(
@@ -61,7 +64,7 @@ space_rust_library(
         "//crates/l40_api/ingress/admission:lib": "pplx_space_ingress_admission",
         "//crates/l40_api/native/files:lib": "pplx_space_native_files",
         "//crates/l40_api/net/gateway/client:lib": "pplx_space_net_gateway_client",
-        "//crates/l40_api/node/api/client:lib": "pplx_space_node_api_client",
+        "//crates/l40_api/node/api/client:lib_discovery": "pplx_space_node_api_client",
         "//crates/l40_api/node/disk/admission:lib": "pplx_space_node_disk_admission",
         "//crates/l40_api/public/api/http:lib": "pplx_space_public_api_http",
         "//crates/l40_api/sandbox/grpc:lib": "pplx_space_sandbox_grpc",
@@ -102,7 +105,7 @@ space_rust_library(
         "//crates/l40_api/ingress/admission:lib",
         "//crates/l40_api/native/files:lib",
         "//crates/l40_api/net/gateway/client:lib",
-        "//crates/l40_api/node/api/client:lib",
+        "//crates/l40_api/node/api/client:lib_discovery",
         "//crates/l40_api/node/disk/admission:lib",
         "//crates/l40_api/public/api/http:lib",
         "//crates/l40_api/sandbox/grpc:lib",
@@ -143,6 +146,7 @@ space_rust_library(
 
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
         "src/cluster_api_retry.rs",
         "src/cluster_api_retry/tests.rs",
@@ -226,7 +230,7 @@ space_rust_test(
         "//crates/l40_api/ingress/admission:lib": "pplx_space_ingress_admission",
         "//crates/l40_api/native/files:lib": "pplx_space_native_files",
         "//crates/l40_api/net/gateway/client:lib": "pplx_space_net_gateway_client",
-        "//crates/l40_api/node/api/client:lib": "pplx_space_node_api_client",
+        "//crates/l40_api/node/api/client:lib_discovery": "pplx_space_node_api_client",
         "//crates/l40_api/node/disk/admission:lib": "pplx_space_node_disk_admission",
         "//crates/l40_api/public/api/http:lib": "pplx_space_public_api_http",
         "//crates/l40_api/sandbox/grpc:lib": "pplx_space_sandbox_grpc",
@@ -279,7 +283,7 @@ space_rust_test(
         "//crates/l40_api/ingress/admission:lib",
         "//crates/l40_api/native/files:lib",
         "//crates/l40_api/net/gateway/client:lib",
-        "//crates/l40_api/node/api/client:lib",
+        "//crates/l40_api/node/api/client:lib_discovery",
         "//crates/l40_api/node/disk/admission:lib",
         "//crates/l40_api/public/api/http:lib",
         "//crates/l40_api/sandbox/grpc:lib",

@@ -16,7 +16,7 @@ impl GuestPlatform {
                 "guest platform contract mismatch",
             ));
         }
-        if wire.operations.len() > 64 {
+        if wire.operations.len() > 64 || wire.supported_settings.len() > 64 {
             return Err(Status::failed_precondition("too many guest capabilities"));
         }
         Ok(Self(wire))
@@ -24,6 +24,11 @@ impl GuestPlatform {
 
     pub fn supports(&self, operation: GuestOperation) -> bool {
         operation != GuestOperation::Unspecified && self.0.operations.contains(&(operation as i32))
+    }
+
+    pub fn supports_setting(&self, setting: GuestSetting) -> bool {
+        setting != GuestSetting::Unspecified
+            && self.0.supported_settings.contains(&(setting as i32))
     }
 
     pub fn wire(&self) -> GuestPlatformDescriptor {
@@ -43,9 +48,11 @@ impl GuestPlatform {
                 GuestOperation::Flush,
                 GuestOperation::Resume,
                 GuestOperation::LoopbackForward,
+                GuestOperation::GuestConfig,
             ]
             .map(|op| op as i32)
             .to_vec(),
+            supported_settings: vec![GuestSetting::PrivilegeElevation as i32],
         })
     }
 
@@ -57,6 +64,7 @@ impl GuestPlatform {
             Self(GuestPlatformDescriptor {
                 os: target_os() as i32,
                 operations: Vec::new(),
+                supported_settings: Vec::new(),
             })
         }
     }

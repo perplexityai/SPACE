@@ -72,6 +72,22 @@ because diff scans can miss edits inside existing multiline keys.
 
 ## Run the tests
 
+`bazel test //...` runs the tests a plain Linux host can run. It leaves out those
+that need root, KVM, Docker, host tools or remote execution; the defaults in
+`.bazelrc` list their tags. To run one, use its lane's config or pass
+`--test_tag_filters=`, because the defaults also drop targets you name.
+
+CI builds and tests through Bazel, not Cargo. `bazel test --config=ci //...`
+runs every test target except those whose tags `test:ci` in `.bazelrc` leaves
+to another lane, and each `.github/workflows/bazel-*-ci.yml` workflow shows the
+command for its lane. "Common commands" in `bazel/AGENTS.md` lists the local
+equivalents, and "Running locally" in `bazel/systemtest/README.md` covers the
+Kind smoke. `lefthook install` adds the formatting, lint and Gazelle drift hooks
+in `lefthook.yaml`. It replaces the installed pre-commit hook, so run
+`pre-commit install --install-hooks` again afterwards: pre-commit then runs the
+lefthook hook as well, and the Gitleaks scan stays on. The Cargo commands below
+suit quick local iteration.
+
 Tests that need Postgres or Redis start them in Docker, so run them with a
 reachable Docker daemon. `cargo nextest run` starts one shared Postgres and
 Redis per run through the setup scripts in [.config/nextest.toml](.config/nextest.toml);
@@ -128,30 +144,28 @@ can see only this repository:
 - Before you mark the pull request ready for review, check each claim, commit,
   and result in the description against the current head.
 
-Without the `kind-smoke` label, Pull CI runs the Kind/Firecracker smoke only
-when a pull request changes a path in
-[ci/kind-pull-paths.txt](ci/kind-pull-paths.txt) or
-[ci/kind-placement-paths.txt](ci/kind-placement-paths.txt). Test-only Rust
-files under `crates/` do not select it: `tests.rs`, `*_tests.rs`, `.rs` files
-under a `tests/` or `benches/` directory, insta `.snap` snapshots, and the test
-helpers `*_test_fixture.rs`, `*_test_fixtures.rs`, `*_test_support.rs` and the
-`#[cfg(test)]` `test_fixtures.rs` modules the lists name. A change to
-`#[cfg(test)]` code inside any other file those lists select still selects it.
-On a draft it is deferred, and the required `space-pull-ci` check fails until
+Pull CI uses Bazel target impact
+to select the Kind smoke, firewall scenarios and Direct independently. The
+smoke includes main-tier placement scenarios. On a draft selected Kind work
+is deferred, and the required `space-pull-ci` check fails until
 it runs. It runs when you mark the pull request ready for review, and on every
 push while it stays ready; converting it back to a draft defers it again. To
-run it on a draft, or on a pull request whose paths do not select it, someone
+run it on a draft, or on a pull request whose changes do not select it, someone
 with triage access adds the `kind-smoke` label, and it runs from the next push.
-A run that starts with the label requires the smoke to pass, and a re-run keeps
-the labels its run started with: after removing the label, push again.
+The label forces the smoke and allows other affected Kind lanes on drafts.
+The firewall scenarios are advisory: they run when affected on a ready pull
+request, or on a labelled draft, and `space-pull-ci` does not wait for them.
+A run that starts with the label requires the smoke to pass.
+A rerun keeps the labels its run started with: after removing the label, push again.
 
-Pull CI and the merge queue also skip any other check the change cannot
-affect: a console-only change runs no Rust or Python checks, and a
-documentation change no Rust checks. Each check's scope in
-[ci/check-scopes/](ci/check-scopes/README.md) lists the paths it never reads
-(for the Go shim and the admin console, the only paths they read). A skipped
-check passes, and its log says why. Main CI runs every check after the merge,
-except archcheck, which runs only for pull requests and merge groups.
+The other checks run through Bazel, which reuses BuildBuddy's cached results
+for every target the change cannot reach. Pull CI also skips the lanes that
+need a host runner (the privileged btrfs tests, the Gateway traffic suites and
+the guest kernel smoke) when `bazel-diff` shows the change reaches none of
+their targets ([.github/actions/bazel-diff-gate](.github/actions/bazel-diff-gate/action.yml)).
+A skipped check passes, and its log says why. Main CI runs every check after
+the merge, except the base-relative archcheck comparison, which runs only for
+pull requests and merge groups.
 
 Run `cargo arch` to check the repository structure rules in
 [ARCHITECTURE.toml](ARCHITECTURE.toml); [archcheck](crates/tools/archcheck/README.md)

@@ -1,0 +1,22 @@
+load("//bazel:oci.bzl", "guest_rust_filegroup")
+
+# Feed the installed binaries, update catalog and seed from the same pair.
+guest_rust_filegroup(
+    name = "spaced",
+    srcs = ["//crates/l50_app/spaced/guest/cli:spaced"],
+    visibility = [
+        "//bazel/guest/graph:__pkg__",
+        "//bazel/seed:__pkg__",
+        "//docker:__pkg__",
+    ],
+)
+
+guest_rust_filegroup(
+    name = "spaced-svc",
+    srcs = ["//crates/l50_app/spaced/guest/svc:spaced-svc"],
+    visibility = [
+        "//bazel/guest/graph:__pkg__",
+        "//bazel/seed:__pkg__",
+        "//docker:__pkg__",
+    ],
+)

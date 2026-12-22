@@ -59,6 +59,7 @@ fn network_policy_state_requests_batches_sandbox_ids() {
     for request in &requests {
         assert_eq!(request.node_id, "node-1");
         assert_eq!(request.role, Some(NodeRole::Worker as i32));
+        assert!(request.guarded_read, "node-ctl carries policy references");
     }
     for request in &requests[1..] {
         assert!(request.templates.is_empty());
@@ -413,6 +414,7 @@ fn desired_sandbox_policy(
         policy: Some(policy),
         generation,
         template: "seed".to_string(),
+        expected_policy_ref: String::new(),
     }
 }
 
@@ -435,6 +437,8 @@ fn local_sandbox_policy(
         applied_generation: generation,
         applied_source: applied_source as i32,
         authority: PolicyAuthority::Cluster.as_proto_i32(),
+        applied_policy_ref: String::new(),
+        orphaned: false,
     }
 }
 
@@ -1106,6 +1110,101 @@ fn sandbox_policy_apply_filter_applies_on_missing_or_effective_drift() {
     assert!(sandbox_policy_needs_apply(&desired, Some(&local_authority)));
 }
 
+/// With a reference on both sides, the one the gateway installed decides
+/// whether the cluster's policy is installed, in place of the generation
+/// checks; Sandbox Manager's stored copy must still match, since it
+/// delivers that copy next. Without a reference on either side, the copies
+/// are compared as before.
+#[test]
+fn sandbox_policy_apply_filter_decides_by_references_when_both_sides_have_one() {
+    let installed = "cluster:sandbox:s:generation:7:sha256:".to_owned() + &"a".repeat(64);
+    let other = "cluster:sandbox:s:generation:8:sha256:".to_owned() + &"a".repeat(64);
+    let allow = || test_network_policy(EgressDefaultAction::Allow);
+    let deny = || test_network_policy(EgressDefaultAction::Deny);
+    let cases = [
+        (
+            "equal references, matching copy",
+            installed.as_str(),
+            installed.as_str(),
+            allow(),
+            false,
+        ),
+        (
+            "equal references, stale copy",
+            installed.as_str(),
+            installed.as_str(),
+            deny(),
+            true,
+        ),
+        (
+            "different references, matching copy",
+            other.as_str(),
+            installed.as_str(),
+            allow(),
+            true,
+        ),
+        (
+            "no expected reference, stale copy",
+            "",
+            installed.as_str(),
+            deny(),
+            true,
+        ),
+        (
+            "no installed reference, matching copy",
+            installed.as_str(),
+            "",
+            allow(),
+            false,
+        ),
+    ];
+    for (case, expected, applied, local_policy, needs_apply) in cases {
+        let desired = SandboxNetworkPolicyState {
+            expected_policy_ref: expected.to_owned(),
+            ..desired_sandbox_policy(NetworkPolicySource::Override, allow(), 7)
+        };
+        let local = NetworkPolicyDetail {
+            applied_policy_ref: applied.to_owned(),
+            ..local_sandbox_policy(NetworkPolicySource::Override, false, local_policy, 7)
+        };
+        assert_eq!(
+            sandbox_policy_needs_apply(&desired, Some(&local)),
+            needs_apply,
+            "{case}"
+        );
+    }
+}
+
+/// The cluster clears an override Sandbox Manager has stored but not yet
+/// delivered: the gateway still holds the template default the cluster
+/// expects, but Sandbox Manager would deliver the stored override next, so
+/// the clear is still handed back.
+#[test]
+fn a_cleared_override_that_was_not_yet_delivered_is_handed_back() {
+    let template_default =
+        "cluster:template:seed:generation:3:sha256:".to_owned() + &"b".repeat(64);
+    let desired = SandboxNetworkPolicyState {
+        expected_policy_ref: template_default.clone(),
+        ..desired_sandbox_policy(
+            NetworkPolicySource::Template,
+            test_network_policy(EgressDefaultAction::Deny),
+            9,
+        )
+    };
+    let stored_override = NetworkPolicyDetail {
+        applied_policy_ref: template_default,
+        applied_source: NetworkPolicySource::Template as i32,
+        ..local_sandbox_policy(
+            NetworkPolicySource::Override,
+            false,
+            test_network_policy(EgressDefaultAction::Allow),
+            8,
+        )
+    };
+
+    assert!(sandbox_policy_needs_apply(&desired, Some(&stored_override)));
+}
+
 #[test]
 fn sandbox_policy_reconcile_action_skips_known_missing_local_sandbox() {
     let desired = desired_sandbox_policy(
@@ -1250,6 +1349,7 @@ fn published_sandbox_state_uses_batched_enrichment() {
         applied_generation: 7,
         applied_source: NetworkPolicySource::Override as i32,
         authority: PolicyAuthority::Cluster.as_proto_i32(),
+        applied_policy_ref: "cluster:sandbox:installed:generation:7:sha256:00".to_owned(),
         ..NetworkPolicyDetail::default()
     };
     let snapshot = SnapshotDetail {
@@ -1265,6 +1365,7 @@ fn published_sandbox_state_uses_batched_enrichment() {
     assert_eq!(state.observed_network_policy_generation, 7);
     assert_eq!(state.observed_network_policy_source, policy.applied_source);
     assert_eq!(state.observed_network_policy_authority, policy.authority);
+    assert_eq!(state.observed_network_policy_ref, policy.applied_policy_ref);
     assert_eq!(state.disk_usage_bytes, Some(42));
     assert_eq!(state.snapshots, vec![snapshot]);
     assert_eq!(state.execution, Some(execution));
@@ -1445,6 +1546,7 @@ fn published_sandbox_state_ignores_lifecycle_condition_clocks_for_activity() {
     assert_eq!(state.observed_network_policy_generation, 0);
     assert_eq!(state.observed_network_policy_source, 0);
     assert_eq!(state.observed_network_policy_authority, 0);
+    assert_eq!(state.observed_network_policy_ref, "");
     assert_eq!(state.last_used_at, None);
     assert_eq!(state.last_access_at, None);
     assert_eq!(state.last_command_at, None);
@@ -2071,6 +2173,12 @@ struct FakeManagers {
     applied_sandboxes: Vec<(String, bool)>,
     /// The generation of the template default each sandbox was sent with.
     expected_template_generations: Vec<(String, Option<u64>)>,
+    /// The expected policy reference each sandbox was sent with.
+    expected_policy_refs: Vec<(String, String)>,
+    /// The local policies Sandbox Manager reports.
+    local_policies: BTreeMap<SandboxId, NetworkPolicyDetail>,
+    /// Sandboxes sent an update to write only while they are orphaned.
+    only_if_orphaned: Vec<String>,
 }
 
 impl network_policy::PolicyManagers for FakeManagers {
@@ -2100,6 +2208,7 @@ impl network_policy::PolicyManagers for FakeManagers {
         self.progress_at_local_read = self.progress.as_ref().map(|progress| progress.last());
         tokio::time::sleep(self.local_read_delay).await;
         Ok(network_policy::LocalSandboxNetworkPolicies {
+            policies: self.local_policies.clone(),
             failed: self.unreadable.clone(),
             ..Default::default()
         })
@@ -2112,9 +2221,16 @@ impl network_policy::PolicyManagers for FakeManagers {
         inherit_template: bool,
         expected_template_default: Option<&network_policy::AppliedTemplateDefault>,
         _generation: u64,
+        expected_policy_ref: &str,
+        only_if_orphaned: bool,
     ) -> Result<NetworkPolicyApplyDecision, tonic::Status> {
         self.applied_sandboxes
             .push((sandbox_id.to_owned(), inherit_template));
+        if only_if_orphaned {
+            self.only_if_orphaned.push(sandbox_id.to_owned());
+        }
+        self.expected_policy_refs
+            .push((sandbox_id.to_owned(), expected_policy_ref.to_owned()));
         self.expected_template_generations.push((
             sandbox_id.to_owned(),
             expected_template_default.map(|default| default.generation),
@@ -2202,6 +2318,7 @@ async fn a_template_default_that_does_not_apply_holds_back_only_its_inheritors()
         policy: Some(ProtoNetworkPolicyV1::default()),
         generation: 2,
         template: template.to_owned(),
+        expected_policy_ref: String::new(),
     };
     let cases = [
         ("applied", Some(Ok(NetworkPolicyApplyDecision::Apply)), true),
@@ -2285,6 +2402,7 @@ async fn an_inheritor_waits_when_its_template_changed_between_batches() {
         policy: Some(test_network_policy(action)),
         generation: 2,
         template: "edited".to_owned(),
+        expected_policy_ref: String::new(),
     };
     let before = inheritor(EgressDefaultAction::Allow);
     let after = inheritor(EgressDefaultAction::Deny);
@@ -2339,6 +2457,7 @@ async fn an_unreadable_sandbox_policy_does_not_hold_back_its_batch() {
         policy: Some(ProtoNetworkPolicyV1::default()),
         generation: 2,
         template: "cold".to_owned(),
+        expected_policy_ref: String::new(),
     };
     let inheritor = sandbox(NetworkPolicySource::Template);
     let override_ = sandbox(NetworkPolicySource::Override);
@@ -2391,6 +2510,7 @@ async fn an_unanswered_template_does_not_hold_back_unrelated_sandboxes() {
         policy: Some(ProtoNetworkPolicyV1::default()),
         generation: 2,
         template: "stuck".to_owned(),
+        expected_policy_ref: String::new(),
     };
     let inheritor = sandbox(NetworkPolicySource::Template);
     let override_ = sandbox(NetworkPolicySource::Override);
@@ -2438,6 +2558,7 @@ async fn slow_template_answers_leave_the_pass_time_for_sandboxes() {
         policy: Some(ProtoNetworkPolicyV1::default()),
         generation: 2,
         template: names[0].clone(),
+        expected_policy_ref: String::new(),
     };
     let mut managers = FakeManagers {
         template_delay: Duration::from_millis(4_600),
@@ -2552,6 +2673,7 @@ async fn an_inheritor_is_sent_with_the_default_this_pass_applied() {
         policy: Some(ProtoNetworkPolicyV1::default()),
         generation: 2,
         template: "cold".to_owned(),
+        expected_policy_ref: String::new(),
     };
     let inheritor = sandbox(NetworkPolicySource::Template);
     let waiting = sandbox(NetworkPolicySource::Template);
@@ -2607,6 +2729,118 @@ async fn an_inheritor_is_sent_with_the_default_this_pass_applied() {
     assert!(element_errors[&later].contains("earlier in this pass"));
 }
 
+/// Each sandbox goes to Sandbox Manager with the reference the cluster
+/// expects it to install. A policy that doesn't match its reference is an
+/// item error for the cluster to retry, not a failure of the node's pass.
+#[tokio::test]
+async fn a_sandbox_is_sent_with_its_expected_reference_and_a_mismatch_is_an_item_error() {
+    use network_policy::ForwardRuleReaders;
+    let sandbox = |reference: &str| SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Override as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: "base".to_owned(),
+        expected_policy_ref: reference.to_owned(),
+    };
+    let matching = sandbox("cluster:sandbox:a:generation:2:sha256:matching");
+    let mismatched = sandbox("cluster:sandbox:b:generation:2:sha256:mismatched");
+    let unguarded = sandbox("");
+    let mut managers = FakeManagers::default();
+    managers.sandbox_refusals.insert(
+        mismatched.sandbox_id.clone(),
+        pplx_space_sbx_mgr_client::policy_ref_mismatch_status(tonic::Status::failed_precondition(
+            "network policy doesn't match its expected_policy_ref",
+        )),
+    );
+    let mut element_errors = BTreeMap::new();
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: Vec::new(),
+            sandboxes: vec![matching.clone(), mismatched.clone(), unguarded.clone()],
+        },
+        &mut ReconcileStats::default(),
+        "node-1",
+        &mut managers,
+        &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+        &mut network_policy::PassRecord::default(),
+        &mut element_errors,
+    )
+    .await
+    .expect("a reference mismatch doesn't fail the pass");
+
+    assert_eq!(
+        managers.expected_policy_refs,
+        [
+            (matching.sandbox_id, matching.expected_policy_ref),
+            (
+                mismatched.sandbox_id.clone(),
+                mismatched.expected_policy_ref
+            ),
+            (unguarded.sandbox_id, String::new()),
+        ]
+    );
+    assert_eq!(
+        element_errors.keys().collect::<Vec<_>>(),
+        [&format!("sandbox:{}", mismatched.sandbox_id)]
+    );
+}
+
+/// Sandbox Manager's refusal of an update without an expected reference over
+/// stored forward rules is an item error for that sandbox, not a failure of
+/// the node's pass: the rest of the batch still goes.
+#[tokio::test]
+async fn an_unguarded_forward_rules_refusal_is_an_item_error() {
+    use network_policy::ForwardRuleReaders;
+    let sandbox = || SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Override as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: "base".to_owned(),
+        expected_policy_ref: String::new(),
+    };
+    let refused = sandbox();
+    let after = sandbox();
+    let mut managers = FakeManagers::default();
+    managers.sandbox_refusals.insert(
+        refused.sandbox_id.clone(),
+        pplx_space_sbx_mgr_client::unguarded_forward_rules_refusal_status(
+            tonic::Status::failed_precondition(
+                "a network policy change involving forward rules needs an expected policy reference",
+            ),
+        ),
+    );
+    let mut element_errors = BTreeMap::new();
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: Vec::new(),
+            sandboxes: vec![refused.clone(), after.clone()],
+        },
+        &mut ReconcileStats::default(),
+        "node-1",
+        &mut managers,
+        &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+        &mut network_policy::PassRecord::default(),
+        &mut element_errors,
+    )
+    .await
+    .expect("the refusal doesn't fail the pass");
+
+    assert_eq!(
+        managers
+            .expected_policy_refs
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>(),
+        [refused.sandbox_id.clone(), after.sandbox_id]
+    );
+    assert_eq!(
+        element_errors.keys().collect::<Vec<_>>(),
+        [&format!("sandbox:{}", refused.sandbox_id)]
+    );
+}
+
 /// An inheritor without a template identity has no default to be checked
 /// against, so it is never sent: it keeps its override and is an item error,
 /// and the rest of the batch still goes.
@@ -2620,6 +2854,7 @@ async fn an_inheritor_without_a_template_keeps_its_override() {
         policy: Some(ProtoNetworkPolicyV1::default()),
         generation: 2,
         template: template.to_owned(),
+        expected_policy_ref: String::new(),
     };
     let unnamed = sandbox("");
     let sibling = sandbox("cold");
@@ -2654,6 +2889,219 @@ async fn an_inheritor_without_a_template_keeps_its_override() {
     );
 }
 
+/// With the switch on, an orphaned sandbox whose record names no template has
+/// its override cleared, without a template default: an orphan inherits
+/// deny-all, whatever its template. Off, or for a sandbox Sandbox Manager
+/// doesn't report orphaned, the sandbox keeps its override and is an item
+/// error.
+#[tokio::test]
+async fn an_orphan_whose_record_names_no_template_is_cleared_only_when_switched_on() {
+    use network_policy::ForwardRuleReaders;
+    let unnamed = || SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Template as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: String::new(),
+        expected_policy_ref: String::new(),
+    };
+    let orphan = unnamed();
+    let named_locally = unnamed();
+    // Each holds a cluster override.
+    let local = |sandbox: &SandboxNetworkPolicyState, orphaned| {
+        let mut detail = local_sandbox_policy(
+            NetworkPolicySource::Override,
+            false,
+            ProtoNetworkPolicyV1::default(),
+            1,
+        );
+        detail.sandbox_id.clone_from(&sandbox.sandbox_id);
+        detail.orphaned = orphaned;
+        (sandbox.sandbox_id.parse::<SandboxId>().unwrap(), detail)
+    };
+    for clears in [false, true] {
+        let mut managers = FakeManagers {
+            local_policies: BTreeMap::from([local(&orphan, true), local(&named_locally, false)]),
+            ..FakeManagers::default()
+        };
+        let mut pass = network_policy::PassRecord {
+            clears_orphaned_overrides: clears,
+            ..network_policy::PassRecord::default()
+        };
+        let mut element_errors = BTreeMap::new();
+        network_policy::apply_network_policy_state(
+            GetNodeNetworkPolicyStateResponse {
+                templates: Vec::new(),
+                sandboxes: vec![orphan.clone(), named_locally.clone()],
+            },
+            &mut ReconcileStats::default(),
+            "node-1",
+            &mut managers,
+            &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+            &mut pass,
+            &mut element_errors,
+        )
+        .await
+        .expect("an inheritor without a template doesn't fail the pass");
+
+        let mut held = vec![format!("sandbox:{}", named_locally.sandbox_id)];
+        if clears {
+            assert_eq!(
+                managers.applied_sandboxes,
+                [(orphan.sandbox_id.clone(), true)]
+            );
+            assert_eq!(
+                managers.expected_template_generations,
+                [(orphan.sandbox_id.clone(), None)]
+            );
+            // Written only if the sandbox is still orphaned then.
+            assert_eq!(
+                managers.only_if_orphaned,
+                std::slice::from_ref(&orphan.sandbox_id)
+            );
+        } else {
+            assert!(managers.applied_sandboxes.is_empty());
+            held.push(format!("sandbox:{}", orphan.sandbox_id));
+        }
+        held.sort();
+        assert_eq!(element_errors.into_keys().collect::<Vec<_>>(), held);
+    }
+}
+
+/// An orphan deleted after the pass read it is answered NOT_FOUND. That
+/// fails only its own item: the sandboxes after it are still sent.
+#[tokio::test]
+async fn a_deleted_orphans_clear_fails_only_its_item() {
+    use network_policy::ForwardRuleReaders;
+    let orphan = SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Template as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: String::new(),
+        expected_policy_ref: String::new(),
+    };
+    let after = SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Override as i32,
+        template: "seed".to_owned(),
+        ..orphan.clone()
+    };
+    let mut local = local_sandbox_policy(
+        NetworkPolicySource::Override,
+        false,
+        ProtoNetworkPolicyV1::default(),
+        1,
+    );
+    local.sandbox_id.clone_from(&orphan.sandbox_id);
+    local.orphaned = true;
+    let mut managers = FakeManagers {
+        local_policies: BTreeMap::from([(orphan.sandbox_id.parse::<SandboxId>().unwrap(), local)]),
+        sandbox_refusals: BTreeMap::from([(
+            orphan.sandbox_id.clone(),
+            tonic::Status::not_found("sandbox not found"),
+        )]),
+        ..FakeManagers::default()
+    };
+    let mut pass = network_policy::PassRecord {
+        clears_orphaned_overrides: true,
+        ..network_policy::PassRecord::default()
+    };
+    let mut element_errors = BTreeMap::new();
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: Vec::new(),
+            sandboxes: vec![orphan.clone(), after.clone()],
+        },
+        &mut ReconcileStats::default(),
+        "node-1",
+        &mut managers,
+        &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+        &mut pass,
+        &mut element_errors,
+    )
+    .await
+    .expect("a deleted orphan doesn't fail the pass");
+
+    assert_eq!(
+        managers.applied_sandboxes,
+        [
+            (orphan.sandbox_id.clone(), true),
+            (after.sandbox_id.clone(), false)
+        ]
+    );
+    assert_eq!(
+        element_errors.into_keys().collect::<Vec<_>>(),
+        [format!("sandbox:{}", orphan.sandbox_id)]
+    );
+}
+
+/// An orphan whose record names no template and that holds no cluster
+/// override already has the policy the cluster gives it: Sandbox Manager
+/// reports deny-all under local authority. A local override that differs
+/// still needs the send, which Sandbox Manager skips: local authority keeps it.
+#[test]
+fn an_orphan_without_a_cluster_override_needs_no_clear() {
+    let desired = SandboxNetworkPolicyState {
+        sandbox_id: TEST_SANDBOX_ID.to_string(),
+        source: NetworkPolicySource::Template as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: String::new(),
+        expected_policy_ref: String::new(),
+    };
+    // Sandbox Manager records the gateway's deny-all as its own policy.
+    let mut local = local_sandbox_policy(
+        NetworkPolicySource::Override,
+        false,
+        ProtoNetworkPolicyV1::default(),
+        0,
+    );
+    local.authority = PolicyAuthority::Local.as_proto_i32();
+    local.orphaned = true;
+    assert!(!network_policy::sandbox_policy_needs_apply(
+        &desired,
+        Some(&local)
+    ));
+
+    // A local override other than deny-all isn't the cluster's policy.
+    local.effective_policy = Some(test_network_policy(EgressDefaultAction::Allow));
+    assert!(network_policy::sandbox_policy_needs_apply(
+        &desired,
+        Some(&local)
+    ));
+    local.effective_policy = desired.policy.clone();
+    // Nor is a deny-all the gateway hasn't applied yet: it still holds the
+    // cleared override's generation.
+    local.applied_generation = 3;
+    assert!(network_policy::sandbox_policy_needs_apply(
+        &desired,
+        Some(&local)
+    ));
+    local.applied_generation = local.effective_generation;
+    // Nor is one a replacement gateway hasn't applied: Sandbox Manager resets
+    // the applied record to generation 0 with no source.
+    local.applied_source = NetworkPolicySource::Unspecified as i32;
+    assert!(network_policy::sandbox_policy_needs_apply(
+        &desired,
+        Some(&local)
+    ));
+    local.applied_source = NetworkPolicySource::Override as i32;
+
+    local.authority = PolicyAuthority::Cluster.as_proto_i32();
+    assert!(network_policy::sandbox_policy_needs_apply(
+        &desired,
+        Some(&local)
+    ));
+    // Nor does a sandbox Sandbox Manager doesn't report orphaned skip it.
+    local.authority = PolicyAuthority::Local.as_proto_i32();
+    local.orphaned = false;
+    assert!(network_policy::sandbox_policy_needs_apply(
+        &desired,
+        Some(&local)
+    ));
+}
+
 /// A sandbox whose own wait for its template's default timed out, or whose
 /// row changed while its update waited, doesn't hold back the template's
 /// other inheritors: neither says the template's default can't be served.
@@ -2668,6 +3116,7 @@ async fn a_wait_timeout_leaves_the_templates_other_inheritors_their_turn() {
         policy: Some(ProtoNetworkPolicyV1::default()),
         generation: 2,
         template: "cold".to_owned(),
+        expected_policy_ref: String::new(),
     };
     for refusal in [
         tonic::Status::deadline_exceeded("template policy wait timed out"),
@@ -2730,6 +3179,7 @@ async fn a_deferred_backlog_is_served_oldest_first() {
         policy: Some(ProtoNetworkPolicyV1::default()),
         generation: 2,
         template: "t-14".to_owned(),
+        expected_policy_ref: String::new(),
     };
     let mut managers = FakeManagers {
         template_delay: Duration::from_secs(4),
@@ -2796,6 +3246,7 @@ async fn an_inheritor_whose_template_was_deferred_goes_in_the_first_batch() {
         policy: Some(ProtoNetworkPolicyV1::default()),
         generation: 2,
         template: "late".to_owned(),
+        expected_policy_ref: String::new(),
     };
     let mut managers = FakeManagers {
         template_delay: Duration::from_secs(4),
@@ -2906,6 +3357,7 @@ async fn slow_inheritance_checks_share_a_pass_budget() {
             policy: Some(ProtoNetworkPolicyV1::default()),
             generation: 2,
             template: name.clone(),
+            expected_policy_ref: String::new(),
         })
         .collect::<Vec<_>>();
     let override_ = SandboxNetworkPolicyState {
@@ -2914,6 +3366,7 @@ async fn slow_inheritance_checks_share_a_pass_budget() {
         policy: Some(ProtoNetworkPolicyV1::default()),
         generation: 2,
         template: names[0].clone(),
+        expected_policy_ref: String::new(),
     };
     let mut managers = FakeManagers {
         refusal_delay: Duration::from_secs(5),
@@ -2992,6 +3445,7 @@ async fn an_inheritance_check_that_outlasts_the_budget_is_cut_off() {
             policy: Some(ProtoNetworkPolicyV1::default()),
             generation: 2,
             template: name.to_owned(),
+            expected_policy_ref: String::new(),
         })
         .to_vec();
     let override_ = SandboxNetworkPolicyState {
@@ -3000,6 +3454,7 @@ async fn an_inheritance_check_that_outlasts_the_budget_is_cut_off() {
         policy: Some(ProtoNetworkPolicyV1::default()),
         generation: 2,
         template: "slow-0".to_owned(),
+        expected_policy_ref: String::new(),
     };
     let mut managers = FakeManagers {
         refusal_delay: Duration::from_secs(30),
@@ -3072,6 +3527,7 @@ async fn a_deferred_inheritor_keeps_its_place_until_it_is_sent() {
         policy: Some(ProtoNetworkPolicyV1::default()),
         generation: 2,
         template,
+        expected_policy_ref: String::new(),
     };
     let mut names = (0..8).map(|i| format!("slow-{i}")).collect::<Vec<_>>();
     names.push("healthy".to_owned());
@@ -3146,6 +3602,7 @@ async fn a_send_that_used_the_whole_budget_goes_behind_the_inheritors_that_waite
         policy: Some(ProtoNetworkPolicyV1::default()),
         generation: 2,
         template: template.to_owned(),
+        expected_policy_ref: String::new(),
     };
     let slow = inheritor("slow");
     let healthy = inheritor("healthy");
@@ -3210,6 +3667,7 @@ async fn an_ended_pass_still_puts_a_whole_budget_send_behind_the_inheritors_that
         policy: Some(ProtoNetworkPolicyV1::default()),
         generation: 2,
         template: template.to_owned(),
+        expected_policy_ref: String::new(),
     };
     let slow = inheritor("slow");
     let healthy = inheritor("healthy");
@@ -3343,6 +3801,7 @@ async fn a_sandbox_policy_answered_unsupported_is_held_and_retried() {
                 }),
                 generation: 2,
                 template: String::new(),
+                expected_policy_ref: String::new(),
             }],
         },
         &mut ReconcileStats::default(),
@@ -3371,6 +3830,7 @@ async fn a_template_lookup_that_fails_holds_back_only_its_inheritors() {
         policy: Some(ProtoNetworkPolicyV1::default()),
         generation: 2,
         template: template.to_owned(),
+        expected_policy_ref: String::new(),
     };
     let inheritor = sandbox("unanswered-template", NetworkPolicySource::Template);
     let override_ = sandbox("unanswered-template", NetworkPolicySource::Override);
@@ -3529,6 +3989,7 @@ async fn a_sandbox_only_pass_reconciles_the_inherited_template_first() {
         policy: None,
         generation: 2,
         template: template.to_owned(),
+        expected_policy_ref: String::new(),
     };
     let mut response = GetNodeNetworkPolicyStateResponse {
         templates: Vec::new(),

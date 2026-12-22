@@ -1,21 +1,14 @@
 experimental = ["setup-scripts"]
 
-# Each test's time, which ci/scripts/check-test-durations.py holds to
-# ci/test-duration-budget.toml in CI. nextest writes it under its store, in
-# the workspace's target/ whatever CARGO_TARGET_DIR says:
-# target/nextest/default/junit.xml.
+# Each test's time, for local runs. nextest writes it under its store, in the
+# workspace's target/ whatever CARGO_TARGET_DIR says:
+# target/nextest/default/junit.xml. CI holds Rust tests to per-target Bazel
+# timeouts instead (bazel/rust.bzl and `timeout` in BUILD files).
 [store]
 dir = "target/nextest"
 
 [profile.default.junit]
 path = "junit.xml"
-
-# The Rust tests job's side checks run their own nextest beside the workspace
-# run (run_side_checks in ci/scripts/lib/rust-side-checks.sh). Under this
-# profile they write under target/nextest/side-checks, so a side run ending
-# after the workspace run cannot replace the report the duration check reads.
-# It inherits everything else from the default profile.
-[profile.side-checks]
 
 [scripts.setup.postgres]
 command = "bash ci/scripts/setup-nextest-postgres.sh"
@@ -97,20 +90,18 @@ filter = "package(pplx-space-db-migrate) and test(/^bootstrap_roles::tests::post
 success-output = "final"
 
 # Tests that need more than an ordinary user, and tests whose root path differs
-# from their unprivileged one. GitHub CI runs `not group(privileged)` as an
+# from their unprivileged one. Run `not group(privileged)` as an
 # unprivileged user without a Docker socket, and this group as root in a
 # separate --privileged --cgroupns private container with writable cgroup v2
-# at /sys/fs/cgroup (ci/scripts/run-rust-checks.sh tests-unprivileged /
-# tests-privileged). The embedding probe additionally requires
+# at /sys/fs/cgroup. The embedding probe additionally requires
 # SPACE_TEST_EXECUTION_PRIVATE_CGROUP_NS=1. Docker-socket containers are siblings
 # of the test container; their host paths and cgroup namespace are not its own.
 #
-# Keep one clause per line. Before any test runs, the unprivileged step checks
-# that every clause matches at least one test and that each test it matches is
-# in this group, so a renamed test, a typo, or an earlier override that assigns
-# another group fails CI instead of quietly moving a test to the unprivileged
-# half. It cannot detect a privileged test nobody listed: such a test must
-# assert what it needs, so the unprivileged half fails, rather than return.
+# Keep one clause per line, and keep every clause matching at least one test
+# that is in this group: a renamed test, a typo, or an earlier override that
+# assigns another group quietly moves a test to the unprivileged half. A
+# privileged test must assert what it needs, so the unprivileged half fails,
+# rather than return.
 [test-groups.privileged]
 max-threads = 8
 
@@ -168,6 +159,7 @@ or (package(pplx-space-node-runtime-core) and test(/^control::cloud_hypervisor::
 or (package(pplx-space-node-runtime-supervisor) and test(/^service::tests::replaced_gateway_/))
 or (package(pplx-space-reflink) and test(=tests::nocow_preparation_clones_shared_extents_and_rejects_aliases))
 or (package(pplx-space-btrfs) and test(=fd::tests::signal_during_backpressured_send_does_not_replay_the_ioctl))
+or (package(pplx-space-btrfs) and test(=fd::tests::is_subvolume_probes_search_only_o_path_btrfs_subvolume))
 or (package(pplx-space-node-runtime-core) and test(=tests::restored_nocow_file_remains_reflink_compatible))
 or (package(pplx-space-node-mgr) and test(=service::cleanup_helpers::tests::teardown_preserves_backing_files_below_stacked_directory_binds))
 or (package(pplx-space-fs-verity) and test(=tests::sealing_preserves_links_and_checks_the_actual_inode))
@@ -247,8 +239,10 @@ or (package(pplx-space-credmgr) and test(=run::volume_socket::tests::preflight_c
 or binary_id(pplx-space-spaced-guest-server::worker_subprocess)
 or (package(pplx-space-spaced-guest-update) and test(streaming_stage_enforces_two_slots_and_does_not_unlink_an_open_previous_release))
 or (package(pplx-space-spaced-guest-server) and test(=platform::unix::update::tests::transfer_error_after_complete_payload_does_not_publish_staged_authority))
+or (package(pplx-space-spaced-guest-server) and test(=platform::unix::ssh::tests::turning_root_login_off_disconnects_root))
 or binary_id(pplx-space-spaced-guest-worker::embedding)
 or binary_id(pplx-space-spaced-guest-server::worker_telemetry)
+or (package(pplx-space-spaced-guest-execution) and test(=attached::tests::attached_worker_executes_the_pinned_file_without_root_credentials))
 or (package(pplx-space-spaced-guest-execution) and test(=filesystem::router::tests::a_read_streams_from_the_workers_descriptor_without_relaying_through_it))
 or (package(pplx-space-spaced-guest-execution) and test(=filesystem::router::tests::a_read_through_a_workers_descriptor_ends_with_the_worker))
 or (package(pplx-space-build-mgr) and test(=oci::assembly::tests::real_oci_image_assembles_with_the_space_guest_bundle))

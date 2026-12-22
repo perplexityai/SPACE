@@ -1167,6 +1167,7 @@ pub async fn restore_for_user(
             RestoreIntent::user(charge, WakeTarget::Explicit(target)),
         )
         .await
+        .map(|outcome| outcome.completion)
 }
 
 /// A wake of `sandbox` that records `activity`, as the access paths run it.
@@ -1615,6 +1616,7 @@ pub mod pooled_adoption {
                     activation_attempt_id: claim.pool_slot_id.map(|id| id.to_string()),
                     substrate_kind: sbx::SandboxSubstrateKind::Kubernetes as i32,
                 }),
+                effective_shape: None,
             })
         }
 
@@ -1739,6 +1741,16 @@ pub mod pooled_adoption {
         inputs: &PooledInputs,
         wait_until_ready: bool,
     ) -> Result<(), ControllerError> {
+        prepare_with_shape(substrate, inputs, wait_until_ready)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn prepare_with_shape(
+        substrate: &KubernetesSubstrate,
+        inputs: &PooledInputs,
+        wait_until_ready: bool,
+    ) -> Result<Option<pplx_space_substrate::AppliedSandboxResources>, ControllerError> {
         substrate
             .prepare_pooled_execution(
                 SandboxApiMetricIdentity::native("create"),
@@ -2198,7 +2210,9 @@ pub mod adapter_characterization_tests {
                 command_ready_wait: None,
                 volume_encryption: false,
                 node_pool: None,
+                gpu: None,
                 client_id: None,
+                memory_declared: false,
             }
         }
     }

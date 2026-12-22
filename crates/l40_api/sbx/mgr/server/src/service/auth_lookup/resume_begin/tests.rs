@@ -497,8 +497,9 @@ async fn resume_and_settle(node_manager: &ServedNodeManager) -> (Result<(), Stat
             ..SandboxManagerServiceOptions::for_test_in(scratch.path())
         },
     );
+    // A resume may wait out node-manager's whole claim wait.
     let result = tokio::time::timeout(
-        WAIT,
+        WAIT + pplx_space_node_mgr_client::SANDBOX_CLAIM_WAIT_LIMIT,
         service.resume(internal_request(ResumeRequest {
             sandbox_id: id.clone(),
             ready_timeout_secs: Some(1),
@@ -506,7 +507,7 @@ async fn resume_and_settle(node_manager: &ServedNodeManager) -> (Result<(), Stat
         })),
     )
     .await
-    .expect("the resume finishes within 30 seconds")
+    .expect("the resume finishes within its bound")
     .map(drop);
     let settled = {
         let db = service.db_conn().unwrap();
@@ -551,57 +552,73 @@ fn vm_state_reads(node_manager: &ServedNodeManager) -> usize {
 /// request then started no change, though other work on the sandbox may.
 /// Any other failure keeps the single read: a `FailedPrecondition` fence
 /// refusal, since `GetVmState` does not check the execution the resume was
-/// fenced to, and a `DeadlineExceeded` resume, which can still land after
-/// later reads.
+/// fenced to, a `DeadlineExceeded` resume, which can still land after later
+/// reads, and a refused-before-start mark on any code but `Unavailable`.
 #[tokio::test]
 async fn failed_resident_resume_settles_from_the_runtime_state() {
     use WireVmState::{Paused, Running};
-    let unavailable = Code::Unavailable;
-    let refused = Code::FailedPrecondition;
-    let timed_out = Code::DeadlineExceeded;
-    for (resume_code, reads, expected, expected_reads) in [
+    let unavailable = || Status::unavailable("test resume failed");
+    let refused = || Status::failed_precondition("test resume failed");
+    let timed_out = || Status::deadline_exceeded("test resume failed");
+    // The mark is not reserved to `Unavailable`: the shared transport
+    // admission marks a `ResourceExhausted`. Only a marked `Unavailable`
+    // skips the observation.
+    let marked_exhausted = || {
+        pplx_space_common_grpc::refused_before_start(
+            Status::resource_exhausted("test resume failed"),
+            Duration::from_secs(1),
+        )
+    };
+    for (resume_error, reads, expected, expected_reads) in [
         // A failed first read beside a transient resume failure.
         (
-            unavailable,
+            unavailable(),
             &[None, Some(Paused), Some(Paused)][..],
             Settled::Paused,
             3,
         ),
         (
-            unavailable,
+            unavailable(),
             &[None, None, None, None][..],
             Settled::Quarantined,
             4,
         ),
         // No two consecutive equal resident reads.
         (
-            unavailable,
+            unavailable(),
             &[None, Some(Running), Some(Paused), Some(Running)][..],
             Settled::Quarantined,
             4,
         ),
         // A fence refusal keeps the single read.
         (
-            refused,
+            refused(),
             &[None, Some(Paused), Some(Paused)][..],
             Settled::Quarantined,
             1,
         ),
         // A timed-out resume can still thaw the VM after later reads.
         (
-            timed_out,
+            timed_out(),
             &[None, Some(Paused), Some(Paused)][..],
             Settled::Quarantined,
             1,
         ),
         // A first read that answers is used as it is.
-        (unavailable, &[Some(Paused)][..], Settled::Paused, 1),
+        (unavailable(), &[Some(Paused)][..], Settled::Paused, 1),
+        (
+            marked_exhausted(),
+            &[None, Some(Paused), Some(Paused)][..],
+            Settled::Quarantined,
+            1,
+        ),
     ] {
+        let case = format!("{:?} {reads:?}", resume_error.code());
         let node_manager = FakeNodeManager::default()
             .unary(
                 "ResumeSandbox",
                 move |_: ResumeSandboxRequest| -> Result<ResumeSandboxResponse, Status> {
-                    Err(Status::new(resume_code, "test resume failed"))
+                    Err(resume_error.clone())
                 },
             )
             .unary("GetVmState", scripted_vm_state(reads))
@@ -609,7 +626,6 @@ async fn failed_resident_resume_settles_from_the_runtime_state() {
 
         let (result, settled) = resume_and_settle(&node_manager).await;
 
-        let case = format!("{resume_code:?} {reads:?}");
         let error = result.expect_err(&case);
         assert!(
             error.message().starts_with("resume failed:"),
@@ -618,6 +634,41 @@ async fn failed_resident_resume_settles_from_the_runtime_state() {
         assert_eq!(settled, expected, "{case}: {error:?}");
         assert_eq!(vm_state_reads(&node_manager), expected_reads, "{case}");
     }
+}
+
+/// Node-manager refused the resume before any of its work started, after its
+/// wait for the sandbox's claim ran out. The VM is as the resume found it, so
+/// the row returns to `paused` without a state read, even with a host too
+/// slow to answer one, and the caller gets the refusal, still marked and with
+/// its retry hint. The refusal comes only once node-manager's claim wait has
+/// run out, and the resume must not give up before it does.
+#[tokio::test(start_paused = true)]
+async fn resume_refused_before_start_returns_to_paused_without_a_state_read() {
+    const HINT: Duration = Duration::from_secs(1);
+    let node_manager = FakeNodeManager::default()
+        .unary_async("ResumeSandbox", |_: ResumeSandboxRequest| async {
+            tokio::time::sleep(pplx_space_node_mgr_client::SANDBOX_CLAIM_WAIT_LIMIT).await;
+            Err::<ResumeSandboxResponse, _>(pplx_space_common_grpc::refused_before_start(
+                Status::unavailable("synthetic claim wait ran out"),
+                HINT,
+            ))
+        })
+        .unary("GetVmState", |_: GetVmStateRequest| {
+            Err::<GetVmStateResponse, _>(Status::deadline_exceeded("synthetic slow host"))
+        })
+        .serve();
+
+    let (result, settled) = resume_and_settle(&node_manager).await;
+
+    let error = result.expect_err("a refused resume fails");
+    assert_eq!(settled, Settled::Paused, "{error:?}");
+    assert_eq!(vm_state_reads(&node_manager), 0);
+    assert_eq!(error.code(), Code::Unavailable, "{error:?}");
+    assert!(
+        pplx_space_common_grpc::is_refused_before_start(&error),
+        "{error:?}"
+    );
+    assert_eq!(pplx_space_common_grpc::retry_after(&error), Some(HINT));
 }
 
 /// Guest setup fails after the VM resumed and the rollback pause is refused

@@ -13,6 +13,31 @@
 //! readiness, host communication, port forwarding, and guest cgroup setup.
 //! The `spaced-svc` binary calls `run` from the `service-entrypoint` feature.
 
+#[tonic::async_trait]
+impl BridgeGuestSsh for SpacedGuestService {
+    type RelayStream = tokio_stream::wrappers::ReceiverStream<
+        Result<pplx_space_spaced_guest_protocol::proto::bridge_guest::SshRelayFrame, Status>,
+    >;
+
+    async fn relay(
+        &self,
+        request: Request<
+            tonic::Streaming<pplx_space_spaced_guest_protocol::proto::bridge_guest::SshRelayFrame>,
+        >,
+    ) -> Result<Response<Self::RelayStream>, Status> {
+        // Held until the session ends, so an update waits for it and none
+        // starts during maintenance.
+        let admission = self.inner.execution.admit_external_operation()?;
+        ssh::handle_ssh_relay(
+            admission,
+            Arc::clone(&self.inner.ssh),
+            self.inner.shutdown.clone(),
+            request,
+        )
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -34,13 +59,17 @@ use pplx_space_spaced_guest_protocol::proto::bridge_guest::meta_server::{
 };
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::networking_server::NetworkingServer as BridgeGuestNetworkingServer;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_server::Process;
+use pplx_space_spaced_guest_protocol::proto::bridge_guest::ssh_server::{
+    Ssh as BridgeGuestSsh, SshServer as BridgeGuestSshServer,
+};
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
-    ClockSyncStatus, CloseStdinRequest, CloseStdinResponse, ConfigureProcessEnvRequest,
-    ConfigureProcessEnvResponse, ConnectProcessRequest, FlushFilesystemsRequest,
-    FlushFilesystemsResponse, GuestDiagnosticCallsite, ListProcessesRequest, NotifyResumeRequest,
-    NotifyResumeResponse, PingRequest as BridgeGuestPingRequest,
-    PingResponse as BridgeGuestPingResponse, ResizePtyRequest, ResizePtyResponse, SendInputRequest,
-    SendInputResponse, SendSignalRequest, SendSignalResponse, StartRequest,
+    ClockSyncStatus, CloseStdinRequest, CloseStdinResponse, ConfigureGuestRequest,
+    ConfigureGuestResponse, ConfigureProcessEnvRequest, ConfigureProcessEnvResponse,
+    ConnectProcessRequest, FlushFilesystemsRequest, FlushFilesystemsResponse,
+    GuestDiagnosticCallsite, ListProcessesRequest, NotifyResumeRequest, NotifyResumeResponse,
+    PingRequest as BridgeGuestPingRequest, PingResponse as BridgeGuestPingResponse,
+    PrivilegeElevation as ProtoPrivilegeElevation, ResizePtyRequest, ResizePtyResponse,
+    SendInputRequest, SendInputResponse, SendSignalRequest, SendSignalResponse, StartRequest,
     WaitReadyRequest as BridgeGuestWaitReadyRequest,
     WaitReadyResponse as BridgeGuestWaitReadyResponse,
 };
@@ -168,12 +197,18 @@ pub use pplx_space_spaced_guest_execution::{
     ExecutionService, ExecutionServiceConfig, FilesystemExecutionMode, RunFilesystemWorkerError,
     WORKER_SERVICE_NAME, filesystem_worker_requested, run_filesystem_worker_from_environment,
 };
+mod guest_config;
 mod local_admission;
 #[cfg(all(target_os = "linux", feature = "service-entrypoint"))]
 mod memlock;
 mod meta;
 mod networking;
+mod ssh;
+#[cfg(any(feature = "service-entrypoint", test))]
+mod ssh_sftp;
 use pplx_space_spaced_guest_port_forward as port_forward;
+#[cfg(feature = "service-entrypoint")]
+pub(crate) use ssh_sftp::{run_sftp_worker, sftp_worker_requested};
 #[cfg(test)]
 mod transport;
 #[path = "../../maintenance.rs"]
@@ -321,6 +356,8 @@ struct SpacedGuestServiceInner {
     /// in-memory authorized port set) and re-apply port bridges.
     service_generation: String,
     execution: ExecutionService,
+    guest_config: guest_config::GuestConfigController,
+    ssh: Arc<ssh::SshRuntime>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -359,6 +396,11 @@ impl SpacedGuestService {
         };
         #[cfg(not(target_os = "linux"))]
         let worker_executable = None;
+        // Only the packaged entrypoint dispatches the SFTP worker mode; another
+        // host's executable would start a second daemon instead.
+        let sftp_executable = worker_executable
+            .clone()
+            .filter(|_| cfg!(feature = "service-entrypoint"));
         // Only initialize cgroups inside a Firecracker guest, including custom
         // daemon entrypoints. The execution service receives placement only.
         let guest_cgroups = if native_vsock_available() {
@@ -389,6 +431,10 @@ impl SpacedGuestService {
             guest_cgroups.map(|cgroups| Arc::clone(&cgroups.placement)),
         )?;
         loopback_bridge.set_execution_admission(execution.clone());
+        let ssh = Arc::new(ssh::SshRuntime::new(ssh::SshLauncher {
+            execution: execution.clone(),
+            sftp_worker: sftp_executable,
+        }));
         Ok(Self {
             inner: Arc::new(SpacedGuestServiceInner {
                 update: update::UpdateRuntime::new(),
@@ -409,6 +455,10 @@ impl SpacedGuestService {
                 loopback_bridge,
                 service_generation,
                 execution,
+                guest_config: guest_config::GuestConfigController::new(
+                    config.default_operation_user,
+                ),
+                ssh,
             }),
         })
     }
@@ -766,6 +816,7 @@ impl SpacedGuestService {
                             .add_service(self.inner.execution.filesystem_grpc_service())
                             .add_service(self.inner.execution.process_grpc_service(self.clone()))
                             .add_service(BridgeGuestNetworkingServer::new(self.clone()))
+                            .add_service(BridgeGuestSshServer::new(self.clone()))
                             .serve_with_incoming_shutdown(incoming, async move {
                                 self.inner.shutdown.cancelled().await
                             })
@@ -803,6 +854,7 @@ impl SpacedGuestService {
                             .add_service(self.inner.execution.filesystem_grpc_service())
                             .add_service(self.inner.execution.process_grpc_service(self.clone()))
                             .add_service(BridgeGuestNetworkingServer::new(self.clone()))
+                            .add_service(BridgeGuestSshServer::new(self.clone()))
                             .serve_with_incoming_shutdown(incoming, async move {
                                 self.inner.shutdown.cancelled().await
                             })

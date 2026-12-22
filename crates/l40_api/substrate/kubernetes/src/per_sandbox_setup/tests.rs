@@ -64,7 +64,9 @@ fn assert_cold_matches_adoption(
         command_ready_wait: None,
         volume_encryption: false,
         node_pool: None,
+        gpu: None,
         client_id: None,
+        memory_declared: false,
     };
 
     let pooled = PooledExecutionClaimRequest {
@@ -157,4 +159,77 @@ fn setup_captures_owner_and_effective_policy() {
         setup.node_fs,
         NodeFilesystemSetup::EnsureArtifactDirPermissions
     );
+}
+
+#[test]
+fn runtime_metadata_wires_gvisor_and_gpu_orthogonally() {
+    let actor = actor();
+    let template_policy = NetworkPolicyV1::deny_all();
+    let auto_lifecycle = AutoLifecyclePolicy::default();
+    let setup = PerSandboxSetup::resolve(
+        &actor,
+        EnvMap::default(),
+        &auto_lifecycle,
+        None,
+        &template_policy,
+        false,
+        Default::default(),
+        None,
+    );
+    let cold = setup.into_cold_pod_metadata(1).unwrap();
+    let resources = SandboxResources {
+        vcpu: Some(4),
+        memory_mib: Some(8192),
+        disk_mib: None,
+    };
+    let gvisor_cfg = pplx_space_sandbox_pod::SandboxGvisorPodConfig::default();
+    let gpu_spec = pplx_space_sandbox_pod::SandboxGpuPodSpec::new(2)
+        .with_kueue_queue_name("space-gpu-eval")
+        .with_kueue_priority_class("space-gpu-preemptible")
+        .with_active_deadline_seconds(14_400);
+
+    // gVisor without GPU
+    let gvisor_cpu = cold.runtime_metadata(
+        &resources,
+        false,
+        Some(pplx_space_execution_spec::RuntimeKind::Gvisor),
+        Some(&gvisor_cfg),
+        None,
+    );
+    assert_eq!(
+        gvisor_cpu.runtime_kind,
+        Some(pplx_space_execution_spec::RuntimeKind::Gvisor)
+    );
+    assert!(gvisor_cpu.gvisor.is_some());
+    assert!(gvisor_cpu.gpu.is_none());
+
+    // GPU without gVisor (e.g. Cloud Hypervisor / Firecracker)
+    let ch_gpu = cold.runtime_metadata(
+        &resources,
+        false,
+        Some(pplx_space_execution_spec::RuntimeKind::CloudHypervisor),
+        None,
+        Some(&gpu_spec),
+    );
+    assert_eq!(
+        ch_gpu.runtime_kind,
+        Some(pplx_space_execution_spec::RuntimeKind::CloudHypervisor)
+    );
+    assert!(ch_gpu.gvisor.is_none());
+    assert_eq!(ch_gpu.gpu.map(|spec| spec.gpu_count), Some(2));
+
+    // gVisor + GPU together
+    let gvisor_gpu = cold.runtime_metadata(
+        &resources,
+        false,
+        Some(pplx_space_execution_spec::RuntimeKind::Gvisor),
+        Some(&gvisor_cfg),
+        Some(&gpu_spec),
+    );
+    assert_eq!(
+        gvisor_gpu.runtime_kind,
+        Some(pplx_space_execution_spec::RuntimeKind::Gvisor)
+    );
+    assert!(gvisor_gpu.gvisor.is_some());
+    assert_eq!(gvisor_gpu.gpu.map(|spec| spec.gpu_count), Some(2));
 }

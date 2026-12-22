@@ -714,6 +714,7 @@ impl RuntimeSupervisorService {
                         limits.memory_mib,
                         limits.pids_max,
                     )
+                    .with_cpu_weight(limits.cpu_weight)
                 })
                 .unwrap_or_default();
             let budget = cgroup_limits.cpu_budget().map_err(cgroup_update_error_to_status)?;
@@ -1196,6 +1197,7 @@ impl RuntimeSupervisorService {
     ) -> Result<Response<UpdateCgroupResponse>, Status> {
         let sandbox_id = parse_sandbox_id(&req.sandbox_id)?;
         let execution_id = req.execution_id.clone();
+        let headroom_scale = req.memory_headroom_guest_mib_per_mib;
         let cgroup_limits = required_update_cgroup_limits(req)?;
         let launch_key = (sandbox_id, FIRECRACKER_LAUNCH_LOCK.to_string());
         let launch_lock = self.launch_lock(launch_key.clone());
@@ -1246,12 +1248,17 @@ impl RuntimeSupervisorService {
         let blocking_slot = self.acquire_blocking_slot().await?;
         let result = tokio::task::spawn_blocking(move || {
             let _blocking_slot = blocking_slot;
+            let sandbox_id = sandbox_id.to_string();
             cgroup::update_firecracker_cgroup(
-                &sandbox_id.to_string(),
+                &sandbox_id,
                 cgroup_limits.vcpu_count,
                 cgroup_limits.memory_mib,
                 cgroup_limits.pids_max,
-            )
+                headroom_scale,
+                // No collector is attached. The write path does not queue observations.
+                |_, _| {},
+            )?;
+            cgroup::update_firecracker_cgroup_cpu_weight(&sandbox_id, cgroup_limits.cpu_weight)
         })
         .await
         .map_err(|error| Status::internal(format!("cgroup update task failed: {error}")))?

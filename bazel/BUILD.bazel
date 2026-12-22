@@ -13,13 +13,12 @@ load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//bazel:cargo_vet.bzl", "cargo_deny_test", "cargo_vet_test")
+load("//bazel:feature_flags.bzl", "feature_flags_graph_test")
 load("//bazel:go_proto.bzl", "executable_file")
-load(
-    "//bazel:main_ci_artifacts.bzl",
-    "MAIN_CI_BUNDLE_IMAGES",
-    "MAIN_CI_NON_BAZEL_FEATURES",
-)
+load("//bazel:main_ci_artifacts.bzl", "MAIN_CI_BUNDLE_IMAGES")
 load("//bazel:pytest.bzl", "space_py_test")
+load("//bazel:rust.bzl", "archcheck_workspace_test", "kind_test_hooks_filegroup")
+load("//bazel:rust_graph.bzl", "release_features_filegroup", "rust_graph_test", "rust_image_graph", "rust_shipped_graph")
 load(
     "//bazel:rust_suites.bzl",
     "POSTGRES_BACKED_RUST_TESTS",
@@ -28,6 +27,7 @@ load(
     "PRIVILEGED_RUST_TESTS",
     "REDIS_BACKED_RUST_TESTS",
 )
+load("//bazel:sh_test.bzl", "space_sh_test")
 load(
     "//bazel:windows_guest.bzl",
     "windows_guest_clippy",
@@ -36,10 +36,12 @@ load(
 )
 
 exports_files([
+    "archcheck_test.sh",
     "gateway_traffic_runner.sh",
     "pytest_main.py",
     "requirements_test.txt",
     "rust_suites.bzl",
+    "rustfmt_check_test.sh",
     "verify_kind_artifacts.py",
     "verify_oci_image.py",
     "verify_suite_parity.py",
@@ -96,6 +98,7 @@ py_binary(
 py_binary(
     name = "verify_oci_image",
     srcs = ["verify_oci_image.py"],
+    data = ["@zstd//:zstd_cli"],
     main = "verify_oci_image.py",
     visibility = ["//visibility:public"],
     deps = [
@@ -111,10 +114,30 @@ space_py_test(
         "verify_oci_image.py",
         "verify_oci_image_test.py",
     ],
+    data = ["@zstd//:zstd_cli"],
     deps = [
         "@pip//pyyaml",
         "@rules_python//python/runfiles",
     ],
+)
+
+space_py_test(
+    name = "downstream_load_guard_test",
+    size = "small",
+    srcs = [
+        "downstream_load_guard.py",
+        "downstream_load_guard_test.py",
+    ],
+    data = [
+        "@space_bazel_files//:all",
+        "@space_bazel_files//:manifest.txt",
+    ],
+    env = {
+        "SPACE_BAZEL_FILES_MANIFEST": "$(rlocationpath @space_bazel_files//:manifest.txt)",
+        "SPACE_DOWNSTREAM_EXCLUDE_PREFIXES": "bazel/seed/image,bazel/seed/tests,shim/tests",
+        "SPACE_DOWNSTREAM_SEED_PREFIXES": "bazel/seed,crates/,shim",
+    },
+    deps = ["@rules_python//python/runfiles"],
 )
 
 _WINDOWS_GUEST_TARGETS = [
@@ -172,7 +195,7 @@ windows_guest_genrule(
 )
 
 # ---------------------------------------------------------------------------
-# Gateway traffic runner & wiring verification (`common-ci.yml` Gateway traffic)
+# Gateway traffic runner & wiring verification (`bazel-gateway-traffic-ci.yml`)
 # ---------------------------------------------------------------------------
 
 filegroup(
@@ -183,83 +206,20 @@ filegroup(
     ],
 )
 
-sh_binary(
+alias(
     name = "gateway_traffic",
-    srcs = ["gateway_traffic_runner.sh"],
-    args = [
-        "--gateway",
-        "$(rlocationpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
-        "--control",
-        "$(rlocationpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
-        "--build-git-sha",
-        "$(rlocationpath //docker:build_git_sha)",
-    ],
-    data = [
-        "//:nftables_inputs",
-        "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
-        "//crates/tools/net/gateway/bench:netgtw-traffic-control",
-        "//docker:build_git_sha",
-        "//scripts:netgtw_traffic_srcs",
-    ],
+    actual = "//bazel/gateway:traffic",
     visibility = ["//visibility:public"],
-    deps = ["@rules_shell//shell/runfiles"],
 )
 
-sh_test(
+test_suite(
     name = "gateway_traffic_wiring_test",
-    size = "small",
-    srcs = ["gateway_traffic_runner.sh"],
-    args = [
-        "--check-wiring",
-        "--gateway",
-        "$(rlocationpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
-        "--control",
-        "$(rlocationpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
-        "--build-git-sha",
-        "$(rlocationpath //docker:build_git_sha)",
-        "--python",
-        "$(PYTHON3)",
-    ],
-    data = [
-        "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
-        "//crates/tools/net/gateway/bench:netgtw-traffic-control",
-        "//docker:build_git_sha",
-        "//scripts:netgtw_traffic_srcs",
-        "@rules_python//python:current_py_toolchain",
-    ],
-    toolchains = ["@rules_python//python:current_py_toolchain"],
-    deps = ["@rules_shell//shell/runfiles"],
+    tests = ["//bazel/gateway:wiring_test"],
 )
 
-sh_test(
+test_suite(
     name = "gateway_traffic_test",
-    size = "enormous",
-    srcs = ["gateway_traffic_runner.sh"],
-    args = [
-        "--gateway",
-        "$(rlocationpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
-        "--control",
-        "$(rlocationpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
-        "--build-git-sha",
-        "$(rlocationpath //docker:build_git_sha)",
-    ],
-    data = [
-        "//:nftables_inputs",
-        "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
-        "//crates/tools/net/gateway/bench:netgtw-traffic-control",
-        "//docker:build_git_sha",
-        "//scripts:netgtw_traffic_srcs",
-    ],
-    env_inherit = [
-        "SPACE_RUNNER_FINGERPRINT",
-    ],
-    tags = [
-        "gateway-traffic",
-        "local",
-        "no-remote-exec",
-        "requires-network",
-    ],
-    deps = ["@rules_shell//shell/runfiles"],
+    tests = ["//bazel/gateway:functional_tests"],
 )
 
 # ---------------------------------------------------------------------------
@@ -291,10 +251,22 @@ test_suite(
     tests = PRIVILEGED_RUST_TESTS,
 )
 
+sh_test(
+    name = "run_privileged_test_test",
+    size = "small",
+    srcs = ["run_privileged_test_test.sh"],
+    args = ["$(location :run_privileged_test.sh)"],
+    data = [":run_privileged_test.sh"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
 sh_binary(
     name = "run_privileged_test",
     srcs = ["run_privileged_test.sh"],
-    visibility = ["//crates:__subpackages__"],
+    visibility = [
+        "//crates:__subpackages__",
+        "//templates/firecracker/seed/tests:__pkg__",
+    ],
 )
 
 _PARITY_CARGO_TOMLS = sorted({
@@ -303,10 +275,44 @@ _PARITY_CARGO_TOMLS = sorted({
 })
 
 py_binary(
+    name = "nonroot_runner",
+    srcs = ["nonroot_runner.py"],
+    visibility = ["//crates:__subpackages__"],
+    deps = ["@rules_python//python/runfiles"],
+)
+
+py_test(
+    name = "nonroot_runner_test",
+    size = "small",
+    srcs = [
+        "nonroot_runner.py",
+        "nonroot_runner_test.py",
+        "verify_suite_parity.py",
+    ],
+    deps = ["@rules_python//python/runfiles"],
+)
+
+py_binary(
     name = "rust_error_policy_test_runner",
     srcs = ["rust_error_policy_test.py"],
     main = "rust_error_policy_test.py",
     visibility = ["//visibility:public"],
+    deps = ["@rules_python//python/runfiles"],
+)
+
+py_test(
+    name = "rust_toolchain_floor_test",
+    size = "small",
+    srcs = ["verify_rust_toolchain_floor.py"],
+    args = [
+        "$(rlocationpath //:MODULE.bazel)",
+        "$(rlocationpath //:Cargo.toml)",
+    ],
+    data = [
+        "//:Cargo.toml",
+        "//:MODULE.bazel",
+    ],
+    main = "verify_rust_toolchain_floor.py",
     deps = ["@rules_python//python/runfiles"],
 )
 
@@ -335,6 +341,18 @@ py_test(
     deps = ["@rules_python//python/runfiles"],
 )
 
+# Bazel enables `test-hooks` for Kind only on the targets `bazel/rust.bzl`
+# lists; this fails when a crate checks the feature without being listed.
+space_py_test(
+    name = "kind_test_hooks_wiring_test",
+    size = "small",
+    srcs = ["kind_test_hooks_wiring_test.py"],
+    data = [
+        "rust.bzl",
+        "//:workspace_crate_sources",
+    ],
+)
+
 py_test(
     name = "postgres_migrations_policy_test",
     size = "small",
@@ -351,7 +369,7 @@ py_test(
 )
 
 # ---------------------------------------------------------------------------
-# Rust dependency vetting (`common-ci.yml` `dependency_vetting` parity)
+# Rust dependency vetting (`bazel-dependency-vetting-ci.yml`)
 # ---------------------------------------------------------------------------
 
 # Build setting aliases for backward compatibility; canonical targets live in
@@ -368,20 +386,14 @@ alias(
     visibility = ["//visibility:public"],
 )
 
-config_setting(
+alias(
     name = "linux_x86_64",
-    constraint_values = [
-        "@platforms//os:linux",
-        "@platforms//cpu:x86_64",
-    ],
+    actual = "//bazel/core:linux_x86_64",
 )
 
-config_setting(
+alias(
     name = "linux_aarch64",
-    constraint_values = [
-        "@platforms//os:linux",
-        "@platforms//cpu:aarch64",
-    ],
+    actual = "//bazel/core:linux_aarch64",
 )
 
 config_setting(
@@ -536,22 +548,47 @@ cargo_vet_test(
     tool = ":cargo_vet_bin",
 )
 
+# These two ignored tests check live Firecracker release checksums and kernel
+# listings. Keep their existing Rust binary remote-buildable; only the live
+# check needs a host network and must never reuse a cached pass.
+space_sh_test(
+    name = "runtime_release_pins_test",
+    src = "//bazel/system_tools:system_tools.sh",
+    args = [
+        "$(rlocationpath //crates/l40_api/node/runtime/manager/server:unit_test)",
+        "--ignored",
+        "installs::",
+    ],
+    data = ["//crates/l40_api/node/runtime/manager/server:unit_test"],
+    tags = [
+        "external",
+        "functional_test",
+        "no-cache",
+        "no-remote-exec",
+        "requires-network",
+    ],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
 test_suite(
     name = "dependency_vetting_tests",
+    # Only require tags common to every member. The Git fixture is local
+    # but needs no network; the other members declare their network access.
     tags = [
         "external",
         "no-remote-exec",
-        "requires-network",
     ],
     tests = [
         ":cargo_deny_test",
         ":cargo_vet_test",
+        ":runtime_release_pins_test",
+        "//crates/tools/archcheck:integration_cli_renames_from_git",
     ],
     visibility = ["//visibility:public"],
 )
 
 # ---------------------------------------------------------------------------
-# Isolated-feature Rust Clippy targets (`run-rust-checks.sh` parity)
+# Isolated-feature Rust Clippy targets
 # ---------------------------------------------------------------------------
 
 filegroup(
@@ -575,7 +612,7 @@ filegroup(
 )
 
 # ---------------------------------------------------------------------------
-# Repository structure check (`rust-static-ci.yml` archcheck parity)
+# Repository structure check (archcheck, `bazel-rust-static-ci.yml`)
 # ---------------------------------------------------------------------------
 
 sh_binary(
@@ -595,44 +632,132 @@ sh_binary(
     deps = ["@rules_shell//shell/runfiles"],
 )
 
-sh_binary(
-    name = "cargo_env_runner",
-    srcs = ["cargo_env_runner.sh"],
-    args = [
-        "$(rlocationpath @rules_rust//rust/toolchain:current_cargo_files)",
-        "$(rlocationpath @rules_rust//rust/toolchain:current_rustc_files)",
-    ],
-    data = [
-        "@rules_rust//rust/toolchain:current_cargo_files",
-        "@rules_rust//rust/toolchain:current_rustc_files",
-    ],
-    visibility = ["//visibility:public"],
-    deps = ["@rules_shell//shell/runfiles"],
+_SBX_GRAPHS = [
+    "//crates/l50_app/sbx/mgr/svc:service_graph",
+    "//crates/l50_app/sbx/mgr/svc:migration_graph",
+]
+
+kind_test_hooks_filegroup(
+    name = "kind_image_provider_graph",
+    testonly = True,
+    srcs = ["//crates/l10_foundation/feature/flags:image_provider_graph"],
 )
 
-sh_test(
+rust_graph_test(
+    name = "kind_image_provider_test",
+    graph = ":kind_image_provider_graph",
+)
+
+kind_test_hooks_filegroup(
+    name = "kind_sbxmgr_graphs",
+    testonly = True,
+    srcs = _SBX_GRAPHS,
+)
+
+py_test(
+    name = "kind_sbxmgr_graph_test",
+    size = "small",
+    srcs = ["rust_graph_test.py"],
+    args = ["$(rlocationpaths :kind_sbxmgr_graphs)"],
+    data = [":kind_sbxmgr_graphs"],
+    main = "rust_graph_test.py",
+    deps = ["@rules_python//python/runfiles"],
+)
+
+py_test(
+    name = "sbxmgr_graph_test",
+    size = "small",
+    srcs = ["rust_graph_test.py"],
+    args = ["$(rlocationpath %s)" % graph for graph in _SBX_GRAPHS],
+    data = _SBX_GRAPHS,
+    main = "rust_graph_test.py",
+    deps = ["@rules_python//python/runfiles"],
+)
+
+exports_files(
+    ["rust_graph_test.py"],
+    visibility = [
+        "//bazel:__subpackages__",
+        "//crates:__subpackages__",
+    ],
+)
+
+# The artifact lane requests this test explicitly. If --config=release stops
+# setting release_features, Bazel must reject that invocation as incompatible.
+# Wildcard test invocations in the default test configuration skip it.
+_RELEASE_ONLY = select({
+    "//bazel/core:release_features_enabled": [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+rust_image_graph(
+    name = "release_graph",
+    # A sentinel per Rust image / layer: a change to the packaging rules
+    # cannot silently cut off the walk at a filegroup or tar boundary.
+    required = [
+        "space_api_svc",
+        "space_buildmgr",
+        "space_cluster_controller",
+        "space_data_plane_svc",
+        "space_openshell_driver_svc",
+        "space_sbxmgr_svc",
+        "spaced_svc",
+        "pplx_space_observability",
+        "rusqlite",
+    ],
+    roots = ["//docker:bundle_images"],
+    target_compatible_with = _RELEASE_ONLY,
+)
+
+py_test(
+    name = "release_features_test",
+    size = "small",
+    srcs = ["rust_graph_test.py"],
+    args = [
+        "$(rlocationpath :release_graph)",
+        "--policy",
+        "$(rlocationpath //ci/scripts:release-feature-policy.txt)",
+    ],
+    data = [
+        ":release_graph",
+        "//ci/scripts:release-feature-policy.txt",
+    ],
+    main = "rust_graph_test.py",
+    target_compatible_with = _RELEASE_ONLY,
+    deps = ["@rules_python//python/runfiles"],
+)
+
+release_features_filegroup(
+    name = "lint_release_graph",
+    testonly = True,
+    srcs = [":release_graph"],
+)
+
+py_test(
+    name = "lint_release_features_test",
+    size = "small",
+    srcs = ["rust_graph_test.py"],
+    args = [
+        "$(rlocationpath :lint_release_graph)",
+        "--policy",
+        "$(rlocationpath //ci/scripts:release-feature-policy.txt)",
+    ],
+    data = [
+        ":lint_release_graph",
+        "//ci/scripts:release-feature-policy.txt",
+    ],
+    main = "rust_graph_test.py",
+    deps = ["@rules_python//python/runfiles"],
+)
+
+archcheck_workspace_test(
     name = "repo_structure_test",
     size = "small",
-    srcs = ["archcheck_test.sh"],
-    data = [
-        "//:ARCHITECTURE.toml",
-        "//:Cargo.lock",
-        "//:Cargo.toml",
-        "//:architecture-baseline.toml",
-        "//:db_inputs",
-        "//:workspace_crate_sources",
-        "//crates/tools/archcheck",
-        "@rules_rust//rust/toolchain:current_cargo_files",
-        "@rules_rust//rust/toolchain:current_rustc_files",
-    ],
-    env = {
-        "ARCHCHECK_RLOCATION": "$(rlocationpath //crates/tools/archcheck)",
-        "CARGO_RLOCATION": "$(rlocationpath @rules_rust//rust/toolchain:current_cargo_files)",
-        "CARGO_TOML_RLOCATION": "$(rlocationpath //:Cargo.toml)",
-        "RUSTC_RLOCATION": "$(rlocationpath @rules_rust//rust/toolchain:current_rustc_files)",
-    },
+    binary = "//crates/tools/archcheck",
     tags = ["repo-structure"],
-    deps = ["@rules_shell//shell/runfiles"],
 )
 
 # ---------------------------------------------------------------------------
@@ -661,18 +786,58 @@ service_test(
 )
 
 # ---------------------------------------------------------------------------
-# Main CI artifacts parity (`main-ci.yml` / `artifact-ci.yml` coverage)
+# Main CI artifacts and runtime verification
 # ---------------------------------------------------------------------------
-
 filegroup(
     name = "main_ci_artifacts",
     srcs = [
-        "//bazel/seed:seed_rootfs_image",
+        "//bazel/seed/image:seed_rootfs_image",
         "//docker:bundle_images",
         "//shim:containerd-shim-space-v2",
         "//shim:containerd-shim-space-v2_sha256",
     ],
     visibility = ["//visibility:public"],
+)
+
+rust_shipped_graph(
+    name = "non_data_plane_graph",
+    forbidden = {"pplx_space_node_api_client": [
+        "kubernetes",
+        "pplx-space-grpc-lb",
+    ]},
+    forbidden_deps = {"pplx_space_node_api_client": ["pplx_space_grpc_lb"]},
+    required = ["space_buildmgr"],
+    roots = [
+        "//docker:" + image
+        for feature, image in MAIN_CI_BUNDLE_IMAGES.items()
+        if feature != "data-plane"
+    ],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+rust_graph_test(
+    name = "non_data_plane_discovery_test",
+    graph = ":non_data_plane_graph",
+)
+
+rust_shipped_graph(
+    name = "data_plane_graph",
+    required = ["space_data_plane_svc"],
+    required_deps = {"pplx_space_node_api_client": ["pplx_space_grpc_lb"]},
+    required_features = {"pplx_space_node_api_client": ["kubernetes"]},
+    roots = ["//docker:data_plane_image"],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+rust_graph_test(
+    name = "data_plane_discovery_test",
+    graph = ":data_plane_graph",
 )
 
 test_suite(
@@ -681,32 +846,80 @@ test_suite(
         "//docker:{}_test".format(name)
         for name in sorted(MAIN_CI_BUNDLE_IMAGES.values())
     ] + [
-        "//bazel/seed:seed_rootfs_image_test",
+        ":data_plane_discovery_test",
+        ":non_data_plane_discovery_test",
+        "//bazel/guest/graph:guest_graph_test",
+        "//bazel/seed/tests:seed_rootfs_image_test",
+        "//crates/l10_foundation/feature/flags:image_provider_test",
         "//docker:worker_runtime_base_test",
-        "//shim:shim_elf_test",
+        "//shim/tests:shim_elf_test",
     ],
 )
 
+# Check both feature-flags dependency graphs and the SDK-free example.
+# otel-only library variant from `bazel/rust.bzl` must reach no Datadog crate.
+
+feature_flags_graph_test(
+    name = "feature_flags_graph_test",
+    default_features = "//crates/l10_foundation/feature/flags:lib_default_features",
+    sdk_free = "//crates/l10_foundation/feature/flags:lib_no_default_features",
+)
+
 py_test(
-    name = "main_ci_artifact_parity_test",
+    name = "feature_flags_doctest_test",
     size = "small",
-    srcs = ["verify_main_ci_artifacts.py"],
+    srcs = ["verify_feature_flags.py"],
     args = [
-        "--artifact-ci-yml",
-        "$(rlocationpath //:.github/workflows/artifact-ci.yml)",
-    ] + [
-        arg
-        for feat in sorted(MAIN_CI_BUNDLE_IMAGES.keys())
-        for arg in ("--bazel-feature", feat)
-    ] + [
-        arg
-        for feat in sorted(MAIN_CI_NON_BAZEL_FEATURES)
-        for arg in ("--non-bazel-feature", feat)
+        "$(rlocationpath //crates/l10_foundation/feature/flags:lib_no_default_features_doc_test)",
+        "$(rlocationpath //crates/l10_foundation/feature/flags:Cargo.toml)",
     ],
     data = [
-        "//:.github/workflows/artifact-ci.yml",
+        "//crates/l10_foundation/feature/flags:Cargo.toml",
+        "//crates/l10_foundation/feature/flags:lib_no_default_features_doc_test",
     ],
-    main = "verify_main_ci_artifacts.py",
+    main = "verify_feature_flags.py",
+    deps = ["@rules_python//python/runfiles"],
+)
+
+# Requires host user namespaces and Podman. Selected explicitly, uncached,
+# in the artifact lane; excluded from ordinary CI by the external tag.
+py_test(
+    name = "image_exec_test",
+    size = "large",
+    srcs = [
+        "image_exec_test.py",
+        "verify_oci_image.py",
+    ],
+    args = [
+        "$(rlocationpath //docker:image_exec.yaml)",
+        "$(rlocationpath //bazel/seed:rootfs)",
+        "$(rlocationpath //bazel/seed:debugfs)",
+    ] + [
+        "{}=$(rlocationpath //docker:{})".format(feature, image)
+        for feature, image in sorted(MAIN_CI_BUNDLE_IMAGES.items())
+    ],
+    data = [
+        "//bazel/seed:debugfs",
+        "//bazel/seed:rootfs",
+        "//docker:image_exec.yaml",
+        "@zstd//:zstd_cli",
+    ] + [
+        "//docker:" + image
+        for image in sorted(MAIN_CI_BUNDLE_IMAGES.values())
+    ],
+    main = "image_exec_test.py",
+    precompile = "disabled",
+    tags = [
+        "external",
+        "functional_test",
+        "local",
+        "no-cache",
+        "no-remote",
+    ],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
     deps = [
         "@pip//pyyaml",
         "@rules_python//python/runfiles",
@@ -716,9 +929,8 @@ py_test(
 # ---------------------------------------------------------------------------
 # Vendor-neutral observability links no Datadog SDK
 # ---------------------------------------------------------------------------
-# The `cargo tree --no-default-features --features otel` grep in
-# `ci/scripts/run-rust-checks.sh`, as a property of the build graph: the
-# otel-only library variant from `bazel/rust.bzl` must reach no Datadog crate.
+# A property of the build graph: the otel-only library variant from
+# `bazel/rust.bzl` must reach no Datadog crate.
 
 genquery(
     name = "observability_otel_datadog_deps",

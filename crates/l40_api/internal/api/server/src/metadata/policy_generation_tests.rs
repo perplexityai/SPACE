@@ -11,6 +11,7 @@ fn policy_row(
         network_policy_json: own,
         network_policy_generation: sandbox_generation,
         template_network_policy_json: Some(NetworkPolicyV1::deny_all()),
+        template_network_policy_generation: Some(1),
     }
 }
 

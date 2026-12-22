@@ -350,6 +350,31 @@ impl SandboxManagerService {
         )?;
         let requested_route_identity =
             space_api_route_identity_from_wire(req.route_identity.as_ref())?;
+        // A guarded adoption's digest names the policy it carries: the
+        // override, else the template hint, which is then checked against the
+        // default Template Manager serves, else that default, checked below
+        // once it is resolved. Each check runs before any donor is claimed.
+        let expected_policy_sha256 =
+            super::network_policy::expected_policy_sha256(&req.expected_policy_sha256)?;
+        if let Some(expected) = &expected_policy_sha256 {
+            match (&network_policy_override, &template_network_policy) {
+                (Some(policy), _) => {
+                    super::network_policy::require_policy_digest(expected, policy)?
+                }
+                (None, Some(hint)) => {
+                    super::network_policy::require_policy_digest(expected, &hint.policy)?
+                }
+                (None, None) => {}
+            }
+        }
+        // Without one, its own override and hint are refused on their own
+        // before any donor is touched; the claim's transaction still checks
+        // the donor's stored override.
+        super::network_policy::refuse_unguarded_forward_rules(
+            expected_policy_sha256.is_some(),
+            req.network_policy.as_ref(),
+            template_network_policy.as_ref(),
+        )?;
 
         // Restart admission keeps this handler running after its caller
         // disconnects, so the hint check ends at a disconnect, before any
@@ -368,6 +393,43 @@ impl SandboxManagerService {
             }
             None => None,
         };
+        // A guarded adoption without a hint checks the default before it
+        // looks at any donor, so neither admission nor a claim comes first.
+        let guarded_default = match (
+            &expected_policy_sha256,
+            &network_policy_override,
+            &owner_template_policy,
+        ) {
+            (Some(expected), None, None) => {
+                let resolved = super::restart_admission::observe_unless_caller_cancelled(
+                    template,
+                    self.template_network_policies.get_or_fetch(template),
+                )
+                .await?;
+                // Answered with the failure's markers. A default that doesn't
+                // match its own reference is that mismatch, as for a guarded
+                // Create; any other failure waits for a retry.
+                let policy = match resolved {
+                    Ok(resolved) => resolved.policy,
+                    Err(status) if pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&status) => {
+                        return Err(status);
+                    }
+                    Err(status) => {
+                        return Err(Status::with_metadata(
+                            tonic::Code::Unavailable,
+                            format!(
+                                "the template's network policy is not resolvable yet: {}",
+                                status.message()
+                            ),
+                            status.metadata().clone(),
+                        ));
+                    }
+                };
+                super::network_policy::require_policy_digest(expected, &policy)?;
+                Some(Some(policy))
+            }
+            _ => None,
+        };
         let required_user = if Self::is_template_manager_peer(&peer) {
             Some(&TEMPLATE_MANAGER_SANDBOX_OWNER)
         } else {
@@ -379,7 +441,13 @@ impl SandboxManagerService {
         // remembered, so a retry asks the node nothing new.
         let mut admissions = DonorAdmissions::default();
         let mut lost: Vec<String> = Vec::new();
-        let mut adopted_policy = None;
+        let mut adopted_policy = guarded_default;
+        // A guarded adoption that inherits answers a reference naming the
+        // template whose default it checked, so it takes only donors of that
+        // template. A row's template is written only at insert, so the
+        // claim's row is the one selected here.
+        let own_template_only =
+            expected_policy_sha256.is_some() && network_policy_override.is_none();
         let (sandbox, _wake) = loop {
             let candidates: Vec<_> = {
                 let db = self.db_conn()?;
@@ -394,6 +462,7 @@ impl SandboxManagerService {
             }
             .into_iter()
             .filter(|candidate| !lost.contains(&candidate.id))
+            .filter(|candidate| !own_template_only || candidate.template == *template)
             .collect();
             if candidates.is_empty() {
                 // None of this build, or every one taken while this call ran:
@@ -549,14 +618,38 @@ impl SandboxManagerService {
                         .map_err(|e| {
                             Status::internal(format!("db update_auto_lifecycle_state: {e}"))
                         })?;
-                    crate::db::set_network_policy_fields(
+                    // Without an expected digest, the adoption can't replace
+                    // forward rules the donor holds, in its override or in
+                    // the template default it inherits as the hint states it,
+                    // or carry rules in its own override or hint. A request
+                    // without a hint inherits Manager's own default, which it
+                    // didn't carry. Decoding refuses rules first while
+                    // Sandbox Manager doesn't accept them.
+                    let forward_rules = if expected_policy_sha256.is_some() {
+                        crate::db::ForwardRulesWrite::Guarded
+                    } else {
+                        crate::db::ForwardRulesWrite::Unguarded {
+                            template_default_has_rules: template_network_policy
+                                .as_ref()
+                                .is_some_and(|hint| hint.policy.has_egress_forward_rules()),
+                        }
+                    };
+                    let wrote = crate::db::adopt_network_policy_fields(
                         &transaction,
                         &id,
                         network_policy_override.as_ref(),
                         network_policy_generation,
                         network_policy_authority,
+                        forward_rules,
                     )
                     .map_err(|e| Status::internal(format!("db update_network_policy: {e}")))?;
+                    if !wrote {
+                        return Err(pplx_space_sbx_mgr_client::unguarded_forward_rules_refusal_status(
+                            Status::failed_precondition(
+                                super::network_policy::UNGUARDED_FORWARD_RULES,
+                            ),
+                        ));
+                    }
                     let retired_receipt =
                         crate::db::update_space_api_route_identity_in_transaction(
                         &transaction,
@@ -584,6 +677,23 @@ impl SandboxManagerService {
                 } else {
                     None
                 };
+                // A guarded adoption answers the reference of the policy the
+                // adopted sandbox holds, under the donor's ID for its own.
+                let accepted_policy_ref = match (&expected_policy_sha256, &effective_policy) {
+                    (None, _) => String::new(),
+                    (Some(_), Some(policy)) => {
+                        effective_network_policy_ref(&adopted, policy)?.to_string()
+                    }
+                    (Some(_), None) => {
+                        let policy = self
+                            .effective_network_policy_with_default(
+                                &adopted,
+                                owner_template_policy.clone(),
+                            )
+                            .await?;
+                        effective_network_policy_ref(&adopted, &policy)?.to_string()
+                    }
+                };
                 if let Some(effective_policy) = effective_policy {
                     recheck_hydration_policy(
                         adopted_policy.as_ref(),
@@ -599,7 +709,7 @@ impl SandboxManagerService {
                     run_pool_adoption_gateway_hydration(
                         || push_route_identity(&id, &adopted.space_api_route_identity),
                         || async {
-                            refresh_network_policy(
+                            let digest = refresh_network_policy(
                                 &self.db,
                                 &id,
                                 Some(&effective_policy_ref),
@@ -613,7 +723,9 @@ impl SandboxManagerService {
                                 &id,
                                 effective_policy.inherited,
                                 effective_policy.generation,
+                                effective_policy.authority,
                                 adopted.netgtw_pid,
+                                &digest.installed_reference(&effective_policy_ref),
                             )
                         },
                         move |identity_profile_version| async move {
@@ -632,6 +744,7 @@ impl SandboxManagerService {
                 }
 
                 Ok(Response::new(AdoptPoolSandboxResponse {
+                    accepted_policy_ref,
                     sandbox_id: id.clone(),
                     route_identity: space_api_route_identity_to_wire(
                         &adopted.space_api_route_identity,
@@ -830,6 +943,7 @@ impl SandboxManagerService {
                 )
                 .await
                 .map_err(network_policy_refresh_error_to_status)
+                .map(drop)
             },
         )
         .await
@@ -1252,6 +1366,9 @@ fn pool_clone_template_ref(
     })
 }
 
+#[cfg(test)]
+#[path = "grpc_pool_wait_clone/guarded_adoption_tests.rs"]
+mod guarded_adoption_tests;
 #[cfg(test)]
 #[path = "grpc_pool_wait_clone/tests.rs"]
 mod tests;

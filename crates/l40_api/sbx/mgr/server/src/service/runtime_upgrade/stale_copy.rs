@@ -64,8 +64,8 @@ impl crate::service::SandboxManagerService {
     /// `FailedPrecondition` when nothing proves it backed, when nothing shows
     /// the decided checkpoint was captured after it, when it's encrypted and
     /// the switch is off or node-manager can't finish a staged encrypted
-    /// disk, or when the sandbox holds a user snapshot no local artifact
-    /// records,
+    /// disk, when the sandbox holds a user snapshot no local artifact
+    /// records, or when it holds an unretired restore-upgrade backup,
     /// and `Unavailable` when the proof couldn't be had or another upgrade
     /// still owns the copy. So is a request whose stage would be refused for
     /// its form or route identity, and a retry of an activation the row
@@ -305,12 +305,16 @@ impl crate::service::SandboxManagerService {
         // `FailedPrecondition`, and a cleanup it handed off can fail with the
         // same code; a retry finds which. A row another eviction removed
         // during the proof is absent, as staging needs it to be.
-        // A snapshot no local artifact records stays until someone acts on
-        // it, so that refusal keeps its code rather than inviting a retry.
+        // A snapshot no local artifact records, or an unretired restore-upgrade
+        // backup, stays until someone acts on it, so those refusals keep their
+        // code and metadata rather than inviting a retry.
         result.or_else(|status| match status.code() {
             tonic::Code::NotFound => Ok(()),
             tonic::Code::FailedPrecondition
-                if crate::service::is_unrecorded_snapshot_refusal(&status) =>
+                if crate::service::is_unrecorded_snapshot_refusal(&status)
+                    || pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(
+                        &status,
+                    ) =>
             {
                 Err(status)
             }

@@ -72,6 +72,7 @@ const (
 	sandboxCheckpointAnnotation                  = "space.pplx.net/checkpoint"
 	sandboxVCPUAnnotation                        = "space.pplx.net/vcpu"
 	sandboxMemoryMiBAnnotation                   = "space.pplx.net/memory-mib"
+	sandboxMemoryDeclaredAnnotation              = "space.pplx.net/memory-declared"
 	sandboxExecutionGenerationAnnotation         = "space.pplx.net/execution-generation"
 	sandboxActivationAttemptIDAnnotation         = "space.pplx.net/activation-attempt-id"
 	sandboxRouteGenerationAnnotation             = "space.pplx.net/route-generation"
@@ -552,6 +553,7 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 			SandboxId:                sbxID,
 			Vcpu:                     sandboxVCPU,
 			MemoryMib:                sandboxMemoryMiB,
+			MemoryDeclared:           spec.Annotations[sandboxMemoryDeclaredAnnotation] == "true",
 			Checkpoint:               sandboxCheckpoint,
 			Blocking:                 false,
 			NetnsPath:                ptr(netnsPath),
@@ -566,7 +568,11 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 				sandboxActivationAttemptID,
 			),
 		}
-		if err = applyColdBootRestoreRequest(startRequest, spec.sandboxRestoreTargetEnvironment()); err != nil {
+		if err = applyColdBootRestoreRequest(
+			startRequest,
+			spec.sandboxRestoreTargetEnvironment(),
+			spec.sandboxStoppedMaterializationArtifactID(),
+		); err != nil {
 			startSpanSbxmgr.End(err)
 			emitShimStepError("create", "cold_boot_restore", "cold_boot_restore", err)
 			redirect := <-redirectCh
@@ -798,9 +804,10 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		SandboxId: sbxID,
 		Blocking:  false,
 		StartContext: &pb.WakeStartContext{
-			Vcpu:      sandboxVCPU,
-			MemoryMib: sandboxMemoryMiB,
-			NetnsPath: ptr(netnsPath),
+			Vcpu:           sandboxVCPU,
+			MemoryMib:      sandboxMemoryMiB,
+			MemoryDeclared: spec.Annotations[sandboxMemoryDeclaredAnnotation] == "true",
+			NetnsPath:      ptr(netnsPath),
 			RouteIdentity: routeIdentity(
 				sandboxRouteGeneration,
 				sandboxCurrentNodeID,
@@ -867,8 +874,8 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 			nodeAPIProxyTargetPort(),
 		)
 	}
-	logShim("Create: sandbox %s active (template=%s vcpu=%v memory_mib=%v env_count=%d pid=%d, ns=%s, reused_existing=%t)",
-		sbxID, sandboxTemplate, optionalResource(sandboxVCPU), optionalResource(sandboxMemoryMiB), len(createReq.Env), t.pid, sandboxState.GetNamespace(), reusedExisting)
+	logShim("Create: sandbox %s active (template=%s vcpu=%v memory_mib=%v disk_mib=%v env_count=%d pid=%d, ns=%s, reused_existing=%t)",
+		sbxID, sandboxTemplate, optionalResource(sandboxVCPU), optionalResource(sandboxMemoryMiB), optionalResource(rootfsSizeMb), len(createReq.Env), t.pid, sandboxState.GetNamespace(), reusedExisting)
 
 	s.tasks[r.ID] = t
 	createSucceeded = true
@@ -2652,13 +2659,25 @@ func coldBootTargetWithoutCheckpoint() error {
 	)
 }
 
-func applyColdBootRestoreRequest(request *pb.StartRequest, targetEnv *string) error {
+func applyColdBootRestoreRequest(
+	request *pb.StartRequest,
+	targetEnv *string,
+	stoppedMaterializationArtifactID string,
+) error {
 	isColdBoot := request.Checkpoint != nil && *request.Checkpoint == suspendColdBootCheckpoint
 	if !isColdBoot {
 		if targetEnv != nil {
 			return coldBootTargetWithoutCheckpoint()
 		}
 		return nil
+	}
+	if stoppedMaterializationArtifactID != "" {
+		return status.Errorf(
+			codes.InvalidArgument,
+			"%s conflicts with %s",
+			suspendColdBootCheckpoint,
+			sandboxStoppedMaterializationArtifactID,
+		)
 	}
 	if targetEnv == nil {
 		return status.Errorf(
@@ -2680,6 +2699,7 @@ func applyColdBootRestoreRequest(request *pb.StartRequest, targetEnv *string) er
 		)
 	}
 	request.ColdBootTargetEnvironment = targetEnv
+	request.Blocking = true
 	return nil
 }
 

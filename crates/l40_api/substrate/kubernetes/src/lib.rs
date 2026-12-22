@@ -90,17 +90,19 @@ use store::{
 };
 
 use pplx_space_sandbox_store::direct::sandbox_listing::Sandbox;
+#[cfg(any(test, feature = "test-support"))]
+use pplx_space_substrate::ActivationCompletion;
 use pplx_space_substrate::ControllerError;
 use pplx_space_substrate_placement::node_group_placement::NodeGroupPlacementResolver;
 
 use pplx_space_substrate::{
-    ActivationCompletion, ActivationOptions, BuilderClient, CreateExecutionOutcome,
-    CreateExecutionRequest, ExecutionActivation, ExecutionActivityKind, ExecutionBinding,
-    ExecutionIdentity, ExecutionRoutabilityCheck, NODE_RPC_TIMEOUT, NodeApiTarget,
-    NodeInventoryEntry, ObservedPod, ObservedPodIdentity, OwnedNodeApiTarget, PodFenceMismatch,
-    PodIdentityFence, RecordedExecution, RetireExecutionOutcome, RetireExecutionRequest,
-    RetireFence, RetireStopRoute, RuntimeClient, SubstrateAdapter, SubstrateCapabilities,
-    SubstrateError, TeardownProgress, WaitReadyTimeoutPhase, connect_worker, node_api_endpoint,
+    ActivationOptions, BuilderClient, CreateExecutionOutcome, CreateExecutionRequest,
+    ExecutionActivation, ExecutionActivityKind, ExecutionBinding, ExecutionIdentity,
+    ExecutionRoutabilityCheck, NODE_RPC_TIMEOUT, NodeApiTarget, NodeInventoryEntry, ObservedPod,
+    ObservedPodIdentity, OwnedNodeApiTarget, PodFenceMismatch, PodIdentityFence, RecordedExecution,
+    RetireExecutionOutcome, RetireExecutionRequest, RetireFence, RetireStopRoute, RuntimeClient,
+    SubstrateAdapter, SubstrateCapabilities, SubstrateError, TeardownProgress,
+    WaitReadyTimeoutPhase, connect_worker, node_api_endpoint,
 };
 
 const START_WAIT_FAST_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -498,6 +500,21 @@ pub struct KubernetesState {
     /// Whether user restores fence their unsent Wake and re-drives take over
     /// an expired fence (`SPACE_RESTORE_DISPATCH_FENCE_ENABLED`, default off).
     pub restore_dispatch_fence: RestoreDispatchFence,
+    /// Cluster-level gVisor pod rendering config (`RuntimeClass` and node
+    /// readiness selector). Applied only when a sandbox requests
+    /// `RuntimeKind::Gvisor`.
+    pub gvisor_pod_config: SandboxGvisorPodConfig,
+    /// Optional default Kueue LocalQueue name stamped on GPU sandbox pods when
+    /// the create request does not specify one (`SPACE_GPU_KUEUE_QUEUE_NAME`).
+    pub default_gpu_queue_name: Option<String>,
+    /// Optional default Kueue workload priority class stamped on GPU sandbox
+    /// pods when the create request does not specify one
+    /// (`SPACE_GPU_KUEUE_PRIORITY_CLASS`).
+    pub default_gpu_priority_class_name: Option<String>,
+    /// Optional default `activeDeadlineSeconds` stamped on GPU sandbox pods
+    /// when the create request does not specify one
+    /// (`SPACE_GPU_ACTIVE_DEADLINE_SECONDS`).
+    pub default_gpu_active_deadline_seconds: Option<i64>,
     pub caches: Arc<K8sCaches>,
 }
 
@@ -513,6 +530,8 @@ pub enum KubernetesStateInitError {
         #[from]
         pplx_space_substrate_placement::environment_placement::EnvironmentPlacementGateParseError,
     ),
+    #[error("invalid {name} value {value:?}: expected a positive integer")]
+    InvalidPositiveI64Env { name: &'static str, value: String },
 }
 
 impl KubernetesState {
@@ -570,11 +589,70 @@ impl KubernetesState {
                 )?,
             activation_client_attribution: pplx_space_substrate::ActivationClientAttribution::from_env(),
             restore_dispatch_fence: RestoreDispatchFence::from_env(),
+            gvisor_pod_config: gvisor_pod_config_from_env(),
+            default_gpu_queue_name: non_empty_env("SPACE_GPU_KUEUE_QUEUE_NAME"),
+            default_gpu_priority_class_name: non_empty_env("SPACE_GPU_KUEUE_PRIORITY_CLASS"),
+            default_gpu_active_deadline_seconds: parse_optional_positive_i64_env(
+                "SPACE_GPU_ACTIVE_DEADLINE_SECONDS",
+            )?,
             sandbox_proxy_port: DEFAULT_SANDBOX_PROXY_PORT,
             node_api_port: DEFAULT_SANDBOX_PROXY_PORT,
             sandbox_pod_config: SandboxPodConfigValues::from_env()?,
         }))
     }
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn parse_optional_positive_i64_env(
+    name: &'static str,
+) -> Result<Option<i64>, KubernetesStateInitError> {
+    let raw = match std::env::var(name) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(value)) => {
+            return Err(KubernetesStateInitError::InvalidPositiveI64Env {
+                name,
+                value: value.to_string_lossy().into_owned(),
+            });
+        }
+    };
+    parse_optional_positive_i64(name, raw.as_deref())
+}
+
+fn parse_optional_positive_i64(
+    name: &'static str,
+    raw: Option<&str>,
+) -> Result<Option<i64>, KubernetesStateInitError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    match trimmed.parse::<i64>() {
+        Ok(secs) if secs > 0 => Ok(Some(secs)),
+        _ => Err(KubernetesStateInitError::InvalidPositiveI64Env {
+            name,
+            value: trimmed.to_string(),
+        }),
+    }
+}
+
+fn gvisor_pod_config_from_env() -> SandboxGvisorPodConfig {
+    let mut cfg = SandboxGvisorPodConfig::default();
+    if let Some(rc) = non_empty_env("SPACE_GVISOR_RUNTIME_CLASS_NAME") {
+        cfg = cfg.with_runtime_class_name(rc);
+    }
+    if let (Some(key), Some(val)) = (
+        non_empty_env("SPACE_GVISOR_READY_NODE_SELECTOR_KEY"),
+        non_empty_env("SPACE_GVISOR_READY_NODE_SELECTOR_VALUE"),
+    ) {
+        cfg = cfg.with_ready_node_selector(key, val);
+    }
+    cfg
 }
 
 fn sandbox_pod_config(k8s: &KubernetesState) -> SandboxPodConfig<'_> {
@@ -761,7 +839,7 @@ fn classify_fenced_pod_delete_error(err: &KubeError) -> Option<FencedPodDeleteOu
     if is_not_found_error(err) {
         return Some(FencedPodDeleteOutcome::NotFound);
     }
-    matches!(err, KubeError::Api(response) if response.code == 409)
+    matches!(err, KubeError::Api(response) if matches!(response.code, 409 | 412))
         .then_some(FencedPodDeleteOutcome::PreconditionFailed)
 }
 

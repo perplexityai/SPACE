@@ -729,6 +729,18 @@ variable "workers_cgnat_retired" {
   default     = false
 }
 
+variable "workers_1_retired" {
+  description = "Whether the workers-1 MNG has been retired after a later rollout moved the fleet onto another worker MNG. Default `false` keeps workers-1. `true` removes only the workers-1 node group and its ASG tags and drops it from the cluster-controller and rollout-orchestrator worker IAM scope; the shared worker launch template, node IAM role, EKS access entry and IRSA service-account role stay, because every other worker MNG runs on them. Set it only once workers-1 runs no nodes. Terraform ignores live scaling on workers-1, so the apply deletes the node group with whatever instances it still has. Needs `workers_cgnat_retired = true`."
+  type        = bool
+  default     = false
+  nullable    = false
+
+  validation {
+    condition     = !var.workers_1_retired || var.workers_cgnat_retired
+    error_message = "workers_1_retired needs workers_cgnat_retired = true; workers-1 is the target of the workers-cgnat rollout until then."
+  }
+}
+
 variable "worker_capacity_groups" {
   description = "Optional permanent worker MNGs for capacity expansion. Keys reserve entries in the cluster-wide generic workers-N sequence after workers-1; a later rollout must use an index above every allocated capacity or rollout MNG. Every group starts at min=0 and desired=0, uses the normal worker launch template and identity, and has a Terraform-enforced ceiling below 100 nodes. An optional availability_zone narrows a named subnet pool to exactly one subnet in that zone. Splitting MNGs does not bound the scheduler's cross-group feasible set; validate placement before the total matching worker fleet exceeds 100. An optional launch_template_version pins the group to that version of the shared worker launch template; null, the default, tracks the latest version and is what empty or dormant groups should keep. A pin must not exceed the template's latest version. Pin every populated group to the version it runs so a template change reaches only unpinned groups. Changing a populated group's pin, or a template change on a populated unpinned group, starts an EKS managed node group update of the whole group; the comment at the top of worker_capacity.tf describes its effect and the alternatives."
   type = map(object({

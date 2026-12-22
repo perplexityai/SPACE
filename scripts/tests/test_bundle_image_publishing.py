@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import ModuleType
+from typing import ClassVar
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -230,11 +231,8 @@ class OidcTokenTests(unittest.TestCase):
     # reference-deployment.yml runs its apply and addons jobs in an
     # environment, so their tokens carry an environment subject the push role
     # doesn't trust, but only while each job names that environment literally.
-    PUBLISHING = {
-        ("main-ci.yml", "artifacts"),
-        ("artifact-ci.yml", "bundle_images"),
-    }
-    ENVIRONMENT_SCOPED = {
+    PUBLISHING = frozenset({("main-ci.yml", "publish-images")})
+    ENVIRONMENT_SCOPED: ClassVar[dict[tuple[str, str], str]] = {
         ("reference-deployment.yml", "apply"): "reference-deployment",
         ("reference-deployment.yml", "addons"): "reference-deployment",
     }
@@ -260,7 +258,7 @@ class OidcTokenTests(unittest.TestCase):
             for name, job in (workflow.get("jobs") or {}).items():
                 if self.grants_id_token((job or {}).get("permissions")):
                     granting.add((path.name, name))
-        self.assertIn(("main-ci.yml", "artifacts"), granting)
+        self.assertIn(("main-ci.yml", "publish-images"), granting)
         self.assertLessEqual(granting, self.PUBLISHING | set(self.ENVIRONMENT_SCOPED))
 
         for (workflow_name, job_name), environment in self.ENVIRONMENT_SCOPED.items():
@@ -269,15 +267,6 @@ class OidcTokenTests(unittest.TestCase):
             if isinstance(declared, dict):
                 declared = declared.get("name")
             self.assertEqual(declared, environment, f"{workflow_name} {job_name}")
-
-        # A called workflow's jobs inherit the caller job's grant unless the
-        # called workflow narrows it, so the granting caller must call
-        # artifact-ci, and artifact-ci must narrow it for its other jobs.
-        caller = loaded["main-ci.yml"]["jobs"]["artifacts"]
-        self.assertEqual(caller.get("uses"), "./.github/workflows/artifact-ci.yml")
-        called = loaded["artifact-ci.yml"]
-        self.assertIsNotNone(called.get("permissions"))
-        self.assertFalse(self.grants_id_token(called.get("permissions")))
 
 
 class ToolBootstrapTests(unittest.TestCase):

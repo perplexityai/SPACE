@@ -1382,8 +1382,41 @@ fn wake_payload_without_an_activity_is_wire_compatible_with_old_shape() {
 }
 
 #[test]
+fn controller_update_request_preserves_legacy_queued_guest_config_patch() {
+    let wire = serde_json::json!({
+        "sandbox_id": PublicSandboxId::new().to_string(),
+        "request": {
+            "metadata": null,
+            "resources": null,
+            "network_policy": null,
+            "auto_lifecycle": null
+        },
+        "guest_config": {
+            "access": {
+                "privilege_elevation": {
+                    "mode": "set",
+                    "value": "disabled"
+                }
+            }
+        }
+    });
+    let payload: UpdateSandboxOperationPayload = serde_json::from_value(wire).unwrap();
+    let controller = controller_update_request(payload.request, payload.legacy_guest_config);
+    assert_eq!(
+        controller
+            .guest_config
+            .and_then(|gc| gc.access)
+            .and_then(|a| a.privilege_elevation),
+        Some(pplx_space_guest_config::SettingPatch::Set {
+            value: pplx_space_guest_config::PrivilegeElevation::Disabled,
+            timeout: None,
+        })
+    );
+}
+
+#[test]
 fn controller_update_request_uses_public_contract_fields() {
-    let controller = controller_update_request(public_update_request());
+    let controller = controller_update_request(public_update_request(), None);
 
     assert_eq!(controller.vcpu, Some(4));
     assert_eq!(controller.memory_mib, Some(2048));
@@ -1624,6 +1657,7 @@ fn public_create_request() -> pplx_space_public_api::CreateSandboxRequest {
             disk_mib: None,
         }),
         network_policy: Some(pplx_space_net_common::NetworkPolicyV1::allow_all()),
+        guest_config: None,
         auto_lifecycle: None,
         idle_timeout: None,
         idle_action: None,

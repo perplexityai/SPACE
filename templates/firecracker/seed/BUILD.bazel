@@ -1,3 +1,6 @@
+# Production targets (the build-manager engine) depend on this package, so it
+# must stay free of test-macro loads; downstream consumers cannot resolve
+# SPACE's dev_dependency test rules. Tests live in ./tests.
 exports_files(
     [
         "Dockerfile",

@@ -33,6 +33,7 @@ pub(super) struct SandboxPolicyRow {
     pub(super) network_policy_json: Option<pplx_space_net_common::NetworkPolicy>,
     pub(super) network_policy_generation: i64,
     pub(super) template_network_policy_json: Option<NetworkPolicyV1>,
+    pub(super) template_network_policy_generation: Option<i64>,
 }
 
 /// The store returns the two policy documents untyped; decoding them here
@@ -59,6 +60,7 @@ impl TryFrom<pplx_space_sandbox_store::SandboxNetworkPolicyInputs> for SandboxPo
                 .map(serde_json::from_value)
                 .transpose()
                 .map_err(|error| invalid("template network policy", error))?,
+            template_network_policy_generation: row.template_network_policy_generation,
         })
     }
 }

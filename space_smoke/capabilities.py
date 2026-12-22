@@ -942,6 +942,17 @@ class CensusPublication:
     reported: int
 
 
+class SuspendHandoffControl(Protocol):
+    """Kind-only fault and observations for an idle suspend on a resident VM."""
+
+    def sandbox_pod_placement(self, sandbox_id: str) -> SandboxPodPlacement | None: ...
+    def sandbox_lifecycle(self, sandbox_id: str) -> str | None: ...
+    def sandbox_manager_lifecycle(self, node_name: str, sandbox_id: str) -> str: ...
+    def suspend_pin(self, node_name: str, sandbox_id: str) -> str: ...
+    def snapshot_states(self, sandbox_id: str) -> list[str]: ...
+    def set_suspend_handoff_fault(self, placement: SandboxPodPlacement, stage: str | None) -> None: ...
+
+
 class PendingBackupControl(Protocol):
     """Kind-only operations for the pending-backup census scenario.
 
@@ -3131,6 +3142,17 @@ class SuspendCodecControl(CrossNodeRestoreControl, Protocol):
         ...
 
     def exercise_restore_deadline(self) -> bool: ...
+    def require_legacy_restore_bench(self, source: str, destination: str) -> None: ...
+    def acquire_public_api_mutation(self) -> Callable[[], None]: ...
+    def control_plane_nodes(self) -> list[str]: ...
+    def pause_kube_scheduler(self, nodes: Sequence[str]) -> None: ...
+    def resume_kube_scheduler(self, nodes: Sequence[str]) -> None: ...
+
+    def withhold_restore_route(self, sandbox_id: str, snapshot: SnapshotRowFacts) -> tuple[str, str] | None:
+        """Before scheduling, return the legacy restore's pod UID and real attempt."""
+        ...
+
+    def published_restore_route(self, pod: SandboxPodPlacement) -> str: ...
     def ready_full_snapshots(self, sandbox_id: str) -> list[SnapshotRecord]: ...
     def block_node_traffic(self, node_name: str, path: str) -> None: ...
     def unblock_node_traffic(self, node_name: str, path: str) -> None: ...
@@ -3898,6 +3920,16 @@ class ConsoleApiResponse:
     body: Any
 
 
+@dataclass(frozen=True)
+class ConsoleServiceResponse:
+    """A Service response, omitting the body of large static assets."""
+
+    status: int
+    content_type: str
+    size: int
+    text: str
+
+
 class ConsoleControl(Protocol):
     """Operations behind the admin console scenarios (`space_smoke/console.py`).
 
@@ -3906,6 +3938,10 @@ class ConsoleControl(Protocol):
     proxies, as the seeded operator: the scenarios' oracle is what that API
     answers, not what the page shows.
     """
+
+    def console_service_get(self, path: str) -> ConsoleServiceResponse:
+        """Read a public console path from inside the Kind cluster."""
+        ...
 
     def console_url(self) -> str:
         """The console's origin on this bench."""

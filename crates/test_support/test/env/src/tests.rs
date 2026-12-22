@@ -1,6 +1,27 @@
 use super::*;
 use pplx_space_env_vars::Environment;
 
+#[cfg(unix)]
+#[test]
+fn unlisted_root_test_fails_even_as_container_root() {
+    for root in [false, true] {
+        let failure = std::panic::catch_unwind(|| {
+            check_root("mount a fixture", root, Some(OsStr::new("unprivileged")))
+        })
+        .unwrap_err();
+        assert!(panic_message(&failure).contains(".config/nextest.toml"));
+    }
+    for policy in [None, Some(OsStr::new("")), Some(OsStr::new("0"))] {
+        assert!(!check_root("mount a fixture", false, policy));
+        assert!(check_root("mount a fixture", true, policy));
+    }
+    let required = Some(OsStr::new("1"));
+    assert!(check_root("mount a fixture", true, required));
+    let failure =
+        std::panic::catch_unwind(|| check_root("mount a fixture", false, required)).unwrap_err();
+    assert!(panic_message(&failure).contains("requires root to mount a fixture"));
+}
+
 #[test]
 fn configuration_values_are_owned_and_preserve_non_unicode() {
     let mut first = TestEnv::default();

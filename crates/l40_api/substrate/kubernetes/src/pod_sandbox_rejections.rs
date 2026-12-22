@@ -32,7 +32,7 @@ use kube::{
     api::{ListParams, WatchEvent, WatchParams},
     runtime::{utils::Backoff, watcher::DefaultBackoff},
 };
-use pplx_space_node_mgr_client::MEMORY_ADMISSION_REFUSAL_PREFIX;
+use pplx_space_node_mgr_client::{MEMORY_ADMISSION_REFUSAL_PREFIX, VCPU_ADMISSION_REFUSAL_PREFIX};
 use pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER;
 use tokio::{sync::Notify, time::Instant};
 use tokio_util::{
@@ -50,9 +50,10 @@ const FAILED_CREATE_POD_SANDBOX_REASON: &str = "FailedCreatePodSandBox";
 /// `failure_status` decides which node-manager codes reach the shim intact.
 const INVALID_ARGUMENT_MARKER: &str = "[space-err=InvalidArgument]";
 const RESOURCE_EXHAUSTED_MARKER: &str = "[space-err=ResourceExhausted]";
-/// The marker for sandbox-manager's `FailedPrecondition`, which a node whose
-/// activations a drain sealed refuses one with, beside
-/// [`ACTIVATIONS_SEALED_MARKER`].
+/// The marker for sandbox-manager's `FailedPrecondition`: beside
+/// [`ACTIVATIONS_SEALED_MARKER`] when a drain sealed the node, or before
+/// [`pplx_space_sbx_mgr_client::memory_policy_refusal_status`]'s message when
+/// a declared size exceeds the node's guest memory policy.
 const FAILED_PRECONDITION_MARKER: &str = "[space-err=FailedPrecondition]";
 
 /// How long a refusal is kept for a wait that hasn't registered yet. A create
@@ -85,6 +86,9 @@ const WATCH_RECOVERY_WINDOW: Duration = Duration::from_secs(120);
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ParsedRefusal {
     InvalidRequest(Box<str>),
+    /// A declared size the node's guest memory policy cannot hold. Terminal
+    /// for the create, like [`Self::InvalidRequest`].
+    MemoryPolicy(Box<str>),
     MemoryAdmission(Box<str>),
     /// The node's drain sealed its activations, so it refused this pod's:
     /// what the node said. Retryable once the sandbox can land elsewhere,
@@ -105,17 +109,27 @@ fn parse_refusal(event_message: &str) -> Option<ParsedRefusal> {
     }
     if let Some((_, reason)) = event_message.split_once(FAILED_PRECONDITION_MARKER) {
         let reason = reason.trim_start_matches(':').trim();
-        return reason
-            .contains(ACTIVATIONS_SEALED_MARKER)
-            .then(|| ParsedRefusal::NodeSealed(reason.into()));
+        if reason.contains(ACTIVATIONS_SEALED_MARKER) {
+            return Some(ParsedRefusal::NodeSealed(reason.into()));
+        }
+        return pplx_space_sbx_mgr_client::is_memory_policy_refusal_message(reason)
+            .then(|| ParsedRefusal::MemoryPolicy(reason.into()));
     }
     let (_, reason) = event_message.split_once(RESOURCE_EXHAUSTED_MARKER)?;
     // ResourceExhausted also covers transient queue/slot pressure. The
-    // allocation path's explicit prefix distinguishes memory admission.
-    let (_, reason) = reason.split_once(MEMORY_ADMISSION_REFUSAL_PREFIX)?;
-    Some(ParsedRefusal::MemoryAdmission(
-        format!("{MEMORY_ADMISSION_REFUSAL_PREFIX} {}", reason.trim()).into_boxed_str(),
-    ))
+    // allocation path's explicit prefixes distinguish node admission; the
+    // optional configured-vCPU bound is node capacity like memory admission.
+    [
+        MEMORY_ADMISSION_REFUSAL_PREFIX,
+        VCPU_ADMISSION_REFUSAL_PREFIX,
+    ]
+    .into_iter()
+    .find_map(|prefix| {
+        let (_, reason) = reason.split_once(prefix)?;
+        Some(ParsedRefusal::MemoryAdmission(
+            format!("{prefix} {}", reason.trim()).into_boxed_str(),
+        ))
+    })
 }
 
 /// The refusals the process's Events watch has seen, and the waits for them.
@@ -165,6 +179,7 @@ struct Verdict {
 #[derive(Default)]
 struct VerdictSlots {
     invalid_request: Option<Verdict>,
+    memory_policy: Option<Verdict>,
     memory_admission: Option<Verdict>,
     node_sealed: Option<Verdict>,
 }
@@ -173,6 +188,7 @@ impl VerdictSlots {
     fn record(&mut self, parsed: &ParsedRefusal, expires_at: Option<Instant>) -> bool {
         let (slot, message) = match parsed {
             ParsedRefusal::InvalidRequest(msg) => (&mut self.invalid_request, msg),
+            ParsedRefusal::MemoryPolicy(msg) => (&mut self.memory_policy, msg),
             ParsedRefusal::MemoryAdmission(msg) => (&mut self.memory_admission, msg),
             ParsedRefusal::NodeSealed(msg) => (&mut self.node_sealed, msg),
         };
@@ -203,6 +219,13 @@ impl VerdictSlots {
             self.invalid_request = None;
         }
         if self
+            .memory_policy
+            .as_ref()
+            .is_none_or(|verdict| verdict.expires_at.is_none_or(|exp| exp <= now))
+        {
+            self.memory_policy = None;
+        }
+        if self
             .memory_admission
             .as_ref()
             .is_none_or(|verdict| verdict.expires_at.is_none_or(|exp| exp <= now))
@@ -222,6 +245,7 @@ impl VerdictSlots {
     fn latest_expiry(&self) -> Option<Instant> {
         [
             &self.invalid_request,
+            &self.memory_policy,
             &self.memory_admission,
             &self.node_sealed,
         ]
@@ -233,6 +257,11 @@ impl VerdictSlots {
     fn error(&self, fail_fast_on_memory_refusal: bool) -> Option<SubstrateError> {
         if let Some(verdict) = &self.invalid_request {
             return Some(SubstrateError::InvalidRequest {
+                message: (*verdict.message).to_owned(),
+            });
+        }
+        if let Some(verdict) = &self.memory_policy {
+            return Some(SubstrateError::FailedPrecondition {
                 message: (*verdict.message).to_owned(),
             });
         }
@@ -254,6 +283,13 @@ impl VerdictSlots {
             && verdict.expires_at.is_some_and(|exp| exp > now)
         {
             return Some(SubstrateError::InvalidRequest {
+                message: (*verdict.message).to_owned(),
+            });
+        }
+        if let Some(verdict) = &self.memory_policy
+            && verdict.expires_at.is_some_and(|exp| exp > now)
+        {
+            return Some(SubstrateError::FailedPrecondition {
                 message: (*verdict.message).to_owned(),
             });
         }

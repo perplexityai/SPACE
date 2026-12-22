@@ -1,0 +1,52 @@
+# Checks for the node AMI recipes, with Packer and its amazon plugin pinned in
+# //bazel/iac.
+
+load("//bazel/iac:iac_test.bzl", "iac_test")
+
+iac_test(
+    name = "packer_fmt_test",
+    size = "small",
+    srcs = glob(
+        [
+            "aws/*.pkr.hcl",
+            "aws/*.pkrvars.hcl",
+        ],
+        # No variable files are checked in yet.
+        allow_empty = True,
+    ),
+    args = ["infra/space/packer/aws"],
+    mode = "packer-fmt",
+    tool = "//bazel/iac:packer",
+)
+
+# Functional test: it installs the pinned plugin, so packer init downloads
+# nothing, but it is tagged like the Terraform functional tests and runs in
+# reference-deployment.yml (--test_tag_filters=functional_test), never in the
+# default `test:ci` set. Validation needs no AWS credentials.
+iac_test(
+    name = "packer_validate_test",
+    size = "large",
+    srcs = glob([
+        "aws/*.pkr.hcl",
+        "scripts/**/*.sh",
+    ]) + [
+        # The recipes upload this file by relative path.
+        "//infra/space/identity:node-identities.sh",
+    ],
+    args = [
+        "$(rlocationpath //bazel/iac:packer_plugin_amazon)",
+        "infra/space/packer/aws",
+        "space-worker.pkr.hcl",
+        "space-builder.pkr.hcl",
+    ],
+    data = ["//bazel/iac:packer_plugin_amazon"],
+    mode = "packer-validate",
+    tags = [
+        "external",
+        "functional_test",
+        "no-cache",
+        "no-remote-exec",
+        "requires-network",
+    ],
+    tool = "//bazel/iac:packer",
+)

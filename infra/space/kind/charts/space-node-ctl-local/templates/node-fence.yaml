@@ -231,7 +231,7 @@ spec:
       message: space-node-ctl may not write a Node's ownerReferences
       reason: Forbidden
     # Every changed key in either resource map has to be allowlisted, which in
-    # practice means node-ctl's own extended resource and nothing else — a
+    # practice means node-ctl's own extended resources and nothing else — a
     # kubelet-owned `cpu`/`memory`/`pods` entry is refused too, in both
     # directions, because node-ctl has no business touching one. On the `nodes`
     # path the update strategy resets `.status`, so this passes trivially there;
@@ -256,7 +256,7 @@ spec:
         status.capacity
       reason: Forbidden
     # Everything else in status is frozen, `allocatable` included, which is
-    # free: node-ctl writes exactly one status key and the kubelet writes the
+    # free: node-ctl writes only its own capacity keys and the kubelet writes the
     # rest under an identity this policy does not match. Enumerating instead —
     # conditions, then addresses,
     # then the next one — is what the previous two rounds did, and each round

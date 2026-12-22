@@ -20,39 +20,14 @@ env:
   BB_RO_KEY: ${{ vars.BB_RO_KEY }}
 
 jobs:
-  diff-gate:
-    name: Bazel diff gate
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    outputs:
-      should_run: ${{ steps.gate.outputs.should_run }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - id: gate
-        uses: ./.github/actions/bazel-diff-gate
-        with:
-          mode: gate
-          groups: |
-            should_run=//bazel/guest_kernel:guest_kernel_smoke_test,//scripts/tests:test_firecracker_kernel_build,//ci/scripts:test_guest_kernel_ci
-
   guest-kernel:
     name: Guest Kernel Smoke (Bazel)
-    needs: [diff-gate]
-    if: >-
-      always() && !cancelled() &&
-      (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.should_run != 'false')
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 45
     permissions:
       contents: read
-      packages: read
-    # Main CI's guest_kernel job publishes the GHCR pass marker and BuildKit
-    # cache; this read-only Bazel lane verifies input-hash parity, unit tests,
-    # and the QEMU smoke check across PRs, the merge queue, and main.
+    # Builds the Firecracker guest kernel (x86_64 and aarch64) and runs
+    # hermetic QEMU TCG boot smoke tests on RBE alongside the shell unit tests.
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
       BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
@@ -64,21 +39,13 @@ jobs:
       - uses: ./.github/actions/setup-buildbuddy
         with:
           repo-cache: "false"
+          # The shared Kind warmup does not fetch the kernel or Jammy sysroots.
+          # MODULE.bazel pins the kernel; setup also keys on MODULE.bazel.lock
+          # for the toolchain and QEMU archives. Only main pushes can save.
+          download-cache-prefix: bazel-guest-kernel-download-v1-${{ hashFiles('MODULE.bazel') }}
+          save-download-cache: "true"
 
-      - name: Log in to GHCR
-        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-        run: |
-          if ! printf '%s' "$GHCR_TOKEN" |
-            timeout --kill-after=10 60 docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin; then
-            echo "::warning::Could not log in to GHCR; its reads fall back to their sources"
-          fi
-
-      - name: Run guest-kernel unit and shadow smoke tests
-        env:
-          SPACE_REPO_ROOT: ${{ github.workspace }}
-          SPACE_CI_IMAGE_MIRROR: ghcr
+      - name: Run native guest-kernel build and QEMU smoke tests
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles
@@ -88,13 +55,18 @@ jobs:
             --experimental_profile_additional_tasks=remote_download
             --experimental_profile_additional_tasks=remote_cache_check
           )
+          # Rust lint is owned by bazel-rust-static-ci.yml. Clear the default
+          # filters in .bazelrc, which leave out guest-kernel targets.
           bazel test "${PROFILE_FLAGS[@]}" \
             --profile=bazel-profiles/guest-kernel.profile.gz \
-            --test_output=streamed \
-            --test_timeout=60,300,900,9000 \
+            --build_tag_filters= --test_tag_filters= \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            --test_output=errors \
             //scripts/tests:test_firecracker_kernel_build \
             //ci/scripts:test_guest_kernel_ci \
-            //bazel/guest_kernel:guest_kernel_smoke_test
+            //bazel/guest_kernel:guest_kernel_smoke_x86_64_test \
+            //bazel/guest_kernel:guest_kernel_smoke_aarch64_test
+          tail -n 1 bazel-testlogs/bazel/guest_kernel/guest_kernel_smoke_*_test/test.log
 
       - name: Upload Bazel profiles
         if: always()

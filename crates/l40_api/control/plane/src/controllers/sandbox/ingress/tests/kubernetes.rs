@@ -207,3 +207,135 @@ async fn stored_ingress_access_joins_a_restore_whose_lease_lapsed()
     );
     Ok(())
 }
+
+/// A session route's started recovery runs the real wake path. A `started`
+/// row with no node whose placement has stood still is woken, as the
+/// session's activity, through the Kubernetes substrate, which tries to
+/// recreate its pod (the [`unavailable_apiserver`] refuses it, so the
+/// recovery fails). One that was just unplaced, or that has an activation
+/// queued, is left alone, and so is every row with the switch off: their
+/// requests take the implicit-wake path, which creates no pod.
+#[tokio::test(flavor = "current_thread")]
+async fn session_route_started_recovery_drives_the_kubernetes_wake_path()
+-> pplx_space_test_env::TestResult {
+    use crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store_and_client;
+    use crate::test_support::kubernetes::{pod_creates, unavailable_apiserver};
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let node = insert_kubernetes_worker_node(&db.pool).await?;
+    #[derive(Debug, Clone, Copy)]
+    enum Row {
+        Settled,
+        JustUnplaced,
+        ActivationQueued,
+    }
+    for (enabled, explicit_recovery, shape, recreates_pod) in [
+        (true, true, Row::Settled, true),
+        (true, false, Row::Settled, false),
+        (true, true, Row::JustUnplaced, false),
+        (true, true, Row::ActivationQueued, false),
+        (false, true, Row::Settled, false),
+    ] {
+        let case = format!("enabled={enabled} explicit_recovery={explicit_recovery} {shape:?}");
+        let id = SandboxId::new();
+        seed_pooled(
+            &db.pool,
+            id,
+            "k8s",
+            node,
+            &AutoLifecyclePolicy::disabled(),
+            true,
+        )
+        .await?;
+        if !pplx_space_sandbox_store::pod_tracking::unplace_after_pod_teardown(
+            &mut *db.pool.acquire().await?,
+            id,
+        )
+        .await?
+        {
+            return Err("the started row unplaces".into());
+        }
+        if !matches!(shape, Row::JustUnplaced) {
+            pplx_space_sandbox_test_fixtures::aged::placement_changed_ago(
+                &db.pool,
+                id,
+                Duration::from_secs(3600),
+            )
+            .await?;
+        }
+        if matches!(shape, Row::ActivationQueued) {
+            let target_id = pplx_space_public_api::PublicSandboxId::from(id).to_string();
+            pplx_space_public_operation_store::operations::insert(
+                &db.pool,
+                pplx_space_public_operation_store::operations::NewOperation {
+                    operation_id: pplx_space_public_api::OperationId::new(),
+                    org_id: pplx_space_accounts::OrgId::from_uuid(
+                        pplx_space_db_test_fixtures::SEED_ORG_ID,
+                    ),
+                    actor_user_id: None,
+                    api_product: "native",
+                    kind: "wake_sandbox".parse()?,
+                    target_type: Some(&pplx_space_public_api::OperationTargetType::Sandbox),
+                    target_id: Some(&target_id),
+                    payload_json: serde_json::json!({}),
+                    gc_after_days: 7,
+                    traceparent: None,
+                },
+            )
+            .await?;
+        }
+        let (client, log) = unavailable_apiserver();
+        let queue = wakes(Some(true));
+        let tasks = TaskTracker::new();
+        let activator = Activator {
+            backend: Arc::new(StoredAccess {
+                db: Db::from(db.pool.clone()),
+                controller: SandboxController::new(kubernetes(substrate_with_store_and_client(
+                    db.pool.clone(),
+                    client,
+                ))),
+                wakes: queue.clone(),
+            }),
+            owners: ActivationOwners {
+                tasks: tasks.clone(),
+                slots: Arc::new(Semaphore::new(1)),
+                shutdown: CancellationToken::new(),
+            },
+            started_recovery: enabled.then(|| {
+                started_recovery::StartedRecoveries::new(tasks.clone(), CancellationToken::new())
+            }),
+        };
+
+        let keep_waiting = if explicit_recovery {
+            activator
+                .request_started_recovery(id, ImplicitWakeActivity::Command, Duration::from_secs(5))
+                .await?
+        } else {
+            activator
+                .queue_implicit_wake(id, ImplicitWakeActivity::Command, Duration::from_secs(5))
+                .await?
+        };
+        tasks.close();
+        tokio::time::timeout(Duration::from_secs(60), tasks.wait()).await?;
+
+        assert!(keep_waiting, "{case}: the route keeps waiting");
+        assert_eq!(
+            pod_creates(&log),
+            usize::from(recreates_pod),
+            "{case}: the wake path recreates the pod only for a recovery"
+        );
+        let asked_wake = queue.asked.lock().unwrap().clone();
+        if recreates_pod {
+            assert!(asked_wake.is_empty(), "{case}: {asked_wake:?}");
+        } else {
+            assert_eq!(
+                asked_wake,
+                vec![(id, ExecutionActivityKind::Command)],
+                "{case}: the request is the implicit wake it was"
+            );
+        }
+        let row = fetch_sandbox(&db.pool, id).await?.unwrap();
+        assert_eq!(row.lifecycle, "started", "{case}");
+        assert_eq!(row.active_node_id, None, "{case}");
+    }
+    Ok(())
+}

@@ -90,9 +90,21 @@ pub fn allowed_guest_operations(
             Resume,
             LoopbackForward,
             InteractiveProcessControl,
+            GuestConfig,
         ],
         QualifiedGuestAgent::WindowsV1 => {
             &[Process, Files, Flush, Resume, InteractiveProcessControl]
         }
+    }
+}
+
+pub fn allowed_guest_settings(
+    agent: pplx_space_execution_spec::guest_image::QualifiedGuestAgent,
+) -> &'static [pplx_space_spaced_guest_protocol::proto::platform::GuestSetting] {
+    use pplx_space_execution_spec::guest_image::QualifiedGuestAgent;
+    use pplx_space_spaced_guest_protocol::proto::platform::GuestSetting::*;
+    match agent {
+        QualifiedGuestAgent::LinuxV1 => &[PrivilegeElevation],
+        QualifiedGuestAgent::Absent | QualifiedGuestAgent::WindowsV1 => &[],
     }
 }

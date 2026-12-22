@@ -11,6 +11,7 @@ space_rust_library(
         "//crates/l20_domain/cluster/id:lib": "pplx_space_cluster_id",
         "//crates/l40_api/grpc/server:lib": "pplx_space_grpc_server",
     },
+    context_crate_features = {"//bazel/core:guest_context": ["default"]},
     crate_features = [
         "datadog",
         "default",

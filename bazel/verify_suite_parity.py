@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Verify Bazel Rust suite definitions stay in sync with `.config/nextest.toml`."""
 
 from __future__ import annotations
@@ -46,6 +45,20 @@ def _label_packages(labels: list[str]) -> set[str]:
     return {label.split(":", 1)[0].lstrip("/") for label in labels}
 
 
+def check_privileged_owners(expression, cargo_to_dir, harness_free, targets):
+    # Package/test clauses are checked by each compiled unit inventory. The
+    # whole-binary probes have no libtest harness: --list would run main().
+    for package in set(re.findall(r"package\(([^)]+)\)", expression)):
+        owner = f"//{cargo_to_dir[package]}"
+        if not {owner + ":unit_test", owner + ":privileged_unit_test"} & targets:
+            raise AssertionError(f"no privileged unit inventory for {package}")
+    for binary in re.findall(r"binary_id\(([^)]+)\)", expression):
+        package, _, name = binary.partition("::")
+        label = f"//{cargo_to_dir[package]}:integration_{name}"
+        if binary not in harness_free or label not in targets:
+            raise AssertionError(f"binary_id({binary}) needs a privileged harness-free target {label}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--nextest-toml", required=True)
@@ -59,19 +72,17 @@ def main() -> int:
 
     # Map Cargo package name -> workspace relative directory from Cargo.toml files.
     cargo_to_dir: dict[str, str] = {}
-    if args.cargo_toml:
-        for rloc in args.cargo_toml:
-            toml_path = _resolve_runfile(rloc)
-            data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
-            pkg_name = data.get("package", {}).get("name")
-            if pkg_name:
-                cargo_to_dir[pkg_name] = _repo_rel_dir(rloc)
-    else:
-        for toml_path in Path("crates").rglob("Cargo.toml"):
-            data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
-            pkg_name = data.get("package", {}).get("name")
-            if pkg_name:
-                cargo_to_dir[pkg_name] = toml_path.parent.as_posix()
+    harness_free = set()
+    manifests = args.cargo_toml or (p.as_posix() for p in Path("crates").rglob("Cargo.toml"))
+    for rloc in manifests:
+        data = tomllib.loads(_resolve_runfile(rloc).read_text(encoding="utf-8"))
+        pkg_name = data.get("package", {}).get("name")
+        if pkg_name:
+            cargo_to_dir[pkg_name] = _repo_rel_dir(rloc)
+            harness_free.update(
+                f"{pkg_name}::{test['name']}"
+                for test in data.get("test", []) if test.get("harness") is False
+            )
 
     # 1. Verify privileged group packages match PRIVILEGED_RBE_RUST_TESTS +
     #    PRIVILEGED_BTRFS_RUST_TESTS, and verify the two lists are disjoint.
@@ -104,6 +115,8 @@ def main() -> int:
             f"  missing: {sorted(expected_priv_dirs - actual_priv_dirs)}\n"
             f"  extra:   {sorted(actual_priv_dirs - expected_priv_dirs)}"
         )
+
+    check_privileged_owners(priv_filter, cargo_to_dir, harness_free, set(priv_rbe_targets + priv_btrfs_targets))
 
     # 2. Verify Redis setup packages match REDIS_BACKED_RUST_TESTS.
     redis_scripts = [

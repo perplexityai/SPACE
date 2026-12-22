@@ -231,7 +231,11 @@ fn one_shot_create_request() -> TestResult<crate::models::CreateSandboxRequest> 
         wait_until_ready: true,
         command_ready_wait: None,
         network_policy: None,
+        guest_config: None,
         node_pool: None,
+        gpu_count: None,
+        gpu_queue_name: None,
+        gpu_priority_class: None,
     })
 }
 
@@ -455,6 +459,120 @@ async fn insert_started_sandbox(
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn connect_resume_reports_applied_receipt() -> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let worker = DirectWorker::start(&db.pool).await?;
+    let id = SandboxId::new();
+    insert_started_sandbox(&db.pool, id, worker.node_id, Some(8)).await?;
+    let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, id)
+        .await?
+        .unwrap();
+    let mut record = SandboxRecord::new_creating(
+        id.to_string(),
+        "seed".into(),
+        "fc".into(),
+        "root".into(),
+        None,
+        false,
+    );
+    record.status = "paused".into();
+    record.execution_generation = sandbox.active_execution_generation;
+    worker.state.insert_new(record).await?;
+    let controller = SandboxController::new(Substrate::from_direct(DirectSubstrate::new(
+        db.pool.clone(),
+    )));
+    let (_guard, events) = capture_applied_receipt(&worker.state, "resume_completed");
+    controller
+        .connect_wake(
+            &Db::from(db.pool.clone()),
+            &sandbox,
+            SandboxApiMetricIdentity::native("connect"),
+            Some(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused),
+            ActivationClient::Native,
+            std::time::Instant::now(),
+        )
+        .await?;
+    assert_applied_receipt(events);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn direct_restore_reports_applied_receipt_not_snapshot_topology() -> TestResult {
+    use pplx_space_sandbox_store::ingest::{SuspendedFinalizationCandidate, finalize_suspended};
+    use pplx_space_snapshot_model::{SnapshotId, SnapshotKind, SnapshotState};
+
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let source = DirectWorker::start(pool).await?;
+    let worker = DirectWorker::start(pool).await?;
+    let id = SandboxId::new();
+    insert_started_sandbox(pool, id, source.node_id, Some(8)).await?;
+    finalize_suspended(
+        &mut *pool.acquire().await?,
+        &[SuspendedFinalizationCandidate {
+            sandbox_id: id,
+            clear_marker: false,
+            published_artifact: None,
+            published_execution_identity: None,
+        }],
+    )
+    .await?;
+    let snapshot_id = SnapshotId::new();
+    let snapshot = pplx_space_snapshot_store::NewSnapshot::new(
+        snapshot_id,
+        id,
+        SnapshotKind::Full,
+        SnapshotState::Creating,
+        OrgId::from_uuid(SEED_ORG_ID),
+        pplx_space_artifact_model::ExactStorageUri::parse(
+            "s3://bucket/snapshots/restore?region=us-east-1",
+        )?,
+    )
+    .with_source_node_id(Some(source.node_id))
+    .with_resources(Some(8), Some(4096))
+    .with_execution_metadata(serde_json::from_value(serde_json::json!({
+        "runtime": {"kind":"fc", "version":"1.15.1"},
+        "guest": {"os":"linux","architecture":"aarch64"},
+        "state_format": {"format":"firecracker-snapshot","version":STATE_FORMAT_VERSION},
+        "components": [],
+    }))?);
+    crate::test_support::insert_snapshot(pool, &snapshot).await?;
+    pplx_space_snapshot_store::upload::finalize_attempt(
+        pool,
+        snapshot_id,
+        SnapshotState::Ready,
+        None,
+        None,
+    )
+    .await?;
+    let controller =
+        SandboxController::new(Substrate::from_direct(DirectSubstrate::new(pool.clone())));
+    let sandbox = crate::controllers::sandbox::fetch_sandbox(pool, id)
+        .await?
+        .unwrap();
+    let (_guard, events) = capture_applied_receipt(&worker.state, "restore_completed");
+    controller
+        .action(
+            &Db::from(pool.clone()),
+            id,
+            Some(&sandbox),
+            SandboxApiMetricIdentity::native("restore"),
+            crate::controllers::sandbox::lifecycle::SandboxAction::Restore,
+            None,
+            ActivationClient::Native,
+        )
+        .await?;
+    assert_applied_receipt(events);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn live_cpu_update_preserves_allocation_across_cold_restart() -> TestResult {
     if !crate::test_support::enter_sim_worker_process() {
         return Ok(());
@@ -495,6 +613,7 @@ async fn live_cpu_update_preserves_allocation_across_cold_restart() -> TestResul
                     pids_max: None,
                     auto_lifecycle: None,
                     network_policy: None,
+                    guest_config: None,
                 },
                 None,
             )

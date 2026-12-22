@@ -7,8 +7,9 @@ use std::fmt::Write as _;
 use std::str::FromStr;
 
 use k8s_openapi::api::core::v1::{
-    Affinity, Container, EnvVar, NodeAffinity, NodeSelector, NodeSelectorRequirement,
-    NodeSelectorTerm, Pod, PodSpec, PreferredSchedulingTerm, ResourceRequirements, Toleration,
+    Affinity, Container, EmptyDirVolumeSource, EnvVar, NodeAffinity, NodeSelector,
+    NodeSelectorRequirement, NodeSelectorTerm, Pod, PodSpec, PreferredSchedulingTerm,
+    ResourceRequirements, Toleration, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -66,6 +67,9 @@ pub const SANDBOX_CONTENT_HASH_ANNOTATION: &str = "space.pplx.net/content-hash";
 pub const SANDBOX_CHECKPOINT_ANNOTATION: &str = "space.pplx.net/checkpoint";
 pub const SANDBOX_VCPU_ANNOTATION: &str = "space.pplx.net/vcpu";
 pub const SANDBOX_MEMORY_MIB_ANNOTATION: &str = "space.pplx.net/memory-mib";
+/// `"true"` when [`SANDBOX_MEMORY_MIB_ANNOTATION`] is the caller's own request
+/// rather than a template, pool or default shape. Absent means not declared.
+pub const SANDBOX_MEMORY_DECLARED_ANNOTATION: &str = "space.pplx.net/memory-declared";
 pub const SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION: &str =
     "space.pplx.net/suspend-restore-storage-uri";
 pub const SANDBOX_SUSPEND_RESTORE_SOURCE_NODE_ANNOTATION: &str =
@@ -155,6 +159,16 @@ pub const SANDBOX_NETWORK_SLOTS_RESOURCE: &str = "space.pplx.net/network-slots";
 /// [`RuntimeKind::Gvisor`].
 pub const DEFAULT_GVISOR_SANDBOX_RUNTIME_CLASS: &str = "gvisor";
 
+/// Volume name for the shared `emptyDir` carrying `spaced-svc` from the
+/// bootstrap initContainer into the gVisor sandbox container.
+pub const GVISOR_SPACED_BIN_VOLUME_NAME: &str = "space-bin";
+
+/// Mount path for [`GVISOR_SPACED_BIN_VOLUME_NAME`] inside gVisor pods.
+pub const GVISOR_SPACED_BIN_MOUNT_PATH: &str = "/opt/space/bin";
+
+/// Init container name copying `spaced-svc` into [`GVISOR_SPACED_BIN_MOUNT_PATH`].
+pub const GVISOR_SPACED_INIT_CONTAINER_NAME: &str = "install-spaced";
+
 /// Extended resource name for NVIDIA GPUs requested/limited on GPU sandbox pods.
 pub const NVIDIA_GPU_RESOURCE: &str = "nvidia.com/gpu";
 
@@ -170,6 +184,19 @@ pub const KUEUE_QUEUE_NAME_LABEL: &str = "kueue.x-k8s.io/queue-name";
 
 /// Kueue workload priority class pod label (`kueue.x-k8s.io/priority-class`).
 pub const KUEUE_PRIORITY_CLASS_LABEL: &str = "kueue.x-k8s.io/priority-class";
+
+/// Extended resource for the configured vCPUs of a node's sandboxes. With
+/// [`SANDBOX_POD_RESOURCE_REQUESTS_ENV`] on, a sandbox pod requests its vCPUs
+/// of it; with `SPACE_NODECTL_ADVERTISE_SANDBOX_RESOURCE_CAPACITY` on, the
+/// node-local controller advertises the node's total, vCPU admission's bound.
+pub const SANDBOX_VCPU_RESOURCE: &str = "space.pplx.net/sandbox-vcpu";
+
+/// Extended resource for the cgroup memory of a node's sandboxes, in MiB:
+/// guest RAM plus the per-VM headroom (see
+/// [`pplx_space_sandbox_model::sandbox_cgroup_memory_mib_for_guest`]), the unit
+/// node-manager reserves and memory admission's bound counts. Requested and
+/// advertised under the same switches as [`SANDBOX_VCPU_RESOURCE`].
+pub const SANDBOX_MEMORY_MIB_RESOURCE: &str = "space.pplx.net/sandbox-memory-mib";
 
 /// Node label carrying the node's [`HostCpu`](pplx_space_execution_spec::HostCpu) identity,
 /// published by the node-local controller from `/proc/cpuinfo`.
@@ -285,6 +312,24 @@ pub const DEFAULT_SANDBOX_RESTORE_SOURCE_NODE_HARD_PIN: bool = false;
 /// node-affinity term for nodes not labelled [`NODE_SERVICES_NOT_READY_VALUE`]).
 /// Off by default; `SPACE_SANDBOX_NODE_SERVICES_READY_AFFINITY` enables it.
 pub const DEFAULT_SANDBOX_NODE_SERVICES_READY_AFFINITY: bool = false;
+/// Sandbox pods request (and limit) their vCPUs and memory as
+/// [`SANDBOX_VCPU_RESOURCE`] and [`SANDBOX_MEMORY_MIB_RESOURCE`]. Off by
+/// default; turn it on only once every worker Node advertises both, since
+/// kube-scheduler can't place a pod requesting a resource no Node offers.
+pub const SANDBOX_POD_RESOURCE_REQUESTS_ENV: &str = "SPACE_SANDBOX_POD_RESOURCE_REQUESTS";
+pub const DEFAULT_SANDBOX_POD_RESOURCE_REQUESTS: bool = false;
+/// The shape requested for a sandbox that names none, node-manager's own
+/// launch default (`DEFAULT_VCPU_COUNT` and the default guest memory). The
+/// pod requests this guest memory's cgroup memory.
+pub const DEFAULT_SANDBOX_POD_REQUEST_VCPU: u32 = 2;
+pub const DEFAULT_SANDBOX_POD_REQUEST_MEMORY_MIB: u32 = 8 * 1024;
+/// Headroom scaling the pod's memory request assumes: one more MiB of
+/// headroom per this many MiB of guest RAM. Set it to the worker nodes'
+/// `SPACE_NODEMGR_SANDBOX_CGROUP_MEMORY_HEADROOM_GUEST_MIB_PER_MIB`, so a pod
+/// requests the cgroup memory its node reserves; unset requests the fixed
+/// headroom only.
+pub const SANDBOX_POD_MEMORY_HEADROOM_GUEST_MIB_PER_MIB_ENV: &str =
+    "SPACE_SANDBOX_POD_MEMORY_HEADROOM_GUEST_MIB_PER_MIB";
 
 /// Coarse SSD-headroom tier advertised on worker nodes via
 /// [`SSD_HEADROOM_TIER_LABEL`], keyed off disk **usage**:
@@ -374,6 +419,10 @@ pub struct SandboxPodConfig<'a> {
     /// capacity never schedules onto a worker with broken node daemons. See
     /// [`DEFAULT_SANDBOX_NODE_SERVICES_READY_AFFINITY`].
     pub node_services_ready_affinity: bool,
+    /// See [`SANDBOX_POD_RESOURCE_REQUESTS_ENV`].
+    pub sandbox_resource_requests: bool,
+    /// See [`SANDBOX_POD_MEMORY_HEADROOM_GUEST_MIB_PER_MIB_ENV`].
+    pub sandbox_memory_headroom_guest_mib_per_mib: Option<std::num::NonZeroU64>,
 }
 
 #[derive(Debug, Clone)]
@@ -397,15 +446,36 @@ pub struct SandboxPodConfigValues {
     pub ssd_headroom_tier_affinity: bool,
     pub restore_source_node_hard_pin: bool,
     pub node_services_ready_affinity: bool,
+    pub sandbox_resource_requests: bool,
+    pub sandbox_memory_headroom_guest_mib_per_mib: Option<std::num::NonZeroU64>,
 }
 
-/// Failure parsing [`SANDBOX_NODE_SELECTOR_LABELS_ENV`] into a label map.
+/// Failure parsing [`SANDBOX_NODE_SELECTOR_LABELS_ENV`] into a label map, or
+/// another sandbox pod setting from the environment.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum NodeSelectorLabelsParseError {
     #[error("node selector label entry {entry:?} must be in key=value form")]
     MissingEquals { entry: String },
     #[error("node selector label entry {entry:?} has an empty key")]
     EmptyKey { entry: String },
+    #[error("{name} must be a positive integer, got {value:?}")]
+    InvalidPositiveInteger { name: &'static str, value: String },
+}
+
+/// Parses an optional positive integer setting; unset or empty is `None`.
+fn parse_optional_positive_u64(
+    name: &'static str,
+    raw: Option<&str>,
+) -> Result<Option<std::num::NonZeroU64>, NodeSelectorLabelsParseError> {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(None);
+    };
+    raw.parse::<std::num::NonZeroU64>().map(Some).map_err(|_| {
+        NodeSelectorLabelsParseError::InvalidPositiveInteger {
+            name,
+            value: raw.to_string(),
+        }
+    })
 }
 
 /// Parse a comma-separated list of `key=value` node-selector labels.
@@ -476,6 +546,16 @@ impl SandboxPodConfigValues {
                 SANDBOX_NODE_SERVICES_READY_AFFINITY_ENV,
                 DEFAULT_SANDBOX_NODE_SERVICES_READY_AFFINITY,
             ),
+            sandbox_resource_requests: pplx_space_env_vars::env_flag_var(
+                SANDBOX_POD_RESOURCE_REQUESTS_ENV,
+                DEFAULT_SANDBOX_POD_RESOURCE_REQUESTS,
+            ),
+            sandbox_memory_headroom_guest_mib_per_mib: parse_optional_positive_u64(
+                SANDBOX_POD_MEMORY_HEADROOM_GUEST_MIB_PER_MIB_ENV,
+                std::env::var(SANDBOX_POD_MEMORY_HEADROOM_GUEST_MIB_PER_MIB_ENV)
+                    .ok()
+                    .as_deref(),
+            )?,
         })
     }
 
@@ -493,6 +573,9 @@ impl SandboxPodConfigValues {
             ssd_headroom_tier_affinity: self.ssd_headroom_tier_affinity,
             restore_source_node_hard_pin: self.restore_source_node_hard_pin,
             node_services_ready_affinity: self.node_services_ready_affinity,
+            sandbox_resource_requests: self.sandbox_resource_requests,
+            sandbox_memory_headroom_guest_mib_per_mib: self
+                .sandbox_memory_headroom_guest_mib_per_mib,
         }
     }
 }
@@ -512,6 +595,8 @@ impl Default for SandboxPodConfigValues {
             ssd_headroom_tier_affinity: DEFAULT_SANDBOX_SSD_HEADROOM_TIER_AFFINITY,
             restore_source_node_hard_pin: DEFAULT_SANDBOX_RESTORE_SOURCE_NODE_HARD_PIN,
             node_services_ready_affinity: DEFAULT_SANDBOX_NODE_SERVICES_READY_AFFINITY,
+            sandbox_resource_requests: DEFAULT_SANDBOX_POD_RESOURCE_REQUESTS,
+            sandbox_memory_headroom_guest_mib_per_mib: None,
         }
     }
 }
@@ -545,6 +630,23 @@ pub struct SandboxPodCommon<'a> {
     pub environment: Option<PodEnvironment>,
 }
 
+/// Bootstrap settings for injecting `spaced-svc` into a [`RuntimeKind::Gvisor`]
+/// pod without requiring template images to bundle the SPACE daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxGvisorBootstrapConfig {
+    /// OCI image containing `/usr/local/bin/spaced-svc` to copy into the
+    /// shared `emptyDir` volume during pod initialization.
+    pub spaced_init_image: String,
+}
+
+impl SandboxGvisorBootstrapConfig {
+    pub fn new(spaced_init_image: impl Into<String>) -> Self {
+        Self {
+            spaced_init_image: spaced_init_image.into(),
+        }
+    }
+}
+
 /// Kubernetes placement and `RuntimeClass` overrides for sandbox pods executing
 /// under [`RuntimeKind::Gvisor`].
 ///
@@ -568,6 +670,9 @@ pub struct SandboxGvisorPodConfig {
     /// Node selector value paired with `ready_node_selector_key`. When `None`
     /// or empty, defaults to [`GVISOR_READY_NODE_SELECTOR_VALUE`] (`"true"`).
     pub ready_node_selector_value: Option<String>,
+    /// Optional `spaced-svc` initContainer + `emptyDir` bootstrap configuration
+    /// for gVisor pods that bypass the microVM containerd shim.
+    pub bootstrap: Option<SandboxGvisorBootstrapConfig>,
 }
 
 impl SandboxGvisorPodConfig {
@@ -608,6 +713,11 @@ impl SandboxGvisorPodConfig {
     ) -> Self {
         self.ready_node_selector_key = Some(key.into());
         self.ready_node_selector_value = Some(value.into());
+        self
+    }
+
+    pub fn with_bootstrap(mut self, bootstrap: SandboxGvisorBootstrapConfig) -> Self {
+        self.bootstrap = Some(bootstrap);
         self
     }
 }
@@ -682,6 +792,8 @@ pub struct SandboxRuntimePodMetadata<'a> {
     pub network_policy_authority: PolicyAuthority,
     pub vcpu: Option<u32>,
     pub memory_mib: Option<u32>,
+    /// Renders [`SANDBOX_MEMORY_DECLARED_ANNOTATION`] alongside `memory_mib`.
+    pub memory_declared: bool,
     pub disk_mib: Option<u32>,
     pub disk_io_limits: pplx_space_execution_spec::DiskIoLimits,
     /// BYOK: render the [`SANDBOX_VOLUME_ENCRYPTION_ANNOTATION`] so the shim
@@ -1325,6 +1437,12 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
                 SANDBOX_MEMORY_MIB_ANNOTATION.to_string(),
                 memory_mib.to_string(),
             );
+            if runtime.memory_declared {
+                annotations.insert(
+                    SANDBOX_MEMORY_DECLARED_ANNOTATION.to_string(),
+                    "true".to_string(),
+                );
+            }
         }
         if let Some(disk_mib) = runtime.disk_mib {
             annotations.insert(
@@ -1659,6 +1777,51 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
         .and_then(|gpu| gpu.active_deadline_seconds)
         .filter(|&secs| secs > 0);
 
+    let gvisor_bootstrap = gvisor_config
+        .and_then(|cfg| cfg.bootstrap.as_ref())
+        .filter(|bootstrap| !bootstrap.spaced_init_image.is_empty());
+
+    let (init_containers, volumes, main_command, main_volume_mounts) = if let Some(bootstrap) =
+        gvisor_bootstrap
+    {
+        let init_container = Container {
+            name: GVISOR_SPACED_INIT_CONTAINER_NAME.to_string(),
+            image: Some(bootstrap.spaced_init_image.clone()),
+            image_pull_policy: Some("IfNotPresent".to_string()),
+            command: Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "cp /usr/local/bin/spaced-svc {GVISOR_SPACED_BIN_MOUNT_PATH}/spaced-svc && chmod 0755 {GVISOR_SPACED_BIN_MOUNT_PATH}/spaced-svc"
+                ),
+            ]),
+            volume_mounts: Some(vec![VolumeMount {
+                name: GVISOR_SPACED_BIN_VOLUME_NAME.to_string(),
+                mount_path: GVISOR_SPACED_BIN_MOUNT_PATH.to_string(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let volume = Volume {
+            name: GVISOR_SPACED_BIN_VOLUME_NAME.to_string(),
+            empty_dir: Some(EmptyDirVolumeSource::default()),
+            ..Default::default()
+        };
+        (
+            Some(vec![init_container]),
+            Some(vec![volume]),
+            Some(vec![format!("{GVISOR_SPACED_BIN_MOUNT_PATH}/spaced-svc")]),
+            Some(vec![VolumeMount {
+                name: GVISOR_SPACED_BIN_VOLUME_NAME.to_string(),
+                mount_path: GVISOR_SPACED_BIN_MOUNT_PATH.to_string(),
+                read_only: Some(true),
+                ..Default::default()
+            }]),
+        )
+    } else {
+        (None, None, None, None)
+    };
+
     Pod {
         metadata: ObjectMeta {
             name: Some(pod_name.to_string()),
@@ -1798,14 +1961,27 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
                     && !single_target_node,
             }),
             tolerations,
+            init_containers,
             containers: vec![Container {
                 name: SANDBOX_CONTAINER_NAME.to_string(),
                 image: Some(config.sandbox_image.to_string()),
                 image_pull_policy: Some("IfNotPresent".to_string()),
+                command: main_command,
                 env: (!env_vars.is_empty()).then_some(env_vars),
-                resources: Some(sandbox_container_resources(active_gpu)),
+                resources: Some(sandbox_container_resources(
+                    active_gpu,
+                    config.sandbox_resource_requests.then(|| {
+                        requested_sandbox_shape(
+                            runtime.as_ref(),
+                            pool.as_ref(),
+                            config.sandbox_memory_headroom_guest_mib_per_mib,
+                        )
+                    }),
+                )),
+                volume_mounts: main_volume_mounts,
                 ..Default::default()
             }],
+            volumes,
             ..Default::default()
         }),
         ..Default::default()
@@ -1814,10 +1990,15 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
 
 /// Resource requirements pinning every sandbox pod to exactly one node-manager
 /// network slot, plus equal `nvidia.com/gpu` requests and limits when a GPU
-/// sandbox pod spec is enabled. Request and limit are equal (extended resources
-/// must be integers and cannot be overcommitted), so kube-scheduler will only
-/// place a sandbox pod on a node whose advertised capacity satisfies both.
-fn sandbox_container_resources(gpu: Option<&SandboxGpuPodSpec>) -> ResourceRequirements {
+/// sandbox pod spec is enabled and, given a `shape`, its vCPUs and memory.
+/// Request and limit are equal (extended resources must be integers and cannot
+/// be overcommitted), so kube-scheduler will only place a sandbox pod on a node
+/// whose advertised capacity, less the requests of the pods already bound
+/// there, still holds it.
+fn sandbox_container_resources(
+    gpu: Option<&SandboxGpuPodSpec>,
+    shape: Option<(u32, u64)>,
+) -> ResourceRequirements {
     let mut resources = BTreeMap::from([(
         SANDBOX_NETWORK_SLOTS_RESOURCE.to_string(),
         Quantity("1".to_string()),
@@ -1828,11 +2009,53 @@ fn sandbox_container_resources(gpu: Option<&SandboxGpuPodSpec>) -> ResourceRequi
             Quantity(gpu.gpu_count.to_string()),
         );
     }
+    if let Some((vcpu, memory_mib)) = shape {
+        resources.insert(
+            SANDBOX_VCPU_RESOURCE.to_string(),
+            Quantity(vcpu.to_string()),
+        );
+        resources.insert(
+            SANDBOX_MEMORY_MIB_RESOURCE.to_string(),
+            Quantity(memory_mib.to_string()),
+        );
+    }
     ResourceRequirements {
         requests: Some(resources.clone()),
         limits: Some(resources),
         ..Default::default()
     }
+}
+
+/// The vCPUs the pod's sandbox runs with and the cgroup memory MiB its guest
+/// memory needs: the runtime shape, else the warm-pool slot's, with
+/// node-manager's launch default for whatever neither names. Memory is
+/// requested in cgroup MiB because that is what node-manager reserves and what
+/// the node advertises, so a node never takes pods its bound then refuses.
+///
+/// The runtime shape is the sandbox row's. A restore or fork of a sandbox
+/// whose row has no shape (a fork copies an absent source shape, a
+/// desired-state Clear stores none) runs the snapshot's captured shape, which
+/// lives in the snapshot's execution metadata rather than the row, so such a
+/// pod requests the default and can be over- or under-reserved; node-manager
+/// admission still bounds what the node runs.
+fn requested_sandbox_shape(
+    runtime: Option<&SandboxRuntimePodMetadata<'_>>,
+    pool: Option<&SandboxPoolPodMetadata>,
+    memory_headroom_guest_mib_per_mib: Option<std::num::NonZeroU64>,
+) -> (u32, u64) {
+    let vcpu = runtime
+        .and_then(|runtime| runtime.vcpu)
+        .or_else(|| pool.map(|pool| pool.vcpu.get().get()))
+        .unwrap_or(DEFAULT_SANDBOX_POD_REQUEST_VCPU);
+    let guest_memory_mib = runtime
+        .and_then(|runtime| runtime.memory_mib.map(u64::from))
+        .or_else(|| pool.map(|pool| pool.memory.as_mib_floor()))
+        .unwrap_or(u64::from(DEFAULT_SANDBOX_POD_REQUEST_MEMORY_MIB));
+    let memory_mib = pplx_space_sandbox_model::sandbox_cgroup_memory_mib_for_guest(
+        guest_memory_mib,
+        memory_headroom_guest_mib_per_mib,
+    );
+    (vcpu, memory_mib)
 }
 
 /// Kubernetes `NodeSelectorTerm.matchFields` key naming the node's own name.

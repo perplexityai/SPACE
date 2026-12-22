@@ -27,11 +27,44 @@ fn inspect_warnings_are_rate_limited_per_sandbox() {
 /// would leave the VM no headroom.
 #[tokio::test]
 async fn memory_update_sends_the_cgroup_limit_a_launch_gives_that_guest() {
+    assert_memory_updates_send_cgroup_limits(
+        pplx_space_node_mgr_client::proto::NetworkPoolStatusResponse {
+            sandbox_cgroup_memory_mib: 16_512,
+            sandbox_guest_memory_max_mib: 16_384,
+            sandbox_memory_headroom_mib: 128,
+            ..Default::default()
+        },
+        &[(1024, 1152), (512, 640), (16_384, 16_512), (65_536, 16_512)],
+    )
+    .await;
+}
+
+/// With the node's opt-in headroom scaling, the cgroup limit adds one MiB per
+/// 256 MiB of guest memory on top of the fixed headroom, so big guests keep
+/// room for their page tables.
+#[tokio::test]
+async fn memory_update_adds_the_node_scaled_headroom() {
+    assert_memory_updates_send_cgroup_limits(
+        pplx_space_node_mgr_client::proto::NetworkPoolStatusResponse {
+            sandbox_cgroup_memory_mib: 16_640,
+            sandbox_guest_memory_max_mib: 16_384,
+            sandbox_memory_headroom_mib: 128,
+            sandbox_memory_headroom_guest_mib_per_mib: 256,
+            ..Default::default()
+        },
+        &[(1024, 1156), (16_384, 16_576), (65_536, 16_576)],
+    )
+    .await;
+}
+
+async fn assert_memory_updates_send_cgroup_limits(
+    status: pplx_space_node_mgr_client::proto::NetworkPoolStatusResponse,
+    cases: &[(u32, u32)],
+) {
     use crate::node_manager_transport::fake::FakeNodeManager;
     use pplx_space_accounts::SandboxOwner;
     use pplx_space_node_mgr_client::proto::{
-        NetworkPoolStatusRequest, NetworkPoolStatusResponse, UpdateCgroupRequest,
-        UpdateCgroupResponse,
+        NetworkPoolStatusRequest, UpdateCgroupRequest, UpdateCgroupResponse,
     };
     use pplx_space_sandbox_model::SandboxRuntimeLabel;
 
@@ -65,14 +98,10 @@ async fn memory_update_sends_the_cgroup_limit_a_launch_gives_that_guest() {
     let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded = std::sync::Arc::clone(&sent);
     let node = FakeNodeManager::default()
-        .unary("GetNetworkPoolStatus", |_: NetworkPoolStatusRequest| {
-            Ok(NetworkPoolStatusResponse {
-                sandbox_cgroup_memory_mib: 16_512,
-                sandbox_guest_memory_max_mib: 16_384,
-                sandbox_memory_headroom_mib: 128,
-                ..Default::default()
-            })
-        })
+        .unary(
+            "GetNetworkPoolStatus",
+            move |_: NetworkPoolStatusRequest| Ok(status.clone()),
+        )
         .unary("UpdateCgroup", move |request: UpdateCgroupRequest| {
             recorded.lock().unwrap().push(request.memory_mib);
             Ok(UpdateCgroupResponse {})
@@ -86,9 +115,7 @@ async fn memory_update_sends_the_cgroup_limit_a_launch_gives_that_guest() {
         },
     );
 
-    for (guest_memory_mib, cgroup_memory_mib) in
-        [(1024, 1152), (512, 640), (16_384, 16_512), (65_536, 16_512)]
-    {
+    for &(guest_memory_mib, cgroup_memory_mib) in cases {
         service
             .update(super::super::activation_support::internal_request(
                 UpdateRequest {

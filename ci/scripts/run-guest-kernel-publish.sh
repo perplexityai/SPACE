@@ -8,8 +8,21 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 KERNEL_DIR="${REPO_ROOT}/templates/firecracker/kernel"
 
+ARCH="${ARCH:-x86_64}"
 KERNEL_VERSION="${KERNEL_VERSION:-6.1.155}"
-ARTIFACT_VERSION="vmlinux-${KERNEL_VERSION}${CONFIG_FRAGMENT:+-bpf-modsig}"
+case "$ARCH" in
+  x86_64)
+    ARCH_SUFFIX=""
+    ;;
+  aarch64)
+    ARCH_SUFFIX="-${ARCH}"
+    ;;
+  *)
+    echo "ERROR: unsupported ARCH '${ARCH}' (expected x86_64 or aarch64)" >&2
+    exit 1
+    ;;
+esac
+ARTIFACT_VERSION="vmlinux-${KERNEL_VERSION}${ARCH_SUFFIX}${CONFIG_FRAGMENT:+-bpf-modsig}"
 AWS_REGION="${AWS_REGION:-us-east-1}"
 WORK_DIR=""
 S3_ACCESS_KEY_ID=""
@@ -42,7 +55,7 @@ build_kernel() {
   local output_root="$1"
   echo "--- :docker: Waiting for the agent Docker daemon"
   wait_for_docker || die "Docker daemon is not available on this agent"
-  OUTPUT_DIR="$output_root" KERNEL_VERSION="$KERNEL_VERSION" \
+  OUTPUT_DIR="$output_root" ARCH="$ARCH" KERNEL_VERSION="$KERNEL_VERSION" \
     "${KERNEL_DIR}/build.sh"
 }
 
@@ -65,6 +78,7 @@ write_manifest() {
   kernel_size="$(stat -c '%s' "${artifact_dir}/vmlinux.bin")"
 
   jq -n \
+    --arg architecture "$ARCH" \
     --arg version "$ARTIFACT_VERSION" \
     --arg kernel_version "$KERNEL_VERSION" \
     --arg kernel_digest "sha256:${kernel_digest}" \
@@ -72,7 +86,7 @@ write_manifest() {
     --argjson kernel_size "$kernel_size" \
     '{
       schemaVersion: 1,
-      architecture: "x86_64",
+      architecture: $architecture,
       version: $version,
       kernelVersion: $kernel_version,
       digest: $kernel_digest,
@@ -244,7 +258,7 @@ main() {
   write_manifest "$artifact_dir"
 
   echo "--- :fire: Smoke-booting ${ARTIFACT_VERSION}"
-  "${KERNEL_DIR}/smoke-boot.sh" "${artifact_dir}/vmlinux.bin" "$KERNEL_VERSION"
+  ARCH="$ARCH" "${KERNEL_DIR}/smoke-boot.sh" "${artifact_dir}/vmlinux.bin" "$KERNEL_VERSION"
 
   unset AWS_PROFILE AWS_DEFAULT_PROFILE
   digest="$(sha256sum "${artifact_dir}/vmlinux.bin" | awk '{print $1}')"

@@ -18,13 +18,7 @@ fn admin_shared_host_router(state: AppState) -> Router<AppState> {
 }
 
 pub fn shared_host_router(state: AppState) -> Router {
-    let public = rate_limited(
-        &state,
-        public_api_router(state.clone())
-            .merge(session_auth_router(state.clone()))
-            .merge(e2b_dedicated_host_router(state.clone()))
-            .nest(E2B_API_PATH_ROOT, e2b_path_router(state.clone())),
-    );
+    let public = pplx_space_control_plane::routes::shared_host_public_router(&state);
     service_router()
         .merge(internal_router())
         .merge(public)

@@ -13,6 +13,8 @@ mod export;
 mod lookup_rpc;
 mod manifest_write;
 mod partitions;
+mod policy_read;
+mod policy_refs;
 mod register_race;
 mod schema_guards;
 
@@ -504,6 +506,8 @@ async fn update_template_settings_accepts_tls_interception_on_after_activation()
             network_policy_generation: 1,
             network_policy_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
             auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
+            default_guest_config_json: None,
+            expected_policy_ref: String::new(),
         }))
         .await
         .expect("TLS interception may be persisted after gateway rollout completes")
@@ -535,6 +539,8 @@ async fn update_template_settings_rejects_local_network_policy_from_node_api() {
         network_policy_generation: 1,
         network_policy_authority: crate::db::PolicyAuthority::Local.as_proto_i32(),
         auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
+        default_guest_config_json: None,
+        expected_policy_ref: String::new(),
     };
     let mut request = tonic::Request::new(local_update());
     request.extensions_mut().insert(PeerIdentity::new(
@@ -583,6 +589,8 @@ async fn update_template_settings_rejects_local_auto_lifecycle_from_node_api() {
         network_policy_generation: 0,
         network_policy_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
         auto_lifecycle_authority: crate::db::PolicyAuthority::Local.as_proto_i32(),
+        default_guest_config_json: None,
+        expected_policy_ref: String::new(),
     };
     let mut request = tonic::Request::new(local_update());
     request.extensions_mut().insert(PeerIdentity::new(
@@ -846,6 +854,8 @@ fn node_ctl_can_apply_template_reconcile_state_without_broad_operator_access() {
         network_policy_generation: 1,
         network_policy_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
         auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
+        default_guest_config_json: None,
+        expected_policy_ref: String::new(),
     };
     authorizer
         .authorize_identity(
@@ -862,6 +872,8 @@ fn node_ctl_can_apply_template_reconcile_state_without_broad_operator_access() {
         network_policy_generation: 1,
         network_policy_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
         auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
+        default_guest_config_json: None,
+        expected_policy_ref: String::new(),
     };
     authorizer
         .authorize_identity(
@@ -1645,6 +1657,16 @@ async fn get_template_authorizes_and_resolves_before_using_cached_builds(
         assert_eq!(
             response.template_dir,
             root.path().join("base").join(selected).to_string_lossy()
+        );
+        assert_eq!(
+            response.network_policy_ref,
+            pplx_space_net_common::EffectiveNetworkPolicyRef::local(
+                pplx_space_net_common::EffectiveNetworkPolicyRefScope::Template,
+                "base",
+                pplx_space_net_common::network_policy_hash(&NetworkPolicyV1::deny_all()),
+            )
+            .unwrap()
+            .to_string()
         );
     }
     assert_eq!(materialized.get(), cold);
@@ -3190,7 +3212,7 @@ async fn legacy_guest_policy_does_not_require_a_retired_execution_environment() 
 
 /// A valid policy with one forward rule, which this Manager refuses until
 /// forwarding ships.
-fn policy_with_egress_forward_rule() -> pplx_space_net_common::NetworkPolicyV1 {
+pub(crate) fn policy_with_egress_forward_rule() -> pplx_space_net_common::NetworkPolicyV1 {
     use pplx_space_net_common::{
         EgressDestinationV1, EgressForwardRuleV1, EgressForwardTargetV1,
         NetworkCredentialDestinationV1, NetworkPolicyV1, TlsInterception,

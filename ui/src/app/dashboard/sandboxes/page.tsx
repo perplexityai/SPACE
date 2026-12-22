@@ -1,10 +1,11 @@
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ConfirmAction } from '@/components/confirm-action';
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useSearchParams } from 'wouter';
 import styles from './inventory.module.css';
+import { actionConfirmation, actionTargetKey, sandboxActions, type SandboxAction } from '@/lib/sandbox-actions';
 import { lookupScopeText, orgOptionLabels, parseOrgParam, scopedRefreshKey } from '@/lib/org-filter';
 import {
   STORED_LIFECYCLE_FILTER_STATES,
-  bringUpAction,
   chooseAppliedStatuses,
   splitStatusFilter,
   statusFilterKey,
@@ -120,9 +121,9 @@ import {
   policyToFormValue,
   summarizeAutoLifecycle,
 } from '@/components/auto-lifecycle';
-import { PageHeader, SectionPanel, StatusPill, type SemanticTone } from '@/components/ui-primitives';
+import { PageHeader, SectionPanel, StatusPill, stackColumns, type SemanticTone } from '@/components/ui-primitives';
 import {
-  Alert, App, Table, Button, Dropdown, Form, Input, Pagination, Select, Typography, Space, Tag, Popconfirm, Tooltip, Checkbox, Modal,
+  Alert, App, Table, Button, Dropdown, Form, Input, Pagination, Select, Typography, Space, Tag, Tooltip, Checkbox, Modal,
 } from 'antd';
 import type { MenuProps } from 'antd';
 import {
@@ -153,6 +154,8 @@ import type { ColumnsType } from 'antd/es/table';
 const { Text } = Typography;
 const SANDBOXES_VIEW_REFRESH_KEY = 'dashboard:sandboxes';
 const LARGE_LIST_STALE_MS = 15_000;
+const INVENTORY_WIDTH = 950;
+const EXPAND_WIDTH = 44;
 
 type TriagePreset = 'all' | 'attention' | 'stuck' | 'unassigned' | 'running' | 'suspended_paused' | 'stopped';
 const TRIAGE_PRESETS: readonly TriagePreset[] = [
@@ -379,9 +382,9 @@ function activityTimeCell(record: Sandbox, nowMs: number) {
       <span
         className="space-tabular"
         style={{
-          fontSize: 12.5,
+          fontSize: 'var(--type-compact)',
           color: activity.source === 'command' ? 'var(--fg-primary)' : 'var(--fg-secondary)',
-          whiteSpace: 'nowrap',
+          whiteSpace: 'normal',
         }}
       >
         {label}
@@ -390,21 +393,8 @@ function activityTimeCell(record: Sandbox, nowMs: number) {
   );
 }
 
-const STATE_ACTIONS: Record<string, Record<string, boolean>> = {
-  creating:  { wake: false, stop: false, pause: false, suspend: false, delete: true },
-  created:   { wake: true,  stop: false, pause: false, suspend: false, delete: true },
-  started:   { wake: false, stop: true,  pause: true,  suspend: true,  delete: true },
-  stopped:   { wake: true,  stop: false, pause: false, suspend: false, delete: true },
-  paused:    { wake: true,  stop: false, pause: false, suspend: false, delete: true },
-  suspended: { wake: true,  stop: false, pause: false, suspend: false, delete: true },
-  deleting:  { wake: false, stop: false, pause: false, suspend: false, delete: false },
-  failed:    { wake: false, stop: false, pause: false, suspend: false, delete: true },
-};
-const TRANSIENT = { wake: false, stop: false, pause: false, suspend: false, delete: true };
-
 function statusTone(status: string | null): SemanticTone {
   if (!status) return 'neutral';
-  if (status.endsWith('ing')) return 'info';
   switch (status) {
     case 'started':
     case 'running':
@@ -420,7 +410,7 @@ function statusTone(status: string | null): SemanticTone {
     case 'cleanup_failed':
       return 'negative';
     default:
-      return 'neutral';
+      return status.endsWith('ing') ? 'info' : 'neutral';
   }
 }
 
@@ -539,6 +529,17 @@ function sandboxNodeTooltip(rows: string[][], title?: string) {
   );
 }
 
+// Preserve the end of numbered names even when a common prefix fills the cell.
+function DistinctLabel({ value }: { value: string }) {
+  const chars = Array.from(value);
+  return (
+    <span className={styles.distinctLabel}>
+      <span>{chars.slice(0, -6).join('')}</span>
+      <span>{chars.slice(-6).join('')}</span>
+    </span>
+  );
+}
+
 function sandboxNodeDisplay(sandbox: Sandbox) {
   const node = sandbox.active_node;
   const label = formatSandboxNode(node);
@@ -546,142 +547,148 @@ function sandboxNodeDisplay(sandbox: Sandbox) {
   const shortHost = label.replace(/\.ec2\.internal$/i, '');
 
   return (
-    <Tooltip title={sandboxNodeTooltip(sandboxNodeTooltipRows(node, 'active'))}>
+    <Tooltip title={sandboxNodeTooltip(sandboxNodeTooltipRows(node, 'active'))} trigger={['hover', 'focus']}>
       <Link
         href={`/dashboard/nodes/${node.id}`}
         onClick={(event) => event.stopPropagation()}
-        className={`space-table-link space-mono ${styles.cellEllipsis}`}
-        style={{ fontSize: 12 }}
+        className={`space-table-link space-mono ${styles.cellEllipsis} ${styles.metaLink}`}
       >
-        {shortHost}
+        <DistinctLabel value={shortHost} />
       </Link>
     </Tooltip>
   );
 }
 
-function SandboxActions({ status, id, resourceType, poolTemplate, onAction }: {
-  status: string | null;
-  id: string;
-  resourceType: Sandbox['resource_type'];
-  poolTemplate?: string | null;
-  onAction: (id: string, action: string) => Promise<void>;
-}) {
-  const [stopping, setStopping] = useState(false);
-  const stopPending = useRef(false);
-  const s = status || '';
-  const managedSandbox = resourceType === 'sandbox';
-  const poolSlot = resourceType === 'pool_slot';
-  const observedLocal = resourceType === 'observed_local';
-  const actions = managedSandbox
-    ? { ...(s.endsWith('ing') ? TRANSIENT : (STATE_ACTIONS[s] || TRANSIENT)) }
-    : { wake: false, stop: false, pause: false, suspend: false, delete: true };
-  if (poolSlot) {
-    actions.suspend = false;
-  }
-  const bringUp = managedSandbox ? bringUpAction(status) : null;
+function FilterHelp({ label, children }: { label: string; children: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button
+        type="button"
+        className={styles.helpIcon}
+        aria-label={label}
+        aria-haspopup="dialog"
+        onClick={() => setOpen(true)}
+      >
+        <IconHelpCircle size={16} stroke={1.75} />
+      </button>
+      <Modal title={label} open={open} onCancel={() => setOpen(false)} footer={null}>
+        {children}
+      </Modal>
+    </>
+  );
+}
 
-  const confirmStop = async () => {
-    if (!actions.stop || stopPending.current) return;
-    stopPending.current = true;
-    setStopping(true);
+function SandboxActions({ record, menu, onAction }: {
+  record: Sandbox;
+  menu: MenuProps;
+  onAction: (id: string, action: SandboxAction) => Promise<void>;
+}) {
+  const [confirm, setConfirm] = useState<'stop' | 'delete' | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const actions = sandboxActions(record);
+  const { routine } = actions;
+  const confirmation = confirm && actions[confirm] ? actionConfirmation(record, confirm) : null;
+  const run = async (action: SandboxAction) => {
+    if (busy) return;
+    setBusy(true);
     try {
-      await onAction(id, 'stop');
+      await onAction(record.id, action);
     } finally {
-      stopPending.current = false;
-      setStopping(false);
+      setBusy(false);
+      setConfirm(null);
     }
   };
-
-  const btn = (action: string, enabled: boolean, icon: React.ReactNode, label: string, danger = false) => {
-    const button = (
-      <Button
-        type="text"
-        size="small"
-        icon={icon}
-        disabled={!enabled || (action === 'stop' && stopping)}
-        danger={danger}
-        aria-label={label}
-        onClick={(e) => {
-          e.stopPropagation();
-          if (action !== 'stop' && enabled) void onAction(id, action);
-        }}
-      />
-    );
-    return (
-      <Tooltip
-        title={!enabled
-          ? (managedSandbox
-            ? `Cannot ${label.toLowerCase()} in ${s || 'unknown'} state`
-            : poolSlot
-              ? 'Pool slots can only be deleted'
-              : 'Observed local sandboxes only support delete')
-          : label}
-        key={action}
-      >
-        {action === 'stop' ? (
-          <Popconfirm
-            title={`Stop sandbox ${sandboxLabelOrId(id)}?`}
-            description="Stopping interrupts current execution without guaranteeing a snapshot."
-            okText="Stop"
-            cancelText="Cancel"
-            okButtonProps={{ danger: true }}
-            cancelButtonProps={{ disabled: stopping }}
-            onConfirm={confirmStop}
-            disabled={!enabled || stopping}
-          >
-            {button}
-          </Popconfirm>
-        ) : button}
-      </Tooltip>
-    );
-  };
+  const items: MenuProps['items'] = [...(menu.items ?? [])];
+  if (actions.suspend || actions.stop || actions.delete) items.push({ type: 'divider' });
+  if (actions.suspend) items.push({
+    key: 'suspend', label: 'Suspend', icon: <IconDeviceFloppy size={15} />,
+    onClick: () => void run('suspend'),
+  });
+  if (actions.stop) items.push({
+    key: 'stop', label: 'Stop', icon: <IconPlayerStop size={15} />, danger: true,
+    onClick: () => setConfirm('stop'),
+  });
+  if (actions.delete) items.push({
+    key: 'delete', label: 'Delete', icon: <IconTrash size={15} />, danger: true,
+    onClick: () => setConfirm('delete'),
+  });
 
   return (
-    <div className={styles.actionGroup} onClick={(e) => e.stopPropagation()}>
-      {actions.wake && bringUp
-        ? btn(
-            bringUp.action,
-            true,
-            bringUp.action === 'restore'
-              ? <IconRestore size={16} stroke={1.75} />
-              : <IconPlayerPlay size={16} stroke={1.75} />,
-            bringUp.label,
-          )
-        : btn('stop', actions.stop, <IconPlayerStop size={16} stroke={1.75} />, 'Stop', true)}
-      {btn('pause', actions.pause, <IconPlayerPause size={16} stroke={1.75} />, 'Pause')}
-      {btn('suspend', actions.suspend, <IconDeviceFloppy size={16} stroke={1.75} />, 'Suspend')}
-      {actions.delete ? (
-        <Tooltip title={poolSlot ? 'Delete pool slot' : observedLocal ? 'Delete observed local sandbox' : 'Delete'}>
-          <Popconfirm
-            title={
-              poolSlot
-                ? `Delete this ${poolTemplate || 'template'} pool slot?`
-                : observedLocal
-                  ? 'Delete this observed local sandbox?'
-                  : 'Delete this sandbox?'
-            }
-            description={
-              poolSlot
-                ? 'The pool controller may recreate it to maintain the configured target size.'
-                : observedLocal
-                  ? 'This deletes node-local runtime state that is not tracked by a control-plane sandbox row.'
-                  : undefined
-            }
-            okText="Delete"
-            cancelText="Cancel"
-            okButtonProps={{ danger: true }}
-            onConfirm={() => onAction(id, 'delete')}
-          >
-            <Button
-              type="text"
-              size="small"
-              danger
-              icon={<IconTrash size={16} stroke={1.75} />}
-              aria-label="Delete"
-            />
-          </Popconfirm>
+    <div className={styles.actionGroup} onClick={(event) => event.stopPropagation()}>
+      {routine && (
+        <Tooltip title={routine.label} trigger={['hover', 'focus']}>
+          <Button
+            type="text"
+            size="small"
+            disabled={busy}
+            aria-label={routine.label}
+            icon={routine.action === 'pause' ? <IconPlayerPause size={16} />
+              : routine.action === 'restore' ? <IconRestore size={16} /> : <IconPlayerPlay size={16} />}
+            onClick={() => void run(routine.action)}
+          />
         </Tooltip>
-      ) : btn('delete', false, <IconTrash size={16} stroke={1.75} />, 'Delete', true)}
+      )}
+      <Dropdown
+        open={menuOpen}
+        onOpenChange={setMenuOpen}
+        autoFocus
+        destroyOnHidden
+        menu={{
+          ...menu,
+          items,
+          onKeyDownCapture: (event) => {
+            if (event.key !== 'Escape') return;
+            // The dropdown's direct child is a tooltip, not the focusable button.
+            event.preventDefault();
+            event.stopPropagation();
+            setMenuOpen(false);
+            trigger.current?.focus();
+          },
+        }}
+        trigger={['click']}
+        placement="bottomRight"
+        disabled={busy}
+      >
+        <Tooltip title="More sandbox actions" trigger={['hover', 'focus']}>
+          <Button
+            ref={trigger}
+            type="text"
+            size="small"
+            disabled={busy}
+            icon={<IconDotsVertical size={16} />}
+            aria-label="More sandbox actions"
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+          />
+        </Tooltip>
+      </Dropdown>
+      {confirm && confirmation && (
+        <Modal
+          open
+          className="space-confirm-action"
+          title={confirmation.title}
+          okText={confirm === 'stop' ? 'Stop' : 'Delete'}
+          okButtonProps={{ danger: true }}
+          cancelButtonProps={{ autoFocus: true, disabled: busy }}
+          confirmLoading={busy}
+          closable={!busy}
+          mask={{ closable: false }}
+          keyboard={!busy}
+          onCancel={() => {
+            if (!busy) {
+              setConfirm(null);
+              trigger.current?.focus();
+            }
+          }}
+          onOk={() => void run(confirm)}
+        >
+          {confirmation.description}
+          {confirmation.scope && <div>{confirmation.scope}</div>}
+        </Modal>
+      )}
     </div>
   );
 }
@@ -743,7 +750,13 @@ function SnapshotsPanel({ sandboxId, ownOrg }: { sandboxId: string; ownOrg: bool
   };
 
   const snapshotColumns: ColumnsType<SnapshotInfo> = [
-    { title: 'Name', dataIndex: 'id', width: 220, ellipsis: true, render: (v: string) => <span className="space-mono">{v}</span> },
+    {
+      title: 'Snapshot ID',
+      dataIndex: 'id',
+      fixed: 'left',
+      width: 220,
+      render: (v: string) => <span className="space-mono" style={{ overflowWrap: 'anywhere' }}>{v}</span>,
+    },
     { title: 'Type', dataIndex: 'type', width: 80 },
     { title: 'State', dataIndex: 'state', width: 100, render: (v: string) => <StatusPill tone={v === 'ready' ? 'positive' : v === 'failed' ? 'negative' : 'neutral'}>{v}</StatusPill> },
     {
@@ -799,14 +812,14 @@ function SnapshotsPanel({ sandboxId, ownOrg }: { sandboxId: string; ownOrg: bool
             <Text strong>Snapshots</Text>
           </span>
           <Link href={`/dashboard/sandboxes/${sandboxId}?tab=snapshots`}>
-            <Text type="secondary" style={{ fontSize: 12 }}>Roll back from the sandbox page</Text>
+            <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>Roll back from the sandbox page</Text>
           </Link>
         </Space>
         {refreshButton}
       </div>
       <div style={{ marginBottom: 8 }}>
-        <Text strong style={{ fontSize: 12 }}>{CATALOG_TITLE}</Text>{' '}
-        <Text type="secondary" style={{ fontSize: 12 }}>{CATALOG_NOTE}</Text>
+        <Text strong style={{ fontSize: 'var(--type-caption)' }}>{CATALOG_TITLE}</Text>{' '}
+        <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>{CATALOG_NOTE}</Text>
       </div>
       <Table
         columns={snapshotColumns}
@@ -814,10 +827,12 @@ function SnapshotsPanel({ sandboxId, ownOrg }: { sandboxId: string; ownOrg: bool
         rowKey="id"
         loading={loading}
         size="small"
-        className="compact-table"
+        className="compact-table space-pinned-inventory"
+        scroll={{ x: 700 }}
+        tableLayout="fixed"
         pagination={tablePagination('snapshots', 10)}
         locale={{ emptyText: catalogEmptyText(listFailed, null) }}
-        footer={more ? () => <Text type="secondary" style={{ fontSize: 12 }}>The newest {snapshots.length} snapshots; older ones are not listed.</Text> : undefined}
+        footer={more ? () => <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>The newest {snapshots.length} snapshots; older ones are not listed.</Text> : undefined}
       />
     </div>
   );
@@ -830,6 +845,14 @@ export default function SandboxesPageRoute() {
     </Suspense>
   );
 }
+
+type InventoryVisit = {
+  scopeKey: string;
+  position: PagePosition;
+  sampledPage: TablePage;
+  moreFiltersOpen: boolean;
+  scrollY?: number;
+};
 
 function SandboxesPage() {
   const { message } = App.useApp();
@@ -863,6 +886,7 @@ function SandboxesPage() {
 
   const [searchParams] = useSearchParams();
   const [pathname] = useLocation();
+  const [visit] = useState<InventoryVisit | undefined>(() => window.history.state?.sandboxList);
 
   type CreateModalDraft = { template: string | undefined; customAutoLifecycle: AutoLifecyclePolicy | null };
   const createSessionRef = useRef<CreateDraftSession<CreateModalDraft> | null>(null);
@@ -924,14 +948,12 @@ function SandboxesPage() {
   const [olderThan, setOlderThan] = useState<OlderThan>(initialOlderThan);
   const [listLimit, setListLimit] = useState(() => parseListLimit(searchParams.get('limit')));
   const [pageSize, setPageSize] = useState(link.pageSize);
-  const [sampledPage, setSampledPage] = useState<TablePage>({ current: 1, pageSize: 25 });
+  const [sampledPage, setSampledPage] = useState<TablePage>(visit?.sampledPage ?? { current: 1, pageSize: 25 });
   const [loadedScope, setLoadedScope] = useState<ListScope | null>(null);
-  const loadedScopeKey = loadedScope?.key ?? null;
   const [listMode, setListMode] = useState<ListMode>('paged');
-  const [position, setPosition] = useState<PagePosition>(FIRST_PAGE);
   const [listGeneration, setListGeneration] = useState(0);
   const [orgFilter, setOrgFilter] = useState<string | null>(() => parseOrgParam(searchParams.get('org')));
-  const [moreFiltersOpen, setMoreFiltersOpen] = useState(() => (
+  const [moreFiltersOpen, setMoreFiltersOpen] = useState(() => visit?.moreFiltersOpen ?? (
     link.age !== DEFAULT_AGE_WINDOW || link.older !== 'any' || link.statuses.length > 0
   ));
 
@@ -953,7 +975,17 @@ function SandboxesPage() {
   };
   const filterInputsKey = JSON.stringify(filterInputs);
   const appliedInputsRef = useRef({ key: filterInputsKey, prefix: filterInputs.prefix });
-  const [selection] = useState(() => new ListSelection({ filters: serverFilters(filterInputs), pageSize, sampleSize: listLimit }));
+  const [selection] = useState(() => {
+    const initial = new ListSelection({ filters: serverFilters(filterInputs), pageSize, sampleSize: listLimit });
+    // The URL can change before a debounced filter takes effect. Never reuse
+    // a cursor unless the URL's filters and page size still match its scope.
+    if (visit && Array.isArray(visit.position?.cursors)) {
+      initial.goTo(visit.position);
+      if (initial.selected.key !== visit.scopeKey) initial.goTo(FIRST_PAGE);
+    }
+    return initial;
+  });
+  const [position, setPosition] = useState(selection.position);
   const [selectedScope, setSelectedScope] = useState<ListScope>(() => selection.selected);
   const [shapeDecided, setShapeDecided] = useState(false);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -1019,8 +1051,14 @@ function SandboxesPage() {
     if (orgFilter) params.set('org', orgFilter);
     const qs = params.toString();
     const next = qs ? `${pathname}?${qs}` : pathname;
-    window.history.replaceState(null, '', next);
-  }, [idFilter, templateFilter, statusFilter, activeTriage, userFilter, nodeFilter, nodeIdFilter, ageWindow, olderThan, listLimit, pageSize, orgFilter, pathname]);
+    // The cursor chain belongs to this history entry, not the shareable URL.
+    // Consume the previous scroll offset on mount; only a new detail visit sets it.
+    const sandboxList: InventoryVisit = { scopeKey: selectedScope.key, position, sampledPage, moreFiltersOpen };
+    window.history.replaceState({ ...window.history.state, sandboxList }, '', next);
+  }, [
+    idFilter, templateFilter, statusFilter, activeTriage, userFilter, nodeFilter, nodeIdFilter, ageWindow,
+    olderThan, listLimit, pageSize, orgFilter, pathname, selectedScope.key, position, sampledPage, moreFiltersOpen,
+  ]);
 
   const startRefreshCooldown = () => {
     refreshCooldownRef.current = true;
@@ -1083,11 +1121,9 @@ function SandboxesPage() {
       if (!result.kept) {
         setSandboxes([]);
         setLoadedScope(null);
-        setListError(text);
-        throw new ShownListError(text);
       }
-      if (result.error instanceof OlderFormatAnswer) throw new ShownListError(text);
-      throw new Error(text);
+      setListError(result.kept && result.error instanceof OlderFormatAnswer ? null : text);
+      throw new ShownListError(text);
     }
     const data = result.response.sandboxes;
     if (result.response.mode === 'sampled') {
@@ -1399,7 +1435,7 @@ function SandboxesPage() {
     }
   };
 
-  const handleAction = async (id: string, action: string) => {
+  const handleAction = async (id: string, action: SandboxAction) => {
     try {
       const operation = await forceConsoleSandboxAction(id, action);
       message.success(action === 'delete' ? 'Sandbox delete queued' : `Sandbox ${action} queued`);
@@ -1560,6 +1596,9 @@ function SandboxesPage() {
   }, [lookupId, listGeneration]);
 
   const lookupPending = lookupId !== null && !(lookup?.publicId === lookupId && lookup.answered);
+  const hasCurrentList = sameScope(loadedScope, selectedScope);
+  const showResults = exactLookup ? filteredSandboxes.length > 0 : hasCurrentList;
+  const showPagination = paged && shapeDecided && !exactLookup;
 
   const fragmentScope = useMemo(
     () => (search.kind === 'fragment' && shapeDecided ? fragmentSearchScope(selectedScope, search.prefix) : null),
@@ -1664,6 +1703,24 @@ function SandboxesPage() {
   );
   const fragmentMatched = supplementalMatches(beyondPage?.answers ?? [], []).length;
 
+  // A fragment can change without changing the main list's request scope.
+  // Restore immediately when possible, but don't let the browser clamp a
+  // lower match's offset to the height of the main page while searches run.
+  const pendingScroll = useRef({ top: visit?.scrollY, query: idFilter });
+  const searching = paged && !listStopped && beyondPage?.answered === false;
+  useLayoutEffect(() => {
+    const pending = pendingScroll.current;
+    if (pending.top === undefined) return;
+    if (idFilter !== pending.query || selectedScope.key !== visit?.scopeKey) {
+      pending.top = undefined;
+      return;
+    }
+    if (!hasCurrentList) return;
+    if (searching && pending.top > document.documentElement.scrollHeight - window.innerHeight) return;
+    window.scrollTo(0, pending.top);
+    pending.top = undefined;
+  }, [hasCurrentList, idFilter, searching, selectedScope.key, visit]);
+
   const changeAgeWindow = (value: AgeWindow) => {
     setAgeWindow(value);
     const within = ageWindowMs(value);
@@ -1749,6 +1806,19 @@ function SandboxesPage() {
     (!paged && listLimit !== DEFAULT_LIST_LIMIT ? 1 : 0);
 
   const buildOverflowMenu = (record: Sandbox): MenuProps => {
+    const detail = {
+      key: 'open',
+      icon: <IconExternalLink size={14} stroke={1.75} />,
+      label: (
+        <Link href={`/dashboard/sandboxes/${record.id}`} onClick={(e) => e.stopPropagation()}>
+          Open sandbox detail
+        </Link>
+      ),
+    };
+    // Node-only rows have no managed lifecycle or policy to edit.
+    if (record.resource_type !== 'sandbox' || record.status === 'deleted' || record.status === 'deleting') {
+      return { items: [detail] };
+    }
     const lifecycleConfigured = hasAutoLifecyclePolicy(record.auto_lifecycle);
     const nextAuto = formatNextAutoEvent(record.auto_lifecycle_status);
     const hasNext = nextAuto !== '\u2014' && nextAuto !== '-';
@@ -1768,8 +1838,7 @@ function SandboxesPage() {
           : netApplied > netDesired
             ? `node v${netApplied}, desired v${netDesired}`
             : `v${netDesired} applied`;
-    const pool = isPoolSandbox(record);
-    const snapsOn = !pool && !!record.snapshots_enabled_desired;
+    const snapsOn = !!record.snapshots_enabled_desired;
 
     return {
       items: [
@@ -1800,12 +1869,7 @@ function SandboxesPage() {
         {
           key: 'snapshots',
           icon: <IconCamera size={14} stroke={1.75} />,
-          disabled: pool,
-          label: pool
-            ? 'Snapshots unavailable (pool slot)'
-            : snapsOn
-              ? 'Disable periodic snapshots'
-              : 'Enable periodic snapshots',
+          label: snapsOn ? 'Disable periodic snapshots' : 'Enable periodic snapshots',
           title: snapshotsToggleTitle(record),
           onClick: ({ domEvent }) => {
             domEvent.stopPropagation();
@@ -1813,28 +1877,30 @@ function SandboxesPage() {
           },
         },
         { type: 'divider' },
-        {
-          key: 'open',
-          icon: <IconExternalLink size={14} stroke={1.75} />,
-          label: (
-            <Link href={`/dashboard/sandboxes/${record.id}`} onClick={(e) => e.stopPropagation()}>
-              Open sandbox detail
-            </Link>
-          ),
-        },
+        detail,
       ],
     };
   };
 
+  const rowActions = (record: Sandbox) => (
+    <SandboxActions
+      key={actionTargetKey(record)}
+      record={record}
+      menu={buildOverflowMenu(record)}
+      onAction={handleAction}
+    />
+  );
+
   const columns: ColumnsType<Sandbox> = [
     {
       title: 'ID / Name',
+      fixed: 'left',
       dataIndex: 'id',
-      width: 155,
+      width: 148,
       render: (id: string, record) => (
         <div className={styles.stackedCell}>
           <div className={styles.cellPrimaryRow}>
-            <Tooltip title={record.name ? `${id} — ${record.name}` : id}>
+            <Tooltip title={record.name ? `${id} — ${record.name}` : id} trigger={['hover', 'focus']}>
               <Link
                 href={`/dashboard/sandboxes/${id}`}
                 onClick={(e) => e.stopPropagation()}
@@ -1843,7 +1909,7 @@ function SandboxesPage() {
                 <code className={styles.monoId}>{sandboxLabelOrId(id)}</code>
               </Link>
             </Tooltip>
-            <Tooltip title="Copy sandbox ID">
+            <Tooltip title="Copy sandbox ID" trigger={['hover', 'focus']}>
               <button
                 type="button"
                 className={styles.copyBtn}
@@ -1859,7 +1925,7 @@ function SandboxesPage() {
           </div>
           {record.name ? (
             <Tooltip title={record.name}>
-              <span className={styles.cellSubline}>{record.name}</span>
+              <span className={styles.cellSubline}><DistinctLabel value={record.name} /></span>
             </Tooltip>
           ) : null}
         </div>
@@ -1868,9 +1934,9 @@ function SandboxesPage() {
     {
       title: 'State',
       dataIndex: 'status',
-      width: 108,
+      width: 124,
       render: (status: string, record) => (
-        <div className={styles.cellPrimaryRow}>
+        <div className={styles.badges}>
           {statusPill(status, record.failure_reason)}
           {sandboxResourceTag(record)}
           {encryptedTag(record)}
@@ -1880,7 +1946,7 @@ function SandboxesPage() {
     {
       title: 'Template',
       dataIndex: 'template',
-      width: 178,
+      width: 116,
       render: (v: string, record) => {
         if (!v) return <span style={{ color: 'var(--fg-tertiary)' }}>-</span>;
         const contentHash = record.content_hash || record.image_hash;
@@ -1896,9 +1962,7 @@ function SandboxesPage() {
               </span>
             </Tooltip>
             {showRuntime ? (
-              <Tag style={{ marginInlineEnd: 0, fontSize: 11, lineHeight: '16px', flexShrink: 0 }}>
-                {record.runtime}
-              </Tag>
+              <StatusPill tone="neutral">{record.runtime}</StatusPill>
             ) : null}
           </div>
         );
@@ -1906,13 +1970,13 @@ function SandboxesPage() {
     },
     {
       title: 'Node',
-      width: 136,
+      width: 134,
       render: (_, record) => sandboxNodeDisplay(record),
     },
     {
       title: 'Org / User',
       dataIndex: 'org_id',
-      width: 172,
+      width: 120,
       render: (orgId: string | null, record) => {
         const orgName = orgId ? (orgNames.get(orgId) ?? orgId) : null;
         const userId = record.user_id;
@@ -1921,31 +1985,23 @@ function SandboxesPage() {
         return (
           <div className={styles.stackedCell}>
             {orgName && orgId ? (
-              <Tooltip title={orgName}>
+              <Tooltip title={orgName} trigger={['hover', 'focus']}>
                 <Link
                   href={`/dashboard/orgs/${orgId}`}
                   onClick={(e) => e.stopPropagation()}
-                  className={`space-table-link ${styles.cellEllipsis}`}
-                  style={{ fontSize: 12.5 }}
+                  className={`space-table-link ${styles.cellEllipsis} ${styles.metaLink}`}
                 >
                   {orgName}
                 </Link>
               </Tooltip>
             ) : (
-              <span className={styles.cellEllipsis} style={{ fontSize: 12.5, color: 'var(--fg-tertiary)' }}>-</span>
+              <span className={styles.cellEllipsis} style={{ fontSize: 'var(--type-caption)', color: 'var(--fg-tertiary)' }}>-</span>
             )}
             {userId && userLabel ? (
-              <Tooltip title={`Filter by ${userLabel} (${userId})`}>
+              <Tooltip title={`Filter by ${userLabel} (${userId})`} trigger={['hover', 'focus']}>
                 <button
                   type="button"
-                  className={styles.cellSubline}
-                  style={{
-                    border: 'none',
-                    background: 'transparent',
-                    padding: 0,
-                    textAlign: 'left',
-                    cursor: 'pointer',
-                  }}
+                  className={`${styles.cellSubline} ${styles.metaFilter}`}
                   onClick={(event) => {
                     event.stopPropagation();
                     setUserFilter(userId);
@@ -1966,9 +2022,9 @@ function SandboxesPage() {
     {
       title: 'Disk',
       dataIndex: 'disk_usage_bytes',
-      width: 64,
+      width: 86,
       render: (v: number | null) => (
-        <span className="space-tabular" style={{ whiteSpace: 'nowrap' }}>
+        <span className="space-tabular">
           {formatBytes(v)}
         </span>
       ),
@@ -1976,48 +2032,37 @@ function SandboxesPage() {
     {
       title: 'Age',
       dataIndex: 'age',
-      width: 85,
+      width: 68,
       render: (v: string) => (
-        <span className="space-tabular" style={{ whiteSpace: 'nowrap' }}>
+        <span className="space-tabular">
           {v || '-'}
         </span>
       ),
     },
     {
       title: 'Activity',
-      width: 90,
+      width: 72,
       render: (_, record) => activityTimeCell(record, nowMs),
     },
     {
       title: 'Actions',
       fixed: 'right',
-      width: 140,
-      render: (_, record) => (
-        <div className={styles.actionGroup} onClick={(e) => e.stopPropagation()}>
-          <SandboxActions
-            status={record.status}
-            id={record.id}
-            resourceType={record.resource_type}
-            poolTemplate={record.pool_template}
-            onAction={handleAction}
-          />
-          <Dropdown menu={buildOverflowMenu(record)} trigger={['click']} placement="bottomRight">
-            <Tooltip title="Lifecycle, network & snapshots">
-              <Button
-                type="text"
-                size="small"
-                icon={<IconDotsVertical size={15} stroke={1.75} />}
-                aria-label="More sandbox actions"
-              />
-            </Tooltip>
-          </Dropdown>
-        </div>
-      ),
+      width: 82,
+      render: (_, record) => rowActions(record),
     },
   ];
 
   return (
-    <div className={styles.inventory}>
+    <div
+      className={styles.inventory}
+      onClickCapture={(event) => {
+        if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        if (!(event.target instanceof Element) || !event.target.closest('a[href^="/dashboard/sandboxes/"]:not([target])')) return;
+        const state = window.history.state;
+        if (!state?.sandboxList) return;
+        window.history.replaceState({ ...state, sandboxList: { ...state.sandboxList, scrollY: window.scrollY } }, '');
+      }}
+    >
       <PageHeader
         title="Sandboxes"
         subtitle="Inspect active workloads, quarantine queues, and sandbox lifecycle controls"
@@ -2078,17 +2123,9 @@ function SandboxesPage() {
               aria-label="Search sandboxes"
             />
             {paged && serverSearch ? (
-              <Tooltip title="A name or ID prefix is searched on the server as typed. Names match case-sensitively; an ID prefix starts with sbx_ or is a dashed UUID start, and its hex matches in either case. Hex digits and dashes alone, such as the ID column's label or a name like e2e-1, are matched two ways: anywhere in the IDs and names of this page, ignoring case, and on the server as the start of any name or ID, listed after this page. When the text is also an ID's hex digits (4 to 32, once dashes and a leading sbx_ are left out), the server is also searched for IDs that end with them, such as the ID column's label, and, from 8 digits, IDs that start with them; those matches are listed after this page too. A full ID or pod name is looked up directly.">
-                <span className={styles.helpIcon} aria-label="About the search">
-                  <IconHelpCircle size={15} stroke={1.75} />
-                </span>
-              </Tooltip>
+              <FilterHelp label="About the search">A name or ID prefix is searched on the server as typed. Names match case-sensitively; an ID prefix starts with sbx_ or is a dashed UUID start, and its hex matches in either case. Hex digits and dashes alone, such as the ID column's label or a name like e2e-1, are matched two ways: anywhere in the IDs and names of this page, ignoring case, and on the server as the start of any name or ID, listed after this page. When the text is also an ID's hex digits (4 to 32, once dashes and a leading sbx_ are left out), the server is also searched for IDs that end with them, such as the ID column's label, and, from 8 digits, IDs that start with them; those matches are listed after this page too. A full ID or pod name is looked up directly.</FilterHelp>
             ) : paged ? (
-              <Tooltip title="A name or ID prefix is searched on the server as typed. Names match case-sensitively; an ID prefix starts with sbx_ or is a dashed UUID start, and its hex matches in either case. Hex digits and dashes alone, such as the ID column's label or a name like e2e-1, are matched two ways: anywhere in the IDs and names of this page, ignoring case, and on the server as the start of any name or ID, listed after this page. A full ID or pod name is looked up directly.">
-                <span className={styles.helpIcon} aria-label="About the search">
-                  <IconHelpCircle size={15} stroke={1.75} />
-                </span>
-              </Tooltip>
+              <FilterHelp label="About the search">A name or ID prefix is searched on the server as typed. Names match case-sensitively; an ID prefix starts with sbx_ or is a dashed UUID start, and its hex matches in either case. Hex digits and dashes alone, such as the ID column's label or a name like e2e-1, are matched two ways: anywhere in the IDs and names of this page, ignoring case, and on the server as the start of any name or ID, listed after this page. A full ID or pod name is looked up directly.</FilterHelp>
             ) : null}
           </span>
 
@@ -2107,11 +2144,7 @@ function SandboxesPage() {
               aria-label="Template"
             />
             {templateOptions.partial ? (
-              <Tooltip title="The admin template list could not be read, so these are only the templates of the loaded rows and of your organization. Type a template name to filter on another.">
-                <span className={styles.helpIcon} aria-label="About the template list">
-                  <IconHelpCircle size={15} stroke={1.75} />
-                </span>
-              </Tooltip>
+              <FilterHelp label="About the template list">The admin template list could not be read, so these are only the templates of the loaded rows and of your organization. Type a template name to filter on another.</FilterHelp>
             ) : null}
           </span>
 
@@ -2148,14 +2181,14 @@ function SandboxesPage() {
           {nodesError ? (
             <span
               role="alert"
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--status-error)' }}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 'var(--type-caption)', color: 'var(--negative-fg)' }}
               title={nodesError}
             >
               <span>Nodes unavailable</span>
               <Button
                 type="link"
                 size="small"
-                style={{ padding: 0, height: 'auto', fontSize: 12 }}
+                style={{ padding: 0, height: 'auto', fontSize: 'var(--type-caption)' }}
                 onClick={() => void loadNodes()}
               >
                 Retry
@@ -2165,6 +2198,7 @@ function SandboxesPage() {
 
           <Button
             icon={<IconAdjustmentsHorizontal size={15} stroke={1.75} />}
+            aria-expanded={moreFiltersOpen}
             onClick={() => setMoreFiltersOpen((open) => !open)}
           >
             More filters{secondaryFilterCount > 0 ? ` (${secondaryFilterCount})` : ''}
@@ -2183,7 +2217,7 @@ function SandboxesPage() {
           ) : null}
 
           <span className={styles.filterCount}>
-            {paged
+            {!showResults ? (loading || lookupPending ? 'Loading…' : null) : exactLookup ? '1 match' : paged
               ? `${shownRows.sandboxes.length === loadedRows.sandboxes.length ? '' : `${shownRows.sandboxes.length} / `}${loadedRows.sandboxes.length} on page ${position.index + 1}`
               : `${filteredSandboxes.length} / ${sandboxes.length}${listTruncated ? '+' : ''}`}
           </span>
@@ -2204,11 +2238,7 @@ function SandboxesPage() {
                 aria-label={paged ? 'Stored lifecycle' : 'Status'}
               />
               {paged ? (
-                <Tooltip title="Matches the lifecycle the control plane stores for each sandbox, not the State column, which shows what the sandbox's node reports. A sandbox can match one lifecycle and show another state.">
-                  <span className={styles.helpIcon} aria-label="About the lifecycle filter">
-                    <IconHelpCircle size={15} stroke={1.75} />
-                  </span>
-                </Tooltip>
+                <FilterHelp label="About the lifecycle filter">Matches the lifecycle the control plane stores for each sandbox, not the State column, which shows what the sandbox's node reports. A sandbox can match one lifecycle and show another state.</FilterHelp>
               ) : null}
             </span>
 
@@ -2320,6 +2350,7 @@ function SandboxesPage() {
           showIcon
           style={{ marginBottom: 12 }}
           title={`${paged ? `Could not load page ${position.index + 1} of the sandboxes` : `Could not load the newest ${listLimit} sandboxes`}${orgFilter ? ` of ${orgNames.get(orgFilter) ?? orgFilter}` : ''}: ${listError}`}
+          description={hasCurrentList && !exactLookup ? 'Showing the last successful result. It may be out of date.' : undefined}
           action={<Button size="small" onClick={refreshAndReport}>Retry</Button>}
         />
       ) : olderFormat ? (
@@ -2333,8 +2364,8 @@ function SandboxesPage() {
         />
       ) : null}
 
-      <SectionPanel noPadding>
-        {(() => {
+      {(showResults || showPagination) && <SectionPanel noPadding>
+        {showResults && (() => {
           const sampledPageCount = Math.max(1, Math.ceil(shownRows.sandboxes.length / sampledPage.pageSize));
           const effectiveSampledPage = Math.min(sampledPage.current, sampledPageCount);
           const mobileSandboxes = paged
@@ -2343,7 +2374,6 @@ function SandboxesPage() {
               (effectiveSampledPage - 1) * sampledPage.pageSize,
               effectiveSampledPage * sampledPage.pageSize,
             );
-          const mobileScopeStale = (loading || lookupPending) && loadedScopeKey !== selectedScope.key;
           const sampledPagination = {
             ...tablePagination('sandboxes', sampledPage.pageSize),
             current: effectiveSampledPage,
@@ -2363,19 +2393,20 @@ function SandboxesPage() {
                   rowKey="id"
                   loading={loading || lookupPending}
                   size="small"
-                  className="compact-table"
+                  className="compact-table space-pinned-inventory"
                   pagination={paged ? false : sampledPagination}
-                  scroll={{ x: 1080 }}
+                  scroll={{ x: INVENTORY_WIDTH + EXPAND_WIDTH }}
                   expandable={{
+                    fixed: true,
                     showExpandColumn: true,
-                    columnWidth: 38,
+                    columnWidth: EXPAND_WIDTH,
                     expandRowByClick: false,
                     expandIcon: ({ expanded, onExpand, record, expandable }) => {
                       if (!expandable) {
                         return <span style={{ display: 'inline-block', width: 26 }} aria-hidden="true" />;
                       }
                       return (
-                        <Tooltip title={expanded ? 'Hide snapshots' : 'Show snapshots'}>
+                        <Tooltip title={expanded ? 'Hide snapshots' : 'Show snapshots'} trigger={['hover', 'focus']}>
                           <button
                             type="button"
                             className={styles.expandBtn}
@@ -2400,18 +2431,14 @@ function SandboxesPage() {
               </div>
 
               <div className="space-mobile-only">
-                {!mobileScopeStale && (loading || lookupPending) && mobileSandboxes.length > 0 ? (
-                  <div style={{ padding: '8px 16px', fontSize: 12, color: 'var(--fg-tertiary)', borderBottom: '1px solid var(--border-subtle)' }}>
+                {(loading || lookupPending) && mobileSandboxes.length > 0 ? (
+                  <div style={{ padding: '8px 16px', fontSize: 'var(--type-caption)', color: 'var(--fg-tertiary)', borderBottom: '1px solid var(--border-soft)' }}>
                     Refreshing sandboxes...
                   </div>
                 ) : null}
                 <div className="space-mobile-list">
-                  {mobileScopeStale ? (
-                    <div style={{ padding: '24px 16px', textAlign: 'center', color: 'var(--fg-secondary)', fontSize: 13 }}>
-                      Loading sandboxes...
-                    </div>
-                  ) : mobileSandboxes.length === 0 ? (
-                    <div style={{ padding: '24px 16px', textAlign: 'center', color: 'var(--fg-secondary)', fontSize: 13 }}>
+                  {mobileSandboxes.length === 0 ? (
+                    <div style={{ padding: '24px 16px', textAlign: 'center', color: 'var(--fg-secondary)', fontSize: 'var(--type-compact)' }}>
                       {loading || lookupPending ? 'Loading sandboxes...' : 'No sandboxes found'}
                     </div>
                   ) : (
@@ -2429,7 +2456,7 @@ function SandboxesPage() {
                                   href={`/dashboard/sandboxes/${record.id}`}
                                   style={{ fontWeight: 500, textDecoration: 'none', minWidth: 0, overflowWrap: 'anywhere' }}
                                 >
-                                  <code className="space-mono" style={{ fontSize: 13 }}>
+                                  <code className="space-mono" style={{ fontSize: 'var(--type-compact)' }}>
                                     {sandboxLabelOrId(record.id)}
                                   </code>
                                 </Link>
@@ -2438,6 +2465,7 @@ function SandboxesPage() {
                                   size="small"
                                   icon={<IconCopy size={13} stroke={1.75} />}
                                   aria-label="Copy sandbox ID"
+                                  style={{ width: 44, height: 44, flexShrink: 0 }}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     void copySandboxId(record.id);
@@ -2447,7 +2475,7 @@ function SandboxesPage() {
                               {record.name ? (
                                 <span
                                   style={{
-                                    fontSize: 12.5,
+                                    fontSize: 'var(--type-compact)',
                                     color: 'var(--fg-secondary)',
                                     overflowWrap: 'anywhere',
                                     lineHeight: 1.3,
@@ -2474,7 +2502,7 @@ function SandboxesPage() {
                           </div>
                           <div
                             style={{
-                              fontSize: 12.5,
+                              fontSize: 'var(--type-compact)',
                               color: 'var(--fg-primary)',
                               overflowWrap: 'anywhere',
                               wordBreak: 'break-word',
@@ -2487,17 +2515,10 @@ function SandboxesPage() {
                             {orgLabel ? <span>{orgLabel}</span> : null}
                             {record.active_node ? sandboxNodeDisplay(record) : null}
                             {userId && userLabel ? (
-                              <Tooltip title={`Filter by ${userLabel} (${userId})`}>
+                              <Tooltip title={`Filter by ${userLabel} (${userId})`} trigger={['hover', 'focus']}>
                                 <button
                                   type="button"
-                                  style={{
-                                    border: 'none',
-                                    background: 'transparent',
-                                    padding: 0,
-                                    color: 'var(--accent)',
-                                    fontSize: 12,
-                                    cursor: 'pointer',
-                                  }}
+                                  className={styles.metaFilter}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     setUserFilter(userId);
@@ -2512,6 +2533,9 @@ function SandboxesPage() {
                             {record.runtime ? <span>{record.runtime}</span> : null}
                             <span className="space-tabular">{formatBytes(record.disk_usage_bytes)}</span>
                             <span className="space-tabular">{record.age || '-'}</span>
+                            {snapshotsPanelAvailable(record) ? (
+                              <Link className={styles.metaLink} href={`/dashboard/sandboxes/${record.id}?tab=snapshots`}>Snapshots</Link>
+                            ) : null}
                           </div>
                           <div
                             style={{
@@ -2520,32 +2544,18 @@ function SandboxesPage() {
                               justifyContent: 'flex-end',
                               gap: 4,
                               paddingTop: 6,
-                              borderTop: '1px solid var(--border-subtle)',
+                              borderTop: '1px solid var(--border-soft)',
                             }}
                             onClick={(e) => e.stopPropagation()}
                           >
-                            <SandboxActions
-                              status={record.status}
-                              id={record.id}
-                              resourceType={record.resource_type}
-                              poolTemplate={record.pool_template}
-                              onAction={handleAction}
-                            />
-                            <Dropdown menu={buildOverflowMenu(record)} trigger={['click']} placement="bottomRight">
-                              <Button
-                                type="text"
-                                size="small"
-                                icon={<IconDotsVertical size={15} stroke={1.75} />}
-                                aria-label="More sandbox actions"
-                              />
-                            </Dropdown>
+                            {rowActions(record)}
                           </div>
                         </div>
                       );
                     })
                   )}
                 </div>
-                {!paged && !mobileScopeStale && shownRows.sandboxes.length > 0 ? (
+                {!paged && shownRows.sandboxes.length > 0 ? (
                   <div className={styles.paginationBar}>
                     <Pagination
                       simple
@@ -2564,9 +2574,9 @@ function SandboxesPage() {
           );
         })()}
 
-        {paged ? (
+        {showPagination ? (
           <div className={styles.paginationBar}>
-            <Text type="secondary" className="space-tabular" style={{ fontSize: 12 }}>
+            <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-caption)' }}>
               Page {position.index + 1}, newest first
             </Text>
             <div className={styles.paginationControls}>
@@ -2598,7 +2608,7 @@ function SandboxesPage() {
             </div>
           </div>
         ) : null}
-      </SectionPanel>
+      </SectionPanel>}
 
       {paged && !listStopped && beyondPage
         && !(beyondPage.answered && beyondPage.errors.length === 0 && fragmentRows.length === 0 && !beyondPage.more) ? (
@@ -2623,14 +2633,14 @@ function SandboxesPage() {
               </div>
             ) : (
               <Table
-                columns={columns}
+                columns={stackColumns(columns)}
                 dataSource={fragmentRows}
                 rowKey="id"
                 loading={!beyondPage.answered}
                 size="small"
-                className="compact-table"
+                className="compact-table space-stacked-table"
                 pagination={false}
-                scroll={{ x: 1180 }}
+                scroll={{ x: INVENTORY_WIDTH }}
               />
             )}
           </SectionPanel>
@@ -2645,19 +2655,19 @@ function SandboxesPage() {
             noPadding
           >
             <Table
-              columns={columns}
+              columns={stackColumns(columns)}
               dataSource={shownRows.nodeReported}
               rowKey="id"
               loading={loading}
               size="small"
-              className="compact-table"
+              className="compact-table space-stacked-table"
               pagination={tablePagination('node-reported rows')}
-              scroll={{ x: 1180 }}
+              scroll={{ x: INVENTORY_WIDTH }}
             />
           </SectionPanel>
         </div>
       ) : paged && (nodeReportedAt === 'filtered' || nodeReportedAt === 'first-page') ? (
-        <Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 10 }}>
+        <Text type="secondary" style={{ display: 'block', fontSize: 'var(--type-caption)', marginTop: 10 }}>
           {nodeReportedAt === 'filtered'
             ? 'Filters leave out the warm-pool slots and other rows nodes report without a database row; they are listed on the first page with no filter set.'
             : 'The warm-pool slots and other rows nodes report without a database row are listed on the first page.'}
@@ -2726,7 +2736,7 @@ function SandboxesPage() {
               </Form.Item>
               {sandboxOwnerText(owner) ? (
                 <div style={{ marginTop: -12, marginBottom: 12 }}>
-                  <Text type={owner.kind === 'failed' || owner.kind === 'no-users' ? 'danger' : 'secondary'} style={{ fontSize: 12 }}>
+                  <Text type={owner.kind === 'failed' || owner.kind === 'no-users' ? 'danger' : 'secondary'} style={{ fontSize: 'var(--type-caption)' }}>
                     {sandboxOwnerText(owner)}
                     {owner.kind === 'failed' ? (
                       <Button
@@ -2792,7 +2802,7 @@ function SandboxesPage() {
         <NetworkPolicyDesigner
           open={!!editingNetworkSandbox}
           targetKind="sandbox"
-          targetName={sandboxLabelOrId(editingNetworkSandbox.id)}
+          targetName={editingNetworkSandbox.id}
           templateName={editingNetworkSandbox.template}
           policy={editingNetworkSandbox.network_policy_override}
           templatePolicy={templatePolicyForSandbox(editingNetworkSandbox)}
@@ -2807,7 +2817,17 @@ function SandboxesPage() {
         open={!!editingLifecycleSandbox}
         onCancel={closeLifecycleModal}
         footer={[
-          <Button key="clear" danger onClick={handleLifecycleClear}>Clear</Button>,
+          editingLifecycleSandbox && (
+            <ConfirmAction
+              key={editingLifecycleSandbox.id}
+              title={`Clear auto lifecycle for sandbox ${editingLifecycleSandbox.id}?`}
+              okText="Clear"
+              okType="danger"
+              onConfirm={handleLifecycleClear}
+            >
+              <Button danger>Clear</Button>
+            </ConfirmAction>
+          ),
           <Button key="cancel" onClick={closeLifecycleModal}>Cancel</Button>,
           <Button key="save" type="primary" onClick={() => lifecycleForm.submit()}>Save</Button>,
         ]}

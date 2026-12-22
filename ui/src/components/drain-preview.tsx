@@ -1,5 +1,7 @@
 import { Link } from 'wouter';
-import { Alert, Button, Card, Descriptions, Progress, Space, Table, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Descriptions, Progress, Space, Table, Typography } from 'antd';
+
+import { StatusPill, stackColumns, type SemanticTone } from './ui-primitives';
 
 import {
   PREVIEW_TOOLTIP,
@@ -9,6 +11,8 @@ import {
   readinessSummary,
   refusalsText,
   type DrainPreview,
+  type DrainPreviewPending,
+  type PreviewReason,
   type PreviewFailure,
   type Readiness,
 } from '@/lib/drain-preview';
@@ -27,16 +31,16 @@ function SandboxRef({ id }: { id: string }) {
 // also says why the check failed and what `:drain` would refuse.
 export function ReadinessBadge({ result, failure }: { result?: Readiness; failure?: PreviewFailure | null }) {
   if (!result) return <Text type="secondary">Not checked</Text>;
-  const [label, color] = {
-    clean: ['CLEAN', 'green'],
-    not_clean: ['NOT CLEAN', 'red'],
-    unknown: ['UNKNOWN', 'gold'],
-  }[result.verdict];
+  const [label, tone]: readonly [string, SemanticTone] = ({
+    clean: ['CLEAN', 'positive'],
+    not_clean: ['NOT CLEAN', 'negative'],
+    unknown: ['UNKNOWN', 'warning'],
+  } as const)[result.verdict];
   const summary = readinessSummary(result, failure);
   const refusals = refusalsText(failure?.refusals ?? result.refusals ?? []);
   return (
     <Space orientation="vertical" size={0}>
-      <Tag color={color} data-testid="drain-preview-verdict-tag">{label}</Tag>
+      <StatusPill tone={tone} dataTestId="drain-preview-verdict-tag">{label}</StatusPill>
       {summary ? <Text type={result.activityOnly ? undefined : 'secondary'}>{summary}</Text> : null}
       {failure ? (
         <Typography.Paragraph ellipsis={{ rows: 3 }} style={{ margin: 0 }} data-testid="drain-preview-failure">
@@ -65,7 +69,7 @@ function byPosition<T extends object>(rows: T[]): (T & { key: number })[] {
 
 // What a pending sandbox waits on, colored by whether a drain moves it.
 function waitTag(wait: string) {
-  return <Tag color={isWait(wait) ? 'gold' : undefined}>{wait}</Tag>;
+  return <StatusPill tone={isWait(wait) ? 'warning' : 'neutral'}>{wait}</StatusPill>;
 }
 
 // The node page's panel: the last preview's verdict, every blocker, and what
@@ -120,21 +124,23 @@ export function DrainPreviewPanel({
         <div data-testid="drain-preview-reasons" style={{ marginBottom: 12 }}>
           <Title level={5}>Reasons</Title>
           <Table
+            className="compact-table space-stacked-table"
             size="small"
             styles={evidenceTableStyles}
             dataSource={byPosition(result.reasons)}
             pagination={result.reasons.length > 20 ? { pageSize: 20 } : false}
-            columns={[
+            columns={stackColumns<PreviewReason & { key: number }>([
               { title: 'Reason', dataIndex: 'code', render: (code: string) => code.replaceAll('_', ' ') },
               { title: 'Sandbox', dataIndex: 'sandbox_id', render: (id?: string) => id ? <SandboxRef id={id} /> : null },
               { title: 'Source', dataIndex: 'source' },
               { title: 'Detail', dataIndex: 'detail' },
-            ]}
+            ])}
           />
         </div>
       ) : null}
       {result?.blocked?.length ? (
         <Table
+          className="compact-table"
           size="small"
           styles={evidenceTableStyles}
           dataSource={byPosition(result.blocked)}
@@ -154,7 +160,7 @@ export function DrainPreviewPanel({
       ) : null}
       {preview || pending.length ? (
         <>
-          <Descriptions size="small" column={2}>
+          <Descriptions size="small" column={{ xs: 1, sm: 2, md: 2, lg: 2, xl: 2, xxl: 2 }}>
             {preview ? (
               <Descriptions.Item label="Already evacuated">{Array.isArray(preview.evacuated) ? preview.evacuated.length : 0}</Descriptions.Item>
             ) : null}
@@ -175,17 +181,18 @@ export function DrainPreviewPanel({
 
           <Title level={5} style={{ marginTop: 12 }}>Planned evacuation and waits ({pending.length})</Title>
           <Table
+            className="compact-table space-stacked-table"
             size="small"
             styles={evidenceTableStyles}
             dataSource={byPosition(pending)}
             pagination={pending.length > 20 ? { pageSize: 20 } : false}
             locale={{ emptyText: 'Nothing to do or wait for' }}
-            columns={[
+            columns={stackColumns<DrainPreviewPending & { key: number }>([
               { title: 'Sandbox', dataIndex: 'sandbox_id', render: (v: string) => <SandboxRef id={v} /> },
               { title: 'Wait', dataIndex: 'wait', render: (v: string) => waitTag(v) },
               { title: 'Running', dataIndex: 'running', render: (v: boolean) => (v ? 'yes' : 'no') },
               { title: 'Reason', dataIndex: 'reason', render: (v: string | undefined) => v ?? <Text type="secondary">—</Text> },
-            ]}
+            ])}
           />
         </>
       ) : !result && !loading ? (

@@ -126,3 +126,33 @@ fn linux_ssh_preserves_namespace_credentials_and_environment_arguments() {
         assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
     }
 }
+
+#[test]
+fn client_commands_do_not_take_over_operator_arguments() {
+    use super::Cli;
+    use clap::Parser;
+
+    for (args, id, command) in [
+        (&["00000001"][..], "00000001", &[][..]),
+        (&["00000001", "setup"], "00000001", &["setup"]),
+        (
+            &["--user", "root", "00000001", "enable", "x"],
+            "00000001",
+            &["enable", "x"],
+        ),
+        (&["--proxy", "sbx_1"], "sbx_1", &[]),
+    ] {
+        let cli = Cli::try_parse_from([&["space-ssh"], args].concat()).expect("operator form");
+        assert!(cli.client.is_none(), "{args:?}");
+        assert_eq!(
+            (cli.id.as_deref(), &cli.command[..]),
+            (
+                Some(id),
+                &command.iter().map(ToString::to_string).collect::<Vec<_>>()[..]
+            )
+        );
+    }
+    let cli = Cli::try_parse_from(["space-ssh", "setup"]).expect("client form");
+    assert!(cli.client.is_some());
+    assert!(Cli::try_parse_from(["space-ssh"]).is_err());
+}

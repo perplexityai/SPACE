@@ -86,6 +86,13 @@ impl TemplateManager for TemplateManagerService {
         TemplateManagerService::get_template(self, request).await
     }
 
+    async fn get_template_network_policy(
+        &self,
+        request: Request<crate::proto::GetTemplateNetworkPolicyRequest>,
+    ) -> Result<Response<crate::proto::GetTemplateNetworkPolicyResponse>, Status> {
+        TemplateManagerService::get_template_network_policy(self, request).await
+    }
+
     async fn update_template_settings(
         &self,
         request: Request<UpdateTemplateSettingsRequest>,

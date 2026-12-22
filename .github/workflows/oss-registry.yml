@@ -9,16 +9,20 @@ on:
     paths:
       - infra/space/aws/oss-registry/**
       - infra/space/aws/modules/ecr-repositories/**
+      - infra/space/aws/BUILD.bazel
+      - infra/space/aws/no_provider_backend_test.py
+      - bazel/iac/**
+      # The Terraform pin.
+      - MODULE.bazel
       - .github/workflows/oss-registry.yml
-      - ci/scripts/tfswitch-lite.sh
-      - ci/scripts/ensure-uv.sh
+      - .github/actions/setup-buildbuddy/**
 
 permissions:
   contents: read
 
 env:
-  ROOT_DIR: infra/space/aws/oss-registry
-  MODULE_DIR: infra/space/aws/modules/ecr-repositories
+  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+  BB_READ_ONLY: "1"
 
 jobs:
   validate:
@@ -32,32 +36,20 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Terraform
+      - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
+
+      # Static checks (fmt, the ECR module's provider/backend guard) and the
+      # networked init/validate functional test, with pinned Terraform from
+      # //bazel/iac. --test_tag_filters clears test:ci's -external filter.
+      - name: Check and validate with Bazel
         run: |
           set -euo pipefail
-          UV_BIN="$(bash ci/scripts/ensure-uv.sh)" TFSWITCH_INSTALL_DIR="${RUNNER_TEMP}/bin" \
-            bash ci/scripts/tfswitch-lite.sh "$(tr -d '[:space:]' <"${ROOT_DIR}/.terraform-version")"
-          echo "${RUNNER_TEMP}/bin" >>"${GITHUB_PATH}"
-
-      - name: Check formatting
-        run: terraform fmt -check -recursive -diff "${ROOT_DIR}" "${MODULE_DIR}"
-
-      # A provider or backend block would stop other roots from calling the
-      # module, the private repository's among them.
-      - name: Check the module configures no provider or backend
-        run: |
-          set -euo pipefail
-          if grep -rnE '^[[:space:]]*(provider|backend)[[:space:]]+"' --include='*.tf' "${MODULE_DIR}"; then
-            echo "::error::${MODULE_DIR} must not declare a provider or backend block."
-            exit 1
-          fi
-
-      - name: Validate
-        run: |
-          set -euo pipefail
-          for dir in "${MODULE_DIR}" "${ROOT_DIR}"; do
-            echo "::group::${dir}"
-            terraform -chdir="${dir}" init -backend=false -input=false -lockfile=readonly
-            terraform -chdir="${dir}" validate
-            echo "::endgroup::"
-          done
+          # Weakened Safeguards Are Justified: bazel-rust-static-ci.yml enforces Clippy and rustfmt.
+          bazel test --config=ci \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            --test_tag_filters= --test_output=errors \
+            //infra/space/aws:terraform_fmt_test \
+            //infra/space/aws:ecr_module_no_provider_backend_test \
+            //infra/space/aws:oss_registry_validate_test

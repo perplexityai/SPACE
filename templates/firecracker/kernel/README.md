@@ -22,6 +22,12 @@ Docker with BuildKit is required. The default artifacts are written to
 `config`, and `vmlinux.bin.sha256`. Source and resolved kernel versions must match
 the requested version; the base config digest is verified before compilation.
 
+`smoke-boot.sh` boots a built kernel under QEMU and takes the same `ARCH`. Both
+architectures boot with `console=ttyS0` on a 16550 UART, the only serial console
+driver in the Firecracker base configs; the aarch64 kernel has no PL011 driver,
+so the aarch64 smoke VM adds a PCI 16550 instead of using the `virt` machine's
+built-in UART.
+
 The build and QEMU smoke images share a digest-pinned Ubuntu base and a dated
 [Ubuntu package snapshot](https://snapshot.ubuntu.com/). Update the base digest
 and `UBUNTU_SNAPSHOT` in `Dockerfile` together to pick up dependency fixes, using
@@ -67,9 +73,15 @@ Only x86_64 is supported; aarch64 snapshot restore remains unvalidated. A kernel
 is separate from the seed root filesystem and is identified by its binary digest.
 A build does not select a fleet default or change an existing template's kernel.
 
-## Main CI
+## CI
 
-Main CI runs `ci.sh publish`, which builds the default kernel and smoke-boots it
+GitHub CI builds both architectures with Bazel
+(`//bazel/guest_kernel:vmlinux_<arch>`, from `build-kernel.sh` and a pinned
+toolchain sysroot) and boots each under pinned QEMU
+(`//bazel/guest_kernel:guest_kernel_smoke_<arch>_test`) in
+`.github/workflows/bazel-guest-kernel-ci.yml`, which Pull and Main CI call.
+
+`ci.sh publish` builds the default kernel with Docker and smoke-boots it
 unless a pass of this directory's exact contents is already recorded in GHCR.
 Any file in this directory, with its executable bit, is part of that record's
 key, so keep everything the check depends on here. While Docker Hub and

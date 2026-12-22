@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'wouter';
-import { Alert, Button, Checkbox, Input, Select, Space, Table, Tooltip, Typography } from 'antd';
+import { Alert, Button, Checkbox, Input, Select, Space, Spin, Table, Tooltip, Typography } from 'antd';
 import { IconRefresh, IconSearch } from '@tabler/icons-react';
 import type { ColumnsType } from 'antd/es/table';
 
 import { PageHeader, SectionPanel, StatusPill, type SemanticTone } from '@/components/ui-primitives';
+import { useRecordPage } from '@/components/responsive-records';
 import { adminApi } from '@/lib/api';
 import { publicSandboxIdFromAny } from '@/lib/sandbox-id';
-import { tablePagination } from '@/lib/table-pagination';
 
 const { Text } = Typography;
 
@@ -107,10 +107,10 @@ function renderAuditTarget(event: AuditEvent) {
         <StatusPill tone="neutral">{type}</StatusPill>
         {href ? (
           <Link href={href} style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
-            <code className="space-mono" style={{ fontSize: 12 }}>{label}</code>
+            <code className="space-mono" style={{ fontSize: 'var(--type-caption)' }}>{label}</code>
           </Link>
         ) : (
-          <code className="space-mono" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{label}</code>
+          <code className="space-mono" style={{ fontSize: 'var(--type-caption)', overflowWrap: 'anywhere' }}>{label}</code>
         )}
       </Space>
     );
@@ -121,7 +121,7 @@ function renderAuditTarget(event: AuditEvent) {
       <Space size={6} wrap>
         <StatusPill tone="neutral">user</StatusPill>
         <Link href={`/dashboard/users/${encodeURIComponent(event.target_user_id)}`}>
-          <code className="space-mono" style={{ fontSize: 12 }}>{event.target_user_id}</code>
+          <code className="space-mono" style={{ fontSize: 'var(--type-caption)' }}>{event.target_user_id}</code>
         </Link>
       </Space>
     );
@@ -132,7 +132,7 @@ function renderAuditTarget(event: AuditEvent) {
       <Space size={6} wrap>
         <StatusPill tone="neutral">org</StatusPill>
         <Link href={`/dashboard/orgs/${encodeURIComponent(event.target_org_id)}`}>
-          <code className="space-mono" style={{ fontSize: 12 }}>{event.target_org_id}</code>
+          <code className="space-mono" style={{ fontSize: 'var(--type-caption)' }}>{event.target_org_id}</code>
         </Link>
       </Space>
     );
@@ -140,7 +140,7 @@ function renderAuditTarget(event: AuditEvent) {
 
   if (type || id) {
     return (
-      <code className="space-mono" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>
+      <code className="space-mono" style={{ fontSize: 'var(--type-caption)', overflowWrap: 'anywhere' }}>
         {[type, id].filter(Boolean).join(':')}
       </code>
     );
@@ -179,7 +179,11 @@ export default function AuditPage() {
       });
   };
 
-  useEffect(load, [limit]);
+  useEffect(() => {
+    setEvents([]);
+    setError(null);
+    load();
+  }, [limit]);
 
   const failedCount = useMemo(
     () => events.filter((e) => !e.success).length,
@@ -207,32 +211,27 @@ export default function AuditPage() {
       ].some((v) => v?.toLowerCase().includes(needle));
     });
   }, [events, failuresOnly, methodFilter, needle]);
+  const page = useRecordPage(rows, 'events');
 
   const columns: ColumnsType<AuditEvent> = [
     {
-      title: 'When',
-      dataIndex: 'created_at',
-      width: 170,
-      render: (v: string) => (
-        <Tooltip title={v}>
-          <span className="space-tabular" style={{ whiteSpace: 'nowrap', fontSize: 12.5 }}>
-            {new Date(v).toLocaleString()}
-          </span>
-        </Tooltip>
-      ),
-    },
-    {
-      title: 'Actor',
+      title: 'When & actor',
       dataIndex: 'actor_email',
-      width: 195,
-      render: (v: string | null, e) =>
-        e.actor_user_id ? (
-          <Link href={`/dashboard/users/${e.actor_user_id}`} style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
-            {v || e.actor_user_id}
-          </Link>
-        ) : (
-          v || '-'
-        ),
+      width: 210,
+      render: (v: string | null, e) => (
+        <div style={{ overflowWrap: 'anywhere' }}>
+          <Tooltip title={e.created_at}>
+            <time dateTime={e.created_at} className="space-tabular" style={{ display: 'block', fontSize: 'var(--type-caption)' }}>
+              {new Date(e.created_at).toLocaleString()}
+            </time>
+          </Tooltip>
+          {e.actor_user_id ? (
+            <Link href={`/dashboard/users/${e.actor_user_id}`}>
+              {v || e.actor_user_id}
+            </Link>
+          ) : (v || '-')}
+        </div>
+      ),
     },
     {
       title: 'Target',
@@ -254,27 +253,22 @@ export default function AuditPage() {
       title: 'Path',
       dataIndex: 'path',
       render: (v: string) => (
-        <code className="space-mono" style={{ overflowWrap: 'anywhere', wordBreak: 'break-word', fontSize: 12 }}>
+        <code className="space-mono" style={{ overflowWrap: 'anywhere', fontSize: 'var(--type-caption)' }}>
           {v}
         </code>
       ),
     },
     {
-      title: 'Status',
+      title: 'Status & duration',
       dataIndex: 'status_code',
-      width: 85,
-      render: (v: number, e) => (
-        <StatusPill tone={e.success ? 'positive' : 'negative'}>
-          <span className="space-tabular">{v}</span>
-        </StatusPill>
-      ),
-    },
-    {
-      title: 'Duration',
-      dataIndex: 'duration_ms',
-      width: 96,
+      width: 100,
       align: 'right',
-      render: (v: number) => <span className="space-tabular">{v} ms</span>,
+      render: (v: number, e) => (
+        <div className="space-tabular">
+          <StatusPill tone={e.success ? 'positive' : 'negative'}>{v}</StatusPill>
+          <div style={{ fontSize: 'var(--type-caption)', color: 'var(--fg-secondary)' }}>{e.duration_ms} ms</div>
+        </div>
+      ),
     },
   ];
 
@@ -306,13 +300,14 @@ export default function AuditPage() {
           allowClear
           prefix={<IconSearch size={15} stroke={1.75} style={{ color: 'var(--fg-tertiary)' }} />}
           placeholder="Search actor, target, method, path, or status"
+          aria-label="Search audit events"
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => { setQuery(e.target.value); page.resetPage(); }}
           style={{ width: 340, maxWidth: '100%' }}
         />
         <Select<MethodFilter>
           value={methodFilter}
-          onChange={setMethodFilter}
+          onChange={(value) => { setMethodFilter(value); page.resetPage(); }}
           style={{ width: 130 }}
           aria-label="HTTP method"
           options={HTTP_METHODS.map((m) => ({
@@ -322,7 +317,7 @@ export default function AuditPage() {
         />
         <Checkbox
           checked={failuresOnly}
-          onChange={(e) => setFailuresOnly(e.target.checked)}
+          onChange={(e) => { setFailuresOnly(e.target.checked); page.resetPage(); }}
         >
           Failures only{failedCount > 0 ? ` (${failedCount})` : ''}
         </Checkbox>
@@ -334,7 +329,7 @@ export default function AuditPage() {
           options={[50, 100, 250].map((n) => ({ value: n, label: `Newest ${n}` }))}
         />
         {windowSummary ? (
-          <Text type="secondary" className="space-tabular" style={{ marginLeft: 'auto', fontSize: 12.5 }}>
+          <Text type="secondary" className="space-tabular" style={{ marginLeft: 'auto', fontSize: 'var(--type-compact)' }}>
             {hasFilter ? `${rows.length} matching · ` : ''}{windowSummary}
           </Text>
         ) : null}
@@ -345,24 +340,80 @@ export default function AuditPage() {
           type="error"
           showIcon
           title={events.length ? `${error}. The rows below are from the previous load.` : error}
+          action={<Button size="small" loading={loading} onClick={load}>Retry</Button>}
           style={{ marginBottom: 14 }}
         />
       ) : null}
 
       <SectionPanel noPadding>
-        <Table
-          className="compact-table"
-          columns={columns}
-          dataSource={rows}
-          rowKey="id"
-          size="small"
-          loading={loading}
-          scroll={{ x: 1020 }}
-          pagination={tablePagination('events')}
-          locale={{
-            emptyText: error && events.length === 0 ? 'Not loaded' : hasFilter ? 'No events match' : 'No audit events',
-          }}
-        />
+        {(() => {
+          const emptyMsg = error && events.length === 0 ? 'Not loaded' : hasFilter ? 'No events match' : 'No audit events';
+          return (
+            <section
+              ref={page.results}
+              tabIndex={-1}
+              className="space-admin-collection"
+              data-compact-at="activity"
+              aria-label="Audit results"
+            >
+              <div className="space-desktop-only">
+                <Table
+                  className="compact-table"
+                  columns={columns}
+                  dataSource={page.rows}
+                  rowKey="id"
+                  size="small"
+                  loading={loading}
+                  scroll={{ x: 960 }}
+                  pagination={false}
+                  locale={{ emptyText: loading ? null : emptyMsg }}
+                />
+              </div>
+              <div className="space-mobile-only">
+                {loading && rows.length === 0 ? (
+                  <div style={{ padding: 28, textAlign: 'center' }}><Spin /></div>
+                ) : rows.length === 0 ? (
+                  <div className="space-table-empty">{emptyMsg}</div>
+                ) : (
+                  <div className="space-mobile-list">
+                    {page.rows.map((e) => (
+                      <div key={e.id} className="space-mobile-row">
+                        <div className="space-mobile-row-head">
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
+                            <StatusPill tone={methodTone(e.method)}>
+                              <span className="space-mono">{e.method}</span>
+                            </StatusPill>
+                            <StatusPill tone={e.success ? 'positive' : 'negative'}>
+                              <span className="space-tabular">{e.status_code}</span>
+                            </StatusPill>
+                          </div>
+                          <span className="space-tabular" style={{ fontSize: 'var(--type-caption)', color: 'var(--fg-tertiary)' }}>
+                            {e.duration_ms} ms
+                          </span>
+                        </div>
+                        <code className="space-mono" style={{ fontSize: 'var(--type-caption)', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+                          {e.path}
+                        </code>
+                        {renderAuditTarget(e)}
+                        <div className="space-mobile-row-meta">
+                          {e.actor_user_id ? (
+                            <Link href={`/dashboard/users/${e.actor_user_id}`} style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+                              {e.actor_email || e.actor_user_id}
+                            </Link>
+                          ) : (
+                            <span>{e.actor_email || '-'}</span>
+                          )}
+                          <span className="space-tabular">{new Date(e.created_at).toLocaleString()}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+              {page.pager}
+            </section>
+          );
+        })()}
       </SectionPanel>
     </div>
   );

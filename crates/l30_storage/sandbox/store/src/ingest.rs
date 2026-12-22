@@ -52,6 +52,8 @@ use pplx_space_sql_locator::sql;
 use sqlx::types::{Json, JsonValue};
 use uuid::Uuid;
 
+use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps};
+
 /// The `jsonb_to_recordset` column list of one published sandbox row with
 /// its transition receipt, as the publish path serializes it.
 /// [`lock_suspended_projection_candidates`](crate::quarantine_publication::lock_suspended_projection_candidates)
@@ -136,18 +138,41 @@ pub async fn mark_published_quarantined(
 /// `lifecycle = 'failed'`, returning each moved row with the lifecycle it
 /// left. **Observed projection**: the node reported the runtime failed.
 ///
-/// `rows` is a recordset of `{sandbox_id, published_lifecycle}`. The
-/// statement claims before it writes: its `claimed` CTE takes
-/// `FOR NO KEY UPDATE` on rows still on `node_id` and outside the terminal
-/// and hold lifecycles, so a row a concurrent writer holds is re-read at its
-/// committed version once the lock is granted, and the returned from-state is
-/// the lifecycle the update actually replaced. The lock is part of the
-/// statement.
+/// `rows` is a recordset of `{sandbox_id, published_lifecycle}`. Locks matching
+/// rows `FOR NO KEY UPDATE` in a separate statement before re-checking
+/// unsettled dispatches under a fresh `READ COMMITTED` snapshot, so a row a
+/// concurrent writer holds is re-read at its committed version once the lock is
+/// granted, and the returned from-state is the lifecycle the update actually
+/// replaced.
 pub async fn mark_published_failed(
-    executor: impl Executor<'_>,
+    executor: impl GuardedWriteHandle,
     node_id: NodeId,
     rows: JsonValue,
 ) -> Result<Vec<(SandboxId, String)>, DbError> {
+    let mut tx = executor.begin_guard_tx().await?;
+    // Acquire `FOR NO KEY UPDATE OF s` in a separate statement before checking
+    // unsettled dispatches so READ COMMITTED takes a fresh snapshot.
+    let locked: Vec<Uuid> = sqlx::query_scalar(sql!(
+        "SELECT s.id
+           FROM sandboxes s
+           JOIN jsonb_to_recordset($2::jsonb) AS input(sandbox_id UUID, published_lifecycle TEXT)
+             ON input.sandbox_id = s.id
+          WHERE s.active_node_id = $1
+            AND s.managed_by = $3
+            AND input.published_lifecycle = 'failed'
+            AND LOWER(TRIM(s.lifecycle)) NOT IN ('failed', 'quarantined', 'deleted', 'deleting')
+          ORDER BY s.id
+            FOR NO KEY UPDATE OF s"
+    ))
+    .bind(node_id)
+    .bind(Json(&rows))
+    .bind(SubstrateKind::Kubernetes)
+    .fetch_all(tx.as_sqlx())
+    .await?;
+    if locked.is_empty() {
+        tx.finish().await?;
+        return Ok(Vec::new());
+    }
     let failed_sandboxes = sqlx::query_as::<_, (Uuid, String)>(sql!(
         "WITH input AS (
              SELECT *
@@ -160,7 +185,8 @@ pub async fn mark_published_failed(
              SELECT s.id, s.lifecycle
              FROM sandboxes s
              JOIN input ON input.sandbox_id = s.id
-             WHERE s.active_node_id = $1
+             WHERE s.id = ANY($4::uuid[])
+               AND s.active_node_id = $1
                AND s.managed_by = $3
                AND input.published_lifecycle = 'failed'
                AND LOWER(TRIM(s.lifecycle)) NOT IN (
@@ -169,6 +195,12 @@ pub async fn mark_published_failed(
                    'deleted',
                    'deleting'
                )
+               AND (
+                   SELECT 1
+                     FROM sandbox_runtime_upgrade_dispatches d
+                    WHERE d.sandbox_id = s.id
+                      AND d.settled_at IS NULL
+               ) IS NULL
              FOR NO KEY UPDATE OF s
          )
          UPDATE sandboxes s
@@ -180,8 +212,10 @@ pub async fn mark_published_failed(
     .bind(node_id)
     .bind(Json(rows))
     .bind(SubstrateKind::Kubernetes)
-    .fetch_all(executor.into_sqlx())
+    .bind(&locked)
+    .fetch_all(tx.as_sqlx())
     .await?;
+    tx.finish().await?;
     Ok(failed_sandboxes
         .into_iter()
         .map(|(sandbox_id, lifecycle)| (SandboxId::from_uuid(sandbox_id), lifecycle))
@@ -325,16 +359,24 @@ where
         );
         sql!(format!(
             "WITH candidate AS (
-             SELECT *
+             SELECT raw.*
                FROM UNNEST(
                    $1::UUID[], $2::BOOL[], $3::UUID[], $4::TEXT[], $5::TEXT[],
                    $6::BIGINT[], $7::TEXT[], $8::BOOL[], $9::UUID[]
-               ) AS candidate(
+               ) AS raw(
                    id, clear_marker, published_artifact_id,
                    published_artifact_kind, published_artifact_origin,
                    published_execution_generation, published_pod_uid,
                    published_pod_uid_was_missing, captured_artifact_id
                )
+               JOIN sandboxes s ON s.id = raw.id
+              WHERE LOWER(TRIM(s.lifecycle)) = 'quarantined'
+                 OR (
+                     SELECT 1
+                       FROM sandbox_runtime_upgrade_dispatches d
+                      WHERE d.sandbox_id = s.id
+                        AND d.settled_at IS NULL
+                 ) IS NULL
          ),
          retired_execution AS (
              UPDATE sandbox_k8s_executions e
@@ -460,50 +502,94 @@ where
 /// ([`pplx_space_sandbox_routability::routable_execution_or_non_k8s`]), which
 /// stays `restoring` so the next connect can hydrate the in-flight pod.
 pub async fn converge_published_restoring_to_started(
-    executor: impl Executor<'_>,
+    executor: impl GuardedWriteHandle,
     node_id: NodeId,
     rows: JsonValue,
 ) -> Result<Vec<SandboxId>, DbError> {
-    // Publishing `started` proves the node-local runtime finished, but for
-    // Kubernetes sandboxes the control plane also needs a routable active
-    // execution row. The blocking wake/restore path is what hydrates that row
-    // with `running` + pod IP; if it timed out first, keep the row in
-    // `restoring` so the next connect can wait on and hydrate the in-flight
+    // Only converge when the active execution is routable (for k8s:
+    // running with a pod IP). A node can report `started` before its
+    // pod-IP sync finishes or while the execution is still `pending`;
+    // converging early would leave the sandbox `started` with no routable
     // pod instead of treating it as a started sandbox with a broken execution.
     // Evacuation-marked rows are owned by the node-drain redrive (the same
     // exemption the sweeper makes) and are left alone.
-    let routable_execution =
-        pplx_space_sandbox_routability::routable_execution_or_non_k8s("s", "$4");
-    let restored_convergence_query = format!(
-        "WITH input AS (
-             SELECT *
-             FROM jsonb_to_recordset($2::jsonb) AS input(
-                 sandbox_id UUID,
-                 published_lifecycle TEXT,
-                 transition_receipt_kind TEXT
+    static PRELOCK_QUERY: LazyLock<String> = LazyLock::new(|| {
+        let routable_execution =
+            pplx_space_sandbox_routability::routable_execution_or_non_k8s("s", "$4");
+        sql!(format!(
+            "SELECT s.id
+               FROM sandboxes s
+               JOIN jsonb_to_recordset($2::jsonb) AS input(
+                   sandbox_id UUID,
+                   published_lifecycle TEXT,
+                   transition_receipt_kind TEXT
+               ) ON input.sandbox_id = s.id
+              WHERE s.active_node_id = $1
+                AND s.evacuation_restore_target IS NULL
+                AND input.published_lifecycle = 'started'
+                AND input.transition_receipt_kind IS DISTINCT FROM $3
+                AND LOWER(TRIM(s.lifecycle)) = 'restoring'
+                AND {routable_execution}
+              ORDER BY s.id
+                FOR NO KEY UPDATE OF s"
+        ))
+    });
+    static UPDATE_QUERY: LazyLock<String> = LazyLock::new(|| {
+        let routable_execution =
+            pplx_space_sandbox_routability::routable_execution_or_non_k8s("s", "$4");
+        sql!(format!(
+            "WITH input AS (
+                 SELECT *
+                 FROM jsonb_to_recordset($2::jsonb) AS input(
+                     sandbox_id UUID,
+                     published_lifecycle TEXT,
+                     transition_receipt_kind TEXT
+                 )
              )
-         )
-         UPDATE sandboxes s
-         SET lifecycle = 'started'
-         FROM input
-         WHERE s.id = input.sandbox_id
-           AND s.active_node_id = $1
-           AND s.evacuation_restore_target IS NULL
-           AND input.published_lifecycle = 'started'
-           AND input.transition_receipt_kind IS DISTINCT FROM $3
-           AND LOWER(TRIM(s.lifecycle)) = 'restoring'
-           AND {routable_execution}
-         RETURNING s.id"
-    );
-    Ok(sqlx::query_scalar::<_, SandboxId>(sqlx::AssertSqlSafe(sql!(
-        restored_convergence_query.as_str()
-    )))
-    .bind(node_id)
-    .bind(Json(rows))
-    .bind(SandboxTransitionReceiptKind::ActivationCompleted.as_str())
-    .bind(SubstrateKind::Kubernetes)
-    .fetch_all(executor.into_sqlx())
-    .await?)
+             UPDATE sandboxes s
+             SET lifecycle = 'started'
+             FROM input
+             WHERE s.id = input.sandbox_id
+               AND s.id = ANY($5::uuid[])
+               AND s.active_node_id = $1
+               AND s.evacuation_restore_target IS NULL
+               AND input.published_lifecycle = 'started'
+               AND input.transition_receipt_kind IS DISTINCT FROM $3
+               AND LOWER(TRIM(s.lifecycle)) = 'restoring'
+               AND {routable_execution}
+               AND (
+                   SELECT 1
+                     FROM sandbox_runtime_upgrade_dispatches d
+                    WHERE d.sandbox_id = s.id
+                      AND d.settled_at IS NULL
+               ) IS NULL
+             RETURNING s.id"
+        ))
+    });
+    let mut tx = executor.begin_guard_tx().await?;
+    // Acquire `FOR NO KEY UPDATE OF s` in a separate statement before checking
+    // unsettled dispatches so READ COMMITTED takes a fresh snapshot.
+    let locked: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(PRELOCK_QUERY.as_str()))
+        .bind(node_id)
+        .bind(Json(&rows))
+        .bind(SandboxTransitionReceiptKind::ActivationCompleted.as_str())
+        .bind(SubstrateKind::Kubernetes)
+        .fetch_all(tx.as_sqlx())
+        .await?;
+    if locked.is_empty() {
+        tx.finish().await?;
+        return Ok(Vec::new());
+    }
+    let converged = sqlx::query_scalar::<_, SandboxId>(sqlx::AssertSqlSafe(UPDATE_QUERY.as_str()))
+        .bind(node_id)
+        .bind(Json(rows))
+        .bind(SandboxTransitionReceiptKind::ActivationCompleted.as_str())
+        .bind(SubstrateKind::Kubernetes)
+        .bind(&locked)
+        .fetch_all(tx.as_sqlx())
+        .await?;
+    tx.finish().await?;
+    Ok(converged)
 }
 
 /// Advance the publisher's activity clocks (`last_access_at`,
@@ -698,11 +784,39 @@ pub async fn record_published_idle_deadlines(
 /// `restoring` row marked for a stopped re-placement, the drain's restore in
 /// flight; the statement's comment says why.
 pub async fn converge_published_stopped(
-    executor: impl Executor<'_>,
+    executor: impl GuardedWriteHandle,
     node_id: NodeId,
     rows: JsonValue,
 ) -> Result<Vec<SandboxId>, DbError> {
-    Ok(sqlx::query_scalar::<_, SandboxId>(sql!(
+    let mut tx = executor.begin_guard_tx().await?;
+    // Acquire `FOR NO KEY UPDATE OF s` in a separate statement before checking
+    // unsettled dispatches so READ COMMITTED takes a fresh snapshot.
+    let locked: Vec<Uuid> = sqlx::query_scalar(sql!(
+        "SELECT s.id
+           FROM sandboxes s
+           JOIN jsonb_to_recordset($2::jsonb) AS input(sandbox_id UUID, published_lifecycle TEXT)
+             ON input.sandbox_id = s.id
+          WHERE s.active_node_id = $1
+            AND input.published_lifecycle = 'stopped'
+            AND LOWER(TRIM(s.lifecycle)) IN (
+                'started', 'paused', 'suspended', 'stopping', 'restoring'
+            )
+            AND NOT (
+                LOWER(TRIM(s.lifecycle)) = 'restoring'
+                AND s.evacuation_restore_target IS NOT DISTINCT FROM 'stopped'
+            )
+          ORDER BY s.id
+            FOR NO KEY UPDATE OF s"
+    ))
+    .bind(node_id)
+    .bind(Json(&rows))
+    .fetch_all(tx.as_sqlx())
+    .await?;
+    if locked.is_empty() {
+        tx.finish().await?;
+        return Ok(Vec::new());
+    }
+    let converged = sqlx::query_scalar::<_, SandboxId>(sql!(
         "WITH input AS (
              SELECT *
              FROM jsonb_to_recordset($2::jsonb) AS input(
@@ -714,6 +828,7 @@ pub async fn converge_published_stopped(
          SET lifecycle = 'stopped'
          FROM input
          WHERE s.id = input.sandbox_id
+           AND s.id = ANY($3::uuid[])
            AND s.active_node_id = $1
            AND input.published_lifecycle = 'stopped'
            AND LOWER(TRIM(s.lifecycle)) IN (
@@ -737,12 +852,21 @@ pub async fn converge_published_stopped(
                LOWER(TRIM(s.lifecycle)) = 'restoring'
                AND s.evacuation_restore_target IS NOT DISTINCT FROM 'stopped'
            )
+           AND (
+               SELECT 1
+                 FROM sandbox_runtime_upgrade_dispatches d
+                WHERE d.sandbox_id = s.id
+                  AND d.settled_at IS NULL
+           ) IS NULL
          RETURNING s.id"
     ))
     .bind(node_id)
     .bind(Json(rows))
-    .fetch_all(executor.into_sqlx())
-    .await?)
+    .bind(&locked)
+    .fetch_all(tx.as_sqlx())
+    .await?;
+    tx.finish().await?;
+    Ok(converged)
 }
 
 /// Release the exact activation attempts that published activation-completed
@@ -771,10 +895,53 @@ pub async fn converge_published_stopped(
 /// `action_stamp::stamp_started_after_start`), while preserving a `full`
 /// suspend pin for started-recovery until guest activity invalidates it.
 pub async fn release_completed_activations(
-    executor: impl Executor<'_>,
+    executor: impl GuardedWriteHandle,
     node_id: NodeId,
     rows: JsonValue,
 ) -> Result<Vec<SandboxId>, DbError> {
+    let mut tx = executor.begin_guard_tx().await?;
+    // Acquire `FOR NO KEY UPDATE OF sandbox` in a separate statement before checking
+    // unsettled dispatches so READ COMMITTED takes a fresh snapshot.
+    static LOCK_QUERY: LazyLock<String> = LazyLock::new(|| {
+        sql!(format!(
+            "SELECT sandbox.id
+               FROM jsonb_to_recordset($2::jsonb) AS input({TRANSITION_RECEIPT_RECORD_COLUMNS})
+               JOIN sandboxes sandbox ON sandbox.id = input.sandbox_id
+               JOIN sandbox_k8s_executions execution ON execution.sandbox_id = sandbox.id
+              WHERE sandbox.active_node_id = $1
+                AND input.transition_receipt_kind = $3
+                AND input.published_lifecycle = input.transition_receipt_target_state
+                AND execution.active
+                AND execution.generation = input.transition_receipt_execution_generation
+                AND execution.activation_attempt_id = input.transition_receipt_activation_attempt_id
+                AND execution.route_activation_id IS NOT NULL
+                AND execution.activation_attempt_target_state = input.transition_receipt_target_state
+                AND (
+                    (
+                        input.transition_receipt_target_state = 'created'
+                        AND LOWER(TRIM(sandbox.lifecycle)) = 'created'
+                    )
+                    OR (
+                        input.transition_receipt_target_state IN ('started', 'paused')
+                        AND execution.state = 'running'
+                        AND execution.pod_ip IS NOT NULL
+                    )
+                )
+              ORDER BY sandbox.id
+                FOR NO KEY UPDATE OF sandbox"
+        )
+        .as_str())
+    });
+    let locked: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(LOCK_QUERY.as_str()))
+        .bind(node_id)
+        .bind(Json(&rows))
+        .bind(SandboxTransitionReceiptKind::ActivationCompleted.as_str())
+        .fetch_all(tx.as_sqlx())
+        .await?;
+    if locked.is_empty() {
+        tx.finish().await?;
+        return Ok(Vec::new());
+    }
     let query = format!(
         "WITH input AS (
              SELECT *
@@ -787,7 +954,8 @@ pub async fn release_completed_activations(
                FROM input
                JOIN sandboxes sandbox ON sandbox.id = input.sandbox_id
                JOIN sandbox_k8s_executions execution ON execution.sandbox_id = sandbox.id
-              WHERE sandbox.active_node_id = $1
+              WHERE sandbox.id = ANY($4::uuid[])
+                AND sandbox.active_node_id = $1
                 AND input.transition_receipt_kind = $3
                 AND input.published_lifecycle = input.transition_receipt_target_state
                 -- Retained receipts that no longer match need no sandbox lock.
@@ -807,6 +975,12 @@ pub async fn release_completed_activations(
                         AND execution.pod_ip IS NOT NULL
                     )
                 )
+                AND (
+                    SELECT 1
+                      FROM sandbox_runtime_upgrade_dispatches d
+                     WHERE d.sandbox_id = sandbox.id
+                       AND d.settled_at IS NULL
+                ) IS NULL
               ORDER BY sandbox.id
               FOR NO KEY UPDATE OF sandbox
          ), released AS (
@@ -870,14 +1044,15 @@ pub async fn release_completed_activations(
             )
          RETURNING sandbox.id"
     );
-    Ok(
-        sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(query.as_str())))
-            .bind(node_id)
-            .bind(Json(rows))
-            .bind(SandboxTransitionReceiptKind::ActivationCompleted.as_str())
-            .fetch_all(executor.into_sqlx())
-            .await?,
-    )
+    let projected = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(query.as_str())))
+        .bind(node_id)
+        .bind(Json(rows))
+        .bind(SandboxTransitionReceiptKind::ActivationCompleted.as_str())
+        .bind(&locked)
+        .fetch_all(tx.as_sqlx())
+        .await?;
+    tx.finish().await?;
+    Ok(projected)
 }
 
 /// The quarantine source of an sbx-manager pause failure, as recorded.

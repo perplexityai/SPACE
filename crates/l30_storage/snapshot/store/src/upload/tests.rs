@@ -94,6 +94,40 @@ async fn insert_sandbox(pool: &PgPool) -> TestResult<SandboxId> {
     Ok(sandbox_id)
 }
 
+#[tokio::test]
+async fn unregistered_rollback_requires_a_ready_attempt_and_no_competing_suspend() -> TestResult {
+    use super::{LocalArtifactId, ready_backup_with_unregistered_pin};
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let id = insert_sandbox(pool).await?;
+    let selected = SnapshotId::new();
+    let previous = LocalArtifactId::new();
+    let pin = LocalArtifactId::new();
+    sqlx::query(sql!(
+        "INSERT INTO snapshots (id, sandbox_id, type, state, generation, local_artifact_id, artifact_kind, artifact_origin)
+         VALUES ($1, $2, 'full', 'creating', 7, $3, 'full', 'suspend')"
+    ))
+    .bind(selected)
+    .bind(id)
+    .bind(previous.as_uuid())
+    .execute(pool)
+    .await?;
+    let check = |generation, artifact| {
+        ready_backup_with_unregistered_pin(pool, id, selected, generation, artifact)
+    };
+    assert!(!check(7, pin).await?);
+    finalize_attempt(pool, selected, SnapshotState::Ready, None, None)
+        .await?
+        .unwrap();
+    assert!(check(7, pin).await?);
+    assert!(!check(8, pin).await?);
+    assert!(!check(7, previous).await?);
+    // An in-flight legacy suspend has no generation or origin to disambiguate it.
+    insert_snapshot_with_state(pool, id, "creating").await?;
+    assert!(!check(7, pin).await?);
+    Ok(())
+}
+
 /// One `snapshots` row to seed: a `creating` full upload `age_secs` old with
 /// no heartbeat, no source node and no failure reason, unless overridden.
 #[derive(Clone)]

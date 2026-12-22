@@ -29,6 +29,7 @@
 #   bash infra/space/kind/scripts/up.sh
 #
 # Env knobs:
+#   SPACE_KIND_IMAGE_BUILDER  auto (Bazel unless using the Rust artifact pipeline), bazel or docker
 #   SPACE_KIND_CLUSTER       kind cluster name (default: space-local)
 #   SPACE_CONSOLE_PASSWORD   initial root@local password (default: password;
 #                            only applied while the account is locked)
@@ -105,6 +106,15 @@ unset password
 for bin in docker kind kubectl helm openssl tilt; do
   command -v "$bin" >/dev/null 2>&1 || die "required tool not on PATH: $bin (install-prereqs.sh provides it)"
 done
+image_builder="$(bash "$KIND_DIR/lib/rust-build.sh" --image-builder)"
+if [[ "$image_builder" == bazel ]]; then
+  command -v bazel >/dev/null 2>&1 || die "install Bazelisk as bazel or set SPACE_KIND_IMAGE_BUILDER=docker"
+  if [[ -z "${SPACE_KIND_PREBUILT_SEED_ROOTFS:-}" ]]; then
+    for bin in "${SPACE_KIND_PREBUILT_SEED_DEBUGFS:-debugfs}" "${SPACE_KIND_PREBUILT_SEED_E2FSCK:-e2fsck}"; do
+      command -v "$bin" >/dev/null 2>&1 || die "required seed tool not on PATH: $bin (install e2fsprogs)"
+    done
+  fi
+fi
 [[ "$(helm version --short 2>/dev/null)" == v3.* ]] \
   || die "helm 3 required (found: $(helm version --short 2>/dev/null))"
 docker info >/dev/null 2>&1 \
@@ -133,6 +143,7 @@ KIND_STACK_DETACH=0
 TILT_SETTINGS=(
   SPACE_KIND_STORAGE_CREDENTIALS=exchange
   SPACE_KIND_RUST_BUILD=test-hooks
+  SPACE_KIND_IMAGE_BUILDER=auto
   SPACE_KIND_SUBSTRATE=kubernetes
   SPACE_KIND_SKIP_UI=0
   SPACE_KIND_NODECTL_POLL_INTERVAL_SECS=

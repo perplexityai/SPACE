@@ -107,16 +107,24 @@ spec:
             - name: postgres
               containerPort: 5432
               protocol: TCP
+          # During initdb only the Unix socket is available. Gate both probes
+          # on the final TCP server. Thirteen checks spaced five seconds apart
+          # span the old first liveness restart window (30 s + 2 x 15 s).
+          {{- $probe := "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB -h 127.0.0.1" }}
+          startupProbe:
+            exec:
+              command: ["sh", "-c", {{ $probe | quote }}]
+            periodSeconds: 5
+            failureThreshold: 13
           readinessProbe:
             exec:
-              command: ["sh", "-c", "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB -h 127.0.0.1"]
-            initialDelaySeconds: 5
+              command: ["sh", "-c", {{ $probe | quote }}]
             periodSeconds: 5
           livenessProbe:
             exec:
-              command: ["sh", "-c", "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB -h 127.0.0.1"]
-            initialDelaySeconds: 30
+              command: ["sh", "-c", {{ $probe | quote }}]
             periodSeconds: 15
+            failureThreshold: 3
           volumeMounts:
             - name: data
               mountPath: /var/lib/postgresql/data

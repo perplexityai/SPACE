@@ -1,69 +1,111 @@
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
-load("@rules_python//python:defs.bzl", "py_binary")
-load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
+load("//bazel:pytest.bzl", "space_py_test")
+
+_LINUX_AMD64_ONLY = [
+    "@platforms//os:linux",
+    "@platforms//cpu:x86_64",
+]
+
+py_library(
+    name = "sysroot_lib",
+    srcs = ["sysroot.py"],
+    imports = ["."],
+)
+
+space_py_test(
+    name = "guest_kernel_test",
+    size = "small",
+    srcs = ["guest_kernel_test.py"],
+    deps = [":sysroot_lib"],
+)
 
 py_binary(
-    name = "input_hash_tool",
-    srcs = ["input_hash.py"],
-    main = "input_hash.py",
+    name = "build_kernel_action_tool",
+    srcs = ["build_kernel_action.py"],
+    main = "build_kernel_action.py",
+    deps = [":sysroot_lib"],
 )
 
-# Computes the exact 16-character SHA-256 input hash used by
-# templates/firecracker/kernel/ci.sh (sorted relative paths, file SHA-256,
-# executable bit, and format: v1) without requiring git, host tools, or network
-# access. `no-remote` + `no-cache` disables remote execution (REAPI marks remote
-# inputs executable, which alters the hash) and both local and remote action
-# caching (Bazel's action cache keys source files by content digest, not file
-# mode), so this ~30ms action always reflects real POSIX executable bits and
-# invalidates `:guest_kernel_smoke_test`'s remote cache on any chmod-only edit.
-run_binary(
-    name = "input_hash",
-    srcs = ["//:firecracker_kernel"],
-    outs = ["input_hash.txt"],
-    args = [
-        "--output",
-        "$(execpath input_hash.txt)",
-        "$(execpaths //:firecracker_kernel)",
-    ],
-    execution_requirements = {
-        "no-cache": "1",
-        "no-remote": "1",
-    },
-    tool = ":input_hash_tool",
-    visibility = ["//visibility:public"],
-)
+# Native hermetic Firecracker guest kernel builds (Linux 6.1.155, x86_64 and
+# aarch64). Extracts the pinned Ubuntu 22.04 (jammy) rules_distroless toolchain
+# sysroot into a scratch directory, relocates every x86_64 ELF to the bundled
+# ld.so and RPATH via patchelf, verifies zero host-library leakage, and runs
+# templates/firecracker/kernel/build-kernel.sh with a strict sysroot-only PATH.
+[
+    run_binary(
+        name = "vmlinux_" + arch,
+        srcs = [
+            "//:templates/firecracker/kernel/build-kernel.sh",
+            "@guest_kernel_base_config_" + arch + "//file",
+            "@guest_kernel_source//file",
+        ],
+        outs = [
+            arch + "/vmlinux.bin",
+            arch + "/vmlinux.bin.sha256",
+            arch + "/config",
+        ],
+        args = [
+            "--arch=" + arch,
+            "--toolchain-tar=$(execpath @guest_kernel_toolchain_apt//:flat)",
+            "--patchelf=$(execpath @patchelf//:patchelf)",
+            "--kernel-source-tar=$(execpath @guest_kernel_source//file)",
+            "--base-config=$(execpath @guest_kernel_base_config_" + arch + "//file)",
+            "--build-script=$(execpath //:templates/firecracker/kernel/build-kernel.sh)",
+            "--out-vmlinux=$(execpath " + arch + "/vmlinux.bin)",
+            "--out-sha256=$(execpath " + arch + "/vmlinux.bin.sha256)",
+            "--out-config=$(execpath " + arch + "/config)",
+        ],
+        exec_compatible_with = _LINUX_AMD64_ONLY,
+        # bazel-guest-kernel-ci.yml owns the kernel builds; the primary Bazel
+        # CI lane filters this tag so it never compiles them.
+        tags = ["guest-kernel"],
+        tool = ":build_kernel_action_tool",
+        tools = [
+            "@guest_kernel_toolchain_apt//:flat",
+            "@patchelf",
+        ],
+        visibility = ["//visibility:public"],
+    )
+    for arch in (
+        "x86_64",
+        "aarch64",
+    )
+]
 
-# Runs the read-only guest-kernel smoke verification (`ci.sh check`) against the
-# host Docker daemon and verifies parity between Bazel's `:input_hash` and
-# `templates/firecracker/kernel/ci.sh hash`. Excluded from `test:ci` via
-# `-guest-kernel` (no `manual` tag, so `bazel build //...` always checks it).
-# Uses `no-remote-exec` + `no-sandbox` (rather than `local` + `no-remote`) so
-# the host-Docker check stays remote-cacheable in BuildBuddy; `:input_hash` and
-# `//:firecracker_kernel` cover every kernel input so edits always invalidate
-# the cache, while omitting `PATH` from `env_inherit` avoids runner-image drift.
-sh_test(
-    name = "guest_kernel_smoke_test",
-    timeout = "eternal",
-    srcs = ["guest_kernel_smoke_test.sh"],
-    data = [
-        ":input_hash",
-        "//:firecracker_kernel",
-    ],
-    env = {
-        "INPUT_HASH_RLOCATION": "$(rlocationpath :input_hash)",
-    },
-    env_inherit = [
-        "DOCKER_HOST",
-        "HOME",
-        "SPACE_CI_IMAGE_MIRROR",
-        "SPACE_GUEST_KERNEL_CI_REPOSITORY",
-        "SPACE_REPO_ROOT",
-        "SPACE_RUNNER_FINGERPRINT",
-    ],
-    tags = [
-        "guest-kernel",
-        "no-remote-exec",
-        "no-sandbox",
-    ],
-    deps = ["@rules_shell//shell/runfiles"],
-)
+# Hermetic, RBE-cacheable QEMU TCG boot smoke tests for both architectures.
+# Verifies vmlinux.bin.sha256, resolved netfilter Kconfig symbols, and boot to
+# the expected VFS root handoff under pinned QEMU from @guest_kernel_qemu_apt.
+[
+    py_test(
+        name = "guest_kernel_smoke_" + arch + "_test",
+        size = "small",
+        srcs = ["qemu_smoke_test.py"],
+        args = [
+            "--arch=" + arch,
+            "--qemu-tar=$(rlocationpath @guest_kernel_qemu_apt//:flat)",
+            "--vmlinux=$(rlocationpath :" + arch + "/vmlinux.bin)",
+            "--sha256=$(rlocationpath :" + arch + "/vmlinux.bin.sha256)",
+            "--config=$(rlocationpath :" + arch + "/config)",
+        ],
+        data = [
+            ":" + arch + "/config",
+            ":" + arch + "/vmlinux.bin",
+            ":" + arch + "/vmlinux.bin.sha256",
+            "@guest_kernel_qemu_apt//:flat",
+        ],
+        exec_compatible_with = _LINUX_AMD64_ONLY,
+        main = "qemu_smoke_test.py",
+        tags = ["guest-kernel"],
+        # The pinned QEMU is linux/amd64 only.
+        target_compatible_with = _LINUX_AMD64_ONLY,
+        deps = [
+            ":sysroot_lib",
+            "@rules_python//python/runfiles",
+        ],
+    )
+    for arch in (
+        "x86_64",
+        "aarch64",
+    )
+]

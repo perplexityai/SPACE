@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
-# One CI smoke shard's typed run: kind-ci.yml's "Run this shard of the typed
-# Kind smoke" step, and each smoke-kind-parallel.sh bench. An admin token file
+# Typed run shared by Bazel and local Kind benches. An admin token file
 # and a cold-receipts directory from the seeded root account, a wait for the
 # data plane, then `smoke-kind-typed.sh all $SMOKE_SHARD`, or
-# `smoke-kind-typed.sh $SMOKE_SCENARIO` when kind-ci.yml's `scenarios` input
-# gives the job one scenario in place of a shard, its output kept in <log>.
+# `smoke-kind-typed.sh $SMOKE_SCENARIO` when the firewall matrix selects one scenario in place of a shard, its output kept in <log>.
 #
 # Usage: kind-typed-shard.sh <log>
 # Exit status: smoke-kind-typed.sh's; 2 when a tool is missing, no admin token

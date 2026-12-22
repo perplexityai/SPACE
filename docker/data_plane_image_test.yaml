@@ -1,6 +1,8 @@
 schemaVersion: "2.0.0"
 
 metadataTest:
+  entrypoint: []
+  cmd: ["bash"]
   workdir: "/space"
   user: "954:954"
   exposedPorts: ["8090"]
@@ -15,12 +17,29 @@ metadataTest:
       isRegex: true
 
 fileExistenceTests:
+  - name: "/space belongs to space-data-plane"
+    path: "/space"
+    shouldExist: true
+    permissions: "drwxr-xr-x"
+    uid: 954
+    gid: 954
   - name: "space-data-plane-svc"
     path: "/space/bin/space-data-plane-svc"
     shouldExist: true
+    isExecutableBy: other
   - name: "ca-certificates"
     path: "/etc/ssl/certs/ca-certificates.crt"
     shouldExist: true
   - name: "build-git-sha"
     path: "/etc/space/build-git-sha"
     shouldExist: true
+
+fileContentTests:
+  - name: "space-data-plane resolves by name with HOME=/space"
+    path: "/etc/passwd"
+    expectedContents:
+      - "(?m)^space-data-plane:[^:]*:954:954:[^:]*:/space:[^:]*$"
+  - name: "group space-data-plane resolves by name"
+    path: "/etc/group"
+    expectedContents:
+      - "(?m)^space-data-plane:[^:]*:954:"

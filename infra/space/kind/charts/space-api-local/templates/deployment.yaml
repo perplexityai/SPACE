@@ -220,6 +220,14 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.spaceApiRouteToken.ed25519.signingSecretName }}
                   key: SPACE_API_ROUTE_ED25519_ISSUER
+            # Signs sandbox SSH certificates. Without the Secret, SSH sessions
+            # answer 503.
+            - name: SPACE_SSH_USER_CA_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: space-ssh-user-ca
+                  key: user_ca
+                  optional: true
             - name: SPACE_CLUSTER_ID
               value: {{ .Values.clusterId | quote }}
             {{- with .Values.ecwHosts }}

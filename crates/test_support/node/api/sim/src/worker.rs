@@ -458,6 +458,7 @@ impl WorkerApi for SimWorkerApiService {
     type SpacedStartProcessStream = BoxStream<sbx::SpacedProcessEvent>;
     type SpacedConnectProcessStream = BoxStream<sbx::SpacedProcessEvent>;
     type ServicePortIngressStream = BoxStream<ServicePortIngressFrame>;
+    type RelaySshStream = BoxStream<sbx::SshRelayChunk>;
     type NodeExportTemplateStream = BoxStream<tmpl::ExportTemplateChunk>;
 
     // ── Sandbox lifecycle ────────────────────────────────────────────────────
@@ -523,6 +524,7 @@ impl WorkerApi for SimWorkerApiService {
                 .map_err(map_state_error)?;
         }
         Ok(Response::new(sbx::CreateResponse {
+            accepted_policy_ref: String::new(),
             environment: None,
             sandbox_id,
             pid: None,
@@ -533,6 +535,7 @@ impl WorkerApi for SimWorkerApiService {
             boot_mode_used: req.boot_mode,
             reused_existing: false,
             route_identity,
+            effective_shape: None,
         }))
     }
 
@@ -597,6 +600,7 @@ impl WorkerApi for SimWorkerApiService {
             log_path: String::new(),
             vsock_uds_path: String::new(),
             route_identity: Some(route_identity),
+            effective_shape: self.state.activation_shape.get().cloned(),
         }))
     }
 
@@ -727,6 +731,7 @@ impl WorkerApi for SimWorkerApiService {
         // Resume keeps the execution the control plane already recorded, so
         // the receipt repeats the persisted generations.
         Ok(Response::new(sbx::ResumeResponse {
+            effective_shape: self.state.activation_shape.get().cloned(),
             route_identity: Some(
                 record_route_identity(self.state.node_id(), &rec)
                     .unwrap_or_else(|| sim_direct_route_identity(self.state.node_id(), None)),
@@ -1118,6 +1123,7 @@ impl WorkerApi for SimWorkerApiService {
             .await
             .map_err(map_state_error)?;
         Ok(Response::new(sbx::SpacedWaitReadyResponse {
+            effective_shape: self.state.activation_shape.get().cloned(),
             guest_uptime: None,
         }))
     }
@@ -1576,6 +1582,13 @@ impl WorkerApi for SimWorkerApiService {
         unimplemented()
     }
 
+    async fn relay_ssh(
+        &self,
+        _request: Request<tonic::Streaming<sbx::SshRelayChunk>>,
+    ) -> Result<Response<Self::RelaySshStream>, Status> {
+        Err(Status::unimplemented("ssh relay not supported in sim"))
+    }
+
     async fn service_port_ingress(
         &self,
         request: Request<tonic::Streaming<ServicePortIngressFrame>>,
@@ -1881,6 +1894,7 @@ async fn sim_wake(
         sandbox_id: rec.sandbox_id,
         transition: transition.into(),
         route_identity,
+        effective_shape: None,
     }))
 }
 
@@ -2019,6 +2033,7 @@ impl WorkerApiInternal for SimWorkerApiInternalService {
             .await
             .map_err(map_state_error)?;
         Ok(Response::new(sbx::AdoptPoolSandboxResponse {
+            accepted_policy_ref: String::new(),
             sandbox_id: record.sandbox_id,
             route_identity: Some(identity),
         }))

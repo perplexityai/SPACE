@@ -161,6 +161,22 @@ fn restored_guest_memory_mib(
     Ok(captured.or(file_mib))
 }
 
+/// A restore records the guest the snapshot captured, not the allocation it
+/// runs under: the snapshot's vCPUs and its resolved memory, which for a
+/// legacy snapshot comes from the memory file rather than the sidecar.
+pub(super) fn restored_activation_metadata_json(
+    sandbox: &crate::db::SandboxRow,
+    cpu_budget: Option<pplx_space_execution_spec::VcpuCount>,
+    captured_vcpu: Option<pplx_space_execution_spec::VcpuCount>,
+    snapshot_memory_mib: Option<u32>,
+) -> Result<String, Status> {
+    let guest_memory = snapshot_memory_mib
+        .map(|mib| pplx_space_byte_size::MemorySize::mib(u64::from(mib)))
+        .transpose()
+        .map_err(|error| Status::failed_precondition(error.to_string()))?;
+    activation_metadata_json(sandbox, cpu_budget, guest_memory, captured_vcpu)
+}
+
 fn base_snapshot_memory_file_mib(snapshot_dir: &str) -> Result<Option<u64>, Status> {
     memory_file_mib(&std::path::Path::new(snapshot_dir).join("snapshot.base"))
 }
@@ -652,6 +668,7 @@ impl SandboxManagerService {
             };
             let r = start_resp.into_inner();
             return Ok(Response::new(CreateResponse {
+                accepted_policy_ref: String::new(),
                 environment: None,
                 sandbox_id: id,
                 pid: Some(r.pid),
@@ -662,6 +679,7 @@ impl SandboxManagerService {
                 boot_mode_used: effective_mode.into(),
                 reused_existing: false,
                 route_identity: r.route_identity,
+                effective_shape: r.effective_shape,
             }));
         }
 
@@ -779,7 +797,8 @@ impl SandboxManagerService {
             .into_owned();
         let snapshot_execution = checkpoint_execution_metadata(&snapshot_dir)
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
-        let cpu_budget = restore_cpu_budget(vcpu, snapshot_execution.cpu_budget())?;
+        let captured_vcpu = snapshot_execution.cpu_budget();
+        let cpu_budget = restore_cpu_budget(vcpu, captured_vcpu)?;
         let captured_memory = snapshot_execution.guest_memory();
         let producer_execution = snapshot_execution.into_execution();
         if sandbox.execution_metadata.as_ref().is_some_and(|saved| {
@@ -805,7 +824,12 @@ impl SandboxManagerService {
             restored_guest_memory_mib(captured_memory, snapshot_memory_file_mib(&snapshot_dir)?)?,
             node_memory_policy.guest_memory_max_mib,
         )?;
-        let metadata_json = activation_metadata_json(sandbox, cpu_budget, captured_memory)?;
+        let metadata_json = restored_activation_metadata_json(
+            sandbox,
+            cpu_budget,
+            captured_vcpu,
+            snapshot_memory_mib,
+        )?;
         let cgroup_memory_mib = snapshot_memory_mib
             .map(|memory_mib| node_memory_policy.cgroup_memory_mib_for_guest(memory_mib))
             .unwrap_or(node_memory_policy.cgroup_memory_mib);
@@ -966,6 +990,7 @@ impl SandboxManagerService {
                 sandbox_id: id.clone(),
                 netns_path,
                 sandbox_cgroup_memory_mib: cgroup_memory_mib,
+                vcpu_count: cpu_budget.map(|count| count.get().get()),
             })
             .await
             .map_err(|e| {
@@ -1528,6 +1553,18 @@ impl SandboxManagerService {
                 route_identity_provenance,
             },
         )?;
+        // A legacy snapshot without memory evidence gets the node ceiling,
+        // which is not evidence of its guest allocation.
+        let effective_shape = super::tail_support::live_shape(
+            id,
+            captured_vcpu.map(|count| count.get().get()),
+            snapshot_memory_mib.map(|guest_mib| {
+                pplx_space_node_runtime_core::cgroup::MemoryAllocation {
+                    guest_mib,
+                    cgroup_mib: cgroup_memory_mib,
+                }
+            }),
+        );
         drop(activation_fence);
         drop(activation_lock_owner);
         emit_runtime_activated_event(RuntimeActivatedEvent {
@@ -1544,6 +1581,7 @@ impl SandboxManagerService {
             namespace: &alloc.namespace,
             vcpu: cpu_budget.map(|count| count.get().get()),
             memory_mib: u32::try_from(cgroup_memory_mib).unwrap_or(u32::MAX),
+            shape: effective_shape,
             has_netns_path,
             execution: &resolved_execution_metadata,
             execution_generation: execution_generation.map(|value| value.get()),
@@ -1612,6 +1650,7 @@ impl SandboxManagerService {
             log_path,
             vsock_uds_path,
             route_identity: response_route_identity,
+            effective_shape,
         }))
     }
 }

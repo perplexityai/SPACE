@@ -75,13 +75,14 @@ See [DEPENDENCIES.md](DEPENDENCIES.md) when adding or updating third-party code.
 
 After [local installation](docs/installation.md), the Tilt watcher that `up.sh` started keeps running: it rebuilds affected images and rolls their workloads as files change. Rerun `up.sh` to wait for the stack to settle again; do not start a second `tilt up`. The [Kind runbook](infra/space/kind/README.md) covers this development loop, local topology, and template builds.
 
-Use focused unit tests for component logic and the [Kind smoke suites](infra/space/kind/README.md#smoke-test) for runtime behavior. For setup-specific diagnostics, see [host-path troubleshooting](infra/space/kind/README.md#host-paths-and-running-as-a-user-other-than-dev) and [template-build debugging](infra/space/kind/README.md#debugging-a-template-build).
+Use focused unit tests for component logic and the [Kind smoke suites](infra/space/kind/README.md#smoke-test) for runtime behavior. CI builds and tests with Bazel; [CONTRIBUTING.md](CONTRIBUTING.md#run-the-tests) shows how to run the same checks locally. For setup-specific diagnostics, see [host-path troubleshooting](infra/space/kind/README.md#host-paths-and-running-as-a-user-other-than-dev) and [template-build debugging](infra/space/kind/README.md#debugging-a-template-build).
 
 ## Repository layout
 
 ```text
 crates/<layer>/         Rust crates by layer: l10_foundation, l20_domain, l30_storage,
                         l40_api, l50_app, test_support, tools (crates/<layer>/AGENTS.md)
+bazel/                  Bazel rules and macros, CI suites, Kind systemtests (bazel/AGENTS.md)
 docs/                   Architecture, setup, API walkthrough, and troubleshooting
 examples/               Runnable API examples without an SDK dependency
 proto/                  gRPC protobuf definitions

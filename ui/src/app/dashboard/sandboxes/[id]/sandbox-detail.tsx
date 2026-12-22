@@ -1,3 +1,5 @@
+import { ConfirmAction } from '@/components/confirm-action';
+import { actionConfirmation, actionTargetKey, sandboxActions, type DestructiveAction, type SandboxAction } from '@/lib/sandbox-actions';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useParams } from 'wouter';
 import { CONSOLE_BRAND } from '@/lib/brand-config';
@@ -7,10 +9,8 @@ import {
   Button,
   Descriptions,
   Input,
-  Popconfirm,
   Space,
   Table,
-  Tabs,
   Tooltip,
   Typography,
 } from 'antd';
@@ -20,7 +20,7 @@ import type { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import {
   IconAlertTriangle,
-  IconArrowLeft,
+  IconBan,
   IconBolt,
   IconCamera,
   IconClock,
@@ -122,7 +122,8 @@ import {
   formatNextAutoEvent,
   summarizeAutoLifecycle,
 } from '@/components/auto-lifecycle';
-import { PageHeader, SectionPanel, StatusPill, type SemanticTone } from '@/components/ui-primitives';
+import { SectionTabs } from '@/components/section-tabs';
+import { PageHeader, SectionPanel, StatusPill, stackColumns, type SemanticTone } from '@/components/ui-primitives';
 
 const { Text, Paragraph } = Typography;
 
@@ -134,24 +135,6 @@ function readInitialTab(): DetailTabKey {
   const raw = new URLSearchParams(window.location.search).get('tab');
   return DETAIL_TABS.includes(raw as DetailTabKey) ? (raw as DetailTabKey) : 'overview';
 }
-
-const STATE_ACTIONS: Record<string, Record<string, boolean>> = {
-  creating:  { start: false, wake: false, stop: false, kill: true,  pause: false, resume: false, suspend: false, restore: false },
-  created:   { start: true,  wake: true,  stop: false, kill: false, pause: false, resume: false, suspend: false, restore: false },
-  started:   { start: false, wake: false, stop: true,  kill: true,  pause: true,  resume: false, suspend: true,  restore: false },
-  running:   { start: false, wake: false, stop: true,  kill: true,  pause: true,  resume: false, suspend: true,  restore: false },
-  stopped:   { start: true,  wake: true,  stop: false, kill: false, pause: false, resume: false, suspend: false, restore: false },
-  paused:    { start: false, wake: true,  stop: false, kill: false, pause: false, resume: true,  suspend: false, restore: false },
-  suspended: { start: false, wake: true,  stop: false, kill: false, pause: false, resume: false, suspend: false, restore: true },
-  deleting:  { start: false, wake: false, stop: false, kill: false, pause: false, resume: false, suspend: false, restore: false },
-  deleted:   { start: false, wake: false, stop: false, kill: false, pause: false, resume: false, suspend: false, restore: false },
-  failed:    { start: false, wake: false, stop: false, kill: false, pause: false, resume: false, suspend: false, restore: false },
-};
-
-const TRANSIENT_ACTIONS = {
-  start: false, wake: false, stop: false, kill: false,
-  pause: false, resume: false, suspend: false, restore: false,
-};
 
 // The network-policy condition pills, toned as the attention block reads
 // them (`conditionHealth`).
@@ -231,7 +214,6 @@ function datadogDebugDashboardUrl(
 
 function statusTone(status: string | null): SemanticTone {
   if (!status) return 'neutral';
-  if (status.endsWith('ing')) return 'info';
   switch (status) {
     case 'started':
     case 'running':
@@ -247,7 +229,7 @@ function statusTone(status: string | null): SemanticTone {
     case 'cleanup_failed':
       return 'negative';
     default:
-      return 'neutral';
+      return status.endsWith('ing') ? 'info' : 'neutral';
   }
 }
 
@@ -342,13 +324,21 @@ function releaseTagsDisplay(sandbox: Sandbox) {
   if (tags.length === 0) return '-';
 
   return (
-    <Space wrap size={4}>
+    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 4, maxWidth: '100%', minWidth: 0 }}>
       {tags.map((tag) => (
-        <StatusPill key={tag} tone={tag === 'latest' ? 'positive' : 'info'}>
-          {tag}
-        </StatusPill>
+        <Tooltip key={tag} title={tag} trigger={['hover', 'focus']}>
+          <span tabIndex={0} style={{ display: 'inline-flex', maxWidth: '100%', minWidth: 0 }}>
+            <StatusPill tone={tag === 'latest' ? 'positive' : 'info'}>
+              {/^[0-9a-f]{40,64}$/i.test(tag) ? (
+                <Text copyable={{ text: tag }} className="space-mono" style={{ color: 'inherit', fontSize: 'inherit' }}>
+                  {formatShortDigest(tag)}
+                </Text>
+              ) : tag}
+            </StatusPill>
+          </span>
+        </Tooltip>
       ))}
-    </Space>
+    </div>
   );
 }
 
@@ -372,7 +362,7 @@ function templateDisplay(sandbox: Sandbox) {
             code
             copyable={{ text: contentHash }}
             className="space-mono"
-            style={{ fontSize: 12, whiteSpace: 'nowrap', maxWidth: '100%' }}
+            style={{ fontSize: 'var(--type-caption)', whiteSpace: 'nowrap', maxWidth: '100%' }}
           >
             {formatShortDigest(contentHash)}
           </Text>
@@ -421,7 +411,7 @@ function AdminSnapshotsTable({
 }) {
   const totalBytes = snapshots.reduce((acc, s) => acc + (s.size_bytes || 0), 0);
   const columns: ColumnsType<DebugSnapshot> = [
-    { title: 'ID', dataIndex: 'id', ellipsis: true, render: (v: string, snap) => <Text code copyable={{ text: v }} className="space-mono">{snap.label || v}</Text> },
+    { title: 'ID', dataIndex: 'id', width: 210, render: (v: string, snap) => <Text code copyable={{ text: v }} className="space-mono">{snap.label || v}</Text> },
     {
       title: 'Codec', dataIndex: 'type', width: 110,
       render: (v: string) => {
@@ -438,18 +428,18 @@ function AdminSnapshotsTable({
   ];
   return (
     <Table
-      columns={columns}
+      columns={stackColumns(columns)}
       dataSource={snapshots}
       rowKey="id"
       size="small"
-      className="compact-table"
+      className="compact-table space-stacked-table"
       pagination={tablePagination('snapshots', 10)}
       loading={pending}
-      scroll={{ x: 860 }}
+      scroll={{ x: 1060 }}
       locale={{ emptyText: catalogEmptyText(!!error, nodeListing, 'records') }}
       footer={() =>
         snapshots.length === 0 ? null : (
-          <div className="space-tabular" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--fg-secondary)' }}>
+          <div className="space-tabular" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 'var(--type-caption)', color: 'var(--fg-secondary)' }}>
             <span>{snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'}</span>
             <span>total {formatBytes(totalBytes)}</span>
           </div>
@@ -486,7 +476,7 @@ function NodeSnapshotsTable({
   const debug = debugView.debug;
   const error = noControlPlaneRow ? null : debugView.error ?? (debug ? sectionError(debug.snapshots) : null);
   const columns: ColumnsType<RollbackTarget> = [
-    { title: 'Name', key: 'name', ellipsis: true, render: (_, target) => <Text code copyable={{ text: target.snapshotName }} className="space-mono">{target.snapshotName}</Text> },
+    { title: 'Name', key: 'name', render: (_, target) => <Text code copyable={{ text: target.snapshotName }} className="space-mono">{target.snapshotName}</Text> },
     {
       title: 'Codec', key: 'type', width: 110,
       render: (_, target) => {
@@ -514,7 +504,7 @@ function NodeSnapshotsTable({
     <div style={{ marginTop: 20, paddingTop: 16, borderTop: '1px solid var(--border-soft)' }}>
       <Space size={8} wrap style={{ marginBottom: 10 }}>
         <Text strong>On the node</Text>
-        <Text type="secondary" style={{ fontSize: 12 }}>
+        <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>
           {NODE_NOTE}
         </Text>
         <RollbackRefusalNote state={rollback} />
@@ -523,11 +513,11 @@ function NodeSnapshotsTable({
         <Alert type="warning" showIcon style={{ marginBottom: 10 }} title={`Could not load the node's snapshots: ${error}`} />
       ) : null}
       <Table
-        columns={columns}
+        columns={stackColumns(columns)}
         dataSource={targets}
         rowKey="snapshotName"
         size="small"
-        className="compact-table"
+        className="compact-table space-stacked-table"
         pagination={tablePagination('node-snapshots', 10)}
         loading={!debug && !debugView.error}
         scroll={{ x: 700 }}
@@ -645,7 +635,7 @@ function SnapshotsCard({
   const catalogHeader = (note: string) => (
     <Space size={8} wrap style={{ marginBottom: 10 }}>
       <Text strong>{CATALOG_TITLE}</Text>
-      <Text type="secondary" style={{ fontSize: 12 }}>{note}</Text>
+      <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>{note}</Text>
     </Space>
   );
   const relist = () => {
@@ -690,7 +680,7 @@ function SnapshotsCard({
         extra={
           listingError ? null : (
             <Space size={8} wrap>
-              <Text type="secondary" style={{ fontSize: 12 }}>
+              <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>
                 {!ownOrg
                   ? "This API release lists only your organization's snapshots; showing the control plane's records"
                   : "Snapshot operations are not enabled for this organization; showing the control plane's records"}
@@ -728,7 +718,7 @@ function SnapshotsCard({
         <Space size={8} wrap>
           {!ownOrg && listedAt.current !== null ? (
             <Tooltip title="Another organization's snapshots are read through the admin API, and each read is recorded in the admin audit log, so this card does not re-read them on its own.">
-              <Text type="secondary" className="space-tabular" style={{ fontSize: 12 }}>
+              <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-caption)' }}>
                 Listed {new Date(listedAt.current).toLocaleTimeString()}
               </Text>
             </Tooltip>
@@ -748,18 +738,18 @@ function SnapshotsCard({
       ) : null}
       {catalogHeader(CATALOG_NOTE)}
       <Table
-        columns={columns}
+        columns={stackColumns(columns)}
         dataSource={snapshots}
         rowKey="id"
         loading={loading}
         size="small"
-        className="compact-table"
+        className="compact-table space-stacked-table"
         pagination={tablePagination('snapshots', 10)}
-        scroll={{ x: 820 }}
+        scroll={{ x: 920 }}
         locale={{ emptyText: catalogEmptyText(false, listing) }}
         footer={() =>
           snapshots.length === 0 ? null : (
-            <div className="space-tabular" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--fg-secondary)' }}>
+            <div className="space-tabular" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 'var(--type-caption)', color: 'var(--fg-secondary)' }}>
               <span>
                 {more
                   ? `The newest ${snapshots.length} snapshots; older ones are not listed`
@@ -809,7 +799,7 @@ function ExecCard({ sandbox }: { sandbox: Sandbox }) {
           <span>Run command</span>
         </span>
       )}
-      subtitle="Execute a one-shot shell command over SSE"
+      subtitle="Run one shell command and stream its output."
       extra={(
         <StatusPill tone={enabled ? 'positive' : 'neutral'}>
           {enabled ? 'Sandbox started' : `Disabled (${sandbox.status || 'unknown'})`}
@@ -867,7 +857,7 @@ function ExecCard({ sandbox }: { sandbox: Sandbox }) {
             </Descriptions>
             {result.stdout ? (
               <div style={{ marginTop: 8 }}>
-                <Text strong style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>stdout</Text>
+                <Text strong style={{ fontSize: 'var(--type-caption)', display: 'block', marginBottom: 4 }}>stdout</Text>
                 <pre
                   className="space-mono"
                   style={{
@@ -876,7 +866,7 @@ function ExecCard({ sandbox }: { sandbox: Sandbox }) {
                     border: '1px solid var(--border-base)',
                     padding: 12,
                     borderRadius: 'var(--radius-md)',
-                    fontSize: 12,
+                    fontSize: 'var(--type-caption)',
                     maxHeight: 260,
                     overflow: 'auto',
                     margin: 0,
@@ -888,7 +878,7 @@ function ExecCard({ sandbox }: { sandbox: Sandbox }) {
             ) : null}
             {result.stderr ? (
               <div style={{ marginTop: 8 }}>
-                <Text strong style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>stderr</Text>
+                <Text strong style={{ fontSize: 'var(--type-caption)', display: 'block', marginBottom: 4 }}>stderr</Text>
                 <pre
                   className="space-mono"
                   style={{
@@ -897,7 +887,7 @@ function ExecCard({ sandbox }: { sandbox: Sandbox }) {
                     border: '1px solid var(--border-base)',
                     padding: 12,
                     borderRadius: 'var(--radius-md)',
-                    fontSize: 12,
+                    fontSize: 'var(--type-caption)',
                     maxHeight: 260,
                     overflow: 'auto',
                     margin: 0,
@@ -1030,7 +1020,7 @@ function TerminalCard({ sandbox, ownOrg, visible }: { sandbox: Sandbox; ownOrg: 
         term.open(pane);
         const next = { term, fit };
         fitTerminal(next);
-        term.write('\x1b[2mConnect to open an interactive shell.\x1b[22m\r\n');
+        term.write('Connect to open an interactive shell.\r\n');
         const send = (input: TerminalInput) => {
           const now = gateRef.current.write(input);
           if (now === 'discarded') term.write(terminalNotice('input typed before the shell started was discarded'));
@@ -1149,7 +1139,7 @@ function TerminalCard({ sandbox, ownOrg, visible }: { sandbox: Sandbox; ownOrg: 
           <span>Interactive terminal</span>
         </span>
       )}
-      subtitle="Attach a live PTY shell over WebSocket"
+      subtitle="Open a shell to run commands interactively."
       extra={(
         <Space size={8} wrap>
           <StatusPill tone={pillTone}>{statusText}</StatusPill>
@@ -1255,125 +1245,72 @@ function TerminalCard({ sandbox, ownOrg, visible }: { sandbox: Sandbox; ownOrg: 
 
 function ControlButtons({ sandbox, onAction, busy }: {
   sandbox: Sandbox;
-  onAction: (action: string) => void;
+  onAction: (action: SandboxAction) => Promise<void>;
   busy: boolean;
 }) {
-  const s = sandbox.status || '';
-  const transient = s.endsWith('ing');
-  const actions = transient ? TRANSIENT_ACTIONS : (STATE_ACTIONS[s] || TRANSIENT_ACTIONS);
-  const observedOnly = sandbox.resource_type === 'observed_local';
-  const poolSlot = sandbox.resource_type === 'pool_slot';
-
-  const btn = (
-    action: string,
-    enabled: boolean,
-    icon: React.ReactNode,
-    label: string,
-    danger = false,
-    primary = false,
-  ) => {
-    const allowed = enabled && !observedOnly && !poolSlot;
-    const requiresConfirmation = action === 'kill' || action === 'stop';
-    const button = (
-      <Button
-        size="small"
-        danger={danger}
-        type={primary ? 'primary' : 'default'}
-        icon={icon}
-        disabled={!allowed || busy}
-        onClick={requiresConfirmation ? undefined : () => onAction(action)}
-      >
-        {label}
-      </Button>
-    );
+  const [expanded, setExpanded] = useState(false);
+  const actions = sandboxActions(sandbox);
+  const { routine } = actions;
+  const destructive = (action: DestructiveAction, label: string, icon: React.ReactNode) => {
+    if (!actions[action]) return null;
+    const { title, description, scope } = actionConfirmation(sandbox, action);
     return (
-      <Tooltip
-        key={action}
-        title={
-          observedOnly
-            ? 'Observed-local sandboxes are inventory only'
-            : poolSlot
-              ? 'Pool slots only support delete'
-              : (!enabled ? `Cannot ${label.toLowerCase()} in ${s || 'unknown'} state` : label)
-        }
+      <ConfirmAction
+        title={title}
+        description={<>{description}{scope && <div>{scope}</div>}</>}
+        okText={label}
+        okType="danger"
+        onConfirm={() => onAction(action)}
+        disabled={busy}
       >
-        {requiresConfirmation ? (
-          <Popconfirm
-            title={action === 'stop' ? `Stop sandbox ${sandboxLabelOrId(sandbox.id)}?` : 'Kill this sandbox?'}
-            description={action === 'stop' ? 'Stopping interrupts current execution without guaranteeing a snapshot.' : undefined}
-            okText={label}
-            cancelText="Cancel"
-            okButtonProps={{ danger: true }}
-            onConfirm={() => {
-              if (action === 'stop' && (!allowed || busy)) return;
-              return onAction(action);
-            }}
-            disabled={!allowed || busy}
-          >
-            {button}
-          </Popconfirm>
-        ) : button}
-      </Tooltip>
+        <Button size="small" danger icon={icon}>{label}</Button>
+      </ConfirmAction>
     );
   };
 
+  if (!routine && !actions.delete && !actions.kill) return null;
   return (
     <div
       className="space-action-toolbar" data-console-section="controls"
-      style={{
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: 10,
-        flexWrap: 'wrap',
-        padding: '10px 14px',
-        backgroundColor: 'var(--bg-raised)',
-        border: '1px solid var(--border-base)',
-        borderRadius: 'var(--radius-lg)',
-      }}
+      style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}
     >
-      <Space size={6} wrap>
-        {btn('start',   actions.start,   <IconPlayerPlay size={14} stroke={1.75} />, 'Start',   false, true)}
-        {btn('wake',    actions.wake,    <IconBolt size={14} stroke={1.75} />, 'Wake')}
-        {btn('pause',   actions.pause,   <IconPlayerPause size={14} stroke={1.75} />, 'Pause')}
-        {btn('resume',  actions.resume,  <IconPlayerPlay size={14} stroke={1.75} />, 'Resume', false, actions.resume)}
-        {btn('suspend', actions.suspend, <IconDeviceFloppy size={14} stroke={1.75} />, 'Suspend')}
-        {btn('restore', actions.restore, <IconRestore size={14} stroke={1.75} />, 'Restore', false, actions.restore)}
-      </Space>
-      <Space size={6} wrap>
-        {btn('stop',    actions.stop,    <IconPlayerStop size={14} stroke={1.75} />, 'Stop', true)}
-        {btn('kill',    actions.kill,    <IconPlayerStop size={14} stroke={1.75} />, 'Kill', true)}
-        <Popconfirm
-          title={
-            observedOnly
-              ? 'Delete this observed local sandbox?'
-              : poolSlot
-                ? `Delete this ${sandbox.pool_template || 'template'} pool slot?`
-                : 'Delete this sandbox?'
-          }
-          description={
-            observedOnly
-              ? 'This deletes node-local runtime state that is not tracked by a control-plane sandbox row.'
-              : poolSlot
-                ? 'The pool controller may recreate it to maintain the configured target size.'
-                : undefined
-          }
-          okText="Delete"
-          cancelText="Cancel"
-          okButtonProps={{ danger: true }}
-          onConfirm={() => onAction('delete')}
+      {routine && (
+        <Button
+          size="small"
           disabled={busy}
+          icon={routine.action === 'pause' ? <IconPlayerPause size={14} />
+            : routine.action === 'restore' ? <IconRestore size={14} /> : <IconPlayerPlay size={14} />}
+          onClick={() => onAction(routine.action)}
         >
-          <Button
-            size="small"
-            danger
-            icon={<IconTrash size={14} stroke={1.75} />}
-            disabled={busy}
-          >
-            Delete
+          {routine.label}
+        </Button>
+      )}
+      <Button
+        size="small"
+        aria-expanded={expanded}
+        aria-controls="sandbox-secondary-actions"
+        onClick={() => setExpanded(!expanded)}
+      >
+        {expanded ? 'Fewer actions' : 'More actions'}
+      </Button>
+      <div
+        id="sandbox-secondary-actions"
+        style={{ display: expanded ? 'flex' : 'none', flexWrap: 'wrap', gap: 8, flexBasis: '100%' }}
+      >
+        {actions.wake && (
+          <Button size="small" disabled={busy} icon={<IconBolt size={14} />} onClick={() => onAction('wake')}>
+            Wake
           </Button>
-        </Popconfirm>
-      </Space>
+        )}
+        {actions.suspend && (
+          <Button size="small" disabled={busy} icon={<IconDeviceFloppy size={14} />} onClick={() => onAction('suspend')}>
+            Suspend
+          </Button>
+        )}
+        {destructive('stop', 'Stop', <IconPlayerStop size={14} />)}
+        {destructive('kill', 'Kill', <IconBan size={14} />)}
+        {destructive('delete', 'Delete', <IconTrash size={14} />)}
+      </div>
     </div>
   );
 }
@@ -1573,7 +1510,7 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
     );
   }, [sandbox, templatePolicy]);
 
-  const handleAction = async (action: string) => {
+  const handleAction = async (action: SandboxAction) => {
     if (!sandbox) return;
     setBusy(true);
     try {
@@ -1627,29 +1564,15 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
 
   if (!id) return null;
 
-  const backLink = (
-    <Link
-      href="/dashboard/sandboxes"
-      style={{
-        display: 'inline-flex',
-        alignItems: 'center',
-        gap: 6,
-        fontSize: 13,
-        color: 'var(--fg-secondary)',
-        textDecoration: 'none',
-        marginBottom: 10,
-      }}
-    >
-      <IconArrowLeft size={14} stroke={1.75} />
-      <span>Sandboxes</span>
-    </Link>
-  );
-
   if (loading && !sandbox) {
     return (
       <div>
-        {backLink}
-        <PageHeader title="Loading sandbox..." subtitle={safeDecodeURIComponent(id)} />
+        <PageHeader
+          backHref="/dashboard/sandboxes"
+          backLabel="Sandboxes"
+          title="Loading sandbox..."
+          subtitle={safeDecodeURIComponent(id)}
+        />
       </div>
     );
   }
@@ -1661,8 +1584,9 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
     if (pendingCreate) {
       return (
         <div>
-          {backLink}
           <PageHeader
+            backHref="/dashboard/sandboxes"
+            backLabel="Sandboxes"
             title="Sandbox is being created"
             subtitle={`Create operation is ${pendingCreate.state}. This page keeps checking and loads the sandbox as soon as it appears.`}
             meta={<Text code className="space-mono">{safeDecodeURIComponent(id)}</Text>}
@@ -1680,8 +1604,9 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
     const gone = errorStatus === 404;
     return (
       <div>
-        {backLink}
         <PageHeader
+          backHref="/dashboard/sandboxes"
+          backLabel="Sandboxes"
           title={gone ? 'Sandbox not found' : 'Could not load sandbox'}
           subtitle={error}
           meta={<Text code className="space-mono">{safeDecodeURIComponent(id)}</Text>}
@@ -1747,9 +1672,9 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
 
   return (
     <div>
-      {backLink}
-
       <PageHeader
+        backHref="/dashboard/sandboxes"
+        backLabel="Sandboxes"
         title={sandbox.name || <span className="space-mono">{sandboxLabelOrId(sandbox.id)}</span>}
         meta={(
           <Space size={8} wrap align="center">
@@ -1759,7 +1684,7 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: 6,
-                fontSize: 12.5,
+                fontSize: 'var(--type-compact)',
                 color: 'var(--fg-secondary)',
                 backgroundColor: 'var(--bg-subtle)',
                 border: '1px solid var(--border-base)',
@@ -1769,7 +1694,7 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
               }}
             >
               <span style={{ overflowWrap: 'anywhere' }}>{sandbox.id}</span>
-              <Tooltip title="Copy full sandbox ID">
+              <Tooltip title="Copy full sandbox ID" trigger={['hover', 'focus']}>
                 <button
                   type="button"
                   onClick={() => copyToClipboard(sandbox.id)}
@@ -1777,6 +1702,10 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
                   style={{
                     display: 'inline-flex',
                     alignItems: 'center',
+                    justifyContent: 'center',
+                    flex: '0 0 44px',
+                    width: 44,
+                    height: 44,
                     border: 'none',
                     background: 'transparent',
                     color: 'var(--fg-tertiary)',
@@ -1789,7 +1718,7 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
               </Tooltip>
             </span>
             {statusPill(sandbox.status, sandbox.failure_reason)}
-            {isQuarantined ? (
+            {isQuarantined && sandbox.status !== 'quarantined' ? (
               <StatusPill tone="negative" icon={<IconAlertTriangle size={12} stroke={1.75} />}>
                 Quarantined
               </StatusPill>
@@ -1854,11 +1783,16 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
       />
 
       <Space orientation="vertical" size={16} style={{ width: '100%' }}>
-        <ControlButtons sandbox={sandbox} onAction={handleAction} busy={busy} />
+        <ControlButtons
+          key={actionTargetKey(sandbox)}
+          sandbox={sandbox}
+          onAction={handleAction}
+          busy={busy}
+        />
 
         <SandboxAttention reads={reads} nowMs={nowMs} addressOf={sectionAddress} onOpen={openSection} />
 
-        <Tabs
+        <SectionTabs
           activeKey={activeTab}
           onChange={handleTabChange}
           items={[
@@ -1888,7 +1822,7 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
                               code
                               copyable={{ text: sandbox.image_hash }}
                               className="space-mono"
-                              style={{ fontSize: 12, whiteSpace: 'nowrap', maxWidth: '100%' }}
+                              style={{ fontSize: 'var(--type-caption)', whiteSpace: 'nowrap', maxWidth: '100%' }}
                             >
                               {formatShortDigest(sandbox.image_hash)}
                             </Text>
@@ -1899,28 +1833,16 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
                   </div>
 
                   {noControlPlaneRow ? <NodeOnlyNote /> : (
-                    <div
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))',
-                        gap: 16,
-                        alignItems: 'start',
-                      }}
-                    >
-                      <Space orientation="vertical" size={16} style={{ width: '100%' }}>
-                        <div id={SECTION_IDS.resources} style={SECTION_STYLE} tabIndex={-1}>
-                          <ResourcesCard view={debugView} />
-                        </div>
-                      </Space>
-
-                      <Space orientation="vertical" size={16} style={{ width: '100%' }}>
-                        <div id={SECTION_IDS.pods} style={SECTION_STYLE} tabIndex={-1}>
-                          <PlacementCard view={debugView} />
-                        </div>
-                        <div id={SECTION_IDS.quarantine} style={SECTION_STYLE} tabIndex={-1}>
-                          <QuarantineCard view={debugView} nowMs={nowMs} />
-                        </div>
-                      </Space>
+                    <div className="space-detail-grid">
+                      <div id={SECTION_IDS.resources} style={SECTION_STYLE} tabIndex={-1}>
+                        <ResourcesCard view={debugView} />
+                      </div>
+                      <div id={SECTION_IDS.pods} style={SECTION_STYLE} tabIndex={-1}>
+                        <PlacementCard view={debugView} />
+                      </div>
+                      <div id={SECTION_IDS.quarantine} className="space-detail-wide" style={SECTION_STYLE} tabIndex={-1}>
+                        <QuarantineCard view={debugView} nowMs={nowMs} />
+                      </div>
                     </div>
                   )}
 
@@ -1998,14 +1920,7 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
                 </span>
               ),
               children: (
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))',
-                    gap: 16,
-                    alignItems: 'start',
-                  }}
-                >
+                <div className="space-detail-grid">
                   <div id={SECTION_IDS['network-policy']} style={SECTION_STYLE} tabIndex={-1}>
                     <SectionPanel
                       title={(
@@ -2130,7 +2045,7 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
         <NetworkPolicyDesigner
           open={editingNetwork}
           targetKind="sandbox"
-          targetName={sandboxLabelOrId(sandbox.id)}
+          targetName={sandbox.id}
           templateName={sandbox.template}
           policy={sandbox.network_policy_override}
           templatePolicy={templatePolicy}

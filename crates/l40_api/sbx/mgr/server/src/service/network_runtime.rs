@@ -211,6 +211,40 @@ where
     Ok(response)
 }
 
+/// Whether a gateway checks a pulled policy against the digest in its
+/// reference, as its answer says. Only a checked reference is recorded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DigestCheck {
+    Verified,
+    Unchecked,
+}
+
+impl DigestCheck {
+    fn from_answer(verifies_policy_digest: bool) -> Self {
+        if verifies_policy_digest {
+            Self::Verified
+        } else {
+            Self::Unchecked
+        }
+    }
+
+    /// The reference to record for a gateway that installed `reference`: the
+    /// reference when the gateway checked it, otherwise empty.
+    pub(super) fn installed_reference(self, reference: &EffectiveNetworkPolicyRef) -> String {
+        match self {
+            Self::Verified => reference.to_string(),
+            Self::Unchecked => String::new(),
+        }
+    }
+}
+
+/// What the answer that ended a refresh said.
+#[derive(Debug)]
+pub(super) struct ConvergedRefresh {
+    pub interception_readiness: pplx_space_net_gateway_client::proto::InterceptionReadiness,
+    pub digest: DigestCheck,
+}
+
 /// Wait at most 60s for Ready and the requested policy ref, including connection,
 /// RPCs and backoff. A shorter caller deadline still wins. Channels are reused
 /// between polls; the gateway owns all configured readiness dependencies.
@@ -219,9 +253,9 @@ pub(super) async fn refresh_network_policy(
     sandbox_id: &str,
     expected_policy_ref: Option<&EffectiveNetworkPolicyRef>,
     reason: &'static str,
-) -> Result<(), NetworkPolicyRefreshError> {
+) -> Result<DigestCheck, NetworkPolicyRefreshError> {
     let client = pplx_space_spaced_client::LazyClient::new();
-    let interception_readiness = refresh_network_policy_with_request(
+    let converged = refresh_network_policy_with_request(
         db,
         sandbox_id,
         expected_policy_ref,
@@ -241,10 +275,10 @@ pub(super) async fn refresh_network_policy(
         },
     )
     .await?;
-    if interception_readiness.blocks_admission() {
+    if converged.interception_readiness.blocks_admission() {
         spawn_interception_readiness_check(db.clone(), sandbox_id.to_owned(), reason);
     }
-    Ok(())
+    Ok(converged.digest)
 }
 
 /// The gateway is refused its CA until the activation publishes the execution
@@ -382,7 +416,7 @@ pub(super) async fn refresh_network_policy_with_request<F, Fut>(
     expected_policy_ref: Option<&EffectiveNetworkPolicyRef>,
     reason: &'static str,
     mut refresh: F,
-) -> Result<pplx_space_net_gateway_client::proto::InterceptionReadiness, NetworkPolicyRefreshError>
+) -> Result<ConvergedRefresh, NetworkPolicyRefreshError>
 where
     F: FnMut(pplx_space_net_gateway_client::proto::RefreshNetworkPolicyRequest) -> Fut,
     Fut: std::future::Future<
@@ -492,6 +526,7 @@ where
                         interception_readiness = interception_readiness.as_str(),
                         "network policy refreshed in net-gateway"
                     );
+                    let digest = DigestCheck::from_answer(response.verifies_policy_digest);
                     emit_sandbox_event(
                         sandbox_id,
                         SandboxEventType::NetworkPolicyRefreshCompleted,
@@ -503,7 +538,10 @@ where
                             .expected_network_policy_ref(request.expected_policy_ref.clone())
                             .installed_network_policy_ref(response.installed_policy_ref),
                     );
-                    return Ok(interception_readiness);
+                    return Ok(ConvergedRefresh {
+                        interception_readiness,
+                        digest,
+                    });
                 }
                 let last_error_kind =
                     pplx_space_net_gateway_client::proto::NetworkPolicyErrorKind::try_from(
@@ -1225,6 +1263,8 @@ pub(super) struct FetchedNetworkPolicy {
     /// The gateway's state in the same snapshot as `policy`, or
     /// `Unspecified` from a gateway that predates reporting it.
     pub state: pplx_space_net_gateway_client::proto::NetworkState,
+    /// Whether the gateway checks a pulled policy against its digest.
+    pub digest: DigestCheck,
 }
 
 pub(super) async fn fetch_network_policy(sandbox_id: &str) -> Result<FetchedNetworkPolicy, Status> {
@@ -1321,6 +1361,7 @@ async fn read_network_policy(sandbox_id: &str) -> Result<FetchedNetworkPolicy, S
         installed_policy_ref: response.installed_policy_ref,
         state: pplx_space_net_gateway_client::proto::NetworkState::try_from(response.state)
             .unwrap_or(pplx_space_net_gateway_client::proto::NetworkState::Unspecified),
+        digest: DigestCheck::from_answer(response.verifies_policy_digest),
     })
 }
 

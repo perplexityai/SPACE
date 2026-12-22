@@ -35,6 +35,22 @@ pub trait IngressActivation: Send + Sync {
     ) -> Result<bool, Status> {
         Err(Status::unimplemented("implicit wake is not offered"))
     }
+
+    /// Ask the lifecycle owner to recover a `started` sandbox with no node on
+    /// behalf of an active, unexpired waiting session, carrying the session's
+    /// `activity` so any superseding suspend still judges the wake policy.
+    /// Unlike [`Self::queue_implicit_wake`], this explicitly indicates that
+    /// the resolver authorized started recovery; when the row is not stranded
+    /// or started recovery is off or declined, the owner falls back to
+    /// ordinary implicit wake semantics.
+    async fn request_started_recovery(
+        &self,
+        _sandbox_id: SandboxId,
+        _activity: ImplicitWakeActivity,
+        _timeout: Duration,
+    ) -> Result<bool, Status> {
+        Err(Status::unimplemented("started recovery is not offered"))
+    }
 }
 
 #[derive(Clone)]
@@ -103,6 +119,29 @@ impl IngressActivation for RemoteIngressActivation {
         activity: ImplicitWakeActivity,
         budget: Duration,
     ) -> Result<bool, Status> {
+        self.send_implicit_wake(sandbox_id, activity, false, budget)
+            .await
+    }
+
+    async fn request_started_recovery(
+        &self,
+        sandbox_id: SandboxId,
+        activity: ImplicitWakeActivity,
+        budget: Duration,
+    ) -> Result<bool, Status> {
+        self.send_implicit_wake(sandbox_id, activity, true, budget)
+            .await
+    }
+}
+
+impl RemoteIngressActivation {
+    async fn send_implicit_wake(
+        &self,
+        sandbox_id: SandboxId,
+        activity: ImplicitWakeActivity,
+        started_recovery: bool,
+        budget: Duration,
+    ) -> Result<bool, Status> {
         let client = self
             .client
             .as_ref()
@@ -113,6 +152,7 @@ impl IngressActivation for RemoteIngressActivation {
         let mut request = Request::new(QueueImplicitWakeRequest {
             sandbox_id: sandbox_id.to_string(),
             activity: activity as i32,
+            started_recovery,
         });
         request.set_timeout(budget);
         insert_space_bearer_token(request.metadata_mut(), SpaceBearerToken::ClusterApi)

@@ -572,6 +572,22 @@ def load_cases(directory, pattern):
     return cases
 
 
+def host_ca_bundle():
+    """Return the host OpenSSL's default CA file, which the gateway also trusts.
+
+    The harness interpreter may bundle its own OpenSSL, whose compiled-in CA
+    file need not exist on this host (`SSL_CERT_FILE` still takes precedence).
+    """
+    cafile = ssl.get_default_verify_paths().cafile
+    if cafile:
+        return Path(cafile)
+    version = execute("openssl", "version", "-d").strip()
+    directory = re.fullmatch(r'OPENSSLDIR: "(.*)"', version)
+    if not directory or not (Path(directory[1]) / "cert.pem").is_file():
+        raise ValueError("host OpenSSL has no default CA file")
+    return Path(directory[1]) / "cert.pem"
+
+
 def execute(*args, **kwargs):
     try:
         return subprocess.run(
@@ -1040,7 +1056,7 @@ def run(args, cases):
             shutil.copyfile(args.origin_key, private_key)
             private_key.chmod(0o600)
             # Peer identities never change the production gateway's trust store.
-            ca_certificate = Path(ssl.get_default_verify_paths().cafile)
+            ca_certificate = host_ca_bundle()
         else:
             execute(
                 "openssl",

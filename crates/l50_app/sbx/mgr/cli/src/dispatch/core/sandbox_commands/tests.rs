@@ -97,6 +97,33 @@ fn local_create_and_start_delegate_direct_identity_to_sandbox_manager() {
 }
 
 #[test]
+fn only_an_explicit_memory_on_a_cold_start_is_declared() {
+    let declared = |checkpoint: Option<&str>, memory, from_warm| {
+        local_start_request(
+            "sandbox-id".to_string(),
+            checkpoint.map(str::to_owned),
+            memory,
+            from_warm,
+            true,
+            None,
+        )
+        .memory_declared
+    };
+
+    assert!(declared(None, Some(40_960), false));
+    assert!(
+        declared(Some(""), Some(40_960), false),
+        "empty checkpoint is a cold start"
+    );
+    assert!(!declared(None, None, false), "default memory");
+    assert!(
+        !declared(Some("ckpt"), Some(40_960), false),
+        "checkpoint restore"
+    );
+    assert!(!declared(None, Some(40_960), true), "warm-snapshot start");
+}
+
+#[test]
 fn a_discard_delete_needs_its_reason_and_one_full_uuid() {
     const ID: &str = "019a0000-0000-7000-8000-000000000001";
     let parse = |extra: &[&str]| {
@@ -161,14 +188,30 @@ fn a_discard_is_sent_only_for_a_sandbox_held_as_its_only_copy() {
     for held in [
         stranded,
         Some(pplx_space_sbx_mgr_client::SUSPEND_CAPTURE_UNRESOLVED),
+        Some(pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP),
+        Some("restore_upgrade_retained_backup: cold boot failed"),
     ] {
-        discard_precheck(&sandbox(SandboxLifecycleState::Quarantined, held)).unwrap();
-        discard_precheck(&sandbox(SandboxLifecycleState::Failed, held)).unwrap();
+        discard_precheck(&sandbox(SandboxLifecycleState::Quarantined, held), true).unwrap();
+        discard_precheck(&sandbox(SandboxLifecycleState::Failed, held), true).unwrap();
     }
     for (case, info) in [
         (
             "a stopped sandbox",
             sandbox(SandboxLifecycleState::Stopped, stranded),
+        ),
+        (
+            "a suspended sandbox with restore-upgrade marker",
+            sandbox(
+                SandboxLifecycleState::Suspended,
+                Some(pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP),
+            ),
+        ),
+        (
+            "a non-delimited restore-upgrade prefix",
+            sandbox(
+                SandboxLifecycleState::Quarantined,
+                Some("restore_upgrade_retained_backup_extra"),
+            ),
         ),
         (
             "another quarantine",
@@ -179,7 +222,7 @@ fn a_discard_is_sent_only_for_a_sandbox_held_as_its_only_copy() {
             sandbox(SandboxLifecycleState::Quarantined, None),
         ),
     ] {
-        assert!(discard_precheck(&info).is_err(), "{case}");
+        assert!(discard_precheck(&info, true).is_err(), "{case}");
     }
 }
 
@@ -187,8 +230,9 @@ fn a_discard_is_sent_only_for_a_sandbox_held_as_its_only_copy() {
 /// delete, which erases any row the retention policy doesn't hold. So the
 /// pre-check is what keeps a discard sent to such a node safe: it passes only
 /// a row that node's ordinary delete refuses, and a report it can't read as
-/// one, such as a lifecycle it doesn't know or none at all, is refused before
-/// anything is sent.
+/// one, such as a lifecycle it doesn't know or none at all, or a
+/// `restore_upgrade_retained_backup` row when the server did not advertise
+/// support on `State`, is refused before anything is sent.
 #[test]
 fn a_discard_reaches_an_older_node_only_where_its_ordinary_delete_refuses() {
     use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState;
@@ -217,8 +261,22 @@ fn a_discard_reaches_an_older_node_only_where_its_ordinary_delete_refuses() {
             "a quarantine without a retention reason",
             report(Some(SandboxLifecycleState::Quarantined as i32), None),
         ),
+        (
+            "quarantined restore-upgrade backup against an unverified older node",
+            report(
+                Some(SandboxLifecycleState::Quarantined as i32),
+                Some(pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP.to_owned()),
+            ),
+        ),
+        (
+            "failed restore-upgrade backup against an unverified older node",
+            report(
+                Some(SandboxLifecycleState::Failed as i32),
+                Some("restore_upgrade_retained_backup: cold boot failed".to_owned()),
+            ),
+        ),
     ] {
-        assert!(discard_precheck(&info).is_err(), "{case}");
+        assert!(discard_precheck(&info, false).is_err(), "{case}");
     }
     for (lifecycle, reason) in [
         (SandboxLifecycleState::Quarantined, stranded.clone()),
@@ -228,9 +286,9 @@ fn a_discard_reaches_an_older_node_only_where_its_ordinary_delete_refuses() {
         ),
     ] {
         let held = report(Some(lifecycle as i32), reason);
-        discard_precheck(&held).unwrap();
+        discard_precheck(&held, false).unwrap();
         assert!(
-            pplx_space_sbx_mgr_client::suspend_evidence_requires_retention(
+            pplx_space_sbx_mgr_client::legacy_suspend_evidence_requires_retention(
                 held.failure_reason.as_deref()
             ),
             "the older node's ordinary delete refuses this row too"

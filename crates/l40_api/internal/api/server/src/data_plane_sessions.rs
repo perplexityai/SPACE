@@ -63,6 +63,7 @@ mod runtime_access;
 mod service_route;
 mod service_route_reset;
 mod session_route;
+pub(crate) mod started_recovery;
 
 use ecw_authorization::*;
 pub(crate) use process_binding::*;

@@ -19,7 +19,7 @@ space_cargo_build_script(
     ],
     edition = "2024",
     tools = ["//bazel/core:protoc"],
-    version = "0.8.2",
+    version = "0.8.3",
 )
 
 space_rust_library(

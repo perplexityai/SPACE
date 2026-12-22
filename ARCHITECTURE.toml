@@ -708,6 +708,10 @@ pplx-space-template-store = [
   "pplx-space-template-builds",
 ]
 pplx-space-volmgr-store = ["pplx-space-volmgr"]
+pplx-space-volume-store = [
+  "pplx-space-control-plane",
+  "pplx-space-cluster-controller-server",
+]
 
 # Each coordinator's users: the l40_api crates that run its transaction
 # today. A coordinator (l30_storage, named *-coordinator) runs one transaction
@@ -1098,8 +1102,8 @@ mode = "required"
 # `test-`. Only a [dev-dependencies] edge may enable these.
 # A crate's own feature that forwards one, such as
 # `test-hooks = ["pplx-space-test-hooks/test-hooks"]`, is not an edge and is
-# not checked. ci/scripts/check-release-build-features.sh checks the
-# features the release builds resolve. See crates/tools/archcheck/README.md
+# not checked. //bazel:release_features_test checks the features in
+# shipped Bazel images. See crates/tools/archcheck/README.md
 # (Test features).
 [rules.test_features.normal_edges]    # no test-only feature on a normal or build dependency
 mode = "required"

@@ -567,7 +567,12 @@ impl SandboxManagerService {
             response.sandboxes.extend(batch.sandboxes);
             response.missing_ids.extend(batch.missing_ids);
         }
-        crate::inventory_budget::response(response)
+        let mut response = crate::inventory_budget::response(response)?;
+        response.metadata_mut().insert(
+            pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETENTION_SUPPORTED_METADATA,
+            tonic::metadata::MetadataValue::from_static("true"),
+        );
+        Ok(response)
     }
 
     async fn state_batch(

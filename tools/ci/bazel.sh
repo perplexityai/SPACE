@@ -10,7 +10,14 @@ done
 command=$1
 shift
 
-cache_flags=()
+cache_flags=(
+  # Gazelle's go_deps fetches each Go module with `go mod download`, outside
+  # Bazel's downloader and its caches. With Go's default proxy list a proxy
+  # outage or timeout fails the fetch; `|` falls through to the module's own
+  # repository on any proxy error. Bazel still checks every module against
+  # the sum pinned in go.sum.
+  "--repo_env=GOPROXY=https://proxy.golang.org|direct"
+)
 # Bazel 9 caches only reproducible repository rules in --repo_contents_cache;
 # always pass it explicitly so disabling repo-cache cannot fall back to
 # $BAZEL_REPOSITORY_CACHE/contents or leak stale host paths across agents.

@@ -95,6 +95,65 @@ pub fn is_template_policy_dependency(status: &tonic::Status) -> bool {
         .is_some_and(|value| value == "true")
 }
 
+const POLICY_REF_MISMATCH_METADATA: &str = "x-space-policy-ref-mismatch";
+
+/// `status`, keeping its code, marked as a network policy update refused
+/// because its policy doesn't match the expected policy reference it carried.
+/// The refusal concerns one sandbox's update, not the caller's connection.
+pub fn policy_ref_mismatch_status(mut status: tonic::Status) -> tonic::Status {
+    status.metadata_mut().insert(
+        POLICY_REF_MISMATCH_METADATA,
+        tonic::metadata::MetadataValue::from_static("true"),
+    );
+    status
+}
+
+pub fn is_policy_ref_mismatch(status: &tonic::Status) -> bool {
+    status
+        .metadata()
+        .get(POLICY_REF_MISMATCH_METADATA)
+        .is_some_and(|value| value == "true")
+}
+
+const UNGUARDED_FORWARD_RULES_METADATA: &str = "x-space-unguarded-forward-rules";
+
+/// `status`, keeping its code, marked as a network policy update refused
+/// because it would replace or install forward rules without an expected
+/// policy reference. The refusal concerns one sandbox's update, not the
+/// caller's connection.
+pub fn unguarded_forward_rules_refusal_status(mut status: tonic::Status) -> tonic::Status {
+    status.metadata_mut().insert(
+        UNGUARDED_FORWARD_RULES_METADATA,
+        tonic::metadata::MetadataValue::from_static("true"),
+    );
+    status
+}
+
+pub fn is_unguarded_forward_rules_refusal(status: &tonic::Status) -> bool {
+    status
+        .metadata()
+        .get(UNGUARDED_FORWARD_RULES_METADATA)
+        .is_some_and(|value| value == "true")
+}
+
+const MEMORY_POLICY_REFUSAL_PREFIX: &str = "requested memory_mib ";
+const MEMORY_POLICY_REFUSAL_INFIX: &str = " exceeds this node's allowed ";
+
+/// A fresh start's declared guest memory is above what this node's policy
+/// allows. The message is the contract: it reaches the Kubernetes substrate
+/// only as text inside a kubelet event, with no gRPC metadata.
+pub fn memory_policy_refusal_status(requested_mib: u32, allowed_mib: u32) -> tonic::Status {
+    tonic::Status::failed_precondition(format!(
+        "{MEMORY_POLICY_REFUSAL_PREFIX}{requested_mib}{MEMORY_POLICY_REFUSAL_INFIX}{allowed_mib} MiB"
+    ))
+}
+
+pub fn is_memory_policy_refusal_message(message: &str) -> bool {
+    message
+        .strip_prefix(MEMORY_POLICY_REFUSAL_PREFIX)
+        .is_some_and(|rest| rest.contains(MEMORY_POLICY_REFUSAL_INFIX))
+}
+
 /// Set on a Stop error sandbox-manager answered before admitting the stop.
 /// `Unavailable` also reports a connection that dropped after admission, so a
 /// caller that tracks whether its own Stop owns the sandbox reads only a
@@ -147,19 +206,59 @@ pub const SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE: &str =
 /// evidence. Its runtime may still be live; deleting its files is not a safe
 /// recovery action.
 pub const SUSPEND_CAPTURE_UNRESOLVED: &str = "suspend_capture_unresolved";
+/// Reserved `failure_reason` prefix recognized on a sandbox held with an
+/// unretired restore-upgrade backup (`d-operation-restore-upgrade-*`).
+/// Like suspend retention evidence, ordinary delete and cluster-deleted
+/// eviction refuse the row until an operator explicitly discards it.
+pub const RESTORE_UPGRADE_RETAINED_BACKUP: &str = "restore_upgrade_retained_backup";
 
-/// The shared retention policy for suspend evidence: whether a quarantined or
-/// failed sandbox with this `failure_reason` keeps its retained filesystem.
-/// An ordinary delete refuses such a row, and so does the eviction that
-/// follows a cluster-deleted report. Only an operator's discard delete
-/// (`DeleteRequest.discard_retained_filesystem_reason`) removes it.
-/// Here so the CLI checks a row by the same rule before it sends a discard,
-/// which an older sandbox-manager would run as an ordinary delete.
-pub fn suspend_evidence_requires_retention(failure_reason: Option<&str>) -> bool {
+/// Response header on `State` advertising that this sandbox-manager recognizes
+/// [`RESTORE_UPGRADE_RETAINED_BACKUP`] in erase-safety and discard admission.
+/// Absent on older managers, including pre-discard servers that ignore
+/// `DeleteRequest.discard_retained_filesystem_reason` and run an ordinary
+/// delete (which refuses only the two legacy suspend sentinels).
+pub const RESTORE_UPGRADE_RETENTION_SUPPORTED_METADATA: &str =
+    "x-space-restore-upgrade-retention-supported";
+
+pub fn response_supports_restore_upgrade_retention(
+    metadata: &tonic::metadata::MetadataMap,
+) -> bool {
+    metadata
+        .get(RESTORE_UPGRADE_RETENTION_SUPPORTED_METADATA)
+        .is_some_and(|value| value == "true")
+}
+
+/// Whether `failure_reason` matches one of the two legacy exact suspend
+/// sentinels. Used by store quarantine classification so only suspend
+/// capture/publish failures receive `SuspendSnapshotPublicationFailed`.
+pub fn legacy_suspend_evidence_requires_retention(failure_reason: Option<&str>) -> bool {
     matches!(
         failure_reason,
         Some(SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE | SUSPEND_CAPTURE_UNRESOLVED)
     )
+}
+
+/// Whether `failure_reason` carries the restore-upgrade retained-backup marker.
+pub fn is_restore_upgrade_retained_backup_reason(failure_reason: Option<&str>) -> bool {
+    matches!(failure_reason, Some(RESTORE_UPGRADE_RETAINED_BACKUP))
+        || failure_reason.is_some_and(|reason| {
+            reason
+                .strip_prefix(RESTORE_UPGRADE_RETAINED_BACKUP)
+                .is_some_and(|rest| {
+                    rest.starts_with(':') || rest.starts_with(';') || rest.starts_with(' ')
+                })
+        })
+}
+
+/// The shared retention policy for erase safety: whether a quarantined or
+/// failed sandbox with this `failure_reason` keeps its retained filesystem
+/// (either suspend capture/publish evidence or a restore-upgrade retained
+/// backup). An ordinary delete refuses such a row, and so does the eviction
+/// that follows a cluster-deleted report. Only an operator's discard delete
+/// (`DeleteRequest.discard_retained_filesystem_reason`) removes it.
+pub fn suspend_evidence_requires_retention(failure_reason: Option<&str>) -> bool {
+    legacy_suspend_evidence_requires_retention(failure_reason)
+        || is_restore_upgrade_retained_backup_reason(failure_reason)
 }
 pub const PROCESS_OUTPUT_CURSOR_HEALTH_SERVICE: &str =
     "space.sandbox-manager.capability.process-output-cursor.v1";
@@ -277,6 +376,7 @@ pub fn direct_restore_start_request(
         sandbox_id,
         vcpu: None,
         memory_mib: None,
+        memory_declared: false,
         checkpoint: Some("suspend".to_string()),
         from_warm: false,
         blocking,

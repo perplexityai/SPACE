@@ -401,6 +401,15 @@ impl SandboxManagerService {
         &self,
         request: Request<ResumeRequest>,
     ) -> Result<Response<ResumeResponse>, Status> {
+        let (_, response) = self.resume_with_row(request).await?;
+        Ok(Response::new(response))
+    }
+
+    // Pool adoption needs both the row and the receipt from the same execution.
+    pub(in crate::service) async fn resume_with_row(
+        &self,
+        request: Request<ResumeRequest>,
+    ) -> Result<(crate::db::SandboxRow, ResumeResponse), Status> {
         let peer = self.authorize_peer(&request, "Resume", ALLOW_SANDBOX_OPERATOR_OR_TMPLMGR)?;
         let req = request.get_ref();
         let policy = req
@@ -442,8 +451,8 @@ impl SandboxManagerService {
         let publish_node_state = !should_skip_node_publish(&request);
         let sandbox_id = sandbox.id.clone();
         let wake_lock = self.auto_lifecycle.wake_lock(&sandbox.id);
-        let _guard = wake_lock.lock().await;
-        let _guard = self
+        let _wake_guard = wake_lock.lock().await;
+        let _write_guard = self
             .write_gate
             .lock_for_activation(&sandbox.id, ActivationAdmissionKind::ResidentResume)
             .await;
@@ -456,9 +465,12 @@ impl SandboxManagerService {
             mark_sandbox_dirty(&self.db, &sandbox_id);
         }
         let sandbox = self.lookup_sandbox(&sandbox_id)?;
-        Ok(Response::new(ResumeResponse {
+        // Keep both guards until the receipt is sampled from this execution.
+        let response = ResumeResponse {
+            effective_shape: super::super::tail_support::recorded_effective_shape(&sandbox_id),
             route_identity: space_api_route_identity_to_wire(&sandbox.space_api_route_identity),
-        }))
+        };
+        Ok((sandbox, response))
     }
 
     pub(in crate::service) async fn wake(
@@ -538,6 +550,7 @@ impl SandboxManagerService {
                 )?,
                 vcpu: start_context.vcpu,
                 memory_mib: start_context.memory_mib,
+                memory_declared: start_context.memory_declared,
                 network_context: WakeNetworkContext::for_wake_start_context(start_context),
                 target_state,
                 suspend_restore_storage_uri: start_context.suspend_restore_storage_uri.clone(),
@@ -772,6 +785,7 @@ impl SandboxManagerService {
                 sandbox_id,
                 transition: WakeTransition::Restore as i32,
                 route_identity: space_api_route_identity_to_wire(&sandbox.space_api_route_identity),
+                effective_shape: None,
             }));
         }
 
@@ -808,11 +822,14 @@ impl SandboxManagerService {
         // point the wake lock has been released, and a suspend parked on it
         // would acquire the lock and run its superseded-by-wake check before
         // a record written here became visible.
+        let shape = response.get_ref().effective_shape.unwrap_or_default();
         emit_sandbox_event(
             &sandbox_id,
             SandboxEventType::WakeCompleted,
             SandboxEventSource::SbxManager,
-            SandboxEventDetails::default().target_state(target_state.to_string()),
+            SandboxEventDetails::default()
+                .target_state(target_state.to_string())
+                .applied_shape(shape.applied_vcpu, shape.applied_memory_mib),
         );
         if publish_node_state {
             mark_sandbox_dirty(&self.db, &sandbox_id);

@@ -20,6 +20,10 @@ use time::OffsetDateTime as Dt;
 use uuid::Uuid;
 
 #[cfg(test)]
+mod bg_guard_tests;
+#[cfg(test)]
+mod guard_tests;
+#[cfg(test)]
 mod tests;
 
 const PRE_CREATE_PREFIX: &str = "pre-create:";
@@ -282,6 +286,21 @@ pub async fn fence_epoch(ex: impl Executor<'_>, id: SandboxId) -> StoreRes<u64> 
 /// Insert a new dispatch at epoch `0`, replace a settled row at `d.expected_fence_epoch`
 /// that doesn't owe a disk backup, or replay an identical unsettled dispatch at
 /// `d.expected_fence_epoch` (preserving `attempt_id`, `dispatched_at`, and `fence_epoch`).
+///
+/// # Producer contract (required before enabling a live producer)
+///
+/// Single-statement (0-RTT) store readers rely on PostgreSQL `READ COMMITTED`
+/// `EvalPlanQual` (EPQ) re-evaluating their row-local predicates on `sandboxes`
+/// when a producer commits concurrently. Every production caller that records a
+/// new unsettled dispatch must therefore, in the same transaction:
+/// - **W1**: move `sandboxes.lifecycle` to `'restoring'`, set a live
+///   `restore_lease_expires_at > NOW()`, and rotate `restore_lease_token` to a
+///   fresh UUID;
+/// - **W1 persistence**: keep that disqualifying row state intact until
+///   [`settle`] commits (no intervening writer may clear the lease while leaving
+///   `lifecycle = 'restoring'` with an unsettled dispatch); and
+/// - **W2_unplace** (for background drains/sweeps): clear `active_node_id` and
+///   commit before placing onto a target node.
 pub async fn record_dispatch(ex: impl Executor<'_>, d: &NewRow) -> StoreRes<Option<Row>> {
     let exp = i64::try_from(d.expected_fence_epoch).map_err(|_| {
         RuntimeUpgradeDispatchStoreError::FenceEpochOverflow(d.sandbox_id, d.expected_fence_epoch)
@@ -439,4 +458,185 @@ pub async fn settle(
     v.map_err(DbError::from)?
         .map(|v| decode_epoch(id, v))
         .transpose()
+}
+
+/// Handle (`&Db`, `&mut Tx`, or test pool/conn/tx) for guarded writes that
+/// lock `sandboxes` in a separate statement before checking unsettled
+/// dispatches under a fresh `READ COMMITTED` snapshot.
+pub trait GuardedWriteHandle: guard_tx::Sealed {}
+impl<T: guard_tx::Sealed> GuardedWriteHandle for T {}
+
+pub(crate) mod guard_tx {
+    use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
+    use sqlx::{Acquire, Postgres};
+
+    pub trait GuardTxOps: Send + Sized {
+        fn as_sqlx(&mut self) -> impl sqlx::PgExecutor<'_>;
+        fn finish(self) -> impl Future<Output = Result<(), DbError>> + Send;
+    }
+
+    pub struct OwnedPoolTx<'a>(Tx<'a>);
+    pub struct BorrowedPoolTx<'a, 'c>(&'a mut Tx<'c>);
+    pub struct OwnedSqlxTx<'a>(sqlx::Transaction<'a, Postgres>);
+    pub struct BorrowedSqlxTx<'a, 'c>(&'a mut sqlx::Transaction<'c, Postgres>);
+
+    impl GuardTxOps for OwnedPoolTx<'_> {
+        fn as_sqlx(&mut self) -> impl sqlx::PgExecutor<'_> {
+            Executor::into_sqlx(&mut self.0)
+        }
+        async fn finish(self) -> Result<(), DbError> {
+            self.0.commit().await
+        }
+    }
+
+    impl GuardTxOps for BorrowedPoolTx<'_, '_> {
+        fn as_sqlx(&mut self) -> impl sqlx::PgExecutor<'_> {
+            Executor::into_sqlx(&mut *self.0)
+        }
+        async fn finish(self) -> Result<(), DbError> {
+            Ok(())
+        }
+    }
+
+    impl GuardTxOps for OwnedSqlxTx<'_> {
+        fn as_sqlx(&mut self) -> impl sqlx::PgExecutor<'_> {
+            Executor::into_sqlx(&mut *self.0)
+        }
+        async fn finish(self) -> Result<(), DbError> {
+            Ok(self.0.commit().await?)
+        }
+    }
+
+    impl GuardTxOps for BorrowedSqlxTx<'_, '_> {
+        fn as_sqlx(&mut self) -> impl sqlx::PgExecutor<'_> {
+            Executor::into_sqlx(&mut **self.0)
+        }
+        async fn finish(self) -> Result<(), DbError> {
+            Ok(())
+        }
+    }
+
+    pub trait Sealed: Send + Sized {
+        type Guard: GuardTxOps;
+        fn is_in_tx(&self) -> bool;
+        fn fetch_exists_auto(
+            &mut self,
+            query: sqlx::query::QueryScalar<'_, Postgres, bool, sqlx::postgres::PgArguments>,
+        ) -> impl Future<Output = Result<bool, DbError>> + Send;
+        fn begin_guard_tx(self) -> impl Future<Output = Result<Self::Guard, DbError>> + Send;
+        fn execute_single(
+            self,
+            query: sqlx::query::Query<'_, Postgres, sqlx::postgres::PgArguments>,
+        ) -> impl Future<Output = Result<sqlx::postgres::PgQueryResult, DbError>> + Send;
+    }
+
+    impl<'a> Sealed for &'a Db {
+        type Guard = OwnedPoolTx<'a>;
+        fn is_in_tx(&self) -> bool {
+            false
+        }
+        async fn fetch_exists_auto(
+            &mut self,
+            query: sqlx::query::QueryScalar<'_, Postgres, bool, sqlx::postgres::PgArguments>,
+        ) -> Result<bool, DbError> {
+            Ok(query.fetch_one(Executor::into_sqlx(*self)).await?)
+        }
+        async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
+            Ok(OwnedPoolTx(self.begin().await?))
+        }
+        async fn execute_single(
+            self,
+            query: sqlx::query::Query<'_, Postgres, sqlx::postgres::PgArguments>,
+        ) -> Result<sqlx::postgres::PgQueryResult, DbError> {
+            Ok(query.execute(Executor::into_sqlx(self)).await?)
+        }
+    }
+
+    impl<'a, 'c> Sealed for &'a mut Tx<'c> {
+        type Guard = BorrowedPoolTx<'a, 'c>;
+        fn is_in_tx(&self) -> bool {
+            true
+        }
+        async fn fetch_exists_auto(
+            &mut self,
+            query: sqlx::query::QueryScalar<'_, Postgres, bool, sqlx::postgres::PgArguments>,
+        ) -> Result<bool, DbError> {
+            Ok(query.fetch_one(Executor::into_sqlx(&mut **self)).await?)
+        }
+        async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
+            Ok(BorrowedPoolTx(self))
+        }
+        async fn execute_single(
+            self,
+            query: sqlx::query::Query<'_, Postgres, sqlx::postgres::PgArguments>,
+        ) -> Result<sqlx::postgres::PgQueryResult, DbError> {
+            Ok(query.execute(Executor::into_sqlx(self)).await?)
+        }
+    }
+
+    impl<'a> Sealed for &'a sqlx::PgPool {
+        type Guard = OwnedSqlxTx<'a>;
+        fn is_in_tx(&self) -> bool {
+            false
+        }
+        async fn fetch_exists_auto(
+            &mut self,
+            query: sqlx::query::QueryScalar<'_, Postgres, bool, sqlx::postgres::PgArguments>,
+        ) -> Result<bool, DbError> {
+            Ok(query.fetch_one(Executor::into_sqlx(*self)).await?)
+        }
+        async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
+            Ok(OwnedSqlxTx(self.begin().await?))
+        }
+        async fn execute_single(
+            self,
+            query: sqlx::query::Query<'_, Postgres, sqlx::postgres::PgArguments>,
+        ) -> Result<sqlx::postgres::PgQueryResult, DbError> {
+            Ok(query.execute(Executor::into_sqlx(self)).await?)
+        }
+    }
+
+    impl<'a, 'c> Sealed for &'a mut sqlx::Transaction<'c, Postgres> {
+        type Guard = BorrowedSqlxTx<'a, 'c>;
+        fn is_in_tx(&self) -> bool {
+            true
+        }
+        async fn fetch_exists_auto(
+            &mut self,
+            query: sqlx::query::QueryScalar<'_, Postgres, bool, sqlx::postgres::PgArguments>,
+        ) -> Result<bool, DbError> {
+            Ok(query.fetch_one(&mut ***self).await?)
+        }
+        async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
+            Ok(BorrowedSqlxTx(self))
+        }
+        async fn execute_single(
+            self,
+            query: sqlx::query::Query<'_, Postgres, sqlx::postgres::PgArguments>,
+        ) -> Result<sqlx::postgres::PgQueryResult, DbError> {
+            Ok(query.execute(&mut **self).await?)
+        }
+    }
+
+    impl<'a> Sealed for &'a mut sqlx::PgConnection {
+        type Guard = OwnedSqlxTx<'a>;
+        fn is_in_tx(&self) -> bool {
+            false
+        }
+        async fn fetch_exists_auto(
+            &mut self,
+            query: sqlx::query::QueryScalar<'_, Postgres, bool, sqlx::postgres::PgArguments>,
+        ) -> Result<bool, DbError> {
+            Ok(query.fetch_one(&mut **self).await?)
+        }
+        async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
+            Ok(OwnedSqlxTx(self.begin().await?))
+        }
+        async fn execute_single(
+            self,
+            query: sqlx::query::Query<'_, Postgres, sqlx::postgres::PgArguments>,
+        ) -> Result<sqlx::postgres::PgQueryResult, DbError> {
+            Ok(query.execute(Executor::into_sqlx(self)).await?)
+        }
+    }
 }

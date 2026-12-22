@@ -355,7 +355,7 @@ impl ForkOperationStore {
         storage_location_id: Uuid,
     ) -> Result<(), ForkOperationStoreError> {
         let mut tx = self.db().begin().await?;
-        pplx_space_snapshot_store::disk_artifact::orphan_fork_copy_location(
+        pplx_space_snapshot_store::disk_artifact::orphan_owned_fork_copy_location(
             &mut tx,
             snapshot_id,
             storage_location_id,
@@ -409,6 +409,23 @@ impl ForkOperationStore {
             storage_location_id,
         )
         .await?;
+        Ok(artifact.map(DurableForkArtifact::from))
+    }
+
+    pub async fn ready_borrowed_source_artifact(
+        &self,
+        source_sandbox_id: SandboxId,
+        snapshot_id: SnapshotId,
+        storage_location_id: Uuid,
+    ) -> Result<Option<DurableForkArtifact>, ForkOperationStoreError> {
+        let artifact =
+            pplx_space_snapshot_store::disk_artifact::ready_suspended_source_at_location(
+                self.db(),
+                source_sandbox_id,
+                snapshot_id,
+                storage_location_id,
+            )
+            .await?;
         Ok(artifact.map(DurableForkArtifact::from))
     }
 }

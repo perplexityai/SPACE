@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
-import { Button, Space, Table, Tag, Tooltip, Typography } from 'antd';
+import { Button, Space, Table, Tooltip, Typography } from 'antd';
+import { SectionPanel, StatusPill, stackColumns } from '@/components/ui-primitives';
 import { LATEST_TAG, shortHash } from '@/lib/template-format';
 import { visibleTemplateTags } from '@/lib/template-list';
 import type { Template, TemplateRelease, TemplateReleaseWarmPool } from '@/lib/types';
@@ -8,7 +9,7 @@ import WarmPoolPoliciesTable from './warm-pool-policies-table';
 import type { TemplateActions } from './template-actions';
 import type { TemplatesData } from './use-templates-data';
 
-const { Title, Text } = Typography;
+const { Text } = Typography;
 
 interface PoolRow {
   key: string;
@@ -40,33 +41,32 @@ export default function TemplatePool({ template, current, data, actions }: Props
 
   return (
     <Space orientation="vertical" size={16} style={{ width: '100%' }}>
-      <div>
-        <Space align="center" style={{ width: '100%', justifyContent: 'space-between' }}>
-          <Title level={5} style={{ margin: 0 }}>Release pools</Title>
-          {/* As in the Releases table, Create is offered only on a release
-              with no pool: the API's create updates a pool of the same
-              release and shape and makes it manual, which would reset its
-              target and detach it from its rolling policy without asking. */}
-          {canAdminTemplates && current && current.warm_pools.length === 0 ? (
-            <Button onClick={() => actions.openClusterPoolModal(current)}>
-              Create pool on {shortHash(current.content_hash)} ({LATEST_TAG})
-            </Button>
-          ) : null}
-        </Space>
+      <SectionPanel
+        title="Release pools"
+        extra={canAdminTemplates && current && current.warm_pools.length === 0 ? (
+          <Button size="small" onClick={() => actions.openClusterPoolModal(current)}>
+            Create pool on {shortHash(current.content_hash)} ({LATEST_TAG})
+          </Button>
+        ) : null}
+        noPadding
+      >
         <Table<PoolRow>
+          className="compact-table space-stacked-table"
           size="small"
           rowKey="key"
           dataSource={rows}
+          scroll={{ x: 760 }}
           pagination={false}
-          style={{ marginTop: 8 }}
           locale={{ emptyText: 'No warm pool on any of this template\'s releases' }}
-          columns={[
+          columns={stackColumns<PoolRow>([
             {
               title: 'Release',
               render: (_, row) => (
-                <Space size={4}>
+                <Space size={4} wrap>
                   <Tooltip title={row.release.content_hash}><code>{shortHash(row.release.content_hash)}</code></Tooltip>
-                  {visibleTemplateTags(row.release.tags, row.release.content_hash).map((tag) => <Tag key={tag} style={{ marginInlineEnd: 0 }}>{tag}</Tag>)}
+                  {visibleTemplateTags(row.release.tags, row.release.content_hash).map((tag) => (
+                    <StatusPill key={tag} tone={tag === LATEST_TAG ? 'positive' : 'info'}>{tag}</StatusPill>
+                  ))}
                 </Space>
               ),
             },
@@ -74,12 +74,11 @@ export default function TemplatePool({ template, current, data, actions }: Props
               title: 'Pool',
               render: (_, row) => (
                 <Tooltip title={warmPoolTooltip(row.pool, Boolean(warmPoolPolicyCapabilities.disk_capacity))}>
-                  <Tag
-                    color={!row.pool.enabled ? undefined : row.pool.managed_by === 'autoscaler' ? 'cyan' : 'gold'}
-                    style={{ marginRight: 0 }}
-                  >
-                    {warmPoolLabel(row.pool)} {row.pool.managed_by}
-                  </Tag>
+                  <span style={{ display: 'inline-flex' }}>
+                    <StatusPill tone={!row.pool.enabled ? 'neutral' : row.pool.managed_by === 'autoscaler' ? 'accent' : 'warning'}>
+                      {warmPoolLabel(row.pool)} {row.pool.managed_by}
+                    </StatusPill>
+                  </span>
                 </Tooltip>
               ),
             },
@@ -96,9 +95,9 @@ export default function TemplatePool({ template, current, data, actions }: Props
                 </Button>
               ) : <Text type="secondary">—</Text>),
             },
-          ]}
+          ])}
         />
-      </div>
+      </SectionPanel>
       <div>
         <WarmPoolPoliciesTable data={data} actions={actions} templateName={template.name} />
       </div>

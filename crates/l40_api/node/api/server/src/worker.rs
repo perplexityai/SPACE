@@ -421,6 +421,8 @@ type ServicePortIngressFrame = pplx_space_net_gateway_client::proto::ServicePort
 type ServicePortIngressInbound = tonic::Streaming<ServicePortIngressFrame>;
 type ServicePortIngressForwardState = (ServicePortIngressInbound, SandboxId, CancellationToken);
 const SERVICE_PORT_INGRESS_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longer than the host allows the guest, so the host's own answer arrives.
+const SSH_RELAY_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn shared_uds_per_sandbox_limiter() -> UdsPerSandboxLimiter {
     static LIMITER: OnceLock<UdsPerSandboxLimiter> = OnceLock::new();
@@ -495,6 +497,85 @@ where
             "service port ingress start frame timed out",
         )),
     }
+}
+
+async fn ssh_route(
+    id: SandboxId,
+) -> Result<
+    (
+        pplx_space_api_route::ed25519::SshRoute,
+        std::sync::Arc<std::fs::File>,
+    ),
+    Status,
+> {
+    use pplx_space_host_layout::{identities::users, paths};
+    use std::os::unix::fs::MetadataExt;
+    tokio::task::spawn_blocking(move || {
+        let absent = || Status::failed_precondition("SSH route not installed");
+        let file = std::fs::File::open(paths::ssh_route(&id.to_string())).map_err(|_| absent())?;
+        let stat = file.metadata().map_err(|_| absent())?;
+        if !stat.is_file()
+            || stat.uid() != users::SPACE_SBXMGR.uid
+            || stat.mode() & 0o022 != 0
+            || stat.len() > 65536
+        {
+            return Err(absent());
+        }
+        let route: pplx_space_api_route::ed25519::SshRoute =
+            serde_json::from_reader(&file).map_err(|_| absent())?;
+        if route.identity.sandbox_id() != id || stat.nlink() != 1 {
+            return Err(absent());
+        }
+        Ok((route, std::sync::Arc::new(file)))
+    })
+    .await
+    .map_err(|_| Status::internal("SSH route lookup failed"))?
+}
+
+/// The manager replaces or unlinks the attestation on execution change.
+/// A new file under the same name never authorizes an existing stream.
+async fn ssh_route_retired(file: std::sync::Arc<std::fs::File>, stop: CancellationToken) {
+    use std::os::unix::fs::MetadataExt;
+    while file.metadata().is_ok_and(|stat| stat.nlink() == 1) {
+        tokio::select! {
+            () = stop.cancelled() => break,
+            () = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+    }
+}
+
+/// Connect to the attested host and wait for it to accept the relay. Only this
+/// has a time limit; an open relay lasts as long as its access.
+async fn open_ssh_relay(
+    sandbox_id: &str,
+    route: &pplx_space_api_route::ed25519::SshRoute,
+    proof: &std::sync::Arc<std::fs::File>,
+    first: pplx_space_sbx_mgr_client::proto::SshRelayChunk,
+    inbound: tonic::Streaming<pplx_space_sbx_mgr_client::proto::SshRelayChunk>,
+    stop: &CancellationToken,
+) -> Result<tonic::Streaming<pplx_space_spaced_host_client::proto::SshRelayFrame>, Status> {
+    let endpoint =
+        pplx_space_spaced_host_client::SpacedHostClientConfig::default().with_socket_path(
+            pplx_space_host_layout::paths::ssh_relay_socket(sandbox_id, &route.instance),
+        );
+    let client =
+        pplx_space_spaced_host_client::SpacedHostClient::new_with_config_and_expected_peer(
+            endpoint,
+            // A node-api pod has its own PID namespace. The path names one host
+            // instance in a directory only that sandbox's UID writes.
+            pplx_space_spaced_client::ExpectedUdsPeer::new(route.pid, route.uid)
+                .or_outside_pid_namespace(),
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "could not reach the SSH endpoint");
+            Status::unavailable("SSH endpoint unavailable")
+        })?;
+    let incoming = tokio_stream::iter(std::iter::once(first))
+        .chain(tokio_stream::StreamExt::map_while(inbound, Result::ok))
+        .take_until(ssh_route_retired(proof.clone(), stop.clone()))
+        .map(|chunk| pplx_space_spaced_host_client::proto::SshRelayFrame { data: chunk.data });
+    client.relay_ssh(sandbox_id, incoming).await
 }
 
 async fn next_service_port_ingress_frame(
@@ -832,6 +913,7 @@ impl WorkerApi for WorkerApiService {
     type SpacedConnectProcessStream =
         PinnedResponseStream<pplx_space_sbx_mgr_client::proto::SpacedProcessEvent>;
     type ServicePortIngressStream = PinnedResponseStream<ServicePortIngressFrame>;
+    type RelaySshStream = PinnedResponseStream<pplx_space_sbx_mgr_client::proto::SshRelayChunk>;
 
     // ── Sandbox lifecycle (sandbox-manager) ──────────────────────────────────
 
@@ -1382,6 +1464,56 @@ impl WorkerApi for WorkerApiService {
             spaced_close_loopback_bridge,
             r
         )
+    }
+
+    async fn relay_ssh(
+        &self,
+        r: Request<tonic::Streaming<pplx_space_sbx_mgr_client::proto::SshRelayChunk>>,
+    ) -> Result<Response<Self::RelaySshStream>, Status> {
+        let metadata = pplx_space_api_route::space_api_route_token_metadata(r.metadata());
+        let mut inbound = r.into_inner();
+        let first = match timeout(SERVICE_PORT_INGRESS_FIRST_FRAME_TIMEOUT, inbound.message()).await
+        {
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => {
+                return Err(Status::invalid_argument(
+                    "ssh relay first chunk with sandbox_id is required",
+                ));
+            }
+            Ok(Err(status)) => return Err(status),
+            Err(_) => {
+                return Err(Status::deadline_exceeded("ssh relay first chunk timed out"));
+            }
+        };
+        let sandbox_id = first
+            .sandbox_id
+            .parse::<SandboxId>()
+            .map_err(|_| Status::invalid_argument("sandbox_id is invalid"))?;
+        let sandbox_id_string = sandbox_id.to_string();
+        record_sandbox_id(&tracing::Span::current(), &sandbox_id_string);
+        let permit = self
+            .acquire_service_port_ingress_permit(&sandbox_id_string)
+            .await?;
+        let (route, proof) = ssh_route(sandbox_id).await?;
+        route.authorize(&metadata)?;
+        let stop = self.shutdown_token.child_token();
+        let open = open_ssh_relay(&sandbox_id_string, &route, &proof, first, inbound, &stop);
+        let outgoing = tokio::select! {
+            result = timeout(SSH_RELAY_OPEN_TIMEOUT, open) => result
+                .map_err(|_| Status::deadline_exceeded("SSH endpoint did not answer"))??,
+            () = ssh_route_retired(proof.clone(), stop.clone()) => {
+                return Err(Status::aborted("SSH execution changed"));
+            }
+        };
+        let outgoing = outgoing
+            .take_until(ssh_route_retired(proof, stop))
+            .map(|result| {
+                result.map(|frame| pplx_space_sbx_mgr_client::proto::SshRelayChunk {
+                    sandbox_id: String::new(),
+                    data: frame.data,
+                })
+            });
+        Ok(Response::new(guard_stream(outgoing, permit)))
     }
 
     async fn service_port_ingress(

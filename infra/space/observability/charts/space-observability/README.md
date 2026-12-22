@@ -51,6 +51,16 @@ Collector**: with `nodeLocal.enabled=false` nothing listens on the node port
 unless you run your own Collector there. The gateway is reachable directly
 from SPACE pods too.
 
+In `otlp` mode the node and gateway default to the same Collector Contrib
+image from `../common/values.yaml`. This pin does not affect `datadog` or
+`off` mode or an external Collector. Keep image overrides in sync. Both
+receive OTLP/gRPC with a 4 MiB message limit. With the pinned version, keep
+zstd windows within that limit and protobuf values within the upstream
+[decoding limits](https://github.com/open-telemetry/opentelemetry-collector/blob/v0.167.0/CHANGELOG.md#v1710v01650).
+The gateway still converts delta metrics, including exponential histograms.
+Rolling forward or back restarts Collectors: queues and gateway accumulation
+state are in memory, so expect possible gaps and counter resets.
+
 What you get, and what to change:
 
 - **Storage.** Prometheus, Tempo and Loki each claim a PVC from the cluster's

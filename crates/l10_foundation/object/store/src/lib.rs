@@ -416,6 +416,25 @@ pub trait ObjectStore: Send + Sync {
         let bytes = self.get_file(creds, target, dst).await?;
         Ok(StreamedGetFile::Fallback { bytes })
     }
+
+    /// Streams the object body directly into a caller-supplied [`FinishingWrite`]
+    /// sink without creating any staging file on disk. Uses concurrent ranged
+    /// GETs with in-order reassembly when the object is large enough and has an
+    /// ETag, and falls back to streaming the single GET body directly into the
+    /// sink for small objects. `make_sink` receives the object's wire size in
+    /// bytes. Returns `(wire_bytes, transformed)`.
+    async fn get_streamed_to_writer(
+        &self,
+        _creds: &ObjectCredentials,
+        target: ObjectTarget<'_>,
+        _admission: &dyn DecodeAdmission,
+        _make_sink: Box<dyn FnOnce(u64) -> std::io::Result<Box<dyn FinishingWrite>> + Send>,
+    ) -> Result<(u64, bool), ObjectStoreError> {
+        Err(ObjectStoreError::Get(format!(
+            "streaming download to custom sink is not supported for {}/{}",
+            target.bucket, target.key,
+        )))
+    }
 }
 
 /// S3 / S3-compatible object store implementation.
@@ -1479,6 +1498,64 @@ impl ObjectStore for S3ObjectStore {
             .await?;
         Ok(StreamedGetFile::Fallback { bytes })
     }
+
+    async fn get_streamed_to_writer(
+        &self,
+        creds: &ObjectCredentials,
+        target: ObjectTarget<'_>,
+        admission: &dyn DecodeAdmission,
+        make_sink: Box<dyn FnOnce(u64) -> std::io::Result<Box<dyn FinishingWrite>> + Send>,
+    ) -> Result<(u64, bool), ObjectStoreError> {
+        let resp = self
+            .base
+            .get_object()
+            .bucket(target.bucket)
+            .key(target.key)
+            .customize()
+            .config_override(self.op_config(creds, &target, S3Operation::GetObject))
+            .send()
+            .await
+            .map_err(|err| classify_get_error(err, target.bucket, target.key))?;
+        let size = get_object_content_length(target.key, resp.content_length())?;
+        let decode_guard = admission.admit(size).await?;
+
+        if let Some(chunk_ranges) = single_writer_download_ranges(
+            size,
+            self.download_chunk_size,
+            self.download_reader_concurrency,
+        ) && let Some(etag) = resp.e_tag().map(str::to_string)
+        {
+            drop(resp);
+            let sink = make_sink(size)?;
+            let writer = SequentialWriter::from_sink(sink, decode_guard);
+            return self
+                .download_ranged_into_writer(creds, &target, size, etag, chunk_ranges, writer)
+                .await;
+        }
+
+        let sink = make_sink(size)?;
+        let mut writer = SequentialWriter::from_sink(sink, decode_guard);
+        let mut body = resp.body;
+        let read_started_at = Instant::now();
+        while let Some(chunk) = body.try_next().await.map_err(|err| {
+            self.single_get_body_failed(&target, read_started_at, &err);
+            ObjectStoreError::Get(format!("read object body: {err}"))
+        })? {
+            writer = tokio::task::spawn_blocking(move || {
+                writer.write_chunk(&chunk)?;
+                Ok::<_, std::io::Error>(writer)
+            })
+            .await
+            .map_err(|err| ObjectStoreError::Get(err.to_string()))??;
+        }
+        let total = writer.written();
+        let sealed = tokio::task::spawn_blocking(move || writer.prepare_commit(size))
+            .await
+            .map_err(|err| ObjectStoreError::Get(err.to_string()))??;
+        let transformed = sealed.transformed();
+        sealed.commit()?;
+        Ok((total, transformed))
+    }
 }
 
 impl S3ObjectStore {
@@ -1547,7 +1624,6 @@ impl S3ObjectStore {
         dst: &Path,
         plan: RangedDownloadPlan<'_>,
     ) -> Result<(u64, bool), ObjectStoreError> {
-        let pipeline_started_at = Instant::now();
         let RangedDownloadPlan {
             size,
             etag,
@@ -1555,9 +1631,6 @@ impl S3ObjectStore {
             wrap_writer,
             decode_guard,
         } = plan;
-        let chunk_count = ranges.len();
-        let reader_concurrency = self.download_reader_concurrency.max(1);
-        let chunk_size = self.download_chunk_size;
 
         let open_dst = dst.to_path_buf();
         // The guard is born inside the blocking closure: a cancellation
@@ -1573,8 +1646,25 @@ impl S3ObjectStore {
             Some(wrap) => wrap(scratch_file),
             None => Box::new(scratch_file),
         };
-        let mut writer =
+        let writer =
             SequentialWriter::from_parts(sink, scratch_guard, dst.to_path_buf(), decode_guard);
+        self.download_ranged_into_writer(creds, target, size, etag, ranges, writer)
+            .await
+    }
+
+    async fn download_ranged_into_writer(
+        &self,
+        creds: &ObjectCredentials,
+        target: &ObjectTarget<'_>,
+        size: u64,
+        etag: String,
+        ranges: Vec<MultipartPartRange>,
+        mut writer: SequentialWriter,
+    ) -> Result<(u64, bool), ObjectStoreError> {
+        let pipeline_started_at = Instant::now();
+        let chunk_count = ranges.len();
+        let reader_concurrency = self.download_reader_concurrency.max(1);
+        let chunk_size = self.download_chunk_size;
 
         info!(
             bucket = target.bucket,

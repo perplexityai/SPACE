@@ -1528,17 +1528,17 @@ impl SandboxManagerService {
 
         let expected_restore_source =
             select_interrupted_restore_source(storage_uri, interrupted_restore_source.clone())?;
-        if let Some(claim) = preparation_claim.as_ref()
-            && existing_row
-                .as_ref()
-                .is_some_and(|row| !row.volume_encryption)
+        use super::restore_preparation::CheckpointClaim;
+        let mut candidate = preparation_claim.as_ref().map(CheckpointClaim::Initial);
+        if let (Some(claim), Some(row)) = (preparation_claim.as_ref(), existing_row.as_ref())
+            && !row.volume_encryption
         {
-            super::restore_preparation::require_current(&canonical_id, claim)
+            let bound = self
+                .retry_preparation_claim(row, claim)
                 .await
                 .map_err(RestoreError::AdmissionRejected)?;
-            if let (Some(row), Some(source)) =
-                (existing_row.as_ref(), expected_restore_source.as_ref())
-                && !row.volume_encryption
+            candidate = bound.map(CheckpointClaim::Bound);
+            if let (Some(claim), Some(source)) = (bound, expected_restore_source.as_ref())
                 && interrupted_restore_source.as_ref() == Some(source)
                 && let Some(prepared) = self
                     .prepared_restore(row, claim, source, target)
@@ -1921,9 +1921,7 @@ impl SandboxManagerService {
             );
         }
 
-        let handoff =
-            super::restore_preparation::admit_checkpoint(preparation_claim.as_ref(), &staged.meta)
-                .await?;
+        let handoff = super::restore_preparation::admit_checkpoint(candidate, &staged.meta).await?;
         let repopulate_started_at = std::time::Instant::now();
         self.apply_route_identity_mutation(sandbox_id, "cross_node_restore_row_adoption", || {
             let span = tracing::info_span!(
@@ -2151,6 +2149,8 @@ impl SandboxManagerService {
             ensure_staged_restore_source(&restore_source, current_staged_source.as_ref())?;
 
             let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
+            #[cfg(test)]
+            let canonical_dir = crate::snapshot_restore::tests::canonical_or(canonical_dir.into());
             let current_source = reclaimable_published_remote_restore_source(sandbox_id).await?;
             if let Some(prepared) = preparation.as_ref() {
                 super::restore_preparation::require_current(&canonical_id, &prepared.claim)
@@ -2424,21 +2424,30 @@ fn validate_artifact_restore_as_new(
             ));
         }
     };
-    if crate::snapshot_upload::artifact_kind_from_meta(meta) != expected_kind {
-        return Err(crate::snapshot_restore::RestoreError::Other(format!(
-            "restore artifact kind does not match requested {} artifact",
-            expected_kind.as_str()
-        )));
-    }
-    match meta.artifact_origin {
-        Some(
-            pplx_space_snapshot_model::ArtifactOrigin::Snapshot
-            | pplx_space_snapshot_model::ArtifactOrigin::Fork,
-        ) => {}
-        _ => {
-            return Err(crate::snapshot_restore::RestoreError::Other(
-                "restore-as-new requires a snapshot or fork disk artifact".to_string(),
-            ));
+    let actual_kind = crate::snapshot_upload::artifact_kind_from_meta(meta);
+    let direct_suspended_source_disk_projection = actual_kind
+        == pplx_space_snapshot_model::ArtifactKind::Full
+        && matches!(
+            meta.artifact_origin,
+            None | Some(pplx_space_snapshot_model::ArtifactOrigin::Suspend)
+        );
+    if !direct_suspended_source_disk_projection {
+        if actual_kind != expected_kind {
+            return Err(crate::snapshot_restore::RestoreError::Other(format!(
+                "restore artifact kind does not match requested {} artifact",
+                expected_kind.as_str()
+            )));
+        }
+        match meta.artifact_origin {
+            Some(
+                pplx_space_snapshot_model::ArtifactOrigin::Snapshot
+                | pplx_space_snapshot_model::ArtifactOrigin::Fork,
+            ) => {}
+            _ => {
+                return Err(crate::snapshot_restore::RestoreError::Other(
+                    "restore-as-new requires a snapshot or fork disk artifact".to_string(),
+                ));
+            }
         }
     }
     crate::snapshot_restore::validate_restore_metadata_identity(
@@ -2478,6 +2487,20 @@ fn rebind_artifact_snapshot_identity(
                 source,
             }
         })?);
+    }
+    if crate::snapshot_upload::artifact_kind_from_meta(meta)
+        == pplx_space_snapshot_model::ArtifactKind::Full
+    {
+        // Project a published suspended source artifact to disk-only for the
+        // target child so staging pulls only rootfs (never VM memory/state)
+        // and local canonical metadata cannot be mistaken for a suspend
+        // checkpoint.
+        if let Some(rootfs_bytes) = meta.rootfs_size_bytes {
+            meta.size_bytes = rootfs_bytes;
+        }
+        meta.rootfs_send_source_id = None;
+        meta.artifact_kind = Some(pplx_space_snapshot_model::ArtifactKind::Disk);
+        meta.artifact_origin = Some(pplx_space_snapshot_model::ArtifactOrigin::Fork);
     }
     meta.sandbox_id = target_sandbox_id.to_string();
     // The staged disk remains an immutable source artifact. It seeds a cold boot and must

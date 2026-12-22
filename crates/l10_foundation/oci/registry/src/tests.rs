@@ -1,4 +1,5 @@
 use sha2::{Digest as _, Sha256};
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use super::*;
@@ -154,7 +155,9 @@ impl ManifestSource for GraphSource {
 
 #[rstest::rstest]
 #[case(Arch::X86_64, "amd64")]
+#[case(Arch::X86_64, "x86_64")]
 #[case(Arch::Aarch64, "arm64")]
+#[case(Arch::Aarch64, "aarch64")]
 #[tokio::test]
 async fn selected_manifest_alternate_urls_are_rejected(
     #[case] arch: Arch,
@@ -219,7 +222,7 @@ async fn layer_alternate_urls_are_rejected() {
 }
 
 #[tokio::test]
-async fn verified_manifest_graph_is_pinned_to_its_root_digest() {
+async fn verified_manifest_graph_is_pinned_to_its_leaf_digest() {
     let child = br#"{
         "schemaVersion": 2,
         "mediaType": "application/vnd.oci.image.manifest.v1+json",
@@ -251,6 +254,7 @@ async fn verified_manifest_graph_is_pinned_to_its_root_digest() {
     )
     .into_bytes();
     let root_digest = payload(root.clone()).digest;
+    assert_ne!(root_digest, child_digest);
     let source = GraphSource {
         root,
         child,
@@ -267,7 +271,7 @@ async fn verified_manifest_graph_is_pinned_to_its_root_digest() {
 
     assert_eq!(
         resolved.reference,
-        reference.clone_with_digest(root_digest.to_string())
+        reference.clone_with_digest(child_digest.to_string())
     );
     assert_eq!(
         resolved.config_digest.to_string(),
@@ -276,5 +280,292 @@ async fn verified_manifest_graph_is_pinned_to_its_root_digest() {
     assert_eq!(
         *source.fetched.lock().unwrap(),
         ["3.12-slim".to_string(), child_digest.to_string()]
+    );
+}
+
+const INDEX_MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";
+const MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
+const ROOT_TAG: &str = "3.12-slim";
+const ALTERNATE_URL: &str = "http://169.254.169.254/latest/meta-data";
+
+/// Serves documents by tag or digest and records every selector it was asked for.
+#[derive(Default)]
+struct MapSource {
+    documents: HashMap<String, Vec<u8>>,
+    fetched: Mutex<Vec<String>>,
+}
+
+impl MapSource {
+    fn add(&mut self, body: Vec<u8>) -> IndexEntry {
+        let digest = payload(body.clone()).digest;
+        let size = body.len();
+        self.documents.insert(digest.to_string(), body);
+        IndexEntry { digest, size }
+    }
+
+    fn add_root(&mut self, body: Vec<u8>) -> Digest {
+        let digest = payload(body.clone()).digest;
+        self.documents.insert(ROOT_TAG.to_string(), body);
+        digest
+    }
+
+    fn fetched(&self) -> Vec<String> {
+        self.fetched.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ManifestSource for MapSource {
+    async fn fetch(
+        &self,
+        _repository: &str,
+        manifest: &str,
+    ) -> Result<ManifestPayload, RegistryError> {
+        self.fetched.lock().unwrap().push(manifest.to_string());
+        self.documents
+            .get(manifest)
+            .map(|body| payload(body.clone()))
+            .ok_or(RegistryError::ManifestRejected {
+                status: reqwest::StatusCode::NOT_FOUND,
+            })
+    }
+}
+
+#[derive(Clone)]
+struct IndexEntry {
+    digest: Digest,
+    size: usize,
+}
+
+fn image_manifest(layer: char, layer_urls: &[&str]) -> Vec<u8> {
+    let mut layer_descriptor = serde_json::json!({
+        "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+        "digest": format!("sha256:{}", layer.to_string().repeat(64)),
+        "size": 1,
+    });
+    if !layer_urls.is_empty() {
+        layer_descriptor["urls"] = serde_json::json!(layer_urls);
+    }
+    serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": MANIFEST_MEDIA_TYPE,
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "size": 1,
+        },
+        "layers": [layer_descriptor],
+    }))
+    .unwrap()
+}
+
+fn image_index(entries: &[(&IndexEntry, &str, &str, &str)]) -> Vec<u8> {
+    let manifests = entries
+        .iter()
+        .map(|(descriptor, media_type, os, arch)| {
+            serde_json::json!({
+                "mediaType": media_type,
+                "digest": descriptor.digest.to_string(),
+                "size": descriptor.size,
+                "platform": {"architecture": arch, "os": os},
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": INDEX_MEDIA_TYPE,
+        "manifests": manifests,
+    }))
+    .unwrap()
+}
+
+fn python_reference() -> OciReference {
+    format!("docker.io/library/python:{ROOT_TAG}")
+        .parse()
+        .expect("valid OCI reference")
+}
+
+#[rstest::rstest]
+#[case(Arch::X86_64, "linux", "amd64", "linux", "x86_64")]
+#[case(Arch::X86_64, "linux", "amd64", "linux", "x86-64")]
+#[case(Arch::X86_64, "linux", "amd64", "linux", "AMD64")]
+#[case(Arch::X86_64, "linux", "amd64", "Linux", "amd64")]
+#[case(Arch::Aarch64, "linux", "arm64", "linux", "aarch64")]
+#[case(Arch::Aarch64, "linux", "arm64", "LINUX", "ARM64")]
+#[tokio::test]
+async fn index_with_canonical_and_alias_entries_for_one_platform_is_ambiguous(
+    #[case] arch: Arch,
+    #[case] canonical_os: &str,
+    #[case] canonical_arch: &str,
+    #[case] alias_os: &str,
+    #[case] alias_arch: &str,
+) {
+    let mut source = MapSource::default();
+    let canonical = source.add(image_manifest('2', &[]));
+    let alias = source.add(image_manifest('3', &[]));
+    source.add_root(image_index(&[
+        (
+            &canonical,
+            MANIFEST_MEDIA_TYPE,
+            canonical_os,
+            canonical_arch,
+        ),
+        (&alias, MANIFEST_MEDIA_TYPE, alias_os, alias_arch),
+    ]));
+
+    let error = resolve_with_source(&python_reference(), arch, &source)
+        .await
+        .expect_err("two entries for the target platform must be refused");
+
+    assert!(matches!(error, RegistryError::MissingOrAmbiguousPlatform));
+    assert_eq!(source.fetched(), [ROOT_TAG]);
+}
+
+#[rstest::rstest]
+#[case(Arch::X86_64, "linux", "x86_64")]
+#[case(Arch::X86_64, "linux", "X86_64")]
+#[case(Arch::X86_64, "linux", "x86-64")]
+#[case(Arch::X86_64, "Linux", "amd64")]
+#[case(Arch::Aarch64, "linux", "aarch64")]
+#[case(Arch::Aarch64, "LINUX", "AARCH64")]
+#[tokio::test]
+async fn index_with_only_an_alias_entry_resolves_to_that_child(
+    #[case] arch: Arch,
+    #[case] os: &str,
+    #[case] image_arch: &str,
+) {
+    let mut source = MapSource::default();
+    let child = source.add(image_manifest('2', &[]));
+    source.add_root(image_index(&[(
+        &child,
+        MANIFEST_MEDIA_TYPE,
+        os,
+        image_arch,
+    )]));
+    let reference = python_reference();
+
+    let resolved = resolve_with_source(&reference, arch, &source)
+        .await
+        .expect("alias platform entry should resolve");
+
+    assert_eq!(
+        resolved.reference,
+        reference.clone_with_digest(child.digest.to_string())
+    );
+}
+
+#[tokio::test]
+async fn nested_index_resolves_to_the_leaf_manifest_digest() {
+    let mut source = MapSource::default();
+    let leaf = source.add(image_manifest('2', &[]));
+    let inner = source.add(image_index(&[(
+        &leaf,
+        MANIFEST_MEDIA_TYPE,
+        "linux",
+        "amd64",
+    )]));
+    let root_digest = source.add_root(image_index(&[(&inner, INDEX_MEDIA_TYPE, "linux", "amd64")]));
+    let reference = python_reference();
+
+    let resolved = resolve_with_source(&reference, Arch::X86_64, &source)
+        .await
+        .expect("nested index should resolve");
+
+    assert_ne!(leaf.digest, root_digest);
+    assert_eq!(
+        resolved.reference,
+        reference.clone_with_digest(leaf.digest.to_string())
+    );
+    assert_eq!(
+        source.fetched(),
+        [
+            ROOT_TAG.to_string(),
+            inner.digest.to_string(),
+            leaf.digest.to_string()
+        ]
+    );
+}
+
+#[rstest::rstest]
+#[case(Arch::X86_64, "x86_64")]
+#[case(Arch::Aarch64, "aarch64")]
+#[tokio::test]
+async fn alias_entry_with_alternate_layer_url_never_becomes_the_pull_target(
+    #[case] arch: Arch,
+    #[case] alias_arch: &str,
+) {
+    let canonical_arch = match arch {
+        Arch::X86_64 => "amd64",
+        Arch::Aarch64 => "arm64",
+    };
+    let mut source = MapSource::default();
+    let clean = source.add(image_manifest('2', &[]));
+    let alias = source.add(image_manifest('3', &[ALTERNATE_URL]));
+    source.add_root(image_index(&[
+        (&clean, MANIFEST_MEDIA_TYPE, "linux", canonical_arch),
+        (&alias, MANIFEST_MEDIA_TYPE, "linux", alias_arch),
+    ]));
+    let reference = python_reference();
+
+    let result = resolve_with_source(&reference, arch, &source).await;
+
+    match result {
+        Err(error) => assert!(matches!(error, RegistryError::MissingOrAmbiguousPlatform)),
+        Ok(resolved) => assert_eq!(
+            resolved.reference,
+            reference.clone_with_digest(clean.digest.to_string()),
+            "the pull target must be the checked clean child, not an index the puller selects from"
+        ),
+    }
+    let fetched = source.fetched();
+    assert!(
+        !fetched
+            .iter()
+            .any(|selector| selector.contains(ALTERNATE_URL))
+    );
+    assert!(!fetched.contains(&alias.digest.to_string()));
+}
+
+#[tokio::test]
+async fn single_manifest_resolves_to_its_own_digest() {
+    let mut source = MapSource::default();
+    let manifest_digest = source.add_root(image_manifest('2', &[]));
+    let reference = python_reference();
+
+    let resolved = resolve_with_source(&reference, Arch::X86_64, &source)
+        .await
+        .expect("single manifest should resolve");
+
+    assert_eq!(
+        resolved.reference,
+        reference.clone_with_digest(manifest_digest.to_string())
+    );
+}
+
+#[rstest::rstest]
+#[case(Arch::X86_64)]
+#[case(Arch::Aarch64)]
+#[tokio::test]
+async fn two_platform_index_resolves_each_arch_to_its_child(#[case] arch: Arch) {
+    let mut source = MapSource::default();
+    let amd64 = source.add(image_manifest('2', &[]));
+    let arm64 = source.add(image_manifest('3', &[]));
+    source.add_root(image_index(&[
+        (&amd64, MANIFEST_MEDIA_TYPE, "linux", "amd64"),
+        (&arm64, MANIFEST_MEDIA_TYPE, "linux", "arm64"),
+    ]));
+    let reference = python_reference();
+    let expected = match arch {
+        Arch::X86_64 => &amd64,
+        Arch::Aarch64 => &arm64,
+    };
+
+    let resolved = resolve_with_source(&reference, arch, &source)
+        .await
+        .expect("two-platform index should resolve");
+
+    assert_eq!(
+        resolved.reference,
+        reference.clone_with_digest(expected.digest.to_string())
     );
 }

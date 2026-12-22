@@ -303,10 +303,51 @@ impl SandboxLifecycleOperationPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(
+    from = "UpdateSandboxOperationPayloadWire",
+    into = "UpdateSandboxOperationPayloadWire"
+)]
 pub struct UpdateSandboxOperationPayload {
     pub sandbox_id: PublicSandboxId,
     pub request: PublicUpdateSandboxRequest,
+    /// Legacy `guest_config` patch decoded from in-flight operations enqueued
+    /// before live guest-config updates moved to `PUT .../guest-config/*`.
+    /// Never populated on newly submitted operations.
+    pub legacy_guest_config: Option<pplx_space_guest_config::GuestConfigPatch>,
+}
+
+/// Wire representation of [`UpdateSandboxOperationPayload`].
+///
+/// Lifts `guest_config` to a top-level key when present so older workers whose
+/// `UpdateSandboxOperationPayload` has `#[serde(deny_unknown_fields)]` reject
+/// the operation visibly instead of silently ignoring `request.guest_config`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateSandboxOperationPayloadWire {
+    sandbox_id: PublicSandboxId,
+    request: PublicUpdateSandboxRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guest_config: Option<pplx_space_guest_config::GuestConfigPatch>,
+}
+
+impl From<UpdateSandboxOperationPayload> for UpdateSandboxOperationPayloadWire {
+    fn from(payload: UpdateSandboxOperationPayload) -> Self {
+        Self {
+            sandbox_id: payload.sandbox_id,
+            request: payload.request,
+            guest_config: payload.legacy_guest_config,
+        }
+    }
+}
+
+impl From<UpdateSandboxOperationPayloadWire> for UpdateSandboxOperationPayload {
+    fn from(wire: UpdateSandboxOperationPayloadWire) -> Self {
+        Self {
+            sandbox_id: wire.sandbox_id,
+            request: wire.request,
+            legacy_guest_config: wire.guest_config,
+        }
+    }
 }
 
 impl UpdateSandboxOperationPayload {
@@ -379,7 +420,7 @@ impl UpdateSandboxOperationExecutor {
                 &self.pool,
                 &sandbox,
                 sandbox_uuid.into(),
-                controller_update_request(payload.request),
+                controller_update_request(payload.request, payload.legacy_guest_config),
                 None,
             )
             .await?;
@@ -977,14 +1018,19 @@ pub(crate) fn controller_create_request(
         wait_until_ready: true,
         command_ready_wait: Some(NATIVE_CREATE_COMMAND_READY_WAIT),
         network_policy: request.network_policy,
+        guest_config: request.guest_config,
         // Placement pin carried from the operator (admin) create surface; the
         // public API never sets it.
         node_pool,
+        gpu_count: None,
+        gpu_queue_name: None,
+        gpu_priority_class: None,
     }
 }
 
 fn controller_update_request(
     request: PublicUpdateSandboxRequest,
+    legacy_guest_config: Option<pplx_space_guest_config::GuestConfigPatch>,
 ) -> ControllerUpdateSandboxRequest {
     let resources = request
         .resources
@@ -1007,6 +1053,7 @@ fn controller_update_request(
                 ControllerSandboxNetworkPolicyPatch::InheritTemplateDefault
             }
         }),
+        guest_config: legacy_guest_config,
     }
 }
 

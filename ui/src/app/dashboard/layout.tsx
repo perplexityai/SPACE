@@ -19,6 +19,7 @@ import {
   IconSearch,
   IconServer2,
   IconShieldLock,
+  IconX,
 } from '@tabler/icons-react';
 import { useAuth } from '@/lib/auth';
 import { useTheme, useCuriosityTheme } from '@/lib/theme';
@@ -149,19 +150,19 @@ function buildBreadcrumbs(pathname: string): BreadcrumbSegment[] {
         ? [
             { label: 'Admin', href: '/dashboard/orgs' },
             { label: 'Organizations', href: '/dashboard/orgs' },
-            { label: detail },
+            { label: 'Organization details' },
           ]
         : [{ label: 'Admin' }, { label: 'Organizations' }];
     case 'access':
       return [{ label: 'Admin' }, { label: 'Access & Security' }];
     case 'rate-limits':
-      return [{ label: 'Admin' }, { label: 'Rate limits' }];
+      return [{ label: 'Admin' }, { label: 'Rate Limits' }];
     case 'users':
       return detail
         ? [
             { label: 'Access & Security', href: '/dashboard/access' },
             { label: 'Users', href: '/dashboard/users' },
-            { label: detail },
+            { label: 'User details' },
           ]
         : [
             { label: 'Access & Security', href: '/dashboard/access' },
@@ -192,6 +193,8 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const [logoutConfirmationOpen, setLogoutConfirmationOpen] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const menuTrigger = useRef<HTMLButtonElement>(null);
+  const mobileNav = useRef<HTMLElement>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readSidebarCollapsed);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const sessionKey = user && org ? `${user.id}:${org.id}` : '';
@@ -228,10 +231,19 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   }, [pathname]);
 
   useEffect(() => {
+    if (!mobileNavOpen) return;
+    const desktop = window.matchMedia('(min-width: 1025px)');
+    const dismiss = () => { if (desktop.matches) setMobileNavOpen(false); };
+    desktop.addEventListener('change', dismiss);
+    return () => desktop.removeEventListener('change', dismiss);
+  }, [mobileNavOpen]);
+
+  useEffect(() => {
     if (access !== 'operator') return;
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
+        setMobileNavOpen(false);
         setPaletteOpen((prev) => !prev);
       }
     };
@@ -446,7 +458,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           {
             key: '/dashboard/rate-limits',
             href: '/dashboard/rate-limits',
-            label: 'Rate limits',
+            label: 'Rate Limits',
             icon: <IconGauge size={18} stroke={1.75} />,
           },
         ],
@@ -455,6 +467,8 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   }, [attentionBadgeState]);
 
   const breadcrumbs = useMemo(() => buildBreadcrumbs(pathname), [pathname]);
+  const isAdminPage = navGroups.find(group => group.key === 'admin')?.items
+    .some(item => item.match ? item.match(pathname) : pathname === item.href);
 
   if (loading || !user || !org) return null;
 
@@ -495,15 +509,40 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   };
 
   const renderSidebarBody = (collapsed: boolean, onNavigate?: () => void) => (
-    <div className="space-sidebar-inner">
+    <div
+      className="space-sidebar-inner"
+      onKeyDown={onNavigate ? (event) => {
+        if (event.key !== 'Tab' || event.defaultPrevented) return;
+        const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+          'a[href],button:not(:disabled):not([tabindex="-1"])',
+        )).filter((element) => element.getClientRects().length);
+        const first = controls[0];
+        const last = controls[controls.length - 1];
+        if (!first || !last) return;
+        if (event.target === (event.shiftKey ? first : last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        }
+      } : undefined}
+    >
       <div className="space-sidebar-brand">
         <BrandMark
           isDark={isDark}
           compact={collapsed}
           orgLogoUrl={org.logo_url}
           orgName={org.name}
+          onNavigate={onNavigate}
         />
-        {!onNavigate && (
+        {onNavigate ? (
+          <button
+            type="button"
+            className="space-sidebar-toggle"
+            aria-label="Close navigation menu"
+            onClick={onNavigate}
+          >
+            <IconX size={20} stroke={1.75} aria-hidden />
+          </button>
+        ) : (
           <Tooltip title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} placement="right">
             <button
               type="button"
@@ -522,7 +561,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         )}
       </div>
 
-      <nav className="space-sidebar-nav" aria-label="Primary navigation">
+      <nav ref={onNavigate ? mobileNav : undefined} className="space-sidebar-nav" aria-label="Primary navigation">
         {access === 'operator'
           ? navGroups.map((group, groupIdx) => (
               <div key={group.key} className="space-nav-group">
@@ -560,9 +599,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                             style={
                               item.badgeMuted
                                 ? {
-                                    backgroundColor: 'var(--status-warning-bg)',
-                                    color: 'var(--status-warning-fg)',
-                                    border: '1px solid var(--status-warning-border)',
+                                    backgroundColor: 'var(--warning-bg-soft)',
+                                    color: 'var(--warning-fg)',
+                                    border: '1px solid var(--warning-border)',
                                   }
                                 : undefined
                             }
@@ -575,7 +614,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                         <span
                           className="space-nav-dot"
                           aria-label={item.badgeAriaLabel ?? `${item.badge} needing attention`}
-                          style={item.badgeMuted ? { backgroundColor: 'var(--status-warning-fg)' } : undefined}
+                          style={item.badgeMuted ? { backgroundColor: 'var(--warning-fg)' } : undefined}
                         />
                       )}
                     </Link>
@@ -622,11 +661,12 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                 params.set('ui', 'legacy');
                 return `${pathname}?${params.toString()}`;
               })()}
-              className="space-nav-item"
+              className="space-nav-link"
               style={{
                 width: collapsed ? 'auto' : '100%',
+                justifyContent: collapsed ? 'center' : 'flex-start',
                 color: 'var(--fg-tertiary)',
-                fontSize: 12.5,
+                fontSize: 'var(--type-compact)',
                 textDecoration: 'none',
               }}
               aria-label="Switch to classic UI"
@@ -691,8 +731,14 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     </div>
   );
 
+  const renderConsoleEmpty = (componentName?: string) => (
+    <div className="space-table-empty">
+      {componentName === 'Select' ? 'No options' : 'No data'}
+    </div>
+  );
+
   return (
-    <ConfigProvider theme={config} button={{ className: buttonClassName }}>
+    <ConfigProvider theme={config} button={{ className: buttonClassName }} renderEmpty={renderConsoleEmpty}>
       <App>
         <div className="space-shell">
           <aside className="space-sidebar" data-collapsed={sidebarCollapsed ? 'true' : undefined}>
@@ -704,8 +750,11 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
               <div className="space-topbar-left">
                 <button
                   type="button"
+                  ref={menuTrigger}
                   className="space-icon-circle-btn space-mobile-menu-btn"
                   aria-label="Open navigation menu"
+                  aria-haspopup="dialog"
+                  aria-expanded={mobileNavOpen}
                   onClick={() => setMobileNavOpen(true)}
                 >
                   <IconMenu2 size={17} stroke={1.75} />
@@ -746,13 +795,14 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                     type="button"
                     className="space-cmd-trigger"
                     onClick={() => setPaletteOpen(true)}
-                    aria-label="Open quick jump command palette"
+                    aria-haspopup="dialog"
+                    aria-keyshortcuts="Control+k Meta+k"
                   >
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                       <IconSearch size={15} stroke={1.75} />
-                      <span className="space-cmd-trigger-text">Search sandboxes, nodes, templates...</span>
+                      <span className="space-cmd-trigger-text">Search sandboxes, nodes, templates</span>
                     </span>
-                    <kbd className="space-kbd">⌘K</kbd>
+                    <kbd className="space-kbd" aria-hidden="true">⌘K</kbd>
                   </button>
                 )}
 
@@ -773,7 +823,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
               </div>
             </header>
 
-            <main className="space-workspace ant-layout-content">
+            <main className="space-workspace ant-layout-content" data-admin={isAdminPage || undefined}>
               {access === 'operator' ? (
                 children
               ) : access === 'cluster-unknown' ? (
@@ -838,17 +888,28 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         </div>
 
         <Drawer
+          rootClassName="space-navigation-drawer"
+          aria-label="Navigation menu"
           open={mobileNavOpen}
           onClose={() => setMobileNavOpen(false)}
+          afterOpenChange={(open) => {
+            if (open) {
+              const nav = mobileNav.current;
+              const active = nav?.querySelector<HTMLElement>('[aria-current="page"]');
+              if (nav) nav.scrollTop = 0;
+              active?.scrollIntoView({ block: 'nearest' });
+            } else if (!paletteOpen && !logoutConfirmationOpen) {
+              menuTrigger.current?.focus({ preventScroll: true });
+            }
+          }}
           placement="left"
-          size={260}
+          size="min(320px, calc(100vw - 48px))"
           closable={false}
           styles={{
+            mask: { backgroundColor: 'rgba(0, 0, 0, 0.38)' },
             body: {
               padding: 0,
-              display: 'flex',
-              flexDirection: 'column',
-              height: '100%',
+              overflow: 'hidden',
               backgroundColor: 'var(--bg-underlay)',
             },
           }}

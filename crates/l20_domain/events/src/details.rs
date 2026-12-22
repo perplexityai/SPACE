@@ -69,6 +69,15 @@ pub struct SandboxEventDetails {
     pub vcpu: Option<String>,
     pub memory_mib: Option<String>,
     pub disk_mib: Option<String>,
+    /// Verified live quota and guest allocation, independently optional.
+    pub applied_vcpu: Option<String>,
+    pub applied_memory_mib: Option<String>,
+    /// Guest CPU topology, not the cgroup quota.
+    pub effective_vcpu: Option<String>,
+    /// The guest memory the node gave the VM. Differs from `memory_mib`, which
+    /// is the requested shape on API events and the VM cgroup limit on
+    /// `runtime_activated`.
+    pub effective_memory_mib: Option<String>,
     pub shape_source: Option<String>,
     pub guest_cid: Option<String>,
     pub guest_ip: Option<String>,
@@ -331,6 +340,20 @@ impl SandboxEventDetails {
 
     pub fn restore_provenance(mut self, value: SandboxRestoreProvenance) -> Self {
         self.restore_provenance = Some(value.as_str().to_string());
+        self
+    }
+
+    /// Guest topology and allocation, including legacy workers' observations.
+    pub fn effective_shape(mut self, vcpu: Option<u32>, memory_mib: Option<u32>) -> Self {
+        self.effective_vcpu = vcpu.map(|v| v.to_string());
+        self.effective_memory_mib = memory_mib.map(|v| v.to_string());
+        self
+    }
+
+    /// Only pass locally observed limits or a verified node receipt.
+    pub fn applied_shape(mut self, vcpu: Option<u32>, memory_mib: Option<u32>) -> Self {
+        self.applied_vcpu = vcpu.filter(|v| *v > 0).map(|v| v.to_string());
+        self.applied_memory_mib = memory_mib.filter(|v| *v > 0).map(|v| v.to_string());
         self
     }
 

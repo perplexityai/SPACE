@@ -398,7 +398,18 @@ impl CompiledEnvironment {
             })
         })
         .collect::<Result<_, CatalogError>>()?;
-        environments.push(Self::cloud_hypervisor(&catalog, architecture)?);
+        environments.push(Self::cloud_hypervisor(
+            &catalog,
+            architecture,
+            "7.2.8+",
+            "ch-54.0-linux-7.2.8",
+        )?);
+        environments.push(Self::cloud_hypervisor(
+            &catalog,
+            architecture,
+            "7.2.8+-20261125",
+            "ch-54.0-linux-7.2.8-20261125",
+        )?);
         environments.push(Self::cloud_hypervisor_windows(&catalog, architecture)?);
         record_upgrade_edges(&mut environments, CERTIFIED_UPGRADE_EDGES);
         Ok(environments)
@@ -489,10 +500,12 @@ impl CompiledEnvironment {
     fn cloud_hypervisor(
         catalog: &RuntimeCatalog,
         architecture: Arch,
+        kernel_version: &'static str,
+        name: &'static str,
     ) -> Result<Self, CatalogError> {
         let missing = || CatalogError::MissingEnvironmentPins {
             runtime: "54.0",
-            kernel: "7.2.8+",
+            kernel: kernel_version,
         };
         let release = catalog
             .releases(RuntimeKind::CloudHypervisor, architecture)
@@ -502,7 +515,8 @@ impl CompiledEnvironment {
         let kernel = catalog
             .all_kernels(architecture)
             .find(|pin| {
-                pin.runtime == RuntimeKind::CloudHypervisor && pin.version.as_str() == "7.2.8+"
+                pin.runtime == RuntimeKind::CloudHypervisor
+                    && pin.version.as_str() == kernel_version
             })
             .ok_or_else(missing)?
             .clone();
@@ -517,7 +531,7 @@ impl CompiledEnvironment {
             definition,
             memory_state: true,
             guest_image: QualifiedGuestImage::LinuxDirect,
-            name: "ch-54.0-linux-7.2.8",
+            name,
             upgrade_targets: Vec::new(),
         })
     }

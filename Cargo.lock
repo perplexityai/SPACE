@@ -36,6 +36,7 @@ dependencies = [
  "cipher",
  "cpubits",
  "cpufeatures 0.3.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -50,6 +51,7 @@ dependencies = [
  "ctr",
  "ctutils",
  "ghash",
+ "zeroize",
 ]
 
 [[package]]
@@ -932,9 +934,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cffb0e931875b666fc4fcb20fee52e9bbd1ef836fd9e9e04ec21555f9f85f7ef"
 dependencies = [
  "fastrand",
- "gloo-timers",
+ "gloo-timers 0.3.0",
  "tokio",
 ]
+
+[[package]]
+name = "base16ct"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd307490d624467aa6f74b0eabb77633d1f758a7b25f12bceb0b22e08d9726f6"
 
 [[package]]
 name = "base64"
@@ -957,6 +965,12 @@ dependencies = [
  "outref",
  "vsimd",
 ]
+
+[[package]]
+name = "base64ct"
+version = "1.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bcrypt"
@@ -1039,6 +1053,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -1233,8 +1248,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
+ "cipher",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -1244,8 +1261,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
+ "js-sys",
  "num-traits",
  "serde",
+ "wasm-bindgen",
  "windows-link",
 ]
 
@@ -1258,6 +1277,7 @@ dependencies = [
  "block-buffer 0.12.1",
  "crypto-common 0.2.2",
  "inout",
+ "zeroize",
 ]
 
 [[package]]
@@ -1539,6 +1559,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "crypto-bigint"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd"
+dependencies = [
+ "cpubits",
+ "ctutils",
+ "getrandom 0.4.3",
+ "hybrid-array",
+ "num-traits",
+ "rand_core 0.10.1",
+ "serdect",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1580,11 +1617,40 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.4"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12218662ccac37d9714f2191252553d67585b97df8c839cbe49e0bde278dc865"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
+ "subtle",
+]
+
+[[package]]
+name = "curve25519-dalek"
+version = "5.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "curve25519-dalek-derive",
+ "digest 0.11.3",
+ "fiat-crypto",
+ "rand_core 0.10.1",
+ "rustc_version",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "curve25519-dalek-derive"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f46882e17999c6cc590af592290432be3bce0428cb0d5f8b6715e4dc7b383eb3"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1803,6 +1869,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "delegate"
+version = "0.13.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "780eb241654bf097afb00fc5f054a09b687dad862e485fdcf8399bb056565370"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "der"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
+dependencies = [
+ "const-oid",
+ "pem-rfc7468",
+ "zeroize",
+]
+
+[[package]]
 name = "der-parser"
 version = "10.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1878,6 +1966,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "des"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "916a94e407b54f9034d71dd748234cd1e516ced6284009906ae246f177eafe5a"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1897,6 +1994,7 @@ dependencies = [
  "const-oid",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -1955,6 +2053,47 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
+name = "ecdsa"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
+dependencies = [
+ "der",
+ "digest 0.11.3",
+ "elliptic-curve",
+ "rfc6979",
+ "signature",
+ "spki",
+ "zeroize",
+]
+
+[[package]]
+name = "ed25519"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
+dependencies = [
+ "pkcs8",
+ "signature",
+]
+
+[[package]]
+name = "ed25519-dalek"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
+dependencies = [
+ "curve25519-dalek",
+ "ed25519",
+ "rand_core 0.10.1",
+ "serde",
+ "sha2 0.11.0",
+ "signature",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "educe"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1973,6 +2112,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "elliptic-curve"
+version = "0.14.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
+dependencies = [
+ "base16ct",
+ "crypto-bigint",
+ "crypto-common 0.2.2",
+ "digest 0.11.3",
+ "ff",
+ "group",
+ "hkdf",
+ "hybrid-array",
+ "pem-rfc7468",
+ "pkcs8",
+ "rand_core 0.10.1",
+ "sec1",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -2032,6 +2193,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.5",
+]
+
+[[package]]
+name = "enum_dispatch"
+version = "0.3.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa18ce2bc66555b3218614519ac839ddb759a7d6720732f979ef8d13be147ecd"
+dependencies = [
+ "once_cell",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2125,6 +2298,22 @@ dependencies = [
  "rand 0.10.2",
  "web-time",
 ]
+
+[[package]]
+name = "ff"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1f686ab92a9fb0eaf188f6c6c87b89490baa6fdb0db4544ba4dc47f7942489f"
+dependencies = [
+ "rand_core 0.10.1",
+ "subtle",
+]
+
+[[package]]
+name = "fiat-crypto"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "filetime"
@@ -2426,6 +2615,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5"
 dependencies = [
  "polyval",
+ "zeroize",
 ]
 
 [[package]]
@@ -2460,6 +2650,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gloo-timers"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4460540da666acdb5722b2a62ac47d18f627fcfc0c728d04dc7226b3f6d40a7"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "js-sys",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "granit-parser"
 version = "0.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2467,6 +2669,17 @@ checksum = "d03f81ad4732830d85cfd417a9f62cde6dadda4354d37d078a6084a19560aa2d"
 dependencies = [
  "arraydeque",
  "smallvec",
+]
+
+[[package]]
+name = "group"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7fd1a1c7a5206c5b7a3f5a0d7ccd3ff85d0c8f5133d62a02680255b0004af5f4"
+dependencies = [
+ "ff",
+ "rand_core 0.10.1",
+ "subtle",
 ]
 
 [[package]]
@@ -2562,6 +2775,12 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "hex-literal"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e712f64ec3850b98572bffac52e2c6f282b29fe6c5fa6d42334b30be438d95c1"
 
 [[package]]
 name = "hickory-net"
@@ -2747,7 +2966,10 @@ version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
+ "ctutils",
+ "subtle",
  "typenum",
+ "zeroize",
 ]
 
 [[package]]
@@ -3307,6 +3529,26 @@ dependencies = [
  "jiff",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "keccak"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+]
+
+[[package]]
+name = "kem"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
+dependencies = [
+ "crypto-common 0.2.2",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -3983,6 +4225,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml-dsa"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38e28827319205698f363692c269e81a627ed8a4817b0e2e94e26a062c39614f"
+dependencies = [
+ "crypto-common 0.2.2",
+ "ctutils",
+ "hybrid-array",
+ "module-lattice",
+ "pkcs8",
+ "shake",
+ "signature",
+ "zeroize",
+]
+
+[[package]]
+name = "ml-kem"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db23cb70644d33429056b818d723b97a1c4f830086d8240a6650c6e87331f7f1"
+dependencies = [
+ "hybrid-array",
+ "kem",
+ "module-lattice",
+ "pkcs8",
+ "rand_core 0.10.1",
+ "sha3",
+ "shake",
+ "zeroize",
+]
+
+[[package]]
 name = "mockall"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4006,6 +4280,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "module-lattice"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c396ab437b035a3a853cb605424c527a62400ce0388cdd6391c2167b3e1e54b4"
+dependencies = [
+ "ctutils",
+ "hybrid-array",
+ "num-traits",
+ "zeroize",
 ]
 
 [[package]]
@@ -4503,6 +4789,67 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
+name = "p256"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a"
+dependencies = [
+ "ecdsa",
+ "elliptic-curve",
+ "primefield",
+ "primeorder",
+ "sha2 0.11.0",
+]
+
+[[package]]
+name = "p384"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d17b851e6b3e378ab4ecb07fa2ed23f4d15f075735f8fec9fa1e7bdce5f8301f"
+dependencies = [
+ "ecdsa",
+ "elliptic-curve",
+ "fiat-crypto",
+ "primefield",
+ "primeorder",
+ "sha2 0.11.0",
+]
+
+[[package]]
+name = "p521"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08"
+dependencies = [
+ "base16ct",
+ "ecdsa",
+ "elliptic-curve",
+ "primefield",
+ "primeorder",
+ "sha2 0.11.0",
+]
+
+[[package]]
+name = "pageant"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0bc922d9aa8cfcf598de27b3c6122cb2eeda9d6fe71527a22ebcb7f633540ff"
+dependencies = [
+ "base16ct",
+ "byteorder",
+ "bytes",
+ "delegate",
+ "futures",
+ "log",
+ "rand 0.10.2",
+ "sha2 0.11.0",
+ "thiserror 2.0.20",
+ "tokio",
+ "windows 0.62.2",
+ "windows-strings",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4574,6 +4921,15 @@ checksum = "d354a98a3d1251555de99e8fdd8afda05573c31b82f59063a7b0a29b5527f120"
 dependencies = [
  "base64 0.23.1",
  "serde_core",
+]
+
+[[package]]
+name = "pem-rfc7468"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6305423e0e7738146434843d1694d621cce767262b2a86910beab705e4493d9"
+dependencies = [
+ "base64ct",
 ]
 
 [[package]]
@@ -4668,10 +5024,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b870d8c151b6f2fb93e84a13146138f05d02ed11c7e7c54f8826aaaf7c9f184"
 
 [[package]]
+name = "pkcs8"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
+dependencies = [
+ "der",
+ "spki",
+]
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "poly1305"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
+dependencies = [
+ "cpufeatures 0.3.1",
+ "universal-hash",
+ "zeroize",
+]
 
 [[package]]
 name = "polyval"
@@ -4682,6 +5059,7 @@ dependencies = [
  "cpubits",
  "cpufeatures 0.3.1",
  "universal-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -4716,7 +5094,7 @@ checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 
 [[package]]
 name = "pplx-space-accounts"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-job-id",
  "pplx-space-k8s-ids",
@@ -4729,7 +5107,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-accounts-auth"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "axum",
  "bcrypt",
@@ -4756,7 +5134,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-accounts-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
@@ -4773,7 +5151,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-admin-audit"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-node-model",
  "tracing",
@@ -4781,7 +5159,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-admin-audit-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
@@ -4796,7 +5174,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-admin-cli"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "axum",
  "clap",
@@ -4823,7 +5201,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-admin-protocol"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-execution-spec",
@@ -4838,7 +5216,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-aes-gcm-stream"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "aead-stream",
  "aes-gcm",
@@ -4850,7 +5228,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-api"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -4915,6 +5293,7 @@ dependencies = [
  "pplx-space-firewall-rules-protocol",
  "pplx-space-firewall-rules-store",
  "pplx-space-grpc-server",
+ "pplx-space-guest-config",
  "pplx-space-guest-process",
  "pplx-space-http-server",
  "pplx-space-ingress-admission",
@@ -5018,7 +5397,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-api-route"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -5038,7 +5417,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-api-svc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -5051,7 +5430,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-archcheck"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "globset",
  "regex",
@@ -5066,7 +5445,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-archive-model"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "aws-lc-rs",
  "pplx-space-byte-size",
@@ -5082,7 +5461,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-artifact-model"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-byte-size",
  "pplx-space-content-digest",
@@ -5101,7 +5480,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-atomic-file"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "nix 0.31.3",
  "rustix",
@@ -5112,7 +5491,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-auto-lifecycle"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-durations",
  "serde",
@@ -5122,7 +5501,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-auto-lifecycle-receipt"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-auto-lifecycle",
  "pplx-space-content-digest",
@@ -5134,7 +5513,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-aws-client"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "aws-credential-types",
  "aws-sigv4",
@@ -5152,7 +5531,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-aws-imds"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "async-trait",
  "reqwest",
@@ -5161,7 +5540,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-bearer-token"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-env-vars",
  "pplx-space-test-env",
@@ -5173,7 +5552,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-block-device"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "nix 0.31.3",
@@ -5183,7 +5562,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-btrfs"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "crc",
  "libc",
@@ -5197,7 +5576,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-build-mgr"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5272,7 +5651,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-build-mgr-cli"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -5293,7 +5672,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-build-mgr-client"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "pplx-space-bearer-token",
@@ -5318,7 +5697,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-build-mgr-server"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "async-trait",
  "axum",
@@ -5355,7 +5734,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-build-mgr-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-common-jobs",
  "pplx-space-job-id",
@@ -5371,7 +5750,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-build-mgr-svc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -5384,7 +5763,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-byok-model"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-sandbox-model",
@@ -5395,7 +5774,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-byok-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-byok-model",
@@ -5411,7 +5790,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-byte-size"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "bytesize",
  "serde",
@@ -5420,14 +5799,14 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-cgroup-v2"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "pplx-space-cluster-controller-server"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -5522,6 +5901,7 @@ dependencies = [
  "pplx-space-template-test-fixtures",
  "pplx-space-test-env",
  "pplx-space-test-hooks",
+ "pplx-space-volume-store",
  "prost-types",
  "rstest",
  "serde",
@@ -5543,7 +5923,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-cluster-controller-svc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -5555,7 +5935,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-cluster-id"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-env-vars",
  "serde",
@@ -5566,7 +5946,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-cluster-pool"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-byte-size",
@@ -5591,7 +5971,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-cluster-reconciler"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "futures-util",
  "pplx-space-accounts",
@@ -5619,7 +5999,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-cluster-trigger-queue"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
@@ -5640,7 +6020,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-common-cli"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-observability",
  "tracing-subscriber",
@@ -5648,7 +6028,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-common-grpc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "bytes",
  "futures-core",
@@ -5682,7 +6062,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-common-jobs"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "async-trait",
  "pplx-space-job-id",
@@ -5703,7 +6083,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-common-proto-build"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "prost",
  "prost-types",
@@ -5713,7 +6093,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-connection-admission"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "thiserror 2.0.20",
@@ -5727,7 +6107,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-content-digest"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "serde",
  "thiserror 2.0.20",
@@ -5735,7 +6115,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-content-hasher"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "blake3",
  "pplx-space-content-digest",
@@ -5744,7 +6124,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-control-plane"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -5808,6 +6188,7 @@ dependencies = [
  "pplx-space-firewall-rules-protocol",
  "pplx-space-firewall-rules-store",
  "pplx-space-grpc-server",
+ "pplx-space-guest-config",
  "pplx-space-guest-process",
  "pplx-space-http-server",
  "pplx-space-ingress-admission",
@@ -5883,6 +6264,7 @@ dependencies = [
  "pplx-space-tenant-http",
  "pplx-space-test-env",
  "pplx-space-test-hooks",
+ "pplx-space-volume-store",
  "prost",
  "prost-types",
  "rand 0.10.2",
@@ -5894,6 +6276,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "sqlx",
+ "ssh-key",
  "subtle",
  "tempfile",
  "testcontainers",
@@ -5915,7 +6298,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-cpu-admission"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "futures-util",
  "thiserror 2.0.20",
@@ -5924,7 +6307,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-cpu-arch"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "serde",
  "thiserror 2.0.20",
@@ -5932,7 +6315,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-credential-injection"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "pplx-space-common-proto-build",
@@ -5945,7 +6328,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-credential-injection-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-credential-injection",
@@ -5967,7 +6350,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-credential-provider-client"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-common-grpc",
  "pplx-space-credential-provider-proto",
@@ -5976,7 +6359,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-credential-provider-proto"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "pplx-space-common-proto-build",
@@ -5992,7 +6375,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-credential-references"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "hex",
  "pplx-space-accounts",
@@ -6010,7 +6393,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-credmgr"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -6115,7 +6498,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-credmgr-client"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "pplx-space-common-grpc",
@@ -6139,7 +6522,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-credmgr-intermediate-ca"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -6159,7 +6542,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-credmgr-svc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -6172,7 +6555,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-data-plane-server"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -6247,7 +6630,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-data-plane-session-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
@@ -6265,7 +6648,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-data-plane-sessions"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "futures-util",
  "hex",
@@ -6303,7 +6686,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-data-plane-svc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -6317,11 +6700,11 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-db-identity"
-version = "0.8.2"
+version = "0.8.3"
 
 [[package]]
 name = "pplx-space-db-migrate"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "bcrypt",
  "clap",
@@ -6350,7 +6733,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-db-migrator"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -6361,7 +6744,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-db-test-fixtures"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-env-vars",
@@ -6382,7 +6765,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-dependency-drain"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "nix 0.31.3",
@@ -6392,7 +6775,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-direct-coordinator"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
@@ -6410,7 +6793,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-direct-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
@@ -6427,7 +6810,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-disk-headroom"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-host-linux",
  "rstest",
@@ -6436,15 +6819,23 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-domain-name"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "serde",
  "thiserror 2.0.20",
 ]
 
 [[package]]
+name = "pplx-space-drive-backend"
+version = "0.8.3"
+dependencies = [
+ "pplx-space-byte-size",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "pplx-space-durations"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "serde",
  "thiserror 2.0.20",
@@ -6452,7 +6843,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-ecw-credential"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "base64 0.23.1",
  "hex",
@@ -6467,7 +6858,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-env-map"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -6476,11 +6867,11 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-env-vars"
-version = "0.8.2"
+version = "0.8.3"
 
 [[package]]
 name = "pplx-space-events"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-cluster-id",
  "pplx-space-content-digest",
@@ -6493,7 +6884,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-execution-catalog"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-content-digest",
  "pplx-space-cpu-arch",
@@ -6512,7 +6903,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-execution-common"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -6530,7 +6921,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-execution-spec"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-byte-size",
  "pplx-space-content-digest",
@@ -6543,7 +6934,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-feature-flags"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "async-trait",
  "open-feature",
@@ -6562,7 +6953,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-federated-grant-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-postgres-pool",
@@ -6576,7 +6967,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-federated-identity"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "serde_json",
@@ -6585,7 +6976,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-federated-identity-resolver"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "axum",
  "futures-util",
@@ -6608,7 +6999,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-firecracker-api"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -6622,7 +7013,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-firewall-rules-model"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-env-vars",
  "serde",
@@ -6632,7 +7023,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-firewall-rules-protocol"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-firewall-rules-model",
  "serde",
@@ -6642,7 +7033,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-firewall-rules-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "jiff",
  "pplx-space-accounts",
@@ -6671,7 +7062,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-fs-verity"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "pplx-space-content-digest",
@@ -6684,7 +7075,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-grpc-lb"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "futures-util",
  "http 1.5.0",
@@ -6702,7 +7093,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-grpc-metrics"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-metrics-emit",
  "pplx-space-observability",
@@ -6710,7 +7101,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-grpc-rate-limiter"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "bytes",
  "http 1.5.0",
@@ -6727,7 +7118,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-grpc-server"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "futures-core",
  "http 1.5.0",
@@ -6753,15 +7144,26 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-guest-capability"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "thiserror 2.0.20",
  "tonic",
 ]
 
 [[package]]
+name = "pplx-space-guest-config"
+version = "0.8.3"
+dependencies = [
+ "pplx-space-execution-spec",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "time",
+]
+
+[[package]]
 name = "pplx-space-guest-process"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-durations",
  "pplx-space-env-map",
@@ -6774,11 +7176,11 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-guest-status"
-version = "0.8.2"
+version = "0.8.3"
 
 [[package]]
 name = "pplx-space-host-command"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "nix 0.31.3",
@@ -6792,7 +7194,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-host-cpu"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-k8s-ids",
  "serde",
@@ -6802,7 +7204,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-host-layout"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-linux-ids",
  "uuid",
@@ -6810,7 +7212,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-host-linux"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "nix 0.31.3",
@@ -6818,7 +7220,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-http-server"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "axum",
  "http 1.5.0",
@@ -6832,7 +7234,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-idempotency-key"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "serde",
  "thiserror 2.0.20",
@@ -6841,7 +7243,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-ingress-admission"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-metrics-emit",
  "pplx-space-sandbox-model",
@@ -6850,8 +7252,9 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-internal-api-server"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
+ "base64 0.23.1",
  "futures-util",
  "hex",
  "insta",
@@ -6884,6 +7287,7 @@ dependencies = [
  "pplx-space-firewall-rules-protocol",
  "pplx-space-firewall-rules-store",
  "pplx-space-grpc-server",
+ "pplx-space-guest-config",
  "pplx-space-ingress-admission",
  "pplx-space-k8s-ids",
  "pplx-space-metrics-emit",
@@ -6953,7 +7357,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-internal-api-svc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -6966,7 +7370,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-ip-cidr"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "serde",
  "thiserror 2.0.20",
@@ -6974,7 +7378,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-job-id"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-sql-codec",
  "pplx-space-uuid-id",
@@ -6985,7 +7389,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-k8s-ids"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-sql-codec",
  "serde",
@@ -6994,7 +7398,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-k8s-node-id"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-k8s-ids",
@@ -7004,7 +7408,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-keyed-lock"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "dashmap",
  "futures-util",
@@ -7013,7 +7417,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-kube-client"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "http 1.5.0",
  "http-body 1.1.0",
@@ -7033,7 +7437,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-kube-leader-election"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "k8s-openapi",
  "kube",
@@ -7049,7 +7453,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-linux-ids"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "serde",
  "thiserror 2.0.20",
@@ -7057,7 +7461,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-local-health"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-common-grpc",
  "pplx-space-grpc-server",
@@ -7074,18 +7478,18 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-lru-reaper"
-version = "0.8.2"
+version = "0.8.3"
 
 [[package]]
 name = "pplx-space-metrics-emit"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-observability",
 ]
 
 [[package]]
 name = "pplx-space-metrics-workload"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-cluster-id",
  "pplx-space-control-plane",
@@ -7099,7 +7503,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-migration-checksums"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "hex",
  "pplx-space-db-test-fixtures",
@@ -7113,7 +7517,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-mock-branching-key-provider-svc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -7128,7 +7532,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-native-files"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -7156,7 +7560,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-net-common"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "hex",
@@ -7176,7 +7580,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-net-egress-profiles"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-net-common",
  "rstest",
@@ -7187,7 +7591,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-net-gateway"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -7259,7 +7663,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-net-gateway-bench"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -7294,7 +7698,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-net-gateway-client"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "nix 0.31.3",
  "pplx-space-common-grpc",
@@ -7311,7 +7715,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-net-gateway-protocol"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "pplx-space-common-proto-build",
@@ -7324,7 +7728,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-net-gateway-reserved-dns"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "futures-util",
  "hickory-resolver",
@@ -7345,7 +7749,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-net-gateway-svc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -7361,7 +7765,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-netns"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "futures-util",
  "libc",
@@ -7376,7 +7780,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-network-roles"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "serde",
  "thiserror 2.0.20",
@@ -7384,7 +7788,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-api-client"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -7425,7 +7829,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-api-server"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "axum",
  "bytes",
@@ -7461,6 +7865,8 @@ dependencies = [
  "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
  "pplx-space-service-lifecycle",
+ "pplx-space-spaced-client",
+ "pplx-space-spaced-host-client",
  "pplx-space-template-mgr-client",
  "pplx-space-template-model",
  "pplx-space-test-env",
@@ -7485,7 +7891,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-api-sim"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -7528,7 +7934,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-api-svc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -7540,7 +7946,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-ctl-cli"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -7558,7 +7964,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-ctl-client"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "pplx-space-common-grpc",
@@ -7573,7 +7979,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-ctl-kubernetes"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "futures-util",
  "k8s-openapi",
@@ -7599,7 +8005,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-ctl-server"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -7665,7 +8071,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-ctl-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-sql-locator",
  "pplx-space-sqlite",
@@ -7679,7 +8085,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-ctl-svc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -7699,7 +8105,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-disk-admission"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-btrfs",
  "pplx-space-host-layout",
@@ -7710,7 +8116,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-drain"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-sql-codec",
  "serde",
@@ -7720,7 +8126,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-execution-inventory-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
@@ -7736,7 +8142,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-group-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
@@ -7752,7 +8158,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-id-file"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-atomic-file",
@@ -7763,7 +8169,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-mgr"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "arc-swap",
  "dashmap",
@@ -7859,7 +8265,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-mgr-cli"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "clap",
  "comfy-table",
@@ -7877,7 +8283,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-mgr-client"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-common-grpc",
  "pplx-space-execution-common",
@@ -7893,7 +8299,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-mgr-protocol"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "pplx-space-common-proto-build",
@@ -7908,7 +8314,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-mgr-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-node-mgr-protocol",
  "pplx-space-sandbox-model",
@@ -7922,7 +8328,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-mgr-svc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -7934,7 +8340,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-model"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-k8s-ids",
@@ -7949,7 +8355,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-registration-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
@@ -7973,7 +8379,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-runtime-core"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -8026,7 +8432,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-runtime-manager"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "async-trait",
  "aws-sdk-s3",
@@ -8077,7 +8483,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-runtime-manager-cli"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "clap",
  "comfy-table",
@@ -8094,7 +8500,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-runtime-manager-client"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "pplx-space-common-grpc",
@@ -8113,7 +8519,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-runtime-manager-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "jiff",
  "pplx-space-common-jobs",
@@ -8132,7 +8538,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-runtime-manager-svc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -8149,7 +8555,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-runtime-supervisor"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "dashmap",
  "libc",
@@ -8187,7 +8593,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-runtime-supervisor-svc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -8197,7 +8603,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-status-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
@@ -8216,7 +8622,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-template-inventory-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
@@ -8236,7 +8642,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-test-fixtures"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
@@ -8248,7 +8654,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-nofollow-fs"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "nix 0.31.3",
@@ -8261,7 +8667,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-object-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -8295,7 +8701,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-observability"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "datadog-opentelemetry",
  "http 1.5.0",
@@ -8317,7 +8723,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-oci-guest-bundle"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "object",
  "pplx-space-root-command",
@@ -8329,7 +8735,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-oci-image-mount"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "async-trait",
  "oci-spec",
@@ -8349,7 +8755,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-oci-registry"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -8371,7 +8777,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-openshell-driver"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "futures-util",
  "hyper-util",
@@ -8391,7 +8797,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-openshell-driver-svc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -8403,7 +8809,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-openshell-protocol"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "pplx-space-common-proto-build",
@@ -8418,7 +8824,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-page-cache"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "nix 0.31.3",
@@ -8428,7 +8834,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-path-protection"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "nix 0.31.3",
  "tempfile",
@@ -8436,7 +8842,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-pidfd-process"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "nix 0.31.3",
@@ -8451,11 +8857,11 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-pii"
-version = "0.8.2"
+version = "0.8.3"
 
 [[package]]
 name = "pplx-space-policy-authority"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-net-common",
  "serde",
@@ -8464,7 +8870,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-postgres-contention"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-db-test-fixtures",
  "pplx-space-sql-locator",
@@ -8474,7 +8880,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-postgres-pool"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "futures-core",
  "log",
@@ -8495,11 +8901,11 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-procfs"
-version = "0.8.2"
+version = "0.8.3"
 
 [[package]]
 name = "pplx-space-pty"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "nix 0.31.3",
@@ -8509,12 +8915,13 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-public-api"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-auto-lifecycle",
  "pplx-space-content-digest",
  "pplx-space-durations",
  "pplx-space-execution-spec",
+ "pplx-space-guest-config",
  "pplx-space-guest-process",
  "pplx-space-net-common",
  "pplx-space-sandbox-model",
@@ -8531,7 +8938,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-public-api-http"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "axum",
  "http-body-util",
@@ -8553,7 +8960,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-public-operation-engine"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -8606,7 +9013,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-public-operation-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
@@ -8617,6 +9024,7 @@ dependencies = [
  "pplx-space-test-env",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "sqlx",
  "time",
  "tokio",
@@ -8625,7 +9033,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-public-operation-test-fixtures"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
@@ -8643,21 +9051,21 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-rate-limit"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "pplx-space-reconcile-metrics"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-metrics-emit",
 ]
 
 [[package]]
 name = "pplx-space-redis-limiter"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "deadpool",
  "deadpool-redis",
@@ -8677,7 +9085,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-reflink"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "pplx-space-sparse-file",
@@ -8687,14 +9095,14 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-request-id"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "http 1.5.0",
 ]
 
 [[package]]
 name = "pplx-space-request-rate-limits"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-env-vars",
  "pplx-space-rate-limit",
@@ -8704,7 +9112,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-request-rate-limits-configmap"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "http 1.5.0",
  "http-body-util",
@@ -8723,7 +9131,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-request-spans"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-span-hook",
  "tracing",
@@ -8731,7 +9139,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-rollout-queue"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "tokio",
  "uuid",
@@ -8739,11 +9147,11 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-root-command"
-version = "0.8.2"
+version = "0.8.3"
 
 [[package]]
 name = "pplx-space-rpc-auth"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -8782,14 +9190,14 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-rpc-contracts"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "pplx-space-rpc-status-protocol"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "http 1.5.0",
  "pplx-space-common-grpc",
@@ -8799,7 +9207,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-runtime-environment-catalog-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-content-digest",
@@ -8817,7 +9225,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-runtime-environment-policy-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-content-digest",
@@ -8837,7 +9245,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-runtime-upgrade-campaign-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-content-digest",
@@ -8868,14 +9276,14 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-rustls-provider"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "rustls",
 ]
 
 [[package]]
 name = "pplx-space-s3-http-client"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "aws-smithy-http-client",
  "aws-smithy-runtime-api",
@@ -8885,7 +9293,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sandbox-admission"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "futures-util",
  "pplx-space-accounts",
@@ -8923,7 +9331,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sandbox-admission-model"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "futures-util",
  "pplx-space-accounts",
@@ -8932,7 +9340,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sandbox-admission-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "deadpool-redis",
  "futures-util",
@@ -8952,7 +9360,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sandbox-grpc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "axum",
  "bytes",
@@ -8980,7 +9388,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sandbox-lifecycle"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "axum",
  "futures-util",
@@ -9028,7 +9436,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sandbox-metrics"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-k8s-ids",
  "pplx-space-metrics-emit",
@@ -9037,7 +9445,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sandbox-model"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-byte-size",
@@ -9055,7 +9463,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sandbox-pod"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "base64 0.23.1",
  "insta",
@@ -9084,7 +9492,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sandbox-portability"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
@@ -9102,7 +9510,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sandbox-quarantine-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
@@ -9119,18 +9527,18 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sandbox-residency"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-sandbox-model",
 ]
 
 [[package]]
 name = "pplx-space-sandbox-routability"
-version = "0.8.2"
+version = "0.8.3"
 
 [[package]]
 name = "pplx-space-sandbox-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-artifact-model",
@@ -9139,6 +9547,7 @@ dependencies = [
  "pplx-space-db-test-fixtures",
  "pplx-space-durations",
  "pplx-space-execution-spec",
+ "pplx-space-guest-config",
  "pplx-space-k8s-ids",
  "pplx-space-net-common",
  "pplx-space-node-model",
@@ -9167,7 +9576,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sandbox-teardown"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
@@ -9190,7 +9599,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sandbox-test-fixtures"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-auto-lifecycle",
@@ -9212,7 +9621,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sbx-mgr"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -9260,6 +9669,7 @@ dependencies = [
  "pplx-space-grpc-rate-limiter",
  "pplx-space-grpc-server",
  "pplx-space-guest-capability",
+ "pplx-space-guest-config",
  "pplx-space-guest-process",
  "pplx-space-host-layout",
  "pplx-space-host-linux",
@@ -9343,7 +9753,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sbx-mgr-cli"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "clap",
  "comfy-table",
@@ -9377,7 +9787,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sbx-mgr-client"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-common-grpc",
  "pplx-space-execution-spec",
@@ -9393,14 +9803,14 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sbx-mgr-migrations"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "sqlx",
 ]
 
 [[package]]
 name = "pplx-space-sbx-mgr-node-mgr-transport"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -9420,7 +9830,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sbx-mgr-protocol"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "pplx-space-auto-lifecycle",
@@ -9443,7 +9853,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sbx-mgr-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "dashmap",
  "futures-util",
@@ -9495,7 +9905,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sbx-mgr-svc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -9508,7 +9918,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sbx-mgr-vm-diagnostics"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "nix 0.31.3",
@@ -9526,7 +9936,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-semver"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-sql-codec",
  "semver",
@@ -9536,7 +9946,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-service-host"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "jiff",
  "log",
@@ -9556,7 +9966,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-service-lifecycle"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "nix 0.31.3",
  "thiserror 2.0.20",
@@ -9567,7 +9977,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-service-mutex"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "nix 0.31.3",
  "tempfile",
@@ -9579,7 +9989,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-snapshot-model"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-byte-size",
  "pplx-space-execution-spec",
@@ -9593,7 +10003,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-snapshot-retention"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "futures-util",
  "jiff",
@@ -9630,7 +10040,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-snapshot-storage"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "aws-sdk-s3",
  "aws-smithy-types",
@@ -9643,7 +10053,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-snapshot-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -9674,7 +10084,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-snapshot-test-fixtures"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-artifact-model",
@@ -9695,14 +10105,14 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-build"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "pplx-space-spaced-client"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "hyper-util",
@@ -9727,7 +10137,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-guest-cli"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -9741,7 +10151,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-guest-client"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-guest-process",
  "pplx-space-spaced-client",
@@ -9758,7 +10168,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-guest-execution"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "dashmap",
  "futures-util",
@@ -9797,7 +10207,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-guest-file-watch"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "futures-util",
  "globset",
@@ -9821,7 +10231,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-guest-port-forward"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "nix 0.31.3",
  "pplx-space-spaced-guest-execution",
@@ -9834,7 +10244,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-guest-protocol"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "pplx-space-common-proto-build",
@@ -9855,7 +10265,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-guest-rpc-status"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "pplx-space-common-grpc",
@@ -9865,7 +10275,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-guest-server"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "blake3",
  "futures-util",
@@ -9880,8 +10290,10 @@ dependencies = [
  "pplx-space-connection-admission",
  "pplx-space-grpc-metrics",
  "pplx-space-guest-capability",
+ "pplx-space-guest-config",
  "pplx-space-guest-process",
  "pplx-space-observability",
+ "pplx-space-pty",
  "pplx-space-service-host",
  "pplx-space-service-lifecycle",
  "pplx-space-spaced-client",
@@ -9897,6 +10309,9 @@ dependencies = [
  "pplx-space-windows-vsock",
  "prost",
  "prost-types",
+ "rand 0.10.2",
+ "russh",
+ "russh-sftp",
  "rustix",
  "serde",
  "serde_json",
@@ -9918,7 +10333,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-guest-svc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -9929,7 +10344,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-guest-update"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "aws-lc-rs",
  "libc",
@@ -9947,7 +10362,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-guest-worker"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "futures-util",
  "nix 0.31.3",
@@ -9966,7 +10381,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-host-cli"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -9985,9 +10400,10 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-host-client"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "futures-util",
+ "pplx-space-guest-config",
  "pplx-space-guest-process",
  "pplx-space-host-layout",
  "pplx-space-pii",
@@ -10008,7 +10424,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-host-server"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -10050,7 +10466,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-host-svc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -10062,7 +10478,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-loopback-test"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "nix 0.31.3",
@@ -10076,7 +10492,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-protocol"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "pplx-space-common-proto-build",
@@ -10096,7 +10512,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-update"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "aws-lc-rs",
  "jiff",
@@ -10112,7 +10528,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-span-hook"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -10120,7 +10536,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sparse-file"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "pplx-space-stopwatch",
@@ -10131,7 +10547,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sql-codec"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "rusqlite",
  "sqlx",
@@ -10139,11 +10555,11 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sql-locator"
-version = "0.8.2"
+version = "0.8.3"
 
 [[package]]
 name = "pplx-space-sqlite"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "hex",
  "nix 0.31.3",
@@ -10162,21 +10578,31 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-ssh-cli"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
+ "base64 0.23.1",
  "clap",
+ "futures-util",
+ "nix 0.31.3",
  "pplx-space-common-cli",
  "pplx-space-execution-spec",
  "pplx-space-guest-process",
  "pplx-space-net-common",
+ "pplx-space-rustls-provider",
  "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
 name = "pplx-space-state-reconciliation"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-sandbox-model",
  "pplx-space-sql-codec",
@@ -10186,18 +10612,18 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-stopwatch"
-version = "0.8.2"
+version = "0.8.3"
 
 [[package]]
 name = "pplx-space-storage-uri"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "pplx-space-storage-vend-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-postgres-pool",
@@ -10207,7 +10633,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-stream-relay"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "thiserror 2.0.20",
  "tokio",
@@ -10216,7 +10642,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-subject-model"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-sandbox-model",
  "pplx-space-template-model",
@@ -10226,7 +10652,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-substrate"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "axum",
  "pplx-space-accounts",
@@ -10279,7 +10705,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-substrate-direct"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "axum",
  "futures-util",
@@ -10332,7 +10758,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-substrate-kubernetes"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "axum",
  "futures-util",
@@ -10435,7 +10861,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-substrate-placement"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "k8s-openapi",
  "pplx-space-accounts",
@@ -10467,7 +10893,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-systemd-watchdog"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "tokio",
  "tracing",
@@ -10475,7 +10901,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-tar-extract"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-page-cache",
  "rstest",
@@ -10486,7 +10912,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-template-builds"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "axum",
  "pplx-space-accounts",
@@ -10525,14 +10951,14 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-template-cache-permissions"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-host-layout",
 ]
 
 [[package]]
 name = "pplx-space-template-manifest"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-content-digest",
  "pplx-space-cpu-arch",
@@ -10544,7 +10970,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-template-mgr"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "async-trait",
  "blake3",
@@ -10630,7 +11056,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-template-mgr-cli"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -10647,7 +11073,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-template-mgr-client"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "pplx-space-common-grpc",
@@ -10672,7 +11098,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-template-mgr-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-auto-lifecycle",
  "pplx-space-common-jobs",
@@ -10692,7 +11118,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-template-mgr-svc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -10704,7 +11130,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-template-model"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-content-digest",
@@ -10718,7 +11144,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-template-publish"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -10729,7 +11155,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-template-publisher"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -10750,7 +11176,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-template-release-original"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-db-test-fixtures",
  "pplx-space-sql-locator",
@@ -10763,7 +11189,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-template-release-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -10793,7 +11219,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-template-runtime"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-guest-process",
  "serde",
@@ -10804,11 +11230,12 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-template-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-auto-lifecycle",
  "pplx-space-db-test-fixtures",
+ "pplx-space-guest-config",
  "pplx-space-net-common",
  "pplx-space-node-model",
  "pplx-space-node-registration-store",
@@ -10830,7 +11257,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-template-test-fixtures"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
  "pplx-space-accounts-store",
@@ -10854,7 +11281,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-tenant"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -10864,7 +11291,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-tenant-http"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "axum",
  "pplx-space-metrics-emit",
@@ -10876,7 +11303,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-test-env"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "nix 0.31.3",
  "pplx-space-env-vars",
@@ -10885,14 +11312,14 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-test-hooks"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-env-vars",
 ]
 
 [[package]]
 name = "pplx-space-token-review"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "sha2 0.11.0",
  "tokio",
@@ -10900,7 +11327,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-tokio-runtime"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-metrics-emit",
  "thiserror 2.0.20",
@@ -10910,15 +11337,19 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-transparent-proxy-socket"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "nix 0.31.3",
 ]
 
 [[package]]
+name = "pplx-space-ublk-uapi"
+version = "0.8.3"
+
+[[package]]
 name = "pplx-space-uds-peer-auth"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "http 1.5.0",
  "nix 0.31.3",
@@ -10932,7 +11363,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-unix-socket-bind"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "nix 0.31.3",
@@ -10947,14 +11378,14 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-unix-socket-path"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "pplx-space-upload-writer"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "libc",
  "nix 0.31.3",
@@ -10965,7 +11396,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-uuid-id"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-sql-codec",
  "rusqlite",
@@ -10976,7 +11407,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-volmgr"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "async-trait",
  "axum",
@@ -11041,7 +11472,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-volmgr-cli"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -11053,7 +11484,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-volmgr-client"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "hex",
@@ -11079,7 +11510,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-volmgr-store"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "pplx-space-common-jobs",
  "pplx-space-job-id",
@@ -11099,7 +11530,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-volmgr-svc"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -11117,8 +11548,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-volume-store"
+version = "0.8.3"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-postgres-pool",
+ "pplx-space-public-api",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
+ "sqlx",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-windows-vsock"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "socket2",
  "tokio",
@@ -11131,7 +11579,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-work-coalescer"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "dashmap",
  "thiserror 2.0.20",
@@ -11143,7 +11591,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-zstd-file-codec"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "blake3",
  "hex",
@@ -11162,7 +11610,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-zstd-stream"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "thiserror 2.0.20",
  "zstd",
@@ -11222,6 +11670,33 @@ checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
 dependencies = [
  "proc-macro2",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "primefield"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c555a6e4eb7d4e158fcb028c835c3b8642206ddc279b5c6b202ef9a8bdb592f4"
+dependencies = [
+ "crypto-bigint",
+ "crypto-common 0.2.2",
+ "ff",
+ "rand_core 0.10.1",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "primeorder"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
+dependencies = [
+ "elliptic-curve",
+ "once_cell",
+ "primefield",
+ "serdect",
+ "wnaf",
 ]
 
 [[package]]
@@ -11650,6 +12125,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rfc6979"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b"
+dependencies = [
+ "crypto-bigint",
+ "hmac",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11758,6 +12243,106 @@ dependencies = [
  "libsqlite3-sys",
  "smallvec",
  "sqlite-wasm-rs",
+]
+
+[[package]]
+name = "russh"
+version = "0.66.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25af06e8bdcf60aef54e1aae1f26aa586eabdd7692c5167e15f7d5906c9963ec"
+dependencies = [
+ "aes",
+ "aws-lc-rs",
+ "bitflags 2.13.2",
+ "byteorder",
+ "bytes",
+ "cipher",
+ "crypto-bigint",
+ "ctr",
+ "curve25519-dalek",
+ "data-encoding",
+ "delegate",
+ "der",
+ "digest 0.11.3",
+ "ecdsa",
+ "ed25519-dalek",
+ "elliptic-curve",
+ "enum_dispatch",
+ "flate2",
+ "futures",
+ "getrandom 0.4.3",
+ "hex-literal",
+ "hmac",
+ "inout",
+ "keccak",
+ "log",
+ "ml-kem",
+ "module-lattice",
+ "p256",
+ "p384",
+ "p521",
+ "pageant",
+ "pkcs8",
+ "rand 0.10.2",
+ "rand_core 0.10.1",
+ "russh-cryptovec",
+ "russh-util",
+ "sec1",
+ "sha2 0.11.0",
+ "sha3",
+ "signature",
+ "spki",
+ "ssh-encoding",
+ "ssh-key",
+ "subtle",
+ "thiserror 2.0.20",
+ "tokio",
+ "typenum",
+ "zeroize",
+]
+
+[[package]]
+name = "russh-cryptovec"
+version = "0.66.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5f36f9894959e0e6a49b09c20acbb77edcf651d34640925c934bd21ff1b13d6"
+dependencies = [
+ "log",
+ "nix 0.31.3",
+ "ssh-encoding",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "russh-sftp"
+version = "3.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9bb17f72aba4314656b359ffba72c68dcbd70ed9e97497898b75498fe7198042"
+dependencies = [
+ "bitflags 2.13.2",
+ "bytes",
+ "chrono",
+ "dashmap",
+ "gloo-timers 0.4.1",
+ "log",
+ "serde",
+ "serde_bytes",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "russh-util"
+version = "0.66.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39f57502a1b07a682f5591d8b3d89cccbd88c7d0984cc777d5f12295cad55603"
+dependencies = [
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-time",
 ]
 
 [[package]]
@@ -11955,6 +12540,20 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "sec1"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d56d437c2f19203ce5f7122e507831de96f3d2d4d3be5af44a0b0a09d8a80e4d"
+dependencies = [
+ "base16ct",
+ "ctutils",
+ "der",
+ "hybrid-array",
+ "subtle",
+ "zeroize",
+]
 
 [[package]]
 name = "secrecy"
@@ -12198,6 +12797,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serdect"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
+dependencies = [
+ "base16ct",
+ "serde",
+]
+
+[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12248,6 +12857,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha3"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
+dependencies = [
+ "digest 0.11.3",
+ "keccak",
+ "sponge-cursor",
+]
+
+[[package]]
+name = "shake"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a"
+dependencies = [
+ "digest 0.11.3",
+ "keccak",
+ "sponge-cursor",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12270,6 +12901,16 @@ checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
 dependencies = [
  "errno",
  "libc",
+]
+
+[[package]]
+name = "signature"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
+dependencies = [
+ "digest 0.11.3",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -12339,6 +12980,25 @@ name = "spin"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
+
+[[package]]
+name = "spki"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
+dependencies = [
+ "base64ct",
+ "der",
+]
+
+[[package]]
+name = "sponge-cursor"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "sqlite-wasm-rs"
@@ -12524,6 +13184,71 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "ssh-cipher"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42f7ada35b05fb4161cf275217828f28a54a3969e6b9abcac53a7d2c3c2a3e19"
+dependencies = [
+ "aead",
+ "aes",
+ "aes-gcm",
+ "chacha20",
+ "cipher",
+ "des",
+ "poly1305",
+ "ssh-encoding",
+ "zeroize",
+]
+
+[[package]]
+name = "ssh-derive"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f3ee6c86c2c0ca12fb0d6e0ab534b17fb477ea4a9c80444b5c029f801b925fe"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.5",
+]
+
+[[package]]
+name = "ssh-encoding"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e3fce4dfaa4d4a2ea59d9d7deb463460fb8c0419acd0ca8614578c737fd219f"
+dependencies = [
+ "base64ct",
+ "bytes",
+ "ctutils",
+ "digest 0.11.3",
+ "pem-rfc7468",
+ "ssh-derive",
+ "zeroize",
+]
+
+[[package]]
+name = "ssh-key"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6bea0e1abf950d9a4512167530a3610fedd97c2c818ef5e14063ee2a4655a27"
+dependencies = [
+ "ctutils",
+ "curve25519-dalek",
+ "ed25519-dalek",
+ "ml-dsa",
+ "p256",
+ "p384",
+ "p521",
+ "rand_core 0.10.1",
+ "sec1",
+ "sha2 0.11.0",
+ "signature",
+ "ssh-cipher",
+ "ssh-encoding",
+ "zeroize",
 ]
 
 [[package]]
@@ -12948,7 +13673,11 @@ checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite",
 ]
 
@@ -13309,6 +14038,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.5",
+ "rustls",
+ "rustls-pki-types",
  "sha1 0.10.7",
  "thiserror 2.0.20",
 ]
@@ -13737,6 +14468,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows"
+version = "0.62.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "527fadee13e0c05939a6a05d5bd6eec6cd2e3dbd648b9f8e447c6518133d8580"
+dependencies = [
+ "windows-collections",
+ "windows-core",
+ "windows-future",
+ "windows-numerics",
+]
+
+[[package]]
+name = "windows-collections"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23b2d95af1a8a14a3c7367e1ed4fc9c20e0a26e79551b1454d72583c97cc6610"
+dependencies = [
+ "windows-core",
+]
+
+[[package]]
 name = "windows-core"
 version = "0.62.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13747,6 +14499,17 @@ dependencies = [
  "windows-link",
  "windows-result",
  "windows-strings",
+]
+
+[[package]]
+name = "windows-future"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
+dependencies = [
+ "windows-core",
+ "windows-link",
+ "windows-threading",
 ]
 
 [[package]]
@@ -13776,6 +14539,16 @@ name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-numerics"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
+dependencies = [
+ "windows-core",
+ "windows-link",
+]
 
 [[package]]
 name = "windows-result"
@@ -13879,6 +14652,15 @@ dependencies = [
  "windows_x86_64_gnu 0.53.1",
  "windows_x86_64_gnullvm 0.53.1",
  "windows_x86_64_msvc 0.53.1",
+]
+
+[[package]]
+name = "windows-threading"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
+dependencies = [
+ "windows-link",
 ]
 
 [[package]]
@@ -14031,7 +14813,7 @@ version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e0e7162b9e282fd75a0a832cce93994bdb21208d848a418cd05a5fdd9b9ab33"
 dependencies = [
- "windows",
+ "windows 0.48.0",
 ]
 
 [[package]]
@@ -14039,6 +14821,18 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "wnaf"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "795ca18b3fdb5e62bf982199278341ddcf7ebf7d32e25e212ad05d496e95f6fa"
+dependencies = [
+ "ff",
+ "group",
+ "hybrid-array",
+ "primefield",
+]
 
 [[package]]
 name = "writeable"

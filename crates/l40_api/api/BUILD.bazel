@@ -88,6 +88,7 @@ space_rust_library(
         "//crates/l20_domain/api/route:lib": "pplx_space_api_route",
         "//crates/l20_domain/artifact/model:lib": "pplx_space_artifact_model",
         "//crates/l20_domain/auto/lifecycle/policy:lib": "pplx_space_auto_lifecycle",
+        "//crates/l20_domain/guest/config:lib": "pplx_space_guest_config",
         "//crates/l20_domain/byok/model:lib": "pplx_space_byok_model",
         "//crates/l20_domain/cluster/id:lib": "pplx_space_cluster_id",
         "//crates/l20_domain/ecw/credential:lib": "pplx_space_ecw_credential",
@@ -180,9 +181,12 @@ space_rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.2",
+        "CARGO_PKG_VERSION": "0.8.3",
     },
-    version = "0.8.2",
+    # :lib leaves out the test-support feature that Gazelle lists for the
+    # package's tests; :lib_test_hooks keeps it.
+    strip_test_support = True,
+    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/bearer/token:lib",
@@ -202,6 +206,7 @@ space_rust_library(
         "//crates/l20_domain/execution/spec:lib",
         "//crates/l20_domain/firewall/rules/model:lib",
         "//crates/l20_domain/firewall/rules/protocol:lib",
+        "//crates/l20_domain/guest/config:lib",
         "//crates/l20_domain/guest/process:lib",
         "//crates/l20_domain/node/drain:lib",
         "//crates/l20_domain/node/model:lib",
@@ -400,6 +405,7 @@ space_rust_test(
         "//crates/l20_domain/api/route:lib": "pplx_space_api_route",
         "//crates/l20_domain/artifact/model:lib": "pplx_space_artifact_model",
         "//crates/l20_domain/auto/lifecycle/policy:lib": "pplx_space_auto_lifecycle",
+        "//crates/l20_domain/guest/config:lib": "pplx_space_guest_config",
         "//crates/l20_domain/byok/model:lib": "pplx_space_byok_model",
         "//crates/l20_domain/cluster/id:lib": "pplx_space_cluster_id",
         "//crates/l20_domain/credential/injection:lib": "pplx_space_credential_injection",
@@ -515,7 +521,7 @@ space_rust_test(
         "CARGO_MANIFEST_DIR": "crates/l40_api/api",
     },
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.2",
+        "CARGO_PKG_VERSION": "0.8.3",
         "INSTA_WORKSPACE_ROOT": ".",
     },
     shard_count = 4,
@@ -523,7 +529,7 @@ space_rust_test(
         "service-postgres",
         "service-redis",
     ],
-    version = "0.8.2",
+    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/bearer/token:lib",
@@ -559,6 +565,7 @@ space_rust_test(
         "//crates/l20_domain/federated/identity:lib",
         "//crates/l20_domain/firewall/rules/model:lib",
         "//crates/l20_domain/firewall/rules/protocol:lib",
+        "//crates/l20_domain/guest/config:lib",
         "//crates/l20_domain/guest/process:lib",
         "//crates/l20_domain/k8s/node/id:lib",
         "//crates/l20_domain/net/common:lib",
@@ -720,6 +727,7 @@ space_rust_binary(
         "//crates/l20_domain/api/route:lib": "pplx_space_api_route",
         "//crates/l20_domain/artifact/model:lib": "pplx_space_artifact_model",
         "//crates/l20_domain/auto/lifecycle/policy:lib": "pplx_space_auto_lifecycle",
+        "//crates/l20_domain/guest/config:lib": "pplx_space_guest_config",
         "//crates/l20_domain/byok/model:lib": "pplx_space_byok_model",
         "//crates/l20_domain/cluster/id:lib": "pplx_space_cluster_id",
         "//crates/l20_domain/credential/injection:lib": "pplx_space_credential_injection",
@@ -828,9 +836,9 @@ space_rust_binary(
     crate_root = "examples/stable_openapi.rs",
     edition = "2024",
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.2",
+        "CARGO_PKG_VERSION": "0.8.3",
     },
-    version = "0.8.2",
+    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [":lib"],
 )

@@ -45,7 +45,7 @@ static CRC32C: crc::Crc<u32, crc::Table<16>> = crc::Crc::<u32, crc::Table<16>>::
 
 type Digest = crc::Digest<'static, u32, crc::Table<16>>;
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum FramingError {
     #[error("send stream does not start with the btrfs-stream header")]
     BadMagic,
@@ -544,6 +544,33 @@ const CLONE_PATH_ATTR: u16 = 22;
 /// A command header: length, command and CRC.
 const COMMAND_HEADER: usize = 10;
 
+fn parse_first_command_parent(
+    cmd: u16,
+    payload: &[u8],
+) -> Result<Option<uuid::Uuid>, &'static str> {
+    if cmd == SUBVOL_COMMAND {
+        return Ok(None);
+    }
+    if cmd != SNAPSHOT_COMMAND {
+        return Err("send stream starts with neither SUBVOL nor SNAPSHOT");
+    }
+    let mut rest = payload;
+    while let [t0, t1, l0, l1, tail @ ..] = rest {
+        let attr = u16::from_le_bytes([*t0, *t1]);
+        let attr_len = usize::from(u16::from_le_bytes([*l0, *l1]));
+        let Some((value, after)) = tail.split_at_checked(attr_len) else {
+            break;
+        };
+        if attr == CLONE_UUID_ATTR {
+            return uuid::Uuid::from_slice(value)
+                .map(Some)
+                .map_err(|_| "send stream's CLONE_UUID isn't 16 bytes");
+        }
+        rest = after;
+    }
+    Err("send stream's SNAPSHOT command carries no CLONE_UUID")
+}
+
 /// The UUID an incremental stream at the start of `file` needs its parent to
 /// carry as its received UUID: the `CLONE_UUID` of its first command,
 /// `SNAPSHOT`. `None` for a full stream, whose first command is `SUBVOL`.
@@ -628,6 +655,230 @@ fn incremental_parent_uuid_at(
         None => Err(invalid(
             "send stream's SNAPSHOT command carries no CLONE_UUID",
         )),
+    }
+}
+
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
+pub enum StreamFilterError {
+    #[error(transparent)]
+    Framing(#[from] FramingError),
+    #[error("invalid first send command at offset {offset}: {detail}")]
+    InvalidFirstCommand { offset: u64, detail: &'static str },
+}
+
+#[derive(Debug)]
+pub enum FilterError<E> {
+    Framing(StreamFilterError),
+    Emit(E),
+}
+
+enum FilterPhase {
+    StreamHeader,
+    CommandHeader,
+    CommandPayload { cmd: u16, expected_total: usize },
+    Ended,
+}
+
+/// Command-buffered protocol v1 filter over a streaming btrfs send input.
+///
+/// Buffers at most one complete item (the 17-byte stream header, or one command
+/// header plus its <= 1 MiB payload), verifies it with [`SendStreamFraming`]
+/// (magic, v1, allowed command opcodes 1..=22, length cap, per-command CRC-32C,
+/// exact `END`, no trailing bytes), validates the first command's parent UUID
+/// (`SUBVOL` or `SNAPSHOT` with a 16-byte `CLONE_UUID`), and only then passes
+/// the verified bytes to `emit`. No unvalidated byte ever reaches `btrfs receive`.
+pub struct ValidatingCommandFilter {
+    framing: SendStreamFraming,
+    phase: FilterPhase,
+    buf: Vec<u8>,
+    first_command_parent: Option<Option<uuid::Uuid>>,
+    first_command_seen: bool,
+    failed: Option<StreamFilterError>,
+}
+
+impl ValidatingCommandFilter {
+    #[expect(
+        clippy::new_without_default,
+        reason = "a filter belongs to one stream and is created where that stream starts"
+    )]
+    pub fn new() -> Self {
+        Self {
+            framing: SendStreamFraming::new(),
+            phase: FilterPhase::StreamHeader,
+            buf: Vec::with_capacity(64 * 1024),
+            first_command_parent: None,
+            first_command_seen: false,
+            failed: None,
+        }
+    }
+
+    fn record_failure<E>(&mut self, err: impl Into<StreamFilterError>) -> FilterError<E> {
+        let err = err.into();
+        self.failed = Some(err.clone());
+        FilterError::Framing(err)
+    }
+
+    /// Parent UUID extracted from the validated first command: `Some(Some(uuid))`
+    /// for a valid `SNAPSHOT` command, `Some(None)` for `SUBVOL`, and `None`
+    /// before the first command has been validated.
+    pub fn parent_uuid(&self) -> Option<Option<uuid::Uuid>> {
+        self.first_command_parent
+    }
+
+    /// Feed arbitrary incoming bytes and emit every complete, CRC-verified item
+    /// in order.
+    pub fn feed<E>(
+        &mut self,
+        mut data: &[u8],
+        mut emit: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), FilterError<E>> {
+        if let Some(err) = self.failed.clone() {
+            return Err(FilterError::Framing(err));
+        }
+        while !data.is_empty() {
+            match self.phase {
+                FilterPhase::StreamHeader => {
+                    let need = STREAM_HEADER.saturating_sub(self.buf.len());
+                    let take = data.len().min(need);
+                    let Some((head, tail)) = data.split_at_checked(take) else {
+                        break;
+                    };
+                    self.buf.extend_from_slice(head);
+                    data = tail;
+                    if self.buf.len() == STREAM_HEADER {
+                        if let Err(err) = self.framing.feed(&self.buf) {
+                            return Err(self.record_failure(err));
+                        }
+                        emit(&self.buf).map_err(FilterError::Emit)?;
+                        self.buf.clear();
+                        self.phase = FilterPhase::CommandHeader;
+                    }
+                }
+                FilterPhase::CommandHeader => {
+                    let need = COMMAND_HEADER.saturating_sub(self.buf.len());
+                    let take = data.len().min(need);
+                    let Some((head, tail)) = data.split_at_checked(take) else {
+                        break;
+                    };
+                    self.buf.extend_from_slice(head);
+                    data = tail;
+                    if let Ok([l0, l1, l2, l3, c0, c1, ..]) =
+                        <[u8; COMMAND_HEADER]>::try_from(self.buf.as_slice())
+                    {
+                        let len = u32::from_le_bytes([l0, l1, l2, l3]);
+                        let cmd = u16::from_le_bytes([c0, c1]);
+                        if !(1..=22).contains(&cmd) {
+                            return Err(self.record_failure(FramingError::Command {
+                                offset: self.framing.offset,
+                                cmd,
+                            }));
+                        }
+                        if len > MAX_COMMAND_LEN {
+                            return Err(self.record_failure(FramingError::CommandTooLarge {
+                                offset: self.framing.offset,
+                                len,
+                            }));
+                        }
+                        let expected_total = COMMAND_HEADER + (len as usize);
+                        if len == 0 {
+                            let cmd_offset = self.framing.offset;
+                            if let Err(err) = self.framing.feed(&self.buf) {
+                                return Err(self.record_failure(err));
+                            }
+                            if !self.first_command_seen {
+                                let parent = match parse_first_command_parent(cmd, &[]) {
+                                    Ok(parent) => parent,
+                                    Err(detail) => {
+                                        return Err(self.record_failure(
+                                            StreamFilterError::InvalidFirstCommand {
+                                                offset: cmd_offset,
+                                                detail,
+                                            },
+                                        ));
+                                    }
+                                };
+                                self.first_command_seen = true;
+                                self.first_command_parent = Some(parent);
+                            }
+                            emit(&self.buf).map_err(FilterError::Emit)?;
+                            self.buf.clear();
+                            self.phase = if cmd == END_COMMAND {
+                                FilterPhase::Ended
+                            } else {
+                                FilterPhase::CommandHeader
+                            };
+                        } else {
+                            self.phase = FilterPhase::CommandPayload {
+                                cmd,
+                                expected_total,
+                            };
+                        }
+                    }
+                }
+                FilterPhase::CommandPayload {
+                    cmd,
+                    expected_total,
+                } => {
+                    let need = expected_total.saturating_sub(self.buf.len());
+                    let take = data.len().min(need);
+                    let Some((head, tail)) = data.split_at_checked(take) else {
+                        break;
+                    };
+                    self.buf.extend_from_slice(head);
+                    data = tail;
+                    if self.buf.len() == expected_total {
+                        let cmd_offset = self.framing.offset;
+                        if let Err(err) = self.framing.feed(&self.buf) {
+                            return Err(self.record_failure(err));
+                        }
+                        if !self.first_command_seen {
+                            let payload = self.buf.get(COMMAND_HEADER..).unwrap_or(&[]);
+                            let parent = match parse_first_command_parent(cmd, payload) {
+                                Ok(parent) => parent,
+                                Err(detail) => {
+                                    return Err(self.record_failure(
+                                        StreamFilterError::InvalidFirstCommand {
+                                            offset: cmd_offset,
+                                            detail,
+                                        },
+                                    ));
+                                }
+                            };
+                            self.first_command_seen = true;
+                            self.first_command_parent = Some(parent);
+                        }
+                        emit(&self.buf).map_err(FilterError::Emit)?;
+                        self.buf.clear();
+                        self.phase = if cmd == END_COMMAND {
+                            FilterPhase::Ended
+                        } else {
+                            FilterPhase::CommandHeader
+                        };
+                    }
+                }
+                FilterPhase::Ended => {
+                    return Err(self.record_failure(FramingError::DataAfterEnd {
+                        offset: self.framing.offset,
+                    }));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Require that the stream ended cleanly at its `END` command with no
+    /// trailing partial bytes or prior framing failure.
+    pub fn finish(&self) -> Result<(), StreamFilterError> {
+        if let Some(err) = self.failed.clone() {
+            return Err(err);
+        }
+        if !self.buf.is_empty() {
+            return Err(FramingError::Truncated {
+                offset: self.framing.offset,
+            }
+            .into());
+        }
+        self.framing.finish().map_err(Into::into)
     }
 }
 

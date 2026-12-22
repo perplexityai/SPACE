@@ -95,8 +95,26 @@ pub(super) fn network_pool_status_response(
         sandbox_cgroup_memory_mib: sandbox_cgroup_config.memory_mib_or_default(),
         sandbox_guest_memory_max_mib: sandbox_cgroup_config.guest_memory_max_mib(),
         sandbox_memory_headroom_mib: crate::cgroup::DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB,
+        sandbox_memory_headroom_guest_mib_per_mib: sandbox_cgroup_config
+            .memory_headroom_guest_mib_per_mib
+            .map_or(0, std::num::NonZeroU64::get),
         sandbox_cgroup_total_memory_mib: sandbox_cgroup_config.total_memory_mib(config.max_slots),
+        sandbox_vcpu_capacity: None,
+        sandbox_memory_capacity_mib: None,
+        sandbox_memory_capacity_unreadable: false,
     }
+}
+
+/// Fills the node's total sandbox vCPU and memory capacity. `None` memory
+/// means node memory couldn't be read.
+pub(super) fn set_sandbox_resource_capacity(
+    response: &mut NetworkPoolStatusResponse,
+    vcpu_admission: crate::vcpu_admission::VcpuAdmissionConfig,
+    memory_capacity_mib: Option<u64>,
+) {
+    response.sandbox_vcpu_capacity = vcpu_admission.max_configured_vcpus;
+    response.sandbox_memory_capacity_mib = memory_capacity_mib;
+    response.sandbox_memory_capacity_unreadable = memory_capacity_mib.is_none();
 }
 
 pub(super) fn network_lease_from_record(record: &SlotRecord) -> Option<NetworkLease> {
@@ -123,10 +141,13 @@ pub(super) fn network_lease_from_record(record: &SlotRecord) -> Option<NetworkLe
     })
 }
 
+/// Returns time to connect. A known exit fails immediately; a missing or
+/// unreadable process handle (`None`) leaves only the socket deadline.
 pub(super) async fn wait_for_unix_socket_accepting(
     socket_path: &str,
     timeout: std::time::Duration,
-) -> Result<(), Status> {
+    mut process_exited: impl FnMut() -> Option<bool>,
+) -> Result<Duration, Status> {
     let started_at = tokio::time::Instant::now();
     let deadline = started_at + timeout;
     let mut attempt = 0usize;
@@ -141,12 +162,27 @@ pub(super) async fn wait_for_unix_socket_accepting(
         }
 
         match tokio::net::UnixStream::connect(socket_path).await {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(started_at.elapsed()),
             Err(error) => {
-                if tokio::time::Instant::now() >= deadline {
+                let exited = process_exited();
+                if exited == Some(true) {
+                    return Err(Status::unavailable(format!(
+                        "process exited before unix socket {socket_path} accepted connections: {error}"
+                    )));
+                }
+                let elapsed = started_at.elapsed();
+                if elapsed >= timeout {
+                    let state = if exited.is_some() {
+                        "not exited"
+                    } else {
+                        "unknown"
+                    };
                     return Err(Status::deadline_exceeded(format!(
-                        "unix socket {socket_path} did not accept connections within {}ms: {error}",
-                        timeout.as_millis()
+                        "unix socket {socket_path} did not accept connections within {}ms: \
+                         waited {}ms, {} attempts, process state {state}, last connect error: {error}",
+                        timeout.as_millis(),
+                        elapsed.as_millis(),
+                        attempt.saturating_add(1),
                     )));
                 }
             }
@@ -176,3 +212,6 @@ pub(super) fn node_peer_authorizer() -> UdsPeerAuthorizer {
         ],
     )
 }
+
+#[cfg(test)]
+mod tests;

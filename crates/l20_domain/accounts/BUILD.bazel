@@ -59,6 +59,8 @@ space_rust_test(
     ],
     crate_name = "pplx_space_accounts",
     crate_root = "src/lib.rs",
+    # A dev-dependency only a documentation example uses.
+    doc_test_extra_deps = ["@crates//:uuid-1.26.1"],
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [

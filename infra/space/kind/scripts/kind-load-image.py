@@ -296,7 +296,15 @@ def import_tarball_to_node(node: str, tar_path: Path, source_tag: str, ref: str)
             imported_ref = match.group(1)
             break
     if not imported_ref:
-        imported_ref = source_tag if "/" in source_tag else f"docker.io/library/{source_tag}"
+        # ctr can omit progress output. A namespaced Docker Hub tag (for
+        # example space/ui_image:test) still needs its registry prefix.
+        first, slash, _ = source_tag.partition("/")
+        if not slash:
+            imported_ref = f"docker.io/library/{source_tag}"
+        elif "." in first or ":" in first or first == "localhost":
+            imported_ref = source_tag
+        else:
+            imported_ref = f"docker.io/{source_tag}"
     target_ref = ref if "/" in ref else f"docker.io/library/{ref}"
     if imported_ref != target_ref:
         run([

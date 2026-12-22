@@ -137,6 +137,18 @@ def _make_tarball(path: pathlib.Path, config_hex: str, repo_tag: str) -> None:
         tf.addfile(info, io.BytesIO(payload))
 
 
+def test_namespaced_tarball_tag_without_ctr_progress(monkeypatch, tmp_path):
+    tar_path = tmp_path / "ui.tar"
+    _make_tarball(tar_path, "a" * 64, "space/ui_image:test")
+    commands = []
+    monkeypatch.setattr(loader, "run", commands.append)
+    monkeypatch.setattr(
+        loader.subprocess, "run", lambda args, **_: subprocess.CompletedProcess(args, 0, stdout="")
+    )
+    loader.import_tarball_to_node(NODE, tar_path, "space/ui_image:test", "space-ui:tilt-test")
+    assert commands[0][-2:] == ["docker.io/space/ui_image:test", "docker.io/library/space-ui:tilt-test"]
+
+
 def test_tarball_tag_salt_file_changes_deployed_ref(monkeypatch, tmp_path):
     # Prebuilt space-seed-publish keeps the same tarball across seed rebuilds,
     # so changing the staged seed generation in --tag-salt-file must produce a

@@ -1,4 +1,4 @@
-# Baked into the Kind node image (infra/space/kind/node/Dockerfile) and enabled
+# Baked into the Kind node image (//bazel/kind_node:image) and enabled
 # there. See infra/space/kind/node/space-kind-node.sh.
 [Unit]
 Description=SPACE Kind-only vhost-vsock nodes in Firecracker jails

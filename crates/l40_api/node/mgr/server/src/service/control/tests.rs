@@ -102,6 +102,8 @@ async fn update_cgroup_forwards_current_execution_with_clamped_memory() {
     service.sandbox_cgroup_config = SandboxCgroupConfig {
         vcpu_count: Some(2),
         memory_mib: Some(4096),
+        memory_headroom_guest_mib_per_mib: std::num::NonZeroU64::new(256),
+        cpu_weight_per_vcpu: std::num::NonZeroU32::new(100),
     };
     service.runtime_supervisor = scripted_in_process_client(SupervisorScript {
         update_cgroup: Some(std::sync::Arc::new(move |request| {
@@ -134,12 +136,15 @@ async fn update_cgroup_forwards_current_execution_with_clamped_memory() {
     assert_eq!(
         *forwarded.lock().unwrap(),
         [supervisor::UpdateCgroupRequest {
+            memory_headroom_guest_mib_per_mib: Some(256),
             execution_id: fence.execution_id,
             sandbox_id: sandbox_id.clone(),
             cgroup_limits: Some(supervisor::CgroupLimits {
                 vcpu_count: Some(1),
                 memory_mib: Some(4096),
                 pids_max: Some(64),
+                // The update's weight follows its vCPU count.
+                cpu_weight: Some(100),
             }),
         }]
     );
@@ -173,4 +178,50 @@ async fn update_cgroup_reports_a_supervisor_refusal_with_its_code() {
             .starts_with("runtime-supervisor update cgroup failed: "),
         "{error}"
     );
+}
+
+/// A memory raise past the configured bound is refused before the runtime
+/// supervisor applies it.
+#[tokio::test(flavor = "current_thread")]
+async fn update_cgroup_refuses_a_memory_raise_past_the_configured_bound() {
+    use crate::runtime_supervisor_client::tests::{SupervisorScript, scripted_in_process_client};
+    use crate::service::tests::service_tests::{
+        bind_test_execution, root_request, service_with_admission_bounds,
+    };
+
+    let forwarded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorder = std::sync::Arc::clone(&forwarded);
+    let (_root, mut service) = service_with_admission_bounds(2, Some(8448), None).await;
+    service.runtime_supervisor = scripted_in_process_client(SupervisorScript {
+        update_cgroup: Some(std::sync::Arc::new(move |request| {
+            recorder.lock().unwrap().push(request);
+            Ok(pplx_space_node_runtime_core::proto::UpdateCgroupResponse {})
+        })),
+        ..Default::default()
+    });
+    let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
+    let other_id = pplx_space_sandbox_model::SandboxId::new();
+    for id in [sandbox_id, other_id] {
+        service.allocate_new_lease(id, None, 4224, 2).await.unwrap();
+    }
+    let fence = bind_test_execution(&service, &sandbox_id.to_string());
+
+    let refusal = service
+        .update_cgroup(root_request(UpdateCgroupRequest {
+            sandbox_id: sandbox_id.to_string(),
+            memory_mib: Some(8448),
+            execution_fence: Some(fence),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+
+    assert_eq!(refusal.code(), tonic::Code::ResourceExhausted, "{refusal}");
+    assert!(
+        refusal
+            .message()
+            .starts_with(pplx_space_node_mgr_client::MEMORY_ADMISSION_REFUSAL_PREFIX),
+        "{refusal}"
+    );
+    assert!(forwarded.lock().unwrap().is_empty());
 }

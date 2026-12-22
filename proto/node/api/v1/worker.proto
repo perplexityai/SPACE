@@ -44,6 +44,7 @@ service WorkerApi {
   rpc SetSandboxAutoLifecyclePolicy(space.sandbox.manager.v1.SetAutoLifecyclePolicyRequest) returns (space.sandbox.manager.v1.SetAutoLifecyclePolicyResponse);
   rpc TouchSandboxAutoLifecycle(space.sandbox.manager.v1.TouchAutoLifecycleRequest) returns (space.sandbox.manager.v1.TouchAutoLifecycleResponse);
   rpc SetSandboxNetworkPolicy(space.sandbox.manager.v1.SetNetworkPolicyRequest) returns (space.sandbox.manager.v1.SetNetworkPolicyResponse);
+  rpc RelaySsh(stream space.sandbox.manager.v1.SshRelayChunk) returns (stream space.sandbox.manager.v1.SshRelayChunk);
 
   // ── Spaced guest operations (via sandbox-manager) ─────────────────────────
 

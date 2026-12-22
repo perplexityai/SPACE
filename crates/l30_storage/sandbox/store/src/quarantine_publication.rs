@@ -114,7 +114,7 @@ pub struct SuspendedProjectionBinds {
     pub exact_or_pre_quarantine_policy: SandboxQuarantineRecoveryPolicy,
 }
 
-fn suspended_projection_candidates_query() -> String {
+fn suspended_projection_query(prelock: bool) -> String {
     // Finalizing records the node's suspend; it chooses no restore source.
     let eligibility = started_suspend_finalize_eligibility("s");
     let k8s_current = newest_suspend_capture_agreed("s", true);
@@ -139,19 +139,10 @@ fn suspended_projection_candidates_query() -> String {
         &committed_suspend_evidence,
         Some("susp_ev.node_evidence"),
     );
-    format!(
-        "WITH input AS (
-             SELECT published.*,
-                    published.transition_receipt_kind = $3
-                    AND published.transition_receipt_id IS NOT NULL
-                    AND NOT EXISTS (
-                        SELECT 1
-                          FROM sandbox_quarantine_history consumed
-                         WHERE consumed.id = published.transition_receipt_id
-                    ) AS has_unconsumed_recovery_receipt
-               FROM jsonb_to_recordset($2::jsonb) AS published({TRANSITION_RECEIPT_RECORD_COLUMNS})
-         )
-         SELECT s.id,
+    let select_list = if prelock {
+        "s.id"
+    } else {
+        "s.id,
                 CASE WHEN LOWER(TRIM(s.lifecycle)) = 'quarantined'
                      THEN FALSE ELSE susp_ev.clear_marker END AS clear_marker,
                 CASE WHEN LOWER(TRIM(s.lifecycle)) = 'quarantined'
@@ -182,7 +173,41 @@ fn suspended_projection_candidates_query() -> String {
                             AND execution.state = 'running'
                             AND execution.generation = input.execution_generation
                             AND execution.pod_uid IS NULL
-                     ) END AS published_pod_uid_was_missing
+                     ) END AS published_pod_uid_was_missing"
+    };
+    let locked_and_dispatch_guard = if prelock {
+        ""
+    } else {
+        "s.id = ANY($7::uuid[])
+            AND (
+                LOWER(TRIM(s.lifecycle)) = 'quarantined'
+                OR (
+                    SELECT 1
+                      FROM sandbox_runtime_upgrade_dispatches d
+                     WHERE d.sandbox_id = s.id
+                       AND d.settled_at IS NULL
+                ) IS NULL
+            )
+            AND "
+    };
+    let tail = if prelock {
+        "ORDER BY s.id\n            FOR UPDATE OF s"
+    } else {
+        "FOR UPDATE OF s"
+    };
+    format!(
+        "WITH input AS (
+             SELECT published.*,
+                    published.transition_receipt_kind = $3
+                    AND published.transition_receipt_id IS NOT NULL
+                    AND NOT EXISTS (
+                        SELECT 1
+                          FROM sandbox_quarantine_history consumed
+                         WHERE consumed.id = published.transition_receipt_id
+                    ) AS has_unconsumed_recovery_receipt
+               FROM jsonb_to_recordset($2::jsonb) AS published({TRANSITION_RECEIPT_RECORD_COLUMNS})
+         )
+         SELECT {select_list}
            FROM sandboxes s
            JOIN input ON input.sandbox_id = s.id
            LEFT JOIN sandbox_quarantine_state qs ON qs.sandbox_id = s.id
@@ -197,7 +222,7 @@ fn suspended_projection_candidates_query() -> String {
                           AND input.current_local_artifact_origin = 'suspend'
                       ) AS recovery_pins_artifact
            ) susp_ev
-          WHERE s.active_node_id = $1
+          WHERE {locked_and_dispatch_guard}s.active_node_id = $1
             AND input.published_lifecycle = 'suspended'
             AND (
                 (
@@ -263,8 +288,16 @@ fn suspended_projection_candidates_query() -> String {
                     )
                 )
             )
-          FOR UPDATE OF s",
+          {tail}",
     )
+}
+
+fn suspended_projection_candidates_query() -> String {
+    suspended_projection_query(false)
+}
+
+fn suspended_projection_prelock_query() -> String {
+    suspended_projection_query(true)
 }
 
 /// Lock, `FOR UPDATE OF s`, the sandboxes placed on `node_id` that the node
@@ -283,6 +316,24 @@ pub async fn lock_suspended_projection_candidates<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    // Acquire `FOR UPDATE OF s` in a separate statement before checking
+    // unsettled dispatches so READ COMMITTED takes a fresh snapshot. Preserve
+    // suspending evidence and quarantined recovery fencing in the prelock so
+    // ineligible rows are not held locked for the transaction.
+    static PRELOCK_QUERY: LazyLock<String> =
+        LazyLock::new(|| sql!(suspended_projection_prelock_query().as_str()));
+    let locked: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(PRELOCK_QUERY.as_str()))
+        .bind(node_id)
+        .bind(Json(&rows_json))
+        .bind(binds.recovery_receipt_kind.as_str())
+        .bind(binds.quarantine_source.as_str())
+        .bind(binds.exact_policy.as_str())
+        .bind(binds.exact_or_pre_quarantine_policy.as_str())
+        .fetch_all((&mut *tx).into_sqlx())
+        .await?;
+    if locked.is_empty() {
+        return Ok(Vec::new());
+    }
     static QUERY: LazyLock<String> =
         LazyLock::new(|| sql!(suspended_projection_candidates_query().as_str()));
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))
@@ -292,6 +343,7 @@ where
         .bind(binds.quarantine_source.as_str())
         .bind(binds.exact_policy.as_str())
         .bind(binds.exact_or_pre_quarantine_policy.as_str())
+        .bind(&locked)
         .fetch_all(tx.into_sqlx())
         .await?)
 }

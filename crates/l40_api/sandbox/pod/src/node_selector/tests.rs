@@ -37,7 +37,9 @@ fn config_values(extra: BTreeMap<String, String>) -> SandboxPodConfigValues {
         ssd_headroom_tier_affinity: DEFAULT_SANDBOX_SSD_HEADROOM_TIER_AFFINITY,
         restore_source_node_hard_pin: DEFAULT_SANDBOX_RESTORE_SOURCE_NODE_HARD_PIN,
         node_services_ready_affinity: DEFAULT_SANDBOX_NODE_SERVICES_READY_AFFINITY,
+        sandbox_resource_requests: false,
         node_group_placement: DEFAULT_SANDBOX_NODE_GROUP_PLACEMENT,
+        sandbox_memory_headroom_guest_mib_per_mib: None,
     }
 }
 

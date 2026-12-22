@@ -57,9 +57,9 @@ space_rust_library(
     edition = "2024",
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.2",
+        "CARGO_PKG_VERSION": "0.8.3",
     },
-    version = "0.8.2",
+    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/content/digest:lib",
@@ -175,9 +175,9 @@ space_rust_test(
     edition = "2024",
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.2",
+        "CARGO_PKG_VERSION": "0.8.3",
     },
-    version = "0.8.2",
+    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/common/jobs:lib",

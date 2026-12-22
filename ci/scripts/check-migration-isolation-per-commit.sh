@@ -7,8 +7,8 @@
 # runtime code. On a first-parent walk each commit is one landed change (a
 # squash commit, or a merge commit whose first-parent diff is the whole merged
 # branch), so each is checked against its first parent. The guard's exemptions
-# read working-tree files, so each commit runs that commit's copy of the guard
-# in its own detached worktree.
+# read working-tree files. Apply the current guard to each detached worktree:
+# older guard versions may not understand the pinned base and could fetch.
 set -euo pipefail
 
 if (($# != 1)); then
@@ -19,7 +19,8 @@ fi
 cd "$(git rev-parse --show-toplevel)"
 
 base="$(git rev-parse --verify "$1^{commit}")"
-mapfile -t commits < <(git rev-list --first-parent --reverse "${base}..HEAD")
+walk="$(git rev-list --first-parent --reverse "${base}..HEAD")"
+mapfile -t commits < <(printf '%s' "${walk}")
 
 if ((${#commits[@]} == 0)); then
     echo "No commits after ${base}; migration isolation check passed."
@@ -43,8 +44,8 @@ for commit in "${commits[@]}"; do
     echo "Checking $(git log -1 --format='%h %s' "${commit}")"
     worktree="${worktree_root}/${commit}"
     git worktree add --quiet --detach "${worktree}" "${commit}"
-    if ! MIGRATION_ISOLATION_BASE_REF="${parent}" \
-        bash "${worktree}/scripts/check-postgres-migrations-isolated.sh"; then
+    if ! SPACE_MIGRATION_GUARD_BASE="${parent}" \
+        bash scripts/check-postgres-migrations-isolated.sh "${worktree}"; then
         failed+=("${commit}")
     fi
     git worktree remove --force "${worktree}"

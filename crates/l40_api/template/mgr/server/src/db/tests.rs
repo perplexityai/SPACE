@@ -28,6 +28,7 @@ fn local_policy_generations_advance_across_changes_and_template_recreation() {
                 default_network_policy_generation: 0,
                 default_network_policy_authority: PolicyAuthority::Local,
                 mark_dirty: false,
+                network_policy_guarded: false,
             },
         )
         .unwrap();
@@ -552,6 +553,7 @@ fn idempotent_template_network_policy_update_does_not_enqueue_repair() {
             default_network_policy_generation: 7,
             default_network_policy_authority: PolicyAuthority::Cluster,
             mark_dirty: true,
+            network_policy_guarded: false,
         },
     )
     .unwrap();
@@ -576,6 +578,7 @@ fn idempotent_template_network_policy_update_does_not_enqueue_repair() {
             default_network_policy_generation: 7,
             default_network_policy_authority: PolicyAuthority::Cluster,
             mark_dirty: true,
+            network_policy_guarded: false,
         },
     )
     .unwrap();
@@ -673,6 +676,7 @@ fn template_settings_conflict_commits_auto_lifecycle_only() {
             default_network_policy_generation: 7,
             default_network_policy_authority: PolicyAuthority::Cluster,
             mark_dirty: true,
+            network_policy_guarded: false,
         },
     )
     .unwrap();
@@ -721,6 +725,7 @@ fn cluster_template_auto_lifecycle_does_not_override_local_authority() {
             default_network_policy_generation: 0,
             default_network_policy_authority: PolicyAuthority::Cluster,
             mark_dirty: true,
+            network_policy_guarded: false,
         },
     )
     .unwrap();
@@ -736,6 +741,7 @@ fn cluster_template_auto_lifecycle_does_not_override_local_authority() {
             default_network_policy_generation: 0,
             default_network_policy_authority: PolicyAuthority::Cluster,
             mark_dirty: true,
+            network_policy_guarded: false,
         },
     )
     .unwrap();
@@ -1379,4 +1385,74 @@ fn pool_refills_prefer_firecracker_and_admit_cloud_hypervisor() {
     assert!(last_used("sha256:new", TemplateCachePartition::Legacy) > 1);
     assert_eq!(last_used("sha256:old", TemplateCachePartition::Legacy), 1);
     assert_eq!(last_used("sha256:ch", ch.cache_partition), 1);
+}
+
+/// A network policy update without an expected reference is refused and
+/// writes nothing when it involves forward rules: over a stored default that
+/// has them, or carrying them itself. The same updates with an expected
+/// reference go through. The store takes rules; the service's decoder keeps
+/// them out while Template Manager doesn't store them.
+#[test]
+fn an_unguarded_template_update_involving_forward_rules_is_refused() {
+    let conn = test_conn();
+    let rules = crate::service::tests::policy_with_egress_forward_rule();
+    for (template, policy) in [("stored", &rules), ("plain", &NetworkPolicyV1::deny_all())] {
+        try_upsert_template_network_policy(&conn, template, policy, 1, PolicyAuthority::Cluster)
+            .unwrap();
+    }
+    let queued = list_template_network_policy_notifications(&conn, 100)
+        .unwrap()
+        .len();
+    let update = |template: &str, policy: &NetworkPolicyV1, guarded: bool| {
+        update_template_settings_with_outbox(
+            &conn,
+            TemplateSettingsUpdate {
+                template,
+                default_auto_lifecycle: None,
+                default_auto_lifecycle_authority: PolicyAuthority::Cluster,
+                default_network_policy: Some(policy),
+                default_network_policy_generation: 2,
+                default_network_policy_authority: PolicyAuthority::Cluster,
+                mark_dirty: false,
+                network_policy_guarded: guarded,
+            },
+        )
+    };
+    let updates = [
+        ("stored", NetworkPolicyV1::allow_all()),
+        ("plain", rules.clone()),
+    ];
+
+    for (template, policy) in &updates {
+        assert!(
+            matches!(
+                update(template, policy, false),
+                Err(TemplateSettingsUpdateError::RefusedUnguarded)
+            ),
+            "{template}"
+        );
+        assert_eq!(
+            get_template_settings(&conn, template)
+                .unwrap()
+                .unwrap()
+                .default_network_policy_generation,
+            1,
+            "{template}"
+        );
+    }
+    assert_eq!(
+        list_template_network_policy_notifications(&conn, 100)
+            .unwrap()
+            .len(),
+        queued
+    );
+    for (template, policy) in &updates {
+        assert!(
+            matches!(
+                update(template, policy, true).unwrap().network_policy,
+                TemplateNetworkPolicyUpdate::Apply
+            ),
+            "{template}"
+        );
+    }
 }

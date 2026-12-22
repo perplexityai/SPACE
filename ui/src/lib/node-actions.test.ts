@@ -219,7 +219,8 @@ test("a v2 drain's texts: its undrain, its start's stopped sandboxes and refused
   assert.equal(undrain.confirm, V2_UNDRAIN_CANCELS);
   assert.match(V2_UNDRAIN_CANCELS, /stays cordoned until the cluster controller/);
   assert.notEqual(nodeActions(node('draining', 'gentle'), 'k8s').find((a) => a.action === 'undrain')?.confirm, V2_UNDRAIN_CANCELS);
-  assert.match(V2_DRAIN_STARTS, /but a running or stopped one/);
+  assert.match(V2_DRAIN_STARTS, /Running sandboxes continue until the hold ends, then suspend/);
+  assert.match(V2_DRAIN_STARTS, /except stopped sandboxes/);
   assert.match(V2_DRAIN_STARTS, /:stop, :kill and rollbacks without restart/);
   const terminate = nodeActions(v2('drained'), 'k8s').find((a) => a.action === 'terminate');
   assert.equal(terminate?.confirm, V2_TERMINATE_ENDS);

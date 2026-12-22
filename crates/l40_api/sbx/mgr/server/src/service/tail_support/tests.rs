@@ -103,6 +103,90 @@ fn restore_uses_explicit_or_captured_allocation_without_inventing_legacy_evidenc
 }
 
 #[test]
+fn resume_keeps_live_quota_and_restore_reads_the_replacement() {
+    let root = tempfile::tempdir().unwrap();
+    let id = SandboxId::new().to_string();
+    let path = root.path().join(&id);
+    std::fs::create_dir(&path).unwrap();
+    let read = || {
+        live_shape_in(
+            root.path(),
+            &id,
+            Some(8),
+            Some(MemoryAllocation {
+                guest_mib: 3968,
+                cgroup_mib: 4096,
+            }),
+        )
+    };
+    let legacy = read().unwrap();
+    assert_eq!(legacy.vcpu, Some(8));
+    assert_eq!(legacy.applied_vcpu, None);
+    assert_eq!(legacy.memory_mib, Some(3968));
+    assert_eq!(legacy.applied_memory_mib, None);
+    std::fs::write(path.join("memory.max"), (4096_u64 << 20).to_string()).unwrap();
+    std::fs::write(path.join("cpu.max"), "100000 100000\n").unwrap();
+    let resumed = read().unwrap();
+    assert_eq!(resumed.vcpu, Some(8));
+    assert_eq!(resumed.applied_vcpu, Some(1));
+    assert_eq!(resumed.memory_mib, Some(3968));
+    assert_eq!(resumed.applied_memory_mib, Some(3968));
+    assert_eq!(
+        live_shape_in(root.path(), &id, None, None),
+        effective_shape(None, None, Some(1), None)
+    );
+    std::fs::write(path.join("cpu.max"), "400000 100000").unwrap();
+    assert_eq!(
+        read(),
+        effective_shape(Some(8), Some(3968), Some(4), Some(3968))
+    );
+    std::fs::write(path.join("cpu.max"), "max 100000").unwrap();
+    assert_eq!(
+        read(),
+        effective_shape(Some(8), Some(3968), None, Some(3968))
+    );
+    std::fs::write(path.join("cpu.max"), "200000 100000").unwrap();
+    std::fs::write(path.join("memory.max"), (2048_u64 << 20).to_string()).unwrap();
+    let changed = read().unwrap();
+    assert_eq!(changed.memory_mib, Some(3968));
+    assert_eq!(changed.applied_memory_mib, None);
+    assert_eq!(changed.applied_vcpu, Some(2));
+    std::fs::remove_file(path.join("memory.max")).unwrap();
+    assert_eq!(read(), Some(changed));
+}
+
+/// Later lookups read the shape back from `metadata.json`, so a restore under
+/// a different CPU budget must persist the captured vCPUs, and a legacy
+/// snapshot (no captured memory in its sidecar) the memory resolved from its
+/// memory file.
+#[test]
+fn restored_metadata_records_the_captured_guest_for_later_lookups() {
+    use pplx_space_execution_spec::VcpuCount;
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    crate::service::tests::service_tests::insert_test_sandbox(&conn, &id, SandboxState::Paused);
+    let mut row = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+    row.template_hash = None;
+    let vcpus = |count| Some(VcpuCount::try_from_u32(count).unwrap());
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join(&id)).unwrap();
+    let json = super::super::create::restored_activation_metadata_json(
+        &row,
+        vcpus(8),
+        vcpus(2),
+        Some(4096),
+    )
+    .unwrap();
+    std::fs::write(root.path().join(&id).join("metadata.json"), json).unwrap();
+    std::fs::write(root.path().join(&id).join("cpu.max"), "300000 100000").unwrap();
+    let shape = recorded_effective_shape_in(root.path(), root.path(), &id).unwrap();
+    assert_eq!(shape.vcpu, Some(2));
+    assert_eq!(shape.applied_vcpu, Some(3));
+    assert_eq!(shape.memory_mib, Some(4096));
+    assert_eq!(shape.applied_memory_mib, None);
+}
+
+#[test]
 fn snapshot_identity_uses_durable_binding_when_artifact_metadata_is_missing_or_stale() {
     use pplx_space_artifact_model::SandboxArtifactMetadata;
     use pplx_space_cpu_arch::Arch;

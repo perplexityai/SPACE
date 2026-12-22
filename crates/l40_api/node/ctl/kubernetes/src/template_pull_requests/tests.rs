@@ -34,6 +34,7 @@ fn template_write_requests_parse_desired_template_references() {
             "code-runtime:release-2026-05-03".to_string(),
         )]),
         network_slots_capacity: None,
+        sandbox_capacity: Default::default(),
     };
 
     let mut reconciler = test_reconciler();
@@ -61,6 +62,7 @@ fn template_write_requests_parse_exact_artifact_digest_annotation() {
                 .to_string(),
         )]),
         network_slots_capacity: None,
+        sandbox_capacity: Default::default(),
     };
 
     let mut reconciler = test_reconciler();
@@ -89,6 +91,7 @@ fn malformed_template_write_warning_state_tracks_value_changes() {
         labels: BTreeMap::new(),
         annotations: BTreeMap::from([(key.clone(), "seed".to_string())]),
         network_slots_capacity: None,
+        sandbox_capacity: Default::default(),
     };
 
     assert!(
@@ -116,6 +119,7 @@ fn malformed_template_write_warning_state_tracks_value_changes() {
         labels: BTreeMap::new(),
         annotations: BTreeMap::from([(key.clone(), "seed:latest".to_string())]),
         network_slots_capacity: None,
+        sandbox_capacity: Default::default(),
     };
     assert_eq!(reconciler.template_write_requests_by_key(&fixed).len(), 1);
     assert!(!reconciler.last_malformed_warnings.contains_key(&key));
@@ -187,6 +191,7 @@ fn an_environment_write_requests_that_environment_s_build_of_the_digest() {
             ),
         ]),
         network_slots_capacity: None,
+        sandbox_capacity: Default::default(),
     };
 
     let requests = test_reconciler().template_write_requests_by_key(&current);

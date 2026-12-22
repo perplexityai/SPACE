@@ -1198,6 +1198,27 @@ pub(crate) fn common_network_policy_to_proto(policy: &NetworkPolicyV1) -> Networ
     NetworkPolicyProto::from(policy)
 }
 
+/// The notification of a stored default that Template Manager sends Sandbox
+/// Manager from its outbox.
+pub(crate) fn template_network_policy_notification(
+    row: &crate::db::TemplateNetworkPolicyNotificationRow,
+) -> pplx_space_sbx_mgr_client::proto::TemplateNetworkPolicyUpdatedRequest {
+    pplx_space_sbx_mgr_client::proto::TemplateNetworkPolicyUpdatedRequest {
+        template: row.template.clone(),
+        policy: Some(common_network_policy_to_proto(&row.policy)),
+        generation: row.generation,
+        authority: row.authority.as_proto_i32(),
+        policy_ref: crate::db::template_network_policy_ref(
+            &row.template,
+            &row.policy,
+            row.generation,
+            row.authority,
+        )
+        .map(|reference| reference.to_string())
+        .unwrap_or_default(),
+    }
+}
+
 fn update_template_settings_principals(
     request: &UpdateTemplateSettingsRequest,
 ) -> &'static [UdsPeerPrincipal] {
@@ -2099,14 +2120,7 @@ impl TemplateManagerService {
                 for row in rows {
                     let mut sbx_client = pplx_space_sbx_mgr_client::lazy();
                     let result = sbx_client
-                        .template_network_policy_updated(
-                            pplx_space_sbx_mgr_client::proto::TemplateNetworkPolicyUpdatedRequest {
-                                template: row.template.clone(),
-                                policy: Some(common_network_policy_to_proto(&row.policy)),
-                                generation: row.generation,
-                                authority: row.authority.as_proto_i32(),
-                            },
-                        )
+                        .template_network_policy_updated(template_network_policy_notification(&row))
                         .await;
                     match result {
                         Ok(_) => sent.push(row),
@@ -2790,7 +2804,7 @@ mod startup_recovery;
 mod support;
 mod templates;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod transfer;
 
 pub(crate) use import_helpers::template_arch;

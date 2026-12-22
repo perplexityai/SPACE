@@ -14,6 +14,7 @@ space_rust_library(
         "src/db/cleanup_target_scan.rs",
         "src/db/eviction.rs",
         "src/db/eviction_scan.rs",
+        "src/db/guest_config.rs",
         "src/db/guest_health_scan.rs",
         "src/db/guest_updates.rs",
         "src/db/handle.rs",
@@ -130,6 +131,9 @@ space_rust_library(
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l30_storage/sbx/mgr/store",
     },
+    # :lib leaves out the test-support feature that Gazelle lists for the
+    # package's tests; :lib_test_hooks keeps it.
+    strip_test_support = True,
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/common/jobs:lib",
@@ -177,6 +181,7 @@ space_rust_library(
 
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
         "src/auto_lifecycle.rs",
         "src/auto_lifecycle/tests.rs",
@@ -198,6 +203,7 @@ space_rust_test(
         "src/db/eviction.rs",
         "src/db/eviction/tests.rs",
         "src/db/eviction_scan.rs",
+        "src/db/guest_config.rs",
         "src/db/guest_health_scan.rs",
         "src/db/guest_health_scan/tests.rs",
         "src/db/guest_updates.rs",
@@ -284,6 +290,7 @@ space_rust_test(
         "src/db/tests/accepted_shapes_cleanup_episodes.rs",
         "src/db/tests/accepted_shapes_quarantine.rs",
         "src/db/tests/accepted_shapes_single_statement.rs",
+        "src/db/tests/applied_network_policy_ref.rs",
         "src/db/tests/cleanup_delete_receipt.rs",
         "src/db/tests/cleanup_quarantine_refusal.rs",
         "src/db/tests/cleanup_state_split.rs",
@@ -299,6 +306,7 @@ space_rust_test(
         "src/db/tests/stopped_artifact_pin.rs",
         "src/db/tests/test_fixture_reads.rs",
         "src/db/tests/thin_writer_coverage.rs",
+        "src/db/tests/unguarded_network_policy_change.rs",
         "src/db/tests/update_state_from.rs",
         "src/db/tests/update_state_matrix.rs",
         "src/db/timestamps.rs",

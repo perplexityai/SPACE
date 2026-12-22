@@ -132,6 +132,8 @@ use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sql_locator::sql;
 
+use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps};
+
 /// How a start's substrate handles a `suspended` row, as far as its stamp
 /// is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,21 +231,62 @@ impl ActionStamp {
 /// lifecycles (`ActionStamp::admits`). Returns whether the row was
 /// written; `false` means the row is gone or another writer owns it.
 pub async fn stamp_action_lifecycle(
-    executor: impl Executor<'_>,
+    executor: impl GuardedWriteHandle,
     id: SandboxId,
     stamp: ActionStamp,
 ) -> Result<bool, DbError> {
-    let result = sqlx::query(sql!(
+    let query = sql!(
         "UPDATE sandboxes
             SET lifecycle = $1
           WHERE id = $2
-            AND LOWER(TRIM(lifecycle)) = ANY($3::TEXT[])"
+            AND LOWER(TRIM(lifecycle)) = ANY($3::TEXT[])
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            ) IS NULL"
+    );
+    // Stamps that exclude `restoring` (`Resume`, `Pause`, `Suspend`) are
+    // rejected via PostgreSQL EPQ once a concurrent runtime-upgrade producer
+    // commits `lifecycle = 'restoring'`, so they need no extra prelock round
+    // trip. `Start(_)` and `Stop` admit `restoring`, so they lock in a
+    // separate statement before checking unsettled dispatches under a fresh
+    // `READ COMMITTED` snapshot.
+    if !stamp.admits(SandboxLifecycle::Restoring) {
+        let result = executor
+            .execute_single(
+                sqlx::query(query)
+                    .bind(stamp.lifecycle().as_str())
+                    .bind(id)
+                    .bind(stamp.admitted_values()),
+            )
+            .await?;
+        return Ok(result.rows_affected() > 0);
+    }
+    let mut tx = executor.begin_guard_tx().await?;
+    let locked: Option<i32> = sqlx::query_scalar(sql!(
+        "SELECT 1
+           FROM sandboxes
+          WHERE id = $1
+            AND LOWER(TRIM(lifecycle)) = ANY($2::TEXT[])
+            FOR NO KEY UPDATE"
     ))
-    .bind(stamp.lifecycle().as_str())
     .bind(id)
     .bind(stamp.admitted_values())
-    .execute(executor.into_sqlx())
+    .fetch_optional(tx.as_sqlx())
     .await?;
+    if locked.is_none() {
+        tx.finish().await?;
+        return Ok(false);
+    }
+    let result = sqlx::query(query)
+        .bind(stamp.lifecycle().as_str())
+        .bind(id)
+        .bind(stamp.admitted_values())
+        .execute(tx.as_sqlx())
+        .await?;
+    tx.finish().await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -254,10 +297,27 @@ pub async fn stamp_action_lifecycle(
 /// The api's `maybe_mark_started_after_start` documents why the `disk` pin
 /// goes.
 pub async fn stamp_started_after_start(
-    executor: impl Executor<'_>,
+    executor: impl GuardedWriteHandle,
     id: SandboxId,
     substrate: StartSubstrate,
 ) -> Result<bool, DbError> {
+    let admitted = ActionStamp::Start(substrate).admitted_values();
+    let mut tx = executor.begin_guard_tx().await?;
+    let locked: Option<i32> = sqlx::query_scalar(sql!(
+        "SELECT 1
+           FROM sandboxes
+          WHERE id = $1
+            AND LOWER(TRIM(lifecycle)) = ANY($2::TEXT[])
+            FOR NO KEY UPDATE"
+    ))
+    .bind(id)
+    .bind(admitted)
+    .fetch_optional(tx.as_sqlx())
+    .await?;
+    if locked.is_none() {
+        tx.finish().await?;
+        return Ok(false);
+    }
     let result = sqlx::query(sql!(
         "UPDATE sandboxes
             SET lifecycle = 'started',
@@ -275,12 +335,19 @@ pub async fn stamp_started_after_start(
                     ELSE current_local_artifact_origin
                 END
           WHERE id = $1
-            AND LOWER(TRIM(lifecycle)) = ANY($2::TEXT[])"
+            AND LOWER(TRIM(lifecycle)) = ANY($2::TEXT[])
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            ) IS NULL"
     ))
     .bind(id)
     .bind(ActionStamp::Start(substrate).admitted_values())
-    .execute(executor.into_sqlx())
+    .execute(tx.as_sqlx())
     .await?;
+    tx.finish().await?;
     Ok(result.rows_affected() > 0)
 }
 

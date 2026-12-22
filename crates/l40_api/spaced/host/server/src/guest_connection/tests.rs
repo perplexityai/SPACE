@@ -28,6 +28,7 @@ fn historical_omission_and_explicit_platforms_have_distinct_admission() {
                 pplx_space_spaced_guest_protocol::proto::platform::GuestPlatformDescriptor {
                     os: os as i32,
                     operations: vec![],
+                    supported_settings: vec![],
                 }
             }),
             ..Default::default()
@@ -75,6 +76,7 @@ fn windows_operations_require_trusted_os_and_advertised_capabilities() {
                     pplx_space_spaced_guest_protocol::proto::platform::GuestPlatformDescriptor {
                         os: os as i32,
                         operations,
+                        supported_settings: vec![],
                     }
                 }),
                 ..Default::default()
@@ -127,6 +129,7 @@ impl pplx_space_spaced_guest_protocol::proto::bridge_guest::meta_server::Meta fo
                     } else {
                         vec![GuestOperation::Process as i32]
                     },
+                    supported_settings: vec![],
                 },
             ),
             ..Default::default()
@@ -139,6 +142,22 @@ impl pplx_space_spaced_guest_protocol::proto::bridge_guest::meta_server::Meta fo
         self.configured
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Response::new(BridgeGuestConfigureProcessEnvResponse {}))
+    }
+    async fn configure_guest(
+        &self,
+        request: Request<BridgeGuestConfigureGuestRequest>,
+    ) -> Result<
+        Response<pplx_space_spaced_guest_protocol::proto::bridge_guest::ConfigureGuestResponse>,
+        Status,
+    > {
+        Ok(Response::new(
+            pplx_space_spaced_guest_protocol::proto::bridge_guest::ConfigureGuestResponse {
+                applied_generation: request.into_inner().generation,
+                service_generation: "mock-gen".to_string(),
+                ssh_host_key_public: String::new(),
+                ssh_host_key_fingerprint: String::new(),
+            },
+        ))
     }
     async fn ping(
         &self,

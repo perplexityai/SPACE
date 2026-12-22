@@ -85,6 +85,7 @@ mod kube {
         http::StatusCode,
         response::{IntoResponse, Response},
     };
+    use pplx_space_control_plane::routes::rate_limit::route_catalog;
     use pplx_space_request_rate_limits::DEFAULT_RPS;
     use pplx_space_request_rate_limits_configmap::{LimitsStoreError, StoredLimits};
     use serde::Serialize;
@@ -97,12 +98,15 @@ mod kube {
         /// The limit of a route not listed when the document has no
         /// `default`, and of every route when no document is stored.
         default_rps: f64,
+        /// Exact method and mounted template keys, separate from the policy.
+        routes: Vec<String>,
     }
 
     pub(super) fn response(stored: StoredLimits) -> Response {
         Json(RateLimitsResponse {
             stored,
             default_rps: DEFAULT_RPS,
+            routes: route_catalog(),
         })
         .into_response()
     }

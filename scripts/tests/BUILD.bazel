@@ -1,4 +1,4 @@
-load("@rules_python//python:defs.bzl", "py_library")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library")
 load("//bazel:pytest.bzl", "space_py_test")
 
 # gazelle:python_generation_mode file
@@ -94,17 +94,19 @@ _SH_TEST_DATA = {
         "//scripts:lib/migration-base.sh",
     ],
     "test-check-postgres-migrations-isolated.sh": [
-        "//ci/scripts:ensure-uv.sh",
+        "lib/uv-stand-in.sh",
+        ":partial_index_checker",
         "//ci/scripts:lib/uv-run.sh",
+        "//crates/l30_storage/db/migrate:src/bootstrap_roles.rs",
+        "//crates/l30_storage/db/migrate:src/bootstrap_roles/tests/postgres_bootstrap_tests.rs",
         "//scripts:check-postgres-migrations-isolated.sh",
         "//scripts:check_postgres_partial_indexes.py",
         "//scripts:lib/migration-base.sh",
     ],
     "test-check-postgres-migrations-squawk.sh": [
-        "test_check_postgres_partial_indexes.py",
-        "//ci/scripts:ensure-uv.sh",
+        "lib/uv-stand-in.sh",
+        ":partial_index_checker",
         "//ci/scripts:lib/uv-run.sh",
-        "//ci/scripts:run-python-tests.sh",
         "//scripts:check-postgres-migrations-squawk.sh",
         "//scripts:check_postgres_partial_indexes.py",
         "//scripts:lib/migration-base.sh",
@@ -160,16 +162,24 @@ _SH_TEST_DATA = {
         "//:infra/space/kind/kind-cluster.yaml.tmpl",
         "//:infra/space/kind/scripts/check-disk-headroom.sh",
     ],
+    "test-kind-download-checksums.sh": [
+        "//:infra/space/kind/scripts/install-fc-vendor.sh",
+        "//:infra/space/kind/scripts/install-prereqs.sh",
+        "//:infra/space/kind/scripts/lib/kind-host-paths.sh",
+        "//scripts:lib/space-smoke-prereqs.sh",
+    ],
     "test-kind-host-udev.sh": _BOOTSTRAP_KIND_STACK_DATA,
     "test-kind-localhost-ports.sh": [
         "//:Tiltfile",
     ] + _BOOTSTRAP_KIND_STACK_DATA + glob(["smoke-kind-*.sh"]),
     "test-kind-node-image.sh": [
         "//:infra/space/kind/kind-cluster.yaml.tmpl",
+        "//:infra/space/kind/lib/rust-build.sh",
         "//:infra/space/kind/scripts/check-kind-node-image.sh",
         "//:infra/space/kind/scripts/kind-node-image.sh",
         "//:infra/space/kind/scripts/lib/kind-host-paths.sh",
         "//:kind_node_files",
+        "//bazel/systemtest:load-kind-nodes.sh",
         "//ci:mirrored-images.txt",
         "//ci/scripts:lib/test-deps.sh",
         "//ci/scripts:mirror-images.sh",
@@ -281,6 +291,7 @@ _ZSTD_SH_TESTS = {
 _PYTHON_SH_TESTS = {
     "test-check-postgres-migrations-squawk.sh": True,
     "test-check-sqlite-migrations-rollback.sh": True,
+    "test-kind-download-checksums.sh": True,
     "test-kind-localhost-ports.sh": True,
     "test-kind-rust-artifacts-mode.sh": True,
     "test-kind-rust-artifacts-prebuilt.sh": True,
@@ -302,17 +313,11 @@ _MODERATE_SH_TESTS = {
     "test-kind-stale-tilt-recovery.sh": True,
 }
 
-# Shell tests that cannot run in the sandbox yet, each for a stated reason:
-# - the two Postgres migration guard tests call ci/scripts/ensure-uv.sh, which
-#   downloads uv, and then `uv run --script`, which resolves from PyPI;
-# - the seed download test needs gpg and mksquashfs, which have no hermetic
-#   //bazel/system_tools target;
-# - the migration version test drives the legacy guard's shallow fetch with
-#   the executor's own git, and on the RBE image that fetch does not deepen.
-_EXTERNAL_SH_TESTS = {
-    "test-check-migration-versions.sh": True,
-    "test-check-postgres-migrations-isolated.sh": True,
-    "test-check-postgres-migrations-squawk.sh": True,
+# Non-hermetic shell tests: tagged functional_test, external and no-cache, and
+# run on the host by the "Run host functional tests" step of
+# bazel-host-tests-ci.yml. The seed test needs gpg, gpgv, mksquashfs and
+# unsquashfs, which have no hermetic //bazel/system_tools target.
+_FUNCTIONAL_SH_TESTS = {
     "test-seed-download-verification.sh": True,
 }
 
@@ -327,7 +332,7 @@ assert_sh_test_parity(
         "_PYTHON_SH_TESTS": _PYTHON_SH_TESTS,
         "_NO_SANDBOX_SH_TESTS": _NO_SANDBOX_SH_TESTS,
         "_MODERATE_SH_TESTS": _MODERATE_SH_TESTS,
-        "_EXTERNAL_SH_TESTS": _EXTERNAL_SH_TESTS,
+        "_FUNCTIONAL_SH_TESTS": _FUNCTIONAL_SH_TESTS,
     },
 )
 
@@ -347,9 +352,10 @@ assert_sh_test_parity(
         tags = (
             [
                 "external",
-                "local",
-                "no-remote",
-            ] if src in _EXTERNAL_SH_TESTS else (
+                "functional_test",
+                "no-cache",
+                "no-remote-exec",
+            ] if src in _FUNCTIONAL_SH_TESTS else (
                 [
                     "no-remote-exec",
                     "no-sandbox",
@@ -359,6 +365,18 @@ assert_sh_test_parity(
     )
     for src in _SH_TEST_SRCS
 ]
+
+# The Postgres partial-index checker with its pglast pinned in
+# //bazel:requirements_test.txt. The migration guard tests run it through
+# lib/uv-stand-in.sh in place of `uv run --script`. Its source lives in
+# //scripts, so Gazelle (file mode, this package's sources) would not keep it.
+# keep
+py_binary(
+    name = "partial_index_checker",
+    srcs = ["//scripts:check_postgres_partial_indexes.py"],
+    main = "//scripts:check_postgres_partial_indexes.py",
+    deps = ["@pip//pglast"],
+)
 
 py_library(
     name = "firewall_rules_postgres",
@@ -450,27 +468,10 @@ space_py_test(
 )
 
 space_py_test(
-    name = "test_check_kind_exclusions_test",
-    srcs = ["test_check_kind_exclusions.py"],
-    data = [
-        "//ci:kind-pull-paths.txt",
-        "//ci/scripts:check-kind-exclusions.py",
-        "//ci/scripts:run-rust-checks.sh",
-    ],
-)
-
-space_py_test(
     name = "test_check_postgres_partial_indexes_test",
     srcs = ["test_check_postgres_partial_indexes.py"],
     data = ["//scripts:check_postgres_partial_indexes.py"] + glob(["fixtures/postgres-partial-index/**"]),
     explicit_deps = ["@pip//pglast"],
-)
-
-space_py_test(
-    name = "test_check_test_durations_test",
-    srcs = ["test_check_test_durations.py"],
-    data = ["//ci/scripts:check-test-durations.py"],
-    deps = ["@pip//pytest"],
 )
 
 space_py_test(
@@ -554,6 +555,12 @@ space_py_test(
     name = "test_first_sandbox_example_test",
     srcs = ["test_first_sandbox_example.py"],
     data = ["//:examples/first_sandbox.py"],
+)
+
+space_py_test(
+    name = "test_kind_collect_failure_telemetry_test",
+    srcs = ["test_kind_collect_failure_telemetry.py"],
+    data = ["//:infra/space/kind/scripts/collect-failure-telemetry.py"],
 )
 
 space_py_test(
@@ -815,20 +822,6 @@ space_py_test(
 )
 
 space_py_test(
-    name = "test_package_cache_test",
-    srcs = ["test_package_cache.py"],
-    data = [
-        "//:Cargo.lock",
-        "//:pyproject.toml",
-        "//:uv.lock",
-        "//ci:Dockerfile.ci",
-        "//ci/scripts:package-cache.py",
-        "//ci/scripts:run-python-tests.sh",
-        "//scripts:netgtw/traffic/requirements.txt",
-    ],
-)
-
-space_py_test(
     name = "test_prune_cluster_artifacts_test",
     timeout = "moderate",
     srcs = ["test_prune_cluster_artifacts.py"],
@@ -849,7 +842,11 @@ space_py_test(
         "//:.github/workflows/pull-ci.yml",
         "//ci/scripts:pull-ci-reuse.py",
     ],
-    deps = ["@pip//pytest"],
+    system_tools = ["//bazel/system_tools:jq"],
+    deps = [
+        "@pip//pytest",
+        "@pip//pyyaml",
+    ],
 )
 
 space_py_test(
@@ -937,12 +934,6 @@ space_py_test(
 )
 
 space_py_test(
-    name = "test_sccache_snapshot_test",
-    srcs = ["test_sccache_snapshot.py"],
-    data = ["//ci/scripts:sccache-snapshot.py"],
-)
-
-space_py_test(
     name = "test_space_cluster_smoke_test",
     srcs = ["test_space_cluster_smoke.py"],
     data = [
@@ -1020,5 +1011,17 @@ space_py_test(
     data = [
         "//scripts:trace_fixture.py",
         "//scripts:trace_parity.py",
+    ],
+)
+
+space_py_test(
+    name = "test_volumes_table_test",
+    timeout = "moderate",
+    srcs = ["test_volumes_table.py"],
+    data = ["//:db_inputs"],
+    tags = ["service-postgres"],
+    deps = [
+        ":firewall_rules_postgres",
+        "@pip//psycopg",
     ],
 )

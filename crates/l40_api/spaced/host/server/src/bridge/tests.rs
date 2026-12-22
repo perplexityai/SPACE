@@ -274,3 +274,125 @@ impl http_body::Body for PendingResponseBody {
         std::task::Poll::Pending
     }
 }
+
+/// Floods its caller without reading from it, and reports when the relay ends.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct FloodingGuest {
+    ended: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+#[cfg(target_os = "linux")]
+#[tonic::async_trait]
+impl guest_protocol::ssh_server::Ssh for FloodingGuest {
+    type RelayStream = std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = Result<guest_protocol::SshRelayFrame, Status>> + Send>,
+    >;
+
+    async fn relay(
+        &self,
+        request: Request<tonic::Streaming<guest_protocol::SshRelayFrame>>,
+    ) -> Result<Response<Self::RelayStream>, Status> {
+        struct Ended(tokio::sync::mpsc::UnboundedSender<()>);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let ended = Ended(self.ended.clone());
+        // Held, but never read.
+        let input = request.into_inner();
+        Ok(Response::new(Box::pin(futures_util::stream::unfold(
+            (),
+            move |()| {
+                let _ = (&ended, &input);
+                let frame = guest_protocol::SshRelayFrame {
+                    data: vec![0; 16 * 1024],
+                };
+                async move { Some((Ok(frame), ())) }
+            },
+        ))))
+    }
+}
+
+/// The access window ends a relay although neither end reads any more, so
+/// HTTP/2 has stopped polling the streams that watch the window.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_window_ends_a_relay_whose_ends_have_stopped_reading() {
+    let directory = tempfile::tempdir().expect("directory");
+    let socket = directory.path().join("guest.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).expect("guest socket");
+    let (ended, mut guest_ended) = tokio::sync::mpsc::unbounded_channel();
+    let guest = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(guest_protocol::ssh_server::SshServer::new(FloodingGuest {
+                ended,
+            }))
+            .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener)),
+    );
+    let service = SpacedHostService::new_with_config(
+        CancellationToken::new(),
+        SpacedHostServiceConfig {
+            bridge_guest_connector: BridgeGuestConnector::Uds(socket),
+            host_control_socket_path: directory.path().join("control.sock"),
+            ..Default::default()
+        },
+    );
+    let id = uuid::Uuid::from_u128(1).to_string();
+    let window = Duration::from_secs(2);
+    service
+        .inner
+        .ssh_grant
+        .begin(
+            1,
+            Some(&crate::proto::SshAccessConfig {
+                state: crate::proto::SshAccessState::Enabled as i32,
+                sandbox_id: id.clone(),
+                expires_at: Some((std::time::SystemTime::now() + window).into()),
+                user_ca_public_key: "configured".into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("grant")
+        .commit()
+        .expect("open");
+    let host_socket = directory.path().join("host.sock");
+    let listener = tokio::net::UnixListener::bind(&host_socket).expect("host socket");
+    let host = tokio::spawn(
+        service
+            .clone()
+            .serve_ssh(tokio_stream::wrappers::UnixListenerStream::new(listener)),
+    );
+    let channel = pplx_space_spaced_client::uds::connect_uds_channel("host", &host_socket)
+        .await
+        .expect("connect");
+    let mut request = Request::new(futures_util::stream::repeat_with(|| {
+        crate::proto::SshRelayFrame {
+            data: vec![0; 16 * 1024],
+        }
+    }));
+    request
+        .metadata_mut()
+        .insert("space-ssh-sandbox", id.parse().expect("id"));
+    let mut unread = crate::proto::ssh_client::SshClient::new(channel)
+        .relay(request)
+        .await
+        .expect("relay")
+        .into_inner();
+    tokio::time::timeout(Duration::from_millis(500), guest_ended.recv())
+        .await
+        .expect_err("the relay is open");
+    tokio::time::timeout(Duration::from_secs(5), guest_ended.recv())
+        .await
+        .expect("the host ends the guest side")
+        .expect("guest");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(Some(_)) = unread.message().await {}
+    })
+    .await
+    .expect("nothing more follows what was already sent");
+    host.abort();
+    guest.abort();
+}

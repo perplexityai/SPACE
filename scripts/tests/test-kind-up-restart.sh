@@ -103,6 +103,9 @@ stub kubectl "case \"\$*\" in
   *) exit 99 ;;
 esac"
 stub openssl 'exit 0'
+stub bazel 'exit 0'
+stub debugfs 'exit 0'
+stub e2fsck 'exit 0'
 stub jq 'exit 0'
 stub helm '[[ "$*" == "version --short" ]] && echo v3.15.4; exit 0'
 stub aws "echo 'aws-cli/$SPACE_AWS_CLI_VERSION Python/3.12'"
@@ -213,6 +216,8 @@ up_case() {
 up_case datadog-mode restart "" "SPACE_KIND_DATADOG_MODE=fakeintake"
 up_case storage-mode restart "" "SPACE_KIND_STORAGE_CREDENTIALS=static"
 up_case rust-build restart "" "SPACE_KIND_RUST_BUILD=release"
+up_case image-builder restart "" "SPACE_KIND_IMAGE_BUILDER=docker"
+up_case invalid-image-builder refuse "" "SPACE_KIND_IMAGE_BUILDER=invalid"
 
 # 2: nothing else does.
 up_case session-token reuse \

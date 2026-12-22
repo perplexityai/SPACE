@@ -61,7 +61,7 @@ for relative in (
     "space_smoke/scenarios/fixture.py",
     "infra/space/kind/charts/fixture/values.yaml",
     "Tiltfile",
-    ".github/workflows/kind-ci.yml",
+    ".github/workflows/bazel-kind-matrix-ci.yml",
     "docker/Dockerfile.api",
     "infra/space/kind/scripts/rust-artifact-handoff.py",
 ):

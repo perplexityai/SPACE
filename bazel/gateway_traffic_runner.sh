@@ -34,9 +34,14 @@ gateway=""
 control=""
 build_git_sha_file=""
 python_bin="python3"
+suites=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --suite=*)
+      suites+=("${1#--suite=}")
+      shift
+      ;;
     --check-wiring)
       mode="check"
       shift
@@ -67,6 +72,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+((${#suites[@]})) || { echo "No traffic suite selected" >&2; exit 1; }
+
 gateway="$(resolve_runfile "${gateway}")"
 control="$(resolve_runfile "${control}")"
 [[ -n "$gateway" && -x "$gateway" ]] || { echo "Missing gateway binary: $gateway" >&2; exit 1; }
@@ -85,6 +92,9 @@ control_abs="$(realpath "$control")"
 if [[ "$python_bin" == */* ]]; then
   python_bin="$(realpath "$python_bin")"
 fi
+# The functional tests run unsandboxed: keep the toolchain's interpreter and
+# pip from writing bytecode into its external repository.
+export PYTHONDONTWRITEBYTECODE=1
 
 build_git_sha="unknown"
 if [[ -n "$build_git_sha_file" && -r "$build_git_sha_file" ]]; then
@@ -94,11 +104,8 @@ if [[ -n "$build_git_sha_file" && -r "$build_git_sha_file" ]]; then
   fi
 fi
 
-# When invoked via `bazel test` from a runfiles tree (outside a Git checkout),
-# scripts/netgtw/traffic/run.sh invokes `sudo` (which resets PATH via
-# secure_path), writes artifacts under `$REPO_ROOT/target/gateway-traffic`, and
-# scripts/netgtw/traffic/run.py runs `git rev-parse HEAD` and
-# `git status --porcelain` while assembling its run manifest.
+# The traffic harness uses Git to assemble its run manifest. Tests need a
+# writable checkout in their own scratch directory, not the shared runfiles.
 #
 # When already inside a real Git checkout (e.g. `bazel run`), use it directly.
 # Otherwise, stage a writable work tree with a real minimal `.git` repository
@@ -136,16 +143,17 @@ EOF
 
 prepare_work_root() {
   local src_root="$1"
-  if git -C "$src_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  if [[ -z "${TEST_TMPDIR:-}" ]] && git -C "$src_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     cd "$src_root"
     return 0
   fi
 
   local base_dir
   if [[ -n "${TEST_TMPDIR:-}" ]]; then
-    base_dir="${TEST_TMPDIR}/gateway-traffic-work"
-    rm -rf "$base_dir"
-    mkdir -p "$base_dir"
+    runner_tmp="$(mktemp -d "${TEST_TMPDIR}/gateway-traffic.XXXXXXXX")"
+    trap cleanup_tmp EXIT
+    base_dir="$runner_tmp"
+    export HOME="$runner_tmp"
   else
     runner_tmp="$(mktemp -d)"
     trap cleanup_tmp EXIT
@@ -161,10 +169,10 @@ prepare_work_root() {
   local work_root="${base_dir}/repo"
   mkdir -p "$work_root"
   if [[ -d "${src_root}/scripts" ]]; then
-    cp -rL "${src_root}/scripts" "${work_root}/scripts"
+    cp -RL "${src_root}/scripts" "${work_root}/scripts"
   fi
   if [[ -d "${src_root}/docker" ]]; then
-    cp -rL "${src_root}/docker" "${work_root}/docker"
+    cp -RL "${src_root}/docker" "${work_root}/docker"
   fi
   cat > "${work_root}/.gitignore" <<'EOF'
 /target/
@@ -180,51 +188,84 @@ EOF
   cd "$work_root"
 }
 
-repo_root="${BUILD_WORKSPACE_DIRECTORY:-$(pwd)}"
-prepare_work_root "$repo_root"
+# Apply caller filters only to the standard suite. TLS always runs its full
+# matrix, including when the standard selection has no TLS counterpart.
+select_cases() {
+  local suite="$1"
+  shift
+  if [[ "$suite" == tls-authority/on ]]; then
+    set -- --filter '*'
+  fi
+  case_args=(--cases "scripts/netgtw/traffic/$suite" "$@")
+}
 
+list_cases() {
+  local suite
+  for suite in "${suites[@]}"; do
+    select_cases "$suite" "$@"
+    "$python_bin" scripts/netgtw/traffic/run.py --list "${case_args[@]}"
+  done
+}
+
+# The wiring check only reads the declared suites from the runfiles, so it
+# runs before any work tree, Git or venv setup.
 if [[ "$mode" == "check" ]]; then
-  [[ -n "$(git rev-parse HEAD)" ]] || { echo "git rev-parse HEAD returned empty output" >&2; exit 1; }
-  [[ -z "$(git status --porcelain)" ]] || { echo "git status --porcelain was not clean" >&2; exit 1; }
-  "$python_bin" scripts/netgtw/traffic/run.py --list >/dev/null
-  echo "Verified gateway traffic binaries, git work tree, and scenario manifest."
+  # Catch a missing suite even if the remaining targets all pass.
+  "$python_bin" - "${suites[@]}" <<'PY'
+from pathlib import Path
+import sys
+
+root = Path("scripts/netgtw/traffic")
+discovered = sorted({str(path.parent.relative_to(root)) for path in root.rglob("*.toml")})
+if sorted(sys.argv[1:]) != discovered:
+    sys.exit(f"Declared traffic suites {sys.argv[1:]} do not match {discovered}")
+PY
+  list_cases
+  # This standard-only filter must not empty the TLS selection.
+  list_cases --filter '05-*' >/dev/null
+  echo "Verified gateway traffic binaries and scenario manifests."
   exit 0
 fi
 
+repo_root="${BUILD_WORKSPACE_DIRECTORY:-$(pwd)}"
+prepare_work_root "$repo_root"
+
 for arg in "$@"; do
   case "$arg" in
-    --list|--help|-h)
+    --list)
+      list_cases "$@"
+      exit 0
+      ;;
+    --help|-h)
       exec "$python_bin" scripts/netgtw/traffic/run.py "$@"
       ;;
   esac
 done
 
 # Fail schema errors and empty selections before creating namespaces.
-"$python_bin" scripts/netgtw/traffic/run.py --list "$@"
+list_cases "$@"
 
 export PATH="${PATH}:/usr/sbin:/sbin"
 
-for tool in python3 uv openssl ip nft sysctl unshare mount timeout; do
+for tool in python3 openssl ip nft sysctl unshare mount timeout; do
   command -v "$tool" >/dev/null || { echo "Missing dependency: $tool" >&2; exit 1; }
 done
 
-uv_bin="$(command -v uv)"
-export UV_CACHE_DIR="${UV_CACHE_DIR:-${TMPDIR:-/tmp}/space-uv-cache}"
 if [[ -n "${TEST_TMPDIR:-}" ]]; then
-  environment="${TEST_TMPDIR}/gateway-traffic-venv"
+  environment="${runner_tmp}/venv"
 else
   venv_tmp="$(mktemp -d)"
   trap cleanup_tmp EXIT
   environment="${venv_tmp}/venv"
 fi
+# The declared interpreter's bundled pip installs only the hash-locked
+# wheels; no host uv or Python builds the harness environment.
 if [[ ! -x "${environment}/bin/python" ]]; then
-  "$uv_bin" venv --python python3 "$environment"
+  "$python_bin" -m venv --without-pip "$environment"
 fi
-if "$uv_bin" pip sync --offline --quiet --python "${environment}/bin/python" scripts/netgtw/traffic/requirements.txt 2>/dev/null; then
-  echo "Installed the traffic harness's packages from uv's cache."
-else
-  "$uv_bin" pip sync --python "${environment}/bin/python" scripts/netgtw/traffic/requirements.txt
-fi
+"$python_bin" -m pip --python "${environment}/bin/python" install --quiet \
+  --disable-pip-version-check --no-deps --require-hashes --only-binary=:all: \
+  --requirement scripts/netgtw/traffic/requirements.txt
 
 mkdir -p "${PWD}/target/gateway-traffic"
 owner="$(id -u):$(id -g)"
@@ -253,6 +294,18 @@ cleanup_outer() {
   if [[ -n "$tls_identity_dir" ]]; then
     rm -rf -- "$tls_identity_dir"
   fi
+  if ((status != 0)) && [[ -n "${TEST_UNDECLARED_OUTPUTS_DIR:-}" ]]; then
+    # Retain the harness logs, never runtime credentials or private keys.
+    for run in target/gateway-traffic/run.*; do
+      [[ -d "$run" ]] || continue
+      dest="${TEST_UNDECLARED_OUTPUTS_DIR}/${run##*/}"
+      # Copy as the test user so Bazel can read the logs. A failed copy
+      # must not prevent scratch cleanup or mask the original failure.
+      if ! mkdir -p "$dest" || ! find "$run" -maxdepth 1 -type f -exec cp -t "$dest" -- {} +; then
+        echo "Could not collect all traffic logs from $run" >&2
+      fi
+    done
+  fi
   cleanup_tmp
   exit "$status"
 }
@@ -266,7 +319,7 @@ run_isolated_suite() {
   echo "Traffic artifacts: $output"
 
   relay_dir="$(mktemp -d /tmp/space-traffic-relay.XXXXXXXX)"
-  python3 scripts/netgtw/traffic/peer.py relay --socket "${relay_dir}/relay.sock" >"${output}/relay.log" 2>&1 &
+  "$python_bin" scripts/netgtw/traffic/peer.py relay --socket "${relay_dir}/relay.sock" >"${output}/relay.log" 2>&1 &
   relay_pid=$!
   local relay_deadline=$((SECONDS + 30))
   until [[ -S "${relay_dir}/relay.sock" ]]; do
@@ -286,8 +339,12 @@ run_isolated_suite() {
     sleep 0.02
   done
 
+  # Keep the relay, fixture and venv setup unprivileged. The isolated
+  # harness restores output ownership; do not write root-owned bytecode
+  # into the caller's working tree or virtual environment.
   "${root[@]}" timeout --kill-after=5s 0 unshare --mount --net --pid --fork --kill-child=TERM --mount-proc \
-    bash scripts/netgtw/traffic/run.sh __isolated "$output" "$gateway_abs" "$control_abs" "$owner" "${relay_dir}/relay.sock" "${environment}/bin/python" "$@" &
+    env PYTHONDONTWRITEBYTECODE=1 bash scripts/netgtw/traffic/run.sh __isolated \
+    "$output" "$gateway_abs" "$control_abs" "$owner" "${relay_dir}/relay.sock" "${environment}/bin/python" "$@" &
   namespace_pid=$!
   wait "$namespace_pid"
   namespace_pid=""
@@ -299,13 +356,10 @@ run_isolated_suite() {
   relay_dir=""
 }
 
-run_isolated_suite "$@"
-
-# Run the TLS-authority suite through the same Cargo-free prebuilt-binary path
-# while keeping the pinned test-peer identity single-sourced in
-# `scripts/netgtw/traffic/tls-authority/run.py`.
-tls_identity_dir="$(mktemp -d /tmp/space-public-origin.XXXXXXXX)"
-"$python_bin" - "$tls_identity_dir" <<'PY'
+# Keep the pinned peer identity single-sourced in tls-authority/run.py.
+prepare_public_origin() {
+  tls_identity_dir="$(mktemp -d /tmp/space-public-origin.XXXXXXXX)"
+  "$python_bin" - "$tls_identity_dir" <<'PY'
 import hashlib, importlib.util, subprocess, sys, urllib.request
 from pathlib import Path
 
@@ -331,9 +385,16 @@ subprocess.run(
     check=True,
 )
 PY
+}
 
-run_isolated_suite \
-  --cases scripts/netgtw/traffic/tls-authority/on \
-  --filter '*' \
-  --origin-certificate "${tls_identity_dir}/cert.pem" \
-  --origin-key "${tls_identity_dir}/key.pem"
+for suite in "${suites[@]}"; do
+  select_cases "$suite" "$@"
+  if [[ "$suite" == tls-authority/on ]]; then
+    prepare_public_origin
+    run_isolated_suite "${case_args[@]}" \
+      --origin-certificate "${tls_identity_dir}/cert.pem" \
+      --origin-key "${tls_identity_dir}/key.pem"
+  else
+    run_isolated_suite "${case_args[@]}"
+  fi
+done

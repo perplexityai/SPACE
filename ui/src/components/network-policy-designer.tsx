@@ -1,3 +1,4 @@
+import { ConfirmAction } from './confirm-action';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ColumnsType } from 'antd/es/table';
 import {
@@ -8,14 +9,14 @@ import {
   Input,
   Modal,
   Select,
-  Segmented,
+  Radio,
   Space,
   Switch,
   Table,
-  Tag,
   Tooltip,
   Typography,
 } from 'antd';
+import { StatusPill, stackColumns, type SemanticTone } from './ui-primitives';
 import {
   IconCode,
   IconFlask,
@@ -112,6 +113,10 @@ export function networkPolicyColor(policy?: NetworkPolicyV1 | null): string {
   return networkPolicyMode(policy) === 'open' ? 'green' : 'default';
 }
 
+export function networkPolicyTone(policy?: NetworkPolicyV1 | null): SemanticTone {
+  return networkPolicyMode(policy) === 'open' ? 'positive' : 'neutral';
+}
+
 export function summarizeNetworkPolicy(policy?: NetworkPolicyV1 | null): string {
   if (!policy) return 'unknown';
   const mode = networkPolicyMode(policy);
@@ -136,12 +141,12 @@ function decisionLabel(decision: DraftDecision): string {
   }
 }
 
-function decisionColor(decision: DraftDecision): string {
+function decisionTone(decision: DraftDecision): SemanticTone {
   switch (decision) {
     case 'allow':
-      return 'green';
+      return 'positive';
     case 'deny':
-      return 'red';
+      return 'negative';
   }
 }
 
@@ -347,13 +352,13 @@ export function NetworkPolicyDetails({ policy }: { policy?: NetworkPolicyV1 | nu
     <Space orientation="vertical" size={4} style={{ width: '100%' }}>
       <Space size={4} wrap>
         <Text type="secondary">default</Text>
-        <Tag color={decisionColor(policy.egress.default_action)}>
+        <StatusPill tone={decisionTone(policy.egress.default_action)}>
           {decisionLabel(policy.egress.default_action)}
-        </Tag>
+        </StatusPill>
       </Space>
       <Space size={4} wrap>
         <Text type="secondary">TLS interception</Text>
-        <Tag>{tlsInterceptionMode(policy) === 'on' ? 'On' : 'Off'}</Tag>
+        <StatusPill tone="neutral">{tlsInterceptionMode(policy) === 'on' ? 'On' : 'Off'}</StatusPill>
       </Space>
       {(['allow', 'deny'] as DraftDecision[]).map((decision) => {
         const entries = destinationDecisionEntries(policy, decision);
@@ -363,12 +368,12 @@ export function NetworkPolicyDetails({ policy }: { policy?: NetworkPolicyV1 | nu
           <Space key={decision} size={4} wrap>
             <Text type="secondary">{decision}</Text>
             {entries.map((entry, index) => (
-              <Tag
+              <StatusPill
                 key={`${decision}-${index}-${destinationTagLabel(entry)}`}
-                color={decisionColor(decision)}
+                tone={decisionTone(decision)}
               >
                 {destinationTagLabel(entry)}
-              </Tag>
+              </StatusPill>
             ))}
           </Space>
         );
@@ -467,23 +472,18 @@ export default function NetworkPolicyDesigner({
     [defaultAction, initialPolicy, rules],
   );
 
-  const options = targetKind === 'sandbox'
-    ? [
-        { label: 'Inherit template', value: 'inherit', icon: modeIcon('inherit') },
-        { label: 'Open', value: 'open', icon: modeIcon('open') },
-        { label: 'Closed', value: 'closed', icon: modeIcon('closed') },
-        { label: 'Detailed', value: 'detailed', icon: modeIcon('detailed') },
-      ]
-    : [
-        { label: 'Open', value: 'open', icon: modeIcon('open') },
-        { label: 'Closed', value: 'closed', icon: modeIcon('closed') },
-        { label: 'Detailed', value: 'detailed', icon: modeIcon('detailed') },
-      ];
+  const options: { label: string; value: DesignerMode }[] = [
+    { label: 'Open', value: 'open' },
+    { label: 'Closed', value: 'closed' },
+    { label: 'Detailed', value: 'detailed' },
+  ];
+  if (targetKind === 'sandbox') options.unshift({ label: 'Inherit template', value: 'inherit' });
 
   const handleModeChange = (nextMode: DesignerMode) => {
     if (mode === 'detailed' && nextMode !== 'detailed' && detailedDraftChanged) {
       modal.confirm({
-        title: 'Discard detailed rules?',
+        title: `Discard detailed rules for ${targetKind} ${targetName}?`,
+        focusable: { autoFocusButton: 'cancel' },
         content: 'Switching modes saves only the selected preset and drops detailed allow and deny rules.',
         okText: 'Discard',
         okType: 'danger',
@@ -554,14 +554,14 @@ export default function NetworkPolicyDesigner({
       render: (_, rule) => (
         <Space orientation="vertical" size={0}>
           <Text>{rule.pattern}</Text>
-          <Text type="secondary" style={{ fontSize: 12 }}>{rule.matchKind}</Text>
+          <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>{rule.matchKind}</Text>
         </Space>
       ),
     },
     {
       title: 'Decision',
       width: 120,
-      render: (_, rule) => <Tag color={decisionColor(rule.decision)}>{decisionLabel(rule.decision)}</Tag>,
+      render: (_, rule) => <StatusPill tone={decisionTone(rule.decision)}>{decisionLabel(rule.decision)}</StatusPill>,
     },
     {
       title: 'Script',
@@ -585,37 +585,38 @@ export default function NetworkPolicyDesigner({
       width={1040}
       destroyOnHidden
       footer={[
-        targetKind === 'sandbox' && !inherited ? (
-          <Button key="clear" danger onClick={async () => {
-            setSaving(true);
-            try {
-              await onClear?.();
-            } finally {
-              setSaving(false);
-            }
-          }}>
-            Clear override
-          </Button>
-        ) : null,
         <Button key="cancel" onClick={onClose}>Cancel</Button>,
-        <Button
-          key="save"
-          type="primary"
-          loading={saving}
-          disabled={validationErrors.length > 0}
-          onClick={handleSave}
-        >
-          {mode === 'inherit' ? 'Clear override' : 'Save'}
-        </Button>,
+        mode === 'inherit' ? (
+          <ConfirmAction
+            key={targetName}
+            title={`Clear network policy override for sandbox ${targetName}?`}
+            description="This sandbox will follow its template’s network policy."
+            okText="Clear override"
+            okType="danger"
+            onConfirm={handleSave}
+          >
+            <Button danger disabled={inherited || !onClear} loading={saving}>Clear override</Button>
+          </ConfirmAction>
+        ) : (
+          <Button
+            key="save"
+            type="primary"
+            loading={saving}
+            disabled={validationErrors.length > 0}
+            onClick={handleSave}
+          >
+            Save
+          </Button>
+        ),
       ]}
     >
-      <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+      <Space className="space-policy-editor" orientation="vertical" size={16} style={{ width: '100%' }}>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <Tag icon={<IconGitBranch size={13} stroke={1.75} />}>source: {source}</Tag>
-          <Tag color={networkPolicyColor(effectivePolicy)}>
+          <StatusPill tone="neutral" icon={<IconGitBranch size={12} stroke={1.75} />}>source: {source}</StatusPill>
+          <StatusPill tone={networkPolicyTone(effectivePolicy)}>
             effective: {summarizeNetworkPolicy(effectivePolicy)}
-          </Tag>
-          <Tag>mode: {inherited ? 'inherited' : targetKind}</Tag>
+          </StatusPill>
+          <StatusPill tone="neutral">mode: {inherited ? 'inherited' : targetKind}</StatusPill>
         </div>
 
         <div
@@ -633,20 +634,26 @@ export default function NetworkPolicyDesigner({
             <Text type="secondary">Always blocked by SPACE before this policy is evaluated.</Text>
             <Space wrap>
               {PLATFORM_GUARDRAILS.map((guardrail) => (
-                <Tag key={guardrail.cidr}>
+                <StatusPill key={guardrail.cidr} tone="neutral">
                   {guardrail.label}: {guardrail.cidr}
-                </Tag>
+                </StatusPill>
               ))}
             </Space>
           </Space>
         </div>
 
-        <Segmented
-          block
+        <Radio.Group
+          aria-label="Network policy mode"
           value={mode}
-          options={options}
-          onChange={(value) => handleModeChange(value as DesignerMode)}
-        />
+          onChange={(event) => handleModeChange(event.target.value)}
+          style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}
+        >
+          {options.map((option) => (
+            <Radio key={option.value} value={option.value} style={{ minHeight: 36, margin: 0 }}>
+              <Space size={4}>{modeIcon(option.value)}{option.label}</Space>
+            </Radio>
+          ))}
+        </Radio.Group>
 
         {mode !== 'detailed' ? (
           <div style={{ border: '1px solid var(--ant-color-border)', borderRadius: 8, padding: 16 }}>
@@ -691,7 +698,7 @@ export default function NetworkPolicyDesigner({
               />
             ) : null}
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))', gap: 12 }}>
               <div style={{ border: '1px solid var(--ant-color-border)', borderRadius: 8, padding: 12 }}>
                 <Space orientation="vertical" size={8} style={{ width: '100%' }}>
                   <Text strong><IconShieldCheck size={14} stroke={1.75} style={{ verticalAlign: -2 }} /> Default decision</Text>
@@ -738,30 +745,34 @@ export default function NetworkPolicyDesigner({
                   <Text type="secondary">Result:</Text>
                   {matchedRule ? (
                     <>
-                      <Tag>{matchedRule.pattern}</Tag>
-                      <Tag color={decisionColor(matchedRule.decision)}>{decisionLabel(matchedRule.decision)}</Tag>
+                      <StatusPill tone="neutral">{matchedRule.pattern}</StatusPill>
+                      <StatusPill tone={decisionTone(matchedRule.decision)}>{decisionLabel(matchedRule.decision)}</StatusPill>
                     </>
                   ) : (
-                    <Tag color={decisionColor(defaultAction)}>{decisionLabel(defaultAction)}</Tag>
+                    <StatusPill tone={decisionTone(defaultAction)}>{decisionLabel(defaultAction)}</StatusPill>
                   )}
                 </Space>
               </Space>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 320px', gap: 12 }}>
+            <div className="space-policy-split-grid">
               <div style={{ minWidth: 0 }}>
                 <Space style={{ justifyContent: 'space-between', width: '100%', marginBottom: 8 }}>
                   <Text strong>Ordered rules</Text>
                   <Button size="small" icon={<IconPlus size={14} stroke={1.75} />} onClick={addRule}>Add rule</Button>
                 </Space>
                 <Table
-                  columns={columns}
+                  className="compact-table space-stacked-table"
+                  columns={stackColumns(columns)}
                   dataSource={rules}
                   rowKey="id"
                   size="small"
+                  scroll={{ x: 640 }}
                   pagination={false}
                   rowSelection={{
                     type: 'radio',
+                    getCheckboxProps: (rule) => ({ title: rule.pattern, 'aria-label': `Select rule for ${rule.pattern}` }),
+                    onCell: () => ({ className: 'space-rule-select', 'data-label': 'Select rule' }),
                     selectedRowKeys: selectedRule ? [selectedRule.id] : [],
                     onChange: (keys) => setSelectedRuleId(String(keys[0])),
                   }}
@@ -806,7 +817,7 @@ export default function NetworkPolicyDesigner({
                       aria-label="Rule pattern"
                     />
                     {selectedRuleErrors.map((error) => (
-                      <Text key={error.message} type="danger" style={{ fontSize: 12 }}>
+                      <Text key={error.message} type="danger" style={{ fontSize: 'var(--type-caption)' }}>
                         {error.message}
                       </Text>
                     ))}
@@ -843,7 +854,7 @@ export default function NetworkPolicyDesigner({
 
             <Divider style={{ margin: 0 }} />
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 320px', gap: 12 }}>
+            <div className="space-policy-split-grid">
               <div style={{ border: '1px solid var(--ant-color-border)', borderRadius: 8, padding: 12 }}>
                 <Space orientation="vertical" size={8} style={{ width: '100%' }}>
                   <Text strong><IconCode size={14} stroke={1.75} style={{ verticalAlign: -2 }} /> WASM decision script</Text>
@@ -861,9 +872,9 @@ export default function NetworkPolicyDesigner({
                 <Space orientation="vertical" size={10} style={{ width: '100%' }}>
                   <Text strong><IconHelpCircle size={14} stroke={1.75} style={{ verticalAlign: -2 }} /> Ask-user prompt</Text>
                   <Text>75588b18 wants to connect to wallet.bitcoin.com:443</Text>
-                  <Tag>rule: *.bitcoin.com</Tag>
-                  <Tag>process: python /app/scraper.py</Tag>
-                  <Tag>template: {templateName || targetName}</Tag>
+                  <StatusPill tone="neutral">rule: *.bitcoin.com</StatusPill>
+                  <StatusPill tone="neutral">process: python /app/scraper.py</StatusPill>
+                  <StatusPill tone="neutral">template: {templateName || targetName}</StatusPill>
                   <Space wrap>
                     <Button size="small" disabled>Allow once</Button>
                     <Button size="small" danger disabled>Deny</Button>

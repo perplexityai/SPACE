@@ -19,6 +19,7 @@ pub mod node_info;
 pub use node_info::ClusterNodeInfoService;
 
 mod data_plane_sessions;
+mod guarded_policy_writes;
 pub mod ingress_activation;
 mod node_inventory;
 mod route_identity;
@@ -297,6 +298,11 @@ fn published_node_status_db(status: PublishedNodeStatus) -> Result<PublishedNode
 #[derive(Clone)]
 pub struct ClusterApiService {
     ingress_activation: Option<std::sync::Arc<dyn ingress_activation::IngressActivation>>,
+    /// Set when session routes ask the lifecycle owner for started recovery
+    /// (`SPACE_SESSION_ROUTE_STARTED_RECOVERY_ENABLED`); it paces their
+    /// requests.
+    session_route_started_recovery:
+        Option<std::sync::Arc<data_plane_sessions::started_recovery::StartedRecoveryRequests>>,
     reserved_template_names: template_publication::ReservedTemplateNames,
     trusted_template_storage: trusted_storage::TrustedTemplateStorageBuckets,
     db: Db,
@@ -356,6 +362,10 @@ pub struct ClusterApiService {
     /// Which workers `FetchFirewallRules` and `ReportFirewallRules` serve:
     /// none unless `from_env_with_security_state` reads the switch on.
     firewall_enrollment: pplx_space_firewall_rules_model::Enrollment,
+    /// Whether sandbox policies go to node-controller with the reference they
+    /// are expected to install. Off unless `from_env_with_security_state`
+    /// reads it on.
+    guarded_cluster_policy_writes: guarded_policy_writes::GuardedClusterPolicyWrites,
 }
 
 #[derive(Debug, Clone)]
@@ -623,6 +633,7 @@ impl ClusterApiService {
             template_releases_store::TemplateReleasesStore::new(db.clone());
         Self {
             ingress_activation: None,
+            session_route_started_recovery: None,
             reserved_template_names: template_publication::ReservedTemplateNames::default(),
             trusted_template_storage: trusted_storage::TrustedTemplateStorageBuckets::default(),
             visibility_db: db.clone(),
@@ -642,6 +653,7 @@ impl ClusterApiService {
             abandoned_restore_retirement:
                 pplx_space_sandbox_model::AbandonedRestoreRetirement::Disabled,
             firewall_enrollment: pplx_space_firewall_rules_model::Enrollment::Unapproved,
+            guarded_cluster_policy_writes: guarded_policy_writes::GuardedClusterPolicyWrites::Off,
         }
     }
 
@@ -713,6 +725,8 @@ impl ClusterApiService {
         service.abandoned_restore_retirement =
             pplx_space_sandbox_model::AbandonedRestoreRetirement::from_env();
         service.firewall_enrollment = pplx_space_firewall_rules_model::Enrollment::from_env();
+        service.guarded_cluster_policy_writes =
+            guarded_policy_writes::GuardedClusterPolicyWrites::from_env();
         Ok(service)
     }
 

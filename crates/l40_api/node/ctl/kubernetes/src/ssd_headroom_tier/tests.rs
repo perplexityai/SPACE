@@ -42,6 +42,7 @@ fn metadata_with_labels(labels: BTreeMap<String, String>) -> node_watch::NodeMet
         labels,
         annotations: BTreeMap::new(),
         network_slots_capacity: None,
+        sandbox_capacity: Default::default(),
     }
 }
 

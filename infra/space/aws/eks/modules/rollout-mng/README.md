@@ -309,9 +309,10 @@ monotonically increasing `workers-N` index.
    - deletes the explicitly recorded older *rollout* rollback artifact — never
      a permanent capacity group selected by index arithmetic — to return the
      rollout lineage to two-MNG steady state (skip on the first rollout from
-     `workers-cgnat`, and when that artifact is the `space` module's
-     `workers-1`, which is permanent once `workers_cgnat_retired` is set and
-     stays at zero instead),
+     `workers-cgnat`; when that artifact is the `space` module's
+     `workers-1`, set `workers_1_retired = true` once it runs no nodes,
+     which removes the MNG and keeps the shared worker launch template,
+     node role and service-account role the other worker MNGs use),
    - sets `cohort_taint_value = null` on this module instance so both
      the `dynamic "taint"` block and the cohort key in the `labels`
      merge drop out of the EKS node group configuration — later

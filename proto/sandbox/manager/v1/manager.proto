@@ -26,6 +26,10 @@ service SandboxManager {
   // Create a new sandbox (allocate resources, prepare filesystem) without starting the VM.
   rpc Create(CreateRequest) returns (CreateResponse);
 
+  // Persist and (when running) dynamically apply declarative guest configuration
+  // to an existing sandbox via spaced.
+  rpc SetGuestConfig(SetGuestConfigRequest) returns (SetGuestConfigResponse);
+
   // Start a sandbox: fresh boot, or restore from checkpoint/suspend state.
   rpc Start(StartRequest) returns (StartResponse);
 
@@ -541,6 +545,43 @@ message CreateRequest {
   // never boots their preferred build. The shim also checks the
   // create-required-environment capability first, for a clearer error.
   optional string required_environment = 31;
+  // Serialized effective `GuestConfigV1` JSON document and generation to persist
+  // for this sandbox and apply when the guest boots or restores.
+  optional string guest_config_json = 32;
+  uint64 guest_config_generation = 33;
+  // The cluster's reference for the policy the sandbox takes, as in
+  // SetNetworkPolicyRequest.expected_policy_ref. With network_policy, it names
+  // the sandbox: sandbox_id is required, the generation is the one the
+  // override is stored at, and the pool isn't used. A cluster override at
+  // generation 0 with a template-scope reference is the template's policy
+  // seeded below the sandbox, compared by digest. Without network_policy, it
+  // names the template default in template_network_policy, which is required
+  // and must also meet the default Template Manager serves. A pool adoption
+  // made for this create checks the reference's digest. A mismatch is refused
+  // before anything is written. A reused requested sandbox writes no policy
+  // and isn't checked; its response names its current reference. Empty means
+  // unguarded: such a create is refused when its policy or template default
+  // has forward rules.
+  string expected_policy_ref = 34;
+}
+
+message SetGuestConfigRequest {
+  string sandbox_id = 1;
+  string config_json = 2;
+  uint64 generation = 3;
+}
+
+message SetGuestConfigResponse {
+  uint64 applied_generation = 1;
+  string apply_state = 2;
+  optional string error = 3;
+  optional string service_generation = 4;
+  optional string guest_capabilities_json = 5;
+}
+
+message SshRelayChunk {
+  string sandbox_id = 1;
+  bytes data = 2;
 }
 
 message CreateResponse {
@@ -556,6 +597,16 @@ message CreateResponse {
   bool reused_existing = 8;
   // Present when create also activated or returned an already-active runtime.
   optional space.net.gateway.v1.SpaceApiRouteIdentity route_identity = 9;
+  // Present when create also activated or returned an already-active runtime.
+  optional SandboxEffectiveShape effective_shape = 11;
+  // On a create with expected_policy_ref, the reference of the policy the
+  // create left the sandbox holding: its override, or the template default
+  // the create checked or a newer one it took, which a later default
+  // replaces as it does for any inheriting sandbox. On reuse, the existing
+  // sandbox's current reference.
+  // Empty otherwise, and from a Sandbox Manager that predates the field,
+  // which a guarded caller treats as not guarded.
+  string accepted_policy_ref = 12;
 }
 
 message StartRequest {
@@ -625,6 +676,10 @@ message StartRequest {
   // with it. A sandbox-manager that predates this field only resumes memory
   // for a `suspend` checkpoint, so it refuses `suspend-cold-boot`.
   optional string cold_boot_target_environment = 21;
+  // True when `memory_mib` is the caller's own request, not a template, pool
+  // or default shape. Only a declared size can be refused for exceeding the
+  // node's guest memory policy; anything else is clamped as before.
+  bool memory_declared = 22;
 }
 
 message StartResponse {
@@ -638,6 +693,7 @@ message StartResponse {
   // Authoritative normalized identity installed for this activation. Absent
   // when the activation installed no route identity.
   optional space.net.gateway.v1.SpaceApiRouteIdentity route_identity = 8;
+  optional SandboxEffectiveShape effective_shape = 9;
 }
 
 message StopRequest {
@@ -1051,6 +1107,7 @@ message ResumeRequest {
 }
 message ResumeResponse {
   optional space.net.gateway.v1.SpaceApiRouteIdentity route_identity = 1;
+  SandboxEffectiveShape effective_shape = 2;
 }
 message WakeRequest {
   string sandbox_id = 1;
@@ -1133,11 +1190,15 @@ message WakeStartContext {
   // Required with `target_state = STOPPED`; see
   // `StartRequest.expected_local_artifact_id`, which this is forwarded to.
   optional string expected_local_artifact_id = 14;
+  // Same contract as StartRequest.memory_declared.
+  bool memory_declared = 15;
 }
 message WakeResponse {
   string sandbox_id = 1;
   WakeTransition transition = 2;
   optional space.net.gateway.v1.SpaceApiRouteIdentity route_identity = 3;
+  // Present when the wake left an active runtime whose shape the node recorded.
+  optional SandboxEffectiveShape effective_shape = 4;
 }
 
 enum SnapshotType {
@@ -1753,6 +1814,7 @@ message SpacedWaitReadyRequest {
 }
 message SpacedWaitReadyResponse {
   optional google.protobuf.Duration guest_uptime = 1;
+  SandboxEffectiveShape effective_shape = 2;
 }
 
 message SpacedStatRequest {
@@ -1932,6 +1994,33 @@ message SetNetworkPolicyRequest {
   optional space.net.policy.v1.NetworkPolicyV1 template_network_policy = 7;
   uint64 template_network_policy_generation = 8;
   space.net.policy.v1.PolicyAuthority template_network_policy_authority = 9;
+  // The policy reference of the policy the caller asks for, as
+  // `EffectiveNetworkPolicyRef` text. Sandbox Manager refuses the update
+  // unless it matches the policy the request decodes to: the override with
+  // the request's authority and the generation it would be stored at, or for
+  // an inheriting sandbox the expected template default above. A cluster
+  // override is stored at policy_generation. With 0, Sandbox Manager picks
+  // the generation, the stored one when the override is unchanged and the
+  // next one otherwise, so a guarded cluster override sets policy_generation.
+  // A match admits the update; it doesn't
+  // mean that policy is kept. Sandbox Manager still keeps a newer cluster
+  // generation or a locally owned override, answering SKIP with that policy
+  // as effective_policy, and an inheriting sandbox takes the default Sandbox
+  // Manager serves once it meets the expected one, which can be newer or
+  // owned locally. applied_policy_ref reports what the gateway installed.
+  // Empty means unguarded: such an update is refused when the sandbox's
+  // current or proposed policy has forward rules, unless it changes nothing.
+  string expected_policy_ref = 10;
+  // Write the update only while the sandbox is orphaned, deciding it with the
+  // write. node-controller sets it on the clear of an orphaned sandbox whose
+  // record names no template, which carries no template default to check: a
+  // sandbox that stopped being orphaned since node-controller read it keeps
+  // its override, and the update is refused as ABORTED with the
+  // template-policy dependency marker. A Sandbox Manager that predates this
+  // field ignores it. It reports no sandbox as orphaned either, so
+  // node-controller sends it such a clear only if it replaced a newer one
+  // between node-controller's read and the clear.
+  bool only_if_orphaned = 11;
 }
 
 message SetNetworkPolicyResponse {
@@ -1947,6 +2036,14 @@ message SetNetworkPolicyResponse {
   // applied_synchronously was removed in 0.9.0.
   reserved 9;
   reserved "applied_synchronously";
+  // The policy reference the sandbox's current net-gateway last confirmed
+  // installing and checking against its digest, recorded with
+  // applied_generation. Empty when no such gateway has confirmed one. After a
+  // synchronous update, the reference just confirmed. A later refresh that
+  // fails leaves it in place even when the gateway has dropped that policy
+  // and refuses traffic, so it is the last confirmation, not live status: the
+  // gateway's own state says what it enforces now.
+  string applied_policy_ref = 10;
 }
 
 message TemplateNetworkPolicyUpdatedRequest {
@@ -1954,6 +2051,10 @@ message TemplateNetworkPolicyUpdatedRequest {
   space.net.policy.v1.NetworkPolicyV1 policy = 2;
   uint64 generation = 3;
   space.net.policy.v1.PolicyAuthority authority = 4;
+  // Template Manager's reference of the notified default, as in its
+  // GetTemplateResponse.network_policy_ref. Empty from a Template Manager that
+  // predates references.
+  string policy_ref = 5;
 }
 
 message TemplateNetworkPolicyUpdatedResponse {
@@ -2000,11 +2101,30 @@ message AdoptPoolSandboxRequest {
   space.net.policy.v1.PolicyAuthority auto_lifecycle_authority = 12;
   // Identity assigned to the claimed sandbox; idle pool donors have none.
   optional space.net.gateway.v1.SpaceApiRouteIdentity route_identity = 14;
+  // Digest of the policy the adoption carries, compared in this order:
+  // network_policy, else template_network_policy, else the template default
+  // the adoption resolves before it looks at any donor. A template hint must
+  // also meet the default Template Manager serves, which can be newer and is
+  // then the one adopted, so a caller reads accepted_policy_ref for the policy
+  // the sandbox holds. The caller can't name the donor Sandbox Manager picks,
+  // so it sends the digest rather than a reference. A mismatch is refused
+  // before a donor is claimed, and an adoption that inherits takes only
+  // donors of its own template. Empty means unguarded: such an adoption is
+  // refused when the donor's policy, network_policy or
+  // template_network_policy has forward rules.
+  string expected_policy_sha256 = 15;
 }
 message AdoptPoolSandboxResponse {
   string sandbox_id = 1;
   // Authoritative identity installed while claiming the donor.
   optional space.net.gateway.v1.SpaceApiRouteIdentity route_identity = 2;
+  // On an adoption with expected_policy_sha256, the reference of the policy
+  // the adoption left the sandbox holding: its override, named under the
+  // sandbox's ID, or the template default the adoption checked or a newer
+  // one it took after the claim, which a later default replaces as it does
+  // for any inheriting sandbox. Empty otherwise, and from a Sandbox Manager
+  // that predates the field.
+  string accepted_policy_ref = 3;
 }
 
 message CloneFromDonorRequest {
@@ -2053,6 +2173,13 @@ message NetworkPolicyDetail {
   uint64 applied_generation = 6;
   space.net.policy.v1.NetworkPolicySource applied_source = 7;
   space.net.policy.v1.PolicyAuthority authority = 8;
+  // As SetNetworkPolicyResponse.applied_policy_ref.
+  string applied_policy_ref = 9;
+  // The sandbox is orphaned: without an override its effective policy is
+  // deny-all, whatever its template's default, so clearing its override
+  // needs no template default to check against. A Sandbox Manager that
+  // predates this field leaves it false.
+  bool orphaned = 10;
 }
 
 enum TeardownSuspendAction {
@@ -2334,4 +2461,21 @@ message EnvironmentCreateInput {
 message PromoteSuspendUpload {
   string local_artifact_id = 1;
   string backup_attempt_id = 2;
+}
+
+// The guest shape the node provisioned for an activation. It can differ from
+// the requested shape: the node clamps guest memory to its policy, and a
+// template, pool or snapshot can supply the shape. A field is absent when the
+// node did not record it.
+message SandboxEffectiveShape {
+  optional uint32 vcpu = 1; // Guest topology, including captured vCPUs on restore
+  optional uint32 memory_mib = 2; // Guest RAM in MiB, not the VM cgroup limit
+  // Never reinterpret legacy disk sizes or the former aggregate marker.
+  reserved 3;
+  reserved "disk_mib";
+  reserved 4;
+  reserved "applied_limits";
+  // Each applied dimension is verified independently. Absence means unknown.
+  optional uint32 applied_vcpu = 5; // Live CPU quota, not the launch reservation
+  optional uint32 applied_memory_mib = 6; // Verified guest allocation excluding host headroom
 }

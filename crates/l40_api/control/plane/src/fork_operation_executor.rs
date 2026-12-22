@@ -21,18 +21,15 @@ use pplx_space_snapshot_model::{ArtifactKind, BackupAttemptId, BackupSource, Sna
 
 use pplx_space_substrate::controller_error::ControllerError;
 use pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity;
-use pplx_space_substrate::{
-    CopyDurableArtifact, DurableSnapshotError, NodeAddressing, OwnedNodeApiTarget, SnapshotRef,
-    SubstrateAdapter, fetch_sandbox,
-};
+#[cfg(test)]
+use pplx_space_substrate::{DurableSnapshotError, NodeAddressing};
+use pplx_space_substrate::{SnapshotRef, SubstrateAdapter, fetch_sandbox};
 
 use crate::controllers::sandbox::{
     FederatedSandboxCreateContext, RestoreForkDiskAsNewContext, SandboxController,
 };
 use crate::controllers::substrate::Substrate;
-use crate::fork_operation_store::{
-    CaptureLeaderObservation, ForkOperationStore, PrepareCopiedArtifact,
-};
+use crate::fork_operation_store::{CaptureLeaderObservation, ForkOperationStore};
 use crate::fork_operations::{
     ForkCaptureProgress, ForkSandboxLifetimeSeconds, ForkSandboxPayload, ForkSandboxPayloadV1,
     ForkSourceLifecycle, ForkSourceLifecycleParseError, ForkTargetConfig, ForkTargetOutcome,
@@ -54,6 +51,7 @@ struct SuccessfulForkTargetRecord {
     snapshot_id: Option<SnapshotId>,
 }
 
+#[cfg(test)]
 fn active_copy_node_target_is_complete(
     node_addressing: NodeAddressing,
     managed_by_present: bool,
@@ -288,6 +286,11 @@ impl ForkSandboxOperationExecutor {
                         ));
                     }
                 }
+                // Always retire the operation's deterministic copy IDs, even
+                // when this executor borrowed the source suspend checkpoint:
+                // those IDs never alias the source snapshot, and retiring them
+                // reconciles any partial copy an older executor started before
+                // handing off during a mixed-version rollout.
                 let (snapshot_id, storage_location_id) = terminal_copied_artifact_ids(operation.id);
                 if let Err(error) = self
                     .store
@@ -553,7 +556,7 @@ impl ForkSandboxOperationExecutor {
     ) -> Result<(), ForkExecutionError> {
         if payload.source_lifecycle() == Some(ForkSourceLifecycle::Suspended) {
             return self
-                .copy_suspended_artifact(claim_token, operation, payload, remaining)
+                .resolve_suspended_source_artifact(claim_token, operation, payload)
                 .await;
         }
         if payload.capture_operation_id().is_none() {
@@ -810,12 +813,11 @@ impl ForkSandboxOperationExecutor {
         ))
     }
 
-    async fn copy_suspended_artifact(
+    async fn resolve_suspended_source_artifact(
         &self,
         claim_token: &str,
         operation: &ClaimedPublicOperation,
         payload: &mut ForkSandboxPayloadV1,
-        remaining: Duration,
     ) -> Result<(), ForkExecutionError> {
         let source_snapshot_id = payload
             .source_snapshot_id()
@@ -823,145 +825,34 @@ impl ForkSandboxOperationExecutor {
         let source_location_id = payload
             .source_snapshot_storage_location_id()
             .ok_or_else(|| ForkExecutionError::terminal("source storage location is not frozen"))?;
-        let source_storage_uri = self
-            .store
-            .source_storage_uri(source_snapshot_id, source_location_id)
+        // Verify the exact pinned published suspend artifact is still ready and
+        // live before transitioning to TargetRestore. Active-fork lifecycle
+        // fences (`active_fork_source_operation_exists`) keep this source
+        // snapshot pinned until the fork operation finishes.
+        self.store
+            .ready_borrowed_source_artifact(
+                payload.source_sandbox_id(),
+                source_snapshot_id,
+                source_location_id,
+            )
             .await?
             .ok_or_else(|| {
                 ForkExecutionError::failed_precondition("frozen source artifact disappeared")
             })?;
-        let fork_snapshot_id =
-            SnapshotId::from_uuid(deterministic_fork_uuid(operation.id.as_uuid(), b"snapshot"));
-        let fork_location_id = deterministic_fork_uuid(operation.id.as_uuid(), b"location");
-        let destination_storage_uri = fork_destination_uri(
-            &source_storage_uri,
-            payload.source_sandbox_id(),
-            fork_snapshot_id,
+        let (copied_snapshot_id, copied_location_id) = terminal_copied_artifact_ids(operation.id);
+        payload.resolve_borrowed_source_snapshot(
+            copied_snapshot_id,
+            copied_location_id,
+            source_snapshot_id,
+            source_location_id,
         );
-        let target_sandbox_id = payload.target_sandbox_id();
-        let initial_owner_sandbox_id = copied_snapshot_owner(payload);
-        self.store
-            .prepare_copied_artifact(PrepareCopiedArtifact {
-                snapshot_id: fork_snapshot_id,
-                storage_location_id: fork_location_id,
-                owner_sandbox_id: initial_owner_sandbox_id,
-                org_id: operation.org_id,
-                destination_storage_uri: &destination_storage_uri,
-            })
-            .await?;
-
-        let copy_result = async {
-            let source = fetch_sandbox(self.store.db(), payload.source_sandbox_id())
-                .await
-                .map_err(ForkExecutionError::retry_error)?
-                .ok_or_else(|| ForkExecutionError::not_found("source sandbox disappeared"))?;
-            let active_target_is_complete = active_copy_node_target_is_complete(
-                self.substrate.capabilities().node_addressing,
-                source.active_node_managed_by.is_some(),
-                source.active_node_role.is_some(),
-                source.active_node_address.is_some(),
-                source.active_node_name.is_some(),
-            );
-            let fallback_node = if !active_target_is_complete {
-                Some(
-                    self.substrate
-                        .select_ready_worker_node_api_target()
-                        .await
-                        .map_err(ForkExecutionError::retry_error)?,
-                )
-            } else {
-                None
-            };
-            let managed_by = source
-                .active_node_managed_by
-                .or_else(|| fallback_node.as_ref().map(|node| node.managed_by))
-                .ok_or_else(|| {
-                    ForkExecutionError::Retry("no worker is available for artifact copy".into())
-                })?;
-            let role = source
-                .active_node_role
-                .or_else(|| fallback_node.as_ref().map(|node| node.role))
-                .ok_or_else(|| {
-                    ForkExecutionError::Retry("no worker is available for artifact copy".into())
-                })?;
-            let direct_endpoint = source
-                .active_node_address
-                .as_ref()
-                .map(ToString::to_string)
-                .or_else(|| fallback_node.as_ref()?.direct_endpoint.clone());
-            let substrate_node_id = source.active_node_name.or_else(|| {
-                fallback_node
-                    .as_ref()
-                    .and_then(|node| node.substrate_node_id.clone())
-            });
-            let target = OwnedNodeApiTarget {
-                managed_by,
-                role,
-                direct_endpoint,
-                substrate_node_id,
-            };
-            tokio::time::timeout(
-                remaining,
-                self.with_claim_heartbeat(
-                    claim_token,
-                    operation,
-                    self.substrate.create_snapshot_from_durable_artifact(
-                        &target.as_target(),
-                        CopyDurableArtifact {
-                            operation_id: operation.id,
-                            source_sandbox_id: payload.source_sandbox_id(),
-                            target_sandbox_id,
-                            source_storage_uri,
-                            destination_storage_uri: destination_storage_uri.clone(),
-                        },
-                    ),
-                ),
-            )
-            .await
-            .map_err(|_| {
-                ForkExecutionError::Retry("fork artifact copy reached its deadline".into())
-            })??
-            .map_err(copy_artifact_error)
-        }
-        .await;
-        let published = match copy_result {
-            Ok(published) => published,
-            Err(error) => {
-                self.store
-                    .retire_copied_artifact(fork_snapshot_id, fork_location_id)
-                    .await?;
-                return Err(error);
-            }
-        };
-        if published.storage_uri != destination_storage_uri {
-            self.store
-                .retire_copied_artifact(fork_snapshot_id, fork_location_id)
-                .await?;
-            return Err(ForkExecutionError::terminal(
-                "node returned a different fork artifact destination",
-            ));
-        }
-        if !self
-            .store
-            .mark_copied_artifact_ready(
-                fork_snapshot_id,
-                initial_owner_sandbox_id,
-                published.bytes_published,
-            )
-            .await?
-        {
-            return Err(ForkExecutionError::Retry(
-                "fork snapshot publication lost its database row".into(),
-            ));
-        }
-        payload.resolve_fork_snapshot(fork_snapshot_id, fork_location_id);
         self.persist_payload(claim_token, operation, payload)
             .await?;
         emit_fork_event(
             payload.source_sandbox_id(),
             SandboxEventType::ForkArtifactReady,
             operation,
-            Some(fork_snapshot_id),
+            Some(source_snapshot_id),
         );
         Ok(())
     }
@@ -997,22 +888,41 @@ impl ForkSandboxOperationExecutor {
             emit_completed_target_observability(
                 payload.source_sandbox_id(),
                 operation.id,
-                payload.fork_snapshot_id(),
+                payload.restore_snapshot_id(),
                 &results,
             );
             return successful_fork_result_after_retirement(results, retirement);
         }
-        let snapshot_id = payload
-            .fork_snapshot_id()
-            .ok_or_else(|| ForkExecutionError::terminal("fork snapshot is not resolved"))?;
-        let storage_location_id = payload
-            .fork_snapshot_storage_location_id()
-            .ok_or_else(|| ForkExecutionError::terminal("fork storage location is not resolved"))?;
-        let artifact = self
-            .store
-            .ready_artifact(snapshot_id, storage_location_id)
-            .await?
-            .ok_or_else(|| ForkExecutionError::Wait("fork artifact is not ready".into()))?;
+        let (snapshot_id, artifact) = if let Some((source_snapshot_id, source_location_id)) =
+            payload.borrowed_source_artifact()
+        {
+            let artifact = self
+                .store
+                .ready_borrowed_source_artifact(
+                    payload.source_sandbox_id(),
+                    source_snapshot_id,
+                    source_location_id,
+                )
+                .await?
+                .ok_or_else(|| {
+                    ForkExecutionError::failed_precondition("frozen source artifact disappeared")
+                })?;
+            (source_snapshot_id, artifact)
+        } else {
+            let snapshot_id = payload
+                .fork_snapshot_id()
+                .ok_or_else(|| ForkExecutionError::terminal("fork snapshot is not resolved"))?;
+            let storage_location_id =
+                payload.fork_snapshot_storage_location_id().ok_or_else(|| {
+                    ForkExecutionError::terminal("fork storage location is not resolved")
+                })?;
+            let artifact = self
+                .store
+                .ready_artifact(snapshot_id, storage_location_id)
+                .await?
+                .ok_or_else(|| ForkExecutionError::Wait("fork artifact is not ready".into()))?;
+            (snapshot_id, artifact)
+        };
         let storage_uri = artifact.storage_uri;
         let mut results = Vec::with_capacity(1);
         for target_id in [payload.target_sandbox_id()] {
@@ -1242,6 +1152,10 @@ impl ForkSandboxOperationExecutor {
         if payload.source_lifecycle() != Some(ForkSourceLifecycle::Suspended) {
             return Ok(());
         }
+        // `fork_snapshot_id` / `fork_snapshot_storage_location_id` always hold
+        // the disposable copy IDs (never a borrowed source suspend snapshot).
+        // Retiring them unconditionally reconciles any partial copy an older
+        // executor started before a mixed-version handoff.
         let snapshot_id = payload
             .fork_snapshot_id()
             .ok_or_else(|| ForkExecutionError::terminal("fork snapshot is not resolved"))?;
@@ -1259,7 +1173,9 @@ impl ForkSandboxOperationExecutor {
         payload: &ForkSandboxPayloadV1,
         target_sandbox_id: SandboxId,
     ) -> Result<(), ForkExecutionError> {
-        if payload.source_lifecycle() != Some(ForkSourceLifecycle::Suspended) {
+        if payload.source_lifecycle() != Some(ForkSourceLifecycle::Suspended)
+            || payload.uses_borrowed_source_artifact()
+        {
             return Ok(());
         }
         let snapshot_id = payload
@@ -1379,7 +1295,7 @@ impl ForkSandboxOperationExecutor {
                         SuccessfulForkTargetRecord {
                             target_id,
                             result,
-                            snapshot_id: payload.fork_snapshot_id(),
+                            snapshot_id: payload.restore_snapshot_id(),
                         },
                     )
                     .await?;
@@ -1392,7 +1308,7 @@ impl ForkSandboxOperationExecutor {
         emit_terminal_fork_observability(
             payload.source_sandbox_id(),
             operation.id,
-            payload.fork_snapshot_id(),
+            payload.restore_snapshot_id(),
             crate::metrics::sandbox_fork::ForkOutcome::Completed,
         );
         Ok(result)
@@ -1472,6 +1388,7 @@ fn emit_fork_event(
     );
 }
 
+#[cfg(test)]
 fn fork_destination_uri(
     source: &str,
     source_sandbox_id: SandboxId,
@@ -1485,6 +1402,7 @@ fn fork_destination_uri(
     }
 }
 
+#[cfg(test)]
 fn copied_snapshot_owner(payload: &ForkSandboxPayloadV1) -> SandboxId {
     payload.source_sandbox_id()
 }
@@ -1680,7 +1598,11 @@ fn create_request(
         wait_until_ready: true,
         command_ready_wait: None,
         network_policy: config.network_policy.clone(),
+        guest_config: None,
         node_pool: None,
+        gpu_count: None,
+        gpu_queue_name: None,
+        gpu_priority_class: None,
     })
 }
 
@@ -1832,6 +1754,7 @@ fn successful_fork_result_after_retirement(
     successful_fork_result(results)
 }
 
+#[cfg(test)]
 fn copy_artifact_error(error: DurableSnapshotError) -> ForkExecutionError {
     match error {
         DurableSnapshotError::Backpressure => ForkExecutionError::Wait(error.to_string()),

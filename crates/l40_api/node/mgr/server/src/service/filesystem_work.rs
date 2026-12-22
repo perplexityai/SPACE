@@ -55,6 +55,11 @@ impl NodeManagerService {
     /// cancels it only once the drain budget runs out
     /// ([`Self::cancel_admitted_artifact_work`]). Work that finished returns
     /// its result even when cancellation arrives after its last phase.
+    ///
+    /// Work admitted here holds its claim as
+    /// [`crate::slot_pool::ExclusiveClaimKind::ArtifactWork`], and must keep
+    /// that kind's contract: `ResumeSandbox` tells its caller the VM is as it
+    /// was when only such work held the sandbox while it waited.
     pub(super) async fn run_artifact_mutation<T, F, Fut>(
         &self,
         sandbox_id: &str,
@@ -82,7 +87,10 @@ impl NodeManagerService {
                     pplx_space_rpc_contracts::artifact_backup_signals::NODE_MANAGER_SANDBOX_BUSY_MARKER
                 ))
             })?;
-        let claim = self.claim_sandbox_mutation(sandbox_id)?;
+        let claim = self.claim_sandbox_exclusive(
+            sandbox_id,
+            crate::slot_pool::ExclusiveClaimKind::ArtifactWork,
+        )?;
         let owner = Arc::new(ArtifactWork {
             cancel,
             _target: target,

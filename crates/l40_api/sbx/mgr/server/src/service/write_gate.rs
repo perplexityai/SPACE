@@ -281,6 +281,8 @@ impl DrainCompatible {
 /// it. Every reader is admitted; the reason names the site.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Reader {
+    /// Bind a best-effort cgroup observation to the runtime being acknowledged.
+    ActivationReceipt,
     /// A drain's confirmation that a sandbox is evacuated
     /// (`SandboxManagerService::confirm_finished_rows`).
     DrainConfirm,
@@ -486,6 +488,11 @@ pub(crate) struct ArtifactWriteGuard {
 }
 
 impl ArtifactWriteGuard {
+    /// Canonical sandbox id whose artifact lock this guard currently holds.
+    pub(crate) fn sandbox_id(&self) -> &str {
+        &self.sandbox_id
+    }
+
     /// Admit `writer` too, under the lock this guard holds: a writer whose
     /// class is decided only once it holds the lock, as a backup's
     /// publication of what it adopts is. One that counts is counted until

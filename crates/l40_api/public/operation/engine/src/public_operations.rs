@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::metrics::operations::ClaimAttempt;
 use pplx_space_guest_process::IdempotencyKey;
-use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
+use pplx_space_postgres_pool::{Db, DbError, DbErrorKind, Executor, Tx};
 use pplx_space_public_api::{
     OperationId, OperationKind, OperationState, OperationTargetType, PublicErrorCode,
     PublicOperationEvent, PublicOperationEventType, PublicOperationRecord, PublicOperationResult,
@@ -940,6 +940,20 @@ impl PublicOperationStore {
         input: PublicOperationGcRequest,
     ) -> Result<PublicOperationGcReport, PublicOperationStoreError> {
         gc_expired(&self.db, input).await
+    }
+
+    /// Scrub sensitive payload paths from finished operations. Cancellation
+    /// and expiry can finish an operation without an active executor claim,
+    /// so operation owners register the paths and retention scrubs them,
+    /// independently of row-retention expiry and of the retention deletes.
+    /// A rule's scrub that times out or fails changed nothing and is
+    /// reported, not returned as an error: its rows still carry the path,
+    /// so the next scrub selects them again.
+    pub async fn scrub_finished_payloads(
+        &self,
+        input: PublicOperationPayloadScrubRequest<'_>,
+    ) -> Vec<PublicOperationPayloadScrubReport> {
+        scrub_finished_payloads(&self.db, input).await
     }
 
     /// The operations queued or running, by product, kind and state.
@@ -2002,10 +2016,23 @@ pub enum ReleasedClaim {
     Lost,
 }
 
+/// One retention batch of deletes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublicOperationGcRequest {
+    /// The most operations, and the most expired idempotency records, the
+    /// batch deletes.
     pub max_records: u32,
-    pub payload_scrub_rules: &'static [PublicOperationPayloadScrubRule],
+}
+
+/// One scrub of each rule's payload path from finished operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicOperationPayloadScrubRequest<'a> {
+    pub rules: &'a [PublicOperationPayloadScrubRule],
+    /// The most operations each rule scrubs.
+    pub max_records: u32,
+    /// The `statement_timeout` each rule's transaction runs under. A scrub
+    /// that outlasts it is canceled and reported as timed out.
+    pub statement_timeout: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2043,6 +2070,24 @@ impl PublicOperationGcReport {
         self.operations_deleted
             .saturating_add(self.idempotency_records_deleted)
     }
+}
+
+/// How one scrub rule's transaction ended.
+#[derive(Debug)]
+pub struct PublicOperationPayloadScrubReport {
+    pub rule: PublicOperationPayloadScrubRule,
+    pub outcome: PublicOperationPayloadScrubOutcome,
+}
+
+/// A scrub that did not commit changed nothing: the rows it would have
+/// scrubbed still carry the path, so a later scrub selects them again.
+#[derive(Debug)]
+pub enum PublicOperationPayloadScrubOutcome {
+    /// Committed, having scrubbed this many operations.
+    Scrubbed(u64),
+    /// Canceled by its `statement_timeout`.
+    TimedOut,
+    Failed(PublicOperationStoreError),
 }
 
 /// Creates that a delete created in a transaction canceled, to be counted
@@ -2810,6 +2855,9 @@ async fn release_claimed_operation(
     ))
 }
 
+/// Delete up to `max_records` operations past their retention, with the
+/// idempotency records that name them, and up to `max_records` expired
+/// idempotency records, in one transaction.
 async fn gc_expired(
     db: &Db,
     input: PublicOperationGcRequest,
@@ -2820,19 +2868,6 @@ async fn gc_expired(
 
     let max_records = i64::from(input.max_records);
     let mut tx = db.begin().await?;
-
-    // Cancellation and expiry can happen without an active executor claim.
-    // Operation owners register sensitive payload paths so terminal rows can
-    // be scrubbed independently of row-retention expiry.
-    for rule in input.payload_scrub_rules {
-        operation_store::operations::scrub_finished_payload_path(
-            &mut tx,
-            rule.kind,
-            rule.json_path,
-            max_records,
-        )
-        .await?;
-    }
 
     let operation_ids = operation_store::operations::due_for_gc(&mut tx, max_records).await?;
 
@@ -2856,6 +2891,56 @@ async fn gc_expired(
         )
         .unwrap_or(u64::MAX),
     })
+}
+
+/// Scrub each rule's path, each rule in a transaction of its own under the
+/// request's `statement_timeout`, so one rule's slow or failing scrub
+/// neither stops the others nor holds anything else back.
+async fn scrub_finished_payloads(
+    db: &Db,
+    input: PublicOperationPayloadScrubRequest<'_>,
+) -> Vec<PublicOperationPayloadScrubReport> {
+    let mut reports = Vec::with_capacity(input.rules.len());
+    for rule in input.rules {
+        let outcome = match scrub_finished_payload_path(
+            db,
+            *rule,
+            i64::from(input.max_records),
+            input.statement_timeout,
+        )
+        .await
+        {
+            Ok(scrubbed) => PublicOperationPayloadScrubOutcome::Scrubbed(scrubbed),
+            Err(error) if error.kind() == DbErrorKind::QueryCanceled => {
+                PublicOperationPayloadScrubOutcome::TimedOut
+            }
+            Err(error) => PublicOperationPayloadScrubOutcome::Failed(error.into()),
+        };
+        reports.push(PublicOperationPayloadScrubReport {
+            rule: *rule,
+            outcome,
+        });
+    }
+    reports
+}
+
+async fn scrub_finished_payload_path(
+    db: &Db,
+    rule: PublicOperationPayloadScrubRule,
+    limit: i64,
+    statement_timeout: Duration,
+) -> Result<u64, DbError> {
+    let mut tx = db.begin().await?;
+    tx.set_local_statement_timeout(statement_timeout).await?;
+    let scrubbed = operation_store::operations::scrub_finished_payload_path(
+        &mut tx,
+        rule.kind,
+        rule.json_path,
+        limit,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(scrubbed)
 }
 
 async fn find_idempotency_record<C>(

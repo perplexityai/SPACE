@@ -329,6 +329,118 @@ fn invalid_combined_update_leaves_all_cgroup_limits_unchanged() {
     }
 }
 
+#[test]
+fn resize_records_only_landed_limits_at_the_write_boundary() {
+    use std::time::Instant;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let memory = path.join("memory.max");
+    fs::write(path.join("cpu.max"), "400000 100000").unwrap();
+    fs::write(&memory, (1152 * MIB_BYTES).to_string()).unwrap();
+    let read = || {
+        applied_resources(
+            path,
+            Some(MemoryAllocation {
+                guest_mib: 1024,
+                cgroup_mib: 1152,
+            }),
+        )
+    };
+    let initial = read();
+    assert_eq!(
+        initial,
+        AppliedResources {
+            vcpu: Some(4),
+            memory_mib: Some(1024)
+        }
+    );
+    let rejected = apply_limits(path, Some(2), Some(640), None, Some(0), |_, _| {
+        panic!("rejected update")
+    });
+    assert!(matches!(
+        rejected,
+        Err(CgroupUpdateError::MemoryBelowCurrentLimit { .. })
+    ));
+    assert_eq!(read(), initial);
+
+    let mut writes = Vec::new();
+    let before = Instant::now();
+    let result = apply_limits(path, Some(2), Some(2176), None, Some(0), |at, change| {
+        writes.push((at, change));
+        assert_eq!(
+            read(),
+            AppliedResources {
+                vcpu: Some(2),
+                ..initial
+            }
+        );
+        // Fail the second write after preflight, preserving the old limit.
+        fs::rename(&memory, path.join("previous")).unwrap();
+        fs::create_dir(&memory).unwrap();
+    });
+    assert!(matches!(result, Err(CgroupUpdateError::Write { .. })));
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].1, AppliedLimit::Vcpu(2));
+    assert!((before..=Instant::now()).contains(&writes[0].0));
+    fs::remove_dir(&memory).unwrap();
+    fs::rename(path.join("previous"), &memory).unwrap();
+    assert_eq!(
+        read(),
+        AppliedResources {
+            vcpu: Some(2),
+            ..initial
+        }
+    );
+
+    apply_limits(
+        path,
+        Some(3),
+        Some(2176),
+        Some(32),
+        Some(0),
+        |at, change| {
+            if change == AppliedLimit::Vcpu(3) {
+                assert_eq!(read().memory_mib, Some(1024));
+            }
+            writes.push((at, change));
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        writes.iter().map(|w| w.1).collect::<Vec<_>>(),
+        [
+            AppliedLimit::Vcpu(2),
+            AppliedLimit::Vcpu(3),
+            AppliedLimit::GuestMemoryMib(Some(2048))
+        ]
+    );
+    assert!(writes.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+    assert_eq!(read().memory_mib, None);
+    // 2048 guest MiB + 128 fixed + 8 scaled. Old senders lack the policy.
+    for (scale, expected) in [(Some(256), Some(2048)), (None, None)] {
+        apply_limits(path, None, Some(2184), None, scale, |at, change| {
+            writes.push((at, change));
+        })
+        .unwrap();
+        assert_eq!(
+            writes.last().unwrap().1,
+            AppliedLimit::GuestMemoryMib(expected)
+        );
+    }
+    let observed = |cgroup_mib| {
+        applied_resources(
+            path,
+            Some(MemoryAllocation {
+                guest_mib: 2048,
+                cgroup_mib,
+            }),
+        )
+        .memory_mib
+    };
+    assert_eq!(observed(2176), None);
+    assert_eq!(observed(2184), Some(2048));
+}
+
 /// A live memory update raises a VM's `memory.max` or writes the same limit
 /// again, but never lowers it, and a refused update writes no limit at all:
 /// the guest keeps the memory it booted with and can touch all of it.
@@ -421,4 +533,75 @@ fn legacy_cpu_updates_only_reduce_the_current_rate() {
     }
     std::fs::remove_file(path).unwrap();
     cpu_quota_is_nonincreasing_at(directory.path(), 1).unwrap_err();
+}
+
+#[test]
+fn scaled_guest_memory_max_is_the_largest_guest_whose_headroom_fits() {
+    let fixed = DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB;
+    for per_mib in [None, NonZeroU64::new(256), NonZeroU64::new(1)] {
+        let headroom = |guest| sandbox_memory_headroom_for_guest_mib(guest, fixed, per_mib);
+        assert_eq!(
+            sandbox_guest_memory_max_scaled_mib(fixed - 1, fixed, per_mib),
+            None
+        );
+        for cgroup_mib in fixed..70_000 {
+            let guest = sandbox_guest_memory_max_scaled_mib(cgroup_mib, fixed, per_mib).unwrap();
+            assert!(
+                guest + headroom(guest) <= cgroup_mib,
+                "{per_mib:?} {cgroup_mib}"
+            );
+            assert!(
+                guest + 1 + headroom(guest + 1) > cgroup_mib,
+                "{per_mib:?} {cgroup_mib}"
+            );
+        }
+    }
+    assert_eq!(
+        sandbox_memory_headroom_for_guest_mib(32768, fixed, NonZeroU64::new(256)),
+        fixed + 128
+    );
+}
+
+#[test]
+fn cpu_weight_update_writes_only_a_set_in_range_weight() {
+    let root = tempfile::tempdir().unwrap();
+    let read = || fs::read_to_string(root.path().join("cpu.weight")).unwrap();
+    fs::write(root.path().join("cpu.weight"), "100").unwrap();
+
+    update_cgroup_cpu_weight_at(root.path(), None).unwrap();
+    assert_eq!(read(), "100");
+
+    update_cgroup_cpu_weight_at(root.path(), Some(800)).unwrap();
+    assert_eq!(read(), "800");
+
+    for weight in [0, 10_001] {
+        assert!(matches!(
+            update_cgroup_cpu_weight_at(root.path(), Some(weight)),
+            Err(CgroupUpdateError::Invalid(_))
+        ));
+    }
+    assert_eq!(read(), "800");
+}
+
+#[test]
+fn a_reused_vm_cgroup_drops_the_previous_vms_cpu_weight() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().to_str().unwrap();
+    let weight = || fs::read_to_string(root.path().join("cpu.weight")).unwrap();
+    fs::write(root.path().join("cpu.weight"), "800").unwrap();
+
+    reapply_reused_vm_cgroup_limits_at(path, &CgroupLimits::default()).unwrap();
+    assert_eq!(weight(), "100");
+
+    let weighted = CgroupLimits::default().with_cpu_weight(Some(400));
+    reapply_reused_vm_cgroup_limits_at(path, &weighted).unwrap();
+    assert_eq!(weight(), "400");
+}
+
+#[test]
+fn cpu_weight_scales_with_vcpus_within_the_kernel_range() {
+    assert_eq!(sandbox_cpu_weight(1, 100), 100);
+    assert_eq!(sandbox_cpu_weight(8, 100), 800);
+    assert_eq!(sandbox_cpu_weight(200, 100), 10_000);
+    assert_eq!(sandbox_cpu_weight(u32::MAX, u32::MAX), 10_000);
 }

@@ -25,6 +25,44 @@ mod direct_worker_tests;
 #[cfg(feature = "kubernetes")]
 mod kubernetes;
 
+fn capture_applied_receipt(
+    state: &pplx_space_node_api_sim::SimState,
+    event: &'static str,
+) -> (
+    tracing::subscriber::DefaultGuard,
+    pplx_space_observability::test_capture::CapturedEvents,
+) {
+    use pplx_space_observability::test_capture::{CapturedEventsLayer, field_value};
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    state
+        .activation_shape
+        .set(pplx_space_sbx_mgr_client::proto::SandboxEffectiveShape {
+            vcpu: Some(8),
+            applied_vcpu: Some(2),
+            applied_memory_mib: Some(1024),
+            memory_mib: Some(1024),
+        })
+        .unwrap();
+    let layer = CapturedEventsLayer::new().with_event_filter(move |fields| {
+        field_value(fields, "event_stream") == Some("space.sandbox")
+            && field_value(fields, "event_type") == Some(event)
+    });
+    let events = layer.events();
+    (
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(layer)),
+        events,
+    )
+}
+
+fn assert_applied_receipt(events: pplx_space_observability::test_capture::CapturedEvents) {
+    use pplx_space_observability::test_capture::field_value;
+    let events = events.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(field_value(&events[0], "applied_vcpu"), Some("2"));
+    assert_eq!(field_value(&events[0], "applied_memory_mib"), Some("1024"));
+}
+
 use pplx_space_accounts::{UpstreamIssuer, UpstreamOrgId, UpstreamSubjectId};
 use pplx_space_db_test_fixtures::{SEED_USER_ID, TestDb, pg_test_db};
 use pplx_space_sandbox_store::direct::sandbox_listing::admin::AdminListFilter;
@@ -853,7 +891,11 @@ fn pooled_create_request(
         wait_until_ready: false,
         command_ready_wait: None,
         network_policy,
+        guest_config: None,
         node_pool: None,
+        gpu_count: None,
+        gpu_queue_name: None,
+        gpu_priority_class: None,
     }
 }
 
@@ -1215,7 +1257,7 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
         _sandbox_id: SandboxId,
         _options: ActivationOptions,
         _charge: crate::controllers::substrate::RecoveryCharge,
-    ) -> Result<crate::controllers::substrate::ActivationCompletion, SubstrateError> {
+    ) -> Result<crate::controllers::substrate::RestoreExecutionOutcome, SubstrateError> {
         panic!("unused")
     }
 
@@ -1453,7 +1495,8 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
         policy: &AutoLifecyclePolicy,
         wait_until_ready: bool,
         _timeout: Duration,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<Option<crate::controllers::substrate::AppliedSandboxResources>, ControllerError>
+    {
         self.prepare_calls.fetch_add(1, Ordering::SeqCst);
         self.prepare_wait_until_ready
             .lock()
@@ -1467,7 +1510,7 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
             .pop_front()
             .expect("missing test prepare result");
         if succeeds {
-            Ok(())
+            Ok(None)
         } else {
             if let Some(policy) = &self.policy_after_prepare_failure {
                 pplx_space_sandbox_store::set_auto_lifecycle_policy(
@@ -1580,7 +1623,7 @@ impl SubstrateAdapter for NodeRpcStubbedKubernetes {
         _sandbox_id: SandboxId,
         _options: ActivationOptions,
         _charge: crate::controllers::substrate::RecoveryCharge,
-    ) -> Result<crate::controllers::substrate::ActivationCompletion, SubstrateError> {
+    ) -> Result<crate::controllers::substrate::RestoreExecutionOutcome, SubstrateError> {
         panic!("unused")
     }
 
@@ -1750,12 +1793,13 @@ impl SubstrateAdapter for NodeRpcStubbedKubernetes {
         _policy: &AutoLifecyclePolicy,
         wait_until_ready: bool,
         _timeout: Duration,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<Option<crate::controllers::substrate::AppliedSandboxResources>, ControllerError>
+    {
         self.prepared
             .lock()
             .unwrap()
             .push((claim.sandbox_id, wait_until_ready));
-        Ok(())
+        Ok(None)
     }
 
     async fn observe_or_fence_runtime_upgrade(

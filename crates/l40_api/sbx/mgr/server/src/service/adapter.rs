@@ -57,6 +57,14 @@ impl SandboxManager for SandboxManagerService {
         Ok(response)
     }
 
+    async fn set_guest_config(
+        &self,
+        request: Request<crate::proto::SetGuestConfigRequest>,
+    ) -> Result<Response<crate::proto::SetGuestConfigResponse>, Status> {
+        record_entry_sandbox_id(&request.get_ref().sandbox_id);
+        SandboxManagerService::set_guest_config(self, request).await
+    }
+
     async fn start(
         &self,
         request: Request<StartRequest>,

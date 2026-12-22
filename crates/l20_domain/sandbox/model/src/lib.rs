@@ -4,10 +4,12 @@
 
 mod restore_retirement;
 mod sandbox;
+mod sandbox_memory;
 pub mod sandbox_storage;
 
 pub use restore_retirement::*;
 pub use sandbox::*;
+pub use sandbox_memory::*;
 
 #[cfg(feature = "sqlx")]
 pplx_space_uuid_id::postgres_uuid!(

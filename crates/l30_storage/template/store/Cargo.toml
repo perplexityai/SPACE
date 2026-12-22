@@ -50,6 +50,7 @@ uuid = { workspace = true, features = ["v7"] }
 # internal
 pplx-space-accounts = { workspace = true, features = ["sqlx"] }
 pplx-space-auto-lifecycle = { workspace = true, features = ["serde"] }
+pplx-space-guest-config = { workspace = true, features = ["serde"] }
 pplx-space-net-common = { workspace = true, features = ["serde"] }
 pplx-space-node-model = { workspace = true }
 pplx-space-postgres-pool = { workspace = true }

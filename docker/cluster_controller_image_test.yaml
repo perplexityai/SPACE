@@ -1,6 +1,8 @@
 schemaVersion: "2.0.0"
 
 metadataTest:
+  entrypoint: []
+  cmd: ["bash"]
   workdir: "/space"
   user: "953:953"
   labels:
@@ -14,12 +16,33 @@ metadataTest:
       isRegex: true
 
 fileExistenceTests:
+  - name: "Readiness command"
+    path: "/usr/bin/test"
+    shouldExist: true
+    isExecutableBy: other
+  - name: "/space belongs to space-cluster-controller"
+    path: "/space"
+    shouldExist: true
+    permissions: "drwxr-xr-x"
+    uid: 953
+    gid: 953
   - name: "space-cluster-controller"
     path: "/space/bin/space-cluster-controller"
     shouldExist: true
+    isExecutableBy: other
   - name: "ca-certificates"
     path: "/etc/ssl/certs/ca-certificates.crt"
     shouldExist: true
   - name: "build-git-sha"
     path: "/etc/space/build-git-sha"
     shouldExist: true
+
+fileContentTests:
+  - name: "space-cluster-controller resolves by name with HOME=/space"
+    path: "/etc/passwd"
+    expectedContents:
+      - "(?m)^space-cluster-controller:[^:]*:953:953:[^:]*:/space:[^:]*$"
+  - name: "group space-cluster-controller resolves by name"
+    path: "/etc/group"
+    expectedContents:
+      - "(?m)^space-cluster-controller:[^:]*:953:"

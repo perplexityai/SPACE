@@ -139,34 +139,48 @@ enum LapsedRestoreReclaim {
 const MIN_RESTORE_RECLAIM_WINDOW: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
-struct RestoreClaimHandling {
+pub(super) struct RestoreClaimHandling {
     preclaimed: Option<RestoreClaim>,
     cleanup_on_failure: bool,
 }
 
 /// Implicit wake always targets Started and retains its policy source through
 /// detached activation and recovery; explicit evacuation can target Paused or
-/// Stopped.
+/// Stopped. `ImplicitRedrive` additionally enforces the sandbox's wake policy
+/// against the row current when the restore claim is won.
 #[derive(Clone, Copy)]
 pub(super) enum WakeTarget {
     Explicit(SandboxLifecycle),
     Implicit(ExecutionActivityKind),
+    ImplicitRedrive(ExecutionActivityKind),
 }
 impl WakeTarget {
     fn state(self) -> SandboxLifecycle {
         match self {
             Self::Explicit(state) => state,
-            Self::Implicit(_) => SandboxLifecycle::Started,
+            Self::Implicit(_) | Self::ImplicitRedrive(_) => SandboxLifecycle::Started,
         }
     }
     fn activity(self) -> Option<ExecutionActivityKind> {
         match self {
             Self::Explicit(_) => None,
-            Self::Implicit(activity) => Some(activity),
+            Self::Implicit(activity) | Self::ImplicitRedrive(activity) => Some(activity),
+        }
+    }
+    fn redrive_policy_activity(self) -> Option<ExecutionActivityKind> {
+        match self {
+            Self::ImplicitRedrive(activity) => Some(activity),
+            Self::Explicit(_) | Self::Implicit(_) => None,
         }
     }
     fn started(activity: Option<ExecutionActivityKind>) -> Self {
         activity.map_or(Self::Explicit(SandboxLifecycle::Started), Self::Implicit)
+    }
+    fn redrive(activity: Option<ExecutionActivityKind>) -> Self {
+        activity.map_or(
+            Self::Explicit(SandboxLifecycle::Started),
+            Self::ImplicitRedrive,
+        )
     }
 }
 
@@ -183,7 +197,7 @@ struct PreparedWakeDrive {
 
 impl RestoreClaimHandling {
     /// The caller charged `claim` itself; the wake drops its intent's charge.
-    fn preclaimed_with_cleanup(claim: RestoreClaim) -> Self {
+    pub(super) fn preclaimed_with_cleanup(claim: RestoreClaim) -> Self {
         Self {
             preclaimed: Some(claim),
             cleanup_on_failure: true,
@@ -451,7 +465,7 @@ impl KubernetesSubstrate {
         }
     }
 
-    fn redrive_started_recovery_after_suspend<'a>(
+    pub(crate) fn redrive_started_recovery_after_suspend<'a>(
         &'a self,
         sandbox: &'a Sandbox,
         retired_generation: Option<i64>,
@@ -478,11 +492,22 @@ impl KubernetesSubstrate {
                     "started recovery claim was superseded by suspend finalization; re-driving restore"
                 ),
             }
+            // An implicit wake's redrive restores a now-suspended sandbox, which
+            // can drop its saved memory before the node's own wake gate is
+            // asked, so the stored wake policy is judged first, as the access
+            // path does for a suspended row.
+            if let Some(activity) = wake_activity
+                && !activity.allows_implicit_wake(&sandbox.auto_lifecycle)
+            {
+                return Err(SubstrateError::FailedPrecondition {
+                    message: "automatic wake is disabled for the suspended sandbox".to_owned(),
+                });
+            }
             self.wake_execution_inner(
                 sandbox,
                 remaining_ready_window(join_deadline),
                 metric_identity,
-                &RestoreIntent::user(charge, WakeTarget::started(wake_activity)),
+                &RestoreIntent::user(charge, WakeTarget::redrive(wake_activity)),
                 RestoreClaimHandling::claim_and_cleanup_on_failure(),
             )
             .await
@@ -1110,6 +1135,7 @@ impl KubernetesSubstrate {
                             blocking: true,
                             start_context: Some(
                                 pplx_space_sbx_mgr_client::proto::WakeStartContext {
+                                    memory_declared: false,
                                     activation_auto_lifecycle: Some(activation_policy),
                                     expected_execution_generation: route_identity
                                         .execution_generation,
@@ -1136,7 +1162,7 @@ impl KubernetesSubstrate {
                 )
                 .await
                 .map_err(ActivationWakeFailure::into_error)?;
-            let binding = self
+            let (binding, _) = self
                 .poll_until_command_ready(
                     sandbox_id,
                     metric_identity,
@@ -1256,7 +1282,7 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         options: ActivationOptions,
         intent: RestoreIntent,
-    ) -> Result<ActivationCompletion, SubstrateError> {
+    ) -> Result<pplx_space_substrate::RestoreExecutionOutcome, SubstrateError> {
         let mut unstarted_live = UnstartedLiveHandoffGuard::new(&intent.charge);
         let target_state = intent.target.state();
         if !options.blocking {
@@ -1325,7 +1351,7 @@ impl KubernetesSubstrate {
                     {
                         UserRestoreJoin::Completed(_) => {
                             unstarted_live.disarm();
-                            return Ok(ActivationCompletion::Joined);
+                            return Ok(pplx_space_substrate::RestoreExecutionOutcome::JOINED);
                         }
                         UserRestoreJoin::Claimable => {
                             crate::metrics::sandbox::api::restore_claim_lap(
@@ -1344,7 +1370,7 @@ impl KubernetesSubstrate {
                         .is_some()
                     {
                         unstarted_live.disarm();
-                        return Ok(ActivationCompletion::Joined);
+                        return Ok(pplx_space_substrate::RestoreExecutionOutcome::JOINED);
                     }
                     return Err(err);
                 }
@@ -1398,7 +1424,10 @@ impl KubernetesSubstrate {
                 RestoreClaimHandling::preclaimed_with_cleanup(restore_claim),
             )
             .await?;
-        Ok(activation.completion)
+        Ok(pplx_space_substrate::RestoreExecutionOutcome {
+            completion: activation.completion,
+            effective_shape: activation.effective_shape,
+        })
     }
 
     pub(super) async fn wake_execution_with_metric_identity(
@@ -1629,7 +1658,7 @@ impl KubernetesSubstrate {
         }
     }
 
-    async fn wake_execution_uncoalesced(
+    pub(super) async fn wake_execution_uncoalesced(
         &self,
         sandbox: &Sandbox,
         timeout: Duration,
@@ -1661,10 +1690,11 @@ impl KubernetesSubstrate {
             let current_sandbox = refreshed_sandbox.as_ref().unwrap_or(sandbox);
             let lap = match self
                 .store
-                .prepare_wake_sandbox(
+                .prepare_wake_sandbox_with_policy(
                     current_sandbox,
                     sandbox_id,
                     restore_claim_handling.preclaimed,
+                    intent.target.redrive_policy_activity(),
                 )
                 .await
             {
@@ -1900,7 +1930,19 @@ impl KubernetesSubstrate {
         let timeout = remaining_ready_window(join_deadline).min(timeout);
         let sandbox = prepared.sandbox;
         let lifecycle = parse_sandbox_lifecycle(&sandbox.lifecycle)?;
-        let started_recovery = if should_join_started_recovery(lifecycle, target_state) {
+        if prepared.from_restore_lifecycle && lifecycle == SandboxLifecycle::Started {
+            if intent.claim.joins_in_flight()
+                && let Some(binding) = self.completed_user_restore_binding(sandbox_id).await?
+            {
+                return Ok(ExecutionActivation::joined(binding));
+            }
+            return Err(SubstrateError::restore_in_flight(format!(
+                "sandbox {sandbox_id} restore already completed under another owner"
+            )));
+        }
+        let started_recovery = if !prepared.from_restore_lifecycle
+            && should_join_started_recovery(lifecycle, target_state)
+        {
             match self
                 .claim_or_join_started_recovery(sandbox_id, timeout)
                 .await?
@@ -2004,6 +2046,7 @@ impl KubernetesSubstrate {
         // restore. The caller then joins that re-drive below rather than
         // failing.
         let restore_taken_over = AtomicBool::new(false);
+        let mut applied = None;
         let wait = async {
             let restore_plan = if target_state == SandboxLifecycle::Stopped {
                 Some(self.stopped_evacuation_restore_plan(&sandbox).await?)
@@ -2437,6 +2480,7 @@ impl KubernetesSubstrate {
                             blocking: true,
                             start_context: Some(
                                 pplx_space_sbx_mgr_client::proto::WakeStartContext {
+                                    memory_declared: false,
                                     activation_auto_lifecycle: Some(activation_policy),
                                     expected_execution_generation: route_identity
                                         .execution_generation,
@@ -2502,13 +2546,10 @@ impl KubernetesSubstrate {
                 }
             };
 
-            let emit_wake_completed = |readiness_fallback: bool| {
-                let mut details = SandboxEventDetails::default()
+            let emit_wake_completed = |readiness| {
+                let details = SandboxEventDetails::default()
                     .operation("wake_execution")
                     .target_state(target_state.to_string());
-                if readiness_fallback {
-                    details = details.reason("resident_route_unchanged_readiness_fallback");
-                }
                 SandboxEvent::new(
                     sandbox_id,
                     SandboxEventType::WakeCompleted,
@@ -2517,16 +2558,17 @@ impl KubernetesSubstrate {
                 .emit_with(sandbox_template_event_details(
                     &sandbox,
                     restore_storage_uri,
-                    details,
+                    wake_outcome.record(details, readiness),
                 ));
             };
             if wake_outcome.dispatch.was_dispatched() && wake_outcome.landed {
-                emit_wake_completed(false);
+                emit_wake_completed(None);
             }
 
+            applied = wake_outcome.applied_shape();
             let binding = match target_state {
-                SandboxLifecycle::Started => {
-                    self.poll_until_command_ready(
+                SandboxLifecycle::Started => self
+                    .poll_until_command_ready(
                         sandbox_id,
                         metric_identity,
                         timeout.min(remaining_ready_window(phase_deadline)),
@@ -2540,7 +2582,10 @@ impl KubernetesSubstrate {
                         None,
                     )
                     .await
-                }
+                    .map(|(binding, ready)| {
+                        applied = ready.or(applied);
+                        binding
+                    }),
                 SandboxLifecycle::Paused => {
                     // Wake RPC's blocking=true already gates on
                     // snapshot-load completion; build the binding from
@@ -2593,7 +2638,7 @@ impl KubernetesSubstrate {
             }?;
 
             if wake_outcome.dispatch.was_dispatched() && !wake_outcome.landed {
-                emit_wake_completed(true);
+                emit_wake_completed(applied);
             }
 
             Ok((binding, owned_attempt))
@@ -2851,6 +2896,10 @@ impl KubernetesSubstrate {
                 )
                 .emit_with(
                     SandboxEventDetails::default()
+                        .applied_shape(
+                            applied.and_then(|s| s.vcpu),
+                            applied.and_then(|s| s.memory_mib),
+                        )
                         .reason("restore_owner_completed")
                         .with_from_state("restoring")
                         .with_to_state("started"),
@@ -2863,7 +2912,7 @@ impl KubernetesSubstrate {
                 ),
             }
         }
-        result.map(|(binding, _)| ExecutionActivation::owned(binding))
+        result.map(|(binding, _)| ExecutionActivation::owned(binding).with_effective_shape(applied))
     }
 }
 

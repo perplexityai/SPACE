@@ -1,15 +1,25 @@
 """Hermetic Bazel rules for SPACE OCI images and release artifacts."""
 
 load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_executable_info.bzl", "PyExecutableInfo")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("@with_cfg.bzl", "with_cfg")
+
+# Build image inputs with the guest feature context without changing the rest of
+# the build. rust_graph.bzl follows this filegroup to check the guest crates.
+# buildifier: disable=unused-variable
+guest_rust_filegroup, _guest_rust_filegroup_internal = (
+    with_cfg(native.filegroup)
+        .set(Label("//bazel/core:rust_context"), "guest")
+        .build()
+)
 
 # Build py_binary targets with rules_python's shell bootstrap so launchers
 # packaged into minimal Debian OCI images exec the bundled hermetic Python
 # runtime directly instead of requiring a system python3 on PATH, without
 # altering the top-level build configuration for the rest of the workspace.
 oci_py_binary, _oci_py_binary_internal = (
-    with_cfg(py_binary)
+    with_cfg(py_binary, extra_providers = [PyExecutableInfo])
         .set(
         Label("@rules_python//python/config_settings:bootstrap_impl"),
         "script",
@@ -130,6 +140,7 @@ def space_oci_image_test(
         data = [
             image,
             ":" + configs_group,
+            "@zstd//:zstd_cli",
         ],
         main = "//bazel:verify_oci_image.py",
         deps = [

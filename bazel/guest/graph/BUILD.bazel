@@ -1,0 +1,47 @@
+load("//bazel:rust_graph.bzl", "rust_graph_test", "rust_normal_graph")
+
+# Kept out of //bazel/guest, which @space//bazel/seed:rootfs loads downstream;
+# rust_graph.bzl loads the dev-only @space_dev_test_rules repo.
+rust_normal_graph(
+    name = "guest_graph",
+    forbidden = {
+        "pplx_space_observability": [
+            "datadog",
+            "otel",
+            "otlp-metrics",
+        ],
+        "pplx_space_service_host": [
+            "datadog",
+            "otel",
+        ],
+        "pplx_space_spaced_guest_server": [
+            "datadog",
+            "otel",
+        ],
+        "spaced_svc": [
+            "datadog",
+            "otel",
+        ],
+    },
+    forbidden_crates = [
+        "datadog_opentelemetry",
+        "opentelemetry_otlp",
+    ],
+    required = [
+        "pplx_space_observability",
+        "pplx_space_service_host",
+        "pplx_space_spaced_guest_server",
+        "spaced",
+        "spaced_svc",
+    ],
+    roots = [
+        "//bazel/guest:spaced",
+        "//bazel/guest:spaced-svc",
+    ],
+)
+
+rust_graph_test(
+    name = "guest_graph_test",
+    graph = ":guest_graph",
+    visibility = ["//bazel:__pkg__"],
+)

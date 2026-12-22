@@ -6,6 +6,7 @@ space_rust_library(
         "src/lib.rs",
         "src/restore_retirement.rs",
         "src/sandbox.rs",
+        "src/sandbox_memory.rs",
         "src/sandbox_storage.rs",
     ],
     aliases = {
@@ -52,6 +53,7 @@ space_rust_test(
         "src/sandbox.rs",
         "src/sandbox/tests.rs",
         "src/sandbox/tests/quarantine_recovery_no_progress_reason.rs",
+        "src/sandbox_memory.rs",
         "src/sandbox_storage.rs",
         "src/sandbox_storage/tests.rs",
     ],

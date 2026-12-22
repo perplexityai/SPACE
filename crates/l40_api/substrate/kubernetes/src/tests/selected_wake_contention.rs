@@ -248,7 +248,16 @@ async fn a_lost_pod_ip_refresh_race_in_the_command_ready_poll_is_polled_through(
         .ok_or("the sandbox has no active execution")?;
     let route_identity = k8s_execution_route_identity(&execution)?;
 
-    let binding = fixture
+    fixture
+        .worker
+        .sim
+        .activation_shape
+        .set(sbx::SandboxEffectiveShape {
+            applied_vcpu: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+    let (binding, receipt) = fixture
         .substrate
         .poll_until_command_ready(
             fixture.sandbox_id,
@@ -264,6 +273,47 @@ async fn a_lost_pod_ip_refresh_race_in_the_command_ready_poll_is_polled_through(
         .map_err(|error| format!("the command-ready poll failed: {error:?}"))?;
 
     assert_eq!(binding.execution_object_id, POD_NAME);
+    assert_eq!(receipt.and_then(|s| s.vcpu), Some(2));
+    let (legacy, legacy_receipt) = fixture
+        .substrate
+        .poll_until_command_ready(
+            fixture.sandbox_id,
+            crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("start"),
+            Duration::from_secs(10),
+            crate::wait_ready::CommandReadyPod::ResolveLegacy,
+            None,
+        )
+        .await
+        .map_err(|error| format!("legacy readiness failed: {error:?}"))?;
+    assert_eq!(legacy.execution_object_id, POD_NAME);
+    assert!(legacy_receipt.is_none());
+    for (generation, uid, expected) in [
+        (3, Some(POD_UID), Some(2)),
+        (2, Some(POD_UID), None),
+        (3, Some("replaced-pod"), None),
+        (3, None, None),
+    ] {
+        let target = crate::wait_ready::PodProxyWaitTarget {
+            pod_name: POD_NAME,
+            pod_uid: uid,
+            generation,
+        };
+        let (_, receipt) = fixture
+            .substrate
+            .poll_until_command_ready(
+                fixture.sandbox_id,
+                crate::metrics::sandbox::api::SandboxApiMetricIdentity::native("create"),
+                Duration::from_secs(10),
+                crate::wait_ready::CommandReadyPod::PreResolved(
+                    PodIp::parse(POD_IP)?,
+                    Some(target),
+                ),
+                None,
+            )
+            .await
+            .map_err(|error| format!("create readiness failed: {error:?}"))?;
+        assert_eq!(receipt.and_then(|s| s.vcpu), expected);
+    }
     assert!(
         pod_ip_refreshes(&fixture.db.pool).await? >= 2,
         "the refused refresh and the one that landed"
