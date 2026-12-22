@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hermeticbuild/rules_systemtest/src/proto/systemtestpb"
 	"google.golang.org/grpc/codes"
@@ -779,6 +780,24 @@ func TestPrecreatedClusterFailurePreservesFirstAttempt(t *testing.T) {
 	t.Setenv("SPACE_SYSTEMTEST_DRY_RUN", "")
 	t.Setenv("SPACE_KIND_PRECREATED_CLUSTER", "1")
 	successfulPrecreate(t)
+	root := t.TempDir()
+	t.Setenv("TEST_UNDECLARED_OUTPUTS_DIR", root)
+	t.Setenv("PATH", root+":"+os.Getenv("PATH"))
+	for name, body := range map[string]string{
+		"kind": "echo config",
+		"infra/space/kind/scripts/check-kind-node-image.sh": "exit 0",
+		"bazel/systemtest/stack": `printf '%80000s\n' x
+printf 'invalid byte: \377\nfirst stack failure\n'
+exit 42`,
+	} {
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	manifest, err := json.Marshal(withRequiredArtifacts(imagesManifest{
 		RustBuild: "release",
 		Images:    []imageEntry{{Tag: "space-api:local", Rlocation: "_main/docker/kind_api_load/tarball.tar"}},
@@ -790,30 +809,35 @@ func TestPrecreatedClusterFailurePreservesFirstAttempt(t *testing.T) {
 		Metadata: &systemtestpb.CreationMetadata{FixtureId: "fixture"},
 		Inputs: map[string]*systemtestpb.Value{
 			"images_manifest": {Value: &systemtestpb.Value_Data{Data: manifest}},
+			"telemetry_mode":  {Value: &systemtestpb.Value_Str{Str: "off"}},
 		},
 	}
-	var loads, launches int
+	images := fakeLoadedImages(t)
+	var loads int
 	p := &kindPlugin{
+		root:            root,
 		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return true, nil },
 		loadImagesFn: func(context.Context, *imagesManifest) (*loadedImagesResult, error) {
 			loads++
-			return nil, nil
-		},
-		provisionFn: func(context.Context, string, string, provisionConfig) (bool, error) {
-			launches++
-			return false, errors.New("first stack failure")
+			return images, nil
 		},
 	}
+	logPath := filepath.Join(root, "plugin-provision-space-local.log")
 	for i, code := range []codes.Code{codes.Internal, codes.FailedPrecondition} {
 		req.Metadata.Attempt = uint32(i)
 		_, err := p.CreateFixture(context.Background(), req)
-		if status.Code(err) != code || !strings.Contains(err.Error(), "first stack failure") {
-			t.Fatalf("attempt %d: %v", i, err)
+		msg := status.Convert(err).Message()
+		if status.Code(err) != code || len(msg) > 4096 || !utf8.ValidString(msg) ||
+			!strings.Contains(msg, "bazel/systemtest/stack") || !strings.Contains(msg, logPath) ||
+			!strings.Contains(msg, "exit status 42") || !strings.HasSuffix(msg, "\nfirst stack failure\n") ||
+			strings.Count(msg, "first stack failure") != 1 || strings.Contains(msg, "    x") {
+			t.Fatalf("attempt %d: unexpected status (%d bytes): %.512s", i, len(msg), msg)
 		}
 	}
-	if loads != 1 || launches != 1 {
-		t.Fatalf("replayed handoff: %d loads, %d launches", loads, launches)
+	log, err := os.ReadFile(logPath)
+	if err != nil || loads != 1 || len(log) < 80000 || strings.Count(string(log), "first stack failure") != 1 {
+		t.Fatalf("expected one complete failed handoff: %d loads, %d log bytes, %v", loads, len(log), err)
 	}
 }
 

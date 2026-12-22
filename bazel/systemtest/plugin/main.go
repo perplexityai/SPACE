@@ -296,8 +296,8 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 		precreatedCluster := os.Getenv("SPACE_KIND_PRECREATED_CLUSTER") == "1"
 		precreateDoneFile := strings.TrimSpace(os.Getenv("SPACE_KIND_PRECREATE_DONE_FILE"))
 		if cause := p.failedHandoffs[clusterName]; precreatedCluster && cause != nil {
-			return nil, status.Errorf(codes.FailedPrecondition,
-				"refusing to redeploy precreated Kind cluster %q after failed provisioning; first error: %v", clusterName, cause)
+			return nil, provisionStatus(codes.FailedPrecondition, fmt.Sprintf(
+				"refusing to redeploy precreated Kind cluster %q after failed provisioning; first error: %v", clusterName, cause))
 		}
 
 		var loaded *loadedImagesResult
@@ -441,7 +441,7 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 					log.Printf("rollback of failed Kind cluster %q failed: %v", clusterName, rbErr)
 				}
 			}
-			return nil, status.Errorf(codes.Internal, "provisioning Kind cluster %q: %v", clusterName, err)
+			return nil, provisionStatus(codes.Internal, fmt.Sprintf("provisioning Kind cluster %q: %v", clusterName, err))
 		}
 	}
 
@@ -1154,6 +1154,24 @@ func acquireClusterLock(clusterName string) (func(), error) {
 	}, nil
 }
 
+// Hyper advertises a 16 KiB header list. grpc-message percent encoding can
+// triple the byte count; exceeding the limit resets the stream instead of
+// delivering the error. Keep the command summary and the last whole lines.
+const maxProvisionStatus = 4 << 10
+
+func provisionStatus(code codes.Code, message string) error {
+	if len(message) > maxProvisionStatus {
+		summary, _, _ := strings.Cut(message, "\n")
+		if budget := maxProvisionStatus - len(summary); budget > 0 {
+			_, tail, _ := strings.Cut(message[len(message)-budget:], "\n")
+			message = summary + "\n" + tail
+		} else {
+			message = summary[:maxProvisionStatus]
+		}
+	}
+	return status.Error(code, strings.ToValidUTF8(message, "?"))
+}
+
 func readFileTail(path string, maxBytes int64) string {
 	f, err := os.Open(path)
 	if err != nil {
@@ -1223,7 +1241,7 @@ func (p *kindPlugin) provisionKindCluster(ctx context.Context, root, kubeconfig 
 		}()
 		fmt.Fprintf(output, "=== [%s] running %v ===\n", start.UTC().Format(time.RFC3339), argv)
 		if err := ownedCommand(ctx, root, env, output, argv...).Run(); err != nil {
-			return fmt.Errorf("running %v (log: %s): %w\n%s", argv, logPath, err, readFileTail(logPath, 64*1024))
+			return fmt.Errorf("running %v (log: %s): %w\n%s", argv, logPath, err, readFileTail(logPath, maxProvisionStatus))
 		}
 		fmt.Fprintf(output, "=== finished %v (%s) ===\n", argv, time.Since(start).Round(time.Millisecond))
 		return nil
