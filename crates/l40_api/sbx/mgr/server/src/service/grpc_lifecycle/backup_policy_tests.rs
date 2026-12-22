@@ -2886,6 +2886,73 @@ async fn an_orphan_only_clear_keeps_the_override_of_a_sandbox_no_longer_orphaned
     drain_service_tasks(&service).await;
 }
 
+/// An orphan-only clear read an orphan, then waited for the wake lock while
+/// the sandbox was adopted. The orphan check runs under the lock, so the
+/// clear is refused as aborted with the dependency marker and the adopted
+/// sandbox keeps its override.
+#[tokio::test(start_paused = true)]
+async fn an_orphan_adopted_while_its_clear_waited_keeps_its_override() {
+    use std::time::Duration;
+    let conn = crate::db::test_conn();
+    let orphan = SandboxId::new().to_string();
+    crate::service::reconcile::tests::insert_created_test_sandbox(
+        &conn,
+        &orphan,
+        SandboxState::Stopped,
+        &crate::service::reconcile::tests::TestCreate {
+            template: Some(pplx_space_template_model::ORPHANED_SANDBOX_TEMPLATE),
+            ..Default::default()
+        },
+    );
+    crate::db::set_network_policy_fields(
+        &conn,
+        &orphan,
+        Some(&stored_policy(Egress::Allow)),
+        2,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
+    let service = service_with_template_policy(conn, Egress::Deny, 3).await;
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+    let mut request = set_policy_request(&orphan, None, true, 3, cluster);
+    request.get_mut().only_if_orphaned = true;
+    let wake_lock = service.auto_lifecycle.wake_lock(&orphan);
+    let wake = wake_lock.lock().await;
+    let clear = service.set_network_policy(request);
+    tokio::pin!(clear);
+    tokio::select! {
+        biased;
+        result = &mut clear => panic!("the wake still holds the lock: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+    }
+    service
+        .db_conn()
+        .unwrap()
+        .execute_batch(&format!(
+            "UPDATE sandboxes SET template = 'seed' WHERE id = '{orphan}'"
+        ))
+        .unwrap();
+    drop(wake);
+
+    let error = clear
+        .await
+        .expect_err("the sandbox was adopted while the clear waited");
+
+    assert_eq!(error.code(), tonic::Code::Aborted, "{error}");
+    assert!(
+        pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+        "{error}"
+    );
+    assert_eq!(
+        service
+            .lookup_sandbox(&orphan)
+            .unwrap()
+            .network_policy_override,
+        Some(stored_policy(Egress::Allow))
+    );
+    drain_service_tasks(&service).await;
+}
+
 /// `request`, carrying `reference` as its expected policy reference.
 fn guarded(
     mut request: tonic::Request<crate::proto::SetNetworkPolicyRequest>,
