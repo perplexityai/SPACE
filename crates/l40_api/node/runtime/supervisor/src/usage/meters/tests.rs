@@ -592,15 +592,17 @@ fn a_restore_adds_an_epoch_and_the_old_final_names_the_old_one() {
     assert_ne!(seen[1].execution, seen[0].execution);
 }
 
-/// Every VM belongs to exactly one slot.
+/// Every VM belongs to exactly one slot, even when its counters change between
+/// all of them.
 #[test]
 fn one_interval_observes_each_vm_once() {
     let node = Node::new();
-    node.report(0, VERIFIED);
+    let due = node.sandbox.as_uuid().as_bytes()[15] % 60;
     for slot in 0..60 {
+        node.report(slot.into(), VERIFIED);
         node.meters.observe_slot(slot, 60);
     }
-    assert_eq!(node.observed(), [(0, false)]);
+    assert_eq!(node.observed(), [(due.into(), false)]);
 }
 
 #[tokio::test(start_paused = true)]
