@@ -15,6 +15,6 @@
     "jsx": "react-jsx",
     "paths": { "@/*": ["./src/*"] }
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "vite.config.ts", "server_test.ts"],
+  "include": ["src/**/*.ts", "src/**/*.tsx", "vite.config.ts", "server_test.ts", "tests/**/*.ts"],
   "exclude": ["node_modules", "dist"]
 }
