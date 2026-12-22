@@ -17,11 +17,7 @@ use pplx_space_volmgr_client::*;
 use tonic::Code;
 
 use super::{
-    CheckpointSidecarOptions as Opts, PriorRestoreSelection as Prior,
-    read_checkpoint_execution_and_memory_with_options as read_raw,
-    refuse_superseded_checkpoint_with_node as dir_nd,
-    refuse_superseded_execution_with_client as ex_cl,
-    refuse_superseded_prospective_checkpoint_with_node as prosp_nd, tests::environments,
+    CheckpointSidecarOptions as Opts, PriorRestoreSelection as Prior, tests::environments, *,
 };
 use crate::db::{self, SandboxRow};
 use crate::node_manager_transport::{NodeManagerConnector, fake::FakeNodeManager};
@@ -78,9 +74,7 @@ fn mk_svc(
     fs::create_dir_all(cache.join(&s)).unwrap();
     let mut o = SandboxManagerServiceOptions::for_test_in(tmp.path());
     (o.create_cache_dir, o.sandbox_runtime_live) = (Some(cache), Arc::new(|_: &str| false));
-    if let Some(n) = nm {
-        o.node_manager = n;
-    }
+    o.node_manager = nm.unwrap_or(o.node_manager);
     (tmp, SandboxManagerService::new_with_options(conn, o), s)
 }
 fn row_of(b: Option<&ExecutionMetadata>) -> SandboxRow {
@@ -91,7 +85,8 @@ fn row_of(b: Option<&ExecutionMetadata>) -> SandboxRow {
 #[tokio::test]
 async fn sidecar_decoding_symlink_encrypted_and_retry_provenance() {
     let (e0, e1) = environments();
-    let rs = |r: &Path, s: &[&str], o| read_raw(r, s, &o, false);
+    let rraw = read_checkpoint_execution_and_memory_with_options;
+    let rs = |r: &Path, s: &[&str], o| rraw(r, s, &o, false);
     let env_of = |r: &Path, s: &[&str], o| rs(r, s, o).unwrap().into_execution().environment();
     let sc = |rem, rt: &ExecutionMetadata, sn: &[u8]| {
         let d = tempfile::tempdir().unwrap();
@@ -101,7 +96,7 @@ async fn sidecar_decoding_symlink_encrypted_and_retry_provenance() {
             remote_staged: rem,
             ..Default::default()
         };
-        read_raw(d.path(), &[], &o, false).map(|m| m.into_execution().environment())
+        rs(d.path(), &[], o).map(|m| m.into_execution().environment())
     };
     let (v2_1, v2_0) = (jb(&sm(V2, Some(sem(&e1)))), jb(&sm(V2, Some(sem(&e0)))));
     let sched = jb(&serde_json::json!({
@@ -114,23 +109,19 @@ async fn sidecar_decoding_symlink_encrypted_and_retry_provenance() {
     assert_eq!(sc(false, &e1, &lbl).unwrap(), e1.environment());
     assert_eq!(sc(true, &e0, &v2_1).unwrap(), e1.environment());
     assert_eq!(sc(true, &e1, &jb(&sm(1, None))).unwrap(), None);
-
     let root = tempfile::tempdir().unwrap();
     let real = root.path().join("real");
     fs::create_dir_all(&real).unwrap();
     w(&real, "runtime.json", &jb(&sem(&e1)));
     std::os::unix::fs::symlink(&real, root.path().join("link")).unwrap();
     rs(root.path(), &["link"], Opts::default()).unwrap_err();
-
     let sid = SandboxId::new().to_string();
     let inst = root.path().join(&sid).join("instance");
     fs::create_dir_all(&inst).unwrap();
     let mut enc = row_of(Some(&e0));
     (enc.id, enc.volume_encryption) = (sid.clone(), true);
-    let (eo, sp) = (
-        Opts::for_suspend_sandbox(&enc, false),
-        [sid.as_str(), "snapshot"],
-    );
+    let eo = Opts::for_suspend_sandbox(&enc, false);
+    let sp = [sid.as_str(), "snapshot"];
     rs(root.path(), &sp, eo.clone()).unwrap_err();
     for f in ["cow.luks", "snapshot.luks"] {
         w(&inst, f, b"k");
@@ -141,7 +132,6 @@ async fn sidecar_decoding_symlink_encrypted_and_retry_provenance() {
     fs::remove_file(inst.join("cow.luks")).unwrap();
     std::os::unix::fs::symlink(inst.join("snapshot.luks"), inst.join("cow.luks")).unwrap();
     rs(root.path(), &sp, eo).unwrap_err();
-
     let (rsid, aid) = (SandboxId::new(), LocalArtifactId::new());
     let rdir = root.path().join(rsid.to_string()).join("snapshot");
     fs::create_dir_all(&rdir).unwrap();
@@ -152,12 +142,8 @@ async fn sidecar_decoding_symlink_encrypted_and_retry_provenance() {
     w(&rdir, "runtime.json", &jb(&sem(&e0)));
     w(&rdir, "snapshot.json", &sbytes);
     let pfn = |n| {
-        verified_replica_provenance_path(n)
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_owned()
+        let p = verified_replica_provenance_path(n);
+        p.file_name().unwrap().to_str().unwrap().to_owned()
     };
     let pv = |raw, art: Option<Art>, k: &str, sz| {
         jb(&serde_json::json!({
@@ -172,10 +158,8 @@ async fn sidecar_decoding_symlink_encrypted_and_retry_provenance() {
     rr.id = rsid.to_string();
     rr.current_local_artifact_id = Some(aid);
     rr.current_local_artifact_origin = Some(ArtifactOrigin::Suspend);
-    let (opts, rp) = (
-        Opts::for_suspend_sandbox(&rr, false),
-        [rr.id.as_str(), "snapshot"],
-    );
+    let opts = Opts::for_suspend_sandbox(&rr, false);
+    let rp = [rr.id.as_str(), "snapshot"];
     for bad in [
         pv(true, Some(Art::Metadata), "metadata.json", len),
         pv(false, Some(Art::Memory), "metadata.json", len),
@@ -192,24 +176,22 @@ async fn sidecar_decoding_symlink_encrypted_and_retry_provenance() {
     assert_eq!(env_of(root.path(), &rp, opts.clone()), e1.environment());
     w(&rdir, "vmstate", b"v");
     w(&rdir, "memory", b"m");
-    let wok = read_raw(root.path(), &rp, &Opts::for_warm_existing(&rr), true).unwrap();
+    let rw = |s: &[&str], o| rraw(root.path(), s, &o, true);
+    let wok = rw(&rp, Opts::for_warm_existing(&rr)).unwrap();
     assert_eq!(wok.into_execution().environment(), e1.environment());
     let mut wpin = rr.clone();
     wpin.current_local_artifact_id = Some(LocalArtifactId::new());
-    read_raw(root.path(), &rp, &Opts::for_warm_existing(&wpin), true).unwrap_err();
+    rw(&rp, Opts::for_warm_existing(&wpin)).unwrap_err();
     crate::snapshot_restore::replace_restored_sidecar(&rdir, &rm).unwrap();
-    w(
-        &rdir,
-        &pname,
-        &pv(false, Some(Art::Metadata), "metadata.json", len + 40),
-    );
+    let p40 = pv(false, Some(Art::Metadata), "metadata.json", len + 40);
+    w(&rdir, &pname, &p40);
     rs(root.path(), &rp, opts.clone()).unwrap_err();
     for (n, a) in [("vmstate", Art::VmState), ("memory", Art::Memory)] {
         w(&rdir, &pfn(n), &pv(false, Some(a), a.file_name(), 1));
     }
     assert_eq!(env_of(root.path(), &rp, opts), e1.environment());
-    read_raw(root.path(), &["real"], &Opts::for_warm_existing(&rr), true).unwrap_err();
-    read_raw(root.path(), &["real"], &Opts::for_warm_existing(&enc), true).unwrap();
+    rw(&["real"], Opts::for_warm_existing(&rr)).unwrap_err();
+    rw(&["real"], Opts::for_warm_existing(&enc)).unwrap();
 }
 
 #[tokio::test]
@@ -218,16 +200,11 @@ async fn supersession_node_selection_and_warm_base_preflight() {
     let cat = CompiledEnvironment::for_architecture(e0.guest().architecture).unwrap();
     let e0_d = CompiledEnvironment::of_execution(&cat, &e0)
         .unwrap()
-        .definition()
-        .clone();
-    let [(p_d, p), (x_d, x), (cb_d, cb)] = ["a", "9", "1"].map(|rc| clone_def(&e0_d, rc));
+        .definition();
+    let [(p_d, p), (x_d, x), (cb_d, cb)] = ["a", "9", "1"].map(|rc| clone_def(e0_d, rc));
     let resolves = Arc::new(AtomicUsize::new(0));
     let rc = resolves.clone();
-    let (p_ref, cb_ref, x_ref) = (
-        p_d.reference().to_string(),
-        cb_d.reference().to_string(),
-        x_d.reference().to_string(),
-    );
+    let [p_ref, cb_ref, x_ref] = [&p_d, &cb_d, &x_d].map(|d| d.reference().to_string());
     let (p_d2, p2, cb_d2, cb2) = (p_d.clone(), p.clone(), cb_d.clone(), cb.clone());
     let h = move |req: ResolveExecutionEnvironmentRequest| {
         rc.fetch_add(1, Ordering::SeqCst);
@@ -253,32 +230,37 @@ async fn supersession_node_selection_and_warm_base_preflight() {
         .unary("ResolveExecutionEnvironment", h)
         .serve();
     let conn = node.connector();
-    let r0 = row_of(Some(&e0));
-    let r1 = row_of(Some(&e1));
-    let rp = row_of(Some(&p));
-    let mut ru = row_of(None);
+    let [r0, r1, rp, ru] = [Some(&e0), Some(&e1), Some(&p), None].map(row_of);
     let d = tempfile::tempdir().unwrap();
     w(d.path(), "runtime.json", &jb(&sem(&e0)));
-    let chk = |r, b| dir_nd(&conn, r, (d.path(), &[]), Opts::default(), b);
+    let dnd = refuse_superseded_checkpoint_with_node;
+    let chk = |r, b| dnd(&conn, r, (d.path(), &[]), Opts::default(), b);
     chk(&r0, true).await.unwrap();
     fp(chk(&r1, true).await);
     chk(&r1, false).await.unwrap();
-    ru.runtime = "ch".into();
-    fp(chk(&ru, false).await);
-
+    let (mut ru_bad, mut ru_ch) = (ru.clone(), ru);
+    ru_bad.execution_metadata_undecodable = true;
+    fp(chk(&ru_bad, true).await);
+    ru_ch.runtime = "ch".into();
+    fp(chk(&ru_ch, false).await);
+    let init = ExecutionMetadata::initial_firecracker(e0.guest().architecture, vec![]);
+    let mut v9 = serde_json::to_value(init).unwrap();
+    v9["state_format"]["version"] = "v9.0.0".into();
+    let v9 = serde_json::from_value(v9).unwrap();
+    assert_eq!(local_restore_compatibility(&v9, &e0), Some(true));
     let mut cl = connect_node(&conn).await.unwrap();
-    let sel_p = SelectedEnvironment {
+    let (before, ecl) = (
+        resolves.load(Ordering::SeqCst),
+        refuse_superseded_execution_with_client,
+    );
+    let sel = SelectedEnvironment {
         definition: p_d,
         execution: p,
     };
-    let before = resolves.load(Ordering::SeqCst);
-    ex_cl(&mut cl, &rp, &e0, Prior::Selected(&sel_p))
-        .await
-        .unwrap();
+    ecl(&mut cl, &rp, &e0, Prior::Selected(&sel)).await.unwrap();
     assert_eq!(resolves.load(Ordering::SeqCst), before);
-    fp(ex_cl(&mut cl, &rp, &x, Prior::Unchecked).await);
+    fp(ecl(&mut cl, &rp, &x, Prior::Unchecked).await);
     fp(select_restore_with_client(&mut cl, &cb).await);
-
     let (base, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     w(base.path(), "metadata.json", &jb(&sem(&e1)));
     let bmem = base.path().join("snapshot.base");
@@ -286,7 +268,8 @@ async fn supersession_node_selection_and_warm_base_preflight() {
     let v2 = VcpuCount::new(NonZeroU32::new(2).unwrap());
     let eff = effective_base_snapshot_runtime_metadata(base.path(), Some(v2)).unwrap();
     let (ps, ss) = ([r1.id.as_str(), "snapshot"], ["sym", "snapshot"]);
-    let pr = |segs| prosp_nd(&conn, &r1, eff.clone(), (dst.path(), segs), &bmem);
+    let pnd = refuse_superseded_prospective_checkpoint_with_node;
+    let pr = |segs| pnd(&conn, &r1, eff.clone(), (dst.path(), segs), &bmem);
     pr(&ps).await.unwrap();
     std::os::unix::fs::symlink(base.path(), dst.path().join("sym")).unwrap();
     fp(pr(&ss).await);
@@ -297,9 +280,12 @@ async fn supersession_node_selection_and_warm_base_preflight() {
     disk_m.artifact_kind = Some(ArtifactKind::Disk);
     w(&snap, "snapshot.json", &jb(&disk_m));
     pr(&ps).await.unwrap();
+    let rraw = read_checkpoint_execution_and_memory_with_options;
+    let rd = || rraw(dst.path(), &ps, &Opts::default(), false);
+    rd().unwrap_err();
     w(&snap, "runtime.json", &jb(&sem(&e1)));
-    let got = read_raw(dst.path(), &ps, &Opts::default(), false).unwrap();
-    assert_eq!(got.into_execution().environment(), e1.environment());
+    let got = rd().unwrap().into_execution();
+    assert_eq!(got.environment(), e1.environment());
     w(&snap, "snapshot.json", &jb(&sm(V2, Some(mm))));
     fp(pr(&ps).await);
 }
@@ -309,9 +295,8 @@ async fn rollback_rpc_refuses_superseded_memory_mismatch_and_stalled_node_before
     let (e0, e1) = environments();
     let cat = CompiledEnvironment::cached_for_architecture(e0.guest().architecture).unwrap();
     let (_, unknown) = clone_def(cat[0].definition(), "7");
-    let stall = |_: ResolveExecutionEnvironmentRequest| {
-        std::future::pending::<Result<ResolveExecutionEnvironmentResponse, tonic::Status>>()
-    };
+    type Resp = Result<ResolveExecutionEnvironmentResponse, tonic::Status>;
+    let stall = |_: ResolveExecutionEnvironmentRequest| std::future::pending::<Resp>();
     let node = FakeNodeManager::default()
         .unary_async("ResolveExecutionEnvironment", stall)
         .serve();
@@ -332,17 +317,16 @@ async fn rollback_rpc_refuses_superseded_memory_mismatch_and_stalled_node_before
         if let Some(sj) = snap_json {
             w(&snap, "snapshot.json", sj);
         }
-        let rid = SpaceApiRouteIdentity {
-            sandbox_id: Some(s.clone()),
-            route_generation: Some(1),
-            execution_generation: Some(1),
-            ..Default::default()
-        };
         let req = internal_request(RollbackRequest {
             sandbox_id: s.clone(),
             snapshot_name: "f-snap".into(),
             auto_restart: true,
-            route_identity: Some(rid),
+            route_identity: Some(SpaceApiRouteIdentity {
+                sandbox_id: Some(s.clone()),
+                route_generation: Some(1),
+                execution_generation: Some(1),
+                ..Default::default()
+            }),
             ..Default::default()
         });
         assert_eq!(svc.rollback(req).await.unwrap_err().code(), want);

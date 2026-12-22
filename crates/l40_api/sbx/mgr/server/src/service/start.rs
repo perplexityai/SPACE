@@ -1774,8 +1774,14 @@ impl SandboxManagerService {
         // pending.
         self.write_gate
             .check_activation(ActivationAdmissionKind::Restore, &sandbox.id)?;
-        let sandbox = self.lookup_sandbox(&sandbox.id)?;
+        let mut sandbox = self.lookup_sandbox(&sandbox.id)?;
         admit_warm_start(&sandbox)?;
+        if sandbox.execution_metadata_undecodable {
+            return Err(Status::failed_precondition(format!(
+                "sandbox {} execution metadata is undecodable",
+                sandbox.id
+            )));
+        }
         tracing::Span::current().record(
             "start_execution_path",
             SandboxStartExecutionPath::WarmSnapshot.as_str(),
@@ -1893,18 +1899,18 @@ impl SandboxManagerService {
             .await?;
         }
 
-        let restaged = !sandbox.state.is_unowned(SandboxState::Suspended);
-        if restaged {
+        if !sandbox.state.is_unowned(SandboxState::Suspended) {
             let db = self.db_conn()?;
             write_warm_start_restaged(&db, &sandbox.id)?;
+            sandbox.state = SandboxState::Suspended.into();
+            sandbox.failure_reason = None;
+            sandbox.restore_operation = None;
+            sandbox.current_local_artifact_id = None;
+            sandbox.current_local_artifact_kind = None;
+            sandbox.current_local_artifact_origin = None;
         }
         drop(artifact_guard);
 
-        let sandbox = if restaged {
-            self.lookup_sandbox(&sandbox.id)?
-        } else {
-            sandbox
-        };
         self.resolve_start_context_route_identity(&sandbox, ctx)?;
         let space_api_route_identity = ctx.space_api_route_identity.clone();
         let response = self

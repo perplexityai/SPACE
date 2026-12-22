@@ -1569,8 +1569,9 @@ impl SandboxManagerService {
             applied_route_identity = space_api_route_identity_to_wire(&route_identity);
             if is_full {
                 // Full snapshot: restore VM state from snapshot files instead of fresh boot
-                let snap_dir = format!("{CACHE_DIR}/{id}/snapshots/{snapshot_name}");
-                let snapshot_dir = format!("{CACHE_DIR}/{id}/snapshot");
+                let cache = self.cache_root().display();
+                let snap_dir = format!("{cache}/{id}/snapshots/{snapshot_name}");
+                let snapshot_dir = format!("{cache}/{id}/snapshot");
                 let copy_id = id.clone();
                 let writer = self.state_writer_lease("Rollback")?;
                 let _artifact_guard = self

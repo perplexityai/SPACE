@@ -667,7 +667,8 @@ fn execution_components_compatible(l: &ExecutionMetadata, r: &ExecutionMetadata)
             return true;
         };
         return cat.is_empty()
-            || (CompiledEnvironment::of_execution(cat, empty).is_some_and(|e| e.is_initial())
+            || (empty.runtime().kind == pop.runtime().kind
+                && empty.guest() == pop.guest()
                 && CompiledEnvironment::of_execution(cat, pop).is_some_and(|e| {
                     e.is_initial() && e.definition().check_execution(pop).is_ok()
                 }));
@@ -760,9 +761,15 @@ fn local_restore_compatibility(prod: &ExecutionMetadata, cons: &ExecutionMetadat
         return Some(true);
     }
     let cat = CompiledEnvironment::cached_for_architecture(prod.guest().architecture).ok()?;
-    let src = CompiledEnvironment::of_execution(cat, prod)?;
     let cand = CompiledEnvironment::of_execution(cat, cons)?;
-    if !compiled_entry_accepts_restore(src, prod) || !compiled_entry_accepts_restore(cand, cons) {
+    if !compiled_entry_accepts_restore(cand, cons) {
+        return Some(false);
+    }
+    if prod.environment().is_none() && !is_non_default_execution(prod) && cand.is_initial() {
+        return Some(true);
+    }
+    let src = CompiledEnvironment::of_execution(cat, prod)?;
+    if !compiled_entry_accepts_restore(src, prod) {
         return Some(false);
     }
     let (sd, cd) = (src.definition(), cand.definition());
@@ -853,18 +860,18 @@ fn merge_agreeing(
     a: SnapshotExecutionMetadata,
     b: SnapshotExecutionMetadata,
 ) -> SnapshotExecutionMetadata {
-    let key = |m: &SnapshotExecutionMetadata| {
+    let k = |m: &SnapshotExecutionMetadata| {
         (
             m.execution().environment().is_some(),
             !m.execution().components().is_empty(),
         )
     };
-    let (p, fb) = if key(&a) >= key(&b) { (a, b) } else { (b, a) };
-    let (cpu, mem, host) = (
+    let (p, fb) = if k(&a) >= k(&b) { (a, b) } else { (b, a) };
+    let (cpu, mem) = (
         p.cpu_budget().or_else(|| fb.cpu_budget()),
         p.guest_memory().or_else(|| fb.guest_memory()),
-        p.host_cpu().or_else(|| fb.host_cpu()).cloned(),
     );
+    let host = p.host_cpu().or_else(|| fb.host_cpu()).cloned();
     p.with_cpu_budget(cpu)
         .with_guest_memory(mem)
         .with_host_cpu(host)
@@ -875,19 +882,13 @@ fn reconcile_sidecar_pair(
     rt: SnapshotExecutionMetadata,
     snap: SnapshotExecutionMetadata,
 ) -> Result<SnapshotExecutionMetadata, String> {
+    fn ne<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
+        a.zip(b).is_some_and(|(x, y)| x != y)
+    }
     if !sidecar_executions_agree(rt.execution(), snap.execution())
-        || rt
-            .cpu_budget()
-            .zip(snap.cpu_budget())
-            .is_some_and(|(a, b)| a != b)
-        || rt
-            .guest_memory()
-            .zip(snap.guest_memory())
-            .is_some_and(|(a, b)| a != b)
-        || rt
-            .host_cpu()
-            .zip(snap.host_cpu())
-            .is_some_and(|(a, b)| a != b)
+        || ne(rt.cpu_budget(), snap.cpu_budget())
+        || ne(rt.guest_memory(), snap.guest_memory())
+        || ne(rt.host_cpu(), snap.host_cpu())
     {
         return Err(format!("sidecars disagree in {}", dir.display()));
     }
@@ -921,25 +922,35 @@ fn resolve_snapshot_meta_execution(
     Ok(decoded)
 }
 
-fn read_snapshot_json_at(
-    dir_fd: &std::fs::File,
-) -> Result<Option<(SnapshotMeta, u64, SnapshotExecutionMetadata)>, String> {
+enum SnapshotJson {
+    Absent,
+    DiskOnly,
+    Memory(Box<(SnapshotMeta, u64, SnapshotExecutionMetadata)>),
+}
+
+fn read_snapshot_json_at(dir_fd: &std::fs::File) -> Result<SnapshotJson, String> {
     let Some(bytes) = read_optional_sidecar_at(dir_fd, "snapshot.json")? else {
-        return Ok(None);
+        return Ok(SnapshotJson::Absent);
     };
     match serde_json::from_slice::<SnapshotMeta>(&bytes) {
-        Ok(m) if m.artifact_kind == Some(pplx_space_snapshot_model::ArtifactKind::Disk) => Ok(None),
+        Ok(m) if m.artifact_kind == Some(pplx_space_snapshot_model::ArtifactKind::Disk) => {
+            Ok(SnapshotJson::DiskOnly)
+        }
         Ok(m) => {
             let arch = host_architecture().map_err(|e| e.to_string())?;
             let exec = resolve_snapshot_meta_execution(&m, arch)?;
-            Ok(Some((m, bytes.len() as u64, exec)))
+            Ok(SnapshotJson::Memory(Box::new((
+                m,
+                bytes.len() as u64,
+                exec,
+            ))))
         }
         Err(e)
             if e.is_data()
                 && serde_json::from_slice(&bytes)
                     .is_ok_and(|v| is_scheduled_snapshot_sidecar(&v)) =>
         {
-            Ok(None)
+            Ok(SnapshotJson::Absent)
         }
         Err(e) => Err(format!("parse snapshot.json: {e}")),
     }
@@ -953,66 +964,61 @@ fn regular_file_len_at(dir_fd: &std::fs::File, name: &str) -> Option<u64> {
 }
 
 fn verified_replica_source_at(
-    dir_fd: &std::fs::File,
+    fd: &std::fs::File,
     name: &str,
-    artifact: pplx_space_artifact_model::SnapshotArtifact,
+    art: pplx_space_artifact_model::SnapshotArtifact,
     sid: SandboxId,
-    expected_size: Option<u64>,
+    want_sz: Option<u64>,
 ) -> Option<(pplx_space_artifact_model::ExactStorageUri, u64)> {
-    use pplx_space_artifact_model::ExactStorageUri;
-    use pplx_space_volmgr_client::{
-        VERIFIED_REPLICA_PROVENANCE_VERSION as VER, VerifiedReplicaProvenance,
-        verified_replica_provenance_path,
-    };
-    let pname = verified_replica_provenance_path(name);
-    let bytes = read_optional_sidecar_at(dir_fd, pname.file_name()?.to_str()?)
+    use pplx_space_volmgr_client as vc;
+    let pname = vc::verified_replica_provenance_path(name);
+    let b = read_optional_sidecar_at(fd, pname.file_name()?.to_str()?)
         .ok()
         .flatten()?;
-    let prov: VerifiedReplicaProvenance = serde_json::from_slice(&bytes).ok()?;
-    if prov.version != VER
-        || prov.raw
-        || !prov.snapshot_artifact.is_none_or(|a| a == artifact)
-        || expected_size.is_some_and(|len| prov.local_size != len)
-        || prov.subject_id.parse().ok() != Some(pplx_space_subject_model::SubjectId::Sandbox(sid))
-    {
+    let p: vc::VerifiedReplicaProvenance = serde_json::from_slice(&b).ok()?;
+    let ok = p.version == vc::VERIFIED_REPLICA_PROVENANCE_VERSION
+        && !p.raw
+        && p.snapshot_artifact.is_none_or(|a| a == art)
+        && want_sz.is_none_or(|l| p.local_size == l)
+        && p.subject_id.parse().ok() == Some(pplx_space_subject_model::SubjectId::Sandbox(sid));
+    if !ok {
         return None;
     }
-    let uri = ExactStorageUri::parse(&prov.s3_uri).ok()?;
-    let src =
-        crate::snapshot_restore::restore_source_from_artifact_location(&uri, artifact).ok()?;
-    Some((src, prov.local_size))
+    let uri = pplx_space_artifact_model::ExactStorageUri::parse(&p.s3_uri).ok()?;
+    let src = crate::snapshot_restore::restore_source_from_artifact_location(&uri, art).ok()?;
+    Some((src, p.local_size))
 }
 
 fn has_verified_remote_retry_provenance(
-    dir_fd: &std::fs::File,
+    fd: &std::fs::File,
     opts: &CheckpointSidecarOptions,
-    meta: &SnapshotMeta,
-    snap_len: u64,
+    m: &SnapshotMeta,
+    slen: u64,
 ) -> bool {
     use pplx_space_artifact_model::SnapshotArtifact as A;
-    let Some((id, Some(pin_id), Some(ArtifactOrigin::Suspend))) = opts.retry_pin.as_ref() else {
+    let Some((id, Some(pin), Some(ArtifactOrigin::Suspend))) = opts.retry_pin.as_ref() else {
         return false;
     };
-    if meta.sandbox_id != *id || !meta.local_artifact_id.is_none_or(|a| a == *pin_id) {
-        return false;
-    }
     let Ok(sid) = id.parse::<SandboxId>() else {
         return false;
     };
-    let Some((base_src, prov_len)) =
-        verified_replica_source_at(dir_fd, "snapshot.json", A::Metadata, sid, None)
+    if m.sandbox_id != *id || !m.local_artifact_id.is_none_or(|a| a == *pin) {
+        return false;
+    }
+    let Some((base, plen)) =
+        verified_replica_source_at(fd, "snapshot.json", A::Metadata, sid, None)
     else {
         return false;
     };
-    if prov_len == snap_len {
+    if plen == slen {
         return true;
     }
-    if meta.rootfs_send_source_id.is_some()
-        || serde_json::to_vec_pretty(meta).ok().map(|b| b.len() as u64) != Some(snap_len)
+    if m.rootfs_send_source_id.is_some()
+        || serde_json::to_vec_pretty(m).ok().map(|b| b.len() as u64) != Some(slen)
     {
         return false;
     }
-    let sibs = if meta.encrypted {
+    let sibs = if m.encrypted {
         [
             ("snapshot.luks", A::EncryptedSnapshotVolume),
             ("cow.luks", A::EncryptedRootfsCow),
@@ -1021,9 +1027,8 @@ fn has_verified_remote_retry_provenance(
         [("vmstate", A::VmState), ("memory", A::Memory)]
     };
     sibs.into_iter().all(|(n, a)| {
-        regular_file_len_at(dir_fd, n).is_some_and(|len| {
-            verified_replica_source_at(dir_fd, n, a, sid, Some(len))
-                .is_some_and(|(src, _)| src == base_src)
+        regular_file_len_at(fd, n).is_some_and(|l| {
+            verified_replica_source_at(fd, n, a, sid, Some(l)).is_some_and(|(s, _)| s == base)
         })
     })
 }
@@ -1053,9 +1058,11 @@ fn read_checkpoint_execution_and_memory_with_options(
     };
     let snap = read_snapshot_json_at(&dir_fd)?;
     let remote = opts.remote_staged
-        || snap.as_ref().is_some_and(|(m, len, _)| {
-            has_verified_remote_retry_provenance(&dir_fd, opts, m, *len)
-        });
+        || matches!(
+            &snap,
+            SnapshotJson::Memory(b)
+                if has_verified_remote_retry_provenance(&dir_fd, opts, &b.0, b.1)
+        );
     let rt = if remote {
         None
     } else {
@@ -1063,12 +1070,15 @@ fn read_checkpoint_execution_and_memory_with_options(
             .map(|b| serde_json::from_slice(&b).map_err(|e| format!("parse runtime.json: {e}")))
             .transpose()?
     };
-    let resolved = match (rt, snap.map(|(_, _, e)| e)) {
-        (Some(rt), Some(snap)) => reconcile_sidecar_pair(&label, rt, snap)?,
-        (Some(rt), None) => rt,
-        (None, Some(snap)) => snap,
-        (None, None) if remote => return Err("remote checkpoint missing snapshot.json".into()),
-        (None, None) => initial_fc_snapshot()?,
+    let resolved = match (rt, snap) {
+        (Some(rt), SnapshotJson::Memory(b)) => reconcile_sidecar_pair(&label, rt, b.2)?,
+        (Some(rt), SnapshotJson::Absent | SnapshotJson::DiskOnly) => rt,
+        (None, SnapshotJson::Memory(b)) => b.2,
+        (None, SnapshotJson::DiskOnly) => return Err("disk snapshot is not a checkpoint".into()),
+        (None, SnapshotJson::Absent) if remote => {
+            return Err("remote checkpoint missing snapshot.json".into());
+        }
+        (None, SnapshotJson::Absent) => initial_fc_snapshot()?,
     };
     if verify_memory {
         let file_mib = match open_regular_file_at(&dir_fd, "memory")? {
@@ -1084,23 +1094,12 @@ fn read_checkpoint_execution_and_memory_with_options(
 }
 
 fn is_scheduled_snapshot_sidecar(value: &serde_json::Value) -> bool {
+    const KEYS: &str = "name type timestamp sandbox_id retention_tier label";
     value.as_object().is_some_and(|o| {
         (o.len() == 1 && o.get("label").is_some_and(serde_json::Value::is_string))
-            || (["name", "type", "timestamp"]
-                .iter()
-                .all(|k| o.contains_key(*k))
-                && o.iter().all(|(k, v)| {
-                    v.is_string()
-                        && matches!(
-                            k.as_str(),
-                            "name"
-                                | "type"
-                                | "timestamp"
-                                | "sandbox_id"
-                                | "retention_tier"
-                                | "label"
-                        )
-                }))
+            || (KEYS.split(' ').take(3).all(|k| o.contains_key(k))
+                && o.iter()
+                    .all(|(k, v)| v.is_string() && KEYS.split(' ').any(|x| x == k)))
     })
 }
 
@@ -1143,6 +1142,12 @@ async fn timeout_supersession<T>(
 }
 
 fn check_local_supersession(sbx: &SandboxRow, prod: &ExecutionMetadata) -> Result<bool, Status> {
+    if sbx.execution_metadata_undecodable {
+        return Err(Status::failed_precondition(format!(
+            "sandbox {} execution metadata is undecodable",
+            sbx.id
+        )));
+    }
     let Some(saved) = sbx.execution_metadata.as_ref() else {
         return Ok(true);
     };
@@ -1193,10 +1198,11 @@ pub(in crate::service) async fn refuse_superseded_execution_with_client(
     prior_selection: PriorRestoreSelection<'_>,
 ) -> Result<(), Status> {
     use tonic::Code as C;
+    let locally_ok = check_local_supersession(sandbox, producer)?;
     let Some(saved) = sandbox.execution_metadata.as_ref() else {
         return Ok(());
     };
-    if check_local_supersession(sandbox, producer)? {
+    if locally_ok {
         if let PriorRestoreSelection::Selected(sel) = prior_selection
             && !selected_consumer_matches_saved(&sel.execution, saved)
             && local_restore_compatibility(&sel.execution, saved) == Some(false)
@@ -1247,60 +1253,53 @@ pub(in crate::service) async fn refuse_superseded_execution_with_client(
         }
         _ => return fail(),
     };
-    let prod_exec = prod_selected.map_or(producer, |s| &s.execution);
-    if sel_matches(&saved_sel, prod_exec) {
+    let pe = prod_selected.map_or(producer, |s| &s.execution);
+    if sel_matches(&saved_sel, pe) {
         return Ok(());
     }
-    let prod_def = prod_selected.map(|s| s.definition.clone()).or_else(|| {
-        let c =
-            CompiledEnvironment::cached_for_architecture(prod_exec.guest().architecture).ok()?;
-        let e = CompiledEnvironment::of_execution(c, prod_exec)?;
-        compiled_entry_accepts_restore(e, prod_exec).then(|| e.definition().clone())
+    let pdef = prod_selected.map(|s| s.definition.clone()).or_else(|| {
+        let c = CompiledEnvironment::cached_for_architecture(pe.guest().architecture).ok()?;
+        let e = CompiledEnvironment::of_execution(c, pe)?;
+        compiled_entry_accepts_restore(e, pe).then(|| e.definition().clone())
     });
-    let compat = prod_def.is_some_and(|d| {
-        definitions_restore_compatible(&d, prod_exec, &saved_sel.definition, &saved_sel.execution)
-    });
-    compat
-        .then_some(())
-        .ok_or_else(|| superseded_error(sandbox, producer, saved))
+    pdef.is_some_and(|d| {
+        definitions_restore_compatible(&d, pe, &saved_sel.definition, &saved_sel.execution)
+    })
+    .then_some(())
+    .ok_or_else(|| superseded_error(sandbox, producer, saved))
 }
 
 pub(in crate::service) async fn refuse_superseded_execution_with_node(
-    node_manager: &NodeManagerConnector,
-    sandbox: &SandboxRow,
-    producer: &ExecutionMetadata,
+    nm: &NodeManagerConnector,
+    sbx: &SandboxRow,
+    prod: &ExecutionMetadata,
 ) -> Result<(), Status> {
-    if check_local_supersession(sandbox, producer)? {
+    if check_local_supersession(sbx, prod)? {
         return Ok(());
     }
-    timeout_supersession(&sandbox.id, async {
-        let mut client = connect_node(node_manager).await.map_err(|e| {
-            Status::unavailable(format!("verify checkpoint for {}: {e}", sandbox.id))
-        })?;
-        refuse_superseded_execution_with_client(
-            &mut client,
-            sandbox,
-            producer,
-            PriorRestoreSelection::Unchecked,
-        )
-        .await
+    timeout_supersession(&sbx.id, async {
+        let mut c = connect_node(nm)
+            .await
+            .map_err(|e| Status::unavailable(format!("verify checkpoint for {}: {e}", sbx.id)))?;
+        refuse_superseded_execution_with_client(&mut c, sbx, prod, PriorRestoreSelection::Unchecked)
+            .await
     })
     .await
 }
 
 pub(in crate::service) fn check_sandbox_runtime_and_guest(
-    sandbox: &SandboxRow,
+    sbx: &SandboxRow,
     prod: &ExecutionMetadata,
 ) -> Result<(), Status> {
-    let row_rt: RuntimeKind = sandbox
+    let rt: RuntimeKind = sbx
         .runtime
         .parse()
         .map_err(|e| Status::failed_precondition(format!("invalid runtime: {e}")))?;
-    let clash = sandbox
+    let clash = sbx
         .execution_metadata
         .as_ref()
         .is_some_and(|s| s.runtime().kind != prod.runtime().kind || s.guest() != prod.guest());
-    if row_rt != prod.runtime().kind || clash {
+    if rt != prod.runtime().kind || clash {
         return Err(Status::failed_precondition(
             "checkpoint runtime or guest differs from sandbox binding",
         ));
@@ -1325,8 +1324,8 @@ pub(in crate::service) async fn read_checkpoint_snapshot_execution(
     opts: CheckpointSidecarOptions,
     verify_memory: bool,
 ) -> Result<SnapshotExecutionMetadata, Status> {
-    let root = root.to_path_buf();
-    let segs: Vec<String> = segs.iter().map(|s| (*s).to_owned()).collect();
+    let (root, segs): (_, Vec<String>) =
+        (root.to_path_buf(), segs.iter().map(|&s| s.into()).collect());
     read_sidecar_async(id, move || {
         let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
         read_checkpoint_execution_and_memory_with_options(&root, &refs, &opts, verify_memory)
@@ -1344,23 +1343,19 @@ async fn read_checked_checkpoint_under(
         .await?
         .into_execution();
     check_sandbox_runtime_and_guest(sbx, &prod)?;
-    Ok((enforce && sbx.execution_metadata.is_some()).then_some(prod))
+    Ok(enforce.then_some(prod))
 }
 
 pub(in crate::service) async fn refuse_superseded_checkpoint_with_client(
-    client: &mut NodeManagerGrpcClient,
+    c: &mut NodeManagerGrpcClient,
     sbx: &SandboxRow,
     dir: (&Path, &[&str]),
     opts: CheckpointSidecarOptions,
     enforce: bool,
 ) -> Result<(), Status> {
-    if let Some(prod) = read_checked_checkpoint_under(sbx, dir, opts, enforce).await? {
-        let f = refuse_superseded_execution_with_client(
-            client,
-            sbx,
-            &prod,
-            PriorRestoreSelection::Unchecked,
-        );
+    if let Some(p) = read_checked_checkpoint_under(sbx, dir, opts, enforce).await? {
+        let f =
+            refuse_superseded_execution_with_client(c, sbx, &p, PriorRestoreSelection::Unchecked);
         timeout_supersession(&sbx.id, f).await?;
     }
     Ok(())
@@ -1373,8 +1368,8 @@ pub(in crate::service) async fn refuse_superseded_checkpoint_with_node(
     opts: CheckpointSidecarOptions,
     enforce: bool,
 ) -> Result<(), Status> {
-    if let Some(prod) = read_checked_checkpoint_under(sbx, dir, opts, enforce).await? {
-        refuse_superseded_execution_with_node(nm, sbx, &prod).await?;
+    if let Some(p) = read_checked_checkpoint_under(sbx, dir, opts, enforce).await? {
+        refuse_superseded_execution_with_node(nm, sbx, &p).await?;
     }
     Ok(())
 }
@@ -1387,14 +1382,14 @@ pub(in crate::service) async fn refuse_superseded_prospective_checkpoint_with_no
     mem_path: &Path,
 ) -> Result<(), Status> {
     let (root, mem) = (root.to_path_buf(), mem_path.to_path_buf());
-    let segs: Vec<String> = segs.iter().map(|s| (*s).to_owned()).collect();
+    let segs: Vec<String> = segs.iter().map(|&s| s.into()).collect();
     let prod = read_sidecar_async(&sbx.id, move || {
         let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
         let label = refs.iter().fold(root.clone(), |a, s| a.join(s));
         let merged = match open_pinned_sidecar_dir(&root, &refs, Some(true))? {
             Some(fd) => match read_snapshot_json_at(&fd)? {
-                Some((_, _, s)) => reconcile_sidecar_pair(&label, prosp_rt, s)?,
-                None => prosp_rt,
+                SnapshotJson::Memory(b) => reconcile_sidecar_pair(&label, prosp_rt, b.2)?,
+                SnapshotJson::Absent | SnapshotJson::DiskOnly => prosp_rt,
             },
             None => prosp_rt,
         };
@@ -1406,10 +1401,7 @@ pub(in crate::service) async fn refuse_superseded_prospective_checkpoint_with_no
     })
     .await?;
     check_sandbox_runtime_and_guest(sbx, &prod)?;
-    if sbx.execution_metadata.is_some() {
-        refuse_superseded_execution_with_node(nm, sbx, &prod).await?;
-    }
-    Ok(())
+    refuse_superseded_execution_with_node(nm, sbx, &prod).await
 }
 
 #[cfg(test)]

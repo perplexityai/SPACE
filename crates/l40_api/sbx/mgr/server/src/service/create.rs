@@ -829,7 +829,7 @@ impl SandboxManagerService {
         let requested_execution = restore_selection
             .as_ref()
             .map_or_else(|| producer_execution.clone(), |s| s.execution.clone());
-        if sandbox.execution_metadata.is_some()
+        if (sandbox.execution_metadata.is_some() || sandbox.execution_metadata_undecodable)
             && !restored_snapshot.remote_replaces_residual_binding
         {
             let prior = match restore_selection.as_ref() {
