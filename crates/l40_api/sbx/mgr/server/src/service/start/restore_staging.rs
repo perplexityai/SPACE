@@ -45,7 +45,7 @@ pub(in crate::service) fn local_suspend_snapshot_materialized(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn prepare_suspend_restore_dir(
+pub(in crate::service) async fn prepare_suspend_restore_dir(
     service: &SandboxManagerService,
     sandbox: &crate::db::SandboxRow,
     sandbox_id: String,
@@ -85,18 +85,6 @@ pub(super) async fn prepare_suspend_restore_dir(
             })?;
     }
 
-    let transfer_scope_id = pplx_space_snapshot_model::TransferScopeId::new();
-    let scope = crate::db::RestoreTransferScopeRow {
-        transfer_scope_id,
-        execution_generation,
-        activation_attempt_id,
-        staging_dir: crate::snapshot_restore::remote_restore_metadata_staging_dir(
-            &sandbox_id,
-            transfer_scope_id,
-        )
-        .to_string_lossy()
-        .into_owned(),
-    };
     // Capture authority before downloads, never refresh it when a stale request retries.
     let execution_fence = read_node_execution_fence(&service.db, &sandbox_id)
         .map_err(|error| crate::snapshot_restore::RestoreError::Other(error.to_string()))?
@@ -105,51 +93,59 @@ pub(super) async fn prepare_suspend_restore_dir(
                 "restore execution identity is missing".into(),
             )
         })?;
-    if sandbox.node_execution_id != Some(execution_fence.current())
-        || !crate::db::begin_in_place_restore(
-            &*service.db_conn().map_err(RestoreError::AdmissionRejected)?,
-            sandbox,
-            existing_scope.as_ref(),
-            &scope,
-        )
-        .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
-    {
+    if sandbox.node_execution_id != Some(execution_fence.current()) {
         return Err(RestoreError::AdmissionRejected(Status::aborted(
             "restore execution changed before staging",
         )));
     }
     let mut effective_storage_uri = storage_uri;
     if enforce_supersession {
-        // Pull only metadata into the hidden transfer-scoped staging directory
-        // and verify supersession before touching `instance/` or repinning the
-        // sandbox row, so a refusal preserves the retained disk and pin.
+        // Pull only metadata into a disposable transfer-scoped staging directory
+        // and verify supersession *before* persisting an in-place restore scope,
+        // touching `instance/`, or repinning the sandbox row. A refusal leaves
+        // any retained disk, pin, and prior replacement fence untouched.
+        let preflight_scope_id = pplx_space_snapshot_model::TransferScopeId::new();
+        let preflight_scope = crate::db::RestoreTransferScopeRow {
+            transfer_scope_id: preflight_scope_id,
+            execution_generation,
+            activation_attempt_id,
+            staging_dir: crate::snapshot_restore::remote_restore_metadata_staging_dir(
+                &sandbox_id,
+                preflight_scope_id,
+            )
+            .to_string_lossy()
+            .into_owned(),
+        };
         let staged_meta = match effective_storage_uri.as_deref() {
             Some(uri) => {
                 crate::snapshot_restore::restore_pull_metadata_from_uri_scoped(
                     &sandbox_id,
                     uri,
-                    transfer_scope_id,
+                    preflight_scope_id,
                 )
                 .await
             }
             None => {
                 crate::snapshot_restore::restore_pull_metadata_scoped(
                     &sandbox_id,
-                    transfer_scope_id,
+                    preflight_scope_id,
                 )
                 .await
             }
         };
         let staged_meta = match staged_meta {
-            Ok(staged) => staged,
+            Ok(staged) => {
+                let _ = std::fs::remove_dir_all(&preflight_scope.staging_dir);
+                staged
+            }
             Err(stage_error) => {
                 service
-                    .cancel_restore_transfer_scope_and_remove_staging(&sandbox_id, &scope)
+                    .cancel_restore_transfer_scope_and_remove_staging(&sandbox_id, &preflight_scope)
                     .await
                     .map_err(|cleanup_error| {
                         RestoreError::Other(format!(
-                            "{stage_error}; cancel failed in-place restore transfer scope \
-                             {transfer_scope_id}: {cleanup_error}"
+                            "{stage_error}; cancel failed metadata preflight transfer scope \
+                             {preflight_scope_id}: {cleanup_error}"
                         ))
                     })?;
                 return Err(stage_error);
@@ -163,19 +159,34 @@ pub(super) async fn prepare_suspend_restore_dir(
             )
             .await
         {
-            service
-                .cancel_restore_transfer_scope_and_remove_staging(&sandbox_id, &scope)
-                .await
-                .map_err(|cleanup_error| {
-                    RestoreError::Other(format!(
-                        "{status}; cancel failed in-place restore transfer scope \
-                         {transfer_scope_id}: {cleanup_error}"
-                    ))
-                })?;
             return Err(RestoreError::AdmissionRejected(status));
         }
         effective_storage_uri = Some(staged_meta.storage_uri);
-        let _ = std::fs::remove_dir_all(&scope.staging_dir);
+    }
+
+    let transfer_scope_id = pplx_space_snapshot_model::TransferScopeId::new();
+    let scope = crate::db::RestoreTransferScopeRow {
+        transfer_scope_id,
+        execution_generation,
+        activation_attempt_id,
+        staging_dir: crate::snapshot_restore::remote_restore_metadata_staging_dir(
+            &sandbox_id,
+            transfer_scope_id,
+        )
+        .to_string_lossy()
+        .into_owned(),
+    };
+    if !crate::db::begin_in_place_restore(
+        &*service.db_conn().map_err(RestoreError::AdmissionRejected)?,
+        sandbox,
+        existing_scope.as_ref(),
+        &scope,
+    )
+    .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
+    {
+        return Err(RestoreError::AdmissionRejected(Status::aborted(
+            "restore execution changed before staging",
+        )));
     }
     let owner = &sandbox.user;
     let prepared = match effective_storage_uri.as_deref() {

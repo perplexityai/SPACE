@@ -1855,6 +1855,19 @@ impl SandboxManagerService {
             std::fs::create_dir_all(&snapshot_dir)
                 .map_err(|e| Status::internal(format!("create snapshot dir: {e}")))?;
 
+            // A template base snapshot has no per-sandbox `snapshot.json`; remove
+            // any stale manifest left by a prior suspend so the sidecar reader
+            // cannot see conflicting producer metadata when staging the base.
+            match std::fs::remove_file(snapshot_dir.join("snapshot.json")) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(Status::internal(format!(
+                        "remove stale snapshot.json before base snapshot staging: {error}"
+                    )));
+                }
+            }
+
             // Publish metadata before vmstate: an interrupted copy must not make
             // a retry observe a checkpoint without its allocation evidence.
             stage_base_snapshot_runtime_metadata(
@@ -1875,11 +1888,11 @@ impl SandboxManagerService {
                 &memory_path,
             )
             .map_err(|e| Status::internal(format!("reflink snapshot.base: {e}")))?;
-        } else if !sandbox.volume_encryption {
-            // A stopped sandbox can still retain a local checkpoint from before
-            // a runtime change. Fence it under the artifact lock before
-            // `write_warm_start_restaged` mutates the row to `Suspended` and
-            // clears its disk pin.
+        }
+        if !sandbox.volume_encryption {
+            // Fence both retained and freshly staged warm checkpoints under the
+            // artifact lock before `write_warm_start_restaged` mutates the row
+            // to `Suspended` and clears its disk pin.
             use super::runtime_upgrade::node_effects as ne;
             let opts = ne::CheckpointSidecarOptions::for_suspend_sandbox(sandbox, false);
             let p = (self.cache_root(), &[sandbox.id.as_str(), "snapshot"][..]);

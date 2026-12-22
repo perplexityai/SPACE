@@ -757,6 +757,10 @@ async fn hardened_local_codec_ignores_fifo_and_warm_start_fences_before_restage(
 
 #[tokio::test]
 async fn rollback_destination_symlink_rejected_pre_stop_and_remote_meta_fenced() {
+    use crate::snapshot_restore::{
+        RestoreError,
+        tests::{SCOPED_RECEIVE, ScopedReceive},
+    };
     let (e0, e1) = environments();
     let cleanups = Arc::new(AtomicUsize::new(0));
     let cc = Arc::clone(&cleanups);
@@ -767,53 +771,174 @@ async fn rollback_destination_symlink_rejected_pre_stop_and_remote_meta_fenced()
         })
         .serve();
 
-    let (_t, svc, id) = mk_svc(SandboxState::Started, Some(&e1), Some(node.connector()));
-    db::update_user(
-        &svc.db.lock().unwrap(),
-        &id,
-        &pplx_space_accounts::ROOT_SANDBOX_OWNER,
-    )
-    .unwrap();
+    // Verify both plaintext and volume-encrypted full rollbacks reject a
+    // symlinked destination `<id>/snapshot` pre-stop, after source rootfs
+    // validation has already passed.
+    for encrypted in [false, true] {
+        let (_t, svc, id) = mk_svc(SandboxState::Started, Some(&e1), Some(node.connector()));
+        db::update_user(
+            &svc.db.lock().unwrap(),
+            &id,
+            &pplx_space_accounts::ROOT_SANDBOX_OWNER,
+        )
+        .unwrap();
+        if encrypted {
+            svc.db
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE sandboxes SET volume_encryption = 1 WHERE id = ?1",
+                    [&id],
+                )
+                .unwrap();
+        }
+        let root = svc.cache_root().join(&id);
+        let src_snap = root.join("snapshots").join("f-e1-snap");
+        fs::create_dir_all(&src_snap).unwrap();
+        w(&src_snap, "rootfs.ext4", &[0u8; 64]);
+        w(&src_snap, "vmstate", b"vm");
+        w(&src_snap, "memory", &[0u8; 64]);
+        wj(&src_snap, "runtime.json", &sem(&e1));
+
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("snapshot")).unwrap();
+        let err = svc
+            .rollback(crate::service::activation_support::internal_request(
+                crate::proto::RollbackRequest {
+                    sandbox_id: id.clone(),
+                    snapshot_name: "f-e1-snap".into(),
+                    auto_restart: true,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect_err("symlinked destination snapshot dir must fail pre-stop");
+        assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
+        assert!(
+            err.message().contains("rollback destination"),
+            "expected rollback destination diagnostic, got: {err}"
+        );
+        assert_eq!(cleanups.load(Ordering::SeqCst), 0);
+    }
+
+    // End-to-end pre-stage remote metadata fence: refusing a superseded E0
+    // remote checkpoint in `prepare_suspend_restore_dir` must NOT persist an
+    // `in_place_restore` SQLite scope and must preserve retained rootfs & pin.
+    let (_t, svc, id) = mk_svc(SandboxState::Suspended, Some(&e1), None);
+    let pin = pplx_space_snapshot_model::LocalArtifactId::new();
     let root = svc.cache_root().join(&id);
-    let src_snap = root.join("snapshots").join("f-e1-snap");
-    fs::create_dir_all(&src_snap).unwrap();
-    w(&src_snap, "vmstate", b"vm");
-    w(&src_snap, "memory", &[0u8; 64]);
-    wj(&src_snap, "runtime.json", &sem(&e1));
-
-    // Symlinked `<id>/snapshot` destination must be refused pre-stop so the VM
-    // is never stopped or stranded.
-    let outside = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(outside.path(), root.join("snapshot")).unwrap();
-    let err = svc
-        .rollback(crate::service::activation_support::internal_request(
-            crate::proto::RollbackRequest {
-                sandbox_id: id.clone(),
-                snapshot_name: "f-e1-snap".into(),
-                auto_restart: true,
-                ..Default::default()
-            },
-        ))
-        .await
-        .expect_err("symlinked destination snapshot dir must fail pre-stop");
-    assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
-    assert_eq!(cleanups.load(Ordering::SeqCst), 0);
-
-    // Pre-stage remote metadata fence rejects superseded `SnapshotMeta` and
-    // admits a matching one before any rootfs replacement or repin.
+    fs::create_dir_all(root.join("instance")).unwrap();
+    w(&root.join("instance"), "rootfs.ext4", b"retained-rootfs");
+    svc.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE sandboxes SET current_local_artifact_id = ?1, \
+             current_local_artifact_kind = 'full', current_local_artifact_origin = 'suspend' \
+             WHERE id = ?2",
+            [pin.to_string().as_str(), id.as_str()],
+        )
+        .unwrap();
     let row = svc.lookup_sandbox(&id).unwrap();
+    let download = tempfile::tempdir().unwrap();
+    fs::create_dir_all(download.path().join("snapshot")).unwrap();
     let mut meta_e0 = sm(V2, Some(sem(&e0)));
     meta_e0.sandbox_id = id.clone();
     meta_e0.artifact_kind = Some(ArtifactKind::Full);
-    let err = refuse_superseded_snapshot_meta_with_node(&svc.node_manager, &row, &meta_e0)
-        .await
-        .expect_err("superseded remote meta must be refused");
-    assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
+    wj(&download.path().join("snapshot"), "snapshot.json", &meta_e0);
 
+    let transfer = ScopedReceive {
+        canonical: root.clone(),
+        download: download.path().to_path_buf(),
+    };
+    let uri = "s3://snapshots/suspend/superseded?region=us-east-1".to_string();
+    let err = SCOPED_RECEIVE
+        .scope(
+            transfer,
+            crate::service::start::restore_staging::prepare_suspend_restore_dir(
+                &svc,
+                &row,
+                id.clone(),
+                Some(uri),
+                None,
+                None,
+                None,
+                true,
+            ),
+        )
+        .await
+        .expect_err("superseded remote checkpoint must be refused before staging");
+    match err {
+        RestoreError::AdmissionRejected(status) => {
+            assert_eq!(status.code(), Code::FailedPrecondition, "{status}");
+        }
+        other => panic!("expected AdmissionRejected, got {other:?}"),
+    }
+    assert!(
+        crate::db::restore_transfer_scope(&svc.db_conn().unwrap(), &id)
+            .unwrap()
+            .is_none(),
+        "remote preflight refusal must not leave a stale in_place_restore scope"
+    );
+    assert_eq!(
+        fs::read(root.join("instance/rootfs.ext4")).unwrap(),
+        b"retained-rootfs"
+    );
+    assert_eq!(
+        svc.lookup_sandbox(&id).unwrap().current_local_artifact_id,
+        Some(pin)
+    );
+
+    // Matching remote metadata is admitted by the remote fence helper.
     let mut meta_e1 = sm(V2, Some(sem(&e1)));
     meta_e1.sandbox_id = id.clone();
     meta_e1.artifact_kind = Some(ArtifactKind::Full);
     refuse_superseded_snapshot_meta_with_node(&svc.node_manager, &row, &meta_e1)
         .await
         .expect("matching remote meta must be admitted");
+}
+
+#[tokio::test]
+async fn pinned_upgrade_legacy_missing_artifact_id_is_retryable_and_encrypted_uses_runtime_json() {
+    let (e0, e1) = environments();
+    let root = tempfile::tempdir().unwrap();
+    let pin = pplx_space_snapshot_model::LocalArtifactId::new();
+
+    // Legacy `snapshot.json` missing `local_artifact_id` under a pinned upgrade
+    // must be classified as retryable `WrongPin`, never final `Invalid`, even
+    // when `runtime.json` disagrees.
+    let sid = SandboxId::new().to_string();
+    let snap = root.path().join(&sid).join("snapshot");
+    fs::create_dir_all(&snap).unwrap();
+    wj(&snap, "runtime.json", &sem(&e1));
+    let mut legacy_meta = sm(V2, Some(sem(&e0)));
+    legacy_meta.sandbox_id = sid.clone();
+    legacy_meta.local_artifact_id = None;
+    wj(&snap, "snapshot.json", &legacy_meta);
+    let mut row = row_of(Some(&e0));
+    row.id = sid.clone();
+    row.current_local_artifact_id = Some(pin);
+    match checkpoint_execution_metadata_for_sandbox(&row, root.path()).await {
+        Err(Refusal::Retry(status)) => assert_eq!(status.code(), Code::FailedPrecondition),
+        other => panic!("expected retryable WrongPin refusal, got {other:?}"),
+    }
+
+    // Volume-encrypted upgrade inspection reads `runtime.json` consistently
+    // with `start_from_checkpoint`, ignoring conflicting `snapshot.json`.
+    let esid = SandboxId::new().to_string();
+    let esnap = root.path().join(&esid).join("snapshot");
+    fs::create_dir_all(&esnap).unwrap();
+    wj(&esnap, "runtime.json", &sem(&e0));
+    let mut meta_e1 = sm(V2, Some(sem(&e1)));
+    meta_e1.sandbox_id = esid.clone();
+    meta_e1.local_artifact_id = Some(pin);
+    wj(&esnap, "snapshot.json", &meta_e1);
+    let mut erow = row_of(Some(&e0));
+    erow.id = esid.clone();
+    erow.volume_encryption = true;
+    erow.current_local_artifact_id = Some(pin);
+    let resolved = checkpoint_execution_metadata_for_sandbox(&erow, root.path())
+        .await
+        .expect("encrypted inspection must read runtime.json");
+    assert_eq!(resolved.execution(), &e0);
 }

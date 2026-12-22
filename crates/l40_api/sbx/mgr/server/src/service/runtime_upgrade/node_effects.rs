@@ -982,10 +982,11 @@ fn snapshot_json_wrong_pin_value(
     {
         return true;
     }
-    obj.get("local_artifact_id")
+    let parsed_pin = obj
+        .get("local_artifact_id")
         .and_then(serde_json::Value::as_str)
-        .and_then(|s| s.parse::<LocalArtifactId>().ok())
-        .is_some_and(|found| found != expected_pin)
+        .and_then(|s| s.parse::<LocalArtifactId>().ok());
+    parsed_pin != Some(expected_pin)
 }
 
 fn read_snapshot_json_at(
@@ -998,9 +999,7 @@ fn read_snapshot_json_at(
     match serde_json::from_slice::<SnapshotMeta>(&bytes) {
         Ok(m) => {
             if let Some((expected_sid, expected_pin)) = expected_pin
-                && (m.sandbox_id != expected_sid
-                    || m.local_artifact_id
-                        .is_some_and(|found| found != expected_pin))
+                && (m.sandbox_id != expected_sid || m.local_artifact_id != Some(expected_pin))
             {
                 return Err(SidecarErr::WrongPin(format!(
                     "checkpoint snapshot.json does not match the checkpoint it pins ({expected_pin})"
@@ -1149,6 +1148,16 @@ pub(super) async fn checkpoint_execution_metadata_for_sandbox(
     sbx: &SandboxRow,
     cache_root: &Path,
 ) -> Result<SnapshotExecutionMetadata, Refusal> {
+    if sbx.volume_encryption {
+        // Keep volume-encrypted upgrade inspection on the same runtime-first
+        // reader as `start_from_checkpoint` (`create.rs`) so both select the
+        // same producer for encrypted checkpoints.
+        let checkpoint = canonical_suspend_snapshot_dir(&cache_root.join(&sbx.id));
+        return crate::service::tail_support::checkpoint_execution_metadata(
+            &checkpoint.to_string_lossy(),
+        )
+        .map_err(artifact_read_refusal);
+    }
     let mut o = CheckpointSidecarOptions::for_suspend_sandbox(sbx, false);
     o.allow_absent_dir = true;
     let (root, sid) = (cache_root.to_path_buf(), sbx.id.clone());
@@ -1566,14 +1575,12 @@ fn check_rollback_destination_snapshot_dir(root: &Path, id: &str) -> Result<(), 
     Ok(())
 }
 
-pub(in crate::service) async fn check_rollback_full_snapshot_restore_with_client(
-    client: &mut NodeManagerGrpcClient,
-    sbx: &SandboxRow,
-    (root, segs): (&Path, &[&str]),
+pub(in crate::service) async fn check_rollback_destination_snapshot_dir_for_sandbox(
+    root: &Path,
+    sandbox_id: &str,
 ) -> Result<(), Status> {
-    use crate::service::start_support::{START_NODE_METADATA_TIMEOUT, start_stage_timeout};
     let dest_root = root.to_path_buf();
-    let dest_id = sbx.id.clone();
+    let dest_id = sandbox_id.to_owned();
     tokio::task::spawn_blocking(move || {
         check_rollback_destination_snapshot_dir(&dest_root, &dest_id)
     })
@@ -1581,13 +1588,21 @@ pub(in crate::service) async fn check_rollback_full_snapshot_restore_with_client
     .map_err(|e| Status::internal(format!("destination check task failed: {e}")))?
     .map_err(|e| match e {
         SidecarErr::Io(msg) => Status::unavailable(format!(
-            "unreadable rollback destination for {}: {msg}",
-            sbx.id
+            "unreadable rollback destination for {sandbox_id}: {msg}"
         )),
         SidecarErr::Invalid(msg) | SidecarErr::WrongPin(msg) => Status::failed_precondition(
-            format!("unreadable rollback destination for {}: {msg}", sbx.id),
+            format!("unreadable rollback destination for {sandbox_id}: {msg}"),
         ),
-    })?;
+    })
+}
+
+pub(in crate::service) async fn check_rollback_full_snapshot_restore_with_client(
+    client: &mut NodeManagerGrpcClient,
+    sbx: &SandboxRow,
+    (root, segs): (&Path, &[&str]),
+) -> Result<(), Status> {
+    use crate::service::start_support::{START_NODE_METADATA_TIMEOUT, start_stage_timeout};
+    check_rollback_destination_snapshot_dir_for_sandbox(root, &sbx.id).await?;
     let prod = read_checkpoint_snapshot_execution(
         &sbx.id,
         root,
