@@ -259,10 +259,11 @@ async fn template_notification_matches_inherited_sandboxes_of_both_authorities()
     assert_eq!(response.notified_gateways, 0);
 }
 
-/// A template notification whose reference doesn't match its policy, or
-/// doesn't parse, is refused and changes nothing: the cached default stays,
-/// so Template Manager keeps the notification and sends it again. One whose
-/// reference matches drops the cached default as before.
+/// A template notification only triggers: Sandbox Manager drops the cached
+/// default and queues the template's live inheriting gateways, which read the
+/// default again through a checked read. A reference that doesn't match the
+/// notified policy, or doesn't parse, is reported once that work is done, so
+/// Template Manager keeps the notification and sends it again.
 #[tokio::test]
 async fn a_template_notification_must_match_its_reference() {
     use crate::db::PolicyAuthority::Cluster;
@@ -274,12 +275,17 @@ async fn a_template_notification_must_match_its_reference() {
     };
     let service = crate::service::SandboxManagerService::for_test(crate::db::test_conn());
     let cached = EffectiveNetworkPolicy::new(NetworkPolicy::deny_all(), 1, Cluster, true);
-    let seeded = cached.clone();
-    service
-        .template_network_policies
-        .get_or_fetch_with("seed", move |_| async move { Ok(seeded) })
-        .await
-        .unwrap();
+    let seed = || {
+        let seeded = cached.clone();
+        let service = &service;
+        async move {
+            service
+                .template_network_policies
+                .get_or_fetch_with("seed", move |_| async move { Ok(seeded) })
+                .await
+                .unwrap();
+        }
+    };
     let notified = NetworkPolicy::allow_all();
     let reference = |policy: &NetworkPolicy| {
         EffectiveNetworkPolicyRef::cluster(
@@ -303,6 +309,7 @@ async fn a_template_notification_must_match_its_reference() {
         })
     };
 
+    seed().await;
     let error = service
         .template_network_policy_updated(notification(reference(&NetworkPolicy::deny_all())))
         .await
@@ -313,24 +320,26 @@ async fn a_template_notification_must_match_its_reference() {
         "{error}"
     );
     assert!(
-        service
+        !service
             .template_network_policies
             .still_holds("seed", &cached)
             .await
     );
 
+    seed().await;
     let error = service
         .template_network_policy_updated(notification("not-a-reference".into()))
         .await
         .expect_err("the reference doesn't parse");
     assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
     assert!(
-        service
+        !service
             .template_network_policies
             .still_holds("seed", &cached)
             .await
     );
 
+    seed().await;
     service
         .template_network_policy_updated(notification(reference(&notified)))
         .await
