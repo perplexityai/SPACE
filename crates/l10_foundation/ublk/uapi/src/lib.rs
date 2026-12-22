@@ -6,10 +6,14 @@
 //! names: its names, values, field order and field types. A constant is a
 //! `u32` when its value fits, a `u64` when it does not, and an `i32` when it
 //! is negative; that is also so for the feature flags, which the header
-//! writes as 64-bit values. Nothing here talks to the kernel: the crate
-//! holds declarations and one pure function.
+//! writes as 64-bit values; five constants do not follow the rule: the three
+//! bit masks are `u64`, as the header writes them with `1ULL`, because they
+//! are used on a 64-bit offset, and `UBLK_IO_RES_OK` and
+//! `UBLK_IO_RES_NEED_GET_DATA` are `i32`, so that the three result codes,
+//! which are compared with a signed result, have one type. Nothing here talks
+//! to the kernel: the crate holds declarations and one pure function.
 
-#![allow(non_camel_case_types)]
+#![allow(non_camel_case_types, reason = "the structs keep the C header's names")]
 
 // Control commands as plain opcodes, the older form.
 pub const UBLK_CMD_GET_QUEUE_AFFINITY: u32 = 0x01;
@@ -58,8 +62,8 @@ pub const UBLK_U_IO_REGISTER_IO_BUF: u32 = 0xc010_7523;
 pub const UBLK_U_IO_UNREGISTER_IO_BUF: u32 = 0xc010_7524;
 
 // Results the driver posts for an I/O command. ABORT is `-ENODEV`.
-pub const UBLK_IO_RES_OK: u32 = 0;
-pub const UBLK_IO_RES_NEED_GET_DATA: u32 = 1;
+pub const UBLK_IO_RES_OK: i32 = 0;
+pub const UBLK_IO_RES_NEED_GET_DATA: i32 = 1;
 pub const UBLK_IO_RES_ABORT: i32 = -19;
 
 // Offsets in the device's character file: where a queue's request
@@ -72,13 +76,13 @@ pub const UBLK_MAX_QUEUE_DEPTH: u32 = 4096;
 // inside the request buffer, a request tag and a queue id.
 pub const UBLK_IO_BUF_OFF: u32 = 0;
 pub const UBLK_IO_BUF_BITS: u32 = 25;
-pub const UBLK_IO_BUF_BITS_MASK: u32 = (1 << UBLK_IO_BUF_BITS) - 1;
+pub const UBLK_IO_BUF_BITS_MASK: u64 = (1 << UBLK_IO_BUF_BITS) - 1;
 pub const UBLK_TAG_OFF: u32 = UBLK_IO_BUF_BITS;
 pub const UBLK_TAG_BITS: u32 = 16;
-pub const UBLK_TAG_BITS_MASK: u32 = (1 << UBLK_TAG_BITS) - 1;
+pub const UBLK_TAG_BITS_MASK: u64 = (1 << UBLK_TAG_BITS) - 1;
 pub const UBLK_QID_OFF: u32 = UBLK_TAG_OFF + UBLK_TAG_BITS;
 pub const UBLK_QID_BITS: u32 = 12;
-pub const UBLK_QID_BITS_MASK: u32 = (1 << UBLK_QID_BITS) - 1;
+pub const UBLK_QID_BITS_MASK: u64 = (1 << UBLK_QID_BITS) - 1;
 pub const UBLK_MAX_NR_QUEUES: u32 = 1 << UBLK_QID_BITS;
 pub const UBLKSRV_IO_BUF_TOTAL_BITS: u32 = UBLK_QID_OFF + UBLK_QID_BITS;
 pub const UBLKSRV_IO_BUF_TOTAL_SIZE: u64 = 1 << UBLKSRV_IO_BUF_TOTAL_BITS;

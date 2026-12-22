@@ -61,21 +61,21 @@ constants! {
     UBLK_U_IO_NEED_GET_DATA: u32,
     UBLK_U_IO_REGISTER_IO_BUF: u32,
     UBLK_U_IO_UNREGISTER_IO_BUF: u32,
-    UBLK_IO_RES_OK: u32,
-    UBLK_IO_RES_NEED_GET_DATA: u32,
+    UBLK_IO_RES_OK: i32,
+    UBLK_IO_RES_NEED_GET_DATA: i32,
     UBLK_IO_RES_ABORT: i32,
     UBLKSRV_CMD_BUF_OFFSET: u32,
     UBLKSRV_IO_BUF_OFFSET: u32,
     UBLK_MAX_QUEUE_DEPTH: u32,
     UBLK_IO_BUF_OFF: u32,
     UBLK_IO_BUF_BITS: u32,
-    UBLK_IO_BUF_BITS_MASK: u32,
+    UBLK_IO_BUF_BITS_MASK: u64,
     UBLK_TAG_OFF: u32,
     UBLK_TAG_BITS: u32,
-    UBLK_TAG_BITS_MASK: u32,
+    UBLK_TAG_BITS_MASK: u64,
     UBLK_QID_OFF: u32,
     UBLK_QID_BITS: u32,
-    UBLK_QID_BITS_MASK: u32,
+    UBLK_QID_BITS_MASK: u64,
     UBLK_MAX_NR_QUEUES: u32,
     UBLKSRV_IO_BUF_TOTAL_BITS: u32,
     UBLKSRV_IO_BUF_TOTAL_SIZE: u64,
@@ -359,4 +359,19 @@ fn source_shape() {
     for word in ["union", "unsafe", "extern"] {
         assert!(!code.iter().any(|l| l.contains(word)), "code has `{word}`");
     }
+}
+
+/// Does not build if a mask is too narrow for its place in the 64-bit offset.
+#[test]
+fn masks_at_their_offsets_fill_the_data_offset() {
+    let buf = UBLK_IO_BUF_BITS_MASK << UBLK_IO_BUF_OFF;
+    let tag = UBLK_TAG_BITS_MASK << UBLK_TAG_OFF;
+    let qid = UBLK_QID_BITS_MASK << UBLK_QID_OFF;
+    assert_eq!(buf | tag | qid, UBLKSRV_IO_BUF_TOTAL_SIZE - 1);
+}
+
+#[test]
+fn result_codes_compare_with_a_signed_value() {
+    let codes = [UBLK_IO_RES_OK, UBLK_IO_RES_NEED_GET_DATA, UBLK_IO_RES_ABORT];
+    assert_eq!(codes.map(|code| code == -19_i32), [false, false, true]);
 }
