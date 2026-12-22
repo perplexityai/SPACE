@@ -634,6 +634,7 @@ impl SandboxManagerService {
                 }
 
                 Ok(Response::new(AdoptPoolSandboxResponse {
+                    accepted_policy_ref: String::new(),
                     sandbox_id: id.clone(),
                     route_identity: space_api_route_identity_to_wire(
                         &adopted.space_api_route_identity,

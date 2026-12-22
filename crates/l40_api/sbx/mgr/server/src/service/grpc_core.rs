@@ -168,6 +168,7 @@ pub(super) fn pool_adoption_request(
     content_hash: Option<String>,
 ) -> AdoptPoolSandboxRequest {
     AdoptPoolSandboxRequest {
+        expected_policy_sha256: String::new(),
         template,
         owner,
         env: req.env.clone(),
