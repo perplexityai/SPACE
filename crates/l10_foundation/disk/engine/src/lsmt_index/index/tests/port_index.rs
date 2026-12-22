@@ -158,8 +158,7 @@ fn read_only_index_new_accepts_the_lists_the_indexes_give() {
 /// offset, so the tests put the mapping in with the private `insert_checked`.
 const NEAR_MAX: u64 = u64::MAX - 3;
 
-/// An empty index returns before it reads `query.end()`, which here is past
-/// `u64::MAX`.
+/// An empty index returns 0 for a query that ends past `u64::MAX`.
 #[test]
 fn read_only_lookup_of_an_empty_index_returns_first() {
     let idx = ReadOnlyIndex::new(Vec::new()).unwrap();
@@ -248,6 +247,176 @@ fn zeroed_mapping_that_reaches_the_marker_is_normalized_or_refused() {
     };
     assert_eq!(MutableIndex::new().insert(zero), Err(refused));
 }
+
+/// Not in the ported source: `ReadOnlyIndex::new` refuses a data mapping (not zeroed)
+/// whose physical offset is the marker itself, at any length and at any place in the
+/// list: it would be data without backing. The zeroed twin is an unbacked zero, and
+/// `new` takes it.
+#[test]
+fn read_only_index_new_refuses_a_data_mapping_at_the_marker() {
+    const M: u64 = NO_PHYSICAL_OFFSET;
+    for length in [12288, 1, 0] {
+        let data = SegmentMapping::new(0, length, M, false, 0);
+        let refused = IndexError::PhysicalRangePastMarker { moffset: M, length };
+        assert_eq!(ReadOnlyIndex::new(vec![data]).unwrap_err(), refused);
+        let after_a_good_one = vec![sm(0, 4, 100), SegmentMapping::new(4, length, M, false, 0)];
+        assert_eq!(ReadOnlyIndex::new(after_a_good_one).unwrap_err(), refused);
+    }
+    let zero = SegmentMapping::new(0, 12288, M, true, 0);
+    assert_eq!(ReadOnlyIndex::new(vec![zero]).unwrap().mappings(), [zero]);
+}
+
+/// Not in the ported source: `MutableIndex::insert` refuses the same data mapping,
+/// into an empty index and into one that holds a mapping, and leaves the index as
+/// it was. It takes the zeroed twin.
+#[test]
+fn mutable_insert_refuses_a_data_mapping_at_the_marker() {
+    const M: u64 = NO_PHYSICAL_OFFSET;
+    for length in [12288, 1, 0] {
+        let data = SegmentMapping::new(0, length, M, false, 0);
+        let refused = IndexError::PhysicalRangePastMarker { moffset: M, length };
+        let mut rw = MutableIndex::new();
+        assert_eq!(rw.insert(data), Err(refused));
+        assert!(rw.is_empty());
+        rw.insert(sm(0, 4, 100)).unwrap();
+        let before = rw.dump();
+        assert_eq!(rw.insert(data), Err(refused));
+        assert_eq!(rw.dump(), before);
+        assert_eq!(before, [sm(0, 4, 100)]);
+    }
+    let zero = SegmentMapping::new(0, 12288, M, true, 0);
+    let mut rw = MutableIndex::new();
+    rw.insert(zero).unwrap();
+    assert_eq!(rw.dump(), [zero]);
+}
+
+/// The bound from both sides, in both indexes: a mapping whose end is exactly
+/// `u64::MAX` is taken, and the mapping one sector further is refused.
+#[test]
+fn an_end_of_exactly_u64_max_is_taken_and_one_past_it_is_refused() {
+    let at = sm(u64::MAX - 1, 1, 0);
+    let past = sm(u64::MAX, 1, 0);
+    assert_eq!(ReadOnlyIndex::new(vec![at]).unwrap().mappings(), [at]);
+    assert_eq!(ReadOnlyIndex::new(vec![past]).unwrap_err(), bad(0));
+    let mut idx = MutableIndex::new();
+    idx.insert(at).unwrap();
+    assert_eq!(idx.insert(past), Err(bad(0)));
+    assert_eq!(idx.dump(), [at]);
+}
+
+/// Not in the ported source: `insert` refuses a mapping that ends past `u64::MAX`
+/// and leaves the index as it was, so its list stays one that `ReadOnlyIndex::new`
+/// takes. A mapping that ends at `u64::MAX` is taken and cuts the one under it.
+#[test]
+fn mutable_insert_refuses_an_end_past_u64_max_and_keeps_the_index() {
+    let mut idx = MutableIndex::new();
+    idx.insert(sm(u64::MAX - 4, 4, 0)).unwrap();
+    let before = idx.dump();
+    for (length, zeroed) in [(2, false), (2, true), (u32::MAX, false)] {
+        let past = SegmentMapping::new(u64::MAX - 1, length, 0, zeroed, 0);
+        assert_eq!(idx.insert(past), Err(bad(0)));
+        assert_eq!(idx.dump(), before);
+    }
+    assert_eq!(before, [sm(u64::MAX - 4, 4, 0)]);
+    ReadOnlyIndex::new(idx.dump()).unwrap();
+
+    idx.insert(sm(u64::MAX - 2, 2, 100)).unwrap();
+    let cut = [sm(u64::MAX - 4, 2, 0), sm(u64::MAX - 2, 2, 100)];
+    assert_eq!(idx.dump(), cut);
+    ReadOnlyIndex::new(idx.dump()).unwrap();
+    // A mapping of length 0 is dropped as before, wherever it starts.
+    idx.insert(sm(u64::MAX, 0, 0)).unwrap();
+    assert_eq!(idx.dump(), cut);
+}
+
+/// Not in the ported source: `insert` refuses what `MutableIndex::insert` now
+/// refuses too, and keeps its upper index as it was.
+#[test]
+fn combo_insert_refuses_an_end_past_u64_max_and_a_data_mapping_at_the_marker() {
+    let mut ci = ComboIndex::new(upper_of(&[(0, 0)]), None, 0);
+    assert_eq!(ci.insert(sm(u64::MAX - 1, 2, 0)), Err(bad(0)));
+    let refused = IndexError::PhysicalRangePastMarker {
+        moffset: NO_PHYSICAL_OFFSET,
+        length: 2,
+    };
+    assert_eq!(ci.insert(sm(8, 2, NO_PHYSICAL_OFFSET)), Err(refused));
+    assert_eq!(ci.upper.dump(), [sm(0, 8, 0)]);
+}
+
+/// The queries that end past `u64::MAX`, or at it, and the part of the mapping
+/// `sm(u64::MAX - 2, 2, 4)` (the sectors `u64::MAX - 2` and `u64::MAX - 1`) each must
+/// return. No mapping holds the sector `u64::MAX`, so a query that starts there finds
+/// nothing.
+fn queries_at_the_top() -> Vec<(Segment, Vec<SegmentMapping>)> {
+    let whole = sm(u64::MAX - 2, 2, 4);
+    let last = sm(u64::MAX - 1, 1, 5);
+    vec![
+        (Segment::new(u64::MAX - 1, 2), vec![last]),
+        (Segment::new(u64::MAX - 1, u32::MAX), vec![last]),
+        (Segment::new(u64::MAX - 2, 3), vec![whole]),
+        (Segment::new(u64::MAX - 5, 100), vec![whole]),
+        (Segment::new(u64::MAX, 1), vec![]),
+        (Segment::new(u64::MAX, u32::MAX), vec![]),
+        // Ends at `u64::MAX`: no overflow, the same answer as before.
+        (Segment::new(u64::MAX - 1, 1), vec![last]),
+        (Segment::new(u64::MAX - 2, 2), vec![whole]),
+    ]
+}
+
+fn assert_finds_the_top(idx: &dyn LogIndex) {
+    for (query, expected) in queries_at_the_top() {
+        let mut out = Vec::new();
+        assert_eq!(idx.lookup(query, &mut out), expected.len(), "{query:?}");
+        assert_eq!(out, expected, "{query:?}");
+    }
+}
+
+/// Not in the ported source: a query that ends past `u64::MAX` is cut at `u64::MAX`
+/// and returns the mapped sectors below it.
+#[test]
+fn read_only_lookup_of_a_query_past_u64_max_returns_the_sectors_below_it() {
+    let idx = ReadOnlyIndex::new(vec![sm(0, 4, 0), sm(u64::MAX - 2, 2, 4)]).unwrap();
+    assert_finds_the_top(&idx);
+}
+
+/// As the read-only index: the mutable index cuts the query at `u64::MAX`, for the
+/// mapping that starts before the query and for the ones that start inside it.
+#[test]
+fn mutable_lookup_of_a_query_past_u64_max_returns_the_sectors_below_it() {
+    let mut idx = MutableIndex::new();
+    idx.insert(sm(0, 4, 0)).unwrap();
+    idx.insert(sm(u64::MAX - 2, 2, 4)).unwrap();
+    assert_finds_the_top(&idx);
+}
+
+/// The combined index cuts the query at `u64::MAX` too: with no lower index, with
+/// the mapping in the lower index, and with the query's last gap filled from the
+/// lower index up to `u64::MAX`.
+#[test]
+fn combo_lookup_of_a_query_past_u64_max_returns_the_sectors_below_it() {
+    let mut upper = MutableIndex::new();
+    upper.insert(sm(u64::MAX - 2, 2, 4)).unwrap();
+    assert_finds_the_top(&ComboIndex::new(upper, None, 0));
+
+    let lower = Arc::new(ReadOnlyIndex::new(vec![sm(u64::MAX - 2, 2, 4)]).unwrap());
+    assert_finds_the_top(&ComboIndex::new(MutableIndex::new(), Some(lower), 0));
+
+    let lower = Arc::new(ReadOnlyIndex::new(vec![sm(u64::MAX - 8, 8, 100)]).unwrap());
+    let mut upper = MutableIndex::new();
+    upper.insert(sm(u64::MAX - 4, 2, 4)).unwrap();
+    let ci = ComboIndex::new(upper, Some(lower), 0);
+    let mut out = Vec::new();
+    assert_eq!(ci.lookup(Segment::new(u64::MAX - 6, 100), &mut out), 3);
+    assert_eq!(
+        out,
+        [
+            sm(u64::MAX - 6, 2, 102),
+            sm(u64::MAX - 4, 2, 4),
+            sm(u64::MAX - 2, 2, 106)
+        ]
+    );
+}
+
 fn caught<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> Option<T> {
     std::panic::catch_unwind(f).ok()
 }

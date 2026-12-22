@@ -128,6 +128,29 @@ fn to_memory_refuses_a_data_record_that_reaches_the_marker() {
     }
 }
 
+/// Not in the ported source: `to_memory` refuses a data record (not zeroed) whose
+/// physical offset is the marker itself, at any length: it would be data without
+/// backing. The first case is the record with length 1 and all 55 bits of the
+/// physical offset set. `Debug` still prints it. The zeroed twin is an unbacked
+/// zero and decodes.
+#[test]
+fn to_memory_refuses_a_data_record_at_the_marker_and_takes_a_zeroed_one() {
+    const M: u64 = NO_PHYSICAL_OFFSET;
+    assert_eq!(M, (1 << 55) - 1);
+    for length in [1, 0, Segment::MAX_LENGTH] {
+        let refused = IndexError::PhysicalRangePastMarker { moffset: M, length };
+        assert_eq!(decode(length, M, false), Err(refused));
+        assert_eq!(
+            decode(length, M, true),
+            Ok(SegmentMapping::new(0, length, M, true, 0))
+        );
+    }
+    let d = DiskSegmentMapping::from_memory(&SegmentMapping::new(0, 1, M, false, 0));
+    assert!(
+        format!("{d:?}").ends_with("len: 1, moffset: 36028797018963967, zeroed: false, tag: 0 }")
+    );
+}
+
 /// The control: at `marker - 3` a record of length 2 decodes and stays backed when
 /// its front moves. A zeroed record is not refused, whatever its physical offset.
 #[test]

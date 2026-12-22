@@ -2,9 +2,12 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/index.rs L526-714 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
-// Differs from the ported source by two checks. `SegmentMapping::check_physical_range` is not in
+// Differs from the ported source in four ways. `SegmentMapping::check_physical_range` is not in
 // it, and `ReadOnlyIndex::new` and `MutableIndex::insert` refuse a mapping that fails it.
-// `ReadOnlyIndex::new` also refuses a list of mappings that `lookup` cannot search.
+// `ReadOnlyIndex::new` also refuses a list of mappings that `lookup` cannot search, and
+// `MutableIndex::insert` a mapping that ends past `u64::MAX`. Both refuse a data mapping whose
+// physical offset is `NO_PHYSICAL_OFFSET`, as `DiskSegmentMapping::to_memory` does. Each `lookup`
+// takes the end of its query as a saturating sum.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -33,6 +36,13 @@ impl Segment {
     /// panics when overflow checks are on (debug) and wraps when they are off.
     pub fn end(&self) -> u64 {
         self.offset + self.length as u64
+    }
+
+    /// Not in the ported source: the end of a `lookup` query, `offset + length` held at
+    /// `u64::MAX`. Every mapping in an index ends at or below `u64::MAX`, so no index
+    /// holds the sector `u64::MAX`, and a query cut there gets every mapping it covers.
+    fn saturating_end(&self) -> u64 {
+        self.offset.saturating_add(u64::from(self.length))
     }
 
     pub fn forward_offset_to(&mut self, x: u64) -> u64 {
@@ -128,9 +138,28 @@ impl SegmentMapping {
         Ok(())
     }
 
+    /// What `ReadOnlyIndex::new` and `MutableIndex::insert` ask of a mapping, and
+    /// `DiskSegmentMapping::to_memory` of a data record. Not in the ported source: it
+    /// passes [`Self::check_physical_range`], and a data mapping (not zeroed) has a
+    /// physical range. A data mapping at the marker would be data without backing; the
+    /// decode and the indexes of the source take it.
+    pub(crate) fn check_backing(&self) -> Result<(), IndexError> {
+        if !self.zeroed && !self.has_physical_range() {
+            return Err(IndexError::PhysicalRangePastMarker {
+                moffset: self.moffset,
+                length: self.segment.length,
+            });
+        }
+        self.check_physical_range()
+    }
+
     /// Known quirk, kept from upstream: `moffset += delta` is unchecked, so a
     /// physical offset near `u64::MAX` overflows as in [`Segment::end`]. A mapping
     /// that passes [`Self::check_physical_range`] stays backed for every `x < end()`.
+    /// For `x >= end()` the mapping comes out empty at `x`, and the physical offset of
+    /// a backed one has moved by the whole `x - offset()`, to its physical end or past
+    /// it, where it can reach the marker. The indexes of this crate call this with
+    /// `x < end()` only.
     pub fn forward_offset_to(&mut self, x: u64) {
         let delta = self.segment.forward_offset_to(x);
 
@@ -143,6 +172,11 @@ impl SegmentMapping {
         self.segment.backward_end_to(x);
     }
 
+    /// Known quirk, kept from upstream: `end()` and `mend()` are unchecked sums, as
+    /// in [`Segment::end`]. For a mapping that ends past `u64::MAX` this panics when
+    /// overflow checks are on; when they are off the end wraps, and a mapping near
+    /// `u64::MAX` can pass as adjacent to one near 0. A mapping that an index took, or
+    /// that was decoded from a record (50 bits of offset), does not end past `u64::MAX`.
     fn can_merge_with(&self, next: &Self) -> bool {
         self.end() == next.offset()
             && self.zeroed == next.zeroed
@@ -210,17 +244,23 @@ pub fn compress_raw_index_predict(mapping: &[SegmentMapping]) -> usize {
 /// Why a record or an index operation was refused.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
 pub enum IndexError {
-    /// A backed mapping fails [`SegmentMapping::check_physical_range`].
+    /// A backed mapping fails [`SegmentMapping::check_physical_range`], or a data
+    /// mapping (not zeroed) has the marker as its physical offset.
     #[error("physical range of {length} sectors at {moffset} is not below the no-backing marker")]
     PhysicalRangePastMarker { moffset: u64, length: u32 },
     #[error("lower index tag {tag} has no room under a new top layer")]
     LowerTagFull { tag: u8 },
     /// The list given to [`ReadOnlyIndex::new`] is not one that `lookup` can search.
+    /// [`MutableIndex::insert`] gives it too, with position 0, for a mapping that
+    /// ends past `u64::MAX`.
     #[error("mapping {position} is empty, starts before the previous ends, or ends past u64::MAX")]
     InvalidMappingList { position: usize },
 }
 
 pub trait LogIndex: Send + Sync {
+    /// Not in the ported source: the three indexes of this crate take the end of the
+    /// query as a saturating sum, `offset + length` held at `u64::MAX`, where the source
+    /// takes the plain sum. A query that ends at or below `u64::MAX` gets the same answer.
     fn lookup(&self, segment: Segment, dst: &mut Vec<SegmentMapping>) -> usize;
 }
 
@@ -231,7 +271,8 @@ pub struct ReadOnlyIndex {
 
 impl ReadOnlyIndex {
     /// Not in the ported source: refuses a mapping that fails
-    /// [`SegmentMapping::check_physical_range`] once the zeroed ones are normalized.
+    /// [`SegmentMapping::check_physical_range`] once the zeroed ones are normalized,
+    /// and a data mapping (not zeroed) whose physical offset is the marker.
     /// It also refuses a list that `lookup` cannot search: every mapping must be at
     /// least one sector long, start at or after the end of the mapping before it,
     /// and end at or below `u64::MAX`. The list is not sorted here.
@@ -246,7 +287,7 @@ impl ReadOnlyIndex {
             if mapping.zeroed {
                 mapping.moffset = NO_PHYSICAL_OFFSET;
             }
-            mapping.check_physical_range()?;
+            mapping.check_backing()?;
             match mapping.offset().checked_add(u64::from(mapping.length())) {
                 Some(end) if mapping.length() > 0 && mapping.offset() >= floor => floor = end,
                 _ => return Err(IndexError::InvalidMappingList { position }),
@@ -315,7 +356,7 @@ impl LogIndex for ReadOnlyIndex {
         if query.length == 0 || self.mappings.is_empty() {
             return 0;
         }
-        let end_offset = query.end();
+        let end_offset = query.saturating_end();
 
         let idx = self.mappings.partition_point(|m| m.end() <= query.offset);
 
@@ -356,9 +397,15 @@ impl MutableIndex {
     }
 
     /// Not in the ported source: refuses a mapping that fails
-    /// [`SegmentMapping::check_physical_range`], and leaves the index as it was.
+    /// [`SegmentMapping::check_physical_range`], a data mapping (not zeroed) whose
+    /// physical offset is the marker, and a mapping that ends past `u64::MAX`
+    /// ([`IndexError::InvalidMappingList`] with position 0, since the overlap scan
+    /// needs that end). A refused mapping leaves the index as it was.
     pub fn insert(&mut self, m: SegmentMapping) -> Result<(), IndexError> {
-        m.check_physical_range()?;
+        m.check_backing()?;
+        if m.offset().checked_add(u64::from(m.length())).is_none() {
+            return Err(IndexError::InvalidMappingList { position: 0 });
+        }
         self.insert_checked(m);
         Ok(())
     }
@@ -432,7 +479,7 @@ impl LogIndex for MutableIndex {
         if query.length == 0 {
             return 0;
         }
-        let end_offset = query.end();
+        let end_offset = query.saturating_end();
         let start_len = dst.len();
 
         let query_start_key = SegmentMapping::new(query.offset, 0, 0, false, 0);
@@ -522,7 +569,7 @@ impl LogIndex for ComboIndex {
         };
 
         let mut current_pos = query.offset;
-        let end_pos = query.end();
+        let end_pos = query.saturating_end();
 
         for m in upper_results {
             if m.offset() > current_pos {

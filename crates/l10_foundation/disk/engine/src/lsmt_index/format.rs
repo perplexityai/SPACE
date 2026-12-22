@@ -2,7 +2,7 @@
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 // Differs from the ported source by one check: `DiskSegmentMapping::to_memory` refuses a
-// data record whose physical range reaches `NO_PHYSICAL_OFFSET`.
+// data record whose physical offset is `NO_PHYSICAL_OFFSET` or whose physical range reaches it.
 
 use crate::lsmt_index::index::{IndexError, SegmentMapping};
 use std::fmt;
@@ -66,13 +66,15 @@ impl DiskSegmentMapping {
         SegmentMapping::new(offset, length as u32, moffset, zeroed, tag)
     }
 
-    /// Not in the ported source: refuses a data record that fails
-    /// [`SegmentMapping::check_physical_range`]. A zeroed record is not checked
-    /// here, because its physical offset can be a placeholder that the reader drops.
+    /// Not in the ported source: refuses, with [`IndexError::PhysicalRangePastMarker`],
+    /// a data record (not zeroed) whose physical offset is the marker, at any length,
+    /// and one that fails [`SegmentMapping::check_physical_range`]. A zeroed record is
+    /// not checked here, because its physical offset can be a placeholder that the
+    /// reader drops.
     pub fn to_memory(&self) -> Result<SegmentMapping, IndexError> {
         let m = self.fields();
         if !m.zeroed {
-            m.check_physical_range()?;
+            m.check_backing()?;
         }
         Ok(m)
     }

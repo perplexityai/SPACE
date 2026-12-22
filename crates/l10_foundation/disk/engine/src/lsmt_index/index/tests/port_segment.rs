@@ -112,3 +112,20 @@ fn forward_offset_to_reaches_the_marker_only_from_a_refused_mapping() {
         (M - 1, true)
     );
 }
+
+/// A front moved to the end of a backed mapping or past it, which no index does:
+/// the mapping comes out empty at `x`, and its physical offset has moved by the
+/// whole `x - offset`, to the physical end or past it, where it can be the marker.
+#[test]
+fn forward_offset_to_the_end_or_past_it_empties_the_mapping_and_moves_its_physical_offset() {
+    const M: u64 = NO_PHYSICAL_OFFSET;
+    let step = |moffset, x| {
+        let mut m = SegmentMapping::new(10, 4, moffset, false, 0);
+        m.forward_offset_to(x);
+        (m.offset(), m.length(), m.moffset, m.has_physical_range())
+    };
+    assert_eq!(step(100, 14), (14, 0, 104, true));
+    assert_eq!(step(100, 20), (20, 0, 110, true));
+    assert_eq!(step(M - 4, 14), (14, 0, M, false));
+    assert_eq!(step(M - 4, 20), (20, 0, M + 6, true));
+}

@@ -6,7 +6,8 @@
 use super::reference;
 use crate::lsmt_index::format::NO_PHYSICAL_OFFSET;
 use crate::lsmt_index::index::{
-    Segment, SegmentMapping, compress_raw_index, compress_raw_index_predict,
+    IndexError, MutableIndex, ReadOnlyIndex, Segment, SegmentMapping, compress_raw_index,
+    compress_raw_index_predict,
 };
 
 /// The mapping after `p`, by kind. Kind 0 can merge; each other kind breaks
@@ -80,4 +81,36 @@ fn compress_keeps_unsorted_and_overlapping_input_as_given() {
         assert_eq!(compress_raw_index(&mut out), 2, "{input:?}");
         assert_eq!(out, input);
     }
+}
+
+/// Known quirk: the merge test takes the end of a mapping as a plain sum. For a
+/// mapping that ends past `u64::MAX` it panics where `+` panics; where `+` wraps,
+/// the end of `(u64::MAX - 1, 2)` is 0 and the mapping merges with one at 0, which
+/// is not next to it. No index gives such a list: both refuse the first mapping.
+#[test]
+fn compress_of_an_end_past_u64_max_acts_as_plain_addition_and_no_index_takes_that_list() {
+    let m = |offset, moffset| SegmentMapping::new(offset, 2, moffset, false, 0);
+    let list = vec![m(u64::MAX - 1, 0), m(0, 2)];
+    let wraps = std::panic::catch_unwind(|| std::hint::black_box(u64::MAX) + 1).is_ok();
+
+    let input = list.clone();
+    let packed = std::panic::catch_unwind(move || {
+        let mut out = input;
+        let count = compress_raw_index(&mut out);
+        (count, out)
+    });
+    let input = list.clone();
+    let predicted = std::panic::catch_unwind(move || compress_raw_index_predict(&input));
+    let merged = SegmentMapping::new(u64::MAX - 1, 4, 0, false, 0);
+    let (want_packed, want_predicted) = if wraps {
+        (Some((1, vec![merged])), Some(1))
+    } else {
+        (None, None)
+    };
+    assert_eq!(packed.ok(), want_packed);
+    assert_eq!(predicted.ok(), want_predicted);
+
+    let refused = IndexError::InvalidMappingList { position: 0 };
+    assert_eq!(MutableIndex::new().insert(list[0]), Err(refused));
+    assert_eq!(ReadOnlyIndex::new(list).unwrap_err(), refused);
 }
