@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use pplx_space_node_runtime_core::fc_api::{FcApiClient, FirecrackerVmState};
+use pplx_space_node_runtime_core::fc_api::{FcApiClient, FcApiError, FirecrackerVmState};
 use pplx_space_node_runtime_core::proto::{RecordUsageTransitionRequest, UsageTransition};
 use pplx_space_node_runtime_core::usage_report;
 use tokio::sync::Semaphore;
@@ -210,7 +210,9 @@ impl NodeManagerService {
         let paused = pause.await;
         let outcome = match &paused {
             Ok(()) => UsageTransition::Paused,
-            Err(_) if vm_is_running(client).await => UsageTransition::PauseFailed,
+            Err(error) if firecracker_refused(error) && vm_is_running(client).await => {
+                UsageTransition::PauseFailed
+            }
             Err(_) => {
                 self.usage_reports.break_continuity(sandbox_id);
                 return paused;
@@ -269,6 +271,14 @@ fn transition(
         transition: transition.into(),
         ..Default::default()
     }
+}
+
+/// Firecracker answered with an error. After a timeout or a lost connection the
+/// request may still land, even once the VM was seen running.
+fn firecracker_refused(error: &Status) -> bool {
+    std::error::Error::source(error)
+        .and_then(|source| source.downcast_ref())
+        .is_some_and(|error| matches!(error, FcApiError::Status { .. }))
 }
 
 async fn vm_is_running(client: &FcApiClient) -> bool {

@@ -108,18 +108,10 @@ async fn a_running_report_needs_the_bound_execution_and_a_running_vm() {
 /// report after one that may be lost carries a new continuity.
 #[tokio::test]
 async fn a_pause_reports_its_outcome_and_a_lost_report_changes_the_continuity() {
-    use UsageTransition::{HaltRequested, PauseFailed, Paused, VerifiedRunning};
+    use UsageTransition::{HaltRequested, Paused, VerifiedRunning};
     let failed = || Err(Status::internal("injected pause failure"));
     for (case, pause, vm_state, refuse, outcome, changed_after) in [
         ("paused", Ok(()), "Paused", None, Some(Paused), None),
-        (
-            "still running",
-            failed(),
-            "Running",
-            None,
-            Some(PauseFailed),
-            None,
-        ),
         ("unknown state", failed(), "Paused", None, None, Some(1)),
         (
             "lost outcome",
@@ -170,6 +162,70 @@ async fn a_pause_reports_its_outcome_and_a_lost_report_changes_the_continuity() 
             .filter(|&index| sent[index].1 != sent[index - 1].1)
             .collect();
         assert_eq!(changes, Vec::from_iter(changed_after), "{case}");
+    }
+}
+
+/// Without Firecracker's own answer the pause may still land, so a VM seen
+/// running afterwards does not continue the count.
+#[tokio::test]
+async fn only_a_pause_that_firecracker_refused_continues_the_count() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Reply {
+        Refusal,
+        Disconnect,
+        Silence,
+    }
+    for reply in [Reply::Refusal, Reply::Disconnect, Reply::Silence] {
+        let (service, sent) = metering_service(None).await;
+        let (_running, probed) = firecracker("Running");
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("firecracker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"}") {
+                assert_ne!(connection.read_buf(&mut request).await.unwrap(), 0);
+            }
+            match reply {
+                Reply::Refusal => connection
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap(),
+                Reply::Disconnect => {}
+                Reply::Silence => std::future::pending().await,
+            }
+        });
+        let pausing = FcApiClient::new(&socket);
+        let pause = crate::service::snapshots::set_firecracker_paused(
+            &pausing,
+            true,
+            std::time::Duration::from_millis(500),
+        );
+        let error = service
+            .pause_reported(&probed, SANDBOX, "", pause)
+            .await
+            .unwrap_err();
+        server.abort();
+        let source = std::error::Error::source(&error).and_then(|source| source.downcast_ref());
+        match reply {
+            Reply::Refusal => assert!(matches!(source, Some(FcApiError::Status { .. }))),
+            Reply::Disconnect => assert!(matches!(source, Some(FcApiError::Hyper(_)))),
+            Reply::Silence => assert_eq!(error.code(), tonic::Code::DeadlineExceeded),
+        }
+
+        let refused = reply == Reply::Refusal;
+        let reported_failure = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(kind, _)| *kind == UsageTransition::PauseFailed);
+        assert_eq!(reported_failure, refused, "{reply:?}");
+        assert_eq!(
+            service.usage_reports.broken().is_empty(),
+            refused,
+            "{reply:?}"
+        );
     }
 }
 

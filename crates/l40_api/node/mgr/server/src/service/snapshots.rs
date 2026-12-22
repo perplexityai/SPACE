@@ -1779,7 +1779,12 @@ pub(super) async fn set_firecracker_paused(
     };
     match tokio::time::timeout(timeout, change).await {
         Ok(changed) => {
-            changed.map_err(|error| Status::internal(format!("set VM pause state: {error}")))
+            changed.map_err(|error| {
+                let mut status = Status::internal(format!("set VM pause state: {error}"));
+                // Usage reports need to know whether Firecracker answered.
+                status.set_source(std::sync::Arc::new(error));
+                status
+            })
         }
         Err(_) => Err(Status::deadline_exceeded(format!(
             "Firecracker did not {} the VM within {timeout:?}",
