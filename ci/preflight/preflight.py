@@ -20,6 +20,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -192,7 +193,7 @@ def read_env_file(path: Path) -> dict:
         elif "=" in line:
             key, value = line.split("=", 1)
             out[key] = value
-    path.write_text("")
+    write_own(path, "")
     return out
 
 
@@ -294,7 +295,7 @@ def exclude_tests(tree: Path, tags: dict, env: dict, bazel: str) -> list:
     found = re.findall(r"^test:ci --test_tag_filters=(\S+)$", (tree / ".bazelrc").read_text(), re.M)
     if len(found) != 1:
         sys.exit("preflight: .bazelrc has no single `test:ci --test_tag_filters=` line to extend; failing closed.")
-    (tree / ".bazelrc.user").write_text(f"test:ci --test_tag_filters={found[0]},{','.join('-' + t for t in tags)}\n")
+    write_own(tree / ".bazelrc.user", f"test:ci --test_tag_filters={found[0]},{','.join('-' + t for t in tags)}\n")
     let = f'let t = kind(".*_test rule", //...) except attr(tags, "{tag_re(["manual"])}", //...) in '
     queries = {tag: f'attr(tags, "{tag_re([tag])}", $t)' for tag in tags}
     queries[None] = (f'(attr(exec_properties, "test[.]", $t) + attr(tags, "-rbe[,\\]]", $t) + attr(args, "--node-fixture", $t))'
@@ -343,6 +344,32 @@ def make_merge(repo: Path, base: str, head: str) -> str:
              "GIT_AUTHOR_DATE": "@0 +0000", "GIT_COMMITTER_DATE": "@0 +0000"}
     tree = result.stdout.split()[0]
     return git("commit-tree", tree, "-p", base, "-p", head, "-m", f"Merge {head} into {base}", cwd=repo, extra=ident)
+
+
+def write_own(path: Path, text: str, append: bool = False):
+    """Writes a file preflight itself owns. Anything else at `path` (a symlink, a
+    directory, a hard link) is removed first, and the open refuses a symlink that
+    appears after that, so the write never lands outside the cache or worktree."""
+    if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink > 1)):
+        shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_APPEND if append else os.O_TRUNC)
+    with os.fdopen(os.open(path, flags, 0o644), "w") as out:
+        out.write(text)
+
+
+def open_lock(cache: Path) -> int:
+    path = cache / "lock"
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    except OSError:
+        fd = None
+    if fd is None or not stat.S_ISREG(os.fstat(fd).st_mode):
+        sys.exit(f"preflight: {path} is not a regular file (a symlink?); not using it. Remove it and rerun.")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(f"preflight: another run is using {cache}; wait for it to finish.")
+    return fd
 
 
 def refuse_symlinks(*paths):
@@ -398,14 +425,14 @@ def run_step(sid, job, step, wenv, jenv, ctx, job_env, job_path) -> int:
     env["PATH"] = os.pathsep.join(job_path + [env["PATH"]])
     files = {k: ctx["temp"] / f"{k.lower()}.txt" for k in ("GITHUB_ENV", "GITHUB_PATH", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY")}
     for key, path in files.items():
-        path.write_text("")
+        write_own(path, "")
         env[key] = str(path)
     env.update(ctx["runner_env"])
     shell = step.get("shell")
     if shell not in SHELLS:
         raise Unsupported(f"{sid}: shell {shell!r}")
     script = ctx["temp"] / "step.sh"
-    script.write_text(expand(step["run"], values, sid))
+    write_own(script, expand(step["run"], values, sid))
     cwd = ctx["tree"] / expand(step.get("working-directory", "."), values, sid)
     print(f"\n=== {sid}", flush=True)
     started = time.monotonic()
@@ -453,14 +480,11 @@ def main() -> int:
         print(line)
     cache = cache_home(os.environ) / "space-preflight" / hashlib.sha256(str(repo).encode()).hexdigest()[:12]
     print(f"preflight: cache {cache} (worktree, runner temp); its Bazel output base is `bazel info output_base` in {cache / 'tree'}.\n"
-          f"preflight: to clean, when no run is using it: {clean_command(repo, cache)}")
+          f"preflight: to clean, when no run is using it: {clean_command(repo, cache)}\n"
+          "preflight: that also removes the lock, so do not start a run while it works.")
     refuse_symlinks(cache)
     cache.mkdir(parents=True, exist_ok=True)
-    lock = (cache / "lock").open("w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        sys.exit(f"preflight: another run is using {cache}; wait for it to finish.")
+    lock = open_lock(cache)  # held until preflight exits
     runner = load_plan(OWN)["runner"]
     user_root = bazel_user_root(os.environ, getpass.getuser())
     output_base = user_root / hashlib.md5(str(cache / "tree").encode()).hexdigest()
@@ -495,8 +519,7 @@ def main() -> int:
     runner_env["BAZEL_REAL"] = bazel
     excluded = exclude_tests(tree, plan["exclude_test_tags"], {**clean_env(allow), **runner_env}, str(ci_bin / "bazel"))
     cap, cap_note = test_cpu_reservation(args.test_cpus)
-    with (tree / ".bazelrc.user").open("a") as rc:
-        rc.write(cap)
+    write_own(tree / ".bazelrc.user", cap, append=True)
     print(cap_note)
     failed, ran, envs = None, [], {}
     try:
@@ -507,7 +530,7 @@ def main() -> int:
                 break
             ran.append(sid)
         if reached_last_step(local, ran, failed):
-            (cache / "warm").touch()
+            write_own(cache / "warm", "")
     except Unsupported as err:
         print(f"preflight: {err}; failing closed")
         failed = sid

@@ -568,3 +568,69 @@ def test_explicit_test_cpus(monkeypatch):
     with pytest.raises(SystemExit) as stop:
         preflight.main()
     assert str(stop.value) == "preflight: --test-cpus must be 0 or more."
+
+
+def test_runner_writes_replace_a_bazelrc_user_symlink_and_leave_its_target_alone(tmp_path, monkeypatch):
+    # A merge can track .bazelrc.user as a symlink; preflight's two writes must not follow it.
+    tree, outside = tmp_path / "tree", tmp_path / "home.bazelrc"
+    tree.mkdir()
+    outside.write_text("mine\n")
+    (tree / ".bazelrc").write_text("test:ci --test_tag_filters=-external\n")
+    (tree / ".bazelrc.user").symlink_to(outside)
+
+    def fake_run(cmd, cwd, env, **kwargs):
+        out = "" if "except attr(tags" in cmd[-1] and "exec_properties" in cmd[-1] else "//a:a_test\n"
+        return collections.namedtuple("done", "returncode stdout stderr")(0, out, "")
+
+    monkeypatch.setattr(preflight.subprocess, "run", fake_run)
+    preflight.exclude_tests(tree, {"t": "why"}, {"PATH": "/usr/bin"}, "/bin-ci/bazel")
+    preflight.write_own(tree / ".bazelrc.user", "test:ci --default_test_resources=cpu=2\n", append=True)
+    assert outside.read_text() == "mine\n"
+    assert not (tree / ".bazelrc.user").is_symlink()
+    assert (tree / ".bazelrc.user").read_text() == "test:ci --test_tag_filters=-external,-t\ntest:ci --default_test_resources=cpu=2\n"
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "directory"])
+def test_write_own_never_writes_through_what_was_at_the_path(tmp_path, kind):
+    outside, path = tmp_path / "outside", tmp_path / "cache/warm"
+    outside.write_text("keep")
+    path.parent.mkdir()
+    {"symlink": lambda: path.symlink_to(outside), "hardlink": lambda: os.link(outside, path), "directory": path.mkdir}[kind]()
+    preflight.write_own(path, "x")
+    assert outside.read_text() == "keep" and path.is_file() and not path.is_symlink() and path.read_text() == "x"
+
+
+def test_lock_path_that_is_a_symlink_is_refused_and_its_target_untouched(tmp_path):
+    outside = tmp_path / "outside"
+    outside.write_text("keep")
+    (tmp_path / "cache").mkdir()
+    (tmp_path / "cache/lock").symlink_to(outside)
+    with pytest.raises(SystemExit, match="not a regular file"):
+        preflight.open_lock(tmp_path / "cache")
+    assert outside.read_text() == "keep"
+
+
+def test_lock_is_not_truncated_and_a_second_run_is_refused(tmp_path):
+    (tmp_path / "lock").write_text("old")
+    fd = preflight.open_lock(tmp_path)
+    try:
+        assert (tmp_path / "lock").read_text() == "old"
+        with pytest.raises(SystemExit, match="another run is using"):
+            preflight.open_lock(tmp_path)
+    finally:
+        os.close(fd)
+
+
+def test_step_files_left_as_symlinks_are_replaced_not_written_through(tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+    outside.write_text("keep")
+    temp = tmp_path / "runner-temp"
+    temp.mkdir()
+    for name in ("step.sh", "github_env.txt", "github_path.txt", "github_output.txt", "github_step_summary.txt"):
+        (temp / name).symlink_to(outside)
+    seen = {}
+    monkeypatch.setattr(preflight.subprocess, "run", lambda cmd, cwd, env: seen.update(env) or collections.namedtuple("d", "returncode")(0))
+    ctx = {"values": {}, "drop_env": set(), "allow": {"PATH": ""}, "temp": temp, "tree": tmp_path, "runner_env": {}}
+    assert preflight.run_step("s", "j", {"run": "echo hi", "shell": "bash"}, {}, {}, ctx, {}, []) == 0
+    assert outside.read_text() == "keep" and (temp / "step.sh").read_text() == "echo hi"
+    assert not any(p.is_symlink() for p in temp.iterdir())
