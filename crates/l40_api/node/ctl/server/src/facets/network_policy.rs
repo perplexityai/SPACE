@@ -33,6 +33,26 @@ impl LocalSandboxNetworkPolicies {
     }
 }
 
+/// Turns on clearing the override of an orphaned sandbox whose cluster record
+/// names no template. Off by default; an unrecognized value reads as off.
+const CLEAR_ORPHANED_OVERRIDES_ENV: &str = "SPACE_NODECTL_CLEAR_ORPHANED_SANDBOX_OVERRIDES";
+
+/// [`CLEAR_ORPHANED_OVERRIDES_ENV`], read once and logged.
+fn clears_orphaned_overrides() -> bool {
+    static CLEARS: LazyLock<bool> = LazyLock::new(|| {
+        let raw = std::env::var(CLEAR_ORPHANED_OVERRIDES_ENV).ok();
+        let clears = pplx_space_env_vars::env_flag(raw.as_deref(), false);
+        tracing::info!(
+            setting = CLEAR_ORPHANED_OVERRIDES_ENV,
+            value = ?raw,
+            clears,
+            "orphaned sandbox override clears"
+        );
+        clears
+    });
+    *CLEARS
+}
+
 /// What a pass has done so far, across its batches.
 #[derive(Debug, Default)]
 pub(super) struct PassRecord {
@@ -78,6 +98,9 @@ pub(super) struct PassRecord {
     /// The facet run's progress marker, touched after each slow step of a
     /// batch so the watchdog times the gaps between them.
     pub(super) progress: Option<crate::FacetProgress>,
+    /// Whether the pass clears the override of an orphaned sandbox whose
+    /// record names no template ([`CLEAR_ORPHANED_OVERRIDES_ENV`]).
+    pub(super) clears_orphaned_overrides: bool,
 }
 
 impl PassRecord {
@@ -135,6 +158,7 @@ impl PassRecordGuard {
             deferred_templates,
             deferred_inheritors,
             progress,
+            clears_orphaned_overrides: clears_orphaned_overrides(),
             ..PassRecord::default()
         })
     }
@@ -444,6 +468,10 @@ pub(super) trait PolicyManagers {
         sandboxes: &[SandboxNetworkPolicyState],
     ) -> Result<LocalSandboxNetworkPolicies, String>;
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one SetNetworkPolicy request's fields and its preconditions"
+    )]
     async fn apply_sandbox(
         &mut self,
         sandbox_id: &str,
@@ -452,6 +480,7 @@ pub(super) trait PolicyManagers {
         expected_template_default: Option<&AppliedTemplateDefault>,
         generation: u64,
         expected_policy_ref: &str,
+        only_if_orphaned: bool,
     ) -> Result<NetworkPolicyApplyDecision, tonic::Status>;
 }
 
@@ -519,6 +548,7 @@ impl PolicyManagers for LocalManagers {
         expected_template_default: Option<&AppliedTemplateDefault>,
         generation: u64,
         expected_policy_ref: &str,
+        only_if_orphaned: bool,
     ) -> Result<NetworkPolicyApplyDecision, tonic::Status> {
         apply_sandbox_policy(
             sandbox_id,
@@ -527,6 +557,7 @@ impl PolicyManagers for LocalManagers {
             expected_template_default,
             generation,
             expected_policy_ref,
+            only_if_orphaned,
         )
         .await
     }
@@ -917,8 +948,16 @@ where
             .unwrap_or(NetworkPolicySource::Unspecified);
         let inherit_template = source == NetworkPolicySource::Template;
         // Without a template there is no default to check the clear against,
-        // so the sandbox keeps whatever it has.
-        if inherit_template && sandbox.template.is_empty() {
+        // so the sandbox keeps whatever it has. Switched on, an orphan is
+        // cleared: it inherits deny-all whatever its template, so Sandbox
+        // Manager checks no default.
+        let clears_orphan = inherit_template
+            && sandbox.template.is_empty()
+            && pass.clears_orphaned_overrides
+            && local_sandbox_policies
+                .get(&sandbox_id)
+                .is_some_and(|local| local.orphaned);
+        if inherit_template && sandbox.template.is_empty() && !clears_orphan {
             note_forward_rules(&item, false, node_id, sandbox.generation, "");
             record_element_error(
                 element_errors,
@@ -933,6 +972,7 @@ where
         // template can change between this pass's batches.
         let template_item = format!("template:{}", sandbox.template);
         let template_failed = inherit_template
+            && !clears_orphan
             && pass
                 .template_defaults
                 .get(&sandbox.template)
@@ -991,6 +1031,7 @@ where
             expected_template_default,
             sandbox.generation,
             &sandbox.expected_policy_ref,
+            clears_orphan,
         );
         let applied = if inherit_template {
             let remaining = INHERITANCE_PASS_BUDGET.saturating_sub(pass.inheritance_spent);
@@ -1079,6 +1120,18 @@ where
                     &item,
                     &format!(
                         "sandbox-manager refused an update without an expected reference over forward rules: {}",
+                        status.message()
+                    ),
+                );
+            }
+            // The orphan was deleted after the pass read it.
+            Err(status) if clears_orphan && status.code() == tonic::Code::NotFound => {
+                note_forward_rules(&item, false, node_id, sandbox.generation, "");
+                record_element_error(
+                    element_errors,
+                    &item,
+                    &format!(
+                        "sandbox-manager no longer has the orphaned sandbox: {}",
                         status.message()
                     ),
                 );
@@ -1197,6 +1250,20 @@ pub(super) fn sandbox_policy_needs_apply(
     let source =
         NetworkPolicySource::try_from(desired.source).unwrap_or(NetworkPolicySource::Unspecified);
     let inherit_template = source == NetworkPolicySource::Template;
+    // An orphan whose record names no template has the cluster's policy,
+    // deny-all, once it holds no cluster override: Sandbox Manager then
+    // reports deny-all under local authority. A local override that differs
+    // still needs the send, which Sandbox Manager skips: local authority keeps it.
+    // Until the gateway applies that deny-all, Sandbox Manager reports the
+    // cleared override's generation as applied, or a replacement gateway's
+    // reset record (generation 0, no source), and the send asks for a repair.
+    // It records the applied deny-all as the sandbox's own policy.
+    if inherit_template && desired.template.is_empty() && local.orphaned {
+        return local.authority == PolicyAuthority::Cluster.as_proto_i32()
+            || desired.policy != local.effective_policy
+            || local.applied_generation != local.effective_generation
+            || local.applied_source != NetworkPolicySource::Override as i32;
+    }
     // Sandbox Manager delivers its stored copy next, so it must match
     // whatever the gateway holds now.
     let stored_differs = local.authority != PolicyAuthority::Cluster.as_proto_i32()
@@ -1367,6 +1434,7 @@ async fn apply_sandbox_policy(
     expected_template_default: Option<&AppliedTemplateDefault>,
     generation: u64,
     expected_policy_ref: &str,
+    only_if_orphaned: bool,
 ) -> Result<NetworkPolicyApplyDecision, tonic::Status> {
     let mut client = match pplx_space_sbx_mgr_client::connect().await {
         Ok(client) => client,
@@ -1392,6 +1460,7 @@ async fn apply_sandbox_policy(
                     .map_or(0, |default| default.generation),
                 template_network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
                 expected_policy_ref: expected_policy_ref.to_owned(),
+                only_if_orphaned,
             },
             false,
         ))

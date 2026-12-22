@@ -302,6 +302,7 @@ impl SandboxManagerService {
                 applied_source: sandbox.applied_network_policy_source.as_proto(),
                 authority: effective_policy.authority.as_proto_i32(),
                 applied_policy_ref: sandbox.applied_network_policy_ref.clone(),
+                orphaned: crate::service::auth_lookup::sandbox_is_orphaned(&sandbox),
             };
             response.policies.push(detail);
         }
@@ -503,6 +504,19 @@ impl SandboxManagerService {
         };
         let outcome = {
             let db = self.db_conn()?;
+            // Decided under the connection lock the write takes, so a sandbox
+            // adopted since the update read it keeps its override.
+            if req.only_if_orphaned
+                && !crate::db::read::sandbox(&db, &sandbox.id)
+                    .map_err(|error| Status::internal(format!("db error: {error}")))?
+                    .is_some_and(|row| crate::service::auth_lookup::sandbox_is_orphaned(&row))
+            {
+                return Err(
+                    pplx_space_sbx_mgr_client::template_policy_dependency_status(Status::aborted(
+                        "the sandbox is no longer orphaned; its template's default needs a check the update didn't make",
+                    )),
+                );
+            }
             if requested_authority == crate::db::PolicyAuthority::Local && policy_override.is_none()
             {
                 crate::db::clear_local_network_policy(

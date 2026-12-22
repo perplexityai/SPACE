@@ -11114,8 +11114,18 @@ type SetNetworkPolicyRequest struct {
 	// Empty means unguarded: such an update is refused when the sandbox's
 	// current or proposed policy has forward rules, unless it changes nothing.
 	ExpectedPolicyRef string `protobuf:"bytes,10,opt,name=expected_policy_ref,json=expectedPolicyRef,proto3" json:"expected_policy_ref,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Write the update only while the sandbox is orphaned, deciding it with the
+	// write. node-controller sets it on the clear of an orphaned sandbox whose
+	// record names no template, which carries no template default to check: a
+	// sandbox that stopped being orphaned since node-controller read it keeps
+	// its override, and the update is refused as ABORTED with the
+	// template-policy dependency marker. A Sandbox Manager that predates this
+	// field ignores it. It reports no sandbox as orphaned either, so
+	// node-controller sends it such a clear only if it replaced a newer one
+	// between node-controller's read and the clear.
+	OnlyIfOrphaned bool `protobuf:"varint,11,opt,name=only_if_orphaned,json=onlyIfOrphaned,proto3" json:"only_if_orphaned,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *SetNetworkPolicyRequest) Reset() {
@@ -11216,6 +11226,13 @@ func (x *SetNetworkPolicyRequest) GetExpectedPolicyRef() string {
 		return x.ExpectedPolicyRef
 	}
 	return ""
+}
+
+func (x *SetNetworkPolicyRequest) GetOnlyIfOrphaned() bool {
+	if x != nil {
+		return x.OnlyIfOrphaned
+	}
+	return false
 }
 
 type SetNetworkPolicyResponse struct {
@@ -12144,8 +12161,13 @@ type NetworkPolicyDetail struct {
 	Authority           v11.PolicyAuthority     `protobuf:"varint,8,opt,name=authority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"authority,omitempty"`
 	// As SetNetworkPolicyResponse.applied_policy_ref.
 	AppliedPolicyRef string `protobuf:"bytes,9,opt,name=applied_policy_ref,json=appliedPolicyRef,proto3" json:"applied_policy_ref,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// The sandbox is orphaned: without an override its effective policy is
+	// deny-all, whatever its template's default, so clearing its override
+	// needs no template default to check against. A Sandbox Manager that
+	// predates this field leaves it false.
+	Orphaned      bool `protobuf:"varint,10,opt,name=orphaned,proto3" json:"orphaned,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *NetworkPolicyDetail) Reset() {
@@ -12239,6 +12261,13 @@ func (x *NetworkPolicyDetail) GetAppliedPolicyRef() string {
 		return x.AppliedPolicyRef
 	}
 	return ""
+}
+
+func (x *NetworkPolicyDetail) GetOrphaned() bool {
+	if x != nil {
+		return x.Orphaned
+	}
+	return false
 }
 
 type PrepareTeardownSuspendRequest struct {
@@ -15159,7 +15188,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\vsandbox_ids\x18\x01 \x03(\tR\n" +
 	"sandboxIds\"e\n" +
 	"\x18GetNetworkPolicyResponse\x12I\n" +
-	"\bpolicies\x18\x01 \x03(\v2-.space.sandbox.manager.v1.NetworkPolicyDetailR\bpolicies\"\xb7\x05\n" +
+	"\bpolicies\x18\x01 \x03(\v2-.space.sandbox.manager.v1.NetworkPolicyDetailR\bpolicies\"\xe1\x05\n" +
 	"\x17SetNetworkPolicyRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12A\n" +
@@ -15172,7 +15201,8 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\"template_network_policy_generation\x18\b \x01(\x04R\x1ftemplateNetworkPolicyGeneration\x12o\n" +
 	"!template_network_policy_authority\x18\t \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\x1etemplateNetworkPolicyAuthority\x12.\n" +
 	"\x13expected_policy_ref\x18\n" +
-	" \x01(\tR\x11expectedPolicyRefB\t\n" +
+	" \x01(\tR\x11expectedPolicyRef\x12(\n" +
+	"\x10only_if_orphaned\x18\v \x01(\bR\x0eonlyIfOrphanedB\t\n" +
 	"\a_policyB\x1a\n" +
 	"\x18_template_network_policy\"\xcc\x04\n" +
 	"\x18SetNetworkPolicyResponse\x12O\n" +
@@ -15260,7 +15290,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x11cgroup_memory_mib\x18\x03 \x01(\x04R\x0fcgroupMemoryMib\x12/\n" +
 	"\x14guest_memory_max_mib\x18\x04 \x01(\rR\x11guestMemoryMaxMib\x121\n" +
 	"\x15cgroup_memory_max_mib\x18\x05 \x01(\x04R\x12cgroupMemoryMaxMib\x12.\n" +
-	"\x13memory_headroom_mib\x18\x06 \x01(\x04R\x11memoryHeadroomMib\"\xf1\x03\n" +
+	"\x13memory_headroom_mib\x18\x06 \x01(\x04R\x11memoryHeadroomMib\"\x8d\x04\n" +
 	"\x13NetworkPolicyDetail\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12O\n" +
@@ -15271,7 +15301,9 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x12applied_generation\x18\x06 \x01(\x04R\x11appliedGeneration\x12O\n" +
 	"\x0eapplied_source\x18\a \x01(\x0e2(.space.net.policy.v1.NetworkPolicySourceR\rappliedSource\x12B\n" +
 	"\tauthority\x18\b \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\tauthority\x12,\n" +
-	"\x12applied_policy_ref\x18\t \x01(\tR\x10appliedPolicyRef\"\xba\x01\n" +
+	"\x12applied_policy_ref\x18\t \x01(\tR\x10appliedPolicyRef\x12\x1a\n" +
+	"\borphaned\x18\n" +
+	" \x01(\bR\borphaned\"\xba\x01\n" +
 	"\x1dPrepareTeardownSuspendRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x121\n" +
