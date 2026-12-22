@@ -10,15 +10,20 @@ assembling an uncompressed Docker-save tarball or extracting layer payloads.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import posixpath
 import re
+import shutil
 import stat
+import subprocess
 import sys
 import tarfile
+import tempfile
 from typing import Any
 
 import yaml
@@ -52,6 +57,7 @@ _SUPPORTED_METADATA_KEYS = frozenset(
     }
 )
 _MAX_SYMLINK_HOPS = 40
+_ZSTD_MODE = "r:zst"
 _OCI_DIGEST_RE = re.compile(r"^[a-z0-9]+(?:[+._-][a-z0-9]+)*:[a-fA-F0-9]+$")
 
 
@@ -210,7 +216,40 @@ def _detect_tar_mode(layer_path: Path) -> str:
         return "r:bz2"
     if magic[:6] == b"\xfd7zXZ\x00":
         return "r:xz"
+    if magic[:4] == b"\x28\xb5\x2f\xfd":
+        return _ZSTD_MODE
     return "r:"
+
+
+def zstd_binary() -> str:
+    """Prefer Bazel's zstd; fall back to PATH when run outside Bazel."""
+    runfiles = Runfiles.Create() if Runfiles is not None else None
+    if runfiles is not None:
+        resolved = runfiles.Rlocation("zstd/zstd_cli")
+        if resolved and Path(resolved).is_file():
+            return resolved
+    found = shutil.which("zstd")
+    if found is None:
+        raise FileNotFoundError("reading a zstd layer needs the zstd program on PATH")
+    return found
+
+
+@contextmanager
+def _open_layer(layer_path: Path, layer_mode: str) -> Iterator[tarfile.TarFile]:
+    if layer_mode != _ZSTD_MODE:
+        with tarfile.open(layer_path, layer_mode) as tf:
+            yield tf
+        return
+    # tarfile can't read zstd before Python 3.14, and finding a member by name
+    # needs a seekable file.
+    with tempfile.TemporaryFile() as plain:
+        with layer_path.open("rb") as compressed:
+            subprocess.run(
+                [zstd_binary(), "-dcq"], stdin=compressed, stdout=plain, check=True
+            )
+        plain.seek(0)
+        with tarfile.open(fileobj=plain, mode="r:") as tf:
+            yield tf
 
 
 def _remove_subtree(entries: dict[str, FsEntry], path: str, *, keep_root: bool) -> None:
@@ -329,7 +368,7 @@ def replay_layers(layer_paths: list[Path]) -> dict[str, FsEntry]:
         explicit_whiteouts: list[str] = []
         layer_members: list[tuple[str, tarfile.TarInfo]] = []
 
-        with tarfile.open(layer_path, layer_mode) as tf:
+        with _open_layer(layer_path, layer_mode) as tf:
             for member in tf:
                 norm = normalize_path(member.name)
                 base = posixpath.basename(norm)
@@ -457,7 +496,7 @@ def read_entry_bytes(entry: FsEntry) -> bytes:
         with entry.layer_path.open("rb") as fh:
             fh.seek(entry.offset_data)
             return fh.read(entry.size)
-    with tarfile.open(entry.layer_path, entry.layer_mode) as tf:
+    with _open_layer(entry.layer_path, entry.layer_mode) as tf:
         extracted = tf.extractfile(entry.member_name)
         if extracted is None:
             raise ValueError(

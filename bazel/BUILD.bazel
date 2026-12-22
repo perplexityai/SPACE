@@ -98,6 +98,7 @@ py_binary(
 py_binary(
     name = "verify_oci_image",
     srcs = ["verify_oci_image.py"],
+    data = ["@zstd//:zstd_cli"],
     main = "verify_oci_image.py",
     visibility = ["//visibility:public"],
     deps = [
@@ -113,6 +114,7 @@ space_py_test(
         "verify_oci_image.py",
         "verify_oci_image_test.py",
     ],
+    data = ["@zstd//:zstd_cli"],
     deps = [
         "@pip//pyyaml",
         "@rules_python//python/runfiles",
@@ -900,6 +902,7 @@ py_test(
         "//bazel/seed:debugfs",
         "//bazel/seed:rootfs",
         "//docker:image_exec.yaml",
+        "@zstd//:zstd_cli",
     ] + [
         "//docker:" + image
         for image in sorted(MAIN_CI_BUNDLE_IMAGES.values())
