@@ -1117,6 +1117,24 @@ fn insert_audit_event_paths(paths: &mut Map<String, Value>) {
 }
 
 fn insert_rate_limit_paths(paths: &mut Map<String, Value>) {
+    let content = json!({ "application/json": { "schema": {
+        "type": "object",
+        "required": ["limits", "version", "default_rps"],
+        "properties": {
+            "limits": { "type": ["string", "null"] },
+            "version": { "type": ["string", "null"] },
+            "updated_by": { "type": ["string", "null"] },
+            "updated_at": { "type": ["string", "null"] },
+            "default_rps": { "type": "number" },
+            "routes": {
+                "description": "Suggested override keys for native, E2B, session and documentation routes across public and shared hosts. Use each METHOD /path key verbatim. Preserve saved keys outside this list.",
+                "type": "array",
+                "items": { "type": "string" },
+                "uniqueItems": true,
+                "readOnly": true
+            }
+        }
+    } } });
     paths.insert(
         "/rate-limits".to_string(),
         json!({
@@ -1124,7 +1142,7 @@ fn insert_rate_limit_paths(paths: &mut Map<String, Value>) {
                 "summary": "Read the cluster's request-rate limits",
                 "description": "Requires a managing-organization administrator. limits is the SPACE_API_REQUEST_RATE_LIMITS document the API pods read at startup, null when none is stored (every route gets default_rps); version is what a replace must send back.",
                 "responses": {
-                    "200": { "description": "Stored limits and routes, an array of suggested native and E2B override keys in METHOD /path format. Other keys are preserved." },
+                    "200": { "description": "Stored limits and suggested route keys.", "content": content },
                     "403": { "description": "Caller is not a managing-organization administrator" },
                     "404": { "description": "This deployment keeps its limits outside the admin API" }
                 }
@@ -1145,7 +1163,7 @@ fn insert_rate_limit_paths(paths: &mut Map<String, Value>) {
                     } } }
                 },
                 "responses": {
-                    "200": { "description": "Same limits and routes as GET, with the new version. The API Deployments are rotating." },
+                    "200": { "description": "Same limits and routes as GET, with the new version. The API Deployments are rotating.", "content": content },
                     "400": { "description": "The limits do not parse" },
                     "403": { "description": "Caller is not a managing-organization administrator" },
                     "404": { "description": "This deployment keeps its limits outside the admin API" },

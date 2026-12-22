@@ -252,23 +252,7 @@ pub(super) fn e2b_api_routes() -> Router<AppState> {
     with_tenant(authenticated_e2b_api_routes()).merge(with_tenant(file_upload_routes()))
 }
 
-// Keep the router and the rate-limit editor on the same method/path declarations.
-// The two groups still receive different authentication layers.
-macro_rules! e2b_routes {
-    ($router:ident, $operations:ident; $($path:literal => $($method:ident($handler:ident)),+;)+) => {
-        const $operations: &[(&str, &str)] = &[
-            $($( (stringify!($method), $path), )+)+
-        ];
-
-        fn $router() -> Router<AppState> {
-            Router::new()
-                $(.route($path, axum::routing::MethodRouter::new()
-                    $(.on(axum::routing::MethodFilter::$method, $handler))+))+
-        }
-    };
-}
-
-e2b_routes! {
+catalog_routes! {
     api_routes, API_OPERATIONS;
     "/sandboxes" => GET(list_sandboxes), POST(create_sandbox);
     "/v2/sandboxes" => GET(list_sandboxes), POST(create_sandbox);
@@ -290,7 +274,7 @@ e2b_routes! {
     "/templates/{templateID}/builds/{buildID}/status" => GET(get_build_status);
 }
 
-e2b_routes! {
+catalog_routes! {
     file_upload_routes, UPLOAD_OPERATIONS;
     "/v1/internal/e2b-files/{templateID}/{filesHash}" => PUT(put_uploaded_file);
 }

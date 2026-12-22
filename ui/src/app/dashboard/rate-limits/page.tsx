@@ -128,6 +128,8 @@ export default function RateLimitsPage() {
       })
       .catch((err: unknown) => {
         if (!current()) return;
+        // This reload superseded any in-flight legacy OpenAPI request.
+        setCatalog(previous => previous ?? []);
         const reason = err instanceof Error ? err.message : 'Failed to load rate limits';
         setError(loaded ? `${reason}. Showing previously loaded limits and any unsaved edits.` : reason);
       })
@@ -569,7 +571,7 @@ export default function RateLimitsPage() {
           setDialog(null);
         }}>
         <Flex vertical gap={12}>
-          <Text>Use the exact method and route template for a route not in the public API list.</Text>
+          <Text>Use the exact method and route template for a route not in the list.</Text>
           <Input aria-label="Route key" placeholder="POST /v2/sandboxes/{sandboxID}/connect"
             value={custom} onChange={e => setCustom(e.target.value)} />
           {customKey && (!customValid || draft.has(customKey)) && <Text type="danger">

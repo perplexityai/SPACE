@@ -4,7 +4,6 @@ use axum::{
     http::{HeaderMap, StatusCode},
     middleware,
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
 };
 use pplx_space_accounts_store::{NewSession, clusters, organizations, sessions, users};
 use pplx_space_node_model::SubstrateKind;
@@ -142,20 +141,24 @@ impl IntoResponse for AuthRouteError {
     }
 }
 
-pub fn router(state: AppState) -> Router<AppState> {
-    let protected = Router::new()
-        .route("/me", get(me))
-        .route("/cluster", get(cluster))
-        .route("/session", delete(delete_current_session))
-        .layer(middleware::from_fn_with_state(state, require_auth));
+pub(super) const ROOT: &str = "/auth/v1";
 
-    Router::new().nest(
-        "/auth/v1",
-        Router::new()
-            .route("/config", get(auth_config))
-            .route("/sessions", post(create_session))
-            .merge(protected),
-    )
+catalog_routes! {
+    public_routes, PUBLIC_OPERATIONS;
+    "/config" => GET(auth_config);
+    "/sessions" => POST(create_session);
+}
+
+catalog_routes! {
+    protected_routes, PROTECTED_OPERATIONS;
+    "/me" => GET(me);
+    "/cluster" => GET(cluster);
+    "/session" => DELETE(delete_current_session);
+}
+
+pub fn router(state: AppState) -> Router<AppState> {
+    let protected = protected_routes().layer(middleware::from_fn_with_state(state, require_auth));
+    Router::new().nest(ROOT, public_routes().merge(protected))
 }
 
 /// Unauthenticated auth-mode discovery, so the console can choose between its
