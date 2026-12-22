@@ -32,6 +32,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # One job per kind_direct_smoke_shard_<n>_test; the count is
+        # KIND_DIRECT_SHARD_COUNT in bazel/systemtest/kind_matrix.bzl, and
+        # //bazel/systemtest:kind_matrix_workflows_test keeps them equal.
         shard: [1, 2, 3, 4, 5]
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
@@ -125,7 +128,6 @@ jobs:
         env:
           SPACE_REPO_ROOT: ${{ github.workspace }}
           SPACE_KIND_SKIP_TEARDOWN: "1"
-          SPACE_SMOKE_SHARD: "${{ matrix.shard }}/5"
           SPACE_KIND_CLUSTER: space-local
           SPACE_KIND_SUBSTRATE: direct
           # Match the retired Direct producer: without hooks the typed smoke
@@ -149,7 +151,7 @@ jobs:
               --remote_download_outputs=toplevel \
               --test_output=streamed \
               --profile=bazel-profiles/kind-direct.profile.gz \
-              //bazel/systemtest:kind_direct_smoke_test || test_rc=$?
+              "//bazel/systemtest:kind_direct_smoke_shard_${{ matrix.shard }}_test" || test_rc=$?
 
           prep_rc=0
           bash ci/scripts/background-step.sh wait kind-precreate || prep_rc=$?
@@ -194,5 +196,5 @@ jobs:
           if-no-files-found: ignore
           path: |
             bazel-profiles/*.profile.gz
-            bazel-testlogs/bazel/systemtest/kind_direct_smoke_test/
+            bazel-testlogs/bazel/systemtest/kind_direct_smoke_shard_${{ matrix.shard }}_test/
             bazel-kind-diagnostics/

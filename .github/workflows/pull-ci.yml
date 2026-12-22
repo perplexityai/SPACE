@@ -142,7 +142,7 @@ jobs:
           groups: |
             smoke=//bazel/systemtest:kind_smoke_shard_*_test
             firewall=//*:kind_firewall_inputs
-            direct=//bazel/systemtest:kind_direct_smoke_test
+            direct=//bazel/systemtest:kind_direct_smoke_shard_*_test
 
       - name: Apply draft and kind-smoke label policy
         id: select

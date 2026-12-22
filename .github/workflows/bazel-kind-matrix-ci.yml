@@ -111,6 +111,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # One job per kind_smoke_shard_<n>_test; the count is
+        # KIND_SMOKE_SHARD_COUNT in bazel/systemtest/kind_matrix.bzl, and
+        # //bazel/systemtest:kind_matrix_workflows_test keeps them equal.
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     steps:
       - &kind-checkout
@@ -288,6 +291,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # KIND_FIREWALL_RULES_SCENARIOS in bazel/systemtest/kind_matrix.bzl,
+        # checked by //bazel/systemtest:kind_matrix_workflows_test.
         scenario:
           - rollout_proves_and_adopts
           - refused_install_stops_rollout

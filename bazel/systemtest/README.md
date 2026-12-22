@@ -120,7 +120,7 @@ The Kind systemtest targets live in [`BUILD.bazel`](./BUILD.bazel) and build on
 
 | Fixture | Substrate | Credentials | Telemetry | Test target(s) |
 | --- | --- | --- | --- | --- |
-| `:kind_direct_cluster` | `direct` | `static` | `off` | `//bazel/systemtest:kind_direct_smoke_test` (5 shards via `SPACE_SMOKE_SHARD=1/5..5/5`) |
+| `:kind_direct_cluster` | `direct` | `static` | `off` | `//bazel/systemtest:kind_direct_smoke_shard_{1..5}_test` (5 shards; the `:kind_direct_smoke_test` suite runs all five) |
 | `:kind_kubernetes_cluster` | `kubernetes` | `exchange` | `otel` | `//bazel/systemtest:kind_smoke_shard_{1..14}_test` (14 shards) |
 | `:kind_kubernetes_no_telemetry_cluster` | `kubernetes` | `exchange` | `off` | `//bazel/systemtest:kind_firewall_rules_*_test` (`controller_and_wakeup_faults_are_safe`, `node_manager_crashes_are_safe`, `refused_install_stops_rollout`, and `rollout_proves_and_adopts` with `--config=kind-test-hooks`) |
 
@@ -206,7 +206,8 @@ What decides a hit:
   `_KIND_HOST_DATA` above, and `//:bazel_ci_config`, because the workflows
   prepare the host the tests run on.
 - The test's `env` and the values of its `env_inherit` variables, which
-  include `SPACE_SMOKE_SHARD`, `SPACE_RUNNER_FINGERPRINT`, and `PATH`.
+  include `SPACE_RUNNER_FINGERPRINT` and `PATH`. Each shard is its own target,
+  with its `SMOKE_SHARD` in `env`.
 
 The commit is not an input. `--config=kind` sets `--nostamp`, so the images
 carry `org.opencontainers.image.revision=unknown` and `/etc/space/build-git-sha`
@@ -461,13 +462,19 @@ symlink path alone can pass even if the target is missing.
 
 ### CI workflows
 
+The shard counts and the firewall scenario list live once, in
+[`kind_matrix.bzl`](kind_matrix.bzl): `BUILD.bazel` generates a target per
+entry. GitHub expands a job matrix before any step runs, so the workflows list
+the same values literally, and `//bazel/systemtest:kind_matrix_workflows_test`
+(a plain hermetic test) fails when the two drift.
+
 Two reusable workflows run the Bazel Kind lanes on
 `ubuntu-24.04-16core` runners with KVM enabled:
 
 - **[`.github/workflows/bazel-kind-direct-ci.yml`](../../.github/workflows/bazel-kind-direct-ci.yml)
   (`Bazel Kind Direct CI`).** Runs on affected pull requests, nightly, pushes to `main`,
-  and `workflow_dispatch` as a 5-shard matrix (`SPACE_SMOKE_SHARD=1/5..5/5`)
-  executing `bazel test --config=kind-test-hooks //bazel/systemtest:kind_direct_smoke_test`.
+  and `workflow_dispatch` as a 5-shard matrix, one job per
+  `bazel test --config=kind-test-hooks //bazel/systemtest:kind_direct_smoke_shard_<n>_test`.
   - **Fork-safe remote cache keys:** All PRs (including external forks) receive
     ungated read-only BuildBuddy cache access via `BB_RO_KEY: ${{
     vars.BB_RO_KEY }}`. Write access (`BB_RW_KEY: ${{ secrets.BB_RW_KEY }}`,
@@ -527,9 +534,8 @@ in `bazel/PERF_NOTES.md`.
 
    ```bash
    SPACE_REPO_ROOT="$PWD" \
-   SPACE_SMOKE_SHARD="1/5" \
      bazel test --config=kind-direct --test_output=streamed \
-     //bazel/systemtest:kind_direct_smoke_test
+     //bazel/systemtest:kind_direct_smoke_shard_1_test
    ```
 
 3. **Run a Kubernetes smoke shard or firewall-rules scenario:**
@@ -557,7 +563,7 @@ in `bazel/PERF_NOTES.md`.
 
 5. **Debugging flags:**
    - `--test_env=SPACE_SYSTEMTEST_DRY_RUN=1` (for example,
-     `bazel test --test_env=SPACE_SYSTEMTEST_DRY_RUN=1 //bazel/systemtest:kind_direct_smoke_test`):
+     `bazel test --test_env=SPACE_SYSTEMTEST_DRY_RUN=1 //bazel/systemtest:kind_direct_smoke_shard_1_test`):
      verifies fixture wiring and environment injection without running the
      Kind cluster setup or smoke suite. Pass it via `--test_env` because
      `SPACE_SYSTEMTEST_DRY_RUN` is not in `env_inherit`.

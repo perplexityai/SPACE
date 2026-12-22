@@ -225,8 +225,9 @@ bazel test --config=ci //bazel:repo_structure_test
 # Run OCI container-structure tests
 bazel test --config=ci //bazel:main_ci_artifact_tests
 
-# Run Bazel-native Kind direct smoke test (requires host KVM and Docker)
-SPACE_REPO_ROOT="$PWD" bazel test --config=kind-direct //bazel/systemtest:kind_direct_smoke_test
+# Run one Bazel-native Kind direct smoke shard (requires host KVM and Docker);
+# :kind_direct_smoke_test runs all five
+SPACE_REPO_ROOT="$PWD" bazel test --config=kind-direct //bazel/systemtest:kind_direct_smoke_shard_1_test
 
 # Run one Kubernetes Kind smoke shard (requires host KVM and Docker)
 SPACE_REPO_ROOT="$PWD" bazel test --config=kind //bazel/systemtest:kind_smoke_shard_1_test

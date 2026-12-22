@@ -3,9 +3,18 @@
 # gazelle:resolve go github.com/hermeticbuild/rules_systemtest/src/runner/pkg/runner @rules_systemtest_src//runner/pkg/runner
 
 load("@bazel_lib//lib:expand_template.bzl", "expand_template")
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_systemtest//systemtest:defs.bzl", "systemtest", "systemtest_plugin")
+load("//bazel:pytest.bzl", "space_py_test")
 load(":kind_fixture.bzl", "kind_cluster", "with_kind_rust_build_env")
+load(
+    ":kind_matrix.bzl",
+    "KIND_DIRECT_SHARD_COUNT",
+    "KIND_FIREWALL_RULES_SCENARIOS",
+    "KIND_SMOKE_SHARD_COUNT",
+    "kind_matrix_json",
+)
 
 # kind-node-image.sh sources this on a local registry miss; its test stubs Bazel.
 exports_files(
@@ -107,45 +116,67 @@ sh_binary(
     deps = ["@rules_shell//shell/runfiles"],
 )
 
-systemtest(
+_KIND_DIRECT_SMOKE_ENV = {
+    "SKIP_BOOTSTRAP": "1",
+    "SPACE_CI_IMAGE_MIRROR": "ghcr",
+    "SPACE_KIND_API_MAX_SURGE": "100%",
+    "SPACE_KIND_NODECTL_POLL_INTERVAL_SECS": "5",
+    "SPACE_KIND_SKIP_UI": "0",
+    "SPACE_KIND_STORAGE_CREDENTIALS": "static",
+    "SPACE_KIND_SUBSTRATE": "direct",
+    "SPACE_KIND_TELEMETRY_MODE": "off",
+    "SPACE_SDK_GENERATOR_MIRROR": "ghcr.io/perplexityai/space-ci-mirror",
+    "SPACE_SMOKE_KNOWN_FAILURES": "ci/kind-direct-known-failures.txt",
+    "SPACE_SMOKE_SUBSTRATE": "direct",
+    "SPACE_SMOKE_TIERS": "routine",
+}
+
+[
+    systemtest(
+        name = "kind_direct_smoke_shard_{}_test".format(shard),
+        timeout = "eternal",
+        env = with_kind_rust_build_env(dict(
+            _KIND_DIRECT_SMOKE_ENV,
+            SMOKE_SHARD = "{}/{}".format(shard, KIND_DIRECT_SHARD_COUNT),
+        )),
+        env_inherit = [
+            "DOCKER_HOST",
+            "HOME",
+            "PATH",
+            "SPACE_KIND_PRECREATED_CLUSTER",
+            "SPACE_KIND_PRECREATE_DONE_FILE",
+            "SPACE_KIND_SKIP_TEARDOWN",
+            "SPACE_REPO_ROOT",
+            "SPACE_RUNNER_FINGERPRINT",
+        ],
+        fixtures = [":kind_direct_cluster"],
+        tags = [
+            "kind-direct",
+            "no-remote-exec",
+            "no-sandbox",
+        ],
+        target_compatible_with = [
+            "@platforms//os:linux",
+            "@platforms//cpu:x86_64",
+        ],
+        test = ":kind_direct_smoke_inner",
+    )
+    for shard in range(
+        1,
+        KIND_DIRECT_SHARD_COUNT + 1,
+    )
+]
+
+# Every Direct shard; CI runs one shard per runner.
+test_suite(
     name = "kind_direct_smoke_test",
-    timeout = "eternal",
-    env = with_kind_rust_build_env({
-        "SKIP_BOOTSTRAP": "1",
-        "SPACE_CI_IMAGE_MIRROR": "ghcr",
-        "SPACE_KIND_API_MAX_SURGE": "100%",
-        "SPACE_KIND_NODECTL_POLL_INTERVAL_SECS": "5",
-        "SPACE_KIND_SKIP_UI": "0",
-        "SPACE_KIND_STORAGE_CREDENTIALS": "static",
-        "SPACE_KIND_SUBSTRATE": "direct",
-        "SPACE_KIND_TELEMETRY_MODE": "off",
-        "SPACE_SDK_GENERATOR_MIRROR": "ghcr.io/perplexityai/space-ci-mirror",
-        "SPACE_SMOKE_KNOWN_FAILURES": "ci/kind-direct-known-failures.txt",
-        "SPACE_SMOKE_SUBSTRATE": "direct",
-        "SPACE_SMOKE_TIERS": "routine",
-    }),
-    env_inherit = [
-        "DOCKER_HOST",
-        "HOME",
-        "PATH",
-        "SPACE_KIND_PRECREATED_CLUSTER",
-        "SPACE_KIND_PRECREATE_DONE_FILE",
-        "SPACE_KIND_SKIP_TEARDOWN",
-        "SPACE_REPO_ROOT",
-        "SPACE_RUNNER_FINGERPRINT",
-        "SPACE_SMOKE_SHARD",
+    tests = [
+        ":kind_direct_smoke_shard_{}_test".format(shard)
+        for shard in range(
+            1,
+            KIND_DIRECT_SHARD_COUNT + 1,
+        )
     ],
-    fixtures = [":kind_direct_cluster"],
-    tags = [
-        "kind-direct",
-        "no-remote-exec",
-        "no-sandbox",
-    ],
-    target_compatible_with = [
-        "@platforms//os:linux",
-        "@platforms//cpu:x86_64",
-    ],
-    test = ":kind_direct_smoke_inner",
 )
 
 kind_cluster(
@@ -257,8 +288,6 @@ _KIND_KUBERNETES_SMOKE_ENV_INHERIT = [
     "SPACE_RUNNER_FINGERPRINT",
 ]
 
-_KIND_SMOKE_SHARD_COUNT = 14
-
 [
     systemtest(
         name = "kind_smoke_shard_{}_test".format(shard),
@@ -268,13 +297,13 @@ _KIND_SMOKE_SHARD_COUNT = 14
         env = select({
             "//bazel/core:kind_test_hooks_enabled": dict(
                 _KIND_KUBERNETES_SMOKE_BASE_ENV,
-                SMOKE_SHARD = "{}/{}".format(shard, _KIND_SMOKE_SHARD_COUNT),
+                SMOKE_SHARD = "{}/{}".format(shard, KIND_SMOKE_SHARD_COUNT),
                 SPACE_KIND_RUST_BUILD = "test-hooks",
                 SPACE_SMOKE_TIERS = "routine,main",
             ),
             "//conditions:default": dict(
                 _KIND_KUBERNETES_SMOKE_BASE_ENV,
-                SMOKE_SHARD = "{}/{}".format(shard, _KIND_SMOKE_SHARD_COUNT),
+                SMOKE_SHARD = "{}/{}".format(shard, KIND_SMOKE_SHARD_COUNT),
                 SPACE_KIND_RUST_BUILD = "release",
             ),
         }),
@@ -293,20 +322,11 @@ _KIND_SMOKE_SHARD_COUNT = 14
     )
     for shard in range(
         1,
-        _KIND_SMOKE_SHARD_COUNT + 1,
+        KIND_SMOKE_SHARD_COUNT + 1,
     )
 ]
 
-# Full 4-scenario firewall-rules Kind matrix.
-# `local.firewall_rules_rollout_proves_and_adopts` requires `--config=kind-test-hooks`
-# (`SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_REPORT`).
-_KIND_FIREWALL_RULES_SCENARIOS = {
-    "controller_and_wakeup_faults_are_safe": "local.firewall_rules_controller_and_wakeup_faults_are_safe",
-    "node_manager_crashes_are_safe": "local.firewall_rules_node_manager_crashes_are_safe",
-    "refused_install_stops_rollout": "local.firewall_rules_refused_install_stops_rollout",
-    "rollout_proves_and_adopts": "local.firewall_rules_rollout_proves_and_adopts",
-}
-
+# One target per firewall-rules scenario (`kind_matrix.bzl`).
 [
     systemtest(
         name = "kind_firewall_rules_{}_test".format(short_name),
@@ -329,8 +349,33 @@ _KIND_FIREWALL_RULES_SCENARIOS = {
         ],
         test = ":kind_kubernetes_smoke_inner",
     )
-    for short_name, scenario in _KIND_FIREWALL_RULES_SCENARIOS.items()
+    for short_name, scenario in KIND_FIREWALL_RULES_SCENARIOS.items()
 ]
+
+write_file(
+    name = "kind_matrix_json",
+    out = "kind_matrix.json",
+    content = [kind_matrix_json()],
+)
+
+# The workflows' literal matrices name exactly the targets generated above.
+space_py_test(
+    name = "kind_matrix_workflows_test",
+    size = "small",
+    srcs = ["kind_matrix_workflows_test.py"],
+    data = [
+        ":kind_matrix_json",
+        "//:bazel_ci_config",
+    ],
+    env = {
+        "BAZEL_CI_CONFIG_RLOCATIONS": "$(rlocationpaths //:bazel_ci_config)",
+        "KIND_MATRIX_RLOCATION": "$(rlocationpath :kind_matrix_json)",
+    },
+    deps = [
+        "@pip//pyyaml",
+        "@rules_python//python/runfiles",
+    ],
+)
 
 # Source-only Kind firewall PR gate; do not pull in service dependencies.
 filegroup(
