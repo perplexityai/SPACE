@@ -467,14 +467,21 @@ impl TemplateNetworkPolicyCache {
         template: &str,
         checked: &EffectiveNetworkPolicy,
     ) -> bool {
+        self.cached(template)
+            .await
+            .is_some_and(|cached| same_default(&cached, checked))
+    }
+
+    /// The unexpired default the cache holds for `template`, without waiting
+    /// on Template Manager.
+    pub(crate) async fn cached(&self, template: &str) -> Option<EffectiveNetworkPolicy> {
         self.inner
             .lock()
             .await
             .cached
             .get(template)
             .filter(|cached| tokio::time::Instant::now() < cached.refresh_after)
-            .and_then(|cached| cached.policy.as_ref())
-            .is_some_and(|cached| same_default(cached, checked))
+            .and_then(|cached| cached.policy.clone())
     }
 
     /// Change notifications from now on, so an update can tell whether the

@@ -3147,8 +3147,9 @@ async fn inheriting_with_cached_default(
 /// Once Sandbox Manager accepts forward rules, an update without an expected
 /// reference reads the template default when the sandbox inherits it before
 /// or after the update, unless the update leaves the policy in place,
-/// including a cluster update at or below the row's cluster generation, and an
-/// unknown default refuses it.
+/// including a cluster update at or below the row's cluster generation. It
+/// reads the default only from the cache, never waiting on Template Manager
+/// under the wake lock, so a default the cache doesn't hold refuses it.
 #[tokio::test]
 async fn an_unguarded_update_reads_the_template_default_only_when_it_counts() {
     use crate::db::ForwardRulesWrite::Unguarded;
@@ -3232,18 +3233,88 @@ async fn an_unguarded_update_reads_the_template_default_only_when_it_counts() {
         .unguarded_forward_rules(true, &sandbox, Cluster, 5, true, None)
         .await
         .unwrap_err();
+    // Only this sandbox is held back, until its next send.
+    assert_eq!(error.code(), tonic::Code::Aborted, "{error}");
     assert!(
         pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
         "{error}"
     );
-    // The refused read, then the refused GetTemplate.
-    use crate::template_resolver::fake::LookupChannel::{PolicyRead, Shared};
-    let channels = template_manager
-        .lookups()
-        .iter()
-        .map(|lookup| lookup.channel)
-        .collect::<Vec<_>>();
-    assert_eq!(channels, [PolicyRead, Shared]);
+    assert!(template_manager.lookups().is_empty());
+    drain_service_tasks(&service).await;
+}
+
+/// Before the wake lock, an update without an expected reference fetches the
+/// template default it reads under the lock, and only when it reads one.
+#[tokio::test]
+async fn an_unguarded_update_fetches_the_template_default_before_the_lock_only_when_it_counts() {
+    use crate::db::ForwardRulesWrite::Unguarded;
+    use PolicyAuthority::Cluster;
+    let template_manager = template_manager_serving(Egress::Allow, 5);
+    let conn = crate::db::test_conn();
+    let inheriting = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &inheriting, SandboxState::Stopped);
+    let cluster_owned = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &cluster_owned, SandboxState::Stopped);
+    crate::db::set_network_policy_fields(
+        &conn,
+        &cluster_owned,
+        Some(&NetworkPolicyV1::deny_all()),
+        3,
+        Cluster,
+    )
+    .unwrap();
+    let orphan = SandboxId::new().to_string();
+    crate::service::reconcile::tests::insert_created_test_sandbox(
+        &conn,
+        &orphan,
+        SandboxState::Stopped,
+        &crate::service::reconcile::tests::TestCreate {
+            template: Some(pplx_space_template_model::ORPHANED_SANDBOX_TEMPLATE),
+            ..Default::default()
+        },
+    );
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions {
+            template_resolver: template_manager.clone(),
+            ..SandboxManagerServiceOptions::for_test()
+        },
+    );
+    let inheriting = service.lookup_sandbox(&inheriting).unwrap();
+    let cluster_owned = service.lookup_sandbox(&cluster_owned).unwrap();
+    let orphan = service.lookup_sandbox(&orphan).unwrap();
+
+    // Nothing is fetched while Sandbox Manager refuses forward rules, for an
+    // update that leaves the policy in place, or for an orphan.
+    for (accepts, sandbox, generation) in [
+        (false, &inheriting, 5),
+        (true, &cluster_owned, 3),
+        (true, &orphan, 5),
+    ] {
+        service
+            .prefetch_unguarded_template_default(accepts, sandbox, Cluster, generation, false)
+            .await
+            .unwrap();
+    }
+    assert!(template_manager.lookups().is_empty());
+
+    service
+        .prefetch_unguarded_template_default(true, &inheriting, Cluster, 5, false)
+        .await
+        .unwrap();
+    let fetched = template_manager.lookups().len();
+    assert!(fetched > 0);
+    // The locked section reads it from the cache.
+    assert_eq!(
+        service
+            .unguarded_forward_rules(true, &inheriting, Cluster, 5, false, None)
+            .await
+            .unwrap(),
+        Unguarded {
+            template_default_has_rules: false
+        }
+    );
+    assert_eq!(template_manager.lookups().len(), fetched);
     drain_service_tasks(&service).await;
 }
 

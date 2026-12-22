@@ -38,6 +38,36 @@ pub(super) async fn check_before_refresh<T>(
     }
 }
 
+/// Whether an update without an expected reference reads the template
+/// default to tell the store about forward rules. It does when the sandbox
+/// inherits the default before or after the update, unless the update leaves
+/// the policy in place: a cluster update on a locally owned override, or one
+/// at or below the row's cluster generation, which the store keeps or refuses
+/// as a conflict, or a local clear of a cluster-owned policy. An orphan
+/// inherits deny-all, which has no forward rules. Sandbox Manager reads the
+/// default only while it accepts forward rules: until then no default it
+/// reads can have them, since every policy decodes through
+/// `network_policy_from_proto`.
+fn reads_template_default(
+    accepts_forward_rules: bool,
+    sandbox: &crate::db::SandboxRow,
+    requested_authority: crate::db::PolicyAuthority,
+    requested_generation: u64,
+    installs_override: bool,
+) -> bool {
+    use crate::db::PolicyAuthority::{Cluster, Local};
+    let policy_stays = match (requested_authority, sandbox.network_policy_authority) {
+        (Cluster, Local) => true,
+        (Local, Cluster) => !installs_override,
+        (Cluster, Cluster) => requested_generation <= sandbox.network_policy_generation,
+        (Local, Local) => false,
+    };
+    accepts_forward_rules
+        && !policy_stays
+        && (!installs_override || sandbox.network_policy_override.is_none())
+        && !crate::service::auth_lookup::sandbox_is_orphaned(sandbox)
+}
+
 /// Whether an update must first check the template default its sandbox
 /// would inherit. A cluster update leaves a locally owned override in place,
 /// and so does one older than the row's cluster generation. One at that
@@ -131,14 +161,13 @@ const UNGUARDED_FORWARD_RULES: &str =
 
 impl SandboxManagerService {
     /// What an update without an expected reference tells the store about
-    /// forward rules. The template default counts when the sandbox inherits it
-    /// before or after the update, unless the update leaves the policy in
-    /// place: a cluster update on a locally owned override, or one at or
-    /// below the row's cluster generation, which the store keeps or refuses
-    /// as a conflict, or a local clear of a cluster-owned policy. Sandbox
-    /// Manager reads the default only while it accepts forward rules: until
-    /// then no default it reads can have them, since every policy decodes
-    /// through `network_policy_from_proto`.
+    /// forward rules: whether the template default it reads has them (see
+    /// [`reads_template_default`]). Under the wake lock it reads the default
+    /// only from the cache, which
+    /// [`Self::prefetch_unguarded_template_default`] filled before the lock,
+    /// so nothing waits on Template Manager there. A default the cache no
+    /// longer holds refuses the update as aborted with the template-policy
+    /// dependency marker, and the next send fetches it again.
     pub(in crate::service) async fn unguarded_forward_rules(
         &self,
         accepts_forward_rules: bool,
@@ -148,25 +177,59 @@ impl SandboxManagerService {
         installs_override: bool,
         template_default: Option<crate::service::network_policy::EffectiveNetworkPolicy>,
     ) -> Result<crate::db::ForwardRulesWrite, Status> {
-        use crate::db::PolicyAuthority::{Cluster, Local};
-        let policy_stays = match (requested_authority, sandbox.network_policy_authority) {
-            (Cluster, Local) => true,
-            (Local, Cluster) => !installs_override,
-            (Cluster, Cluster) => requested_generation <= sandbox.network_policy_generation,
-            (Local, Local) => false,
+        let template_default_has_rules = if reads_template_default(
+            accepts_forward_rules,
+            sandbox,
+            requested_authority,
+            requested_generation,
+            installs_override,
+        ) {
+            let default = match template_default {
+                Some(default) => default,
+                None => self
+                    .template_network_policies
+                    .cached(&sandbox.template)
+                    .await
+                    .ok_or_else(|| {
+                        pplx_space_sbx_mgr_client::template_policy_dependency_status(
+                            Status::aborted(
+                                "the template's default isn't cached any more; send the update again",
+                            ),
+                        )
+                    })?,
+            };
+            default.policy.has_egress_forward_rules()
+        } else {
+            false
         };
-        let involves_template_default =
-            !policy_stays && (!installs_override || sandbox.network_policy_override.is_none());
-        let template_default_has_rules = accepts_forward_rules
-            && involves_template_default
-            && self
-                .inherited_network_policy(sandbox, template_default)
-                .await?
-                .policy
-                .has_egress_forward_rules();
         Ok(crate::db::ForwardRulesWrite::Unguarded {
             template_default_has_rules,
         })
+    }
+
+    /// Fetch, before the wake lock, the template default an update without
+    /// an expected reference reads under it, so the locked section finds it
+    /// in the cache.
+    pub(in crate::service) async fn prefetch_unguarded_template_default(
+        &self,
+        accepts_forward_rules: bool,
+        sandbox: &crate::db::SandboxRow,
+        requested_authority: crate::db::PolicyAuthority,
+        requested_generation: u64,
+        installs_override: bool,
+    ) -> Result<(), Status> {
+        if reads_template_default(
+            accepts_forward_rules,
+            sandbox,
+            requested_authority,
+            requested_generation,
+            installs_override,
+        ) {
+            self.template_network_policies
+                .get_or_fetch(&sandbox.template)
+                .await?;
+        }
+        Ok(())
     }
 
     /// An inheriting sandbox keeps its override until the template default
@@ -284,6 +347,24 @@ impl SandboxManagerService {
             } else {
                 None
             };
+        // An update without an expected reference may read the template's
+        // default under the wake lock. Fetch it now, so the locked section
+        // reads the cache instead of waiting on Template Manager. A checked
+        // default is passed instead.
+        if expected_policy_ref.is_none() && !matches!(template_default_check, Some((_, Some(_)))) {
+            self.prefetch_unguarded_template_default(
+                crate::service::network_policy::ACCEPTS_EGRESS_FORWARD_RULES,
+                &sandbox,
+                requested_authority,
+                set_network_policy_desired_generation(
+                    &sandbox,
+                    &policy_override,
+                    req.policy_generation,
+                ),
+                policy_override.is_some(),
+            )
+            .await?;
+        }
         // Serialize against the pre-wake network-policy gate. The resume path
         // holds this sandbox's wake lock across [gate confirm -> VM thaw] and
         // re-reads the desired policy fresh inside the gate. Taking the same
