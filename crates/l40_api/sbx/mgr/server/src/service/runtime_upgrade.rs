@@ -443,6 +443,67 @@ const SETTLE_POLL: Duration = Duration::from_millis(250);
 /// final. A catalog that can't be loaded is this binary's fault, not the
 /// request's: the failure is cached until sbx-manager restarts, which may load
 /// it, so it's left retryable.
+pub(in crate::service) fn residual_saved_binding_admits_target_checkpoint(
+    sandbox: &SandboxRow,
+    target: EnvironmentReference,
+) -> Result<(), Refusal> {
+    node_effects::require_decodable_execution(sandbox)
+        .map_err(|status| Refusal::final_on(sandbox, status))?;
+    let Some(saved) = sandbox.execution_metadata.as_ref() else {
+        return Ok(());
+    };
+    if saved.environment() == Some(target) {
+        return Ok(());
+    }
+    let normalized = node_effects::normalize_unbound_legacy_execution(saved);
+    let source = normalized.as_ref().unwrap_or(saved);
+    let catalog =
+        pplx_space_node_runtime_core::catalog::CompiledEnvironment::cached_for_architecture(
+            source.guest().architecture,
+        )
+        .map_err(|error| {
+            Refusal::Retry(Status::failed_precondition(format!(
+                "compiled catalog: {error}"
+            )))
+        })?;
+    let Some(from) =
+        pplx_space_node_runtime_core::catalog::CompiledEnvironment::of_execution(catalog, source)
+    else {
+        return Err(Refusal::final_on(
+            sandbox,
+            Status::failed_precondition(
+                "the sandbox's execution belongs to no compiled environment, so no upgrade edge leaves it",
+            ),
+        ));
+    };
+    if from.definition().reference() == target {
+        return Ok(());
+    }
+    let Some(to) = catalog
+        .iter()
+        .find(|entry| entry.definition().reference() == target)
+    else {
+        return Err(Refusal::final_on(
+            sandbox,
+            Status::failed_precondition(format!(
+                "target environment {target} is not in the compiled catalog"
+            )),
+        ));
+    };
+    if !from.upgrade_targets().contains(&target)
+        || from.runtime_ordering_key() >= to.runtime_ordering_key()
+    {
+        return Err(Refusal::final_on(
+            sandbox,
+            Status::failed_precondition(format!(
+                "saved execution {} cannot admit already-on-target checkpoint {target}: not a forward certified upgrade edge",
+                from.definition().reference()
+            )),
+        ));
+    }
+    Ok(())
+}
+
 fn require_certified_upgrade_edge(
     source: &ExecutionMetadata,
     target: EnvironmentReference,
@@ -1016,8 +1077,7 @@ impl<E: RuntimeUpgradeEffects> RuntimeUpgrader<E> {
                 .await
                 .map_err(|refusal| Self::final_unless_changed(&sandbox, refusal))?;
             if checkpoint.environment() == Some(request.target) {
-                node_effects::require_decodable_execution(&sandbox)
-                    .map_err(|status| Refusal::final_on(&sandbox, status))?;
+                residual_saved_binding_admits_target_checkpoint(&sandbox, request.target)?;
                 self.effects.require_pinned_checkpoint(&sandbox).await?;
                 return self
                     .already_on_target(request, &sandbox)
@@ -1065,8 +1125,7 @@ impl<E: RuntimeUpgradeEffects> RuntimeUpgrader<E> {
                 .and_then(ExecutionMetadata::environment)
                 == Some(request.target)
         {
-            node_effects::require_decodable_execution(&sandbox)
-                .map_err(|status| Refusal::final_on(&sandbox, status))?;
+            residual_saved_binding_admits_target_checkpoint(&sandbox, request.target)?;
             self.effects.require_pinned_checkpoint(&sandbox).await?;
             return self
                 .already_on_target(request, &sandbox)

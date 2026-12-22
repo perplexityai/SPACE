@@ -620,6 +620,7 @@ pub(in crate::service) struct CheckpointSidecarOptions {
     pub(in crate::service) remote_staged: bool,
     pub(in crate::service) allow_instance_only_encrypted: bool,
     pub(in crate::service) require_memory_file: bool,
+    pub(in crate::service) required_pin: Option<(String, LocalArtifactId)>,
     allow_absent_dir: bool,
     retry_pin: Option<(String, Option<LocalArtifactId>, Option<ArtifactOrigin>)>,
 }
@@ -635,18 +636,10 @@ impl CheckpointSidecarOptions {
             remote_staged: remote,
             allow_instance_only_encrypted: s.volume_encryption && !remote,
             require_memory_file: false,
+            required_pin: None,
             allow_absent_dir: false,
             retry_pin: Some(pin),
         }
-    }
-    pub(in crate::service) fn for_warm_existing(s: &SandboxRow) -> Self {
-        let mut o = if s.state.is_unowned(SandboxState::Suspended) {
-            Self::for_suspend_sandbox(s, false)
-        } else {
-            Self::default()
-        };
-        o.require_memory_file = !s.volume_encryption;
-        o
     }
 }
 
@@ -689,7 +682,9 @@ fn execution_components_compatible(l: &ExecutionMetadata, r: &ExecutionMetadata)
         })
 }
 
-fn normalize_unbound_legacy_execution(exec: &ExecutionMetadata) -> Option<ExecutionMetadata> {
+pub(super) fn normalize_unbound_legacy_execution(
+    exec: &ExecutionMetadata,
+) -> Option<ExecutionMetadata> {
     if exec.environment().is_some() || exec.runtime().kind != RuntimeKind::Firecracker {
         return None;
     }
@@ -814,11 +809,6 @@ enum SidecarErr {
     Invalid(String),
 }
 impl SidecarErr {
-    fn msg(self) -> String {
-        match self {
-            Self::Io(m) | Self::Invalid(m) => m,
-        }
-    }
     fn refusal(self) -> Refusal {
         match self {
             Self::Io(m) => Refusal::Retry(Status::failed_precondition(m)),
@@ -832,7 +822,11 @@ fn open_pinned_sidecar_dir(
     segs: &[&str],
     allow_absent: Option<bool>,
 ) -> Result<Option<std::fs::File>, SidecarErr> {
-    use nix::{errno::Errno::ENOENT, fcntl::*, sys::stat::Mode};
+    use nix::{
+        errno::Errno::{ELOOP, ENOENT, ENOTDIR},
+        fcntl::*,
+        sys::stat::Mode,
+    };
     #[cfg(target_os = "linux")]
     let base = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
     #[cfg(not(target_os = "linux"))]
@@ -845,12 +839,15 @@ fn open_pinned_sidecar_dir(
         let mut c = Path::new(seg).components();
         if !matches!((c.next(), c.next()), (Some(std::path::Component::Normal(s)), None) if s == *seg)
         {
-            return Err(SidecarErr::Io(format!("invalid path segment {seg:?}")));
+            return Err(SidecarErr::Invalid(format!("invalid path segment {seg:?}")));
         }
         match openat(&cur, *seg, base | OFlag::O_NOFOLLOW, Mode::empty()) {
             Ok(fd) => cur = std::fs::File::from(fd),
             Err(ENOENT) if allow_absent.is_some_and(|any| any || idx + 1 == segs.len()) => {
                 return Ok(None);
+            }
+            Err(e @ (ELOOP | ENOTDIR)) => {
+                return Err(SidecarErr::Invalid(format!("open {seg}: {e}")));
             }
             Err(e) => return Err(SidecarErr::Io(format!("open {seg}: {e}"))),
         }
@@ -862,11 +859,16 @@ fn open_regular_file_at(
     dir_fd: &std::fs::File,
     name: &str,
 ) -> Result<Option<(std::fs::File, std::fs::Metadata)>, SidecarErr> {
-    use nix::{errno::Errno::ENOENT, fcntl::*, sys::stat::Mode};
+    use nix::{
+        errno::Errno::{ELOOP, ENOENT},
+        fcntl::*,
+        sys::stat::Mode,
+    };
     let ff = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
     let file = match openat(dir_fd, name, ff, Mode::empty()) {
         Ok(fd) => std::fs::File::from(fd),
         Err(ENOENT) => return Ok(None),
+        Err(ELOOP) => return Err(SidecarErr::Invalid(format!("open {name}: ELOOP"))),
         Err(e) => return Err(SidecarErr::Io(format!("open {name}: {e}"))),
     };
     let meta = file
@@ -897,15 +899,6 @@ fn read_optional_sidecar_at(
     (buf.len() as u64 <= MAX_SIDECAR_JSON_BYTES)
         .then_some(Some(buf))
         .ok_or_else(|| SidecarErr::Invalid(format!("{name} grew past max sidecar size")))
-}
-
-pub(in crate::service) fn read_bounded_regular_file(
-    dir: &Path,
-    name: &str,
-) -> Result<Option<Vec<u8>>, String> {
-    open_pinned_sidecar_dir(dir, &[], None)
-        .and_then(|d| d.map_or(Ok(None), |fd| read_optional_sidecar_at(&fd, name)))
-        .map_err(SidecarErr::msg)
 }
 
 fn merge_agreeing(
@@ -1126,19 +1119,6 @@ pub(super) async fn checkpoint_execution_metadata_for_sandbox(
     .map_err(|e| Refusal::Retry(Status::internal(format!("read checkpoint sidecar: {e}"))))?
 }
 
-#[cfg(test)]
-pub(in crate::service) fn read_checkpoint_execution_metadata_in_dir(
-    dir: &Path,
-) -> Result<SnapshotExecutionMetadata, String> {
-    read_checkpoint_execution_and_memory_with_options(
-        dir,
-        &[],
-        &CheckpointSidecarOptions::default(),
-        false,
-    )
-    .map_err(SidecarErr::msg)
-}
-
 fn initial_fc_snapshot() -> Result<SnapshotExecutionMetadata, SidecarErr> {
     let arch = host_architecture().map_err(|e| SidecarErr::Invalid(e.to_string()))?;
     SnapshotExecutionMetadata::new(ExecutionMetadata::initial_firecracker(arch, vec![]))
@@ -1156,6 +1136,11 @@ fn read_checkpoint_execution_and_memory_with_options(
     let absent = (opts.allow_instance_only_encrypted || opts.allow_absent_dir)
         .then_some(opts.allow_absent_dir);
     let Some(dir_fd) = open_pinned_sidecar_dir(root, segs, absent)? else {
+        if opts.required_pin.is_some() {
+            return Err(E::Invalid(
+                "required checkpoint pin is missing snapshot directory".into(),
+            ));
+        }
         if opts.allow_absent_dir && !opts.allow_instance_only_encrypted {
             return initial_fc_snapshot();
         }
@@ -1171,6 +1156,21 @@ fn read_checkpoint_execution_and_memory_with_options(
         return initial_fc_snapshot();
     };
     let snap = read_snapshot_json_at(&dir_fd)?;
+    if let Some((ref expected_sid, pin)) = opts.required_pin {
+        let matched = matches!(
+            &snap,
+            SnapshotJson::Memory(b)
+                if b.0.sandbox_id == *expected_sid
+                    && b.0.local_artifact_id == Some(pin)
+                    && b.0.artifact_kind == Some(pplx_space_snapshot_model::ArtifactKind::Full)
+                    && b.0.artifact_origin == Some(ArtifactOrigin::Suspend)
+        );
+        if !matched {
+            return Err(E::Invalid(format!(
+                "checkpoint snapshot.json does not match required suspend artifact pin {pin}"
+            )));
+        }
+    }
     let remote = opts.remote_staged
         || match &snap {
             SnapshotJson::Memory(b) => {
@@ -1443,16 +1443,6 @@ pub(in crate::service) fn check_sandbox_runtime_and_guest(
         .ok_or_else(|| Status::failed_precondition("checkpoint runtime or guest differs"))
 }
 
-async fn read_sidecar_async<T: Send + 'static>(
-    id: &str,
-    f: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, Status> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| Status::internal(format!("sidecar read task failed: {e}")))?
-        .map_err(|e| Status::failed_precondition(format!("unreadable checkpoint for {id}: {e}")))
-}
-
 pub(in crate::service) async fn read_checkpoint_snapshot_execution(
     id: &str,
     root: &Path,
@@ -1462,28 +1452,21 @@ pub(in crate::service) async fn read_checkpoint_snapshot_execution(
 ) -> Result<SnapshotExecutionMetadata, Status> {
     let root = root.to_path_buf();
     let segs: Vec<String> = segs.iter().map(|&s| s.into()).collect();
-    read_sidecar_async(id, move || {
+    let id = id.to_owned();
+    tokio::task::spawn_blocking(move || {
         let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
         read_checkpoint_execution_and_memory_with_options(&root, &refs, &opts, verify_memory)
-            .map_err(SidecarErr::msg)
     })
     .await
-}
-
-pub(in crate::service) async fn refuse_superseded_checkpoint_with_client(
-    c: &mut NodeManagerGrpcClient,
-    sbx: &SandboxRow,
-    (root, segs): (&Path, &[&str]),
-) -> Result<(), Status> {
-    let p = read_checkpoint_snapshot_execution(&sbx.id, root, segs, Default::default(), true)
-        .await?
-        .into_execution();
-    check_sandbox_runtime_and_guest(sbx, &p)?;
-    timeout_supersession(
-        &sbx.id,
-        refuse_superseded_execution_with_client(c, sbx, &p, PriorRestoreSelection::Unchecked),
-    )
-    .await
+    .map_err(|e| Status::internal(format!("sidecar read task failed: {e}")))?
+    .map_err(|e| match e {
+        SidecarErr::Io(msg) => {
+            Status::unavailable(format!("unreadable checkpoint for {id}: {msg}"))
+        }
+        SidecarErr::Invalid(msg) => {
+            Status::failed_precondition(format!("unreadable checkpoint for {id}: {msg}"))
+        }
+    })
 }
 
 pub(in crate::service) async fn refuse_superseded_checkpoint_with_node(
@@ -1501,37 +1484,6 @@ pub(in crate::service) async fn refuse_superseded_checkpoint_with_node(
         refuse_superseded_execution_with_node(nm, sbx, &p).await?;
     }
     Ok(())
-}
-
-pub(in crate::service) async fn refuse_superseded_prospective_checkpoint_with_node(
-    nm: &NodeManagerConnector,
-    sbx: &SandboxRow,
-    prosp_rt: SnapshotExecutionMetadata,
-    (root, segs): (&Path, &[&str]),
-    mem_path: &Path,
-) -> Result<(), Status> {
-    let (root, mem) = (root.to_path_buf(), mem_path.to_path_buf());
-    let segs: Vec<String> = segs.iter().map(|&s| s.into()).collect();
-    let prod = read_sidecar_async(&sbx.id, move || {
-        let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-        let label = refs.iter().fold(root.clone(), |a, s| a.join(s));
-        let merged =
-            match open_pinned_sidecar_dir(&root, &refs, Some(true)).map_err(SidecarErr::msg)? {
-                Some(fd) => match read_snapshot_json_at(&fd).map_err(SidecarErr::msg)? {
-                    SnapshotJson::Memory(b) => reconcile_sidecar_pair(&label, prosp_rt, b.2)?,
-                    SnapshotJson::Absent | SnapshotJson::DiskOnly => prosp_rt,
-                },
-                None => prosp_rt,
-            };
-        let fmib =
-            crate::service::create::memory_file_mib(&mem).map_err(|e| e.message().to_owned())?;
-        crate::service::create::restored_guest_memory_mib(merged.guest_memory(), fmib)
-            .map_err(|e| e.message().to_owned())?;
-        Ok(merged.into_execution())
-    })
-    .await?;
-    check_sandbox_runtime_and_guest(sbx, &prod)?;
-    refuse_superseded_execution_with_node(nm, sbx, &prod).await
 }
 
 #[cfg(test)]

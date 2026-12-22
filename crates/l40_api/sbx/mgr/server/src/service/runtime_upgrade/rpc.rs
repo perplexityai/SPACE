@@ -600,18 +600,11 @@ impl crate::service::SandboxManagerService {
             }
             return Ok(running);
         };
-        let verified_target_checkpoint = if sandbox.state.is_unowned(SandboxState::Suspended) {
-            let snap_dir =
-                crate::service::suspend_snapshot_publication::canonical_suspend_snapshot_dir(
-                    &self.cache_root().join(&sandbox.id),
-                );
-            let pinned =
-                super::staged_disk::require_pinned_checkpoint_identity(&sandbox, &snap_dir)
-                    .map_err(|status| Refusal::final_on(&sandbox, status))?;
-            Some((target, pinned.local_artifact_id))
-        } else {
-            None
-        };
+        let verified_target_checkpoint = sandbox
+            .state
+            .is_unowned(SandboxState::Suspended)
+            .then(|| sandbox.current_local_artifact_id.map(|pin| (target, pin)))
+            .flatten();
         if claim.is_none()
             && !self.claim_activation(
                 operation_id,

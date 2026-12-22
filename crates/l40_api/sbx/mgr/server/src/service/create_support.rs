@@ -421,27 +421,19 @@ pub(super) fn admit_warm_start(sandbox: &crate::db::SandboxRow) -> Result<(), St
 /// A transient row answers `FailedPrecondition`, where a cold Start answers
 /// `Unavailable`, deliberately: warm start does not wait out a transition, it
 /// refuses a row it cannot restage.
-#[cfg(test)]
 pub(super) fn write_warm_start_restaged(
     db: &crate::db::Connection,
     id: &str,
 ) -> Result<(), Status> {
-    write_warm_start_restaged_applied(db, id).map(drop)
-}
-
-pub(super) fn write_warm_start_restaged_applied(
-    db: &crate::db::Connection,
-    id: &str,
-) -> Result<bool, Status> {
     const CONTEXT: &str = "prepare recovered sandbox restore";
     let outcome = crate::db::restage_for_warm_start(db, id)
         .map_err(|error| Status::internal(format!("{CONTEXT}: {error}")))?;
     match state_write_result(outcome) {
-        Ok(_) => Ok(true),
+        Ok(_) => Ok(()),
         Err(StateWriteRejected::FromState { found })
             if found.is_unowned(SandboxState::Suspended) =>
         {
-            Ok(false)
+            Ok(())
         }
         Err(StateWriteRejected::FromState { found }) => Err(warm_start_refused(id, found)),
         Err(rejected) => Err(rejected.into_status(CONTEXT)),
@@ -888,18 +880,15 @@ pub(super) fn read_base_snapshot_execution_metadata(
 ) -> Result<pplx_space_execution_spec::SnapshotExecutionMetadata, Status> {
     use pplx_space_execution_spec::{ExecutionMetadata, SnapshotExecutionMetadata};
 
-    let metadata = match super::runtime_upgrade::node_effects::read_bounded_regular_file(
-        source_dir,
-        "metadata.json",
-    ) {
-        Ok(Some(bytes)) => {
+    let metadata = match std::fs::read(source_dir.join("metadata.json")) {
+        Ok(bytes) => {
             serde_json::from_slice::<SnapshotExecutionMetadata>(&bytes).map_err(|error| {
                 Status::failed_precondition(format!(
                     "invalid base snapshot runtime metadata: {error}"
                 ))
             })?
         }
-        Ok(None) => {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let architecture = std::env::consts::ARCH.parse().map_err(
                 |error: pplx_space_cpu_arch::ArchParseError| {
                     Status::failed_precondition(error.to_string())
@@ -912,7 +901,7 @@ pub(super) fn read_base_snapshot_execution_metadata(
             .map_err(|error| Status::failed_precondition(error.to_string()))?
         }
         Err(error) => {
-            return Err(Status::failed_precondition(format!(
+            return Err(Status::internal(format!(
                 "read base snapshot runtime metadata: {error}"
             )));
         }
@@ -923,37 +912,24 @@ pub(super) fn read_base_snapshot_execution_metadata(
 /// Stage the exact base snapshot's runtime and allocation evidence together.
 /// Older metadata lacks CPU allocation; the selected snapshot dimensions are
 /// authoritative for that artifact, unlike mutable template boot defaults.
-pub(super) fn effective_base_snapshot_runtime_metadata(
+pub(super) fn stage_base_snapshot_runtime_metadata(
     source_dir: &std::path::Path,
-    snapshot_vcpu: Option<pplx_space_execution_spec::VcpuCount>,
-) -> Result<pplx_space_execution_spec::SnapshotExecutionMetadata, Status> {
-    let metadata = read_base_snapshot_execution_metadata(source_dir)?;
-    let cpu_budget = metadata.cpu_budget().or(snapshot_vcpu);
-    Ok(metadata.with_cpu_budget(cpu_budget))
-}
-
-pub(super) fn write_staged_base_snapshot_runtime_metadata(
-    metadata: &pplx_space_execution_spec::SnapshotExecutionMetadata,
     destination_dir: &std::path::Path,
+    snapshot_vcpu: Option<pplx_space_execution_spec::VcpuCount>,
 ) -> Result<(), Status> {
-    let bytes = serde_json::to_vec_pretty(metadata).map_err(|error| {
-        Status::internal(format!("serialize base snapshot runtime metadata: {error}"))
-    })?;
+    let metadata = read_base_snapshot_execution_metadata(source_dir)?;
+    // Captured allocation wins; selected dimensions fill only legacy absence.
+    let cpu_budget = metadata.cpu_budget().or(snapshot_vcpu);
+    let bytes =
+        serde_json::to_vec_pretty(&metadata.with_cpu_budget(cpu_budget)).map_err(|error| {
+            Status::internal(format!("serialize base snapshot runtime metadata: {error}"))
+        })?;
     crate::snapshot_scheduler::write_file_atomic(destination_dir.join("runtime.json"), &bytes)
         .map_err(|error| {
             Status::internal(format!(
                 "write sandbox checkpoint runtime metadata: {error}"
             ))
         })
-}
-
-pub(super) fn stage_base_snapshot_runtime_metadata(
-    source_dir: &std::path::Path,
-    destination_dir: &std::path::Path,
-    snapshot_vcpu: Option<pplx_space_execution_spec::VcpuCount>,
-) -> Result<(), Status> {
-    let metadata = effective_base_snapshot_runtime_metadata(source_dir, snapshot_vcpu)?;
-    write_staged_base_snapshot_runtime_metadata(&metadata, destination_dir)
 }
 
 pub(super) async fn resolve_template_paths_for_start(

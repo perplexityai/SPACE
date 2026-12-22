@@ -509,18 +509,6 @@ pub(super) fn base_snapshot_matches_execution(
     }
 }
 
-pub(super) fn base_snapshot_execution_matches(
-    producer: &pplx_space_execution_spec::ExecutionMetadata,
-    execution: &pplx_space_execution_spec::ExecutionMetadata,
-) -> bool {
-    if !is_non_default_execution(execution) {
-        !is_non_default_execution(producer)
-    } else {
-        producer.environment() == execution.environment()
-            && boot_components_match(producer, execution)
-    }
-}
-
 fn boot_components_match(
     producer: &pplx_space_execution_spec::ExecutionMetadata,
     consumer: &pplx_space_execution_spec::ExecutionMetadata,

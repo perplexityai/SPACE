@@ -1178,11 +1178,8 @@ impl SandboxManagerService {
             // Older locally created snapshots may predate the artifact catalog.
             return Ok(None);
         };
-        let expected_path = self
-            .cache_root()
-            .join(format!("{sandbox_id}/snapshots/{snapshot_name}"))
-            .to_string_lossy()
-            .into_owned();
+        let expected_path =
+            pplx_space_host_layout::paths::sandbox_snapshot_dir(sandbox_id, snapshot_name);
         if publication.local_path != expected_path {
             return Err(Status::failed_precondition(
                 "rollback publication path differs",
@@ -1305,14 +1302,16 @@ impl SandboxManagerService {
                  been restored",
             ));
         }
-        let transferred_path = self
-            .cache_root()
-            .join(format!("{}/snapshots/{snapshot_name}", sandbox.id));
+        let transferred_path =
+            pplx_space_host_layout::paths::sandbox_snapshot_dir(&sandbox.id, snapshot_name);
         // GC owns a catalog lease, not the per-sandbox artifact lock. Checkout
         // before any destructive RPC, and retain it through the last file read.
         let snapshot_lease = self.checkout_rollback_snapshot(&sandbox.id, snapshot_name)?;
-        crate::db::transfer::validate_snapshot_binding(&transferred_path, &sandbox)
-            .map_err(|error| Status::failed_precondition(format!("snapshot identity: {error}")))?;
+        crate::db::transfer::validate_snapshot_binding(
+            std::path::Path::new(&transferred_path),
+            &sandbox,
+        )
+        .map_err(|error| Status::failed_precondition(format!("snapshot identity: {error}")))?;
         let id = sandbox.id.clone();
         let requested_route_identity =
             space_api_route_identity_from_wire(req.route_identity.as_ref())?;
@@ -1361,7 +1360,7 @@ impl SandboxManagerService {
         let (artifact_guard, snapshot_lease) = self
             .blocking_artifact_io(move |_| {
                 let ownership = (artifact_guard, snapshot_lease);
-                let path = transferred_path.as_path();
+                let path = std::path::Path::new(&transferred_path);
                 pplx_space_node_runtime_core::snapshot_files::validate_snapshot_rootfs(path)
                     .map_err(|error| {
                         Status::failed_precondition(format!("cannot rollback snapshot: {error}"))
@@ -1384,21 +1383,11 @@ impl SandboxManagerService {
 
         // Validate snapshot exists — check btrfs subvolumes for d-*, directories for f-*
         if is_full {
-            let snap_path = self
-                .cache_root()
-                .join(format!("{id}/snapshots/{snapshot_name}"));
-            if !snap_path.is_dir() {
+            let snap_path = format!("{CACHE_DIR}/{id}/snapshots/{snapshot_name}");
+            if !std::path::Path::new(&snap_path).is_dir() {
                 return Err(Status::not_found(format!(
                     "snapshot not found: {snapshot_name}"
                 )));
-            }
-            if auto_restart {
-                super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_client(
-                    &mut node_client,
-                    &sandbox,
-                    (self.cache_root(), &[&id, "snapshots", snapshot_name]),
-                )
-                .await?;
             }
         } else {
             let sandbox_id = id
@@ -1560,9 +1549,8 @@ impl SandboxManagerService {
             applied_route_identity = space_api_route_identity_to_wire(&route_identity);
             if is_full {
                 // Full snapshot: restore VM state from snapshot files instead of fresh boot
-                let cache = self.cache_root().display();
-                let snap_dir = format!("{cache}/{id}/snapshots/{snapshot_name}");
-                let snapshot_dir = format!("{cache}/{id}/snapshot");
+                let snap_dir = format!("{CACHE_DIR}/{id}/snapshots/{snapshot_name}");
+                let snapshot_dir = format!("{CACHE_DIR}/{id}/snapshot");
                 let copy_id = id.clone();
                 let writer = self.state_writer_lease("Rollback")?;
                 let _artifact_guard = self

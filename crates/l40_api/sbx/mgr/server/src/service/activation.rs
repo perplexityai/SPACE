@@ -617,6 +617,7 @@ impl SandboxManagerService {
         // `Upgraded` without booting, and the row it leaves must not send the
         // loop back into the upgrade.
         let mut runtime_upgrade = start.runtime_upgrade.as_ref();
+        let mut verified_target_checkpoint = None;
         loop {
             let sandbox = self.lookup_sandbox(&sandbox.id)?;
             let wake_policy =
@@ -775,6 +776,12 @@ impl SandboxManagerService {
                         outcome,
                         super::runtime_upgrade::RuntimeUpgradeOutcome::AlreadyOnTarget
                     ) {
+                        let current = self.lookup_sandbox(&sandbox.id)?;
+                        if current.state.is_unowned(SandboxState::Suspended) {
+                            verified_target_checkpoint = current
+                                .current_local_artifact_id
+                                .map(|pin| (upgrade.target(), pin));
+                        }
                         // Nothing was fenced or booted; the next pass starts or
                         // restores the sandbox as a Wake without the upgrade.
                         tracing::info!(
@@ -785,7 +792,7 @@ impl SandboxManagerService {
                     }
                 }
                 SandboxState::Suspended => {
-                    self.start_sandbox_with_authority(
+                    self.start_sandbox_with_upgrade_authority(
                         start.start_request(
                             &sandbox.id,
                             true,
@@ -797,6 +804,10 @@ impl SandboxManagerService {
                         )?,
                         false,
                         Self::sandbox_owner_local_route_identity_authority(&sandbox),
+                        super::start::StartAdmission {
+                            verified_target_checkpoint: verified_target_checkpoint.take(),
+                            ..Default::default()
+                        },
                     )
                     .await?;
                 }

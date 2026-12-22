@@ -315,12 +315,68 @@ fn initial_firecracker_execution_metadata()
 }
 
 #[cfg(test)]
+fn legacy_snapshot_execution_metadata()
+-> Result<pplx_space_execution_spec::SnapshotExecutionMetadata, RuntimeArtifactReadError> {
+    Ok(pplx_space_execution_spec::SnapshotExecutionMetadata::new(
+        initial_firecracker_execution_metadata()?,
+    )?)
+}
+
+#[cfg(test)]
 pub(super) fn checkpoint_execution_metadata(
     snapshot_dir: &str,
-) -> Result<pplx_space_execution_spec::SnapshotExecutionMetadata, String> {
-    super::runtime_upgrade::node_effects::read_checkpoint_execution_metadata_in_dir(
-        std::path::Path::new(snapshot_dir),
-    )
+) -> Result<pplx_space_execution_spec::SnapshotExecutionMetadata, RuntimeArtifactReadError> {
+    let runtime_path = std::path::PathBuf::from(snapshot_dir).join("runtime.json");
+    match std::fs::read(&runtime_path) {
+        Ok(bytes) => {
+            return serde_json::from_slice::<pplx_space_execution_spec::SnapshotExecutionMetadata>(
+                &bytes,
+            )
+            .map_err(|source| RuntimeArtifactReadError::Parse {
+                path: runtime_path,
+                source,
+            });
+        }
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(RuntimeArtifactReadError::Read {
+                path: runtime_path,
+                source,
+            });
+        }
+    }
+
+    let snapshot_path = std::path::PathBuf::from(snapshot_dir).join("snapshot.json");
+    match std::fs::read(&snapshot_path) {
+        Ok(bytes) => match serde_json::from_slice::<crate::snapshot_upload::SnapshotMeta>(&bytes) {
+            Ok(metadata) => metadata
+                .execution_metadata(host_architecture()?)
+                .map_err(|source| RuntimeArtifactReadError::Snapshot {
+                    path: snapshot_path,
+                    source,
+                }),
+            // Scheduled legacy sidecars contain only name/type/timestamp. A
+            // versioned snapshot that fails validation is not such a sidecar.
+            Err(source)
+                if source.is_data()
+                    && serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .is_ok_and(|value| value.get("version").is_none()) =>
+            {
+                legacy_snapshot_execution_metadata()
+            }
+            Err(source) => Err(RuntimeArtifactReadError::Parse {
+                path: snapshot_path,
+                source,
+            }),
+        },
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            legacy_snapshot_execution_metadata()
+        }
+        Err(source) => Err(RuntimeArtifactReadError::Read {
+            path: snapshot_path,
+            source,
+        }),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

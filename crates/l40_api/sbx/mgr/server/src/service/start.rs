@@ -18,11 +18,10 @@ use super::create::StartFromCheckpointLaunch;
 use super::create_support::{
     CheckpointRestoreRetryAction, RestoredSnapshotProvenance, RuntimeActivatedEvent,
     SUSPEND_CHECKPOINT, admit_warm_start, checkpoint_restore_retry_action,
-    checkpoint_start_response_for_existing_started_sandbox,
-    effective_base_snapshot_runtime_metadata, emit_runtime_activated_event,
+    checkpoint_start_response_for_existing_started_sandbox, emit_runtime_activated_event,
     guest_console_logs_enabled, resolve_template_paths_for_start,
-    template_runtime_defaults_for_sandbox_start, template_source_for_sandbox_prepare,
-    write_staged_base_snapshot_runtime_metadata, write_warm_start_restaged_applied,
+    stage_base_snapshot_runtime_metadata, template_runtime_defaults_for_sandbox_start,
+    template_source_for_sandbox_prepare, write_warm_start_restaged,
 };
 use super::network_runtime::{
     launch_net_gateway_via_node, net_gateway_launch_config, register_net_gateway_launch,
@@ -1616,9 +1615,7 @@ impl SandboxManagerService {
                 ctx.restore_placement,
                 SuspendRestorePlacement::OtherNode | SuspendRestorePlacement::RemoteOnly
             );
-        restored_snapshot.verified_target_checkpoint = ctx
-            .verified_target_checkpoint
-            .filter(|_| !restored_snapshot.remote_snapshot_staged);
+        restored_snapshot.verified_target_checkpoint = ctx.verified_target_checkpoint;
 
         // Do not check out a stale pin on a source-local or legacy start.
         // A prepared start instead owns the scope until it consumes it.
@@ -1766,7 +1763,6 @@ impl SandboxManagerService {
             return Ok(None);
         }
         admit_warm_start(sandbox)?;
-        super::runtime_upgrade::node_effects::require_decodable_execution(sandbox)?;
 
         self.ensure_snapshot_restore_supported("start_from_warm")?;
         // Staging writes the checkpoint directory and moves the row before the
@@ -1799,7 +1795,7 @@ impl SandboxManagerService {
         let snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
         let vmstate_path = snapshot_dir.join("vmstate");
 
-        let mut sandbox = if !vmstate_path.exists() {
+        if !vmstate_path.exists() {
             // Prefer the base snapshot of the sandbox's own environment's
             // build; see `sandbox_template_preference`.
             let resolved_template = resolve_template_paths_for_start(
@@ -1854,47 +1850,23 @@ impl SandboxManagerService {
                     &legacy
                 }
             };
-            let base_snap_dir = std::path::PathBuf::from(&snap_dir);
-            let base_vcpu = resolved_template.snapshot_vcpu;
-            let base_meta = tokio::task::spawn_blocking(move || {
-                effective_base_snapshot_runtime_metadata(&base_snap_dir, base_vcpu)
-            })
-            .await
-            .map_err(|e| Status::internal(format!("base metadata read task failed: {e}")))??;
-            let mismatch_err = || {
-                Status::failed_precondition(format!(
+            if !super::validation::base_snapshot_matches_execution(&snap_dir, execution) {
+                return Err(Status::failed_precondition(format!(
                     "base snapshot for template '{}' was captured under another execution environment; start cold instead",
                     sandbox.template
-                ))
-            };
-            if !super::validation::base_snapshot_execution_matches(base_meta.execution(), execution)
-            {
-                return Err(mismatch_err());
+                )));
             }
-            let sandbox = self.lookup_sandbox(&sandbox.id)?;
-            admit_warm_start(&sandbox)?;
-            super::runtime_upgrade::node_effects::require_decodable_execution(&sandbox)?;
-            if !super::validation::base_snapshot_execution_matches(
-                base_meta.execution(),
-                sandbox.execution_metadata.as_ref().unwrap_or(execution),
-            ) {
-                return Err(mismatch_err());
-            }
-            use super::runtime_upgrade::node_effects as ne;
-            ne::refuse_superseded_prospective_checkpoint_with_node(
-                &self.node_manager,
-                &sandbox,
-                base_meta.clone(),
-                (self.cache_root(), &[&sandbox.id, "snapshot"]),
-                std::path::Path::new(&base_snapshot),
-            )
-            .await?;
 
             std::fs::create_dir_all(&snapshot_dir)
                 .map_err(|e| Status::internal(format!("create snapshot dir: {e}")))?;
 
-            // Publish metadata before vmstate so an interrupted copy keeps allocation evidence.
-            write_staged_base_snapshot_runtime_metadata(&base_meta, &snapshot_dir)?;
+            // Publish metadata before vmstate: an interrupted copy must not make
+            // a retry observe a checkpoint without its allocation evidence.
+            stage_base_snapshot_runtime_metadata(
+                std::path::Path::new(&snap_dir),
+                &snapshot_dir,
+                resolved_template.snapshot_vcpu,
+            )?;
 
             pplx_space_node_runtime_core::reflink_copy(
                 std::path::Path::new(&base_vmstate),
@@ -1908,40 +1880,15 @@ impl SandboxManagerService {
                 &memory_path,
             )
             .map_err(|e| Status::internal(format!("reflink snapshot.base: {e}")))?;
-            sandbox
-        } else {
-            let sandbox = self.lookup_sandbox(&sandbox.id)?;
-            admit_warm_start(&sandbox)?;
-            use super::runtime_upgrade::node_effects as ne;
-            ne::refuse_superseded_checkpoint_with_node(
-                &self.node_manager,
-                &sandbox,
-                (self.cache_root(), &[&sandbox.id, "snapshot"]),
-                ne::CheckpointSidecarOptions::for_warm_existing(&sandbox),
-                true,
-            )
-            .await?;
-            sandbox
-        };
+        }
 
         if !sandbox.state.is_unowned(SandboxState::Suspended) {
-            let applied = {
-                let db = self.db_conn()?;
-                write_warm_start_restaged_applied(&db, &sandbox.id)?
-            };
-            if !applied {
-                return Err(Status::aborted(
-                    "sandbox state changed during warm-start restaging; retry",
-                ));
-            }
-            sandbox.state = SandboxState::Suspended.into();
-            sandbox.failure_reason = None;
-            sandbox.restore_operation = None;
-            sandbox.current_local_artifact_id = None;
-            sandbox.current_local_artifact_kind = None;
-            sandbox.current_local_artifact_origin = None;
+            let db = self.db_conn()?;
+            write_warm_start_restaged(&db, &sandbox.id)?;
         }
         drop(artifact_guard);
+
+        let sandbox = self.lookup_sandbox(&sandbox.id)?;
 
         self.resolve_start_context_route_identity(&sandbox, ctx)?;
         let space_api_route_identity = ctx.space_api_route_identity.clone();

@@ -795,10 +795,13 @@ impl SandboxManagerService {
             .join("snapshot")
             .to_string_lossy()
             .into_owned();
-        let opts = ne::CheckpointSidecarOptions::for_suspend_sandbox(
+        let mut opts = ne::CheckpointSidecarOptions::for_suspend_sandbox(
             sandbox,
             restored_snapshot.remote_snapshot_staged,
         );
+        opts.required_pin = restored_snapshot
+            .verified_target_checkpoint
+            .map(|(_, pin)| (id.to_owned(), pin));
         let se =
             ne::read_checkpoint_snapshot_execution(id, cache_root, &[id, "snapshot"], opts, false)
                 .await?;
@@ -822,16 +825,20 @@ impl SandboxManagerService {
         let requested_execution = restore_selection
             .as_ref()
             .map_or_else(|| prod.clone(), |s| s.execution.clone());
-        let replaces_residual_binding = restored_snapshot.remote_replaces_residual_binding
-            || (!sandbox.execution_metadata_undecodable
-                && restored_snapshot
-                    .verified_target_checkpoint
-                    .is_some_and(|(target, pin)| {
-                        prod.environment() == Some(target)
-                            && sandbox.current_local_artifact_id == Some(pin)
-                    }));
-        if (sandbox.execution_metadata.is_some() || sandbox.execution_metadata_undecodable)
-            && !replaces_residual_binding
+        if let Some((target, pin)) = restored_snapshot.verified_target_checkpoint {
+            if prod.environment() != Some(target) || sandbox.current_local_artifact_id != Some(pin)
+            {
+                return Err(Status::failed_precondition(format!(
+                    "sandbox {id}'s checkpoint no longer matches the runtime upgrade's decided \
+                     target {target} and artifact pin {pin}"
+                )));
+            }
+            super::runtime_upgrade::residual_saved_binding_admits_target_checkpoint(
+                sandbox, target,
+            )
+            .map_err(super::runtime_upgrade::Refusal::into_status)?;
+        } else if (sandbox.execution_metadata.is_some() || sandbox.execution_metadata_undecodable)
+            && !restored_snapshot.remote_replaces_residual_binding
         {
             let prior = match restore_selection.as_ref() {
                 Some(s) => ne::PriorRestoreSelection::Selected(s),
