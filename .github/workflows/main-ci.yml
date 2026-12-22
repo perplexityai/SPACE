@@ -224,35 +224,6 @@ jobs:
     secrets:
       BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
-  # Prune superseded Cargo registry entries after the static checks save them.
-  rust_cache_cleanup:
-    if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' }}
-    name: Delete superseded package caches
-    # After the Cargo registry's only writer, so it prunes what that saved.
-    needs:
-      - bazel_rust_static
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      actions: write
-      contents: read
-    steps:
-      - name: Check out SPACE
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # It keeps the copies for main's newest inputs, not this run's: main runs
-      # of several commits overlap and save out of order, and an older
-      # commit's run must not delete what the newest commit restores.
-      - name: Delete superseded package caches
-        if: ${{ !cancelled() }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: >-
-          python3 ci/scripts/package-cache.py prune --repository "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF}"
-          --remote origin --branch main
-
   space-ci:
     if: always() && github.repository == 'perplexityai/SPACE'
     name: space-ci

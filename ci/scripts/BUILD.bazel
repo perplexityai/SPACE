@@ -17,7 +17,6 @@ exports_files(
         "lib/test-deps.sh",
         "lib/uv-run.sh",
         "mirror-images.sh",
-        "package-cache.py",
         "pull-ci-reuse.py",
         "resolve-migration-base.sh",
         "run-python-tests.sh",
@@ -96,11 +95,6 @@ _SH_TEST_DATA = {
         "//scripts:check-postgres-migrations-isolated.sh",
         "//scripts:lib/migration-base.sh",
     ],
-    "test-check-release-build-features.sh": [
-        "check-release-build-features.sh",
-        "release-feature-policy.txt",
-        "//:rust-toolchain.toml",
-    ],
     "test-ensure-uv.sh": [
         "ensure-uv.sh",
     ],
@@ -146,10 +140,6 @@ _SH_TEST_DATA = {
     ],
 }
 
-_RUST_SH_TESTS = {
-    "test-check-release-build-features.sh": True,
-}
-
 _JQ_SH_TESTS = {
     "test-infra-images.sh": True,
     "test-guest-kernel-ci.sh": True,
@@ -182,7 +172,6 @@ assert_sh_test_parity(
     srcs = _SH_TEST_SRCS,
     data_by_src = _SH_TEST_DATA,
     extra_maps = {
-        "_RUST_SH_TESTS": _RUST_SH_TESTS,
         "_JQ_SH_TESTS": _JQ_SH_TESTS,
         "_PYTHON_SH_TESTS": _PYTHON_SH_TESTS,
         "_MODERATE_SH_TESTS": _MODERATE_SH_TESTS,
@@ -202,8 +191,6 @@ assert_sh_test_parity(
         ] + _PUBLISHER_ARGS if src == "test-infra-images.sh" else [],
         data = _SH_TEST_DATA[src],
         system_tools = (
-            ["//bazel/system_tools:rust"] if src in _RUST_SH_TESTS else []
-        ) + (
             ["//bazel/system_tools:jq"] if src in _JQ_SH_TESTS else []
         ) + (
             ["//bazel/system_tools:python3"] if src in _PYTHON_SH_TESTS else []

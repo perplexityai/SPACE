@@ -630,21 +630,6 @@ sh_binary(
     deps = ["@rules_shell//shell/runfiles"],
 )
 
-sh_binary(
-    name = "cargo_env_runner",
-    srcs = ["cargo_env_runner.sh"],
-    args = [
-        "$(rlocationpath @rules_rust//rust/toolchain:current_cargo_files)",
-        "$(rlocationpath @rules_rust//rust/toolchain:current_rustc_files)",
-    ],
-    data = [
-        "@rules_rust//rust/toolchain:current_cargo_files",
-        "@rules_rust//rust/toolchain:current_rustc_files",
-    ],
-    visibility = ["//visibility:public"],
-    deps = ["@rules_shell//shell/runfiles"],
-)
-
 _SBX_GRAPHS = [
     "//crates/l50_app/sbx/mgr/svc:service_graph",
     "//crates/l50_app/sbx/mgr/svc:migration_graph",
