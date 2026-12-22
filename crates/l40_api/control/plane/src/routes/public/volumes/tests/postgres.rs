@@ -927,6 +927,7 @@ async fn set_user_of_row(
 /// this answer on the Postgres store. The route's own check of the row's
 /// user has its test on the in-memory store, in the parent module:
 /// `a_read_with_an_asserted_owner_hides_a_row_of_another_user_that_the_store_returns`.
+/// Each read calls the store once.
 #[tokio::test]
 async fn a_federated_read_of_a_row_of_the_same_subject_in_another_organization_reads_as_an_unknown_id()
 -> TestDbResult<()> {
@@ -935,21 +936,23 @@ async fn a_federated_read_of_a_row_of_the_same_subject_in_another_organization_r
     let (volume, user_a, user_b) = one_subject_in_two_organizations(&db, &app).await?;
     let caller = subject_of(UPSTREAM_ORG_A);
     let unknown = PublicVolumeId::new().to_string();
-    let (missing, _) = read_each_way(&app, &store, "asserting", &caller, &unknown).await;
+    let (missing, store_calls) = read_each_way(&app, &store, "asserting", &caller, &unknown).await;
     for (status, _) in &missing {
         assert_eq!(*status, StatusCode::NOT_FOUND);
     }
+    assert_eq!(store_calls, [1; 4]);
 
     set_user_of_row(&db, &volume, user_a, user_b).await?;
     let id = volume["id"].as_str().unwrap();
-    let (read, _) = read_each_way(&app, &store, "asserting", &caller, id).await;
+    let (read, store_calls) = read_each_way(&app, &store, "asserting", &caller, id).await;
     assert_eq!(read, missing);
+    assert_eq!(store_calls, [1; 4]);
     Ok(())
 }
 
 /// The control of the test above, with the row as the create wrote it: the
 /// asserted owner that created a volume reads it, on GET and HEAD under both
-/// prefixes.
+/// prefixes, with one store call for each read.
 #[tokio::test]
 async fn a_federated_read_by_the_asserted_owner_that_created_the_volume_is_200() -> TestDbResult<()>
 {
@@ -958,8 +961,9 @@ async fn a_federated_read_by_the_asserted_owner_that_created_the_volume_is_200()
     let (volume, _, _) = one_subject_in_two_organizations(&db, &app).await?;
     let caller = subject_of(UPSTREAM_ORG_A);
     let id = volume["id"].as_str().unwrap();
-    let (read, _) = read_each_way(&app, &store, "asserting", &caller, id).await;
+    let (read, store_calls) = read_each_way(&app, &store, "asserting", &caller, id).await;
     assert_eq!(read, shown_each_way(&volume));
+    assert_eq!(store_calls, [1; 4]);
     Ok(())
 }
 
@@ -985,7 +989,8 @@ async fn a_volume_of_another_local_user(db: &TestDb, app: &Router) -> TestDbResu
 /// A read with no asserted owner is scoped to the organization and not to
 /// the user. A local user reads the volume of another local user of its
 /// organization, and a local user of another organization reads it as the
-/// 404 of an unknown id, on GET and HEAD under both prefixes.
+/// 404 of an unknown id, on GET and HEAD under both prefixes. Each read calls
+/// the store once.
 #[tokio::test]
 async fn a_local_read_shows_a_volume_to_another_user_of_its_organization_and_to_no_other_organization()
 -> TestDbResult<()> {
@@ -996,42 +1001,19 @@ async fn a_local_read_shows_a_volume_to_another_user_of_its_organization_and_to_
     seed_key(&db, other_org, "outside", false).await?;
     let rid = [("x-request-id", "req-volume-local")];
     let id = volume["id"].as_str().unwrap();
-    let (read, _) = read_each_way(&app, &store, "second", &rid, id).await;
+    let (read, store_calls) = read_each_way(&app, &store, "second", &rid, id).await;
     assert_eq!(read, shown_each_way(&volume));
+    assert_eq!(store_calls, [1; 4]);
 
     let unknown = PublicVolumeId::new().to_string();
-    let (missing, _) = read_each_way(&app, &store, "outside", &rid, &unknown).await;
+    let (missing, store_calls) = read_each_way(&app, &store, "outside", &rid, &unknown).await;
     for (status, _) in &missing {
         assert_eq!(*status, StatusCode::NOT_FOUND);
     }
-    let (read, _) = read_each_way(&app, &store, "outside", &rid, id).await;
+    assert_eq!(store_calls, [1; 4]);
+    let (read, store_calls) = read_each_way(&app, &store, "outside", &rid, id).await;
     assert_eq!(read, missing);
-    Ok(())
-}
-
-/// Each read of the three tests above calls the store once, on GET and HEAD
-/// under both prefixes: the owner's read, the read of an unknown id, the read
-/// of a row whose user is not the caller, and a local read.
-#[tokio::test]
-async fn a_read_calls_the_store_once_whether_or_not_the_user_of_the_row_is_the_caller()
--> TestDbResult<()> {
-    let db = pg_test_db().await?;
-    let (store, app) = app_under_both_prefixes(&db, StoreKind::Postgres).await?;
-    let (volume, user_a, user_b) = one_subject_in_two_organizations(&db, &app).await?;
-    let local = a_volume_of_another_local_user(&db, &app).await?;
-    let caller = subject_of(UPSTREAM_ORG_A);
-    let unknown = PublicVolumeId::new().to_string();
-    let (id, local_id) = (
-        volume["id"].as_str().unwrap(),
-        local["id"].as_str().unwrap(),
-    );
-
-    let (_, owner) = read_each_way(&app, &store, "asserting", &caller, id).await;
-    let (_, missing) = read_each_way(&app, &store, "asserting", &caller, &unknown).await;
-    set_user_of_row(&db, &volume, user_a, user_b).await?;
-    let (_, another_user) = read_each_way(&app, &store, "asserting", &caller, id).await;
-    let (_, local) = read_each_way(&app, &store, "second", &[], local_id).await;
-    assert_eq!([owner, missing, another_user, local], [[1; 4]; 4]);
+    assert_eq!(store_calls, [1; 4]);
     Ok(())
 }
 

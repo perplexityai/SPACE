@@ -704,6 +704,9 @@ async fn create_volume_two_orgs_auth_and_federated_attribution(
                 org_id: "other-org".parse()?,
                 subject_id: "123".parse()?,
             }),
+            // Only the stored subject differs: the row keeps its user, its
+            // issuer and its upstream organization.
+            named("456"),
         ] {
             memory
                 .volumes
