@@ -618,8 +618,6 @@ const SUPERSESSION_NODE_TIMEOUT: std::time::Duration = std::time::Duration::from
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::service) struct CheckpointSidecarOptions {
     pub(in crate::service) remote_staged: bool,
-    pub(in crate::service) allow_instance_only_encrypted: bool,
-    pub(in crate::service) require_memory_file: bool,
     allow_absent_dir: bool,
     retry_pin: Option<(String, Option<LocalArtifactId>, Option<ArtifactOrigin>)>,
 }
@@ -633,8 +631,6 @@ impl CheckpointSidecarOptions {
         );
         Self {
             remote_staged: remote,
-            allow_instance_only_encrypted: s.volume_encryption && !remote,
-            require_memory_file: false,
             allow_absent_dir: false,
             retry_pin: Some(pin),
         }
@@ -967,35 +963,69 @@ fn resolve_snapshot_meta_execution(
 
 enum SnapshotJson {
     Absent,
-    DiskOnly(Box<SnapshotMeta>),
+    DiskOnly,
     Memory(Box<(SnapshotMeta, u64)>),
 }
 
-impl SnapshotJson {
-    fn meta(&self) -> Option<&SnapshotMeta> {
-        match self {
-            Self::Absent => None,
-            Self::DiskOnly(m) => Some(m),
-            Self::Memory(b) => Some(&b.0),
-        }
+fn snapshot_json_wrong_pin_value(
+    value: &serde_json::Value,
+    expected_sid: &str,
+    expected_pin: LocalArtifactId,
+) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj
+        .get("sandbox_id")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|found| found != expected_sid)
+    {
+        return true;
     }
+    obj.get("local_artifact_id")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| s.parse::<LocalArtifactId>().ok())
+        .is_some_and(|found| found != expected_pin)
 }
 
-fn read_snapshot_json_at(dir_fd: &std::fs::File) -> Result<SnapshotJson, SidecarErr> {
+fn read_snapshot_json_at(
+    dir_fd: &std::fs::File,
+    expected_pin: Option<(&str, LocalArtifactId)>,
+) -> Result<SnapshotJson, SidecarErr> {
     let Some(bytes) = read_optional_sidecar_at(dir_fd, "snapshot.json")? else {
         return Ok(SnapshotJson::Absent);
     };
     match serde_json::from_slice::<SnapshotMeta>(&bytes) {
-        Ok(m) if m.artifact_kind == Some(pplx_space_snapshot_model::ArtifactKind::Disk) => {
-            Ok(SnapshotJson::DiskOnly(Box::new(m)))
+        Ok(m) => {
+            if let Some((expected_sid, expected_pin)) = expected_pin
+                && (m.sandbox_id != expected_sid
+                    || m.local_artifact_id
+                        .is_some_and(|found| found != expected_pin))
+            {
+                return Err(SidecarErr::WrongPin(format!(
+                    "checkpoint snapshot.json does not match the checkpoint it pins ({expected_pin})"
+                )));
+            }
+            if m.artifact_kind == Some(pplx_space_snapshot_model::ArtifactKind::Disk) {
+                Ok(SnapshotJson::DiskOnly)
+            } else {
+                Ok(SnapshotJson::Memory(Box::new((m, bytes.len() as u64))))
+            }
         }
-        Ok(m) => Ok(SnapshotJson::Memory(Box::new((m, bytes.len() as u64)))),
-        Err(e)
-            if e.is_data()
-                && serde_json::from_slice(&bytes)
-                    .is_ok_and(|v| is_scheduled_snapshot_sidecar(&v)) =>
-        {
-            Ok(SnapshotJson::Absent)
+        Err(e) if e.is_data() => {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if is_scheduled_snapshot_sidecar(&v) {
+                    return Ok(SnapshotJson::Absent);
+                }
+                if let Some((expected_sid, expected_pin)) = expected_pin
+                    && snapshot_json_wrong_pin_value(&v, expected_sid, expected_pin)
+                {
+                    return Err(SidecarErr::WrongPin(format!(
+                        "checkpoint snapshot.json does not match the checkpoint it pins ({expected_pin})"
+                    )));
+                }
+            }
+            Err(SidecarErr::Invalid(format!("parse snapshot.json: {e}")))
         }
         Err(e) => Err(SidecarErr::Invalid(format!("parse snapshot.json: {e}"))),
     }
@@ -1120,7 +1150,7 @@ pub(super) async fn checkpoint_execution_metadata_for_sandbox(
     cache_root: &Path,
 ) -> Result<SnapshotExecutionMetadata, Refusal> {
     let mut o = CheckpointSidecarOptions::for_suspend_sandbox(sbx, false);
-    (o.allow_instance_only_encrypted, o.allow_absent_dir) = (false, true);
+    o.allow_absent_dir = true;
     let (root, sid) = (cache_root.to_path_buf(), sbx.id.clone());
     tokio::task::spawn_blocking(move || {
         read_checkpoint_execution_and_memory_with_options(&root, &[&sid, "snapshot"], &o, false)
@@ -1144,42 +1174,25 @@ fn read_checkpoint_execution_and_memory_with_options(
 ) -> Result<SnapshotExecutionMetadata, SidecarErr> {
     use SidecarErr as E;
     let label = segs.iter().fold(root.to_path_buf(), |a, s| a.join(s));
-    let absent = (opts.allow_instance_only_encrypted || opts.allow_absent_dir)
-        .then_some(opts.allow_absent_dir);
+    let absent = opts.allow_absent_dir.then_some(true);
     let Some(dir_fd) = open_pinned_sidecar_dir(root, segs, absent)? else {
-        if opts.allow_absent_dir && !opts.allow_instance_only_encrypted {
-            return initial_fc_snapshot();
-        }
-        let sid = segs
-            .first()
-            .copied()
-            .ok_or_else(|| E::Io("no sandbox".into()))?;
-        let ifd = open_pinned_sidecar_dir(root, &[sid, "instance"], None)?
-            .ok_or_else(|| E::Io("no instance".into()))?;
-        for n in ["cow.luks", "snapshot.luks"] {
-            regular_file_len_at(&ifd, n)?.ok_or_else(|| E::Io(format!("{n} not regular")))?;
-        }
         return initial_fc_snapshot();
     };
-    let snap = read_snapshot_json_at(&dir_fd)?;
-    if opts.allow_absent_dir
-        && let Some((ref expected_sid, Some(expected_pin), _)) = opts.retry_pin
-        && let Some(meta) = snap.meta()
-        && (meta.sandbox_id != *expected_sid
-            || meta
-                .local_artifact_id
-                .is_some_and(|found| found != expected_pin))
-    {
-        return Err(E::WrongPin(format!(
-            "checkpoint snapshot.json does not match the checkpoint it pins ({expected_pin})"
-        )));
-    }
+    let expected_pin = opts
+        .allow_absent_dir
+        .then(|| {
+            opts.retry_pin
+                .as_ref()
+                .and_then(|(sid, pin, _)| pin.map(|pin| (sid.as_str(), pin)))
+        })
+        .flatten();
+    let snap = read_snapshot_json_at(&dir_fd, expected_pin)?;
     let snap_exec = match &snap {
         SnapshotJson::Memory(b) => {
             let arch = host_architecture().map_err(|e| E::Invalid(e.to_string()))?;
             Some(resolve_snapshot_meta_execution(&b.0, arch).map_err(E::Invalid)?)
         }
-        SnapshotJson::Absent | SnapshotJson::DiskOnly(_) => None,
+        SnapshotJson::Absent | SnapshotJson::DiskOnly => None,
     };
     let remote = opts.remote_staged
         || match &snap {
@@ -1201,9 +1214,9 @@ fn read_checkpoint_execution_and_memory_with_options(
         (Some(rt), SnapshotJson::Memory(_), Some(exec)) => {
             reconcile_sidecar_pair(&label, rt, exec).map_err(E::Invalid)?
         }
-        (Some(rt), SnapshotJson::Absent | SnapshotJson::DiskOnly(_), _) => rt,
+        (Some(rt), SnapshotJson::Absent | SnapshotJson::DiskOnly, _) => rt,
         (None, SnapshotJson::Memory(_), Some(exec)) => exec,
-        (None, SnapshotJson::DiskOnly(_), _) => {
+        (None, SnapshotJson::DiskOnly, _) => {
             return Err(E::Invalid("disk snapshot not checkpoint".into()));
         }
         (None, SnapshotJson::Absent, _) if remote => {
@@ -1216,7 +1229,6 @@ fn read_checkpoint_execution_and_memory_with_options(
         let mib = match open_regular_file_at(&dir_fd, "memory")? {
             Some((_, m)) if m.len() == 0 => return Err(E::Invalid("memory is empty".into())),
             Some((_, m)) => Some(m.len().div_ceil(1024 * 1024)),
-            None if opts.require_memory_file => return Err(E::Io("memory is missing".into())),
             None => None,
         };
         crate::service::create::restored_guest_memory_mib(resolved.guest_memory(), mib)
@@ -1486,12 +1498,96 @@ pub(in crate::service) async fn refuse_superseded_checkpoint_with_node(
     Ok(())
 }
 
+pub(in crate::service) async fn read_local_sidecar_codec(root: &Path, id: &str) -> &'static str {
+    let root = root.to_path_buf();
+    let id = id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let Ok(Some(dir_fd)) = open_pinned_sidecar_dir(&root, &[&id, "snapshot"], Some(true))
+        else {
+            return crate::metrics::snapshot::CODEC_FULL;
+        };
+        let Ok(Some(bytes)) = read_optional_sidecar_at(&dir_fd, "snapshot.json") else {
+            return crate::metrics::snapshot::CODEC_FULL;
+        };
+        let Ok(meta) = serde_json::from_slice::<SnapshotMeta>(&bytes) else {
+            return crate::metrics::snapshot::CODEC_FULL;
+        };
+        crate::metrics::snapshot::codec_tag_from_diff_format(meta.rootfs_diff_format.as_deref())
+    })
+    .await
+    .unwrap_or(crate::metrics::snapshot::CODEC_FULL)
+}
+
+pub(in crate::service) async fn refuse_superseded_snapshot_meta_with_node(
+    nm: &NodeManagerConnector,
+    sbx: &SandboxRow,
+    meta: &SnapshotMeta,
+) -> Result<(), Status> {
+    if meta.artifact_kind == Some(pplx_space_snapshot_model::ArtifactKind::Disk) {
+        return Err(Status::failed_precondition(format!(
+            "unreadable checkpoint for {}: disk snapshot not checkpoint",
+            sbx.id
+        )));
+    }
+    let arch = host_architecture().map_err(|e| Status::failed_precondition(e.to_string()))?;
+    let prod = resolve_snapshot_meta_execution(meta, arch)
+        .map_err(|e| {
+            Status::failed_precondition(format!("unreadable checkpoint for {}: {e}", sbx.id))
+        })?
+        .into_execution();
+    check_sandbox_runtime_and_guest(sbx, &prod)?;
+    refuse_superseded_execution_with_node(nm, sbx, &prod).await
+}
+
+fn check_rollback_destination_snapshot_dir(root: &Path, id: &str) -> Result<(), SidecarErr> {
+    use nix::{
+        errno::Errno::ENOENT,
+        fcntl::AtFlags,
+        sys::stat::{SFlag, fstatat},
+    };
+    let Some(dest_fd) = open_pinned_sidecar_dir(root, &[id, "snapshot"], Some(false))? else {
+        return Ok(());
+    };
+    for name in ["vmstate", "memory", "runtime.json", "snapshot.json"] {
+        match fstatat(&dest_fd, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(st) if (SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT) == SFlag::S_IFDIR => {
+                return Err(SidecarErr::Invalid(format!(
+                    "rollback destination snapshot/{name} is a directory"
+                )));
+            }
+            Ok(_) | Err(ENOENT) => {}
+            Err(e) => {
+                return Err(SidecarErr::Io(format!(
+                    "stat rollback destination snapshot/{name}: {e}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::service) async fn check_rollback_full_snapshot_restore_with_client(
     client: &mut NodeManagerGrpcClient,
     sbx: &SandboxRow,
     (root, segs): (&Path, &[&str]),
 ) -> Result<(), Status> {
     use crate::service::start_support::{START_NODE_METADATA_TIMEOUT, start_stage_timeout};
+    let dest_root = root.to_path_buf();
+    let dest_id = sbx.id.clone();
+    tokio::task::spawn_blocking(move || {
+        check_rollback_destination_snapshot_dir(&dest_root, &dest_id)
+    })
+    .await
+    .map_err(|e| Status::internal(format!("destination check task failed: {e}")))?
+    .map_err(|e| match e {
+        SidecarErr::Io(msg) => Status::unavailable(format!(
+            "unreadable rollback destination for {}: {msg}",
+            sbx.id
+        )),
+        SidecarErr::Invalid(msg) | SidecarErr::WrongPin(msg) => Status::failed_precondition(
+            format!("unreadable rollback destination for {}: {msg}", sbx.id),
+        ),
+    })?;
     let prod = read_checkpoint_snapshot_execution(
         &sbx.id,
         root,

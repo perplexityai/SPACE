@@ -114,6 +114,14 @@ fn disk_snapshot_rollback_start_request(
     }
 }
 
+fn unlink_existing_snapshot_file(path: &std::path::Path, label: &str) -> Result<(), Status> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Status::internal(format!("remove stale {label}: {error}"))),
+    }
+}
+
 fn replace_optional_snapshot_sidecar(
     source_dir: &str,
     target_dir: &str,
@@ -121,17 +129,10 @@ fn replace_optional_snapshot_sidecar(
 ) -> Result<(), Status> {
     let source = std::path::PathBuf::from(source_dir).join(filename);
     let target = std::path::PathBuf::from(target_dir).join(filename);
+    unlink_existing_snapshot_file(&target, &format!("snapshot sidecar {filename}"))?;
     match std::fs::copy(&source, &target) {
         Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::remove_file(&target) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(Status::internal(format!(
-                    "remove stale snapshot sidecar {filename}: {error}"
-                ))),
-            }
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(Status::internal(format!(
             "copy snapshot sidecar {filename}: {error}"
         ))),
@@ -1589,23 +1590,47 @@ impl SandboxManagerService {
                         // to the future waiting for the blocking thread.
                         let _writer = writer;
                         let _snapshot_lease = snapshot_lease;
+                        match std::fs::symlink_metadata(&snapshot_dir) {
+                            Ok(meta) if !meta.file_type().is_dir() => {
+                                return Err(Status::failed_precondition(format!(
+                                    "rollback destination {snapshot_dir} is not a real directory"
+                                )));
+                            }
+                            Ok(_) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => {
+                                return Err(Status::internal(format!(
+                                    "inspect snapshot dir: {error}"
+                                )));
+                            }
+                        }
                         std::fs::create_dir_all(&snapshot_dir)
                             .map_err(|e| Status::internal(format!("create snapshot dir: {e}")))?;
 
                         // Reflink vmstate
                         let vmstate_src = format!("{snap_dir}/vmstate");
+                        let vmstate_dst = format!("{snapshot_dir}/vmstate");
+                        unlink_existing_snapshot_file(
+                            std::path::Path::new(&vmstate_dst),
+                            "snapshot vmstate",
+                        )?;
                         pplx_space_node_runtime_core::reflink_copy(
                             std::path::Path::new(&vmstate_src),
-                            std::path::Path::new(&format!("{snapshot_dir}/vmstate")),
+                            std::path::Path::new(&vmstate_dst),
                         )
                         .map_err(|e| Status::internal(format!("reflink vmstate: {e}")))?;
 
                         // Reflink full memory. Memory diffs are not a supported
                         // checkpoint format.
                         let memory_src = format!("{snap_dir}/memory");
+                        let memory_dst = format!("{snapshot_dir}/memory");
+                        unlink_existing_snapshot_file(
+                            std::path::Path::new(&memory_dst),
+                            "snapshot memory",
+                        )?;
                         pplx_space_node_runtime_core::reflink_copy(
                             std::path::Path::new(&memory_src),
-                            std::path::Path::new(&format!("{snapshot_dir}/memory")),
+                            std::path::Path::new(&memory_dst),
                         )
                         .map_err(|e| Status::internal(format!("reflink memory: {e}")))?;
                         replace_optional_snapshot_sidecar(

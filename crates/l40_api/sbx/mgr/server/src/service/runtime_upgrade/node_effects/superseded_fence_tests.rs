@@ -681,4 +681,139 @@ async fn pin_check_precedes_execution_resolution_for_v2_without_execution() {
         read(sid.as_str(), actual_pin),
         Err(SidecarErr::Invalid(_))
     ));
+
+    // Mixed-version / undecodable `execution` object with a mismatched pin must
+    // still classify as retryable `WrongPin` rather than final `Invalid`.
+    let raw = serde_json::json!({
+        "version": 2,
+        "sandbox_id": sid,
+        "local_artifact_id": actual_pin.to_string(),
+        "artifact_kind": "full",
+        "artifact_origin": "suspend",
+        "source": { "runtime": "firecracker" },
+        "execution": { "schema_version": 99, "missing_state_format": true }
+    });
+    wj(dir.path(), "snapshot.json", &raw);
+    for (s, p) in [
+        (sid.as_str(), expected_pin),
+        (other_sid.as_str(), actual_pin),
+    ] {
+        assert!(matches!(read(s, p), Err(SidecarErr::WrongPin(_))));
+    }
+    assert!(matches!(
+        read(sid.as_str(), actual_pin),
+        Err(SidecarErr::Invalid(_))
+    ));
+}
+
+#[tokio::test]
+async fn hardened_local_codec_ignores_fifo_and_warm_start_fences_before_restage() {
+    let (e0, e1) = environments();
+    let (_t, svc, id) = mk_svc(SandboxState::Stopped, Some(&e1), None);
+    let snap = svc.cache_root().join(&id).join("snapshot");
+    fs::create_dir_all(&snap).unwrap();
+
+    // A FIFO `snapshot.json` must not block the async worker during codec lookup.
+    nix::unistd::mkfifo(&snap.join("snapshot.json"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let codec = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        read_local_sidecar_codec(svc.cache_root(), &id),
+    )
+    .await
+    .expect("codec lookup must not block on FIFO");
+    assert_eq!(codec, crate::metrics::snapshot::CODEC_FULL);
+    fs::remove_file(snap.join("snapshot.json")).unwrap();
+
+    // Stopped sandbox with a disk pin and a retained superseded checkpoint:
+    // warm Start must refuse BEFORE `write_warm_start_restaged` mutates the row.
+    let disk_pin = LocalArtifactId::new();
+    let execution = svc.lookup_sandbox(&id).unwrap().node_execution_id;
+    let disk_dir = svc.cache_root().join(&id).join("instance");
+    fs::create_dir_all(&disk_dir).unwrap();
+    w(&disk_dir, "rootfs.ext4", b"e1-disk");
+    svc.local_artifacts()
+        .publish_stopped(&id, execution, disk_pin, &disk_dir.to_string_lossy())
+        .unwrap();
+    w(&snap, "vmstate", b"vm");
+    w(&snap, "memory", &[0u8; 64]);
+    wj(&snap, "runtime.json", &sem(&e0));
+
+    let err = svc
+        .start_sandbox(
+            crate::proto::StartRequest {
+                sandbox_id: id.clone(),
+                from_warm: true,
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .expect_err("superseded retained checkpoint must be refused before restaging");
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
+    let row = svc.lookup_sandbox(&id).unwrap();
+    assert!(row.state.is_unowned(SandboxState::Stopped));
+    assert_eq!(row.current_local_artifact_id, Some(disk_pin));
+}
+
+#[tokio::test]
+async fn rollback_destination_symlink_rejected_pre_stop_and_remote_meta_fenced() {
+    let (e0, e1) = environments();
+    let cleanups = Arc::new(AtomicUsize::new(0));
+    let cc = Arc::clone(&cleanups);
+    let node = FakeNodeManager::default()
+        .unary("CleanupSandbox", move |_: CleanupSandboxRequest| {
+            cc.fetch_add(1, Ordering::SeqCst);
+            Err::<CleanupSandboxResponse, _>(tonic::Status::aborted("sentinel-stop"))
+        })
+        .serve();
+
+    let (_t, svc, id) = mk_svc(SandboxState::Started, Some(&e1), Some(node.connector()));
+    db::update_user(
+        &svc.db.lock().unwrap(),
+        &id,
+        &pplx_space_accounts::ROOT_SANDBOX_OWNER,
+    )
+    .unwrap();
+    let root = svc.cache_root().join(&id);
+    let src_snap = root.join("snapshots").join("f-e1-snap");
+    fs::create_dir_all(&src_snap).unwrap();
+    w(&src_snap, "vmstate", b"vm");
+    w(&src_snap, "memory", &[0u8; 64]);
+    wj(&src_snap, "runtime.json", &sem(&e1));
+
+    // Symlinked `<id>/snapshot` destination must be refused pre-stop so the VM
+    // is never stopped or stranded.
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("snapshot")).unwrap();
+    let err = svc
+        .rollback(crate::service::activation_support::internal_request(
+            crate::proto::RollbackRequest {
+                sandbox_id: id.clone(),
+                snapshot_name: "f-e1-snap".into(),
+                auto_restart: true,
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect_err("symlinked destination snapshot dir must fail pre-stop");
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
+    assert_eq!(cleanups.load(Ordering::SeqCst), 0);
+
+    // Pre-stage remote metadata fence rejects superseded `SnapshotMeta` and
+    // admits a matching one before any rootfs replacement or repin.
+    let row = svc.lookup_sandbox(&id).unwrap();
+    let mut meta_e0 = sm(V2, Some(sem(&e0)));
+    meta_e0.sandbox_id = id.clone();
+    meta_e0.artifact_kind = Some(ArtifactKind::Full);
+    let err = refuse_superseded_snapshot_meta_with_node(&svc.node_manager, &row, &meta_e0)
+        .await
+        .expect_err("superseded remote meta must be refused");
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
+
+    let mut meta_e1 = sm(V2, Some(sem(&e1)));
+    meta_e1.sandbox_id = id.clone();
+    meta_e1.artifact_kind = Some(ArtifactKind::Full);
+    refuse_superseded_snapshot_meta_with_node(&svc.node_manager, &row, &meta_e1)
+        .await
+        .expect("matching remote meta must be admitted");
 }

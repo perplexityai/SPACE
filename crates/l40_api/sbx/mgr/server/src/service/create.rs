@@ -121,7 +121,7 @@ pub(super) fn encrypted_restore_snapshot_error_status(
     error.into_status(reason)
 }
 
-pub(super) fn memory_file_mib(path: &std::path::Path) -> Result<Option<u64>, Status> {
+fn memory_file_mib(path: &std::path::Path) -> Result<Option<u64>, Status> {
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -809,7 +809,17 @@ impl SandboxManagerService {
         let (captured_vcpu, captured_memory) = (se.cpu_budget(), se.guest_memory());
         let cpu_budget = restore_cpu_budget(vcpu, captured_vcpu)?;
         let prod = se.into_execution();
-        ne::check_sandbox_runtime_and_guest(sandbox, &prod)?;
+        if sandbox.volume_encryption {
+            if let Some(saved) = sandbox.execution_metadata.as_ref()
+                && (saved.runtime().kind != prod.runtime().kind || saved.guest() != prod.guest())
+            {
+                return Err(Status::failed_precondition(
+                    "checkpoint runtime or guest differs",
+                ));
+            }
+        } else {
+            ne::check_sandbox_runtime_and_guest(sandbox, &prod)?;
+        }
         let restore_selection = if prod.environment().is_some() {
             let fut =
                 super::environment_selection::select_restore_with_client(&mut node_client, &prod);

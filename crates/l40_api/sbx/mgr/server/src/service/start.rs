@@ -980,7 +980,7 @@ impl SandboxManagerService {
                         error.message()
                     ))
                 })?;
-                let codec = codec_from_local_sidecar(&sandbox);
+                let codec = codec_from_local_sidecar(self.cache_root(), &sandbox).await;
                 cross_node_start.emit(sandbox.volume_encryption);
                 crate::metrics::snapshot::restore_completed(
                     "cross_node",
@@ -1565,6 +1565,12 @@ impl SandboxManagerService {
                 None
             };
             if restored_snapshot.preparation.is_none() {
+                let enforce_remote_supersession = !sandbox.volume_encryption
+                    && sandbox.execution_metadata.is_some()
+                    && !matches!(
+                        ctx.restore_placement,
+                        SuspendRestorePlacement::OtherNode | SuspendRestorePlacement::RemoteOnly
+                    );
                 start_stage(
                     "restore.remote_suspend_stage",
                     &sandbox.id,
@@ -1583,6 +1589,7 @@ impl SandboxManagerService {
                                 ctx.execution_generation,
                                 ctx.space_api_route_identity.activation_attempt_id,
                                 claim,
+                                enforce_remote_supersession,
                             )
                         },
                     ),
@@ -1670,7 +1677,7 @@ impl SandboxManagerService {
             None
         };
         let restore_started_at = std::time::Instant::now();
-        let codec = codec_from_local_sidecar(&sandbox);
+        let codec = codec_from_local_sidecar(self.cache_root(), &sandbox).await;
         crate::metrics::snapshot::restore_started("in_place", codec, sandbox.volume_encryption);
         // Placement alone cannot distinguish a local checkpoint from a remote
         // snapshot staged on the same node. Record provenance after staging;
@@ -1868,6 +1875,22 @@ impl SandboxManagerService {
                 &memory_path,
             )
             .map_err(|e| Status::internal(format!("reflink snapshot.base: {e}")))?;
+        } else if !sandbox.volume_encryption {
+            // A stopped sandbox can still retain a local checkpoint from before
+            // a runtime change. Fence it under the artifact lock before
+            // `write_warm_start_restaged` mutates the row to `Suspended` and
+            // clears its disk pin.
+            use super::runtime_upgrade::node_effects as ne;
+            let opts = ne::CheckpointSidecarOptions::for_suspend_sandbox(sandbox, false);
+            let p = (self.cache_root(), &[sandbox.id.as_str(), "snapshot"][..]);
+            ne::refuse_superseded_checkpoint_with_node(
+                &self.node_manager,
+                sandbox,
+                p,
+                opts,
+                sandbox.execution_metadata.is_some(),
+            )
+            .await?;
         }
 
         if !sandbox.state.is_unowned(SandboxState::Suspended) {

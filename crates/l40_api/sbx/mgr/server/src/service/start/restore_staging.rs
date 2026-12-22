@@ -44,6 +44,7 @@ pub(in crate::service) fn local_suspend_snapshot_materialized(
     plaintext_snapshot || same_node_encrypted_snapshot || cross_node_encrypted_snapshot
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_suspend_restore_dir(
     service: &SandboxManagerService,
     sandbox: &crate::db::SandboxRow,
@@ -52,6 +53,7 @@ pub(super) async fn prepare_suspend_restore_dir(
     execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
     activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     claim: Option<&crate::db::route_activation_claims::OpenRouteActivationClaim>,
+    enforce_supersession: bool,
 ) -> Result<RestoredSnapshotProvenance, crate::snapshot_restore::RestoreError> {
     use crate::snapshot_restore::RestoreError;
     let existing_scope = {
@@ -116,8 +118,67 @@ pub(super) async fn prepare_suspend_restore_dir(
             "restore execution changed before staging",
         )));
     }
+    let mut effective_storage_uri = storage_uri;
+    if enforce_supersession {
+        // Pull only metadata into the hidden transfer-scoped staging directory
+        // and verify supersession before touching `instance/` or repinning the
+        // sandbox row, so a refusal preserves the retained disk and pin.
+        let staged_meta = match effective_storage_uri.as_deref() {
+            Some(uri) => {
+                crate::snapshot_restore::restore_pull_metadata_from_uri_scoped(
+                    &sandbox_id,
+                    uri,
+                    transfer_scope_id,
+                )
+                .await
+            }
+            None => {
+                crate::snapshot_restore::restore_pull_metadata_scoped(
+                    &sandbox_id,
+                    transfer_scope_id,
+                )
+                .await
+            }
+        };
+        let staged_meta = match staged_meta {
+            Ok(staged) => staged,
+            Err(stage_error) => {
+                service
+                    .cancel_restore_transfer_scope_and_remove_staging(&sandbox_id, &scope)
+                    .await
+                    .map_err(|cleanup_error| {
+                        RestoreError::Other(format!(
+                            "{stage_error}; cancel failed in-place restore transfer scope \
+                             {transfer_scope_id}: {cleanup_error}"
+                        ))
+                    })?;
+                return Err(stage_error);
+            }
+        };
+        if let Err(status) = crate::service::runtime_upgrade::node_effects::
+            refuse_superseded_snapshot_meta_with_node(
+                &service.node_manager,
+                sandbox,
+                &staged_meta.meta,
+            )
+            .await
+        {
+            service
+                .cancel_restore_transfer_scope_and_remove_staging(&sandbox_id, &scope)
+                .await
+                .map_err(|cleanup_error| {
+                    RestoreError::Other(format!(
+                        "{status}; cancel failed in-place restore transfer scope \
+                         {transfer_scope_id}: {cleanup_error}"
+                    ))
+                })?;
+            return Err(RestoreError::AdmissionRejected(status));
+        }
+        effective_storage_uri = Some(staged_meta.storage_uri);
+        let _ = std::fs::remove_dir_all(&scope.staging_dir);
+    }
     let owner = &sandbox.user;
-    let prepared = match storage_uri.as_deref() {
+    let prepared = match effective_storage_uri.as_deref() {
         Some(storage_uri) => {
             crate::snapshot_restore::prepare_restore_dir_from_uri(
                 &sandbox_id,
