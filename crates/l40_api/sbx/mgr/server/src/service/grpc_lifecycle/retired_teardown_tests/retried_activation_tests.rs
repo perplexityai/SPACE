@@ -282,6 +282,77 @@ async fn prepared_restore_requires_the_current_binding_after_receive() {
     .await;
 }
 
+/// A streamed receive leaves no `rootfs.btrfs-send`, so its record alone must
+/// let the restore be sealed, and recovered once published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streamed_receive_seals_and_recovers_only_what_it_reconstructed() {
+    use crate::snapshot_restore::tests::{recovers_as_published, stage_streamed_rootfs};
+    with_cluster_api(CurrencyClusterApi::bound(), async || {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conn = crate::db::test_conn();
+        let (id, prepared) =
+            crate::service::recovery_cross_node::tests::reconstructed_checkpoint(&conn, root);
+        let service = SandboxManagerService::for_test(conn);
+        let id: SandboxId = id.parse().unwrap();
+        let stream = root.join("snapshot/rootfs.btrfs-send");
+        let rootfs = root.join("instance/rootfs.ext4");
+        let record = root.join("snapshot/.streamed-rootfs.json");
+        for file in [
+            &pplx_space_volmgr_client::verified_replica_provenance_path(&stream),
+            &stream,
+            &rootfs,
+        ] {
+            std::fs::remove_file(file).unwrap();
+        }
+        let accepted = async || {
+            (
+                service
+                    .seal_preparation(&prepared, root, None)
+                    .await
+                    .is_ok(),
+                recovers_as_published(root, id, &prepared.source),
+            )
+        };
+
+        let scope = prepared.scope.transfer_scope_id;
+        stage_streamed_rootfs(root, id, &prepared.source, scope).await;
+        assert_eq!(accepted().await, (true, true));
+        assert!(prepared.matches(root));
+
+        let recorded = std::fs::read(&record).unwrap();
+        // A published root outlives its transfer scope, so only sealing binds it.
+        for (field, value, recovers) in [
+            ("version", serde_json::json!(2), false),
+            ("sandbox_id", SandboxId::new().to_string().into(), false),
+            (
+                "subject_id",
+                format!("sandbox:{}", SandboxId::new()).into(),
+                false,
+            ),
+            (
+                "s3_uri",
+                "s3://bucket/other/rootfs.btrfs-send".into(),
+                false,
+            ),
+            ("transfer_scope_id", "another-scope".into(), true),
+        ] {
+            let mut other: serde_json::Value = serde_json::from_slice(&recorded).unwrap();
+            other[field] = value;
+            std::fs::write(&record, serde_json::to_vec(&other).unwrap()).unwrap();
+            assert_eq!(accepted().await, (false, recovers), "{field}");
+        }
+        std::fs::remove_file(&record).unwrap();
+        assert_eq!(accepted().await, (false, false), "no record");
+
+        std::fs::write(&record, &recorded).unwrap();
+        assert_eq!(accepted().await, (true, true), "the original record");
+        std::fs::write(&rootfs, b"written later").unwrap();
+        assert_eq!(accepted().await, (false, false), "a changed rootfs");
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_restore_replaces_the_previous_suspend_pin() {
     use crate::service::start::finish_in_place_restore;

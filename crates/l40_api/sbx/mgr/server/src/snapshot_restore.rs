@@ -24,6 +24,7 @@
 use pplx_space_accounts::JobId;
 use pplx_space_snapshot_model::SnapshotId;
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -40,6 +41,7 @@ use pplx_space_volmgr_client::{
     ensure_file_replica_with_config, proto::PullFileRequest, read_verified_replica_provenance,
     snapshot_artifact_to_proto, verified_replica_provenance_path,
 };
+use sha2::{Digest, Sha256};
 use tracing::Instrument;
 
 use crate::snapshot_upload::{SnapshotUploadConfig, build_artifact_uri};
@@ -1086,6 +1088,21 @@ pub(crate) fn reclaimable_published_remote_restore_source_at(
     Ok(Some(source))
 }
 
+// A changed or replaced file invalidates completion. The scope and execution
+// fences, not file attributes, exclude writers and prevent post-boot reuse.
+pub(crate) fn hash_file_identity(hash: &mut Sha256, path: &Path) -> Option<()> {
+    let stat = path.symlink_metadata().ok()?;
+    if !stat.is_file() || stat.len() == 0 {
+        return None;
+    }
+    hash.update(stat.dev().to_le_bytes());
+    hash.update(stat.ino().to_le_bytes());
+    hash.update(stat.len().to_le_bytes());
+    hash.update(stat.ctime().to_le_bytes());
+    hash.update(stat.ctime_nsec().to_le_bytes());
+    Some(())
+}
+
 fn published_remote_restore_artifacts_complete(
     canonical_sandbox_dir: &Path,
     sandbox_id: SandboxId,
@@ -1111,12 +1128,21 @@ fn published_remote_restore_artifacts_complete(
     };
     let snapshot_complete = artifacts.into_iter().all(|artifact| {
         let path = snapshot_dir.join(artifact.local_name);
-        path.is_file()
+        let verified = path.is_file()
             && read_verified_replica_provenance(&path).is_ok_and(|provenance| {
                 provenance.subject_id == expected_subject
                     && provenance.storage_uri.as_wire()
                         == restore_artifact_uri(&config, artifact.kind.file_name())
-            })
+            });
+        // A streamed receive leaves no file to verify, only its own record.
+        verified
+            || (artifact.kind == SnapshotArtifact::RootfsBtrfsSend
+                && streamed_rootfs_verified(
+                    canonical_sandbox_dir,
+                    sandbox_id,
+                    expected_storage_uri,
+                    None,
+                ))
     });
     snapshot_complete
         && (meta.encrypted || canonical_sandbox_dir.join("instance/rootfs.ext4").is_file())
@@ -2771,6 +2797,7 @@ async fn stage_encrypted_restore(
 mod btrfs_staging;
 
 use self::btrfs_staging::stage_btrfs_send_restore;
+pub(crate) use self::btrfs_staging::streamed_rootfs_verified;
 #[cfg(test)]
 use self::btrfs_staging::{
     StreamReceiveOutcome, btrfs_restore_artifacts, ensure_local_template, run_btrfs_staging,
