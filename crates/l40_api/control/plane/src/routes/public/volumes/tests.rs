@@ -106,12 +106,13 @@ impl VolumeStore for InMemoryVolumeStore {
         })
     }
 
-    /// The check of the state and the removal are one step under the lock.
-    /// The replay entry of the create stays.
+    /// The check of the user, the check of the state and the removal are
+    /// one step under the lock. The replay entry of the create stays.
     fn delete_available_volume(
         &self,
         org_id: OrgId,
         volume_id: PublicVolumeId,
+        owner_user_id: UserId,
     ) -> VolumeStoreFuture<'_, (), DeleteVolumeError> {
         self.delete_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
@@ -122,6 +123,9 @@ impl VolumeStore for InMemoryVolumeStore {
             let key = (org_id, volume_id);
             let available = match volumes.get(&key) {
                 None => return Err(DeleteVolumeError::NotFound),
+                Some(volume) if volume.owner_user_id != owner_user_id => {
+                    return Err(DeleteVolumeError::NotFound);
+                }
                 Some(volume) => matches!(volume.state, VolumeState::Available { .. }),
             };
             if !available {
@@ -258,11 +262,16 @@ impl VolumeStore for TestStore {
         &self,
         org_id: OrgId,
         volume_id: PublicVolumeId,
+        owner_user_id: UserId,
     ) -> VolumeStoreFuture<'_, (), DeleteVolumeError> {
         self.delete_calls.fetch_add(1, Ordering::SeqCst);
         match &self.backend {
-            Backend::InMemory(store) => store.delete_available_volume(org_id, volume_id),
-            Backend::Postgres(store) => store.delete_available_volume(org_id, volume_id),
+            Backend::InMemory(store) => {
+                store.delete_available_volume(org_id, volume_id, owner_user_id)
+            }
+            Backend::Postgres(store) => {
+                store.delete_available_volume(org_id, volume_id, owner_user_id)
+            }
         }
     }
 }
@@ -306,6 +315,7 @@ on_both_stores!(
     delete_volume_removes_the_volume_and_keeps_the_create_replay,
     delete_volume_hides_a_volume_from_every_caller_but_its_owner,
     delete_volume_lets_any_key_of_the_organization_delete_a_volume_with_no_owner,
+    delete_volume_leaves_a_volume_that_has_another_user_than_the_one_passed,
 );
 
 async fn seed_key(
@@ -2108,10 +2118,52 @@ async fn delete_volume_lets_any_key_of_the_organization_delete_a_volume_with_no_
     Ok(())
 }
 
-/// Only the in-memory store can hold a bound volume: the Postgres store has
-/// no state yet and never answers `InUse`. A volume that is attaching,
-/// attached or failed while bound answers 409 with the reason
-/// `volume_in_use` and stays as it was. Available again, it is deleted.
+/// A store deletes a volume only for the user that the volume has. The
+/// handler passes the user of the volume that it read. With another user, as
+/// when the volume got one after that read, the store answers `NotFound` and
+/// the volume stays as it was. With the user of the volume, the store
+/// deletes it. The handler never passes another user than the one it read,
+/// so the test calls the store. A row that gets another user between the
+/// read and the delete of one request needs Postgres:
+/// `postgres::an_http_delete_that_waits_while_the_row_gets_another_user_is_404_and_leaves_the_row`.
+async fn delete_volume_leaves_a_volume_that_has_another_user_than_the_one_passed(
+    kind: StoreKind,
+) -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let user = seed_key(&db, org_id, "vol-user", false).await?;
+    let other = seed_key(&db, org_id, "vol-other", false).await?;
+    assert_ne!(user, other);
+    let store = TestStore::new(kind, &db);
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
+    let (status, _, created) = post(&app, Some("vol-user"), "create-for-user", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id: PublicVolumeId = created["id"].as_str().unwrap().parse().unwrap();
+    let before = store.get_volume(org_id, id).await?;
+    assert_eq!(
+        before.as_ref().map(|volume| volume.owner_user_id),
+        Some(user)
+    );
+
+    let refused = store.delete_available_volume(org_id, id, other).await;
+    assert!(
+        matches!(refused, Err(DeleteVolumeError::NotFound)),
+        "{refused:?}"
+    );
+    assert_eq!(store.get_volume(org_id, id).await?, before);
+
+    let deleted = store.delete_available_volume(org_id, id, user).await;
+    assert!(matches!(deleted, Ok(())), "{deleted:?}");
+    assert_eq!(store.get_volume(org_id, id).await?, None);
+    Ok(())
+}
+
+/// A volume that is attaching, attached or failed while bound answers 409
+/// with the reason `volume_in_use` and stays as it was. For another user
+/// than the volume's, the store answers `NotFound` for it, not `InUse`.
+/// Available again, it is deleted. Here the in-memory store holds the three
+/// states of the API. On the Postgres store, where a row is available or
+/// not: `postgres::an_http_delete_of_a_row_that_is_not_available_is_409_and_leaves_the_row`.
 #[tokio::test]
 async fn delete_volume_refuses_a_bound_volume_and_deletes_it_once_available() -> TestDbResult<()> {
     let db = pg_test_db().await?;
@@ -2154,6 +2206,13 @@ async fn delete_volume_refuses_a_bound_volume_and_deletes_it_once_available() ->
             volume.state = state;
             volume.clone()
         };
+        let other = store
+            .delete_available_volume(org_id, id, UserId::new())
+            .await;
+        assert!(
+            matches!(other, Err(DeleteVolumeError::NotFound)),
+            "{other:?}"
+        );
         let calls = store.delete_calls.load(Ordering::SeqCst);
         let (status, _, error) = delete().await;
         assert_eq!(status, StatusCode::CONFLICT, "{:?}", bound.state);

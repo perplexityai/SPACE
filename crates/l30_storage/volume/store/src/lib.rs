@@ -9,15 +9,15 @@
 //! expired. The table has no state column, so the age of a row, by the
 //! database clock, is all that says so. One SQL predicate in this crate
 //! defines the rule, and every verb that asks whether a row is expired
-//! ([`volume_by_id`], [`delete_volume`], [`prune_expired_volumes`],
-//! [`count_expired_volumes`], [`user_volume_rows`], [`org_volume_rows`]) is
-//! built from it.
+//! ([`volume_by_id`], [`lock_volume_owner`], [`delete_volume`],
+//! [`prune_expired_volumes`], [`count_expired_volumes`],
+//! [`user_volume_rows`], [`org_volume_rows`]) is built from it.
 
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use pplx_space_accounts::{OrgId, SandboxOwnerSource, UserId};
-use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_postgres_pool::{DbError, Executor, Tx};
 use pplx_space_public_api::limits::MAX_VOLUME_MIB;
 use pplx_space_sql_locator::sql;
 use sqlx::Row;
@@ -191,6 +191,128 @@ pub async fn volume_by_id(
     }))
 }
 
+/// What [`lock_volume_owner`] reads from the row it locks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockedVolume {
+    /// The owner: the `user_id` of the row.
+    pub user_id: UserId,
+    /// Whether no sandbox has the volume reserved or mounted. `true` only
+    /// when all three hold: the `bind_state` of the row is `available`, its
+    /// `bound_sandbox_id` is null, and no `volume_mounts` row names the
+    /// volume. The constraints of the two tables make the three agree. The
+    /// lock reads each of them and does not rest on that.
+    pub free: bool,
+}
+
+/// Lock the volume `id` of the organization `org_id` and read its owner, the
+/// `user_id` of the row, and whether it is free.
+///
+/// `None` when no row has that id, when the row is of another organization,
+/// and when the row is expired: the cases in which [`delete_volume`] deletes
+/// nothing. No row is locked then.
+///
+/// The row lock (`FOR UPDATE`) lasts until the caller's transaction ends.
+/// Until then no other transaction changes or deletes the row, so the owner
+/// and the state that this verb returns are those of the row that a
+/// [`delete_volume`] in the same transaction deletes. The statement waits
+/// for a transaction that holds the row. Under Read Committed, it then reads
+/// the row as that transaction left it: the new owner of a row that got one,
+/// the new state of a row that was bound or released, and `None` for a row
+/// that was deleted or is expired now.
+///
+/// The mount rows are read in a second statement, after the row lock is
+/// held. One statement would read them as they were before it waited, and
+/// miss a mount row that the transaction it waited for inserted. An insert
+/// of a mount row takes a key-share lock on its volume row for the foreign
+/// key. So it waits for this lock, and this lock waits for it: the second
+/// statement sees every mount row that can be there before the caller's
+/// transaction ends.
+///
+/// It takes the caller's open transaction and nothing else, so the lock has
+/// a transaction to last in. A call with a pool, or with a connection that
+/// may have no transaction open, does not compile. The example ends with
+/// such a call:
+///
+/// ```compile_fail,E0308
+/// use pplx_space_accounts::OrgId;
+/// use pplx_space_postgres_pool::{Db, DbError};
+/// use pplx_space_volume_store::lock_volume_owner;
+/// use sqlx::PgConnection;
+/// use uuid::Uuid;
+///
+/// async fn caller(
+///     db: &Db,
+///     connection: &mut PgConnection,
+///     org_id: OrgId,
+///     id: Uuid,
+/// ) -> Result<(), DbError> {
+///     let mut tx = db.begin().await?;
+///     lock_volume_owner(&mut tx, org_id, id).await?;
+///     tx.commit().await?;
+///     lock_volume_owner(connection, org_id, id).await?;
+///     Ok(())
+/// }
+/// ```
+///
+/// The same text without that call compiles:
+///
+/// ```no_run
+/// use pplx_space_accounts::OrgId;
+/// use pplx_space_postgres_pool::{Db, DbError};
+/// use pplx_space_volume_store::lock_volume_owner;
+/// use sqlx::PgConnection;
+/// use uuid::Uuid;
+///
+/// async fn caller(
+///     db: &Db,
+///     _connection: &mut PgConnection,
+///     org_id: OrgId,
+///     id: Uuid,
+/// ) -> Result<(), DbError> {
+///     let mut tx = db.begin().await?;
+///     lock_volume_owner(&mut tx, org_id, id).await?;
+///     tx.commit().await?;
+///     Ok(())
+/// }
+/// ```
+pub async fn lock_volume_owner(
+    tx: &mut Tx<'_>,
+    org_id: OrgId,
+    id: Uuid,
+) -> Result<Option<LockedVolume>, DbError> {
+    static QUERY: LazyLock<String> = LazyLock::new(|| {
+        let expired = expired_sql();
+        sql!(format!(
+            "SELECT v.user_id, v.bind_state = 'available' AND v.bound_sandbox_id IS NULL
+               FROM volumes v
+              WHERE v.id = $1
+                AND v.org_id = $2
+                AND NOT ({expired})
+                FOR UPDATE"
+        ))
+    });
+    let row = sqlx::query_as::<_, (UserId, bool)>(sqlx::AssertSqlSafe(QUERY.as_str()))
+        .bind(id)
+        .bind(org_id)
+        .fetch_optional((&mut *tx).into_sqlx())
+        .await?;
+    let Some((user_id, unbound)) = row else {
+        return Ok(None);
+    };
+    // A statement of its own, so that it reads the mount rows as they are
+    // now that the row lock is held.
+    let mounted = sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = $1)"
+    ))
+    .bind(id)
+    .fetch_one(tx.into_sqlx())
+    .await?;
+    Ok(Some(LockedVolume {
+        user_id,
+        free: unbound && !mounted,
+    }))
+}
+
 /// Delete the volume `id` of the organization `org_id`, and return whether
 /// it deleted a row.
 ///
@@ -200,28 +322,18 @@ pub async fn volume_by_id(
 /// deletes it.
 ///
 /// One statement applies the three conditions to the row it deletes. It
-/// takes no row lock first and reads no other table.
+/// reads no other table.
 ///
-/// The statement does not look at `user_id`. A caller that lets only the
-/// owner delete reads the row with [`volume_by_id`] first and checks the
-/// owner there. That check still holds at the delete because of two facts.
-///
-/// The first: no statement changes the `user_id` or the `org_id` of a row
-/// after its insert. This crate, which owns the table, has no `UPDATE` of
-/// it. A verb that changes either must lock the row first, and this delete
-/// must then check the owner under that lock.
-///
-/// The second: an id is not used a second time, so a row that this delete
-/// finds is the row that the caller read. The primary key of the table is
-/// `id`, and [`insert_volume`] takes the id from its caller. The one
-/// production caller, the control plane's route that creates a volume,
-/// makes a new id for each row, a version 7 UUID. The table does not keep
-/// the id of a deleted row, so nothing in the database stops a second use.
-/// With an id that is used again after a delete, this delete could remove a
-/// row of another owner in the same organization. This fact ends when a
-/// caller of [`insert_volume`] takes the id from outside the service, as
-/// from a request. A caller of this delete must then not rely on its
-/// earlier read, and this delete must check the owner in its own statement.
+/// The statement does not test `user_id`: called alone, it does not leave a
+/// row because of its owner. A caller that lets only the owner delete, and
+/// only a volume that no sandbox has, calls [`lock_volume_owner`] first, in
+/// the transaction of this delete, and deletes only when the owner it
+/// returns is the one the caller authorized and the volume is free. The row
+/// is locked from that read to the end of the transaction, so this delete
+/// removes the row that the caller checked. That holds also when another
+/// transaction changes the `user_id` or the `bind_state` of the row, or
+/// deletes the row and inserts one with the same id, after the caller's
+/// first read.
 pub async fn delete_volume(
     executor: impl Executor<'_>,
     org_id: OrgId,

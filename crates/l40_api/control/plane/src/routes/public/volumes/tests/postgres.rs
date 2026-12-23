@@ -920,6 +920,12 @@ async fn set_user_of_row(
     Ok(())
 }
 
+/// The user of the `volumes` row of a volume.
+async fn user_of_row(pool: &PgPool, id: PublicVolumeId) -> TestDbResult<UserId> {
+    let user = sqlx::query_scalar(sql!("SELECT user_id FROM volumes WHERE id = $1"));
+    Ok(user.bind(id.as_uuid()).fetch_one(pool).await?)
+}
+
 /// The route's answer for a row with the organization of the user in A and
 /// with the user in B: the user in A reads it as the 404 of an unknown id,
 /// on GET and HEAD under both prefixes. The store's `volume_by_id` returns
@@ -1129,8 +1135,9 @@ async fn an_http_delete_of_an_expired_row_is_404_and_leaves_the_row() -> TestDbR
     assert_eq!(age("0 seconds").await?.rows_affected(), 1);
     assert_eq!(item(&app, Method::DELETE, key, id).await, missing);
     assert_eq!(http.delete_calls.load(Ordering::SeqCst), 0);
+    let user = user_of_row(&db.pool, id).await?;
     let direct = store(&db)
-        .delete_available_volume(OrgId::from_uuid(SEED_ORG_ID), id)
+        .delete_available_volume(OrgId::from_uuid(SEED_ORG_ID), id, user)
         .await;
     assert!(
         matches!(direct, Err(DeleteVolumeError::NotFound)),
@@ -1228,6 +1235,266 @@ async fn an_http_delete_that_waits_while_the_row_expires_is_404_and_leaves_the_r
     assert_eq!(late, missing);
     assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
     assert_eq!(counts(&db.pool).await, (1, 1));
+    Ok(())
+}
+
+/// A delete that passes the read and then waits for the row, while another
+/// session gives the row another user of the organization and commits. The
+/// delete reads the user of the row again under its lock on the row. The row
+/// is not the one that the request was authorized against: the delete
+/// deletes nothing and answers the 404 of an unknown id. A second delete
+/// reads the row as it is now and deletes it: the volume has no owner, so
+/// any key of the organization may. No production path changes the user of
+/// a row, so the test does it in SQL.
+#[tokio::test]
+async fn an_http_delete_that_waits_while_the_row_gets_another_user_is_404_and_leaves_the_row()
+-> TestDbResult<()> {
+    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
+    let key = "moved-key";
+    let (store, app, _, id) = app_with_a_volume(&db, key, "moved-1").await?;
+    let other = seed_key(&db, OrgId::from_uuid(SEED_ORG_ID), "moved-other", false).await?;
+    assert_ne!(user_of_row(&db.pool, id).await?, other);
+    let missing = item(&app, Method::DELETE, key, PublicVolumeId::new()).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+
+    let side = PgPool::connect(&db.database_url).await?;
+    let mut holder = side.begin().await?;
+    sqlx::query(sql!("SELECT id FROM volumes WHERE id = $1 FOR UPDATE"))
+        .bind(id.as_uuid())
+        .execute(&mut *holder)
+        .await?;
+    // The holder ends before any assert, so a failure leaves no blocked request.
+    let hand_over = async {
+        let seen = lock_waiters(&side, 1).await;
+        let moved = sqlx::query(sql!("UPDATE volumes SET user_id = $2 WHERE id = $1"))
+            .bind(id.as_uuid())
+            .bind(other)
+            .execute(&mut *holder)
+            .await;
+        (seen, moved, holder.commit().await)
+    };
+    let (late, (seen, moved, committed)) =
+        tokio::join!(item(&app, Method::DELETE, key, id), hand_over);
+    committed?;
+    assert_eq!(seen, Ok(()));
+    assert_eq!(moved?.rows_affected(), 1);
+    assert_eq!(late, missing);
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(counts(&db.pool).await, (1, 1));
+    assert_eq!(user_of_row(&db.pool, id).await?, other);
+
+    assert_eq!(
+        item(&app, Method::DELETE, key, id).await,
+        (StatusCode::NO_CONTENT, Value::Null)
+    );
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(counts(&db.pool).await, (0, 1));
+    Ok(())
+}
+
+/// The bind state, the sandbox and the failure reason of the `volumes` row
+/// of a volume.
+async fn bind_of_row(
+    pool: &PgPool,
+    id: PublicVolumeId,
+) -> TestDbResult<(String, Option<Uuid>, Option<String>)> {
+    let bind = sqlx::query_as(sql!(
+        "SELECT bind_state, bound_sandbox_id, failure_reason FROM volumes WHERE id = $1"
+    ));
+    Ok(bind.bind(id.as_uuid()).fetch_one(pool).await?)
+}
+
+/// Give the `volumes` row of a volume a bind state, a sandbox and a failure
+/// reason, and return the number of rows it changed. No production path
+/// writes a bind state yet, so the tests do it in SQL.
+async fn set_bind_of_row(
+    executor: impl sqlx::PgExecutor<'_>,
+    id: PublicVolumeId,
+    state: &str,
+    sandbox: Option<Uuid>,
+    reason: Option<&str>,
+) -> Result<u64, sqlx::Error> {
+    let update = sqlx::query(sql!(
+        "UPDATE volumes SET bind_state = $2, bound_sandbox_id = $3, failure_reason = $4
+          WHERE id = $1"
+    ));
+    let update = update.bind(id.as_uuid()).bind(state);
+    let done = update.bind(sandbox).bind(reason).execute(executor).await?;
+    Ok(done.rows_affected())
+}
+
+/// A row that is not available is the 409 of a volume in use for a delete,
+/// with the reason `volume_in_use`, and the row stays as it was. To the
+/// database a row is `available` or it is not, so each of the three states
+/// of the API and a word that the API does not have answer the same. The
+/// store reads the user first: for another user than the row's, it answers
+/// `NotFound` for the same row, not `InUse`. Available again, the row is
+/// deleted.
+#[tokio::test]
+async fn an_http_delete_of_a_row_that_is_not_available_is_409_and_leaves_the_row()
+-> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let key = "bound-key";
+    let (http, app, _, id) = app_with_a_volume(&db, key, "bound-1").await?;
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let user = user_of_row(&db.pool, id).await?;
+    let sandbox = Some(Uuid::now_v7());
+
+    for (state, reason) in [
+        ("attaching", None),
+        ("attached", None),
+        ("failed_bound", Some("mount_failed")),
+        ("a_later_word", None),
+    ] {
+        let set = set_bind_of_row(&db.pool, id, state, sandbox, reason).await?;
+        assert_eq!(set, 1, "{state}");
+        let bound = bind_of_row(&db.pool, id).await?;
+        assert_eq!(bound.0, state);
+        let other = store(&db)
+            .delete_available_volume(org_id, id, UserId::new())
+            .await;
+        assert!(
+            matches!(other, Err(DeleteVolumeError::NotFound)),
+            "{state} {other:?}"
+        );
+        let direct = store(&db).delete_available_volume(org_id, id, user).await;
+        assert!(
+            matches!(direct, Err(DeleteVolumeError::InUse)),
+            "{state} {direct:?}"
+        );
+        let calls = http.delete_calls.load(Ordering::SeqCst);
+        let (status, error) = item(&app, Method::DELETE, key, id).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{state}");
+        assert_eq!(error["code"], "conflict");
+        assert_eq!(error["message"], "Volume is already reserved or attached.");
+        assert_eq!(error["retryable"], false);
+        assert_eq!(
+            error["details"],
+            json!([{"key": "reason", "value": "volume_in_use"}])
+        );
+        assert_eq!(http.delete_calls.load(Ordering::SeqCst), calls + 1);
+        assert_eq!(counts(&db.pool).await, (1, 1));
+        assert_eq!(bind_of_row(&db.pool, id).await?, bound, "{state}");
+        assert_eq!(user_of_row(&db.pool, id).await?, user);
+    }
+
+    let set = set_bind_of_row(&db.pool, id, "available", None, None).await?;
+    assert_eq!(set, 1);
+    assert_eq!(
+        item(&app, Method::DELETE, key, id).await,
+        (StatusCode::NO_CONTENT, Value::Null)
+    );
+    assert_eq!(counts(&db.pool).await, (0, 1));
+    Ok(())
+}
+
+/// A delete that passes the read and then waits for the row, while another
+/// session binds the row to a sandbox and commits. The delete reads the
+/// state of the row again under its lock on the row: the volume is in use
+/// now, so the delete deletes nothing and answers 409. A check of the state
+/// before the lock, or none, would delete a volume that a sandbox has. No
+/// production path writes a bind state yet, so the test does it in SQL.
+#[tokio::test]
+async fn an_http_delete_that_waits_while_the_row_is_bound_is_409_and_leaves_the_row()
+-> TestDbResult<()> {
+    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
+    let key = "late-bound-key";
+    let (store, app, _, id) = app_with_a_volume(&db, key, "late-bound-1").await?;
+    let sandbox = Uuid::now_v7();
+
+    let side = PgPool::connect(&db.database_url).await?;
+    let mut holder = side.begin().await?;
+    sqlx::query(sql!("SELECT id FROM volumes WHERE id = $1 FOR UPDATE"))
+        .bind(id.as_uuid())
+        .execute(&mut *holder)
+        .await?;
+    // The holder ends before any assert, so a failure leaves no blocked request.
+    let hand_over = async {
+        let seen = lock_waiters(&side, 1).await;
+        let bound = set_bind_of_row(&mut *holder, id, "attaching", Some(sandbox), None).await;
+        (seen, bound, holder.commit().await)
+    };
+    let (late, (seen, bound, committed)) =
+        tokio::join!(item(&app, Method::DELETE, key, id), hand_over);
+    committed?;
+    assert_eq!(seen, Ok(()));
+    assert_eq!(bound?, 1);
+    assert_eq!(late.0, StatusCode::CONFLICT);
+    assert_eq!(
+        late.1["details"],
+        json!([{"key": "reason", "value": "volume_in_use"}])
+    );
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(counts(&db.pool).await, (1, 1));
+    assert_eq!(
+        bind_of_row(&db.pool, id).await?,
+        ("attaching".to_owned(), Some(sandbox), None)
+    );
+    Ok(())
+}
+
+/// The store's delete can leave a row that the lock read as free, when it
+/// tests a condition that the lock does not read. The row is there, it is
+/// the caller's and it is locked, so the answer is the 409 of a volume in
+/// use, not the 404 of an unknown id, and the row stays. The store's delete
+/// has no such condition today, so a trigger of the test's database stands
+/// in for it: it makes every DELETE on the table remove no row. Without the
+/// trigger the same delete removes the row.
+#[tokio::test]
+async fn an_http_delete_whose_statement_removes_no_row_is_409_and_leaves_the_row()
+-> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let key = "kept-key";
+    let (http, app, _, id) = app_with_a_volume(&db, key, "kept-1").await?;
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let user = user_of_row(&db.pool, id).await?;
+    for statement in [
+        sql!(
+            "CREATE FUNCTION keep_the_row() RETURNS trigger LANGUAGE plpgsql
+                 AS 'BEGIN RETURN NULL; END'"
+        ),
+        sql!(
+            "CREATE TRIGGER keep_the_row BEFORE DELETE ON volumes
+                FOR EACH ROW EXECUTE FUNCTION keep_the_row()"
+        ),
+    ] {
+        sqlx::query(statement).execute(&db.pool).await?;
+    }
+
+    let direct = store(&db).delete_available_volume(org_id, id, user).await;
+    assert!(
+        matches!(direct, Err(DeleteVolumeError::InUse)),
+        "{direct:?}"
+    );
+    let other = store(&db)
+        .delete_available_volume(org_id, id, UserId::new())
+        .await;
+    assert!(
+        matches!(other, Err(DeleteVolumeError::NotFound)),
+        "{other:?}"
+    );
+    let (status, error) = item(&app, Method::DELETE, key, id).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error["code"], "conflict");
+    assert_eq!(
+        error["details"],
+        json!([{"key": "reason", "value": "volume_in_use"}])
+    );
+    assert_eq!(http.delete_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(counts(&db.pool).await, (1, 1));
+    assert_eq!(
+        bind_of_row(&db.pool, id).await?,
+        ("available".to_owned(), None, None)
+    );
+
+    sqlx::query(sql!("DROP TRIGGER keep_the_row ON volumes"))
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        item(&app, Method::DELETE, key, id).await,
+        (StatusCode::NO_CONTENT, Value::Null)
+    );
+    assert_eq!(counts(&db.pool).await, (0, 1));
     Ok(())
 }
 

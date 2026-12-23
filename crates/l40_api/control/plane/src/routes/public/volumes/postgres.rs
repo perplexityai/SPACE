@@ -14,20 +14,28 @@
 //! read `volumes`: it returns the record of the first request, and it is
 //! the same when the volume row no longer exists.
 //!
-//! A delete is one statement on the volume row and keeps the record. Until
-//! the record expires, a retry of the create replays the first 201, for a
-//! volume that a read no longer finds. The key makes a new volume only after
-//! that. No row has a state yet, so a delete never answers that the volume is
-//! in use.
+//! A delete is one transaction and keeps the record. It locks the volume
+//! row and reads, under that lock, the user of the row and whether the
+//! volume is free: the row says `available`, it names no sandbox, and no
+//! mount row names the volume. It deletes the row only when that user is
+//! the user of the volume that the request was authorized against and the
+//! volume is free. When the row went away, expired or got another user
+//! after the read of the request, the delete changes nothing and answers
+//! that there is no such volume. When the row has that user and the volume
+//! is not free, or the store's delete then removes no row, the delete
+//! changes nothing and answers that the volume is in use. Until the record
+//! expires, a retry of the create replays the first 201, for a volume that
+//! a read no longer finds. The key makes a new volume only after that.
 //!
 //! A read is one statement: the volume row of the id in the caller's
 //! organization, with the identity of its owner from the `users` row and the
 //! `organizations` row. A row that is expired by the database clock is
-//! absent. No attachment is stored yet, so every volume reads as available.
+//! absent. The read does not look at the bind state yet, and no release
+//! writes one, so every volume reads as available.
 //!
 //! Nothing outside tests constructs this store yet.
 
-use pplx_space_accounts::{OrgId, SandboxOwnerSource};
+use pplx_space_accounts::{OrgId, SandboxOwnerSource, UserId};
 use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_public_api::PublicVolumeId;
 use pplx_space_public_operation_store::idempotency::{self, IdempotencyKeyRef};
@@ -121,6 +129,17 @@ impl Replay {
             created_at: replay.created_at,
         })
     }
+}
+
+/// What a delete did, by the row as it was under the lock.
+enum Deleted {
+    Yes,
+    /// No live row of the organization has the id, or the row has another
+    /// user than the one of the request.
+    NotFound,
+    /// The row has that user, and the volume is not free or the store's
+    /// delete removed no row.
+    InUse,
 }
 
 enum CreateError {
@@ -248,6 +267,37 @@ impl PostgresVolumeStore {
         tx.commit().await?;
         Ok(record)
     }
+
+    /// Delete the volume `id` of `org_id` if its user is `owner_user_id` and
+    /// it is free. The user is checked first: a row of another user is
+    /// `NotFound` also when it is in use.
+    async fn delete(
+        &self,
+        org_id: OrgId,
+        id: Uuid,
+        owner_user_id: UserId,
+    ) -> Result<Deleted, DbError> {
+        // An early return drops the transaction, which rolls it back.
+        let mut tx = self.db.begin().await?;
+        // The row is locked from this read to the end of the transaction,
+        // so the user and the state read here are those of the row that is
+        // deleted. The store's delete does not test either of them.
+        let locked = pplx_space_volume_store::lock_volume_owner(&mut tx, org_id, id).await?;
+        let Some(row) = locked.filter(|row| row.user_id == owner_user_id) else {
+            return Ok(Deleted::NotFound);
+        };
+        // The row is there, it is the caller's and it is locked. So a
+        // delete that removes no row is one that left it as a volume in
+        // use, by a condition that the lock did not read.
+        let removed =
+            row.free && pplx_space_volume_store::delete_volume(&mut tx, org_id, id).await?;
+        tx.commit().await?;
+        Ok(if removed {
+            Deleted::Yes
+        } else {
+            Deleted::InUse
+        })
+    }
 }
 
 impl VolumeStore for PostgresVolumeStore {
@@ -303,19 +353,20 @@ impl VolumeStore for PostgresVolumeStore {
         &self,
         org_id: OrgId,
         volume_id: PublicVolumeId,
+        owner_user_id: UserId,
     ) -> VolumeStoreFuture<'_, (), DeleteVolumeError> {
         Box::pin(async move {
-            let id = volume_id.as_uuid();
-            let deleted = pplx_space_volume_store::delete_volume(&self.db, org_id, id)
+            let deleted = self
+                .delete(org_id, volume_id.as_uuid(), owner_user_id)
                 .await
                 .map_err(|error| {
                     tracing::warn!(error = %error, "volume delete failed in the database");
                     VolumeUnavailable
                 })?;
-            if deleted {
-                Ok(())
-            } else {
-                Err(DeleteVolumeError::NotFound)
+            match deleted {
+                Deleted::Yes => Ok(()),
+                Deleted::NotFound => Err(DeleteVolumeError::NotFound),
+                Deleted::InUse => Err(DeleteVolumeError::InUse),
             }
         })
     }
