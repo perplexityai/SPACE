@@ -9,6 +9,16 @@ use pplx_space_sandbox_model::SandboxQuarantineReasonCode;
 
 const RESIDENT_SETUP_TIMEOUT: Duration = Duration::from_secs(11);
 const ATTESTED_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long after entering `resuming` recovery waits for a resume whose
+/// outcome it cannot yet establish. A resume node-manager stopped waiting for
+/// can still thaw the VM later, and nothing reports when it does: until this
+/// passes, a paused, unreadable or unstable VM, or guest setup that times out,
+/// defers the row instead of settling it. Node-manager gives up on a resume
+/// within its 30 s claim wait and 10 s runtime deadline, so five minutes is
+/// several sweeps past any request it still owns, short enough that callers
+/// retrying a resume see a bounded wait. Measured from the row's durable
+/// `state_changed_at`, so a manager restart does not extend it.
+const RESUME_OUTCOME_SETTLE_AFTER: Duration = Duration::from_secs(300);
 
 impl SandboxManagerService {
     /// Each candidate takes at most three bounded runtime probes and eleven
@@ -187,6 +197,15 @@ impl SandboxManagerService {
                 });
             }
         }
+        let deferred = |row: SandboxRow| StartupRecoveryRecord {
+            id: row.id,
+            previous_state: row.state,
+            outcome: StartupRecoveryOutcome::Deferred,
+        };
+        // Only a resume's outcome can still change without this manager: an
+        // interrupted checkpoint or pause has no detached runtime request.
+        let resume_outcome_pending = row.state.is_unowned(SandboxState::Resuming)
+            && self.resume_outcome_may_be_pending(&row.id)?;
         let mut target = SandboxState::Quarantined;
         let mut detail = "startup recovery lacks a retained runtime identity".to_string();
         match row.id.parse::<SandboxId>() {
@@ -199,7 +218,16 @@ impl SandboxManagerService {
             Ok(id) if row.has_runtime_fields() => {
                 use crate::runtime_reconciliation::observe_stable_resident_state;
                 use pplx_space_node_runtime_core::vm_state::VmState;
-                match observe_stable_resident_state(id, probe).await {
+                let observed = observe_stable_resident_state(id, probe).await;
+                if resume_outcome_pending
+                    && !matches!(
+                        observed,
+                        Ok(VmState::Running | VmState::NotStarted | VmState::Shutdown)
+                    )
+                {
+                    return Ok(deferred(row));
+                }
+                match observed {
                     // A stable pause needs no replay. Failure to reach the node
                     // is not proof of lost memory while its PID witness exists.
                     Ok(VmState::Paused) if row.state.is_unowned(SandboxState::Paused) => {
@@ -258,6 +286,15 @@ impl SandboxManagerService {
             // prove required guest setup finished before the manager restarted.
             match tokio::time::timeout(RESIDENT_SETUP_TIMEOUT, prepare_resume(target)).await {
                 Ok(Ok(())) => {}
+                // A host too slow to resume in time is often too slow for
+                // guest setup too. Only a timeout defers; a refusal, such as
+                // a failed endpoint attestation, quarantines at once.
+                Ok(Err(error))
+                    if resume_outcome_pending && error.code() == tonic::Code::DeadlineExceeded =>
+                {
+                    return Ok(deferred(row));
+                }
+                Err(_) if resume_outcome_pending => return Ok(deferred(row)),
                 Ok(Err(error)) => {
                     target = SandboxState::Quarantined;
                     // Guest status messages are untrusted, even on an attested
@@ -298,6 +335,28 @@ impl SandboxManagerService {
                 StartupRecoveryOutcome::Deferred
             },
         })
+    }
+}
+
+impl SandboxManagerService {
+    /// Whether the row entered `resuming` less than
+    /// [`RESUME_OUTCOME_SETTLE_AFTER`] ago. A missing or undecodable entry
+    /// time answers `false`, which settles the row as before.
+    fn resume_outcome_may_be_pending(&self, id: &str) -> Result<bool, StartupRecoveryError> {
+        let entered = {
+            let db = self.startup_recovery_db()?;
+            crate::db::read::state_changed_at_witness(&db, id)?
+        };
+        let Some(entered) = entered
+            .as_deref()
+            .and_then(|raw| crate::db::timestamps::EpochSeconds::parse(raw).ok())
+        else {
+            return Ok(false);
+        };
+        let elapsed = jiff::Timestamp::now()
+            .as_second()
+            .saturating_sub(entered.get());
+        Ok(elapsed < RESUME_OUTCOME_SETTLE_AFTER.as_secs().cast_signed())
     }
 }
 
