@@ -544,13 +544,13 @@ async fn supersession_node_selection_and_v_prefixed_legacy_symmetry() {
     rev_row.execution_metadata = Some(e0.clone());
     fp_err(chk_rb(&mut ocl, &rev_row, (svrb.cache_root(), segs)).await);
 
-    // Ordinary E0 restore with no saved binding keeps literal runtime.json without RPC,
-    // including across failed-Allocate retries and without adopting extra snapshot CPU budget.
+    // Ordinary E0 restore with no saved binding keeps literal runtime.json without RPC even when
+    // snapshot.json disagrees, across failed-Allocate retries and without adopting snapshot CPU.
     let (_tp, svp, sp, _, _, snp, pp) = mk_susp(None, &e0, None, &ord_node, true);
     wrun(&snp, &ue);
-    let mut m_cpu = fmeta(&sp, Some(&e0), Some(pp));
+    let mut m_cpu = fmeta(&sp, Some(&p_hi.1), Some(pp));
     let cpu4 = Some(VcpuCount::new(std::num::NonZeroU32::new(4).unwrap()));
-    m_cpu.execution = Some(sem(&e0).with_cpu_budget(cpu4));
+    m_cpu.execution = Some(sem(&p_hi.1).with_cpu_budget(cpu4));
     wj(&snp, "snapshot.json", &m_cpu);
     let o_unb = Opts::for_suspend_sandbox(&row(&svp, &sp), false);
     let (got_rt, _) =
@@ -940,13 +940,12 @@ async fn warm_start_and_source_node_remote_recovery_fences() {
 #[tokio::test]
 async fn mixed_version_fallback_and_current_node_refusal() {
     let (e0, e1) = environments();
-    let (_t, svc, id) = mk_svc(SandboxState::Suspended, Some(&e0), None);
-    let (r, same_prod, other_prod) = (row(&svc, &id), unb(&e0), unb(&e1));
+    let (same_prod, other_prod) = (unb(&e0), unb(&e1));
     // Older nodes that do not expose ResolveExecutionEnvironment (Unimplemented) or return a
     // legacy/unsupported empty selection (accepted_selection == 0 -> Ok(None)) remain admitted
     // only for identical-runtime unbound producers under a bound saved environment.
-    let mode = Arc::new(AtomicUsize::new(0));
-    let m = mode.clone();
+    let (mode, allocs) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (m, al) = (mode.clone(), allocs.clone());
     let node = base_nm()
         .unary(
             "ResolveExecutionEnvironment",
@@ -955,10 +954,18 @@ async fn mixed_version_fallback_and_current_node_refusal() {
                 1 => Ok(ResolveResp::default()),
                 2 => Err(St::not_found("unknown")),
                 3 => Err(St::failed_precondition("revoked")),
-                _ => Err(St::unavailable("transient")),
+                4 => Err(St::unavailable("transient")),
+                _ => Err(St::deadline_exceeded("timeout")),
             },
         )
+        .unary("Allocate", move |_: np::AllocateRequest| {
+            al.fetch_add(1, SEQ);
+            Err::<np::AllocateResponse, _>(St::aborted(PAST))
+        })
         .serve();
+    let (_t, svc, id, _, _, sn, pin) = mk_susp(Some(&e0), &same_prod, Some(&e0), &node, true);
+    wrun(&sn, &same_prod);
+    let r = row(&svc, &id);
     let mut cl = connect_node(&node.connector()).await.unwrap();
     for allow in [0, 1] {
         mode.store(allow, SEQ);
@@ -969,8 +976,9 @@ async fn mixed_version_fallback_and_current_node_refusal() {
             "superseded",
         );
     }
-    // Current nodes returning NotFound or FailedPrecondition (revoked) refuse, and transient
-    // errors propagate rather than fail open or misclassify as superseded.
+    // Current nodes returning NotFound or FailedPrecondition (revoked) refuse. Transient lookup
+    // failures propagate retryable Unavailable/DeadlineExceeded without mutating state so retry
+    // succeeds once the node recovers.
     for deny in [2, 3] {
         mode.store(deny, SEQ);
         eh(
@@ -979,7 +987,16 @@ async fn mixed_version_fallback_and_current_node_refusal() {
             "superseded",
         );
     }
-    mode.store(4, SEQ);
-    let err = ref_exec(&mut cl, &r, &same_prod, None).await.unwrap_err();
-    assert_eq!(err.code(), UN);
+    for (tr, code) in [(4, UN), (5, tonic::Code::DeadlineExceeded)] {
+        mode.store(tr, SEQ);
+        assert_eq!(start_susp(&svc, &id).await.code(), code);
+        let cur = row(&svc, &id);
+        assert!(cur.state.is_unowned(SandboxState::Suspended));
+        assert_eq!(cur.execution_metadata.as_ref(), Some(&e0));
+        assert_eq!(cur.current_local_artifact_id, Some(pin));
+        assert_eq!(allocs.load(SEQ), 0);
+    }
+    mode.store(0, SEQ);
+    eh(start_susp(&svc, &id).await, AB, PAST);
+    assert_eq!(allocs.load(SEQ), 1);
 }

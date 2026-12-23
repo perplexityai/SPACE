@@ -1135,12 +1135,11 @@ fn read_ckpt_with_opts(
     };
     let resolved = match (rt, snap) {
         (Some(rt), SnapshotJson::Memory(m)) => {
-            let snap = res_mem(*m)?;
-            let merged = reconcile_pair(&label, rt.clone(), snap).map_err(E::Invalid)?;
             if opts.prefer_runtime_on_unbound && rt.execution().environment().is_none() {
                 rt
             } else {
-                merged
+                let snap = res_mem(*m)?;
+                reconcile_pair(&label, rt, snap).map_err(E::Invalid)?
             }
         }
         (Some(rt), SnapshotJson::Absent | SnapshotJson::DiskOnly) => rt,
