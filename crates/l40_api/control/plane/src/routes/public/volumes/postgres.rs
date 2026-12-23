@@ -22,10 +22,13 @@
 //! volume is free. When the row went away, expired or got another user
 //! after the read of the request, the delete changes nothing and answers
 //! that there is no such volume. When the row has that user and the volume
-//! is not free, or the store's delete then removes no row, the delete
-//! changes nothing and answers that the volume is in use. Until the record
-//! expires, a retry of the create replays the first 201, for a volume that
-//! a read no longer finds. The key makes a new volume only after that.
+//! is not free, the delete changes nothing and answers that the volume is
+//! in use. When the row has that user and is free, and the store's delete
+//! then removes no row, the answer is that there is no such volume: that
+//! delete leaves a row only by a condition for which a read finds no
+//! volume. Until the record expires, a retry of the create replays the
+//! first 201, for a volume that a read no longer finds. The key makes a new
+//! volume only after that.
 //!
 //! A read is one statement: the volume row of the id in the caller's
 //! organization, with the identity of its owner from the `users` row and the
@@ -135,10 +138,10 @@ impl Replay {
 enum Deleted {
     Yes,
     /// No live row of the organization has the id, or the row has another
-    /// user than the one of the request.
+    /// user than the one of the request, or the row has that user and is
+    /// free and the store's delete removed no row.
     NotFound,
-    /// The row has that user, and the volume is not free or the store's
-    /// delete removed no row.
+    /// The row has that user and the volume is not free.
     InUse,
 }
 
@@ -270,7 +273,8 @@ impl PostgresVolumeStore {
 
     /// Delete the volume `id` of `org_id` if its user is `owner_user_id` and
     /// it is free. The user is checked first: a row of another user is
-    /// `NotFound` also when it is in use.
+    /// `NotFound` also when it is in use. A free row of that user that the
+    /// store's delete leaves is `NotFound` too.
     async fn delete(
         &self,
         org_id: OrgId,
@@ -286,16 +290,22 @@ impl PostgresVolumeStore {
         let Some(row) = locked.filter(|row| row.user_id == owner_user_id) else {
             return Ok(Deleted::NotFound);
         };
-        // The row is there, it is the caller's and it is locked. So a
-        // delete that removes no row is one that left it as a volume in
-        // use, by a condition that the lock did not read.
-        let removed =
-            row.free && pplx_space_volume_store::delete_volume(&mut tx, org_id, id).await?;
+        // The row is there, it is the caller's and it is locked. Only this
+        // read says that a volume is in use, so that answer is given before
+        // any delete.
+        if !row.free {
+            return Ok(Deleted::InUse);
+        }
+        // The store's delete removes no row in three cases: no row has the
+        // id, the row is of another organization, the row is expired. A
+        // read finds no volume in each of them, so each is `NotFound`, the
+        // answer of the read. None of them is `InUse`.
+        let removed = pplx_space_volume_store::delete_volume(&mut tx, org_id, id).await?;
         tx.commit().await?;
         Ok(if removed {
             Deleted::Yes
         } else {
-            Deleted::InUse
+            Deleted::NotFound
         })
     }
 }

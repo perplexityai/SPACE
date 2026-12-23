@@ -1433,21 +1433,23 @@ async fn an_http_delete_that_waits_while_the_row_is_bound_is_409_and_leaves_the_
     Ok(())
 }
 
-/// The store's delete can leave a row that the lock read as free, when it
-/// tests a condition that the lock does not read. The row is there, it is
-/// the caller's and it is locked, so the answer is the 409 of a volume in
-/// use, not the 404 of an unknown id, and the row stays. The store's delete
-/// has no such condition today, so a trigger of the test's database stands
-/// in for it: it makes every DELETE on the table remove no row. Without the
-/// trigger the same delete removes the row.
+/// The store's delete leaves a row only in a case in which a read finds no
+/// volume. So when it removes no row of a volume that the lock read as the
+/// caller's and free, the answer is the 404 of an unknown id, with the same
+/// body, not the 409 of a volume in use, and the row stays. The store's
+/// delete leaves no locked row today, so a trigger of the test's database
+/// stands in for one that does: it makes every DELETE on the table remove
+/// no row. Without the trigger the same delete removes the row.
 #[tokio::test]
-async fn an_http_delete_whose_statement_removes_no_row_is_409_and_leaves_the_row()
+async fn an_http_delete_whose_statement_removes_no_row_is_404_and_leaves_the_row()
 -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let key = "kept-key";
     let (http, app, _, id) = app_with_a_volume(&db, key, "kept-1").await?;
     let org_id = OrgId::from_uuid(SEED_ORG_ID);
     let user = user_of_row(&db.pool, id).await?;
+    let missing = item(&app, Method::DELETE, key, PublicVolumeId::new()).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
     for statement in [
         sql!(
             "CREATE FUNCTION keep_the_row() RETURNS trigger LANGUAGE plpgsql
@@ -1463,8 +1465,8 @@ async fn an_http_delete_whose_statement_removes_no_row_is_409_and_leaves_the_row
 
     let direct = store(&db).delete_available_volume(org_id, id, user).await;
     assert!(
-        matches!(direct, Err(DeleteVolumeError::InUse)),
-        "{direct:?}"
+        matches!(direct, Err(DeleteVolumeError::NotFound)),
+        "the store's answer for a free row that its delete left: {direct:?}"
     );
     let other = store(&db)
         .delete_available_volume(org_id, id, UserId::new())
@@ -1473,12 +1475,10 @@ async fn an_http_delete_whose_statement_removes_no_row_is_409_and_leaves_the_row
         matches!(other, Err(DeleteVolumeError::NotFound)),
         "{other:?}"
     );
-    let (status, error) = item(&app, Method::DELETE, key, id).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(error["code"], "conflict");
+    let kept = item(&app, Method::DELETE, key, id).await;
     assert_eq!(
-        error["details"],
-        json!([{"key": "reason", "value": "volume_in_use"}])
+        kept, missing,
+        "the HTTP answer for a free row that the delete left"
     );
     assert_eq!(http.delete_calls.load(Ordering::SeqCst), 1);
     assert_eq!(counts(&db.pool).await, (1, 1));
