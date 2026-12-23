@@ -25,11 +25,6 @@ const CONSUME_TIMEOUT: Duration = Duration::from_millis(500);
 /// pool grows on demand; one cluster connection can open sockets to many nodes.
 const CLUSTER_POOL_MAX_SIZE: usize = 64;
 const CLUSTER_SETUP_TIMEOUT: Duration = Duration::from_secs(2);
-/// Cooldown before retrying background cluster-pool growth after a failed dial
-/// when at least one warm connection already exists. Prevents tight re-dial
-/// loops against an immediately-refusing shard while healthy-shard traffic
-/// continues on warm connections.
-const CLUSTER_GROWTH_BACKOFF: Duration = CLUSTER_SETUP_TIMEOUT;
 
 /// Outcome of a single atomic token-bucket consume against Redis.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -62,8 +57,9 @@ pub enum BucketError {
 ///
 /// One atomic `EVALSHA` per admission performs refill + consume + TTL using the
 /// Redis server clock, so every client replica shares one rate with no
-/// client-clock skew, no `SELECT … FOR UPDATE`, and no transaction. Construction
-/// never blocks on Redis reachability; a failed check lets the caller fail open.
+/// client-clock skew, no `SELECT … FOR UPDATE`, and no transaction. The connection pool is lazy, so constructing this never blocks
+/// on Redis reachability; connection failures surface at consume time and the
+/// caller fails open.
 #[derive(Clone)]
 pub struct RedisTokenBucket {
     backend: Backend,
@@ -75,275 +71,70 @@ pub struct RedisTokenBucket {
 enum Backend {
     /// A standalone or replication-group primary, through a pool.
     Standalone(Pool),
-    /// Redis Cluster routes each key to its shard. Clones share one warm-first
-    /// pool so concurrent takes wait on returning warm connections while at
-    /// most one detached background dial grows capacity up to `max_size`.
-    Cluster(ClusterPool),
+    /// Redis Cluster routes each key to its shard. Deadpool shares the pool
+    /// across clones, but never lends a checked-out connection to another take.
+    Cluster(managed::Pool<ClusterManager>),
 }
 
-#[derive(Clone)]
-struct ClusterPool {
-    inner: Arc<ClusterPoolInner>,
-}
-
-struct ClusterPoolInner {
+struct ClusterManager {
     client: ClusterClient,
-    max_size: usize,
-    state: std::sync::Mutex<ClusterPoolState>,
-    available: tokio::sync::Notify,
+    background_setup: Arc<tokio::sync::Mutex<()>>,
 }
 
-enum ColdSetupFailure {
-    Redis(redis::RedisError),
-    Timeout(Duration),
-}
+// Cancelling the future doesn't drain the multiplexed reply. Detach the
+// lease on cancellation so the next charge can't queue behind that reply.
+struct InFlight(Option<managed::Object<ClusterManager>>);
 
-struct ClusterPoolState {
-    idle: Vec<ClusterConnection>,
-    size: usize,
-    waiting: usize,
-    growing: bool,
-    growth_retry_after: Option<tokio::time::Instant>,
-    cold_setup_generation: u64,
-    last_cold_failure: Option<(u64, ColdSetupFailure)>,
-}
-
-struct ClusterLease {
-    pool: ClusterPool,
-    conn: Option<ClusterConnection>,
-    reusable: bool,
-}
-
-impl std::ops::Deref for ClusterLease {
-    type Target = ClusterConnection;
-
-    fn deref(&self) -> &Self::Target {
-        self.conn
-            .as_ref()
-            .expect("cluster lease holds an active connection until drop")
-    }
-}
-
-impl std::ops::DerefMut for ClusterLease {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.conn
-            .as_mut()
-            .expect("cluster lease holds an active connection until drop")
-    }
-}
-
-impl Drop for ClusterLease {
+impl Drop for InFlight {
     fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
-            let mut state = self.pool.lock_state();
-            if self.reusable {
-                state.idle.push(conn);
-            } else {
-                state.size -= 1;
-            }
-            drop(state);
-            self.pool.inner.available.notify_one();
+        if let Some(lease) = self.0.take() {
+            drop(managed::Object::take(lease));
         }
     }
 }
 
-struct WaiterGuard<'a> {
-    inner: &'a ClusterPoolInner,
-}
+impl managed::Manager for ClusterManager {
+    type Type = ClusterConnection;
+    type Error = redis::RedisError;
 
-impl Drop for WaiterGuard<'_> {
-    fn drop(&mut self) {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.waiting = state.waiting.saturating_sub(1);
+    async fn create(&self) -> redis::RedisResult<ClusterConnection> {
+        self.client.get_async_connection().await
+    }
+
+    // A cluster PING would wait for every primary, not just the key's shard.
+    async fn recycle(
+        &self,
+        _: &mut ClusterConnection,
+        _: &managed::Metrics,
+    ) -> managed::RecycleResult<Self::Error> {
+        Ok(())
     }
 }
 
-struct GrowthGuard {
-    inner: Arc<ClusterPoolInner>,
-    finished: bool,
-}
-
-impl Drop for GrowthGuard {
-    fn drop(&mut self) {
-        if !self.finished {
-            let mut state = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.growing = false;
-            drop(state);
-            self.inner.available.notify_waiters();
-        }
+/// Every new connection needs shard discovery, not just the first one.
+/// Let one checkout per pool outlive its caller so repeated short deadlines
+/// cannot keep cancelling growth. Never detach a token charge.
+async fn cluster_checkout(
+    pool: &managed::Pool<ClusterManager>,
+) -> Result<managed::Object<ClusterManager>, BucketError> {
+    let status = pool.status();
+    if status.available != 0 || status.size >= status.max_size {
+        return Ok(pool.get().await?);
     }
-}
-
-impl ClusterPool {
-    fn new(client: ClusterClient, max_size: usize) -> Self {
-        Self {
-            inner: Arc::new(ClusterPoolInner {
-                client,
-                max_size: max_size.max(1),
-                state: std::sync::Mutex::new(ClusterPoolState {
-                    idle: Vec::new(),
-                    size: 0,
-                    waiting: 0,
-                    growing: false,
-                    growth_retry_after: None,
-                    cold_setup_generation: 0,
-                    last_cold_failure: None,
-                }),
-                available: tokio::sync::Notify::new(),
-            }),
-        }
-    }
-
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, ClusterPoolState> {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    pub(super) fn status(&self) -> managed::Status {
-        let state = self.lock_state();
-        managed::Status {
-            max_size: self.inner.max_size,
-            size: state.size,
-            available: state.idle.len(),
-            waiting: state.waiting,
-        }
-    }
-
-    /// Borrow a warm cluster connection, waiting for an in-flight connection
-    /// to return rather than opening parallel connections. When no idle
-    /// connection is available and capacity remains, triggers at most one
-    /// detached background dial (bounded by `CLUSTER_SETUP_TIMEOUT`) so short
-    /// caller deadlines cannot cancel growth and concurrent callers cannot
-    /// storm the cluster.
-    async fn get(&self) -> Result<ClusterLease, BucketError> {
-        let seen_cold_generation = {
-            let mut state = self.lock_state();
-            if let Some(conn) = state.idle.pop() {
-                return Ok(ClusterLease {
-                    pool: self.clone(),
-                    conn: Some(conn),
-                    reusable: true,
-                });
-            }
-            state.waiting += 1;
-            state.cold_setup_generation
-        };
-        let _waiter = WaiterGuard { inner: &self.inner };
-
-        loop {
-            let notified = self.inner.available.notified();
-            tokio::pin!(notified);
-            // Register before inspecting state so a connection returned or
-            // established concurrently cannot miss this waiter.
-            notified.as_mut().enable();
-
-            let (should_grow, retry_at) = {
-                let mut state = self.lock_state();
-                if let Some(conn) = state.idle.pop() {
-                    return Ok(ClusterLease {
-                        pool: self.clone(),
-                        conn: Some(conn),
-                        reusable: true,
-                    });
-                }
-                if state.size == 0
-                    && let Some((generation, failure)) = &state.last_cold_failure
-                    && *generation != seen_cold_generation
-                {
-                    return Err(match failure {
-                        ColdSetupFailure::Redis(err) => BucketError::Redis(err.clone()),
-                        ColdSetupFailure::Timeout(timeout) => BucketError::Timeout(*timeout),
-                    });
-                }
-                let backoff_elapsed = state.size == 0
-                    || state
-                        .growth_retry_after
-                        .is_none_or(|retry_at| tokio::time::Instant::now() >= retry_at);
-                if !state.growing && state.size < self.inner.max_size && backoff_elapsed {
-                    state.growing = true;
-                    state.growth_retry_after = None;
-                    (true, None)
-                } else {
-                    (false, state.growth_retry_after)
-                }
-            };
-
-            if should_grow {
-                self.spawn_growth();
-            }
-
-            // A failed dial may be the last event while every warm lease is
-            // busy. Don't depend on another request to restart growth.
-            if let Some(at) = retry_at {
-                let _wake = tokio::time::timeout_at(at, notified).await;
-            } else {
-                notified.await;
-            }
-        }
-    }
-
-    fn spawn_growth(&self) {
-        let inner = Arc::clone(&self.inner);
-        let guard = GrowthGuard {
-            inner: Arc::clone(&inner),
-            finished: false,
-        };
-        tokio::spawn(async move {
-            let mut guard = guard;
-            let outcome =
-                tokio::time::timeout(CLUSTER_SETUP_TIMEOUT, inner.client.get_async_connection())
-                    .await;
-            let mut state = inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.growing = false;
-            guard.finished = true;
-            match outcome {
-                Ok(Ok(conn)) => {
-                    state.size += 1;
-                    state.idle.push(conn);
-                    state.growth_retry_after = None;
-                    state.last_cold_failure = None;
-                }
-                Ok(Err(err)) => {
-                    if state.size == 0 {
-                        state.cold_setup_generation = state.cold_setup_generation.wrapping_add(1);
-                        let generation = state.cold_setup_generation;
-                        state.last_cold_failure = Some((generation, ColdSetupFailure::Redis(err)));
-                    } else {
-                        state.growth_retry_after =
-                            Some(tokio::time::Instant::now() + CLUSTER_GROWTH_BACKOFF);
-                    }
-                }
-                Err(_) => {
-                    if state.size == 0 {
-                        state.cold_setup_generation = state.cold_setup_generation.wrapping_add(1);
-                        let generation = state.cold_setup_generation;
-                        state.last_cold_failure =
-                            Some((generation, ColdSetupFailure::Timeout(CLUSTER_SETUP_TIMEOUT)));
-                    } else {
-                        state.growth_retry_after =
-                            Some(tokio::time::Instant::now() + CLUSTER_GROWTH_BACKOFF);
-                    }
-                }
-            }
-            // One waiter takes the new connection; another can start the
-            // next dial. On failure all waiters must also learn the retry time.
-            drop(state);
-            inner.available.notify_waiters();
-        });
-    }
+    // Status is only a hint. Bound detached work across clones even if many
+    // callers see the same snapshot. Don't serialize normal pool checkouts.
+    let Ok(guard) = pool.manager().background_setup.clone().try_lock_owned() else {
+        return Ok(pool.get().await?);
+    };
+    let pool = pool.clone();
+    let setup = tokio::spawn(async move {
+        let _guard = guard;
+        tokio::time::timeout(CLUSTER_SETUP_TIMEOUT, pool.get()).await
+    });
+    let checkout = setup
+        .await?
+        .map_err(|_| BucketError::Timeout(CLUSTER_SETUP_TIMEOUT))?;
+    Ok(checkout?)
 }
 
 // The Lua source lives in a sibling `token_bucket.lua` (KEYS/ARGV contract
@@ -375,23 +166,20 @@ impl RedisTokenBucket {
     /// Like [`Self::from_url`], for a cluster-mode-enabled cluster reached
     /// through its configuration endpoint (or any one node). The pool opens
     /// up to 64 independent cluster connections as concurrent demand grows.
-    /// Start one bounded discovery in a Tokio runtime. Outside a runtime the
-    /// first checkout starts it instead. Neither path spends a token.
     pub fn from_cluster_url(url: &str) -> Result<Self, BucketError> {
-        let bucket = Self::from_cluster_config(url, PoolConfig::new(CLUSTER_POOL_MAX_SIZE))?;
-        if let Backend::Cluster(pool) = &bucket.backend
-            && tokio::runtime::Handle::try_current().is_ok()
-        {
-            pool.lock_state().growing = true;
-            pool.spawn_growth();
-        }
-        Ok(bucket)
+        Self::from_cluster_config(url, PoolConfig::new(CLUSTER_POOL_MAX_SIZE))
     }
 
     fn from_cluster_config(url: &str, pool_config: PoolConfig) -> Result<Self, BucketError> {
         let endpoint = RedisEndpoint::from_url(url).map_err(BucketError::Endpoint)?;
         let client = ClusterClient::new([url]).map_err(BucketError::Endpoint)?;
-        let pool = ClusterPool::new(client, pool_config.max_size);
+        let pool = managed::Pool::builder(ClusterManager {
+            client,
+            background_setup: Arc::default(),
+        })
+        .config(pool_config)
+        .runtime(Runtime::Tokio1)
+        .build()?;
         Ok(Self {
             backend: Backend::Cluster(pool),
             endpoint,
@@ -422,9 +210,7 @@ impl RedisTokenBucket {
             }
             Backend::Cluster(pool) => {
                 let mut conn = pool.get().await?;
-                conn.reusable = false;
                 command.query_async::<()>(&mut *conn).await?;
-                conn.reusable = true;
             }
         }
         Ok(())
@@ -482,15 +268,14 @@ impl RedisTokenBucket {
                 invocation.invoke_async(&mut conn).await?
             }
             Backend::Cluster(pool) => {
-                let mut conn = pool.get().await?;
+                let mut in_flight = InFlight(Some(cluster_checkout(pool).await?));
                 *checkout = Some((Instant::now(), pool.status()));
-                // Dropping a multiplexed request does not drain its reply.
-                // Until a response arrives, cancellation must retire this
-                // lease, not queue the next charge behind a stalled socket.
-                conn.reusable = false;
-                let result = invocation.invoke_async(&mut *conn).await;
-                conn.reusable =
-                    !matches!(&result, Err(e) if e.is_timeout() || e.is_unrecoverable_error());
+                let conn = in_flight.0.as_deref_mut().expect("active lease");
+                let result = invocation.invoke_async(conn).await;
+                if !matches!(&result, Err(e) if e.is_timeout() || e.is_unrecoverable_error()) {
+                    // Normal drop returns the lease to Deadpool.
+                    drop(in_flight.0.take());
+                }
                 result?
             }
         };
