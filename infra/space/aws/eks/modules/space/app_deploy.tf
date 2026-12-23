@@ -350,30 +350,6 @@ module "app_deploy" {
       ]
     },
     {
-      # Per-cluster sandbox SSH keypair (sandbox_ssh.tf). Synced on every
-      # cluster — Terraform creates the SM secret in this same apply, and a
-      # synced secret nothing mounts is inert. The consumer gate is the
-      # space-build-manager chart's `sandboxSsh.enabled`, flipped per cluster
-      # after the seed trusts the corresponding public key.
-      # The key changes only during an operator-driven cutover; hourly refresh
-      # avoids repeatedly fetching an unchanged value.
-      name               = "space-sandbox-ssh"
-      target_secret_name = "space-sandbox-ssh"
-      refresh_interval   = "1h"
-      data = [
-        {
-          secret_key = "sandbox_ed25519"
-          remote_key = aws_secretsmanager_secret.sandbox_ssh.name
-          property   = "sandbox_ed25519"
-        },
-        {
-          secret_key = "sandbox_ed25519.pub"
-          remote_key = aws_secretsmanager_secret.sandbox_ssh.name
-          property   = "sandbox_ed25519_pub"
-        }
-      ]
-    },
-    {
       # Public SPACE MITM root CA (mitm_root_ca.tf), mounted into build-manager
       # via the chart's mitmRootCa. Enabled per cluster from tfvars, on only
       # where the certificates stack has a root to source from.
