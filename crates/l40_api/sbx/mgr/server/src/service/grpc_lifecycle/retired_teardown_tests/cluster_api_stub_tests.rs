@@ -355,6 +355,27 @@ where
         + 'static,
     S::Future: Send + 'static,
 {
+    // Most fixtures serve full captures, not the host's btrfs codec.
+    with_cluster_api_suspending_as("full", stub, test).await;
+}
+
+/// [`with_cluster_api`], with suspends that name no format using `format`.
+pub(crate) async fn with_cluster_api_suspending_as<S>(
+    format: &str,
+    stub: S,
+    test: impl AsyncFnOnce(),
+) where
+    S: tower::Service<
+            http::Request<tonic::body::Body>,
+            Response = http::Response<tonic::body::Body>,
+            Error = std::convert::Infallible,
+        > + tonic::server::NamedService
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    S::Future: Send + 'static,
+{
     use std::ffi::OsStr;
 
     let _serial = CLUSTER_API_STUBS.lock().await;
@@ -395,14 +416,15 @@ where
         ),
         ("SPACE_SNAPSHOT_BUCKET", Some(OsStr::new("test-bucket"))),
         ("SPACE_SNAPSHOT_REGION", Some(OsStr::new("us-east-1"))),
-        // These fixtures serve full captures, not the host's btrfs codec.
-        ("SPACE_SUSPEND_DEFAULT_FORMAT", Some(OsStr::new("full"))),
+        ("SPACE_SUSPEND_DEFAULT_FORMAT", Some(OsStr::new(format))),
+        ("SPACE_SNAPSHOT_STREAM_BTRFS_SEND", None),
         // Service construction reads its feature-flag provider from the
         // environment; keep the child off any provider the host configures.
         ("SPACE_FLAGD_ENABLED", None),
     ]);
     if child {
-        test().await;
+        // Lifecycle futures are large; keep them off the harness's stack.
+        Box::pin(test()).await;
     }
     stop.cancel();
     server.await.unwrap().unwrap();

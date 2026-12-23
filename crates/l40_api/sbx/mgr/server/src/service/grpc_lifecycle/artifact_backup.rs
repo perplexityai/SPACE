@@ -1508,71 +1508,78 @@ impl SandboxManagerService {
             .map_err(|e| Status::failed_precondition(format!("read original capture: {e}")))?
             .filter(|g| Some(*g) == self.node_local_capture_generation(row))
             .ok_or_else(held)?;
-        let job = self
-            .snapshot_upload_worker
-            .find_job_by_dedup_key(
-                crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
-                &crate::snapshot_upload_jobs::artifact_backup_dedup_key(id),
-            )?
-            .filter(|job| job.is_terminal() && job.failure.is_some())
-            .ok_or_else(held)?;
-        let payload = job
-            .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
-            .map_err(|_| held())?;
-        if job.subject_id.as_deref() != Some(row.id.as_str())
-            || payload.meta.local_artifact_id != Some(id)
-            || payload.meta.sandbox_id != row.id
-            || payload.meta.artifact_origin != Some(ArtifactOrigin::Suspend)
-            || payload.meta.artifact_kind != Some(ArtifactKind::Full)
-            || payload.execution_generation != Some(generation)
-            || !payload.execution_generation_names_capture
-            || payload.snapshot_dir != path
-        {
-            return Err(held());
-        }
-        let retry =
-            self.keyed_upload_use(id, &job)? == teardown_suspend::KeyedUploadUse::NewAttempt;
-        if !retry && payload.failure_scope.is_attempt() {
-            return Err(Status::failed_precondition(
-                "retained upload cannot start a fresh attempt",
-            ));
-        }
-        // A verdict-only replay can check identity without registering a
-        // missing attempt. The new Begin still uses the original generation.
-        if !payload.failure_scope.is_attempt()
-            || (hold == CaptureHold::Superseded && payload.job_ids.is_empty())
-        {
-            if !payload.job_ids.is_empty() {
+        let previous_job = self.snapshot_upload_worker.find_job_by_dedup_key(
+            crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
+            &crate::snapshot_upload_jobs::artifact_backup_dedup_key(id),
+        )?;
+        // A handoff that failed before its job was stored, such as on an
+        // unanswered source inspection, registered nothing. The capture's own
+        // record names its generation, and the new Begin is fenced by it.
+        let first_attempt = previous_job.is_none()
+            && hold == CaptureHold::Unconfirmed
+            && upload_jobs_kept_since_capture(id, crate::auto_lifecycle::now_secs());
+        if !first_attempt {
+            let job = previous_job
+                .filter(|job| job.is_terminal() && job.failure.is_some())
+                .ok_or_else(held)?;
+            let payload = job
+                .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
+                .map_err(|_| held())?;
+            if job.subject_id.as_deref() != Some(row.id.as_str())
+                || payload.meta.local_artifact_id != Some(id)
+                || payload.meta.sandbox_id != row.id
+                || payload.meta.artifact_origin != Some(ArtifactOrigin::Suspend)
+                || payload.meta.artifact_kind != Some(ArtifactKind::Full)
+                || payload.execution_generation != Some(generation)
+                || !payload.execution_generation_names_capture
+                || payload.snapshot_dir != path
+            {
                 return Err(held());
             }
-            match probe_prepared_begin(&payload).await {
-                Ok(reply)
-                    if reply.local_artifact_id == id.to_string()
-                        && reply.backup_attempt_id == payload.snapshot_id =>
-                {
-                    // A real Begin can commit before its reply or any transfer
-                    // IDs reach the worker. An unfenced echo alone could also
-                    // mean another attempt registered the bytes. Only for an
-                    // exhausted attempt, finish the worker's own idempotent
-                    // failure again: success proves this exact attempt exists.
-                    if !reply.generation_fence_admitted {
-                        recheck_owner()?;
-                        if !retry || !confirm_exhausted_registration(&job, &payload).await {
-                            return Err(held());
+            let retry =
+                self.keyed_upload_use(id, &job)? == teardown_suspend::KeyedUploadUse::NewAttempt;
+            if !retry && payload.failure_scope.is_attempt() {
+                return Err(Status::failed_precondition(
+                    "retained upload cannot start a fresh attempt",
+                ));
+            }
+            // A verdict-only replay can check identity without registering a
+            // missing attempt. The new Begin still uses the original generation.
+            if !payload.failure_scope.is_attempt()
+                || (hold == CaptureHold::Superseded && payload.job_ids.is_empty())
+            {
+                if !payload.job_ids.is_empty() {
+                    return Err(held());
+                }
+                match probe_prepared_begin(&payload).await {
+                    Ok(reply)
+                        if reply.local_artifact_id == id.to_string()
+                            && reply.backup_attempt_id == payload.snapshot_id =>
+                    {
+                        // A real Begin can commit before its reply or any transfer
+                        // IDs reach the worker. An unfenced echo alone could also
+                        // mean another attempt registered the bytes. Only for an
+                        // exhausted attempt, finish the worker's own idempotent
+                        // failure again: success proves this exact attempt exists.
+                        if !reply.generation_fence_admitted {
+                            recheck_owner()?;
+                            if !retry || !confirm_exhausted_registration(&job, &payload).await {
+                                return Err(held());
+                            }
                         }
                     }
-                }
-                Err(RegistrationProbe::Superseded(g)) if g == generation => {
-                    if hold != CaptureHold::Superseded {
-                        crate::capture_record::mark_superseded(path, id, g).map_err(|e| {
-                            Status::internal(format!("record capture refusal: {e}"))
-                        })?;
+                    Err(RegistrationProbe::Superseded(g)) if g == generation => {
+                        if hold != CaptureHold::Superseded {
+                            crate::capture_record::mark_superseded(path, id, g).map_err(|e| {
+                                Status::internal(format!("record capture refusal: {e}"))
+                            })?;
+                        }
+                        return Err(Status::failed_precondition(
+                            CaptureHold::Superseded.reason(),
+                        ));
                     }
-                    return Err(Status::failed_precondition(
-                        CaptureHold::Superseded.reason(),
-                    ));
+                    _ => return Err(Status::failed_precondition(hold.reason())),
                 }
-                _ => return Err(Status::failed_precondition(hold.reason())),
             }
         }
         let metadata =
@@ -1631,6 +1638,15 @@ impl SandboxManagerService {
             )),
         }
     }
+}
+
+/// Whether every upload job `artifact` ever had would still be stored at
+/// `now`, in Unix seconds. Later, a missing job may only mean it was pruned.
+pub(super) fn upload_jobs_kept_since_capture(artifact: LocalArtifactId, now: u64) -> bool {
+    crate::sandbox_eviction::uuid_v7_epoch_secs(artifact.as_uuid()).is_some_and(|captured| {
+        // Completed jobs are pruned before failed ones.
+        now.saturating_sub(captured) < crate::db::jobs::COMPLETED_JOB_RETENTION.as_secs()
+    })
 }
 
 /// Whether `previous_job`, the bytes' earlier upload, recorded `generation`

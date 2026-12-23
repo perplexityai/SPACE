@@ -533,7 +533,10 @@ async fn retained_image_for_reclaim(
         artifact_dir: payload.snapshot_dir.clone(),
         source_id,
     };
-    match inspector.inspect(&source).await {
+    match inspector
+        .inspect(&source, crate::retained_source::InspectionLane::Background)
+        .await
+    {
         crate::retained_source::RetainedSourceCheck::Present { rootfs_bytes } => Some(rootfs_bytes),
         check => {
             tracing::info!(

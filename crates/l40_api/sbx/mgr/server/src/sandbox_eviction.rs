@@ -872,7 +872,7 @@ fn suspend_time_witness(evidence: &LocalEvidence) -> Option<(u64, SuspendAgeProo
     }
 }
 
-fn uuid_v7_epoch_secs(id: Uuid) -> Option<u64> {
+pub(crate) fn uuid_v7_epoch_secs(id: Uuid) -> Option<u64> {
     id.get_timestamp().map(|ts| ts.to_unix().0)
 }
 

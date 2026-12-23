@@ -44,8 +44,8 @@ use std::time::Duration;
 use pplx_space_accounts::JobId;
 use pplx_space_common_jobs::BackgroundWorker;
 pub use pplx_space_common_jobs::{
-    Job, JobError, JobExecutor, JobFailure, JobFailureKind, JobPriority, JobStatus, PriorityBand,
-    PruneTerminalJobsError, TERMINAL_JOB_PRUNE_INTERVAL, WorkerConfig,
+    COMPLETED_JOB_RETENTION, Job, JobError, JobExecutor, JobFailure, JobFailureKind, JobPriority,
+    JobStatus, PriorityBand, PruneTerminalJobsError, TERMINAL_JOB_PRUNE_INTERVAL, WorkerConfig,
 };
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
