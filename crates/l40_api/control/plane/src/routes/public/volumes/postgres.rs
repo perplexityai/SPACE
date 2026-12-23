@@ -14,6 +14,12 @@
 //! read `volumes`: it returns the record of the first request, and it is
 //! the same when the volume row no longer exists.
 //!
+//! A delete is one statement on the volume row and keeps the record. Until
+//! the record expires, a retry of the create replays the first 201, for a
+//! volume that a read no longer finds. The key makes a new volume only after
+//! that. No row has a state yet, so a delete never answers that the volume is
+//! in use.
+//!
 //! A read is one statement: the volume row of the id in the caller's
 //! organization, with the identity of its owner from the `users` row and the
 //! `organizations` row. A row that is expired by the database clock is
@@ -31,8 +37,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{
-    CreateVolumeStoreInput, StoredVolume, VolumeOwner, VolumeRecord, VolumeState, VolumeStore,
-    VolumeStoreError, VolumeStoreFuture, VolumeUnavailable,
+    CreateVolumeStoreInput, DeleteVolumeError, StoredVolume, VolumeOwner, VolumeRecord,
+    VolumeState, VolumeStore, VolumeStoreError, VolumeStoreFuture, VolumeUnavailable,
 };
 use crate::federated_identity::FederatedOwner;
 
@@ -290,6 +296,27 @@ impl VolumeStore for PostgresVolumeStore {
                     latest_operation_id: None,
                 },
             }))
+        })
+    }
+
+    fn delete_available_volume(
+        &self,
+        org_id: OrgId,
+        volume_id: PublicVolumeId,
+    ) -> VolumeStoreFuture<'_, (), DeleteVolumeError> {
+        Box::pin(async move {
+            let id = volume_id.as_uuid();
+            let deleted = pplx_space_volume_store::delete_volume(&self.db, org_id, id)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(error = %error, "volume delete failed in the database");
+                    VolumeUnavailable
+                })?;
+            if deleted {
+                Ok(())
+            } else {
+                Err(DeleteVolumeError::NotFound)
+            }
         })
     }
 }

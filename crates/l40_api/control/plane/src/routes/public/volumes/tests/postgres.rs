@@ -1,5 +1,5 @@
-//! Tests of the Postgres volume store alone. Create tests in the parent
-//! module run against it too.
+//! Tests of the Postgres volume store alone. The tests of `on_both_stores!`
+//! in the parent module run against it too.
 
 use super::*;
 use pplx_space_db_test_fixtures::SEED_USER_ID;
@@ -1014,6 +1014,318 @@ async fn a_local_read_shows_a_volume_to_another_user_of_its_organization_and_to_
     let (read, store_calls) = read_each_way(&app, &store, "outside", &rid, id).await;
     assert_eq!(read, missing);
     assert_eq!(store_calls, [1; 4]);
+    Ok(())
+}
+
+/// Wait until `count` sessions of this database wait for a lock, seen from
+/// `side`. At the bound of 30 s, `Err` says how many waited.
+async fn lock_waiters(side: &PgPool, count: i64) -> Result<(), String> {
+    let waiting = sql!(
+        "SELECT COUNT(*) FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock'"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match sqlx::query_scalar::<_, i64>(waiting).fetch_one(side).await {
+            Ok(seen) if seen == count => return Ok(()),
+            Ok(seen) if std::time::Instant::now() >= deadline => {
+                return Err(format!("{seen} sessions waited for a lock, not {count}"));
+            }
+            Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
+/// An app on the Postgres store with one volume of the key `key`: the store,
+/// the app, the 201 body of the create and the id of the volume. Four
+/// connections: a request that waits for a lock keeps one.
+async fn app_with_a_volume(
+    db: &TestDb,
+    key: &str,
+    idempotency_key: &str,
+) -> TestDbResult<(Arc<TestStore>, Router, Value, PublicVolumeId)> {
+    seed_key(db, OrgId::from_uuid(SEED_ORG_ID), key, false).await?;
+    let store = TestStore::new(StoreKind::Postgres, db);
+    let app = build_app(db, EnabledOrgs::All, Some(store.clone()), false).await?;
+    let (status, _, created) = post(&app, Some(key), idempotency_key, &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = created["id"].as_str().unwrap().parse().unwrap();
+    Ok((store, app, created, id))
+}
+
+/// A request on the item of a volume with a fixed request id, so that two
+/// error bodies can be compared whole.
+async fn item(app: &Router, method: Method, key: &str, id: PublicVolumeId) -> (StatusCode, Value) {
+    let path = format!("/v1/volumes/{id}");
+    let rid = [("x-request-id", "req-volume-delete")];
+    let (status, _, body) = send(app, method, &path, Some(key), None, &rid, None).await;
+    (status, body)
+}
+
+/// A delete over HTTP deletes the `volumes` row and keeps the record of the
+/// create in its table. Until the record is 24 hours old, a retry with the
+/// same key answers the first 201 and inserts nothing. After that, the key
+/// creates a new volume.
+#[tokio::test]
+async fn an_http_delete_removes_the_row_and_keeps_the_record_of_the_create() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let key = "delete-key";
+    let (store, app, created, id) = app_with_a_volume(&db, key, "delete-1").await?;
+    let missing = item(&app, Method::GET, key, PublicVolumeId::new()).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    assert_eq!(counts(&db.pool).await, (1, 1));
+
+    assert_eq!(
+        item(&app, Method::DELETE, key, id).await,
+        (StatusCode::NO_CONTENT, Value::Null)
+    );
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(counts(&db.pool).await, (0, 1));
+
+    let (status, _, replay) = post(&app, Some(key), "delete-1", &[]).await;
+    assert_eq!((status, &replay), (StatusCode::CREATED, &created));
+    assert_eq!(counts(&db.pool).await, (0, 1));
+    assert_eq!(item(&app, Method::GET, key, id).await, missing);
+
+    // Move the record into the past, as if 24 hours had gone by.
+    let aged = sqlx::query(sql!(
+        "UPDATE public_idempotency_records
+         SET created_at = created_at - $1::INTERVAL, expires_at = expires_at - $1::INTERVAL"
+    ))
+    .bind("24 hours")
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(aged.rows_affected(), 1);
+    let (status, _, second) = post(&app, Some(key), "delete-1", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_ne!(second["id"], created["id"]);
+    assert_eq!(counts(&db.pool).await, (1, 1));
+    assert_eq!(item(&app, Method::GET, key, id).await, missing);
+    Ok(())
+}
+
+/// A volume that is 720 hours old by the database clock and not yet pruned
+/// is the 404 of an unknown id for a delete, and its row stays. The handler
+/// ends at the read; the store's delete, called alone, refuses the row too.
+/// One minute short of 720 hours, the delete deletes.
+#[tokio::test]
+async fn an_http_delete_of_an_expired_row_is_404_and_leaves_the_row() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let key = "expired-key";
+    let (http, app, _, id) = app_with_a_volume(&db, key, "expired-1").await?;
+    let missing = item(&app, Method::DELETE, key, PublicVolumeId::new()).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    // Give the row an age of 720 hours less `short_by`, by the database clock.
+    let age = async |short_by: &str| {
+        sqlx::query(sql!(
+            "UPDATE volumes SET created_at = now() - INTERVAL '720 hours' + $1::INTERVAL"
+        ))
+        .bind(short_by)
+        .execute(&db.pool)
+        .await
+    };
+
+    assert_eq!(age("0 seconds").await?.rows_affected(), 1);
+    assert_eq!(item(&app, Method::DELETE, key, id).await, missing);
+    assert_eq!(http.delete_calls.load(Ordering::SeqCst), 0);
+    let direct = store(&db)
+        .delete_available_volume(OrgId::from_uuid(SEED_ORG_ID), id)
+        .await;
+    assert!(
+        matches!(direct, Err(DeleteVolumeError::NotFound)),
+        "{direct:?}"
+    );
+    assert_eq!(counts(&db.pool).await, (1, 1));
+
+    assert_eq!(age("1 minute").await?.rows_affected(), 1);
+    assert_eq!(
+        item(&app, Method::DELETE, key, id).await,
+        (StatusCode::NO_CONTENT, Value::Null)
+    );
+    assert_eq!(http.delete_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(counts(&db.pool).await, (0, 1));
+    Ok(())
+}
+
+/// Two deletes of one volume that overlap: both pass the read, then both
+/// wait for the row, which another session holds. When it lets go, one
+/// deletes and answers 204. The other finds no row and answers the 404 of an
+/// unknown id. The in-memory store cannot overlap two requests.
+#[tokio::test]
+async fn two_http_deletes_racing_on_one_volume_delete_it_once() -> TestDbResult<()> {
+    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
+    let key = "race-key";
+    let (store, app, _, id) = app_with_a_volume(&db, key, "race-1").await?;
+    let missing = item(&app, Method::DELETE, key, PublicVolumeId::new()).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+
+    // The holder and the polls stay off the pool that the requests use.
+    let side = PgPool::connect(&db.database_url).await?;
+    let mut holder = side.begin().await?;
+    sqlx::query(sql!("SELECT id FROM volumes WHERE id = $1 FOR UPDATE"))
+        .bind(id.as_uuid())
+        .execute(&mut *holder)
+        .await?;
+    // The holder ends before any assert, so a failure leaves no blocked request.
+    let release = async {
+        let seen = lock_waiters(&side, 2).await;
+        (seen, holder.rollback().await)
+    };
+    let (first, second, (seen, released)) = tokio::join!(
+        item(&app, Method::DELETE, key, id),
+        item(&app, Method::DELETE, key, id),
+        release,
+    );
+    released?;
+    assert_eq!(seen, Ok(()));
+    let (won, lost) = if first.0 == StatusCode::NO_CONTENT {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(won, (StatusCode::NO_CONTENT, Value::Null));
+    assert_eq!(lost, missing);
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(counts(&db.pool).await, (0, 1));
+    Ok(())
+}
+
+/// A delete that passes the read and then waits for the row, while another
+/// session makes the row 720 hours old and commits. The delete applies the
+/// expiry rule to the row it gets: it deletes nothing and answers the 404 of
+/// an unknown id. Only the database clock and a real row lock show this.
+#[tokio::test]
+async fn an_http_delete_that_waits_while_the_row_expires_is_404_and_leaves_the_row()
+-> TestDbResult<()> {
+    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
+    let key = "late-key";
+    let (store, app, _, id) = app_with_a_volume(&db, key, "late-1").await?;
+    let missing = item(&app, Method::DELETE, key, PublicVolumeId::new()).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+
+    let side = PgPool::connect(&db.database_url).await?;
+    let mut holder = side.begin().await?;
+    sqlx::query(sql!("SELECT id FROM volumes WHERE id = $1 FOR UPDATE"))
+        .bind(id.as_uuid())
+        .execute(&mut *holder)
+        .await?;
+    // The holder ends before any assert, so a failure leaves no blocked request.
+    let expire = async {
+        let seen = lock_waiters(&side, 1).await;
+        let aged = sqlx::query(sql!(
+            "UPDATE volumes SET created_at = now() - INTERVAL '720 hours' WHERE id = $1"
+        ))
+        .bind(id.as_uuid())
+        .execute(&mut *holder)
+        .await;
+        (seen, aged, holder.commit().await)
+    };
+    let (late, (seen, aged, committed)) = tokio::join!(item(&app, Method::DELETE, key, id), expire);
+    committed?;
+    assert_eq!(seen, Ok(()));
+    assert_eq!(aged?.rows_affected(), 1);
+    assert_eq!(late, missing);
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(counts(&db.pool).await, (1, 1));
+    Ok(())
+}
+
+/// A delete does not take the lock of the idempotency key of the create. A
+/// retry of the create waits for that lock while the delete runs and ends.
+/// The retry then answers the first 201 from the record, inserts no row, and
+/// the volume it names reads 404.
+#[tokio::test]
+async fn an_http_delete_does_not_wait_for_a_retry_of_the_create() -> TestDbResult<()> {
+    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
+    let key = "retry-key";
+    let (store, app, created, id) = app_with_a_volume(&db, key, "retry-1").await?;
+    let missing = item(&app, Method::GET, key, PublicVolumeId::new()).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    let lock = idempotency::advisory_lock_key(
+        "native",
+        &IdempotencyKeyRef {
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            method: "POST",
+            path_template: "/v1/volumes",
+            idempotency_key: "retry-1",
+        },
+    );
+
+    let side = PgPool::connect(&db.database_url).await?;
+    let mut holder = side.begin().await?;
+    sqlx::query(sql!("SELECT pg_advisory_xact_lock($1)"))
+        .bind(lock)
+        .execute(&mut *holder)
+        .await?;
+    let retry_app = app.clone();
+    let retry =
+        tokio::spawn(async move { post(&retry_app, Some("retry-key"), "retry-1", &[]).await });
+    let seen = lock_waiters(&side, 1).await;
+    let deleted = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        item(&app, Method::DELETE, key, id),
+    )
+    .await;
+    let rows = counts(&db.pool).await;
+    // The holder ends before any assert, so a failure leaves no blocked request.
+    holder.rollback().await?;
+    let (status, _, replay) = retry.await.expect("retry task");
+    assert_eq!(seen, Ok(()));
+    assert_eq!(deleted, Ok((StatusCode::NO_CONTENT, Value::Null)));
+    assert_eq!(rows, (0, 1));
+    assert_eq!((status, &replay), (StatusCode::CREATED, &created));
+    assert_eq!(store.create_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(counts(&db.pool).await, (0, 1));
+    assert_eq!(item(&app, Method::GET, key, id).await, missing);
+    Ok(())
+}
+
+/// A delete that fails in the database: a trigger refuses the delete of a
+/// `volumes` row. The request reads the volume, calls the store's delete
+/// once, and answers the 503 that a client may retry. No row changes, and a
+/// read still answers 200. With the trigger dropped, the same delete answers
+/// 204 and the row is gone. The in-memory store has this answer through a
+/// hook; only here does the statement of the Postgres store fail.
+#[tokio::test]
+async fn an_http_delete_that_the_database_refuses_is_503_and_leaves_the_row() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let key = "refusal-key";
+    let (store, app, created, id) = app_with_a_volume(&db, key, "refusal-1").await?;
+    // Each test has its own database, so the trigger refuses no other test.
+    sqlx::raw_sql(sql!(
+        "CREATE FUNCTION refuse_volume_delete() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$;
+         CREATE TRIGGER refuse_volume_delete BEFORE DELETE ON volumes
+             FOR EACH ROW EXECUTE FUNCTION refuse_volume_delete();"
+    ))
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(counts(&db.pool).await, (1, 1));
+    let reads = store.get_calls.load(Ordering::SeqCst);
+
+    let (status, error) = item(&app, Method::DELETE, key, id).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error["code"], "service_unavailable");
+    assert_eq!(error["message"], "Storage temporarily unavailable.");
+    assert_eq!(error["retryable"], true);
+    assert_eq!(store.get_calls.load(Ordering::SeqCst), reads + 1);
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(counts(&db.pool).await, (1, 1));
+    assert_eq!(
+        item(&app, Method::GET, key, id).await,
+        (StatusCode::OK, created)
+    );
+
+    sqlx::raw_sql(sql!("DROP TRIGGER refuse_volume_delete ON volumes"))
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        item(&app, Method::DELETE, key, id).await,
+        (StatusCode::NO_CONTENT, Value::Null)
+    );
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(counts(&db.pool).await, (0, 1));
     Ok(())
 }
 
