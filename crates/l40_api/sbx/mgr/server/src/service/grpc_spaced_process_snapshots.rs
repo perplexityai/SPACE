@@ -1404,6 +1404,7 @@ impl SandboxManagerService {
             // runtime/guest, node-approved restore consumer, supersession).
             if auto_restart {
                 use super::runtime_upgrade::node_effects as ne;
+                ne::require_decodable_execution(&sandbox)?;
                 let root = self.cache_root();
                 ne::check_rollback_destination_snapshot_dir_for_sandbox(root, &id).await?;
                 if !sandbox.volume_encryption {

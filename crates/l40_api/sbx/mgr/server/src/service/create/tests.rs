@@ -101,13 +101,13 @@ async fn create_refusals_before_insert_persist_nothing() {
     }
 }
 
-/// Stop at allocation's validated rollback boundary, before any VM or host
-/// filesystem mutation. Both attempts must select from the same checkpoint.
-/// E0 restores through a qualified compatible loader; a checkpoint of the
-/// 1.17 runtime upgrade restores under its own producer, which that binding
-/// qualifies for memory state.
+/// Stop right at PrepareSandbox, after Allocate succeeds and consumer metadata
+/// is committed, before any VM or host filesystem mutation. Both attempts must
+/// select from the same checkpoint. E0 restores through a qualified compatible
+/// loader; a checkpoint of the 1.17 runtime upgrade restores under its own
+/// producer, which that binding qualifies for memory state.
 #[tokio::test]
-async fn restore_persists_consumer_before_allocation_and_reselects_from_checkpoint() {
+async fn restore_persists_consumer_before_prepare_and_reselects_from_checkpoint() {
     use pplx_space_cpu_arch::Arch;
     use pplx_space_execution_common::environment::EnvironmentDefinition;
     use pplx_space_execution_spec::{EnvironmentDescriptor, RuntimeBinding};
@@ -131,12 +131,20 @@ async fn restore_persists_consumer_before_allocation_and_reselects_from_checkpoi
     let patched_e0 = EnvironmentDefinition::new(EnvironmentDescriptor::try_from(spec).unwrap());
     restore_selects_its_consumer_from_the_checkpoint(
         initial.definition().execution_requirements().unwrap(),
+        patched_e0.clone(),
+        10001,
+    )
+    .await;
+    restore_selects_its_consumer_from_the_checkpoint(
+        initial.definition().execution_requirements().unwrap(),
         patched_e0,
+        1,
     )
     .await;
     restore_selects_its_consumer_from_the_checkpoint(
         upgrade.execution_requirements().unwrap(),
         upgrade,
+        10001,
     )
     .await;
 }
@@ -144,15 +152,17 @@ async fn restore_persists_consumer_before_allocation_and_reselects_from_checkpoi
 async fn restore_selects_its_consumer_from_the_checkpoint(
     producer: pplx_space_execution_spec::ExecutionMetadata,
     consumer_definition: pplx_space_execution_common::environment::EnvironmentDefinition,
+    sandbox_uid: u32,
 ) {
     use crate::node_manager_transport::fake::FakeNodeManager;
     use pplx_space_artifact_model::SandboxArtifactMetadata;
     use pplx_space_content_digest::ContentHash;
     use pplx_space_execution_spec::{RuntimeKind, SnapshotExecutionMetadata};
     use pplx_space_node_mgr_client::proto::{
-        AllocateResponse, ExecutionEnvironmentSelection, NetworkPoolStatusResponse,
-        ReleaseResponse, ResolveExecutionEnvironmentRequest, ResolveExecutionEnvironmentResponse,
-        resolve_execution_environment_request::Compatible,
+        AllocateResponse, CleanupSandboxRequest, CleanupSandboxResponse,
+        ExecutionEnvironmentSelection, NetworkPoolStatusResponse, PrepareSandboxRequest,
+        PrepareSandboxResponse, ReleaseResponse, ResolveExecutionEnvironmentRequest,
+        ResolveExecutionEnvironmentResponse, resolve_execution_environment_request::Compatible,
     };
     use pplx_space_sandbox_model::SandboxRuntimeLabel;
     let consumer = consumer_definition.execution_requirements().unwrap();
@@ -193,7 +203,9 @@ async fn restore_selects_its_consumer_from_the_checkpoint(
     let snapshot = cache.join(id.to_string()).join("snapshot");
     std::fs::create_dir_all(&instance).unwrap();
     std::fs::create_dir_all(&snapshot).unwrap();
-    std::fs::write(instance.join("rootfs.ext4"), []).unwrap();
+    std::fs::write(instance.join("rootfs.ext4"), b"rootfs").unwrap();
+    std::fs::write(snapshot.join("vmstate"), b"vm").unwrap();
+    std::fs::write(snapshot.join("memory"), vec![0u8; 4096]).unwrap();
     let metadata = SandboxArtifactMetadata::new(
         id,
         producer.clone(),
@@ -209,11 +221,20 @@ async fn restore_selects_its_consumer_from_the_checkpoint(
         serde_json::to_vec(&SnapshotExecutionMetadata::new(producer.clone()).unwrap()).unwrap();
     std::fs::write(snapshot.join("runtime.json"), &checkpoint).unwrap();
     let expected_producer = producer.clone();
+    let expected_producer_alloc = producer.clone();
     let expected_consumer = consumer.clone();
+    let expected_consumer_alloc = consumer.clone();
     let selected_consumer = consumer.clone();
     let observed_db = db_path.clone();
+    let observed_db_prepare = db_path.clone();
     let allocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed_allocations = allocations.clone();
+    let prepares = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_prepares = prepares.clone();
+    let releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_releases = releases.clone();
+    let cleanups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_cleanups = cleanups.clone();
     let node = FakeNodeManager::default()
         .unary("GetNetworkPoolStatus", |_: NetworkPoolStatusRequest| {
             Ok(NetworkPoolStatusResponse {
@@ -246,17 +267,40 @@ async fn restore_selects_its_consumer_from_the_checkpoint(
                 .unwrap()
                 .unwrap();
             assert_eq!(row.state, SandboxStatus::from(SandboxState::Restoring));
-            assert_eq!(row.execution_metadata, Some(expected_consumer.clone()));
-            observed_allocations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let prior_allocs =
+                observed_allocations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let expected_before_prepare = if sandbox_uid < 10000 || prior_allocs == 0 {
+                &expected_producer_alloc
+            } else {
+                &expected_consumer_alloc
+            };
+            assert_eq!(
+                row.execution_metadata,
+                Some(expected_before_prepare.clone())
+            );
             Ok(AllocateResponse {
-                sandbox_uid: 1,
+                sandbox_uid,
                 ..Default::default()
             })
         })
-        .unary(
-            "Release",
-            |_: ReleaseRequest| Ok(ReleaseResponse::default()),
-        )
+        .unary("PrepareSandbox", move |request: PrepareSandboxRequest| {
+            observed_prepares.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let db = crate::db::Connection::open_at(&observed_db_prepare).unwrap();
+            let row = crate::db::get_sandbox(&db, &request.sandbox_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, SandboxStatus::from(SandboxState::Restoring));
+            assert_eq!(row.execution_metadata, Some(expected_consumer.clone()));
+            Err::<PrepareSandboxResponse, _>(tonic::Status::aborted("sentinel-prepare"))
+        })
+        .unary("Release", move |_: ReleaseRequest| {
+            observed_releases.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ReleaseResponse::default())
+        })
+        .unary("CleanupSandbox", move |_: CleanupSandboxRequest| {
+            observed_cleanups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(CleanupSandboxResponse::default())
+        })
         .serve();
     let service = SandboxManagerService::new_with_options(
         conn,
@@ -266,6 +310,12 @@ async fn restore_selects_its_consumer_from_the_checkpoint(
             ..SandboxManagerServiceOptions::for_test()
         },
     );
+    let pin = pplx_space_snapshot_model::LocalArtifactId::new();
+    service
+        .local_artifacts()
+        .adopt_suspended(&id.to_string(), pin, &snapshot.to_string_lossy())
+        .unwrap();
+    let invalid_uid = sandbox_uid < 10000;
     for attempt in 1..=2 {
         let row = service.lookup_sandbox(&id.to_string()).unwrap();
         assert_eq!(row.state, SandboxStatus::from(SandboxState::Suspended));
@@ -291,7 +341,46 @@ async fn restore_selects_its_consumer_from_the_checkpoint(
         .await
         .unwrap()
         .unwrap_err();
-        assert!(error.message().contains("invalid sandbox uid"), "{error}");
+        if invalid_uid {
+            assert_eq!(error.code(), tonic::Code::Internal);
+            assert_eq!(
+                error.message(),
+                format!("node-manager returned invalid sandbox uid {sandbox_uid}")
+            );
+            assert_eq!(
+                allocations.load(std::sync::atomic::Ordering::SeqCst),
+                attempt
+            );
+            assert_eq!(releases.load(std::sync::atomic::Ordering::SeqCst), attempt);
+            assert_eq!(prepares.load(std::sync::atomic::Ordering::SeqCst), 0);
+            let after = service.lookup_sandbox(&id.to_string()).unwrap();
+            assert_eq!(after.state, SandboxStatus::from(SandboxState::Suspended));
+            assert!(after.cleanup_completion.is_none());
+            assert_eq!(after.execution_metadata, Some(producer.clone()));
+            assert_eq!(
+                std::fs::read(snapshot.join("runtime.json")).unwrap(),
+                checkpoint
+            );
+            continue;
+        }
+        assert!(error.message().contains("sentinel-prepare"), "{error}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if service.lookup_sandbox(&id.to_string()).unwrap().state
+                    == SandboxStatus::from(SandboxState::Suspended)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "cleanup did not return to Suspended; state={:?}",
+                service.lookup_sandbox(&id.to_string()).unwrap().state
+            )
+        });
         assert_eq!(
             allocations.load(std::sync::atomic::Ordering::SeqCst),
             attempt
@@ -313,6 +402,9 @@ async fn restore_selects_its_consumer_from_the_checkpoint(
     tokio::time::timeout(Duration::from_secs(20), service.task_tracker.wait())
         .await
         .unwrap();
+    if invalid_uid {
+        assert_eq!(cleanups.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
 }
 
 /// A runtime upgrade's fence refuses a concurrent resume at the activation

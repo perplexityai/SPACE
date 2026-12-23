@@ -283,7 +283,8 @@ impl Preparation {
             .ok()?,
         );
         hash.update(Sha256::digest(bytes));
-        // The loader gives this optional override priority over snapshot.json.
+        // Local loaders give this optional override priority over snapshot.json;
+        // remote-staged restores ignore and unlink it.
         let runtime = dir.join("runtime.json");
         if runtime.try_exists().ok()? {
             let bytes = std::fs::read(&runtime).ok()?;

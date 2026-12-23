@@ -796,23 +796,32 @@ impl SandboxManagerService {
             .to_string_lossy()
             .into_owned();
         let remote_staged = restored_snapshot.remote_snapshot_staged;
-        let se = if sandbox.volume_encryption {
-            checkpoint_execution_metadata(&snapshot_dir)
-                .map_err(|e| Status::failed_precondition(e.to_string()))?
+        let (se, snap_pin) = if sandbox.volume_encryption
+            && restored_snapshot.verified_target_checkpoint.is_none()
+        {
+            (
+                checkpoint_execution_metadata(&snapshot_dir)
+                    .map_err(|e| Status::failed_precondition(e.to_string()))?,
+                None,
+            )
         } else {
             let mut opts =
                 ne::CheckpointSidecarOptions::for_suspend_sandbox(sandbox, remote_staged);
-            if let Some(prep) = &restored_snapshot.preparation {
-                opts.expected_pin = Some(prep.artifact);
+            opts.expected_pin = restored_snapshot
+                .verified_target_checkpoint
+                .map(|(_, pin)| pin)
+                .or_else(|| restored_snapshot.preparation.as_ref().map(|p| p.artifact));
+            if restored_snapshot.verified_target_checkpoint.is_some() {
+                opts.expected_encrypted = Some(sandbox.volume_encryption);
             }
             ne::read_checkpoint_snapshot_execution(id, cache_root, &[id, "snapshot"], opts, false)
                 .await?
-                .0
         };
         let (captured_vcpu, captured_memory) = (se.cpu_budget(), se.guest_memory());
         let cpu_budget = restore_cpu_budget(vcpu, captured_vcpu)?;
         let prod = se.into_execution();
-        if sandbox.volume_encryption {
+        ne::require_decodable_execution(sandbox)?;
+        if sandbox.volume_encryption && restored_snapshot.verified_target_checkpoint.is_none() {
             if let Some(saved) = sandbox.execution_metadata.as_ref()
                 && (saved.runtime().kind != prod.runtime().kind || saved.guest() != prod.guest())
             {
@@ -824,43 +833,80 @@ impl SandboxManagerService {
             ne::check_sandbox_runtime_and_guest(sandbox, &prod)?;
         }
         let t = START_NODE_METADATA_TIMEOUT;
-        let admitted = (!sandbox.volume_encryption && !remote_staged)
-            .then(|| {
-                restored_snapshot
-                    .supersession_admission
-                    .as_ref()
-                    .and_then(|a| a.admitted_execution(sandbox, &prod))
-            })
-            .flatten();
-        let mut requested_execution = match admitted {
-            Some(exec) => exec,
-            None => {
-                let sel = if prod.environment().is_some() {
-                    let f = super::environment_selection::select_restore_with_client(
-                        &mut node_client,
-                        &prod,
-                    );
-                    Some(start_stage_timeout("restore.select_consumer", t, id, f).await?)
-                } else {
-                    None
-                };
-                if !sandbox.volume_encryption
-                    && sandbox.execution_metadata.is_some()
-                    && !remote_staged
-                {
-                    let f = ne::refuse_superseded_execution_with_client(
-                        &mut node_client,
-                        sandbox,
-                        &prod,
-                        sel.as_ref().map(Option::as_ref),
-                    );
-                    start_stage_timeout("restore.check_checkpoint_supersession", t, id, f).await?;
+        let mut requested_execution = if let Some((target, pin)) =
+            restored_snapshot.verified_target_checkpoint
+        {
+            let sel = if prod.environment().is_some() {
+                let f = super::environment_selection::select_restore_with_client(
+                    &mut node_client,
+                    &prod,
+                );
+                Some(start_stage_timeout("restore.select_consumer", t, id, f).await?)
+            } else {
+                None
+            };
+            let exec = sel.flatten().map_or_else(|| prod.clone(), |s| s.execution);
+            let drift = if prod.environment() != Some(target) {
+                Some("checkpoint producer environment no longer matches decided target")
+            } else if exec.environment() != Some(target) {
+                Some("node-selected restore consumer environment no longer matches decided target")
+            } else if sandbox.current_local_artifact_id != Some(pin) || snap_pin != Some(pin) {
+                Some("sandbox or checkpoint artifact pin no longer matches decided pin")
+            } else {
+                None
+            };
+            if let Some(cause) = drift {
+                return Err(Status::failed_precondition(format!(
+                    "cannot restore sandbox {id} for decided target {target} (artifact pin \
+                         {pin}): {cause}; re-read sandbox state and re-evaluate the target \
+                         checkpoint"
+                )));
+            }
+            super::runtime_upgrade::residual_saved_binding_admits_target_checkpoint(
+                sandbox, target, &prod,
+            )
+            .map_err(super::runtime_upgrade::Refusal::into_status)?;
+            exec
+        } else {
+            let admitted = (!sandbox.volume_encryption && !sandbox.execution_metadata_undecodable)
+                .then(|| {
+                    restored_snapshot
+                        .supersession_admission
+                        .as_ref()
+                        .and_then(|a| a.admitted_execution(sandbox, &prod))
+                })
+                .flatten();
+            match admitted {
+                Some(exec) => exec,
+                None => {
+                    let sel = if prod.environment().is_some() {
+                        let f = super::environment_selection::select_restore_with_client(
+                            &mut node_client,
+                            &prod,
+                        );
+                        Some(start_stage_timeout("restore.select_consumer", t, id, f).await?)
+                    } else {
+                        None
+                    };
+                    if !sandbox.volume_encryption
+                        && (sandbox.execution_metadata.is_some()
+                            || sandbox.execution_metadata_undecodable)
+                    {
+                        let f = ne::refuse_superseded_execution_with_client(
+                            &mut node_client,
+                            sandbox,
+                            &prod,
+                            sel.as_ref().map(Option::as_ref),
+                        );
+                        start_stage_timeout("restore.check_checkpoint_supersession", t, id, f)
+                            .await?;
+                    }
+                    sel.flatten().map_or_else(|| prod.clone(), |s| s.execution)
                 }
-                sel.flatten().map_or_else(|| prod.clone(), |s| s.execution)
             }
         };
         if !sandbox.volume_encryption
-            && !remote_staged
+            && restored_snapshot.verified_target_checkpoint.is_none()
             && prod.environment().is_none()
             && requested_execution.environment().is_none()
             && let Some(saved) = sandbox
@@ -1019,17 +1065,8 @@ impl SandboxManagerService {
             },
         )?;
 
-        // Commit the consumer before Prepare can rewrite disk metadata. The
-        // checkpoint manifest remains producer evidence; a cancelled attempt
-        // retains the consumer for a later cold start. Another restore attempt
-        // selects again from the unchanged checkpoint producer.
-        {
-            let db = self.db_conn()?;
-            crate::db::upsert_sandbox_execution_metadata(&db, id, &requested_execution)
-                .map_err(|error| Status::internal(format!("persist restore consumer: {error}")))?;
-        }
-
-        // Allocate network slot
+        // Allocate network slot before persisting restore consumer metadata so
+        // an Allocate failure leaves `execution_metadata` untouched.
         let execution_fence = read_node_execution_fence(&self.db, id)?.ok_or_else(|| {
             Status::failed_precondition("activation has no durable node execution identity")
         })?;
@@ -1178,6 +1215,25 @@ impl SandboxManagerService {
         } else {
             vm_config
         };
+
+        // Commit the consumer right before Prepare can rewrite disk metadata,
+        // after Allocate and local pre-Prepare validation succeed. The
+        // checkpoint manifest remains producer evidence; an attempt cancelled
+        // once Prepare can touch disk retains the consumer for a later cold
+        // start, while a pre-Prepare Allocate failure leaves `execution_metadata`
+        // untouched.
+        {
+            let db = self
+                .db_conn()
+                .map_err(|error| activation_cleanup.failure(error))?;
+            crate::db::upsert_sandbox_execution_metadata(&db, id, &requested_execution).map_err(
+                |error| {
+                    activation_cleanup.failure(Status::internal(format!(
+                        "persist restore consumer: {error}"
+                    )))
+                },
+            )?;
+        }
 
         // Prepare sandbox after slot allocation so node-manager can derive and
         // enforce the slot UID. If this sandbox was only logically created,

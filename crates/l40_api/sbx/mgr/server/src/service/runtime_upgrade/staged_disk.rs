@@ -302,7 +302,7 @@ fn not_the_pinned_checkpoint(sandbox: &SandboxRow, why: String) -> Status {
 /// for an encrypted one, the row's template. A disk artifact forked from
 /// another sandbox carries that sandbox's COW, which the encrypted rootfs
 /// preparation re-encrypts, never lays.
-fn require_pinned_suspend_checkpoint(
+pub(super) fn require_pinned_suspend_checkpoint(
     sandbox: &SandboxRow,
     checkpoint: &Path,
 ) -> Result<PinnedCheckpoint, Status> {
@@ -338,7 +338,7 @@ fn require_pinned_suspend_checkpoint(
 
 /// The checkpoint the row pins, as its sidecar names it: the artifact and
 /// the template digest it was written over, if it names one.
-struct PinnedCheckpoint {
+pub(super) struct PinnedCheckpoint {
     local_artifact_id: LocalArtifactId,
     template_digest: Option<String>,
 }

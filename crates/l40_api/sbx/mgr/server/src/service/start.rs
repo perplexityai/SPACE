@@ -133,6 +133,12 @@ struct StartSandboxContext {
     /// Set only by the runtime upgrade operation, never from the wire; see
     /// [`StartAdmission::expected_node_execution`].
     expected_node_execution: Option<Option<pplx_space_sandbox_model::SandboxActivationAttemptId>>,
+    /// Set only by `AlreadyOnTarget` activation, never from the wire; see
+    /// [`StartAdmission::verified_target_checkpoint`].
+    verified_target_checkpoint: Option<(
+        pplx_space_execution_spec::EnvironmentReference,
+        pplx_space_snapshot_model::LocalArtifactId,
+    )>,
 }
 
 /// What a `Start` from inside sandbox-manager may claim beyond the wire
@@ -145,6 +151,12 @@ pub(super) struct StartAdmission {
     /// claim refuses a sandbox another activation moved off it since.
     pub(super) expected_node_execution:
         Option<Option<pplx_space_sandbox_model::SandboxActivationAttemptId>>,
+    /// The `(target, pinned_artifact_id)` proven by `AlreadyOnTarget` on a
+    /// suspended sandbox so its restore activates over a residual row binding.
+    pub(super) verified_target_checkpoint: Option<(
+        pplx_space_execution_spec::EnvironmentReference,
+        pplx_space_snapshot_model::LocalArtifactId,
+    )>,
 }
 
 struct StartSandboxLookup {
@@ -467,6 +479,7 @@ impl StartSandboxContext {
             identity_free_direct_authority: IdentityFreeDirectActivationAuthority::Denied,
             runtime_upgrade: None,
             expected_node_execution: None,
+            verified_target_checkpoint: None,
         })
     }
 }
@@ -914,6 +927,13 @@ impl SandboxManagerService {
         ctx: &mut StartSandboxContext,
         first_materialization: Option<&WriteAdmission>,
     ) -> Result<StartSandboxLookup, Status> {
+        if let Some((target, pin)) = ctx.verified_target_checkpoint {
+            return Err(Status::failed_precondition(format!(
+                "sandbox {sandbox_id} no longer holds the runtime upgrade's decided target \
+                 {target} and artifact pin {pin}: local sandbox row is missing; \
+                 re-read sandbox state and re-evaluate the target checkpoint or restore from backup"
+            )));
+        }
         // Even without a URI in the request, resolve the latest ready backup from
         // cluster-api: run_cross_node_restore with a None URI performs the
         // GetSuspendSnapshotLocation lookup. A sandbox with no registered ready
@@ -980,7 +1000,7 @@ impl SandboxManagerService {
                         error.message()
                     ))
                 })?;
-                let codec = codec_from_local_sidecar(&sandbox);
+                let codec = codec_from_local_sidecar(self.cache_root(), &sandbox).await;
                 cross_node_start.emit(sandbox.volume_encryption);
                 crate::metrics::snapshot::restore_completed(
                     "cross_node",
@@ -1326,9 +1346,18 @@ impl SandboxManagerService {
         &self,
         req: &StartRequest,
         storage_uri: Option<String>,
+        verified_target_checkpoint: Option<(
+            pplx_space_execution_spec::EnvironmentReference,
+            LocalArtifactId,
+        )>,
     ) -> Result<Response<StartResponse>, Status> {
         let mut ctx = StartSandboxContext::from_request(req)?;
-        ctx.restore_placement = SuspendRestorePlacement::SourceNode;
+        let cur = self.local_node_id.map(|id| id.to_string());
+        ctx.restore_placement = match req.suspend_restore_source_node.as_deref() {
+            Some(src) if cur.as_deref() != Some(src) => SuspendRestorePlacement::OtherNode,
+            _ => SuspendRestorePlacement::SourceNode,
+        };
+        ctx.verified_target_checkpoint = verified_target_checkpoint;
         let sbx = self.lookup_sandbox(&req.sandbox_id)?;
         let rs = RestoredSnapshotProvenance {
             storage_uri,
@@ -1372,6 +1401,23 @@ impl SandboxManagerService {
         self.refuse_unretired_runtime_upgrade(&sandbox.id)?;
         let observed_pin = sandbox.current_local_artifact_id;
         let mut sandbox = self.lookup_sandbox(&sandbox.id)?;
+        super::runtime_upgrade::node_effects::require_decodable_execution(&sandbox)?;
+        if let Some((target, pin)) = ctx.verified_target_checkpoint
+            && (!sandbox.state.is_unowned(SandboxState::Suspended)
+                || sandbox.current_local_artifact_id != Some(pin))
+        {
+            let cause = if !sandbox.state.is_unowned(SandboxState::Suspended) {
+                format!("local state is {} instead of Suspended", sandbox.state)
+            } else {
+                "local artifact pin drifted".to_owned()
+            };
+            return Err(Status::failed_precondition(format!(
+                "sandbox {}'s checkpoint no longer matches the runtime upgrade's decided target \
+                 {target} and artifact pin {pin}: {cause}; re-read sandbox state and re-evaluate \
+                 the target checkpoint",
+                sandbox.id
+            )));
+        }
         let cur = sandbox.current_local_artifact_id.map(|id| id.to_string());
         let stale = sandbox.current_local_artifact_id != observed_pin
             || restored_snapshot
@@ -1555,7 +1601,137 @@ impl SandboxManagerService {
         )
         .await?;
 
-        if !remote_stage_completed && restored_snapshot.preparation.is_none() {
+        let is_remote_placement = matches!(
+            ctx.restore_placement,
+            SuspendRestorePlacement::OtherNode | SuspendRestorePlacement::RemoteOnly
+        );
+        if !is_remote_placement && let Some((target, pin)) = ctx.verified_target_checkpoint {
+            // Local placements (`SourceNode`/`Legacy`) reuse verified local checkpoint `pin`
+            // after checking pin stability, manifest/encryption/template, replica provenance URI
+            // when present, and local files; remote placements fall through to restage from URI.
+            let fp = tonic::Code::FailedPrecondition;
+            let refuse = |code, cause: &str, step: &str| {
+                let id = &sandbox.id;
+                Status::new(
+                    code,
+                    format!(
+                        "cannot restore sandbox {id} for decided target {target} (artifact pin {pin}): {cause}; {step}"
+                    ),
+                )
+            };
+            if sandbox.current_local_artifact_id != Some(pin) {
+                return Err(refuse(
+                    fp,
+                    "local artifact pin drifted from decided pin",
+                    "re-read sandbox state and re-evaluate the target checkpoint",
+                ));
+            }
+            if remote_stage_completed
+                || restored_snapshot.preparation.is_some()
+                || restored_snapshot.storage_uri.is_some()
+            {
+                return Err(refuse(
+                    fp,
+                    "remote staging or prepared restore already ran for this activation",
+                    "re-read sandbox state and retry against a clean checkpoint",
+                ));
+            }
+            let local_checkpoint = super::runtime_upgrade::node_effects::inspect_verified_local_checkpoint(
+                self.cache_root(),
+                &sandbox,
+                pin,
+            )
+            .await
+            .map_err(|err| {
+                let step = if err.code() == tonic::Code::Unavailable {
+                    "check local filesystem access and retry"
+                } else {
+                    "re-evaluate the decided checkpoint or restore a clean checkpoint from a confirmed backup"
+                };
+                refuse(err.code(), err.message(), step)
+            })?;
+            if !local_checkpoint.matches_row_shape {
+                return Err(refuse(
+                    fp,
+                    "pinned local checkpoint manifest is missing, unreadable, or does not match sandbox shape, encryption, or template",
+                    "verify the local checkpoint and restore a clean checkpoint matching the decided runtime environment from a confirmed backup",
+                ));
+            }
+            if local_checkpoint.has_remote_provenance
+                && let Some(requested_uri) = ctx.suspend_restore_storage_uri.as_deref()
+            {
+                let Some(verified_source) = local_checkpoint.verified_remote_source.as_ref() else {
+                    return Err(refuse(
+                        fp,
+                        "remote replica provenance is missing or incomplete for the pinned local checkpoint",
+                        "verify the local checkpoint files and restore a clean checkpoint matching the decided runtime environment from a confirmed backup",
+                    ));
+                };
+                if pplx_space_artifact_model::ExactStorageUri::parse(requested_uri)
+                    .ok()
+                    .as_ref()
+                    != Some(verified_source)
+                {
+                    return Err(refuse(
+                        fp,
+                        "requested suspend_restore_storage_uri does not match verified remote replica provenance",
+                        "verify the backup URI and restore a clean checkpoint matching the decided runtime environment",
+                    ));
+                }
+            }
+            // Repair legacy `0700` `instance/` traversal before checking encrypted or plaintext files.
+            start_stage_timeout(
+                "restore.repair_retained_instance",
+                START_TEMPLATE_RESOLUTION_TIMEOUT,
+                &sandbox.id,
+                super::create_support::repair_retained_instance_traversal(
+                    &self.node_manager,
+                    self.cache_root(),
+                    &sandbox.id,
+                ),
+            )
+            .await?;
+            let (cache_root, sid, volume_encryption) = (
+                self.cache_root().to_path_buf(),
+                sandbox.id.clone(),
+                sandbox.volume_encryption,
+            );
+            let (materialized, rootfs_err) = tokio::task::spawn_blocking(move || {
+                let mat = restore_staging::local_suspend_snapshot_materialized_for_encryption(
+                    &cache_root,
+                    &sid,
+                    volume_encryption,
+                );
+                let rootfs = (mat && !volume_encryption)
+                    .then(|| {
+                        super::runtime_upgrade::node_effects::require_plaintext_rootfs(
+                            &cache_root.join(&sid).join("instance").join("rootfs.ext4"),
+                        )
+                        .err()
+                        .map(|e| e.into_status().message().to_owned())
+                    })
+                    .flatten();
+                (mat, rootfs)
+            })
+            .await
+            .map_err(|e| {
+                Status::internal(format!("verified-target local check task failed: {e}"))
+            })?;
+            if !materialized {
+                return Err(refuse(
+                    fp,
+                    "local suspend checkpoint files are missing, empty, or not accessible regular single-link files",
+                    "check local filesystem access, or recover from a confirmed backup (or cold-start from an intact disk if memory loss is acceptable)",
+                ));
+            }
+            if let Some(detail) = rootfs_err {
+                return Err(refuse(
+                    fp,
+                    &format!("local plaintext rootfs unusable ({detail})"),
+                    "check local filesystem access or recover from a matching intact backup instead of cold-starting",
+                ));
+            }
+        } else if !remote_stage_completed && restored_snapshot.preparation.is_none() {
             let staging_lock = self.auto_lifecycle.staging_lock(&sandbox.id);
             let staging_guard = start_stage(
                 "restore.staging_lock_wait",
@@ -1623,14 +1799,35 @@ impl SandboxManagerService {
         }
 
         restored_snapshot.remote_snapshot_staged = restored_snapshot.storage_uri.is_some();
+        restored_snapshot.verified_target_checkpoint = ctx.verified_target_checkpoint;
+
+        if restored_snapshot.preparation.is_none() && restored_snapshot.storage_uri.is_some() {
+            sandbox = self.lookup_sandbox(&sandbox.id)?;
+        }
+        if is_remote_placement && let Some((target, pin)) = ctx.verified_target_checkpoint {
+            let pfx = format!(
+                "cannot restore sandbox {} for decided target {target} (artifact pin {pin})",
+                sandbox.id
+            );
+            let staged = super::runtime_upgrade::node_effects::inspect_verified_local_checkpoint(
+                self.cache_root(),
+                &sandbox,
+                pin,
+            )
+            .await
+            .map_err(|e| Status::new(e.code(), format!("{pfx}: {}", e.message())))?;
+            if !staged.matches_row_shape {
+                return Err(Status::failed_precondition(format!(
+                    "{pfx}: staged remote checkpoint pin or manifest does not match decided \
+                     checkpoint, sandbox shape, encryption, or template"
+                )));
+            }
+        }
 
         // Do not check out a stale pin on a source-local or legacy start.
         // A prepared start instead owns the scope until it consumes it.
         let mut lease_pin = None;
         if restored_snapshot.preparation.is_none() {
-            if restored_snapshot.storage_uri.is_some() {
-                sandbox = self.lookup_sandbox(&sandbox.id)?;
-            }
             if sandbox.current_local_artifact_id.is_none() {
                 let snap_dir = canonical_suspend_snapshot_dir(&self.cache_root().join(&sandbox.id));
                 if snap_dir.join("vmstate").exists() {
@@ -1645,7 +1842,7 @@ impl SandboxManagerService {
                             &sandbox,
                             p,
                             opts,
-                            !rem,
+                            true,
                         )
                         .await?;
                         restored_snapshot.supersession_admission = adm;
@@ -1712,7 +1909,7 @@ impl SandboxManagerService {
                 None
             };
         let restore_started_at = std::time::Instant::now();
-        let codec = codec_from_local_sidecar(&sandbox);
+        let codec = codec_from_local_sidecar(self.cache_root(), &sandbox).await;
         crate::metrics::snapshot::restore_started("in_place", codec, sandbox.volume_encryption);
         // Placement alone cannot distinguish a local checkpoint from a remote
         // snapshot staged on the same node. Record provenance after staging;
@@ -1820,6 +2017,7 @@ impl SandboxManagerService {
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         let sandbox = &sandbox;
         admit_warm_start(sandbox)?;
+        super::runtime_upgrade::node_effects::require_decodable_execution(sandbox)?;
         tracing::Span::current().record(
             "start_execution_path",
             SandboxStartExecutionPath::WarmSnapshot.as_str(),
@@ -1946,7 +2144,8 @@ impl SandboxManagerService {
             use super::runtime_upgrade::node_effects as ne;
             let opts = ne::CheckpointSidecarOptions::for_suspend_sandbox(sandbox, false);
             let p = (self.cache_root(), &[sandbox.id.as_str(), "snapshot"][..]);
-            let enf = sandbox.execution_metadata.is_some();
+            let enf =
+                sandbox.execution_metadata.is_some() || sandbox.execution_metadata_undecodable;
             supersession_admission = ne::refuse_superseded_checkpoint_with_node(
                 &self.node_manager,
                 sandbox,
@@ -2038,9 +2237,22 @@ impl SandboxManagerService {
         let StartAdmission {
             runtime_upgrade,
             expected_node_execution,
+            verified_target_checkpoint,
         } = admission;
         let sandbox_id = &req.sandbox_id;
         let mut start_ctx = StartSandboxContext::from_request(&req)?;
+        #[cfg(test)]
+        if let Some(id) = self.local_node_id
+            && NodeIdentitySource::from_process()
+                .configured_node_id()
+                .is_none()
+        {
+            start_ctx.restore_placement = suspend_restore_placement(
+                req.suspend_restore_source_node.as_deref(),
+                Some(&id.to_string()),
+                start_ctx.suspend_restore_storage_uri.is_some(),
+            );
+        }
         start_ctx.identity_free_direct_authority = identity_free_direct_authority;
         if runtime_upgrade.is_some()
             && (!start_ctx.checkpoint.is_empty()
@@ -2054,6 +2266,7 @@ impl SandboxManagerService {
         }
         start_ctx.runtime_upgrade = runtime_upgrade;
         start_ctx.expected_node_execution = expected_node_execution;
+        start_ctx.verified_target_checkpoint = verified_target_checkpoint;
         let req_vcpu = start_ctx.req_vcpu;
         let req_memory_mib = start_ctx.req_memory_mib;
         let checkpoint = start_ctx.checkpoint.clone();

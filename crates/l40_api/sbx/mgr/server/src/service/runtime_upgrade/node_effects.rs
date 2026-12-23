@@ -16,8 +16,8 @@ use pplx_space_node_mgr_client::proto::{
     CreateBtrfsSnapshotRequest, DeleteBtrfsSnapshotRequest, RestoreInstanceSnapshotRequest,
 };
 use pplx_space_node_runtime_core::catalog::CompiledEnvironment;
-use pplx_space_sandbox_model::SandboxActivationAttemptId;
-use pplx_space_snapshot_model::LocalArtifactId;
+use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
+use pplx_space_snapshot_model::{ArtifactOrigin, LocalArtifactId};
 use tonic::metadata::MetadataMap;
 use tonic::{Extensions, Request, Status};
 
@@ -157,7 +157,7 @@ pub(super) fn artifact_read_refusal(error: RuntimeArtifactReadError) -> Refusal 
 /// link, found without following a final symlink
 /// (`sandbox_storage::restorable_disk`). Only an absent file is final for
 /// the attempt, as [`required_file`] says; any other shape is retryable.
-pub(super) fn require_plaintext_rootfs(rootfs: &Path) -> Result<(), Refusal> {
+pub(in crate::service) fn require_plaintext_rootfs(rootfs: &Path) -> Result<(), Refusal> {
     use pplx_space_sandbox_model::sandbox_storage::{DiskFile, DiskForm, restorable_disk};
     let found = crate::rootfs_encryption::disk_file(rootfs).map_err(|error| {
         Refusal::Retry(Status::failed_precondition(format!(
@@ -264,7 +264,7 @@ impl RuntimeUpgradeEffects for NodeRuntimeUpgradeEffects {
     async fn require_pinned_checkpoint(&self, sandbox: &SandboxRow) -> Result<(), Status> {
         let checkpoint =
             canonical_suspend_snapshot_dir(&self.service.cache_root().join(&sandbox.id));
-        super::staged_disk::require_pinned_checkpoint_identity(sandbox, &checkpoint).map(drop)
+        super::staged_disk::require_pinned_suspend_checkpoint(sandbox, &checkpoint).map(drop)
     }
 
     async fn inspect_local_disk(&self, sandbox: &SandboxRow) -> Result<LocalDisk, Refusal> {
@@ -619,6 +619,23 @@ type EnvDef = EnvironmentDefinition;
 type NmClient = NodeManagerGrpcClient;
 const SUPERSESSION_NODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+pub(in crate::service) fn unlink_pinned_snapshot_file(
+    cache_root: &Path,
+    id: &str,
+    name: &str,
+) -> std::io::Result<()> {
+    use nix::{errno::Errno, unistd::*};
+    let Some(fd) = open_pinned_dir(cache_root, &[id, "snapshot"], Some(true))
+        .map_err(|e| std::io::Error::other(e.status("snapshot dir").message()))?
+    else {
+        return Ok(());
+    };
+    match unlinkat(&fd, name, UnlinkatFlags::NoRemoveDir) {
+        Ok(()) | Err(Errno::ENOENT) => Ok(()),
+        Err(e) => Err(std::io::Error::from_raw_os_error(e as i32)),
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::service) struct CheckpointSidecarOptions {
     pub(in crate::service) remote_staged: bool,
@@ -626,16 +643,23 @@ pub(in crate::service) struct CheckpointSidecarOptions {
     pub(in crate::service) prefer_runtime_on_unbound: bool,
     pub(in crate::service) expected_sandbox_id: Option<String>,
     pub(in crate::service) expected_pin: Option<LocalArtifactId>,
+    pub(in crate::service) expected_encrypted: Option<bool>,
+    retry_pin: Option<(String, Option<LocalArtifactId>, Option<ArtifactOrigin>)>,
 }
 impl CheckpointSidecarOptions {
     pub(in crate::service) fn for_suspend_sandbox(s: &SandboxRow, remote: bool) -> Self {
         Self {
             remote_staged: remote,
-            prefer_runtime_on_unbound: s
-                .execution_metadata
-                .as_ref()
-                .is_none_or(|m| m.environment().is_none()),
+            prefer_runtime_on_unbound: !s.execution_metadata_undecodable
+                && s.execution_metadata
+                    .as_ref()
+                    .is_none_or(|m| m.environment().is_none()),
             expected_sandbox_id: Some(s.id.clone()),
+            retry_pin: Some((
+                s.id.clone(),
+                s.current_local_artifact_id,
+                s.current_local_artifact_origin,
+            )),
             ..Default::default()
         }
     }
@@ -998,7 +1022,7 @@ fn resolve_snap_exec(
 enum SnapshotJson {
     Absent,
     DiskOnly,
-    Memory(Box<SnapshotMeta>),
+    Memory(Box<(SnapshotMeta, u64)>),
 }
 
 fn wrong_pin_val(
@@ -1041,7 +1065,7 @@ fn read_snapshot_json_at(
             Ok(if m.artifact_kind == disk {
                 SnapshotJson::DiskOnly
             } else {
-                SnapshotJson::Memory(Box::new(m))
+                SnapshotJson::Memory(Box::new((m, bytes.len() as u64)))
             })
         }
         Err(e) => {
@@ -1060,6 +1084,238 @@ fn read_snapshot_json_at(
             Err(SidecarErr::Invalid(format!("parse snapshot.json: {e}")))
         }
     }
+}
+
+fn regular_file_len_at(dir_fd: &std::fs::File, name: &str) -> Result<Option<u64>, SidecarErr> {
+    use nix::{errno::Errno::ENOENT, fcntl::AtFlags, sys::stat::*};
+    let st = match fstatat(dir_fd, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(ENOENT) => return Ok(None),
+        Err(e) => return Err(SidecarErr::Io(format!("stat {name}: {e}"))),
+    };
+    Ok(
+        ((SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT) == SFlag::S_IFREG)
+            .then(|| u64::try_from(st.st_size).ok())
+            .flatten(),
+    )
+}
+
+fn verified_replica_source_at(
+    fd: &std::fs::File,
+    name: &str,
+    art: pplx_space_artifact_model::SnapshotArtifact,
+    sid: SandboxId,
+    want_sz: Option<u64>,
+) -> Result<Option<(pplx_space_artifact_model::ExactStorageUri, u64)>, SidecarErr> {
+    use pplx_space_volmgr_client as vc;
+    let pname = vc::verified_replica_provenance_path(name);
+    let Some(fname) = pname.file_name().and_then(|n| n.to_str()) else {
+        return Ok(None);
+    };
+    let Some(b) = (match read_sidecar_at(fd, fname) {
+        Ok(b) => b,
+        Err(SidecarErr::Io(msg)) => return Err(SidecarErr::Io(msg)),
+        Err(SidecarErr::Invalid(_) | SidecarErr::WrongPin(_)) => return Ok(None),
+    }) else {
+        return Ok(None);
+    };
+    let Ok(p) = serde_json::from_slice::<vc::VerifiedReplicaProvenance>(&b) else {
+        return Ok(None);
+    };
+    let ok = p.version == vc::VERIFIED_REPLICA_PROVENANCE_VERSION
+        && !p.raw
+        && p.snapshot_artifact.is_none_or(|a| a == art)
+        && want_sz.is_none_or(|l| p.local_size == l)
+        && p.subject_id.parse().ok() == Some(pplx_space_subject_model::SubjectId::Sandbox(sid));
+    let Some(u) = ok
+        .then(|| pplx_space_artifact_model::ExactStorageUri::parse(&p.s3_uri).ok())
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    Ok(
+        crate::snapshot_restore::restore_source_from_artifact_location(&u, art)
+            .ok()
+            .map(|s| (s, p.local_size)),
+    )
+}
+
+fn verified_remote_retry_source(
+    fd: &std::fs::File,
+    opts: &CheckpointSidecarOptions,
+    m: &SnapshotMeta,
+    slen: u64,
+) -> Result<Option<pplx_space_artifact_model::ExactStorageUri>, SidecarErr> {
+    use pplx_space_artifact_model::SnapshotArtifact as A;
+    let Some((id, Some(pin), Some(ArtifactOrigin::Suspend))) = opts.retry_pin.as_ref() else {
+        return Ok(None);
+    };
+    let Ok(sid) = id.parse::<SandboxId>() else {
+        return Ok(None);
+    };
+    let ok_id = m.sandbox_id == *id && m.local_artifact_id.is_none_or(|a| a == *pin);
+    let Some((base, plen)) = (if ok_id {
+        verified_replica_source_at(fd, "snapshot.json", A::Metadata, sid, None)?
+    } else {
+        None
+    }) else {
+        return Ok(None);
+    };
+    let send_rewritten = || {
+        let pj = |v: &SnapshotMeta| serde_json::to_vec_pretty(v).ok().map(|b| b.len() as u64);
+        let cj = |v: &SnapshotMeta| serde_json::to_vec(v).ok().map(|b| b.len() as u64);
+        if m.rootfs_diff_format.as_deref() != Some("btrfs-send-v1")
+            || m.encrypted
+            || m.rootfs_send_source_id.is_some()
+            || pj(m) != Some(slen)
+        {
+            return false;
+        }
+        let mut orig = m.clone();
+        orig.rootfs_send_source_id = Some(uuid::Uuid::nil());
+        pj(&orig) == Some(plen) || cj(&orig) == Some(plen)
+    };
+    if plen != slen && !send_rewritten() {
+        return Ok(None);
+    }
+    let sibs = if m.encrypted {
+        [
+            ("snapshot.luks", A::EncryptedSnapshotVolume),
+            ("cow.luks", A::EncryptedRootfsCow),
+        ]
+    } else {
+        [("vmstate", A::VmState), ("memory", A::Memory)]
+    };
+    for (n, a) in sibs {
+        let Some(l) = regular_file_len_at(fd, n)? else {
+            return Ok(None);
+        };
+        let Some((s, _)) = verified_replica_source_at(fd, n, a, sid, Some(l))? else {
+            return Ok(None);
+        };
+        if s != base {
+            return Ok(None);
+        }
+    }
+    Ok(Some(base))
+}
+
+/// Result of inspecting the pinned local checkpoint directory with `O_NOFOLLOW`.
+pub(in crate::service) struct VerifiedLocalCheckpointStatus {
+    /// True when `snapshot.json` matches the sandbox id, pinned artifact id,
+    /// `Full` + `Suspend` shape, row encryption mode, and (when encrypted)
+    /// template content digest.
+    pub(in crate::service) matches_row_shape: bool,
+    /// True when verified replica provenance (or any `.volmgr-replica.json`
+    /// provenance marker on `snapshot.json` or a plaintext/encrypted payload
+    /// artifact) proves the checkpoint was staged from remote storage rather
+    /// than produced locally on this source node.
+    pub(in crate::service) has_remote_provenance: bool,
+    /// Verified remote storage URI when every required sibling artifact has
+    /// matching verified replica provenance pointing to the same storage URI.
+    pub(in crate::service) verified_remote_source:
+        Option<pplx_space_artifact_model::ExactStorageUri>,
+}
+
+fn replica_provenance_marker_exists_at(
+    dir_fd: &std::fs::File,
+    name: &str,
+) -> Result<bool, SidecarErr> {
+    use nix::{errno::Errno::ENOENT, fcntl::AtFlags, sys::stat::fstatat};
+    let pname = pplx_space_volmgr_client::verified_replica_provenance_path(name);
+    let Some(fname) = pname.file_name().and_then(|n| n.to_str()) else {
+        return Ok(false);
+    };
+    match fstatat(dir_fd, fname, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(true),
+        Err(ENOENT) => Ok(false),
+        Err(e) => Err(SidecarErr::Io(format!("stat {fname}: {e}"))),
+    }
+}
+
+/// Inspect the pinned local checkpoint on disk with `O_NOFOLLOW` to verify its
+/// manifest shape, encryption/template consistency, and whether it carries
+/// remote replica provenance (and for which storage URI).
+pub(in crate::service) async fn inspect_verified_local_checkpoint(
+    cache_root: &Path,
+    sbx: &SandboxRow,
+    pin: LocalArtifactId,
+) -> Result<VerifiedLocalCheckpointStatus, Status> {
+    if sbx.current_local_artifact_id != Some(pin)
+        || sbx.current_local_artifact_origin != Some(ArtifactOrigin::Suspend)
+    {
+        return Ok(VerifiedLocalCheckpointStatus {
+            matches_row_shape: false,
+            has_remote_provenance: false,
+            verified_remote_source: None,
+        });
+    }
+    let root = cache_root.to_path_buf();
+    let id = sbx.id.clone();
+    let encrypted = sbx.volume_encryption;
+    let template_hash = sbx.template_hash.clone();
+    let opts = CheckpointSidecarOptions::for_suspend_sandbox(sbx, false);
+    tokio::task::spawn_blocking(
+        move || -> Result<VerifiedLocalCheckpointStatus, SidecarErr> {
+            let Some(dir_fd) = open_pinned_dir(&root, &[&id, "snapshot"], Some(false))? else {
+                return Ok(VerifiedLocalCheckpointStatus {
+                    matches_row_shape: false,
+                    has_remote_provenance: false,
+                    verified_remote_source: None,
+                });
+            };
+            let mut has_marker = false;
+            for name in [
+                "snapshot.json",
+                "vmstate",
+                "memory",
+                "snapshot.luks",
+                "cow.luks",
+            ] {
+                if replica_provenance_marker_exists_at(&dir_fd, name)? {
+                    has_marker = true;
+                    break;
+                }
+            }
+            let SnapshotJson::Memory(b) =
+                read_snapshot_json_at(&dir_fd, Some(&id), Some((pin, true)))?
+            else {
+                return Ok(VerifiedLocalCheckpointStatus {
+                    matches_row_shape: false,
+                    has_remote_provenance: has_marker,
+                    verified_remote_source: None,
+                });
+            };
+            let verified_remote_source = verified_remote_retry_source(&dir_fd, &opts, &b.0, b.1)?;
+            let has_remote_provenance = has_marker || verified_remote_source.is_some();
+            let template_ok = !encrypted
+                || crate::rootfs_encryption::same_template_digest(
+                    b.0.source.content_hash.as_deref(),
+                    template_hash.as_deref(),
+                );
+            let matches_row_shape = b.0.artifact_kind
+                == Some(pplx_space_snapshot_model::ArtifactKind::Full)
+                && b.0.artifact_origin == Some(ArtifactOrigin::Suspend)
+                && b.0.encrypted == encrypted
+                && template_ok;
+            Ok(VerifiedLocalCheckpointStatus {
+                matches_row_shape,
+                has_remote_provenance,
+                verified_remote_source,
+            })
+        },
+    )
+    .await
+    .map_err(|e| Status::internal(format!("sidecar provenance check failed: {e}")))?
+    .map_err(|e| match e {
+        SidecarErr::Io(msg) => Status::unavailable(format!(
+            "verify checkpoint provenance for {}: {msg}",
+            sbx.id
+        )),
+        SidecarErr::Invalid(msg) | SidecarErr::WrongPin(msg) => Status::failed_precondition(
+            format!("verify checkpoint provenance for {}: {msg}", sbx.id),
+        ),
+    })
 }
 
 pub(super) async fn checkpoint_execution_metadata_for_sandbox(
@@ -1100,14 +1356,29 @@ fn read_ckpt_with_opts(
     let Some(fd) = open_pinned_dir(root, segs, opts.allow_absent_dir.then_some(true))? else {
         return Ok((initial_fc_snapshot()?, None));
     };
-    let rem = opts.remote_staged;
     let pin = opts.expected_pin.map(|p| (p, true));
     let snap = read_snapshot_json_at(&fd, opts.expected_sandbox_id.as_deref(), pin)?;
+    if let SnapshotJson::Memory(b) = &snap
+        && let Some(expected_encrypted) = opts.expected_encrypted
+        && b.0.encrypted != expected_encrypted
+    {
+        return Err(E::Invalid(format!(
+            "checkpoint encryption {} does not match sandbox encryption {}",
+            b.0.encrypted, expected_encrypted
+        )));
+    }
     let snap_pin = match &snap {
-        SnapshotJson::Memory(m) => m.local_artifact_id,
+        SnapshotJson::Memory(b) => b.0.local_artifact_id,
         _ => None,
     };
-    let rt: Option<SnapExec> = if let Some(b) = read_sidecar_at(&fd, "runtime.json")? {
+    let rem = opts.remote_staged
+        || match &snap {
+            SnapshotJson::Memory(b) => {
+                verified_remote_retry_source(&fd, opts, &b.0, b.1)?.is_some()
+            }
+            _ => false,
+        };
+    let rt: Option<SnapExec> = if !rem && let Some(b) = read_sidecar_at(&fd, "runtime.json")? {
         Some(serde_json::from_slice(&b).map_err(|e| E::Invalid(format!("runtime.json: {e}")))?)
     } else {
         None
@@ -1117,17 +1388,16 @@ fn read_ckpt_with_opts(
         resolve_snap_exec(&m, arch).map_err(E::Invalid)
     };
     let resolved = match (rt, snap) {
-        (Some(rt), SnapshotJson::Memory(_)) if rem => rt,
-        (Some(rt), SnapshotJson::Memory(m)) => {
+        (Some(rt), SnapshotJson::Memory(b)) => {
             if opts.prefer_runtime_on_unbound && rt.execution().environment().is_none() {
                 rt
             } else {
-                let snap = res_mem(*m)?;
+                let snap = res_mem(b.0)?;
                 reconcile_pair(&label, rt, snap).map_err(E::Invalid)?
             }
         }
         (Some(rt), SnapshotJson::Absent | SnapshotJson::DiskOnly) => rt,
-        (None, SnapshotJson::Memory(m)) => res_mem(*m)?,
+        (None, SnapshotJson::Memory(b)) => res_mem(b.0)?,
         (None, SnapshotJson::DiskOnly) => return Err(E::Invalid("disk not checkpoint".into())),
         (None, SnapshotJson::Absent) if rem => {
             return Err(E::Invalid("remote missing snapshot.json".into()));
@@ -1191,18 +1461,35 @@ fn sidecar_executions_agree(rt: &Exec, snap: &Exec) -> bool {
         }
 }
 
-fn superseded_error(sbx: &SandboxRow, p: &Exec, s: &Exec) -> Status {
+fn superseded_error(sbx: &SandboxRow, p: &Exec, s: &Exec, rollback_hint: bool) -> Status {
     let (pe, id, se) = (p.environment(), &sbx.id, s.environment());
-    Status::failed_precondition(format!("checkpoint ({pe:?}) superseded by {id} ({se:?})"))
+    let next_step = if rollback_hint {
+        "cold-start from disk, restore a checkpoint matching the current runtime environment, or \
+         retry rollback with auto_restart=false to restore disk without loading memory state"
+    } else {
+        "cold-start from disk or restore a checkpoint matching the current runtime environment"
+    };
+    Status::failed_precondition(format!(
+        "checkpoint ({pe:?}) superseded by {id} ({se:?}); {next_step}"
+    ))
 }
 
 fn check_local_supersession(sbx: &SandboxRow, prod: &Exec) -> Result<bool, Status> {
+    check_local_supersession_with_hint(sbx, prod, false)
+}
+
+fn check_local_supersession_with_hint(
+    sbx: &SandboxRow,
+    prod: &Exec,
+    rollback_hint: bool,
+) -> Result<bool, Status> {
+    require_decodable_execution(sbx)?;
     let Some(saved) = sbx.execution_metadata.as_ref() else {
         return Ok(true);
     };
     match local_compat(prod, saved) {
         Some(true) => Ok(true),
-        Some(false) => Err(superseded_error(sbx, prod, saved)),
+        Some(false) => Err(superseded_error(sbx, prod, saved, rollback_hint)),
         None => Ok(false),
     }
 }
@@ -1246,11 +1533,21 @@ pub(in crate::service) async fn refuse_superseded_execution_with_client(
     producer: &Exec,
     prior: Option<Option<&SelectedEnvironment>>,
 ) -> Result<(), Status> {
-    let locally_ok = check_local_supersession(sandbox, producer)?;
+    check_superseded_execution_with_client(client, sandbox, producer, prior, false).await
+}
+
+async fn check_superseded_execution_with_client(
+    client: &mut NmClient,
+    sandbox: &SandboxRow,
+    producer: &Exec,
+    prior: Option<Option<&SelectedEnvironment>>,
+    rollback_hint: bool,
+) -> Result<(), Status> {
+    let locally_ok = check_local_supersession_with_hint(sandbox, producer, rollback_hint)?;
     let Some(saved) = sandbox.execution_metadata.as_ref() else {
         return Ok(());
     };
-    let err = || superseded_error(sandbox, producer, saved);
+    let err = || superseded_error(sandbox, producer, saved, rollback_hint);
     let local_def = |e: &Exec| {
         let c = CompiledEnvironment::cached_for_architecture(e.guest().architecture).ok()?;
         let entry = entry_for(c, e)?;
@@ -1269,7 +1566,12 @@ pub(in crate::service) async fn refuse_superseded_execution_with_client(
                     }
                 };
             if !ok {
-                return Err(superseded_error(sandbox, &sel.execution, saved));
+                return Err(superseded_error(
+                    sandbox,
+                    &sel.execution,
+                    saved,
+                    rollback_hint,
+                ));
             }
         } else if producer.environment().is_none() && saved.environment().is_some() {
             match select_restore_with_client(client, saved).await {
@@ -1338,6 +1640,39 @@ pub(in crate::service) async fn refuse_superseded_execution_with_client(
     compat.then_some(()).ok_or_else(err)
 }
 
+pub(in crate::service) fn require_decodable_execution(sbx: &SandboxRow) -> Result<(), Status> {
+    if sbx.execution_metadata_undecodable {
+        crate::metrics::snapshot::restore_execution_metadata_undecodable();
+        return Err(Status::failed_precondition(format!(
+            "{} execution undecodable: saved execution metadata cannot be parsed; \
+             repair or restore compatible metadata before resuming memory state \
+             (for full rollback, retry with auto_restart=false; or cold-start from \
+             an intact disk if memory loss is acceptable and guest-image policy permits)",
+            sbx.id
+        )));
+    }
+    Ok(())
+}
+
+pub(in crate::service) async fn read_local_sidecar_codec(root: &Path, id: &str) -> &'static str {
+    let root = root.to_path_buf();
+    let id = id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let Ok(Some(dir_fd)) = open_pinned_dir(&root, &[&id, "snapshot"], Some(true)) else {
+            return crate::metrics::snapshot::CODEC_FULL;
+        };
+        let Ok(Some(bytes)) = read_sidecar_at(&dir_fd, "snapshot.json") else {
+            return crate::metrics::snapshot::CODEC_FULL;
+        };
+        let Ok(meta) = serde_json::from_slice::<SnapshotMeta>(&bytes) else {
+            return crate::metrics::snapshot::CODEC_FULL;
+        };
+        crate::metrics::snapshot::codec_tag_from_diff_format(meta.rootfs_diff_format.as_deref())
+    })
+    .await
+    .unwrap_or(crate::metrics::snapshot::CODEC_FULL)
+}
+
 pub(in crate::service) fn check_sandbox_runtime_and_guest(
     sbx: &SandboxRow,
     prod: &Exec,
@@ -1385,13 +1720,13 @@ pub(in crate::service) async fn refuse_superseded_checkpoint_with_node(
     ),
     Status,
 > {
-    let rem = opts.remote_staged;
+    require_decodable_execution(sbx)?;
     let (se, snap_pin) =
         read_checkpoint_snapshot_execution(&sbx.id, root, segs, opts, true).await?;
     let p = se.into_execution();
     check_sandbox_runtime_and_guest(sbx, &p)?;
     let mut admission = None;
-    if enforce && !rem && sbx.execution_metadata.is_some() {
+    if enforce && sbx.execution_metadata.is_some() {
         let local_ok = check_local_supersession(sbx, &p)?;
         let saved_bound = sbx
             .execution_metadata
@@ -1510,9 +1845,9 @@ pub(in crate::service) async fn check_rollback_full_snapshot_restore_with_client
     } else {
         None
     };
-    if sbx.execution_metadata.is_some() {
+    if sbx.execution_metadata.is_some() || sbx.execution_metadata_undecodable {
         let p = prior.as_ref().map(Option::as_ref);
-        let f = refuse_superseded_execution_with_client(client, sbx, &prod, p);
+        let f = check_superseded_execution_with_client(client, sbx, &prod, p, true);
         start_stage_timeout("rollback.check_checkpoint_supersession", T, &sbx.id, f).await?;
     }
     Ok(CheckpointSupersessionAdmission::new(sbx, prod, prior))

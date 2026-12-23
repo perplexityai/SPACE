@@ -25,6 +25,71 @@ fn snapshot_artifacts_materialized(
         .all(|artifact| dir.join(artifact.local_name).exists())
 }
 
+fn unlinked_regular_snapshot_artifact(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path)
+            .map(|meta| meta.file_type().is_file() && meta.len() > 0 && meta.nlink() == 1)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::symlink_metadata(path)
+            .map(|meta| meta.file_type().is_file() && meta.len() > 0)
+            .unwrap_or(false)
+    }
+}
+
+fn regular_snapshot_artifacts_materialized(
+    dir: &std::path::Path,
+    artifacts: &[crate::snapshot_upload::Artifact],
+) -> bool {
+    artifacts
+        .iter()
+        .all(|artifact| unlinked_regular_snapshot_artifact(&dir.join(artifact.local_name)))
+}
+
+fn all_snapshot_artifacts_absent(
+    dir: &std::path::Path,
+    artifacts: &[crate::snapshot_upload::Artifact],
+) -> bool {
+    artifacts.iter().all(|artifact| {
+        matches!(
+            crate::rootfs_encryption::path_present(&dir.join(artifact.local_name)),
+            Ok(false)
+        )
+    })
+}
+
+pub(in crate::service) fn local_suspend_snapshot_materialized_for_encryption(
+    cache_dir: &std::path::Path,
+    sandbox_id: &str,
+    volume_encryption: bool,
+) -> bool {
+    let sandbox_dir = cache_dir.join(sandbox_id);
+    let snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
+    let instance_dir = sandbox_dir.join(LOCAL_INSTANCE_DIR);
+
+    if volume_encryption {
+        let encrypted_artifacts = crate::snapshot_upload::encrypted_vm_artifacts();
+        if all_snapshot_artifacts_absent(&snapshot_dir, &encrypted_artifacts) {
+            regular_snapshot_artifacts_materialized(&instance_dir, &encrypted_artifacts)
+        } else {
+            // `reconstruct_encrypted_restore_devices` picks each encrypted file from
+            // `snapshot/` independently when present, so any present or unreadable
+            // entry there requires the complete regular non-empty pair in `snapshot/`
+            // rather than mixing with `instance/`.
+            regular_snapshot_artifacts_materialized(&snapshot_dir, &encrypted_artifacts)
+        }
+    } else {
+        regular_snapshot_artifacts_materialized(
+            &snapshot_dir,
+            crate::snapshot_upload::COMMON_VM_ARTIFACTS,
+        )
+    }
+}
+
 pub(in crate::service) fn local_suspend_snapshot_materialized(
     cache_dir: &std::path::Path,
     sandbox_id: &str,
@@ -115,6 +180,65 @@ pub(in crate::service) async fn prepare_suspend_restore_dir(
         return Err(RestoreError::AdmissionRejected(Status::aborted(
             "restore execution changed before staging",
         )));
+    }
+    if !sandbox.volume_encryption {
+        let (root, sid, db, scope_c, sbx, exec_id, unwind_fresh) = (
+            service.cache_root().to_path_buf(),
+            sandbox_id.clone(),
+            service.db.clone(),
+            scope.clone(),
+            sandbox.clone(),
+            execution_fence.current(),
+            existing_scope.is_none(),
+        );
+        tokio::task::spawn_blocking(move || -> Result<(), RestoreError> {
+            let db = db
+                .lock()
+                .map_err(|_| RestoreError::Other("sandbox database mutex poisoned".into()))?;
+            let view = crate::db::read::sandbox_view(&db, &sid);
+            let owned = view
+                .restore_scope()
+                .scope()
+                .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
+                .is_some_and(|s| s.transfer_scope_id == scope_c.transfer_scope_id)
+                && view
+                    .node_execution_fence()
+                    .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
+                    .is_some_and(|f| f.current() == exec_id);
+            if !owned {
+                return Err(RestoreError::AdmissionRejected(Status::aborted(
+                    "restore execution changed before removing stale runtime.json",
+                )));
+            }
+            if let Err(e) = crate::service::runtime_upgrade::node_effects::unlink_pinned_snapshot_file(
+                &root,
+                &sid,
+                "runtime.json",
+            ) {
+                if unwind_fresh {
+                    match crate::db::consume_prepared_checkpoint(&db, &sbx, &scope_c) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err(RestoreError::AdmissionRejected(Status::aborted(
+                                "restore execution changed while unwinding stale runtime.json failure",
+                            )));
+                        }
+                        Err(u) => {
+                            tracing::warn!(sandbox_id = %sid, error = %u, "failed to unwind restore scope after stale runtime.json failure");
+                            return Err(RestoreError::Other(format!(
+                                "remove stale runtime.json: {e}; unwind scope failed: {u}"
+                            )));
+                        }
+                    }
+                }
+                return Err(RestoreError::Other(format!(
+                    "remove stale runtime.json: {e}"
+                )));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| RestoreError::Other(format!("remove stale runtime.json task failed: {e}")))??;
     }
     let owner = &sandbox.user;
     let prepared = match storage_uri.as_deref() {

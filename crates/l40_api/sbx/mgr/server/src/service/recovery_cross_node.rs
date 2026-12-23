@@ -1139,16 +1139,11 @@ pub(super) fn encrypted_from_staged_sidecar(sandbox_id: &str) -> bool {
     meta.encrypted
 }
 
-pub(super) fn codec_from_local_sidecar(sandbox: &crate::db::SandboxRow) -> &'static str {
-    let sandbox_dir = std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
-    let meta_path = canonical_suspend_snapshot_dir(&sandbox_dir).join("snapshot.json");
-    let Ok(json) = std::fs::read_to_string(&meta_path) else {
-        return crate::metrics::snapshot::CODEC_FULL;
-    };
-    let Ok(meta) = serde_json::from_str::<crate::snapshot_upload::SnapshotMeta>(&json) else {
-        return crate::metrics::snapshot::CODEC_FULL;
-    };
-    crate::metrics::snapshot::codec_tag_from_diff_format(meta.rootfs_diff_format.as_deref())
+pub(super) async fn codec_from_local_sidecar(
+    cache_root: &std::path::Path,
+    sandbox: &crate::db::SandboxRow,
+) -> &'static str {
+    super::runtime_upgrade::node_effects::read_local_sidecar_codec(cache_root, &sandbox.id).await
 }
 
 impl SandboxManagerService {
