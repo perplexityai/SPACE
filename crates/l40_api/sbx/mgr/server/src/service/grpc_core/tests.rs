@@ -1246,3 +1246,653 @@ async fn delete_removes_a_quarantine_whose_automatic_recovery_stopped() {
     );
     fixture.shutdown().await;
 }
+
+/// One execution as the shim names it, and as the manager records it in the
+/// row's route columns or an open activation claim.
+#[derive(Clone)]
+struct NamedExecution {
+    generation: i64,
+    pod_uid: &'static str,
+    attempt: pplx_space_sandbox_model::SandboxActivationAttemptId,
+}
+
+impl NamedExecution {
+    fn new(generation: i64, pod_uid: &'static str) -> Self {
+        Self {
+            generation,
+            pod_uid,
+            attempt: pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
+        }
+    }
+
+    fn wire(&self) -> crate::proto::SpaceApiRouteIdentity {
+        crate::proto::SpaceApiRouteIdentity {
+            sandbox_id: None,
+            route_generation: Some(self.generation.unsigned_abs()),
+            current_node_id: Some(pplx_space_accounts::NodeId::new().to_string()),
+            execution_generation: Some(self.generation),
+            pod_uid: Some(self.pod_uid.to_owned()),
+            activation_attempt_id: Some(self.attempt.to_string()),
+            substrate_kind: crate::proto::SandboxSubstrateKind::Kubernetes as i32,
+        }
+    }
+
+    fn write_columns(&self, conn: &crate::db::Connection, id: &str) {
+        crate::db::update_space_api_route_identity(
+            conn,
+            id.parse().unwrap(),
+            &pplx_space_sandbox_model::SpaceApiRouteIdentity {
+                route_generation: Some(
+                    pplx_space_sandbox_model::RouteGeneration::new(self.generation.unsigned_abs())
+                        .unwrap(),
+                ),
+                current_node_id: Some(pplx_space_accounts::NodeId::new()),
+                execution_generation: Some(
+                    pplx_space_sandbox_model::ExecutionGeneration::new(self.generation).unwrap(),
+                ),
+                activation_attempt_id: Some(self.attempt),
+                substrate_kind: Some(pplx_space_node_model::NodeManagedBy::Kubernetes),
+                pod_uid: Some(pplx_space_k8s_ids::PodUid::parse(self.pod_uid).unwrap()),
+                ..Default::default()
+            },
+            crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+        )
+        .unwrap();
+    }
+
+    /// Open the activation claim a Create or a Start writes for it.
+    fn write_claim(&self, conn: &crate::db::Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO sandbox_open_route_activations (
+                     sandbox_id, route_generation, node_id, execution_generation,
+                     pod_uid, substrate_kind, activation_attempt_id, identity_provenance
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(sandbox_id) DO UPDATE SET
+                     execution_generation = excluded.execution_generation,
+                     pod_uid = excluded.pod_uid,
+                     activation_attempt_id = excluded.activation_attempt_id",
+            (
+                id,
+                self.generation,
+                pplx_space_accounts::NodeId::new().to_string(),
+                self.generation,
+                self.pod_uid,
+                pplx_space_node_model::NodeManagedBy::Kubernetes.to_string(),
+                self.attempt.to_string(),
+                "cluster_fenced",
+            ),
+        )
+        .unwrap();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExecutionRpc {
+    Stop,
+    Delete,
+}
+
+impl ExecutionRpc {
+    const ALL: [Self; 2] = [Self::Stop, Self::Delete];
+
+    async fn call(
+        self,
+        service: &SandboxManagerService,
+        peer: PeerIdentity,
+        sandbox_id: &str,
+        expected_execution: Option<crate::proto::SpaceApiRouteIdentity>,
+    ) -> Result<Vec<String>, Status> {
+        let call = async {
+            match self {
+                Self::Stop => service
+                    .stop_execution(peer_request(
+                        StopExecutionRequest {
+                            sandbox_id: sandbox_id.to_owned(),
+                            blocking: false,
+                            immediate_kill: false,
+                            expected_execution,
+                        },
+                        Some(peer),
+                    ))
+                    .await
+                    .map(|response| response.into_inner().stopped_ids),
+                Self::Delete => service
+                    .delete_execution(peer_request(
+                        DeleteExecutionRequest {
+                            sandbox_id: sandbox_id.to_owned(),
+                            blocking: false,
+                            expected_execution,
+                        },
+                        Some(peer),
+                    ))
+                    .await
+                    .map(|response| response.into_inner().deleted_ids),
+            }
+        };
+        within_cleanup_wait(&format!("{self:?}"), call).await
+    }
+
+    fn admitted_state(self) -> SandboxState {
+        match self {
+            Self::Stop => SandboxState::Stopping,
+            Self::Delete => SandboxState::Deleting,
+        }
+    }
+
+    /// Where a completed cleanup leaves the row.
+    fn completed_state(self) -> Option<SandboxStatus> {
+        match self {
+            Self::Stop => Some(SandboxState::Stopped.into()),
+            Self::Delete => None,
+        }
+    }
+}
+
+/// The call was refused before admission, said why, and left the row alone.
+fn assert_not_admitted(
+    fixture: &CleanupFixture,
+    result: Result<Vec<String>, Status>,
+    id: &str,
+    state: SandboxState,
+    code: tonic::Code,
+    message: &str,
+    context: &str,
+) {
+    let error = result.expect_err(context);
+    assert_eq!(error.code(), code, "{context}: {error}");
+    assert!(error.message().contains(message), "{context}: {error}");
+    assert!(
+        pplx_space_sbx_mgr_client::is_stop_not_admitted(&error),
+        "{context}: {error}"
+    );
+    fixture.assert_untouched(id, state, context);
+}
+
+/// A started sandbox with a live runtime. Dispatch never completes, so an
+/// admitted cleanup stays in its admitted state.
+fn started_execution_fixture() -> (CleanupFixture, String) {
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Started);
+    let fixture = CleanupFixture::new(conn, 0);
+    fixture.mark_running(&id);
+    (fixture, id)
+}
+
+#[tokio::test]
+async fn execution_cleanup_compares_each_field_with_the_route_columns() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let running = NamedExecution::new(3, "pod-uid-running");
+    let other = NamedExecution::new(4, "pod-uid-other");
+    let only = |pod_uid: bool, generation: bool, attempt: bool, from: &NamedExecution| {
+        let mut wire = running.wire();
+        let source = from.wire();
+        if pod_uid {
+            wire.pod_uid = source.pod_uid;
+        }
+        if generation {
+            wire.execution_generation = source.execution_generation;
+        }
+        if attempt {
+            wire.activation_attempt_id = source.activation_attempt_id;
+        }
+        wire
+    };
+    let cases = [
+        ("all fields match", running.wire(), None),
+        (
+            "pod_uid alone matches",
+            {
+                let mut wire = running.wire();
+                wire.execution_generation = None;
+                wire.activation_attempt_id = None;
+                wire
+            },
+            None,
+        ),
+        (
+            "execution_generation alone matches",
+            {
+                let mut wire = running.wire();
+                wire.pod_uid = None;
+                wire.activation_attempt_id = None;
+                wire
+            },
+            None,
+        ),
+        (
+            "pod_uid differs",
+            only(true, false, false, &other),
+            Some("route's pod_uid"),
+        ),
+        (
+            "execution_generation differs",
+            only(false, true, false, &other),
+            Some("route's execution_generation"),
+        ),
+        (
+            "activation_attempt_id differs",
+            only(false, false, true, &other),
+            Some("route's activation_attempt_id"),
+        ),
+    ];
+    for (name, wire, refusal) in cases {
+        for rpc in ExecutionRpc::ALL {
+            let context = format!("{name} ({rpc:?})");
+            let (fixture, id) = started_execution_fixture();
+            running.write_columns(&fixture.service.db_conn().unwrap(), &id);
+            let result = rpc
+                .call(&fixture.service, root_peer(), &id, Some(wire.clone()))
+                .await;
+            match refusal {
+                None => {
+                    assert_eq!(result.unwrap(), vec![id.clone()], "{context}");
+                    assert_eq!(
+                        fixture.state(&id),
+                        Some(rpc.admitted_state().into()),
+                        "{context}"
+                    );
+                }
+                Some(message) => assert_not_admitted(
+                    &fixture,
+                    result,
+                    &id,
+                    SandboxState::Started,
+                    tonic::Code::FailedPrecondition,
+                    message,
+                    &context,
+                ),
+            }
+            fixture.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn execution_cleanup_requires_every_record_to_hold_the_named_execution() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let launched = NamedExecution::new(3, "pod-uid-launched");
+    let starting = NamedExecution::new(4, "pod-uid-starting");
+    // The row still records the launched execution while a newer Start holds
+    // the open claim: neither execution is the one the sandbox runs for sure.
+    for (named, message) in [
+        (&launched, "open activation's pod_uid"),
+        (&starting, "route's pod_uid"),
+    ] {
+        for rpc in ExecutionRpc::ALL {
+            let context = format!(
+                "columns {} claim {} named {} ({rpc:?})",
+                launched.generation, starting.generation, named.generation
+            );
+            let (fixture, id) = started_execution_fixture();
+            let conn = fixture.service.db_conn().unwrap();
+            launched.write_columns(&conn, &id);
+            starting.write_claim(&conn, &id);
+            drop(conn);
+            let result = rpc
+                .call(&fixture.service, root_peer(), &id, Some(named.wire()))
+                .await;
+            assert_not_admitted(
+                &fixture,
+                result,
+                &id,
+                SandboxState::Started,
+                tonic::Code::FailedPrecondition,
+                message,
+                &context,
+            );
+            fixture.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn execution_cleanup_reads_the_open_claim_when_the_row_records_no_route() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let claimed = NamedExecution::new(1, "pod-uid-claimed");
+    let other = NamedExecution::new(1, "pod-uid-other");
+    // A started row whose route isn't written yet, and a created row: a cold
+    // Create records its execution only in the claim.
+    for (state, rpcs) in [
+        (SandboxState::Started, &ExecutionRpc::ALL[..]),
+        (SandboxState::Created, &[ExecutionRpc::Delete][..]),
+    ] {
+        for &rpc in rpcs {
+            for (named, refusal) in [
+                (&claimed, None),
+                (&other, Some("open activation's pod_uid")),
+            ] {
+                let context = format!("{state:?} named {} ({rpc:?})", named.pod_uid);
+                let conn = crate::db::test_conn();
+                let id = SandboxId::new().to_string();
+                insert_test_sandbox(&conn, &id, state);
+                claimed.write_claim(&conn, &id);
+                let fixture = CleanupFixture::new(conn, 0);
+                fixture.mark_running(&id);
+                let result = rpc
+                    .call(&fixture.service, root_peer(), &id, Some(named.wire()))
+                    .await;
+                match refusal {
+                    None => {
+                        assert_eq!(result.unwrap(), vec![id.clone()], "{context}");
+                        assert_eq!(
+                            fixture.state(&id),
+                            Some(rpc.admitted_state().into()),
+                            "{context}"
+                        );
+                    }
+                    Some(message) => assert_not_admitted(
+                        &fixture,
+                        result,
+                        &id,
+                        state,
+                        tonic::Code::FailedPrecondition,
+                        message,
+                        &context,
+                    ),
+                }
+                fixture.shutdown().await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn execution_cleanup_refuses_a_row_that_records_no_execution() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let named = NamedExecution::new(2, "pod-uid-named");
+    for cleared in [false, true] {
+        for rpc in ExecutionRpc::ALL {
+            let context = format!("cleared={cleared} ({rpc:?})");
+            let (fixture, id) = started_execution_fixture();
+            if cleared {
+                let conn = fixture.service.db_conn().unwrap();
+                named.write_columns(&conn, &id);
+                crate::db::clear_runtime_fields(&conn, &id).unwrap();
+            }
+            let result = rpc
+                .call(&fixture.service, root_peer(), &id, Some(named.wire()))
+                .await;
+            assert_not_admitted(
+                &fixture,
+                result,
+                &id,
+                SandboxState::Started,
+                tonic::Code::FailedPrecondition,
+                "records no execution",
+                &context,
+            );
+            fixture.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn execution_cleanup_compares_under_the_cleanup_fence() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let launched = NamedExecution::new(3, "pod-uid-launched");
+    let starting = NamedExecution::new(4, "pod-uid-starting");
+    for rpc in ExecutionRpc::ALL {
+        let context = format!("{rpc:?}");
+        // The caller read the launched execution from the row. A Start takes
+        // the sandbox for a newer execution before the call is admitted.
+        let (fixture, id) = started_execution_fixture();
+        launched.write_columns(&fixture.service.db_conn().unwrap(), &id);
+        let result = {
+            let fence = fixture.service.cleanup_lock(&id).lock_owned().await;
+            let call = rpc.call(&fixture.service, root_peer(), &id, Some(launched.wire()));
+            tokio::pin!(call);
+            tokio::select! {
+                biased;
+                result = &mut call => panic!("{context}: answered under a held fence: {result:?}"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+            }
+            starting.write_claim(&fixture.service.db_conn().unwrap(), &id);
+            drop(fence);
+            call.await
+        };
+        assert_not_admitted(
+            &fixture,
+            result,
+            &id,
+            SandboxState::Started,
+            tonic::Code::FailedPrecondition,
+            "open activation's pod_uid",
+            &context,
+        );
+        fixture.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn execution_cleanup_marks_refusals_before_admission() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let named = NamedExecution::new(2, "pod-uid-named");
+    let no_execution = crate::proto::SpaceApiRouteIdentity {
+        pod_uid: None,
+        execution_generation: None,
+        ..named.wire()
+    };
+    let other_sandbox = crate::proto::SpaceApiRouteIdentity {
+        sandbox_id: Some(SandboxId::new().to_string()),
+        ..named.wire()
+    };
+    let cases = [
+        (
+            "no expected_execution",
+            root_peer(),
+            None,
+            tonic::Code::InvalidArgument,
+            "requires expected_execution",
+        ),
+        (
+            "expected_execution names neither pod_uid nor generation",
+            root_peer(),
+            Some(no_execution),
+            tonic::Code::InvalidArgument,
+            "requires expected_execution",
+        ),
+        (
+            "expected_execution names another sandbox",
+            root_peer(),
+            Some(other_sandbox),
+            tonic::Code::InvalidArgument,
+            "sandbox",
+        ),
+        (
+            "template-manager peer",
+            service_peer(&users::SPACE_TMPLMGR),
+            Some(named.wire()),
+            tonic::Code::PermissionDenied,
+            "Execution",
+        ),
+    ];
+    for (name, peer, wire, code, message) in cases {
+        for rpc in ExecutionRpc::ALL {
+            let context = format!("{name} ({rpc:?})");
+            let (fixture, id) = started_execution_fixture();
+            named.write_columns(&fixture.service.db_conn().unwrap(), &id);
+            let result = rpc
+                .call(&fixture.service, peer.clone(), &id, wire.clone())
+                .await;
+            assert_not_admitted(
+                &fixture,
+                result,
+                &id,
+                SandboxState::Started,
+                code,
+                message,
+                &context,
+            );
+            fixture.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn plain_cleanup_ignores_the_recorded_execution() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    for rpc in [CleanupRpc::Stop, CleanupRpc::Delete] {
+        let context = format!("{rpc:?}");
+        let (fixture, id) = started_execution_fixture();
+        let conn = fixture.service.db_conn().unwrap();
+        NamedExecution::new(3, "pod-uid-launched").write_columns(&conn, &id);
+        NamedExecution::new(4, "pod-uid-starting").write_claim(&conn, &id);
+        drop(conn);
+        let ids = rpc
+            .call(&fixture.service, Some(root_peer()), &id, None, false)
+            .await
+            .unwrap();
+        assert_eq!(ids, vec![id.clone()], "{context}");
+        assert_eq!(
+            fixture.state(&id),
+            Some(rpc.admitted_state().into()),
+            "{context}"
+        );
+        fixture.shutdown().await;
+    }
+}
+
+/// With no row and nothing left on disk, both answer OK with no IDs, as Stop
+/// and Delete do.
+#[tokio::test]
+async fn execution_cleanup_of_a_missing_sandbox_answers_no_ids() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let named = NamedExecution::new(3, "pod-uid-launched");
+    for rpc in ExecutionRpc::ALL {
+        let fixture = CleanupFixture::new(crate::db::test_conn(), 0);
+        let id = SandboxId::new().to_string();
+        let ids = rpc
+            .call(&fixture.service, root_peer(), &id, Some(named.wire()))
+            .await
+            .unwrap();
+        assert!(ids.is_empty(), "{rpc:?}: {ids:?}");
+        fixture.shutdown().await;
+    }
+}
+
+/// A call repeated while the first one's cleanup attempt runs waits for the
+/// attempt, then compares with what it left. A finished Stop keeps the
+/// route's pod_uid and execution_generation but not its
+/// activation_attempt_id, so a request that names the attempt is refused; a
+/// finished Delete leaves no row. Each refusal carries the not-admitted
+/// trailer.
+#[tokio::test]
+async fn execution_cleanup_repeated_during_an_attempt_waits_for_it() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let named = NamedExecution::new(3, "pod-uid-launched");
+    let other = NamedExecution::new(4, "pod-uid-other");
+    let mut without_attempt = named.wire();
+    without_attempt.activation_attempt_id = None;
+    let cases = [
+        (
+            ExecutionRpc::Stop,
+            ExecutionRpc::Stop,
+            named.wire(),
+            Err("route's activation_attempt_id"),
+        ),
+        (
+            ExecutionRpc::Stop,
+            ExecutionRpc::Delete,
+            named.wire(),
+            Err("route's activation_attempt_id"),
+        ),
+        (
+            ExecutionRpc::Stop,
+            ExecutionRpc::Stop,
+            other.wire(),
+            Err("route's pod_uid"),
+        ),
+        (
+            ExecutionRpc::Stop,
+            ExecutionRpc::Delete,
+            without_attempt,
+            Ok(ExecutionRpc::Delete),
+        ),
+        (
+            ExecutionRpc::Delete,
+            ExecutionRpc::Delete,
+            named.wire(),
+            Err("has no row"),
+        ),
+        (
+            ExecutionRpc::Delete,
+            ExecutionRpc::Stop,
+            named.wire(),
+            Err("has no row"),
+        ),
+    ];
+    for (first, second, again, expected) in cases {
+        let context = format!("{first:?} then {second:?} naming {again:?}");
+        let (fixture, id) = started_execution_fixture();
+        named.write_columns(&fixture.service.db_conn().unwrap(), &id);
+        let admitted = first
+            .call(&fixture.service, root_peer(), &id, Some(named.wire()))
+            .await;
+        assert_eq!(admitted.unwrap(), vec![id.clone()], "{context}");
+        let job = fixture.active_cleanup_job(&id).expect("admitted cleanup");
+        // The attempt holds the cleanup fence until node cleanup returns.
+        let fence = fixture.service.cleanup_lock(&id);
+        within_cleanup_wait(&context, async {
+            while fence.try_lock().is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+
+        let result = {
+            let call = second.call(&fixture.service, root_peer(), &id, Some(again));
+            tokio::pin!(call);
+            tokio::select! {
+                biased;
+                result = &mut call => panic!("{context}: answered during the attempt: {result:?}"),
+                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            fixture.dispatch_permits.add_permits(1);
+            within_cleanup_wait(&context, fixture.service.wait_cleanup_job(job))
+                .await
+                .unwrap();
+            call.await
+        };
+
+        match expected {
+            Ok(rpc) => {
+                assert_eq!(result.unwrap(), vec![id.clone()], "{context}");
+                assert_eq!(
+                    fixture.state(&id),
+                    Some(rpc.admitted_state().into()),
+                    "{context}"
+                );
+            }
+            Err(message) => {
+                let error = result.expect_err(&context);
+                assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{context}");
+                assert!(error.message().contains(message), "{context}: {error}");
+                assert!(
+                    pplx_space_sbx_mgr_client::is_stop_not_admitted(&error),
+                    "{context}: {error}"
+                );
+                assert_eq!(fixture.state(&id), first.completed_state(), "{context}");
+            }
+        }
+        fixture.shutdown().await;
+    }
+}

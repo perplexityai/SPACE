@@ -27,9 +27,9 @@ pub(super) const ALLOW_SANDBOX_OPERATOR: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Role(LocalRole::Operator),
     UdsPeerPrincipal::Service(user_names::SPACE_NODEAPI),
 ];
-/// GuardedCreate and GuardedStart are for the SPACE shim, which runs as
-/// root; the local operator role may send them by hand. Other services keep
-/// using Create and Start.
+/// GuardedCreate, GuardedStart, StopExecution and DeleteExecution are for
+/// the SPACE shim, which runs as root; the local operator role may send them
+/// by hand. Other services keep using Create, Start, Stop and Delete.
 pub(super) const ALLOW_SANDBOX_GUARDED_LIFECYCLE: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
     UdsPeerPrincipal::Role(LocalRole::Operator),

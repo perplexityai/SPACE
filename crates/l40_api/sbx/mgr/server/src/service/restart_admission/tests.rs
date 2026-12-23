@@ -44,6 +44,28 @@ async fn retained_writer_capacity_preserves_cleanup_progress_and_releases_slots(
 }
 
 #[tokio::test]
+async fn execution_teardown_takes_a_reserved_writer_when_every_slot_is_held() {
+    let manager = test_service();
+    let _leases = (0..super::super::drain::MAX_ACTIVE_STATE_WRITERS)
+        .map(|_| manager.state_writer_lease("BoundedTest").unwrap())
+        .collect::<Vec<_>>();
+    for method in [
+        "/space.sandbox.manager.v1.SandboxManager/StopExecution",
+        "/space.sandbox.manager.v1.SandboxManager/DeleteExecution",
+    ] {
+        let lease = manager
+            .state_writer_lease(method)
+            .unwrap_or_else(|error| panic!("{method}: {error}"));
+        drop(lease);
+    }
+    assert!(
+        manager
+            .state_writer_lease("/space.sandbox.manager.v1.SandboxManager/GuardedStart")
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn stats_is_served_while_lifecycle_writers_hold_every_slot() {
     let manager = test_service();
     let mut service =
@@ -60,6 +82,8 @@ async fn stats_is_served_while_lifecycle_writers_hold_every_slot() {
         "/space.sandbox.manager.v1.SandboxManager/Create",
         "/space.sandbox.manager.v1.SandboxManager/GuardedCreate",
         "/space.sandbox.manager.v1.SandboxManager/GuardedStart",
+        "/space.sandbox.manager.v1.SandboxManager/StopExecution",
+        "/space.sandbox.manager.v1.SandboxManager/DeleteExecution",
         "/space.sandbox.manager.v1.SandboxManager/Stats",
     ] {
         let response = service
@@ -73,14 +97,16 @@ async fn stats_is_served_while_lifecycle_writers_hold_every_slot() {
                 .map(|value| value.to_str().unwrap().to_string()),
         );
     }
-    // A lifecycle call gets RESOURCE_EXHAUSTED; a stats poll still reaches
-    // its handler.
+    // A lifecycle call gets RESOURCE_EXHAUSTED; an execution teardown takes
+    // a reserved writer, and a stats poll still reaches its handler.
     assert_eq!(
         statuses,
         [
             Some("8".to_string()),
             Some("8".to_string()),
             Some("8".to_string()),
+            None,
+            None,
             None
         ]
     );

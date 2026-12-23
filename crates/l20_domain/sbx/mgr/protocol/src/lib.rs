@@ -183,15 +183,19 @@ pub fn is_memory_policy_refusal_message(message: &str) -> bool {
         .is_some_and(|rest| rest.contains(MEMORY_POLICY_REFUSAL_INFIX))
 }
 
-/// Set on a Stop error sandbox-manager answered before admitting the stop.
-/// `Unavailable` also reports a connection that dropped after admission, so a
-/// caller that tracks whether its own Stop owns the sandbox reads only a
-/// marked error as a refusal. The shim reads it by name (`shim/space.go`), as
-/// it reads `RESTART_RETRY_ON_SUCCESSOR_METADATA`, which the restart drain sets
-/// on a Stop it refuses before the handler runs.
+/// Set on a Stop, StopExecution or DeleteExecution error sandbox-manager
+/// answered before admitting the cleanup. `Unavailable` also reports a
+/// connection that dropped after admission, so a caller that tracks whether
+/// its own call owns the sandbox reads only a marked error as a refusal. The
+/// mark means this call admitted nothing; it says nothing about an earlier
+/// call. The key names Stop, and these methods share it: on DeleteExecution it
+/// marks a delete that was not admitted. The shim reads it by name
+/// (`shim/space.go`), as it reads `RESTART_RETRY_ON_SUCCESSOR_METADATA`, which
+/// the restart drain sets on a Stop it refuses before the handler runs.
 pub const STOP_NOT_ADMITTED_METADATA: &str = "x-space-stop-not-admitted";
 
-/// `status`, keeping its code, marked as a Stop refused before admission.
+/// `status`, keeping its code, marked as a Stop, StopExecution or
+/// DeleteExecution refused before admission.
 pub fn stop_not_admitted_status(mut status: tonic::Status) -> tonic::Status {
     status.metadata_mut().insert(
         STOP_NOT_ADMITTED_METADATA,
@@ -319,6 +323,11 @@ pub const EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE: &str =
 /// the service missing or not serving treats the node as unguarded.
 pub const GUARDED_POLICY_DELIVERY_HEALTH_SERVICE: &str =
     "space.sandbox-manager.capability.guarded-policy-delivery.v1";
+/// Serving while Sandbox Manager serves GuardedCreate, GuardedStart,
+/// StopExecution and DeleteExecution. A caller that finds the service missing
+/// or not serving sends none of them to the node.
+pub const GUARDED_LIFECYCLE_HEALTH_SERVICE: &str =
+    "space.sandbox-manager.capability.guarded-lifecycle.v1";
 
 pub fn restart_retry_on_successor_status(message: impl Into<String>) -> tonic::Status {
     mark_restart_retry_on_successor(tonic::Status::unavailable(message))

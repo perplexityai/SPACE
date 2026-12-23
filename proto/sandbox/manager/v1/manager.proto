@@ -45,6 +45,27 @@ service SandboxManager {
   rpc GuardedCreate(CreateRequest) returns (CreateResponse);
   rpc GuardedStart(StartRequest) returns (StartResponse);
 
+  // Stop or Delete that applies only to the execution named in
+  // expected_execution. In the same transaction that admits the cleanup, the
+  // manager compares each field that the request sets with every record it
+  // holds of the sandbox's execution: the route the row records, and the open
+  // activation claim. Each record present must hold every field the request
+  // set, and at least one must be present; otherwise the call is refused with
+  // FailedPrecondition and this call admits nothing. A finished Stop keeps the
+  // route's pod_uid and execution_generation and clears its
+  // activation_attempt_id, so a later request that sets activation_attempt_id
+  // is refused, and one that sets only pod_uid and execution_generation is
+  // compared on those. Every refusal before admission carries the
+  // x-space-stop-not-admitted trailer, which these methods share with Stop: it
+  // means this call admitted nothing, and says nothing about an earlier call;
+  // on DeleteExecution it means this delete was not admitted. As
+  // with GuardedCreate and GuardedStart, an Unimplemented the Stop or Delete
+  // handler returns is answered as FailedPrecondition, with the same message,
+  // details and metadata, so Unimplemented from these methods only means the
+  // method isn't served.
+  rpc StopExecution(StopExecutionRequest) returns (StopResponse);
+  rpc DeleteExecution(DeleteExecutionRequest) returns (DeleteResponse);
+
   // Stop sandboxes (SIGTERM + grace period + SIGKILL, then cleanup).
   rpc Stop(StopRequest) returns (StopResponse);
 
@@ -755,6 +776,18 @@ message StopResponse {
   repeated string stopped_ids = 1;
 }
 
+message StopExecutionRequest {
+  // One exact sandbox UUID.
+  string sandbox_id = 1;
+  bool blocking = 2;        // As StopRequest.blocking
+  bool immediate_kill = 3;  // As StopRequest.immediate_kill
+  // The execution to stop. pod_uid, execution_generation and
+  // activation_attempt_id are compared; pod_uid or execution_generation must
+  // be set. A set sandbox_id must name the sandbox above. Other fields are
+  // not compared.
+  space.net.gateway.v1.SpaceApiRouteIdentity expected_execution = 4;
+}
+
 message KillRequest {
   string sandbox_id = 1;
   uint32 signal = 2;  // Unix signal number (e.g. 9 = SIGKILL, 15 = SIGTERM)
@@ -781,6 +814,14 @@ message DeleteRequest {
 
 message DeleteResponse {
   repeated string deleted_ids = 1;
+}
+
+message DeleteExecutionRequest {
+  // One exact sandbox UUID.
+  string sandbox_id = 1;
+  bool blocking = 2;  // As DeleteRequest.blocking
+  // The execution to delete, compared as StopExecutionRequest.expected_execution.
+  space.net.gateway.v1.SpaceApiRouteIdentity expected_execution = 3;
 }
 
 message StateRequest {

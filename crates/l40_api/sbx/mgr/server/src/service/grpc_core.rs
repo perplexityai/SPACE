@@ -949,6 +949,48 @@ impl SandboxManagerService {
         &self,
         request: Request<StopRequest>,
     ) -> Result<Response<StopResponse>, Status> {
+        self.stop_of_execution(request, None).await
+    }
+
+    /// `StopExecution`: [`Self::stop`] of one sandbox, admitted only while
+    /// its row holds the execution `expected_execution` names. Every refusal
+    /// before admission carries the not-admitted trailer, as `Stop`'s do. A
+    /// handler's `Unimplemented` is answered as `FailedPrecondition` (see
+    /// [`guarded_handler_status`]).
+    pub(super) async fn stop_execution(
+        &self,
+        request: Request<StopExecutionRequest>,
+    ) -> Result<Response<StopResponse>, Status> {
+        use pplx_space_sbx_mgr_client::stop_not_admitted_status as not_admitted;
+        self.authorize_peer(&request, "StopExecution", ALLOW_SANDBOX_GUARDED_LIFECYCLE)
+            .map_err(not_admitted)?;
+        let (metadata, extensions, req) = request.into_parts();
+        let expected = super::cleanup::ExpectedExecution::from_wire(
+            "StopExecution",
+            &req.sandbox_id,
+            req.expected_execution.as_ref(),
+        )
+        .map_err(not_admitted)?;
+        let request = Request::from_parts(
+            metadata,
+            extensions,
+            StopRequest {
+                sandbox_id: req.sandbox_id,
+                template_filter: None,
+                blocking: req.blocking,
+                immediate_kill: req.immediate_kill,
+            },
+        );
+        self.stop_of_execution(request, Some(expected))
+            .await
+            .map_err(guarded_handler_status)
+    }
+
+    async fn stop_of_execution(
+        &self,
+        request: Request<StopRequest>,
+        expected_execution: Option<super::cleanup::ExpectedExecution>,
+    ) -> Result<Response<StopResponse>, Status> {
         // Mark every refusal before admission: `Unavailable` alone can't tell
         // one from a connection that dropped after admission.
         use pplx_space_sbx_mgr_client::stop_not_admitted_status as not_admitted;
@@ -999,13 +1041,14 @@ impl SandboxManagerService {
                 crate::db::cleanup_jobs::GuestFlush::BeforeTermination
             };
             let admission = self
-                .admit_selected_cleanup(
+                .admit_selected_cleanup_of_execution(
                     sandbox_id,
                     completion,
                     immediate_kill,
                     !blocking,
                     template_filter,
                     Self::is_template_manager_peer(&peer),
+                    expected_execution,
                 )
                 .await
                 .map_err(|error| not_admitted(error.into_status()))?;
@@ -1087,17 +1130,74 @@ impl SandboxManagerService {
             .await
     }
 
+    /// `DeleteExecution`: [`Self::delete`] of one sandbox, admitted only
+    /// while its row holds the execution `expected_execution` names. Every
+    /// refusal before admission carries the not-admitted trailer `Stop` uses.
+    /// A handler's `Unimplemented` is answered as `FailedPrecondition` (see
+    /// [`guarded_handler_status`]).
+    pub(super) async fn delete_execution(
+        &self,
+        request: Request<DeleteExecutionRequest>,
+    ) -> Result<Response<DeleteResponse>, Status> {
+        use pplx_space_sbx_mgr_client::stop_not_admitted_status as not_admitted;
+        self.authorize_peer(&request, "DeleteExecution", ALLOW_SANDBOX_GUARDED_LIFECYCLE)
+            .map_err(not_admitted)?;
+        let (metadata, extensions, req) = request.into_parts();
+        let expected = super::cleanup::ExpectedExecution::from_wire(
+            "DeleteExecution",
+            &req.sandbox_id,
+            req.expected_execution.as_ref(),
+        )
+        .map_err(not_admitted)?;
+        let request = Request::from_parts(
+            metadata,
+            extensions,
+            DeleteRequest {
+                sandbox_id: req.sandbox_id,
+                template_filter: None,
+                blocking: req.blocking,
+                discard_retained_filesystem_reason: None,
+            },
+        );
+        self.delete_of_execution(request, None, Some(expected))
+            .await
+            .map_err(guarded_handler_status)
+    }
+
     pub(super) async fn delete_with_auto_lifecycle_expectation(
         &self,
         request: Request<DeleteRequest>,
         expectation: Option<crate::auto_lifecycle_delete_receipts::AutoLifecycleDeleteExpectation>,
     ) -> Result<Response<DeleteResponse>, Status> {
-        let peer = self.authorize_peer(&request, "Delete", ALLOW_SANDBOX_OPERATOR_OR_TMPLMGR)?;
-        let _request_permit = self.cleanup_request_permit().await?;
+        self.delete_of_execution(request, expectation, None).await
+    }
+
+    async fn delete_of_execution(
+        &self,
+        request: Request<DeleteRequest>,
+        expectation: Option<crate::auto_lifecycle_delete_receipts::AutoLifecycleDeleteExpectation>,
+        expected_execution: Option<super::cleanup::ExpectedExecution>,
+    ) -> Result<Response<DeleteResponse>, Status> {
+        // A `DeleteExecution` marks every refusal before admission, as `Stop`
+        // does; a plain `Delete` returns them unchanged.
+        let names_execution = expected_execution.is_some();
+        let pre = |status: Status| {
+            if names_execution {
+                pplx_space_sbx_mgr_client::stop_not_admitted_status(status)
+            } else {
+                status
+            }
+        };
+        let peer = self
+            .authorize_peer(&request, "Delete", ALLOW_SANDBOX_OPERATOR_OR_TMPLMGR)
+            .map_err(pre)?;
+        let _request_permit = self.cleanup_request_permit().await.map_err(pre)?;
         let publish_node_state = !should_skip_node_publish(&request);
         let req = request.get_ref();
         let requested_id = req.sandbox_id.parse::<SandboxId>().map_err(|error| {
-            Status::invalid_argument(format!("Delete requires one exact sandbox UUID: {error}"))
+            pre(Status::invalid_argument(format!(
+                "Delete requires one exact sandbox UUID: {error}"
+            )))
         })?;
         let template_filter = req.template_filter.as_deref().filter(|s| !s.is_empty());
         let blocking = req.blocking;
@@ -1138,7 +1238,8 @@ impl SandboxManagerService {
                 Self::is_template_manager_peer(&peer),
                 false,
             )
-            .await?;
+            .await
+            .map_err(pre)?;
 
         if discard.is_some() && to_delete.is_none() {
             // A discard names the row the operator inspected; one that isn't
@@ -1150,25 +1251,34 @@ impl SandboxManagerService {
         let mut deleted_ids: Vec<String> = Vec::new();
 
         for (id, runtime_label) in to_delete.iter() {
-            let (sandbox_id, uuid8) = Self::cleanup_identity(id, runtime_label.as_ref())?;
+            let (sandbox_id, uuid8) =
+                Self::cleanup_identity(id, runtime_label.as_ref()).map_err(pre)?;
             let (clone_disposal, quarantined) = {
                 let db = self
                     .db
                     .lock()
-                    .map_err(|_| Status::internal("sandbox database mutex poisoned"))?;
+                    .map_err(|_| pre(Status::internal("sandbox database mutex poisoned")))?;
                 let episode = crate::db::read::sandbox_view(&db, id)
                     .cleanup_episode()
                     .strict()
-                    .map_err(|e| Status::internal(format!("read clone disposal: {e}")))?
+                    .map_err(|e| pre(Status::internal(format!("read clone disposal: {e}"))))?
                     .filter(|episode| episode.completion == CleanupCompletion::DeletePoolClone);
                 let quarantined = episode.is_some()
                     && crate::db::read::sandbox_view(&db, id)
                         .current_status()
-                        .map_err(|e| Status::internal(format!("read clone disposal state: {e}")))?
+                        .map_err(|e| {
+                            pre(Status::internal(format!("read clone disposal state: {e}")))
+                        })?
                         .and_then(Result::ok)
                         .is_some_and(|status| status.is_unowned(SandboxState::Quarantined));
                 (episode, quarantined)
             };
+            if names_execution && clone_disposal.is_some() {
+                // A pool clone's disposal is not an execution a caller named.
+                return Err(pre(Status::failed_precondition(
+                    "prepared clone disposal owns this sandbox",
+                )));
+            }
             if discard.is_some() && clone_disposal.is_some() {
                 return Err(
                     super::cleanup::CleanupAdmissionError::DiscardNotApplicable { sandbox_id }
@@ -1257,18 +1367,19 @@ impl SandboxManagerService {
                         .await
                 }
                 (None, None) => {
-                    self.admit_selected_cleanup(
+                    self.admit_selected_cleanup_of_execution(
                         sandbox_id,
                         completion,
                         false,
                         !blocking,
                         template_filter,
                         Self::is_template_manager_peer(&peer),
+                        expected_execution.clone(),
                     )
                     .await
                 }
             }
-            .map_err(super::cleanup::CleanupAdmissionError::into_status)?;
+            .map_err(|error| pre(error.into_status()))?;
             if let Some(reason) = &discard {
                 emit_sandbox_event(
                     id,

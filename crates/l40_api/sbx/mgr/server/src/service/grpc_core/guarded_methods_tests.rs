@@ -203,13 +203,11 @@ fn guarded_handler_status_turns_only_unimplemented_into_failed_precondition() {
     );
     assert_eq!(answer.details(), b"details");
     assert_eq!(answer.metadata().get("x-test-marker").unwrap(), "kept");
-    for code in [
-        tonic::Code::InvalidArgument,
-        tonic::Code::FailedPrecondition,
-        tonic::Code::PermissionDenied,
-        tonic::Code::Unavailable,
-        tonic::Code::Internal,
-    ] {
+    // Every other code comes back unchanged.
+    for code in (0..=16)
+        .map(tonic::Code::from)
+        .filter(|code| *code != tonic::Code::Unimplemented)
+    {
         let answer = guarded_handler_status(Status::new(code, "unchanged"));
         assert_eq!((answer.code(), answer.message()), (code, "unchanged"));
     }
