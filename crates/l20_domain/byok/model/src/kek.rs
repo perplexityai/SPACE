@@ -283,6 +283,38 @@ impl From<MasterKeyIdentifier> for String {
     }
 }
 
+const ARTIFACT_WRAP_AAD_PREFIX: &[u8] = b"space-artifact-wrap/v1\0";
+
+/// Authenticated context of an encrypted sandbox artifact's key:
+/// `space-artifact-wrap/v1 || NUL || org UUID || sandbox UUID`.
+/// The UUIDs use their 16-byte representation. Existing artifact keys
+/// authenticate these bytes; changing them would make those keys unreadable.
+pub fn artifact_wrap_aad(
+    org_id: pplx_space_accounts::OrgId,
+    sandbox_id: &pplx_space_sandbox_model::SandboxId,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ARTIFACT_WRAP_AAD_PREFIX.len() + 32);
+    out.extend_from_slice(ARTIFACT_WRAP_AAD_PREFIX);
+    out.extend_from_slice(org_id.as_uuid().as_bytes());
+    out.extend_from_slice(sandbox_id.as_uuid().as_bytes());
+    out
+}
+
+/// Read the sandbox authenticated by an artifact key's context. The exact
+/// domain, organization, and length must match; arbitrary or volume-key AAD
+/// cannot establish an artifact's sandbox.
+pub fn sandbox_from_artifact_wrap_aad(
+    org_id: pplx_space_accounts::OrgId,
+    aad: &[u8],
+) -> Option<pplx_space_sandbox_model::SandboxId> {
+    let sandbox = aad
+        .strip_prefix(ARTIFACT_WRAP_AAD_PREFIX)?
+        .strip_prefix(org_id.as_uuid().as_bytes())?;
+    Some(pplx_space_sandbox_model::SandboxId::from_uuid(
+        uuid::Uuid::from_slice(sandbox).ok()?,
+    ))
+}
+
 /// Domain prefix bound into the credmgr wrap/unwrap AAD for a per-sandbox
 /// **node-local volume** DEK (the BYOK encrypted rootfs COW and the encrypted
 /// snapshot-capture volume). Distinct from the snapshot-artifact AEAD prefix
@@ -290,14 +322,12 @@ impl From<MasterKeyIdentifier> for String {
 /// artifact key or vice versa — credmgr's AAD check fails across domains.
 const VOLUME_WRAP_AAD_PREFIX: &[u8] = b"space-rootfs-vol/v1";
 
-/// AAD bound into a sandbox's node-local volume DEK at credmgr
-/// `IssueDek`/`UnwrapDek` time. Layout:
+/// AAD bound into a sandbox's node-local volume DEK by
+/// `GetOrIssueSandboxVolumeDek`. Layout:
 /// `VOLUME_WRAP_AAD_PREFIX || 0x00 || org_id(16) || sandbox_id(16)`, the NUL
 /// separator preventing prefix collisions even though both ids are
-/// fixed-length UUIDs. Deterministic from `(org_id, sandbox_id)` — the issuer
-/// (vol-mgr, today) and the consumer (node-mgr, which opens the dm-crypt
-/// volumes) derive the identical AAD without persisting it. This is the single
-/// source of truth for that AAD across services; do not re-derive it locally.
+/// fixed-length UUIDs. Credmgr derives it from the sandbox's durable owner
+/// when issuing or opening the saved key.
 pub fn volume_wrap_aad(
     org_id: pplx_space_accounts::OrgId,
     sandbox_id: &pplx_space_sandbox_model::SandboxId,

@@ -24,12 +24,22 @@ pub enum CredentialStoreError {
     Query(#[from] DbError),
 }
 
-/// The authenticated authority used when resolving a sandbox's volume key.
+/// The authenticated authority used when resolving a sandbox's encryption keys.
 /// Only the local root operator may perform an unrestricted lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxOwnerScope {
     AuthorityOperator,
     KubernetesNode { name: K8sNodeName, uid: K8sNodeUid },
+}
+
+/// The key operation determines which recorded worker activity grants access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxKeyUse {
+    Volume,
+    ArtifactIssue,
+    /// Existing source artifacts may still be read by a restoring fork or
+    /// the recorded worker finishing a pending upload.
+    ArtifactUnwrap,
 }
 
 /// Sandbox-owner lookup. A trait so the handlers can be exercised without a
@@ -42,6 +52,7 @@ pub trait CredentialStore: Send + Sync + 'static {
         &self,
         sandbox_id: SandboxId,
         scope: SandboxOwnerScope,
+        key_use: SandboxKeyUse,
     ) -> Result<Option<SandboxOwner>, CredentialStoreError>;
 }
 
@@ -61,16 +72,34 @@ impl CredentialStore for PgCredentialStore {
         &self,
         sandbox_id: SandboxId,
         scope: SandboxOwnerScope,
+        key_use: SandboxKeyUse,
     ) -> Result<Option<SandboxOwner>, CredentialStoreError> {
         let row = match scope {
             SandboxOwnerScope::AuthorityOperator => {
                 pplx_space_sandbox_store::row_reads::owner(&self.pool, sandbox_id).await?
             }
             SandboxOwnerScope::KubernetesNode { name, uid } => {
-                pplx_space_sandbox_store::k8s_node_attribution::volume_key_owner_for_k8s_node(
-                    &self.pool, sandbox_id, &name, &uid,
-                )
-                .await?
+                use pplx_space_sandbox_store::k8s_node_attribution;
+                match key_use {
+                    SandboxKeyUse::ArtifactIssue => {
+                        k8s_node_attribution::current_key_owner_for_k8s_node(
+                            &self.pool, sandbox_id, &name, &uid,
+                        )
+                        .await?
+                    }
+                    SandboxKeyUse::ArtifactUnwrap => {
+                        k8s_node_attribution::artifact_key_owner_for_k8s_node(
+                            &self.pool, sandbox_id, &name, &uid,
+                        )
+                        .await?
+                    }
+                    SandboxKeyUse::Volume => {
+                        k8s_node_attribution::volume_key_owner_for_k8s_node(
+                            &self.pool, sandbox_id, &name, &uid,
+                        )
+                        .await?
+                    }
+                }
             }
         };
         Ok(row.map(|row| SandboxOwner {

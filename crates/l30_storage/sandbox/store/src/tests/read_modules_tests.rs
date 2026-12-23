@@ -564,14 +564,8 @@ async fn volume_key_allowed(
     .is_some())
 }
 
-#[tokio::test]
-async fn volume_key_copy_access_requires_a_recorded_restoring_target() -> TestResult {
-    use pplx_space_public_api::{OperationId, OperationKind, OperationTargetType};
-    use pplx_space_public_operation_store::operations;
-
-    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-    let pool = &db.pool;
-    let restricted = sqlx::postgres::PgPoolOptions::new()
+async fn credmgr_pool(db: &pplx_space_db_test_fixtures::TestDb) -> TestResult<PgPool> {
+    Ok(sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
         .after_connect(|connection, _| {
             Box::pin(async move {
@@ -582,7 +576,17 @@ async fn volume_key_copy_access_requires_a_recorded_restoring_target() -> TestRe
             })
         })
         .connect(&db.database_url)
-        .await?;
+        .await?)
+}
+
+#[tokio::test]
+async fn volume_key_copy_access_requires_a_recorded_restoring_target() -> TestResult {
+    use pplx_space_public_api::{OperationId, OperationKind, OperationTargetType};
+    use pplx_space_public_operation_store::operations;
+
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let pool = &db.pool;
+    let restricted = credmgr_pool(&db).await?;
     assert!(!sqlx::query_scalar::<_, bool>(sql!(
         "SELECT has_column_privilege(current_user, 'public.public_operations', 'payload_json', 'SELECT')"
     ))
@@ -640,6 +644,16 @@ async fn volume_key_copy_access_requires_a_recorded_restoring_target() -> TestRe
         )
         .await?;
         assert!(volume_key_allowed(&restricted, source, node, "uid-copy").await?);
+        assert!(
+            k8s_node_attribution::current_key_owner_for_k8s_node(
+                &restricted.clone().into(),
+                SandboxId::from_uuid(source),
+                &format!("ip-{node}.ec2.internal").parse()?,
+                &"uid-copy".parse()?,
+            )
+            .await?
+            .is_none()
+        );
         sqlx::query(sql!(
             "UPDATE sandboxes SET target_node_id = NULL WHERE id = $1"
         ))
@@ -716,6 +730,68 @@ async fn volume_key_copy_access_requires_a_recorded_restoring_target() -> TestRe
     }
     restricted.close().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn artifact_key_reads_allow_only_the_recorded_pending_upload_worker() -> TestResult {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let pool = &db.pool;
+    let source = insert_sandbox(pool, None, "suspended").await?;
+    let node = insert_k8s_node(pool, "uid-upload").await?;
+    let other = insert_k8s_node(pool, "uid-other-upload").await?;
+    let restricted = credmgr_pool(&db).await?;
+    let snapshot = SnapshotId::new();
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
+    ))
+    .bind(source)
+    .bind(node)
+    .execute(pool)
+    .await?;
+    assert!(!artifact_key_allowed(&restricted, source, node, "uid-upload").await?);
+    sqlx::query(sql!(
+        "INSERT INTO snapshots
+             (id, sandbox_id, type, state, source_node_id, org_id,
+              local_artifact_id, artifact_kind, artifact_origin)
+         VALUES ($1, $2, 'full', 'creating', $3, $4, $5, 'full', 'suspend')"
+    ))
+    .bind(snapshot)
+    .bind(source)
+    .bind(node)
+    .bind(SEED_ORG)
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await?;
+    assert!(artifact_key_allowed(&restricted, source, node, "uid-upload").await?);
+    assert!(!volume_key_allowed(&restricted, source, node, "uid-upload").await?);
+    assert!(!artifact_key_allowed(&restricted, source, node, "replaced-uid").await?);
+    assert!(!artifact_key_allowed(&restricted, source, other, "uid-other-upload").await?);
+    for state in ["ready", "failed", "deleting"] {
+        sqlx::query(sql!("UPDATE snapshots SET state = $2 WHERE id = $1"))
+            .bind(snapshot)
+            .bind(state)
+            .execute(pool)
+            .await?;
+        assert!(!artifact_key_allowed(&restricted, source, node, "uid-upload").await?);
+    }
+    restricted.close().await;
+    Ok(())
+}
+
+async fn artifact_key_allowed(
+    pool: &PgPool,
+    sandbox_id: Uuid,
+    node_id: NodeId,
+    uid: &str,
+) -> TestResult<bool> {
+    Ok(k8s_node_attribution::artifact_key_owner_for_k8s_node(
+        &pool.clone().into(),
+        SandboxId::from_uuid(sandbox_id),
+        &format!("ip-{node_id}.ec2.internal").parse()?,
+        &uid.parse()?,
+    )
+    .await?
+    .is_some())
 }
 
 async fn insert_quarantine_episode(pool: &PgPool, sandbox_id: Uuid) -> TestResult {

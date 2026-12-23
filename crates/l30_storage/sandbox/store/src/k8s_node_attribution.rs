@@ -13,7 +13,7 @@
 
 use pplx_space_accounts::OrgId;
 use pplx_space_k8s_ids::{K8sNodeName, K8sNodeUid};
-use pplx_space_postgres_pool::{Db, DbError, Executor};
+use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::SnapshotId;
 use pplx_space_sql_locator::sql;
@@ -100,6 +100,25 @@ async fn read_attributed_k8s_nodes(
     .await?)
 }
 
+/// Resolve a key's owner only for the sandbox's current worker placement.
+/// Ownership and placement come from one database snapshot.
+pub async fn current_key_owner_for_k8s_node(
+    db: &Db,
+    sandbox_id: SandboxId,
+    node_name: &K8sNodeName,
+    node_uid: &K8sNodeUid,
+) -> Result<Option<OwnerRecord>, DbError> {
+    let mut tx = db.begin_snapshot().await?;
+    let allowed = attributed_k8s_nodes_for_sandbox(&mut tx, sandbox_id)
+        .await?
+        .iter()
+        .any(|node| node.k8s_node_name == *node_name && node.k8s_node_uid == *node_uid);
+    if !allowed {
+        return Ok(None);
+    }
+    crate::row_reads::owner(&mut tx, sandbox_id).await
+}
+
 /// Resolve a volume key's owner for a worker assigned to the sandbox.
 /// A fork destination also needs the source key while re-encrypting the copied
 /// rootfs. That access lasts only while a same-organization fork is restoring
@@ -115,26 +134,72 @@ pub async fn volume_key_owner_for_k8s_node(
     let Some(owner) = crate::row_reads::owner(&mut tx, sandbox_id).await? else {
         return Ok(None);
     };
+    let allowed =
+        can_read_volume_key(&mut tx, sandbox_id, owner.org_id, node_name, node_uid).await?;
+    Ok(allowed.then_some(owner))
+}
+
+/// Resolve an existing artifact key for current work or an unfinished upload.
+/// A suspended sandbox can release its execution before its source worker
+/// finishes uploading. The recorded upload grants unwrap access only until it
+/// leaves `creating`; it does not authorize issuing an artifact or volume key.
+pub async fn artifact_key_owner_for_k8s_node(
+    db: &Db,
+    sandbox_id: SandboxId,
+    node_name: &K8sNodeName,
+    node_uid: &K8sNodeUid,
+) -> Result<Option<OwnerRecord>, DbError> {
+    let mut tx = db.begin_snapshot().await?;
+    let Some(owner) = crate::row_reads::owner(&mut tx, sandbox_id).await? else {
+        return Ok(None);
+    };
+    if can_read_volume_key(&mut tx, sandbox_id, owner.org_id, node_name, node_uid).await? {
+        return Ok(Some(owner));
+    }
+    let pending: bool = sqlx::query_scalar(sql!(
+        "SELECT EXISTS (
+             SELECT 1 FROM snapshots sn
+             JOIN node_k8s k ON k.node_id = sn.source_node_id
+             WHERE sn.sandbox_id = $1 AND sn.org_id = $2 AND sn.state = 'creating'
+               AND sn.local_artifact_id IS NOT NULL
+               AND k.k8s_node_name = $3 AND k.k8s_node_uid = $4
+         )"
+    ))
+    .bind(sandbox_id)
+    .bind(owner.org_id)
+    .bind(node_name)
+    .bind(node_uid)
+    .fetch_one((&mut tx).into_sqlx())
+    .await?;
+    Ok(pending.then_some(owner))
+}
+
+async fn can_read_volume_key(
+    tx: &mut Tx<'_>,
+    sandbox_id: SandboxId,
+    org_id: OrgId,
+    node_name: &K8sNodeName,
+    node_uid: &K8sNodeUid,
+) -> Result<bool, DbError> {
     let matches_caller = |node: &AttributedK8sNode| {
         node.k8s_node_name == *node_name && node.k8s_node_uid == *node_uid
     };
-    if attributed_k8s_nodes_for_sandbox(&mut tx, sandbox_id)
+    if attributed_k8s_nodes_for_sandbox(&mut *tx, sandbox_id)
         .await?
         .iter()
         .any(matches_caller)
     {
-        return Ok(Some(owner));
+        return Ok(true);
     }
 
-    let targets = restoring_fork_targets(&mut tx, sandbox_id, owner.org_id).await?;
+    let targets = restoring_fork_targets(&mut *tx, sandbox_id, org_id).await?;
     if targets.is_empty() {
-        return Ok(None);
+        return Ok(false);
     }
-    let allowed = read_attributed_k8s_nodes(&mut tx, &targets, None)
+    Ok(read_attributed_k8s_nodes(&mut *tx, &targets, None)
         .await?
         .iter()
-        .any(matches_caller);
-    Ok(allowed.then_some(owner))
+        .any(matches_caller))
 }
 
 /// The database exposes only validated restoring-fork IDs, without giving the

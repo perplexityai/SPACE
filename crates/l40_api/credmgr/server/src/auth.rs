@@ -370,10 +370,9 @@ impl CallerResolver {
             ResolvedCaller::K8sJwt(identity) => {
                 authorize_tcp_caller_service(identity.service(), operation, allow_services)
             }
-            // The shared internal token authenticated the caller as the
-            // cluster-internal principal; there is no finer-grained identity
-            // to check against, so it is authorized for any operation it can
-            // reach. Reachable only on direct-node plaintext listeners.
+            // The shared internal token passes the service allowlist, but
+            // resource checks may still require a mapped worker identity.
+            // Reachable only on direct-node plaintext listeners.
             ResolvedCaller::Plaintext => {
                 tracing::Span::current().record("rpc.client.peer_principal", "internal-token");
                 Ok(())
