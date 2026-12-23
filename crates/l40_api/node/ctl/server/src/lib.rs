@@ -1359,9 +1359,9 @@ impl NodeCtl for NodeCtlService {
 
 impl NodeCtlService {
     /// Sandbox Manager's refresh: exactly one network-policy ref naming a
-    /// sandbox, refused with `PERMISSION_DENIED` otherwise, before any ref
-    /// is converted. A ref already waiting isn't queued again; the pass
-    /// that takes it reads the policy as it is then.
+    /// sandbox, refused with `PERMISSION_DENIED` otherwise. The count is
+    /// checked before the ref is converted. A ref already waiting isn't
+    /// queued again; the pass that takes it reads the policy as it is then.
     async fn refresh_for_sandbox_manager(
         &self,
         refs: Vec<ProtoFacetRef>,
