@@ -223,6 +223,36 @@ async fn an_unguarded_cluster_create_is_refused_before_anything_is_written() {
     assert!(is_required(&error), "{error:?}");
     assert!(service.lookup_sandbox(&id).is_err(), "no row is written");
 
+    // A policy's authority is decoded first, so an unset or unknown one is
+    // the same invalid argument as before, without the marker.
+    for (case, authority) in [("unset authority", 0), ("unknown authority", 99)] {
+        let error = service
+            .create(internal_request(CreateRequest {
+                network_policy: wire_policy(),
+                network_policy_authority: authority,
+                ..inheriting.clone()
+            }))
+            .await
+            .expect_err(case);
+        assert_eq!(
+            error.code(),
+            tonic::Code::InvalidArgument,
+            "{case}: {error:?}"
+        );
+        assert!(!is_required(&error), "{case}: {error:?}");
+    }
+
+    // Past the check, each Create next resolves its template, and this
+    // service has no Template Manager to answer.
+    let next_step = |case: &str, error: Status| {
+        assert_eq!(error.code(), tonic::Code::Internal, "{case}: {error:?}");
+        assert!(
+            error
+                .message()
+                .starts_with("cannot connect to template-manager"),
+            "{case}: {error:?}"
+        );
+    };
     for (case, request) in [
         ("Build Manager", internal_request(build_manager_create())),
         (
@@ -230,14 +260,15 @@ async fn an_unguarded_cluster_create_is_refused_before_anything_is_written() {
             tmplmgr_request(template_manager_create()),
         ),
     ] {
-        if let Err(error) = service.create(request).await {
-            assert!(!is_required(&error), "{case}: {error:?}");
-        }
+        next_step(case, service.create(request).await.expect_err(case));
     }
     let off = SandboxManagerService::for_test(crate::db::test_conn());
-    if let Err(error) = off.create(internal_request(inheriting)).await {
-        assert!(!is_required(&error), "setting off: {error:?}");
-    }
+    next_step(
+        "setting off",
+        off.create(internal_request(inheriting))
+            .await
+            .expect_err("setting off"),
+    );
 }
 
 fn adoption(network_policy_authority: i32) -> AdoptPoolSandboxRequest {
@@ -279,18 +310,43 @@ async fn an_unguarded_cluster_adoption_is_refused() {
             },
         ),
     ];
-    for (case, req) in passing {
-        if let Err(error) = service.adopt_pool_sandbox(internal_request(req)).await {
-            assert!(!is_required(&error), "{case}: {error:?}");
-        }
-    }
-    let off = SandboxManagerService::for_test(crate::db::test_conn());
-    if let Err(error) = off
-        .adopt_pool_sandbox(internal_request(adoption(cluster())))
+    // Past the check, a local adoption looks for a donor and finds none;
+    // a guarded one first checks the default its digest names, which this
+    // service has no Template Manager to serve.
+    let no_donor = |case: &str, error: Status| {
+        assert_eq!(
+            error.code(),
+            tonic::Code::ResourceExhausted,
+            "{case}: {error:?}"
+        );
+        assert!(
+            error.message().starts_with("no usable pool sandbox"),
+            "{case}: {error:?}"
+        );
+    };
+    let [(local_case, local_req), (guarded_case, guarded_req)] = passing;
+    no_donor(
+        local_case,
+        service
+            .adopt_pool_sandbox(internal_request(local_req))
+            .await
+            .expect_err(local_case),
+    );
+    let error = service
+        .adopt_pool_sandbox(internal_request(guarded_req))
         .await
-    {
-        assert!(!is_required(&error), "setting off: {error:?}");
-    }
+        .expect_err(guarded_case);
+    assert!(
+        pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+        "{guarded_case}: {error:?}"
+    );
+    let off = SandboxManagerService::for_test(crate::db::test_conn());
+    no_donor(
+        "setting off",
+        off.adopt_pool_sandbox(internal_request(adoption(cluster())))
+            .await
+            .expect_err("setting off"),
+    );
 }
 
 /// CloneFromDonor from anyone but Template Manager is refused before the
@@ -386,4 +442,97 @@ async fn a_cluster_set_network_policy_is_stored_with_the_setting_off() {
         row.network_policy_override,
         Some(NetworkPolicyV1::deny_all())
     );
+}
+
+/// A service whose Template Manager serves `seed`'s default: allow-all at
+/// generation 4, under cluster authority.
+fn serving_seed_default(conn: crate::db::Connection) -> SandboxManagerService {
+    let served = network_policy_to_proto(&NetworkPolicyV1::allow_all());
+    let template_manager = crate::template_resolver::fake::FakeTemplateResolver::new(move || {
+        let mut response =
+            tonic::Response::new(pplx_space_template_mgr_client::proto::GetTemplateResponse {
+                network_policy: Some(served.clone()),
+                network_policy_generation: 4,
+                network_policy_authority: cluster(),
+                ..Default::default()
+            });
+        pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+            .receipt(&mut response);
+        Ok(response)
+    });
+    SandboxManagerService::new_with_options(
+        conn,
+        crate::service::SandboxManagerServiceOptions {
+            template_resolver: std::sync::Arc::new(template_manager),
+            ..crate::service::SandboxManagerServiceOptions::for_test()
+        },
+    )
+}
+
+/// A sandbox holding a local deny-all override.
+fn with_local_override(conn: &crate::db::Connection) -> String {
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(conn, &id, SandboxState::Stopped);
+    crate::db::set_network_policy_fields(
+        conn,
+        &id,
+        Some(&NetworkPolicyV1::deny_all()),
+        0,
+        PolicyAuthority::Local,
+    )
+    .unwrap();
+    id
+}
+
+/// A clear sent under local authority returns the sandbox to cluster
+/// authority and its template's default, so without a reference it is
+/// refused and the local override stays. The same clear naming the served default is stored,
+/// and with the setting off the unguarded clear is stored as before.
+#[tokio::test(start_paused = true)]
+async fn an_unguarded_clear_of_a_local_override_is_refused() {
+    let conn = crate::db::test_conn();
+    let id = with_local_override(&conn);
+    let service = requiring(serving_seed_default(conn));
+    let error = service
+        .set_network_policy(internal_request(set_policy(&id, local(), true)))
+        .await
+        .expect_err("an unguarded clear");
+    assert!(is_required(&error), "{error:?}");
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(row.network_policy_authority, PolicyAuthority::Local);
+    assert_eq!(
+        row.network_policy_override,
+        Some(NetworkPolicyV1::deny_all())
+    );
+
+    let reference = pplx_space_net_common::EffectiveNetworkPolicyRef::cluster(
+        pplx_space_net_common::EffectiveNetworkPolicyRefScope::Template,
+        "seed",
+        4,
+        pplx_space_net_common::network_policy_hash(&NetworkPolicyV1::allow_all()),
+    )
+    .unwrap();
+    service
+        .set_network_policy(internal_request(SetNetworkPolicyRequest {
+            template_network_policy: Some(network_policy_to_proto(&NetworkPolicyV1::allow_all())),
+            template_network_policy_generation: 4,
+            template_network_policy_authority: cluster(),
+            expected_policy_ref: reference.to_string(),
+            ..set_policy(&id, local(), true)
+        }))
+        .await
+        .expect("a guarded clear");
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert!(row.network_policy_override.is_none());
+    assert_eq!(row.network_policy_authority, PolicyAuthority::Cluster);
+
+    let conn = crate::db::test_conn();
+    let id = with_local_override(&conn);
+    let off = serving_seed_default(conn);
+    off.set_network_policy(internal_request(set_policy(&id, local(), true)))
+        .await
+        .expect("the setting is off");
+    let row = off.lookup_sandbox(&id).unwrap();
+    assert!(row.network_policy_override.is_none());
+    assert_eq!(row.network_policy_authority, PolicyAuthority::Cluster);
 }

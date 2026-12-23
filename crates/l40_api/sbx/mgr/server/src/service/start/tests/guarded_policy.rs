@@ -991,7 +991,10 @@ fn an_unguarded_cluster_start_rpc_is_refused_while_guarded_writes_are_required()
 /// over the row an earlier attempt materialized, is refused without a
 /// reference before anything launches. The row stays as it was, so the same
 /// Start with a reference gets past the check and a Delete hands the row to
-/// cleanup.
+/// cleanup. The test starts from a present row: materializing a missing one
+/// needs the cluster API's snapshot location, the artifact download and
+/// node-manager's disk restore, which these unit fixtures don't run end to
+/// end.
 #[test]
 fn an_unguarded_restore_as_new_start_is_refused_and_leaves_a_retryable_row() {
     if !crate::service::tests::enter_route_test_process(&[]) {
@@ -1096,7 +1099,8 @@ fn an_unguarded_restore_as_new_start_is_refused_and_leaves_a_retryable_row() {
 }
 
 /// A pool member holds no policy until adoption, so the cluster check
-/// passes it; an inheriting sandbox under a local default passes too.
+/// passes it even over a cluster override that refuses the same row outside
+/// the pool; an inheriting sandbox under a local default passes too.
 #[tokio::test(start_paused = true)]
 async fn the_cluster_start_check_reads_the_held_policy() {
     let conn = crate::db::test_conn();
@@ -1119,7 +1123,19 @@ async fn the_cluster_start_check_reads_the_held_policy() {
         .await
         .expect("a local default");
 
-    let mut member = sandbox.clone();
+    let mut cluster_override = sandbox.clone();
+    cluster_override.network_policy_override = Some(policy("override.example.test"));
+    cluster_override.network_policy_generation = 2;
+    cluster_override.network_policy_authority = PolicyAuthority::Cluster;
+    let error = service
+        .refuse_unguarded_cluster_start(&cluster_override)
+        .await
+        .expect_err("a cluster override outside the pool");
+    assert!(
+        pplx_space_sbx_mgr_client::is_guarded_policy_write_required(&error),
+        "{error:?}"
+    );
+    let mut member = cluster_override;
     member.pool_template = Some(TEMPLATE.to_string());
     service
         .refuse_unguarded_cluster_start(&member)

@@ -281,12 +281,18 @@ impl SandboxManagerService {
         refuse_synchronous_update_of_pool_member(&sandbox, req)?;
         let expected_policy_ref =
             crate::service::network_policy::expected_policy_ref(&req.expected_policy_ref)?;
+        // Only an explicit local override is a local write. A clear returns
+        // the sandbox to cluster authority and its template's default,
+        // whatever authority it names, so it is a cluster write too.
         if self.requires_guarded_cluster_policy_writes
             && expected_policy_ref.is_none()
-            && requested_authority == crate::db::PolicyAuthority::Cluster
+            && !crate::service::guarded_writes::is_local_write(
+                policy_override.is_some(),
+                req.authority,
+            )
         {
             return Err(crate::service::guarded_writes::guarded_write_required(
-                "a SetNetworkPolicy under cluster authority",
+                "a SetNetworkPolicy other than a local override",
             ));
         }
         if req.inherit_template

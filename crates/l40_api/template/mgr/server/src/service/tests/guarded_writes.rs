@@ -119,15 +119,24 @@ async fn a_register_template_with_a_policy_is_refused() {
         .expect_err("a policy without a reference");
     assert!(is_required(&error), "{error:?}");
 
-    let error = requiring()
+    // Past the check a registration reads its staging directory, so these
+    // run against their own template roots, kept until the calls finish.
+    let root = tempfile::tempdir().unwrap();
+    let mut service =
+        TemplateManagerService::new_with_template_root(crate::db::test_conn(), root.path())
+            .unwrap();
+    service.requires_guarded_cluster_policy_writes = true;
+    let error = service
         .register_template(register(None))
         .await
         .expect_err("the staging directory is missing");
     assert!(!is_required(&error), "{error:?}");
-    let error = TemplateManagerService::new(crate::db::test_conn())
-        .unwrap()
-        .register_template(register(policy))
-        .await
-        .expect_err("the staging directory is missing");
+    let off_root = tempfile::tempdir().unwrap();
+    let error =
+        TemplateManagerService::new_with_template_root(crate::db::test_conn(), off_root.path())
+            .unwrap()
+            .register_template(register(policy))
+            .await
+            .expect_err("the staging directory is missing");
     assert!(!is_required(&error), "setting off: {error:?}");
 }
