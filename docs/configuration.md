@@ -312,7 +312,9 @@ Turned on early, the refused senders stop working on that node:
   the new sandbox; resident activation's `Start` is refused.
 
 Rollback: restart the Managers with the setting off. The setting stores
-nothing. Writes their senders retry, such as node-ctl's items, go through on
+nothing. If `SPACE_NODECTL_CLEAR_ORPHANED_SANDBOX_OVERRIDES` was turned off for
+this setting, turn it back on and restart node-ctl afterwards to resume those
+clears. Writes their senders retry, such as node-ctl's items, go through on
 their next send. A node-ctl item the cluster claimed is dead-lettered after 16
 failed attempts, so after a long time with the setting on it waits for a later
 full pass or a requeue. A write nobody resends, such as a client's failed
