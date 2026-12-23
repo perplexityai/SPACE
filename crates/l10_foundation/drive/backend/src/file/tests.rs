@@ -1,10 +1,11 @@
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _, symlink};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use nix::sys::stat::{Mode, SFlag, mknod};
+use nix::sys::stat::Mode;
 use pplx_space_byte_size::DiskSize;
 use tempfile::TempDir;
 
@@ -132,8 +133,8 @@ impl Host {
     /// A socket's name, with nothing that listens: every open of it fails.
     fn put_socket_at_file(&self) {
         fs::remove_file(self.file()).unwrap();
-        let mode = Mode::S_IRUSR | Mode::S_IWUSR;
-        mknod(self.file().as_path(), SFlag::S_IFSOCK, mode, 0).unwrap();
+        // The name stays when the listener is gone.
+        drop(UnixListener::bind(self.file()).unwrap());
     }
 
     fn put_file_at_directory(&self) {
@@ -396,6 +397,57 @@ fn create_waits_for_another_in_the_directory_and_keeps_the_file_it_made() {
         .read_exact_at(&mut data, SIZE_BYTES + DATA_AT)
         .unwrap();
     assert_eq!(data, DATA, "the waiting create cut the file");
+}
+
+/// Two calls with different sizes that are in `create` at the same time:
+/// the one that gets the directory second must leave the file as the first
+/// made it.
+#[test]
+fn creates_with_different_sizes_at_the_same_time_keep_the_file_of_the_first() {
+    let host = Host::with_unfinished_drive();
+    let (done, wait) = mpsc::channel();
+    std::thread::scope(|scope| {
+        // Held until both calls are in `create`, so that neither is over
+        // before the other starts. It is let go when this block ends, also
+        // by a failed assertion, so the threads end.
+        let other = File::open(host.directory()).unwrap();
+        other.lock().unwrap();
+        for bytes in [SIZE_BYTES, SIZE_BYTES * 2] {
+            let (host, done) = (&host, done.clone());
+            scope.spawn(move || {
+                host.drive().create(DiskSize::b(bytes).unwrap()).unwrap();
+                // What a caller does next: it takes the size that it finds
+                // and writes near the end of it.
+                let found = fs::symlink_metadata(host.file()).unwrap().len();
+                let file = OpenOptions::new().write(true).open(host.file()).unwrap();
+                file.write_all_at(DATA, found - DATA_AT).unwrap();
+                done.send(found).unwrap();
+            });
+        }
+        // A `create` that does not wait is here long before this.
+        let early = wait.recv_timeout(Duration::from_millis(300));
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "a create did not wait: {early:?}"
+        );
+    });
+    let found: Vec<u64> = wait.try_iter().collect();
+    let length = fs::symlink_metadata(host.file()).unwrap().len();
+    assert!(
+        [SIZE_BYTES, SIZE_BYTES * 2].contains(&length),
+        "the file has the size of neither call: {length}"
+    );
+    assert_eq!(
+        found,
+        [length, length],
+        "a create gave a new size to a file that another had made"
+    );
+    let mut data = vec![0; DATA.len()];
+    File::open(host.file())
+        .unwrap()
+        .read_exact_at(&mut data, length - DATA_AT)
+        .unwrap();
+    assert_eq!(data, DATA, "a create cut the other caller's data");
 }
 
 #[test]
