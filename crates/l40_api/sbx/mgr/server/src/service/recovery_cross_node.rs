@@ -1268,6 +1268,9 @@ impl SandboxManagerService {
         Ok(scope)
     }
 
+    /// Take over an interrupted restore's transfer scope, clean it, and return
+    /// the new scope this attempt pulls into. `None` means a newer attempt owns
+    /// the scope, or the row is no longer a retryable restore.
     async fn claim_and_clean_retryable_restore_transfer_scope(
         &self,
         sandbox_id: &str,
@@ -1330,10 +1333,37 @@ impl SandboxManagerService {
                 ))
             })?;
 
-        // Volume-manager cancellation is a writer barrier, not a permanent
-        // scope closure. Reusing the retained scope avoids any crash window
-        // in which the predecessor's physical cleanup reference is lost.
-        Ok(Some(claimed_scope.transfer_scope_id))
+        // Volume-manager can refuse new pulls for a scope it cancelled, so the
+        // retry pulls into a new one. The old row is the durable reference to
+        // the old scope's writers and staging, so it is replaced only now that
+        // cleanup confirmed both are gone. A crash before this write repeats
+        // the cleanup.
+        let replacement = pplx_space_snapshot_model::TransferScopeId::new();
+        let staging_dir =
+            crate::snapshot_restore::remote_restore_metadata_staging_dir(sandbox_id, replacement);
+        let replaced = {
+            let db = self
+                .db_conn()
+                .map_err(|_| crate::snapshot_restore::RestoreError::SandboxDatabaseMutexPoisoned)?;
+            crate::db::replace_cleaned_restore_transfer_scope(
+                &db,
+                sandbox_id,
+                claimed_scope.transfer_scope_id,
+                execution_generation,
+                activation_attempt_id,
+                replacement,
+                &staging_dir.to_string_lossy(),
+            )
+            .map_err(|source| {
+                crate::snapshot_restore::RestoreError::AdvanceRestorePhase { source }
+            })?
+        };
+        if !replaced {
+            return Err(crate::snapshot_restore::RestoreError::Other(format!(
+                "restore transfer scope ownership changed during cleanup for {sandbox_id}; retry"
+            )));
+        }
+        Ok(Some(replacement))
     }
 
     /// The exchange receipt identifies the displaced root, not just the
@@ -1764,11 +1794,9 @@ impl SandboxManagerService {
                             "restore activation attempt is older than the durable scope owner for {canonical_id}; retry"
                         ))
                     })?
-                } else if existing.execution_generation == execution_generation
-                    && existing.activation_attempt_id == activation_attempt_id
-                {
-                    existing.transfer_scope_id
                 } else {
+                    // Even this attempt's own scope is replaced: background
+                    // cleanup may have cancelled it and then failed to finish.
                     let retired = if recovering_orphan_quarantine {
                         self.retire_orphan_quarantine_restore_transfer_scope(
                             &canonical_id,

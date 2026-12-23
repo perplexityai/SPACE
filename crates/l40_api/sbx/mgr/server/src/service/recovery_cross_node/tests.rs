@@ -2444,7 +2444,7 @@ async fn foreground_cross_node_restore_refuses_while_staging_is_held() {
 /// `authoritative_restore_attempt_claims_legacy_unowned_retryable_scope`); this
 /// table adds generation ordering, the same-attempt resume, and that the takeover
 /// is persisted before cleanup runs while the scope id and staging path are
-/// retained. Cleanup here always refuses the unowned staging path before any
+/// retained until it succeeds. Cleanup here always refuses the unowned staging path before any
 /// remote call, so a takeover surfaces as that refusal with the new owner
 /// already recorded.
 #[tokio::test]
@@ -2517,6 +2517,574 @@ async fn retryable_scope_takeover_requires_a_current_or_newer_attempt() {
             "{name}"
         );
     }
+}
+
+/// Whether a volume-manager admits new pulls for a scope it cancelled. Current
+/// releases refuse them; releases without that rule admit them.
+#[derive(Clone, Copy, Debug)]
+enum CancelledScope {
+    Refused,
+    Admitted,
+}
+
+/// A volume-manager that applies the scope rule of
+/// `StreamReceiveScopeRegistry`, served on the service's own socket.
+struct ScopeVolumeManager {
+    cancelled: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    teardown_confirmed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    client: pplx_space_volmgr_client::ConnectedVolumeManagerClient,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ScopeVolumeManager {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl ScopeVolumeManager {
+    fn serve(socket: &std::path::Path, rule: CancelledScope) -> Self {
+        use pplx_space_volmgr_client::proto as vol;
+
+        let cancelled = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::<
+            String,
+        >::new()));
+        let teardown_confirmed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let (scopes, confirmed) = (cancelled.clone(), teardown_confirmed.clone());
+        let rpc = tower::service_fn(move |request: http::Request<tonic::body::Body>| {
+            let (scopes, confirmed) = (scopes.clone(), confirmed.clone());
+            async move {
+                let method = request.uri().path().rsplit('/').next().unwrap().to_owned();
+                let response = match method.as_str() {
+                    "CancelTransfer" => {
+                        crate::service::grpc_lifecycle::answer(
+                            request,
+                            move |req: vol::CancelTransferRequest| {
+                                let Some(vol::cancel_transfer_request::Selector::TransferScopeId(
+                                    scope,
+                                )) = req.selector
+                                else {
+                                    panic!("restore cleanup cancels by scope");
+                                };
+                                scopes.lock().unwrap().insert(scope);
+                                if confirmed.load(std::sync::atomic::Ordering::SeqCst) {
+                                    Ok(vol::CancelTransferResponse::default())
+                                } else {
+                                    Err(tonic::Status::aborted("teardown is not confirmed"))
+                                }
+                            },
+                        )
+                        .await
+                    }
+                    "PullBtrfsReceive" => {
+                        crate::service::grpc_lifecycle::answer(
+                            request,
+                            move |req: vol::PullBtrfsReceiveRequest| {
+                                let scope = req.restore_scope_id;
+                                if matches!(rule, CancelledScope::Refused)
+                                    && scopes.lock().unwrap().contains(&scope)
+                                {
+                                    return Err(tonic::Status::cancelled(format!(
+                                        "transfer scope {scope} was cancelled"
+                                    )));
+                                }
+                                Ok(vol::PullBtrfsReceiveResponse::default())
+                            },
+                        )
+                        .await
+                    }
+                    other => panic!("unexpected volume-manager call {other}"),
+                };
+                Ok::<_, std::convert::Infallible>(response)
+            }
+        });
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .serve_with_incoming(
+                    rpc,
+                    tokio_stream::wrappers::UnixListenerStream::new(listener),
+                )
+                .await
+                .unwrap();
+        });
+        Self {
+            cancelled,
+            teardown_confirmed,
+            client: pplx_space_volmgr_client::lazy(socket),
+            server,
+        }
+    }
+
+    async fn pull(
+        &self,
+        scope: pplx_space_snapshot_model::TransferScopeId,
+    ) -> Result<(), tonic::Status> {
+        self.client
+            .clone()
+            .pull_btrfs_receive(pplx_space_volmgr_client::proto::PullBtrfsReceiveRequest {
+                restore_scope_id: scope.to_string(),
+                ..Default::default()
+            })
+            .await
+            .map(|_| ())
+    }
+
+    fn has_cancelled(&self, scope: pplx_space_snapshot_model::TransferScopeId) -> bool {
+        self.cancelled.lock().unwrap().contains(&scope.to_string())
+    }
+}
+
+/// A node-manager that deletes any restore scope it is asked to, after calling
+/// `before_delete`.
+fn deleting_node_manager(
+    before_delete: impl Fn() + Send + Sync + 'static,
+) -> crate::node_manager_transport::fake::ServedNodeManager {
+    use pplx_space_node_mgr_client::proto as node;
+    crate::node_manager_transport::fake::FakeNodeManager::default()
+        .unary(
+            "BtrfsDeleteSandboxInstance",
+            move |_: node::BtrfsDeleteSandboxInstanceRequest| {
+                before_delete();
+                Ok(node::BtrfsDeleteSandboxInstanceResponse {})
+            },
+        )
+        .serve()
+}
+
+/// A service holding the row and scope of a restore whose first attempt,
+/// generation 7 attempt 1, was interrupted.
+struct InterruptedRestore {
+    service: SandboxManagerService,
+    volume_manager: ScopeVolumeManager,
+    sandbox_id: String,
+    _scratch: tempfile::TempDir,
+}
+
+impl InterruptedRestore {
+    fn new(rule: CancelledScope) -> Self {
+        let scratch = tempfile::tempdir().unwrap();
+        let conn = crate::db::test_conn();
+        let (sandbox_id, _) = insert_interrupted_remote_restore(&conn);
+        let mut options = crate::service::SandboxManagerServiceOptions::for_test_in(scratch.path());
+        options.volume_manager_socket_path = scratch.path().join("volume-manager.sock");
+        let service = SandboxManagerService::new_with_options(conn, options);
+        service
+            .create_restore_transfer_scope(&sandbox_id, Some(generation(7)), Some(attempt(1)))
+            .unwrap();
+        Self {
+            volume_manager: ScopeVolumeManager::serve(&service.volume_manager_socket_path, rule),
+            service,
+            sandbox_id,
+            _scratch: scratch,
+        }
+    }
+
+    fn scope(&self) -> crate::db::RestoreTransferScopeRow {
+        transfer_scope(&self.service, &self.sandbox_id).expect("the restore owns a scope")
+    }
+
+    fn staging(&self, scope: &crate::db::RestoreTransferScopeRow) -> std::path::PathBuf {
+        self.service
+            .restore_staging_root(self.sandbox_id.parse().unwrap(), scope.transfer_scope_id)
+    }
+
+    /// Leave `files` in the scope's staging, as an interrupted transfer does.
+    fn stage(&self, scope: &crate::db::RestoreTransferScopeRow, files: &[&str]) {
+        for file in files {
+            let path = self.staging(scope).join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"received").unwrap();
+        }
+    }
+
+    async fn retry(
+        &self,
+        next_attempt: u8,
+    ) -> Result<
+        Option<pplx_space_snapshot_model::TransferScopeId>,
+        crate::snapshot_restore::RestoreError,
+    > {
+        self.service
+            .claim_and_clean_retryable_restore_transfer_scope(
+                &self.sandbox_id,
+                &self.scope(),
+                generation(7),
+                attempt(next_attempt),
+            )
+            .await
+    }
+}
+
+/// Each retry cancels its predecessor's scope before it pulls, so it must pull
+/// into another one: volume-manager refuses a cancelled scope. Covers a transfer
+/// interrupted before anything arrived, during and after the receive, and a retry
+/// that stopped between taking its scope and pulling into it.
+#[tokio::test]
+async fn every_restore_retry_pulls_into_a_scope_volume_manager_admits() {
+    for rule in [CancelledScope::Refused, CancelledScope::Admitted] {
+        let mut restore = InterruptedRestore::new(rule);
+        let node = deleting_node_manager(|| {});
+        restore.service.node_manager = node.connector();
+        restore
+            .volume_manager
+            .pull(restore.scope().transfer_scope_id)
+            .await
+            .expect("the first attempt is admitted");
+
+        // (attempt, what its predecessor left in staging, whether it pulls)
+        let retries: [(u8, &[&str], bool); 5] = [
+            (2, &["snapshot/snapshot.json"], true),
+            (
+                3,
+                &["snapshot/snapshot.json", "instance/rootfs.ext4"],
+                false,
+            ),
+            (4, &[], true),
+            // The same attempt can come back after a restart.
+            (4, &["snapshot/snapshot.json"], true),
+            (5, &["snapshot/snapshot.json"], true),
+        ];
+        for (next_attempt, left_behind, pulls) in retries {
+            let case = format!("{rule:?}, attempt {next_attempt}");
+            let previous = restore.scope();
+            restore.stage(&previous, left_behind);
+
+            let scope = restore
+                .retry(next_attempt)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{case}: must take over the scope"));
+
+            let current = restore.scope();
+            assert_eq!(current.transfer_scope_id, scope, "{case}");
+            assert_ne!(scope, previous.transfer_scope_id, "{case}");
+            assert_eq!(
+                (current.execution_generation, current.activation_attempt_id),
+                (Some(generation(7)), Some(attempt(next_attempt))),
+                "{case}"
+            );
+            assert!(!restore.staging(&previous).exists(), "{case}");
+            if pulls {
+                restore
+                    .volume_manager
+                    .pull(scope)
+                    .await
+                    .unwrap_or_else(|error| panic!("{case}: must pull: {error}"));
+            }
+        }
+    }
+}
+
+/// The predecessor's delayed work names the old scope, so it can neither start a
+/// pull nor remove what the replacement received.
+#[tokio::test]
+async fn delayed_work_on_a_replaced_scope_cannot_reach_its_replacement() {
+    let mut restore = InterruptedRestore::new(CancelledScope::Refused);
+    let node = deleting_node_manager(|| {});
+    restore.service.node_manager = node.connector();
+    let previous = restore.scope();
+    restore.retry(2).await.unwrap().unwrap();
+    let current = restore.scope();
+    restore.stage(&current, &["snapshot/snapshot.json"]);
+
+    assert_eq!(
+        restore
+            .volume_manager
+            .pull(previous.transfer_scope_id)
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Cancelled
+    );
+    restore
+        .service
+        .cancel_restore_transfer_scope_and_remove_staging(&restore.sandbox_id, &previous)
+        .await
+        .unwrap();
+    let late = restore
+        .service
+        .claim_and_clean_retryable_restore_transfer_scope(
+            &restore.sandbox_id,
+            &previous,
+            generation(7),
+            attempt(3),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(late, None, "a scope read before the swap claims nothing");
+    assert_eq!(restore.scope(), current);
+    assert!(
+        restore
+            .staging(&current)
+            .join("snapshot/snapshot.json")
+            .is_file()
+    );
+    restore
+        .volume_manager
+        .pull(current.transfer_scope_id)
+        .await
+        .unwrap();
+}
+
+/// A row can hold a scope volume-manager already cancelled: the retry stopped
+/// after cleanup and before the swap, or an earlier release never swapped. The
+/// next retry, of the same attempt or a newer one, replaces it.
+#[tokio::test]
+async fn a_retry_replaces_a_scope_that_was_already_cancelled() {
+    for next_attempt in [1, 2] {
+        let mut restore = InterruptedRestore::new(CancelledScope::Refused);
+        let node = deleting_node_manager(|| {});
+        restore.service.node_manager = node.connector();
+        let retained = restore.scope();
+        restore
+            .service
+            .cancel_restore_transfer_scope_and_remove_staging(&restore.sandbox_id, &retained)
+            .await
+            .unwrap();
+        assert_eq!(restore.scope(), retained);
+        restore
+            .volume_manager
+            .pull(retained.transfer_scope_id)
+            .await
+            .expect_err("the retained scope is refused");
+
+        let scope = restore.retry(next_attempt).await.unwrap().unwrap();
+
+        restore.volume_manager.pull(scope).await.unwrap();
+    }
+}
+
+/// Until both services confirm teardown, the old row stays: it is the only
+/// reference to a scope whose writers may still run. The retry succeeds once
+/// they answer.
+#[tokio::test]
+async fn an_unconfirmed_teardown_keeps_the_scope_for_the_next_retry() {
+    for node_manager_down in [false, true] {
+        let mut restore = InterruptedRestore::new(CancelledScope::Refused);
+        let node = deleting_node_manager(|| {});
+        if !node_manager_down {
+            restore.service.node_manager = node.connector();
+        }
+        let confirmed = restore.volume_manager.teardown_confirmed.clone();
+        confirmed.store(node_manager_down, std::sync::atomic::Ordering::SeqCst);
+        let previous = restore.scope();
+        restore.stage(&previous, &["snapshot/snapshot.json"]);
+
+        for refused_attempt in [2, 3] {
+            restore
+                .retry(refused_attempt)
+                .await
+                .expect_err("cleanup is not confirmed");
+            let retained = restore.scope();
+            assert_eq!(retained.transfer_scope_id, previous.transfer_scope_id);
+            assert_eq!(retained.staging_dir, previous.staging_dir);
+            assert!(restore.staging(&previous).exists());
+        }
+
+        restore.service.node_manager = node.connector();
+        confirmed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let scope = restore.retry(4).await.unwrap().unwrap();
+        assert!(!restore.staging(&previous).exists());
+        restore.volume_manager.pull(scope).await.unwrap();
+    }
+}
+
+/// Cleanup runs without the database lock, so the row can change under it. The
+/// swap then writes nothing and the attempt stops.
+#[tokio::test]
+async fn a_retry_that_loses_the_row_during_cleanup_does_not_replace_the_scope() {
+    type Change = fn(&crate::db::Connection, &str, pplx_space_snapshot_model::TransferScopeId);
+    let changes: [(&str, Change); 2] = [
+        ("newer owner", |conn, sandbox_id, scope| {
+            assert!(
+                crate::db::claim_retryable_restore_transfer_scope_if_current_or_newer(
+                    conn,
+                    sandbox_id,
+                    scope,
+                    generation(7),
+                    attempt(9),
+                )
+                .unwrap()
+            );
+        }),
+        ("runtime state", |conn, sandbox_id, _| {
+            record_runtime_fields(conn, sandbox_id);
+        }),
+    ];
+    for (name, change) in changes {
+        let mut restore = InterruptedRestore::new(CancelledScope::Refused);
+        let previous = restore.scope();
+        let (db, sandbox_id) = (restore.service.db.clone(), restore.sandbox_id.clone());
+        let after_change = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let changed = after_change.clone();
+        let node = deleting_node_manager(move || {
+            let conn = db.lock().unwrap();
+            change(&conn, &sandbox_id, previous.transfer_scope_id);
+            *changed.lock().unwrap() =
+                crate::db::restore_transfer_scope(&conn, &sandbox_id).unwrap();
+        });
+        restore.service.node_manager = node.connector();
+
+        restore
+            .retry(2)
+            .await
+            .expect_err("the attempt no longer owns the row");
+
+        assert_eq!(
+            Some(restore.scope()),
+            *after_change.lock().unwrap(),
+            "{name}"
+        );
+        assert_eq!(
+            restore.scope().transfer_scope_id,
+            previous.transfer_scope_id,
+            "{name}"
+        );
+    }
+}
+
+/// Whole restores, with only the object downloads substituted.
+struct WholeRestore {
+    service: SandboxManagerService,
+    volume_manager: ScopeVolumeManager,
+    sandbox_id: String,
+    source: ExactStorageUri,
+    scopes: std::sync::Arc<std::sync::Mutex<Vec<pplx_space_snapshot_model::TransferScopeId>>>,
+    scratch: tempfile::TempDir,
+}
+
+impl WholeRestore {
+    fn new() -> Self {
+        let scratch = tempfile::tempdir().unwrap();
+        // The row a received checkpoint would restore lives in a database of its
+        // own, so this service starts without one.
+        let download = scratch.path().join("download");
+        let (meta, _, prepared) =
+            received_checkpoint(&crate::db::test_conn(), &download, Checkpoint::Current);
+        let mut options = crate::service::SandboxManagerServiceOptions::for_test_in(scratch.path());
+        options.volume_manager_socket_path = scratch.path().join("volume-manager.sock");
+        let service = SandboxManagerService::new_with_options(crate::db::test_conn(), options);
+        std::fs::create_dir_all(service.cache_root()).unwrap();
+        Self {
+            volume_manager: ScopeVolumeManager::serve(
+                &service.volume_manager_socket_path,
+                CancelledScope::Refused,
+            ),
+            service,
+            sandbox_id: meta.sandbox_id,
+            source: prepared.source,
+            scopes: Default::default(),
+            scratch,
+        }
+    }
+
+    async fn run(
+        &self,
+        attempt_sequence: u8,
+        first: Option<&WriteAdmission>,
+    ) -> Result<Option<CrossNodeRestoreProvenance>, crate::snapshot_restore::RestoreError> {
+        use crate::snapshot_restore::tests::{SCOPED_RECEIVE, ScopedReceive};
+        let restore = self
+            .service
+            .run_cross_node_restore(CrossNodeRestoreRequest {
+                preparation_claim: None,
+                sandbox_id: &self.sandbox_id,
+                storage_uri: Some(self.source.as_wire()),
+                execution_generation: Some(generation(7)),
+                activation_attempt_id: Some(attempt(attempt_sequence)),
+                first_materialization: first,
+                recovery: None,
+                restore_artifact_as_new: None,
+                target: CrossNodeRestoreTarget::SuspendedCheckpoint,
+                staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
+            });
+        let transfer = ScopedReceive {
+            canonical: self.service.cache_root().join(&self.sandbox_id),
+            download: self.scratch.path().join("download"),
+            scopes: self.scopes.clone(),
+        };
+        SCOPED_RECEIVE.scope(transfer, Box::pin(restore)).await
+    }
+
+    fn last_scope(&self) -> pplx_space_snapshot_model::TransferScopeId {
+        *self.scopes.lock().unwrap().last().unwrap()
+    }
+
+    fn assert_restored(&self) {
+        let row = self.service.lookup_sandbox(&self.sandbox_id).unwrap();
+        assert!(row.state.is_unowned(SandboxState::Suspended));
+        assert!(row.current_local_artifact_id.is_some());
+    }
+}
+
+/// Node-manager refuses connections while the first attempt receives the root
+/// filesystem. Retries fail at cleanup without pulling while it is still down,
+/// and the first retry after it returns restores the sandbox.
+#[tokio::test]
+async fn a_restore_recovers_after_node_manager_was_down_for_its_first_pull() {
+    let mut restore = WholeRestore::new();
+    let first = first_materialization(&restore.service, &restore.sandbox_id);
+    restore
+        .run(1, Some(&first))
+        .await
+        .expect_err("node-manager is down");
+    let interrupted = restore.last_scope();
+
+    restore
+        .run(2, None)
+        .await
+        .expect_err("node-manager is still down");
+    assert_eq!(restore.scopes.lock().unwrap().len(), 1);
+    assert_eq!(
+        transfer_scope(&restore.service, &restore.sandbox_id)
+            .unwrap()
+            .transfer_scope_id,
+        interrupted
+    );
+    assert!(restore.volume_manager.has_cancelled(interrupted));
+
+    let node = deleting_node_manager(|| {});
+    restore.service.node_manager = node.connector();
+    restore.run(3, None).await.unwrap().unwrap();
+
+    restore
+        .volume_manager
+        .pull(restore.last_scope())
+        .await
+        .expect("the retry pulled into a scope volume-manager admits");
+    restore.assert_restored();
+}
+
+/// Background cleanup can cancel the scope of a restore that has no row yet and
+/// then fail to delete its staging, which keeps the scope. The same attempt must
+/// not pull into it when it comes back.
+#[tokio::test]
+async fn a_rowless_restore_does_not_reuse_a_scope_that_cleanup_cancelled() {
+    let mut restore = WholeRestore::new();
+    let interrupted = restore
+        .service
+        .create_restore_transfer_scope(&restore.sandbox_id, Some(generation(7)), Some(attempt(1)))
+        .unwrap();
+    restore
+        .service
+        .retire_rowless_restore_transfer_scopes()
+        .await;
+    assert!(restore.volume_manager.has_cancelled(interrupted));
+    assert!(transfer_scope(&restore.service, &restore.sandbox_id).is_some());
+
+    let node = deleting_node_manager(|| {});
+    restore.service.node_manager = node.connector();
+    let first = first_materialization(&restore.service, &restore.sandbox_id);
+    restore.run(1, Some(&first)).await.unwrap().unwrap();
+
+    restore
+        .volume_manager
+        .pull(restore.last_scope())
+        .await
+        .expect("the retry pulled into a scope volume-manager admits");
+    restore.assert_restored();
 }
 
 /// The takeover CAS re-checks the row, so a row that gained runtime state after

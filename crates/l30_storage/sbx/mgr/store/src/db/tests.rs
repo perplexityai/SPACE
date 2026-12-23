@@ -6799,6 +6799,130 @@ fn retryable_restore_scope_handoff_rejects_a_after_b_and_admits_c() {
     );
 }
 
+/// The swap applies only to the scope, generation and attempt that ran cleanup,
+/// and only while the row is still a runtime-free interrupted restore.
+#[test]
+fn a_cleaned_restore_scope_is_replaced_only_by_its_owner() {
+    const REMOTE: &str = "state = 'restoring', restore_origin = 'remote',
+        restore_phase = 'artifact_staging',
+        restore_storage_uri = 's3://test-bucket/suspend/source?region=us-east-1'";
+    let conn = test_conn();
+    let sandbox_id = SandboxId::new();
+    let id = sandbox_id.to_string();
+    insert_test_sandbox(
+        &conn,
+        TestSandboxInsert::new(
+            &id,
+            SandboxRuntimeLabel::from_sandbox_id(sandbox_id).to_string(),
+            SandboxState::Restoring,
+        ),
+    );
+    conn.execute(
+        &format!("UPDATE sandboxes SET {REMOTE} WHERE id = ?1"),
+        params![id],
+    )
+    .unwrap();
+    let generation = |value| ExecutionGeneration::new(value).unwrap();
+    let attempt = |sequence: u8| {
+        SandboxActivationAttemptId::from_uuid(
+            Uuid::parse_str(&format!("019c0000-0000-7000-8000-{sequence:012x}")).unwrap(),
+        )
+    };
+    let cleaned = pplx_space_snapshot_model::TransferScopeId::new();
+    insert_restore_transfer_scope(
+        &conn,
+        &id,
+        cleaned,
+        Some(generation(7)),
+        Some(attempt(2)),
+        "/space/cache/restore-staging/old",
+    )
+    .unwrap();
+    let before = restore_transfer_scope(&conn, &id).unwrap().unwrap();
+    let replacement = pplx_space_snapshot_model::TransferScopeId::new();
+    let replace = |scope, by_generation, by_attempt| {
+        replace_cleaned_restore_transfer_scope(
+            &conn,
+            &id,
+            scope,
+            generation(by_generation),
+            attempt(by_attempt),
+            replacement,
+            "/space/cache/restore-staging/new",
+        )
+        .unwrap()
+    };
+
+    for (name, scope, by_generation, by_attempt) in [
+        ("another scope", replacement, 7, 2),
+        ("older generation", cleaned, 6, 2),
+        ("newer generation", cleaned, 8, 2),
+        ("older attempt", cleaned, 7, 1),
+        ("newer attempt", cleaned, 7, 3),
+    ] {
+        assert!(!replace(scope, by_generation, by_attempt), "{name}");
+    }
+    for (name, change, undo) in [
+        (
+            "suspended",
+            "state = 'suspended', restore_origin = NULL, restore_phase = NULL,
+             restore_storage_uri = NULL",
+            REMOTE,
+        ),
+        (
+            "local restore",
+            "restore_origin = 'local', restore_phase = 'activation',
+             restore_storage_uri = NULL",
+            REMOTE,
+        ),
+        ("uid", "uid = 42", "uid = NULL"),
+        ("slot", "slot = 42", "slot = NULL"),
+        ("guest cid", "guest_cid = 42", "guest_cid = NULL"),
+        ("process", "pid = 42", "pid = NULL"),
+        (
+            "guest agent",
+            "spaced_host_pid = 42",
+            "spaced_host_pid = NULL",
+        ),
+        ("network gateway", "netgtw_pid = 42", "netgtw_pid = NULL"),
+        (
+            "vsock",
+            "vsock_uds_path = '/run/vsock'",
+            "vsock_uds_path = NULL",
+        ),
+        (
+            "api socket",
+            "api_socket_path = '/run/api'",
+            "api_socket_path = NULL",
+        ),
+    ] {
+        let set = |assignment: &str| {
+            conn.execute(
+                &format!("UPDATE sandboxes SET {assignment} WHERE id = ?1"),
+                params![id],
+            )
+            .unwrap();
+        };
+        set(change);
+        assert!(!replace(cleaned, 7, 2), "{name}");
+        set(undo);
+    }
+    assert_eq!(
+        restore_transfer_scope(&conn, &id).unwrap(),
+        Some(before.clone())
+    );
+
+    assert!(replace(cleaned, 7, 2));
+    let after = restore_transfer_scope(&conn, &id).unwrap().unwrap();
+    assert_eq!(after.transfer_scope_id, replacement);
+    assert_eq!(after.staging_dir, "/space/cache/restore-staging/new");
+    assert_eq!(
+        (after.execution_generation, after.activation_attempt_id),
+        (before.execution_generation, before.activation_attempt_id)
+    );
+    assert!(!replace(cleaned, 7, 2), "the old scope is gone");
+}
+
 #[test]
 fn authoritative_restore_attempt_claims_legacy_unowned_retryable_scope() {
     let conn = test_conn();
