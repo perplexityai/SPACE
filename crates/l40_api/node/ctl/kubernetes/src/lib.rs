@@ -44,6 +44,7 @@ pub struct Controller {
     template_writes: template_pull_requests::TemplatePullRequestReconciler,
     resource_status_reader: NodeResourceStatusReader,
     read_inventory: ReadExecutionInventory,
+    advertise_sandbox_resource_capacity: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -63,6 +64,7 @@ impl Controller {
         shutdown: CancellationToken,
         resource_status_reader: NodeResourceStatusReader,
         read_inventory: ReadExecutionInventory,
+        advertise_sandbox_resource_capacity: bool,
     ) -> Result<Option<Self>, ControllerFromEnvError> {
         let Some(node_name) = std::env::var(SPACE_K8S_NODE_NAME_ENV)
             .ok()
@@ -75,7 +77,11 @@ impl Controller {
         let kube = pplx_space_kube_client::traced_kube_client_from_env().await?;
         let node_cache = node_watch::spawn(kube.clone(), node_name.clone(), shutdown.child_token());
 
-        tracing::info!(%node_name, "space Kubernetes node-local controller starting");
+        tracing::info!(
+            %node_name,
+            advertise_sandbox_resource_capacity,
+            "space Kubernetes node-local controller starting"
+        );
 
         Ok(Some(Self {
             kube,
@@ -91,6 +97,7 @@ impl Controller {
             ),
             resource_status_reader,
             read_inventory,
+            advertise_sandbox_resource_capacity,
         }))
     }
 
@@ -158,6 +165,7 @@ impl Controller {
             &self.kube,
             &self.node_cache,
             &self.node_name,
+            self.advertise_sandbox_resource_capacity,
         )
         .await
     }

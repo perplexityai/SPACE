@@ -258,81 +258,100 @@ impl EvictReason {
     }
 }
 
-/// Why a candidate was declined. Doubles as the `reason` tag on
-/// `sandbox.evict.skipped` — keep in sync with the metric catalog.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SkipReason {
-    NoReadyBackup,
-    LocalNewerThanBackup,
-    UnknownLocalGeneration,
-    /// The pinned current artifact's durability could not be proven:
-    /// no local `backup_completed_at` marker and the exact-artifact
-    /// cluster lookup found no ready backup (or the pin points at a
-    /// missing artifact row). The bytes on disk may be the only copy.
-    CurrentArtifactUnproven,
-    /// Legacy (unpinned) row whose generation equality could not be
-    /// established: the cluster's latest ready snapshot differs from
-    /// the newest local upload job, or the sandbox transitioned after
-    /// that job was staged (a later suspend may have no job at all).
-    GenerationUnproven,
-    RetryBackoff,
-    NotSuspendedAtExecute,
-    /// The sandbox was still suspended with the proven pin, but its claim was
-    /// refused because something held it: a runtime upgrade, an artifact
-    /// upload in flight, another local artifact without a backup stamp, or
-    /// another operation holding its artifact lock.
-    HeldAtExecute,
-    /// The sandbox's snapshot directory holds a user snapshot no local
-    /// artifact records, which the eviction would delete. Unlike the holds
-    /// in [`Self::HeldAtExecute`] it doesn't end on its own: someone has to
-    /// back the snapshot up or delete it, so the row is backed off.
-    UnrecordedSnapshot,
-    /// The node-local SQLite read of the decision inputs failed.
-    /// Distinct from [`Self::RpcError`] so a flaky cluster-api and a
-    /// node-local DB problem don't share a dashboard signal.
-    LocalReadError,
-    /// A candidate-specific cluster response could not be used. The row is
-    /// backed off so malformed remote data cannot monopolize the scan.
-    RpcError,
-    /// The cluster dependency is unavailable for the whole scan. Retain the
-    /// cursor and retry the same oldest candidate next tick.
-    RpcTransportError,
-    /// The eviction, or a retired execution's teardown release, is held
-    /// because another local artifact of the sandbox still awaits its
-    /// backup; it would delete those bytes too.
-    LocalArtifactAwaitingBackup,
-    /// A retired execution's teardown release is held because the cluster
-    /// proved another local artifact of the sandbox backed, but its
-    /// `backup_completed_at` stamp couldn't be written, and the release's
-    /// claim requires it. Counted by the teardown driver, not this loop.
-    LocalArtifactStampFailed,
-    /// The cluster can't show the sandbox is durably restorable without the
-    /// local copy: an eviction, or a retired execution's teardown release,
-    /// would delete what may be its only restore path.
-    NoBackedCopy,
+macro_rules! define_skip_reason {
+    (
+        $(#[$enum_meta:meta])*
+        $vis:vis enum $name:ident {
+            $(
+                $(#[$variant_meta:meta])*
+                $variant:ident => $label:literal,
+            )*
+        }
+    ) => {
+        $(#[$enum_meta])*
+        $vis enum $name {
+            $(
+                $(#[$variant_meta])*
+                $variant,
+            )*
+        }
+
+        impl $name {
+            #[cfg(test)]
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$variant),*];
+
+            pub(crate) fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)*
+                }
+            }
+        }
+    };
+}
+
+define_skip_reason! {
+    /// Why a candidate was declined. Doubles as the `reason` tag on
+    /// `sandbox.evict.skipped` — keep in sync with the metric catalog.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum SkipReason {
+        NoReadyBackup => "no_ready_backup",
+        LocalNewerThanBackup => "local_newer_than_backup",
+        UnknownLocalGeneration => "unknown_local_generation",
+        /// The pinned current artifact's durability could not be proven:
+        /// no local `backup_completed_at` marker and the exact-artifact
+        /// cluster lookup found no ready backup (or the pin points at a
+        /// missing artifact row). The bytes on disk may be the only copy.
+        CurrentArtifactUnproven => "current_artifact_unproven",
+        /// Legacy (unpinned) row whose generation equality could not be
+        /// established: the cluster's latest ready snapshot differs from
+        /// the newest local upload job, or the sandbox transitioned after
+        /// that job was staged (a later suspend may have no job at all).
+        GenerationUnproven => "generation_unproven",
+        RetryBackoff => "retry_backoff",
+        NotSuspendedAtExecute => "not_suspended_at_execute",
+        /// The sandbox was still suspended with the proven pin, but its claim was
+        /// refused because something held it: a runtime upgrade, an artifact
+        /// upload in flight, another local artifact without a backup stamp, or
+        /// another operation holding its artifact lock.
+        HeldAtExecute => "held_at_execute",
+        /// The sandbox's snapshot directory holds a user snapshot no local
+        /// artifact records, which the eviction would delete. Unlike the holds
+        /// in [`Self::HeldAtExecute`] it doesn't end on its own: someone has to
+        /// back the snapshot up or delete it, so the row is backed off.
+        UnrecordedSnapshot => "unrecorded_snapshot",
+        /// The sandbox holds a retained filesystem-only copy (such as an unretired
+        /// restore-upgrade backup on disk) that eviction must not erase. Unlike
+        /// the holds in [`Self::HeldAtExecute`] it doesn't end on its own: someone
+        /// has to retire the backup or delete the sandbox, so the row is backed
+        /// off.
+        RetainedFilesystemOnlyCopy => "retained_filesystem_only_copy",
+        /// The node-local SQLite read of the decision inputs failed.
+        /// Distinct from [`Self::RpcError`] so a flaky cluster-api and a
+        /// node-local DB problem don't share a dashboard signal.
+        LocalReadError => "local_read_error",
+        /// A candidate-specific cluster response could not be used. The row is
+        /// backed off so malformed remote data cannot monopolize the scan.
+        RpcError => "rpc_error",
+        /// The cluster dependency is unavailable for the whole scan. Retain the
+        /// cursor and retry the same oldest candidate next tick.
+        RpcTransportError => "rpc_transport_error",
+        /// The eviction, or a retired execution's teardown release, is held
+        /// because another local artifact of the sandbox still awaits its
+        /// backup; it would delete those bytes too.
+        LocalArtifactAwaitingBackup => "local_artifact_awaiting_backup",
+        /// A retired execution's teardown release is held because the cluster
+        /// proved another local artifact of the sandbox backed, but its
+        /// `backup_completed_at` stamp couldn't be written, and the release's
+        /// claim requires it. Counted by the teardown driver, not this loop.
+        LocalArtifactStampFailed => "local_artifact_stamp_failed",
+        /// The cluster can't show the sandbox is durably restorable without the
+        /// local copy: an eviction, or a retired execution's teardown release,
+        /// would delete what may be its only restore path.
+        NoBackedCopy => "no_backed_copy",
+    }
 }
 
 impl SkipReason {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            SkipReason::NoReadyBackup => "no_ready_backup",
-            SkipReason::LocalNewerThanBackup => "local_newer_than_backup",
-            SkipReason::UnknownLocalGeneration => "unknown_local_generation",
-            SkipReason::CurrentArtifactUnproven => "current_artifact_unproven",
-            SkipReason::GenerationUnproven => "generation_unproven",
-            SkipReason::RetryBackoff => "retry_backoff",
-            SkipReason::NotSuspendedAtExecute => "not_suspended_at_execute",
-            SkipReason::HeldAtExecute => "held_at_execute",
-            SkipReason::UnrecordedSnapshot => "unrecorded_snapshot",
-            SkipReason::LocalReadError => "local_read_error",
-            SkipReason::RpcError => "rpc_error",
-            SkipReason::RpcTransportError => "rpc_transport_error",
-            SkipReason::LocalArtifactAwaitingBackup => "local_artifact_awaiting_backup",
-            SkipReason::LocalArtifactStampFailed => "local_artifact_stamp_failed",
-            SkipReason::NoBackedCopy => "no_backed_copy",
-        }
-    }
-
     fn should_back_off(self) -> bool {
         matches!(
             self,
@@ -342,6 +361,7 @@ impl SkipReason {
                 | Self::CurrentArtifactUnproven
                 | Self::GenerationUnproven
                 | Self::UnrecordedSnapshot
+                | Self::RetainedFilesystemOnlyCopy
                 | Self::LocalReadError
                 | Self::RpcError
                 | Self::NoBackedCopy
@@ -778,7 +798,9 @@ fn record_continuing_candidate_skip(
 /// `FailedPrecondition` or `NotFound`, `still_proven` when the row is still
 /// the suspended copy the decision proved.
 pub(crate) fn claim_refusal_skip_reason(status: &tonic::Status, still_proven: bool) -> SkipReason {
-    if crate::service::is_unrecorded_snapshot_refusal(status) {
+    if pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(status) {
+        SkipReason::RetainedFilesystemOnlyCopy
+    } else if crate::service::is_unrecorded_snapshot_refusal(status) {
         SkipReason::UnrecordedSnapshot
     } else if still_proven {
         SkipReason::HeldAtExecute
@@ -903,6 +925,15 @@ pub(crate) fn report_eviction_outcome(
                 status.code(),
                 tonic::Code::FailedPrecondition | tonic::Code::NotFound
             ) => {}
+        Err(status) if crate::service::is_pre_claim_eviction_inspection_error(status) => {
+            warn!(
+                sandbox_id,
+                reason = reason.as_str(),
+                code = %status.code(),
+                message = %status.message(),
+                "eviction deferred before claim: snapshot inspection failed",
+            );
+        }
         Err(status) => {
             crate::metrics::sandbox_eviction::failed();
             warn!(
@@ -1808,6 +1839,22 @@ async fn evict_tick(
                     cursor,
                     claim_refusal_skip_reason(&status, still_proven),
                     scan_started,
+                );
+            }
+            Err(status) if crate::service::is_pre_claim_eviction_inspection_error(&status) => {
+                record_continuing_candidate_skip(
+                    &mut report,
+                    scan_state,
+                    &sandbox_id,
+                    cursor,
+                    SkipReason::LocalReadError,
+                    scan_started,
+                );
+                warn!(
+                    sandbox_id = %sandbox_id,
+                    code = %status.code(),
+                    message = %status.message(),
+                    "sandbox eviction: deferred before claim because snapshot inspection failed",
                 );
             }
             Err(status) => {

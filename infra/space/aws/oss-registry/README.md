@@ -1,9 +1,9 @@
 # OSS account image registry
 
-Seven **private** ECR repositories, one for each image
-`.github/workflows/artifact-ci.yml` builds (`space/worker`, `space/builder`,
-`space/api`, `space/data-plane`, `space/cluster-controller`, `space/ui`,
-`space/rollout-mng`), and the `space-oss-image-push` role that `main` CI
+Eight **private** ECR repositories, one for each image
+`.github/workflows/bazel-main-artifacts-ci.yml` builds (`space/worker`, `space/builder`,
+`space/api`, `space/data-plane`, `space/cluster-controller`,
+`space/openshell-driver`, `space/ui`, `space/rollout-mng`), and the `space-oss-image-push` role that `main` CI
 assumes to push to them. They serve SPACE's own deployments in the OSS AWS
 account. They have no repository policy, so they aren't a distribution
 channel: nothing outside the account can pull from them.
@@ -20,12 +20,12 @@ written by one of them onto the module's addresses without replacing anything.
 
 ## Behavior
 
-- **Who pushes.** Every push to `main` builds all seven images and, once
+- **Who pushes.** Every push to `main` builds all eight images and, once
   `SPACE_ECR_PUSH_ROLE_ARN` is set, pushes them as `<commit sha>`. Pull
   requests and the merge queue don't run these builds, and a manual run of the
   workflow never publishes. The push role trusts only the `refs/heads/main`
   subject. Its permissions are AWS's documented push set (which includes
-  reading manifests) on these seven repositories, plus the registry login.
+  reading manifests) on these eight repositories, plus the registry login.
 - **One workflow on `main` may mint the token.** The `ref:refs/heads/main`
   subject is issued to every job on `main` that has `id-token: write`, not only
   to `main-ci`. So no other workflow that runs on `main` may grant
@@ -92,4 +92,8 @@ These steps need administrator credentials for the OSS account.
    created the role: once it's set, a push that can't assume the role fails
    every `main` run's artifact job.
 
-The next `main` push publishes all seven images.
+The next `main` push publishes all eight images.
+
+A new image needs its repository before `main` builds it: add the name to
+`image_repositories` and apply this root before the change that adds the
+image to the workflow reaches `main`, or that image's push fails.

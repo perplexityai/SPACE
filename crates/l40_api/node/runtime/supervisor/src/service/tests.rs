@@ -261,6 +261,7 @@ fn runtime_lock_replaces_expired_entry() {
 async fn update_cgroup_requires_limits_after_authorized_handoff() {
     let service = RuntimeSupervisorService::default();
     let request = UpdateCgroupRequest {
+        memory_headroom_guest_mib_per_mib: None,
         execution_id: String::new(),
         sandbox_id: SandboxId::new().to_string(),
         cgroup_limits: None,
@@ -604,12 +605,14 @@ async fn cpu_updates_require_execution_launch_evidence() {
     let execution = pplx_space_sandbox_model::SandboxActivationAttemptId::new();
     service.execution_store.write(sandbox, execution).unwrap();
     let request = |cpu| UpdateCgroupRequest {
+        memory_headroom_guest_mib_per_mib: Some(0),
         sandbox_id: sandbox.to_string(),
         execution_id: execution.to_string(),
         cgroup_limits: Some(pplx_space_node_runtime_core::proto::CgroupLimits {
             vcpu_count: cpu,
             memory_mib: Some(512),
             pids_max: Some(64),
+            ..Default::default()
         }),
     };
     assert_eq!(

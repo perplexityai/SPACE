@@ -1,19 +1,20 @@
-name: Bazel Shadow CI
+name: Bazel CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-  merge_group:
-    types: [checks_requested]
+  workflow_call:
+    secrets:
+      BB_RW_KEY:
+        required: false
   workflow_dispatch:
 
 permissions:
   contents: read
   actions: read
 
+# The event is in the group so that a manual run never queues behind, or
+# displaces, the call a required check is waiting on for the same commit.
 concurrency:
-  group: bazel-shadow-ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  group: bazel-ci-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -21,7 +22,7 @@ env:
 
 jobs:
   bazel:
-    name: Bazel shadow build and test
+    name: Bazel build and test
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 60
     outputs:
@@ -48,12 +49,14 @@ jobs:
             --experimental_profile_additional_tasks=remote_download
             --experimental_profile_additional_tasks=remote_cache_check
           )
+          bep_json="$(mktemp "${RUNNER_TEMP:-/tmp}/windows-bep.XXXXXX.json")"
+          trap 'rm -f "${bep_json}"' EXIT
           bazel test "${PROFILE_FLAGS[@]}" --config=ci --build_tests_only=false \
-            --build_tag_filters=-kind-direct,-kind-smoke,-kind-firewall-rules \
+            --build_tag_filters=-kind-direct,-kind-smoke,-kind-firewall-rules,-guest-kernel \
             --profile=bazel-profiles/test.profile.gz \
             --experimental_remote_download_regex='^bazel-out/[^/]+/bin/bazel/windows-guest-tests/.*\.exe$' \
             --experimental_remote_download_regex='^bazel-out/[^/]+/bin/docs/site\.tar$' \
-            --build_event_json_file=bazel-profiles/windows-bep.json \
+            --build_event_json_file="${bep_json}" \
             --test_output=errors //...
           mapfile -t WINDOWS_GUEST_TESTS < <(
             jq -rs '
@@ -62,7 +65,7 @@ jobs:
                 . as $id | ($sets[$id] // {}) |
                 ((.files[]? | ((.pathPrefix // []) + [.name] | join("/"))), (.fileSets[]?.id | expand));
               .[] | select(.completed != null and .id.targetCompleted.label? == "//bazel:windows_guest_tests" and .id.targetCompleted.aspect? == null) | .completed.outputGroup[]? | select(.name == "default") | .fileSets[]?.id | expand
-            ' bazel-profiles/windows-bep.json | sort -u
+            ' "${bep_json}" | sort -u
           )
           if (( ${#WINDOWS_GUEST_TESTS[@]} == 0 )); then
             echo "::error::missing windows_guest_tests outputs"
@@ -85,8 +88,8 @@ jobs:
           name: windows-guest-tests-${{ github.run_id }}-${{ github.run_attempt }}
           path: windows-guest-tests/
           retention-days: 1
-      # The docs preview the legacy Documentation site job retains, as the tar
-      # //docs:site builds.
+      # The private docs preview, as the tar //docs:site builds. Nothing in
+      # this repository downloads it; it is kept for a day for reviewers.
       - name: Retain private preview assets
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -99,12 +102,12 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bazel-profiles-${{ github.run_id }}-${{ github.run_attempt }}
-          path: bazel-profiles/
+          path: bazel-profiles/*.profile.gz
           retention-days: 7
           if-no-files-found: ignore
 
   lint:
-    name: Bazel shadow lint (Gazelle, Buildifier, gofmt & migrations)
+    name: Bazel lint (Gazelle, Buildifier, gofmt & migrations)
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 30
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
@@ -122,7 +125,32 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bazel run --config=ci //bazel/gazelle:gazelle -- -mode=diff
+          # Gazelle prints the BUILD changes it would make and exits non-zero
+          # when there are any. A source file missing from a BUILD file also
+          # fails the build-and-test job with a compile error that does not
+          # mention Bazel, so name the cause and the fix on the files here.
+          gazelle_diff="$RUNNER_TEMP/gazelle.diff"
+          gazelle_rc=0
+          bazel run --config=ci //bazel/gazelle:gazelle -- -mode=diff >"$gazelle_diff" || gazelle_rc=$?
+          cat "$gazelle_diff"
+          if (( gazelle_rc != 0 )); then
+            stale_build_files="$(awk -F'\t' '/^\+\+\+ /{print substr($1, 5)}' "$gazelle_diff" | sort -u)"
+            if [[ -n "$stale_build_files" ]]; then
+              while IFS= read -r build_file; do
+                echo "::error file=${build_file},title=BUILD file is out of date::Run 'bazel run //bazel/gazelle:gazelle' and commit the result. A source file that is missing from its BUILD file also fails the Bazel build, for example with 'file not found for module'."
+              done <<<"$stale_build_files"
+              {
+                echo "### BUILD files are out of date"
+                echo
+                echo "Run \`bazel run //bazel/gazelle:gazelle\` and commit the result. Gazelle would change:"
+                echo
+                echo '```diff'
+                head -c 60000 "$gazelle_diff"
+                echo '```'
+              } >>"$GITHUB_STEP_SUMMARY"
+            fi
+            exit "$gazelle_rc"
+          fi
           bazel build --config=ci --remote_download_outputs=toplevel \
             @buildifier_prebuilt//:buildifier \
             //bazel:lefthook_bin \
@@ -170,46 +198,30 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
+          per_commit=false
           case "${EVENT_NAME}" in
-            pull_request)
-              migration_base="$(bash ci/scripts/resolve-migration-base.sh "${PR_BASE_SHA}" "${PR_HEAD_SHA}")"
-              per_commit=false
-              ;;
-            merge_group)
-              migration_base="$(bash ci/scripts/resolve-migration-base.sh "${MERGE_GROUP_BASE_SHA}" "")"
-              per_commit=false
-              ;;
-            push)
-              migration_base="$(bash ci/scripts/resolve-migration-base.sh "${PUSH_BEFORE_SHA}" "")"
-              per_commit=true
-              ;;
-            *)
-              echo "::error::unexpected event for migration guards: ${EVENT_NAME}"
-              exit 1
-              ;;
+            pull_request) candidate="${PR_HEAD_SHA}" ;;
+            merge_group) candidate="${MERGE_GROUP_BASE_SHA}" ;;
+            push) candidate="${PUSH_BEFORE_SHA}"; per_commit=true ;;
+            *) exit 1 ;;
           esac
-          BUILDKITE_BUILD_ID=github-actions \
-            SPACE_MIGRATION_GUARD_BASE="${migration_base}" \
+          SPACE_MIGRATION_EVENT="${EVENT_NAME}" SPACE_MIGRATION_GUARD_BASE="${candidate}" \
             SPACE_PER_COMMIT_MIGRATION_ISOLATION="${per_commit}" \
             "$LEFTHOOK_BIN" run pre-push --no-auto-install --no-tty --all-files --command migration-guards
 
   windows-guest:
-    name: Bazel shadow Windows guest tests
+    name: Bazel Windows guest tests
     needs: bazel
     # Runs whenever the binaries were uploaded, including when a later step of
     # the build and test job failed.
     if: ${{ !cancelled() && needs.bazel.outputs.windows_guest_tests_uploaded == 'true' }}
     runs-on: windows-2025
     timeout-minutes: 15
-    # Not a required check during the Bazel shadow CI rollout while verifying
-    # Windows guest parity; make it required once Bazel replaces the legacy CI
-    # job.
     steps:
       - name: Download cross-compiled Windows guest test binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0

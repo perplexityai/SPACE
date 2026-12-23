@@ -127,6 +127,7 @@ async fn wait_for_suspend(
             {
                 let fresh = fetch_scoped_sandbox(state, scope, &sandbox.id.to_string()).await?;
                 if fresh.active_node_id != current.active_node_id
+                    || (current.lifecycle == "started" && fresh.lifecycle != "started")
                     || fresh.active_execution_generation != current.active_execution_generation
                     || fresh.active_pod_uid != current.active_pod_uid
                     || fresh.active_activation_attempt_id != current.active_activation_attempt_id

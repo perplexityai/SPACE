@@ -1324,20 +1324,29 @@ bootstrap_kind_stack__pull_mirrored_chart_images() {
     rm -rf "$dir"
 }
 
+# Kind applies node labels at kubelet registration, which may lag cluster
+# creation. The installer still validates that exactly one infra node exists.
+kind_stack_wait_for_infra_nodes() {
+    local attempt nodes deadline=$((SECONDS + 60))
+    for ((attempt = 1; attempt <= 30 && SECONDS < deadline; attempt++)); do
+        if nodes="$(kubectl --context "kind-$KIND_CLUSTER" get nodes -l space.pplx.net/node-pool=infra \
+            --request-timeout=2s -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)" && [[ -n "$nodes" ]]; then
+            echo "$nodes"
+            return 0
+        fi
+        sleep 2
+    done
+    echo "Timed out waiting for an infra node in kind-$KIND_CLUSTER" >&2
+    return 1
+}
+
 bootstrap_kind_stack__load_mirrored_chart_images() {
     [[ -n "${SPACE_CI_IMAGE_MIRROR:-}" ]] || return 0
-    local image present=() nodes="" attempt
+    local image present=() nodes
     while IFS= read -r image; do
         docker image inspect "$image" >/dev/null 2>&1 && present+=("$image")
     done < <(bootstrap_kind_stack__chart_images)
-    # kind labels each node as its kubelet registers.
-    for ((attempt = 1; attempt <= 30 && ${#present[@]} > 0; attempt++)); do
-        nodes="$(kubectl --context "kind-$KIND_CLUSTER" get nodes -l space.pplx.net/node-pool=infra \
-            -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)"
-        [[ -z "$nodes" ]] || break
-        sleep 2
-    done
-    if [[ ${#present[@]} -eq 0 || -z "$nodes" ]]; then
+    if [[ ${#present[@]} -eq 0 ]] || ! nodes="$(kind_stack_wait_for_infra_nodes)"; then
         echo "::warning::Not loading the charts' images into kind; the kubelets pull them"
         return 0
     fi
@@ -1364,7 +1373,7 @@ kind_stack_finish_chart_images() {
 
 # Prepare the same cluster as the full bootstrap, without starting Tilt or
 # requiring Rust artifacts. CI can do this while its producer compiles.
-kind_stack_prepare_cluster() { # [--defer-chart-images]
+kind_stack_prepare_cluster() { # [--defer-chart-images] [cluster-template]
     # As the Tiltfile refuses it, before a cluster is created for it.
     kind_stack_assert_substrate_request
     kind_stack_assert_smoke_prereqs
@@ -1408,7 +1417,7 @@ bootstrap_kind_stack__raise_host_limits() {
     done
 }
 
-bootstrap_kind_stack__prepare_cluster() { # [--defer-chart-images]
+bootstrap_kind_stack__prepare_cluster() { # [--defer-chart-images] [cluster-template]
     # `kind create` reads static YAML, so the host paths it bind-mounts are
     # resolved and stamped in here — including staging the vendor tree, because
     # `kind_prepare_host_mounts` refuses a missing one and this bring-up is
@@ -1434,10 +1443,9 @@ bootstrap_kind_stack__prepare_cluster() { # [--defer-chart-images]
     # where it cannot be mistaken for the published config and gets reaped
     # with the rest of the directory. `kind_stack_assert_cluster_mounts` above
     # has the same shape for the same reason.
-    local kind_stack_config
+    local kind_stack_config template="${2:-$REPO_ROOT/infra/space/kind/kind-cluster.yaml.tmpl}"
     kind_stack_config="$(mktemp "${TMPDIR:-/tmp}/kind-cluster-bringup.XXXXXX")"
-    kind_render_cluster_config \
-        "$REPO_ROOT/infra/space/kind/kind-cluster.yaml.tmpl" "$kind_stack_config"
+    kind_render_cluster_config "$template" "$kind_stack_config"
     kind_stack_stage_vendor
 
     if ! kind get clusters 2>/dev/null | grep -qx "$KIND_CLUSTER"; then
@@ -1450,12 +1458,23 @@ bootstrap_kind_stack__prepare_cluster() { # [--defer-chart-images]
         # to read, or it verifies one config and builds another.
         kind_prepare_host_mounts "$kind_stack_config"
         bootstrap_kind_stack__raise_host_limits
-        # The SPACE Kind node image the config names for sandbox workers and
-        # builders: local, else GHCR, else a local build. Tested like the
-        # create below, so the rendered config never leaks.
-        if ! bash "$REPO_ROOT/infra/space/kind/scripts/kind-node-image.sh" ensure >/dev/null; then
+        local images node_ref node_id="" base_ref base_id
+        # Bazel loads both node images into Docker. Never substitute a pull
+        # or a local rebuild when the declared images are missing.
+        if [[ "${SPACE_KIND_PREBUILT_NODES:-}" == 1 ]]; then
+            if ! docker image inspect "${SPACE_KIND_NODE_IMAGE:?}" "${SPACE_KIND_BASE_NODE_IMAGE:?}" >/dev/null; then
+                rm -f "$kind_stack_config"
+                return 1
+            fi
+        elif ! images="$(bash "$REPO_ROOT/infra/space/kind/scripts/kind-node-image.sh" ensure --bootstrap)"; then
             rm -f "$kind_stack_config"
             return 1
+        elif [[ "$images" == "bazel "* ]]; then
+            # A publication miss can replace both image references. Keep the
+            # same process-private file and the already checked mount paths.
+            read -r _ node_ref node_id base_ref base_id <<<"$images"
+            SPACE_KIND_NODE_IMAGE="$node_ref" SPACE_KIND_BASE_NODE_IMAGE="${base_ref:?}" \
+                kind_render_cluster_config "$template" "$kind_stack_config"
         fi
         # The charts' images, pulled while the nodes are seeded and created.
         local kind_stack_pulls="" kind_stack_pull_pid=""
@@ -1481,6 +1500,11 @@ bootstrap_kind_stack__prepare_cluster() { # [--defer-chart-images]
             rm -f "$kind_stack_pulls"
         fi
         (( kind_stack_create_rc == 0 )) || return "$kind_stack_create_rc"
+        if [[ -n "${node_id:-}" ]]; then
+            SPACE_KIND_PREBUILT_NODES=1 SPACE_KIND_NODE_IMAGE_ID="$node_id" \
+                SPACE_KIND_BASE_NODE_IMAGE_ID="${base_id:?}" \
+                bash "$REPO_ROOT/infra/space/kind/scripts/check-kind-node-image.sh" "$KIND_CLUSTER" --fresh || return 1
+        fi
         if [[ "${1:-}" == --defer-chart-images ]]; then
             KIND_STACK_CHART_IMAGES_LOG="$(mktemp "${TMPDIR:-/tmp}/kind-chart-loads.XXXXXX")"
             bootstrap_kind_stack__load_mirrored_chart_images >"$KIND_STACK_CHART_IMAGES_LOG" 2>&1 &

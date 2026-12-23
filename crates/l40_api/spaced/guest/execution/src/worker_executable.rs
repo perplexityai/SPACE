@@ -81,5 +81,21 @@ impl WorkerExecutable {
     }
 }
 
+impl WorkerExecutable {
+    /// The path a child executes to run this artifact.
+    pub(crate) fn launch_path(&self) -> Result<std::path::PathBuf, tonic::Status> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(self.path())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(tonic::Status::failed_precondition(
+                "worker executables require Linux",
+            ))
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests;

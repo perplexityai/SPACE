@@ -1164,6 +1164,11 @@ fn cleanup_runtime_artifacts(sandbox_id: &str) -> Result<Vec<String>, JailCleanu
     if remove_dir_all_if_exists(&alternate).map_err(JailCleanupError::Remove)? {
         actions.push(format!("Removed {alternate}"));
     }
+    // Before the control directory, whose presence makes a failed cleanup retry.
+    let ssh_relay = paths::ssh_relay_run_dir(sandbox_id);
+    if remove_dir_all_if_exists(&ssh_relay).map_err(JailCleanupError::Remove)? {
+        actions.push(format!("Removed {ssh_relay}"));
+    }
     actions.extend(cleanup_runtime_artifacts_at(
         &paths::isolated_net_gateway_run_dir(sandbox_id),
         &format!("{RUN_DIR}/{sandbox_id}"),

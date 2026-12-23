@@ -457,32 +457,42 @@ check "general_node_groups_on_latest_launch_template" {
 
 # Removing a general MNG deletes it together with any node it still runs, so
 # the general_serving_node_group output refuses the plan until the group is
-# parked: its ASG wants no instances and none are left. A group is being
-# removed when EKS still reports it and this configuration no longer declares
-# it: general once general_node_group_retired, general-2 once
-# general_blue_green_node_group is dropped, and general-<zone> once its zone
-# leaves general_per_az_node_groups. The lookups run only while general is
-# retired or the per-AZ groups are declared. Running them everywhere would add
-# AWS reads to every cluster's plan, and fail it under a module-level
-# depends_on. So, unless general is retired, two removals aren't checked and
-# need parking by hand first: dropping general-2 from a cluster with no per-AZ
-# groups, and setting general_per_az_node_groups back to null. Each lookup below runs
-# only if the one before it found its target, and lists rather than reads, so
-# none fails on a missing cluster or node group. Once the removal has landed,
-# the group isn't among the cluster's node groups and the check passes. The
-# cluster name is read from local.name rather than module.eks so that the
-# lookups run at plan time even when the cluster itself has pending changes.
+# parked (EKS/ASG desired 0, no non-terminated instances, no live discovery
+# tag). A group is being removed when EKS still reports it and this
+# configuration no longer declares it: general once general_node_group_retired,
+# general-2 once general_blue_green_node_group is dropped, and general-<zone>
+# once its zone leaves general_per_az_node_groups (including dropping it to
+# null). Listing runs on every plan so dropping general-2 or per-AZ groups
+# while general serves is checked too; default single-pool plans (no retiring
+# groups, no declared per-AZ groups, and no existing staged group) run only
+# eks:ListClusters (to stay safe on fresh bootstrap) and cluster-scoped
+# eks:ListNodegroups, with zero DescribeNodegroup, DescribeAutoScalingGroups,
+# or DescribeInstances calls. Existing declared per-AZ groups read
+# eks:DescribeNodegroup to detect force-new changes, and steady-state plans
+# with an existing staged group read that target group's EKS/ASG/EC2 state.
 #
-# Retiring general also needs a cluster that exists. A new cluster comes up
-# with general: its deployment-backed addons wait only on node groups inside
-# module.eks, while general-2 and the per-AZ groups wait only on the pre-node
-# addons (vpc-cni, kube-proxy), so a cluster created retired would install its
-# other addons with no node group they wait for.
+# Plan IAM permissions: every plan needs eks:ListClusters and
+# eks:ListNodegroups on local.name; removals, per-AZ replacements, and staging
+# an existing group additionally need eks:DescribeNodegroup,
+# autoscaling:DescribeAutoScalingGroups, and ec2:DescribeInstances on the
+# target groups/ASGs (staging also needs ssm:GetParameter on the public EKS AMI
+# release parameter). Because cluster and node-group listing now runs on every
+# plan, do not attach a module-level depends_on to this module when upstream
+# resources have pending changes (pass dependencies through module inputs
+# instead), and do not configure provider ignore_tags to hide the
+# space.pplx.net/cluster-autoscaler/ discovery tag key. Existing clusters with
+# a live, undeclared module-managed general group must release autoscaler
+# discovery and drain/scale it to zero before planning its removal. The cluster
+# name comes from local.name so lookups run at plan time even when the cluster
+# itself has pending changes.
+#
+# Retiring general also needs a cluster that exists: a new cluster's
+# deployment-backed addons wait only on node groups inside module.eks.
 locals {
-  retiring_general_checked = var.general_node_group_retired || var.general_per_az_node_groups != null
-  # Matched against what EKS reports rather than built from the zones still
-  # configured, so a zone dropped from availability_zones in the same apply is
-  # still checked.
+  # Reserved namespace for module-managed general pools (`general`, `general-2`,
+  # and `general-<zone>`), so independently managed pools outside this module
+  # (for example `general-3`) are never treated as retiring, while dropped
+  # zones are still caught.
   general_node_group_name_pattern = "^general(-2|-[a-z]{2}(-[a-z]+)+-[0-9]+([a-z]|-[a-z]+-[0-9]+[a-z]))?$"
   declared_general_node_group_names = concat(
     var.general_node_group_retired ? [] : ["general"],
@@ -492,34 +502,56 @@ locals {
 }
 
 data "aws_eks_clusters" "retiring_general" {
-  count = local.retiring_general_checked ? 1 : 0
+  lifecycle {
+    postcondition {
+      condition     = self.names != null && alltrue([for n in coalesce(try(tolist(self.names), null), []) : try(trimspace(n) != "", false)])
+      error_message = "Unable to list EKS clusters to verify general node group lifecycle state."
+    }
+  }
 }
 
 data "aws_eks_node_groups" "retiring_general" {
-  count = length([for clusters in data.aws_eks_clusters.retiring_general : true if contains(clusters.names, local.name)])
+  count = try(contains(data.aws_eks_clusters.retiring_general.names, local.name), false) ? 1 : 0
 
   cluster_name = local.name
+
+  lifecycle {
+    postcondition {
+      condition     = self.names != null && alltrue([for n in coalesce(try(tolist(self.names), null), []) : try(trimspace(n) != "", false)])
+      error_message = "Unable to list EKS node groups for cluster ${local.name} to verify general node group lifecycle state."
+    }
+  }
+}
+
+locals {
+  general_live_node_group_names = toset(flatten([
+    for groups in data.aws_eks_node_groups.retiring_general : coalesce(try(tolist(groups.names), null), [])
+  ]))
+  retiring_general_names = toset([
+    for name in local.general_live_node_group_names : name
+    if can(regex(local.general_node_group_name_pattern, name)) && !contains(local.declared_general_node_group_names, name)
+  ])
 }
 
 data "aws_eks_node_group" "retiring_general" {
-  for_each = toset(flatten([
-    for groups in data.aws_eks_node_groups.retiring_general :
-    [
-      for name in groups.names : name
-      if can(regex(local.general_node_group_name_pattern, name)) && !contains(local.declared_general_node_group_names, name)
-    ]
-  ]))
+  for_each = local.retiring_general_names
 
   cluster_name    = local.name
   node_group_name = each.value
 }
 
 locals {
-  retiring_general_asg_names = toset(flatten([
-    for group in values(data.aws_eks_node_group.retiring_general) : [
-      for r in group.resources : [for asg in r.autoscaling_groups : asg.name]
-    ]
-  ]))
+  retiring_general_asg_names_by_group = {
+    for name, group in data.aws_eks_node_group.retiring_general : name => flatten([
+      for r in coalesce(try(group.resources, null), []) : [
+        for asg in coalesce(try(r.autoscaling_groups, null), []) : asg.name
+      ]
+    ])
+  }
+  retiring_general_asg_names = toset([
+    for asg_name in flatten(values(local.retiring_general_asg_names_by_group)) : asg_name
+    if try(trimspace(asg_name) != "", false)
+  ])
 }
 
 data "aws_autoscaling_group" "retiring_general" {
@@ -540,6 +572,55 @@ data "aws_instances" "retiring_general" {
   instance_state_names = ["pending", "running", "shutting-down", "stopping", "stopped"]
 }
 
+locals {
+  # Fail closed when a retiring group lacks complete EKS, ASG, tag, or EC2 evidence.
+  retiring_general_incomplete_evidence = [
+    for name, group in data.aws_eks_node_group.retiring_general : name
+    if(
+      try(group.scaling_config[0].desired_size, null) == null ||
+      try(group.resources, null) == null ||
+      length(coalesce(try(group.resources, null), [])) == 0 ||
+      !alltrue([
+        for r in coalesce(try(group.resources, null), []) :
+        try(r.autoscaling_groups, null) != null && length(coalesce(try(r.autoscaling_groups, null), [])) > 0
+      ]) ||
+      length(local.retiring_general_asg_names_by_group[name]) == 0 ||
+      !alltrue([
+        for asg_name in local.retiring_general_asg_names_by_group[name] : (
+          try(trimspace(asg_name) != "", false) &&
+          try(data.aws_autoscaling_group.retiring_general[asg_name].desired_capacity, null) != null &&
+          try(data.aws_autoscaling_group.retiring_general[asg_name].tag, null) != null &&
+          alltrue([for tag in coalesce(try(data.aws_autoscaling_group.retiring_general[asg_name].tag, null), []) : try(tag.key, null) != null]) &&
+          try(data.aws_instances.retiring_general[asg_name].ids, null) != null
+        )
+      ])
+    )
+  ]
+
+  retiring_general_occupied = [
+    for name, group in data.aws_eks_node_group.retiring_general : name
+    if !contains(local.retiring_general_incomplete_evidence, name) && (
+      try(group.scaling_config[0].desired_size, 0) != 0 ||
+      anytrue([
+        for asg_name in local.retiring_general_asg_names_by_group[name] : (
+          try(data.aws_autoscaling_group.retiring_general[asg_name].desired_capacity, 0) != 0 ||
+          length(coalesce(try(data.aws_instances.retiring_general[asg_name].ids, null), [])) > 0
+        )
+      ])
+    )
+  ]
+
+  retiring_general_discovered = [
+    for name, asg_names in local.retiring_general_asg_names_by_group : name
+    if !contains(local.retiring_general_incomplete_evidence, name) && anytrue([
+      for asg_name in asg_names : anytrue([
+        for tag in coalesce(try(data.aws_autoscaling_group.retiring_general[asg_name].tag, null), []) :
+        try(tag.key, null) == module.controllers.cluster_autoscaler_discovery_tag_key
+      ])
+    ])
+  ]
+}
+
 # A per-AZ group's instance type, capacity type, AMI type and subnet force its
 # replacement (so does its node role, which isn't compared: it can be unknown
 # until apply, and the comparison has to be known at plan time), and
@@ -549,10 +630,10 @@ data "aws_instances" "retiring_general" {
 # wants or runs a node. Each declared group that EKS reports is read live; the
 # reads ride on the same cluster listing as the removal check.
 data "aws_eks_node_group" "general_per_az_live" {
-  for_each = toset(flatten([
-    for groups in data.aws_eks_node_groups.retiring_general :
-    [for name in keys(local.general_per_az_node_groups) : name if contains(groups.names, name)]
-  ]))
+  for_each = toset([
+    for name in keys(local.general_per_az_node_groups) : name
+    if contains(local.general_live_node_group_names, name)
+  ])
 
   cluster_name    = local.name
   node_group_name = each.value
@@ -568,11 +649,17 @@ locals {
       toset(group.subnet_ids) != toset([data.aws_subnet.private[local.general_per_az_node_groups[name].zone].id])
     )
   }
-  general_per_az_replacing_asg_names = toset(flatten([
-    for group in values(local.general_per_az_replacing) : [
-      for r in group.resources : [for asg in r.autoscaling_groups : asg.name]
-    ]
-  ]))
+  general_per_az_replacing_asg_names_by_group = {
+    for name, group in local.general_per_az_replacing : name => flatten([
+      for r in coalesce(try(group.resources, null), []) : [
+        for asg in coalesce(try(r.autoscaling_groups, null), []) : asg.name
+      ]
+    ])
+  }
+  general_per_az_replacing_asg_names = toset([
+    for asg_name in flatten(values(local.general_per_az_replacing_asg_names_by_group)) : asg_name
+    if try(trimspace(asg_name) != "", false)
+  ])
 }
 
 # cluster-autoscaler can scale a replacing group up again until its discovery
@@ -590,6 +677,35 @@ data "aws_instances" "general_per_az_replacing" {
     "aws:autoscaling:groupName" = each.value
   }
   instance_state_names = ["pending", "running", "shutting-down", "stopping", "stopped"]
+}
+
+locals {
+  general_per_az_replacing_safe = alltrue([
+    for name, group in local.general_per_az_replacing : (
+      try(group.scaling_config[0].desired_size, null) == 0 &&
+      try(group.resources, null) != null &&
+      length(coalesce(try(group.resources, null), [])) > 0 &&
+      alltrue([
+        for r in coalesce(try(group.resources, null), []) :
+        try(r.autoscaling_groups, null) != null && length(coalesce(try(r.autoscaling_groups, null), [])) > 0
+      ]) &&
+      length(local.general_per_az_replacing_asg_names_by_group[name]) > 0 &&
+      alltrue([
+        for asg_name in local.general_per_az_replacing_asg_names_by_group[name] : (
+          try(trimspace(asg_name) != "", false) &&
+          try(data.aws_autoscaling_group.general_per_az_replacing[asg_name].desired_capacity, null) == 0 &&
+          try(data.aws_autoscaling_group.general_per_az_replacing[asg_name].tag, null) != null &&
+          alltrue([for tag in coalesce(try(data.aws_autoscaling_group.general_per_az_replacing[asg_name].tag, null), []) : try(tag.key, null) != null]) &&
+          !anytrue([
+            for tag in coalesce(try(data.aws_autoscaling_group.general_per_az_replacing[asg_name].tag, null), []) :
+            try(tag.key, null) == module.controllers.cluster_autoscaler_discovery_tag_key
+          ]) &&
+          try(data.aws_instances.general_per_az_replacing[asg_name].ids, null) != null &&
+          length(coalesce(try(data.aws_instances.general_per_az_replacing[asg_name].ids, null), [])) == 0
+        )
+      ])
+    )
+  ])
 }
 
 data "aws_iam_policy_document" "irsa_assume_role" {

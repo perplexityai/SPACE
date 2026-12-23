@@ -75,7 +75,7 @@ filegroup(
             "**/*.pyc",
         ],
     ),
-    visibility = ["//bazel:__pkg__"],
+    visibility = ["//bazel/gateway:__pkg__"],
 )
 
 space_rust_binary(

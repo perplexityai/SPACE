@@ -205,11 +205,49 @@ pub struct ActivationLeaseCompletion {
     pub attempt_id: SandboxActivationAttemptId,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AppliedSandboxResources {
+    pub vcpu: Option<u32>,
+    pub memory_mib: Option<u32>,
+}
+
+impl AppliedSandboxResources {
+    pub fn from_proto(
+        shape: Option<pplx_space_sbx_mgr_client::proto::SandboxEffectiveShape>,
+    ) -> Option<Self> {
+        let shape = shape?;
+        let vcpu = shape.applied_vcpu.filter(|v| *v > 0);
+        let memory_mib = shape.applied_memory_mib.filter(|v| *v > 0);
+        (vcpu.is_some() || memory_mib.is_some()).then_some(Self { vcpu, memory_mib })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreExecutionOutcome {
+    pub completion: ActivationCompletion,
+    pub effective_shape: Option<AppliedSandboxResources>,
+}
+
+impl RestoreExecutionOutcome {
+    pub const fn owned(effective_shape: Option<AppliedSandboxResources>) -> Self {
+        Self {
+            completion: ActivationCompletion::Owned,
+            effective_shape,
+        }
+    }
+
+    pub const JOINED: Self = Self {
+        completion: ActivationCompletion::Joined,
+        effective_shape: None,
+    };
+}
+
 #[derive(Debug, Clone)]
 pub struct ExecutionActivation {
     pub binding: ExecutionBinding,
     pub completion: ActivationCompletion,
     pub lease_completion: Option<ActivationLeaseCompletion>,
+    pub effective_shape: Option<AppliedSandboxResources>,
 }
 
 impl ExecutionActivation {
@@ -218,6 +256,7 @@ impl ExecutionActivation {
             binding,
             completion: ActivationCompletion::Owned,
             lease_completion: None,
+            effective_shape: None,
         }
     }
 
@@ -226,7 +265,16 @@ impl ExecutionActivation {
             binding,
             completion: ActivationCompletion::Joined,
             lease_completion: None,
+            effective_shape: None,
         }
+    }
+
+    pub fn with_effective_shape(
+        mut self,
+        effective_shape: Option<AppliedSandboxResources>,
+    ) -> Self {
+        self.effective_shape = effective_shape;
+        self
     }
 }
 
@@ -419,12 +467,45 @@ pub struct SnapshotRef<'a> {
     pub source_sandbox_id: SandboxId,
 }
 
+/// Runtime-agnostic GPU execution request carried from sandbox creation to a
+/// substrate capable of scheduling GPU pods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuExecutionSpec {
+    /// Number of GPUs requested (`0` means no GPU).
+    pub gpu_count: u32,
+    /// Optional Kueue LocalQueue name override (falls back to cluster config).
+    pub queue_name: Option<String>,
+    /// Optional Kueue workload priority class override (falls back to cluster config).
+    pub priority_class_name: Option<String>,
+    /// Optional pod `activeDeadlineSeconds` override (falls back to cluster config).
+    pub active_deadline_seconds: Option<i64>,
+}
+
+impl GpuExecutionSpec {
+    pub fn new(gpu_count: u32) -> Self {
+        Self {
+            gpu_count,
+            queue_name: None,
+            priority_class_name: None,
+            active_deadline_seconds: None,
+        }
+    }
+
+    pub const fn is_enabled(&self) -> bool {
+        self.gpu_count > 0
+    }
+}
+
 pub struct CreateExecutionRequest<'a> {
     pub metric_identity: SandboxApiMetricIdentity,
     pub sandbox_id: SandboxId,
     pub actor: &'a ActorRef,
     pub template_ref: &'a TemplateRef<'a>,
     pub resources: &'a SandboxResources,
+    /// `resources.memory_mib` is the caller's own request rather than a
+    /// template, pool or default shape, so a node may refuse it instead of
+    /// clamping it.
+    pub memory_declared: bool,
     pub disk_io_limits: pplx_space_execution_spec::DiskIoLimits,
     pub env: &'a BTreeMap<String, String>,
     pub auto_lifecycle: &'a AutoLifecyclePolicy,
@@ -453,6 +534,10 @@ pub struct CreateExecutionRequest<'a> {
     /// pod is labeled with it as `space.pplx.net/client-id`; `None` creates
     /// it unlabeled.
     pub client_id: Option<&'a pplx_space_accounts::ClientId>,
+    /// Optional GPU execution request (`gpu_count > 0`). Independent of runtime
+    /// selection (`template_ref.runtime`); substrates without GPU scheduling
+    /// reject enabled GPU requests.
+    pub gpu: Option<&'a GpuExecutionSpec>,
 }
 
 pub struct CreateExecutionOutcome {
@@ -464,6 +549,8 @@ pub struct CreateExecutionOutcome {
     pub initial_lifecycle: &'static str,
     pub initial_placement: &'static str,
     pub active_node_id: Option<NodeId>,
+    /// Effective runtime shape reported by the node when known at create time.
+    pub effective_shape: Option<AppliedSandboxResources>,
     /// Whether the runtime reached command-readiness before create returned.
     /// `false` on the slow-tail path where the readiness wait exhausted its
     /// ALB-aware budget: the pod is left running and the sandbox is reported
@@ -830,6 +917,9 @@ pub fn restore_claim_error(
                 message: error.to_string(),
             }
         }
+        RestoreClaimError::ImplicitWakePolicyDenied { .. } => SubstrateError::FailedPrecondition {
+            message: "automatic wake is disabled for the suspended sandbox".to_owned(),
+        },
         RestoreClaimError::Database(error) => substrate_db_error(what, &error),
     }
 }
@@ -1245,6 +1335,11 @@ pub struct SubstrateCapabilities {
     /// create without a preference resolves, the legacy partition's (a gap
     /// row in `direct.rs`).
     pub boots_required_environment: bool,
+    /// The substrate can recover a `started` sandbox that has no active node
+    /// through its wake path (Kubernetes recreates a pod via its started
+    /// recovery claim; Direct's wake requires an assigned worker for a
+    /// `started` row and returns `Unavailable` without one).
+    pub recovers_unplaced_started_execution: bool,
 }
 
 impl SubstrateCapabilities {
@@ -1258,6 +1353,7 @@ impl SubstrateCapabilities {
         uses_kubernetes_api: false,
         suspend_commits_lifecycle: false,
         boots_required_environment: false,
+        recovers_unplaced_started_execution: false,
     };
 
     pub const KUBERNETES: Self = Self {
@@ -1270,6 +1366,7 @@ impl SubstrateCapabilities {
         uses_kubernetes_api: true,
         suspend_commits_lifecycle: true,
         boots_required_environment: true,
+        recovers_unplaced_started_execution: true,
     };
 }
 
@@ -1484,7 +1581,7 @@ pub trait SubstrateAdapter: Send + Sync {
         sandbox_id: SandboxId,
         options: ActivationOptions,
         charge: RecoveryCharge,
-    ) -> Result<ActivationCompletion, SubstrateError>;
+    ) -> Result<RestoreExecutionOutcome, SubstrateError>;
 
     /// Verify, and repair where the substrate can, that a `restoring`
     /// sandbox's active execution is routable before a caller converges the
@@ -1739,7 +1836,7 @@ pub trait SubstrateAdapter: Send + Sync {
         policy: &AutoLifecyclePolicy,
         wait_until_ready: bool,
         timeout: Duration,
-    ) -> Result<(), ControllerError>;
+    ) -> Result<Option<AppliedSandboxResources>, ControllerError>;
 
     async fn list_pool_configs(&self) -> Result<Vec<ClusterPoolConfigResponse>, ControllerError> {
         Err(SubstrateError::Unsupported {

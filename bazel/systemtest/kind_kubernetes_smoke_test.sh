@@ -13,16 +13,18 @@ source "${RUNFILES_DIR:-/dev/null}/$f" 2>/dev/null || \
   { echo>&2 "ERROR: cannot find $f"; exit 1; }; f=; set -e
 # --- end runfiles.bash initialization v3 ---
 
-: "${IMAGES_MANIFEST_RLOCATION:=@@IMAGES_MANIFEST_RLOCATION@@}"
-: "${SPACE_SMOKE_BIN_RLOCATION:=@@SPACE_SMOKE_BIN_RLOCATION@@}"
+# Substituted by expand_template; the systemtest launcher does not apply the
+# inner sh_binary's env, so the rlocations are baked into the script.
+IMAGES_MANIFEST_RLOCATION="@@IMAGES_MANIFEST_RLOCATION@@"
+SPACE_SMOKE_BIN_RLOCATION="@@SPACE_SMOKE_BIN_RLOCATION@@"
 
-manifest_path="$(rlocation "${IMAGES_MANIFEST_RLOCATION:?IMAGES_MANIFEST_RLOCATION must be set}")"
+manifest_path="$(rlocation "${IMAGES_MANIFEST_RLOCATION}")"
 if [[ ! -f "${manifest_path}" ]]; then
   echo "ERROR: Kind service image manifest not found at ${manifest_path}" >&2
   exit 1
 fi
 
-smoke_bin="$(rlocation "${SPACE_SMOKE_BIN_RLOCATION:?SPACE_SMOKE_BIN_RLOCATION must be set}")"
+smoke_bin="$(rlocation "${SPACE_SMOKE_BIN_RLOCATION}")"
 if [[ ! -x "${smoke_bin}" ]]; then
   echo "ERROR: space_smoke binary not found or not executable at ${smoke_bin}" >&2
   exit 1
@@ -61,13 +63,16 @@ if [[ "${SPACE_SYSTEMTEST_DRY_RUN:-0}" == "1" ]]; then
   exit 0
 fi
 
-repo_root="${SPACE_REPO_ROOT:-${BUILD_WORKSPACE_DIRECTORY:-}}"
-if [[ -z "${repo_root}" || ! -f "${repo_root}/scripts/tests/lib/kind-typed-shard.sh" ]]; then
-  echo "ERROR: set SPACE_REPO_ROOT to the SPACE repository checkout" >&2
-  exit 1
+cd "${RUNFILES_DIR:?}/_main"
+for tool in kind kubectl grpcurl kind_helm jq python3; do
+  bin="$PWD/bazel/system_tools/$tool/bin"
+  [[ -x "$bin/${tool#kind_}" ]] || { echo "missing pinned tool: $tool" >&2; exit 1; }
+  export PATH="$bin:$PATH"
+done
+export SPACE_TILT_STATE_DIR="${KUBECONFIG%/*}"
+if [[ -f "$SPACE_TILT_STATE_DIR/observability.status" ]]; then
+  export SPACE_KIND_BACKENDS_STATUS="$SPACE_TILT_STATE_DIR/observability.status"
 fi
-
-cd "${repo_root}"
 
 export SPACE_API_URL
 export SPACE_DATA_PLANE_URL
@@ -88,7 +93,7 @@ collect_failure_telemetry() {
 
 # 1. Run the baseline Kind E2E smoke once per matrix (shard 1/N) against the
 # already-bootstrapped cluster. Shards 2..N and single-scenario runs skip it
-# because the rules_systemtest Kind fixture already ran up.sh + full 68-container
+# because the rules_systemtest Kind fixture already ran full
 # image provenance verification on this fresh cluster.
 if [[ "${SMOKE_SHARD:-}" == 1/* ]]; then
   baseline_log="${log_dir}/smoke-kind-e2e.log"
@@ -111,10 +116,15 @@ smoke_tmp="$(mktemp -d "${TEST_TMPDIR:-/tmp}/space-smoke-XXXXXX")"
 trap 'rm -rf "${smoke_tmp}"' EXIT
 export SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE="${smoke_tmp}/space-smoke-admin-token"
 export SPACE_SMOKE_KIND_COLD_RECEIPTS="${smoke_tmp}/space-smoke-cold-receipts"
-# The rules_systemtest Kind fixture just ran up.sh (including full mode and
-# 68-container image-provenance verification) on this fresh cluster; skip
-# repeating bootstrap_kind_stack inside space_smoke's suite startup.
+# The fresh fixture already checked live image provenance and deployment modes.
 export SPACE_SMOKE_FIXTURE_VERIFIED=1
+
+# Only the Bazel baseline selects this manual-tier scenario. It uses the
+# injected smoke binary and the same live cluster as the rest of the suite.
+if [[ -n "${baseline_log:-}" ]]; then
+  SMOKE_SHARD="" SMOKE_SCENARIO=local.ui_service_serves_console \
+    bash scripts/tests/lib/kind-typed-shard.sh "${log_dir}/smoke-kind-ui.log"
+fi
 
 smoke_log="${log_dir}/smoke-kind.log"
 set +e

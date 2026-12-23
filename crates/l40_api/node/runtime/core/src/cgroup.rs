@@ -5,6 +5,7 @@
 /// The parent `/sys/fs/cgroup/space/` is created at provisioning time
 /// (06-sysctl.sh) with controllers already enabled.
 use std::fs;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use pplx_space_cgroup_v2::cpuset::read_cpu_list_count;
@@ -19,7 +20,9 @@ use pplx_space_sandbox_model::SandboxId;
 use crate::cgroup_paths::{CGROUP_BASE, jailer_cgroup_path};
 pub const DEFAULT_VCPU_COUNT: u32 = 2;
 pub const DEFAULT_SANDBOX_GUEST_MEMORY_MAX_MIB: u64 = 8192;
-pub const DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB: u64 = 128;
+pub use pplx_space_sandbox_model::{
+    DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB, sandbox_memory_headroom_for_guest_mib,
+};
 pub const DEFAULT_MEMORY_MAX_MIB: u64 =
     DEFAULT_SANDBOX_GUEST_MEMORY_MAX_MIB + DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB;
 pub const MIN_PARENT_MEMORY_RESERVE_MIB: u64 = 1024;
@@ -251,6 +254,8 @@ pub struct CgroupLimits {
     pub memory_max: u64,
     /// pids.max
     pub pids_max: u32,
+    /// cpu.weight, when set; unset keeps the kernel default (100).
+    pub cpu_weight: Option<u32>,
 }
 
 impl Default for CgroupLimits {
@@ -259,6 +264,7 @@ impl Default for CgroupLimits {
             cpu_max: format!("{} 100000", u64::from(DEFAULT_VCPU_COUNT) * 100_000),
             memory_max: DEFAULT_MEMORY_MAX_MIB * MIB_BYTES,
             pids_max: 256,
+            cpu_weight: None,
         }
     }
 }
@@ -267,17 +273,23 @@ impl CgroupLimits {
     /// Recover the integer CPU budget from the exact limits passed to jailer.
     /// This is a scheduling ceiling, not a statement about guest topology.
     pub fn cpu_budget(&self) -> Result<VcpuCount, CgroupUpdateError> {
-        let invalid = || CgroupUpdateError::Invalid("invalid resolved launch CPU budget".into());
-        let (quota, period) = self.cpu_max.split_once(' ').ok_or_else(invalid)?;
-        let quota: u64 = quota.parse().map_err(|_| invalid())?;
-        let period: u64 = period.parse().map_err(|_| invalid())?;
-        if period == 0 || !quota.is_multiple_of(period) {
-            return Err(invalid());
-        }
-        let count = u32::try_from(quota / period).map_err(|_| invalid())?;
-        VcpuCount::try_from_u32(count).map_err(|_| invalid())
+        parse_cpu_budget(&self.cpu_max)
     }
+}
 
+fn parse_cpu_budget(cpu_max: &str) -> Result<VcpuCount, CgroupUpdateError> {
+    let invalid = || CgroupUpdateError::Invalid("invalid resolved launch CPU budget".into());
+    let (quota, period) = cpu_max.split_once(' ').ok_or_else(invalid)?;
+    let quota: u64 = quota.parse().map_err(|_| invalid())?;
+    let period: u64 = period.parse().map_err(|_| invalid())?;
+    if period == 0 || !quota.is_multiple_of(period) {
+        return Err(invalid());
+    }
+    let count = u32::try_from(quota / period).map_err(|_| invalid())?;
+    VcpuCount::try_from_u32(count).map_err(|_| invalid())
+}
+
+impl CgroupLimits {
     /// Build limits from LaunchJailer request fields.
     pub fn from_request(
         vcpu_count: Option<u32>,
@@ -304,8 +316,28 @@ impl CgroupLimits {
             cpu_max,
             memory_max,
             pids_max,
+            cpu_weight: None,
         }
     }
+
+    /// Add a request's opt-in `cpu.weight`.
+    pub fn with_cpu_weight(mut self, cpu_weight: Option<u32>) -> Self {
+        self.cpu_weight = cpu_weight;
+        self
+    }
+}
+
+/// Inclusive range cgroup v2 accepts for `cpu.weight`.
+pub const CPU_WEIGHT_RANGE: std::ops::RangeInclusive<u32> = 1..=10_000;
+
+/// `cpu.weight` proportional to `vcpu_count`: `weight_per_vcpu` per vCPU,
+/// within [`CPU_WEIGHT_RANGE`]. With 100 per vCPU a 1-vCPU VM keeps the
+/// kernel default and an 8-vCPU VM gets 8x its share under contention; a
+/// VM's cpu.max still caps it either way.
+pub fn sandbox_cpu_weight(vcpu_count: u32, weight_per_vcpu: u32) -> u32 {
+    vcpu_count
+        .saturating_mul(weight_per_vcpu)
+        .clamp(*CPU_WEIGHT_RANGE.start(), *CPU_WEIGHT_RANGE.end())
 }
 
 pub fn default_parent_cpu_reserved_count() -> u32 {
@@ -329,7 +361,31 @@ pub fn apply_parent_cpu_reservation(reserved_count: u32) -> Result<ParentCpuLimi
 }
 
 pub fn sandbox_guest_memory_max_mib(sandbox_cgroup_memory_mib: u64) -> Option<u64> {
-    sandbox_cgroup_memory_mib.checked_sub(DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB)
+    sandbox_guest_memory_max_scaled_mib(
+        sandbox_cgroup_memory_mib,
+        DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB,
+        None,
+    )
+}
+
+/// Largest guest RAM whose headroom (see
+/// [`sandbox_memory_headroom_for_guest_mib`]) fits in
+/// `sandbox_cgroup_memory_mib`, or `None` when the cgroup cannot hold the
+/// fixed headroom.
+pub fn sandbox_guest_memory_max_scaled_mib(
+    sandbox_cgroup_memory_mib: u64,
+    fixed_headroom_mib: u64,
+    guest_mib_per_headroom_mib: Option<NonZeroU64>,
+) -> Option<u64> {
+    let available_mib = sandbox_cgroup_memory_mib.checked_sub(fixed_headroom_mib)?;
+    let Some(per_mib) = guest_mib_per_headroom_mib else {
+        return Some(available_mib);
+    };
+    // The largest `guest` with `guest + ceil(guest / k) <= available` is
+    // `floor(available * k / (k + 1))`.
+    let per_mib = u128::from(per_mib.get());
+    let guest_mib = u128::from(available_mib) * per_mib / (per_mib + 1);
+    Some(u64::try_from(guest_mib).unwrap_or(u64::MAX))
 }
 
 pub fn sandbox_cgroup_total_memory_mib(
@@ -470,14 +526,24 @@ pub fn create_vm_cgroup(
     if result.created {
         return Ok(result);
     }
-    // A prior interrupted preparation can leave an empty directory with only
-    // some limits applied. Reapply all limits before admitting a new process.
+    reapply_reused_vm_cgroup_limits_at(path, limits)?;
+    Ok(result)
+}
+
+/// A prior interrupted preparation can leave an empty directory with only
+/// some limits applied, including a previous VM's opt-in cpu.weight. Reapply
+/// every limit before admitting a new process; an unset weight restores the
+/// kernel default so a new VM never inherits the old one's share.
+fn reapply_reused_vm_cgroup_limits_at(path: &str, limits: &CgroupLimits) -> Result<(), String> {
     write_cgroup_file(path, "cpu.max", &limits.cpu_max)?;
     write_cgroup_file(path, "memory.max", &limits.memory_max.to_string())?;
     write_cgroup_file(path, "memory.swap.max", "0")?;
     write_cgroup_file(path, "pids.max", &limits.pids_max.to_string())?;
-    Ok(result)
+    let weight = limits.cpu_weight.unwrap_or(KERNEL_DEFAULT_CPU_WEIGHT);
+    write_cgroup_file(path, "cpu.weight", &weight.to_string())
 }
+
+const KERNEL_DEFAULT_CPU_WEIGHT: u32 = 100;
 
 fn create_cgroup_at(
     cgroup_path: &str,
@@ -508,6 +574,9 @@ fn create_cgroup_at(
     write_cgroup_file(cgroup_path, "memory.max", &limits.memory_max.to_string())?;
     write_cgroup_file(cgroup_path, "memory.swap.max", "0")?; // Prevent swap data remanence
     write_cgroup_file(cgroup_path, "pids.max", &limits.pids_max.to_string())?;
+    if let Some(weight) = limits.cpu_weight {
+        write_cgroup_file(cgroup_path, "cpu.weight", &weight.to_string())?;
+    }
 
     Ok(CgroupCreateResult { created })
 }
@@ -579,25 +648,121 @@ fn cpu_quota_is_nonincreasing_at(
     Ok(u128::from(vcpu_count) * u128::from(period) <= u128::from(quota))
 }
 
+/// Independent observations: an unreadable or unlimited controller tells us
+/// nothing about the other controller. Never fall back to the launch budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppliedResources {
+    pub vcpu: Option<u32>,
+    pub memory_mib: Option<u32>,
+}
+
+fn guest_mib(limit_mib: u64, scale: Option<u64>) -> Option<u32> {
+    u32::try_from(sandbox_guest_memory_max_scaled_mib(
+        limit_mib,
+        DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB,
+        NonZeroU64::new(scale?),
+    )?)
+    .ok()
+    .filter(|n| *n > 0)
+}
+
+/// The guest allocation and its corresponding host ceiling, including headroom.
+#[derive(Clone, Copy)]
+pub struct MemoryAllocation {
+    pub guest_mib: u32,
+    pub cgroup_mib: u64,
+}
+
+pub fn applied_resources(path: &Path, allocation: Option<MemoryAllocation>) -> AppliedResources {
+    let vcpu = fs::read_to_string(path.join("cpu.max"))
+        .ok()
+        .and_then(|v| parse_cpu_budget(v.trim()).ok())
+        .map(|n| n.get().get());
+    let memory_mib = fs::read_to_string(path.join("memory.max"))
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|bytes| bytes.is_multiple_of(MIB_BYTES))
+        .and_then(|bytes| allocation.filter(|a| a.cgroup_mib == bytes / MIB_BYTES))
+        .map(|a| a.guest_mib);
+    AppliedResources { vcpu, memory_mib }
+}
+
+/// Deltas, not replacements: a later write can fail even if this one landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppliedLimit {
+    Vcpu(u32),
+    GuestMemoryMib(Option<u32>),
+}
+
 pub fn update_firecracker_cgroup(
     sandbox_id: &str,
     vcpu_count: Option<u32>,
     memory_mib: Option<u64>,
     pids_max: Option<u32>,
+    headroom_scale: Option<u64>,
+    record: impl FnMut(std::time::Instant, AppliedLimit),
 ) -> Result<(), CgroupUpdateError> {
-    update_cgroup_at(
+    apply_limits(
         &jailer_cgroup_path(sandbox_id),
         vcpu_count,
         memory_mib,
         pids_max,
+        headroom_scale,
+        record,
     )
 }
 
+/// Write a live update's opt-in `cpu.weight` to a VM's cgroup. Called after
+/// [`update_firecracker_cgroup`] accepted the update's limits.
+pub fn update_firecracker_cgroup_cpu_weight(
+    sandbox_id: &str,
+    cpu_weight: Option<u32>,
+) -> Result<(), CgroupUpdateError> {
+    update_cgroup_cpu_weight_at(&jailer_cgroup_path(sandbox_id), cpu_weight)
+}
+
+fn update_cgroup_cpu_weight_at(
+    cgroup_path: &Path,
+    cpu_weight: Option<u32>,
+) -> Result<(), CgroupUpdateError> {
+    let Some(weight) = cpu_weight else {
+        return Ok(());
+    };
+    if !CPU_WEIGHT_RANGE.contains(&weight) {
+        return Err(CgroupUpdateError::Invalid(
+            "cpu_weight must be between 1 and 10000".into(),
+        ));
+    }
+    if !cgroup_path.exists() {
+        return Err(CgroupUpdateError::NotFound(cgroup_path.to_owned()));
+    }
+    write_cgroup_file_typed(cgroup_path, "cpu.weight", &weight.to_string())
+}
+
+#[cfg(test)]
 fn update_cgroup_at(
     cgroup_path: &Path,
     vcpu_count: Option<u32>,
     memory_mib: Option<u64>,
     pids_max: Option<u32>,
+) -> Result<(), CgroupUpdateError> {
+    apply_limits(
+        cgroup_path,
+        vcpu_count,
+        memory_mib,
+        pids_max,
+        None,
+        |_, _| {},
+    )
+}
+
+fn apply_limits(
+    cgroup_path: &Path,
+    vcpu_count: Option<u32>,
+    memory_mib: Option<u64>,
+    pids_max: Option<u32>,
+    headroom_scale: Option<u64>,
+    mut record: impl FnMut(std::time::Instant, AppliedLimit),
 ) -> Result<(), CgroupUpdateError> {
     validate_cgroup_update(vcpu_count, memory_mib, pids_max)?;
     if !cgroup_path.exists() {
@@ -611,11 +776,16 @@ fn update_cgroup_at(
     if let Some(vcpu_count) = vcpu_count {
         let cpu_max = format!("{} 100000", vcpu_count as u64 * 100_000);
         write_cgroup_file_typed(cgroup_path, "cpu.max", &cpu_max)?;
+        record(std::time::Instant::now(), AppliedLimit::Vcpu(vcpu_count));
     }
 
     if let Some(memory_mib) = memory_mib {
         let memory_bytes = memory_mib * MIB_BYTES;
         write_cgroup_file_typed(cgroup_path, "memory.max", &memory_bytes.to_string())?;
+        record(
+            std::time::Instant::now(),
+            AppliedLimit::GuestMemoryMib(guest_mib(memory_mib, headroom_scale)),
+        );
     }
 
     if let Some(pids_max) = pids_max {

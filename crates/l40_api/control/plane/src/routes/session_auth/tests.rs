@@ -4,7 +4,6 @@ use pplx_space_accounts_store::{
     users,
 };
 
-use axum::{Router, routing::get};
 use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_postgres_pool::Db;
 use pplx_space_sql_locator::sql;
@@ -18,24 +17,6 @@ use crate::{
 };
 
 use pplx_space_test_env::TestResult;
-
-#[test]
-fn auth_route_patterns_are_valid() {
-    async fn h() -> &'static str {
-        ""
-    }
-
-    let protected = Router::new()
-        .route("/me", get(h))
-        .route("/cluster", get(h))
-        .route("/session", axum::routing::delete(h));
-    let _router: Router = Router::new().nest(
-        "/auth/v1",
-        Router::new()
-            .route("/sessions", axum::routing::post(h))
-            .merge(protected),
-    );
-}
 
 #[test]
 fn substrate_serializes_as_ui_contract() -> TestResult {

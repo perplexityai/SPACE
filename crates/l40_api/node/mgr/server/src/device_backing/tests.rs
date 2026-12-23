@@ -61,21 +61,707 @@ fn backing_rejects_links_and_retains_the_opened_inode() {
     }
 }
 
+/// Resolve the disposable btrfs fixture directory for privileged node-manager
+/// tests. Checks root first, prefers `SPACE_NODEMGR_TEST_BTRFS_DIR` over
+/// `SPACE_NOCOW_TEST_BTRFS_DIR`, verifies `BTRFS_SUPER_MAGIC` via `statfs`,
+/// and fails closed when CI requires privileged coverage so a broken wrapper
+/// export cannot silently turn these tests into empty passes.
+pub(crate) fn btrfs_fixture_dir() -> Option<PathBuf> {
+    const NODEMGR_FIXTURE: &str = "SPACE_NODEMGR_TEST_BTRFS_DIR";
+    const NOCOW_FIXTURE: &str = "SPACE_NOCOW_TEST_BTRFS_DIR";
+    if !pplx_space_test_env::root_or_skip("run privileged btrfs fixture tests") {
+        return None;
+    }
+    let path = std::env::var_os(NODEMGR_FIXTURE)
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os(NOCOW_FIXTURE).filter(|value| !value.is_empty()));
+    let Some(path) = path.map(PathBuf::from) else {
+        let required = std::env::var_os(pplx_space_test_env::REQUIRE_TEST_PRIVILEGE)
+            .is_some_and(|value| !value.is_empty() && value != "0");
+        assert!(
+            !required,
+            "CI requires privileged btrfs coverage: set {NODEMGR_FIXTURE} or {NOCOW_FIXTURE} through the disposable Btrfs fixture wrapper"
+        );
+        eprintln!(
+            "SKIPPED: set {NODEMGR_FIXTURE} or {NOCOW_FIXTURE} to a disposable btrfs directory"
+        );
+        return None;
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let fs = nix::sys::statfs::statfs(&path).unwrap_or_else(|error| {
+            panic!(
+                "statfs btrfs fixture directory {} failed: {error}",
+                path.display()
+            )
+        });
+        assert_eq!(
+            fs.filesystem_type(),
+            nix::sys::statfs::BTRFS_SUPER_MAGIC,
+            "btrfs fixture directory {} is not on btrfs",
+            path.display()
+        );
+        Some(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        panic!("btrfs fixture directory {} requires Linux", path.display());
+    }
+}
+
+/// Per-command deadline for parent-side dm cleanup so a wedged device-mapper
+/// subsystem cannot turn an isolated test timeout into an unbounded hang.
+#[cfg(target_os = "linux")]
+const CLEANUP_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(target_os = "linux")]
+const CLEANUP_POST_KILL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Bind `PR_SET_PDEATHSIG(SIGKILL)` to a child spawned in its own process group
+/// so an external SIGTERM/SIGKILL of the test runner cannot strand the child
+/// without its parent watchdog. Must be called from a synchronous waiter whose
+/// spawning OS thread outlives the child.
+#[cfg(target_os = "linux")]
+fn bind_parent_death_signal(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    let parent_pid = nix::unistd::getpid();
+    let hook = move || {
+        // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)` is async-signal-safe and
+        // operates only on the freshly forked child process.
+        let rc = unsafe {
+            libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if nix::unistd::getppid() != parent_pid {
+            // SAFETY: `_exit` is async-signal-safe and terminates the orphaned
+            // child immediately without running parent atexit handlers.
+            unsafe { libc::_exit(128 + libc::SIGKILL) };
+        }
+        Ok(())
+    };
+    // SAFETY: `hook` performs only async-signal-safe syscalls (`prctl`,
+    // `getppid`, `_exit`) between `fork` and `exec`.
+    unsafe {
+        command.pre_exec(hook);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_bounded_cleanup(program: &str, args: &[&str]) -> Result<std::process::Output, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let label = format!("{program} {}", args.join(" "));
+    let mut stdout_file = tempfile::tempfile().map_err(|error| format!("{label}: {error}"))?;
+    let mut stderr_file = tempfile::tempfile().map_err(|error| format!("{label}: {error}"))?;
+    let stdout_stdio = stdout_file
+        .try_clone()
+        .map_err(|error| format!("{label}: {error}"))?;
+    let stderr_stdio = stderr_file
+        .try_clone()
+        .map_err(|error| format!("{label}: {error}"))?;
+
+    let mut command = std::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_stdio))
+        .stderr(Stdio::from(stderr_stdio))
+        .process_group(0);
+    bind_parent_death_signal(&mut command);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("{label}: {error}"))?;
+    let pid = child.id();
+    let pgid = nix::unistd::Pid::from_raw(
+        i32::try_from(pid).map_err(|_| format!("{label}: pid {pid} out of range"))?,
+    );
+
+    let deadline = Instant::now() + CLEANUP_CMD_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => {
+                let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
+                let _ = child.kill();
+                return Err(format!("{label}: wait failed: {error}"));
+            }
+        }
+    };
+
+    let Some(status) = status else {
+        let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
+        let _ = child.kill();
+        let kill_deadline = Instant::now() + CLEANUP_POST_KILL_TIMEOUT;
+        let reaped = loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break true,
+                Ok(None) if Instant::now() < kill_deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) | Err(_) => break false,
+            }
+        };
+        if reaped {
+            return Err(format!(
+                "{label} timed out after {}s (killed)",
+                CLEANUP_CMD_TIMEOUT.as_secs()
+            ));
+        }
+        return Err(format!(
+            "{label} timed out after {}s and remained stuck {}s after SIGKILL (pid {pid})",
+            CLEANUP_CMD_TIMEOUT.as_secs(),
+            CLEANUP_POST_KILL_TIMEOUT.as_secs()
+        ));
+    };
+
+    let read_capped = |file: &mut File| -> Vec<u8> {
+        let _ = file.seek(SeekFrom::Start(0));
+        let mut buf = Vec::new();
+        let _ = file.take(1024 * 1024).read_to_end(&mut buf);
+        buf
+    };
+    let stdout = read_capped(&mut stdout_file);
+    let stderr = read_capped(&mut stderr_file);
+    if status.success() {
+        return Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        });
+    }
+    let stderr_text = String::from_utf8_lossy(&stderr).trim().to_owned();
+    let stdout_text = String::from_utf8_lossy(&stdout).trim().to_owned();
+    let detail = if !stderr_text.is_empty() {
+        stderr_text
+    } else {
+        stdout_text
+    };
+    Err(format!("{label} exited {status}: {detail}"))
+}
+
+/// Parse `dmsetup ls` (`<name>\t(<major>:<minor>)`) into `(snapshots, crypts)`
+/// owned by `sandbox_ids`. One `DM_LIST_DEVICES` ioctl avoids global `dmsetup
+/// info` failing when a sibling test removes an unrelated mapping mid-scan.
+fn classify_sandbox_dm_names(
+    listing: &str,
+    sandbox_ids: &[pplx_space_sandbox_model::SandboxId],
+) -> (Vec<String>, Vec<String>) {
+    let (mut snapshots, mut crypts) = (Vec::new(), Vec::new());
+    for line in listing.lines() {
+        let Some((name, _)) = line.trim().rsplit_once('\t') else {
+            continue;
+        };
+        let name = name.trim();
+        for sandbox_id in sandbox_ids {
+            let root = format!("sbxroot-{sandbox_id}");
+            if name == root {
+                snapshots.push(name.to_owned());
+                break;
+            }
+            if name == format!("{root}-cow")
+                || name.starts_with(&format!("{root}-fork-"))
+                || name.starts_with(&format!("sbxvol-{sandbox_id}-"))
+            {
+                crypts.push(name.to_owned());
+                break;
+            }
+        }
+    }
+    (snapshots, crypts)
+}
+
+#[test]
+fn classifies_dmsetup_ls_inventory() {
+    use pplx_space_sandbox_model::SandboxId;
+    let (id_a, id_b, other) = (SandboxId::new(), SandboxId::new(), SandboxId::new());
+    assert_eq!(
+        classify_sandbox_dm_names("No devices found\n", &[id_a]),
+        (vec![], vec![])
+    );
+    let listing = format!(
+        "  sbxroot-{id_a}\t(253:0)\n\
+         sbxroot-{id_a}-cow\t(253:1)\n\
+         sbxroot-{id_a}-fork-source\t(253:2)\n\
+         sbxroot-{id_a}-fork-target\t(253:3)\n\
+         sbxvol-{id_a}-snapshot\t(253:4)\n\
+         sbxvol-{id_a}-snapshot-leak-1700000000\t(253:5)\n\
+         sbxroot-{id_b}\t(253, 6)\n\
+         sbxroot-{other}\t(253:7)\n\
+         sbxvol-{other}-snapshot\t(253:8)\n"
+    );
+    let (snapshots, crypts) = classify_sandbox_dm_names(&listing, &[id_a, id_b]);
+    assert_eq!(
+        snapshots,
+        vec![format!("sbxroot-{id_a}"), format!("sbxroot-{id_b}")]
+    );
+    assert_eq!(
+        crypts,
+        vec![
+            format!("sbxroot-{id_a}-cow"),
+            format!("sbxroot-{id_a}-fork-source"),
+            format!("sbxroot-{id_a}-fork-target"),
+            format!("sbxvol-{id_a}-snapshot"),
+            format!("sbxvol-{id_a}-snapshot-leak-1700000000"),
+        ]
+    );
+}
+
+/// Tear down any kernel-global device-mapper mappings owned by `sandbox_ids`
+/// (`sbxroot-<id>*` and `sbxvol-<id>-*`), resuming suspended snapshots and
+/// removing snapshot composites before their underlying crypt mappers. Backing
+/// loops carry `LO_FLAGS_AUTOCLEAR`, so closing the mappings releases the loops
+/// atomically once the child's mount namespace has exited.
+#[cfg(target_os = "linux")]
+fn cleanup_sandbox_dm_mappings(sandbox_ids: &[pplx_space_sandbox_model::SandboxId]) -> Vec<String> {
+    let listing = match run_bounded_cleanup("dmsetup", &["ls"]) {
+        Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Err(error) if error.contains("No devices found") => return Vec::new(),
+        Err(error) => return vec![format!("dm inventory failed: {error}")],
+    };
+    let (snapshots, crypts) = classify_sandbox_dm_names(&listing, sandbox_ids);
+    let mut errors = Vec::new();
+    for name in snapshots {
+        match run_bounded_cleanup(
+            "dmsetup",
+            &[
+                "info",
+                "--columns",
+                "--noheadings",
+                "-o",
+                "attr",
+                "--",
+                &name,
+            ],
+        ) {
+            Ok(out) if String::from_utf8_lossy(&out.stdout).contains('s') => {
+                if let Err(error) =
+                    run_bounded_cleanup("dmsetup", &["resume", "--noudevsync", "--", &name])
+                {
+                    errors.push(format!("resume snapshot {name}: {error}"));
+                }
+            }
+            Ok(_) => {}
+            Err(error) => errors.push(format!("inspect snapshot {name}: {error}")),
+        }
+        if let Err(first) = run_bounded_cleanup(
+            "dmsetup",
+            &["remove", "--retry", "--noudevsync", "--", &name],
+        ) && let Err(second) = run_bounded_cleanup(
+            "dmsetup",
+            &["remove", "--force", "--noudevsync", "--", &name],
+        ) {
+            errors.push(format!("remove snapshot {name}: {first}; {second}"));
+        }
+    }
+    for name in crypts {
+        if let Err(first) = run_bounded_cleanup("cryptsetup", &["close", &name])
+            && let Err(second) =
+                run_bounded_cleanup("dmsetup", &["remove", "--force", "--noudevsync", &name])
+        {
+            errors.push(format!("close crypt {name}: {first}; {second}"));
+        }
+    }
+    errors
+}
+
+#[cfg(target_os = "linux")]
+fn process_group_has_live_descendants(leader_pid: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == leader_pid {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let state = fields.next();
+        let _ppid = fields.next();
+        let pgrp = fields.next().and_then(|value| value.parse::<u32>().ok());
+        if pgrp == Some(leader_pid) && state != Some("Z") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Run an isolated test child in its own process group with a wall-clock
+/// deadline, killing and draining the entire process group under bounded
+/// deadlines before reaping the direct child so its PGID stays pinned until
+/// every descendant (such as a private mount-namespace holder) has exited and
+/// dropped its mounts and fds. If the child or a descendant stays stuck in
+/// uninterruptible kernel I/O (for example on a suspended dm-snapshot), owned
+/// dm mappings are resumed and torn down before requiring exit so cleanup
+/// cannot deadlock behind the child.
+#[cfg(target_os = "linux")]
+fn run_isolated_child(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+    sandbox_ids: &[pplx_space_sandbox_model::SandboxId],
+) -> (io::Result<std::process::Output>, Vec<String>) {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let (mut stdout, mut stderr) = match (tempfile::tempfile(), tempfile::tempfile()) {
+        (Ok(stdout), Ok(stderr)) => (stdout, stderr),
+        (Err(error), _) | (_, Err(error)) => return (Err(error), Vec::new()),
+    };
+    let (stdout_fd, stderr_fd) = match (stdout.try_clone(), stderr.try_clone()) {
+        (Ok(stdout_fd), Ok(stderr_fd)) => (stdout_fd, stderr_fd),
+        (Err(error), _) | (_, Err(error)) => return (Err(error), Vec::new()),
+    };
+    command
+        .stdout(Stdio::from(stdout_fd))
+        .stderr(Stdio::from(stderr_fd))
+        .process_group(0);
+    bind_parent_death_signal(command);
+
+    struct Guard {
+        child: std::process::Child,
+        reaped: bool,
+    }
+    impl Guard {
+        fn child_exited(&self) -> bool {
+            let Ok(pid) = i32::try_from(self.child.id()) else {
+                return false;
+            };
+            matches!(
+                nix::sys::wait::waitid(
+                    nix::sys::wait::Id::Pid(nix::unistd::Pid::from_raw(pid)),
+                    nix::sys::wait::WaitPidFlag::WEXITED
+                        | nix::sys::wait::WaitPidFlag::WNOHANG
+                        | nix::sys::wait::WaitPidFlag::WNOWAIT,
+                ),
+                Ok(status) if !matches!(status, nix::sys::wait::WaitStatus::StillAlive)
+            )
+        }
+
+        fn kill_and_drain_group_bounded(&self, budget: Duration) -> bool {
+            let raw_pid = self.child.id();
+            let Ok(pid) = i32::try_from(raw_pid) else {
+                return false;
+            };
+            let pgid = nix::unistd::Pid::from_raw(pid);
+            let drain_deadline = Instant::now() + budget;
+            loop {
+                let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
+                if self.child_exited() && !process_group_has_live_descendants(raw_pid) {
+                    return true;
+                }
+                if Instant::now() >= drain_deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if !self.reaped {
+                let _ = self.kill_and_drain_group_bounded(Duration::from_secs(2));
+                let _ = self.child.try_wait();
+                self.reaped = true;
+            }
+        }
+    }
+
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return (Err(error), Vec::new()),
+    };
+    let mut guard = Guard {
+        child,
+        reaped: false,
+    };
+    let pid = match i32::try_from(guard.child.id()) {
+        Ok(pid) => nix::unistd::Pid::from_raw(pid),
+        Err(error) => return (Err(io::Error::other(error)), Vec::new()),
+    };
+    let deadline = Instant::now() + timeout;
+    let timed_out = loop {
+        match nix::sys::wait::waitid(
+            nix::sys::wait::Id::Pid(pid),
+            nix::sys::wait::WaitPidFlag::WEXITED
+                | nix::sys::wait::WaitPidFlag::WNOHANG
+                | nix::sys::wait::WaitPidFlag::WNOWAIT,
+        ) {
+            Ok(nix::sys::wait::WaitStatus::StillAlive) => {}
+            Ok(_) => break false,
+            Err(error) => return (Err(io::Error::from(error)), Vec::new()),
+        }
+        if Instant::now() >= deadline {
+            break true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    // Direct child is still unreaped, so its PGID cannot be reused while we
+    // kill and drain any surviving descendants (e.g. mount-namespace holders).
+    let mut cleanup_errors = Vec::new();
+    let mut drained = guard.kill_and_drain_group_bounded(Duration::from_secs(5));
+    if !drained {
+        // A child or descendant stuck in uninterruptible I/O against a
+        // suspended snapshot cannot respond to SIGKILL until its owned dm
+        // mappings are resumed and torn down.
+        cleanup_errors.extend(cleanup_sandbox_dm_mappings(sandbox_ids));
+        drained = guard.kill_and_drain_group_bounded(Duration::from_secs(5));
+    }
+
+    let status = match guard.child.try_wait() {
+        Ok(Some(status)) => {
+            guard.reaped = true;
+            Some(status)
+        }
+        Ok(None) => {
+            guard.reaped = true;
+            cleanup_errors.push(
+                "isolated child remained uninterruptible after SIGKILL and dm recovery".to_string(),
+            );
+            None
+        }
+        Err(error) => {
+            guard.reaped = true;
+            return (Err(error), cleanup_errors);
+        }
+    };
+    if !drained && status.is_some() {
+        cleanup_errors.push(
+            "isolated process group still had live descendants after SIGKILL and dm recovery"
+                .to_string(),
+        );
+    }
+
+    let read_tail = |file: &mut File| -> io::Result<Vec<u8>> {
+        const LIMIT: u64 = 1024 * 1024;
+        let len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(LIMIT)))?;
+        let mut bytes = Vec::new();
+        file.take(LIMIT).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let (out, err) = match (read_tail(&mut stdout), read_tail(&mut stderr)) {
+        (Ok(out), Ok(err)) => (out, err),
+        (Err(error), _) | (_, Err(error)) => return (Err(error), cleanup_errors),
+    };
+    let Some(status) = status else {
+        return (
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "isolated test child remained uninterruptible after {timeout:?}\nstdout (tail):\n{}\nstderr (tail):\n{}",
+                    String::from_utf8_lossy(&out),
+                    String::from_utf8_lossy(&err),
+                ),
+            )),
+            cleanup_errors,
+        );
+    };
+    if timed_out {
+        return (
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "isolated test exceeded {timeout:?}\nstdout (tail):\n{}\nstderr (tail):\n{}",
+                    String::from_utf8_lossy(&out),
+                    String::from_utf8_lossy(&err),
+                ),
+            )),
+            cleanup_errors,
+        );
+    }
+    (
+        Ok(std::process::Output {
+            status,
+            stdout: out,
+            stderr: err,
+        }),
+        cleanup_errors,
+    )
+}
+
+#[cfg(target_os = "linux")]
+const ISOLATED_NONCE_ENV: &str = "SPACE_NODEMGR_ISOLATED_TEST_NONCE";
+#[cfg(target_os = "linux")]
+const ISOLATED_OWNER_FILE: &str = ".isolated-test-owner";
+
+#[cfg(target_os = "linux")]
+fn consume_isolated_owner<const N: usize>(
+    root: &Path,
+    test_name: &str,
+    expected_nonce: &std::ffi::OsStr,
+) -> [pplx_space_sandbox_model::SandboxId; N] {
+    use std::io::Read;
+    let nonce = expected_nonce.to_str().expect("nonce must be UTF-8");
+    let dir = trusted_paths::open_directory(root).expect("pin fixture root");
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut file = File::from(
+        openat(&dir, ISOLATED_OWNER_FILE, flags, Mode::empty()).unwrap_or_else(|e| {
+            panic!(
+                "refusing {ISOLATED_NONCE_ENV} without {ISOLATED_OWNER_FILE} for {test_name}: {e}"
+            )
+        }),
+    );
+    let meta = file.metadata().expect("stat owner file");
+    assert!(
+        meta.is_file() && meta.nlink() == 1,
+        "owner file must be single-link regular file"
+    );
+    let mut contents = String::new();
+    file.read_to_string(&mut contents).expect("read owner file");
+    let mut lines = contents.lines();
+    assert_eq!(lines.next(), Some(test_name));
+    assert_eq!(lines.next(), Some(nonce));
+    let ids: Vec<pplx_space_sandbox_model::SandboxId> =
+        lines.map(|l| l.parse().expect("SandboxId")).collect();
+    let ids: [pplx_space_sandbox_model::SandboxId; N] = ids
+        .try_into()
+        .unwrap_or_else(|v: Vec<_>| panic!("expected {N} ids, got {}", v.len()));
+    nix::unistd::unlinkat(
+        &dir,
+        ISOLATED_OWNER_FILE,
+        nix::unistd::UnlinkatFlags::NoRemoveDir,
+    )
+    .unwrap();
+    ids
+}
+
+/// Run a privileged btrfs test in a private `MS_SLAVE` mount namespace so sibling
+/// `unshare` tests cannot inherit its mounts. Parent owns the `N` sandbox IDs and
+/// pinned workdir, verifies child handoff via a one-shot owner file, kills the child
+/// pgroup and cleans dm mappings on exit/timeout, and retains the workdir on error.
+#[cfg(target_os = "linux")]
+pub(crate) fn enter_isolated_btrfs_test_ids<const N: usize>(
+    test_name: &str,
+) -> Option<(PathBuf, [pplx_space_sandbox_model::SandboxId; N])> {
+    let root = btrfs_fixture_dir()?;
+    let root = root.canonicalize().expect("canonicalize btrfs fixture dir");
+    if let Some(nonce) = std::env::var_os(ISOLATED_NONCE_ENV) {
+        let ids = consume_isolated_owner::<N>(&root, test_name, &nonce);
+        return Some((root, ids));
+    }
+    run_isolated_btrfs_child::<N>(&root, test_name);
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn run_isolated_btrfs_child<const N: usize>(root: &Path, test_name: &str) {
+    use std::io::Write;
+    let parent = trusted_paths::open_directory(root).expect("pin isolated fixture parent");
+    let nonce = uuid::Uuid::now_v7();
+    let ids: [_; N] = std::array::from_fn(|_| pplx_space_sandbox_model::SandboxId::new());
+    let workdir = tempfile::tempdir_in(root).unwrap();
+    let workdir_name = workdir.path().file_name().expect("workdir name").to_owned();
+    let dir_flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let wfd =
+        File::from(openat(&parent, workdir_name.as_os_str(), dir_flags, Mode::empty()).unwrap());
+    let meta = wfd.metadata().expect("stat pinned isolated workdir");
+    let expected_identity = (meta.dev(), meta.ino());
+    let mut doc = format!("{test_name}\n{nonce}\n");
+    ids.iter().for_each(|id| doc.push_str(&format!("{id}\n")));
+    let fflags =
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut owner = File::from(
+        openat(
+            &wfd,
+            ISOLATED_OWNER_FILE,
+            fflags,
+            Mode::from_bits_truncate(0o600),
+        )
+        .unwrap(),
+    );
+    owner
+        .write_all(doc.as_bytes())
+        .expect("write isolated test owner file");
+    drop((owner, wfd));
+    let mut command = std::process::Command::new("unshare");
+    command
+        .args(["--mount", "--propagation", "slave", "--"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--ignored", "--nocapture"])
+        .env("SPACE_NODEMGR_TEST_BTRFS_DIR", workdir.path())
+        .env_remove("SPACE_NOCOW_TEST_BTRFS_DIR")
+        .env(ISOLATED_NONCE_ENV, nonce.to_string());
+    let (run, mut cleanup_errors) =
+        run_isolated_child(&mut command, std::time::Duration::from_secs(60), &ids);
+    cleanup_errors.extend(cleanup_sandbox_dm_mappings(&ids));
+    let workdir_path = workdir.keep();
+    if !cleanup_errors.is_empty() {
+        cleanup_errors.push(format!("retained workdir: {}", workdir_path.display()));
+    } else if let Err(error) =
+        crate::clone_cleanup::remove_identified_at(&parent, &workdir_name, Some(expected_identity))
+    {
+        cleanup_errors.push(format!("remove isolated workdir: {error}"));
+    }
+    let note = if cleanup_errors.is_empty() {
+        String::new()
+    } else {
+        format!("\ncleanup errors:\n{}", cleanup_errors.join("\n"))
+    };
+    let output = run.unwrap_or_else(|e| panic!("isolated run for {test_name} failed: {e}{note}"));
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        output.status.success() && stdout.contains("1 passed; 0 failed"),
+        "isolated run for {test_name} failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}{note}",
+        output.status
+    );
+    assert!(
+        cleanup_errors.is_empty(),
+        "isolated cleanup for {test_name} failed:{note}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn enter_isolated_btrfs_test(
+    test_name: &str,
+) -> Option<(PathBuf, pplx_space_sandbox_model::SandboxId)> {
+    enter_isolated_btrfs_test_ids::<1>(test_name).map(|(root, [id])| (root, id))
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires root, loop/dm-crypt and an explicitly supplied disposable btrfs fixture directory"]
 async fn pinned_devices_survive_replacement_and_encrypted_reopen() {
     use crate::{encrypted_volume, rootfs_dmcrypt};
-    use pplx_space_sandbox_model::SandboxId;
-    // CI includes ignored tests; host mutation still requires explicit opt-in.
-    let Some(root) = std::env::var_os("SPACE_NODEMGR_TEST_BTRFS_DIR") else {
-        eprintln!("not opted in: set SPACE_NODEMGR_TEST_BTRFS_DIR to a disposable btrfs directory");
+    let Some((root, sandbox_id)) = enter_isolated_btrfs_test(
+        "device_backing::tests::pinned_devices_survive_replacement_and_encrypted_reopen",
+    ) else {
         return;
     };
-    let root = PathBuf::from(root);
-    assert!(nix::unistd::geteuid().is_root());
-    let temp = tempfile::tempdir_in(root).unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let root = tempfile::tempdir_in(root).unwrap().keep();
     let path = root.join("pinned");
     let backing = Backing::create(&path).unwrap();
     backing.resize(8 * 1024 * 1024).unwrap();
@@ -94,7 +780,6 @@ async fn pinned_devices_survive_replacement_and_encrypted_reopen() {
     assert_eq!(&bytes, b"original");
     drop(device);
 
-    let sandbox_id = SandboxId::new();
     let origin = root.join("rootfs.ext4");
     let origin_file = Backing::create(&origin).unwrap();
     origin_file.resize(16 * 1024 * 1024).unwrap();

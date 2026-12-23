@@ -9,9 +9,21 @@
   /* --- Typography (OSS system defaults; overridden via brand-override.css) --- */
   --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --touch-size: 44px;
+  --editable-size: 16px;
+  --type-caption: 12px;
+  --type-compact: 13px;
+  --type-body: 14px;
+  --type-section: 15px;
+  --type-page: 24px;
+  --type-metric: 26px;
+  --control-compact: var(--ant-control-height-sm, 30px);
+  --control-standard: var(--ant-control-height, 36px);
+  --panel-inset: var(--space-4);
+  --panel-radius: 10px;
 
   /* --- Surfaces & Backgrounds --- */
-  --bg-underlay: #F0F0F0;
+  --bg-underlay: #F4F5F5;
   --bg-base: #FBFBFB;
   --bg-raised: #FFFFFF;
   --bg-subtle: rgba(28, 28, 28, 0.035);
@@ -23,7 +35,7 @@
   /* --- Foreground / Text Hierarchy --- */
   --fg-primary: #0B2833;
   --fg-secondary: rgba(11, 40, 51, 0.75);
-  --fg-tertiary: rgba(11, 40, 51, 0.54);
+  --fg-tertiary: #52666F;
   --fg-disabled: rgba(11, 40, 51, 0.25);
   --fg-inverse: #FBFBFB;
 
@@ -137,19 +149,19 @@
   /* --- Foreground / Text Hierarchy --- */
   --fg-primary: #DBDEE3;
   --fg-secondary: rgba(219, 222, 227, 0.68);
-  --fg-tertiary: rgba(219, 222, 227, 0.50);
+  --fg-tertiary: #969DA6;
   --fg-disabled: rgba(219, 222, 227, 0.22);
   --fg-inverse: #15171B;
 
   /* --- Borders --- */
-  --border-soft: rgba(219, 222, 227, 0.07);
-  --border-base: rgba(219, 222, 227, 0.14);
+  --border-soft: rgba(219, 222, 227, 0.075);
+  --border-base: rgba(219, 222, 227, 0.12);
   --border-focus: #4E99A3;
   --border-heavy: rgba(219, 222, 227, 0.26);
 
   /* --- Brand Accent (Dark) --- */
-  --accent-strong: #4E99A3;
-  --accent-hover: #64A6AF;
+  --accent-strong: #69B4BD;
+  --accent-hover: #87C5CD;
   --accent-active: #3B828C;
   --accent-soft: rgba(78, 153, 163, 0.13);
   --accent-subtle: rgba(78, 153, 163, 0.065);
@@ -157,28 +169,28 @@
   --accent-on-strong: #15171B;
 
   /* --- Semantic Status: Positive --- */
-  --positive-fg: #539E55;
+  --positive-fg: #73B572;
   --positive-bg-strong: #539E55;
   --positive-bg-soft: rgba(83, 158, 85, 0.13);
   --positive-bg-subtle: rgba(83, 158, 85, 0.065);
   --positive-border: rgba(83, 158, 85, 0.26);
 
   /* --- Semantic Status: Warning --- */
-  --warning-fg: #D57141;
+  --warning-fg: #E28A60;
   --warning-bg-strong: #D57141;
   --warning-bg-soft: rgba(213, 113, 65, 0.13);
   --warning-bg-subtle: rgba(213, 113, 65, 0.065);
   --warning-border: rgba(213, 113, 65, 0.26);
 
   /* --- Semantic Status: Negative --- */
-  --negative-fg: #DC6973;
+  --negative-fg: #F08C96;
   --negative-bg-strong: #DC6973;
   --negative-bg-soft: rgba(220, 105, 115, 0.13);
   --negative-bg-subtle: rgba(220, 105, 115, 0.065);
   --negative-border: rgba(220, 105, 115, 0.26);
 
   /* --- Semantic Status: Info --- */
-  --info-fg: #5691C7;
+  --info-fg: #77AADC;
   --info-bg-strong: #5691C7;
   --info-bg-soft: rgba(86, 145, 199, 0.13);
   --info-border: rgba(86, 145, 199, 0.26);
@@ -204,13 +216,22 @@
   --fw-bold: 650;
 }
 
+@media (max-width: 640px) {
+  :root {
+    --panel-inset: 14px;
+    --type-page: 20px;
+    --type-metric: 22px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 120ms !important;
+    transition-property: color, background-color, border-color !important;
+    transition-duration: 70ms !important;
     scroll-behavior: auto !important;
   }
 }

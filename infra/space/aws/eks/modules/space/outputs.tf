@@ -96,18 +96,18 @@ output "general_node_security_group_id" {
 }
 
 output "general_serving_node_group" {
-  description = "Operator-maintained record of the general MNG currently intended to serve SPACE workloads."
-  value       = var.general_serving_node_group
+  description = "Effective general MNG currently serving SPACE workloads: external_general_node_group.name when set, otherwise general_serving_node_group."
+  value       = local.effective_general_serving_node_group
 
   precondition {
     # Existing single-pool environments retain their positive-capacity gate.
     # Blue/green and per-AZ configurations additionally enforce the
-    # operator-recorded floor on every serving group. Terraform sets a serving
-    # group's minimum to that floor, so those hold by construction; the
-    # single-pool gate still refuses a general_min_size of zero.
+    # operator-recorded floor on every serving group. When
+    # external_general_node_group is active, this continues to verify that the
+    # internal rollback pool retains its floor.
     condition = alltrue([
-      for name, group in local.serving_general_node_groups :
-      group.scaling_config[0].min_size >= local.serving_general_node_group_floors[name]
+      for name, group in local.internal_serving_general_node_groups :
+      group.scaling_config[0].min_size >= local.internal_serving_general_node_group_floors[name]
     ])
     error_message = "The recorded general_serving_node_group must be live and, for blue/green and per-AZ configurations, meet its recorded capacity floor."
   }
@@ -121,11 +121,13 @@ output "general_serving_node_group" {
   }
 
   precondition {
-    condition = alltrue([
-      for name, asg in data.aws_autoscaling_group.retiring_general :
-      asg.desired_capacity == 0 && length(data.aws_instances.retiring_general[name].ids) == 0
-    ])
-    error_message = "Removing a general node group (general_node_group_retired, dropping general_blue_green_node_group, or dropping a zone from general_per_az_node_groups) deletes it, and it still wants or runs instances. Drain its nodes, scale it to zero through EKS and wait for its nodes to leave, then remove it."
+    condition     = length(local.retiring_general_incomplete_evidence) == 0
+    error_message = "Cannot safely remove general node group(s) (${join(", ", local.retiring_general_incomplete_evidence)}): AWS returned incomplete node group, Auto Scaling group, or EC2 instance evidence. Verify the group's EKS status, backing ASG, and running instances before removing it."
+  }
+
+  precondition {
+    condition     = length(local.retiring_general_occupied) == 0
+    error_message = "Removing a general node group (${join(", ", local.retiring_general_occupied)}) deletes it, and it still wants or runs instances. Drain its nodes, scale it to zero through EKS and wait for its nodes to leave, then remove it."
   }
 
   # A group whose ASG still carries the discovery tag is one cluster-autoscaler
@@ -134,35 +136,56 @@ output "general_serving_node_group" {
   # again by the apply. The tag is read live, so a plan that moves serving off
   # the group in the same apply doesn't pass.
   precondition {
-    condition = alltrue([
-      for asg in data.aws_autoscaling_group.retiring_general :
-      !anytrue([for tag in asg.tag : tag.key == module.controllers.cluster_autoscaler_discovery_tag_key])
-    ])
-    error_message = "Removing a general node group that cluster-autoscaler still discovers (${join(", ", [for name, group in data.aws_eks_node_group.retiring_general : name])} among those being removed) lets it scale the group up again before the apply deletes it. Move general_serving_node_group off the group in an earlier apply, then park it and remove it."
+    condition     = length(local.retiring_general_discovered) == 0
+    error_message = "Removing a general node group that cluster-autoscaler still discovers (${join(", ", local.retiring_general_discovered)} among those being removed) lets it scale the group up again before the apply deletes it. Move general_serving_node_group off the group in an earlier apply, then park it and remove it."
   }
 
   precondition {
-    condition = length(local.general_per_az_replacing) == 0 || (
-      var.general_serving_node_group != "general-per-az" &&
-      alltrue([for group in values(local.general_per_az_replacing) : group.scaling_config[0].desired_size == 0]) &&
-      alltrue([for instances in data.aws_instances.general_per_az_replacing : length(instances.ids) == 0]) &&
-      alltrue([
-        for asg in data.aws_autoscaling_group.general_per_az_replacing :
-        !anytrue([for tag in asg.tag : tag.key == module.controllers.cluster_autoscaler_discovery_tag_key])
-      ])
-    )
+    condition     = length(local.general_per_az_replacing) == 0 || (var.general_serving_node_group != "general-per-az" && local.general_per_az_replacing_safe)
     error_message = "Changing the instance type, capacity type, AMI type or subnet of ${join(", ", keys(local.general_per_az_replacing))} replaces it, and EKS deletes the old group with its nodes before the new one exists. For instance_types, serve from general or general-2 in an earlier apply, so cluster-autoscaler no longer discovers these groups, then drain them and scale them to zero through EKS, then change it. general_capacity_type also sets general's and general-2's capacity type and replaces them too, so it has no safe path while any general group serves."
   }
 
   precondition {
-    condition     = !var.general_node_group_retired || alltrue([for clusters in data.aws_eks_clusters.retiring_general : contains(clusters.names, local.name)])
+    condition     = !var.general_node_group_retired || try(contains(data.aws_eks_clusters.retiring_general.names, local.name), false)
     error_message = "general_node_group_retired retires a general that exists, and cluster ${local.name} doesn't exist yet. Create it with general, cut over to general-2 or the per-AZ groups, park general at zero, then retire it."
+  }
+
+  precondition {
+    condition     = length(local.general_staging_incomplete_evidence) == 0
+    error_message = "Cannot safely stage existing general node group (${join(", ", local.general_staging_incomplete_evidence)}): AWS returned incomplete node group, Auto Scaling group, or EC2 instance evidence. Verify the group's EKS status, backing ASG, and instances before staging it."
+  }
+
+  precondition {
+    condition     = length(local.general_staging_not_released) == 0
+    error_message = "Cannot stage existing general node group (${join(", ", local.general_staging_not_released)}) while it is still serving or discovered by cluster-autoscaler (live min_size > 0 or discovery tag still present). Transfer general_serving_node_group off the group in an earlier apply, then empty it before setting general_staging_node_group."
+  }
+
+  precondition {
+    condition     = length(local.general_staging_occupied) == 0
+    error_message = "Cannot stage existing general node group (${join(", ", local.general_staging_occupied)}) while it still wants or runs instances (including desired_size = 1 or transitioning EC2 instances). Drain its nodes, scale it to zero through EKS and wait for all instances to terminate, then stage it."
+  }
+
+  precondition {
+    condition = !local.external_general_enabled || (
+      length(local.external_general_undeclared_internal_groups) == 0 &&
+      !local.external_general_rollback_replacing &&
+      length(data.aws_eks_node_group.retiring_general) == 0 &&
+      length(local.general_per_az_replacing) == 0
+    )
+    error_message = "Do not retire or replace an internal general node group in the same apply as external_general_node_group; complete the external serving handoff and internal lifecycle transitions in separate applies."
   }
 }
 
 output "general_serving_min_size" {
-  description = "Largest configured minimum among the declared general groups: the serving group's floor, or the largest zone floor while the per-AZ groups serve, since the parked groups' minimums are zero. A root-owned DaemonSet that must roll on the general pool gates on this; referencing it also orders the consumer after a floor update."
-  value       = max([for group in values(local.general_node_groups) : group.scaling_config[0].min_size]...)
+  description = "Configured minimum of the serving general group: the lower of the external group's live EKS and ASG minimums when external_general_node_group is set, otherwise the largest configured minimum among the declared internal general groups (the serving group's floor, or the largest zone floor while the per-AZ groups serve, since the parked groups' minimums are zero). A root-owned DaemonSet that must roll on the general pool gates on this; for internal serving, referencing it also orders the consumer after a module-managed floor update, whereas with external_general_node_group set the output reads existing EKS/ASG state by static name and does not depend on a pending external resource update (order against the external node group explicitly or apply floor changes first)."
+  value = local.external_general_enabled ? (
+    try(min(local.external_general_node_group_target.scaling_config[0].min_size, data.aws_autoscaling_group.external_general[0].min_size), null)
+  ) : max([for group in values(local.general_node_groups) : group.scaling_config[0].min_size]...)
+}
+
+output "external_node_group_hosts_addons" {
+  description = "Whether deployment-backed EKS addons rely on a general node group declared outside module.eks (general-2, general-per-az, or an active external_general_node_group)."
+  value       = local.external_node_group_hosts_addons
 }
 
 output "vpc_cni_service_account_role_arn" {
@@ -171,12 +194,12 @@ output "vpc_cni_service_account_role_arn" {
 }
 
 output "credential_manager_role_arn" {
-  description = "IAM role ARN backing the credmgr ServiceAccount via IRSA. Wire this into deploy/{env}/space-worker.values.yaml under credentialManager.serviceAccount.annotations."
+  description = "ARN of the node-local credential manager's IAM role. The role has no AWS permissions and the module keeps it free of managed policies; it is exported so a calling root can verify that."
   value       = module.credential_manager_iam.role_arn
 }
 
 output "credential_manager_service_account_annotations" {
-  description = "Annotation map to apply to the credmgr Kubernetes ServiceAccount. Cloud-specific (EKS emits eks.amazonaws.com/role-arn); the chart consumes this opaquely."
+  description = "Annotation map that binds the node-local credential manager's ServiceAccount to its IAM role. The role has no AWS permissions, so the node agent works without this annotation; it authenticates to the credential authority with a Kubernetes projected token."
   value       = module.credential_manager_iam.service_account_annotations
 }
 

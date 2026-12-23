@@ -273,6 +273,40 @@ class NativeSandboxFactory:
             expected_status=200,
         )
 
+    def set_privilege_elevation(
+        self,
+        sandbox_id: str,
+        *,
+        enabled: bool | None = None,
+        timeout: int | str | None = None,
+        inherit_template_default: bool = False,
+    ) -> dict[str, object]:
+        """Update sandbox privilege_elevation via PUT guest-config/privilege-elevation."""
+
+        body: dict[str, object] = {}
+        if inherit_template_default:
+            body["inherit_template_default"] = True
+        elif enabled is not None:
+            body["enabled"] = enabled
+        if timeout is not None:
+            body["timeout"] = timeout
+        return self._json_request(
+            "PUT",
+            f"/v1/sandboxes/{quote(sandbox_id, safe='')}/guest-config/privilege-elevation",
+            body=body,
+            mutation="set-privilege-elevation",
+            expected_status=200,
+        )
+
+    def get_guest_config(self, sandbox_id: str) -> dict[str, object]:
+        """Read the sandbox's effective guest configuration and apply status."""
+
+        return self._json_request(
+            "GET",
+            f"/v1/sandboxes/{quote(sandbox_id, safe='')}/guest-config",
+            expected_status=200,
+        )
+
     def retire_credential_reference(self, credential_reference_id: str) -> None:
         """Retire a detached reference through the public API."""
 
@@ -793,6 +827,23 @@ class _NativeSandbox:
 
     def get_network_policy(self) -> dict[str, object]:
         return self._factory.get_network_policy(self.sandbox_id)
+
+    def set_privilege_elevation(
+        self,
+        *,
+        enabled: bool | None = None,
+        timeout: int | str | None = None,
+        inherit_template_default: bool = False,
+    ) -> dict[str, object]:
+        return self._factory.set_privilege_elevation(
+            self.sandbox_id,
+            enabled=enabled,
+            timeout=timeout,
+            inherit_template_default=inherit_template_default,
+        )
+
+    def get_guest_config(self) -> dict[str, object]:
+        return self._factory.get_guest_config(self.sandbox_id)
 
     def retire_credential_reference(self, credential_reference_id: str) -> None:
         self._factory.retire_credential_reference(credential_reference_id)

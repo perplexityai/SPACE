@@ -220,8 +220,11 @@ pub(super) struct RuntimeActivatedEvent<'a> {
     pub(super) guest_ip: &'a str,
     pub(super) guest_gateway: &'a str,
     pub(super) namespace: &'a str,
+    /// The VM's CPU budget.
     pub(super) vcpu: Option<u32>,
+    /// The VM cgroup memory limit.
     pub(super) memory_mib: u32,
+    pub(super) shape: Option<SandboxEffectiveShape>,
     pub(super) has_netns_path: bool,
     pub(super) execution: &'a pplx_space_execution_spec::ExecutionMetadata,
     pub(super) execution_generation: Option<i64>,
@@ -282,6 +285,11 @@ pub(super) fn emit_runtime_activated_event(event: RuntimeActivatedEvent<'_>) {
     }
     if let Some(vcpu) = event.vcpu {
         details = details.vcpu(vcpu.to_string());
+    }
+    if let Some(shape) = event.shape {
+        details = details
+            .effective_shape(shape.vcpu, shape.memory_mib)
+            .applied_shape(shape.applied_vcpu, shape.applied_memory_mib);
     }
     if let Some(execution_generation) = event.execution_generation {
         details = details.execution_generation(execution_generation.to_string());
@@ -608,9 +616,11 @@ pub(super) const GUEST_GATEWAY: &str = pplx_space_net_common::guest_link::GATEWA
 pub(super) fn create_response_for_existing_sandbox(
     existing: &crate::db::SandboxRow,
     effective_mode: BootMode,
+    receipt_guard: Option<super::write_gate::ArtifactReadGuard>,
 ) -> CreateResponse {
     let has_process = existing.pid.is_some();
     CreateResponse {
+        accepted_policy_ref: String::new(),
         environment: None,
         sandbox_id: existing.id.clone(),
         pid: existing.pid,
@@ -625,6 +635,9 @@ pub(super) fn create_response_for_existing_sandbox(
         route_identity: has_process
             .then(|| space_api_route_identity_to_wire(&existing.space_api_route_identity))
             .flatten(),
+        effective_shape: receipt_guard
+            .filter(|_| has_process)
+            .and_then(|_guard| super::tail_support::recorded_effective_shape(&existing.id)),
     }
 }
 
@@ -671,6 +684,9 @@ pub(super) fn checkpoint_start_response_for_live_runtime(
         log_path: format!("{RUN_DIR}/{}/fc.log", existing.id),
         vsock_uds_path,
         route_identity: space_api_route_identity_to_wire(&existing.space_api_route_identity),
+        // A retry can reattach from a row read before the activation lock.
+        // Its sandbox ID alone cannot identify the current cgroup owner.
+        effective_shape: None,
     })
 }
 

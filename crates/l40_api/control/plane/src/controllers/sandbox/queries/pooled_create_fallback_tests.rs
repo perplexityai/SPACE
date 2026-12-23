@@ -314,3 +314,88 @@ fn on_demand_create_gpu_capacity_clean_rollback_preserves_retry_after_header() {
             .is_none()
     );
 }
+
+#[test]
+fn validate_create_gpu_request_enforces_bounds_and_modes() {
+    let base_req = || crate::models::CreateSandboxRequest {
+        name: None,
+        template: None,
+        runtime: Some("gvisor".to_string()),
+        boot_mode: None,
+        env: Default::default(),
+        metadata: Default::default(),
+        vcpu: None,
+        memory_mib: None,
+        disk_mib: None,
+        file_changes: None,
+        auto_lifecycle: None,
+        wait_until_ready: true,
+        command_ready_wait: None,
+        network_policy: None,
+        node_pool: None,
+        gpu_count: None,
+        gpu_queue_name: None,
+        gpu_priority_class: None,
+        guest_config: None,
+    };
+
+    assert!(
+        validate_create_gpu_request(&base_req(), CreateBootMode::Fallthrough, false)
+            .unwrap()
+            .is_none()
+    );
+
+    let mut gpu_req = base_req();
+    gpu_req.gpu_count = Some(1);
+    gpu_req.gpu_queue_name = Some("space-gpu-eval".to_string());
+    gpu_req.gpu_priority_class = Some("space-gpu-preemptible".to_string());
+    let spec = validate_create_gpu_request(&gpu_req, CreateBootMode::Cold, false)
+        .unwrap()
+        .expect("enabled gpu spec");
+    assert_eq!(spec.gpu_count, 1);
+    assert_eq!(spec.queue_name.as_deref(), Some("space-gpu-eval"));
+    assert_eq!(
+        spec.priority_class_name.as_deref(),
+        Some("space-gpu-preemptible")
+    );
+
+    let mut too_many = base_req();
+    too_many.gpu_count = Some(9);
+    assert_eq!(
+        validate_create_gpu_request(&too_many, CreateBootMode::Cold, false)
+            .unwrap_err()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    assert_eq!(
+        validate_create_gpu_request(&gpu_req, CreateBootMode::Pool, false)
+            .unwrap_err()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        validate_create_gpu_request(&gpu_req, CreateBootMode::BaseSnapshot, false)
+            .unwrap_err()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        validate_create_gpu_request(&gpu_req, CreateBootMode::Cold, true)
+            .unwrap_err()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let mut queue_only = base_req();
+    queue_only.gpu_queue_name = Some("space-gpu-eval".to_string());
+    assert_eq!(
+        validate_create_gpu_request(&queue_only, CreateBootMode::Cold, false)
+            .unwrap_err()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    assert!(pool_bypass_observation(false, false, true).is_some());
+    assert!(pool_bypass_observation(false, false, false).is_none());
+}

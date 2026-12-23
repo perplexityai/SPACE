@@ -312,8 +312,7 @@ kind_bench_docker_up() {
   mkdir -p "$dir" || return 1
   sudo -n install -d -m 0755 "$run" "$dir/docker" || return 1
   # The host daemon's image store: the containerd store is what makes the Rust
-  # handoff's image ID the producer's manifest digest (kind-ci.yml's
-  # enable-containerd-store step).
+  # handoff's image ID the producer's manifest digest in the local handoff.
   # KIND_BENCH_MIRROR, an http://host:port Docker Hub mirror, is plain HTTP
   # on a host-local address, so it is also listed as insecure.
   # cgroupfs: on a systemd host dockerd defaults to the systemd driver,

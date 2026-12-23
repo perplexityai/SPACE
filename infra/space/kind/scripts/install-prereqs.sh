@@ -14,14 +14,33 @@
 # Pinned versions are picked to match upstream stable as of the last update of
 # this script. Bump them in a single PR (so kind/kubectl/helm stay roughly in
 # sync) when you want to upgrade.
+#
+# Every download is checked against the sha256 pinned below for its version and
+# platform before it is installed. To install another version, set its
+# <TOOL>_SHA256 with <TOOL>_VERSION, the sha256 of that version's download for
+# this platform; a version without its checksum is refused, as
+# install-fc-vendor.sh does for the guest kernel.
 set -euo pipefail
 
-KIND_VERSION="${KIND_VERSION:-v0.30.0}"
-KUBECTL_VERSION="${KUBECTL_VERSION:-v1.32.0}"
-HELM_VERSION="${HELM_VERSION:-v3.16.4}"
-GRPCURL_VERSION="${GRPCURL_VERSION:-v1.9.3}"
-TILT_VERSION="${TILT_VERSION:-0.37.5}"
-GO_VERSION="${GO_VERSION:-1.25.3}"
+KIND_DEFAULT_VERSION=v0.30.0
+KUBECTL_DEFAULT_VERSION=v1.35.0
+HELM_DEFAULT_VERSION=v3.16.4
+GRPCURL_DEFAULT_VERSION=v1.9.3
+TILT_DEFAULT_VERSION=0.37.5
+GO_DEFAULT_VERSION=1.25.3
+KIND_VERSION="${KIND_VERSION:-$KIND_DEFAULT_VERSION}"
+KUBECTL_VERSION="${KUBECTL_VERSION:-$KUBECTL_DEFAULT_VERSION}"
+HELM_VERSION="${HELM_VERSION:-$HELM_DEFAULT_VERSION}"
+GRPCURL_VERSION="${GRPCURL_VERSION:-$GRPCURL_DEFAULT_VERSION}"
+TILT_VERSION="${TILT_VERSION:-$TILT_DEFAULT_VERSION}"
+GO_VERSION="${GO_VERSION:-$GO_DEFAULT_VERSION}"
+
+# The tools whose version differs from its default.
+overridden=" "
+for tool in KIND KUBECTL HELM GRPCURL TILT GO; do
+  version_var="${tool}_VERSION" default_var="${tool}_DEFAULT_VERSION"
+  [[ "${!version_var}" == "${!default_var}" ]] || overridden+="$tool "
+done
 
 # Choose install dir: prefer /usr/local/bin (system-wide) if writable, else
 # fall back to ~/.local/bin (caller doesn't need root).
@@ -47,6 +66,60 @@ case "$(uname -m)" in
 esac
 
 log() { printf '[install-prereqs] %s\n' "$*"; }
+
+# pin <TOOL> <sha256 of the default version's download for this platform>
+# sets <TOOL>_SHA256, from the caller only when <TOOL>_VERSION was overridden,
+# and refuses one that is not a sha256 before anything is downloaded.
+pin() {
+  local version_var="$1_VERSION" sha_var="$1_SHA256"
+  if [[ "$overridden" == *" $1 "* ]]; then
+    if ! [[ "${!sha_var:-}" =~ ^[0-9a-f]{64}$ ]]; then
+      log "ERROR: $version_var=${!version_var} needs $sha_var, the sha256 of its $OS/$ARCH download" >&2
+      exit 1
+    fi
+  else
+    printf -v "$sha_var" '%s' "${!sha_var:-$2}"
+    if ! [[ "${!sha_var}" =~ ^[0-9a-f]{64}$ ]]; then
+      log "ERROR: $sha_var=${!sha_var} is not a sha256" >&2
+      exit 1
+    fi
+  fi
+}
+# Each value is the sha256 the upstream project publishes for the download:
+# kind's and helm's .sha256sum, kubectl's .sha256, the grpcurl and tilt
+# release checksums files, and go.dev/dl/?mode=json for go (Linux only).
+case "$OS-$ARCH" in
+  linux-amd64)
+    pin KIND 517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889
+    pin KUBECTL a2e984a18a0c063279d692533031c1eff93a262afcc0afdc517375432d060989
+    pin HELM fc307327959aa38ed8f9f7e66d45492bb022a66c3e5da6063958254b9767d179
+    pin GRPCURL a926b62a85787ccf73ef8736b3ae554f1242e39d92bb8767a79d6dd23b11d1d5
+    pin TILT 9efb56969c48ddea4adfb56a604b9ca5ed254924ddf140fc3e068a305cacf558
+    pin GO 0335f314b6e7bfe08c3d0cfaa7c19db961b7b99fb20be62b0a826c992ad14e0f
+    ;;
+  linux-arm64)
+    pin KIND 7ea2de9d2d190022ed4a8a4e3ac0636c8a455e460b9a13ccf19f15d07f4f00eb
+    pin KUBECTL 58f82f9fe796c375c5c4b8439850b0f3f4d401a52434052f2df46035a8789e25
+    pin HELM d3f8f15b3d9ec8c8678fbf3280c3e5902efabe5912e2f9fcf29107efbc8ead69
+    pin GRPCURL b20a00c1cb82ab81ec32696766d4076e99b4cb5ca0823a71767ba64dbea0f263
+    pin TILT 1f9c62dcce0608aeb0c63533b14e260fc2e8c5797f81589b0914c398ba53d5b0
+    pin GO 1d42ebc84999b5e2069f5e31b67d6fc5d67308adad3e178d5a2ee2c9ff2001f5
+    ;;
+  darwin-amd64)
+    pin KIND 4f0b6e3b88bdc66d922c08469f05ef507d4903dd236e6319199bb9c868eed274
+    pin KUBECTL 2447cb78911b10a667202b078eeb30541ec78d1280c3682921dc81607e148d96
+    pin HELM 8dc25671120a4af197afe7ad9041fb8e1dd71bc01e5ef73dba1139cbc9e9f44b
+    pin GRPCURL 246a6669e58c282dcaf0e9dcb06dd1c8681833d59df24eb83d3123ec64c2d2e5
+    pin TILT 5db0bd3a690db4d12ddf22afbe14df5a56f0d6351731694c2e1e59158b3eb00c
+    ;;
+  darwin-arm64)
+    pin KIND ceaf40df1d1551c481fb50e3deb5c3deecad5fd599df5469626b70ddf52a1518
+    pin KUBECTL cf699c56340dc775230fde4ef84237d27563ea6ef52164c7d078072b586c3918
+    pin HELM e2442d8f05d53d84c39b869bc5fe5affad247ee2f4c706a040919c146edb1f94
+    pin GRPCURL d8391485e99a728a3a4e82af3fd621f9fdea0c417a74e5122803ad20b207b623
+    pin TILT d8c701ada9d3ee29c983651a8f344d8a4c13363e6c25a843b478aa4444ee6f30
+    ;;
+esac
 
 # Prefix for commands that need root. Empty when already root, `sudo -n` when
 # that works, and empty again when neither — each caller decides what to do with
@@ -82,8 +155,17 @@ want_version() {
   return 1
 }
 
+file_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
 download() {
-  # download <url> <dest>
+  # download <url> <dest> <sha256>
+  # <dest> is kept only when it has <sha256>. HTTPS only, redirects included.
   # GitHub release downloads (grpcurl, tilt) can answer 500 for longer than
   # fixed 2 s retries last: four attempts over ~6 s have all failed. Match
   # install-fc-vendor.sh: curl's doubling backoff spreads seven attempts over
@@ -91,8 +173,15 @@ download() {
   # A transfer that stalls is an error too: one attempt that averaged under
   # 10 KB/s for 30 s is dropped and retried, where a hung HTTP/2 stream once
   # held a CI shard for 39 minutes.
-  curl -fsSL --retry 6 --retry-all-errors \
+  curl --proto '=https' --proto-redir '=https' -fsSL --retry 6 --retry-all-errors \
     --connect-timeout 20 --speed-limit 10240 --speed-time 30 "$1" -o "$2"
+  local got
+  got="$(file_sha256 "$2")"
+  if [[ "$got" != "$3" ]]; then
+    rm -f "$2"
+    log "ERROR: $1 has sha256 $got, not the pinned $3" >&2
+    return 1
+  fi
 }
 
 install_kind() {
@@ -101,9 +190,13 @@ install_kind() {
     return
   fi
   log "downloading kind $KIND_VERSION → $INSTALL_DIR/kind"
+  local tmp
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064 # capture this function-local path now
+  trap "rm -rf $tmp" RETURN
   download "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-${OS}-${ARCH}" \
-    "$INSTALL_DIR/kind"
-  chmod +x "$INSTALL_DIR/kind"
+    "$tmp/kind" "$KIND_SHA256"
+  install -m 0755 "$tmp/kind" "$INSTALL_DIR/kind"
 }
 
 install_kubectl() {
@@ -112,9 +205,13 @@ install_kubectl() {
     return
   fi
   log "downloading kubectl $KUBECTL_VERSION → $INSTALL_DIR/kubectl"
+  local tmp
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064 # capture this function-local path now
+  trap "rm -rf $tmp" RETURN
   download "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/${OS}/${ARCH}/kubectl" \
-    "$INSTALL_DIR/kubectl"
-  chmod +x "$INSTALL_DIR/kubectl"
+    "$tmp/kubectl" "$KUBECTL_SHA256"
+  install -m 0755 "$tmp/kubectl" "$INSTALL_DIR/kubectl"
 }
 
 install_helm() {
@@ -127,7 +224,7 @@ install_helm() {
   tmp=$(mktemp -d)
   trap "rm -rf $tmp" RETURN
   download "https://get.helm.sh/helm-${HELM_VERSION}-${OS}-${ARCH}.tar.gz" \
-    "$tmp/helm.tar.gz"
+    "$tmp/helm.tar.gz" "$HELM_SHA256"
   tar -xzf "$tmp/helm.tar.gz" -C "$tmp"
   install -m 0755 "$tmp/${OS}-${ARCH}/helm" "$INSTALL_DIR/helm"
 }
@@ -152,7 +249,7 @@ install_grpcurl() {
     darwin) capitalized_os=osx ;;
   esac
   download "https://github.com/fullstorydev/grpcurl/releases/download/${GRPCURL_VERSION}/grpcurl_${GRPCURL_VERSION#v}_${capitalized_os}_${grpc_arch}.tar.gz" \
-    "$tmp/grpcurl.tar.gz"
+    "$tmp/grpcurl.tar.gz" "$GRPCURL_SHA256"
   tar -xzf "$tmp/grpcurl.tar.gz" -C "$tmp"
   install -m 0755 "$tmp/grpcurl" "$INSTALL_DIR/grpcurl"
 }
@@ -176,7 +273,7 @@ install_tilt() {
     arm64) tilt_arch=arm64 ;;
   esac
   download "https://github.com/tilt-dev/tilt/releases/download/v${TILT_VERSION}/tilt.${TILT_VERSION}.${tilt_os}.${tilt_arch}.tar.gz" \
-    "$tmp/tilt.tar.gz"
+    "$tmp/tilt.tar.gz" "$TILT_SHA256"
   tar -xzf "$tmp/tilt.tar.gz" -C "$tmp" tilt
   install -m 0755 "$tmp/tilt" "$INSTALL_DIR/tilt"
 }
@@ -226,7 +323,7 @@ install_go() {
   tmp=$(mktemp -d)
   trap "rm -rf $tmp" RETURN
   download "https://go.dev/dl/go${GO_VERSION}.${OS}-${ARCH}.tar.gz" \
-    "$tmp/go.tar.gz"
+    "$tmp/go.tar.gz" "$GO_SHA256"
   install -d -m 0755 "$go_prefix" 2>/dev/null || true
   rm -rf "${go_prefix}/go"
   tar -C "$go_prefix" -xzf "$tmp/go.tar.gz"

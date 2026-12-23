@@ -404,6 +404,7 @@ impl KubernetesSubstrate {
             runtime_kind: None,
             gvisor: None,
             gpu: None,
+            memory_declared: false,
         };
         let common = SandboxPodCommon {
             pod_name: &execution.pod_name,

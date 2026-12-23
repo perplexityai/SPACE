@@ -693,6 +693,16 @@ fn prepare_native_create_request(
     if let Some(policy) = &request.network_policy {
         crate::controllers::ensure_no_egress_forward_rules(policy, PublicApiError::bad_request)?;
     }
+    if let Some(guest_config) = &request.guest_config {
+        let runtime = request
+            .runtime
+            .unwrap_or(pplx_space_execution_spec::RuntimeKind::Firecracker);
+        pplx_space_guest_config::admit_guest_config(
+            guest_config,
+            pplx_space_guest_config::create_environment(runtime),
+        )
+        .map_err(|err| PublicApiError::bad_request(format!("guest_config rejected: {err}")))?;
+    }
     // Hash the parsed client request before applying server defaults. This keeps
     // idempotent retries stable across rolling deploys where older API replicas
     // still hash the omitted policy as null.
@@ -920,6 +930,7 @@ pub async fn update_sandbox(
     let payload_json = UpdateSandboxOperationPayload {
         sandbox_id,
         request,
+        legacy_guest_config: None,
     }
     .into_json();
 
@@ -1369,11 +1380,11 @@ fn validate_update_request(request: &UpdateSandboxRequest) -> Result<(), PublicA
         .map_err(PublicApiError::request_limit)
 }
 
-fn request_fingerprint(
+pub(super) fn request_fingerprint(
     request: &impl serde::Serialize,
 ) -> Result<RequestFingerprint, PublicApiError> {
     let bytes = serde_json::to_vec(request).map_err(|error| {
-        tracing::error!(error = %error, "failed to serialize public create sandbox request");
+        tracing::error!(error = %error, "failed to serialize public create request");
         PublicApiError::internal()
     })?;
     let digest = Sha256::digest(bytes);

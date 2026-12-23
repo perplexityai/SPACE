@@ -662,6 +662,37 @@ pub(crate) mod service_tests {
     }
 
     #[test]
+    fn pool_create_preserves_the_resume_receipt_and_route() {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, &id, SandboxState::Started);
+        let row = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+        for shape in [
+            None,
+            Some(SandboxEffectiveShape {
+                vcpu: Some(8),
+                applied_vcpu: Some(2),
+                ..Default::default()
+            }),
+        ] {
+            let resumed = ResumeResponse {
+                effective_shape: shape,
+                route_identity: Some(crate::proto::SpaceApiRouteIdentity {
+                    route_generation: Some(4),
+                    ..Default::default()
+                }),
+            };
+            let created = super::grpc_core::resumed_pool_create_response(
+                (row.clone(), resumed.clone()),
+                BootMode::BaseSnapshot,
+            );
+            assert_eq!(created.sandbox_id, id);
+            assert_eq!(created.route_identity, resumed.route_identity);
+            assert_eq!(created.effective_shape, shape);
+        }
+    }
+
+    #[test]
     fn pool_create_forwards_route_identity_to_adoption() {
         let route_identity = crate::proto::SpaceApiRouteIdentity {
             route_generation: Some(1),
@@ -674,6 +705,7 @@ pub(crate) mod service_tests {
 
         let adopt = super::grpc_core::pool_adoption_request(
             &create,
+            None,
             "seed".to_string(),
             DEPLOY_SANDBOX_OWNER.to_string(),
             crate::proto::AutoLifecyclePolicy::default(),
@@ -805,12 +837,31 @@ pub(crate) mod service_tests {
         );
     }
 
+    /// A service whose Template Manager predates the policy read, so a hint
+    /// check is answered through the template-policy cache.
+    fn service_checking_hints_through_the_cache(
+        conn: crate::db::Connection,
+    ) -> SandboxManagerService {
+        SandboxManagerService::new_with_options(
+            conn,
+            SandboxManagerServiceOptions {
+                template_resolver: Arc::new(
+                    crate::template_resolver::fake::FakeTemplateResolver::refusing(
+                        Status::unavailable("template-manager is outside this test"),
+                    )
+                    .refusing_policy_reads(Status::unimplemented("predates the policy read")),
+                ),
+                ..SandboxManagerServiceOptions::for_test()
+            },
+        )
+    }
+
     #[tokio::test]
     async fn pool_adoption_template_policy_failure_leaves_donor_unclaimed() {
         let conn = crate::db::test_conn();
         let id = SandboxId::new();
         insert_pool_donor(&conn, id);
-        let service = service_for_teardown_test(conn);
+        let service = service_checking_hints_through_the_cache(conn);
         let cache = service.template_network_policies.clone();
         let (started, ready) = tokio::sync::oneshot::channel();
         let (fail, failure) = tokio::sync::oneshot::channel();
@@ -1001,7 +1052,7 @@ pub(crate) mod service_tests {
         let conn = crate::db::test_conn();
         let id = SandboxId::new();
         insert_pool_donor(&conn, id);
-        let service = service_for_teardown_test(conn);
+        let service = service_checking_hints_through_the_cache(conn);
         let policy = pplx_space_net_common::proto::NetworkPolicyV1::from(
             &pplx_space_net_common::NetworkPolicyV1::deny_all(),
         );
@@ -1161,6 +1212,7 @@ pub(crate) mod service_tests {
             "resume_response_route_identity_wire_encoding",
             hex::encode(
                 ResumeResponse {
+                    effective_shape: None,
                     route_identity: Some(route_identity.clone()),
                 }
                 .encode_to_vec()
@@ -1630,6 +1682,14 @@ pub(crate) mod service_tests {
 
         let error = super::grpc_pool_wait_clone::inherited_policy_to_check(unresolved(), true)
             .expect_err("a running gateway must not be claimed with an unknown policy");
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        // An unguarded adoption waits on a default that doesn't match its
+        // reference too; only a guarded one answers the mismatch.
+        let mismatch = Err(pplx_space_sbx_mgr_client::policy_ref_mismatch_status(
+            Status::failed_precondition("template-manager's default doesn't match its reference"),
+        ));
+        let error = super::grpc_pool_wait_clone::inherited_policy_to_check(mismatch, true)
+            .expect_err("a running gateway must not be claimed with a mismatched default");
         assert_eq!(error.code(), tonic::Code::Unavailable);
 
         assert_eq!(
@@ -5199,6 +5259,7 @@ pub(crate) mod service_tests {
                 PolicyAuthority::Cluster,
                 false,
                 false,
+                crate::db::ForwardRulesWrite::Guarded,
             )
             .unwrap()
             .decision
@@ -5389,6 +5450,7 @@ pub(crate) mod service_tests {
                 policy_generation: 1,
                 authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
                 sync_to_gateway: true,
+                ..Default::default()
             }))
             .await
             .expect_err("sync network policy update must require gateway confirmation");
@@ -5443,6 +5505,7 @@ pub(crate) mod service_tests {
                 policy_generation: 1,
                 authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
                 sync_to_gateway: true,
+                ..Default::default()
             }))
             .await
             .expect_err("sync network policy update must be rejected for a pool member");
@@ -5487,6 +5550,7 @@ pub(crate) mod service_tests {
                 // the async path -- the serialization being exercised is the
                 // wake-lock acquisition, not the gateway round-trip.
                 sync_to_gateway: false,
+                ..Default::default()
             })
         };
 
@@ -6856,6 +6920,7 @@ pub(crate) mod service_tests {
             namespace: "test-netns",
             vcpu: Some(1),
             memory_mib: 512,
+            shape: effective_shape(Some(8), Some(448), Some(2), None),
             has_netns_path: true,
             execution: &execution,
             execution_generation: Some(1),
@@ -6877,6 +6942,9 @@ pub(crate) mod service_tests {
                     .is_some_and(|value| value == "runtime_activated")
             })
             .expect("runtime activation must emit a timeline event");
+        assert_eq!(event.get("effective_vcpu").map(String::as_str), Some("8"));
+        assert_eq!(event.get("applied_vcpu").map(String::as_str), Some("2"));
+        assert!(!event.contains_key("applied_memory_mib"));
         assert_eq!(
             event.get("restore_storage_uri_present").map(String::as_str),
             Some("true")
@@ -6891,6 +6959,12 @@ pub(crate) mod service_tests {
                 .get("restored_snapshot_local_artifact_id")
                 .map(String::as_str),
             Some(local_artifact_id.as_str())
+        );
+        assert_eq!(event.get("memory_mib").map(String::as_str), Some("512"));
+        assert_eq!(
+            event.get("effective_memory_mib").map(String::as_str),
+            Some("448"),
+            "runtime activation must report guest memory apart from the cgroup limit"
         );
         assert!(
             event
@@ -10123,6 +10197,7 @@ pub(crate) mod service_tests {
             restore_artifact_as_new: None,
             expected_local_artifact_id: None,
             cold_boot_target_environment: None,
+            memory_declared: false,
         }
     }
 
@@ -18683,6 +18758,7 @@ pub(crate) mod service_tests {
                     target_state,
                     vcpu: populated.then_some(0),
                     memory_mib: populated.then_some(512),
+                    memory_declared: populated,
                     suspend_restore_storage_uri: populated.then(|| "s3://bucket/checkpoint".into()),
                     suspend_restore_source_node: populated.then(|| "source-node".into()),
                     expected_local_artifact_id: populated
@@ -18697,6 +18773,7 @@ pub(crate) mod service_tests {
                         assert_eq!(request.sandbox_id, "sandbox-id");
                         assert_eq!(request.vcpu, start.vcpu);
                         assert_eq!(request.memory_mib, start.memory_mib);
+                        assert_eq!(request.memory_declared, start.memory_declared);
                         assert_eq!(request.blocking, timeout.is_some());
                         assert_eq!(request.ready_timeout_secs, timeout);
                         assert_eq!(
@@ -23502,6 +23579,7 @@ pub(crate) mod service_tests {
             suspend_restore_storage_uri: None,
             suspend_restore_source_node: None,
             route_identity: None,
+            memory_declared: false,
         };
         assert_eq!(
             SandboxStartPath::from_request(&req),

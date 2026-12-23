@@ -328,7 +328,7 @@ fn admin_openapi_value() -> Value {
                     "responses": {
                         "204": { "description": "Deleted" },
                         "403": { "description": "Caller is not a managing organization admin, or the organization is the managing organization" },
-                        "409": { "description": "Not deleted: rows still reference the organization. reason is org_has_users while it has users (delete them or move them to another organization); org_has_sandboxes while it has sandboxes, including deleted ones whose records are kept for retention; org_has_archived_sandboxes while it has archived sandboxes; org_has_templates while it owns a template that is not deleted; org_has_retained_deleted_templates when every template it owns is deleted but retention still keeps the records, with retained_until naming about when the last goes, omitted while a node still caches one (retry later); org_has_orphaned_snapshot_storage when it has no sandboxes but its master key still encrypts snapshot storage locations its deleted snapshots left behind, which the snapshot storage sweeper does not remove; org_has_node_groups while it owns node groups (release each with :assign-org and a null org_id, or delete it once its nodes are relabeled or retired); or org_manages_cluster when it became the managing organization during the request. When several remain, the next delete names the next. API keys, credentials and operations are deleted with the organization, and its child organizations are detached (their parent_id becomes null)" }
+                        "409": { "description": "Not deleted: rows still reference the organization. reason is org_has_users while it has users (delete them or move them to another organization); org_has_sandboxes while it has sandboxes, including deleted ones whose records are kept for retention; org_has_archived_sandboxes while it has archived sandboxes; org_has_templates while it owns a template that is not deleted; org_has_retained_deleted_templates when every template it owns is deleted but retention still keeps the records, with retained_until naming about when the last goes, omitted while a node still caches one (retry later); org_has_orphaned_snapshot_storage when it has no sandboxes but its master key still encrypts snapshot storage locations its deleted snapshots left behind, which the snapshot storage sweeper does not remove; org_has_volumes while it has volumes; org_has_node_groups while it owns node groups (release each with :assign-org and a null org_id, or delete it once its nodes are relabeled or retired); or org_manages_cluster when it became the managing organization during the request. When several remain, the next delete names the next. API keys, credentials and operations are deleted with the organization, and its child organizations are detached (their parent_id becomes null)" }
                     }
                 }
             },
@@ -360,7 +360,7 @@ fn admin_openapi_value() -> Value {
                     "summary": "Delete a user",
                     "responses": {
                         "204": { "description": "Deleted" },
-                        "409": { "description": "Not deleted. reason is self_mutation when the caller targeted itself, user_owns_sandboxes when the user still owns sandboxes, user_owns_retained_deleted_sandboxes when its only sandboxes are deleted ones whose records are kept for retention until retained_until (retry after that), or user_owns_archived_sandboxes when it still owns archived sandboxes" }
+                        "409": { "description": "Not deleted. reason is self_mutation when the caller targeted itself, user_owns_sandboxes when the user still owns sandboxes, user_owns_retained_deleted_sandboxes when its only sandboxes are deleted ones whose records are kept for retention until retained_until (retry after that), user_owns_archived_sandboxes when it still owns archived sandboxes, or user_owns_volumes when volumes are still recorded under it" }
                     }
                 }
             },
@@ -1117,6 +1117,24 @@ fn insert_audit_event_paths(paths: &mut Map<String, Value>) {
 }
 
 fn insert_rate_limit_paths(paths: &mut Map<String, Value>) {
+    let content = json!({ "application/json": { "schema": {
+        "type": "object",
+        "required": ["limits", "version", "default_rps"],
+        "properties": {
+            "limits": { "type": ["string", "null"] },
+            "version": { "type": ["string", "null"] },
+            "updated_by": { "type": ["string", "null"] },
+            "updated_at": { "type": ["string", "null"] },
+            "default_rps": { "type": "number" },
+            "routes": {
+                "description": "Suggested override keys for native, E2B, session and documentation routes across public and shared hosts. Use each METHOD /path key verbatim. Preserve saved keys outside this list.",
+                "type": "array",
+                "items": { "type": "string" },
+                "uniqueItems": true,
+                "readOnly": true
+            }
+        }
+    } } });
     paths.insert(
         "/rate-limits".to_string(),
         json!({
@@ -1124,7 +1142,7 @@ fn insert_rate_limit_paths(paths: &mut Map<String, Value>) {
                 "summary": "Read the cluster's request-rate limits",
                 "description": "Requires a managing-organization administrator. limits is the SPACE_API_REQUEST_RATE_LIMITS document the API pods read at startup, null when none is stored (every route gets default_rps); version is what a replace must send back.",
                 "responses": {
-                    "200": { "description": "Stored limits" },
+                    "200": { "description": "Stored limits and suggested route keys.", "content": content },
                     "403": { "description": "Caller is not a managing-organization administrator" },
                     "404": { "description": "This deployment keeps its limits outside the admin API" }
                 }
@@ -1145,7 +1163,7 @@ fn insert_rate_limit_paths(paths: &mut Map<String, Value>) {
                     } } }
                 },
                 "responses": {
-                    "200": { "description": "Stored; the API Deployments are rotating" },
+                    "200": { "description": "Same limits and routes as GET, with the new version. The API Deployments are rotating.", "content": content },
                     "400": { "description": "The limits do not parse" },
                     "403": { "description": "Caller is not a managing-organization administrator" },
                     "404": { "description": "This deployment keeps its limits outside the admin API" },

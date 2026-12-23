@@ -1,0 +1,88 @@
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# Each directory supplies all its TOML cases to one independent test. The
+# local runner and wiring check use the same list as the functional suite.
+_SUITES = {
+    "traffic_test": "cases",
+    "tls_authority_test": "tls-authority/on",
+}
+
+_ALL_SUITES = ["--suite=" + directory for directory in _SUITES.values()]
+
+_RUNNER = ["//bazel:gateway_traffic_runner.sh"]
+
+_ARGS = [
+    "--gateway",
+    "$(rlocationpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
+    "--control",
+    "$(rlocationpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
+    "--build-git-sha",
+    "$(rlocationpath //docker:build_git_sha)",
+    "--python",
+    "$(PYTHON3)",
+]
+
+# The declared Python toolchain lists the cases and builds the harness venv
+# from the hash-locked requirements with its bundled pip.
+_DATA = [
+    "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
+    "//crates/tools/net/gateway/bench:netgtw-traffic-control",
+    "//docker:build_git_sha",
+    "//scripts:netgtw_traffic_srcs",
+    "@rules_python//python:current_py_toolchain",
+]
+
+_TOOLCHAINS = ["@rules_python//python:current_py_toolchain"]
+
+sh_binary(
+    name = "traffic",
+    srcs = _RUNNER,
+    args = _ARGS + _ALL_SUITES,
+    data = _DATA + ["//:nftables_inputs"],
+    toolchains = _TOOLCHAINS,
+    visibility = ["//bazel:__pkg__"],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
+sh_test(
+    name = "wiring_test",
+    size = "small",
+    srcs = _RUNNER,
+    args = _ARGS + _ALL_SUITES + ["--check-wiring"],
+    data = _DATA,
+    toolchains = _TOOLCHAINS,
+    visibility = ["//bazel:__pkg__"],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
+# Host nftables and mount/network/PID namespaces require privileged local
+# execution. The DNS relay and pinned public TLS identity use the network.
+[
+    sh_test(
+        name = name,
+        size = "enormous",
+        srcs = _RUNNER,
+        args = _ARGS + ["--suite=" + directory],
+        data = _DATA + ["//:nftables_inputs"],
+        tags = [
+            "external",
+            "functional_test",
+            "gateway-traffic",
+            "no-cache",
+            "no-remote-exec",
+            "no-sandbox",
+            "requires-network",
+        ],
+        toolchains = _TOOLCHAINS,
+        visibility = ["//visibility:public"],
+        deps = ["@rules_shell//shell/runfiles"],
+    )
+    for name, directory in _SUITES.items()
+]
+
+test_suite(
+    name = "functional_tests",
+    tests = [":" + name for name in _SUITES],
+    visibility = ["//bazel:__pkg__"],
+)

@@ -73,6 +73,9 @@ felt; `FeatureFlagProvider` promises reads served from local state.
 
 ### File resolver
 
+Standard release and Kind builds always omit flagd. Use a custom image built
+outside those settings with the `flagd` crate feature enabled.
+
 The smallest working setup, and the one to start with in Kind or local
 development. No daemon, no network:
 
@@ -142,6 +145,7 @@ can match on beyond the subject.
 | `space-snapshot-retention-config` | JSON object | cluster id | none | env-configured limits |
 | `space-idle-delete-enabled` | boolean | cluster id | none | off |
 | `space-template-sparse-aware-reads` | boolean | template name | none | on |
+| `space-sbx-mgr-reject-oversized-memory` | boolean | sandbox id | `cluster_id` | off |
 
 Each fallback is chosen so that losing the flag backend cannot turn a
 guardrail off: the limiters fall back **on**, and the flags
@@ -164,9 +168,7 @@ resolves as it did before the attribute existed.
 
 A process sends no attribute when it has no valid `SPACE_CLUSTER_ID`, or when
 it runs a version that predates the attribute, as old replicas do during a
-rollout and every replica does after a rollback. In Eppo, every condition on a
-missing attribute fails except `IS_NULL` set to true, so that process resolves
-as if the rule weren't there. In flagd, JSONLogic reads a missing `cluster_id`
+rollout and every replica does after a rollback. In flagd, JSONLogic reads a missing `cluster_id`
 as null, so a negated rule (`!=`, or `!` around `in`) does match it. Match the
 clusters you mean positively, with `==` or `in` against an array: `in` against
 a string is a substring test, so `cluster-1` is in `"cluster-10,cluster-11"`.
@@ -262,7 +264,7 @@ to every backend reached through the adapter, not just flagd.
 *structure* type, so a flag whose value is a bare number, a string, or a
 top-level array cannot be resolved at all. This is why
 `space-net-gateway-known-egress-domains` is defined as
-`{"domains": [...]}` rather than as the bare array Eppo serves; its reader
+`{"domains": [...]}` rather than as a bare array; its reader
 accepts either.
 
 **flagd 0.2.2 stringifies anything nested inside a JSON flag.** Its in-process
@@ -338,7 +340,7 @@ instead.
 
 ## What an operator gives up
 
-flagd has no management console. Compared with Eppo:
+flagd has no management console. Compared with a hosted feature-flag service:
 
 - Flag changes are configuration changes — a file or ConfigMap edit, reviewed
   and rolled out like any other, rather than a console toggle.
@@ -361,7 +363,7 @@ These get conflated, so, precisely:
   resolves a flag.
 - **The OpenTelemetry demo** happens to use OpenFeature with flagd. That is a
   demo's choice, not a dependency. OpenTelemetry is not a flag service and is
-  not an Eppo equivalent.
+  not a feature-flag provider equivalent.
 
 None of them is required to run SPACE. A deployment with no flag provider is
 supported; it simply cannot change a flag without a redeploy.

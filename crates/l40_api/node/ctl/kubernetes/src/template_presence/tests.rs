@@ -11,6 +11,7 @@ fn template_presence_current_detects_matching_metadata() {
         labels: BTreeMap::from([(seed.clone(), TEMPLATE_PRESENT_LABEL_VALUE.to_string())]),
         annotations: BTreeMap::from([(seed, "sha256:abc".to_string())]),
         network_slots_capacity: None,
+        sandbox_capacity: Default::default(),
     };
 
     assert!(template_presence_current(&current, &desired));
@@ -36,6 +37,7 @@ fn template_presence_current_detects_stale_owned_labels() {
             (stale, "sha256:def".to_string()),
         ]),
         network_slots_capacity: None,
+        sandbox_capacity: Default::default(),
     };
 
     assert!(!template_presence_current(&current, &desired));
@@ -54,6 +56,7 @@ fn template_presence_current_ignores_stale_third_party_annotations() {
             (stale, "sha256:def".to_string()),
         ]),
         network_slots_capacity: None,
+        sandbox_capacity: Default::default(),
     };
 
     assert!(template_presence_current(&current, &desired));
@@ -77,6 +80,7 @@ fn template_presence_current_detects_mismatched_presence_annotation() {
         labels: BTreeMap::from([(seed.clone(), TEMPLATE_PRESENT_LABEL_VALUE.to_string())]),
         annotations: BTreeMap::from([(seed, "sha256:def".to_string())]),
         network_slots_capacity: None,
+        sandbox_capacity: Default::default(),
     };
 
     assert!(!template_presence_current(&current, &desired));
@@ -128,6 +132,7 @@ fn template_presence_detects_missing_presence_annotation_for_existing_label() {
         labels: BTreeMap::from([(seed, TEMPLATE_PRESENT_LABEL_VALUE.to_string())]),
         annotations: BTreeMap::new(),
         network_slots_capacity: None,
+        sandbox_capacity: Default::default(),
     };
 
     assert!(!template_presence_current(&current, &desired));
@@ -142,6 +147,7 @@ fn template_presence_detects_missing_presence_label_for_existing_annotation() {
         labels: BTreeMap::new(),
         annotations: BTreeMap::from([(seed, "sha256:abc".to_string())]),
         network_slots_capacity: None,
+        sandbox_capacity: Default::default(),
     };
 
     assert!(!template_presence_current(&current, &desired));

@@ -258,33 +258,6 @@ module "app_deploy" {
       ]
     },
     {
-      # Eppo SDK key: one externally-owned secret per AWS account, shared by
-      # every cluster in it.
-      # Nothing in this repo creates it, so the name has to be a variable each
-      # cluster's tfvars sets. Deriving it from local.name would name a
-      # per-cluster secret no account has, and would do so convincingly — the
-      # interpolation, the IAM grant, and the rendered ExternalSecret all look
-      # right whether or not anyone made the secret.
-      #
-      # Naming the secret is also the gate, rather than a boolean beside it.
-      # Every other gated entry here reads a secret whose name this stack knows
-      # either way, so its `enabled` says "is the value there yet"; this one's
-      # name is itself the deployment choice, and a separate boolean would be a
-      # second knob free to disagree with it. A deployment that configures no
-      # flag provider names nothing and syncs nothing; modules/app_deploy owns
-      # what an unnamed entry does to the Secrets Manager grant.
-      name               = "space-eppo"
-      target_secret_name = "space-eppo"
-      enabled            = var.eppo_secret_id != ""
-      data = [
-        {
-          secret_key = "EPPO_SDK_KEY"
-          remote_key = var.eppo_secret_id
-          property   = "EPPO_SDK_KEY"
-        }
-      ]
-    },
-    {
       # Server-TLS keypair the space-credmgr-authority Deployment mounts at
       # /etc/space-credmgr-tls. The SM secret stores the PEMs under
       # underscore property names (tls_crt / tls_key) because external-secrets

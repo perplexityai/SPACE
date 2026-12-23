@@ -101,6 +101,7 @@ fn unchanged_policy_repairs_only_a_live_non_pool_gateway() {
                 PolicyAuthority::Cluster,
                 true,
                 true,
+                ForwardRulesWrite::Guarded,
             )
             .unwrap(),
             expected,
@@ -124,6 +125,7 @@ fn applied_policy_reaches_only_a_live_non_pool_gateway() {
                 PolicyAuthority::Cluster,
                 true,
                 false,
+                ForwardRulesWrite::Guarded,
             )
             .unwrap(),
             NetworkPolicyOverrideUpdateOutcome {

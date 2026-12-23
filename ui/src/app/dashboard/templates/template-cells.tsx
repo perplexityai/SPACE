@@ -138,12 +138,12 @@ export function NodeSnapshotIcon({ availability }: { availability: TemplateNodeA
 export function formatShortDateTime(value: string) {
   const date = new Date(value);
   if (isNaN(date.getTime())) return value;
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return [
-    pad(date.getDate()),
-    pad(date.getMonth() + 1),
-    pad(date.getFullYear() % 100),
-  ].join('/') + ` ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return date.toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
 
 export function warmPoolLabel(pool: TemplateReleaseWarmPool) {
@@ -234,10 +234,10 @@ export function LatestBuildCell({ latest, now }: { latest: LatestBuild | undefin
       );
     case 'build':
       return (
-        <Space size={4} wrap={false}>
+        <Space size={4} wrap>
           <BuildStateTag state={latest.build.state} statusError={latest.build.status_error} />
           <Tooltip title={new Date(latest.build.created_at).toLocaleString()}>
-            <Text type="secondary" className="space-tabular" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+            <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-caption)', whiteSpace: 'nowrap' }}>
               {formatAge(latest.build.created_at, now)} ago
             </Text>
           </Tooltip>

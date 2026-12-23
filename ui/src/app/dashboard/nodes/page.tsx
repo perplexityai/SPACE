@@ -1,5 +1,7 @@
+import { ConfirmAction } from '@/components/confirm-action';
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'wouter';
+import styles from './nodes.module.css';
 import { adminApi } from '@/lib/api';
 import { nodeActions, type NodeAction } from '@/lib/node-actions';
 import {
@@ -20,7 +22,7 @@ import { isNodeSortKey, sortNodes, type NodeSortFacts, type NodeSortKey, type No
 import { TypedConfirmModal } from '@/components/typed-confirm-modal';
 import { shownName } from '@/lib/node-filter';
 import { DrainPreviewAll, DrainPreviewPanel, ReadinessBadge } from '@/components/drain-preview';
-import { MetricCard, PageHeader, SectionPanel, StatusPill, type SemanticTone } from '@/components/ui-primitives';
+import { MetricCard, PageHeader, SectionPanel, StatusPill, stackColumns, type SemanticTone } from '@/components/ui-primitives';
 import {
   DRAIN_CHANGED,
   compactDrainCell,
@@ -54,7 +56,7 @@ import {
 } from '@/lib/node-occupancy';
 import { withTimeout } from '@/lib/serial-reads';
 import { useAuth } from '@/lib/auth';
-import { publicSandboxIdFromAny } from '@/lib/sandbox-id';
+import { publicSandboxIdFromAny, sandboxLabelOrId } from '@/lib/sandbox-id';
 import {
   AdminNodeResponse,
   DrainMode,
@@ -79,7 +81,6 @@ import {
   Input,
   Modal,
   Pagination,
-  Popconfirm,
   Select,
   Space,
   Table,
@@ -296,7 +297,7 @@ function mergeNodesMonotonic<T extends NodeView>(previous: T[], next: T[]): T[] 
 function renderDrainability(node: NodeRow) {
   const d = node.drainability;
   if (!d) {
-    return <Text type="secondary" style={{ fontSize: 12 }}>Server did not return score</Text>;
+    return <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>Server did not return score</Text>;
   }
   const drainBlockers = typeof d.drain_blockers === 'number' ? d.drain_blockers : 0;
   const terminateBlockers = typeof d.terminate_blockers === 'number' ? d.terminate_blockers : 0;
@@ -328,7 +329,7 @@ function renderDrainability(node: NodeRow) {
     <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tooltipLines}</span>}>
       <Space orientation="vertical" size={2} style={{ minWidth: 0 }}>
         <StatusPill tone={tone}>{badgeText}</StatusPill>
-        <Text type="secondary" className="space-tabular" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
+        <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-caption)' }}>
           {d.live_residents} live · {d.live_long_runners} &gt;{d.long_runner_age_hours}h · {d.local_snapshots} snaps
         </Text>
       </Space>
@@ -408,7 +409,7 @@ function renderNodeLiveness(node: NodeView, nowMs: number) {
 
   return (
     <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tooltip}</span>}>
-      <span style={{ display: 'inline-flex' }}>{pill}</span>
+      <span style={{ display: 'inline-flex', maxWidth: '100%' }}>{pill}</span>
     </Tooltip>
   );
 }
@@ -1251,7 +1252,7 @@ export default function NodesPage() {
     const preview = record.role === 'worker' ? readinessByNode.get(record.id) : undefined;
     if (record.role !== 'worker' || (!preview && !activePreviewAll)) return null;
     return (
-      <div data-readiness-node={record.id}>
+      <div data-readiness-node={record.id} style={{ overflowWrap: 'anywhere' }}>
         <ReadinessBadge result={preview?.readiness} failure={preview?.failure} />
         {preview?.readiness.verdict === 'unknown' && (
           preview.failure || preview.readiness.reasons.length || preview.readiness.pending?.length || preview.readiness.blocked?.length
@@ -1259,7 +1260,8 @@ export default function NodesPage() {
           <Button
             size="small"
             type="link"
-            style={{ padding: 0, height: 'auto', marginLeft: 4 }}
+            className={styles.action}
+            style={{ marginLeft: 4 }}
             aria-label={`View details: drain readiness for ${shownName(record)}`}
             onClick={() => setPreviewDetails({ name: shownName(record), row: preview })}
           >
@@ -1272,11 +1274,119 @@ export default function NodesPage() {
 
   const isDrainCandidatesMode = triageTab === 'drain_candidates';
 
+  const sourceLoaded = isDrainCandidatesMode ? drainCandidates !== null : nodesLoaded;
+  const rowActions = (record: NodeRow) => {
+    const target = record.name ? `${record.name} · ${record.id}` : record.id;
+    const offered = nodeActions(record, substrate);
+    const gentleDrain = offered.find((a) => a.label === 'Drain');
+    const forcedDrain = offered.find((a) => a.label === 'Forced drain' || a.label === 'End hold now');
+    const terminate = offered.find((a) => a.action === 'terminate');
+    const canUndrain = offered.some((a) => a.action === 'undrain');
+    return (
+      <Space size={2} wrap>
+        {(record.role === 'worker' || record.role === 'builder') && (
+          <Tooltip title={reconcileUnavailableReason(record) || 'Reconcile network policies'}>
+            <Button
+              type="text"
+              size="small"
+              icon={<IconRefresh size={16} stroke={1.75} />}
+              aria-label="Reconcile network policies"
+              loading={reconcilingNodeId === record.id}
+              disabled={!!reconcileUnavailableReason(record)}
+              onClick={() => handleReconcileNetworkPolicy(record.id)}
+            />
+          </Tooltip>
+        )}
+        {gentleDrain && (
+          <ConfirmAction
+            title={`Drain node ${target}?`}
+            description={gentleDrain.confirm}
+            okText="Drain"
+            okType="danger"
+            onConfirm={() => handleDrain(record.id, 'gentle')}
+          >
+            <Button
+              type="text"
+              size="small"
+              title="Drain"
+              icon={<IconPlayerPause size={16} stroke={1.75} />}
+              aria-label="Drain"
+              loading={drainingNodeId === record.id}
+            />
+          </ConfirmAction>
+        )}
+        {forcedDrain && (
+          <Tooltip
+            title={forcedDrain.label === 'End hold now'
+              ? "End the v2 drain's hold now"
+              : record.drain_phase === 'draining' ? 'Switch to a forced drain' : 'Forced drain'}
+          >
+            <Button
+              type="text"
+              size="small"
+              danger
+              icon={<IconBolt size={16} stroke={1.75} />}
+              aria-label={forcedDrain.label}
+              onClick={() => openTypedAction(record, forcedDrain)}
+            />
+          </Tooltip>
+        )}
+        {canUndrain && (
+          <Tooltip title="Undrain">
+            <Button
+              type="text"
+              size="small"
+              icon={<IconPlayerPlay size={16} stroke={1.75} />}
+              aria-label="Undrain"
+              loading={undrainingNodeId === record.id}
+              onClick={() => handleUndrain(record.id)}
+            />
+          </Tooltip>
+        )}
+        {terminate && (
+          <Tooltip title="Terminate">
+            <Button
+              type="text"
+              size="small"
+              danger
+              icon={<IconPower size={16} stroke={1.75} />}
+              aria-label="Terminate"
+              onClick={() => openTypedAction(record, terminate)}
+            />
+          </Tooltip>
+        )}
+        {record.managed_by === 'space' ? (
+          <ConfirmAction
+            title={`Delete node ${target}?`}
+            okText="Delete"
+            okType="danger"
+            onConfirm={() => handleDelete(record.id)}
+          >
+            <Button
+              type="text"
+              size="small"
+              danger
+              title="Delete"
+              icon={<IconTrash size={16} stroke={1.75} />}
+              loading={deletingNodeId === record.id}
+              aria-label="Delete"
+            />
+          </ConfirmAction>
+        ) : (
+          <Tooltip title="Lifecycle managed by Kubernetes">
+            <Text type="secondary">-</Text>
+          </Tooltip>
+        )}
+      </Space>
+    );
+  };
+
   const nodeColumns: ColumnsType<NodeRow> = [
     {
       title: 'Node',
+      fixed: 'left',
       dataIndex: 'name',
-      width: 210,
+      width: 156,
       ...sortable('name'),
       render: (name: string | null, record) => {
         const metaParts = [record.address, record.instance_id, record.node_group_id].filter(Boolean);
@@ -1284,6 +1394,7 @@ export default function NodesPage() {
           <Space orientation="vertical" size={1} style={{ width: '100%', minWidth: 0 }}>
             <Link
               href={`/dashboard/nodes/${record.id}`}
+              className={styles.target}
               style={{
                 fontWeight: 500,
                 display: 'block',
@@ -1301,7 +1412,7 @@ export default function NodesPage() {
                   type="secondary"
                   className="space-mono space-tabular"
                   style={{
-                    fontSize: 11.5,
+                    fontSize: 'var(--type-caption)',
                     display: 'block',
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
@@ -1319,19 +1430,19 @@ export default function NodesPage() {
     {
       title: 'Role',
       dataIndex: 'role',
-      width: 92,
+      width: 96,
       ...sortable('role'),
       render: (role: NodeRole, record) => (
         <Space orientation="vertical" size={2}>
           <StatusPill tone={roleTone(role)}>{role}</StatusPill>
-          <Text type="secondary" style={{ fontSize: 11 }}>{record.managed_by}</Text>
+          <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>{record.managed_by}</Text>
         </Space>
       ),
     },
     {
       title: 'State',
       dataIndex: 'state',
-      width: 118,
+      width: 110,
       ...sortable('state'),
       render: (value: string | null, record) => {
         const lines = runtimeInstallationLines(record.runtime_installations);
@@ -1339,7 +1450,7 @@ export default function NodesPage() {
         return (
           <Space orientation="vertical" size={2} style={{ width: '100%', minWidth: 0 }}>
             <Space size={4} wrap>
-              <span style={{ fontSize: 12.5 }}>{value || 'registered'}</span>
+              <span style={{ fontSize: 'var(--type-compact)' }}>{value || 'registered'}</span>
               {record.cordoned ? (
                 <Tooltip title="The Kubernetes node is unschedulable">
                   <span style={{ display: 'inline-flex' }}><StatusPill tone="warning">cordoned</StatusPill></span>
@@ -1352,7 +1463,7 @@ export default function NodesPage() {
                   type="secondary"
                   className="space-mono"
                   style={{
-                    fontSize: 11,
+                    fontSize: 'var(--type-caption)',
                     display: 'block',
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
@@ -1375,7 +1486,7 @@ export default function NodesPage() {
     }] : []),
     {
       title: 'Sandboxes',
-      width: 138,
+      width: 112,
       render: (_, record) => {
         if (record.role === 'cluster') return <Text type="secondary">-</Text>;
         const row = occupancy.get(record.id);
@@ -1397,11 +1508,11 @@ export default function NodesPage() {
             ? <StatusPill tone="warning">unavailable</StatusPill>
             : occupancyPending.has(record.id)
               ? (
-                <Text type="secondary" style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
+                <Text type="secondary" style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 'var(--type-caption)' }}>
                   <IconLoader2 size={13} stroke={1.75} /> counting
                 </Text>
               )
-              : <Text type="secondary" style={{ fontSize: 12 }}>-</Text>;
+              : <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>-</Text>;
           const lines = row?.unavailable
             ? ['the sandbox count for this node failed or timed out; it is retried with the next refresh', ...slotLines]
             : slotLines;
@@ -1431,12 +1542,12 @@ export default function NodesPage() {
             }
           >
             <Space size={4} wrap>
-              <Button type="link" size="small" style={{ padding: 0, height: 'auto' }} className="space-tabular" onClick={() => void loadNodeSandboxes(record)}>
+              <Button type="link" size="small" className={`space-tabular ${styles.action}`} onClick={() => void loadNodeSandboxes(record)}>
                 {counts.sandboxes_active} active
               </Button>
               {stale ? <StatusPill tone="neutral">stale</StatusPill> : null}
               {counts.sandboxes_local_snapshots ? (
-                <Text type="secondary" className="space-tabular" style={{ fontSize: 11.5 }}>
+                <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-caption)' }}>
                   {counts.sandboxes_local_snapshots} snaps
                 </Text>
               ) : null}
@@ -1448,13 +1559,13 @@ export default function NodesPage() {
     },
     {
       title: 'Liveness',
-      width: 142,
+      width: 150,
       ...sortable('liveness'),
       render: (_, record) => renderNodeLiveness(record, nodeAgeReferenceMs),
     },
     {
       title: 'Drain',
-      width: 175,
+      width: activePreviewAll ? 200 : 126,
       ...sortable('drain'),
       render: (_, record) => {
         const previewBadge = renderPreviewBadge(record);
@@ -1465,7 +1576,7 @@ export default function NodesPage() {
             ? <StatusPill tone="neutral">{compactDrainCell(v2, nodeAgeReferenceMs)}</StatusPill>
             : previewBadge ? null : <Text type="secondary">-</Text>;
           return (
-            <Space orientation="vertical" size={2}>
+            <Space orientation="vertical" size={2} style={{ width: '100%' }}>
               {idleNode}
               {previewBadge}
             </Space>
@@ -1475,7 +1586,7 @@ export default function NodesPage() {
         const otherEngine = unknownEngine(record);
         if (otherEngine) {
           return (
-            <Space orientation="vertical" size={2}>
+            <Space orientation="vertical" size={2} style={{ width: '100%' }}>
               <StatusPill tone={drainPhaseTone(phase)}>{`${phase} · ${otherEngine}`}</StatusPill>
               {previewBadge}
             </Space>
@@ -1492,13 +1603,14 @@ export default function NodesPage() {
             .filter(Boolean)
             .join('\n');
           return (
-            <Space orientation="vertical" size={2}>
+            <Space orientation="vertical" size={2} style={{ width: '100%' }}>
               <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tooltipV2}</span>}>
-                <Space orientation="vertical" size={2}>
+                <Space orientation="vertical" size={2} style={{ width: '100%' }}>
                   <StatusPill tone={drainPhaseTone(phase)}>
-                    <span className="space-tabular">{elapsedV2 ? `${phase} · v2 · ${elapsedV2}` : `${phase} · v2`}</span>
+                    {phase} · v2
                   </StatusPill>
-                  {v2 ? <Text className="space-tabular" style={{ fontSize: 11.5 }}>{compactDrainCell(v2, nodeAgeReferenceMs)}</Text> : null}
+                  {elapsedV2 ? <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-caption)' }}>{elapsedV2}</Text> : null}
+                  {v2 ? <Text className="space-tabular" style={{ fontSize: 'var(--type-caption)' }}>{compactDrainCell(v2, nodeAgeReferenceMs)}</Text> : null}
                 </Space>
               </Tooltip>
               {previewBadge}
@@ -1509,7 +1621,6 @@ export default function NodesPage() {
           ? formatIsoAge(record.drain_started_at, nodeAgeReferenceMs)
           : null;
         const mode: DrainMode = record.drain_mode ?? 'gentle';
-        const label = elapsed ? `${phase} · ${mode} · ${elapsed}` : `${phase} · ${mode}`;
         const tooltip = [
           mode === 'gentle'
             ? 'gentle: waiting for resident sandboxes to leave on their own'
@@ -1524,12 +1635,13 @@ export default function NodesPage() {
           .filter(Boolean)
           .join('\n');
         return (
-          <Space orientation="vertical" size={2}>
+          <Space orientation="vertical" size={2} style={{ width: '100%' }}>
             <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tooltip}</span>}>
-              <span style={{ display: 'inline-flex' }}>
-                <StatusPill tone={drainPhaseTone(phase)}>
-                  <span className="space-tabular">{label}</span>
-                </StatusPill>
+              <span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 2 }}>
+                <StatusPill tone={drainPhaseTone(phase)}>{phase}</StatusPill>
+                <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-caption)' }}>
+                  {elapsed ? `${mode} · ${elapsed}` : mode}
+                </Text>
               </span>
             </Tooltip>
             {previewBadge}
@@ -1539,116 +1651,15 @@ export default function NodesPage() {
     },
     ...(!isDrainCandidatesMode ? [{
       title: 'Reconciler',
-      width: 115,
+      width: 112,
       render: (_: unknown, record: NodeRow) => renderReconciler(record, nodeAgeReferenceMs),
     }] : []),
     {
       title: <span style={{ whiteSpace: 'nowrap' }}>Actions</span>,
-      width: 130,
+      width: 132,
+      fixed: 'right',
       onHeaderCell: () => ({ style: { whiteSpace: 'nowrap' } }),
-      render: (_, record) => {
-        const offered = nodeActions(record, substrate);
-        const gentleDrain = offered.find((a) => a.label === 'Drain');
-        const forcedDrain = offered.find((a) => a.label === 'Forced drain' || a.label === 'End hold now');
-        const terminate = offered.find((a) => a.action === 'terminate');
-        const canDrain = !!gentleDrain;
-        const canUndrain = offered.some((a) => a.action === 'undrain');
-        return (
-          <Space size={2} style={{ whiteSpace: 'nowrap' }}>
-            {(record.role === 'worker' || record.role === 'builder') && (
-              <Tooltip title={reconcileUnavailableReason(record) || 'Reconcile network policies'}>
-                <Button
-                  type="text"
-                  size="small"
-                  icon={<IconRefresh size={16} stroke={1.75} />}
-                  aria-label="Reconcile network policies"
-                  loading={reconcilingNodeId === record.id}
-                  disabled={!!reconcileUnavailableReason(record)}
-                  onClick={() => handleReconcileNetworkPolicy(record.id)}
-                />
-              </Tooltip>
-            )}
-            {canDrain && (
-              <Popconfirm
-                title="Drain this node?"
-                description={gentleDrain!.confirm}
-                okText="Drain"
-                placement="topRight"
-                styles={{ root: { maxWidth: 420 } }}
-                onConfirm={() => handleDrain(record.id, 'gentle')}
-              >
-                <Tooltip title="Drain">
-                  <Button
-                    type="text"
-                    size="small"
-                    icon={<IconPlayerPause size={16} stroke={1.75} />}
-                    aria-label="Drain"
-                    loading={drainingNodeId === record.id}
-                  />
-                </Tooltip>
-              </Popconfirm>
-            )}
-            {forcedDrain && (
-              <Tooltip
-                title={forcedDrain.label === 'End hold now'
-                  ? "End the v2 drain's hold now"
-                  : record.drain_phase === 'draining' ? 'Switch to a forced drain' : 'Forced drain'}
-              >
-                <Button
-                  type="text"
-                  size="small"
-                  danger
-                  icon={<IconBolt size={16} stroke={1.75} />}
-                  aria-label={forcedDrain.label}
-                  onClick={() => openTypedAction(record, forcedDrain)}
-                />
-              </Tooltip>
-            )}
-            {canUndrain && (
-              <Tooltip title="Undrain">
-                <Button
-                  type="text"
-                  size="small"
-                  icon={<IconPlayerPlay size={16} stroke={1.75} />}
-                  aria-label="Undrain"
-                  loading={undrainingNodeId === record.id}
-                  onClick={() => handleUndrain(record.id)}
-                />
-              </Tooltip>
-            )}
-            {terminate && (
-              <Tooltip title="Terminate">
-                <Button
-                  type="text"
-                  size="small"
-                  danger
-                  icon={<IconPower size={16} stroke={1.75} />}
-                  aria-label="Terminate"
-                  onClick={() => openTypedAction(record, terminate)}
-                />
-              </Tooltip>
-            )}
-            {record.managed_by === 'space' ? (
-              <Popconfirm title="Delete this node?" onConfirm={() => handleDelete(record.id)}>
-                <Tooltip title="Delete">
-                  <Button
-                    type="text"
-                    size="small"
-                    danger
-                    icon={<IconTrash size={16} stroke={1.75} />}
-                    loading={deletingNodeId === record.id}
-                    aria-label="Delete"
-                  />
-                </Tooltip>
-              </Popconfirm>
-            ) : (
-              <Tooltip title="Lifecycle managed by Kubernetes">
-                <Text type="secondary">-</Text>
-              </Tooltip>
-            )}
-          </Space>
-        );
-      },
+      render: (_, record) => rowActions(record),
     },
   ];
 
@@ -1660,7 +1671,7 @@ export default function NodesPage() {
     {
       key: 'drain_candidates',
       label: 'Drain candidates',
-      count: drainCandidates ? drainCandidates.length : fleetCounts.workers,
+      count: drainCandidates?.length,
     },
   ];
 
@@ -1853,13 +1864,12 @@ export default function NodesPage() {
         </div>
       ) : null}
 
-      <div className="space-triage-tabs" role="tablist" aria-label="Node status triage">
+      <div className="space-triage-tabs" role="group" aria-label="Node status triage">
         {triageTabs.map((item) => (
           <button
             key={item.key}
             type="button"
-            role="tab"
-            aria-selected={triageTab === item.key}
+            aria-pressed={triageTab === item.key}
             className="space-triage-pill"
             data-active={triageTab === item.key ? 'true' : 'false'}
             onClick={() => {
@@ -1868,7 +1878,7 @@ export default function NodesPage() {
             }}
           >
             <span>{item.label}</span>
-            {item.count !== undefined ? <span className="space-triage-count">{item.count}</span> : null}
+            {item.count !== undefined && (nodesLoaded || item.key === 'drain_candidates') ? <span className="space-triage-count">{item.count}</span> : null}
           </button>
         ))}
       </div>
@@ -1967,13 +1977,13 @@ export default function NodesPage() {
             >
               Clear filters
             </Button>
-            <Text type="secondary" className="space-tabular" style={{ marginLeft: 'auto', fontSize: 12.5 }}>
-              {visibleNodes.length} of {activeSourceNodes.length} nodes
+            <Text type="secondary" className="space-tabular" style={{ marginLeft: 'auto', fontSize: 'var(--type-compact)' }}>
+              {sourceLoaded ? `${visibleNodes.length} of ${activeSourceNodes.length} nodes` : null}
             </Text>
           </>
         ) : (
-          <Text type="secondary" className="space-tabular" style={{ marginLeft: 'auto', fontSize: 12.5 }}>
-            {activeSourceNodes.length} nodes
+          <Text type="secondary" className="space-tabular" style={{ marginLeft: 'auto', fontSize: 'var(--type-compact)' }}>
+            {sourceLoaded ? `${activeSourceNodes.length} nodes` : null}
           </Text>
         )}
       </div>
@@ -1981,13 +1991,14 @@ export default function NodesPage() {
       <SectionPanel noPadding>
         <div className="space-desktop-only">
           <Table
+            className="compact-table space-pinned-inventory"
             columns={nodeColumns}
             dataSource={sortedNodes}
             rowKey="id"
             loading={isDrainCandidatesMode ? loadingDrainCandidates : loadingNodes}
             size="small"
             tableLayout="fixed"
-            scroll={{ x: 1120 }}
+            scroll={{ x: 994 }}
             pagination={{ ...tablePagination('nodes', NODES_PAGE_SIZE), current: tableCurrent, pageSize: tablePage.pageSize }}
             locale={
               isDrainCandidatesMode && drainCandidatesError && drainCandidates === null
@@ -2006,7 +2017,7 @@ export default function NodesPage() {
         <div className="space-mobile-only">
           <div className="space-mobile-list">
             {sortedNodes.length === 0 ? (
-              <div style={{ padding: '24px 16px', textAlign: 'center', color: 'var(--fg-secondary)', fontSize: 13 }}>
+              <div style={{ padding: '24px 16px', textAlign: 'center', color: 'var(--fg-secondary)', fontSize: 'var(--type-compact)' }}>
                 {(isDrainCandidatesMode ? loadingDrainCandidates : loadingNodes)
                   ? 'Loading nodes...'
                   : isDrainCandidatesMode && drainCandidatesError && drainCandidates === null
@@ -2035,11 +2046,11 @@ export default function NodesPage() {
                     <div className="space-mobile-row-head">
                       <Link
                         href={`/dashboard/nodes/${record.id}`}
+                        className={styles.target}
                         style={{
                           fontWeight: 500,
                           overflowWrap: 'anywhere',
-                          minWidth: 0,
-                          fontSize: 13.5,
+                          fontSize: 'var(--type-body)',
                           lineHeight: 1.35,
                         }}
                       >
@@ -2070,33 +2081,11 @@ export default function NodesPage() {
                         </span>
                       ) : null}
                       {record.address ? (
-                        <span className="space-mono space-tabular">{record.address}</span>
+                        <span className="space-mono space-tabular" style={{ overflowWrap: 'anywhere' }}>{record.address}</span>
                       ) : null}
-                      {(record.role === 'worker' || record.role === 'builder') && (
-                        <Tooltip title={reconcileUnavailableReason(record) || 'Reconcile network policies'}>
-                          <Button
-                            type="text"
-                            size="small"
-                            icon={<IconRefresh size={16} stroke={1.75} />}
-                            aria-label="Reconcile network policies"
-                            loading={reconcilingNodeId === record.id}
-                            disabled={!!reconcileUnavailableReason(record)}
-                            onClick={() => handleReconcileNetworkPolicy(record.id)}
-                          />
-                        </Tooltip>
-                      )}
-                      {record.managed_by === 'space' ? (
-                        <Popconfirm title="Delete this node?" onConfirm={() => handleDelete(record.id)}>
-                          <Button
-                            type="text"
-                            size="small"
-                            danger
-                            icon={<IconTrash size={16} stroke={1.75} />}
-                            loading={deletingNodeId === record.id}
-                            aria-label="Delete"
-                          />
-                        </Popconfirm>
-                      ) : null}
+                    </div>
+                    <div className="space-mobile-row-meta">
+                      {rowActions(record)}
                     </div>
 
                     <div className="space-mobile-row-meta">
@@ -2115,8 +2104,7 @@ export default function NodesPage() {
                                 <Button
                                   type="link"
                                   size="small"
-                                  style={{ padding: 0, height: 'auto', fontSize: 12 }}
-                                  className="space-tabular"
+                                  className={`space-tabular ${styles.action}`}
                                   onClick={() => void loadNodeSandboxes(record)}
                                 >
                                   {counts.sandboxes_active} active
@@ -2143,6 +2131,13 @@ export default function NodesPage() {
                       ) : null}
                     </div>
 
+                    {record.drain_phase ? (
+                      <div className="space-mobile-row-meta">
+                        <Link className={styles.target} href={`/dashboard/nodes/${record.id}?tab=drain`}>
+                          {record.drain_phase} · {isV2Drain(record) ? 'v2' : unknownEngine(record) ?? record.drain_mode ?? 'gentle'}
+                        </Link>
+                      </div>
+                    ) : null}
                     {isDrainCandidatesMode ? (
                       <div className="space-mobile-row-meta">{renderDrainability(record)}</div>
                     ) : null}
@@ -2171,9 +2166,22 @@ export default function NodesPage() {
       </SectionPanel>
 
       <Drawer
-        title={`Sandboxes on ${selectedNode?.name || selectedNode?.id || 'node'}`}
+        title={<span style={{ overflowWrap: 'anywhere' }}>Sandboxes on {selectedNode?.name || selectedNode?.id || 'node'}</span>}
         open={selectedNode !== null}
         size={760}
+        footer={!sandboxError ? (
+          <Space wrap>
+            <Button disabled={loadingSandboxes} onClick={() => selectedNode && void loadNodeSandboxes(selectedNode)}>
+              First page
+            </Button>
+            <Button
+              disabled={loadingSandboxes || !sandboxPage?.next_after}
+              onClick={() => selectedNode && sandboxPage?.next_after && void loadNodeSandboxes(selectedNode, sandboxPage.next_after)}
+            >
+              Next 100
+            </Button>
+          </Space>
+        ) : null}
         onClose={() => { ++sandboxRequest.current; setSelectedNode(null); }}
       >
         <p style={{ marginTop: 0, color: 'var(--fg-secondary)' }}>
@@ -2187,50 +2195,41 @@ export default function NodesPage() {
             action={<Button onClick={() => selectedNode && void loadNodeSandboxes(selectedNode)}>Retry</Button>}
           />
         )}
-        <Table
+        {!sandboxError && <Table
+          className="compact-table space-stacked-table"
           rowKey="id"
           loading={loadingSandboxes}
+          locale={{ emptyText: loadingSandboxes ? 'Loading sandboxes…' : 'No sandboxes found' }}
           dataSource={sandboxPage?.sandboxes ?? []}
           size="small"
-          scroll={{ y: 'calc(100vh - 300px)' }}
           pagination={false}
-          columns={[
+          columns={stackColumns<NodeSandboxPage['sandboxes'][number]>([
             {
               title: 'Sandbox',
               dataIndex: 'id',
-              width: 360,
               render: (id: string) => (
-                <Link href={`/dashboard/sandboxes/${publicSandboxIdFromAny(id)}`}>
-                  <code>{publicSandboxIdFromAny(id)}</code>
+                <Link className={styles.target} href={`/dashboard/sandboxes/${publicSandboxIdFromAny(id)}`} title={publicSandboxIdFromAny(id)}>
+                  <code className="space-desktop-only" style={{ overflowWrap: 'anywhere' }}>{publicSandboxIdFromAny(id)}</code>
+                  <code className="space-mobile-only">{sandboxLabelOrId(id)}</code>
                 </Link>
               ),
             },
             {
               title: 'Lifecycle',
               dataIndex: 'lifecycle',
-              width: 120,
+              width: 126,
               render: (v: string) => <StatusPill tone="neutral">{v}</StatusPill>,
             },
             {
               title: 'Placement',
+              width: 108,
               render: (_, row) => [
                 row.active_node_id === selectedNode?.id ? 'active' : '',
                 row.target_node_id === selectedNode?.id ? 'target' : '',
               ].filter(Boolean).join(', '),
             },
-          ]}
-        />
-        <Space style={{ marginTop: 16 }}>
-          <Button disabled={loadingSandboxes} onClick={() => selectedNode && void loadNodeSandboxes(selectedNode)}>
-            First page
-          </Button>
-          <Button
-            disabled={loadingSandboxes || !sandboxPage?.next_after}
-            onClick={() => selectedNode && sandboxPage?.next_after && void loadNodeSandboxes(selectedNode, sandboxPage.next_after)}
-          >
-            Next 100
-          </Button>
-        </Space>
+          ])}
+        />}
       </Drawer>
 
       {substrate === 'space' ? (
@@ -2292,7 +2291,7 @@ export default function NodesPage() {
 
       <TypedConfirmModal
         open={typedAction !== null}
-        title={typedAction ? `${typedAction.item.label} ${typedAction.node.name ?? typedAction.node.id}?` : ''}
+        title={typedAction ? `${typedAction.item.label} node ${typedAction.node.name ? typedAction.node.name + ' · ' : ''}${typedAction.node.id}?` : ''}
         explanation={typedAction?.item.confirm ?? ''}
         phrase={typedAction ? confirmationPhrase(typedAction.node) : ''}
         okText={typedAction?.item.label ?? 'OK'}

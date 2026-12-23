@@ -6,6 +6,9 @@ js_library(
     srcs = [
         "app/globals.css",
         "styles/brand-override.css",
+        "styles/collections.css",
+        "styles/controls.css",
+        "styles/details.css",
         "styles/tokens.css",
     ],
     visibility = ["//ui:__subpackages__"],

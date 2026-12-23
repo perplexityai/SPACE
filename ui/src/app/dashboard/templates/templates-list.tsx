@@ -1,8 +1,9 @@
 import { useMemo } from 'react';
 import { Link } from 'wouter';
-import { Alert, Button, Empty, Input, Pagination, Popconfirm, Select, Space, Spin, Table, Tooltip, Typography } from 'antd';
+import { Alert, Button, Input, Pagination, Select, Space, Spin, Table, Tooltip, Typography } from 'antd';
+import { ConfirmAction } from '@/components/confirm-action';
 import { IconCircleCheck, IconClock, IconRefresh, IconSearch, IconTrash } from '@tabler/icons-react';
-import { StatusPill } from '@/components/ui-primitives';
+import { SectionPanel, StatusPill } from '@/components/ui-primitives';
 import { compactNetworkPolicyLabel } from '@/components/network-policy-designer';
 import NetworkPolicyGenerationTag from '@/components/network-policy-generation-tag';
 import type { ColumnsType, SorterResult } from 'antd/es/table/interface';
@@ -128,7 +129,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Name',
       ...sortable('name'),
-      width: 205,
+      width: 196,
       fixed: 'left',
       render: (_, row) => (
         <Space orientation="vertical" size={0} style={{ width: '100%' }}>
@@ -136,7 +137,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
             {row.name}
           </Link>
           {row.matched.slice(0, 2).map((match) => (
-            <Link key={match.release.id} href={templateHref(row.name, 'releases', match.release.id)} style={{ fontSize: 12 }}>
+            <Link key={match.release.id} href={templateHref(row.name, 'releases', match.release.id)} style={{ fontSize: 'var(--type-caption)' }}>
               {match.reason === 'tag' ? 'tag' : match.reason === 'id' ? 'release' : 'hash'} match: {shortHash(match.release.content_hash)}
             </Link>
           ))}
@@ -149,7 +150,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Organization',
       ...sortable('org'),
-      width: 142,
+      width: 112,
       render: (_, row) => (row.orgId === null ? <Text type="secondary">System</Text> : (
         <Tooltip title={row.orgId}>
           <span style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{orgLabel(row.orgId)}</span>
@@ -159,7 +160,8 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Current release',
       ...sortable('release'),
-      width: 215,
+      width: 190,
+      onCell: () => ({ style: { overflow: 'hidden' } }),
       render: (_, row) => {
         if (row.published === null) {
           return releasesReadError
@@ -168,7 +170,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
         }
         if (!row.newest) {
           return (
-            <Tooltip title="No release has been published for this template: it may never have been built, every build may have failed, or its releases were unpublished.">
+            <Tooltip title="This template has no currently published releases.">
               <span style={{ display: 'inline-flex' }}><StatusPill tone="neutral">no release</StatusPill></span>
             </Tooltip>
           );
@@ -180,12 +182,12 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
                 <span style={{ display: 'inline-flex' }}><StatusPill tone="warning">no {LATEST_TAG}</StatusPill></span>
               </Tooltip>
               <Tooltip title={row.newest.content_hash}>
-                <Text type="secondary" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+                <Text type="secondary" style={{ fontSize: 'var(--type-caption)', whiteSpace: 'nowrap' }}>
                   newest <code>{shortHash(row.newest.content_hash)}</code>
                 </Text>
               </Tooltip>
               {row.tagged.length > 0 ? (
-                <Link href={templateHref(row.name, 'releases')} style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+                <Link href={templateHref(row.name, 'releases')} style={{ fontSize: 'var(--type-caption)', whiteSpace: 'nowrap' }}>
                   {row.tagged.length} tagged
                 </Link>
               ) : null}
@@ -198,12 +200,12 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
           <Space size={4} wrap style={{ maxWidth: '100%' }}>
             {currentTags.slice(0, 3).map((tag) => (
               <Tooltip key={tag} title={tag}>
-                <span style={{ display: 'inline-flex', maxWidth: 195 }}>
+                <span style={{ display: 'inline-flex', maxWidth: 164 }}>
                   <StatusPill tone={tag === LATEST_TAG ? 'positive' : 'info'}>
                     <span
                       style={{
                         display: 'inline-block',
-                        maxWidth: 175,
+                        maxWidth: 144,
                         overflow: 'hidden',
                         textOverflow: 'ellipsis',
                         whiteSpace: 'nowrap',
@@ -217,10 +219,10 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
               </Tooltip>
             ))}
             {currentTags.length > 3 ? (
-              <Text type="secondary" className="space-tabular" style={{ fontSize: 12 }}>+{currentTags.length - 3}</Text>
+              <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-caption)' }}>+{currentTags.length - 3}</Text>
             ) : null}
             <Tooltip title={row.current.content_hash}>
-              <code style={{ fontSize: 12 }}>{shortHash(row.current.content_hash)}</code>
+              <code style={{ fontSize: 'var(--type-caption)' }}>{shortHash(row.current.content_hash)}</code>
             </Tooltip>
             {others.length > 0 ? (
               <Tooltip
@@ -230,7 +232,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
                   </Space>
                 )}
               >
-                <Link href={templateHref(row.name, 'releases')} className="space-tabular" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+                <Link href={templateHref(row.name, 'releases')} className="space-tabular" style={{ fontSize: 'var(--type-caption)', whiteSpace: 'nowrap' }}>
                   +{others.length} tagged
                 </Link>
               </Tooltip>
@@ -242,13 +244,13 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Latest build',
       ...sortable('build'),
-      width: 138,
+      width: 156,
       render: (_, row) => <LatestBuildCell latest={builds.get(row.name)} now={Date.now()} />,
     },
     {
       title: 'Pool',
       ...sortable('pool'),
-      width: 102,
+      width: 88,
       render: (_, row) => {
         const { pool } = row;
         if (!pool.active) {
@@ -278,7 +280,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     },
     {
       title: 'Network',
-      width: 112,
+      width: 102,
       render: (_, row) => {
         const label = compactNetworkPolicyLabel(row.template.network_policy);
         return (
@@ -311,7 +313,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Nodes',
       ...sortable('nodes'),
-      width: 76,
+      width: 72,
       align: 'right',
       render: (_, row) => {
         if (row.nodeCount === null) {
@@ -331,7 +333,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Actions',
       fixed: 'right',
-      width: 96,
+      width: 124,
       render: (_, row) => (
         <Space size={2}>
           {SYSTEM_TEMPLATES.has(row.name) && data.canAdminTemplates ? (
@@ -341,7 +343,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
               </Button>
             </Tooltip>
           ) : null}
-          <Popconfirm
+          <ConfirmAction
             title={`Delete template ${row.name}?`}
             okText="Delete"
             okType="danger"
@@ -355,15 +357,15 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
               loading={templateOperationRunning(`delete-template:${row.name}`)}
               aria-label={`Delete template ${row.name}`}
             />
-          </Popconfirm>
+          </ConfirmAction>
         </Space>
       ),
     },
   ];
 
   return (
-    <Space orientation="vertical" size={10} style={{ width: '100%' }}>
-      <div className="space-filter-bar" style={{ backgroundColor: 'var(--bg-subtle)', border: 'none', marginBottom: 0 }}>
+    <Space orientation="vertical" size={12} style={{ width: '100%' }}>
+      <div className="space-filter-bar" style={{ marginBottom: 0 }}>
         <Input
           allowClear
           value={state.q}
@@ -472,15 +474,17 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
           Reading the latest build of {buildsPending} more template{buildsPending === 1 ? '' : 's'}...
         </Text>
       ) : null}
-      <div className="space-desktop-only">
-        <Table<FilteredRow>
-          columns={columns}
-          dataSource={shown}
-          rowKey="name"
-          loading={loadingTemplates}
-          size="small"
-          tableLayout="fixed"
-          scroll={{ x: 1160 }}
+      <SectionPanel noPadding>
+        <div className="space-desktop-only">
+          <Table<FilteredRow>
+            className="compact-table"
+            columns={columns}
+            dataSource={shown}
+            rowKey="name"
+            loading={loadingTemplates}
+            size="small"
+            tableLayout="fixed"
+            scroll={{ x: 1092 }}
           pagination={{
             current: page,
             pageSize: state.size,
@@ -512,15 +516,14 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
         {loadingTemplates && shown.length === 0 ? (
           <div style={{ padding: 28, textAlign: 'center' }}><Spin /></div>
         ) : shown.length === 0 ? (
-          <Empty
-            image={Empty.PRESENTED_IMAGE_SIMPLE}
-            description={listEmptyText({
+          <div className="space-table-empty">
+            {listEmptyText({
               readFailed: Boolean(templatesReadError),
               filtersSet: Boolean(filtersSet),
               pendingBuilds: filtered.pendingBuilds,
               unreadBuilds: filtered.unreadBuilds,
-            })}
-          />
+            }) ?? 'No templates'}
+          </div>
         ) : (
           <>
             <div className="space-mobile-list">
@@ -529,16 +532,16 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
                   ? (row.tagged.find((entry) => entry.release.id === row.current!.id)?.tags ?? [])
                   : [];
                 return (
-                  <div key={row.name} className="space-mobile-row" style={{ paddingLeft: 2, paddingRight: 2 }}>
+                  <div key={row.name} className="space-mobile-row">
                     <div className="space-mobile-row-head">
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <Link
                           href={templateHref(row.name)}
-                          style={{ fontWeight: 600, fontSize: 14, overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+                          style={{ fontWeight: 600, fontSize: 'var(--type-body)', overflowWrap: 'anywhere', wordBreak: 'break-word' }}
                         >
                           {row.name}
                         </Link>
-                        <div style={{ fontSize: 12, color: 'var(--fg-secondary)', marginTop: 2 }}>
+                        <div style={{ fontSize: 'var(--type-caption)', color: 'var(--fg-secondary)', marginTop: 2 }}>
                           {orgLabel(row.orgId)}
                           {row.template.desired_state !== 'present' ? (
                             <span style={{ marginLeft: 6 }}>
@@ -553,7 +556,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
                             Rebuild
                           </Button>
                         ) : null}
-                        <Popconfirm
+                        <ConfirmAction
                           title={`Delete template ${row.name}?`}
                           okText="Delete"
                           okType="danger"
@@ -567,20 +570,20 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
                             loading={templateOperationRunning(`delete-template:${row.name}`)}
                             aria-label={`Delete template ${row.name}`}
                           />
-                        </Popconfirm>
+                        </ConfirmAction>
                       </Space>
                     </div>
                     <div className="space-mobile-row-meta">
                       {row.published === null ? (
                         releasesReadError
-                          ? <Tooltip title={releasesReadError}><Text type="warning" style={{ fontSize: 12 }}>not read</Text></Tooltip>
-                          : <Text type="secondary" style={{ fontSize: 12 }}>...</Text>
+                          ? <Tooltip title={releasesReadError}><Text type="warning" style={{ fontSize: 'var(--type-caption)' }}>not read</Text></Tooltip>
+                          : <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>...</Text>
                       ) : row.current ? (
                         <>
                           {currentTags.slice(0, 2).map((tag) => (
                             <StatusPill key={tag} tone={tag === LATEST_TAG ? 'positive' : 'info'}>{tag}</StatusPill>
                           ))}
-                          <code className="space-mono" style={{ fontSize: 11.5 }}>{shortHash(row.current.content_hash)}</code>
+                          <code className="space-mono" style={{ fontSize: 'var(--type-caption)' }}>{shortHash(row.current.content_hash)}</code>
                         </>
                       ) : row.newest ? (
                         <StatusPill tone="warning">no {LATEST_TAG}</StatusPill>
@@ -593,7 +596,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
                         </StatusPill>
                       ) : null}
                       {row.nodeCount !== null ? (
-                        <Link href={templateHref(row.name, 'nodes')} className="space-tabular" style={{ fontSize: 12 }}>
+                        <Link href={templateHref(row.name, 'nodes')} className="space-tabular" style={{ fontSize: 'var(--type-caption)' }}>
                           {row.nodeCount} {row.nodeCount === 1 ? 'node' : 'nodes'}
                         </Link>
                       ) : null}
@@ -603,7 +606,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
               })}
             </div>
             {shown.length > state.size ? (
-              <div style={{ display: 'flex', justifyContent: 'center', marginTop: 12 }}>
+              <div style={{ display: 'flex', justifyContent: 'center', padding: '12px 0' }}>
                 <Pagination
                   simple
                   size="small"
@@ -617,6 +620,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
           </>
         )}
       </div>
+      </SectionPanel>
     </Space>
   );
 }

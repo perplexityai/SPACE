@@ -28,6 +28,7 @@ fn fresh_pair(
 
 fn test_create_request(sandbox_id: &str) -> sbx::CreateRequest {
     sbx::CreateRequest {
+        expected_policy_ref: String::new(),
         environment: None,
         template: "seed".into(),
         owner: "root".into(),
@@ -54,6 +55,8 @@ fn test_create_request(sandbox_id: &str) -> sbx::CreateRequest {
         disk_io_max_operations_per_sec: None,
         disk_io_max_bandwidth_mib_per_sec: None,
         required_environment: None,
+        guest_config_json: None,
+        guest_config_generation: 0,
     }
 }
 
@@ -134,6 +137,7 @@ async fn create_then_state_then_start() {
         restore_artifact_as_new: None,
         expected_local_artifact_id: None,
         cold_boot_target_environment: None,
+        memory_declared: false,
     }))
     .await
     .unwrap();
@@ -227,6 +231,7 @@ async fn suspend_on_node_a_then_wake_on_node_b_restores() {
             restore_artifact_as_new: None,
             expected_local_artifact_id: None,
             cold_boot_target_environment: None,
+            memory_declared: false,
         }))
         .await
         .unwrap();
@@ -275,6 +280,7 @@ async fn internal_adopt_pool_sandbox_claims_paused_member() {
 
     let adopted = internal
         .adopt_pool_sandbox(Request::new(sbx::AdoptPoolSandboxRequest {
+            expected_policy_sha256: String::new(),
             template: "seed".into(),
             owner: "user:00000000-0000-0000-0000-000000000020".into(),
             env: env.clone().into_iter().collect(),
@@ -571,6 +577,7 @@ fn start_request(sandbox_id: &str) -> sbx::StartRequest {
         cold_boot_target_environment: None,
         route_identity: None,
         restore_artifact_as_new: None,
+        memory_declared: false,
     }
 }
 

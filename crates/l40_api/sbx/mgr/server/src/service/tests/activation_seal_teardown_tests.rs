@@ -246,7 +246,6 @@ async fn run(
 #[tokio::test]
 async fn teardown_and_durability_work_answers_the_same_on_a_sealed_or_unknown_node() {
     if !crate::service::tests::enter_route_test_process(&[
-        ("EPPO_SDK_KEY", None),
         ("SPACE_FLAGD_ENABLED", None),
         // A backup needs the cluster-api wiring its upload registers with.
         (

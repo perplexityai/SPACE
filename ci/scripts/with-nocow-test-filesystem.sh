@@ -54,6 +54,7 @@ cleanup() {
     exit "$status"
 }
 trap cleanup EXIT
+
 mkdir "$fixture/mount"
 truncate -s 512M "$fixture/filesystem.img"
 loop_device=$(losetup --find --show "$fixture/filesystem.img")
@@ -72,6 +73,7 @@ if [[ ! -d /space/cache ]]; then
 fi
 mount --bind "$fixture/mount" /space/cache
 cache_mounted=true
-mkdir -p /space/cache/nodemgr-fixture /space/cache/firecracker/sandboxes
+mkdir -p /space/cache/nodemgr-fixture /space/cache/nodemgr-btrfs /space/cache/firecracker/sandboxes
 export SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR=/space/cache/nodemgr-fixture
+export SPACE_NODEMGR_TEST_BTRFS_DIR=/space/cache/nodemgr-btrfs
 "$@"

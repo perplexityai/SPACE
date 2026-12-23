@@ -2089,3 +2089,822 @@ async fn push_capabilities_advertise_btrfs_send_when_node_manager_supports_it() 
     let sockets = tempfile::tempdir().unwrap();
     assert!(advertises_btrfs_send(btrfs_send_node_manager(&sockets, true)).await);
 }
+
+#[tokio::test]
+async fn pull_btrfs_receive_rejects_template_manager_peer() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = test_service(&temp).await;
+    let scope = TransferScopeId::new();
+    let req = crate::proto::PullBtrfsReceiveRequest {
+        subject_id: "template:default".to_string(),
+        s3_uri: "s3://bucket/rootfs.btrfs-send".to_string(),
+        sandbox_id: "019e9000-0000-7000-8000-000000000099".to_string(),
+        template_name: "default".to_string(),
+        content_hash: "sha256:abcd".to_string(),
+        restore_scope_id: scope.to_string(),
+        environment: String::new(),
+        priority: 1,
+    };
+
+    let err = service
+        .pull_btrfs_receive(service_request(req, users::SPACE_TMPLMGR))
+        .await
+        .expect_err("space-tmplmgr must not be allowed to target sandbox btrfs receive");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+}
+
+#[tokio::test]
+async fn cancel_transfer_by_scope_cancels_active_stream_receive_and_waits_for_teardown() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = test_service(&temp).await;
+    let scope = TransferScopeId::new();
+    let subject =
+        parse_subject("sandbox:019e9000-0000-7000-8000-000000000099").expect("sandbox subject");
+    let (cancel, guard) = service
+        .stream_receive_scopes
+        .register(scope, subject.clone())
+        .expect("register active stream receive");
+
+    let service_for_cancel = service.clone();
+    let cancel_task = tokio::spawn(async move {
+        service_for_cancel
+            .cancel_transfer(service_request(
+                CancelTransferRequest {
+                    selector: Some(CancelTransferSelector::TransferScopeId(scope.to_string())),
+                },
+                users::SPACE_SBXMGR,
+            ))
+            .await
+    });
+
+    cancel.cancelled().await;
+    tokio::task::yield_now().await;
+    assert!(
+        !cancel_task.is_finished(),
+        "cancel_transfer must not return before active stream receive teardown finishes"
+    );
+
+    drop(guard);
+    cancel_task
+        .await
+        .expect("cancel task join")
+        .expect("cancel_transfer ok");
+
+    let late = service.stream_receive_scopes.register(scope, subject);
+    assert!(
+        matches!(late, Err(status) if status.code() == tonic::Code::Cancelled),
+        "scope must stay retired against late streamed receives"
+    );
+}
+
+#[tokio::test]
+async fn cancel_transfer_empty_scope_from_template_manager_does_not_retire_sandbox_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = test_service(&temp).await;
+    let scope = TransferScopeId::new();
+    let subject =
+        parse_subject("sandbox:019e9000-0000-7000-8000-000000000099").expect("sandbox subject");
+
+    service
+        .cancel_transfer(service_request(
+            CancelTransferRequest {
+                selector: Some(CancelTransferSelector::TransferScopeId(scope.to_string())),
+            },
+            users::SPACE_TMPLMGR,
+        ))
+        .await
+        .expect("template-manager empty scope cancel is a no-op");
+
+    let (_cancel, _guard) = service
+        .stream_receive_scopes
+        .register(scope, subject)
+        .expect("template-manager must not pre-retire unused sandbox restore scopes");
+}
+
+#[tokio::test]
+async fn dropped_pull_btrfs_receive_handler_keeps_scope_guard_until_node_stub_finishes() {
+    use pplx_space_node_mgr_client::proto::{
+        BtrfsReceiveInstanceResponse, BtrfsReceiveStreamRequest,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    pplx_space_volmgr_store::database::migrate(&temp.path().join(TEST_DB))
+        .await
+        .unwrap();
+
+    // Local mock S3 serving a small uncompressed object.
+    let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s3_addr = s3_listener.local_addr().unwrap();
+    let payload = bytes::Bytes::from_static(b"btrfs-stream-mock-payload");
+    let app = axum::Router::new().fallback({
+        let payload = payload.clone();
+        move |req: http::Request<axum::body::Body>| {
+            let payload = payload.clone();
+            async move {
+                if req.method() == http::Method::HEAD {
+                    http::Response::builder()
+                        .status(http::StatusCode::OK)
+                        .header(http::header::CONTENT_LENGTH, payload.len().to_string())
+                        .header(http::header::ETAG, "\"etag-1\"")
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                } else {
+                    http::Response::builder()
+                        .status(http::StatusCode::OK)
+                        .header(http::header::CONTENT_LENGTH, payload.len().to_string())
+                        .header(http::header::ETAG, "\"etag-1\"")
+                        .body(axum::body::Body::from(payload))
+                        .unwrap()
+                }
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(s3_listener, app).await;
+    });
+
+    // Downstream UDS node-manager stub whose BtrfsReceiveStream holds
+    // completion on `release` even after client stream EOF / handler drop.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let sockets = tempfile::tempdir().unwrap();
+    let socket = sockets.path().join("node-manager-stub.sock");
+    let uds_listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let rpc = tower::service_fn({
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        move |request: http::Request<tonic::body::Body>| {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            async move {
+                Ok::<_, std::convert::Infallible>(
+                    if request.uri().path() == "/space.node.v1.NodeManager/BtrfsReceiveStream" {
+                        let handler = tower::service_fn(
+                            move |mut req: Request<tonic::Streaming<BtrfsReceiveStreamRequest>>| {
+                                let entered = Arc::clone(&entered);
+                                let release = Arc::clone(&release);
+                                async move {
+                                    // Consume the header message so the receive is active.
+                                    let _ = req.get_mut().message().await;
+                                    entered.notify_one();
+                                    release.notified().await;
+                                    Ok::<_, Status>(Response::new(BtrfsReceiveInstanceResponse {}))
+                                }
+                            },
+                        );
+                        tonic::server::Grpc::new(tonic_prost::ProstCodec::<
+                            BtrfsReceiveInstanceResponse,
+                            BtrfsReceiveStreamRequest,
+                        >::default())
+                        .client_streaming(handler, request)
+                        .await
+                    } else {
+                        http::Response::builder()
+                            .status(http::StatusCode::NOT_FOUND)
+                            .body(tonic::body::Body::empty())
+                            .unwrap()
+                    },
+                )
+            }
+        }
+    });
+    tokio::spawn(tonic::transport::Server::builder().serve_with_incoming(
+        rpc,
+        tokio_stream::wrappers::UnixListenerStream::new(uds_listener),
+    ));
+
+    let executor_config = TransferExecutorConfig {
+        static_credentials: Some(pplx_space_object_store::ObjectCredentials {
+            access_key_id: "test".to_string(),
+            secret_access_key: "test".to_string(),
+            session_token: None,
+        }),
+        ..TransferExecutorConfig::default()
+    };
+    let db_path = temp.path().join(TEST_DB);
+    let mut service = VolumeManagerService::new(
+        db_path.to_str().expect("utf8 db path"),
+        temp.path().join("staging"),
+        VolumeManagerServiceConfig {
+            push_concurrency: 1,
+            push_priority_bands: Vec::new(),
+            pull_concurrency: 1,
+            pull_priority_bands: Vec::new(),
+            transfer_timeout: Duration::from_secs(5),
+            max_attempts: 1,
+            executor: executor_config,
+        },
+    )
+    .expect("create service");
+    service.node_manager = Some(pplx_space_node_mgr_client::lazy_at(&socket));
+
+    let scope = TransferScopeId::new();
+    let req = crate::proto::PullBtrfsReceiveRequest {
+        subject_id: "sandbox:019e9000-0000-7000-8000-000000000099".to_string(),
+        s3_uri: format!(
+            "s3://bucket/rootfs.btrfs-send?region=us-east-1&endpoint=http://{s3_addr}&path_style=true"
+        ),
+        sandbox_id: "019e9000-0000-7000-8000-000000000099".to_string(),
+        template_name: "default".to_string(),
+        content_hash: "sha256:abcd".to_string(),
+        restore_scope_id: scope.to_string(),
+        environment: String::new(),
+        priority: 1,
+    };
+
+    // Start the RPC handler and abort/drop it while the downstream stub is
+    // still holding completion.
+    let service_for_pull = service.clone();
+    let handler_task = tokio::spawn(async move {
+        service_for_pull
+            .pull_btrfs_receive(service_request(req, users::SPACE_SBXMGR))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("stub node-manager should receive stream header");
+    handler_task.abort();
+    let _ = handler_task.await;
+
+    // Both transfer admission and the stream-receive registry must remain
+    // non-idle after handler drop until the supervised teardown completes, so
+    // handoff never releases ownership prematurely.
+    assert!(
+        !service
+            .transfer_admission()
+            .wait_for_idle(Duration::from_millis(30))
+            .await,
+        "transfer admission lease must stay held by the supervised task until teardown completes"
+    );
+    assert!(
+        !service
+            .stream_receive_scopes()
+            .wait_for_idle(Duration::from_millis(30))
+            .await,
+        "stream receive registry must remain non-idle until teardown completes"
+    );
+
+    // CancelTransfer for the scope must wait until the downstream stub finishes.
+    let service_for_cancel = service.clone();
+    let cancel_task = tokio::spawn(async move {
+        service_for_cancel
+            .cancel_transfer(service_request(
+                CancelTransferRequest {
+                    selector: Some(CancelTransferSelector::TransferScopeId(scope.to_string())),
+                },
+                users::SPACE_SBXMGR,
+            ))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !cancel_task.is_finished(),
+        "cancel_transfer must remain blocked while supervised node-manager receive is still running"
+    );
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), cancel_task)
+        .await
+        .expect("cancel_transfer should complete once downstream stub finishes")
+        .expect("cancel task join")
+        .expect("cancel_transfer ok");
+    assert!(
+        service
+            .transfer_admission()
+            .wait_for_idle(Duration::from_secs(1))
+            .await,
+        "transfer admission must become idle once supervised teardown completes"
+    );
+    assert!(
+        service
+            .stream_receive_scopes()
+            .wait_for_idle(Duration::from_secs(1))
+            .await,
+        "stream receive registry must become idle once supervised teardown completes"
+    );
+}
+
+#[tokio::test]
+async fn slow_node_teardown_fails_concurrent_and_subsequent_cancel_transfer() {
+    use pplx_space_node_mgr_client::proto::{
+        BtrfsReceiveInstanceResponse, BtrfsReceiveStreamRequest,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    pplx_space_volmgr_store::database::migrate(&temp.path().join(TEST_DB))
+        .await
+        .unwrap();
+
+    let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s3_addr = s3_listener.local_addr().unwrap();
+    let payload = bytes::Bytes::from_static(b"btrfs-stream-mock-payload");
+    let app = axum::Router::new().fallback({
+        let payload = payload.clone();
+        move |req: http::Request<axum::body::Body>| {
+            let payload = payload.clone();
+            async move {
+                if req.method() == http::Method::HEAD {
+                    http::Response::builder()
+                        .status(http::StatusCode::OK)
+                        .header(http::header::CONTENT_LENGTH, payload.len().to_string())
+                        .header(http::header::ETAG, "\"etag-1\"")
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                } else {
+                    http::Response::builder()
+                        .status(http::StatusCode::OK)
+                        .header(http::header::CONTENT_LENGTH, payload.len().to_string())
+                        .header(http::header::ETAG, "\"etag-1\"")
+                        .body(axum::body::Body::from(payload))
+                        .unwrap()
+                }
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(s3_listener, app).await;
+    });
+
+    // Downstream UDS node-manager stub that never releases within
+    // `stream_teardown_timeout`, simulating a hung btrfs receive teardown.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let sockets = tempfile::tempdir().unwrap();
+    let socket = sockets.path().join("node-manager-slow-stub.sock");
+    let uds_listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let rpc = tower::service_fn({
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        move |request: http::Request<tonic::body::Body>| {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            async move {
+                Ok::<_, std::convert::Infallible>(
+                    if request.uri().path() == "/space.node.v1.NodeManager/BtrfsReceiveStream" {
+                        let handler = tower::service_fn(
+                            move |mut req: Request<tonic::Streaming<BtrfsReceiveStreamRequest>>| {
+                                let entered = Arc::clone(&entered);
+                                let release = Arc::clone(&release);
+                                async move {
+                                    let _ = req.get_mut().message().await;
+                                    entered.notify_one();
+                                    release.notified().await;
+                                    Ok::<_, Status>(Response::new(BtrfsReceiveInstanceResponse {}))
+                                }
+                            },
+                        );
+                        tonic::server::Grpc::new(tonic_prost::ProstCodec::<
+                            BtrfsReceiveInstanceResponse,
+                            BtrfsReceiveStreamRequest,
+                        >::default())
+                        .client_streaming(handler, request)
+                        .await
+                    } else {
+                        http::Response::builder()
+                            .status(http::StatusCode::NOT_FOUND)
+                            .body(tonic::body::Body::empty())
+                            .unwrap()
+                    },
+                )
+            }
+        }
+    });
+    tokio::spawn(tonic::transport::Server::builder().serve_with_incoming(
+        rpc,
+        tokio_stream::wrappers::UnixListenerStream::new(uds_listener),
+    ));
+
+    let executor_config = TransferExecutorConfig {
+        static_credentials: Some(pplx_space_object_store::ObjectCredentials {
+            access_key_id: "test".to_string(),
+            secret_access_key: "test".to_string(),
+            session_token: None,
+        }),
+        ..TransferExecutorConfig::default()
+    };
+    let db_path = temp.path().join(TEST_DB);
+    let mut service = VolumeManagerService::new(
+        db_path.to_str().expect("utf8 db path"),
+        temp.path().join("staging"),
+        VolumeManagerServiceConfig {
+            push_concurrency: 1,
+            push_priority_bands: Vec::new(),
+            pull_concurrency: 1,
+            pull_priority_bands: Vec::new(),
+            transfer_timeout: Duration::from_secs(5),
+            max_attempts: 1,
+            executor: executor_config,
+        },
+    )
+    .expect("create service");
+    service.node_manager = Some(pplx_space_node_mgr_client::lazy_at(&socket));
+    service.stream_teardown_timeout = Duration::from_millis(80);
+
+    let scope = TransferScopeId::new();
+    let req = crate::proto::PullBtrfsReceiveRequest {
+        subject_id: "sandbox:019e9000-0000-7000-8000-000000000099".to_string(),
+        s3_uri: format!(
+            "s3://bucket/rootfs.btrfs-send?region=us-east-1&endpoint=http://{s3_addr}&path_style=true"
+        ),
+        sandbox_id: "019e9000-0000-7000-8000-000000000099".to_string(),
+        template_name: "default".to_string(),
+        content_hash: "sha256:abcd".to_string(),
+        restore_scope_id: scope.to_string(),
+        environment: String::new(),
+        priority: 1,
+    };
+
+    let service_for_pull = service.clone();
+    let req_clone = req.clone();
+    let handler_task = tokio::spawn(async move {
+        service_for_pull
+            .pull_btrfs_receive(service_request(req_clone, users::SPACE_SBXMGR))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("stub node-manager should receive stream header");
+    handler_task.abort();
+    let _ = handler_task.await;
+
+    // Concurrent CancelTransfer must fail with Aborted once teardown times out.
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        service.cancel_transfer(service_request(
+            CancelTransferRequest {
+                selector: Some(CancelTransferSelector::TransferScopeId(scope.to_string())),
+            },
+            users::SPACE_SBXMGR,
+        )),
+    )
+    .await
+    .expect("cancel_transfer should not hang past teardown timeout")
+    .expect_err("unconfirmed teardown must fail concurrent cancel_transfer");
+    assert_eq!(err.code(), tonic::Code::Aborted);
+
+    // Subsequent CancelTransfer calls for the same scope must also fail closed.
+    let subsequent_err = service
+        .cancel_transfer(service_request(
+            CancelTransferRequest {
+                selector: Some(CancelTransferSelector::TransferScopeId(scope.to_string())),
+            },
+            users::SPACE_SBXMGR,
+        ))
+        .await
+        .expect_err("unconfirmed teardown must fail subsequent cancel_transfer calls");
+    assert_eq!(subsequent_err.code(), tonic::Code::Aborted);
+
+    // Template-manager must still be rejected by subject authorization on the
+    // unconfirmed sandbox scope.
+    let unauthorized_err = service
+        .cancel_transfer(service_request(
+            CancelTransferRequest {
+                selector: Some(CancelTransferSelector::TransferScopeId(scope.to_string())),
+            },
+            users::SPACE_TMPLMGR,
+        ))
+        .await
+        .expect_err("template-manager must not cancel sandbox unconfirmed scope");
+    assert_eq!(unauthorized_err.code(), tonic::Code::PermissionDenied);
+
+    // Late PullBtrfsReceive for the scope must be rejected as Cancelled.
+    let late_err = service
+        .pull_btrfs_receive(service_request(req, users::SPACE_SBXMGR))
+        .await
+        .expect_err("late pull_btrfs_receive must fail closed on unconfirmed scope");
+    assert_eq!(late_err.code(), tonic::Code::Cancelled);
+
+    release.notify_one();
+}
+
+#[tokio::test]
+async fn pull_btrfs_receive_honors_pull_concurrency_and_priority_bands() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use pplx_space_node_mgr_client::proto::{
+        BtrfsReceiveInstanceResponse, BtrfsReceiveStreamRequest,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    pplx_space_volmgr_store::database::migrate(&temp.path().join(TEST_DB))
+        .await
+        .unwrap();
+    let payload: Vec<u8> = b"btrfs-stream\n".to_vec();
+
+    let low1_started = Arc::new(tokio::sync::Notify::new());
+    let release_low1 = Arc::new(tokio::sync::Notify::new());
+    let low2_started = Arc::new(AtomicUsize::new(0));
+    let high1_started = Arc::new(AtomicUsize::new(0));
+
+    let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s3_addr = s3_listener.local_addr().unwrap();
+    let app = axum::Router::new().fallback({
+        let payload = payload.clone();
+        let low1_started = Arc::clone(&low1_started);
+        let release_low1 = Arc::clone(&release_low1);
+        let low2_started = Arc::clone(&low2_started);
+        let high1_started = Arc::clone(&high1_started);
+        move |req: axum::http::Request<axum::body::Body>| {
+            let payload = payload.clone();
+            let low1_started = Arc::clone(&low1_started);
+            let release_low1 = Arc::clone(&release_low1);
+            let low2_started = Arc::clone(&low2_started);
+            let high1_started = Arc::clone(&high1_started);
+            async move {
+                let path = req.uri().path().to_string();
+                let is_head = req.method() == axum::http::Method::HEAD;
+                if !is_head {
+                    if path.ends_with("/low-1") {
+                        low1_started.notify_one();
+                        release_low1.notified().await;
+                    } else if path.ends_with("/low-2") {
+                        low2_started.fetch_add(1, Ordering::SeqCst);
+                    } else if path.ends_with("/high-1") {
+                        high1_started.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                let body = if is_head {
+                    axum::body::Body::empty()
+                } else {
+                    axum::body::Body::from(payload)
+                };
+                axum::http::Response::builder()
+                    .status(axum::http::StatusCode::OK)
+                    .header(axum::http::header::CONTENT_LENGTH, "13")
+                    .body(body)
+                    .unwrap()
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(s3_listener, app).await;
+    });
+
+    // Fast UDS node-manager stub that drains each incoming stream and returns Ok.
+    let sockets = tempfile::tempdir().unwrap();
+    let socket = sockets.path().join("node-manager-fast-stub.sock");
+    let uds_listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let rpc = tower::service_fn(
+        move |request: http::Request<tonic::body::Body>| async move {
+            Ok::<_, std::convert::Infallible>(
+                if request.uri().path() == "/space.node.v1.NodeManager/BtrfsReceiveStream" {
+                    let handler = tower::service_fn(
+                        move |mut req: Request<tonic::Streaming<BtrfsReceiveStreamRequest>>| async move {
+                            while let Ok(Some(_)) = req.get_mut().message().await {}
+                            Ok::<_, Status>(Response::new(BtrfsReceiveInstanceResponse {}))
+                        },
+                    );
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::<
+                        BtrfsReceiveInstanceResponse,
+                        BtrfsReceiveStreamRequest,
+                    >::default())
+                    .client_streaming(handler, request)
+                    .await
+                } else {
+                    http::Response::builder()
+                        .status(http::StatusCode::NOT_FOUND)
+                        .body(tonic::body::Body::empty())
+                        .unwrap()
+                },
+            )
+        },
+    );
+    tokio::spawn(tonic::transport::Server::builder().serve_with_incoming(
+        rpc,
+        tokio_stream::wrappers::UnixListenerStream::new(uds_listener),
+    ));
+
+    let executor_config = TransferExecutorConfig {
+        codec_concurrency: 2,
+        static_credentials: Some(pplx_space_object_store::ObjectCredentials {
+            access_key_id: "test".to_string(),
+            secret_access_key: "test".to_string(),
+            session_token: None,
+        }),
+        ..TransferExecutorConfig::default()
+    };
+    let db_path = temp.path().join(TEST_DB);
+    let mut service = VolumeManagerService::new(
+        db_path.to_str().expect("utf8 db path"),
+        temp.path().join("staging"),
+        VolumeManagerServiceConfig {
+            push_concurrency: 1,
+            push_priority_bands: Vec::new(),
+            pull_concurrency: 1,
+            pull_priority_bands: vec![PriorityBand::new(JobPriority::new(100), 1, 1)],
+            transfer_timeout: Duration::from_secs(5),
+            max_attempts: 1,
+            executor: executor_config,
+        },
+    )
+    .expect("create service");
+    service.node_manager = Some(pplx_space_node_mgr_client::lazy_at(&socket));
+
+    let make_req = move |key: &str, priority: i32| crate::proto::PullBtrfsReceiveRequest {
+        subject_id: "sandbox:019e9000-0000-7000-8000-000000000099".to_string(),
+        s3_uri: format!(
+            "s3://bucket/{key}?region=us-east-1&endpoint=http://{s3_addr}&path_style=true"
+        ),
+        sandbox_id: "019e9000-0000-7000-8000-000000000099".to_string(),
+        template_name: "default".to_string(),
+        content_hash: "sha256:abcd".to_string(),
+        restore_scope_id: TransferScopeId::new().to_string(),
+        environment: String::new(),
+        priority,
+    };
+
+    // Start low-1 and wait until it is actively downloading inside the default pull slot.
+    let svc1 = service.clone();
+    let low1_task = tokio::spawn(async move {
+        svc1.pull_btrfs_receive(service_request(make_req("low-1", 0), users::SPACE_SBXMGR))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), low1_started.notified())
+        .await
+        .expect("low-1 should acquire default pull slot and start download");
+
+    // Start low-2 at the same priority; with pull_concurrency = 1 it must wait
+    // even though codec_concurrency = 2.
+    let svc2 = service.clone();
+    let low2_task = tokio::spawn(async move {
+        svc2.pull_btrfs_receive(service_request(make_req("low-2", 0), users::SPACE_SBXMGR))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        low2_started.load(Ordering::SeqCst),
+        0,
+        "second low-priority streamed receive must wait behind pull_concurrency = 1"
+    );
+
+    // High-priority receive enters the reserved priority band immediately while
+    // low-1 still holds the default slot.
+    let high_resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        service.pull_btrfs_receive(service_request(
+            make_req("high-1", 100),
+            users::SPACE_SBXMGR,
+        )),
+    )
+    .await
+    .expect("high-priority streamed receive should not block behind low-1")
+    .expect("high-priority streamed receive should succeed");
+    assert_eq!(high_resp.into_inner().stream_bytes, 13);
+    assert_eq!(high1_started.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        low2_started.load(Ordering::SeqCst),
+        0,
+        "low-2 must still be queued until low-1 releases the default pull slot"
+    );
+
+    // Releasing low-1 frees the default pull slot so low-2 completes.
+    release_low1.notify_one();
+    let low1_resp = tokio::time::timeout(Duration::from_secs(5), low1_task)
+        .await
+        .expect("low-1 join timeout")
+        .expect("low-1 join")
+        .expect("low-1 ok");
+    assert_eq!(low1_resp.into_inner().stream_bytes, 13);
+
+    let low2_resp = tokio::time::timeout(Duration::from_secs(5), low2_task)
+        .await
+        .expect("low-2 join timeout")
+        .expect("low-2 join")
+        .expect("low-2 ok");
+    assert_eq!(low2_resp.into_inner().stream_bytes, 13);
+    assert_eq!(low2_started.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn pull_btrfs_receive_treats_node_deadline_exceeded_as_unconfirmed_teardown() {
+    use pplx_space_node_mgr_client::proto::{
+        BtrfsReceiveInstanceResponse, BtrfsReceiveStreamRequest,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    pplx_space_volmgr_store::database::migrate(&temp.path().join(TEST_DB))
+        .await
+        .unwrap();
+    let payload: Vec<u8> = b"btrfs-stream\n".to_vec();
+
+    let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s3_addr = s3_listener.local_addr().unwrap();
+    let app = axum::Router::new().fallback({
+        let payload = payload.clone();
+        move |req: axum::http::Request<axum::body::Body>| {
+            let payload = payload.clone();
+            async move {
+                let body = if req.method() == axum::http::Method::HEAD {
+                    axum::body::Body::empty()
+                } else {
+                    axum::body::Body::from(payload)
+                };
+                axum::http::Response::builder()
+                    .status(axum::http::StatusCode::OK)
+                    .header(axum::http::header::CONTENT_LENGTH, "13")
+                    .body(body)
+                    .unwrap()
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(s3_listener, app).await;
+    });
+
+    // UDS node-manager stub returning DeadlineExceeded as MethodTimeoutLayer
+    // does when dropping the handler at the RPC timeout boundary.
+    let sockets = tempfile::tempdir().unwrap();
+    let socket = sockets.path().join("node-manager-deadline-stub.sock");
+    let uds_listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let rpc = tower::service_fn(
+        move |request: http::Request<tonic::body::Body>| async move {
+            Ok::<_, std::convert::Infallible>(
+                if request.uri().path() == "/space.node.v1.NodeManager/BtrfsReceiveStream" {
+                    let handler = tower::service_fn(
+                        move |mut req: Request<tonic::Streaming<BtrfsReceiveStreamRequest>>| async move {
+                            while let Ok(Some(_)) = req.get_mut().message().await {}
+                            Err::<Response<BtrfsReceiveInstanceResponse>, Status>(
+                                Status::deadline_exceeded("node-manager RPC timeout"),
+                            )
+                        },
+                    );
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::<
+                        BtrfsReceiveInstanceResponse,
+                        BtrfsReceiveStreamRequest,
+                    >::default())
+                    .client_streaming(handler, request)
+                    .await
+                } else {
+                    http::Response::builder()
+                        .status(http::StatusCode::NOT_FOUND)
+                        .body(tonic::body::Body::empty())
+                        .unwrap()
+                },
+            )
+        },
+    );
+    tokio::spawn(tonic::transport::Server::builder().serve_with_incoming(
+        rpc,
+        tokio_stream::wrappers::UnixListenerStream::new(uds_listener),
+    ));
+
+    let executor_config = TransferExecutorConfig {
+        static_credentials: Some(pplx_space_object_store::ObjectCredentials {
+            access_key_id: "test".to_string(),
+            secret_access_key: "test".to_string(),
+            session_token: None,
+        }),
+        ..TransferExecutorConfig::default()
+    };
+    let db_path = temp.path().join(TEST_DB);
+    let mut service = VolumeManagerService::new(
+        db_path.to_str().expect("utf8 db path"),
+        temp.path().join("staging"),
+        VolumeManagerServiceConfig {
+            push_concurrency: 1,
+            push_priority_bands: Vec::new(),
+            pull_concurrency: 1,
+            pull_priority_bands: Vec::new(),
+            transfer_timeout: Duration::from_secs(5),
+            max_attempts: 1,
+            executor: executor_config,
+        },
+    )
+    .expect("create service");
+    service.node_manager = Some(pplx_space_node_mgr_client::lazy_at(&socket));
+
+    let scope = TransferScopeId::new();
+    let req = crate::proto::PullBtrfsReceiveRequest {
+        subject_id: "sandbox:019e9000-0000-7000-8000-000000000099".to_string(),
+        s3_uri: format!(
+            "s3://bucket/rootfs.btrfs-send?region=us-east-1&endpoint=http://{s3_addr}&path_style=true"
+        ),
+        sandbox_id: "019e9000-0000-7000-8000-000000000099".to_string(),
+        template_name: "default".to_string(),
+        content_hash: "sha256:abcd".to_string(),
+        restore_scope_id: scope.to_string(),
+        environment: String::new(),
+        priority: 1,
+    };
+
+    let err = service
+        .pull_btrfs_receive(service_request(req, users::SPACE_SBXMGR))
+        .await
+        .expect_err("node-manager DeadlineExceeded must fail closed");
+    assert_eq!(
+        err.code(),
+        tonic::Code::Aborted,
+        "node-manager DeadlineExceeded must downgrade to non-fallback Aborted"
+    );
+
+    let cancel_err = service
+        .cancel_transfer(service_request(
+            CancelTransferRequest {
+                selector: Some(CancelTransferSelector::TransferScopeId(scope.to_string())),
+            },
+            users::SPACE_SBXMGR,
+        ))
+        .await
+        .expect_err("unconfirmed DeadlineExceeded teardown must fail subsequent cancel_transfer");
+    assert_eq!(cancel_err.code(), tonic::Code::Aborted);
+}

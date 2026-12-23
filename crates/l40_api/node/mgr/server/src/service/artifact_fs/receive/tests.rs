@@ -55,6 +55,10 @@ fn receive_keeps_destination_identity_through_scrub_and_publication() {
             let stream = File::create(case.join("stream")).unwrap();
             btrfs::send(&template, &snapshot, &stream).unwrap();
             drop(snapshot);
+            let parent = crate::service::btrfs_send_stream::incremental_parent_uuid(
+                &File::open(case.join("stream")).unwrap(),
+            )
+            .unwrap();
             remove_at(&case_fd, "instance.ro".as_ref()).unwrap();
             let destination = case.join("destination");
             std::fs::create_dir(&destination).unwrap();
@@ -66,7 +70,11 @@ fn receive_keeps_destination_identity_through_scrub_and_publication() {
             cancelled.cancel();
             assert_eq!(
                 receive
-                    .receive(File::open(case.join("stream")).unwrap(), Some(&cancelled))
+                    .receive(
+                        File::open(case.join("stream")).unwrap(),
+                        parent,
+                        Some(&cancelled)
+                    )
                     .unwrap_err()
                     .code(),
                 tonic::Code::Cancelled,
@@ -78,7 +86,7 @@ fn receive_keeps_destination_identity_through_scrub_and_publication() {
             let bytes = std::fs::read(case.join("stream")).unwrap();
             std::fs::write(case.join("partial"), &bytes[..bytes.len() / 2]).unwrap();
             receive
-                .receive(File::open(case.join("partial")).unwrap(), None)
+                .receive(File::open(case.join("partial")).unwrap(), parent, None)
                 .unwrap_err();
             assert!(destination.join("instance/stale").exists());
             assert!(!destination.join("instance.ro").exists());
@@ -98,6 +106,8 @@ fn receive_keeps_destination_identity_through_scrub_and_publication() {
                     ValidatedStream::prepare(
                         &receive.directory,
                         &File::open(case.join("stream")).unwrap(),
+                        parent,
+                        None,
                         None,
                         std::time::Instant::now() + crate::host_command::MUTATION_BUDGET,
                     )
@@ -136,7 +146,7 @@ fn receive_keeps_destination_identity_through_scrub_and_publication() {
                 if replacement != "unchanged" {
                     original = replace_destination(&destination, replacement == "symlink").unwrap();
                 }
-                receive.receive(File::open(case.join("stream")).unwrap(), None)
+                receive.receive(File::open(case.join("stream")).unwrap(), parent, None)
             };
             if replacement.ends_with("symlink") || replacement.ends_with("directory") {
                 assert!(
@@ -148,7 +158,7 @@ fn receive_keeps_destination_identity_through_scrub_and_publication() {
                 result.unwrap_err();
                 assert!(!original.join("instance").exists());
                 receive
-                    .receive(File::open(case.join("stream")).unwrap(), None)
+                    .receive(File::open(case.join("stream")).unwrap(), parent, None)
                     .unwrap();
             } else {
                 result.unwrap();
@@ -210,13 +220,28 @@ fn a_restarted_send_restores_from_its_complete_stream() {
                 [&bytes[..cut], &bytes[..]].concat(),
                 Some(Some(cut as u64)),
             ),
+            // Restarted inside the first command: the parent is read from
+            // the complete stream, as node-manager reads it.
+            (
+                "restarted-early",
+                [&bytes[..20], &bytes[..]].concat(),
+                Some(Some(20)),
+            ),
             ("partial", bytes[..cut].to_vec(), None),
         ] {
             let destination = fixture.join(case);
             std::fs::create_dir_all(destination.join("snapshot")).unwrap();
-            std::fs::write(destination.join("snapshot/rootfs.btrfs-send"), &staged).unwrap();
+            let staged_path = destination.join("snapshot/rootfs.btrfs-send");
+            std::fs::write(&staged_path, &staged).unwrap();
+            let (stream_parent, salvaged_offset) =
+                crate::service::btrfs_send_stream::received_stream_parent_and_offset(
+                    &File::open(&staged_path).unwrap(),
+                    &|| false,
+                )
+                .unwrap();
+            assert!(stream_parent.is_some(), "{case}");
             let receive = ReceiveRoot::open(&destination).unwrap();
-            let received = receive.receive_staged(None);
+            let received = receive.receive_staged(stream_parent, salvaged_offset, None, None);
             match expected {
                 Some(salvaged) => {
                     assert_eq!(received.unwrap(), salvaged, "{case}");
@@ -235,7 +260,7 @@ fn a_restarted_send_restores_from_its_complete_stream() {
         }
     });
     // A deliberately failing red run must not strand subvolumes either.
-    for case in ["valid", "restarted", "partial"] {
+    for case in ["valid", "restarted", "restarted-early", "partial"] {
         let Ok(dir) = trusted_paths::open_directory(&fixture.join(case)) else {
             continue;
         };
@@ -261,13 +286,16 @@ fn validation_pins_bytes_and_rejects_before_scrubbing() {
     };
     let temp = tempfile::tempdir_in(fixture).unwrap();
     let root = ReceiveRoot::open(temp.path()).unwrap();
-    let bytes = include_bytes!("../../../fixtures/btrfs_send_v1.stream");
+    let bytes = build_test_send_stream(1, b"instance.ro", uuid::Uuid::from_bytes([1; 16]), None);
     let source_path = temp.path().join("stream");
-    std::fs::write(&source_path, bytes).unwrap();
+    std::fs::write(&source_path, &bytes).unwrap();
     let deadline = || std::time::Instant::now() + crate::host_command::MUTATION_BUDGET;
+    // Full stream targeting `instance.ro`: no parent is expected.
     let mut prepared = ValidatedStream::prepare(
         &root.directory,
         &File::open(&source_path).unwrap(),
+        None,
+        None,
         None,
         deadline(),
     )
@@ -282,16 +310,16 @@ fn validation_pins_bytes_and_rejects_before_scrubbing() {
 
     std::fs::create_dir(temp.path().join("instance")).unwrap();
     std::fs::write(temp.path().join("instance/stale"), b"preserve").unwrap();
-    let mut v2 = bytes.to_vec();
+    let mut v2 = bytes.clone();
     v2[13..17].copy_from_slice(&2_u32.to_le_bytes());
     for input in [
         bytes[..bytes.len() / 2].to_vec(),
-        [bytes.as_slice(), bytes].concat(),
+        [bytes.as_slice(), bytes.as_slice()].concat(),
         v2,
     ] {
         std::fs::write(&source_path, input).unwrap();
         let error = root
-            .receive(File::open(&source_path).unwrap(), None)
+            .receive(File::open(&source_path).unwrap(), None, None)
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
         assert_eq!(
@@ -301,15 +329,47 @@ fn validation_pins_bytes_and_rejects_before_scrubbing() {
         assert!(!temp.path().join("instance.ro").exists());
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 2);
     }
+
+    // Staged stream whose initial subvolume is not named `instance.ro` is
+    // refused with InvalidArgument before existing `instance` / `instance.ro`
+    // entries are touched.
+    let bad_name = build_test_send_stream(1, b"other.ro", uuid::Uuid::from_bytes([6; 16]), None);
+    std::fs::create_dir(temp.path().join("snapshot")).unwrap();
+    std::fs::write(temp.path().join("snapshot/rootfs.btrfs-send"), &bad_name).unwrap();
+    std::fs::create_dir(temp.path().join("instance.ro")).unwrap();
+    std::fs::write(temp.path().join("instance.ro/marker"), b"keep-instance-ro").unwrap();
+    let wrong_name_err = root
+        .receive_staged(None, None, Some(bad_name.len() as u64), None)
+        .unwrap_err();
+    assert_eq!(wrong_name_err.code(), tonic::Code::InvalidArgument);
+    assert!(
+        wrong_name_err.message().contains("instance.ro"),
+        "expected subvolume name error, got: {}",
+        wrong_name_err.message()
+    );
+    assert_eq!(
+        std::fs::read(temp.path().join("instance/stale")).unwrap(),
+        b"preserve"
+    );
+    assert_eq!(
+        std::fs::read(temp.path().join("instance.ro/marker")).unwrap(),
+        b"keep-instance-ro"
+    );
+
     let error = ValidatedStream::prepare(
         &root.directory,
         &File::open(&source_path).unwrap(),
+        None,
+        None,
         None,
         std::time::Instant::now(),
     )
     .err()
     .unwrap();
-    assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+    assert_eq!(
+        error.into_status_and_rejection().0.code(),
+        tonic::Code::DeadlineExceeded
+    );
 }
 
 fn replace_destination(destination: &Path, link: bool) -> std::io::Result<PathBuf> {
@@ -426,4 +486,328 @@ fn receiver_namespace_follows_host_unmounts_and_stays_contained() {
     assert_eq!(next(), "unmounted");
     assert!(child.wait().unwrap().success());
     drop(mounts);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn receive_streamed_refuses_to_overwrite_existing_instance_or_exchanged_scope() {
+    use crate::service::btrfs_send_stream::ValidatingCommandFilter;
+
+    // 1. Existing `instance` directory (e.g. a displaced canonical sandbox disk
+    //    after canonical-root exchange) must be rejected without touching it.
+    let temp = tempfile::tempdir().unwrap();
+    let instance_dir = temp.path().join("instance");
+    std::fs::create_dir(&instance_dir).unwrap();
+    std::fs::write(instance_dir.join("marker"), b"keep-prior-canonical").unwrap();
+
+    let root = ReceiveRoot::open(temp.path()).unwrap();
+    let (_tx, rx) = tokio::sync::mpsc::channel(1);
+    let mut filter = ValidatingCommandFilter::new();
+    let receiver_failed = CancellationToken::new();
+    let err = root
+        .receive_streamed(
+            &[],
+            rx,
+            &mut filter,
+            std::time::Duration::from_secs(5),
+            None,
+            &receiver_failed,
+        )
+        .expect_err("receive_streamed must refuse existing instance");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        receiver_failed.is_cancelled(),
+        "early target rejection must signal receiver_failed so pump stops immediately"
+    );
+    assert_eq!(
+        std::fs::read(instance_dir.join("marker")).unwrap(),
+        b"keep-prior-canonical",
+        "existing instance must remain completely untouched"
+    );
+
+    // 2. Exchanged scope carrying `.canonical-restore-exchange.json` must also
+    //    be rejected without modifying the directory.
+    let exchanged = tempfile::tempdir().unwrap();
+    let receipt = exchanged.path().join(".canonical-restore-exchange.json");
+    std::fs::write(&receipt, b"{}").unwrap();
+    let root = ReceiveRoot::open(exchanged.path()).unwrap();
+    let (_tx, rx) = tokio::sync::mpsc::channel(1);
+    let mut filter = ValidatingCommandFilter::new();
+    let receiver_failed = CancellationToken::new();
+    let err = root
+        .receive_streamed(
+            &[],
+            rx,
+            &mut filter,
+            std::time::Duration::from_secs(5),
+            None,
+            &receiver_failed,
+        )
+        .expect_err("receive_streamed must refuse exchanged scope");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(receipt.exists());
+
+    // 3. A fresh restore scope with `snapshot/` and `snapshots/` prepared by
+    //    sbx-mgr (without `instance` or exchange receipt) must be accepted.
+    let fresh = tempfile::tempdir().unwrap();
+    std::fs::create_dir(fresh.path().join("snapshot")).unwrap();
+    std::fs::create_dir(fresh.path().join("snapshots")).unwrap();
+    let fresh_root = ReceiveRoot::open(fresh.path()).unwrap();
+    fresh_root
+        .ensure_fresh_restore_target()
+        .expect("sbx-mgr prepared restore scope layout with snapshots/ must be accepted");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn publish_entry_noreplace_rolls_back_only_own_instance_on_sync_failure() {
+    // 1. If renameat2 succeeds and directory sync_all subsequently fails, roll
+    //    back the newly published `instance` so retries are not blocked.
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("instance.ro")).unwrap();
+    std::fs::write(temp.path().join("instance.ro/rootfs.ext4"), b"new").unwrap();
+    let dir = trusted_paths::open_directory(temp.path()).unwrap();
+    let err = publish_entry_noreplace(&dir, |_| Err(std::io::Error::other("sync io error")))
+        .expect_err("sync failure must propagate");
+    assert_ne!(err.code(), tonic::Code::Ok);
+    assert!(
+        !temp.path().join("instance").exists(),
+        "instance created by this rename must be rolled back when sync fails"
+    );
+    assert!(!temp.path().join("instance.ro").exists());
+
+    // 2. If `instance` already existed before publish, RENAME_NOREPLACE fails
+    //    with FailedPrecondition and never removes the pre-existing `instance`.
+    let existing = tempfile::tempdir().unwrap();
+    std::fs::create_dir(existing.path().join("instance")).unwrap();
+    std::fs::write(existing.path().join("instance/marker"), b"pre-existing").unwrap();
+    std::fs::create_dir(existing.path().join("instance.ro")).unwrap();
+    let dir = trusted_paths::open_directory(existing.path()).unwrap();
+    let err = publish_entry_noreplace(&dir, |_| {
+        panic!("sync_dir must not run when RENAME_NOREPLACE fails with EEXIST")
+    })
+    .expect_err("pre-existing instance must fail with FailedPrecondition");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        std::fs::read(existing.path().join("instance/marker")).unwrap(),
+        b"pre-existing",
+        "pre-existing instance must remain untouched"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prepare_error_maps_to_its_status() {
+    use crate::service::btrfs_send_stream::FramingError;
+
+    let (status, _) =
+        PrepareError::Framing(FramingError::Parent { offset: 17 }).into_status_and_rejection();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+
+    let (status, _) =
+        PrepareError::Framing(FramingError::CloneSource { offset: 42 }).into_status_and_rejection();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+
+    let (status, _) =
+        PrepareError::Status(Status::cancelled("stopped")).into_status_and_rejection();
+    assert_eq!(status.code(), tonic::Code::Cancelled);
+}
+
+#[cfg(target_os = "linux")]
+fn btrfs_send_crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = 0_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0x82f6_3b78
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc
+}
+
+#[cfg(target_os = "linux")]
+fn build_test_send_stream(
+    cmd: u16,
+    subvol_name: &[u8],
+    own_uuid: uuid::Uuid,
+    parent_uuid: Option<uuid::Uuid>,
+) -> Vec<u8> {
+    let append_cmd = |out: &mut Vec<u8>, opcode: u16, attrs: &[(u16, &[u8])]| {
+        let mut payload = Vec::new();
+        for (attr, value) in attrs {
+            payload.extend_from_slice(&attr.to_le_bytes());
+            payload.extend_from_slice(
+                &u16::try_from(value.len())
+                    .expect("attribute length fits in u16")
+                    .to_le_bytes(),
+            );
+            payload.extend_from_slice(value);
+        }
+        let mut hdr = [0u8; 10];
+        hdr[0..4].copy_from_slice(
+            &u32::try_from(payload.len())
+                .expect("payload length fits in u32")
+                .to_le_bytes(),
+        );
+        hdr[4..6].copy_from_slice(&opcode.to_le_bytes());
+        let mut crc_input = Vec::with_capacity(hdr.len() + payload.len());
+        crc_input.extend_from_slice(&hdr);
+        crc_input.extend_from_slice(&payload);
+        hdr[6..10].copy_from_slice(&btrfs_send_crc32c(&crc_input).to_le_bytes());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(&payload);
+    };
+
+    let mut out = b"btrfs-stream\0".to_vec();
+    out.extend_from_slice(&1u32.to_le_bytes());
+    let mut attrs: Vec<(u16, &[u8])> = vec![(15, subvol_name), (1, own_uuid.as_bytes())];
+    if let Some(ref parent) = parent_uuid {
+        attrs.push((20, parent.as_bytes()));
+    }
+    append_cmd(&mut out, cmd, &attrs);
+    append_cmd(&mut out, 21, &[]);
+    out
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn validate_stream_from_validates_salvaged_suffix_at_offset() {
+    use std::io::Seek;
+
+    use crate::service::btrfs_send_stream::FramingError;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let bad_prefix = b"corrupt-prefix-before-salvaged-stream";
+    let offset = bad_prefix.len() as u64;
+    let own_uuid = uuid::Uuid::from_bytes([1; 16]);
+    let parent_a = uuid::Uuid::from_bytes([2; 16]);
+    let parent_b = uuid::Uuid::from_bytes([3; 16]);
+
+    // 1. Bad prefix + valid suffix with trailing bytes after END must fail with
+    //    DataAfterEnd (not BadMagic, which would happen if offset were ignored).
+    let mut trailing = bad_prefix.to_vec();
+    trailing.extend_from_slice(&build_test_send_stream(1, b"instance.ro", own_uuid, None));
+    trailing.push(0x42);
+    let trailing_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(trailing_file.path(), &trailing).unwrap();
+    let mut f = File::open(trailing_file.path()).unwrap();
+    let err = validate_stream_from(&mut f, offset, None, None, None, deadline).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PrepareError::Framing(FramingError::DataAfterEnd { .. })
+        ),
+        "expected DataAfterEnd, got {err:?}"
+    );
+    let err_at_zero = validate_stream_from(&mut f, 0, None, None, None, deadline).unwrap_err();
+    assert!(matches!(
+        err_at_zero,
+        PrepareError::Framing(FramingError::BadMagic)
+    ));
+
+    // 2. Bad prefix + valid incremental suffix naming parent_b when prepared for
+    //    parent_a must fail with Parent (not BadMagic).
+    let mut wrong_parent = bad_prefix.to_vec();
+    wrong_parent.extend_from_slice(&build_test_send_stream(
+        2,
+        b"instance.ro",
+        own_uuid,
+        Some(parent_b),
+    ));
+    let wrong_parent_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(wrong_parent_file.path(), &wrong_parent).unwrap();
+    let mut f = File::open(wrong_parent_file.path()).unwrap();
+    let err =
+        validate_stream_from(&mut f, offset, Some(parent_a), None, None, deadline).unwrap_err();
+    assert!(
+        matches!(err, PrepareError::Framing(FramingError::Parent { .. })),
+        "expected Parent, got {err:?}"
+    );
+    let err_at_zero =
+        validate_stream_from(&mut f, 0, Some(parent_a), None, None, deadline).unwrap_err();
+    assert!(matches!(
+        err_at_zero,
+        PrepareError::Framing(FramingError::BadMagic)
+    ));
+
+    // 3. Bad prefix + valid suffix naming the expected parent passes and rewinds
+    //    to `offset` so the receiver reads the validated suffix.
+    let mut valid = bad_prefix.to_vec();
+    valid.extend_from_slice(&build_test_send_stream(
+        2,
+        b"instance.ro",
+        own_uuid,
+        Some(parent_a),
+    ));
+    let valid_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(valid_file.path(), &valid).unwrap();
+    let mut f = File::open(valid_file.path()).unwrap();
+    validate_stream_from(&mut f, offset, Some(parent_a), None, None, deadline).unwrap();
+    assert_eq!(f.stream_position().unwrap(), offset);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn find_complete_stream_within_returns_deadline_exceeded_on_expiry() {
+    let own_uuid = uuid::Uuid::from_bytes([4; 16]);
+    let valid = build_test_send_stream(1, b"instance.ro", own_uuid, None);
+    let restarted = [&valid[..valid.len() / 2], valid.as_slice()].concat();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), &restarted).unwrap();
+    let f = File::open(file.path()).unwrap();
+
+    // Expired budget must report DeadlineExceeded rather than Ok(None).
+    let err = find_complete_stream_within(&f, None, None, std::time::Duration::ZERO).unwrap_err();
+    assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+
+    // Cancellation takes precedence over timeout and reports Cancelled.
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let err = find_complete_stream_within(&f, None, Some(&cancel), std::time::Duration::ZERO)
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Cancelled);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn validate_stream_from_refuses_private_copy_larger_than_admitted_length() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let own_uuid = uuid::Uuid::from_bytes([5; 16]);
+    let stream = build_test_send_stream(1, b"instance.ro", own_uuid, None);
+    let len = stream.len() as u64;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), &stream).unwrap();
+    let mut f = File::open(file.path()).unwrap();
+
+    let err = validate_stream_from(&mut f, 0, None, Some(len - 1), None, deadline).unwrap_err();
+    match err {
+        PrepareError::Status(status) => assert_eq!(status.code(), tonic::Code::FailedPrecondition),
+        other => panic!("expected FailedPrecondition status, got {other:?}"),
+    }
+
+    validate_stream_from(&mut f, 0, None, Some(len), None, deadline).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn validate_stream_from_requires_instance_ro() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let own_uuid = uuid::Uuid::from_bytes([6; 16]);
+    let bad_name = build_test_send_stream(1, b"other.ro", own_uuid, None);
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), &bad_name).unwrap();
+    let mut f = File::open(file.path()).unwrap();
+
+    let err = validate_stream_from(&mut f, 0, None, None, None, deadline).unwrap_err();
+    let (status, _) = err.into_status_and_rejection();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert!(
+        status.message().contains("instance.ro"),
+        "expected subvolume name error, got: {}",
+        status.message()
+    );
 }

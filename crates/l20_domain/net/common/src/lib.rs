@@ -365,10 +365,12 @@ pub enum NetworkPolicyVersion {
 ///
 /// A gateway installs a pulled policy only if it hashes to the digest in its
 /// ref (`network_policy_hash`). A gateway that predates a field drops it while
-/// decoding, hashes without it and refuses the policy. So a field at any level
-/// must also be left unset for a sandbox until its gateway reports that it
-/// understands the field, as forward rules wait for
-/// `supports_egress_forward_rules`.
+/// decoding, hashes without it and refuses the policy. Sandbox Manager checks
+/// a template default from Template Manager against its reference the same
+/// way. So a field at any level must also be left unset for a sandbox until
+/// its gateway reports that it understands the field, as forward rules wait for
+/// `supports_egress_forward_rules`, and in a template default until every
+/// node's Sandbox Manager understands it.
 #[cfg_attr(feature = "serde", derive(Serialize))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkPolicyV1 {
@@ -1162,9 +1164,8 @@ impl EffectiveNetworkPolicyRef {
         sha256: impl Into<String>,
     ) -> Result<Self, EffectiveNetworkPolicyRefParseError> {
         let owner = owner.into();
-        let sha256 = sha256.into();
         validate_policy_ref_owner(&owner)?;
-        validate_policy_ref_sha256(&sha256)?;
+        let sha256 = policy_ref_sha256(sha256.into())?;
         Ok(Self {
             kind: EffectiveNetworkPolicyRefKind::Cluster {
                 scope,
@@ -1181,9 +1182,8 @@ impl EffectiveNetworkPolicyRef {
         sha256: impl Into<String>,
     ) -> Result<Self, EffectiveNetworkPolicyRefParseError> {
         let owner = owner.into();
-        let sha256 = sha256.into();
         validate_policy_ref_owner(&owner)?;
-        validate_policy_ref_sha256(&sha256)?;
+        let sha256 = policy_ref_sha256(sha256.into())?;
         Ok(Self {
             kind: EffectiveNetworkPolicyRefKind::Local {
                 scope,
@@ -1207,6 +1207,15 @@ impl EffectiveNetworkPolicyRef {
         }
     }
 
+    /// Whose policy this names, unless it names none.
+    pub fn scope(&self) -> Option<EffectiveNetworkPolicyRefScope> {
+        match &self.kind {
+            EffectiveNetworkPolicyRefKind::Cluster { scope, .. }
+            | EffectiveNetworkPolicyRefKind::Local { scope, .. } => Some(*scope),
+            EffectiveNetworkPolicyRefKind::NoIdentity => None,
+        }
+    }
+
     /// The cluster-authority generation embedded in the ref, if any. Local and
     /// no-identity refs carry no generation.
     pub fn generation(&self) -> Option<u64> {
@@ -1217,8 +1226,8 @@ impl EffectiveNetworkPolicyRef {
         }
     }
 
-    /// The policy digest embedded in the ref, as written. A no-identity ref
-    /// names no policy and carries no digest.
+    /// The policy digest embedded in the ref, in lowercase hex. A no-identity
+    /// ref names no policy and carries no digest.
     pub fn sha256(&self) -> Option<&str> {
         match &self.kind {
             EffectiveNetworkPolicyRefKind::Cluster { sha256, .. }
@@ -1283,25 +1292,23 @@ impl FromStr for EffectiveNetworkPolicyRef {
                 let generation = generation
                     .parse::<u64>()
                     .map_err(|_| EffectiveNetworkPolicyRefParseError::InvalidGeneration)?;
-                validate_policy_ref_sha256(sha256)?;
                 Ok(Self {
                     kind: EffectiveNetworkPolicyRefKind::Cluster {
                         scope,
                         owner: (*owner).to_string(),
                         generation,
-                        sha256: (*sha256).to_string(),
+                        sha256: policy_ref_sha256((*sha256).to_string())?,
                     },
                 })
             }
             ["local", scope, owner, "sha256", sha256] => {
                 let scope = scope.parse()?;
                 validate_policy_ref_owner(owner)?;
-                validate_policy_ref_sha256(sha256)?;
                 Ok(Self {
                     kind: EffectiveNetworkPolicyRefKind::Local {
                         scope,
                         owner: (*owner).to_string(),
-                        sha256: (*sha256).to_string(),
+                        sha256: policy_ref_sha256((*sha256).to_string())?,
                     },
                 })
             }
@@ -1359,9 +1366,12 @@ fn validate_policy_ref_owner(owner: &str) -> Result<(), EffectiveNetworkPolicyRe
     }
 }
 
-fn validate_policy_ref_sha256(sha256: &str) -> Result<(), EffectiveNetworkPolicyRefParseError> {
+/// `sha256` as a ref keeps it: 64 hex digits, in lowercase so that either
+/// spelling of a digest names the same policy.
+fn policy_ref_sha256(mut sha256: String) -> Result<String, EffectiveNetworkPolicyRefParseError> {
     if sha256.len() == 64 && sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        Ok(())
+        sha256.make_ascii_lowercase();
+        Ok(sha256)
     } else {
         Err(EffectiveNetworkPolicyRefParseError::InvalidSha256)
     }

@@ -310,6 +310,8 @@ pub struct TemplateResponse {
     pub network_policy: Option<NetworkPolicyV1>,
     pub network_policy_generation: Option<u64>,
     pub network_policy_status: Option<NetworkPolicyStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_config: Option<pplx_space_guest_config::GuestConfigV1>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -446,11 +448,24 @@ pub struct CreateSandboxRequest {
     pub command_ready_wait: Option<std::time::Duration>,
     #[serde(default)]
     pub network_policy: Option<NetworkPolicyV1>,
+    #[serde(default)]
+    pub guest_config: Option<pplx_space_guest_config::GuestConfigV1>,
     /// Internal-only: pin this sandbox to a named isolation node pool at create
     /// time. Honored only when `SPACE_ALLOW_SANDBOX_PLACEMENT` is on; set only
     /// via the admin surface. Not exposed on the public or ECW/E2B surfaces.
     #[serde(default)]
     pub node_pool: Option<NodePoolName>,
+    /// Optional NVIDIA GPU count requested for this sandbox (`1..=8`).
+    /// Orthogonal to `runtime`: any GPU-capable runtime on the Kubernetes
+    /// substrate can attach GPUs; warm-pool adoption is bypassed when set.
+    #[serde(default)]
+    pub gpu_count: Option<u32>,
+    /// Optional Kueue LocalQueue name override for GPU admission.
+    #[serde(default)]
+    pub gpu_queue_name: Option<String>,
+    /// Optional Kubernetes PriorityClass override for GPU admission.
+    #[serde(default)]
+    pub gpu_priority_class: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -487,6 +502,8 @@ pub struct UpdateSandboxRequest {
     pub auto_lifecycle: Option<SandboxAutoLifecyclePatch>,
     #[serde(default)]
     pub network_policy: Option<SandboxNetworkPolicyPatch>,
+    #[serde(default)]
+    pub guest_config: Option<pplx_space_guest_config::GuestConfigPatch>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -548,6 +565,8 @@ pub struct UpdateTemplateRequest {
     pub default_auto_lifecycle: Option<AutoLifecyclePolicy>,
     #[serde(default)]
     pub network_policy: Option<NetworkPolicyV1>,
+    #[serde(default)]
+    pub guest_config: Option<pplx_space_guest_config::GuestConfigPatch>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

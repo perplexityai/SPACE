@@ -66,6 +66,9 @@ pub struct SandboxRow {
     pub network_policy_generation: u64,
     pub applied_network_policy_generation: u64,
     pub applied_network_policy_source: NetworkPolicyAppliedSource,
+    /// The reference of the policy the current gateway installed and checked,
+    /// or empty.
+    pub applied_network_policy_ref: String,
     pub network_policy_authority: PolicyAuthority,
     pub auto_lifecycle_authority: PolicyAuthority,
     pub network_tx_bytes: u64,
@@ -193,6 +196,7 @@ fn user_column(row: &rusqlite::Row<'_>) -> rusqlite::Result<SandboxOwner> {
 }
 
 pub(super) fn row_to_sandbox(row: &rusqlite::Row) -> rusqlite::Result<SandboxRow> {
+    let netgtw_pid: Option<u32> = row.get("netgtw_pid")?;
     let raw_updated_at: rusqlite::types::Value = row.get("updated_at")?;
     // Keep the exact CAS witness, including invalid text for the caller's
     // explicit refusal/diagnostic path. Time-based decisions decode it strictly.
@@ -388,7 +392,7 @@ pub(super) fn row_to_sandbox(row: &rusqlite::Row) -> rusqlite::Result<SandboxRow
         guest_cid: row.get("guest_cid")?,
         pid: row.get("pid")?,
         spaced_host_pid: row.get("spaced_host_pid")?,
-        netgtw_pid: row.get("netgtw_pid")?,
+        netgtw_pid,
         vsock_uds_path: row.get("vsock_uds_path")?,
         api_socket_path: row.get("api_socket_path")?,
         created_at: row
@@ -423,6 +427,21 @@ pub(super) fn row_to_sandbox(row: &rusqlite::Row) -> rusqlite::Result<SandboxRow
                 .as_deref()
                 .unwrap_or(""),
         ),
+        // A release that doesn't know the reference keeps it when it replaces
+        // the gateway or records another generation or source, so it counts
+        // only for the gateway and applied record it was recorded with.
+        applied_network_policy_ref: if row
+            .get::<_, Option<u32>>("applied_network_policy_ref_netgtw_pid")?
+            == netgtw_pid
+            && row.get::<_, Option<i64>>("applied_network_policy_ref_generation")?
+                == Some(row.get::<_, i64>("applied_network_policy_generation")?)
+            && row.get::<_, Option<String>>("applied_network_policy_ref_source")?
+                == row.get::<_, Option<String>>("applied_network_policy_source")?
+        {
+            row.get("applied_network_policy_ref")?
+        } else {
+            String::new()
+        },
         network_policy_authority: parse_policy_authority(
             row.get::<_, Option<String>>("network_policy_authority")?
                 .as_deref()

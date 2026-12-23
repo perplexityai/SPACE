@@ -1,15 +1,26 @@
 """Hermetic Bazel rules for SPACE OCI images and release artifacts."""
 
 load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_executable_info.bzl", "PyExecutableInfo")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("@with_cfg.bzl", "with_cfg")
+load("//bazel/core:version.bzl", "WORKSPACE_VERSION")
+
+# Build image inputs with the guest feature context without changing the rest of
+# the build. rust_graph.bzl follows this filegroup to check the guest crates.
+# buildifier: disable=unused-variable
+guest_rust_filegroup, _guest_rust_filegroup_internal = (
+    with_cfg(native.filegroup)
+        .set(Label("//bazel/core:rust_context"), "guest")
+        .build()
+)
 
 # Build py_binary targets with rules_python's shell bootstrap so launchers
 # packaged into minimal Debian OCI images exec the bundled hermetic Python
 # runtime directly instead of requiring a system python3 on PATH, without
 # altering the top-level build configuration for the rest of the workspace.
 oci_py_binary, _oci_py_binary_internal = (
-    with_cfg(py_binary)
+    with_cfg(py_binary, extra_providers = [PyExecutableInfo])
         .set(
         Label("@rules_python//python/config_settings:bootstrap_impl"),
         "script",
@@ -68,7 +79,7 @@ guest_update_catalog_dir = rule(
         "required_since": attr.label(allow_single_file = True, mandatory = True),
         "spaced": attr.label(allow_single_file = True, mandatory = True),
         "spaced_svc": attr.label(allow_single_file = True, mandatory = True),
-        "version": attr.string(mandatory = True),
+        "version": attr.string(default = WORKSPACE_VERSION),
         "_tool": attr.label(
             cfg = "exec",
             default = Label("//bazel:guest_update_catalog"),
@@ -130,6 +141,7 @@ def space_oci_image_test(
         data = [
             image,
             ":" + configs_group,
+            "@zstd//:zstd_cli",
         ],
         main = "//bazel:verify_oci_image.py",
         deps = [

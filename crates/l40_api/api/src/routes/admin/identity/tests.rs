@@ -350,6 +350,117 @@ async fn delete_user_answers_conflict_while_the_user_owns_sandboxes()
     Ok(())
 }
 
+/// A volume recorded under the user refuses the user's delete with a 409
+/// that names volumes, and the refusal removes neither row. The delete
+/// succeeds once the volume is gone.
+#[tokio::test(flavor = "current_thread")]
+async fn delete_user_answers_conflict_while_the_user_owns_volumes()
+-> pplx_space_test_env::TestResult {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
+    let actor = managing_org_admin(&db.pool).await?;
+    let user_id = seed_user(&db.pool, actor.org_id, UserRole::Member, "Volume User")
+        .await?
+        .id;
+    let delete = || {
+        delete_user(
+            State(state.clone()),
+            Extension(AuthUser(actor.clone())),
+            Path(user_id),
+        )
+    };
+
+    // The volume is the only row that references the user.
+    let volume_id = insert_volume(&db.pool, actor.org_id, user_id).await?;
+    let error = delete()
+        .await
+        .expect_err("a volume recorded under the user must block the delete");
+    let (status, body) = refusal(error).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "error": "volumes are still recorded under this user; they must be deleted \
+                      before the user can be deleted",
+            "reason": "user_owns_volumes",
+        })
+    );
+    assert!(
+        users::get_user(&db.pool, user_id).await?.is_some(),
+        "the refused delete keeps the user"
+    );
+    assert!(
+        volume_exists(&db.pool, volume_id).await?,
+        "the refused delete keeps the volume"
+    );
+
+    delete_volume(&db.pool, volume_id).await?;
+    assert_eq!(delete().await?, StatusCode::NO_CONTENT);
+    assert!(
+        users::get_user(&db.pool, user_id).await?.is_none(),
+        "the user is deleted once no volume references it"
+    );
+    Ok(())
+}
+
+/// The status and JSON body that `error` answers with.
+async fn refusal(
+    error: IdentityAdminError,
+) -> pplx_space_test_env::TestResult<(StatusCode, serde_json::Value)> {
+    let response = error.into_response();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await?;
+    Ok((status, serde_json::from_slice(&body)?))
+}
+
+/// Insert a volume row of `org_id` recorded under `user_id`, written by SQL
+/// with only the columns that have no default, and return its id.
+/// `volumes.user_id` references `users` alone, so the user need not be a user
+/// of `org_id`.
+async fn insert_volume(
+    pool: &sqlx::PgPool,
+    org_id: OrgId,
+    user_id: UserId,
+) -> pplx_space_test_env::TestResult<Uuid> {
+    let volume_id = Uuid::now_v7();
+    sqlx::query(sql!(
+        "INSERT INTO volumes (id, org_id, user_id, limit_mib) VALUES ($1, $2, $3, 1)"
+    ))
+    .bind(volume_id)
+    .bind(org_id)
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    Ok(volume_id)
+}
+
+async fn volume_exists(
+    pool: &sqlx::PgPool,
+    volume_id: Uuid,
+) -> pplx_space_test_env::TestResult<bool> {
+    Ok(
+        sqlx::query_scalar(sql!("SELECT EXISTS (SELECT 1 FROM volumes WHERE id = $1)"))
+            .bind(volume_id)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+/// Delete the volume row by SQL: no store verb or route deletes a volume.
+async fn delete_volume(pool: &sqlx::PgPool, volume_id: Uuid) -> pplx_space_test_env::TestResult {
+    let deleted = sqlx::query(sql!("DELETE FROM volumes WHERE id = $1"))
+        .bind(volume_id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    if deleted != 1 {
+        return Err("the volume row was not deleted".into());
+    }
+    Ok(())
+}
+
 async fn insert_org(pool: &sqlx::PgPool, parent: Option<OrgId>) -> Result<OrgId, DbError> {
     let org_id = OrgId::new();
     organizations::create_organization(
@@ -750,6 +861,69 @@ async fn delete_org_answers_conflict_naming_what_still_references_it()
         .ok_or("the child org is gone")?
         .parent_id;
     assert_eq!(child_parent, None, "the org's children are detached");
+    Ok(())
+}
+
+/// A volume of the organization refuses the organization's delete with a 409
+/// that names volumes, and the refusal removes neither row. The delete
+/// succeeds once the volume is gone.
+///
+/// The volume row is written by SQL because the API cannot make a volume
+/// whose organization has no users: the user it records on a volume is a
+/// user of the organization. Here that user is of another organization, so
+/// `volumes_org_id_fkey` is the only foreign key that refuses the delete.
+/// When the organization also has users, which of the two the database names
+/// first is not tested here.
+#[tokio::test(flavor = "current_thread")]
+async fn delete_org_answers_conflict_while_a_volume_references_it()
+-> pplx_space_test_env::TestResult {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
+    let actor = managing_org_admin(&db.pool).await?;
+    let org_id = insert_org(&db.pool, None).await?;
+    let delete = || {
+        delete_org(
+            State(state.clone()),
+            Extension(AuthUser(actor.clone())),
+            Path(org_id),
+        )
+    };
+
+    let volume_id = insert_volume(&db.pool, org_id, actor.id).await?;
+    let error = delete()
+        .await
+        .expect_err("a volume of the organization must block the delete");
+    let (status, body) = refusal(error).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "error": "organization still has volumes; they must be deleted before the \
+                      organization can be deleted",
+            "reason": "org_has_volumes",
+        })
+    );
+    assert!(
+        organizations::get_organization(&db.pool, org_id)
+            .await?
+            .is_some(),
+        "the refused delete keeps the organization"
+    );
+    assert!(
+        volume_exists(&db.pool, volume_id).await?,
+        "the refused delete keeps the volume"
+    );
+
+    delete_volume(&db.pool, volume_id).await?;
+    assert_eq!(delete().await?, StatusCode::NO_CONTENT);
+    assert!(
+        organizations::get_organization(&db.pool, org_id)
+            .await?
+            .is_none(),
+        "the organization is deleted once it has no volume"
+    );
     Ok(())
 }
 

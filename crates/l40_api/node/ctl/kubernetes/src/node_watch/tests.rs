@@ -15,6 +15,7 @@ fn node_metadata_cache_returns_latest_metadata() {
             "sha256:abc".to_string(),
         )]),
         network_slots_capacity: None,
+        sandbox_capacity: Default::default(),
     };
     tx.send(Some(metadata.clone())).unwrap();
 

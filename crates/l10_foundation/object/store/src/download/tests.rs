@@ -224,3 +224,60 @@ fn dropped_writer_removes_its_scratch_file() {
         "abandoned attempt must reclaim its scratch file"
     );
 }
+
+#[test]
+fn from_sink_writes_finishes_and_releases_guard_without_scratch_file() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SharedSink {
+        buf: Arc<std::sync::Mutex<Vec<u8>>>,
+        finished: Arc<AtomicBool>,
+    }
+    impl std::io::Write for SharedSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.buf
+                .lock()
+                .map_err(|_| std::io::Error::other("poisoned"))?
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl FinishingWrite for SharedSink {
+        fn finish(self: Box<Self>) -> std::io::Result<bool> {
+            self.finished.store(true, Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+    struct GuardFlag(Arc<AtomicBool>);
+    impl Drop for GuardFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let finished = Arc::new(AtomicBool::new(false));
+    let released = Arc::new(AtomicBool::new(false));
+    let mut writer = SequentialWriter::from_sink(
+        Box::new(SharedSink {
+            buf: buf.clone(),
+            finished: finished.clone(),
+        }),
+        Some(Box::new(GuardFlag(released.clone()))),
+    );
+    writer.write_chunk(b"hello ").unwrap();
+    writer.write_chunk(b"world").unwrap();
+    assert!(!finished.load(Ordering::SeqCst));
+    assert!(!released.load(Ordering::SeqCst));
+    let sealed = writer.prepare_commit(11).unwrap();
+    assert!(finished.load(Ordering::SeqCst));
+    assert!(!released.load(Ordering::SeqCst));
+    sealed.commit().unwrap();
+    assert_eq!(buf.lock().unwrap().as_slice(), b"hello world");
+    assert!(finished.load(Ordering::SeqCst));
+    assert!(released.load(Ordering::SeqCst));
+}

@@ -55,14 +55,16 @@ fn completion_isolates_sandbox_desired_state_failures_by_ref() {
         Ok(InboundFacetResult {
             stats: ReconcileStats::default(),
             element_errors: BTreeMap::from([(failed_id.to_string(), "apply failed".to_string())]),
+            ..InboundFacetResult::default()
         }),
     )]);
 
-    let (succeeded, failed) = partition_completed_refs(refs, &report);
+    let (succeeded, failed, released) = partition_completed_refs(refs, &report);
 
     assert_eq!(succeeded.len(), 1);
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].error, "apply failed");
+    assert!(released.is_empty());
 }
 
 #[test]
@@ -77,14 +79,16 @@ fn completion_fails_full_scope_ref_when_any_element_failed() {
         Ok(InboundFacetResult {
             stats: ReconcileStats::default(),
             element_errors: BTreeMap::from([(failed_id.to_string(), "apply failed".to_string())]),
+            ..InboundFacetResult::default()
         }),
     )]);
 
-    let (succeeded, failed) = partition_completed_refs(refs, &report);
+    let (succeeded, failed, released) = partition_completed_refs(refs, &report);
 
     assert!(succeeded.is_empty());
     assert_eq!(failed.len(), 1);
     assert!(failed[0].error.contains("1 sandbox-desired-state item(s)"));
+    assert!(released.is_empty());
 }
 
 #[test]
@@ -101,10 +105,10 @@ fn completion_retries_every_ref_after_shared_dependency_failure() {
     ];
     let report = BTreeMap::from([(
         facets::FacetKind::SandboxDesiredState,
-        Err("cluster API unavailable".to_string()),
+        Err("cluster API unavailable".to_string().into()),
     )]);
 
-    let (succeeded, failed) = partition_completed_refs(refs, &report);
+    let (succeeded, failed, released) = partition_completed_refs(refs, &report);
 
     assert!(succeeded.is_empty());
     assert_eq!(failed.len(), 2);
@@ -113,6 +117,166 @@ fn completion_retries_every_ref_after_shared_dependency_failure() {
             .iter()
             .all(|failure| failure.error == "cluster API unavailable")
     );
+    assert!(released.is_empty());
+}
+
+/// A ref whose element the pass didn't get to goes back released. A
+/// whole-facet ref whose pass failed nothing completes even when the pass
+/// deferred elements: one that went back released would come straight back
+/// to defer some again, and every full pass revisits the deferred ones first.
+#[test]
+fn completion_releases_only_element_refs_the_pass_did_not_get_to() {
+    let skipped = "sandbox:019e6370-cfc9-7a43-9337-399c7b51a1d9";
+    let failed_element = "sandbox:019e6370-cfc9-7a43-9337-399c7b51a1da";
+    let refs = || {
+        vec![
+            dirty_state::FacetRef::new(dirty_state::FACET_NETWORK_POLICY, Some(skipped)),
+            dirty_state::FacetRef::new(dirty_state::FACET_NETWORK_POLICY, None::<String>),
+        ]
+    };
+    let report = |element_errors: BTreeMap<String, String>| {
+        BTreeMap::from([(
+            facets::FacetKind::NetworkPolicy,
+            Ok(InboundFacetResult {
+                element_errors,
+                unattempted: BTreeSet::from([skipped.to_string()]),
+                ..InboundFacetResult::default()
+            }),
+        )])
+    };
+
+    let (succeeded, failed, released) = partition_completed_refs(refs(), &report(BTreeMap::new()));
+    assert_eq!(succeeded.len(), 1);
+    assert!(succeeded[0].element.is_none());
+    assert!(failed.is_empty());
+    assert_eq!(released.len(), 1);
+    assert!(released[0].element.is_some());
+
+    let (succeeded, failed, released) = partition_completed_refs(
+        refs(),
+        &report(BTreeMap::from([(
+            failed_element.to_string(),
+            "apply failed".to_string(),
+        )])),
+    );
+    assert!(succeeded.is_empty());
+    assert_eq!(released.len(), 1);
+    assert_eq!(failed.len(), 1);
+    assert!(failed[0].error.contains("1 network-policy item(s)"));
+}
+
+/// A pass that shutdown or the watchdog ends still hands back the elements it
+/// had already handed back, so their refs go back released rather than
+/// charged an attempt.
+#[tokio::test(start_paused = true)]
+async fn an_ended_pass_keeps_the_elements_it_handed_back() {
+    for (shutdown, ends_after) in [
+        (true, Duration::from_secs(1)),
+        (false, Duration::from_secs(90)),
+    ] {
+        let started = tokio::time::Instant::now();
+        let token = CancellationToken::new();
+        let progress = FacetProgress::new();
+        let pass = async {
+            progress.hand_back("sandbox:a");
+            std::future::pending().await
+        };
+        let end = async {
+            if shutdown {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                token.cancel();
+            }
+        };
+        let (result, ()) = tokio::join!(
+            watch_inbound_facet(
+                facets::FacetKind::NetworkPolicy,
+                &token,
+                &progress,
+                Duration::from_secs(90),
+                pass,
+            ),
+            end,
+        );
+
+        let failure = result.expect_err("the pass never finishes");
+        assert_eq!(started.elapsed(), ends_after, "shutdown: {shutdown}");
+        assert_eq!(
+            failure.unattempted,
+            BTreeSet::from(["sandbox:a".to_owned()]),
+            "shutdown: {shutdown}: {failure}"
+        );
+    }
+}
+
+/// A pass that failed after handing elements back still releases their refs.
+/// Every other ref fails with the pass, the whole-facet one included: the pass
+/// didn't finish, so their outcomes are unknown.
+#[test]
+fn completion_releases_the_refs_a_failed_pass_handed_back() {
+    let handed_back = "sandbox:019e6370-cfc9-7a43-9337-399c7b51a1d9";
+    let unknown = "sandbox:019e6370-cfc9-7a43-9337-399c7b51a1da";
+    let refs = vec![
+        dirty_state::FacetRef::new(dirty_state::FACET_NETWORK_POLICY, Some(handed_back)),
+        dirty_state::FacetRef::new(dirty_state::FACET_NETWORK_POLICY, Some(unknown)),
+        dirty_state::FacetRef::new(dirty_state::FACET_NETWORK_POLICY, None::<String>),
+    ];
+    let report = BTreeMap::from([(
+        facets::FacetKind::NetworkPolicy,
+        Err(InboundFacetFailure {
+            message: "failed to apply sandbox network policy".to_string(),
+            unattempted: BTreeSet::from([handed_back.to_string()]),
+        }),
+    )]);
+
+    let (succeeded, failed, released) = partition_completed_refs(refs, &report);
+
+    assert!(succeeded.is_empty());
+    assert_eq!(released.len(), 1);
+    assert_eq!(failed.len(), 2);
+    assert!(
+        failed
+            .iter()
+            .all(|failure| failure.error == "failed to apply sandbox network policy")
+    );
+}
+
+/// A batch that hands refs back ends the drain and asks for a follow-up: those
+/// refs can be claimed again at once, and draining on would keep the work
+/// already queued waiting behind them.
+#[tokio::test]
+async fn a_drain_yields_after_a_batch_that_hands_refs_back() {
+    let mut batches = 0;
+    let follow_up = drain_cluster_batches(&CancellationToken::new(), || {
+        batches += 1;
+        std::future::ready(Some(1))
+    })
+    .await;
+
+    assert_eq!(batches, 1);
+    assert!(follow_up);
+}
+
+/// A drain whose batches complete every ref runs until the queue is empty,
+/// and asks for a follow-up only when it hit the batch limit.
+#[tokio::test]
+async fn a_drain_runs_until_the_queue_is_empty_or_the_batch_limit() {
+    let mut batches = 0;
+    let follow_up = drain_cluster_batches(&CancellationToken::new(), || {
+        batches += 1;
+        std::future::ready((batches <= 3).then_some(0))
+    })
+    .await;
+    assert_eq!(batches, 4);
+    assert!(!follow_up);
+
+    let mut batches = 0;
+    let follow_up = drain_cluster_batches(&CancellationToken::new(), || {
+        batches += 1;
+        std::future::ready(Some(0))
+    })
+    .await;
+    assert_eq!(batches, CLUSTER_RECONCILE_DRAIN_MAX_BATCHES);
+    assert!(follow_up);
 }
 
 #[tokio::test(start_paused = true)]

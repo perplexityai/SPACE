@@ -7,6 +7,8 @@ SEED_FILEPATHS="${SEED_FILEPATHS:-${ACTION_DIR}/seed-filepaths.txt}"
 BASE_SHA="${BASE_SHA:-}"
 BASE_CACHE_HIT="${BASE_CACHE_HIT:-false}"
 BASE_HASHES_PATH="${BASE_HASHES_PATH:-${RUNNER_TEMP:-/tmp}/bazel-diff-cache/base_pg.json}"
+# Cache key the seed was restored from; its last "-" field is the commit it hashes.
+SEED_KEY="${SEED_KEY:-}"
 
 # Impacted when a Bazel workflow, a shared action or the Bazel launcher changes
 # (see //:bazel_ci_config). Those files decide how every lane runs, so the target
@@ -58,6 +60,28 @@ emit_fail_open() {
   exit 0
 }
 
+# bazel-diff classifies the seed by diffing its recorded workspace tree against
+# the base tree. A seed saved for an earlier base of this pull request (a parent
+# branch tip that was since force-pushed) is in the cache but not in the clone,
+# and the diff then fails with "bad object". The commit is still fetchable by
+# SHA, and its trees are all the diff reads (--raw, no renames), so fetch them
+# without blobs. Return non-zero when the seed cannot be classified.
+seed_commit_available() {
+  local sha="$1"
+  if [[ ! "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
+    return 1
+  fi
+  if git -C "${WORKSPACE}" cat-file -e "${sha}^{tree}" 2>/dev/null; then
+    return 0
+  fi
+  echo "bazel-diff gate: seed commit ${sha} is not in the clone; fetching its trees"
+  if ! timeout 120 git -C "${WORKSPACE}" -c protocol.version=2 fetch --quiet --no-tags \
+    --no-write-fetch-head --depth=1 --filter=blob:none origin "${sha}"; then
+    return 1
+  fi
+  git -C "${WORKSPACE}" cat-file -e "${sha}^{tree}" 2>/dev/null
+}
+
 WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bazel-diff-gate.XXXXXX")"
 BASE_WT=""
 cleanup() {
@@ -93,11 +117,16 @@ else
     --partialGraphRebuildPattern "${REBUILD_PATTERNS}"
     -s "${SEED_FILEPATHS}"
   )
-  # If restore-keys provided a nearby main base hash file, seed --baseHashes
-  # so --partialGraph can still take the fast path when only source files changed.
+  # If restore-keys provided a nearby base hash file, seed --baseHashes so
+  # --partialGraph can still take the fast path when only source files changed.
   if [[ -s "${BASE_HASHES_PATH}" ]]; then
-    echo "bazel-diff gate: seeding base worktree generation with restored fallback hashes"
-    base_args+=(--baseHashes "${BASE_HASHES_PATH}")
+    seed_sha="${SEED_KEY##*-}"
+    if seed_commit_available "${seed_sha}"; then
+      echo "bazel-diff gate: seeding base worktree generation with hashes for ${seed_sha}"
+      base_args+=(--baseHashes "${BASE_HASHES_PATH}")
+    else
+      echo "::notice::bazel-diff gate: seed ${SEED_KEY:-<unknown key>} has no fetchable commit; generating base hashes unseeded"
+    fi
   fi
   base_args+=("${WORK_DIR}/base_exact.json")
   if ! "${BAZEL_DIFF_BIN}" "${base_args[@]}"; then

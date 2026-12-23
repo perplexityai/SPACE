@@ -137,6 +137,7 @@ impl ClusterApiService {
             &request.sandboxes,
             self.abandoned_restore_retirement,
             &census_prune_ids,
+            self.guarded_cluster_policy_writes,
         )
         .await?;
         let execution_observation =

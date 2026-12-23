@@ -40,9 +40,14 @@ fn parse_uuid_field(value: &str, field: &'static str) -> Result<Uuid, Status> {
 
 fn project_sandbox_network_policy_states(
     rows: Vec<SandboxPolicyRow>,
+    writes: super::guarded_policy_writes::GuardedClusterPolicyWrites,
 ) -> Vec<SandboxNetworkPolicyState> {
     let mut states = Vec::with_capacity(rows.len());
     for row in rows {
+        let expected_policy_ref =
+            super::guarded_policy_writes::expected_sandbox_policy_ref(&row, writes)
+                .map(|reference| reference.to_string())
+                .unwrap_or_default();
         // The node fences the sandbox's apply on the sandbox's own generation
         // lineage, whether the effective policy is an override or inherited.
         // Using the template generation on the inherited path wedged a clear
@@ -64,6 +69,7 @@ fn project_sandbox_network_policy_states(
             policy: Some(common_network_policy_to_proto(&effective_policy)),
             generation: db_generation_to_proto(generation),
             template: row.template_id.unwrap_or_default(),
+            expected_policy_ref,
         });
     }
     states
@@ -823,6 +829,7 @@ impl ClusterApi for ClusterApiService {
         let request = request.into_inner();
         let templates = dedupe_optional_strings(request.templates);
         let sandbox_ids = parse_sandbox_ids(request.sandbox_ids)?;
+        let guarded_read = request.guarded_read;
 
         let template_rows = if templates.is_empty() {
             Vec::new()
@@ -862,10 +869,10 @@ impl ClusterApi for ClusterApiService {
             })
             .collect();
 
-        let sandbox_states = if sandbox_ids.is_empty() {
+        let sandbox_rows = if sandbox_ids.is_empty() {
             Vec::new()
         } else {
-            let rows = pplx_space_sandbox_store::network_policy_inputs_placed_on(
+            pplx_space_sandbox_store::network_policy_inputs_placed_on(
                 &self.db,
                 origin.id,
                 &sandbox_ids,
@@ -874,10 +881,21 @@ impl ClusterApi for ClusterApiService {
             .map_err(|err| Status::internal(format!("query sandbox policies: {err}")))?
             .into_iter()
             .map(SandboxPolicyRow::try_from)
-            .collect::<Result<Vec<_>, Status>>()?;
-
-            project_sandbox_network_policy_states(rows)
+            .collect::<Result<Vec<_>, Status>>()?
         };
+        super::guarded_policy_writes::refuse_forward_rules_without_guarded_read(
+            guarded_read,
+            template_by_name
+                .values()
+                .map(|row| &row.network_policy_json)
+                .chain(sandbox_rows.iter().filter_map(|row| {
+                    row.network_policy_json
+                        .as_ref()
+                        .or(row.template_network_policy_json.as_ref())
+                })),
+        )?;
+        let sandbox_states =
+            project_sandbox_network_policy_states(sandbox_rows, self.guarded_cluster_policy_writes);
 
         Ok(Response::new(GetNodeNetworkPolicyStateResponse {
             templates: template_states,
@@ -1038,6 +1056,7 @@ impl ClusterApi for ClusterApiService {
                 // template whose entry has none.
                 pool: None,
                 present: Some(present),
+                default_guest_config: None,
             });
         }
 
@@ -1170,6 +1189,14 @@ impl ClusterApi for ClusterApiService {
                     assigned_elsewhere_count += 1;
                     return None;
                 }
+                let guest_config = row.guest_config.as_ref().and_then(|config| {
+                    serde_json::to_string(config).ok().map(|config_json| {
+                        pplx_space_node_api_client::proto::GuestConfigDesiredState {
+                            generation: u64::try_from(row.guest_config_generation).unwrap_or(0),
+                            config_json,
+                        }
+                    })
+                });
                 Some(SandboxDesiredState {
                     sandbox_id: sandbox_id.to_string(),
                     snapshots_enabled_desired: row.snapshots_enabled_desired.unwrap_or_default(),
@@ -1178,6 +1205,7 @@ impl ClusterApi for ClusterApiService {
                         .auto_lifecycle_json
                         .as_ref()
                         .map(common_auto_lifecycle_to_proto),
+                    guest_config,
                 })
             })
             .collect::<Vec<_>>();
@@ -1251,6 +1279,7 @@ impl ClusterApi for ClusterApiService {
             data_plane_sessions::resolve_session_route(
                 budget,
                 self.ingress_activation.as_deref(),
+                self.session_route_started_recovery.as_deref(),
                 &self.db,
                 self.route_ed25519_authority.as_deref(),
                 refresh_authority,
@@ -1508,6 +1537,20 @@ impl ClusterApi for ClusterApiService {
             .map_err(|err| Status::internal(format!("release refreshed failed ref: {err}")))?;
         }
 
+        // The node didn't get to these: due again at once, no attempt counted.
+        let released = request
+            .released
+            .into_iter()
+            .map(proto_facet_ref_to_storage)
+            .collect::<Result<Vec<_>, _>>()?;
+        let released = released
+            .iter()
+            .map(|reference| (reference.facet.as_str(), reference.element.as_deref()))
+            .collect::<Vec<_>>();
+        ref_claims::release_claimed_refs(&mut tx, origin.id, &released, &claim_token)
+            .await
+            .map_err(|err| Status::internal(format!("release unattempted refs: {err}")))?;
+
         tx.commit()
             .await
             .map_err(|err| Status::internal(format!("commit reconcile completion: {err}")))?;
@@ -1574,6 +1617,163 @@ impl ClusterApi for ClusterApiService {
             .collect();
 
         Ok(Response::new(PublishSandboxPortExposureStatesResponse {
+            accepted,
+            errors,
+        }))
+    }
+
+    async fn publish_sandbox_guest_config_states(
+        &self,
+        request: Request<pplx_space_node_api_client::proto::PublishSandboxGuestConfigStatesRequest>,
+    ) -> Result<
+        Response<pplx_space_node_api_client::proto::PublishSandboxGuestConfigStatesResponse>,
+        Status,
+    > {
+        use pplx_space_guest_config::ApplyState;
+        use pplx_space_node_api_client::proto::{
+            GuestConfigApplyStateKind, PublishSandboxGuestConfigStatesResponse,
+            SandboxGuestConfigApplyStateError,
+        };
+
+        let role_hint =
+            db_role_from_proto_or_default(request.get_ref().role, SpaceNodeRole::Worker)?;
+        if role_hint != SpaceNodeRole::Worker && role_hint != SpaceNodeRole::Builder {
+            return Err(Status::invalid_argument(
+                "sandbox guest config state can only be published by worker or builder nodes",
+            ));
+        }
+        let origin = self
+            .authenticated_origin_node_id(&request, &request.get_ref().node_id, Some(role_hint))
+            .await?;
+        let request = request.into_inner();
+        if request.states.is_empty() {
+            return Ok(Response::new(PublishSandboxGuestConfigStatesResponse {
+                accepted: 0,
+                errors: Vec::new(),
+            }));
+        }
+
+        let mut parsed = Vec::with_capacity(request.states.len());
+        let mut seen_sandbox_ids = std::collections::HashSet::with_capacity(request.states.len());
+        let mut rejected_errors = Vec::new();
+        for item in request.states {
+            let sandbox_id =
+                SandboxId::from_uuid(parse_uuid_field(&item.sandbox_id, "sandbox_id")?);
+            if !seen_sandbox_ids.insert(sandbox_id) {
+                return Err(Status::invalid_argument(format!(
+                    "duplicate sandbox_id {sandbox_id} in guest_config state batch"
+                )));
+            }
+            let applied_generation = i64::try_from(item.applied_generation).map_err(|_| {
+                Status::invalid_argument("applied_generation exceeds signed 64-bit range")
+            })?;
+            let attempted_raw = if item.attempted_generation == 0 {
+                item.applied_generation
+            } else {
+                item.attempted_generation
+            };
+            let attempted_generation = i64::try_from(attempted_raw).map_err(|_| {
+                Status::invalid_argument("attempted_generation exceeds signed 64-bit range")
+            })?;
+            let apply_state = match GuestConfigApplyStateKind::try_from(item.apply_state)
+                .unwrap_or(GuestConfigApplyStateKind::Unspecified)
+            {
+                GuestConfigApplyStateKind::Pending => ApplyState::Pending,
+                GuestConfigApplyStateKind::Applied => ApplyState::Applied,
+                GuestConfigApplyStateKind::Failed => ApplyState::Failed,
+                GuestConfigApplyStateKind::NotApplicable => ApplyState::NotApplicable,
+                GuestConfigApplyStateKind::PendingRestart => ApplyState::PendingRestart,
+                GuestConfigApplyStateKind::Unspecified => {
+                    return Err(Status::invalid_argument(
+                        "guest_config apply_state must not be unspecified",
+                    ));
+                }
+            };
+            if apply_state == ApplyState::Applied && applied_generation != attempted_generation {
+                return Err(Status::invalid_argument(
+                    "guest_config Applied report requires applied_generation == attempted_generation",
+                ));
+            }
+            let guest_capabilities = item
+                .guest_capabilities_json
+                .as_deref()
+                .map(|raw| {
+                    serde_json::from_str::<pplx_space_guest_config::ObservedGuestCapabilities>(raw)
+                        .map_err(|err| {
+                            Status::invalid_argument(format!(
+                                "invalid guest_capabilities_json for sandbox {sandbox_id}: {err}"
+                            ))
+                        })
+                })
+                .transpose()?;
+            if let Some(caps) = &guest_capabilities {
+                // The store pins the fingerprint, so the key it stands for must
+                // be the one clients are given. One bad report must not fail
+                // the other sandboxes in the batch.
+                if !ssh_host_key_matches_fingerprint(caps) {
+                    tracing::warn!(%sandbox_id, "rejecting inconsistent sandbox ssh host key report");
+                    rejected_errors.push(SandboxGuestConfigApplyStateError {
+                        sandbox_id: sandbox_id.to_string(),
+                        error: "ssh host key does not match its fingerprint".to_string(),
+                    });
+                    continue;
+                }
+            }
+            parsed.push((
+                sandbox_id,
+                attempted_generation,
+                applied_generation,
+                apply_state,
+                item.error,
+                item.service_generation,
+                guest_capabilities,
+            ));
+        }
+
+        let reports = parsed
+            .iter()
+            .map(
+                |(
+                    sandbox_id,
+                    attempted_generation,
+                    applied_generation,
+                    apply_state,
+                    error,
+                    service_generation,
+                    guest_capabilities,
+                )| {
+                    pplx_space_sandbox_store::guest_config::GuestConfigApplyReport {
+                        sandbox_id: *sandbox_id,
+                        attempted_generation: *attempted_generation,
+                        applied_generation: *applied_generation,
+                        apply_state: *apply_state,
+                        error: error.as_deref(),
+                        service_generation: service_generation.as_deref(),
+                        guest_capabilities: guest_capabilities.as_ref(),
+                    }
+                },
+            )
+            .collect::<Vec<_>>();
+
+        let missed = pplx_space_sandbox_store::guest_config::record_apply_states(
+            &self.db, origin.id, &reports,
+        )
+        .await
+        .map_err(|err| Status::internal(format!("update sandbox guest config states: {err}")))?;
+
+        let accepted = usize_to_u64(parsed.len().saturating_sub(missed.len()));
+        let mut errors = rejected_errors;
+        errors.extend(
+            missed
+                .into_iter()
+                .map(|sandbox_id| SandboxGuestConfigApplyStateError {
+                    sandbox_id: sandbox_id.to_string(),
+                    error: "sandbox not found, not assigned to this node, stale generation, or changed ssh host key"
+                        .to_string(),
+                }),
+        );
+
+        Ok(Response::new(PublishSandboxGuestConfigStatesResponse {
             accepted,
             errors,
         }))
@@ -1677,4 +1877,32 @@ fn release_cache_partition(environment: Option<&str>) -> Option<&str> {
 fn cached_build_hash(hash: String) -> String {
     hash.parse::<pplx_space_content_digest::ContentHash>()
         .map_or(hash, |parsed| parsed.to_string())
+}
+
+/// Whether a reported SSH host key and fingerprint describe the same Ed25519
+/// key. Both may be absent, but not one without the other. The first one stored
+/// stays, so a key no client could use must not get there.
+fn ssh_host_key_matches_fingerprint(
+    caps: &pplx_space_guest_config::ObservedGuestCapabilities,
+) -> bool {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+    use sha2::Digest as _;
+
+    /// RFC 8709: the key type and the length of the 32 bytes that follow.
+    const ED25519_PREFIX: &[u8] = b"\0\0\0\x0bssh-ed25519\0\0\0\x20";
+
+    match (&caps.ssh_host_key_public, &caps.ssh_host_key_fingerprint) {
+        (None, None) => true,
+        (Some(public), Some(fingerprint)) => public
+            .strip_prefix("ssh-ed25519 ")
+            .and_then(|blob| STANDARD.decode(blob).ok())
+            .filter(|blob| blob.len() == ED25519_PREFIX.len() + 32)
+            .filter(|blob| blob.starts_with(ED25519_PREFIX))
+            .is_some_and(|blob| {
+                let digest = STANDARD_NO_PAD.encode(sha2::Sha256::digest(blob));
+                fingerprint.strip_prefix("SHA256:") == Some(digest.as_str())
+            }),
+        _ => false,
+    }
 }

@@ -1,11 +1,26 @@
 import type { ReactNode } from 'react';
 import { Link } from 'wouter';
-import { Tooltip } from 'antd';
-import { IconDeviceDesktop, IconMoon, IconSun } from '@tabler/icons-react';
+import { Tooltip, type TableColumnsType } from 'antd';
+import { IconArrowLeft, IconDeviceDesktop, IconMoon, IconSun } from '@tabler/icons-react';
 import { CONSOLE_BRAND } from '../lib/brand-config';
 import type { ThemeMode } from '../lib/theme';
 
 export type SemanticTone = 'neutral' | 'positive' | 'warning' | 'negative' | 'info' | 'accent';
+
+/** For flat, read-only headers only. Keep sortable/filterable headers visible. */
+export function stackColumns<T>(columns: TableColumnsType<T>): TableColumnsType<T> {
+  return columns.map((column) => {
+    const label = column.title;
+    if (typeof label !== 'string') return column;
+    return {
+      ...column,
+      onCell: (record: T, index?: number) => ({
+        'data-label': label,
+        ...column.onCell?.(record, index),
+      }),
+    };
+  });
+}
 
 /** Neutral geometric SPACE mark used when no organization or distribution brand logo is configured. */
 export function DefaultSpaceSymbol({ size = 20 }: { size?: number }) {
@@ -44,15 +59,17 @@ export function BrandMark({
   compact = false,
   orgLogoUrl,
   orgName,
+  onNavigate,
 }: {
   isDark: boolean;
   compact?: boolean;
   orgLogoUrl?: string | null;
   orgName?: string | null;
+  onNavigate?: () => void;
 }) {
   if (orgLogoUrl && !compact) {
     return (
-      <Link href="/dashboard" className="space-brand-lockup" aria-label={`${orgName || 'SPACE Console'} home`}>
+      <Link href="/dashboard" onClick={onNavigate} className="space-brand-lockup" aria-label={`${orgName || 'SPACE Console'} home`}>
         <img
           src={orgLogoUrl}
           alt={orgName || 'Organization logo'}
@@ -65,11 +82,11 @@ export function BrandMark({
   const logoSrc = isDark ? CONSOLE_BRAND.logoDarkUrl : CONSOLE_BRAND.logoLightUrl;
 
   return (
-    <Link href="/dashboard" className="space-brand-lockup" aria-label="SPACE Console home">
+    <Link href="/dashboard" onClick={onNavigate} className="space-brand-lockup" aria-label={compact ? 'SPACE Console home' : undefined}>
       {logoSrc ? (
         <img
           src={logoSrc}
-          alt={CONSOLE_BRAND.logoAlt}
+          alt={compact ? CONSOLE_BRAND.logoAlt : ''}
           width={20}
           height={21}
           style={{ display: 'block', flexShrink: 0 }}
@@ -81,7 +98,7 @@ export function BrandMark({
         <>
           <span className="space-brand-divider" aria-hidden="true" />
           <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: 6 }}>
-            <span className="space-brand-title">SPACE</span>
+            <span className="space-brand-title">SPACE</span>{' '}
             <span className="space-brand-sub">Console</span>
           </span>
         </>
@@ -90,20 +107,45 @@ export function BrandMark({
   );
 }
 
+export function EmailText({ value }: { value: string }) {
+  return (
+    <span style={{ overflowWrap: 'anywhere' }}>
+      {value.split(/(?=[+@])/).map((part, index) => (
+        <span key={index}><wbr />{part}</span>
+      ))}
+    </span>
+  );
+}
+
 export function PageHeader({
   title,
   subtitle,
   actions,
   meta,
+  backHref,
+  backLabel,
+  backAction,
 }: {
   title: ReactNode;
   subtitle?: ReactNode;
   actions?: ReactNode;
   meta?: ReactNode;
+  backHref?: string;
+  backLabel?: string;
+  backAction?: ReactNode;
 }) {
   return (
     <header className="space-page-header">
       <div style={{ minWidth: 0, flex: '1 1 320px' }}>
+        {backHref && backLabel && (
+          <div className="space-page-back-row">
+            <Link href={backHref} className="space-page-back">
+              <IconArrowLeft size={14} stroke={1.75} aria-hidden="true" />
+              <span>{backLabel}</span>
+            </Link>
+            {backAction}
+          </div>
+        )}
         <h1 className="space-page-title">{title}</h1>
         {subtitle && <p className="space-page-subtitle">{subtitle}</p>}
         {meta && <div style={{ marginTop: 10 }}>{meta}</div>}
@@ -187,11 +229,11 @@ export function SectionPanel({
     <section className="space-panel" data-console-section={dataSection} style={style}>
       {(title || extra) && (
         <div className="space-panel-header">
-          <div style={{ minWidth: 0 }}>
+          <div style={{ flex: '1 1 200px', minWidth: 0 }}>
             {title && <h2 className="space-panel-title">{title}</h2>}
             {subtitle && <p className="space-panel-subtitle">{subtitle}</p>}
           </div>
-          {extra && <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>{extra}</div>}
+          {extra && <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flexShrink: 0, maxWidth: '100%', minWidth: 0 }}>{extra}</div>}
         </div>
       )}
       {noPadding ? children : <div className="space-panel-body">{children}</div>}
@@ -203,15 +245,17 @@ export function StatusPill({
   tone = 'neutral',
   icon,
   children,
+  dataTestId,
 }: {
   tone?: SemanticTone;
   icon?: ReactNode;
   children: ReactNode;
+  dataTestId?: string;
 }) {
   return (
-    <span className="space-status-pill" data-tone={tone}>
-      {icon && <span style={{ display: 'inline-flex', alignItems: 'center' }} aria-hidden="true">{icon}</span>}
-      <span>{children}</span>
+    <span className="space-status-pill" data-tone={tone} data-testid={dataTestId}>
+      {icon && <span style={{ display: 'inline-flex', alignItems: 'center', flexShrink: 0 }} aria-hidden="true">{icon}</span>}
+      <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', lineHeight: 1.35 }}>{children}</span>
     </span>
   );
 }
@@ -250,7 +294,7 @@ export function ThemeSwitcher({
         aria-label="Color theme"
         className={responsive ? 'space-theme-switcher space-theme-switcher-responsive' : 'space-theme-switcher'}
       >
-        {THEME_OPTIONS.map((opt) => {
+        {THEME_OPTIONS.map((opt, index) => {
           const active = mode === opt.mode;
           return (
             <Tooltip key={opt.mode} title={opt.label}>
@@ -258,9 +302,19 @@ export function ThemeSwitcher({
                 type="button"
                 role="radio"
                 aria-checked={active}
+                tabIndex={active ? 0 : -1}
                 aria-label={opt.label}
                 className="space-theme-option"
                 onClick={() => onChange(opt.mode)}
+                onKeyDown={(event) => {
+                  const count = THEME_OPTIONS.length;
+                  const delta = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+                  if (!delta) return;
+                  event.preventDefault();
+                  const next = (index + delta + count) % count;
+                  onChange(THEME_OPTIONS[next].mode);
+                  event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role=radio]')[next]?.focus();
+                }}
               >
                 {opt.icon}
               </button>

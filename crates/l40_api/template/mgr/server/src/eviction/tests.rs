@@ -715,11 +715,10 @@ async fn run_loop_exits_cooperatively_on_shutdown() {
 /// consumer (prefetch writes, `resolve_template_build` on the sandbox-
 /// create hot path) for seconds on a multi-GB rootfs delete.
 ///
-/// Test shape: model a slow disk delete (sleep 500ms inside the
-/// async closure), kick off the eviction in one task, and
-/// concurrently try to read the DB from another task. The read
-/// must complete promptly (well under the disk-delete duration);
-/// before the fix it would block until disk-delete finished.
+/// Test shape: hold the disk delete open until the test releases it,
+/// start the eviction in one task, and read the DB from another once
+/// the delete has begun. The read must return while the delete is
+/// still open; before the fix it would block until the delete finished.
 #[tokio::test]
 async fn execute_one_async_releases_db_lock_during_disk_delete() {
     let raw = crate::db::test_conn();
@@ -733,16 +732,24 @@ async fn execute_one_async_releases_db_lock_during_disk_delete() {
         size_bytes: 1_000,
     };
 
-    // Disk delete sleeps for 500ms — simulates a multi-GB
-    // rootfs+zstd removal on slow storage.
-    let delete_disk: DeleteDiskFn = Arc::new(|_, _, _| {
-        Box::pin(async move {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            Ok(())
+    // The disk delete reports that it has begun, then stays open until
+    // the test releases it, so no timing decides the outcome.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let delete_disk: DeleteDiskFn = {
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        Arc::new(move |_, _, _| {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                Ok(())
+            })
         })
-    });
+    };
 
-    // Kick off the eviction. It will block on the slow delete.
     let db_for_eviction = db.clone();
     let eviction = tokio::spawn(async move {
         execute_one_async(
@@ -755,32 +762,35 @@ async fn execute_one_async_releases_db_lock_during_disk_delete() {
         .await
     });
 
-    // Give the precheck phase a moment to finish (it's just a
-    // pair of `EXISTS` queries) and the eviction to enter the
-    // 500ms sleep. 50ms is enough on any sane runtime.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(30), entered.notified())
+        .await
+        .expect("the eviction never started its disk delete");
 
-    // Now try to read the DB from another task. Before the fix
-    // this would block until the disk delete finishes (450ms+).
-    // After the fix the lock is released, so the read completes
-    // in microseconds.
+    // Read the DB from another task while the delete is open. Before
+    // the fix this would block until the delete finished, which here
+    // is never: the bound only turns that into a failure.
     let db_for_read = db.clone();
-    let read_started = std::time::Instant::now();
-    let read_count = tokio::task::spawn_blocking(move || {
-        let conn = db_for_read.lock().unwrap();
-        build_rows(&conn, "seed", "h1")
-    })
-    .await
-    .unwrap();
-    let read_elapsed = read_started.elapsed();
-    assert_eq!(read_count, 1, "build row still present mid-eviction");
+    let read = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::task::spawn_blocking(move || {
+            let conn = db_for_read.lock().unwrap();
+            build_rows(&conn, "seed", "h1")
+        }),
+    )
+    .await;
+    let delete_still_open = !eviction.is_finished();
 
-    // Read must complete well under the disk-delete duration.
-    // The 200ms threshold leaves headroom for slow CI.
+    // Release the delete before asserting, so a failure cannot leave
+    // the eviction, and a reader waiting on it, behind.
+    release.notify_one();
+
+    let read_count = read
+        .expect("concurrent DB read blocked by the disk delete")
+        .unwrap();
+    assert_eq!(read_count, 1, "build row still present mid-eviction");
     assert!(
-        read_elapsed < Duration::from_millis(200),
-        "concurrent DB read blocked by disk delete: took {:?} (expected < 200ms)",
-        read_elapsed,
+        delete_still_open,
+        "the read finished only after the eviction"
     );
 
     // Eviction completes after the disk delete finishes.

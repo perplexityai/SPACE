@@ -5,7 +5,7 @@
 # A production worker or builder gets its btrfs /space/cache, cgroup subtree,
 # loop-device headroom, device permissions, SPACE accounts and /space layout
 # from the node image (infra/space/packer) before any SPACE pod starts. The Kind
-# node image for sandbox workers and builders (Dockerfile beside this script)
+# node image for sandbox workers and builders (//bazel/kind_node:image)
 # bakes in this script and enables the units that run it, ordered before
 # kubelet:
 #
@@ -396,7 +396,7 @@ cache() {
       die "$CACHE_DIR is mounted but not btrfs: $(findmnt -n -o SOURCE,FSTYPE --mountpoint "$CACHE_DIR")"
     fi
     command -v mkfs.btrfs >/dev/null \
-      || die "mkfs.btrfs missing; this node is not running the SPACE Kind node image (infra/space/kind/node/Dockerfile)"
+      || die "mkfs.btrfs missing; this node is not running the SPACE Kind node image (//bazel/kind_node:image)"
     space_loop__losetup_bin >/dev/null || die "losetup missing (util-linux)"
     if [[ ! -e $CACHE_BOOT_MARKER ]] || ! cache_image_is_btrfs; then
       format_cache_image

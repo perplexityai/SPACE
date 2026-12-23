@@ -134,6 +134,12 @@ fn public_id_namespaces_round_trip_and_reject_wrong_prefixes() {
 
     let op = OperationId::new().to_string();
     op.parse::<PublicSandboxId>().unwrap_err();
+    op.parse::<PublicVolumeId>().unwrap_err();
+
+    let volume = PublicVolumeId::new();
+    let canonical = format!("vol_{}", volume.as_uuid().hyphenated());
+    assert_eq!(volume.to_string(), canonical);
+    assert_eq!(canonical.parse::<PublicVolumeId>().unwrap(), volume);
 
     for (session, kind) in [
         (
@@ -815,4 +821,124 @@ fn set_timeout_uses_whole_second_duration_parsing_and_uint32_limit() {
     ] {
         serde_json::from_value::<SetSandboxTimeoutRequest>(value).unwrap_err();
     }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn create_sandbox_request_guest_config_omits_when_none_and_round_trips() {
+    let without_guest_config: CreateSandboxRequest = serde_json::from_value(serde_json::json!({
+        "template": "code-runtime"
+    }))
+    .unwrap();
+    assert!(without_guest_config.guest_config.is_none());
+    let serialized = serde_json::to_value(&without_guest_config).unwrap();
+    assert!(
+        serialized.get("guest_config").is_none(),
+        "omitted guest_config must not appear in serialized CreateSandboxRequest so rolling-deploy fingerprints remain stable"
+    );
+
+    let with_guest_config: CreateSandboxRequest = serde_json::from_value(serde_json::json!({
+        "template": "code-runtime",
+        "guest_config": {
+            "access": {
+                "privilege_elevation": "disabled"
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        with_guest_config
+            .guest_config
+            .as_ref()
+            .and_then(|cfg| cfg.privilege_elevation()),
+        Some(pplx_space_guest_config::PrivilegeElevation::Disabled)
+    );
+    let encoded_with = serde_json::to_value(&with_guest_config).unwrap();
+    assert!(
+        encoded_with.get("guest_config").is_some(),
+        "populated guest_config must survive serialization"
+    );
+    let round_tripped: CreateSandboxRequest = serde_json::from_value(encoded_with).unwrap();
+    assert_eq!(round_tripped.guest_config, with_guest_config.guest_config);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn set_sandbox_privilege_elevation_request_validates_and_converts() {
+    use pplx_space_guest_config::{EscalationTimeout, PrivilegeElevation, SettingPatch};
+
+    let valid_cases = [
+        (
+            serde_json::json!({"enabled": true}),
+            SettingPatch::Set {
+                value: PrivilegeElevation::Enabled,
+                timeout: None,
+            },
+        ),
+        (
+            serde_json::json!({"enabled": true, "timeout": 300}),
+            SettingPatch::Set {
+                value: PrivilegeElevation::Enabled,
+                timeout: Some(EscalationTimeout::Seconds(300)),
+            },
+        ),
+        (
+            serde_json::json!({"enabled": true, "timeout": "none"}),
+            SettingPatch::Set {
+                value: PrivilegeElevation::Enabled,
+                timeout: Some(EscalationTimeout::None),
+            },
+        ),
+        (
+            serde_json::json!({"enabled": false}),
+            SettingPatch::Set {
+                value: PrivilegeElevation::Disabled,
+                timeout: None,
+            },
+        ),
+        (
+            serde_json::json!({"inherit_template_default": true}),
+            SettingPatch::InheritTemplateDefault,
+        ),
+    ];
+
+    for (payload, expected) in valid_cases {
+        let req: SetSandboxPrivilegeElevationRequest =
+            serde_json::from_value(payload.clone()).unwrap();
+        let patch = req
+            .into_patch()
+            .unwrap_or_else(|err| panic!("payload {payload} should succeed: {err}"));
+        assert_eq!(
+            patch.access.and_then(|a| a.privilege_elevation),
+            Some(expected),
+            "unexpected patch for {payload}"
+        );
+    }
+
+    let invalid_cases = [
+        serde_json::json!({}),
+        serde_json::json!({"inherit_template_default": false}),
+        serde_json::json!({"enabled": true, "inherit_template_default": true}),
+        serde_json::json!({"enabled": false, "inherit_template_default": false}),
+        serde_json::json!({"enabled": false, "timeout": 60}),
+        serde_json::json!({"enabled": false, "timeout": "none"}),
+        serde_json::json!({"inherit_template_default": true, "timeout": 60}),
+    ];
+
+    for payload in invalid_cases {
+        let req: SetSandboxPrivilegeElevationRequest =
+            serde_json::from_value(payload.clone()).unwrap();
+        assert!(
+            req.into_patch().is_err(),
+            "payload {payload} should be rejected"
+        );
+    }
+
+    assert!(
+        serde_json::from_value::<SetSandboxPrivilegeElevationRequest>(
+            serde_json::json!({"enabled": true, "unknown": 1})
+        )
+        .is_err(),
+        "unknown fields must be rejected"
+    );
 }

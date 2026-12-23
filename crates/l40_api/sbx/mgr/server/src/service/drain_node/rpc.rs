@@ -25,6 +25,22 @@ const ORPHAN_INVENTORY_BUSY_RETRY: Duration = Duration::from_millis(200);
 const UNRECORDED_SNAPSHOTS: &str =
     "its cache holds user snapshots missing from the artifact registry";
 
+const RETAINED_RESTORE_UPGRADE_BACKUP: &str = "its cache holds an unretired restore-upgrade backup";
+
+const RETAINED_RESTORE_UPGRADE_BACKUP_AND_UNRECORDED_SNAPSHOTS: &str = "its cache holds an unretired restore-upgrade backup and user snapshots missing from the artifact registry";
+
+fn snapshot_drain_hold_reason(hold: super::super::eviction::SnapshotDrainHold) -> &'static str {
+    match hold {
+        super::super::eviction::SnapshotDrainHold::RetainedRestoreUpgradeBackup => {
+            RETAINED_RESTORE_UPGRADE_BACKUP
+        }
+        super::super::eviction::SnapshotDrainHold::UnrecordedUserSnapshots => UNRECORDED_SNAPSHOTS,
+        super::super::eviction::SnapshotDrainHold::RetainedRestoreUpgradeBackupAndUnrecordedUserSnapshots => {
+            RETAINED_RESTORE_UPGRADE_BACKUP_AND_UNRECORDED_SNAPSHOTS
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum InventoryMode {
     Live,
@@ -331,7 +347,7 @@ impl SandboxManagerService {
         let _abandon_on_drop = abandoned.clone().drop_guard();
         let span = tracing::Span::current();
         let service = self.clone();
-        let (first, seal, work, unrecorded) = tokio::task::spawn_blocking(move || {
+        let (first, seal, work, snapshot_holds) = tokio::task::spawn_blocking(move || {
             let _span = span.entered();
             let wanted = || !abandoned.is_cancelled();
             let gone = || Status::cancelled("the drain preview's caller has gone");
@@ -355,17 +371,18 @@ impl SandboxManagerService {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             // The orphan walk accounts for a tracked cache directory by its
-            // sandbox id, not for snapshots written before publication failed.
-            let mut unrecorded = Vec::new();
+            // sandbox id, not for snapshots written before publication failed
+            // or unretired restore-upgrade backups.
+            let mut snapshot_holds = Vec::new();
             for row in &first.rows {
                 if !wanted() {
                     return Err(gone());
                 }
-                let names = service
-                    .unrecorded_snapshot_names(&row.sandbox_id)
-                    .map_err(|status| EvidenceError::NodeReadFailed.mark(status))?;
-                if !names.is_empty() {
-                    unrecorded.push(row.sandbox_id.clone());
+                if let Some(hold) = service
+                    .snapshot_drain_hold(&row.sandbox_id)
+                    .map_err(|status| EvidenceError::NodeReadFailed.mark(status))?
+                {
+                    snapshot_holds.push((row.sandbox_id.clone(), snapshot_drain_hold_reason(hold)));
                 }
             }
             let again = service
@@ -387,7 +404,7 @@ impl SandboxManagerService {
             }
             service.refuse_preview_while_sealed()?;
             drop(guards);
-            Ok((first, seal, work, unrecorded))
+            Ok((first, seal, work, snapshot_holds))
         })
         .await
         .map_err(|error| {
@@ -412,8 +429,8 @@ impl SandboxManagerService {
             .collect();
         let reads = first.with_work(work);
         let mut plan = plan_with_findings(&reads.rows, &reads.inputs, Some(&mut findings));
-        for id in unrecorded {
-            plan.recheck(&id, UNRECORDED_SNAPSHOTS);
+        for (id, why) in snapshot_holds {
+            plan.recheck(&id, why);
         }
         let evidence = DrainPreviewEvidence {
             rows: reads.rows.iter().map(DrainRow::evidence).collect(),
@@ -506,6 +523,11 @@ impl SandboxManagerService {
     /// What an evacuating drain would find on this unsealed node now,
     /// changing nothing: the plan [`Self::read_preview_plan`] makes, with
     /// what a drain would start reported `pending` and none of it started.
+    /// Cheap previews do not inspect per-sandbox `snapshots/` directories, so
+    /// on-disk holds (unrecorded user snapshots and unretired restore-upgrade
+    /// backup directories) are reported only by full previews
+    /// (`include_orphan_inventory = true`, [`Self::finish_full_preview`]) and
+    /// live drains.
     /// A node sealed under a generation refuses it with `FailedPrecondition`
     /// naming the generation, before its reads or after them, since a
     /// preview describes an unsealed node; one whose seal row is unreadable
@@ -762,9 +784,9 @@ impl SandboxManagerService {
                 rechecks.push(recheck(row, "its row changed while the drain read it"));
                 continue;
             }
-            match self.unrecorded_snapshot_names(id) {
-                Ok(names) if names.is_empty() => {}
-                Ok(_) => rechecks.push(recheck(row, UNRECORDED_SNAPSHOTS)),
+            match self.snapshot_drain_hold(id) {
+                Ok(None) => {}
+                Ok(Some(hold)) => rechecks.push(recheck(row, snapshot_drain_hold_reason(hold))),
                 Err(status) => rechecks.push(recheck(row, status.message())),
             }
         }

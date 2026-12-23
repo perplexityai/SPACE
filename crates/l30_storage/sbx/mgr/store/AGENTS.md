@@ -11,10 +11,9 @@ sbx-mgr's node-local SQLite store: `sandboxes` and every other sbx-mgr table
 `pplx-space-sbx-mgr-migrations` embeds both directories. The database
 migrator's `sandbox-manager` subcommand takes this database's name, default
 path and service migrations from `db::migration::target()`, and applies
-`db/common` from its own copy. CI's `run_sbxmgr_production_checks`
-(`ci/scripts/run-rust-checks.sh`) rejects a normal dependency of the
-migrations crate on rusqlite or `pplx-space-sqlite`; see it for what it
-accepts.
+`db/common` from its own copy. `//bazel:sbxmgr_graph_test` and
+`//bazel:kind_sbxmgr_graph_test` check the service graph's SQLite dependency
+allowlists and reject store test support in the service and migration graphs.
 
 ## Changes
 

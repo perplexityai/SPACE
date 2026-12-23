@@ -31,6 +31,7 @@ pub(super) struct WakeStartConfig {
     pub(super) operation_activation_attempt_id: Option<SandboxActivationAttemptId>,
     pub(super) vcpu: Option<u32>,
     pub(super) memory_mib: Option<u32>,
+    pub(super) memory_declared: bool,
     pub(super) network_context: WakeNetworkContext,
     /// Target lifecycle for the wake. Defaults to `SandboxState::Started`
     /// (back-compat for every existing caller). The cluster-controller's
@@ -74,6 +75,7 @@ impl Default for WakeStartConfig {
             operation_activation_attempt_id: None,
             vcpu: None,
             memory_mib: None,
+            memory_declared: false,
             network_context: WakeNetworkContext::Unspecified,
             target_state: SandboxState::Started,
             suspend_restore_storage_uri: None,
@@ -1180,6 +1182,7 @@ pub(super) async fn configure_process_env_for_activation(
     cleanup_id: Option<SandboxCleanupEpisodeId>,
 ) -> Result<(), Status> {
     if process_env.is_empty() {
+        crate::guest_config::apply_persisted_guest_config_if_present(db, sandbox_id).await;
         return Ok(());
     }
     let read = || {
@@ -1229,6 +1232,8 @@ pub(super) async fn configure_process_env_for_activation(
     .map_err(|status| activation_env_failure_status(phase, status));
     if let Err(error) = &result {
         tracing::warn!(sandbox_id, phase, %error, "failed to configure sandbox process env after guest activation");
+    } else {
+        crate::guest_config::apply_persisted_guest_config_if_present(db, sandbox_id).await;
     }
     result
 }
@@ -1400,6 +1405,7 @@ pub(super) async fn wait_ready_and_mark_started(
             refresh_network_policy(&db, &sandbox_id, None, phase)
                 .await
                 .map_err(network_policy_refresh_error_to_status)
+                .map(drop)
         }
     });
     let image_and_fence = {
@@ -1813,6 +1819,7 @@ async fn complete_restore_after_guest_ready(
         refresh_network_policy(&db, sandbox_id, None, "snapshot-restore")
             .await
             .map_err(network_policy_refresh_error_to_status)
+            .map(drop)
     })
     .await?;
     // A restored guest runs the agent captured in its snapshot, which may

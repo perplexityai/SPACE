@@ -185,6 +185,9 @@ pub(super) enum UserDeleteBlocker {
     DeletedSandboxes { retained_until: OffsetDateTime },
     /// `sandbox_archives.user_id` (`ON DELETE RESTRICT`).
     ArchivedSandboxes,
+    /// `volumes.user_id`: the user recorded on the volume, which for a volume
+    /// created with an API key is the user the key acts as.
+    Volumes,
 }
 
 impl UserDeleteBlocker {
@@ -197,6 +200,7 @@ impl UserDeleteBlocker {
         match error.constraint()? {
             "sandboxes_user_id_fkey" => Some(Self::Sandboxes),
             "sandbox_archives_user_id_fkey" => Some(Self::ArchivedSandboxes),
+            "volumes_user_id_fkey" => Some(Self::Volumes),
             _ => None,
         }
     }
@@ -230,6 +234,7 @@ impl UserDeleteBlocker {
             Self::Sandboxes => "user_owns_sandboxes",
             Self::DeletedSandboxes { .. } => "user_owns_retained_deleted_sandboxes",
             Self::ArchivedSandboxes => "user_owns_archived_sandboxes",
+            Self::Volumes => "user_owns_volumes",
         }
     }
 
@@ -245,6 +250,9 @@ impl UserDeleteBlocker {
             ),
             Self::ArchivedSandboxes => "user still owns archived sandboxes; they must be purged \
                                         before the user can be deleted"
+                .to_string(),
+            Self::Volumes => "volumes are still recorded under this user; they must be deleted \
+                              before the user can be deleted"
                 .to_string(),
         }
     }
@@ -288,6 +296,8 @@ pub(super) enum OrgDeleteBlocker {
     /// The snapshot storage sweeper does not remove encrypted locations, so
     /// neither deleting sandboxes nor waiting clears it.
     OrphanedSnapshotStorage,
+    /// `volumes.org_id`.
+    Volumes,
     /// `node_groups.org_id`.
     NodeGroups,
     /// `clusters.managing_org_id` (`ON DELETE RESTRICT`). The handler refuses
@@ -319,6 +329,7 @@ impl OrgDeleteBlocker {
             | "template_release_storage_location_encrypted_fields_kek_fkey" => {
                 Some(Self::Templates)
             }
+            "volumes_org_id_fkey" => Some(Self::Volumes),
             "node_groups_org_id_fkey" => Some(Self::NodeGroups),
             "clusters_managing_org_id_fkey" => Some(Self::ManagesCluster),
             _ => None,
@@ -359,6 +370,7 @@ impl OrgDeleteBlocker {
             | Self::Sandboxes
             | Self::ArchivedSandboxes
             | Self::DeletedTemplates { .. }
+            | Self::Volumes
             | Self::NodeGroups
             | Self::ManagesCluster => Ok(self),
         }
@@ -372,6 +384,7 @@ impl OrgDeleteBlocker {
             Self::Templates => "org_has_templates",
             Self::DeletedTemplates { .. } => "org_has_retained_deleted_templates",
             Self::OrphanedSnapshotStorage => "org_has_orphaned_snapshot_storage",
+            Self::Volumes => "org_has_volumes",
             Self::NodeGroups => "org_has_node_groups",
             Self::ManagesCluster => "org_manages_cluster",
         }
@@ -409,6 +422,9 @@ impl OrgDeleteBlocker {
                                               deleted snapshots left behind, which the snapshot \
                                               storage sweeper does not remove; they must be \
                                               purged before the organization can be deleted"
+                .to_string(),
+            Self::Volumes => "organization still has volumes; they must be deleted before the \
+                              organization can be deleted"
                 .to_string(),
             Self::NodeGroups => "organization still owns node groups; release each one with \
                                  :assign-org and a null org_id, or delete it once it has no \

@@ -1,0 +1,133 @@
+//! Composite identity for booted-disk checks.
+use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::{io, path::Path};
+
+use tonic::Status;
+
+use super::commit_exchange::{self, FileIdentity};
+
+const ROOTFS: &str = "rootfs.ext4";
+const COW: &str = super::encrypted_volumes::ROOTFS_COW_FILE;
+
+/// Backing `(st_dev, st_ino)` pair for an encrypted composite's origin and COW loops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Backings {
+    pub(super) origin: FileIdentity,
+    pub(super) cow: FileIdentity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResolvedComposite {
+    Encrypted(Backings),
+    Plaintext([FileIdentity; 2]),
+}
+
+impl Backings {
+    pub(super) fn matches_both(&self, dir: &File) -> Result<bool, Status> {
+        let id = |n| commit_exchange::file_identity(dir, n);
+        Ok(id(ROOTFS)? == Some(self.origin) && id(COW)? == Some(self.cow))
+    }
+}
+
+/// Resolve `sbxroot-*` composite `rdev` from sysfs (`Ok(None)` only for non-`sbxroot-*`).
+#[cfg(target_os = "linux")]
+pub(super) fn composite_backings_in(
+    sysfs: &Path,
+    rdev: u64,
+    mut read_loop: impl FnMut(&str, u64) -> io::Result<Option<FileIdentity>>,
+) -> io::Result<Option<ResolvedComposite>> {
+    let (maj, min) = (nix::sys::stat::major(rdev), nix::sys::stat::minor(rdev));
+    let composite = sysfs.join(format!("dev/block/{maj}:{min}"));
+    std::fs::metadata(&composite)?;
+    let Some(name) = dm_name(&composite)?.filter(|n| n.starts_with("sbxroot-")) else {
+        return Ok(None);
+    };
+    let cow_name = format!("{name}-cow");
+    let (mut loops, mut crypt) = (Vec::new(), Vec::new());
+    for slave in slaves(&composite)? {
+        let device = sysfs.join("class/block").join(&slave);
+        std::fs::metadata(&device)?;
+        match dm_name(&device)? {
+            Some(s) if s == cow_name => crypt.push(device),
+            Some(other) => return Err(io::Error::other(format!("unexpected dm slave {other}"))),
+            None => loops.push((slave, sysfs_rdev(&device)?)),
+        }
+    }
+    let mut req = |n: &str, r: u64, m| read_loop(n, r)?.ok_or_else(|| io::Error::other(m));
+    match (loops.as_slice(), crypt.as_slice()) {
+        ([(origin, r)], [crypt]) => {
+            let origin = req(origin, *r, "composite origin loop has no backing")?;
+            let cow = match slaves(crypt)?.as_slice() {
+                [c] => req(
+                    c,
+                    sysfs_rdev(&sysfs.join("class/block").join(c))?,
+                    "composite crypt leg has no loop backing",
+                )?,
+                _ => return Err(io::Error::other("composite crypt leg has no loop backing")),
+            };
+            Ok(Some(ResolvedComposite::Encrypted(Backings { origin, cow })))
+        }
+        ([(a, ar), (b, br)], []) => Ok(Some(ResolvedComposite::Plaintext([
+            req(a, *ar, "plaintext composite loop has no backing")?,
+            req(b, *br, "plaintext composite loop has no backing")?,
+        ]))),
+        _ => Err(io::Error::other("incomplete slave set for composite")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sysfs_rdev(device: &Path) -> io::Result<u64> {
+    let raw = std::fs::read_to_string(device.join("dev"))?;
+    let (maj, min) = raw
+        .trim()
+        .split_once(':')
+        .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+        .ok_or_else(|| io::Error::other("invalid sysfs dev"))?;
+    Ok(nix::sys::stat::makedev(maj, min))
+}
+
+#[cfg(target_os = "linux")]
+fn loop_backing(name: &str, expected_rdev: u64) -> io::Result<Option<FileIdentity>> {
+    if !name.starts_with("loop") || nix::sys::stat::major(expected_rdev) != 7 {
+        return Ok(None);
+    }
+    crate::device_backing::loop_backing_with_rdev(&Path::new("/dev").join(name), expected_rdev)
+}
+
+/// `<device>/dm/name`, or `Ok(None)` only when `<device>/dm` itself is absent.
+#[cfg(target_os = "linux")]
+fn dm_name(device: &Path) -> io::Result<Option<String>> {
+    let nf = io::ErrorKind::NotFound;
+    match std::fs::read_to_string(device.join("dm/name")) {
+        Ok(name) if name.trim().is_empty() => Err(io::Error::other("empty dm/name in sysfs")),
+        Ok(name) => Ok(Some(name.trim().to_owned())),
+        Err(e) if e.kind() == nf => match std::fs::metadata(device.join("dm")) {
+            Err(m) if m.kind() == nf => Ok(None),
+            Ok(_) => Err(io::Error::other("sysfs dm directory is missing name")),
+            Err(m) => Err(m),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn slaves(device: &Path) -> io::Result<Vec<String>> {
+    std::fs::read_dir(device.join("slaves"))?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect()
+}
+
+/// Resolved composite backing `stat` when bound to `sbxroot-*`, else `None`.
+pub(super) fn booted_composite(
+    stat: &nix::sys::stat::FileStat,
+) -> Result<Option<ResolvedComposite>, Status> {
+    #[cfg(target_os = "linux")]
+    if stat.st_mode & libc::S_IFMT == libc::S_IFBLK {
+        return composite_backings_in(Path::new("/sys"), stat.st_rdev, loop_backing)
+            .map_err(super::artifact_fs::error);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = stat;
+    Ok(None)
+}

@@ -1,0 +1,61 @@
+load("@bazel_lib//lib:expand_template.bzl", "expand_template")
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_push")
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("//bazel/seed:seed.bzl", "LINUX_SEED_COMPATIBLE", "SEED_ARCH")
+
+pkg_tar(
+    name = "seed_rootfs_layer",
+    srcs = ["//bazel/seed:rootfs"],
+    extension = "tar.gz",
+    mode = "0644",
+    package_dir = "/",
+    target_compatible_with = LINUX_SEED_COMPATIBLE,
+    visibility = ["//visibility:public"],
+)
+
+pkg_tar(
+    name = "seed_manifest_layer",
+    srcs = ["//bazel/seed:seed_manifest"],
+    mode = "0644",
+    package_dir = "/",
+    target_compatible_with = LINUX_SEED_COMPATIBLE,
+    visibility = ["//visibility:public"],
+)
+
+expand_template(
+    name = "seed_rootfs_image_labels",
+    out = "seed_rootfs_image.labels",
+    stamp = -1,
+    stamp_substitutions = {
+        "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
+    },
+    substitutions = {
+        "{STABLE_GIT_SHA}": "unknown",
+    },
+    template = [
+        "org.opencontainers.image.title=space-seed-rootfs",
+        "org.opencontainers.image.description=Immutable Firecracker seed ext4 rootfs artifact bundle.",
+        "org.opencontainers.image.revision={STABLE_GIT_SHA}",
+        "",
+    ],
+)
+
+oci_image(
+    name = "seed_rootfs_image",
+    architecture = SEED_ARCH,
+    labels = ":seed_rootfs_image_labels",
+    os = "linux",
+    target_compatible_with = LINUX_SEED_COMPATIBLE,
+    tars = [
+        ":seed_rootfs_layer",
+        ":seed_manifest_layer",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+oci_push(
+    name = "seed_rootfs_image_push",
+    image = ":seed_rootfs_image",
+    target_compatible_with = LINUX_SEED_COMPATIBLE,
+    visibility = ["//visibility:public"],
+)

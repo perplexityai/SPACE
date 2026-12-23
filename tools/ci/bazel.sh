@@ -10,19 +10,31 @@ done
 command=$1
 shift
 
-cache_flags=()
+common_flags=(
+  # Fail when MODULE.bazel.lock is stale instead of rewriting it. A rewrite
+  # mid-job marks the checkout dirty, so a later stamped invocation in the
+  # same job builds different bytes than an earlier one already referenced.
+  # Refresh the lock with `bazel mod deps --lockfile_mode=update`.
+  "--lockfile_mode=error"
+  # Gazelle's go_deps fetches each Go module with `go mod download`, outside
+  # Bazel's downloader and its caches. With Go's default proxy list a proxy
+  # outage or timeout fails the fetch; `|` falls through to the module's own
+  # repository on any proxy error. Bazel still checks every module against
+  # the sum pinned in go.sum.
+  "--repo_env=GOPROXY=https://proxy.golang.org|direct"
+)
 # Bazel 9 caches only reproducible repository rules in --repo_contents_cache;
 # always pass it explicitly so disabling repo-cache cannot fall back to
 # $BAZEL_REPOSITORY_CACHE/contents or leak stale host paths across agents.
 if [[ "$(cat "${GITHUB_WORKSPACE:?}/.bazelversion")" == 9.* ]]; then
-  cache_flags+=("--repo_contents_cache=${BAZEL_REPO_CONTENTS_CACHE:-}")
+  common_flags+=("--repo_contents_cache=${BAZEL_REPO_CONTENTS_CACHE:-}")
 fi
 # Pass the content-addressed --repository_cache when configured so Bzlmod
 # registry files and fetched source/.deb archives hit locally. Disable
 # URL-list canonical IDs so a URL-only change (e.g. a mirror switch) still hits
 # the cached archive by sha256.
 if [[ -n "${BAZEL_REPOSITORY_CACHE:-}" ]]; then
-  cache_flags+=(
+  common_flags+=(
     "--repository_cache=${BAZEL_REPOSITORY_CACHE}"
     "--repo_env=BAZEL_HTTP_RULES_URLS_AS_DEFAULT_CANONICAL_ID=0"
   )
@@ -33,12 +45,12 @@ case "$command" in
   # `query` it re-downloads registry files and archives into Bazel's default
   # (empty on CI) repository cache instead of the restored one.
   query|mod)
-    exec "${BAZEL_REAL:?}" "${startup[@]}" "$command" "${cache_flags[@]}" "$@"
+    exec "${BAZEL_REAL:?}" "${startup[@]}" "$command" "${common_flags[@]}" "$@"
     ;;
   build|test|run|coverage|fetch|aquery|cquery)
     if [[ -z "${BB_RO_KEY:-}" ]]; then
       echo "::warning::BB_RO_KEY is unset; running Bazel locally without BuildBuddy RBE/cache." >&2
-      exec "${BAZEL_REAL:?}" "${startup[@]}" "$command" "${cache_flags[@]}" "$@"
+      exec "${BAZEL_REAL:?}" "${startup[@]}" "$command" "${common_flags[@]}" "$@"
     fi
     key=$BB_RO_KEY
     upload=--noremote_upload_local_results
@@ -68,7 +80,7 @@ case "$command" in
     exec "${BAZEL_REAL:?}" "${startup[@]}" "$command" --config=bb-workflow \
       "--remote_header=x-buildbuddy-api-key=$key" \
       "--bes_header=x-buildbuddy-api-key=$key" \
-      "${cache_flags[@]}" "$upload" \
+      "${common_flags[@]}" "$upload" \
       "${metadata_flags[@]}" "$@"
     ;;
   *) exec "${BAZEL_REAL:?}" "${startup[@]}" "$command" "$@" ;;

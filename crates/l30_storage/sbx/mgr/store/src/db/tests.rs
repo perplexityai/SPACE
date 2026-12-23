@@ -780,6 +780,13 @@ fn quarantine_recovery_candidate_scan_isolates_malformed_rows() {
         params![malformed_sandbox_id.to_string()],
     )
     .unwrap();
+    let bad_utf8_sandbox_id =
+        setup_quarantine_recovery_episode(&conn, SandboxQuarantineReasonCode::RestorePrepareFailed);
+    conn.execute(
+        "UPDATE sandboxes SET failure_reason = CAST(X'FF' AS TEXT) WHERE id = ?1",
+        params![bad_utf8_sandbox_id.to_string()],
+    )
+    .unwrap();
 
     let scan = scan_quarantine_recovery_candidates(&conn).unwrap();
     assert_eq!(
@@ -793,7 +800,65 @@ fn quarantine_recovery_candidate_scan_isolates_malformed_rows() {
     // malformed row cannot be counted as a healthy pending one.
     assert_eq!(scan.pending_count, 1);
     assert_eq!(scan.pending_oldest_age, std::time::Duration::ZERO);
-    assert_eq!(scan.malformed_count, 1);
+    assert_eq!(scan.malformed_count, 2);
+}
+
+#[test]
+fn quarantine_recovery_scan_and_claim_exclude_restore_upgrade_retained_backup() {
+    let conn = test_conn();
+    let sandbox_id =
+        setup_quarantine_recovery_episode(&conn, SandboxQuarantineReasonCode::RestorePrepareFailed);
+    let candidate = scan_quarantine_recovery_candidates(&conn)
+        .unwrap()
+        .candidates
+        .into_iter()
+        .find(|candidate| candidate.sandbox_id == sandbox_id)
+        .expect("unmarked RestorePrepareFailed episode must be scan-eligible");
+
+    conn.execute(
+        "UPDATE sandboxes SET failure_reason = 'restore_upgrade_retained_backup: cold boot failed'
+         WHERE id = ?1",
+        params![sandbox_id.to_string()],
+    )
+    .unwrap();
+    let marked_scan = scan_quarantine_recovery_candidates(&conn).unwrap();
+    assert!(
+        !marked_scan
+            .candidates
+            .iter()
+            .any(|entry| entry.sandbox_id == sandbox_id),
+        "restore-upgrade-retained row must be excluded from quarantine recovery scan"
+    );
+    assert!(
+        claim_quarantine_recovery_candidate(&conn, &candidate, PlanRejectionRunEffect::Leaves)
+            .unwrap()
+            .is_none(),
+        "stale candidate claim must fail closed once restore_upgrade_retained_backup is set"
+    );
+
+    conn.execute(
+        "UPDATE sandboxes SET failure_reason = CAST(X'FF' AS TEXT) WHERE id = ?1",
+        params![sandbox_id.to_string()],
+    )
+    .unwrap();
+    assert!(
+        claim_quarantine_recovery_candidate(&conn, &candidate, PlanRejectionRunEffect::Leaves)
+            .unwrap()
+            .is_none(),
+        "non-UTF-8 failure_reason must fail closed rather than claiming"
+    );
+
+    conn.execute(
+        "UPDATE sandboxes SET failure_reason = NULL WHERE id = ?1",
+        params![sandbox_id.to_string()],
+    )
+    .unwrap();
+    assert!(
+        claim_quarantine_recovery_candidate(&conn, &candidate, PlanRejectionRunEffect::Leaves)
+            .unwrap()
+            .is_some(),
+        "clearing the retention marker must allow claiming the exact scanned candidate"
+    );
 }
 
 #[test]
@@ -3294,6 +3359,7 @@ fn network_policy_override_round_trips_and_can_clear() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Apply);
@@ -3323,6 +3389,7 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Conflict);
@@ -3341,6 +3408,7 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Apply);
@@ -3356,6 +3424,7 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Conflict);
@@ -3371,6 +3440,7 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Apply);
@@ -3389,9 +3459,35 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Conflict);
+
+    assert!(
+        mark_network_policy_applied(
+            &conn,
+            "sandbox-1",
+            NetworkPolicyAppliedSource::Override,
+            3,
+            PolicyAuthority::Cluster,
+            None,
+            ""
+        )
+        .unwrap()
+    );
+    assert!(
+        !mark_network_policy_applied(
+            &conn,
+            "sandbox-1",
+            NetworkPolicyAppliedSource::Override,
+            3,
+            PolicyAuthority::Cluster,
+            None,
+            ""
+        )
+        .unwrap()
+    );
 
     let outcome = update_network_policy_override(
         &conn,
@@ -3401,6 +3497,7 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Apply);
@@ -3408,29 +3505,11 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
         mark_network_policy_applied(
             &conn,
             "sandbox-1",
-            NetworkPolicyAppliedSource::Override,
-            1,
-            None
-        )
-        .unwrap()
-    );
-    assert!(
-        !mark_network_policy_applied(
-            &conn,
-            "sandbox-1",
-            NetworkPolicyAppliedSource::Override,
-            1,
-            None
-        )
-        .unwrap()
-    );
-    assert!(
-        mark_network_policy_applied(
-            &conn,
-            "sandbox-1",
             NetworkPolicyAppliedSource::Template,
             1,
-            None
+            PolicyAuthority::Cluster,
+            None,
+            ""
         )
         .unwrap()
     );
@@ -3460,13 +3539,23 @@ fn replacing_the_net_gateway_clears_the_applied_network_policy() {
         &conn,
         TestSandboxInsert::new("sandbox-1", "sandbox1", SandboxState::Started),
     );
+    set_network_policy_fields(
+        &conn,
+        "sandbox-1",
+        Some(&NetworkPolicyV1::deny_all()),
+        3,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
     update_netgtw_pid(&conn, "sandbox-1", 10_042, 4_242).unwrap();
     mark_network_policy_applied(
         &conn,
         "sandbox-1",
         NetworkPolicyAppliedSource::Override,
         3,
+        PolicyAuthority::Cluster,
         Some(4_242),
+        "",
     )
     .unwrap();
 
@@ -3489,7 +3578,9 @@ fn replacing_the_net_gateway_clears_the_applied_network_policy() {
             "sandbox-1",
             NetworkPolicyAppliedSource::Override,
             3,
-            Some(4_242)
+            PolicyAuthority::Cluster,
+            Some(4_242),
+            ""
         )
         .unwrap(),
         "the replaced gateway's confirmation doesn't count"
@@ -3500,7 +3591,9 @@ fn replacing_the_net_gateway_clears_the_applied_network_policy() {
             "sandbox-1",
             NetworkPolicyAppliedSource::Override,
             3,
-            Some(4_243)
+            PolicyAuthority::Cluster,
+            Some(4_243),
+            ""
         )
         .unwrap()
     );
@@ -3525,7 +3618,9 @@ fn a_relaunched_net_gateway_has_not_applied_its_predecessors_policy() {
         &id,
         NetworkPolicyAppliedSource::Template,
         5,
+        PolicyAuthority::Cluster,
         Some(4_242),
+        "",
     )
     .unwrap();
 
@@ -3548,7 +3643,9 @@ fn a_relaunched_net_gateway_has_not_applied_its_predecessors_policy() {
         &id,
         NetworkPolicyAppliedSource::Template,
         5,
+        PolicyAuthority::Cluster,
         Some(4_243),
+        "",
     )
     .unwrap();
     update_runtime_fields(
@@ -3585,6 +3682,7 @@ fn network_policy_source_changes_cannot_roll_back_generation() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Skip);
@@ -3603,6 +3701,7 @@ fn network_policy_source_changes_cannot_roll_back_generation() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Conflict);
@@ -3621,6 +3720,7 @@ fn network_policy_source_changes_cannot_roll_back_generation() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Apply);
@@ -3636,6 +3736,7 @@ fn network_policy_source_changes_cannot_roll_back_generation() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Skip);
@@ -3651,6 +3752,7 @@ fn network_policy_source_changes_cannot_roll_back_generation() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Conflict);
@@ -3666,6 +3768,7 @@ fn network_policy_source_changes_cannot_roll_back_generation() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
 
@@ -4144,6 +4247,7 @@ fn broken_network_policy_override_can_be_healed_by_bumping_generation() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Apply);
@@ -10599,6 +10703,7 @@ fn teardown_suspend_reconciliation_skips_healthy_and_retained_jobs_and_bounds_cl
 mod accepted_shapes_cleanup_episodes;
 mod accepted_shapes_quarantine;
 mod accepted_shapes_single_statement;
+mod applied_network_policy_ref;
 mod cleanup_delete_receipt;
 mod cleanup_quarantine_refusal;
 mod cleanup_state_split;
@@ -10611,6 +10716,7 @@ mod state_write_table;
 mod stopped_artifact_pin;
 mod test_fixture_reads;
 mod thin_writer_coverage;
+mod unguarded_network_policy_change;
 mod update_state_from;
 mod update_state_matrix;
 

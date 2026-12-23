@@ -33,6 +33,57 @@ mod restore_lease_completion;
 mod substrate_scope;
 
 #[test]
+fn direct_applied_shape_rejects_legacy_topology_and_preserves_partial_observations() {
+    use pplx_space_sbx_mgr_client::proto::{ResumeResponse, SandboxEffectiveShape};
+    use prost::Message;
+    let read = |shape| {
+        let bytes = ResumeResponse {
+            route_identity: None,
+            effective_shape: shape,
+        }
+        .encode_to_vec();
+        let receipt = ResumeResponse::decode(bytes.as_slice()).unwrap();
+        AppliedSandboxResources::from_proto(receipt.effective_shape)
+    };
+    assert_eq!(read(None), None);
+    // Legacy ResumeResponse: 8 guest CPUs, 4096 MiB RAM and 10240 MiB disk.
+    // Neither a legacy disk size nor a retired marker proves an applied limit.
+    let legacy =
+        ResumeResponse::decode(&[0x12, 10, 8, 8, 16, 0x80, 0x20, 24, 0x80, 0x50, 32, 1][..])
+            .unwrap();
+    assert_eq!(
+        AppliedSandboxResources::from_proto(legacy.effective_shape),
+        None
+    );
+    let mut shape = SandboxEffectiveShape {
+        vcpu: Some(8),
+        applied_vcpu: None,
+        applied_memory_mib: None,
+        memory_mib: Some(8192),
+    };
+    assert_eq!(read(Some(shape)), None);
+    shape.applied_memory_mib = Some(8192);
+    assert_eq!(read(Some(shape)).unwrap().vcpu, None);
+    shape.applied_vcpu = Some(0);
+    assert_eq!(
+        read(Some(shape)),
+        Some(AppliedSandboxResources {
+            vcpu: None,
+            memory_mib: Some(8192)
+        })
+    );
+    shape.applied_vcpu = Some(2);
+    shape.applied_memory_mib = Some(0);
+    assert_eq!(
+        read(Some(shape)),
+        Some(AppliedSandboxResources {
+            vcpu: Some(2),
+            memory_mib: None
+        })
+    );
+}
+
+#[test]
 fn direct_create_rejects_fork_disk_restore() {
     let error = ensure_direct_create_supported(true).unwrap_err();
     assert!(matches!(error, SubstrateError::Unsupported { .. }));
@@ -588,16 +639,19 @@ fn wake_retries_with_identity_when_activation_succeeds_without_a_receipt() {
         sandbox_id: Uuid::now_v7().to_string(),
         transition: WakeTransition::Restore as i32,
         route_identity: None,
+        effective_shape: None,
     }));
     assert!(wake_response_requires_activation_identity(&WakeResponse {
         sandbox_id: Uuid::now_v7().to_string(),
         transition: WakeTransition::Start as i32,
         route_identity: None,
+        effective_shape: None,
     }));
     assert!(!wake_response_requires_activation_identity(&WakeResponse {
         sandbox_id: Uuid::now_v7().to_string(),
         transition: WakeTransition::Noop as i32,
         route_identity: None,
+        effective_shape: None,
     }));
 }
 
@@ -982,7 +1036,9 @@ async fn direct_create_rejects_node_pool_placement() -> TestResult {
             command_ready_wait: None,
             volume_encryption: false,
             node_pool: Some(&node_pool),
+            gpu: None,
             client_id: None,
+            memory_declared: false,
         })
         .await;
     let error = match result {
@@ -3168,7 +3224,9 @@ async fn direct_create_receipt_failure_deletes_node_local_sandbox() -> TestResul
             command_ready_wait: None,
             volume_encryption: false,
             node_pool: None,
+            gpu: None,
             client_id: None,
+            memory_declared: false,
         })
         .await;
 
@@ -3248,7 +3306,9 @@ async fn direct_create_identity_preparation_failure_deletes_node_local_sandbox()
             command_ready_wait: None,
             volume_encryption: false,
             node_pool: None,
+            gpu: None,
             client_id: None,
+            memory_declared: false,
         })
         .await;
 
@@ -3324,10 +3384,16 @@ async fn two_step_direct_create_initializes_identity_for_initial_start() -> Test
             command_ready_wait: None,
             volume_encryption: false,
             node_pool: None,
+            gpu: None,
             client_id: None,
+            memory_declared: false,
         })
         .await?;
 
+    assert_eq!(
+        outcome.effective_shape, None,
+        "legacy start has no applied limits"
+    );
     assert_eq!(outcome.binding.unwrap().execution_generation, 2);
     let persisted_generation = stored_route_identity(&fixture.pool, sandbox_id)
         .await?
@@ -3383,7 +3449,7 @@ async fn activation_cpu_is_the_stored_allocation_after_a_live_cpu_update() -> Te
             stop_route: pplx_space_substrate::RetireStopRoute::Execution,
         })
         .await?;
-    fixture
+    let activation = fixture
         .substrate
         .start_execution(
             pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("start"),
@@ -3396,6 +3462,10 @@ async fn activation_cpu_is_the_stored_allocation_after_a_live_cpu_update() -> Te
         )
         .await?;
 
+    assert_eq!(
+        activation.effective_shape, None,
+        "requested quota is not evidence"
+    );
     assert_eq!(
         fixture.substrate.activation_vcpu(sandbox_id).await?,
         Some(8)
@@ -3678,6 +3748,7 @@ async fn wake_noop_without_receipt_preserves_current_direct_identity() -> TestRe
                 sandbox_id: sandbox_id.to_string(),
                 transition: pplx_space_sbx_mgr_client::proto::WakeTransition::Noop as i32,
                 route_identity: None,
+                effective_shape: None,
             },
             ReceiptRecord::Unchanged,
             false,
@@ -4735,7 +4806,7 @@ async fn wake_reserves_fresh_identity_when_observed_resident_retires() -> TestRe
     state
         .transition_after_next_state_read(sandbox_id.to_string(), "stopped")
         .await;
-    fixture
+    let activation = fixture
         .substrate
         .wake_execution(
             pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("wake"),
@@ -4745,6 +4816,7 @@ async fn wake_reserves_fresh_identity_when_observed_resident_retires() -> TestRe
             pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
         )
         .await?;
+    assert_eq!(activation.effective_shape, None);
     let running = state.get(&sandbox_id.to_string()).await?;
     assert_eq!(running.status, "running");
     assert_eq!(running.execution_generation, Some(2));
@@ -4881,7 +4953,9 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
             command_ready_wait: None,
             volume_encryption: false,
             node_pool: None,
+            gpu: None,
             client_id: None,
+            memory_declared: false,
         };
         let outcome = substrate.create_execution(req).await?;
         let placed = outcome.active_node_id.expect("node");

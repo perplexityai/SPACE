@@ -1251,3 +1251,1054 @@ async fn joined_create_waits_on_the_owners_pod(#[case] owner_pod: OwnerPod) -> T
     }
     Ok(())
 }
+
+fn kueue_gated_gpu_pod(
+    pod_name: &str,
+    pod_uid: &str,
+    sandbox_id: SandboxId,
+    resource_version: &str,
+) -> Pod {
+    let mut pod = sandbox_pod(pod_name, pod_uid, sandbox_id, 1, "Pending", None);
+    pod.metadata.resource_version = Some(resource_version.to_string());
+    let spec = pod.spec.get_or_insert_with(Default::default);
+    spec.node_name = None;
+    spec.scheduling_gates = Some(vec![k8s_openapi::api::core::v1::PodSchedulingGate {
+        name: "kueue.x-k8s.io/admission".to_string(),
+    }]);
+    spec.containers.push(k8s_openapi::api::core::v1::Container {
+        name: "sandbox".to_string(),
+        resources: Some(k8s_openapi::api::core::v1::ResourceRequirements {
+            requests: Some(std::collections::BTreeMap::from([(
+                pplx_space_sandbox_pod::NVIDIA_GPU_RESOURCE.to_string(),
+                k8s_openapi::apimachinery::pkg::api::resource::Quantity("1".to_string()),
+            )])),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    pod
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn kueue_admission_cleanup_across_deadline_409_runs_ordinary_teardown() -> TestResult {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
+        return Ok(());
+    }
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    let worker = start_scripted_worker(ScriptedWorkerConfig::new([])).await?;
+    let (pod_store, pod_indexes, writer) = super::super::sandbox_pod_view::sandbox_pod_cache();
+    let writer = Arc::new(Mutex::new(writer));
+    let (pod_events, events_tx, _subscribed) =
+        super::super::pod_reflector::PodEvents::for_test_with_sender();
+    let pod_reflector_ready = super::super::pod_reflector::ReflectorReady::new();
+    {
+        let mut guard = writer.lock().unwrap();
+        guard.apply_watcher_event(&kube::runtime::watcher::Event::Init);
+        guard.apply_watcher_event(&kube::runtime::watcher::Event::InitDone);
+        pod_reflector_ready.mark_ready();
+    }
+
+    let pod_name = Arc::new(Mutex::new(String::new()));
+    let reply_pod_name = Arc::clone(&pod_name);
+    let reply_writer = Arc::clone(&writer);
+    let reply_events_tx = events_tx.clone();
+    let first_delete_entered = Arc::new(tokio::sync::Notify::new());
+    let release_first_delete = Arc::new(tokio::sync::Notify::new());
+    let first_delete_returned = Arc::new(AtomicBool::new(false));
+    let second_delete_saw_first_returned = Arc::new(AtomicBool::new(false));
+    let first_delete_entered_h = Arc::clone(&first_delete_entered);
+    let release_first_delete_h = Arc::clone(&release_first_delete);
+    let first_delete_returned_h = Arc::clone(&first_delete_returned);
+    let second_delete_saw_first_returned_h = Arc::clone(&second_delete_saw_first_returned);
+    let (client, log) = scripted_kube_client_async(move |request| {
+        let reply_pod_name = Arc::clone(&reply_pod_name);
+        let reply_writer = Arc::clone(&reply_writer);
+        let reply_events_tx = reply_events_tx.clone();
+        let first_delete_entered_h = Arc::clone(&first_delete_entered_h);
+        let release_first_delete_h = Arc::clone(&release_first_delete_h);
+        let first_delete_returned_h = Arc::clone(&first_delete_returned_h);
+        let second_delete_saw_first_returned_h = Arc::clone(&second_delete_saw_first_returned_h);
+        async move {
+            match request.method {
+                Method::POST if request.path == PODS_PATH => {
+                    let created_name = requested_pod_name(&request);
+                    *reply_pod_name.lock().unwrap() = created_name.clone();
+                    let gated = kueue_gated_gpu_pod(
+                        &created_name,
+                        &format!("{created_name}-uid"),
+                        sandbox_id,
+                        "42",
+                    );
+                    reply_writer.lock().unwrap().apply_watcher_event(
+                        &kube::runtime::watcher::Event::Apply(gated.clone().into()),
+                    );
+                    let _ = reply_events_tx.send(super::super::pod_reflector::PodEventSignal::Pod(
+                        created_name,
+                    ));
+                    pod_reply(&gated)
+                }
+                Method::DELETE => {
+                    if request
+                        .body
+                        .as_ref()
+                        .and_then(|body| body.pointer("/preconditions/resourceVersion"))
+                        .is_some()
+                    {
+                        // Block the resourceVersion-fenced DELETE on a test
+                        // barrier until the outer `create_ready` deadline has
+                        // passed, then release its 409 PreconditionFailed
+                        // response. Ordinary UID-fenced teardown DELETE must
+                        // only be issued AFTER this handler returns.
+                        first_delete_entered_h.notify_one();
+                        release_first_delete_h.notified().await;
+                        let name = reply_pod_name.lock().unwrap().clone();
+                        let mut admitted = sandbox_pod(
+                            &name,
+                            &format!("{name}-uid"),
+                            sandbox_id,
+                            1,
+                            "Pending",
+                            None,
+                        );
+                        admitted.metadata.resource_version = Some("43".to_string());
+                        reply_writer.lock().unwrap().apply_watcher_event(
+                            &kube::runtime::watcher::Event::Apply(admitted.into()),
+                        );
+                        let _ = reply_events_tx
+                            .send(super::super::pod_reflector::PodEventSignal::Pod(name));
+                        first_delete_returned_h.store(true, Ordering::SeqCst);
+                        kube_status(StatusCode::CONFLICT, "PreconditionFailed")
+                    } else {
+                        // Ordinary UID-fenced teardown DELETE after deadline expiry.
+                        second_delete_saw_first_returned_h.store(
+                            first_delete_returned_h.load(Ordering::SeqCst),
+                            Ordering::SeqCst,
+                        );
+                        kube_status(StatusCode::OK, "Success")
+                    }
+                }
+                Method::GET => {
+                    let name = reply_pod_name.lock().unwrap().clone();
+                    let mut admitted = sandbox_pod(
+                        &name,
+                        &format!("{name}-uid"),
+                        sandbox_id,
+                        1,
+                        "Pending",
+                        None,
+                    );
+                    admitted.metadata.resource_version = Some("43".to_string());
+                    pod_reply(&admitted)
+                }
+                _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
+            }
+        }
+    });
+    let mut substrate = substrate_on(db.pool.clone(), client, &worker);
+    substrate.pod_store = pod_store;
+    substrate.pod_network_slots = pod_indexes.network_slots;
+    substrate.pod_client_index = pod_indexes.client_pods;
+    substrate.pod_reflector_ready = pod_reflector_ready;
+    substrate.pod_events = pod_events;
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(50));
+    substrate.budgets.create_ready_phase_margin = Duration::from_millis(50);
+    substrate.budgets.create_ready = Duration::from_millis(200);
+    substrate.k8s.create_data_plane_ready_timeout = Duration::from_secs(5);
+
+    let inputs = CreateInputs::new();
+    let template_ref = inputs.template_ref();
+    let mut request = inputs.create_request(sandbox_id, &template_ref);
+    request.wait_until_ready = false;
+
+    let create_fut = substrate.create_execution(request);
+    tokio::pin!(create_fut);
+    tokio::select! {
+        _ = first_delete_entered.notified() => {}
+        outcome = &mut create_fut => {
+            panic!("create_execution exited before first fenced DELETE entered barrier: {:?}", outcome.err());
+        }
+    }
+    // Keep polling `create_fut` across the 200ms `create_ready` deadline while
+    // the first DELETE barrier stays closed; ordinary teardown must NOT fire
+    // until after the barrier releases.
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        outcome = &mut create_fut => {
+            panic!(
+                "create_execution exited while first fenced DELETE was still blocked past create_ready: {:?}",
+                outcome.err()
+            );
+        }
+    }
+    assert_eq!(
+        requests_matching(&log, &Method::DELETE).len(),
+        1,
+        "ordinary teardown DELETE must not be sent while the first fenced DELETE is still in flight"
+    );
+    release_first_delete.notify_one();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(3), &mut create_fut)
+        .await
+        .map_err(|_| "create_execution exceeded its outer timeout")?;
+    let Err(err) = outcome else {
+        panic!("expected Timeout when fenced Kueue DELETE finishes with 409 past create_ready");
+    };
+    assert!(
+        matches!(err, SubstrateError::Timeout { .. }),
+        "expected SubstrateError::Timeout, got {err:?}"
+    );
+    assert!(
+        second_delete_saw_first_returned.load(Ordering::SeqCst),
+        "ordinary UID-fenced teardown DELETE must only be sent after the first DELETE handler returned"
+    );
+    let deletes = requests_matching(&log, &Method::DELETE);
+    assert_eq!(
+        deletes.len(),
+        2,
+        "must complete the resourceVersion-fenced Kueue DELETE and then run ordinary UID-fenced teardown"
+    );
+    assert_eq!(
+        deletes[0]
+            .body
+            .as_ref()
+            .and_then(|body| body.pointer("/preconditions/resourceVersion"))
+            .and_then(|v| v.as_str()),
+        Some("42"),
+        "first DELETE must be the resourceVersion-fenced Kueue admission cleanup"
+    );
+    assert!(
+        deletes[1]
+            .body
+            .as_ref()
+            .and_then(|body| body.pointer("/preconditions/uid"))
+            .and_then(|v| v.as_str())
+            .is_some(),
+        "ordinary teardown DELETE must pin pod UID"
+    );
+    assert!(
+        deletes[1]
+            .body
+            .as_ref()
+            .and_then(|body| body.pointer("/preconditions/resourceVersion"))
+            .is_none(),
+        "ordinary teardown DELETE must not carry the stale Kueue resourceVersion"
+    );
+    assert_eq!(
+        active_execution_count(&db.pool, sandbox_id).await?,
+        0,
+        "ordinary teardown must retire the execution so no admitted pod is left without a cleanup owner"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn kueue_409_retry_preserves_original_data_plane_readiness_deadline() -> TestResult {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
+        return Ok(());
+    }
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    let worker = start_scripted_worker(ScriptedWorkerConfig::new([])).await?;
+    let (pod_store, pod_indexes, writer) = super::super::sandbox_pod_view::sandbox_pod_cache();
+    let writer = Arc::new(Mutex::new(writer));
+    let (pod_events, events_tx, subscribed) =
+        super::super::pod_reflector::PodEvents::for_test_with_sender();
+    let pod_reflector_ready = super::super::pod_reflector::ReflectorReady::new();
+    {
+        let mut guard = writer.lock().unwrap();
+        guard.apply_watcher_event(&kube::runtime::watcher::Event::Init);
+        guard.apply_watcher_event(&kube::runtime::watcher::Event::InitDone);
+        pod_reflector_ready.mark_ready();
+    }
+
+    let pod_name = Arc::new(Mutex::new(String::new()));
+    let reply_pod_name = Arc::clone(&pod_name);
+    let reply_writer = Arc::clone(&writer);
+    let reply_events_tx = events_tx.clone();
+    let delete_409_observed = Arc::new(tokio::sync::Notify::new());
+    let delete_409_observed_for_handler = Arc::clone(&delete_409_observed);
+    let (client, log) = scripted_kube_client(move |request| {
+        let mut pod_name = reply_pod_name.lock().unwrap();
+        match request.method {
+            Method::POST if request.path == PODS_PATH => {
+                *pod_name = requested_pod_name(request);
+                let created_name = pod_name.clone();
+                let gated = kueue_gated_gpu_pod(
+                    &created_name,
+                    &format!("{created_name}-uid"),
+                    sandbox_id,
+                    "42",
+                );
+                reply_writer.lock().unwrap().apply_watcher_event(
+                    &kube::runtime::watcher::Event::Apply(gated.clone().into()),
+                );
+                let _ = reply_events_tx.send(super::super::pod_reflector::PodEventSignal::Pod(
+                    created_name,
+                ));
+                pod_reply(&gated)
+            }
+            Method::DELETE => {
+                if request
+                    .body
+                    .as_ref()
+                    .and_then(|body| body.pointer("/preconditions/resourceVersion"))
+                    .is_some()
+                {
+                    // Simulate Kueue admitting/mutating the pod right before
+                    // the fenced DELETE lands, then publish the ungated Pending
+                    // pod (still without IP) so readiness waits out its
+                    // remaining original data-plane deadline.
+                    let name = pod_name.clone();
+                    let mut ungated = sandbox_pod(
+                        &name,
+                        &format!("{name}-uid"),
+                        sandbox_id,
+                        1,
+                        "Pending",
+                        None,
+                    );
+                    ungated.metadata.resource_version = Some("43".to_string());
+                    reply_writer
+                        .lock()
+                        .unwrap()
+                        .apply_watcher_event(&kube::runtime::watcher::Event::Apply(ungated.into()));
+                    let _ = reply_events_tx
+                        .send(super::super::pod_reflector::PodEventSignal::Pod(name));
+                    delete_409_observed_for_handler.notify_one();
+                    kube_status(StatusCode::CONFLICT, "PreconditionFailed")
+                } else {
+                    // Ordinary teardown DELETE after data-plane readiness expires.
+                    kube_status(StatusCode::OK, "Success")
+                }
+            }
+            Method::GET if request.path == pod_path(&pod_name) => {
+                let mut ungated = sandbox_pod(
+                    &pod_name,
+                    &format!("{}-uid", *pod_name),
+                    sandbox_id,
+                    1,
+                    "Pending",
+                    None,
+                );
+                ungated.metadata.resource_version = Some("43".to_string());
+                pod_reply(&ungated)
+            }
+            _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
+        }
+    });
+    let mut substrate = substrate_on(db.pool.clone(), client, &worker);
+    substrate.pod_store = pod_store;
+    substrate.pod_network_slots = pod_indexes.network_slots;
+    substrate.pod_client_index = pod_indexes.client_pods;
+    substrate.pod_reflector_ready = pod_reflector_ready;
+    substrate.pod_events = pod_events;
+    // Distinct budgets: kueue_admission_timeout = 10s, data_plane_ready = 20s,
+    // outer create_ready = 60s. After the 409 at t=10s, readiness must expire
+    // at the original t=20s data-plane deadline (not 10s+20s=30s and not 60s).
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_secs(10));
+    substrate.k8s.create_data_plane_ready_timeout = Duration::from_secs(20);
+    substrate.budgets.create_ready = Duration::from_secs(60);
+
+    let inputs = CreateInputs::new();
+    let template_ref = inputs.template_ref();
+    let mut request = inputs.create_request(sandbox_id, &template_ref);
+    request.wait_until_ready = false;
+
+    let started = Instant::now();
+    let create_fut = substrate.create_execution(request);
+    tokio::pin!(create_fut);
+
+    let first_wait_subscribed = subscribed.notified();
+    tokio::pin!(first_wait_subscribed);
+    first_wait_subscribed.as_mut().enable();
+    tokio::select! {
+        res = &mut create_fut => panic!("create finished unexpectedly before initial readiness wait: {:?}", res.err()),
+        () = &mut first_wait_subscribed => {}
+    }
+    // Let wait_for_pod_ip_via_reflector observe the cached gated pod and park.
+    for _ in 0..4 {
+        tokio::select! {
+            biased;
+            res = &mut create_fut => panic!("create finished unexpectedly before Kueue timeout: {:?}", res.err()),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+
+    // Arm the second-wait subscription notifier BEFORE triggering the 409 retry.
+    let retry_wait_subscribed = subscribed.notified();
+    tokio::pin!(retry_wait_subscribed);
+    retry_wait_subscribed.as_mut().enable();
+    let delete_notified = delete_409_observed.notified();
+    tokio::pin!(delete_notified);
+    delete_notified.as_mut().enable();
+
+    // Advance 10s + 50ms margin to trigger the Kueue admission timeout and 409 PreconditionFailed.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(10_050)).await;
+    tokio::time::resume();
+
+    tokio::select! {
+        res = &mut create_fut => panic!("create finished unexpectedly before 409 retry: {:?}", res.err()),
+        () = &mut delete_notified => {}
+    }
+    tokio::select! {
+        res = &mut create_fut => panic!("create finished unexpectedly before retried readiness wait: {:?}", res.err()),
+        () = &mut retry_wait_subscribed => {}
+    }
+    // Let the retried readiness wait park on the remaining original data-plane deadline.
+    for _ in 0..4 {
+        tokio::select! {
+            biased;
+            res = &mut create_fut => panic!("create finished unexpectedly before data-plane deadline: {:?}", res.err()),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+
+    // Advance 10s to t=20.05s (past the original 20s data-plane deadline, 10s before
+    // a reset deadline at t=30s and 40s before the 60s outer create_ready budget).
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::time::resume();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), &mut create_fut)
+        .await
+        .map_err(|_| "retried readiness did not expire at the original 20s data-plane deadline")?;
+    let elapsed = started.elapsed();
+
+    let Err(err) = outcome else {
+        panic!("expected data-plane readiness timeout after 409 retry");
+    };
+    assert!(
+        matches!(
+            err,
+            SubstrateError::Timeout {
+                phase: Some(WaitReadyTimeoutPhase::PodNeverReady),
+                ..
+            }
+        ),
+        "expected PodNeverReady timeout, got {err:?}"
+    );
+    assert!(
+        requests_matching(&log, &Method::DELETE).iter().any(|r| {
+            r.body
+                .as_ref()
+                .and_then(|body| body.pointer("/preconditions/resourceVersion"))
+                .and_then(|v| v.as_str())
+                == Some("42")
+        }),
+        "expected resourceVersion-fenced Kueue DELETE before retrying readiness"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(20) && elapsed < Duration::from_secs(25),
+        "retried readiness must honor the original 20s data-plane deadline rather than extending to 30s or the 60s phase deadline (elapsed={elapsed:?})"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn kueue_409_metadata_only_update_preserves_elapsed_admission_timer() -> TestResult {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
+        return Ok(());
+    }
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    let worker = start_scripted_worker(ScriptedWorkerConfig::new([])).await?;
+    let (pod_store, pod_indexes, writer) = super::super::sandbox_pod_view::sandbox_pod_cache();
+    let writer = Arc::new(Mutex::new(writer));
+    let (pod_events, events_tx, _subscribed) =
+        super::super::pod_reflector::PodEvents::for_test_with_sender();
+    let pod_reflector_ready = super::super::pod_reflector::ReflectorReady::new();
+    {
+        let mut guard = writer.lock().unwrap();
+        guard.apply_watcher_event(&kube::runtime::watcher::Event::Init);
+        guard.apply_watcher_event(&kube::runtime::watcher::Event::InitDone);
+        pod_reflector_ready.mark_ready();
+    }
+
+    let pod_name = Arc::new(Mutex::new(String::new()));
+    let reply_pod_name = Arc::clone(&pod_name);
+    let reply_writer = Arc::clone(&writer);
+    let reply_events_tx = events_tx.clone();
+    let delete_times = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let delete_times_h = Arc::clone(&delete_times);
+    let deleted = Arc::new(AtomicBool::new(false));
+    let deleted_h = Arc::clone(&deleted);
+    let (client, log) = scripted_kube_client(move |request| {
+        let mut pod_name = reply_pod_name.lock().unwrap();
+        match request.method {
+            Method::POST if request.path == PODS_PATH => {
+                *pod_name = requested_pod_name(request);
+                let created_name = pod_name.clone();
+                let gated = kueue_gated_gpu_pod(
+                    &created_name,
+                    &format!("{created_name}-uid"),
+                    sandbox_id,
+                    "42",
+                );
+                reply_writer.lock().unwrap().apply_watcher_event(
+                    &kube::runtime::watcher::Event::Apply(gated.clone().into()),
+                );
+                let _ = reply_events_tx.send(super::super::pod_reflector::PodEventSignal::Pod(
+                    created_name,
+                ));
+                pod_reply(&gated)
+            }
+            Method::DELETE => {
+                let mut times = delete_times_h.lock().unwrap();
+                times.push(Instant::now());
+                let rv = request
+                    .body
+                    .as_ref()
+                    .and_then(|b| b.pointer("/preconditions/resourceVersion"))
+                    .and_then(|v| v.as_str());
+                if rv == Some("42") {
+                    // Metadata-only update: same UID, still Kueue-gated, new RV "43".
+                    let updated = kueue_gated_gpu_pod(
+                        &pod_name,
+                        &format!("{}-uid", *pod_name),
+                        sandbox_id,
+                        "43",
+                    );
+                    reply_writer
+                        .lock()
+                        .unwrap()
+                        .apply_watcher_event(&kube::runtime::watcher::Event::Apply(updated.into()));
+                    let _ = reply_events_tx.send(super::super::pod_reflector::PodEventSignal::Pod(
+                        pod_name.clone(),
+                    ));
+                    kube_status(StatusCode::CONFLICT, "PreconditionFailed")
+                } else {
+                    deleted_h.store(true, Ordering::SeqCst);
+                    let deleted = kueue_gated_gpu_pod(
+                        &pod_name,
+                        &format!("{}-uid", *pod_name),
+                        sandbox_id,
+                        "43",
+                    );
+                    reply_writer.lock().unwrap().apply_watcher_event(
+                        &kube::runtime::watcher::Event::Delete(deleted.into()),
+                    );
+                    let _ = reply_events_tx.send(super::super::pod_reflector::PodEventSignal::Pod(
+                        pod_name.clone(),
+                    ));
+                    kube_status(StatusCode::OK, "Success")
+                }
+            }
+            Method::GET => {
+                if deleted_h.load(Ordering::SeqCst) {
+                    kube_status(StatusCode::NOT_FOUND, "NotFound")
+                } else {
+                    let updated = kueue_gated_gpu_pod(
+                        &pod_name,
+                        &format!("{}-uid", *pod_name),
+                        sandbox_id,
+                        "43",
+                    );
+                    pod_reply(&updated)
+                }
+            }
+            _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
+        }
+    });
+
+    let mut substrate = substrate_on(db.pool.clone(), client, &worker);
+    substrate.pod_store = pod_store;
+    substrate.pod_network_slots = pod_indexes.network_slots;
+    substrate.pod_client_index = pod_indexes.client_pods;
+    substrate.pod_reflector_ready = pod_reflector_ready;
+    substrate.pod_events = pod_events;
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(400));
+    substrate.budgets.create_ready_phase_margin = Duration::from_millis(50);
+    substrate.budgets.create_ready = Duration::from_secs(5);
+    substrate.k8s.create_data_plane_ready_timeout = Duration::from_secs(5);
+
+    let inputs = CreateInputs::new();
+    let template_ref = inputs.template_ref();
+    let mut request = inputs.create_request(sandbox_id, &template_ref);
+    request.wait_until_ready = false;
+
+    let outcome =
+        tokio::time::timeout(Duration::from_secs(10), substrate.create_execution(request))
+            .await
+            .map_err(|_| "create_execution exceeded its outer timeout")?;
+    let Err(err) = outcome else {
+        panic!("expected GpuCapacityUnavailable after metadata-only 409 retry");
+    };
+    assert!(
+        matches!(err, SubstrateError::GpuCapacityUnavailable { .. }),
+        "expected GpuCapacityUnavailable, got {err:?}"
+    );
+    let deletes = requests_matching(&log, &Method::DELETE);
+    assert_eq!(deletes.len(), 2, "expected fenced DELETE for RV 42 then 43");
+    let rvs: Vec<_> = deletes
+        .iter()
+        .map(|r| {
+            r.body
+                .as_ref()
+                .and_then(|b| b.pointer("/preconditions/resourceVersion"))
+                .and_then(|v| v.as_str())
+        })
+        .collect();
+    assert_eq!(rvs, vec![Some("42"), Some("43")]);
+    let gap = {
+        let times = delete_times.lock().unwrap();
+        times[1].saturating_duration_since(times[0])
+    };
+    assert!(
+        gap < Duration::from_millis(250),
+        "metadata-only 409 must preserve elapsed admission timer instead of resetting to a fresh 400ms window (gap={gap:?})"
+    );
+    assert_eq!(active_execution_count(&db.pool, sandbox_id).await?, 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn kueue_transient_503_delete_retries_same_rv_and_returns_gpu_capacity_unavailable()
+-> TestResult {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
+        return Ok(());
+    }
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    let worker = start_scripted_worker(ScriptedWorkerConfig::new([])).await?;
+    let (pod_store, pod_indexes, writer) = super::super::sandbox_pod_view::sandbox_pod_cache();
+    let writer = Arc::new(Mutex::new(writer));
+    let (pod_events, events_tx, _subscribed) =
+        super::super::pod_reflector::PodEvents::for_test_with_sender();
+    let pod_reflector_ready = super::super::pod_reflector::ReflectorReady::new();
+    {
+        let mut guard = writer.lock().unwrap();
+        guard.apply_watcher_event(&kube::runtime::watcher::Event::Init);
+        guard.apply_watcher_event(&kube::runtime::watcher::Event::InitDone);
+        pod_reflector_ready.mark_ready();
+    }
+
+    let pod_name = Arc::new(Mutex::new(String::new()));
+    let reply_pod_name = Arc::clone(&pod_name);
+    let reply_writer = Arc::clone(&writer);
+    let reply_events_tx = events_tx.clone();
+    let delete_attempts = Arc::new(AtomicUsize::new(0));
+    let delete_attempts_h = Arc::clone(&delete_attempts);
+    let (client, log) = scripted_kube_client(move |request| {
+        let mut pod_name = reply_pod_name.lock().unwrap();
+        match request.method {
+            Method::POST if request.path == PODS_PATH => {
+                *pod_name = requested_pod_name(request);
+                let created_name = pod_name.clone();
+                let gated = kueue_gated_gpu_pod(
+                    &created_name,
+                    &format!("{created_name}-uid"),
+                    sandbox_id,
+                    "42",
+                );
+                reply_writer.lock().unwrap().apply_watcher_event(
+                    &kube::runtime::watcher::Event::Apply(gated.clone().into()),
+                );
+                let _ = reply_events_tx.send(super::super::pod_reflector::PodEventSignal::Pod(
+                    created_name,
+                ));
+                pod_reply(&gated)
+            }
+            Method::DELETE => {
+                let attempt = delete_attempts_h.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    kube_status(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
+                } else {
+                    let gated = kueue_gated_gpu_pod(
+                        &pod_name,
+                        &format!("{}-uid", *pod_name),
+                        sandbox_id,
+                        "42",
+                    );
+                    reply_writer
+                        .lock()
+                        .unwrap()
+                        .apply_watcher_event(&kube::runtime::watcher::Event::Delete(gated.into()));
+                    let _ = reply_events_tx.send(super::super::pod_reflector::PodEventSignal::Pod(
+                        pod_name.clone(),
+                    ));
+                    kube_status(StatusCode::OK, "Success")
+                }
+            }
+            Method::GET => {
+                if delete_attempts_h.load(Ordering::SeqCst) >= 2 {
+                    kube_status(StatusCode::NOT_FOUND, "NotFound")
+                } else {
+                    let gated = kueue_gated_gpu_pod(
+                        &pod_name,
+                        &format!("{}-uid", *pod_name),
+                        sandbox_id,
+                        "42",
+                    );
+                    pod_reply(&gated)
+                }
+            }
+            _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
+        }
+    });
+
+    let mut substrate = substrate_on(db.pool.clone(), client, &worker);
+    substrate.pod_store = pod_store;
+    substrate.pod_network_slots = pod_indexes.network_slots;
+    substrate.pod_client_index = pod_indexes.client_pods;
+    substrate.pod_reflector_ready = pod_reflector_ready;
+    substrate.pod_events = pod_events;
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(50));
+    substrate.budgets.create_ready_phase_margin = Duration::from_millis(50);
+    substrate.budgets.create_ready = Duration::from_secs(2);
+    substrate.k8s.create_data_plane_ready_timeout = Duration::from_secs(2);
+
+    let inputs = CreateInputs::new();
+    let template_ref = inputs.template_ref();
+    let mut request = inputs.create_request(sandbox_id, &template_ref);
+    request.wait_until_ready = false;
+
+    let outcome = tokio::time::timeout(Duration::from_secs(3), substrate.create_execution(request))
+        .await
+        .map_err(|_| "create_execution exceeded its outer timeout")?;
+    let Err(err) = outcome else {
+        panic!("expected GpuCapacityUnavailable after transient 503 recovery");
+    };
+    assert!(
+        matches!(err, SubstrateError::GpuCapacityUnavailable { .. }),
+        "expected GpuCapacityUnavailable after 503 recovery, got {err:?}"
+    );
+    let deletes = requests_matching(&log, &Method::DELETE);
+    assert_eq!(
+        deletes.len(),
+        2,
+        "transient 503 must retry fenced DELETE with unchanged RV"
+    );
+    for (i, del) in deletes.iter().enumerate() {
+        assert_eq!(
+            del.body
+                .as_ref()
+                .and_then(|b| b.pointer("/preconditions/resourceVersion"))
+                .and_then(|v| v.as_str()),
+            Some("42"),
+            "DELETE #{i} must preserve resourceVersion 42"
+        );
+        assert!(
+            del.body
+                .as_ref()
+                .and_then(|b| b.pointer("/preconditions/uid"))
+                .and_then(|v| v.as_str())
+                .is_some(),
+            "DELETE #{i} must preserve UID precondition"
+        );
+    }
+    assert_eq!(
+        active_execution_count(&db.pool, sandbox_id).await?,
+        0,
+        "execution must be retired once the retried fenced DELETE is accepted"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn kueue_cleanup_timeout_bounds_response_and_preserves_active_execution() -> TestResult {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
+        return Ok(());
+    }
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    let worker = start_scripted_worker(ScriptedWorkerConfig::new([])).await?;
+    let (pod_store, pod_indexes, writer) = super::super::sandbox_pod_view::sandbox_pod_cache();
+    let writer = Arc::new(Mutex::new(writer));
+    let (pod_events, events_tx, _subscribed) =
+        super::super::pod_reflector::PodEvents::for_test_with_sender();
+    let pod_reflector_ready = super::super::pod_reflector::ReflectorReady::new();
+    {
+        let mut guard = writer.lock().unwrap();
+        guard.apply_watcher_event(&kube::runtime::watcher::Event::Init);
+        guard.apply_watcher_event(&kube::runtime::watcher::Event::InitDone);
+        pod_reflector_ready.mark_ready();
+    }
+
+    let pod_name = Arc::new(Mutex::new(String::new()));
+    let reply_pod_name = Arc::clone(&pod_name);
+    let reply_writer = Arc::clone(&writer);
+    let reply_events_tx = events_tx.clone();
+    let (client, log) = scripted_kube_client_async(move |request| {
+        let reply_pod_name = Arc::clone(&reply_pod_name);
+        let reply_writer = Arc::clone(&reply_writer);
+        let reply_events_tx = reply_events_tx.clone();
+        async move {
+            match request.method {
+                Method::POST if request.path == PODS_PATH => {
+                    let created_name = requested_pod_name(&request);
+                    *reply_pod_name.lock().unwrap() = created_name.clone();
+                    let gated = kueue_gated_gpu_pod(
+                        &created_name,
+                        &format!("{created_name}-uid"),
+                        sandbox_id,
+                        "42",
+                    );
+                    reply_writer.lock().unwrap().apply_watcher_event(
+                        &kube::runtime::watcher::Event::Apply(gated.clone().into()),
+                    );
+                    let _ = reply_events_tx.send(super::super::pod_reflector::PodEventSignal::Pod(
+                        created_name,
+                    ));
+                    pod_reply(&gated)
+                }
+                Method::DELETE => {
+                    // Stall far beyond `budgets.kueue_cleanup` so cleanup times
+                    // out with an unknown DELETE outcome.
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    kube_status(StatusCode::OK, "Success")
+                }
+                _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
+            }
+        }
+    });
+
+    let mut substrate = substrate_on(db.pool.clone(), client, &worker);
+    substrate.pod_store = pod_store;
+    substrate.pod_network_slots = pod_indexes.network_slots;
+    substrate.pod_client_index = pod_indexes.client_pods;
+    substrate.pod_reflector_ready = pod_reflector_ready;
+    substrate.pod_events = pod_events;
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(50));
+    substrate.budgets.kueue_cleanup = Duration::from_millis(150);
+    substrate.budgets.create_ready_phase_margin = Duration::from_millis(50);
+    substrate.budgets.create_ready = Duration::from_millis(400);
+    substrate.k8s.create_data_plane_ready_timeout = Duration::from_secs(2);
+
+    let inputs = CreateInputs::new();
+    let template_ref = inputs.template_ref();
+    let mut request = inputs.create_request(sandbox_id, &template_ref);
+    request.wait_until_ready = false;
+
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(Duration::from_secs(2), substrate.create_execution(request))
+        .await
+        .map_err(|_| "stalled Kueue cleanup did not return within its bounded budget")?;
+    let elapsed = started.elapsed();
+
+    let Err(err) = outcome else {
+        panic!("expected error when Kueue cleanup DELETE stalls past kueue_cleanup budget");
+    };
+    assert!(
+        matches!(err, SubstrateError::Timeout { .. }),
+        "expected SubstrateError::Timeout after resuming readiness until create_ready, got {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "create_execution must return boundedly after kueue_cleanup (150ms) and create_ready (400ms), took {elapsed:?}"
+    );
+    assert_eq!(
+        requests_matching(&log, &Method::DELETE).len(),
+        1,
+        "must not issue an overlapping teardown DELETE when fenced DELETE outcome is unknown"
+    );
+    assert_eq!(
+        active_execution_count(&db.pool, sandbox_id).await?,
+        1,
+        "active execution must NOT be retired when fenced DELETE outcome is unknown so the reconciler remains its durable UID-fenced cleanup owner"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn kueue_cleanup_cancel_drop_preserves_active_execution_tracking() -> TestResult {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
+        return Ok(());
+    }
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    let worker = start_scripted_worker(ScriptedWorkerConfig::new([])).await?;
+    let (pod_store, pod_indexes, writer) = super::super::sandbox_pod_view::sandbox_pod_cache();
+    let writer = Arc::new(Mutex::new(writer));
+    let (pod_events, events_tx, _subscribed) =
+        super::super::pod_reflector::PodEvents::for_test_with_sender();
+    let pod_reflector_ready = super::super::pod_reflector::ReflectorReady::new();
+    {
+        let mut guard = writer.lock().unwrap();
+        guard.apply_watcher_event(&kube::runtime::watcher::Event::Init);
+        guard.apply_watcher_event(&kube::runtime::watcher::Event::InitDone);
+        pod_reflector_ready.mark_ready();
+    }
+
+    let delete_entered = Arc::new(tokio::sync::Notify::new());
+    let delete_entered_h = Arc::clone(&delete_entered);
+    let reply_writer = Arc::clone(&writer);
+    let reply_events_tx = events_tx.clone();
+    let (client, log) = scripted_kube_client_async(move |request| {
+        let delete_entered_h = Arc::clone(&delete_entered_h);
+        let reply_writer = Arc::clone(&reply_writer);
+        let reply_events_tx = reply_events_tx.clone();
+        async move {
+            match request.method {
+                Method::POST if request.path == PODS_PATH => {
+                    let created_name = requested_pod_name(&request);
+                    let gated = kueue_gated_gpu_pod(
+                        &created_name,
+                        &format!("{created_name}-uid"),
+                        sandbox_id,
+                        "42",
+                    );
+                    reply_writer.lock().unwrap().apply_watcher_event(
+                        &kube::runtime::watcher::Event::Apply(gated.clone().into()),
+                    );
+                    let _ = reply_events_tx.send(super::super::pod_reflector::PodEventSignal::Pod(
+                        created_name,
+                    ));
+                    pod_reply(&gated)
+                }
+                Method::DELETE => {
+                    delete_entered_h.notify_one();
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    kube_status(StatusCode::OK, "Success")
+                }
+                _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
+            }
+        }
+    });
+
+    let mut substrate = substrate_on(db.pool.clone(), client, &worker);
+    substrate.pod_store = pod_store;
+    substrate.pod_network_slots = pod_indexes.network_slots;
+    substrate.pod_client_index = pod_indexes.client_pods;
+    substrate.pod_reflector_ready = pod_reflector_ready;
+    substrate.pod_events = pod_events;
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(50));
+    substrate.budgets.kueue_cleanup = Duration::from_secs(5);
+    substrate.budgets.create_ready_phase_margin = Duration::from_millis(50);
+    substrate.budgets.create_ready = Duration::from_secs(2);
+    substrate.k8s.create_data_plane_ready_timeout = Duration::from_secs(2);
+
+    let inputs = CreateInputs::new();
+    let template_ref = inputs.template_ref();
+    let mut request = inputs.create_request(sandbox_id, &template_ref);
+    request.wait_until_ready = false;
+
+    {
+        let create_fut = substrate.create_execution(request);
+        tokio::pin!(create_fut);
+        tokio::select! {
+            _ = delete_entered.notified() => {}
+            outcome = &mut create_fut => {
+                panic!("create_execution exited before fenced DELETE started: {:?}", outcome.err());
+            }
+        }
+        // Dropping `create_fut` here triggers `CancelGuard::drop` while Kueue
+        // cleanup is in flight with an unconfirmed DELETE outcome.
+    }
+    substrate.task_tracker.close();
+    substrate.task_tracker.wait().await;
+
+    assert_eq!(
+        requests_matching(&log, &Method::DELETE).len(),
+        1,
+        "CancelGuard must not spawn a second delete while Kueue cleanup is in flight"
+    );
+    assert_eq!(
+        active_execution_count(&db.pool, sandbox_id).await?,
+        1,
+        "dropping create_execution during Kueue cleanup must preserve active execution tracking for the reconciler"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn kueue_transient_503_delete_past_create_deadline_preserves_active_execution_tracking()
+-> TestResult {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
+        return Ok(());
+    }
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+    let worker = start_scripted_worker(ScriptedWorkerConfig::new([])).await?;
+    let (pod_store, pod_indexes, writer) = super::super::sandbox_pod_view::sandbox_pod_cache();
+    let writer = Arc::new(Mutex::new(writer));
+    let (pod_events, events_tx, _subscribed) =
+        super::super::pod_reflector::PodEvents::for_test_with_sender();
+    let pod_reflector_ready = super::super::pod_reflector::ReflectorReady::new();
+    {
+        let mut guard = writer.lock().unwrap();
+        guard.apply_watcher_event(&kube::runtime::watcher::Event::Init);
+        guard.apply_watcher_event(&kube::runtime::watcher::Event::InitDone);
+        pod_reflector_ready.mark_ready();
+    }
+
+    let reply_writer = Arc::clone(&writer);
+    let reply_events_tx = events_tx.clone();
+    let (client, log) = scripted_kube_client_async(move |request| {
+        let reply_writer = Arc::clone(&reply_writer);
+        let reply_events_tx = reply_events_tx.clone();
+        async move {
+            match request.method {
+                Method::POST if request.path == PODS_PATH => {
+                    let created_name = requested_pod_name(&request);
+                    let gated = kueue_gated_gpu_pod(
+                        &created_name,
+                        &format!("{created_name}-uid"),
+                        sandbox_id,
+                        "42",
+                    );
+                    reply_writer.lock().unwrap().apply_watcher_event(
+                        &kube::runtime::watcher::Event::Apply(gated.clone().into()),
+                    );
+                    let _ = reply_events_tx.send(super::super::pod_reflector::PodEventSignal::Pod(
+                        created_name,
+                    ));
+                    pod_reply(&gated)
+                }
+                Method::DELETE => {
+                    // Delay past `create_ready` (150ms) and then fail transiently with 503.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    kube_status(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
+                }
+                _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
+            }
+        }
+    });
+
+    let mut substrate = substrate_on(db.pool.clone(), client, &worker);
+    substrate.pod_store = pod_store;
+    substrate.pod_network_slots = pod_indexes.network_slots;
+    substrate.pod_client_index = pod_indexes.client_pods;
+    substrate.pod_reflector_ready = pod_reflector_ready;
+    substrate.pod_events = pod_events;
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(50));
+    substrate.budgets.kueue_cleanup = Duration::from_secs(2);
+    substrate.budgets.create_ready_phase_margin = Duration::from_millis(50);
+    substrate.budgets.create_ready = Duration::from_millis(150);
+    substrate.k8s.create_data_plane_ready_timeout = Duration::from_secs(2);
+
+    let inputs = CreateInputs::new();
+    let template_ref = inputs.template_ref();
+    let mut request = inputs.create_request(sandbox_id, &template_ref);
+    request.wait_until_ready = false;
+
+    let outcome = tokio::time::timeout(Duration::from_secs(3), substrate.create_execution(request))
+        .await
+        .map_err(|_| "create_execution exceeded its outer timeout")?;
+    let Err(err) = outcome else {
+        panic!("expected Timeout when transient Kueue DELETE fails past create_ready");
+    };
+    assert!(
+        matches!(err, SubstrateError::Timeout { .. }),
+        "expected SubstrateError::Timeout, got {err:?}"
+    );
+    assert_eq!(
+        requests_matching(&log, &Method::DELETE).len(),
+        1,
+        "must not fall through to ordinary teardown DELETE after transient Kueue delete failure"
+    );
+    assert_eq!(
+        active_execution_count(&db.pool, sandbox_id).await?,
+        1,
+        "active execution tracking must be preserved for the reconciler when transient DELETE retry window closes"
+    );
+    Ok(())
+}

@@ -122,6 +122,7 @@ use crate::observed_projection_gc;
 use crate::orphaned_nodes;
 use crate::orphaned_restore_pod_gc;
 use crate::orphaned_sandboxes;
+use crate::policy_escalation_sweeper;
 use crate::public_operation_backlog;
 use crate::public_operation_dispatcher;
 use crate::public_operation_retention;
@@ -134,6 +135,7 @@ use crate::suspended_execution_reaper;
 use crate::tombstone_retention;
 use crate::transient_lifecycle_census;
 use crate::transient_lifecycle_sweeper;
+use crate::volume_expiry;
 use pplx_space_sandbox_residency::{NODE_CENSUS_RESIDENCY_ENV, ResidencyEvidence};
 
 /// Bounded grace period for in-flight reconciler ticks to drain after the
@@ -484,6 +486,16 @@ pub async fn run_reconcilers(
         )),
         tokio::spawn(tombstone_retention::run_with_pool(
             tombstone_retention::ReconcilerConfig::from_env(),
+            pool.clone(),
+            shutdown_token.child_token(),
+        )),
+        tokio::spawn(policy_escalation_sweeper::run_with_pool(
+            policy_escalation_sweeper::ReconcilerConfig::from_env(),
+            pool.clone(),
+            shutdown_token.child_token(),
+        )),
+        tokio::spawn(volume_expiry::run_with_pool(
+            volume_expiry::ReconcilerConfig::from_env(),
             pool.clone(),
             shutdown_token.child_token(),
         )),

@@ -6,6 +6,32 @@ use crate::launch::{
 };
 use std::os::unix::process::ExitStatusExt;
 
+/// Copies an executable into place without this process ever holding a
+/// writable descriptor to it. libtest runs tests on many threads, and a
+/// sibling test that forks inherits any such descriptor until its child
+/// execs; exec of a file still open for writing anywhere fails with ETXTBSY
+/// ("Text file busy"). `cp` writes the file in its own process, which has
+/// exited before this returns.
+fn copy_executable(from: &std::path::Path, to: &std::path::Path) {
+    let status = std::process::Command::new("cp")
+        .arg("--")
+        .arg(from)
+        .arg(to)
+        .status()
+        .expect("run cp");
+    assert!(status.success(), "cp to {} failed: {status}", to.display());
+}
+
+/// Writes an executable script the same way: staged under another name,
+/// then copied into place by `cp`. `chmod` opens no descriptor.
+fn write_executable_script(path: &std::path::Path, contents: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let staged = tempfile::NamedTempFile::new().expect("stage script");
+    std::fs::write(staged.path(), contents).expect("write staged script");
+    copy_executable(staged.path(), path);
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod script");
+}
+
 struct KillAndReapChild(std::process::Child);
 
 impl Drop for KillAndReapChild {
@@ -151,6 +177,33 @@ fn jailer_args_keep_existing_launch_contract() {
         daemonize: false,
     });
     assert!(!console_capture_args.iter().any(|arg| arg == "--daemonize"));
+    // An unset weight must leave the jailer's cgroup at the kernel default.
+    assert!(!args.iter().any(|arg| arg.starts_with("cpu.weight=")));
+}
+
+#[test]
+fn jailer_args_carry_opt_in_cpu_weight_before_the_firecracker_args() {
+    let limits = CgroupLimits::default().with_cpu_weight(Some(800));
+    let args = jailer_args(JailerArgs {
+        sandbox_id: "019dff0a-611d-7811-ab02-60469a5e65ec",
+        firecracker_bin: "/space/bin/firecracker",
+        chroot_base_dir: "/space/cache/firecracker/jails",
+        ns_path: "/var/run/netns/sns-test",
+        uid: 200000,
+        gid: 200000,
+        fc_config_path: "/vm-config.json",
+        fc_log_path: "/fc.log",
+        fc_metrics_path: "",
+        cgroup_limits: &limits,
+        daemonize: true,
+    });
+    let separator = args.iter().position(|arg| arg == "--").unwrap();
+    let jailer = &args[..separator];
+    assert!(
+        jailer
+            .windows(2)
+            .any(|window| window[0] == "--cgroup" && window[1] == "cpu.weight=800")
+    );
 }
 
 #[test]
@@ -294,13 +347,13 @@ fn sidecar_exec_preserves_pid_arguments_and_explicit_environment() {
 fn jailer_execution_uses_the_opened_inode_after_path_replacement() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("jailer");
-    std::fs::copy("/bin/true", &path).unwrap();
+    copy_executable(std::path::Path::new("/bin/true"), &path);
     let pinned = std::fs::File::open(&path).unwrap();
     let mut command = std::process::Command::new(&path);
     command.env_clear();
     super::bind_jailer_descriptor(&mut command, pinned, path.to_str().unwrap(), &[]).unwrap();
     std::fs::rename(&path, directory.path().join("original")).unwrap();
-    std::fs::copy("/bin/false", &path).unwrap();
+    copy_executable(std::path::Path::new("/bin/false"), &path);
     assert!(command.status().unwrap().success());
     assert!(
         !std::process::Command::new(&path)
@@ -312,7 +365,6 @@ fn jailer_execution_uses_the_opened_inode_after_path_replacement() {
 
 #[test]
 fn jailer_timeout_reports_its_output_without_waiting_for_its_descendants() {
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
 
     /// Kills the background process the fake jailer leaves holding its pipes.
@@ -339,9 +391,9 @@ fn jailer_timeout_reports_its_output_without_waiting_for_its_descendants() {
     let _background = KillRecordedPid(background_pid.clone());
     // More stdout than the reported tail, then a stage that never finishes,
     // with a background process still holding both pipes open.
-    std::fs::write(
+    write_executable_script(
         &jailer,
-        format!(
+        &format!(
             "#!/bin/sh\n\
              printf '%03000d\\n' 0\n\
              echo first-stage-done\n\
@@ -351,9 +403,7 @@ fn jailer_timeout_reports_its_output_without_waiting_for_its_descendants() {
              exec sleep 10\n",
             background_pid.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&jailer, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let started = Instant::now();
     let error = super::run_jailer_command(

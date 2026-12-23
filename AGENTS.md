@@ -119,6 +119,11 @@ not require workspace code checks. Dependency skips are not final evidence when
 the required services can be started. Use `space-validation` when the correct
 environment or evidence tier is not obvious.
 
+CI builds and tests through Bazel; the required check is `space-pull-ci`.
+Reproduce a CI lane with the commands in `bazel/AGENTS.md` ("Common commands")
+or, for Kind, "Running locally" in `bazel/systemtest/README.md`. Where a new
+check or test belongs is in `bazel/AGENTS.md` too.
+
 ## Stable architecture
 
 - Firecracker microVMs provide sandbox isolation.

@@ -9,6 +9,7 @@ use pplx_space_sandbox_grpc::SessionRouteNotReadyReason;
 pub(crate) async fn resolve_session_route(
     budget: Duration,
     activation: Option<&dyn crate::ingress_activation::IngressActivation>,
+    started_recovery: Option<&super::started_recovery::StartedRecoveryRequests>,
     db: &Db,
     route_ed25519_authority: Option<&SpaceApiRouteEd25519Authority>,
     refresh_authority: Option<DataPlaneSessionRefreshAuthority>,
@@ -51,6 +52,8 @@ pub(crate) async fn resolve_session_route(
             row.sandbox_active_node_id.is_none() || resolve_backend_endpoint(&row).is_none();
         let org_id = row.org_id;
         let activity = waiting_activity(&row.kind, row.backend_process_id.as_deref());
+        let started_without_node = row.sandbox_lifecycle == SandboxLifecycle::Started
+            && row.sandbox_active_node_id.is_none();
         let not_ready = |reason: SessionRouteNotReadyReason| {
             move |error: Status| {
                 pplx_space_sandbox_grpc::mark_session_route_not_ready(error, sandbox_id, reason)
@@ -198,7 +201,12 @@ pub(crate) async fn resolve_session_route(
         }
         .await;
         let error: Status = match result {
-            Ok(response) => return Ok(response),
+            Ok(response) => {
+                if let Some(requests) = started_recovery {
+                    requests.restored(sandbox_id);
+                }
+                return Ok(response);
+            }
             Err(error) => error,
         };
         // A restoring row's refusal is retryable `Unavailable`, not
@@ -237,6 +245,51 @@ pub(crate) async fn resolve_session_route(
                         sandbox_id,
                     ));
                 }
+                RouteWait::Coming if started_without_node => {
+                    // The lifecycle owner judges whether the row is stranded
+                    // and the wake policy; the route keeps polling either
+                    // way.
+                    if let (Some(requests), Some(owner)) = (started_recovery, activation) {
+                        // Only an active, unexpired session may cause a
+                        // recovery, whatever authorized this resolve: an
+                        // internal refresh carries no attach token for a
+                        // revoked session to fail on. The session is read
+                        // again because the route wait above may have
+                        // outlasted its expiry, a revocation, a token
+                        // rotation or a process binding that makes this
+                        // attach a reattach.
+                        let fresh =
+                            fetch_route_row(db, &session_id, protocol_session_id.as_deref())
+                                .await
+                                .ok()
+                                .filter(|row| {
+                                    validate_attach_authorization(
+                                        row,
+                                        refresh_authority,
+                                        token_sha256.as_deref(),
+                                        required_scope.as_deref(),
+                                    )
+                                    .is_ok()
+                                        && validate_ingress_session(row).is_ok()
+                                });
+                        let session_active = fresh.is_some();
+                        let activity = fresh.as_ref().map_or(activity, |row| {
+                            waiting_activity(&row.kind, row.backend_process_id.as_deref())
+                        });
+                        // A budget used up by the margin would only spend a
+                        // pacing step on a request that cannot be sent.
+                        let budget = deadline
+                            .saturating_duration_since(tokio::time::Instant::now())
+                            .saturating_sub(STARTED_RECOVERY_REQUEST_MARGIN);
+                        if !session_active {
+                            crate::metrics::internal_api::session_route_started_recovery_request(
+                                crate::metrics::internal_api::SessionRouteStartedRecoveryRequest::SessionInactive,
+                            );
+                        } else if !budget.is_zero() {
+                            requests.request(owner, sandbox_id, activity, budget).await;
+                        }
+                    }
+                }
                 RouteWait::AtRest(_) | RouteWait::Coming => {}
             }
         }
@@ -267,6 +320,11 @@ pub(crate) async fn resolve_session_route(
 /// unrestorable predicate is the guard; this only outlasts the seconds a
 /// suspend takes to enqueue its upload.
 pub(super) const ROUTE_UNRESTORABLE_AFTER: Duration = Duration::from_secs(60);
+
+/// How much sooner than the resolve's own deadline a started-recovery
+/// request must give up, so that the route's retryable refusal, not the
+/// RPC's deadline, answers when the lifecycle owner stalls.
+const STARTED_RECOVERY_REQUEST_MARGIN: Duration = Duration::from_millis(50);
 
 /// What is about to give a session's sandbox, which has no node, a node.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

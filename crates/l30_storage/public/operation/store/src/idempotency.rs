@@ -13,6 +13,7 @@ use pplx_space_accounts::OrgId;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sql_locator::sql;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use sqlx::{FromRow, types::Json};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -642,6 +643,29 @@ pub async fn delete_recorded_reply<R: Serialize + Sync>(
     .execute(executor.into_sqlx())
     .await?;
     Ok(result.rows_affected() == 1)
+}
+
+/// The advisory lock key of `api_product`'s `key`, for [`lock_key`]: the first
+/// eight bytes, big-endian, of the SHA-256 of the org id's bytes, the product,
+/// the method, the path template and the idempotency key, separated by NUL
+/// bytes. Writers of one key that derive the lock key themselves use this
+/// recipe, so they wait for each other. Replicas of two releases take the same
+/// locks during a deploy, so the value for a key must never change.
+pub fn advisory_lock_key(api_product: &str, key: &IdempotencyKeyRef<'_>) -> i64 {
+    let mut hasher = Sha256::new();
+    hasher.update(key.org_id.as_uuid().as_bytes());
+    for part in [
+        api_product,
+        key.method,
+        key.path_template,
+        key.idempotency_key,
+    ] {
+        hasher.update([0]);
+        hasher.update(part.as_bytes());
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = digest;
+    i64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
 }
 
 /// Take the transaction-level advisory lock `key`, which the caller derives

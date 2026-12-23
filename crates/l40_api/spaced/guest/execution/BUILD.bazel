@@ -8,6 +8,7 @@ exports_files(
 space_rust_library(
     name = "lib",
     srcs = [
+        "src/attached.rs",
         "src/execution.rs",
         "src/filesystem.rs",
         "src/filesystem/compat.rs",
@@ -54,6 +55,7 @@ space_rust_library(
         "//crates/l40_api/spaced/guest/file/watch:lib": "pplx_space_spaced_guest_file_watch",
         "//crates/l40_api/spaced/guest/rpc/status:lib": "pplx_space_spaced_guest_rpc_status",
     },
+    context_crate_features = {"//bazel/core:guest_context": ["telemetry"]},
     crate_features = [
         "datadog",
         "default",
@@ -106,7 +108,10 @@ space_rust_library(
 
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
+        "src/attached.rs",
+        "src/attached/tests.rs",
         "src/execution.rs",
         "src/execution/tests.rs",
         "src/filesystem.rs",
@@ -187,6 +192,8 @@ space_rust_test(
     crate_name = "pplx_space_spaced_guest_execution",
     crate_root = "src/lib.rs",
     edition = "2024",
+    # Guest process spawning needs kernel interfaces unavailable in OCI.
+    nonroot_firecracker = True,
     tags = ["privileged-rbe"],
     visibility = ["//visibility:public"],
     deps = [

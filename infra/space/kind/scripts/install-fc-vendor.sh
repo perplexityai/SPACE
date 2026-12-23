@@ -27,12 +27,27 @@
 # above the vendor root — see the `created_root` walk.
 set -euo pipefail
 
-FC_VERSION="${SPACE_FC_VERSION:-v1.15.1}"
+FC_DEFAULT_VERSION=v1.15.1
+FC_VERSION="${SPACE_FC_VERSION:-$FC_DEFAULT_VERSION}"
 # firecracker-ci publishes upstream guest kernels keyed by CI version. v1.15
 # ships kernel 5.10.x and 6.1.x; pick 6.1 (matches the kernel digest the
 # production seed manifests reference).
 FC_CI_VERSION="${SPACE_FC_CI_VERSION:-v1.15}"
 ARCH="${SPACE_FC_ARCH:-x86_64}"
+# The release tgz is checked against its sha256 before it is unpacked. To
+# install another release, set SPACE_FC_VERSION and SPACE_FC_SHA256 together,
+# as for the kernel below. Each value is the release's published
+# firecracker-<version>-<arch>.tgz.sha256.txt.
+if [[ "$FC_VERSION" != "$FC_DEFAULT_VERSION" ]]; then
+  FC_SHA256="${SPACE_FC_SHA256:-}"
+else
+  case "$ARCH" in
+    x86_64) fc_default_sha256=d4a32ab2322d887ca1bc4a4e7afa9cc35393e6362dfc2b3becb389d362e4275a ;;
+    aarch64) fc_default_sha256=00654ac1e702a22744121ea9f10a4f792ebd7c3a744cba587dfac9fcb79b41a5 ;;
+    *) fc_default_sha256="" ;;
+  esac
+  FC_SHA256="${SPACE_FC_SHA256:-$fc_default_sha256}"
+fi
 # One pinned object and its sha256, rather than the newest 6.1 patch in the
 # bucket listing, so a kernel firecracker-ci publishes cannot change an
 # unchanged bring-up. To upgrade, set SPACE_FC_KERNEL_VERSION and
@@ -76,6 +91,9 @@ kernel_stamp="$kernel_dir/.vmlinux.bin.sha256"
 
 [[ "$KERNEL_SHA256" =~ ^[0-9a-f]{64}$ ]] \
   || die "SPACE_FC_KERNEL_VERSION=$KERNEL_VERSION needs SPACE_FC_KERNEL_SHA256, the sha256 of firecracker-ci/$FC_CI_VERSION/$ARCH/vmlinux-$KERNEL_VERSION"
+
+[[ "$FC_SHA256" =~ ^[0-9a-f]{64}$ ]] \
+  || die "SPACE_FC_VERSION=$FC_VERSION needs SPACE_FC_SHA256, the sha256 of firecracker-$FC_VERSION-$ARCH.tgz"
 
 file_sha256() { sha256sum "$1" | awk '{print $1}'; }
 kernel_fingerprint() { stat -c '%i %s %.9Y' "$1"; }
@@ -223,10 +241,13 @@ if [[ ! -x "$version_dir/bin/firecracker" ]]; then
   # backoff spreads seven attempts over about a minute, and --retry-all-errors
   # also retries a reset connection. A stalled transfer, under 10 KB/s for
   # 30 s, is dropped and retried as install-prereqs.sh's downloads are.
-  curl -fsSL --retry 6 --retry-all-errors \
+  curl --proto '=https' --proto-redir '=https' -fsSL --retry 6 --retry-all-errors \
     --connect-timeout 20 --speed-limit 10240 --speed-time 30 \
     "https://github.com/firecracker-microvm/firecracker/releases/download/${FC_VERSION}/firecracker-${FC_VERSION}-${ARCH}.tgz" \
     -o "$tmp/fc.tgz"
+  got="$(file_sha256 "$tmp/fc.tgz")"
+  [[ "$got" == "$FC_SHA256" ]] \
+    || die "firecracker-${FC_VERSION}-${ARCH}.tgz has sha256 $got, not the pinned $FC_SHA256; set SPACE_FC_SHA256 only after checking the new release"
   tar -xzf "$tmp/fc.tgz" -C "$tmp"
   mkdir -p "$version_dir/bin"
   install -m 0755 "$tmp/release-${FC_VERSION}-${ARCH}/firecracker-${FC_VERSION}-${ARCH}" "$version_dir/bin/firecracker"
@@ -303,7 +324,7 @@ download_kernel() {
   local url="$1" attempts=5 delay=2 attempt status code
   for ((attempt = 1; ; attempt++)); do
     status=0
-    code="$(curl -sSL --connect-timeout 20 --max-time 300 --speed-limit 10240 --speed-time 60 \
+    code="$(curl --proto '=https' --proto-redir '=https' -sSL --connect-timeout 20 --max-time 300 --speed-limit 10240 --speed-time 60 \
       -w '%{http_code}' -o "$kernel_tmp" "$url")" || status=$?
     if [[ "$code" =~ ^4[0-9][0-9]$ && "$code" != 408 && "$code" != 429 ]]; then
       die "$url answered HTTP $code; check SPACE_FC_KERNEL_VERSION"

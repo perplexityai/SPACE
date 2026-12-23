@@ -95,6 +95,27 @@ pub mod paths {
     /// Managed guest kernels. Existing vendor/cache execution paths stay separate.
     pub const NODE_KERNELS_DIR: &str = "/space/vendor/artifacts/kernels";
     pub const SANDBOX_MANAGER_SOCKET: &str = "/space/run/sandbox-manager/sandbox-manager.sock";
+    pub fn ssh_route(sandbox_id: &str) -> std::path::PathBuf {
+        std::path::Path::new(SANDBOX_MANAGER_SOCKET)
+            .with_file_name(format!("ssh-{sandbox_id}.json"))
+    }
+
+    /// Root-owned parent of the per-sandbox SSH relay directories. The host
+    /// serves in the sandbox network namespace, and node-api may run in a pod
+    /// that shares only `/space/run` with the node, so neither an abstract
+    /// socket nor `/tmp` or `/dev/shm` connects them.
+    pub const SSH_RELAY_RUN_DIR: &str = "/space/run/ssh-relay";
+
+    /// Owned by the sandbox's UID and separate from its control directory,
+    /// which node-api cannot enter.
+    pub fn ssh_relay_run_dir(sandbox_id: &str) -> String {
+        let id = canonical_sandbox_id(sandbox_id);
+        format!("{SSH_RELAY_RUN_DIR}/{id}")
+    }
+
+    pub fn ssh_relay_socket(sandbox_id: &str, instance: &str) -> std::path::PathBuf {
+        format!("{}/{instance}.sock", ssh_relay_run_dir(sandbox_id)).into()
+    }
     pub const SANDBOX_MANAGER_DEPENDENCY_DRAIN_CAPABILITY: &str =
         "/space/run/dependency-drain/sandbox-manager/capability-v1.lock";
     pub const SANDBOX_MANAGER_DEPENDENCY_ADMISSION_GATE: &str =

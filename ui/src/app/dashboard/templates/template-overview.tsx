@@ -1,5 +1,6 @@
-import { Button, Descriptions, Space, Switch, Tag, Tooltip, Typography, theme } from 'antd';
+import { Button, Descriptions, Space, Switch, Tooltip, Typography, theme } from 'antd';
 import { IconCircleCheckFilled, IconClock } from '@tabler/icons-react';
+import { SectionPanel, StatusPill } from '@/components/ui-primitives';
 import { compactNetworkPolicyLabel } from '@/components/network-policy-designer';
 import NetworkPolicyGenerationTag from '@/components/network-policy-generation-tag';
 import { disabledAutoLifecycle, summarizeAutoLifecycle } from '@/components/auto-lifecycle';
@@ -59,104 +60,114 @@ export default function TemplateOverview({ template, current, newest, releaseCou
   );
 
   return (
-    <Descriptions size="small" bordered column={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }} styles={{ label: { width: 180 } }}>
-      <Descriptions.Item label="Organization">{orgLabel}</Descriptions.Item>
-      <Descriptions.Item label="State">{template.desired_state}</Descriptions.Item>
-      <Descriptions.Item label="Description" span={2}>
-        {template.description || <Text type="secondary">—</Text>}
-      </Descriptions.Item>
-      <Descriptions.Item label="Current release" span={2}>
-        {releases === 'loading' ? <Text type="secondary">…</Text> : null}
-        {releases === 'error' ? releasesNotRead : null}
-        {releases === 'loaded' && current ? (
-          <Space size={4} wrap>
-            <Tooltip title={current.content_hash}><code>{shortHash(current.content_hash)}</code></Tooltip>
-            {visibleTemplateTags(current.tags, current.content_hash).map((tag) => (
-              <Tag key={tag} color={tag === LATEST_TAG ? 'green' : 'blue'} style={{ marginInlineEnd: 0 }}>{tag}</Tag>
-            ))}
-            <Text type="secondary">created {formatShortDateTime(current.created_at)};</Text>
-            {releasesLink}
-          </Space>
-        ) : null}
-        {releases === 'loaded' && !current && newest ? (
-          <Space size={4} wrap>
-            <Tag color="warning" style={{ marginInlineEnd: 0 }}>no {LATEST_TAG}</Tag>
-            <Text type="secondary">
-              No release holds {LATEST_TAG}, so creating a sandbox by this template&apos;s name fails. The newest is
-            </Text>
-            <Tooltip title={newest.content_hash}><code>{shortHash(newest.content_hash)}</code></Tooltip>
-            <Text type="secondary">({formatShortDateTime(newest.created_at)});</Text>
-            {releasesLink}
-          </Space>
-        ) : null}
-        {releases === 'loaded' && !newest ? <Text type="secondary">No release has been published</Text> : null}
-      </Descriptions.Item>
-      <Descriptions.Item label="Builder hash">
-        {template.content_hash ? (
-          <Tooltip title={template.content_hash}><code>{shortHash(template.content_hash)}</code></Tooltip>
-        ) : releases === 'loading' ? <Text type="secondary">…</Text> : releases === 'error' ? releasesNotRead : (
-          <Tooltip title={published ? 'Published; no builder node reports a build hash for it.' : 'No release has been published for this template.'}>
-            <Text type="secondary">{published ? '—' : 'no release'}</Text>
-          </Tooltip>
-        )}
-      </Descriptions.Item>
-      <Descriptions.Item label="Built">{template.built_at ? formatShortDateTime(template.built_at) : '—'}</Descriptions.Item>
-      <Descriptions.Item label="Execution">
-        {template.runtime || '—'}{template.runtime && template.runtime_version ? ` ${template.runtime_version}` : ''}
-        {template.arch ? ` / ${template.arch}` : ''}
-      </Descriptions.Item>
-      <Descriptions.Item label="Shape">
-        {template.vcpu ? `${template.vcpu}c` : '—'} / {template.memory_mib ? `${template.memory_mib} MiB` : '—'}
-      </Descriptions.Item>
-      <Descriptions.Item label="Disk">{renderDiskCell(template)}</Descriptions.Item>
-      <Descriptions.Item label="Created">{template.created_at ? formatShortDateTime(template.created_at) : '—'}</Descriptions.Item>
-      <Descriptions.Item label="Default auto lifecycle" span={2}>
-        <Space size={4}>
-          <Tooltip title={summarizeAutoLifecycle(template.default_auto_lifecycle)}>
-            <Tag color={customLifecycle ? 'blue' : undefined} style={{ marginRight: 0 }}>
-              {customLifecycle ? 'custom' : 'disabled'}
-            </Tag>
-          </Tooltip>
-          <Text type="secondary">{summarizeAutoLifecycle(template.default_auto_lifecycle)}</Text>
-          <Button type="text" size="small" onClick={() => actions.openTemplateLifecycleModal(template)}>
-            Edit
-          </Button>
-        </Space>
-      </Descriptions.Item>
-      <Descriptions.Item label="Network" span={2}>
-        <Space size={4} wrap>
-          <Tag color={networkLabel === 'open' ? 'green' : undefined} style={{ marginRight: 0 }}>{networkLabel}</Tag>
-          <NetworkPolicyGenerationTag
-            desired={template.network_policy_generation}
-            applied={template.network_policy_status?.observed_generation}
-            policyLabel={networkLabel}
-            desiredSource="template"
-            observedSource={template.network_policy_status?.observed_source}
-          />
-          <Button type="text" size="small" onClick={() => actions.editTemplateNetwork(template)}>
-            Edit
-          </Button>
-        </Space>
-      </Descriptions.Item>
-      <Descriptions.Item label="Base snapshot" span={2}>
-        <Space size={8}>
-          <Tooltip title={baseSnapshotTooltip(template, desired)}>
-            <Switch
-              size="small"
-              checked={desired}
-              loading={actions.buildingSnapshot === template.name}
-              onChange={(checked) => actions.handleToggleBaseSnapshot(template, checked)}
-              aria-label="Ensure a base snapshot"
-            />
-          </Tooltip>
-          <Text type="secondary">Ensure a base snapshot</Text>
-          {template.has_base_snapshot ? (
-            <Space size={4}><IconCircleCheckFilled size={14} style={{ color: token.colorSuccess }} /> observed</Space>
-          ) : (
-            <Space size={4}><IconClock size={14} stroke={1.75} style={{ color: token.colorTextTertiary }} /> not observed</Space>
-          )}
-        </Space>
-      </Descriptions.Item>
-    </Descriptions>
+    <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+      <SectionPanel title="Template details">
+        <Descriptions size="small" layout="vertical" colon={false} column={{ xs: 1, sm: 2, md: 2, lg: 2, xl: 2, xxl: 2 }}>
+          <Descriptions.Item label="Organization">{orgLabel}</Descriptions.Item>
+          <Descriptions.Item label="State">{template.desired_state}</Descriptions.Item>
+          <Descriptions.Item label="Description" span="filled">
+            {template.description || <Text type="secondary">—</Text>}
+          </Descriptions.Item>
+          <Descriptions.Item label="Current release" span="filled">
+            {releases === 'loading' ? <Text type="secondary">…</Text> : null}
+            {releases === 'error' ? releasesNotRead : null}
+            {releases === 'loaded' && current ? (
+              <Space size={4} wrap>
+                <Tooltip title={current.content_hash}><code>{shortHash(current.content_hash)}</code></Tooltip>
+                {visibleTemplateTags(current.tags, current.content_hash).map((tag) => (
+                  <StatusPill key={tag} tone={tag === LATEST_TAG ? 'positive' : 'info'}>{tag}</StatusPill>
+                ))}
+                <Text type="secondary">created {formatShortDateTime(current.created_at)};</Text>
+                {releasesLink}
+              </Space>
+            ) : null}
+            {releases === 'loaded' && !current && newest ? (
+              <Space size={4} wrap>
+                <StatusPill tone="warning">no {LATEST_TAG}</StatusPill>
+                <Text type="secondary">
+                  No release holds {LATEST_TAG}, so creating a sandbox by this template&apos;s name fails. The newest is
+                </Text>
+                <Tooltip title={newest.content_hash}><code>{shortHash(newest.content_hash)}</code></Tooltip>
+                <Text type="secondary">({formatShortDateTime(newest.created_at)});</Text>
+                {releasesLink}
+              </Space>
+            ) : null}
+            {releases === 'loaded' && !newest ? <Text type="secondary">No currently published releases</Text> : null}
+          </Descriptions.Item>
+          <Descriptions.Item label="Builder hash">
+            {template.content_hash ? (
+              <Tooltip title={template.content_hash}><code>{shortHash(template.content_hash)}</code></Tooltip>
+            ) : releases === 'loading' ? <Text type="secondary">…</Text> : releases === 'error' ? releasesNotRead : (
+              <Tooltip title={published ? 'Published; no builder node reports a build hash for it.' : 'This template has no currently published releases.'}>
+                <Text type="secondary">{published ? '—' : 'no release'}</Text>
+              </Tooltip>
+            )}
+          </Descriptions.Item>
+          <Descriptions.Item label="Built">{template.built_at ? formatShortDateTime(template.built_at) : '—'}</Descriptions.Item>
+          <Descriptions.Item label="Execution">
+            {template.runtime || '—'}{template.runtime && template.runtime_version ? ` ${template.runtime_version}` : ''}
+            {template.arch ? ` / ${template.arch}` : ''}
+          </Descriptions.Item>
+          <Descriptions.Item label="Shape">
+            {template.vcpu ? `${template.vcpu}c` : '—'} / {template.memory_mib ? `${template.memory_mib} MiB` : '—'}
+          </Descriptions.Item>
+          <Descriptions.Item label="Disk">{renderDiskCell(template)}</Descriptions.Item>
+          <Descriptions.Item label="Created">{template.created_at ? formatShortDateTime(template.created_at) : '—'}</Descriptions.Item>
+        </Descriptions>
+      </SectionPanel>
+      <SectionPanel title="Sandbox defaults">
+        <Descriptions size="small" layout="vertical" colon={false} column={1}>
+          <Descriptions.Item label="Default auto lifecycle">
+            <Space size={4} wrap>
+              <Tooltip title={summarizeAutoLifecycle(template.default_auto_lifecycle)}>
+                <span style={{ display: 'inline-flex' }}>
+                  <StatusPill tone={customLifecycle ? 'info' : 'neutral'}>
+                    {customLifecycle ? 'custom' : 'disabled'}
+                  </StatusPill>
+                </span>
+              </Tooltip>
+              <Text type="secondary">{summarizeAutoLifecycle(template.default_auto_lifecycle)}</Text>
+              <Button type="text" size="small" onClick={() => actions.openTemplateLifecycleModal(template)}>
+                Edit
+              </Button>
+            </Space>
+          </Descriptions.Item>
+          <Descriptions.Item label="Network">
+            <Space size={4} wrap>
+              <StatusPill tone={networkLabel === 'open' ? 'positive' : 'neutral'}>{networkLabel}</StatusPill>
+              <NetworkPolicyGenerationTag
+                desired={template.network_policy_generation}
+                applied={template.network_policy_status?.observed_generation}
+                policyLabel={networkLabel}
+                desiredSource="template"
+                observedSource={template.network_policy_status?.observed_source}
+              />
+              <Button type="text" size="small" onClick={() => actions.editTemplateNetwork(template)}>
+                Edit
+              </Button>
+            </Space>
+          </Descriptions.Item>
+          <Descriptions.Item label="Base snapshot">
+            <Space size={8} wrap>
+              <Tooltip title={baseSnapshotTooltip(template, desired)}>
+                <Switch
+                  size="small"
+                  checked={desired}
+                  loading={actions.buildingSnapshot === template.name}
+                  onChange={(checked) => actions.handleToggleBaseSnapshot(template, checked)}
+                  aria-label="Ensure a base snapshot"
+                />
+              </Tooltip>
+              <Text type="secondary">Ensure a base snapshot</Text>
+              {template.has_base_snapshot ? (
+                <Space size={4}><IconCircleCheckFilled size={14} style={{ color: token.colorSuccess }} /> observed</Space>
+              ) : (
+                <Space size={4}><IconClock size={14} stroke={1.75} style={{ color: token.colorTextTertiary }} /> not observed</Space>
+              )}
+            </Space>
+          </Descriptions.Item>
+        </Descriptions>
+      </SectionPanel>
+    </Space>
   );
 }

@@ -56,6 +56,7 @@ filegroup(
         "rust/space-review-lessons.md",
         "rust/type-driven-design.md",
         "rust/unsafe.md",
+        "sandbox-ssh.md",
         "snapshot-upload-streaming.md",
         "space/aws/net-gateway-cycle-runbook.md",
         "space/aws/node-update-strategies.md",

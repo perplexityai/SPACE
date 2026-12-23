@@ -1,0 +1,48 @@
+schemaVersion: "2.0.0"
+
+metadataTest:
+  cmd: []
+  workdir: "/space"
+  user: "1000:1000"
+  entrypoint: ["/space/bin/space-openshell-driver-svc"]
+  labels:
+    - key: "org.opencontainers.image.title"
+      value: "space-openshell-driver"
+    - key: "org.opencontainers.image.description"
+      value: ".+"
+      isRegex: true
+    - key: "org.opencontainers.image.revision"
+      value: ".+"
+      isRegex: true
+
+fileExistenceTests:
+  - name: "Socket startup probe interpreter"
+    path: "/usr/bin/perl"
+    shouldExist: true
+    isExecutableBy: other
+  - name: "/space belongs to space-openshell-driver"
+    path: "/space"
+    shouldExist: true
+    permissions: "drwxr-xr-x"
+    uid: 1000
+    gid: 1000
+  - name: "space-openshell-driver-svc"
+    path: "/space/bin/space-openshell-driver-svc"
+    shouldExist: true
+    isExecutableBy: other
+  - name: "ca-certificates"
+    path: "/etc/ssl/certs/ca-certificates.crt"
+    shouldExist: true
+  - name: "build-git-sha"
+    path: "/etc/space/build-git-sha"
+    shouldExist: true
+
+fileContentTests:
+  - name: "space-openshell-driver resolves by name with HOME=/space"
+    path: "/etc/passwd"
+    expectedContents:
+      - "(?m)^space-openshell-driver:[^:]*:1000:1000:[^:]*:/space:[^:]*$"
+  - name: "group space-openshell-driver resolves by name"
+    path: "/etc/group"
+    expectedContents:
+      - "(?m)^space-openshell-driver:[^:]*:1000:"

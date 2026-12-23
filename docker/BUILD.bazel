@@ -1,12 +1,14 @@
 load("@bazel_lib//lib:expand_template.bzl", "expand_template")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
-load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
-load("@rules_pkg//pkg:mappings.bzl", "pkg_mkdirs")
+load("@rules_distroless//distroless:defs.bzl", "group", "home", "passwd")
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load", "oci_push")
+load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "pkg_mkdirs", "pkg_mklink")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_python//python:defs.bzl", "py_binary")
 load("@rules_python//python:py_test.bzl", _py_test = "py_test")
-load("//bazel:main_ci_artifacts.bzl", "MAIN_CI_BUNDLE_IMAGES")
+load("//bazel:main_ci_artifacts.bzl", "MAIN_CI_BUNDLE_IMAGES", "verify_main_ci_artifacts")
 load("//bazel:oci.bzl", "guest_update_catalog_dir", "oci_py_binary", "space_oci_image_test")
+load(":venv_python_launcher.bzl", "venv_python_launcher")
 
 exports_files(
     [
@@ -17,6 +19,7 @@ exports_files(
         "Dockerfile.kind-fake-ec2",
         "Dockerfile.kind-key-broker",
         "Dockerfile.kind-sts-bridge",
+        "Dockerfile.openshell-driver",
         "Dockerfile.rust-artifacts-host",
         "Dockerfile.rust-build-common",
         "Dockerfile.rust-build-common.dockerignore",
@@ -26,6 +29,7 @@ exports_files(
         "Dockerfile.space-rollout-mng",
         "Dockerfile.ui",
         "Dockerfile.worker",
+        "image_exec.yaml",
         "run-cargo-with-sccache.sh",
     ],
     visibility = ["//visibility:public"],
@@ -34,6 +38,76 @@ exports_files(
 _LINUX_AMD64_ONLY = [
     "@platforms//os:linux",
     "@platforms//cpu:x86_64",
+]
+
+# The account each service image runs as: its user and group resolve by name,
+# HOME is /space, and /space belongs to the account (the image's workdir).
+# These files replace the base image's /etc/passwd and /etc/group, so root
+# and nobody are listed too.
+_SERVICE_ACCOUNTS = {
+    "api": ("space-api", 952),
+    "cluster_controller": ("space-cluster-controller", 953),
+    "data_plane": ("space-data-plane", 954),
+    "openshell_driver": ("space-openshell-driver", 1000),
+    "rollout_mng": ("space-rollout-mng", 955),
+}
+
+[
+    (
+        passwd(
+            name = image + "_passwd_layer",
+            entries = [
+                dict(
+                    gid = 0,
+                    home = "/root",
+                    shell = "/bin/sh",
+                    uid = 0,
+                    username = "root",
+                ),
+                dict(
+                    gid = 65534,
+                    home = "/nonexistent",
+                    shell = "/usr/sbin/nologin",
+                    uid = 65534,
+                    username = "nobody",
+                ),
+                dict(
+                    gid = uid,
+                    home = "/space",
+                    shell = "/usr/sbin/nologin",
+                    uid = uid,
+                    username = user,
+                ),
+            ],
+        ),
+        group(
+            name = image + "_group_layer",
+            entries = [
+                dict(
+                    name = "root",
+                    gid = 0,
+                ),
+                dict(
+                    name = "nogroup",
+                    gid = 65534,
+                ),
+                dict(
+                    name = user,
+                    gid = uid,
+                ),
+            ],
+        ),
+        home(
+            name = image + "_home_layer",
+            dirs = [dict(
+                gid = uid,
+                home = "/space",
+                mode = "755",
+                uid = uid,
+            )],
+        ),
+    )
+    for image, (user, uid) in _SERVICE_ACCOUNTS.items()
 ]
 
 config_setting(
@@ -80,6 +154,7 @@ expand_template(
         ("api_image", "space-api", "Deployable SPACE API image."),
         ("data_plane_image", "space-data-plane", "Deployable SPACE public data-plane stream gateway."),
         ("cluster_controller_image", "space-cluster-controller", "Deployable SPACE cluster-controller image hosting cluster-singleton reconciler loops."),
+        ("openshell_driver_image", "space-openshell-driver", "SPACE external compute driver for the upstream OpenShell Gateway."),
         ("builder_bundle_image", "space-buildmgr-bundle", "Deployable SPACE build manager artifact bundle for packer and CI validation."),
         ("worker_image", "space-worker", "SPACE worker node services (node-manager + sandbox-manager)"),
         ("ui_image", "space-ui", "Deployable SPACE UI image."),
@@ -171,6 +246,36 @@ pkg_tar(
     package_dir = "/space/smoke/bin",
 )
 
+# The documented smoke command runs `/space/smoke/venv/bin/python`, and the
+# runner starts each suite with that same interpreter, so it has to import
+# the suites' dependencies: run the smoke runner's own venv interpreter.
+venv_python_launcher(
+    name = "api_smoke_venv_python",
+    binary = ":space_cluster_smoke",
+    relative_bin_dir = "../../bin",
+)
+
+pkg_files(
+    name = "api_smoke_venv_python_files",
+    srcs = [":api_smoke_venv_python"],
+    attributes = pkg_attributes(mode = "0755"),
+    prefix = "space/smoke/venv/bin",
+)
+
+pkg_mklink(
+    name = "api_smoke_venv_python_link",
+    link_name = "space/smoke/venv/bin/python",
+    target = "python3",
+)
+
+pkg_tar(
+    name = "api_smoke_venv_layer",
+    srcs = [
+        ":api_smoke_venv_python_files",
+        ":api_smoke_venv_python_link",
+    ],
+)
+
 oci_image(
     name = "api_image",
     base = "@oci_debian_bookworm_slim",
@@ -185,8 +290,12 @@ oci_image(
         ":api_scripts_layer",
         ":api_smoke_runner_layer",
         ":api_smoke_suites_layer",
+        ":api_smoke_venv_layer",
         ":ca_certificates_layer",
         ":etc_build_git_sha_layer",
+        ":api_passwd_layer",
+        ":api_group_layer",
+        ":api_home_layer",
     ],
     user = "952:952",
     visibility = ["//visibility:public"],
@@ -214,6 +323,9 @@ oci_image(
         ":ca_certificates_layer",
         ":data_plane_bins_layer",
         ":etc_build_git_sha_layer",
+        ":data_plane_passwd_layer",
+        ":data_plane_group_layer",
+        ":data_plane_home_layer",
     ],
     user = "954:954",
     visibility = ["//visibility:public"],
@@ -240,8 +352,43 @@ oci_image(
         ":ca_certificates_layer",
         ":cluster_controller_bins_layer",
         ":etc_build_git_sha_layer",
+        ":cluster_controller_passwd_layer",
+        ":cluster_controller_group_layer",
+        ":cluster_controller_home_layer",
     ],
     user = "953:953",
+    visibility = ["//visibility:public"],
+    workdir = "/space",
+)
+
+# ---------------------------------------------------------------------------
+# space-openshell-driver
+# ---------------------------------------------------------------------------
+
+pkg_tar(
+    name = "openshell_driver_bins_layer",
+    srcs = ["//crates/l50_app/openshell/driver/svc:space-openshell-driver-svc"],
+    mode = "0755",
+    package_dir = "/space/bin",
+)
+
+# Runs as the upstream OpenShell Gateway image's account (1000:1000): the
+# gateway connects to the driver's Unix socket, which only its owner can open.
+oci_image(
+    name = "openshell_driver_image",
+    base = "@oci_debian_bookworm_slim",
+    entrypoint = ["/space/bin/space-openshell-driver-svc"],
+    labels = ":openshell_driver_image_labels",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":ca_certificates_layer",
+        ":openshell_driver_bins_layer",
+        ":etc_build_git_sha_layer",
+        ":openshell_driver_passwd_layer",
+        ":openshell_driver_group_layer",
+        ":openshell_driver_home_layer",
+    ],
+    user = "1000:1000",
     visibility = ["//visibility:public"],
     workdir = "/space",
 )
@@ -344,8 +491,8 @@ py_binary(
 pkg_tar(
     name = "worker_guest_bins_layer",
     srcs = [
-        "//crates/l50_app/spaced/guest/cli:spaced",
-        "//crates/l50_app/spaced/guest/svc:spaced-svc",
+        "//bazel/guest:spaced",
+        "//bazel/guest:spaced-svc",
     ],
     mode = "0755",
     package_dir = "/opt/space/data/spaced",
@@ -368,9 +515,8 @@ guest_update_catalog_dir(
     }),
     install_agent_bundle_tool = ":install_agent_bundle_tool",
     required_since = "//ci:guest-update-required-since",
-    spaced = "//crates/l50_app/spaced/guest/cli:spaced",
-    spaced_svc = "//crates/l50_app/spaced/guest/svc:spaced-svc",
-    version = "0.8.2",
+    spaced = "//bazel/guest:spaced",
+    spaced_svc = "//bazel/guest:spaced-svc",
 )
 
 pkg_tar(
@@ -492,6 +638,9 @@ oci_image(
         ":ca_certificates_layer",
         ":rollout_mng_py_layer",
         ":rollout_mng_kubectl_layer",
+        ":rollout_mng_passwd_layer",
+        ":rollout_mng_group_layer",
+        ":rollout_mng_home_layer",
     ],
     user = "955:955",
     visibility = ["//visibility:public"],
@@ -533,8 +682,8 @@ oci_image(
     env = {
         "HOSTNAME": "0.0.0.0",
         "NEXT_PUBLIC_ADMIN_API_URL": "",
-        "NEXT_PUBLIC_API_URL": "http://localhost:8080",
-        "NEXT_PUBLIC_DATA_PLANE_URL": "http://localhost:8090",
+        "NEXT_PUBLIC_API_URL": "http://space-api:8080",
+        "NEXT_PUBLIC_DATA_PLANE_URL": "http://space-data-plane:8090",
         "PORT": "3000",
     },
     exposed_ports = ["3000/tcp"],
@@ -554,6 +703,23 @@ filegroup(
     name = "bundle_images",
     srcs = [":" + name for name in sorted(MAIN_CI_BUNDLE_IMAGES.values())],
     visibility = ["//visibility:public"],
+)
+
+# `bazel run //docker:push_<feature> -- --repository <registry>/space/<feature>
+# --tag <commit>` pushes the feature's image by digest, then tags it. The
+# publish job in main-ci.yml runs one per feature on main.
+[
+    oci_push(
+        name = "push_" + feature,
+        image = ":" + image,
+    )
+    for feature, image in MAIN_CI_BUNDLE_IMAGES.items()
+]
+
+verify_main_ci_artifacts(
+    name = "verify_main_ci_artifacts",
+    images = MAIN_CI_BUNDLE_IMAGES,
+    prefix = "push_",
 )
 
 [
@@ -602,6 +768,8 @@ space_oci_image_test(
 pkg_tar(
     name = "kind_rust_artifacts_layer",
     srcs = [
+        "//bazel/guest:spaced",
+        "//bazel/guest:spaced-svc",
         "//crates/l50_app/api/svc:space-api-svc",
         "//crates/l50_app/build/mgr/cli:space-buildmgr",
         "//crates/l50_app/build/mgr/svc:space-buildmgr-svc",
@@ -620,8 +788,6 @@ pkg_tar(
         "//crates/l50_app/node/runtime/supervisor/svc:space-runtime-supervisor-svc",
         "//crates/l50_app/sbx/mgr/cli:space-sbxmgr",
         "//crates/l50_app/sbx/mgr/svc:space-sbxmgr-svc",
-        "//crates/l50_app/spaced/guest/cli:spaced",
-        "//crates/l50_app/spaced/guest/svc:spaced-svc",
         "//crates/l50_app/spaced/host/svc:space-spaced-host-svc",
         "//crates/l50_app/template/mgr/cli:space-tmplmgr",
         "//crates/l50_app/template/mgr/svc:space-tmplmgr-svc",
@@ -677,23 +843,6 @@ oci_image(
         ":kind_rust_artifacts_etc_layer",
     ],
     visibility = ["//visibility:public"],
-)
-
-oci_load(
-    name = "kind_rust_artifacts_load",
-    image = ":kind_rust_artifacts_image",
-    repo_tags = ["space-rust-build-kind:local"],
-    tags = ["manual"],
-    target_compatible_with = ["@platforms//os:linux"],
-)
-
-filegroup(
-    name = "kind_rust_artifacts_tarball",
-    srcs = [":kind_rust_artifacts_load"],
-    output_group = "tarball",
-    tags = ["manual"],
-    target_compatible_with = ["@platforms//os:linux"],
-    visibility = ["//visibility:private"],
 )
 
 # ---------------------------------------------------------------------------
@@ -930,12 +1079,24 @@ expand_template(
     ]
 ]
 
+# The UI has no Kind-specific binaries or Rust build label.
+alias(
+    name = "kind_ui_image",
+    actual = ":ui_image",
+)
+
 [
     (
         oci_load(
             name = "kind_" + svc + "_load",
-            image = ":kind_" + svc + "_image",
-            repo_tags = [repo_tag],
+            image = {
+                "node": "//bazel/kind_node:image",
+                "node_base": "//bazel/kind_node:base",
+            }.get(
+                svc,
+                ":kind_" + svc + "_image",
+            ),
+            repo_tags = repo_tag if repo_tag.startswith("//") else [repo_tag],
             tags = ["manual"],
             target_compatible_with = _LINUX_AMD64_ONLY,
         ),
@@ -967,9 +1128,12 @@ expand_template(
         ),
     )
     for svc, repo_tag in [
+        ("node", "//bazel/kind_node:node.tag.txt"),
+        ("node_base", "//bazel/kind_node:base.tag.txt"),
         ("api", "space-api:local"),
         ("cluster_controller", "space-cluster-controller:local"),
         ("data_plane", "space-data-plane:local"),
+        ("ui", "space-ui:local"),
         ("worker", "space-worker:local"),
         ("key_broker", "space-kind-key-broker:local"),
         ("sts_bridge", "space-kind-sts-bridge:local"),
@@ -994,14 +1158,17 @@ filegroup(
         ":kind_data_plane_tarball",
         ":kind_fake_ec2_tarball",
         ":kind_key_broker_tarball",
+        ":kind_node_base_tarball",
+        ":kind_node_tarball",
         ":kind_seed_publish_tarball",
         ":kind_sts_bridge_tarball",
+        ":kind_ui_tarball",
         ":kind_worker_tarball",
+        "//bazel/guest:spaced",
+        "//bazel/guest:spaced-svc",
         "//bazel/seed:debugfs",
         "//bazel/seed:e2fsck",
         "//bazel/seed:rootfs",
-        "//crates/l50_app/spaced/guest/cli:spaced",
-        "//crates/l50_app/spaced/guest/svc:spaced-svc",
         "//shim:containerd-shim-space-v2",
     ],
     tags = ["manual"],
@@ -1025,8 +1192,8 @@ cat > $@ <<EOF
 {{
   "rust_build": "{rust_build}",
   "guest_bins": {{
-    "spaced": "$(rlocationpath //crates/l50_app/spaced/guest/cli:spaced)",
-    "spaced_svc": "$(rlocationpath //crates/l50_app/spaced/guest/svc:spaced-svc)"
+    "spaced": "$(rlocationpath //bazel/guest:spaced)",
+    "spaced_svc": "$(rlocationpath //bazel/guest:spaced-svc)"
   }},
   "shim": "$(rlocationpath //shim:containerd-shim-space-v2)",
   "seed_rootfs": {{
@@ -1036,8 +1203,11 @@ cat > $@ <<EOF
     "sha256": "$${{rootfs_sha}}"
   }},
   "images": [
+    $$(img_entry "$$($(COREUTILS_BIN) cat $(execpath //bazel/kind_node:node.tag.txt))" $(execpath :kind_node_tarball_sha256)),
+    $$(img_entry "$$($(COREUTILS_BIN) cat $(execpath //bazel/kind_node:base.tag.txt))" $(execpath :kind_node_base_tarball_sha256)),
     $$(img_entry "space-api:local" $(execpath :kind_api_tarball_sha256)),
     $$(img_entry "space-data-plane:local" $(execpath :kind_data_plane_tarball_sha256)),
+    $$(img_entry "space-ui:local" $(execpath :kind_ui_tarball_sha256)),
     $$(img_entry "space-cluster-controller:local" $(execpath :kind_cluster_controller_tarball_sha256)),
     $$(img_entry "space-worker:local" $(execpath :kind_worker_tarball_sha256)),
     $$(img_entry "space-kind-key-broker:local" $(execpath :kind_key_broker_tarball_sha256)),
@@ -1052,8 +1222,13 @@ EOF
 genrule(
     name = "kind_service_images_manifest",
     srcs = [
+        "//bazel/kind_node:node.tag.txt",
+        "//bazel/kind_node:base.tag.txt",
+        ":kind_node_tarball_sha256",
+        ":kind_node_base_tarball_sha256",
         ":kind_api_tarball_sha256",
         ":kind_data_plane_tarball_sha256",
+        ":kind_ui_tarball_sha256",
         ":kind_cluster_controller_tarball_sha256",
         ":kind_worker_tarball_sha256",
         ":kind_key_broker_tarball_sha256",
@@ -1063,8 +1238,8 @@ genrule(
         "//bazel/seed:debugfs",
         "//bazel/seed:e2fsck",
         "//bazel/seed:rootfs.ext4.sha256",
-        "//crates/l50_app/spaced/guest/cli:spaced",
-        "//crates/l50_app/spaced/guest/svc:spaced-svc",
+        "//bazel/guest:spaced",
+        "//bazel/guest:spaced-svc",
         "//shim:containerd-shim-space-v2",
     ],
     outs = ["kind_service_images.manifest.json"],

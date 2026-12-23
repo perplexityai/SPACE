@@ -1,3 +1,20 @@
+// For routes outside the native operation manifest, declare the method and
+// path once for both Axum and the rate-limit editor. Each group keeps its
+// own authentication layers and fallbacks.
+macro_rules! catalog_routes {
+    ($router:ident, $operations:ident; $($path:literal => $($method:ident($handler:path)),+;)+) => {
+        pub(super) const $operations: &[(&str, &str)] = &[
+            $($( (stringify!($method), $path), )+)+
+        ];
+
+        fn $router() -> Router<AppState> {
+            Router::new()
+                $(.route($path, axum::routing::MethodRouter::new()
+                    $(.on(axum::routing::MethodFilter::$method, $handler))+))+
+        }
+    };
+}
+
 pub use pplx_space_accounts_auth::authz;
 pub mod e2b;
 mod ecw_credential_epoch;
@@ -77,6 +94,8 @@ pub struct AppState {
     /// External console identity; `None` keeps password sessions. See
     /// [`crate::external_console`] and [`Self::session_user`].
     pub external_console: Option<crate::external_console::ExternalConsole>,
+    /// With no store configured the native volume routes are not mounted.
+    pub volume_store: Option<std::sync::Arc<dyn public::volumes::VolumeStore>>,
     pub data_plane_base_url: String,
     /// Relays a new command's event stream from `POST .../commands` when the
     /// caller accepts `text/event-stream`; `None` keeps the JSON-only answer.
@@ -399,6 +418,7 @@ impl AppState {
             template_build_state,
             federated_identity,
             external_console: None,
+            volume_store: None,
             data_plane_base_url,
             command_stream,
             feature_flags,
@@ -455,6 +475,7 @@ pub fn internal_router() -> Router<AppState> {
     )
 }
 
+const PUBLIC_API_ROOT: &str = "/v1";
 pub const PUBLIC_API_SHARED_ROOT: &str = "/api/v1";
 pub const E2B_API_PATH_ROOT: &str = "/e2b/api";
 
@@ -471,41 +492,36 @@ pub fn public_v1_router(state: AppState) -> Router<AppState> {
     public::v1_router(state)
 }
 
+const DOC_ROOTS: [&str; 2] = ["", "/api"];
+type DocumentRoute = (
+    &'static str,
+    fn(&AppState) -> axum::routing::MethodRouter<AppState>,
+);
+const DOCUMENTS: &[DocumentRoute] = &[
+    ("/openapi.json", |_| {
+        axum::routing::get(public_docs::openapi_json)
+    }),
+    ("/openapi-stable.json", |_| {
+        axum::routing::get(public_docs::stable_openapi_json)
+    }),
+    ("/openapi-full.json", |state| {
+        public::with_native_auth(
+            state.clone(),
+            axum::routing::get(public_docs::full_openapi_json),
+        )
+    }),
+    ("/llms.txt", |_| axum::routing::get(public_docs::llms_txt)),
+];
+
 pub fn public_api_router(state: AppState) -> Router<AppState> {
-    Router::new()
-        .route(
-            "/openapi.json",
-            axum::routing::get(public_docs::openapi_json),
-        )
-        .route(
-            "/openapi-stable.json",
-            axum::routing::get(public_docs::stable_openapi_json),
-        )
-        .route(
-            "/openapi-full.json",
-            public::with_native_auth(
-                state.clone(),
-                axum::routing::get(public_docs::full_openapi_json),
-            ),
-        )
-        .route("/llms.txt", axum::routing::get(public_docs::llms_txt))
-        .route(
-            "/api/openapi.json",
-            axum::routing::get(public_docs::openapi_json),
-        )
-        .route(
-            "/api/openapi-stable.json",
-            axum::routing::get(public_docs::stable_openapi_json),
-        )
-        .route(
-            "/api/openapi-full.json",
-            public::with_native_auth(
-                state.clone(),
-                axum::routing::get(public_docs::full_openapi_json),
-            ),
-        )
-        .route("/api/llms.txt", axum::routing::get(public_docs::llms_txt))
-        .nest("/v1", public_v1_router(state.clone()))
+    let mut router = Router::new();
+    for root in DOC_ROOTS {
+        for (path, get) in DOCUMENTS {
+            router = router.route(&format!("{root}{path}"), get(&state));
+        }
+    }
+    router
+        .nest(PUBLIC_API_ROOT, public_v1_router(state.clone()))
         .nest(PUBLIC_API_SHARED_ROOT, public_v1_router(state))
 }
 
@@ -531,13 +547,22 @@ pub fn rate_limited(state: &AppState, routes: Router<AppState>) -> Router<AppSta
     ))
 }
 
+fn public_routes(state: &AppState) -> Router<AppState> {
+    public_api_router(state.clone())
+        .merge(session_auth_router(state.clone()))
+        .merge(e2b_dedicated_host_router(state.clone()))
+}
+
+/// Shared hosts also serve ECW under its path prefix.
+pub fn shared_host_public_router(state: &AppState) -> Router<AppState> {
+    rate_limited(
+        state,
+        public_routes(state).nest(E2B_API_PATH_ROOT, e2b_path_router(state.clone())),
+    )
+}
+
 pub fn router(state: AppState) -> Router {
-    let public = rate_limited(
-        &state,
-        public_api_router(state.clone())
-            .merge(session_auth_router(state.clone()))
-            .merge(e2b_dedicated_host_router(state.clone())),
-    );
+    let public = rate_limited(&state, public_routes(&state));
     service_router()
         .merge(internal_router())
         .merge(public)

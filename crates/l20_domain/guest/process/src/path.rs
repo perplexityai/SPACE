@@ -228,6 +228,105 @@ pub fn validate_guest_path_input(path: &str) -> Result<(), PathParseError> {
     Ok(())
 }
 
+/// Zero-based input indices identify errors without exposing guest paths.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
+pub enum VolumeMountPathError {
+    #[error("invalid volume mount path at index {0}")]
+    Invalid(usize),
+    #[error("invalid protected path at index {0}")]
+    InvalidProtected(usize),
+    #[error("reserved volume mount path at index {0}")]
+    Reserved(usize),
+    #[error("overlapping volume mount paths at indices {0} and {1}")]
+    Overlap(usize, usize),
+}
+
+/// Returns canonical absolute Linux destinations in input order. Root is reserved.
+/// Both lists require absolute paths that pass [`validate_linux_guest_path_input`]
+/// (control-free, at most [`MAX_GUEST_PATH_BYTES`] bytes, no leading `//`) and
+/// have no component over 255 bytes. Other repeated slashes, trailing slashes
+/// and `.` are dropped; `..` is rejected, never resolved.
+///
+/// Neither a protected path nor another mount may equal, contain, or be contained
+/// by a destination. Components compare whole and byte for byte, so `/data` does
+/// not collide with `/database` or `/Data`. This is a lexical check only; it does
+/// not resolve symlinks.
+pub fn validate_volume_mount_paths(
+    destinations: &[&str],
+    protected: &[&str],
+) -> Result<Vec<GuestPath>, VolumeMountPathError> {
+    use VolumeMountPathError::{Invalid, InvalidProtected, Overlap, Reserved};
+
+    let mut entries = Vec::new();
+    for (index, path) in protected.iter().enumerate() {
+        let parts = absolute_mount_components(path).ok_or(InvalidProtected(index))?;
+        entries.push((parts, None));
+    }
+    let mut paths = Vec::with_capacity(destinations.len());
+    for (index, path) in destinations.iter().enumerate() {
+        let parts = absolute_mount_components(path).ok_or(Invalid(index))?;
+        if parts.is_empty() {
+            return Err(Reserved(index));
+        }
+        paths.push(GuestPath(format!("/{}", parts.join("/"))));
+        entries.push((parts, Some(index)));
+    }
+
+    // Sorting by component puts every subtree together. Keep the outermost
+    // protected prefix even if the caller also protects a path inside it.
+    entries.sort_unstable();
+    let mut prefix: Option<(&[&str], Option<usize>)> = None;
+    for (parts, index) in &entries {
+        if let Some((parent, previous)) = prefix
+            && parts.starts_with(parent)
+        {
+            match (previous, *index) {
+                (None, None) => continue,
+                (None, Some(i)) | (Some(i), None) => return Err(Reserved(i)),
+                (Some(i), Some(j)) => return Err(Overlap(i, j)),
+            }
+        }
+        prefix = Some((parts, *index));
+    }
+    Ok(paths)
+}
+
+/// Returns the canonical form of a subpath inside a volume. The subpath must be
+/// relative and is otherwise checked and cleaned like a mount destination. One
+/// that cleans to nothing, such as `.`, is rejected: the volume root is named by
+/// giving no subpath. The result is accepted unchanged when sent again.
+pub fn normalize_volume_mount_subpath(subpath: &str) -> Result<RelativeGuestPath, PathParseError> {
+    // The Windows-path check reads only the start of the text, so `./C:raw`
+    // passes it and cleans to `C:raw`. Check the clean form as well.
+    let clean = mount_components(subpath)
+        .filter(|_| !subpath.starts_with('/'))
+        .map(|parts| parts.join("/"))
+        .filter(|clean| !is_windows_guest_path(clean))
+        .ok_or(PathParseError(
+            "volume subpath must be relative, bounded, control-free, and traversal-free",
+        ))?;
+    // `parse` refuses the empty path that `.` and `./` clean to.
+    RelativeGuestPath::parse(clean)
+}
+
+fn absolute_mount_components(path: &str) -> Option<Vec<&str>> {
+    path.starts_with('/')
+        .then(|| mount_components(path))
+        .flatten()
+}
+
+fn mount_components(path: &str) -> Option<Vec<&str>> {
+    validate_linux_guest_path_input(path).ok()?;
+    let parts: Vec<_> = path
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect();
+    parts
+        .iter()
+        .all(|part| *part != ".." && part.len() <= MAX_SAFE_PATH_COMPONENT_BYTES)
+        .then_some(parts)
+}
+
 fn clean_linux_guest_path(path: &Path) -> Result<String, PathParseError> {
     let mut parts = Vec::new();
     for component in path.components() {

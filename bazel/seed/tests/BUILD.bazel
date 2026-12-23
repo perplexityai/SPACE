@@ -1,0 +1,87 @@
+load("@bazel_lib//lib:expand_template.bzl", "expand_template")
+load("//bazel:oci.bzl", "space_oci_image_test")
+load("//bazel:pytest.bzl", "space_py_test")
+load("//bazel/seed:seed.bzl", "LINUX_SEED_COMPATIBLE")
+
+space_py_test(
+    name = "build_seed_rootfs_test",
+    size = "small",
+    srcs = ["build_seed_rootfs_test.py"],
+    data = [
+        "//:Cargo.toml",
+        "//bazel/seed:rootfs_files",
+        "//bazel/seed:spaced_version",
+    ],
+    env = {
+        "CARGO_TOML": "$(rlocationpath //:Cargo.toml)",
+        "SPACED_VERSION_FILE": "$(rlocationpath //bazel/seed:spaced_version)",
+    },
+    deps = [
+        "//bazel/seed:build_seed_rootfs_lib",
+        "//bazel/seed:write_seed_manifest_lib",
+        "//bazel/usrmerge:usrmerge_lib",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+expand_template(
+    name = "seed_rootfs_image_test_config",
+    out = "seed_rootfs_image_test.resolved.yaml",
+    substitutions = select({
+        "//bazel/core:linux_aarch64": {
+            "{SEED_ARCH}": "arm64",
+        },
+        "//bazel/core:linux_x86_64": {
+            "{SEED_ARCH}": "amd64",
+        },
+    }),
+    target_compatible_with = LINUX_SEED_COMPATIBLE,
+    template = "seed_rootfs_image_test.yaml",
+)
+
+space_oci_image_test(
+    name = "seed_rootfs_image_test",
+    args = select({
+        "//bazel/core:linux_aarch64": [
+            "--platform",
+            "linux/arm64",
+        ],
+        "//bazel/core:linux_x86_64": [
+            "--platform",
+            "linux/amd64",
+        ],
+    }),
+    configs = [":seed_rootfs_image_test_config"],
+    image = "//bazel/seed/image:seed_rootfs_image",
+    target_compatible_with = LINUX_SEED_COMPATIBLE,
+    visibility = ["//bazel:__pkg__"],
+)
+
+space_py_test(
+    name = "verify_seed_rootfs_test",
+    size = "medium",
+    srcs = ["verify_seed_rootfs_test.py"],
+    data = [
+        "//bazel/seed:debugfs",
+        "//bazel/seed:e2fsck",
+        "//bazel/seed:e2fsck.conf",
+        "//bazel/seed:rootfs",
+        "//bazel/seed:rootfs_tar",
+    ],
+    env = {
+        "DEBUGFS_BIN": "$(rlocationpath //bazel/seed:debugfs)",
+        "E2FSCK_BIN": "$(rlocationpath //bazel/seed:e2fsck)",
+        "E2FSCK_CONFIG_FILE": "$(rlocationpath //bazel/seed:e2fsck.conf)",
+        "SEED_ROOTFS": "$(rlocationpath //bazel/seed:rootfs)",
+        "SEED_ROOTFS_TAR": "$(rlocationpath //bazel/seed:rootfs_tar)",
+    },
+    target_compatible_with = LINUX_SEED_COMPATIBLE,
+    deps = ["@rules_python//python/runfiles"],
+)
+
+space_py_test(
+    name = "build_dpkg_database_test",
+    size = "small",
+    srcs = ["build_dpkg_database_test.py"],
+    deps = ["//bazel/seed:build_dpkg_database_lib"],
+)

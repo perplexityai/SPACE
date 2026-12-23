@@ -45,6 +45,12 @@ static PENDING_HONORING_BACKOFF: LazyLock<String> = LazyLock::new(|| {
             AND s.lifecycle IN ('suspended', 'restoring', 'stopped')
             AND (s.next_restore_attempt_at IS NULL OR s.next_restore_attempt_at <= NOW())
             AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = s.id
+                   AND d.settled_at IS NULL
+            ) IS NULL
+            AND (
                 (
                     s.evacuation_restore_target <> 'stopped'
                     AND s.lifecycle IN ('suspended', 'restoring')
@@ -85,6 +91,12 @@ static PENDING_IGNORING_BACKOFF: LazyLock<String> = LazyLock::new(|| {
            FROM sandboxes s
           WHERE s.evacuation_restore_target IS NOT NULL
             AND s.lifecycle IN ('suspended', 'restoring', 'stopped')
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = s.id
+                   AND d.settled_at IS NULL
+            ) IS NULL
             AND (
                 (
                     s.evacuation_restore_target <> 'stopped'
@@ -139,7 +151,9 @@ pub async fn pending(
 static ELIGIBLE_FROM_SNAPSHOT: LazyLock<String> = LazyLock::new(|| {
     let ready_exists = latest_full_snapshot_ready("s");
     sql!(format!(
-        "SELECT (s.evacuation_restore_target IS NOT NULL AND {ready_exists}) \
+        "SELECT (s.evacuation_restore_target IS NOT NULL AND {ready_exists} \
+                 AND (SELECT 1 FROM sandbox_runtime_upgrade_dispatches d \
+                       WHERE d.sandbox_id = s.id AND d.settled_at IS NULL) IS NULL) \
          FROM sandboxes s WHERE s.id = $1"
     ))
 });
@@ -149,7 +163,9 @@ static ELIGIBLE_FROM_SNAPSHOT: LazyLock<String> = LazyLock::new(|| {
 static ELIGIBLE_FROM_DISK_ARTIFACT: LazyLock<String> = LazyLock::new(|| {
     let ready_exists = current_disk_artifact_backup_ready("s");
     sql!(format!(
-        "SELECT (s.evacuation_restore_target IS NOT NULL AND {ready_exists}) \
+        "SELECT (s.evacuation_restore_target IS NOT NULL AND {ready_exists} \
+                 AND (SELECT 1 FROM sandbox_runtime_upgrade_dispatches d \
+                       WHERE d.sandbox_id = s.id AND d.settled_at IS NULL) IS NULL) \
          FROM sandboxes s WHERE s.id = $1"
     ))
 });

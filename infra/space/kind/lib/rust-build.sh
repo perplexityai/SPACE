@@ -40,7 +40,30 @@ space_kind_image_rust_build() {
   printf '%s\n' "${label:-test-hooks}"
 }
 
+# An explicit artifact selection (including the legacy CI handoff) requests
+# the shared Rust image and its Dockerfile consumers. A systemtest supplies
+# the finished images instead; never invoke nested Bazel from that test.
+space_kind_image_builder() {
+  case "${SPACE_KIND_IMAGE_BUILDER:-auto}" in
+    auto|bazel|docker) ;;
+    *) echo "SPACE_KIND_IMAGE_BUILDER must be auto, bazel or docker" >&2; return 1 ;;
+  esac
+  if [[ "${SPACE_KIND_PREBUILT_SERVICE_IMAGES:-0}" == 1 ]]; then
+    echo prebuilt
+  elif [[ "${SPACE_KIND_IMAGE_BUILDER:-auto}" != auto ]]; then
+    echo "$SPACE_KIND_IMAGE_BUILDER"
+  elif [[ "${SPACE_KIND_RUST_ARTIFACTS:-auto}" != auto ]]; then
+    echo docker
+  else
+    echo bazel
+  fi
+}
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   set -euo pipefail
-  space_kind_rust_build
+  if [[ "${1:-}" == --image-builder ]]; then
+    space_kind_image_builder
+  else
+    space_kind_rust_build
+  fi
 fi

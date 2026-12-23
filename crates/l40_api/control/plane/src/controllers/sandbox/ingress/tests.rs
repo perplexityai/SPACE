@@ -81,6 +81,9 @@ struct Backend {
     release: Notify,
     outcome: AccessOutcome,
     wakes_asked: Mutex<Vec<ExecutionActivityKind>>,
+    eligibility: Mutex<started_recovery::Eligibility>,
+    recoveries_asked: Mutex<Vec<(SandboxId, ExecutionActivityKind)>>,
+    recovery_release: Notify,
 }
 #[tonic::async_trait]
 impl AccessBackend for Backend {
@@ -91,6 +94,21 @@ impl AccessBackend for Backend {
     ) -> Result<bool, Status> {
         self.wakes_asked.lock().unwrap().push(activity);
         Ok(false)
+    }
+    async fn started_recovery_eligibility(
+        &self,
+        _: SandboxId,
+    ) -> Result<started_recovery::Eligibility, Status> {
+        Ok(*self.eligibility.lock().unwrap())
+    }
+    async fn recover_started(
+        &self,
+        id: SandboxId,
+        activity: ExecutionActivityKind,
+    ) -> Result<crate::metrics::internal_api::StartedRecoveryResult, Status> {
+        self.recoveries_asked.lock().unwrap().push((id, activity));
+        self.recovery_release.notified().await;
+        Ok(crate::metrics::internal_api::StartedRecoveryResult::Recovered)
     }
     async fn observe(&self, _: SandboxId) -> Result<Observation, Status> {
         Ok(*self.state.lock().unwrap())
@@ -152,6 +170,9 @@ fn fixture(state: Observation, outcome: AccessOutcome) -> (Arc<Backend>, Activat
         release: Notify::new(),
         outcome,
         wakes_asked: Mutex::new(Vec::new()),
+        eligibility: Mutex::new(started_recovery::Eligibility::NotStranded),
+        recoveries_asked: Mutex::new(Vec::new()),
+        recovery_release: Notify::new(),
     });
     let activator = Activator {
         backend: backend.clone(),
@@ -160,6 +181,7 @@ fn fixture(state: Observation, outcome: AccessOutcome) -> (Arc<Backend>, Activat
             slots: Arc::new(Semaphore::new(1)),
             shutdown: CancellationToken::new(),
         },
+        started_recovery: None,
     };
     (backend, activator)
 }
@@ -669,5 +691,306 @@ async fn stored_ingress_access_to_a_suspended_sandbox_admits_its_access_wake()
         );
         assert_eq!(admitted(id), expected, "{wake_enabled}");
     }
+    Ok(())
+}
+
+/// With the switch off, a session route's request for a `started` sandbox
+/// with no node is the implicit wake it was. On, one recovery runs per
+/// sandbox in this process, as the activity the route names: a second
+/// request while it runs joins it rather than starting another, and the
+/// next one after it ends starts afresh. A declined request, or one with no
+/// slot left, takes the implicit-wake path as before.
+#[tokio::test(flavor = "current_thread")]
+async fn session_route_started_recovery_runs_once_per_sandbox() {
+    use crate::metrics::internal_api::StartedRecoveryDeclineReason;
+    let started = Observation {
+        lifecycle: SandboxLifecycle::Started,
+        access_wake: true,
+        restore_owned: false,
+    };
+    let id = SandboxId::new();
+
+    let (backend, activator) = fixture(started, AccessOutcome::Ready);
+    *backend.eligibility.lock().unwrap() = started_recovery::Eligibility::Eligible;
+    activator
+        .request_started_recovery(id, ImplicitWakeActivity::Command, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(backend.recoveries_asked.lock().unwrap().is_empty());
+    assert_eq!(
+        *backend.wakes_asked.lock().unwrap(),
+        vec![ExecutionActivityKind::Command],
+        "off, the request is the implicit wake it was"
+    );
+
+    let (backend, mut activator) = fixture(started, AccessOutcome::Ready);
+    let tasks = TaskTracker::new();
+    activator.started_recovery = Some(started_recovery::StartedRecoveries::with_slots(
+        tasks.clone(),
+        CancellationToken::new(),
+        1,
+    ));
+    *backend.eligibility.lock().unwrap() = started_recovery::Eligibility::Eligible;
+    // An ordinary implicit wake never authorizes started recovery, even on an
+    // eligible row while started recovery is enabled.
+    assert!(
+        !activator
+            .queue_implicit_wake(id, ImplicitWakeActivity::Command, Duration::from_secs(1))
+            .await
+            .unwrap()
+    );
+    tokio::task::yield_now().await;
+    assert!(
+        backend.recoveries_asked.lock().unwrap().is_empty(),
+        "an ordinary implicit wake must not start started recovery"
+    );
+    assert_eq!(
+        *backend.wakes_asked.lock().unwrap(),
+        vec![ExecutionActivityKind::Command]
+    );
+    backend.wakes_asked.lock().unwrap().clear();
+
+    for _ in 0..3 {
+        assert!(
+            activator
+                .request_started_recovery(id, ImplicitWakeActivity::Command, Duration::from_secs(1))
+                .await
+                .unwrap()
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        *backend.recoveries_asked.lock().unwrap(),
+        vec![(id, ExecutionActivityKind::Command)],
+        "requests while a recovery runs join it"
+    );
+    // The one slot is taken: another sandbox's request is declined and
+    // takes the implicit-wake path.
+    activator
+        .request_started_recovery(
+            SandboxId::new(),
+            ImplicitWakeActivity::Access,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        *backend.wakes_asked.lock().unwrap(),
+        vec![ExecutionActivityKind::Access]
+    );
+    let recoveries = activator.started_recovery.as_ref().unwrap();
+    assert!(recoveries.running(id));
+    backend.recovery_release.notify_one();
+    tasks.close();
+    tasks.wait().await;
+    assert!(
+        !recoveries.running(id),
+        "an ended recovery frees its sandbox"
+    );
+    tasks.reopen();
+    activator
+        .request_started_recovery(id, ImplicitWakeActivity::Access, Duration::from_secs(1))
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(backend.recoveries_asked.lock().unwrap().len(), 2);
+    // Free the slot so only the settling decline can route the next request
+    // to the implicit wake.
+    backend.recovery_release.notify_one();
+    tasks.close();
+    tasks.wait().await;
+    tasks.reopen();
+
+    *backend.eligibility.lock().unwrap() =
+        started_recovery::Eligibility::Declined(StartedRecoveryDeclineReason::Settling);
+    let other = SandboxId::new();
+    activator
+        .request_started_recovery(other, ImplicitWakeActivity::Access, Duration::from_secs(1))
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(backend.wakes_asked.lock().unwrap().len(), 2);
+    assert_eq!(
+        backend.recoveries_asked.lock().unwrap().len(),
+        2,
+        "a settling row starts no recovery"
+    );
+    assert!(!recoveries.running(other));
+}
+
+/// A row whose placement time was never recorded has stood still long
+/// enough; one that moved under [`started_recovery::SETTLE_AFTER`] ago is
+/// left to the writer that moved it. Substrates that cannot recover an
+/// unplaced `started` row decline explicitly, pending activation always
+/// declines, and anything but a `started` row with no node is not this
+/// path's.
+#[test]
+fn started_recovery_judges_settled_unplaced_started_rows() {
+    use crate::metrics::internal_api::StartedRecoveryDeclineReason;
+    use started_recovery::{Eligibility, SETTLE_AFTER, judge};
+    let now = time::OffsetDateTime::now_utc();
+    let settled = Some(now - SETTLE_AFTER - time::Duration::seconds(1));
+    let fresh = Some(now - time::Duration::seconds(5));
+    for (lifecycle, placed, substrate_supported, changed, pending, expected) in [
+        ("started", false, true, None, false, Eligibility::Eligible),
+        (
+            "started",
+            false,
+            true,
+            settled,
+            false,
+            Eligibility::Eligible,
+        ),
+        (
+            "started",
+            false,
+            false,
+            settled,
+            false,
+            Eligibility::Declined(StartedRecoveryDeclineReason::UnsupportedSubstrate),
+        ),
+        (
+            "started",
+            false,
+            true,
+            fresh,
+            false,
+            Eligibility::Declined(StartedRecoveryDeclineReason::Settling),
+        ),
+        (
+            "started",
+            false,
+            true,
+            None,
+            true,
+            Eligibility::Declined(StartedRecoveryDeclineReason::ActivationPending),
+        ),
+        (
+            "started",
+            true,
+            true,
+            settled,
+            false,
+            Eligibility::NotStranded,
+        ),
+        (
+            "started",
+            true,
+            false,
+            settled,
+            false,
+            Eligibility::NotStranded,
+        ),
+        (
+            "suspended",
+            false,
+            false,
+            settled,
+            false,
+            Eligibility::NotStranded,
+        ),
+    ] {
+        assert_eq!(
+            judge(
+                lifecycle,
+                placed,
+                substrate_supported,
+                changed,
+                pending,
+                now
+            ),
+            expected,
+            "{lifecycle} placed={placed} supported={substrate_supported} changed={changed:?} pending={pending}"
+        );
+    }
+    // Only a `started` row on a supporting substrate is this path's, whatever
+    // else holds.
+    for lifecycle in pplx_space_sandbox_store::StoredSandboxLifecycle::all() {
+        let lifecycle = lifecycle.as_str();
+        assert_eq!(
+            judge(lifecycle, false, true, settled, false, now) == Eligibility::Eligible,
+            lifecycle == "started",
+            "{lifecycle}"
+        );
+    }
+}
+
+/// Direct cannot recover a `started` sandbox without an assigned worker, so
+/// eligibility declines it explicitly without spending a recovery slot or
+/// invoking Direct's wake path.
+#[tokio::test(flavor = "current_thread")]
+async fn direct_started_recovery_is_declined_as_unsupported_without_spending_a_slot()
+-> pplx_space_test_env::TestResult {
+    use crate::metrics::internal_api::StartedRecoveryDeclineReason;
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let id = SandboxId::new();
+    pplx_space_sandbox_store::insert_unplaced(
+        &db.pool,
+        &seed_create(id, "space", &AutoLifecyclePolicy::disabled()),
+        false,
+        None,
+        0,
+    )
+    .await?;
+    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+        &db.pool,
+        id,
+        pplx_space_sandbox_store::action_stamp::ActionStamp::Start(
+            pplx_space_sandbox_store::action_stamp::StartSubstrate::LeavesSuspended,
+        ),
+    )
+    .await?
+    {
+        return Err("the creating row takes the start stamp".into());
+    }
+    pplx_space_sandbox_test_fixtures::aged::placement_changed_ago(
+        &db.pool,
+        id,
+        Duration::from_secs(3600),
+    )
+    .await?;
+
+    let queue = wakes(Some(true));
+    let backend = Arc::new(StoredAccess {
+        db: Db::from(db.pool.clone()),
+        controller: SandboxController::new(Substrate::from_direct(
+            crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
+        )),
+        wakes: queue.clone(),
+    });
+    assert_eq!(
+        backend.started_recovery_eligibility(id).await?,
+        started_recovery::Eligibility::Declined(StartedRecoveryDeclineReason::UnsupportedSubstrate),
+    );
+
+    let tasks = TaskTracker::new();
+    let activator = Activator {
+        backend,
+        owners: ActivationOwners {
+            tasks: tasks.clone(),
+            slots: Arc::new(Semaphore::new(1)),
+            shutdown: CancellationToken::new(),
+        },
+        started_recovery: Some(started_recovery::StartedRecoveries::with_slots(
+            tasks.clone(),
+            CancellationToken::new(),
+            1,
+        )),
+    };
+    let keep_waiting = activator
+        .request_started_recovery(id, ImplicitWakeActivity::Command, Duration::from_secs(5))
+        .await?;
+    assert!(keep_waiting);
+    assert!(
+        !activator.started_recovery.as_ref().unwrap().running(id),
+        "Direct must not spend a recovery slot"
+    );
+    assert_eq!(
+        *queue.asked.lock().unwrap(),
+        vec![(id, ExecutionActivityKind::Command)],
+        "a declined Direct request falls back to the ordinary implicit-wake path"
+    );
+    tasks.close();
+    tasks.wait().await;
     Ok(())
 }

@@ -79,12 +79,14 @@ async fn unobserved_apply_failed(
 
 /// A node claims its refs, reports one applied and one failed, reports two
 /// that an enqueue refreshed after the claim, one applied and one failed,
-/// and leaves one unreported. The applied ref is deleted and its
+/// reports one released because its pass didn't get to it, and leaves one
+/// unreported. The applied ref is deleted and its
 /// `ApplyFailed` condition cleared; the failed one counts an attempt, keeps
 /// its error, records the condition and backs off; the refreshed ones are
 /// not completed but released, due at once, the applied one keeping its
 /// earlier `ApplyFailed` condition and the failed one recording none; the
-/// unreported one stays claimed. A completion under another claim token
+/// released one is due at once without counting an attempt; the unreported
+/// one stays claimed. A completion under another claim token
 /// changes nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn completion_settles_each_claimed_ref_by_its_outcome() -> TestResult {
@@ -95,10 +97,16 @@ async fn completion_settles_each_claimed_ref_by_its_outcome() -> TestResult {
     let node_id = NodeId::new();
     insert_ready_worker_node(pool, node_id).await?;
 
-    let sandbox_ids: [SandboxId; 5] = std::array::from_fn(|_| SandboxId::new());
-    let [applied, failed, refreshed, refreshed_failed, unreported] =
-        sandbox_ids.map(|sandbox_id| format!("sandbox:{sandbox_id}"));
-    let [_, _, refreshed_id, refreshed_failed_id, _] = sandbox_ids;
+    let sandbox_ids: [SandboxId; 6] = std::array::from_fn(|_| SandboxId::new());
+    let [
+        applied,
+        failed,
+        refreshed,
+        refreshed_failed,
+        released,
+        unreported,
+    ] = sandbox_ids.map(|sandbox_id| format!("sandbox:{sandbox_id}"));
+    let [_, _, refreshed_id, refreshed_failed_id, _, _] = sandbox_ids;
     // The node's observation of the refreshed refs' sandboxes, which carries
     // their conditions. The applied and failed refs' sandboxes have none.
     let observed = [refreshed_id, refreshed_failed_id].map(|sandbox_id| {
@@ -120,6 +128,7 @@ async fn completion_settles_each_claimed_ref_by_its_outcome() -> TestResult {
         &failed,
         &refreshed,
         &refreshed_failed,
+        &released,
         &unreported,
     ];
     for element in elements {
@@ -157,7 +166,7 @@ async fn completion_settles_each_claimed_ref_by_its_outcome() -> TestResult {
         ))
         .await?
         .into_inner();
-    assert_eq!(claim.refs.len(), 5);
+    assert_eq!(claim.refs.len(), 6);
     let claimed_ref = |element: &str| -> TestResult<FacetRef> {
         for reference in &claim.refs {
             if proto_facet_ref_to_storage(reference.clone())?
@@ -170,11 +179,12 @@ async fn completion_settles_each_claimed_ref_by_its_outcome() -> TestResult {
         }
         Err(format!("{element} was not claimed").into())
     };
-    let (applied_ref, failed_ref, refreshed_ref, refreshed_failed_ref) = (
+    let (applied_ref, failed_ref, refreshed_ref, refreshed_failed_ref, released_ref) = (
         claimed_ref(&applied)?,
         claimed_ref(&failed)?,
         claimed_ref(&refreshed)?,
         claimed_ref(&refreshed_failed)?,
+        claimed_ref(&released)?,
     );
     for element in [&refreshed, &refreshed_failed] {
         queue_node_reconcile_refs(
@@ -198,6 +208,7 @@ async fn completion_settles_each_claimed_ref_by_its_outcome() -> TestResult {
                         error: "synthetic apply failure".to_string(),
                     })
                     .to_vec(),
+                released: vec![released_ref.clone()],
                 role: None,
             },
             TEST_WORKER_IP,
@@ -260,6 +271,13 @@ async fn completion_settles_each_claimed_ref_by_its_outcome() -> TestResult {
         })
     );
     assert!(!apply_failed(pool, node_id, refreshed_failed_id).await?);
+    assert_eq!(
+        queued_ref(pool, node_id, &released).await?,
+        Some(QueuedRef {
+            claim_token: String::new(),
+            ..claimed(0, "")
+        })
+    );
     assert_eq!(
         queued_ref(pool, node_id, &unreported).await?,
         Some(claimed(0, ""))

@@ -84,6 +84,7 @@ from space_smoke.capabilities import (
     ColdCreatePod,
     ColdCreateSelection,
     ConsoleApiResponse,
+    ConsoleServiceResponse,
     DurableLifecycleSandbox,
     EcwCommandResult,
     EcwCreateAttempt,
@@ -1262,6 +1263,7 @@ FIREWALL_RULES_ENV_KEYS: Mapping[str, Callable[[str], bool]] = {
     "controller:SPACE_FIREWALL_RULES_CONTROLLER_TICK_SECS": lambda v: bool(_FIREWALL_RULES_TIMING.fullmatch(v)),
     "controller:SPACE_FIREWALL_RULES_CONTROLLER_FIRST_CHECK_IN_SECS": lambda v: bool(_FIREWALL_RULES_TIMING.fullmatch(v)),
     "controller:SPACE_FIREWALL_RULES_CONTROLLER_REVISIT_IN_SECS": lambda v: bool(_FIREWALL_RULES_TIMING.fullmatch(v)),
+    "controller:SPACE_FIREWALL_RULES_CONTROLLER_ATTEMPT_DEADLINE_SECS": lambda v: bool(_FIREWALL_RULES_TIMING.fullmatch(v)),
     f"api:{FIREWALL_RULES_ENROLLMENT_ENV}": _FIREWALL_RULES_FLAG.__contains__,
     f"admin-api:{FIREWALL_RULES_ENROLLMENT_ENV}": _FIREWALL_RULES_FLAG.__contains__,
 }
@@ -4281,6 +4283,54 @@ class KindHarness:
     def exercise_restore_deadline(self) -> bool:
         return self.environment.get("SPACE_SMOKE_RESTORE_DEADLINE") == "1"
 
+    def require_legacy_restore_bench(self, source: str, destination: str) -> None:
+        self._require_isolated_kind("testing first route publication")
+        key = "SPACE_SBXMGR_REUSE_RESTORE_PREPARATION"
+        if set(self.sandbox_pool_nodes()) != {source, destination} or (
+            self._node_service_env(destination, NODE_SANDBOX_MANAGER, key).get(key) != "true"
+        ):
+            raise SmokeConfigurationError("legacy restore needs two workers and preparation reuse on the destination")
+
+    def withhold_restore_route(self, sandbox_id: str, snapshot: SnapshotRowFacts) -> tuple[str, str] | None:
+        """Model a pre-publication execution, never a route lost after admission."""
+        self._require_isolated_kind("withholding a restore route")
+        action = "withholding a restore route"
+        record, _ = self._assert_lease_owned(self._held_public_api_lease(action), action)
+        annotations = record.get("annotations")
+        paused = annotations.get(PAUSED_SCHEDULER_ANNOTATION) if isinstance(annotations, dict) else None
+        nodes = _recorded_paused_scheduler_nodes(paused) if isinstance(paused, str) else []
+        if not nodes or set(nodes) != set(self.control_plane_nodes()):
+            raise SmokeConfigurationError("the run must hold the scheduler pause")
+        pod = self._sandbox_pod_json(sandbox_id)
+        if not pod:
+            return None
+        metadata = pod["metadata"]
+        annotations = metadata.get("annotations") or {}
+        if annotations.get(RESTORE_STORAGE_URI_ANNOTATION) != snapshot.storage_uri:
+            return None
+        if pod["spec"].get("nodeName"):
+            raise RuntimeError("restore was already scheduled; refusing to clear its route")
+        uid = _sql_uuid(metadata["uid"])
+        attempt = _sql_uuid(annotations["space.pplx.net/activation-attempt-id"])
+        generation = int(annotations[EXECUTION_GENERATION_ANNOTATION])
+        changed = self._returned_value(self._psql(
+            f"""UPDATE sandbox_k8s_executions SET route_activation_id = NULL
+                WHERE sandbox_id = '{_sql_uuid(sandbox_id)}' AND generation = {generation}
+                  AND active AND pod_uid = '{uid}' AND pod_ip IS NULL AND state = 'created'
+                  AND activation_attempt_id = '{attempt}' AND route_activation_id = activation_attempt_id
+                RETURNING activation_attempt_id""",
+            action="withhold only the unscheduled restore pod's first route",
+        ))
+        return (uid, changed) if changed else None
+
+    def published_restore_route(self, pod: SandboxPodPlacement) -> str:
+        return self._psql(
+            f"""SELECT route_activation_id FROM sandbox_k8s_executions
+                WHERE sandbox_id = '{_sql_uuid(pod.sandbox_id)}' AND active
+                  AND generation = {int(pod.execution_generation)} AND pod_uid = '{_sql_uuid(pod.pod_uid)}'""",
+            action="read the route published for the acknowledged restore",
+        ).strip()
+
     def restore_start_timed_out(self, pod: SandboxPodPlacement) -> bool:
         events = self.kubectl(
             "get", "events", "--field-selector",
@@ -6317,6 +6367,7 @@ class KindHarness:
         _require_ok(result, "await the object-store pod deletion")
 
     def wait_object_store_rollout(self, *, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
         _require_ok(
             self.kubectl(
                 "rollout", "status", f"deploy/{KIND_OBJECT_STORE_DEPLOYMENT}",
@@ -6324,6 +6375,10 @@ class KindHarness:
             ),
             "await the object-store rollout",
         )
+        # The Deployment can report Ready before kube-proxy has the new
+        # endpoint. Don't release the bench until the host S3 route works.
+        endpoint = self.environment.get("S3_ENDPOINT", "http://127.0.0.1:8333")
+        self._wait_http_ready(f"{endpoint.rstrip('/')}/healthz", deadline)
 
     # --- node-local traffic faults (drain v2) -----------------------------------
     #
@@ -7285,17 +7340,19 @@ class KindHarness:
     def wait_public_api_ready(self, *, timeout: float) -> None:
         """`/readyz`, not `/healthz`: readiness gates the Service on the reflector's initial LIST."""
 
-        deadline = time.monotonic() + timeout
-        url = f"{self.config.api_url.rstrip('/')}/readyz"
+        self._wait_http_ready(f"{self.config.api_url.rstrip('/')}/readyz", time.monotonic() + timeout)
+
+    @staticmethod
+    def _wait_http_ready(url: str, deadline: float) -> None:
         while True:
             try:
                 with urlopen(Request(url), timeout=5) as response:
                     if response.status == 200:
                         return
-            except (HTTPError, URLError, OSError):
+            except (HTTPError, URLError, OSError, HTTPException):
                 pass
             if time.monotonic() > deadline:
-                raise RuntimeError(f"the public API did not report /readyz=200 within {timeout:g}s")
+                raise RuntimeError(f"{url} did not return HTTP 200 before the readiness deadline")
             time.sleep(1)
 
     def activation_attribution_available(self) -> bool:
@@ -8045,6 +8102,29 @@ class KindHarness:
     #
     # The admin console scenarios (`space_smoke.console`) read and write
     # through the API the bench's console proxies, as its seeded operator.
+
+    def console_service_get(self, path: str) -> ConsoleServiceResponse:
+        self._require_isolated_kind("console service checks")
+        if path not in ("/", "/healthz") and not path.startswith("/assets/"):
+            raise ValueError("expected a public console path")
+        # Use the UI image's own HTTP client so this traverses Service DNS,
+        # not a host port-forward. Keep the bundle itself out of test output.
+        client = """
+const path = process.argv[1];
+const response = await fetch('http://space-ui:3000' + path, {
+  redirect: 'manual', signal: AbortSignal.timeout(10000),
+});
+const body = Buffer.from(await response.arrayBuffer());
+console.log(JSON.stringify({
+  status: response.status, content_type: response.headers.get('content-type') || '',
+  size: body.length, text: path.startsWith('/assets/') ? '' : body.toString(),
+}));
+"""
+        result = self.kubectl(
+            "exec", "deployment/space-ui", "--", "node", "--input-type=module", "-e", client, path,
+            timeout=20,
+        )
+        return ConsoleServiceResponse(**json.loads(_require_ok(result, f"read console Service {path}")))
 
     def console_url(self) -> str:
         self._require_isolated_kind("admin console scenarios")
@@ -8927,7 +9007,18 @@ class KindHarness:
 
         return PausedCaptureRetention(enable, arm_refusal, arm_recovery, clear_fault, restore)
 
-    def published_suspend(self, node_name: str, sandbox_id: str) -> PublishedSuspend:
+    def set_suspend_handoff_fault(self, placement: SandboxPodPlacement, stage: str | None) -> None:
+        """Arm only the fixture's VM. Its cache directory also owns the marker's lifetime."""
+        path = f"{SANDBOX_CACHE_ROOT}/{_sql_uuid(placement.sandbox_id)}/.smoke-suspend-handoff"
+        if stage is None:
+            script = f"rm -f -- {path}"
+        else:
+            if stage not in ("before", "after") or self.sandbox_pod_placement(placement.sandbox_id) != placement:
+                raise SmokeConfigurationError("refusing a handoff fault without the original pod")
+            script = f"set -C; printf %s {stage} > {path} && chmod 644 {path}"
+        _require_ok(self._node_shell_exec(placement.node_name, script, timeout=20), "set suspend handoff fault")
+
+    def suspend_pin(self, node_name: str, sandbox_id: str) -> str:
         path = f"{SANDBOX_CACHE_ROOT}/{_sql_uuid(sandbox_id)}/snapshot/snapshot.json"
         result = self._node_shell_exec(node_name, f"cat {path}", timeout=30)
         if result.returncode:
@@ -8935,16 +9026,22 @@ class KindHarness:
         metadata = json.loads(result.stdout)
         if metadata["sandbox_id"] != sandbox_id:
             raise RuntimeError("the published snapshot belongs to another resident")
+        if metadata["artifact_kind"] != "full" or metadata["artifact_origin"] != "suspend":
+            raise RuntimeError("expected a full suspend artifact")
+        return _sql_uuid(metadata["local_artifact_id"])
+
+    def published_suspend(self, node_name: str, sandbox_id: str) -> PublishedSuspend:
+        pin = self.suspend_pin(node_name, sandbox_id)
         record = self._node_shell_exec(node_name, f"cat {SANDBOX_CACHE_ROOT}/{_sql_uuid(sandbox_id)}/snapshot/capture.json", timeout=30)
         refusal = json.loads(_require_ok(record, "read the resident's capture record"))
-        if refusal["local_artifact_id"] != metadata["local_artifact_id"] or refusal.get("written_at_capture") is not True:
+        if refusal["local_artifact_id"] != pin or refusal.get("written_at_capture") is not True:
             raise RuntimeError("the published suspend lacks matching capture-time provenance")
         generation = refusal["execution_generation"]
         active = [row.generation for row in self.sandbox_executions(sandbox_id) if row.active]
         if type(generation) is not int or active != [generation]:
             raise RuntimeError("the capture does not belong to the active resident")
         return PublishedSuspend(
-            _sql_uuid(metadata["local_artifact_id"]), generation, refusal.get("registration_superseded") is True
+            pin, generation, refusal.get("registration_superseded") is True
         )
 
     def sandbox_executions(self, sandbox_id: str) -> list[ExecutionRow]:

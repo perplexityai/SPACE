@@ -2,16 +2,22 @@
 # Develop the SPACE CI pipeline
 
 GitHub Actions workflows live in `.github/workflows/`; shared runners live in
-`ci/scripts/`. Cargo artifacts remain separately cached through sccache.
+`ci/scripts/`. Pull CI, the merge queue and Main CI build and test through the
+Bazel lanes they call (`bazel-ci.yml`, `bazel-host-tests-ci.yml`,
+`bazel-rust-static-ci.yml` and the other `bazel-*-ci.yml` workflows), and
+`.github/actions/bazel-diff-gate` skips a host-runner lane whose targets a
+change cannot affect. The Kind systemtests run as blocking Bazel targets
+(`bazel-kind-matrix-ci.yml`, `bazel-kind-direct-ci.yml`;
+`bazel/systemtest/README.md`). CI does not run Cargo, nextest or the old shell
+runners to test the tree; `bazel/AGENTS.md` describes how to add or change a
+lane, where a new check belongs, and the local commands.
 
-GitHub Actions jobs get the same kind of image through `ci/scripts/ci-image.sh`.
-Its tag hashes `ci/Dockerfile.ci`, `rust-toolchain.toml`, and
-`docker/build-btrfs-progs.sh`. Only main pushes publish it to
-`ghcr.io/perplexityai/space-ci`.
-Other jobs pull that tag and build locally when it is new or unavailable, so a
-change to any input is still tested before it merges. Keep tools that every
-run needs, such as cargo-vet and cargo-deny, in the Dockerfile rather than
-installing them in a job.
+Main CI runs `//ci/scripts:infra_images` to refresh the mirror with `crane`
+and publish the Kind node image with `oci_push`; its `publish-images` job pushes
+the service images through the `//docker:push_*` targets that
+`bazel-main-artifacts-ci.yml` built and tested. Registry writes happen outside
+cacheable actions. Bazel Kind uses service tarballs and a seed rootfs built by Bazel,
+not a BuildKit registry layer cache.
 
 Every third-party image GitHub CI pulls or builds from is listed in
 `ci/mirrored-images.txt`, pinned by digest: the test containers, the SDK
@@ -25,89 +31,68 @@ CI only (`SPACE_CI_IMAGE_MIRROR`) and leaves the Dockerfiles unchanged for the
 private pipeline. Both fall back to the source. When a Dockerfile, chart or
 tool changes an image, change its line there too.
 
-Rust CI checks are owned by `ci/scripts/run-rust-checks.sh` and its
-pipeline steps: formatting/error policy, workspace lint and compilation with
-all targets/features, and the observability feature-isolation check. The checks
-that run beside nextest live in `ci/scripts/lib/rust-side-checks.sh`, which the
-Rust caches' keys do not hash. Nor do they hash
-`ci/scripts/lib/rust-affected-crates.sh`, with which the `clippy` mode, in Pull
-CI and the merge queue, skips the sbx-mgr production checks when the change
-cannot affect their crates.
+Rust CI checks run under Bazel:
 
-Preserve the runner's complete workspace test inventory, including ignored
-tests and doc tests. Do not narrow CI selectors because local checks were
-sufficient for a focused change.
+- `bazel-rust-static-ci.yml` runs the `rustfmt` and Clippy aspects over
+  `//crates/...`, the error-policy and env-contract tests, the
+  isolated-feature and Windows guest Clippy targets, archcheck, and the
+  sbx-mgr dependency-graph and release-feature checks.
+- `bazel-ci.yml` runs `bazel test --config=ci //...`: every Rust test target,
+  including Postgres- and Redis-backed suites, whose servers `rules_itest`
+  starts per test target or shard (`//bazel/itest`), and the `privileged-rbe`
+  suites, which run in Firecracker microVMs on RBE.
+- `bazel-host-tests-ci.yml` runs the privileged tests a microVM cannot host
+  on the runner itself through `--run_under=//bazel:run_privileged_test`: the
+  Rust btrfs suites (`//bazel:privileged_btrfs_rust_tests`, tagged
+  `privileged-btrfs`), as root with `SPACE_CI_REQUIRE_TEST_PRIVILEGE=1`, and
+  the seed ext4 population test (`privileged-ext4`), as root without it.
 
-GitHub's Rust tests job runs that inventory in two containers on one runner,
-from one build. `run-rust-checks.sh tests-unprivileged` runs as the CI image's
-`space-ci` user (the runner user's uid) with `--cap-drop=ALL`,
-`no-new-privileges`, no host network and no Docker socket, on a bridge network
-where the runner started Postgres and Redis (`ci/scripts/ci-test-services.sh`);
-the nextest setup scripts take those servers' addresses from
-`SPACE_NEXTEST_POSTGRES_ADDRESS` and `SPACE_NEXTEST_REDIS_ADDRESS` instead of
-starting their own. It builds everything, checks the `privileged` group in
-`.config/nextest.toml`, and runs `not group(privileged)`. The check requires
-every clause of the group's filter to match at least one test, all of them in
-the group; it catches a renamed test, a typo, or another override taking the
-test first, each of which would otherwise move a test to the unprivileged half
-silently. It cannot find a privileged test that no clause names.
-`tests-privileged` then runs `group(privileged)` as root in a
-`--privileged --cgroupns private` container with writable cgroup v2 at
-`/sys/fs/cgroup`, the Docker socket and no host network. The embedding probe
-requires `SPACE_TEST_EXECUTION_PRIVATE_CGROUP_NS=1`; it creates and cleans only
-its own subtree. Containers started through the socket are siblings on the
-Docker host, not children of this cgroup namespace. It runs from the first
-step's binaries through nextest's `--binaries-metadata` and
-`--cargo-metadata`, so it compiles nothing. It first confirms it selects the
-tests the first step listed, runs the SDK generator check, and returns any
-file it created to the runner user on every exit, including one during its
-toolchain preflight. The split keeps ordinary tests from mutating the host by
-accident; it is not a trust boundary. The unprivileged step mounts the whole
-checkout read-write, so it can write everything the root step runs from: the
-target directory (the test binaries, the `nextest-*.json` metadata and
-`nextest-privileged.txt`) and the scripts and configuration the root step
-executes (`ci/scripts/run-rust-checks.sh`, `.config/nextest.toml` and the
-nextest setup scripts). A hostile test or build script in the first step
-therefore still runs as root on the runner. Add a test to the group when it needs
-root, kernel capabilities, devices or its own containers, or when its root
-path differs from its unprivileged one (or split it in two); keep such tests
-asserting what they need, so a missing one fails the unprivileged step.
-`tests` and `all` still run the whole inventory in one process.
+`.config/nextest.toml` stays the source of truth for which tests need root or
+services: `//bazel:suite_parity_test` compares `bazel/rust_suites.bzl`
+against its `privileged` group and Redis package overrides exactly, while
+enforcing only a minimum count for `POSTGRES_BACKED_RUST_TESTS` (check
+Postgres-backed membership separately); `//bazel:nonroot_runner` runs the
+unprivileged complement of a privileged binary as a non-root user. Add a test
+to the `privileged` group when it needs root, kernel capabilities, devices or
+its own containers, and have it call `pplx_space_test_env::root_or_skip`:
+ordinary Rust test targets and `nonroot_<name>` companions run with
+`SPACE_CI_REQUIRE_TEST_PRIVILEGE=unprivileged`, so a root-only test missing
+from the group fails there. When a test has distinct root and non-root
+assertions, split it into separate tests so only the root case is in the
+`privileged` group and calls `root_or_skip`.
+
+Preserve the complete test inventory. `test:ci` in `.bazelrc` excludes only
+the tags that need a host lane (each has its own workflow), `main-only`
+(a separate step on main) and `external`; do not add a tag or narrow a
+target pattern because local checks were enough for a focused change. Rust
+test targets get Bazel's `short` timeout (60 s) unless their BUILD file sets
+`timeout`; a target fails when its total run time exceeds its timeout.
+
+Bazel rebuilds a crate when one of its declared inputs changes, and the
+sandbox hides undeclared ones. A file a crate reads while compiling
+(`include_str!`, `include_bytes!`, a build script's input) must be in the
+target's `compile_data` or `build_script_data`, or the build fails in the
+sandbox or on RBE.
 
 A targeted local `cargo nextest run -p <crate>` for Postgres-backed tests also
 needs `-p pplx-space-db-test-fixtures`: the run-scoped setup script in
 `.config/nextest.toml` executes that crate's `space-nextest-postgres-setup`
 binary and fails closed when the run didn't build it. Add `--all-features`
-too, as CI does: some test modules rely on dependency features (tokio's
+too: some test modules rely on dependency features (tokio's
 `test-util`, for one) that only the workspace build unifies.
 
-Pull-request and merge-queue Rust tests reuse the Cargo target directory that
-main's cold build saved, and `ci/scripts/rust-target-cache.sh` stamps source
-mtimes so Cargo rebuilds only what changed since. That makes every compile-time
-input a correctness contract: a file a crate reads while compiling must reach
-Cargo through rustc's dep-info (`mod`, `include_str!`, `include_bytes!`) or a
-build script's `cargo:rerun-if-changed`, and an environment variable through
-`cargo:rerun-if-env-changed` or `env!`. An undeclared input leaves the unit
-falsely fresh in PRs; main's cold build is what catches it. Read build outputs
-through Cargo (`CARGO_BIN_EXE_*`, its JSON messages), or by the uplifted name of
-a target Cargo still builds.
-
 Postgres/Redis fixtures fail closed unless the run opts out with
-`SPACE_TEST_DEPS_OPTIONAL=1`. Every opted-out skip emits a `SPACE-TEST-DEP-SKIP:`
-stderr marker and appends to the file named by `SPACE_TEST_DEP_SKIP_LOG` when
-set (`crates/test_support/db/test/fixtures/src/lib.rs`);
-`ci/scripts/run-rust-checks.sh` collects and reports the count on
-every run — zero proves no fail-open path was taken. A configured log is
-fail-closed: path and write errors fail the affected test so collection
-cannot silently be incomplete. The run-scoped nextest Postgres setup is also
-fail-closed so a setup outage cannot fan out into opaque per-test failures;
-only an opted-out run without a reachable Docker daemon skips it, with a
-marker, leaving each test to fail or skip on its own;
-the Redis setup (`ci/scripts/setup-nextest-redis.sh`) is
-**deliberately fail-open** and falls back to per-test containers, which fail
-closed or, opted out, take the counted skip. Do
-not weaken the fail-closed paths, and do not "fix the asymmetry" by making
-the Redis setup fail-closed.
+`SPACE_TEST_DEPS_OPTIONAL=1`, and `bazel/itest/service_test_wrapper.sh` sets
+`SPACE_CI_REQUIRE_TEST_DEPS=1`, which overrides an opt-out, so a Bazel
+service-backed test never skips. An opted-out local run emits a
+`SPACE-TEST-DEP-SKIP:` stderr marker for every skip and appends it to the
+file named by `SPACE_TEST_DEP_SKIP_LOG` when set
+(`crates/test_support/db/test/fixtures/src/lib.rs`); a configured log is
+fail-closed. For local `cargo nextest` runs, the run-scoped Postgres setup in
+`.config/nextest.toml` is fail-closed and the Redis setup
+(`ci/scripts/setup-nextest-redis.sh`) is **deliberately fail-open**, falling
+back to per-test containers. Do not weaken the fail-closed paths, and do not
+"fix the asymmetry" by making the Redis setup fail-closed.
 
 For deploy-phase template publishing use `$space-template-lifecycle`; for
 post-deploy smoke triggering read [smoke testing](smoke-testing.md). Preserve

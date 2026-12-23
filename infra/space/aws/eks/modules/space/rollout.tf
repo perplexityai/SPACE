@@ -11,9 +11,11 @@
 # keyed by the next unallocated workers-N name above every permanent worker
 # MNG, including zero-sized capacity groups. The source then stays at zero as
 # the rollback artifact, with its size recorded through the `workers_1_*`
-# sizing inputs (or its own entry, for a cohort). workers-1 can't be removed
-# once `workers_cgnat_retired` is set: after a later rollout it stays a
-# zero-sized group in the worker IAM scope.
+# sizing inputs (or its own entry, for a cohort). Once the fleet has moved
+# off workers-1 and it has drained to zero nodes, `workers_1_retired = true`
+# removes the MNG. The shared worker launch template, node IAM role, access
+# entry and IRSA service-account role stay, keyed on `workers_pool_enabled`,
+# because the cohorts and every other worker pool run on them.
 #
 # Two states a cluster can be in:
 #   - Promoted: workers-1 is the steady-state pool
@@ -29,7 +31,9 @@ module "workers_1" {
   #      drains source nodes onto the tainted target cohort.
   #   2. Steady state: `workers_cgnat_retired = true`, so workers-1
   #      stays alive without the rollout cohort taint.
-  count  = local.workers_pool_enabled ? 1 : 0
+  # `workers_1_retired` ends the second phase after a later rollout has
+  # moved the fleet onto another worker MNG.
+  count  = local.workers_pool_enabled && !var.workers_1_retired ? 1 : 0
   source = "../rollout-mng"
 
   cluster_name    = module.eks.node_group_cluster_name

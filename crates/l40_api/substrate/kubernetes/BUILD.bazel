@@ -22,6 +22,7 @@ space_rust_library(
         "src/execution/restore_policy.rs",
         "src/lib.rs",
         "src/metrics.rs",
+        "src/metrics/gpu.rs",
         "src/metrics/node_drain.rs",
         "src/metrics/node_group_placement.rs",
         "src/metrics/node_service_readiness.rs",
@@ -209,10 +210,13 @@ space_rust_library(
 
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
         "src/adapter.rs",
         "src/adapter/create_execution.rs",
+        "src/adapter/create_execution/tests.rs",
         "src/adapter/node_eligibility.rs",
+        "src/adapter/node_eligibility/tests.rs",
         "src/adapter/pooled.rs",
         "src/adapter/pooled_claim.rs",
         "src/adapter/stopped_runtime_upgrade.rs",
@@ -242,6 +246,7 @@ space_rust_test(
         "src/execution/tests.rs",
         "src/lib.rs",
         "src/metrics.rs",
+        "src/metrics/gpu.rs",
         "src/metrics/node_drain.rs",
         "src/metrics/node_group_placement.rs",
         "src/metrics/node_service_readiness.rs",
@@ -256,6 +261,8 @@ space_rust_test(
         "src/pod_ops.rs",
         "src/pod_ops/create_request.rs",
         "src/pod_ops/delete.rs",
+        "src/pod_ops/delete/confirmation_tests.rs",
+        "src/pod_ops/delete/harness_tests.rs",
         "src/pod_ops/delete/tests.rs",
         "src/pod_ops/ensure_pod.rs",
         "src/pod_ops/read.rs",
@@ -444,6 +451,10 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/substrate/kubernetes",
     },
+    # Runtime-upgrade cases read a sandbox row while the cleanup that reverts
+    # it was still running, and a wait_ready case ran out a 2 s wait while the
+    # shard's Postgres stalled.
+    flaky = True,
     rustc_env = {
         "INSTA_WORKSPACE_ROOT": ".",
     },

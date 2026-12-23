@@ -5,6 +5,15 @@ exports_files(
     visibility = ["//bazel:__pkg__"],
 )
 
+# Copied into the Postgres migration isolation guard test's fixture repository.
+exports_files(
+    [
+        "src/bootstrap_roles.rs",
+        "src/bootstrap_roles/tests/postgres_bootstrap_tests.rs",
+    ],
+    visibility = ["//scripts/tests:__pkg__"],
+)
+
 space_cargo_build_script(
     name = "build_script",
     srcs = ["build.rs"],
@@ -24,7 +33,6 @@ space_cargo_build_script(
     ],
     edition = "2024",
     tools = ["//bazel/core:protoc"],
-    version = "0.8.2",
 )
 
 space_rust_library(
@@ -72,6 +80,7 @@ space_rust_library(
 
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
         "src/bootstrap_roles.rs",
         "src/bootstrap_roles/tests.rs",
@@ -111,6 +120,11 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/l30_storage/db/migrate",
     },
+    # lock_timeout_retries_until_the_blocker_releases released its blocker
+    # before the migration's first lock wait timed out.
+    flaky = True,
+    # The intermittent case is unprivileged, so the companion runs it too.
+    nonroot_flaky = True,
     tags = [
         "privileged-rbe",
         "requires-docker",

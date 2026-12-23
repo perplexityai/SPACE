@@ -19,7 +19,9 @@ Tilt is the one Kind bring-up. `scripts/up.sh` creates the cluster, stages the
 Firecracker vendor tree, starts `tilt up` on the repository's `Tiltfile`
 detached in its own session, and returns once the stack is ready, printing its
 endpoints; [docs/installation.md](../../../docs/installation.md) walks through
-it on a fresh host:
+it on a fresh host. Have Bazelisk installed as `bazel` on PATH (the checkout
+pins Bazel in `.bazelversion`) and `debugfs` and `e2fsck` from e2fsprogs on
+PATH for local seed key injection. Docker still hosts the Kind nodes.
 
 ```bash
 bash infra/space/kind/scripts/install-prereqs.sh    # kind, kubectl, helm, grpcurl, tilt, go
@@ -63,7 +65,22 @@ that is missing, then watches the tree, rebuilding affected images and rolling
 the corresponding workloads without recreating the cluster or its persistent
 data. Tilt orders resources only on their first build: on a later update an
 API image can roll before that revision's `space-db-migrate` Job has finished,
-which a fresh bring-up never does. Every Rust binary comes from one artifact image,
+which a fresh bring-up never does.
+
+By default, Tilt builds each SPACE image, including the UI, with Bazel and
+streams the `oci_load` tarball directly into containerd on the selected nodes.
+`--config=kind-test-hooks` is the default; `SPACE_KIND_RUST_BUILD=release`
+selects `--config=kind` without hooks. Tilt stages the Bazel seed rootfs
+with the local SSH key on the infra node; the publisher reads that mount.
+Set `SPACE_KIND_SKIP_UI=1` to omit the UI. The systemtest's prebuilt images
+take precedence and never start another Bazel build.
+
+For the Dockerfile path run
+`SPACE_KIND_IMAGE_BUILDER=docker bash infra/space/kind/scripts/up.sh`.
+The default `auto` also selects that path for an explicit
+`SPACE_KIND_RUST_ARTIFACTS=incremental|docker|prebuilt`. Use
+`SPACE_KIND_IMAGE_BUILDER=bazel` to override the Rust artifact setting.
+In Dockerfile mode every Rust binary comes from one artifact image,
 `space-rust-build-kind:local` (the union of the production artifact sets),
 owned by `scripts/build-rust-artifacts.sh`: on Linux/x86_64 it runs **one
 incremental cargo build inside the production `chef-base` builder image** —
@@ -122,7 +139,12 @@ pidfile does not name, so a `kind-down` cannot leave the stale watcher behind.
 
 ### Build identity and provenance
 
-Every image Tilt builds goes through
+For Bazel images, `scripts/image-provenance.py` checks the Rust mode where
+applicable and records the image config digest directly from the tarball.
+Kind builds are unstamped: the revision label is `unknown`, not a claim that
+the worktree is clean. The running image must still match the recorded digest.
+
+In Dockerfile mode every image Tilt builds goes through
 `scripts/image-provenance.py`, which gives it a build identity when it is
 built, not when Tilt starts: the checkout's commit (`git rev-parse --short=12
 HEAD`) when the image is what that commit builds, and
@@ -258,11 +280,11 @@ either (see [Service identities](#service-identities)).
 
 ## CI smoke partitions
 
-Kind CI produces one Rust artifact image per run and hands it to fourteen isolated
-runners. Main builds it from its commit; a PR reuses main's image when its Rust
-inputs are the same (see [Smoke test](#smoke-test)). Each runner boots its own Kind stack, proves the baseline,
-and runs its assigned typed scenarios serially. Cluster-wide fault injection
-must never run concurrently on a shared stack. Every shard must pass.
+The Bazel Kind matrix (`.github/workflows/bazel-kind-matrix-ci.yml`)
+runs isolated Kind stacks. Each runner verifies its Bazel-built OCI images
+and runs its assigned typed scenarios serially. The baseline runs once
+per Kubernetes matrix. Never run cluster-wide fault injection concurrently
+on a shared stack. Every selected shard must pass.
 
 For a standalone full-suite run, provide the durable receipt directory that CI
 creates for cold-create and warm-pool fixture recovery:
@@ -283,38 +305,10 @@ export SPACE_SMOKE_KIND_CLUSTER_UID="$(kubectl --context "kind-${KIND_CLUSTER:-s
   get namespace kube-system -o jsonpath='{.metadata.uid}')"
 ```
 
-The shards prepare their node image, vendor mounts, cluster, chart-image
-preloads and observability profile while the Rust producer compiles or pulls
-the image, and build the UI image and the seed's builder image, which need no
-Rust, so that Tilt's UI build is a cache hit
-([`prebuild-ui-image.sh`](scripts/prebuild-ui-image.sh)) and the seed build
-finds its builder and the sandbox SSH keypair (`build-seed.sh --builder-only`). Application startup remains
-behind the verified artifact handoff; preparation never starts Tilt or compiles
-Rust. Right after the handoff a shard starts the seed build in the background,
-beside the bring-up's own start: the seed's rootfs, built from the image's
-guest binaries, and the seed-publish image after it are the bring-up's longest
-chain, and Tilt's `seed-artifacts` resource reached it only after the Tiltfile
-and the bootstrap resources. That resource and the seed-publish build wait for
-the build's lock and find the seed up to date; a failed early build is built
-again by Tilt.
-Their runners are requested once the producer has one
-(`rust-artifact-handoff.py started`), or after 75 s: requested together, the
-shards took the large runners already up, and the producer waited for a new
-one. The shards run whatever that job's result; the `SPACE_KIND_PRODUCER_GATE`
-repository variable set to `off` skips it.
-The manifest identifies the repository, source commit, run, producer attempt,
-archive digest, and Docker image ID, plus the commit the image was built from
-and its Rust input key. Failed-jobs-only reruns may use the nearest
-successful producer from the same run, with the same source verification. A
-failed producer, expired artifact, or mismatched identity fails closed instead
-of compiling separately on each shard.
-
-Overlap needs runner capacity for the producer and fourteen prepared shards:
-fifteen concurrent 16-core runners per run, and a sixteenth on a main push for Main CI's
-`kind_rust_state` (below). This
-does not add shard jobs or enlarge the cross-run cache, but runners start
-earlier. Verify both producer queue time and main CI completion time after a
-workflow change; shorter setup steps alone do not prove a faster critical path.
+Each shard prepares its Kind cluster while Bazel builds the seed and services.
+The fixture verifies image provenance before running the tests. See the
+Bazel systemtest guide (`bazel/systemtest/README.md`) for build
+modes, result caching and local execution.
 
 `scripts/tests/smoke-kind-typed.sh all INDEX/COUNT` partitions the eligible ECW
 and native inventories together, after the normal backend, template, and
@@ -346,10 +340,65 @@ consume fourteen concurrent runners; queue time remains a separate constraint.
 At fourteen, the longest scenario by hint (`space_smoke/sharding.py`) bounds
 the slowest shard, so more shards would not shorten the run below it.
 
+### Local smoke profiles
+
+To run the actual Kubernetes CI fixture, use the
+[systemtest prerequisites](../../../bazel/systemtest/README.md) on an
+isolated Linux/KVM host. From the checkout root:
+
+```bash
+# Pull-request profile. Substitute kind-release-thinlto for release smoke.
+SPACE_REPO_ROOT="$PWD" bazel test --config=kind-test-hooks \
+  --nocache_test_results --test_output=streamed \
+  //bazel/systemtest:kind_smoke_shard_1_test
+```
+
+`--nocache_test_results` forces a fresh run. Omit it to allow a cached pass
+without starting a cluster.
+
+For local shell runners, match the **typed scenario selection** instead.
+Use a clean shell without scenario overrides. Export the common settings
+and one build profile **before** creating the bench and keep them for
+every shard. A test-hooks bench cannot reproduce release smoke by changing
+the tier alone.
+
+```bash
+export SPACE_KIND_SUBSTRATE=kubernetes SPACE_KIND_STORAGE_CREDENTIALS=exchange
+export SPACE_KIND_TELEMETRY_MODE=otel SPACE_KIND_OBSERVABILITY_LAYOUT=ci
+export SPACE_KIND_SKIP_UI=0 SPACE_SMOKE_BROWSER_SCENARIOS=withhold
+```
+
+```bash
+# Pull-request smoke
+export SPACE_KIND_RUST_BUILD=test-hooks SPACE_SMOKE_TIERS=routine,main
+```
+
+```bash
+# Release smoke instead
+export SPACE_KIND_RUST_BUILD=release SPACE_SMOKE_TIERS=routine
+```
+
+The shell runners manage their own image builds and bootstrap. Do not
+copy fixture verification flags or CI cache and mirror settings. The
+Bazel fixture also runs the baseline and a separate UI check on its first
+shard; neither is part of the typed partition.
+
+For a single local bench, you can also match CI rollout and polling
+settings before startup:
+
+```bash
+export SPACE_KIND_API_MAX_SURGE=100% SPACE_KIND_NODECTL_POLL_INTERVAL_SECS=5
+```
+
+Parallel benches start with a cleared environment and an explicit list of
+settings. They do not forward `SPACE_KIND_API_MAX_SURGE` or
+`SPACE_KIND_NODECTL_POLL_INTERVAL_SECS`, so the chart defaults apply.
+Neither setting changes typed scenario selection.
+
 ## The whole suite on one host
 
-`scripts/tests/smoke-kind-parallel.sh` runs every CI smoke shard's work on one
-Linux/KVM host at once, as N isolated benches side by side. It is the default
+`scripts/tests/smoke-kind-parallel.sh` runs the selected smoke suite on one
+Linux/KVM host as N isolated benches side by side. It is the default
 way to run the whole typed suite **on a dedicated Linux KVM development host
 whose owner has agreed to the host-wide changes listed below**. It has been run
 on two host shapes so far, 32 CPUs with 123 GiB of memory and 48 CPUs with
@@ -357,6 +406,10 @@ on two host shapes so far, 32 CPUs with 123 GiB of memory and 48 CPUs with
 330 MB/s and the host's Docker in a sidecar container. On any other machine,
 bring up one stack and run `scripts/tests/smoke-kind-typed.sh all` (see
 [CI smoke partitions](#ci-smoke-partitions)).
+
+Select a [local smoke profile](#local-smoke-profiles) before starting the
+benches. In particular, release smoke needs `SPACE_KIND_RUST_BUILD=release`
+and `SPACE_SMOKE_TIERS=routine`.
 
 ```bash
 scripts/tests/smoke-kind-parallel.sh --benches 4            # one command, one summary
@@ -481,15 +534,9 @@ scenarios run unchanged. What isolates it
   one tree raced in Helm's chart vendoring.
 
 What is the same on every bench is done once on the host: the Rust artifact
-image is built once, or reused from main as a CI producer reuses it, and
-handed to each bench as CI hands it to its shards
+image is built once or reused if available, then handed to each bench
 (`rust-artifact-handoff.py record`/`load`, `SPACE_KIND_RUST_ARTIFACTS=prebuilt`).
-Where the image package cannot be read directly, exporting
-`SPACE_KIND_REGISTRY_MIRROR` reuses main's image by digest through a
-pull-through mirror of ghcr.io (see [Smoke test](#smoke-test)); the
-summary's `Rust image` line says whether the image was built on the host or
-reused, and from where;
-the node images and build bases are saved once and loaded into each bench; the
+Bazel CI does not refresh these Docker handoffs. The node images and build bases are saved once and loaded into each bench; the
 seed is built once and copied in; the host's loop-device pool and inotify
 limits are raised before any bench starts (loop devices are kernel-global, but
 a container's `/dev` holds only the nodes its host had when it was created; see
@@ -613,11 +660,9 @@ SPACE_KIND_RUST_BUILD=release SPACE_KIND_TELEMETRY_MODE=otel SKIP_BOOTSTRAP=1 \
   bash scripts/tests/smoke-kind-typed.sh all
 ```
 
-On demand, `Kind Release-Build CI` (`.github/workflows/kind-release-ci.yml`,
-`workflow_dispatch` only) runs `kind-ci.yml` with `rust_build: release`: its
-producer builds the release image in Docker mode, and the fourteen shards check its
-label and run the baseline and their partitions. No required check depends on
-it and nothing schedules it.
+Dispatch Bazel Kind Matrix CI with `run_kind_smoke=true` and
+`release_smoke=true` to run the routine tier with ThinLTO, stripped binaries
+and no test hooks. The release smoke is neither scheduled nor required.
 
 ## Direct substrate lane
 
@@ -718,31 +763,11 @@ environment from [the first-sandbox guide](../../../docs/first-sandbox.md).
 
 ### Direct lane in CI
 
-`Kind Direct CI` (`.github/workflows/kind-direct-ci.yml`) runs the lane
-nightly on `main`, on demand (`workflow_dispatch`), and on pull requests that
-change a path in its `paths:` filter: the `Substrate` wrapper
-(`crates/l40_api/sandbox/lifecycle/src/substrate`) and the api's substrate
-module (`controllers/substrate`, Kubernetes code included), the Direct substrate
-controller, the substrate core it runs on and the sandbox admission model the
-core re-exports, the
-node-maintenance admin routes, the two Direct storage crates under
-`crates/l30_storage/direct/` that the substrate and those routes call, the
-internal API server and the node-id file
-crate it resolves its node id from, the cluster-controller server and the
-leader-election crate it runs under, sandbox-manager and the cgroup v2 crate
-its watchdog parses with, this directory, the root `Tiltfile`,
-`scripts/tests/lib/bootstrap-kind-stack.sh`,
-`scripts/tests/smoke-kind-typed.sh`, `examples/first_sandbox.py`, the suite's
-runner and registry, the known-failures list and the two workflows; the
-nightly run covers everything else. It calls `kind-ci.yml` with
-`substrate: direct`, which runs the usual Rust producer (reusing main's image
-when one has been published for the same Rust inputs) and one `direct_smoke`
-job in place of the sharded smoke job: the shards' preparation and handoff,
-`up.sh`, `first_sandbox.py`, then the typed suite on both API surfaces,
-unsharded, in the shards' `otel` telemetry mode. A failure uploads the shards'
-evidence as `kind-node-diagnostics-direct-<attempt>`. No required check depends
-on it: `space-pull-ci` requires only the Kubernetes lane, so a red Direct run
-does not block a merge. The lane's owner is
+Bazel Kind Direct CI (`.github/workflows/bazel-kind-direct-ci.yml`) runs on
+main pushes, nightly, on demand and for affected pull requests, not in the merge
+queue. Its five shards use test hooks, static storage credentials and telemetry
+off. Each verifies `first_sandbox.py` and runs its routine tier partition.
+The selected PR and main runs are blocking. The lane's owner is
 [zibi-pplx](https://github.com/zibi-pplx); nightly failures are not yet routed
 to the owner, as GitHub emails a failed scheduled run only to whoever last
 edited the cron line.
@@ -774,7 +799,7 @@ deployment or one already on the Direct substrate:
 
 ```bash
 export SPACE_KIND_SUBSTRATE=direct SPACE_KIND_STORAGE_CREDENTIALS=static \
-  SPACE_KIND_TELEMETRY_MODE=otel
+  SPACE_KIND_TELEMETRY_MODE=off
 bash infra/space/kind/scripts/up.sh
 SPACE_API_TOKEN="$(curl -fsS -X POST http://localhost:8080/auth/v1/sessions \
     -H 'content-type: application/json' \
@@ -790,19 +815,18 @@ does on its own. Each scenario that did not pass prints a `rerun:` command.
 
 ## Firewall rules lane in CI
 
-`Kind Firewall Rules CI` (`.github/workflows/kind-firewall-rules-ci.yml`)
-runs the four firewall rules scenarios nightly on `main`, on demand
-(`workflow_dispatch`), and on pull requests that change a path in its filter:
-the firewall rules crates and modules (any path under `crates/` named for the
-firewall), their migrations, the scenarios and their helpers, and the lane's
-own wiring. The nightly run covers every other change, as
-[Direct lane in CI](#direct-lane-in-ci) does. As with the required Kind smoke,
-a draft pull request skips the lane unless it has the `kind-smoke` label, and
-marking it ready runs it on the same head. The four scenarios:
+Bazel Kind Matrix CI runs firewall scenarios nightly, on affected pull
+requests and on dispatch with `run_kind_firewall_rules=true`. To run just
+firewall, disable `run_kind_smoke`. Pull CI skips the lane on drafts unless
+labelled `kind-smoke`. The PR gate matches the Bazel targets
+`//bazel/systemtest:kind_firewall_rules_*_test`, so changes to shared service
+images can select this lane too. Nightly runs do not depend on that selection.
+The five scenarios:
 
 - `local.firewall_rules_rollout_proves_and_adopts`
 - `local.firewall_rules_refused_install_stops_rollout`
 - `local.firewall_rules_controller_and_wakeup_faults_are_safe`
+- `local.firewall_rules_held_wakeup_fails_at_max_attempts`
 - `local.firewall_rules_node_manager_crashes_are_safe`
 
 They stay manual-tier, so the shards never select them. Each one rolls the
@@ -810,23 +834,10 @@ Internal API, every worker's node-manager and node-ctl, the cluster controller
 and the public APIs to turn the firewall rules path on and back, and none can
 run beside another on one bench.
 
-The workflow calls `kind-ci.yml` with `scenarios`, a JSON array of their IDs.
-The usual Rust producer runs, reusing main's image when one exists for the same
-Rust inputs. Then the smoke job runs once per listed scenario in place of the
-fourteen shards. Each job prepares and brings up a bench of its own as a shard
-does, runs the baseline, and then runs its one scenario by name
-(`smoke-kind-typed.sh <id>`, through `scripts/tests/lib/kind-typed-shard.sh`
-with `SMOKE_SCENARIO`).
-
-Because every bench is fresh, `proves_and_adopts` never meets a worker an
-earlier firewall rules run assigned. A pull request's runs have a concurrency
-group of their own, so a new push cancels its superseded run and never the
-required Kubernetes lane. Each job uploads its bring-up timeline as
-`kind-bringup-timeline-<scenario id>-<attempt>`, and a failed one its node and
-telemetry evidence as `kind-node-diagnostics-<scenario id>-<attempt>`. The job
-gets 240 minutes in place of a shard's 180: a cold Rust build, bring-up, the
-baseline and a 105-minute scenario can outlast 180, and a job timeout skips the
-failure evidence. No required check depends on the lane. Its owner is
+Each scenario gets its own fresh bench, test hooks and a 240-minute job.
+The workflow uploads diagnostic logs and Bazel profiles. On a pull request
+the lane is advisory: a failure shows on the pull request but the required
+`space-pull-ci` check does not wait for it. The lane's owner is
 [gilalon-pplx](https://github.com/gilalon-pplx); nightly failures are not yet
 routed to the owner, as GitHub emails a failed scheduled run only to whoever
 last edited the cron line.
@@ -846,103 +857,18 @@ unchecked. The other three can follow it on the same bench, one at a time.
 
 ### CI layer cache
 
-Kind CI produces the Rust artifact image once per run and transfers that exact
-image to every smoke shard. The run-local handoff is the same whether the
-producer built the image or reused main's from
-`ghcr.io/perplexityai/space-kind-rust-artifacts` (see [Smoke test](#smoke-test)):
-each shard verifies its run, source and image ID before use.
+Bazel Kind loads the service image tarballs and prebuilt seed rootfs from
+`//docker:kind_service_images_manifest`. It does not use a Docker registry
+layer cache for those builds. Main CI no longer exports or prunes the old
+BuildKit cache. Existing registry contents are left in place.
 
-New cross-run BuildKit layers go to `ghcr.io/perplexityai/space-kind-build-cache`,
-not GitHub Actions' shared cache quota. The three stable tags are
-`kind-rust-chef-base`, `kind-grpc-health-probe`, and `kind-rust-build`.
-PR builds import anonymously, without uploading layers or receiving package-write
-permission. The main-push caller alone grants `packages: write`, logs in with
-its job-scoped `GITHUB_TOKEN`, and exports `mode=max` layers. No personal token or
-new secret is used. Smoke jobs retain only `contents: read`.
-
-During migration, CI also imports the existing Actions cache scopes, using the
-job's exposed Actions runtime. Neither PRs nor main export BuildKit layers to
-Actions; the incremental build state (below) is a separate export. This
-read-only bridge preserves available cache hits while GHCR is unseeded or still
-private, without adding to the shared quota. BuildKit can import both sources;
-an Actions cache lookup has a 60-second timeout per target. An unavailable or
-evicted cache still means a cold build, not a green build without compilation.
-
-Main cache exports are best-effort. The main workflow also keeps the ten newest
-untagged versions of this dedicated cache package and preserves all tagged
-heads; cleanup failures are visible warnings and must be investigated to keep
-storage bounded. No release package or existing Actions cache is deleted.
-If neither source has the layers, builds run cold. Cache failure must never hide
-a Rust build or smoke failure. Local builds do not use a registry unless explicitly
-configured with `SPACE_KIND_BUILD_CACHE_REPOSITORY`.
-
-Rollout:
-
-1. Merge and let a trusted main run seed the package. The organization must allow
-   this repository's Actions token to create it, with repository-linked access
-   for publication and retention. Check export/cleanup logs for permission errors.
-2. A package administrator must make **this OSS-only cache package public** so
-   fork PRs can import anonymously. Packages start private; do not expose private
-   repository caches. Verify the three tags can be inspected without credentials.
-3. Compare cold and warm runs: prove main exports, PRs import without exports,
-   and unchanged dependency layers are cache hits. Confirm retained version counts
-   and every smoke shard's result. Do not claim a cache speedup from a cold run.
-4. Only after that evidence, remove the Actions import bridge and separately
-   retire obsolete Kind Actions cache entries if needed. Other compiler/image
-   caches are outside this change; no shared cache is deleted by this rollout.
-
-This removes cache export from the PR build path, not from main, and does not
-change smoke scenario coverage, timeout budgets, or runner capacity.
-
-The same package holds the dependency layers of the images each shard's Tilt
-bring-up builds, so an unchanged package list, lockfile or download is not
-fetched again from Debian, Ubuntu, npm, PyPI, GitHub releases or kernel.org.
-Each runtime Dockerfile ends those layers at a named stage before its first
-SPACE binary, script or seed (`runtime-deps`, plus `smoke-build` for the API's
-smoke environment and `deps` for the UI's `npm ci`), and each stage has its own
-`kind-<image>-<stage>-e<epoch>` tag; `infra/space/kind/scripts/runtime-image-cache.sh`
-lists them and runs every runtime image build. The seed builder's tag, `kind-seed-builder-e<epoch>`, also holds the
-recipe's dated Ubuntu cloud image with its signed checksums, which
-`rootfs-builder.sh` verifies again before use. Only the Kind seed build reuses
-cached checksums (`SPACE_SEED_REUSE_SIGNED_CHECKSUMS=1`); the production build
-manager still downloads the dated `SHA256SUMS` on every run, so its persistent
-cache cannot change which image a seed is built from. The copies of a commit's
-binaries are never exported.
-
-Only `kind_runtime_image_cache` in `main-ci.yml` writes these tags, after
-every Kind shard of that commit has passed; `space-ci` does not require
-it, and a failed export leaves the previous layers. It skips the stages of a
-Dockerfile whose mirrored base it could not reach, since layers built from
-the base's source would match no reader. Runs of successive main commits are
-not ordered, so an older run that finishes last can put back its layers for
-the stages that changed in between, until the next push exports again.
-The shards read the tags with `SPACE_KIND_BUILD_CACHE_REPOSITORY` and build
-any missing layer cold. A build that cannot read a layer the cache or a
-mirrored base names (a missing or corrupt blob), or whose error names the
-cache repository or a mirrored image, is built once more without the cache
-and with its bases from their FROM sources.
-
-A layer stays in use while its inputs are unchanged, even one captured while
-an archive served a broken package. To retire every runtime and seed builder
-layer, bump `SPACE_KIND_LAYER_CACHE_EPOCH` in
-`infra/space/kind/lib/build-cache.sh` and merge: readers move to the new, empty
-tags at once and build cold until main's next export has rebuilt each layer
-from upstream. Pull requests based on an older main keep reading the old tags
-until they rebase.
-
-The seed's in-chroot `apt-get update` and package installation still reach the
-Ubuntu archive on every seed build, and `|| dpkg --configure -a` lets a seed
-build complete without its packages when that installation fails.
-
-A layer's key depends on where its base image came from: a base taken from the
-GHCR mirror and the same base pulled from its source give different keys. Main
-exports with the mirror, so a local bring-up reads main's layers only with
-`SPACE_CI_IMAGE_MIRROR=ghcr`, read access to the mirror and cache packages
-(`docker login ghcr.io` while they are private), and
-`SPACE_KIND_BUILD_CACHE_REPOSITORY=ghcr.io/perplexityai/space-kind-build-cache`.
-A registry on the loopback interface (`localhost:<port>/<name>`) is accepted
-for trying the cache locally. Without these, or when the cache or the mirror
-cannot be reached, builds fetch from upstream as before.
+Local Tilt builds can still opt into a registry cache with
+`SPACE_KIND_BUILD_CACHE_REPOSITORY`. Use a registry you manage; for example,
+a loopback registry accepts `localhost:<port>/<name>`. A cache miss builds
+the layers from upstream. Cache keys depend on whether the base came from
+the mirror or its source. See [the cache helper](lib/build-cache.sh) for
+the repository format and [runtime image builds](scripts/runtime-image-cache.sh)
+for the stage names.
 
 ### Scripted steps
 
@@ -1168,7 +1094,7 @@ default; `SPACE_BOOTSTRAP_TIMEOUT` for `up.sh`) for that initialization, while s
 An exited Tilt process or failed evaluation ends the wait early with a log
 tail. Detached bring-up also waits for this initialization, but not application
 builds or rollouts; the timeout is per stage, not a whole-bring-up deadline.
-Kind CI installs the profile while the Rust producer builds, so Tilt's
+Kind CI installs the profile while Bazel builds, so Tilt's
 evaluation finds each release unchanged: its preparation step runs
 `prepare-cluster.sh --observability`, which starts the Datadog preflight and
 `install-observability.sh` as soon as the cluster exists, beside the load of
@@ -2553,7 +2479,9 @@ node layer (`infra/space/packer`): the packages, scripts and enabled systemd
 units that give it a btrfs `/space/cache`, a cgroup subtree, loop-device
 headroom, device permissions, SPACE accounts and the `/space` skeleton before
 any SPACE pod starts. Kind does the same with the **SPACE Kind node image**,
-[`node/Dockerfile`](node/Dockerfile): `kindest/node:v1.34.0` (the default of
+which Bazel builds
+([`//bazel/kind_node:image`](../../../bazel/kind_node/BUILD.bazel)):
+`kindest/node:v1.34.0` (the default of
 the pinned kind v0.30.0, pinned by digest) plus `btrfs-progs`,
 [`node/space-kind-node.sh`](node/space-kind-node.sh) with its libraries, and
 these units, enabled in the image:
@@ -2595,7 +2523,7 @@ The drop-in is written in the version 2 format of kind's own containerd config,
 which imports it, so containerd migrates both into the CRI v1 runtime plugin
 where a deployed node has the handler, and kind's runc settings (the systemd
 cgroup driver, which kubelet adopts from containerd) still apply; the image
-build fails otherwise. Check them with
+test (`//bazel/kind_node:image_test`) checks the resulting files. Check a node with
 `kubectl get --raw /api/v1/nodes/<node>/proxy/configz` and `docker exec <node>
 containerd config dump`.
 
@@ -2620,16 +2548,28 @@ node recreation rather than overwriting binaries that a sandbox may be using.
 The production init container still stages the guest kernel into the cache.
 Recreate existing Kind clusters to pick up this node-image change.
 
-**Distribution.** [`kind-node-image.sh`](scripts/kind-node-image.sh) follows
-`ci/scripts/ci-image.sh`. The tag is the SHA-256 of the image's inputs (the
-Dockerfile and every file it copies), and the build context holds exactly those
-files. `ensure` uses a local image with that tag, else pulls it from
-`ghcr.io/perplexityai/space-kind-node`, else builds it (about ten seconds on a
-warm Docker cache). The bring-up runs it before `kind create`, and the
-renderer writes the tag into the cluster config. Main CI publishes each new tag
-once; Kind CI jobs pull it and fall back to a build. Builds take the
-`kindest/node` base from the third-party image mirror (`ci/mirrored-images.txt`)
-when `SPACE_CI_IMAGE_MIRROR` is set, and from the source otherwise.
+**Distribution.** [`kind-node-image.sh`](scripts/kind-node-image.sh) computes
+the tag from the first 16 hex digits of a SHA-256 over the node layer's
+sources, Bazel node recipes, module pins and publication format. The `inputs`
+command lists all files in the key. The script also pins the `kindest/node`
+base by its multi-platform index; `MODULE.bazel` pins the linux/amd64 manifest
+the image is built on. `ensure` uses a local image with that tag, else pulls it from
+`ghcr.io/perplexityai/space-kind-node`. The bring-up runs it before
+`kind create`, and the renderer writes the tag into the cluster config. Main CI
+publishes each new tag once; Bazel Kind CI instead loads its own
+manifest-tagged images.
+
+When the tag is neither local nor pullable, no Docker build stands in for it:
+- A bring-up that creates a cluster (`up.sh`, the typed `space_smoke` suites)
+  on Linux x86_64 with `bazel` on `PATH` builds and loads the same
+  manifest-tagged pair as Kind CI, whichever builder the service images use,
+  and renders the config with those references.
+- Any other miss stops, names its reason, and says to pull the image or load
+  it under that reference: another host, a hand-run
+  `render-cluster-config.sh`, `scripts/tests/smoke-kind-parallel.sh` (it needs
+  the published image locally or registry access), GitHub Actions, a node
+  image, base or repository override, or a bring-up given prebuilt service
+  images.
 
 With `SPACE_CI_IMAGE_MIRROR` set, `ensure` also pulls that base for the
 control-plane and infra nodes from the mirror. The mirror holds the index's
@@ -2647,7 +2587,8 @@ instead of pulling the index from Docker Hub.
 
 Elsewhere the config names the index and kind pulls it. A package
 administrator has to make the `space-kind-node` package public for bring-ups
-outside CI to pull it; until then they build it, with the same result.
+outside CI to pull it without credentials; until then a pull needs a registry
+login that can read the package.
 
 Firecracker, its jails and the per-sandbox sidecars run on the node under
 `space-runtime-supervisor.service`, so the jails live in the node's mount
@@ -2691,12 +2632,8 @@ published templates.
 
 ## Smoke test
 
-Kind CI produces the Kind Rust artifact image once per run and hands that exact
-image to fourteen isolated runners. Each runner brings up its own Kind/Firecracker stack,
-runs the baseline smoke, then runs one of fourteen duration-balanced partitions of
-the eligible ECW and native inventories. Scenarios remain serial within each
-shard because some mutate cluster-wide state. Every shard must pass for
-`space-ci` to pass.
+See [CI smoke partitions](#ci-smoke-partitions) for the Bazel build and
+test layout. The merge queue does not rerun Kind.
 
 The baseline owns its sandbox as soon as create is admitted, including when
 the operation later fails. A successful round-trip also requires deletion to
@@ -2715,95 +2652,22 @@ paths. The process-identity shell cases still need Linux `/proc` and must be
 validated there. Only the Datadog rendering cases fetch its pinned Helm
 subchart; pure policy checks do not need that dependency.
 
-The CI-only `SPACE_KIND_RUST_ARTIFACTS=prebuilt` mode checks
-`SPACE_KIND_PREBUILT_RUST_IMAGE_ID` against the loaded Docker image and
-`SPACE_KIND_PREBUILT_RUST_SHA`, the commit the image was built from, against
-the checkout. For an image built from another commit, it instead requires the
-image's input key label, `SPACE_KIND_PREBUILT_RUST_KEY` from the handoff, and
-this checkout's recomputed key to agree. A missing or mismatched artifact fails
-rather than falling back to compilation. Local build defaults are unchanged.
+The local Docker handoff and incremental Cargo helpers remain available.
+Bazel CI builds its own images; it does not publish Docker Rust handoffs or
+save incremental Cargo build state. To run the typed part of a shard, select
+a [local smoke profile](#local-smoke-profiles) before bringing up the bench.
+Keep its build and filter settings exported, including
+`SPACE_KIND_RUST_BUILD=release` for release smoke.
 
-A PR's producer skips the build when main already built an image from the same
-Rust inputs. `build-rust-artifacts.sh --input-key` hashes everything the
-Docker build reads:
+```bash
+SKIP_BOOTSTRAP=1 scripts/tests/smoke-kind-typed.sh all 1/14
+```
 
-- both Rust Dockerfiles, and the git mode and blob ID of every path they `COPY`;
-- the `.dockerignore`, any `<Dockerfile>.dockerignore`, and every
-  `.gitattributes` from the root down to each input;
-- the build script and the architecture;
-- the digest the effective mirrored-image list pins for each registry base.
-
-Commits and times are not part of it. There is no key when an input is
-uncommitted or untracked, or when a Dockerfile reads the context in a way the
-key cannot list, such as `ADD` or a bind mount.
-
-Main builds on every push, which proves the producer still builds at its
-commit. A build from committed inputs, with every base from its mirrored
-digest, labels the image with its key and commit. A separate main-only job then
-pushes it to `ghcr.io/perplexityai/space-kind-rust-artifacts:<key>`, replacing
-the key's earlier image, and keeps the twenty newest versions. The shards
-never wait for that push. That job also uploads a digest record of each push,
-`{"key", "digest", "repository", "commit"}`, as the Actions artifact
-`kind-rust-artifact-digest` (kept 30 days), for readers that can pull only by
-digest.
-
-Each PR first tries to pull its key's image. Any miss or failure builds as
-before, with a notice, including a fork, or any PR whose token cannot read the
-package. Setting the repository variable `SPACE_KIND_RUST_REUSE` to `off`
-turns PR reuse off without a code change. A reused image goes through the same
-handoff. The runtime images Tilt builds still record the checkout's commit.
-
-Outside CI, `rust-artifact-handoff.py reuse` can take main's image through a
-pull-through mirror of ghcr.io that serves content by digest, where the
-package itself cannot be read. Set `SPACE_KIND_REGISTRY_MIRROR` to the
-mirror's host and path prefix, under which it serves `ghcr.io/<owner>/<repo>`
-as `<mirror>/<owner>/<repo>`. Reuse then looks up the digest for the
-checkout's input key: in `SPACE_KIND_RUST_DIGESTS_FILE` when that names a JSON
-list of `{"key", "digest"}` records (tests and offline use), otherwise in the
-`kind-rust-artifact-digest` artifacts of the newest main CI push runs,
-read with `gh api` and the caller's GitHub token (`repo` scope), those from the
-checkout's own history first. It pulls the image by that digest, verifies its
-input-key and commit labels as it does a tagged pull, and tags it for the
-handoff. A main commit's record appears as soon as its publish job uploads
-it. With no record for the key, or any failure, it logs one line saying why
-and goes on as before: the tagged pull, then the build.
-
-A PR whose Rust inputs match no published image builds incrementally from
-main's build state instead. Main CI's `kind_rust_state` job builds each main
-commit cold in incremental mode, beside the Kind shards and outside the
-required `space-ci`. It saves three directories to the GitHub Actions cache as
-zstd tar parts (`infra/space/kind/scripts/rust-state-cache.sh`): the Cargo
-target directory, the content-synced source mirror, and the Cargo home. A pull
-request's producer restores the newest state for the same toolchain, Cargo
-config, builder image and its pinned base, build lists and build scripts
-(`rust-state-cache.sh key`), preferring one built from the same `Cargo.lock`,
-and runs `build-rust-artifacts.sh` in incremental mode. The mirror keeps the
-mtimes of files whose content did not change, so Cargo recompiles only the
-crates whose inputs changed since main's build. Without a restored state, or
-when a part is missing or fails to unpack, the producer builds in Docker mode as
-before. The merge queue runs no Kind smoke, so for a PR that selects Kind its
-own run is the last Kind check before merge, and it tests incrementally built
-artifacts whenever a state restores. Building main's state cold keeps a saved
-state from inheriting a stale output of an earlier build, but an input Cargo
-does not track would carry main's compiled crate into a restoring PR; crates
-that embed a directory (`sqlx::migrate!`) watch it from a build script for that
-reason. The state keeps rustc's incremental data
-(`SPACE_KIND_RUST_INCREMENTAL_CODEGEN`, part of its key), so a crate rebuilt
-because a dependency changed reuses its unchanged code generation, and is
-about 3.75 GB. Main CI keeps the newest state of each of the two newest build
-inputs (`ci/scripts/sccache-snapshot.py prune`): two, so an older commit's run
-that saves last cannot delete current main's state. `rust_cache_cleanup` prunes
-with the other target-directory caches, and `kind_rust_state` prunes again
-right after its save. Between build-input changes one state exists, plus one
-for each main run whose save lands before its prune. A PR on older build
-inputs finds none and builds in Docker mode. Setting the repository variable `SPACE_KIND_RUST_STATE` to `off` turns
-both the save and the restore off.
-
-To reproduce a shard, use `scripts/tests/smoke-kind-typed.sh all 1/14` (through
-`14/14`) with the same admin-token setup as a full `all` run, on a bench brought
-up with `SPACE_KIND_TELEMETRY_MODE=otel` and that variable still set, as CI
-does. With the variable set, a bench in another mode fails any shard holding a
-scenario that declares a telemetry mode, the brownout's included; without it,
+For each shard through `14/14`, use the same admin-token setup as a full
+`all` run, on a bench brought up with `SPACE_KIND_TELEMETRY_MODE=otel` and
+that variable still set, as CI does. With the variable set, a bench in another
+mode fails any shard holding a scenario that declares a telemetry mode,
+the brownout's included; without it,
 each such shard skips those scenarios and can pass. The direct CLI equivalent
 is `python -m space_smoke run --all --shard 1/14` for the selected API surface.
 Shards partition the eligible scenarios by duration hint, as described above;

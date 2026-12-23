@@ -2,22 +2,25 @@
 
 load("@rules_systemtest//systemtest:defs.bzl", "systemtest_fixture_rule")
 
-def with_kind_rust_build_env(base_env):
-    """Returns a configurable env dict setting SPACE_KIND_RUST_BUILD from //bazel/core:kind_test_hooks."""
-    return select({
-        "//bazel/core:kind_test_hooks_enabled": dict(base_env, SPACE_KIND_RUST_BUILD = "test-hooks"),
-        "//conditions:default": dict(base_env, SPACE_KIND_RUST_BUILD = "release"),
-    })
-
+# The plugin passes these to the one-shot stack deployment and
+# reports cluster_name, substrate, storage_credentials and telemetry_mode back
+# to the test through the `space.kind.cluster` output. The Rust build mode is
+# not an input: it is read from `images_manifest`, which was built in it.
 kind_cluster = systemtest_fixture_rule(
     impl_id = "//bazel/systemtest:kind_cluster",
     inputs = {
         "cluster_name": "string",
         "substrate": "string",
-        "rust_build": "string",
         "storage_credentials": "string",
         "telemetry_mode": "string",
         "observability_layout": "string",
+        # SPACE_KIND_API_MAX_SURGE, SPACE_KIND_NODECTL_POLL_INTERVAL_SECS,
+        # SPACE_KIND_SKIP_UI and SPACE_CI_IMAGE_MIRROR for stack; empty keeps
+        # its default.
+        "api_max_surge": "string",
+        "nodectl_poll_interval_secs": "string",
+        "skip_ui": "string",
+        "ci_image_mirror": "string",
         "images_manifest": "file",
     },
 )

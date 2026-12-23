@@ -41,6 +41,13 @@ enum GenerationCleanupGuard<'a> {
     Revoked((Option<&'a str>, Ts), Option<Uuid>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CreatedPodCleanupGuard {
+    Allowed,
+    Unmatched,
+    ExecutionChanged,
+}
+
 fn keeps_revoked_execution_state(lc: &str, state: ActiveExecutionState) -> bool {
     state == ActiveExecutionState::RecoveryFailed
         || (state == ActiveExecutionState::Suspended && matches!(lc, "suspending" | "suspended"))
@@ -949,6 +956,90 @@ impl K8sStore {
         Ok(allow)
     }
 
+    async fn check_created_pod_cleanup_guard_in(
+        &self,
+        tx: &mut Tx<'_>,
+        sandbox_id: SandboxId,
+        generation: i64,
+        lifecycle: &str,
+        expected_pod_uid: &PodUid,
+        claim_updated_at: Ts,
+    ) -> Result<CreatedPodCleanupGuard, SubstrateError> {
+        let Some(locked_pod) = self.lock_tracked_pod_in(tx, sandbox_id, generation).await? else {
+            return Ok(CreatedPodCleanupGuard::Unmatched);
+        };
+        let non_term = is_non_terminal_lc(lifecycle);
+        if non_term {
+            let exec_state =
+                Self::lock_active_execution_state_in(tx, sandbox_id, generation).await?;
+            if !super::pod_placement::sandbox_allows_fenced_node_placement(lifecycle)
+                || exec_state.is_some_and(|s| keeps_revoked_execution_state(lifecycle, s))
+            {
+                return Ok(CreatedPodCleanupGuard::Unmatched);
+            }
+        }
+        match normalize_pod_uid(locked_pod.pod_uid.as_deref()) {
+            Some(cur_uid) if cur_uid != expected_pod_uid.as_str() => {
+                Ok(CreatedPodCleanupGuard::ExecutionChanged)
+            }
+            None if !(locked_pod.pod_ip.is_none()
+                && (!non_term || locked_pod.updated_at == claim_updated_at)) =>
+            {
+                Ok(CreatedPodCleanupGuard::Unmatched)
+            }
+            _ => Ok(CreatedPodCleanupGuard::Allowed),
+        }
+    }
+
+    pub(crate) async fn created_pod_cleanup_authorized(
+        &self,
+        sandbox_id: SandboxId,
+        generation: i64,
+        activation_attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId,
+        expected_pod_uid: &PodUid,
+        claim_updated_at: Ts,
+    ) -> Result<Option<std::time::Duration>, SubstrateError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .db_context("failed to start created-pod cleanup authorization transaction")?;
+        let Some((lifecycle, _, _)) =
+            Self::lock_sandbox_for_pod_teardown_in(&mut tx, sandbox_id).await?
+        else {
+            let _ = tx.rollback().await;
+            return Ok(None);
+        };
+        if !matches!(
+            self.check_created_pod_cleanup_guard_in(
+                &mut tx,
+                sandbox_id,
+                generation,
+                &lifecycle,
+                expected_pod_uid,
+                claim_updated_at,
+            )
+            .await?,
+            CreatedPodCleanupGuard::Allowed
+        ) {
+            let _ = tx.rollback().await;
+            return Ok(None);
+        }
+        let what = "failed to lock active execution owner for created-pod cleanup authorization";
+        let owner = pplx_space_sandbox_store::k8s_executions::activation_fence::lock_attempt_owner(
+            &mut tx, sandbox_id, generation,
+        )
+        .await
+        .db_context(what)?;
+        let lease_remaining = owner.and_then(|row| {
+            (row.activation_attempt_id == Some(activation_attempt_id.as_uuid())
+                && row.lease_remaining_secs > 0.0)
+                .then(|| std::time::Duration::from_secs_f64(row.lease_remaining_secs))
+        });
+        let _ = tx.rollback().await;
+        Ok(lease_remaining)
+    }
+
     pub(crate) async fn forget_created_pod_tracking(
         &self,
         sandbox_id: SandboxId,
@@ -1094,36 +1185,26 @@ impl K8sStore {
 
         let mut activation_attempt_id = activation_attempt_id;
         if let GenerationCleanupGuard::CreatedPod((expected_uid, claim_ts)) = cleanup_guard {
-            let Some(locked_pod) = self
-                .lock_tracked_pod_in(&mut tx, sandbox_id, generation)
+            match self
+                .check_created_pod_cleanup_guard_in(
+                    &mut tx,
+                    sandbox_id,
+                    generation,
+                    &lifecycle,
+                    expected_uid,
+                    claim_ts,
+                )
                 .await?
-            else {
-                let _ = tx.rollback().await;
-                return Ok(PodTrackingCleanup::Unmatched);
-            };
-            let non_term = is_non_terminal_lc(&lifecycle);
-            if non_term {
-                let exec_state =
-                    Self::lock_active_execution_state_in(&mut tx, sandbox_id, generation).await?;
-                if !super::pod_placement::sandbox_allows_fenced_node_placement(&lifecycle)
-                    || exec_state.is_some_and(|s| keeps_revoked_execution_state(&lifecycle, s))
-                {
+            {
+                CreatedPodCleanupGuard::Allowed => {}
+                CreatedPodCleanupGuard::Unmatched => {
                     let _ = tx.rollback().await;
                     return Ok(PodTrackingCleanup::Unmatched);
                 }
-            }
-            match normalize_pod_uid(locked_pod.pod_uid.as_deref()) {
-                Some(cur_uid) if cur_uid != expected_uid.as_str() => {
+                CreatedPodCleanupGuard::ExecutionChanged => {
                     let _ = tx.rollback().await;
                     return Ok(PodTrackingCleanup::ExecutionChanged);
                 }
-                None if !(locked_pod.pod_ip.is_none()
-                    && (!non_term || locked_pod.updated_at == claim_ts)) =>
-                {
-                    let _ = tx.rollback().await;
-                    return Ok(PodTrackingCleanup::Unmatched);
-                }
-                _ => {}
             }
         }
         if let GenerationCleanupGuard::Revoked(rev, tok) = cleanup_guard {

@@ -77,6 +77,14 @@ startupProbe:
   periodSeconds: 5
   failureThreshold: 18
 
+# /readyz cadence. A failing replica leaves the entry Services after
+# failureThreshold x periodSeconds (15 s here). values-kind.yaml probes the
+# Kind bench faster with the same window.
+readinessProbe:
+  initialDelaySeconds: 3
+  periodSeconds: 5
+  failureThreshold: 3
+
 # A replacement counts as available only after staying Ready this long, two
 # readiness periods, so one that fails its first probes stops the rollout
 # before an old replica is retired.
@@ -234,8 +242,8 @@ dataPlanePublicUrl: ""
 # `text/event-stream`. Empty answers those creates with the JSON handle.
 dataPlaneInternalUrl: http://space-data-plane:8090
 
-# Deploy-time masters for the two space-api guardrails whose dynamic flag the
-# `eppo` block below can only ever *close*. What they add is the ability to
+# Deploy-time masters for the two space-api guardrails whose dynamic flag a
+# feature-flag provider can only ever *close*. What they add is the ability to
 # turn a guardrail off on a bench with no flag provider.
 #
 # Empty rather than the binary's own default, and rendered either way: an

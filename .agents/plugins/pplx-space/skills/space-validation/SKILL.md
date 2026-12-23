@@ -31,9 +31,8 @@ Read only the references that match the task:
   read `references/load-testing.md` if supplied with this skill; otherwise use
   the deployment's load-testing runbook. Confirm its target, monitoring, abort,
   and cleanup procedures before launching load.
-- Buildkite pipelines, dynamic upload, CI test inventory, privileged-container
-  cgroup namespaces, or CI images:
-  [CI pipeline](references/ci-pipeline.md).
+- GitHub Actions and Bazel CI lanes, CI test inventory, privileged tests, or
+  CI images: [CI pipeline](references/ci-pipeline.md).
 
 Targeted tests are for iteration. Use the owning domain skill's final validation
 before committing or opening a PR; `$space-rust-development` owns the complete

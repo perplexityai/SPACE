@@ -116,6 +116,17 @@ test('operator display shows verified external identity and provider name when m
   assert.match(resolved.tooltip, /Root Admin/);
 });
 
+test('a verified operator can use their matching profile name but not another account’s name', () => {
+  const user = { display_name: 'Jordan Avery', email: 'operator@example.com', role: 'admin' };
+  const mode = { mode: 'external', providerName: 'Company SSO', logoutUrl: null } as const;
+  const same = resolveConsoleOperatorDisplay(user, { email: user.email }, mode, 'Admin');
+  assert.equal(same.label, 'Jordan Avery');
+  assert.equal(same.initials, 'JA');
+  const named = resolveConsoleOperatorDisplay(user, { email: 'guest@example.com', display_name: 'Sam Lee' }, mode, 'Admin');
+  assert.equal(named.label, 'Sam Lee');
+  assert.equal(named.initials, 'SL');
+});
+
 test('operator display uses local account and role in password mode and single-token initials cleanly', () => {
   const password = resolveConsoleOperatorDisplay(
     { display_name: 'Root Admin', email: 'root@local', role: 'organization_admin' },

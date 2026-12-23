@@ -114,10 +114,38 @@ async fn execution_currency_is_answered_to_the_execution_node() -> TestResult {
     );
     assert!(k8s_executions::retire::finish_generation(pool, sandbox_id, 2, "replaced").await?);
     insert_execution_on(pool, sandbox_id, 3, None, "worker-a").await?;
+    let unclaimed = currency(3, source_ip).await?.into_inner();
+    assert_eq!(unclaimed.currency(), ExecutionCurrency::Current);
+    assert_eq!(unclaimed.route_activation_id, None);
+    assert_eq!(
+        unclaimed.pod_uid,
+        Some(format!(
+            "space-sbx-{}-g3-uid",
+            sandbox_id.as_uuid().simple()
+        ))
+    );
+    // The operation owns this legacy pod, but is not its published route.
+    let attempt = SandboxActivationAttemptId::new();
+    let mut tx = Db::from(pool.clone()).begin().await?;
+    k8s_executions::activation_fence::lock_attempt_owner(&mut tx, sandbox_id, 3)
+        .await?
+        .ok_or("missing legacy execution")?;
+    k8s_executions::activation_fence::claim_attempt_adopting_legacy_route(
+        &mut tx, sandbox_id, 3, attempt, "started", 60,
+    )
+    .await?
+    .ok_or("legacy pod not claimed")?;
+    tx.commit().await?;
     let unrouted = currency(3, source_ip).await?.into_inner();
     assert_eq!(unrouted.currency(), ExecutionCurrency::Current);
     assert_eq!(unrouted.route_activation_id, None);
-    assert!(unrouted.pod_uid.is_some());
+    assert_eq!(
+        unrouted.pod_uid,
+        Some(format!(
+            "space-sbx-{}-g3-uid",
+            sandbox_id.as_uuid().simple()
+        ))
+    );
     assert_eq!(
         currency(4, source_ip).await?.into_inner().currency(),
         ExecutionCurrency::Unspecified,

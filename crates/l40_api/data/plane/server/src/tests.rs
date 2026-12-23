@@ -5675,3 +5675,176 @@ fn ecw_answers_refusals_with_retry_after_and_full_disks_by_reason() {
     assert_eq!(plain.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(plain.retry_after, None);
 }
+
+#[derive(Clone)]
+struct FederatedEcwAgentRouteStub {
+    sandbox_id: SandboxId,
+    org_id: OrgId,
+    node_id: NodeId,
+    expected_agent_token_sha256: String,
+    calls: Arc<AtomicUsize>,
+}
+
+impl tonic::server::NamedService for FederatedEcwAgentRouteStub {
+    const NAME: &'static str = "space.node.api.v1.ClusterApi";
+}
+
+impl tonic::server::UnaryService<UnstableResolveSandboxServiceRouteRequest>
+    for FederatedEcwAgentRouteStub
+{
+    type Response = UnstableResolveSandboxServiceRouteResponse;
+    type Future = std::future::Ready<Result<tonic::Response<Self::Response>, tonic::Status>>;
+
+    fn call(
+        &mut self,
+        request: tonic::Request<UnstableResolveSandboxServiceRouteRequest>,
+    ) -> Self::Future {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let has_valid_agent_token = request.get_ref().credential_proofs.iter().any(|proof| {
+            proof.kind == SandboxServiceRouteCredentialKind::SandboxAgentToken as i32
+                && proof.sha256 == self.expected_agent_token_sha256
+        });
+        if !has_valid_agent_token {
+            return std::future::ready(Err(tonic::Status::unauthenticated(
+                "invalid sandbox agent route credentials",
+            )));
+        }
+        std::future::ready(Ok(tonic::Response::new(
+            UnstableResolveSandboxServiceRouteResponse {
+                sandbox_id: self.sandbox_id.to_string(),
+                org_id: self.org_id.to_string(),
+                port: ECW_ENVD_PORT,
+                lifecycle: "started".into(),
+                route_generation: 1,
+                current_node_id: self.node_id.to_string(),
+                backend: Some(DataPlaneBackendEndpoint {
+                    node_id: self.node_id.to_string(),
+                    endpoint: "http://127.0.0.1:9800".into(),
+                    transport: Some("grpc".into()),
+                }),
+                template_id: Some("base".into()),
+                space_api_route_token: None,
+                service_port_ingress_token: None,
+            },
+        )))
+    }
+}
+
+impl<B> tower::Service<axum::http::Request<B>> for FederatedEcwAgentRouteStub
+where
+    B: http_body::Body + Send + 'static,
+    B::Error: Into<tonic::codegen::StdError> + Send + 'static,
+{
+    type Response = axum::http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = futures_util::future::BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: axum::http::Request<B>) -> Self::Future {
+        assert!(
+            request
+                .uri()
+                .path()
+                .ends_with("/UnstableResolveSandboxServiceRoute")
+        );
+        let service = self.clone();
+        Box::pin(async move {
+            let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+            Ok(grpc.unary(service, request).await)
+        })
+    }
+}
+
+#[tokio::test]
+async fn ecw_agent_route_cache_does_not_serve_api_key_only_after_token_warmup() {
+    if !pplx_space_test_env::enter_test_process(&[(
+        "SPACE_INTERNAL_RPC_INSECURE_DEV",
+        Some(std::ffi::OsStr::new("true")),
+    )]) {
+        return;
+    }
+
+    let sandbox_id = SandboxId::new();
+    let agent_token = "federated-agent-token";
+    let api_key = "federated-org-api-key";
+    let calls = Arc::new(AtomicUsize::new(0));
+    let stub = FederatedEcwAgentRouteStub {
+        sandbox_id,
+        org_id: OrgId::new(),
+        node_id: NodeId::new(),
+        expected_agent_token_sha256: token_sha256(agent_token),
+        calls: calls.clone(),
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind cluster-api route stub");
+    let addr = listener.local_addr().expect("stub addr");
+    let (_reporter, health) = pplx_space_grpc_server::grpc_health_service();
+    tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(health)
+            .add_service(stub)
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await;
+    });
+
+    let cluster_api =
+        pplx_space_node_api_client::cluster::connect(format!("http://{addr}"), "test")
+            .await
+            .expect("connect to cluster-api route stub");
+    let mut state = test_data_plane_state_with_ecw_hosts().await;
+    state.cluster_api = ClusterApiClients::service_only(cluster_api);
+
+    let host = format!("{ECW_ENVD_PORT}-{sandbox_id}.example.test");
+    let headers_with = |token: Option<&str>, key: Option<&str>| {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_str(&host).unwrap());
+        if let Some(token) = token {
+            headers.insert(
+                ECW_ENVD_ACCESS_TOKEN_HEADER,
+                HeaderValue::from_str(token).unwrap(),
+            );
+        }
+        if let Some(key) = key {
+            headers.insert(ECW_API_KEY_HEADER, HeaderValue::from_str(key).unwrap());
+        }
+        headers
+    };
+
+    // Warm the route cache with a token-authenticated request.
+    let token_headers = headers_with(Some(agent_token), None);
+    let warmed = runtime_route::resolve_ecw_envd_route(&state, &token_headers)
+        .await
+        .expect("token-authenticated agent route should resolve");
+    assert_eq!(warmed.sandbox_id, sandbox_id);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Repeating the same token-authenticated request hits the route cache.
+    let cached = runtime_route::resolve_ecw_envd_route(&state, &token_headers)
+        .await
+        .expect("cached token-authenticated route should resolve");
+    assert_eq!(cached.sandbox_id, sandbox_id);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Also warm the route cache with both agent token and org API key headers.
+    let combined_headers = headers_with(Some(agent_token), Some(api_key));
+    runtime_route::resolve_ecw_envd_route(&state, &combined_headers)
+        .await
+        .expect("combined token + api key route should resolve");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // A subsequent API-key-only request must miss the route cache and be rejected.
+    let api_key_only_headers = headers_with(None, Some(api_key));
+    let rejected = runtime_route::resolve_ecw_envd_route(&state, &api_key_only_headers)
+        .await
+        .expect_err("API-key-only request must not reuse a token-warmed route cache entry");
+    assert_eq!(rejected.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}

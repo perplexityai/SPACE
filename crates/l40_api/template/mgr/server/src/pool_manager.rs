@@ -472,6 +472,7 @@ async fn do_create_from_base(
 
     let create_resp = sbx_client
         .create(pplx_space_sbx_mgr_client::proto::CreateRequest {
+            expected_policy_ref: String::new(),
             environment: None,
             template: template.to_string(),
             owner: TEMPLATE_MANAGER_SANDBOX_OWNER.to_string(),
@@ -504,6 +505,8 @@ async fn do_create_from_base(
             template_network_policy_generation: 0,
             template_network_policy_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
             route_identity: None,
+            guest_config_json: None,
+            guest_config_generation: 0,
         })
         .await?;
     let created = create_resp.into_inner();
@@ -531,6 +534,7 @@ async fn do_create_from_base(
                 suspend_restore_storage_uri: None,
                 suspend_restore_source_node: None,
                 route_identity: None,
+                memory_declared: false,
             })
             .await?;
 
@@ -646,6 +650,7 @@ async fn do_clone_and_start(
                 suspend_restore_storage_uri: None,
                 suspend_restore_source_node: None,
                 route_identity: None,
+                memory_declared: false,
             })
             .await?;
 

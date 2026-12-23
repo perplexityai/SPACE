@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useSearchParams } from 'wouter';
-import { Alert, App, Button, Input, Select, Space, Table, Tooltip, Typography } from 'antd';
+import { Alert, Button, Input, Select, Space, Table, Tooltip, Typography } from 'antd';
 import {
   IconActivity,
   IconAlertCircle,
@@ -16,11 +16,11 @@ import {
 } from '@tabler/icons-react';
 import type { ColumnsType } from 'antd/es/table';
 
-import { MetricCard, PageHeader, SectionPanel, StatusPill, type SemanticTone } from '@/components/ui-primitives';
+import { MetricCard, PageHeader, StatusPill, type SemanticTone } from '@/components/ui-primitives';
+import { useRecordPage } from '@/components/responsive-records';
 import { adminApi } from '@/lib/api';
 import { actorsToLookUp, mergeNewest, sandboxTargetForms } from '@/lib/operation-list';
 import { publicSandboxIdFromAny } from '@/lib/sandbox-id';
-import { tablePagination } from '@/lib/table-pagination';
 import type { Organization, PublicOperationRecord, User } from '@/lib/types';
 
 const { Text } = Typography;
@@ -146,11 +146,24 @@ function stateIcon(state: string) {
   }
 }
 
-function targetLink(op: AdminOperation) {
+function rowActionStyle(mobile: boolean) {
+  const size = mobile ? 'var(--touch-size)' : 24;
+  return {
+    display: 'inline-flex',
+    alignItems: 'center',
+    minWidth: size,
+    minHeight: size,
+    maxWidth: '100%',
+    overflowWrap: 'anywhere',
+    fontSize: 'var(--type-compact)',
+  } as const;
+}
+
+function targetLink(op: AdminOperation, mobile = false) {
   if (!op.target_id) return '-';
   if (op.target_type === 'sandbox') {
     const link = (
-      <Link href={`/dashboard/sandboxes/${publicSandboxIdFromAny(op.target_id)}`}>
+      <Link style={rowActionStyle(mobile)} href={`/dashboard/sandboxes/${publicSandboxIdFromAny(op.target_id)}`}>
         <code className="space-mono">{op.target_id}</code>
       </Link>
     );
@@ -164,7 +177,7 @@ function targetLink(op: AdminOperation) {
   }
   if (op.target_type === 'template') {
     return (
-      <Link href={`/dashboard/templates/${encodeURIComponent(op.target_id)}`}>
+      <Link style={rowActionStyle(mobile)} href={`/dashboard/templates/${encodeURIComponent(op.target_id)}`}>
         <code className="space-mono">template:{op.target_id}</code>
       </Link>
     );
@@ -251,13 +264,14 @@ function buildUrlQuery(filters: OperationsUrlState): string {
 }
 
 export default function OperationsPage() {
-  const { message } = App.useApp();
   const [pathname, navigate] = useLocation();
   const [searchParams] = useSearchParams();
   const initial = useMemo(() => readUrlFilters(searchParams), []);
 
   const [operations, setOperations] = useState<AdminOperation[]>([]);
+  const page = useRecordPage(operations, 'operations');
   const [orgs, setOrgs] = useState<Organization[]>([]);
+  const [orgsError, setOrgsError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -431,15 +445,26 @@ export default function OperationsPage() {
       });
   };
 
-  useEffect(load, [state, orgId, kind, targetType, targetId, opId, limit]);
+  // A manual refresh can retain matching rows, but a different query cannot.
   useEffect(() => {
-    loadQueueDepth();
-  }, []);
-  useEffect(() => {
+    setOperations([]);
+    setError(null);
+    load();
+  }, [state, orgId, kind, targetType, targetId, opId, limit]);
+
+  const loadOrgs = () => {
     adminApi
       .get<Organization[]>('/v1/orgs')
-      .then(setOrgs)
-      .catch((err: unknown) => message.error(err instanceof Error ? err.message : 'Failed to load organizations'));
+      .then(rows => {
+        setOrgs(rows);
+        setOrgsError(null);
+      })
+      .catch((err: unknown) => setOrgsError(err instanceof Error ? err.message : 'Failed to load organizations'));
+  };
+
+  useEffect(() => {
+    loadQueueDepth();
+    loadOrgs();
   }, []);
 
   const orgNames = useMemo(() => new Map(orgs.map((org) => [org.id, org.name])), [orgs]);
@@ -494,9 +519,12 @@ export default function OperationsPage() {
     return { total: operations.length, succeeded, span };
   }, [operations]);
 
-  const activeTriageTab: OperationsTriageTab | null =
-    !state ? 'all' : state === 'failed' ? 'failed' : state === 'in_flight' ? 'in_flight' : null;
+  const activeTriageTab: OperationsTriageTab | null = opId.trim()
+    ? null
+    : !state ? 'all' : state === 'failed' ? 'failed' : state === 'in_flight' ? 'in_flight' : null;
 
+  const noSnapshot = !operations.length && (loading || error !== null);
+  const summaryStatus = loading ? 'Loading operations…' : 'Operations unavailable';
   const failedDisplay = formatBoundedCount(queueDepth.failed);
   const inFlightDisplay = formatInFlightCount(queueDepth.running, queueDepth.queued);
   const inFlightNumeric = (queueDepth.running ?? 0) + (queueDepth.queued ?? 0);
@@ -512,8 +540,24 @@ export default function OperationsPage() {
 
   const handleRefresh = () => {
     loadQueueDepth();
+    if (orgsError) loadOrgs();
     if (!applyTyped()) load();
   };
+
+  const operationLookup = (id: string, mobile = false) => (
+    <button
+      type="button"
+      aria-label={`Filter by operation ${id}`}
+      onClick={() => {
+        setOpInput(id);
+        setOpId(id);
+      }}
+      className="space-mono space-inline-link"
+      style={{ ...rowActionStyle(mobile), background: 'none', border: 0, padding: 0, textAlign: 'left', cursor: 'pointer' }}
+    >
+      {id}
+    </button>
+  );
 
   const columns: ColumnsType<AdminOperation> = [
     {
@@ -522,7 +566,7 @@ export default function OperationsPage() {
       width: 126,
       render: (v: string) => (
         <Tooltip title={v}>
-          <span className="space-tabular" style={{ whiteSpace: 'nowrap', fontSize: 12.5 }}>
+          <span className="space-tabular" style={{ whiteSpace: 'nowrap', fontSize: 'var(--type-compact)' }}>
             {new Date(v).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
           </span>
         </Tooltip>
@@ -533,40 +577,21 @@ export default function OperationsPage() {
       dataIndex: 'kind',
       width: 310,
       render: (v: string, op) => (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <code className="space-mono" style={{ fontSize: 12.5, color: 'var(--fg-primary)', overflowWrap: 'anywhere' }}>
+            <code className="space-mono" style={{ fontSize: 'var(--type-compact)', color: 'var(--fg-primary)', overflowWrap: 'anywhere' }}>
               {v}
             </code>
-            <Tooltip title={`Click to filter by ${op.id}`}>
-              <button
-                type="button"
-                onClick={() => {
-                  setOpInput(op.id);
-                  setOpId(op.id);
-                }}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  padding: 0,
-                  cursor: 'pointer',
-                  fontSize: 11,
-                  color: 'var(--fg-tertiary)',
-                }}
-                className="space-mono"
-              >
-                {op.id}
-              </button>
-            </Tooltip>
+            {operationLookup(op.id)}
           </div>
-          <div style={{ fontSize: 11.5, overflowWrap: 'anywhere' }}>{targetLink(op)}</div>
+          <div style={{ fontSize: 'var(--type-compact)', overflowWrap: 'anywhere' }}>{targetLink(op)}</div>
         </div>
       ),
     },
     {
       title: 'State',
       dataIndex: 'state',
-      width: 112,
+      width: 136,
       render: (v: string) => (
         <StatusPill tone={stateTone(v)} icon={stateIcon(v)}>
           {v}
@@ -580,9 +605,9 @@ export default function OperationsPage() {
       render: (v: string | null, op) => {
         const actor = op.actor_user_id ? (op.actor_email ?? actorEmails[op.actor_user_id] ?? op.actor_user_id) : null;
         return (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
             {v ? (
-              <Link href={`/dashboard/orgs/${v}`} style={{ fontSize: 12.5, overflowWrap: 'anywhere' }}>
+              <Link href={`/dashboard/orgs/${v}`} style={rowActionStyle(false)}>
                 {orgNames.get(v) ?? v}
               </Link>
             ) : (
@@ -591,7 +616,7 @@ export default function OperationsPage() {
             {op.actor_user_id && actor ? (
               <Link
                 href={`/dashboard/users/${op.actor_user_id}`}
-                style={{ fontSize: 11.5, color: 'var(--fg-secondary)', overflowWrap: 'anywhere' }}
+                style={{ ...rowActionStyle(false), color: 'var(--fg-secondary)' }}
               >
                 {actor}
               </Link>
@@ -653,9 +678,9 @@ export default function OperationsPage() {
         />
         <MetricCard
           label="Loaded rows"
-          value={viewSummary.total}
+          value={noSnapshot ? '—' : viewSummary.total}
           meta={
-            opId.trim()
+            noSnapshot ? summaryStatus : opId.trim()
               ? `Direct lookup: ${opId.trim()}`
               : viewSummary.span
                 ? `Newest ${limit} · spans ${viewSummary.span}`
@@ -666,21 +691,20 @@ export default function OperationsPage() {
         />
         <MetricCard
           label="Succeeded in view"
-          value={viewSummary.succeeded}
-          tone="positive"
-          meta={state === 'succeeded' ? 'Filtered to succeeded' : `In current ${viewSummary.total}-row window`}
+          value={noSnapshot ? '—' : viewSummary.succeeded}
+          tone={noSnapshot ? 'neutral' : 'positive'}
+          meta={noSnapshot ? summaryStatus : state === 'succeeded' ? 'Filtered to succeeded' : `In current ${viewSummary.total}-row window`}
           icon={<IconCircleCheck size={15} stroke={1.75} />}
           onClick={() => withListFilter(setState)(state === 'succeeded' ? undefined : 'succeeded')}
         />
       </div>
 
-      <div className="space-triage-tabs" role="tablist" aria-label="Operation triage">
+      <div className="space-triage-tabs" role="group" aria-label="Operation triage">
         {triageTabs.map((item) => (
           <button
             key={item.key}
             type="button"
-            role="tab"
-            aria-selected={activeTriageTab === item.key}
+            aria-pressed={activeTriageTab === item.key}
             className="space-triage-pill"
             data-active={activeTriageTab === item.key ? 'true' : 'false'}
             onClick={() => selectTriageTab(item.key)}
@@ -691,10 +715,17 @@ export default function OperationsPage() {
         ))}
       </div>
 
-      <div className="space-filter-bar">
+      {orgsError && (
+        <Alert
+          type="warning" showIcon style={{ marginBottom: 12 }}
+          title={`Organization choices unavailable: ${orgsError}`}
+          action={<Button size="small" onClick={loadOrgs}>Retry</Button>}
+        />
+      )}
+      <div className="space-filter-bar space-operation-filters">
         <Input
           allowClear
-          placeholder="Operation ID (op_...)"
+          placeholder="Operation ID"
           prefix={<IconSearch size={14} stroke={1.75} style={{ color: 'var(--fg-tertiary)' }} />}
           value={opInput}
           onChange={(e) => {
@@ -738,10 +769,10 @@ export default function OperationsPage() {
           placeholder="Target ID"
           title="Forks are listed under their source sandbox's bare UUID; an sbx_ ID or a UUID finds both."
           suffix={
-            <Tooltip title="Forks are listed under their source sandbox's bare UUID. An sbx_ ID or a bare UUID, dashed or not, searches both forms so the sandbox's own operations and its forks are included.">
-              <span style={{ display: 'inline-flex', color: 'var(--fg-tertiary)' }}>
+            <Tooltip trigger={['hover', 'focus', 'click']} title="Forks are listed under their source sandbox's bare UUID. An sbx_ ID or a bare UUID, dashed or not, searches both forms so the sandbox's own operations and its forks are included.">
+              <button type="button" aria-label="Target ID search help" style={{ display: 'inline-flex', color: 'var(--fg-secondary)', border: 0, background: 'none', padding: 4, cursor: 'help' }}>
                 <IconInfoCircle size={15} stroke={1.75} />
-              </span>
+              </button>
             </Tooltip>
           }
           value={targetInput}
@@ -767,7 +798,7 @@ export default function OperationsPage() {
         <Select
           value={limit}
           onChange={withTypedFilters(setLimit)}
-          style={{ width: 120, flexShrink: 0 }}
+          style={{ width: 144, flexShrink: 0 }}
           options={[50, 100, API_MAX_LIMIT].map((n) => ({ value: n, label: `Newest ${n}` }))}
           aria-label="Row limit"
         />
@@ -795,7 +826,7 @@ export default function OperationsPage() {
             alignItems: 'center',
             gap: 6,
             marginBottom: 10,
-            fontSize: 12.5,
+            fontSize: 'var(--type-compact)',
             color: 'var(--fg-secondary)',
           }}
         >
@@ -810,34 +841,41 @@ export default function OperationsPage() {
         <Alert
           type="error"
           showIcon
-          title={operations.length ? `${error}. The rows below are from the previous filters.` : error}
+          title={operations.length ? `${error}. Showing previously loaded operations.` : error}
+          action={<Button size="small" loading={loading} onClick={load}>Retry</Button>}
           style={{ marginBottom: 14 }}
         />
       ) : null}
 
-      <SectionPanel noPadding>
+      <section
+        ref={page.results}
+        tabIndex={-1}
+        className="space-panel space-admin-collection"
+        data-compact-at="activity"
+        aria-label="Operations results"
+      >
         <div className="space-desktop-only">
           <Table
             className="compact-table"
             columns={columns}
-            dataSource={operations}
+            dataSource={page.rows}
             rowKey="id"
             size="small"
             loading={loading}
             scroll={{ x: 960 }}
-            pagination={tablePagination('operations')}
-            locale={{ emptyText: error ? 'Not loaded' : 'No operations match these filters' }}
+            pagination={false}
+            locale={{ emptyText: loading ? null : error ? 'Not loaded' : 'No operations match these filters' }}
           />
         </div>
 
         <div className="space-mobile-only">
           {operations.length === 0 ? (
-            <div style={{ padding: 18, fontSize: 13, color: 'var(--fg-secondary)' }}>
+            <div style={{ padding: 18, fontSize: 'var(--type-compact)', color: 'var(--fg-secondary)' }}>
               {loading ? 'Loading operations...' : error ? 'Not loaded' : 'No operations match these filters'}
             </div>
           ) : (
             <div className="space-mobile-list">
-              {operations.map((op) => {
+              {page.rows.map((op) => {
                 const actor = op.actor_user_id
                   ? (op.actor_email ?? actorEmails[op.actor_user_id] ?? op.actor_user_id)
                   : null;
@@ -847,7 +885,7 @@ export default function OperationsPage() {
                       <code
                         className="space-mono"
                         style={{
-                          fontSize: 13,
+                          fontSize: 'var(--type-compact)',
                           fontWeight: 500,
                           color: 'var(--fg-primary)',
                           overflowWrap: 'anywhere',
@@ -863,14 +901,15 @@ export default function OperationsPage() {
                       </span>
                     </div>
 
+                    {operationLookup(op.id, true)}
                     <div
                       className="space-mono"
                       style={{
-                        fontSize: 11.5,
+                        fontSize: 'var(--type-compact)',
                         overflowWrap: 'anywhere',
                       }}
                     >
-                      {targetLink(op)}
+                      {targetLink(op, true)}
                     </div>
 
                     <div className="space-mobile-row-meta" style={{ justifyContent: 'space-between' }}>
@@ -879,9 +918,7 @@ export default function OperationsPage() {
                           <Link
                             href={`/dashboard/orgs/${op.org_id}`}
                             className="space-inline-link"
-                            style={{
-                              overflowWrap: 'anywhere',
-                            }}
+                            style={rowActionStyle(true)}
                           >
                             {orgNames.get(op.org_id) ?? op.org_id}
                           </Link>
@@ -892,9 +929,9 @@ export default function OperationsPage() {
                           <Link
                             href={`/dashboard/users/${op.actor_user_id}`}
                             style={{
+                              ...rowActionStyle(true),
                               color: 'var(--fg-secondary)',
                               textDecoration: 'none',
-                              overflowWrap: 'anywhere',
                             }}
                           >
                             {actor}
@@ -922,7 +959,7 @@ export default function OperationsPage() {
 
                     <div
                       style={{
-                        fontSize: 12.5,
+                        fontSize: 'var(--type-compact)',
                         overflowWrap: 'anywhere',
                         wordBreak: 'break-word',
                         lineHeight: 1.4,
@@ -937,7 +974,8 @@ export default function OperationsPage() {
             </div>
           )}
         </div>
-      </SectionPanel>
+        {page.pager}
+      </section>
     </div>
   );
 }

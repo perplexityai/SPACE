@@ -38,7 +38,7 @@ wrapper, holds the Kubernetes tests that reach code only `pplx-space-api` has
 (cluster admission, `SandboxController`, `controllers::test_fixtures`), and
 two groups that reach only the wrapper and its adapters (`dispatch`, and
 `direct_substrate` on Direct). They compile only with api's `kubernetes`
-feature: CI's `--workspace --all-features` run includes them, but
+feature: CI's Bazel `//crates/l40_api/api:unit_test` target enables it, but
 `cargo test -p pplx-space-api` silently skips them.
 
 api's and the lifecycle crate's dev-dependencies on the adapter mean every

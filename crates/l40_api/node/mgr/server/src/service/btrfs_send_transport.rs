@@ -11,7 +11,6 @@ use uuid::Uuid;
 use super::{NodeManagerService, artifact_fs, btrfs_send_source, trusted_paths};
 use crate::proto::*;
 
-#[cfg(target_os = "linux")]
 use super::btrfs_send_stream as framing;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
@@ -34,13 +33,12 @@ const CAPABILITIES_ALLOWED: &[UdsPeerPrincipal] = &[
 ];
 type Body = Pin<Box<dyn tokio_stream::Stream<Item = Result<BtrfsSendChunk, Status>> + Send>>;
 
-/// `Aborted`: the stream was produced, but cannot be trusted; volume-manager
-/// retries the whole transfer with a fresh send.
-#[cfg(target_os = "linux")]
-fn framing_status(error: framing::FramingError) -> Status {
+pub(super) fn framing_rejection(
+    error: &framing::FramingError,
+) -> crate::metrics::node_manager::BtrfsSendStreamRejection {
     use crate::metrics::node_manager::BtrfsSendStreamRejection as Rejection;
     use framing::FramingError;
-    let reason = match error {
+    match error {
         FramingError::BadMagic => Rejection::BadMagic,
         FramingError::Version(_) => Rejection::Version,
         FramingError::Command { .. } => Rejection::Command,
@@ -48,8 +46,20 @@ fn framing_status(error: framing::FramingError) -> Status {
         FramingError::Crc { .. } => Rejection::Crc,
         FramingError::DataAfterEnd { .. } => Rejection::DataAfterEnd,
         FramingError::Truncated { .. } => Rejection::Truncated,
-    };
-    crate::metrics::node_manager::btrfs_send_stream_rejected(reason);
+        FramingError::SpecialFile { .. } => Rejection::SpecialFile,
+        FramingError::CloneSource { .. } => Rejection::CloneSource,
+        FramingError::ClonePath { .. } => Rejection::ClonePath,
+        FramingError::Attributes { .. } => Rejection::Attributes,
+        FramingError::Subvolume { .. } => Rejection::Subvolume,
+        FramingError::Parent { .. } => Rejection::Parent,
+    }
+}
+
+/// `Aborted`: the stream was produced, but cannot be trusted; volume-manager
+/// retries the whole transfer with a fresh send.
+#[cfg(target_os = "linux")]
+fn framing_status(error: framing::FramingError) -> Status {
+    crate::metrics::node_manager::btrfs_send_stream_rejected(framing_rejection(&error));
     tracing::warn!(%error, "rejected btrfs send stream before forwarding it");
     Status::aborted(format!("btrfs send stream rejected: {error}"))
 }
@@ -189,6 +199,7 @@ impl NodeManagerService {
                 nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).map_err(artifact_fs::error)?;
             let mut reader = tokio::net::unix::pipe::Receiver::from_owned_fd(read)
                 .map_err(artifact_fs::error)?;
+            let expected_parent = source.0.received_uuid();
             let producer = self.device_op_tasks.spawn_blocking(move || {
                 let (source, _guard, _permit) = source;
                 source.send(&File::from(write))
@@ -197,9 +208,11 @@ impl NodeManagerService {
             let (tx, rx) = tokio::sync::mpsc::channel(4);
             self.device_op_tasks.spawn(async move {
                 let mut total = 0_u64;
-                // Forward only bytes that frame one valid stream: a send the
-                // kernel restarted mid-pipe must fail the upload, not store it.
-                let mut framing = framing::SendStreamFraming::new();
+                // Forward only bytes that frame one valid stream naming the
+                // retained source's stamped parent: a send the kernel restarted
+                // mid-pipe must fail the upload, not store it.
+                let mut framing =
+                    framing::SendStreamFraming::expecting_parent(Some(expected_parent));
                 let result = async {
                     loop {
                         let mut data = Vec::with_capacity(256 * 1024);

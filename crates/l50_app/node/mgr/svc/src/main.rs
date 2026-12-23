@@ -83,6 +83,14 @@ struct Cli {
     /// Node memory kept available in addition to a new sandbox cgroup demand, in MiB.
     #[arg(long)]
     memory_admission_reserve_mib: Option<u64>,
+
+    /// Most configured vCPUs the node's active sandboxes may sum to; unset is unbounded.
+    #[arg(long)]
+    vcpu_admission_max_configured_vcpus: Option<u32>,
+
+    /// Most cgroup memory in MiB the node's active sandboxes may reserve in sum; unset is unbounded.
+    #[arg(long)]
+    memory_admission_max_configured_memory_mib: Option<u64>,
 }
 
 impl From<Cli> for NodeMgrRunConfig {
@@ -102,6 +110,9 @@ impl From<Cli> for NodeMgrRunConfig {
             sandbox_cgroup_vcpu_count: cli.sandbox_cgroup_vcpu_count,
             sandbox_cgroup_parent_memory_reserve_mib: cli.sandbox_cgroup_parent_memory_reserve_mib,
             memory_admission_reserve_mib: cli.memory_admission_reserve_mib,
+            vcpu_admission_max_configured_vcpus: cli.vcpu_admission_max_configured_vcpus,
+            memory_admission_max_configured_memory_mib: cli
+                .memory_admission_max_configured_memory_mib,
         }
     }
 }

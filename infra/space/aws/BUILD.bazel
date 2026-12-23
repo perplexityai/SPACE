@@ -1,0 +1,291 @@
+# Checks for the AWS Terraform roots, the shared ECR module, and the reference
+# add-on charts, with tools pinned in //bazel/iac. The static checks need no
+# network or credentials and read only checked-in files. The functional tests
+# at the end download the locked providers for init, validate and terraform
+# test; none needs AWS credentials.
+
+load("@rules_python//python:defs.bzl", "py_test")
+load("//bazel/iac:iac_run.bzl", "iac_script_run", "iac_terraform_run")
+load("//bazel/iac:iac_test.bzl", "iac_test")
+
+_TERRAFORM_ROOTS = [
+    "modules/ecr-repositories",
+    "oss-registry",
+    "reference",
+]
+
+_TERRAFORM_FMT_EXTENSIONS = [
+    ".tf",
+    ".tfmock.hcl",
+    ".tftest.hcl",
+    ".tfvars",
+]
+
+# Local `terraform init` output, and the local-backend overrides that
+# `reference/.gitignore` keeps out of git. Overrides elsewhere are checked.
+_LOCAL_ONLY = [
+    "**/.terraform/**",
+    "reference/**/*_override.tf",
+]
+
+iac_test(
+    name = "terraform_fmt_test",
+    size = "small",
+    srcs = glob(
+        # Every file type `terraform fmt -recursive` formats.
+        [
+            root + "/**/*" + ext
+            for root in _TERRAFORM_ROOTS
+            for ext in _TERRAFORM_FMT_EXTENSIONS
+        ],
+        # Not every root has every file type yet.
+        allow_empty = True,
+        exclude = _LOCAL_ONLY,
+    ),
+    args = ["infra/space/aws/" + root for root in _TERRAFORM_ROOTS],
+    mode = "terraform-fmt",
+    tool = "//bazel/iac:terraform",
+)
+
+# A provider or backend block would stop other roots from calling the module.
+py_test(
+    name = "ecr_module_no_provider_backend_test",
+    size = "small",
+    srcs = ["no_provider_backend_test.py"],
+    args = ["$(rlocationpaths :ecr_module_tf)"],
+    data = [":ecr_module_tf"],
+    main = "no_provider_backend_test.py",
+    deps = ["@rules_python//python/runfiles"],
+)
+
+filegroup(
+    name = "ecr_module_tf",
+    testonly = True,
+    srcs = glob(
+        ["modules/ecr-repositories/*.tf"],
+        exclude = _LOCAL_ONLY,
+    ),
+)
+
+iac_test(
+    name = "postgresql_chart_lint_test",
+    size = "small",
+    srcs = glob(["reference/addons/charts/postgresql/**"]),
+    args = [
+        "infra/space/aws/reference/addons/charts/postgresql",
+        "--set",
+        "credentials.password=lint",
+        "--set",
+        "image=lint",
+    ],
+    mode = "helm-lint",
+    tool = "//bazel/system_tools:helm",
+)
+
+iac_test(
+    name = "valkey_chart_lint_test",
+    size = "small",
+    srcs = glob(["reference/addons/charts/valkey/**"]),
+    args = [
+        "infra/space/aws/reference/addons/charts/valkey",
+        "--set",
+        "password=lint",
+        "--set",
+        "image=lint",
+    ],
+    mode = "helm-lint",
+    tool = "//bazel/system_tools:helm",
+)
+
+iac_test(
+    name = "addons_verify_shellcheck_test",
+    size = "small",
+    srcs = ["reference/addons/verify.sh"],
+    args = ["infra/space/aws/reference/addons/verify.sh"],
+    mode = "shellcheck",
+    tool = "//bazel/iac:shellcheck",
+)
+
+iac_test(
+    name = "cluster_check_nodes_shellcheck_test",
+    size = "small",
+    srcs = ["reference/cluster/check-nodes.sh"],
+    args = ["infra/space/aws/reference/cluster/check-nodes.sh"],
+    mode = "shellcheck",
+    tool = "//bazel/iac:shellcheck",
+)
+
+# Bazel-native runners for the reference deployment workflow's apply and
+# addons jobs. Each target runs the pinned Terraform (and, for verification
+# scripts on linux_x86_64, pinned jq and kubectl) inside the checked-out root
+# directory so init/plan/apply/output share state without downloading tools
+# outside Bazel.
+iac_terraform_run(
+    name = "reference_cluster_terraform",
+    root_dir = "infra/space/aws/reference/cluster",
+    tool = "//bazel/iac:terraform",
+    visibility = ["//visibility:public"],
+)
+
+iac_terraform_run(
+    name = "reference_addons_terraform",
+    root_dir = "infra/space/aws/reference/addons",
+    tool = "//bazel/iac:terraform",
+    visibility = ["//visibility:public"],
+)
+
+_LINUX_X86_64_ONLY = [
+    "@platforms//os:linux",
+    "@platforms//cpu:x86_64",
+]
+
+iac_script_run(
+    name = "reference_cluster_check_nodes",
+    root_dir = "infra/space/aws/reference/cluster",
+    script = "check-nodes.sh",
+    target_compatible_with = _LINUX_X86_64_ONLY,
+    tools = {
+        "//bazel/iac:kubectl": "kubectl",
+        "//bazel/iac:terraform": "terraform",
+        "//bazel/system_tools:jq": "jq",
+    },
+    visibility = ["//visibility:public"],
+)
+
+iac_script_run(
+    name = "reference_addons_verify",
+    root_dir = "infra/space/aws/reference/addons",
+    script = "verify.sh",
+    target_compatible_with = _LINUX_X86_64_ONLY,
+    tools = {
+        "//bazel/iac:kubectl": "kubectl",
+        "//bazel/iac:terraform": "terraform",
+        "//bazel/system_tools:jq": "jq",
+    },
+    visibility = ["//visibility:public"],
+)
+
+py_test(
+    name = "reference_deployment_run_test",
+    size = "small",
+    srcs = ["reference_deployment_run_test.py"],
+    args = [
+        "--cluster-terraform",
+        "$(rlocationpath :reference_cluster_terraform)",
+        "--addons-terraform",
+        "$(rlocationpath :reference_addons_terraform)",
+        "--terraform-version",
+        "$(rlocationpath reference/.terraform-version)",
+    ] + select({
+        "//bazel:linux_x86_64": [
+            "--cluster-check-nodes",
+            "$(rlocationpath :reference_cluster_check_nodes)",
+            "--addons-verify",
+            "$(rlocationpath :reference_addons_verify)",
+        ],
+        "//conditions:default": [],
+    }),
+    data = [
+        "reference/.terraform-version",
+        ":reference_addons_terraform",
+        ":reference_cluster_terraform",
+    ] + select({
+        "//bazel:linux_x86_64": [
+            ":reference_addons_verify",
+            ":reference_cluster_check_nodes",
+        ],
+        "//conditions:default": [],
+    }),
+    main = "reference_deployment_run_test.py",
+    deps = ["@rules_python//python/runfiles"],
+)
+
+# Functional tests: `terraform init` downloads the locked providers from the
+# Terraform registry, so these run on the CI host in the infrastructure
+# workflows (--test_tag_filters=functional_test), never in the default
+# `test:ci` set, which excludes `external`.
+# Note: these roots contain HCL `*.tf` files only (`*.tf.json` is not staged;
+# add `*.tf.json` to the globs below if JSON-syntax Terraform files are added).
+_FUNCTIONAL_TAGS = [
+    "external",
+    "functional_test",
+    "no-cache",
+    "no-remote-exec",
+    "requires-network",
+]
+
+iac_test(
+    name = "oss_registry_validate_test",
+    size = "large",
+    srcs = glob(
+        [
+            "modules/ecr-repositories/*.tf",
+            "oss-registry/*.tf",
+        ],
+        exclude = _LOCAL_ONLY,
+    ) + [
+        "modules/ecr-repositories/.terraform.lock.hcl",
+        "oss-registry/.terraform.lock.hcl",
+    ],
+    args = [
+        "infra/space/aws/modules/ecr-repositories",
+        "infra/space/aws/oss-registry",
+    ],
+    mode = "terraform-validate",
+    tags = _FUNCTIONAL_TAGS,
+    tool = "//bazel/iac:terraform",
+)
+
+# The eks-cluster module's configuration, without its examples, tests or the
+# lock file a local `terraform test` leaves in place.
+_EKS_CLUSTER_MODULE = glob(
+    ["eks/modules/eks-cluster/*.tf"],
+    exclude = _LOCAL_ONLY,
+)
+
+iac_test(
+    name = "reference_validate_test",
+    size = "large",
+    srcs = glob(
+        [
+            "reference/addons/*.tf",
+            "reference/bootstrap/*.tf",
+            "reference/cluster/*.tf",
+        ],
+        exclude = _LOCAL_ONLY,
+    ) + glob([
+        # addons hashes and deploys its charts; cluster renders its node
+        # bootstrap from modules/space's templates.
+        "reference/addons/charts/**",
+        "eks/modules/space/templates/*",
+    ]) + _EKS_CLUSTER_MODULE + [
+        "reference/addons/.terraform.lock.hcl",
+        "reference/bootstrap/.terraform.lock.hcl",
+        "reference/cluster/.terraform.lock.hcl",
+    ],
+    args = [
+        "infra/space/aws/reference/bootstrap",
+        "infra/space/aws/reference/cluster",
+        "infra/space/aws/reference/addons",
+    ],
+    mode = "terraform-validate",
+    tags = _FUNCTIONAL_TAGS,
+    tool = "//bazel/iac:terraform",
+)
+
+iac_test(
+    name = "eks_cluster_module_test",
+    size = "large",
+    srcs = _EKS_CLUSTER_MODULE + glob(["eks/modules/eks-cluster/tests/*.tftest.hcl"]) + [
+        # The module keeps no lock file; the reference cluster root that calls
+        # it locks the same providers.
+        "reference/cluster/.terraform.lock.hcl",
+    ],
+    args = [
+        "infra/space/aws/eks/modules/eks-cluster",
+        "infra/space/aws/reference/cluster/.terraform.lock.hcl",
+    ],
+    mode = "terraform-test",
+    tags = _FUNCTIONAL_TAGS,
+    tool = "//bazel/iac:terraform",
+)

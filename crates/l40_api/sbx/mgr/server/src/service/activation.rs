@@ -133,6 +133,7 @@ impl WakeStartConfig {
             sandbox_id: sandbox_id.to_string(),
             vcpu: self.vcpu,
             memory_mib: self.memory_mib,
+            memory_declared: self.memory_declared,
             checkpoint: restore_from_suspend.then(|| "suspend".to_string()),
             blocking: blocking_ready_timeout_secs.is_some(),
             netns_path: self.network_context.netns_path_for_launch()?,
@@ -866,30 +867,46 @@ impl SandboxManagerService {
         blocking: bool,
         activity: Option<GuestActivityKind>,
     ) -> Result<Response<WakeResponse>, Status> {
-        let transition = if blocking {
+        let (transition, completed) = if blocking {
             let initial_state = self.lookup_sandbox(&sandbox_id)?.state;
 
-            self.ensure_active_with_start(
-                &sandbox_id,
-                activity.is_some(),
-                wait_budget,
-                activity,
-                start,
+            let completed = self
+                .ensure_active_with_start(
+                    &sandbox_id,
+                    activity.is_some(),
+                    wait_budget,
+                    activity,
+                    start,
+                    None,
+                )
+                .await?;
+
+            (wake_transition_for_state(initial_state)?, Some(completed))
+        } else {
+            (
+                self.start_wake_transition_without_ready_wait(&sandbox_id, start)
+                    .await?,
                 None,
             )
-            .await?;
-
-            wake_transition_for_state(initial_state)?
-        } else {
-            self.start_wake_transition_without_ready_wait(&sandbox_id, start)
-                .await?
         };
 
-        let sandbox = self.lookup_sandbox(&sandbox_id)?;
+        let guard = completed.as_ref().and_then(|row| {
+            self.write_gate
+                .try_lock_for_read(&row.id, super::write_gate::Reader::ActivationReceipt)
+        });
+        let sandbox = self.lookup_sandbox(completed.as_ref().map_or(&sandbox_id, |row| &row.id))?;
+        let effective_shape = guard.and_then(|_guard| {
+            let completed = completed.as_ref()?;
+            if !same_receipt_execution(completed, &sandbox) {
+                return None;
+            }
+            recorded_effective_shape(&sandbox.id)
+        });
         Ok(Response::new(WakeResponse {
             sandbox_id,
             transition: transition as i32,
             route_identity: space_api_route_identity_to_wire(&sandbox.space_api_route_identity),
+            effective_shape,
         }))
     }
 

@@ -1,0 +1,273 @@
+{{- $socketPath := include "space-openshell-gateway.socketPath" . -}}
+{{- $gatewayImage := printf "%s:%s@%s" .Values.gateway.image.repository .Values.gateway.image.tag .Values.gateway.image.digest -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Values.service.name }}
+  labels:
+    {{- include "space-openshell-gateway.labels" . | nindent 4 }}
+spec:
+  # One pod: the driver socket is pod-local and SQLite has a single writer.
+  # Recreate keeps a second gateway from opening the same state volume.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "space-openshell-gateway.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "space-openshell-gateway.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        # The gateway reads its configuration once, at startup.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ .Values.service.name }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ .Values.runAsUser }}
+        runAsGroup: {{ .Values.runAsGroup }}
+        fsGroup: {{ .Values.runAsGroup }}
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        {{- if .Values.gateway.localPki.generate }}
+        - name: local-pki
+          image: {{ $gatewayImage | quote }}
+          imagePullPolicy: {{ .Values.gateway.image.pullPolicy }}
+          command:
+            - /usr/local/bin/openshell-gateway
+            - generate-certs
+            - --output-dir
+            # A subdirectory: generate-certs restricts the mode of its
+            # output directory, and the volume's root belongs to root.
+            - /var/openshell-local-tls/pki
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: local-pki
+              mountPath: /var/openshell-local-tls
+        {{- end }}
+        # A sidecar: the kubelet starts it before the gateway, waits for its
+        # startup probe, restarts it on its own if it exits, and stops it
+        # after the gateway.
+        - name: space-openshell-driver
+          restartPolicy: Always
+          image: "{{ .Values.driver.image.repository }}:{{ .Values.driver.image.tag }}"
+          imagePullPolicy: {{ .Values.driver.image.pullPolicy }}
+          command:
+            - /space/bin/space-openshell-driver-svc
+          env:
+            - name: OPENSHELL_DRIVER_SOCKET_PATH
+              value: {{ $socketPath | quote }}
+            - name: SPACE_API_ENDPOINT
+              value: {{ .Values.driver.spaceApiEndpoint | quote }}
+            - name: SPACE_DEFAULT_IMAGE
+              value: {{ .Values.driver.defaultImage | quote }}
+            - name: OPENSHELL_GATEWAY_MANAGES_LIFECYCLE
+              value: {{ .Values.driver.gatewayManagesLifecycle | ternary "true" "false" | quote }}
+            - name: RUST_LOG
+              value: {{ .Values.driver.logLevel | quote }}
+            {{- with .Values.driver.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          # Connects rather than tests for the file: a driver that was killed
+          # leaves its socket behind until the next one reclaims it. perl is
+          # part of the image's Debian base.
+          startupProbe:
+            exec:
+              command:
+                - perl
+                - -e
+                - 'use IO::Socket::UNIX; exit(IO::Socket::UNIX->new(Peer => $ARGV[0]) ? 0 : 1)'
+                - {{ $socketPath | quote }}
+            periodSeconds: {{ .Values.driver.startupProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.driver.startupProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.driver.startupProbe.failureThreshold }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          {{- with .Values.driver.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: driver-socket
+              mountPath: {{ .Values.socket.directory | quote }}
+      containers:
+        - name: openshell-gateway
+          image: {{ $gatewayImage | quote }}
+          imagePullPolicy: {{ .Values.gateway.image.pullPolicy }}
+          # Replaces the image's default arguments, which the file would
+          # otherwise lose to.
+          args:
+            - --config
+            - /etc/openshell/gateway.toml
+            - --name
+            - {{ .Values.gateway.name | default .Release.Name | quote }}
+            - --bind-address
+            - 0.0.0.0
+            - --port
+            - "8080"
+            - --health-port
+            - {{ .Values.gateway.healthPort | quote }}
+            - --metrics-port
+            - {{ .Values.gateway.metricsPort | quote }}
+            - --log-level
+            - {{ .Values.gateway.logLevel | quote }}
+          env:
+            - name: OPENSHELL_DB_URL
+              {{- if .Values.gateway.database.existingSecret.name }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gateway.database.existingSecret.name }}
+                  key: {{ .Values.gateway.database.existingSecret.key }}
+              {{- else }}
+              value: {{ .Values.gateway.database.url | quote }}
+              {{- end }}
+            - name: XDG_STATE_HOME
+              value: /var/openshell
+            {{- if .Values.gateway.localPki.generate }}
+            - name: OPENSHELL_LOCAL_TLS_DIR
+              value: /var/openshell-local-tls/pki
+            {{- end }}
+            {{- with .Values.gateway.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: grpc
+              containerPort: 8080
+              protocol: TCP
+            - name: health
+              containerPort: {{ .Values.gateway.healthPort }}
+              protocol: TCP
+            {{- if .Values.gateway.metricsPort }}
+            - name: metrics
+              containerPort: {{ .Values.gateway.metricsPort }}
+              protocol: TCP
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 5
+            timeoutSeconds: 1
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          {{- with .Values.gateway.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: gateway-config
+              mountPath: /etc/openshell/gateway.toml
+              subPath: gateway.toml
+              readOnly: true
+            - name: driver-socket
+              mountPath: {{ .Values.socket.directory | quote }}
+            - name: state
+              mountPath: /var/openshell
+            - name: tmp
+              mountPath: /tmp
+            {{- if not .Values.gateway.tls.disabled }}
+            - name: tls-server
+              mountPath: /etc/openshell-tls/server
+              readOnly: true
+            {{- end }}
+            {{- if .Values.gateway.tls.clientCaSecretName }}
+            - name: tls-client-ca
+              mountPath: /etc/openshell-tls/client-ca
+              readOnly: true
+            {{- end }}
+            {{- if .Values.gateway.jwt.secretName }}
+            - name: jwt
+              mountPath: /etc/openshell-jwt
+              readOnly: true
+            {{- end }}
+            {{- if .Values.gateway.localPki.generate }}
+            - name: local-pki
+              mountPath: /var/openshell-local-tls
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: gateway-config
+          configMap:
+            name: {{ .Values.service.name }}-config
+        - name: driver-socket
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        - name: state
+          {{- if .Values.gateway.state.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.gateway.state.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- if not .Values.gateway.tls.disabled }}
+        - name: tls-server
+          secret:
+            secretName: {{ .Values.gateway.tls.secretName }}
+        {{- end }}
+        {{- if .Values.gateway.tls.clientCaSecretName }}
+        - name: tls-client-ca
+          secret:
+            secretName: {{ .Values.gateway.tls.clientCaSecretName }}
+        {{- end }}
+        {{- if .Values.gateway.jwt.secretName }}
+        - name: jwt
+          secret:
+            secretName: {{ .Values.gateway.jwt.secretName }}
+        {{- end }}
+        {{- if .Values.gateway.localPki.generate }}
+        - name: local-pki
+          emptyDir: {}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

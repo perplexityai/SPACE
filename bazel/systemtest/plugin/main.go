@@ -1,12 +1,8 @@
 // Package main implements the `rules_systemtest` CoordinatorPlugin for SPACE's
 // local Kind cluster lifecycle.
 //
-// The plugin loads Bazel-built OCI service image tarballs from runfiles into
-// the host Docker daemon, brings up a fresh Kind cluster using SPACE's
-// existing `infra/space/kind/scripts/` helpers (refusing to hijack a
-// pre-existing cluster), emits `systemtest.ports` and `space.kind.cluster`
-// outputs (including KUBECONFIG), rolls back on provisioning failure, and
-// tears the cluster down cleanly on DestroyFixture.
+// The plugin verifies OCI tarballs, starts an isolated Kind stack from
+// runfiles, supervises its local forwards and tears down owned resources.
 package main
 
 import (
@@ -69,12 +65,12 @@ type guestBinsEntry struct {
 	SpacedSvc string `json:"spaced_svc"`
 }
 
-// seedRootfsEntry mirrors the optional `seed_rootfs` field in
+// seedRootfsEntry mirrors the required `seed_rootfs` field in
 // `//docker:kind_service_images_manifest`.
 type seedRootfsEntry struct {
 	Rootfs  string `json:"rootfs"`
-	Debugfs string `json:"debugfs,omitempty"`
-	E2fsck  string `json:"e2fsck,omitempty"`
+	Debugfs string `json:"debugfs"`
+	E2fsck  string `json:"e2fsck"`
 	SHA256  string `json:"sha256,omitempty"`
 }
 
@@ -90,10 +86,10 @@ type seedRootfsPaths struct {
 // imagesManifest mirrors `//docker:kind_service_images_manifest`.
 type imagesManifest struct {
 	RustBuild string          `json:"rust_build"`
-	GuestBins *guestBinsEntry `json:"guest_bins,omitempty"`
+	GuestBins *guestBinsEntry `json:"guest_bins"`
 	// Shim is the rlocation of `//shim:containerd-shim-space-v2`.
-	Shim       string           `json:"shim,omitempty"`
-	SeedRootfs *seedRootfsEntry `json:"seed_rootfs,omitempty"`
+	Shim       string           `json:"shim"`
+	SeedRootfs *seedRootfsEntry `json:"seed_rootfs"`
 	Images     []imageEntry     `json:"images"`
 }
 
@@ -103,6 +99,8 @@ type instanceState struct {
 	ClusterName   string `json:"cluster_name"`
 	Substrate     string `json:"substrate"`
 	RustBuild     string `json:"rust_build"`
+	StorageCreds  string `json:"storage_credentials,omitempty"`
+	TelemetryMode string `json:"telemetry_mode,omitempty"`
 	Kubeconfig    string `json:"kubeconfig"`
 	KubeconfigDir string `json:"kubeconfig_dir,omitempty"`
 	APIURL        string `json:"api_url"`
@@ -112,12 +110,17 @@ type instanceState struct {
 }
 
 // clusterOutput mirrors the `space.kind.cluster` schema blob.
+// The runner exports every field to the test, so the test reads the settings
+// the cluster was brought up with instead of repeating them in its env.
 type clusterOutput struct {
-	ClusterName  string `json:"cluster_name"`
-	Substrate    string `json:"substrate"`
-	Kubeconfig   string `json:"kubeconfig"`
-	APIURL       string `json:"api_url"`
-	DataPlaneURL string `json:"data_plane_url"`
+	ClusterName        string `json:"cluster_name"`
+	Substrate          string `json:"substrate"`
+	RustBuild          string `json:"rust_build"`
+	StorageCredentials string `json:"storage_credentials"`
+	TelemetryMode      string `json:"telemetry_mode"`
+	Kubeconfig         string `json:"kubeconfig"`
+	APIURL             string `json:"api_url"`
+	DataPlaneURL       string `json:"data_plane_url"`
 }
 
 type portEntry struct {
@@ -133,7 +136,7 @@ type portsOutput struct {
 }
 
 type loadedImagesResult struct {
-	RustImageID     string
+	NodeEnv         map[string]string
 	ServiceTarballs map[string]string
 	SpacedPath      string
 	SpacedSvcPath   string
@@ -143,13 +146,18 @@ type loadedImagesResult struct {
 
 type kindPlugin struct {
 	systemtestpb.UnimplementedCoordinatorPluginServer
-	mu sync.Mutex
+	mu       sync.Mutex
+	root     string
+	services map[string]*fixtureServices
+	// Protected by mu. A CI handoff belongs to this plugin's lifetime, not
+	// to an individual CreateFixture RPC. Never replay a failed deployment.
+	failedHandoffs map[string]error
 
 	// Optional test hooks; nil falls back to the real host implementations.
 	lockClusterFn   func(clusterName string) (func(), error)
 	clusterExistsFn func(ctx context.Context, clusterName string) (bool, error)
 	loadImagesFn    func(ctx context.Context, manifest *imagesManifest) (*loadedImagesResult, error)
-	provisionFn     func(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, shimBin string, seedRootfs *seedRootfsPaths, precreatedCluster bool) (bool, error)
+	provisionFn     func(ctx context.Context, repoRoot, kubeconfigPath string, cfg provisionConfig) (bool, error)
 	teardownFn      func(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error
 }
 
@@ -174,11 +182,11 @@ func (p *kindPlugin) loadImages(ctx context.Context, manifest *imagesManifest) (
 	return loadOCIImages(ctx, manifest)
 }
 
-func (p *kindPlugin) provision(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, shimBin string, seedRootfs *seedRootfsPaths, precreatedCluster bool) (bool, error) {
+func (p *kindPlugin) provision(ctx context.Context, repoRoot, kubeconfigPath string, cfg provisionConfig, nodeEnv map[string]string) (bool, error) {
 	if p.provisionFn != nil {
-		return p.provisionFn(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, shimBin, seedRootfs, precreatedCluster)
+		return p.provisionFn(ctx, repoRoot, kubeconfigPath, cfg)
 	}
-	return provisionKindCluster(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, shimBin, seedRootfs, precreatedCluster, p.clusterExists)
+	return p.provisionKindCluster(ctx, repoRoot, kubeconfigPath, cfg, nodeEnv)
 }
 
 func (p *kindPlugin) teardown(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error {
@@ -229,25 +237,27 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	clusterName := stringInput(req.GetInputs(), "cluster_name", defaultClusterName)
-	substrate := stringInput(req.GetInputs(), "substrate", defaultSubstrate)
-	rustBuild := stringInput(req.GetInputs(), "rust_build", defaultRustBuild)
-	storageCreds := stringInput(req.GetInputs(), "storage_credentials", defaultStorageCred)
-	telemetryMode := stringInput(req.GetInputs(), "telemetry_mode", defaultTelemetry)
-	obsLayout := stringInput(req.GetInputs(), "observability_layout", defaultObsLayout)
+	inputs := req.GetInputs()
+	clusterName := stringInput(inputs, "cluster_name", defaultClusterName)
+	substrate := stringInput(inputs, "substrate", defaultSubstrate)
+	storageCreds := stringInput(inputs, "storage_credentials", defaultStorageCred)
+	telemetryMode := stringInput(inputs, "telemetry_mode", defaultTelemetry)
+	obsLayout := stringInput(inputs, "observability_layout", defaultObsLayout)
 
-	manifest, err := parseImagesManifest(req.GetInputs())
+	manifest, err := parseImagesManifest(inputs)
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "parsing images_manifest: %v", err)
 	}
-
-	dryRun := os.Getenv("SPACE_SYSTEMTEST_DRY_RUN") == "1"
-	repoRoot, err := resolveRepoRoot(dryRun)
-	if err != nil {
-		return nil, status.Errorf(codes.FailedPrecondition, "resolving SPACE repo root: %v", err)
+	// The manifest's binaries were built in this mode, so it is the only
+	// source of the mode bring-up and the test are told.
+	rustBuild := manifest.RustBuild
+	if rustBuild == "" {
+		rustBuild = defaultRustBuild
 	}
 
-	kubeconfigDir, err := os.MkdirTemp("", fmt.Sprintf("space-systemtest-%s-*", sanitizeFileToken(clusterName)))
+	dryRun := os.Getenv("SPACE_SYSTEMTEST_DRY_RUN") == "1"
+	repoRoot := p.root
+	kubeconfigDir, err := os.MkdirTemp(os.Getenv("TEST_TMPDIR"), fmt.Sprintf("space-systemtest-%s-*", sanitizeFileToken(clusterName)))
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "creating private kubeconfig directory: %v", err)
 	}
@@ -262,6 +272,8 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 		ClusterName:   clusterName,
 		Substrate:     substrate,
 		RustBuild:     rustBuild,
+		StorageCreds:  storageCreds,
+		TelemetryMode: telemetryMode,
 		Kubeconfig:    kubeconfigPath,
 		KubeconfigDir: kubeconfigDir,
 		APIURL:        fmt.Sprintf("http://%s:%d", defaultAPIHost, defaultAPIPort),
@@ -283,9 +295,19 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 
 		precreatedCluster := os.Getenv("SPACE_KIND_PRECREATED_CLUSTER") == "1"
 		precreateDoneFile := strings.TrimSpace(os.Getenv("SPACE_KIND_PRECREATE_DONE_FILE"))
+		if cause := p.failedHandoffs[clusterName]; precreatedCluster && cause != nil {
+			return nil, provisionStatus(codes.FailedPrecondition, fmt.Sprintf(
+				"refusing to redeploy precreated Kind cluster %q after failed provisioning; first error: %v", clusterName, cause))
+		}
 
 		var loaded *loadedImagesResult
-		if precreatedCluster && precreateDoneFile != "" {
+		if precreatedCluster {
+			// The producer runs host mount and storage preflight. Node
+			// image IDs alone do not establish that a cluster is safe to use.
+			if precreateDoneFile == "" {
+				return nil, status.Error(codes.FailedPrecondition,
+					"SPACE_KIND_PRECREATED_CLUSTER=1 requires SPACE_KIND_PRECREATE_DONE_FILE from this run's :precreate")
+			}
 			// Overlap verifying/loading OCI tarballs with waiting for the
 			// background cluster precreation to finish.
 			subCtx, subCancel := context.WithCancel(ctx)
@@ -342,18 +364,11 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 			if err != nil {
 				return nil, status.Errorf(codes.Internal, "checking existing Kind clusters: %v", err)
 			}
-			if exists && !precreatedCluster {
+			if exists {
 				return nil, status.Errorf(
 					codes.FailedPrecondition,
 					"Kind cluster %q already exists; refusing to hijack or reuse an unowned cluster (delete it first with 'kind delete cluster --name %s')",
 					clusterName,
-					clusterName,
-				)
-			}
-			if precreatedCluster && !exists {
-				return nil, status.Errorf(
-					codes.FailedPrecondition,
-					"SPACE_KIND_PRECREATED_CLUSTER=1 was set, but Kind cluster %q does not exist",
 					clusterName,
 				)
 			}
@@ -365,13 +380,13 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 			log.Printf("prepared Bazel OCI service images for %q in %s", clusterName, time.Since(loadStart).Round(time.Millisecond))
 		}
 
-		var loadedRustImageID string
+		var nodeEnv map[string]string
 		var tarballsManifestPath string
 		var seedGuestBinDir string
 		var shimBin string
 		var seedRootfs *seedRootfsPaths
 		if loaded != nil {
-			loadedRustImageID = loaded.RustImageID
+			nodeEnv = loaded.NodeEnv
 			if len(loaded.ServiceTarballs) > 0 {
 				tarballsJSON, err := json.MarshalIndent(loaded.ServiceTarballs, "", "  ")
 				if err != nil {
@@ -382,20 +397,43 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 					return nil, status.Errorf(codes.Internal, "writing prebuilt tarballs manifest: %v", err)
 				}
 			}
-			if loaded.SpacedPath != "" && loaded.SpacedSvcPath != "" {
-				seedGuestBinDir = filepath.Join(kubeconfigDir, "guest-bins")
-				if err := stageGuestBinDir(seedGuestBinDir, loaded.SpacedPath, loaded.SpacedSvcPath); err != nil {
-					return nil, status.Errorf(codes.Internal, "staging guest binaries: %v", err)
-				}
+			seedGuestBinDir = filepath.Join(kubeconfigDir, "guest-bins")
+			if err := stageGuestBinDir(seedGuestBinDir, loaded.SpacedPath, loaded.SpacedSvcPath); err != nil {
+				return nil, status.Errorf(codes.Internal, "staging guest binaries: %v", err)
 			}
 			shimBin = loaded.ShimPath
 			seedRootfs = loaded.SeedRootfs
 		}
 
 		provisionStart := time.Now()
-		clusterTouched, err := p.provision(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, tarballsManifestPath, seedGuestBinDir, shimBin, seedRootfs, precreatedCluster)
+		clusterTouched, err := p.provision(ctx, repoRoot, kubeconfigPath, provisionConfig{
+			ClusterName:              clusterName,
+			Substrate:                substrate,
+			RustBuild:                rustBuild,
+			StorageCreds:             storageCreds,
+			TelemetryMode:            telemetryMode,
+			ObsLayout:                obsLayout,
+			APIMaxSurge:              stringInput(inputs, "api_max_surge", ""),
+			NodectlPollIntervalSecs:  stringInput(inputs, "nodectl_poll_interval_secs", ""),
+			SkipUI:                   stringInput(inputs, "skip_ui", ""),
+			CIImageMirror:            stringInput(inputs, "ci_image_mirror", ""),
+			PrebuiltTarballsManifest: tarballsManifestPath,
+			SeedGuestBinDir:          seedGuestBinDir,
+			ShimBin:                  shimBin,
+			SeedRootfs:               seedRootfs,
+			PrecreatedCluster:        precreatedCluster,
+		}, nodeEnv)
 		log.Printf("provisioned Kind cluster %q (precreated=%t) in %s (err=%v)", clusterName, precreatedCluster, time.Since(provisionStart).Round(time.Millisecond), err)
 		if err != nil {
+			// The coordinator retries CreateFixture once. Unlike a cluster we
+			// created and can roll back, this external cluster may already have
+			// Jobs, CA material and an SSH secret for the discarded seed.
+			if precreatedCluster {
+				if p.failedHandoffs == nil {
+					p.failedHandoffs = make(map[string]error)
+				}
+				p.failedHandoffs[clusterName] = err
+			}
 			if clusterTouched {
 				rollbackCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 				defer cancel()
@@ -403,7 +441,7 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 					log.Printf("rollback of failed Kind cluster %q failed: %v", clusterName, rbErr)
 				}
 			}
-			return nil, status.Errorf(codes.Internal, "provisioning Kind cluster %q: %v", clusterName, err)
+			return nil, provisionStatus(codes.Internal, fmt.Sprintf("provisioning Kind cluster %q: %v", clusterName, err))
 		}
 	}
 
@@ -497,6 +535,10 @@ func (p *kindPlugin) DestroyFixture(ctx context.Context, req *systemtestpb.Destr
 		return nil, status.Errorf(codes.InvalidArgument, "decoding instance data: %v", err)
 	}
 
+	if svc := p.services[state.Kubeconfig]; svc != nil {
+		svc.stop()
+		delete(p.services, state.Kubeconfig)
+	}
 	if !state.DryRun && state.RepoRoot != "" && state.ClusterName != "" {
 		if os.Getenv("SPACE_KIND_SKIP_TEARDOWN") == "1" {
 			log.Printf("skipping teardown of Kind cluster %q on ephemeral runner (SPACE_KIND_SKIP_TEARDOWN=1)", state.ClusterName)
@@ -520,7 +562,7 @@ func (p *kindPlugin) DestroyFixture(ctx context.Context, req *systemtestpb.Destr
 }
 
 func teardownKindCluster(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error {
-	argv, extraEnv := buildTeardownPlan(repoRoot, clusterName)
+	argv, extraEnv := buildTeardownPlan(kubeconfigPath, clusterName)
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = repoRoot
 	cmd.Env = mergeEnv(os.Environ(), extraEnv)
@@ -558,7 +600,29 @@ func parseImagesManifest(inputs map[string]*systemtestpb.Value) (*imagesManifest
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, err
 	}
+	if err := m.validate(); err != nil {
+		return nil, err
+	}
 	return &m, nil
+}
+
+// validate requires every Bazel-built artifact the bring-up installs:
+// `//docker:kind_service_images_manifest` always lists them, and the fixture has no
+// other source for them.
+func (m *imagesManifest) validate() error {
+	if m.RustBuild != "release" && m.RustBuild != "test-hooks" {
+		return fmt.Errorf("rust_build must be release or test-hooks, got %q", m.RustBuild)
+	}
+	if m.GuestBins == nil || m.GuestBins.Spaced == "" || m.GuestBins.SpacedSvc == "" {
+		return errors.New("guest_bins must specify both spaced and spaced_svc rlocations")
+	}
+	if m.Shim == "" {
+		return errors.New("shim must specify a rlocation")
+	}
+	if m.SeedRootfs == nil || m.SeedRootfs.Rootfs == "" || m.SeedRootfs.Debugfs == "" || m.SeedRootfs.E2fsck == "" {
+		return errors.New("seed_rootfs must specify rootfs, debugfs and e2fsck rlocations")
+	}
+	return nil
 }
 
 func buildOutputs(state instanceState) (map[string]*systemtestpb.Value, error) {
@@ -573,11 +637,14 @@ func buildOutputs(state instanceState) (map[string]*systemtestpb.Value, error) {
 	}
 
 	clusterJSON, err := json.Marshal(clusterOutput{
-		ClusterName:  state.ClusterName,
-		Substrate:    state.Substrate,
-		Kubeconfig:   state.Kubeconfig,
-		APIURL:       state.APIURL,
-		DataPlaneURL: state.DataPlaneURL,
+		ClusterName:        state.ClusterName,
+		Substrate:          state.Substrate,
+		RustBuild:          state.RustBuild,
+		StorageCredentials: state.StorageCreds,
+		TelemetryMode:      state.TelemetryMode,
+		Kubeconfig:         state.Kubeconfig,
+		APIURL:             state.APIURL,
+		DataPlaneURL:       state.DataPlaneURL,
 	})
 	if err != nil {
 		return nil, err
@@ -603,7 +670,16 @@ func buildOutputs(state instanceState) (map[string]*systemtestpb.Value, error) {
 	}, nil
 }
 
-const rustBuildKindTag = "space-rust-build-kind:local"
+func nodeImageKey(tag string) string {
+	repo, _, _ := strings.Cut(tag, ":")
+	switch repo {
+	case "space-kind-node":
+		return "SPACE_KIND_NODE_IMAGE"
+	case "space-kind-base":
+		return "SPACE_KIND_BASE_NODE_IMAGE"
+	}
+	return ""
+}
 
 // extractDockerTarballDiffIDs reads manifest.json and its referenced config
 // JSON inside a Docker/OCI tarball and returns rootfs.diff_ids. Comparing
@@ -693,7 +769,7 @@ func inspectDockerImage(ctx context.Context, tag string) (string, []string, erro
 	if imageID == "" {
 		return "", nil, fmt.Errorf("docker image inspect returned empty ID for %s", tag)
 	}
-	layersOut, err := exec.CommandContext(ctx, "docker", "image", "inspect", "-f", "{{json .RootFS.Layers}}", tag).Output()
+	layersOut, err := exec.CommandContext(ctx, "docker", "image", "inspect", "-f", "{{json .RootFS.Layers}}", imageID).Output()
 	if err != nil {
 		return "", nil, fmt.Errorf("inspecting %s RootFS.Layers: %w", tag, err)
 	}
@@ -733,7 +809,7 @@ func loadSingleOCIImage(ctx context.Context, img imageEntry, tarPath string) (st
 			return "", fmt.Errorf("verifying Bazel image tarball for %s: %w", img.Tag, err)
 		}
 	}
-	if img.Tag != rustBuildKindTag {
+	if nodeImageKey(img.Tag) == "" {
 		// Runtime service and helper image tarballs are streamed directly into
 		// Kind node containerd via `ctr images import` in kind-load-image.py,
 		// skipping host `docker load` and `docker save` completely.
@@ -743,18 +819,22 @@ func loadSingleOCIImage(ctx context.Context, img imageEntry, tarPath string) (st
 	if err != nil {
 		return "", fmt.Errorf("extracting expected diff_ids for %s: %w", img.Tag, err)
 	}
-	cmd := exec.CommandContext(ctx, "docker", "load", "-i", tarPath)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("docker load -i %s (%s): %w\n%s", tarPath, img.Tag, err, string(out))
+	// CI loads the nodes before background cluster creation. Compare the
+	// loaded layers with this invocation's runfiles in either case.
+	if os.Getenv("SPACE_KIND_PRECREATED_CLUSTER") != "1" {
+		cmd := exec.CommandContext(ctx, "docker", "load", "-i", tarPath)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return "", fmt.Errorf("docker load -i %s (%s): %w\n%s", tarPath, img.Tag, err, string(out))
+		}
 	}
-	id, layers, err := inspectDockerImage(ctx, rustBuildKindTag)
+	id, layers, err := inspectDockerImage(ctx, img.Tag)
 	if err != nil {
 		return "", err
 	}
 	if !reflect.DeepEqual(layers, expectedDiffIDs) {
 		return "", fmt.Errorf(
 			"%s RootFS.Layers mismatch after docker load: got %v, expected Bazel tarball %v",
-			rustBuildKindTag,
+			img.Tag,
 			layers,
 			expectedDiffIDs,
 		)
@@ -767,7 +847,7 @@ func loadOCIImagesParallel(
 	images []imageEntry,
 	tarPaths []string,
 	loadFn func(ctx context.Context, img imageEntry, tarPath string) (string, error),
-) (string, error) {
+) (map[string]string, error) {
 	loadCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -775,7 +855,7 @@ func loadOCIImagesParallel(
 		firstErrOnce sync.Once
 		firstErr     error
 	)
-	rustIDs := make([]string, len(images))
+	ids := make([]string, len(images))
 	var wg sync.WaitGroup
 	for i := range images {
 		wg.Add(1)
@@ -789,26 +869,26 @@ func loadOCIImagesParallel(
 				cancel()
 				return
 			}
-			rustIDs[idx] = id
+			ids[idx] = id
 		}(i)
 	}
 	wg.Wait()
 
 	if firstErr != nil {
-		return "", firstErr
+		return nil, firstErr
 	}
-	var loadedRustImageID string
-	for _, id := range rustIDs {
+	loaded := make(map[string]string)
+	for i, id := range ids {
 		if id != "" {
-			loadedRustImageID = id
+			loaded[images[i].Tag] = id
 		}
 	}
-	return loadedRustImageID, nil
+	return loaded, nil
 }
 
 func loadOCIImages(ctx context.Context, manifest *imagesManifest) (*loadedImagesResult, error) {
 	if manifest == nil || len(manifest.Images) == 0 {
-		return &loadedImagesResult{}, nil
+		return nil, errors.New("missing Kind images manifest")
 	}
 	rf, err := runfiles.New()
 	if err != nil {
@@ -826,108 +906,78 @@ func loadOCIImages(ctx context.Context, manifest *imagesManifest) (*loadedImages
 			return nil, fmt.Errorf("resolving absolute path for %s: %w", tarPath, err)
 		}
 		tarPaths[i] = absPath
-		if img.Tag != rustBuildKindTag {
+		if nodeImageKey(img.Tag) == "" {
 			name, _, _ := strings.Cut(img.Tag, ":")
 			if name != "" {
 				serviceTarballs[name] = absPath
 			}
 		}
 	}
-	rustID, err := loadOCIImagesParallel(ctx, manifest.Images, tarPaths, loadSingleOCIImage)
+	ids, err := loadOCIImagesParallel(ctx, manifest.Images, tarPaths, loadSingleOCIImage)
 	if err != nil {
 		return nil, err
 	}
+	nodeEnv := map[string]string{"SPACE_KIND_PREBUILT_NODES": "1"}
+	for tag, id := range ids {
+		if key := nodeImageKey(tag); key != "" {
+			nodeEnv[key], nodeEnv[key+"_ID"] = tag, id
+		}
+	}
+	if nodeEnv["SPACE_KIND_NODE_IMAGE"] == "" || nodeEnv["SPACE_KIND_BASE_NODE_IMAGE"] == "" {
+		return nil, errors.New("Kind images manifest must include both node images")
+	}
+	if err := manifest.validate(); err != nil {
+		return nil, err
+	}
 	res := &loadedImagesResult{
-		RustImageID:     rustID,
+		NodeEnv:         nodeEnv,
 		ServiceTarballs: serviceTarballs,
 	}
-	if manifest.GuestBins != nil {
-		if manifest.GuestBins.Spaced == "" || manifest.GuestBins.SpacedSvc == "" {
-			return nil, errors.New("guest_bins must specify both spaced and spaced_svc rlocations")
-		}
-		spacedPath, err := rf.Rlocation(manifest.GuestBins.Spaced)
-		if err != nil {
-			return nil, fmt.Errorf("resolving guest binary spaced (%q): %w", manifest.GuestBins.Spaced, err)
-		}
-		spacedSvcPath, err := rf.Rlocation(manifest.GuestBins.SpacedSvc)
-		if err != nil {
-			return nil, fmt.Errorf("resolving guest binary spaced-svc (%q): %w", manifest.GuestBins.SpacedSvc, err)
-		}
-		absSpaced, err := filepath.Abs(spacedPath)
-		if err != nil {
-			return nil, fmt.Errorf("resolving absolute path for %s: %w", spacedPath, err)
-		}
-		absSpacedSvc, err := filepath.Abs(spacedSvcPath)
-		if err != nil {
-			return nil, fmt.Errorf("resolving absolute path for %s: %w", spacedSvcPath, err)
-		}
-		res.SpacedPath = absSpaced
-		res.SpacedSvcPath = absSpacedSvc
+	if res.SpacedPath, err = absRunfile(rf, manifest.GuestBins.Spaced, "guest binary spaced"); err != nil {
+		return nil, err
 	}
-	if manifest.Shim != "" {
-		shimPath, err := rf.Rlocation(manifest.Shim)
-		if err != nil {
-			return nil, fmt.Errorf("resolving shim (%q): %w", manifest.Shim, err)
-		}
-		// install-shim.sh hands the path to `docker cp`, which copies a
-		// symlink as a symlink; a runfile is one, so pass the file behind it.
-		realShim, err := filepath.EvalSymlinks(shimPath)
-		if err != nil {
-			return nil, fmt.Errorf("resolving shim runfile %s: %w", shimPath, err)
-		}
-		absShim, err := filepath.Abs(realShim)
-		if err != nil {
-			return nil, fmt.Errorf("resolving absolute path for %s: %w", realShim, err)
-		}
-		res.ShimPath = absShim
+	if res.SpacedSvcPath, err = absRunfile(rf, manifest.GuestBins.SpacedSvc, "guest binary spaced-svc"); err != nil {
+		return nil, err
 	}
-	if manifest.SeedRootfs != nil {
-		if manifest.SeedRootfs.Rootfs == "" {
-			return nil, errors.New("seed_rootfs must specify a rootfs rlocation")
-		}
-		rootfsPath, err := rf.Rlocation(manifest.SeedRootfs.Rootfs)
-		if err != nil {
-			return nil, fmt.Errorf("resolving seed rootfs (%q): %w", manifest.SeedRootfs.Rootfs, err)
-		}
-		absRootfs, err := filepath.Abs(rootfsPath)
-		if err != nil {
-			return nil, fmt.Errorf("resolving absolute path for %s: %w", rootfsPath, err)
-		}
-		wantSHA := strings.TrimSpace(manifest.SeedRootfs.SHA256)
-		if wantSHA != "" {
-			if err := verifyFileSHA256(absRootfs, wantSHA); err != nil {
-				return nil, fmt.Errorf("verifying Bazel seed rootfs: %w", err)
-			}
-		}
-		sr := &seedRootfsPaths{
-			RootfsPath: absRootfs,
-			SHA256:     wantSHA,
-		}
-		if manifest.SeedRootfs.Debugfs != "" {
-			p, err := rf.Rlocation(manifest.SeedRootfs.Debugfs)
-			if err != nil {
-				return nil, fmt.Errorf("resolving seed debugfs (%q): %w", manifest.SeedRootfs.Debugfs, err)
-			}
-			absP, err := filepath.Abs(p)
-			if err != nil {
-				return nil, fmt.Errorf("resolving absolute path for %s: %w", p, err)
-			}
-			sr.DebugfsPath = absP
-		}
-		if manifest.SeedRootfs.E2fsck != "" {
-			p, err := rf.Rlocation(manifest.SeedRootfs.E2fsck)
-			if err != nil {
-				return nil, fmt.Errorf("resolving seed e2fsck (%q): %w", manifest.SeedRootfs.E2fsck, err)
-			}
-			absP, err := filepath.Abs(p)
-			if err != nil {
-				return nil, fmt.Errorf("resolving absolute path for %s: %w", p, err)
-			}
-			sr.E2fsckPath = absP
-		}
-		res.SeedRootfs = sr
+	shimPath, err := absRunfile(rf, manifest.Shim, "shim")
+	if err != nil {
+		return nil, err
 	}
+	// install-shim.sh hands the path to `docker cp`, which copies a
+	// symlink as a symlink; a runfile is one, so pass the file behind it.
+	if res.ShimPath, err = filepath.EvalSymlinks(shimPath); err != nil {
+		return nil, fmt.Errorf("resolving shim runfile %s: %w", shimPath, err)
+	}
+	sr := &seedRootfsPaths{SHA256: strings.TrimSpace(manifest.SeedRootfs.SHA256)}
+	if sr.RootfsPath, err = absRunfile(rf, manifest.SeedRootfs.Rootfs, "seed rootfs"); err != nil {
+		return nil, err
+	}
+	if sr.SHA256 != "" {
+		if err := verifyFileSHA256(sr.RootfsPath, sr.SHA256); err != nil {
+			return nil, fmt.Errorf("verifying Bazel seed rootfs: %w", err)
+		}
+	}
+	if sr.DebugfsPath, err = absRunfile(rf, manifest.SeedRootfs.Debugfs, "seed debugfs"); err != nil {
+		return nil, err
+	}
+	if sr.E2fsckPath, err = absRunfile(rf, manifest.SeedRootfs.E2fsck, "seed e2fsck"); err != nil {
+		return nil, err
+	}
+	res.SeedRootfs = sr
 	return res, nil
+}
+
+// absRunfile resolves rlocation to an absolute path.
+func absRunfile(rf *runfiles.Runfiles, rlocation, what string) (string, error) {
+	p, err := rf.Rlocation(rlocation)
+	if err != nil {
+		return "", fmt.Errorf("resolving %s (%q): %w", what, rlocation, err)
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("resolving absolute path for %s: %w", p, err)
+	}
+	return abs, nil
 }
 
 func copyExecutableFile(srcPath, dstPath string) error {
@@ -972,9 +1022,11 @@ type provisionConfig struct {
 	StorageCreds             string
 	TelemetryMode            string
 	ObsLayout                string
+	APIMaxSurge              string
+	NodectlPollIntervalSecs  string
+	SkipUI                   string
+	CIImageMirror            string
 	BootstrapTimeout         string
-	PrebuiltRustImageID      string
-	PrebuiltRustSHA          string
 	PrebuiltTarballsManifest string
 	SeedGuestBinDir          string
 	ShimBin                  string
@@ -984,80 +1036,67 @@ type provisionConfig struct {
 
 func buildProvisionPlan(cfg provisionConfig) ([][]string, map[string]string, error) {
 	seedGuestBinDir := strings.TrimSpace(cfg.SeedGuestBinDir)
-	hasPrebuiltSeed := cfg.SeedRootfs != nil && strings.TrimSpace(cfg.SeedRootfs.RootfsPath) != ""
-	if seedGuestBinDir == "" && !hasPrebuiltSeed {
-		if strings.TrimSpace(cfg.PrebuiltRustImageID) == "" {
-			return nil, nil, errors.New("SPACE_KIND_PREBUILT_RUST_IMAGE_ID must be populated from the loaded space-rust-build-kind:local image")
-		}
-		if strings.TrimSpace(cfg.PrebuiltRustSHA) == "" {
-			return nil, nil, errors.New("SPACE_KIND_PREBUILT_RUST_SHA must be populated from the SPACE repository HEAD")
-		}
+	if seedGuestBinDir == "" {
+		return nil, nil, errors.New("SeedGuestBinDir must hold the Bazel-built guest binaries")
+	}
+	shimBin := strings.TrimSpace(cfg.ShimBin)
+	if shimBin == "" {
+		return nil, nil, errors.New("ShimBin must be the Bazel-built containerd shim")
+	}
+	if cfg.SeedRootfs == nil || strings.TrimSpace(cfg.SeedRootfs.RootfsPath) == "" {
+		return nil, nil, errors.New("SeedRootfs must be the Bazel-built seed rootfs")
 	}
 	timeout := cfg.BootstrapTimeout
 	if timeout == "" {
 		timeout = "1800"
 	}
 	env := map[string]string{
-		"SPACE_KIND_CLUSTER":                 cfg.ClusterName,
-		"SPACE_KIND_SUBSTRATE":               cfg.Substrate,
-		"SPACE_KIND_RUST_BUILD":              cfg.RustBuild,
-		"SPACE_KIND_STORAGE_CREDENTIALS":     cfg.StorageCreds,
-		"SPACE_BOOTSTRAP_TIMEOUT":            timeout,
-		"SPACE_KIND_TELEMETRY_MODE":          cfg.TelemetryMode,
-		"SPACE_KIND_OBSERVABILITY_LAYOUT":    cfg.ObsLayout,
-		"SPACE_KIND_PREBUILT_SERVICE_IMAGES": "1",
+		"SPACE_KIND_CLUSTER":              cfg.ClusterName,
+		"SPACE_KIND_SUBSTRATE":            cfg.Substrate,
+		"SPACE_KIND_RUST_BUILD":           cfg.RustBuild,
+		"SPACE_KIND_STORAGE_CREDENTIALS":  cfg.StorageCreds,
+		"SPACE_BOOTSTRAP_TIMEOUT":         timeout,
+		"SPACE_KIND_TELEMETRY_MODE":       cfg.TelemetryMode,
+		"SPACE_KIND_OBSERVABILITY_LAYOUT": cfg.ObsLayout,
+
+		"SPACE_SEED_GUEST_BIN_DIR": seedGuestBinDir,
+		// install-shim.sh installs this binary instead of building ./shim
+		// with the host Go toolchain, so the shim under test is the one Bazel built.
+		"SPACE_SHIM_BIN":                  shimBin,
+		"SPACE_KIND_PREBUILT_SEED_ROOTFS": strings.TrimSpace(cfg.SeedRootfs.RootfsPath),
 	}
-	if seedGuestBinDir != "" {
-		env["SPACE_SEED_GUEST_BIN_DIR"] = seedGuestBinDir
-	} else if !hasPrebuiltSeed {
-		env["SPACE_KIND_RUST_ARTIFACTS"] = "prebuilt"
-		env["SPACE_KIND_PREBUILT_RUST_IMAGE_ID"] = cfg.PrebuiltRustImageID
-		env["SPACE_KIND_PREBUILT_RUST_SHA"] = cfg.PrebuiltRustSHA
+	if sha := strings.TrimSpace(cfg.SeedRootfs.SHA256); sha != "" {
+		env["SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256"] = sha
 	}
-	if hasPrebuiltSeed {
-		env["SPACE_KIND_PREBUILT_SEED_ROOTFS"] = strings.TrimSpace(cfg.SeedRootfs.RootfsPath)
-		if sha := strings.TrimSpace(cfg.SeedRootfs.SHA256); sha != "" {
-			env["SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256"] = sha
-		}
-		if p := strings.TrimSpace(cfg.SeedRootfs.DebugfsPath); p != "" {
-			env["SPACE_KIND_PREBUILT_SEED_DEBUGFS"] = p
-		}
-		if p := strings.TrimSpace(cfg.SeedRootfs.E2fsckPath); p != "" {
-			env["SPACE_KIND_PREBUILT_SEED_E2FSCK"] = p
+	if p := strings.TrimSpace(cfg.SeedRootfs.DebugfsPath); p != "" {
+		env["SPACE_KIND_PREBUILT_SEED_DEBUGFS"] = p
+	}
+	if p := strings.TrimSpace(cfg.SeedRootfs.E2fsckPath); p != "" {
+		env["SPACE_KIND_PREBUILT_SEED_E2FSCK"] = p
+	}
+	// Bring-up tuning from the kind_cluster target; unset keeps chart defaults.
+	for key, value := range map[string]string{
+		"SPACE_KIND_API_MAX_SURGE":              cfg.APIMaxSurge,
+		"SPACE_KIND_NODECTL_POLL_INTERVAL_SECS": cfg.NodectlPollIntervalSecs,
+		"SPACE_KIND_SKIP_UI":                    cfg.SkipUI,
+		"SPACE_CI_IMAGE_MIRROR":                 cfg.CIImageMirror,
+	} {
+		if value = strings.TrimSpace(value); value != "" {
+			env[key] = value
 		}
 	}
 	if strings.TrimSpace(cfg.PrebuiltTarballsManifest) != "" {
 		env["SPACE_KIND_PREBUILT_TARBALLS_MANIFEST"] = cfg.PrebuiltTarballsManifest
 	}
-	// install-shim.sh installs this binary instead of building ./shim with the
-	// host Go toolchain, so the shim under test is the one Bazel built.
-	if shimBin := strings.TrimSpace(cfg.ShimBin); shimBin != "" {
-		env["SPACE_SHIM_BIN"] = shimBin
+	steps := [][]string{}
+	if !cfg.PrecreatedCluster {
+		steps = append(steps, []string{"bazel/systemtest/precreate"})
 	}
-	if cfg.PrecreatedCluster {
-		return [][]string{
-			{"bash", "infra/space/kind/scripts/up.sh"},
-		}, env, nil
-	}
-	prepareStep := []string{"bash", "infra/space/kind/scripts/prepare-cluster.sh"}
-	if cfg.TelemetryMode != "off" {
-		prepareStep = append(prepareStep, "--observability")
-	}
-	steps := [][]string{
-		{"bash", "infra/space/kind/scripts/kind-node-image.sh", "ensure"},
-		prepareStep,
-		{"bash", "infra/space/kind/scripts/up.sh"},
-	}
-	return steps, env, nil
+	return append(steps, []string{"bazel/systemtest/stack"}), env, nil
 }
 
-func buildTeardownPlan(repoRoot, clusterName string) ([]string, map[string]string) {
-	return []string{
-			"bash",
-			filepath.Join(repoRoot, "infra/space/kind/scripts/teardown.sh"),
-		}, map[string]string{
-			"SPACE_KIND_CLUSTER": clusterName,
-		}
+func buildTeardownPlan(kubeconfig, clusterName string) ([]string, map[string]string) {
+	return []string{"kind", "delete", "cluster", "--name", clusterName}, map[string]string{"KUBECONFIG": kubeconfig}
 }
 
 func mergeEnv(base []string, overrides map[string]string) []string {
@@ -1075,35 +1114,6 @@ func mergeEnv(base []string, overrides map[string]string) []string {
 		out = append(out, k+"="+v)
 	}
 	return out
-}
-
-func inspectPrebuiltRustHandoff(ctx context.Context, repoRoot, expectedRustImageID string) (string, string, error) {
-	idOut, err := exec.CommandContext(ctx, "docker", "image", "inspect", "-f", "{{.Id}}", rustBuildKindTag).Output()
-	if err != nil {
-		return "", "", fmt.Errorf("inspecting %s image ID: %w", rustBuildKindTag, err)
-	}
-	imageID := strings.TrimSpace(string(idOut))
-	if imageID == "" {
-		return "", "", fmt.Errorf("docker image inspect returned empty ID for %s", rustBuildKindTag)
-	}
-	if expectedRustImageID != "" && imageID != expectedRustImageID {
-		return "", "", fmt.Errorf(
-			"%s image ID mismatch: Docker tag resolved to %s, expected Bazel-loaded %s",
-			rustBuildKindTag,
-			imageID,
-			expectedRustImageID,
-		)
-	}
-
-	shaOut, err := exec.CommandContext(ctx, "git", "-C", repoRoot, "rev-parse", "HEAD").Output()
-	if err != nil {
-		return "", "", fmt.Errorf("resolving git HEAD SHA in %s: %w", repoRoot, err)
-	}
-	gitSHA := strings.TrimSpace(string(shaOut))
-	if gitSHA == "" {
-		return "", "", errors.New("git rev-parse HEAD returned empty SHA")
-	}
-	return imageID, gitSHA, nil
 }
 
 func kindStateDir() string {
@@ -1144,6 +1154,24 @@ func acquireClusterLock(clusterName string) (func(), error) {
 	}, nil
 }
 
+// Hyper advertises a 16 KiB header list. grpc-message percent encoding can
+// triple the byte count; exceeding the limit resets the stream instead of
+// delivering the error. Keep the command summary and the last whole lines.
+const maxProvisionStatus = 4 << 10
+
+func provisionStatus(code codes.Code, message string) error {
+	if len(message) > maxProvisionStatus {
+		summary, _, _ := strings.Cut(message, "\n")
+		if budget := maxProvisionStatus - len(summary); budget > 0 {
+			_, tail, _ := strings.Cut(message[len(message)-budget:], "\n")
+			message = summary + "\n" + tail
+		} else {
+			message = summary[:maxProvisionStatus]
+		}
+	}
+	return status.Error(code, strings.ToValidUTF8(message, "?"))
+}
+
 func readFileTail(path string, maxBytes int64) string {
 	f, err := os.Open(path)
 	if err != nil {
@@ -1167,100 +1195,110 @@ func readFileTail(path string, maxBytes int64) string {
 }
 
 func isClusterCreatingStep(argv []string) bool {
-	if len(argv) < 2 {
-		return false
-	}
-	return strings.HasSuffix(argv[1], "/prepare-cluster.sh") || strings.HasSuffix(argv[1], "/up.sh")
+	return len(argv) == 1 && argv[0] == "bazel/systemtest/precreate"
 }
 
-func provisionKindCluster(
-	ctx context.Context,
-	repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, shimBin string,
-	seedRootfs *seedRootfsPaths,
-	precreatedCluster bool,
-	clusterExists func(ctx context.Context, clusterName string) (bool, error),
-) (bool, error) {
-	var rustImageID, rustSHA string
-	hasPrebuiltSeed := seedRootfs != nil && strings.TrimSpace(seedRootfs.RootfsPath) != ""
-	if strings.TrimSpace(seedGuestBinDir) == "" && !hasPrebuiltSeed {
-		var err error
-		rustImageID, rustSHA, err = inspectPrebuiltRustHandoff(ctx, repoRoot, loadedRustImageID)
-		if err != nil {
-			return false, err
-		}
+func (p *kindPlugin) provisionKindCluster(ctx context.Context, root, kubeconfig string, cfg provisionConfig, nodeEnv map[string]string) (bool, error) {
+	if cfg.BootstrapTimeout == "" {
+		cfg.BootstrapTimeout = "1200"
 	}
-
-	steps, extraEnv, err := buildProvisionPlan(provisionConfig{
-		ClusterName:              clusterName,
-		Substrate:                substrate,
-		RustBuild:                rustBuild,
-		StorageCreds:             storageCreds,
-		TelemetryMode:            telemetryMode,
-		ObsLayout:                obsLayout,
-		BootstrapTimeout:         "1200",
-		PrebuiltRustImageID:      rustImageID,
-		PrebuiltRustSHA:          rustSHA,
-		PrebuiltTarballsManifest: prebuiltTarballsManifest,
-		SeedGuestBinDir:          seedGuestBinDir,
-		ShimBin:                  shimBin,
-		SeedRootfs:               seedRootfs,
-		PrecreatedCluster:        precreatedCluster,
-	})
+	steps, extra, err := buildProvisionPlan(cfg)
 	if err != nil {
 		return false, err
 	}
-	env := mergeEnv(os.Environ(), extraEnv)
-
-	logPath := provisionLogPath(clusterName)
-	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
-		return false, fmt.Errorf("creating provision log directory for %s: %w", logPath, err)
+	dir := filepath.Dir(kubeconfig)
+	extra["KUBECONFIG"] = kubeconfig
+	extra["SPACE_TILT_STATE_DIR"] = dir
+	extra["SPACE_OBSERVABILITY_PACKAGED_CHARTS_DIR"] = filepath.Join(root, "infra/space/observability/charts")
+	env := mergeEnv(mergeEnv(os.Environ(), extra), nodeEnv)
+	logPath := provisionLogPath(cfg.ClusterName)
+	if err := os.MkdirAll(filepath.Dir(logPath), 0755); err != nil {
+		return false, err
 	}
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	output, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
-		return false, fmt.Errorf("opening provision log %s: %w", logPath, err)
+		return false, err
 	}
-	defer logFile.Close()
+	svc := newServices(root, env, output, cfg.ClusterName)
+	keep := false
+	defer func() {
+		if !keep {
+			svc.stop()
+		}
+	}()
 
-	clusterTouched := false
-	for _, argv := range steps {
-		if !precreatedCluster && !clusterTouched && isClusterCreatingStep(argv) {
-			if clusterExists != nil {
-				exists, err := clusterExists(ctx, clusterName)
+	// Fail both concurrent setup commands with the first error. Their child
+	// processes are short-lived; the forwards still use the fixture context.
+	ctx, fail := context.WithCancelCause(ctx)
+	defer fail(nil)
+	touched := false
+	run := func(stage string, argv ...string) error {
+		start := time.Now()
+		defer func() {
+			line := fmt.Sprintf("[kind-stage] %s seconds=%.3f", stage, time.Since(start).Seconds())
+			fmt.Fprintln(output, line)
+			log.Print(line)
+		}()
+		fmt.Fprintf(output, "=== [%s] running %v ===\n", start.UTC().Format(time.RFC3339), argv)
+		if err := ownedCommand(ctx, root, env, output, argv...).Run(); err != nil {
+			fail(fmt.Errorf("running %v (log: %s): %w\n%s", argv, logPath, err, readFileTail(logPath, maxProvisionStatus)))
+			return context.Cause(ctx)
+		}
+		fmt.Fprintf(output, "=== finished %v (%s) ===\n", argv, time.Since(start).Round(time.Millisecond))
+		return nil
+	}
+	for _, step := range steps {
+		if isClusterCreatingStep(step) {
+			exists, err := p.clusterExists(ctx, cfg.ClusterName)
+			if err != nil {
+				return false, err
+			}
+			if exists {
+				return false, fmt.Errorf("Kind cluster %q appeared concurrently; refusing to take ownership", cfg.ClusterName)
+			}
+			touched = true
+		} else {
+			if cfg.PrecreatedCluster {
+				config, err := exec.CommandContext(ctx, "kind", "get", "kubeconfig", "--name", cfg.ClusterName).Output()
 				if err != nil {
-					return false, fmt.Errorf("re-checking existing Kind clusters before %s: %w", argv[1], err)
+					return false, fmt.Errorf("reading precreated kubeconfig: %w", err)
 				}
-				if exists {
-					return false, fmt.Errorf("Kind cluster %q appeared concurrently before %s; refusing to touch or roll back an unowned cluster", clusterName, argv[1])
+				if err := writePrivateFile(kubeconfig, config); err != nil {
+					return false, err
 				}
 			}
-			clusterTouched = true
+			// Check registration and image IDs before labeling or installing anything.
+			if err := run("registration", "bash", "infra/space/kind/scripts/check-kind-node-image.sh", cfg.ClusterName, "--fresh"); err != nil {
+				return touched, err
+			}
+			if cfg.TelemetryMode == "otel" {
+				if err := svc.startObservability(dir, time.Minute, func() error {
+					return run("observability", "bash", "infra/space/kind/scripts/install-observability.sh", "--install-only")
+				}); err != nil {
+					return touched, err
+				}
+			}
 		}
-		stepStart := time.Now()
-		fmt.Fprintf(logFile, "\n=== [%s] running: %s ===\n", stepStart.UTC().Format(time.RFC3339), strings.Join(argv, " "))
-		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-		cmd.Dir = repoRoot
-		cmd.Env = env
-		// Pass *os.File directly so os/exec does not allocate a pipe that
-		// blocks Wait() if a daemonized child (e.g. tilt up) inherits an fd,
-		// and so live provisioning logs survive a lease timeout.
-		cmd.Stdout = logFile
-		cmd.Stderr = logFile
-		if err := cmd.Run(); err != nil {
-			_ = logFile.Sync()
-			return clusterTouched, fmt.Errorf("running %q (log: %s): %w\n%s", strings.Join(argv, " "), logPath, err, readFileTail(logPath, 64*1024))
+		if err := run(filepath.Base(step[0]), filepath.Join(root, step[0])); err != nil {
+			return touched, err
 		}
-		fmt.Fprintf(logFile, "=== [%s] finished (%s): %s ===\n", time.Now().UTC().Format(time.RFC3339), time.Since(stepStart).Round(time.Millisecond), strings.Join(argv, " "))
 	}
-
-	kubeCmd := exec.CommandContext(ctx, "kind", "get", "kubeconfig", "--name", clusterName)
-	kubeOut, err := kubeCmd.Output()
-	if err != nil {
-		return clusterTouched, fmt.Errorf("kind get kubeconfig --name %s: %w", clusterName, err)
+	if svc.installed != nil {
+		select {
+		case err := <-svc.installed:
+			if err != nil {
+				return touched, err
+			}
+		case <-ctx.Done():
+			return touched, context.Cause(ctx)
+		}
 	}
-	if err := writePrivateFile(kubeconfigPath, kubeOut); err != nil {
-		return clusterTouched, fmt.Errorf("writing kubeconfig %s: %w", kubeconfigPath, err)
+	if p.services == nil {
+		p.services = make(map[string]*fixtureServices)
 	}
-	return clusterTouched, nil
+	p.services[kubeconfig] = svc
+	keep = true
+	return touched, nil
 }
 
 // writePrivateFile exclusively creates path with mode 0600 so it cannot follow
@@ -1296,34 +1334,31 @@ func kindClusterExists(ctx context.Context, clusterName string) (bool, error) {
 	return false, nil
 }
 
-func resolveRepoRoot(dryRun bool) (string, error) {
-	candidates := []string{
-		os.Getenv("SPACE_REPO_ROOT"),
-		os.Getenv("BUILD_WORKSPACE_DIRECTORY"),
+// The systemtest runner supplies one runfiles tree for the plugin, its
+// child launchers and the smoke test. Never walk up into the checkout.
+func fixtureRoot() (string, error) {
+	rf, err := runfiles.New()
+	if err != nil {
+		return "", err
 	}
-	if cwd, err := os.Getwd(); err == nil {
-		candidates = append(candidates, cwd)
+	stack, err := absRunfile(rf, "_main/bazel/systemtest/stack", "Kind stack")
+	if err != nil {
+		return "", err
 	}
-	for _, start := range candidates {
-		if start == "" {
-			continue
+	root := filepath.Dir(filepath.Dir(filepath.Dir(stack)))
+	var path []string
+	for _, target := range []string{"kind", "kubectl", "kind_helm", "grpcurl", "jq", "python3"} {
+		name := strings.TrimPrefix(target, "kind_")
+		bin := filepath.Join(root, "bazel/system_tools", target, "bin")
+		if _, err := exec.LookPath(filepath.Join(bin, name)); err != nil {
+			return "", fmt.Errorf("missing pinned %s under %s", name, bin)
 		}
-		dir := start
-		for {
-			if fileExists(filepath.Join(dir, "infra/space/kind/scripts/up.sh")) {
-				return dir, nil
-			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-			dir = parent
-		}
+		path = append(path, bin)
 	}
-	if dryRun {
-		return "", nil
+	if err := os.Setenv("RUNFILES_DIR", filepath.Dir(root)); err != nil {
+		return "", err
 	}
-	return "", errors.New("set SPACE_REPO_ROOT to the SPACE repository checkout")
+	return root, os.Setenv("PATH", strings.Join(append(path, os.Getenv("PATH")), string(os.PathListSeparator)))
 }
 
 func fileExists(path string) bool {
@@ -1368,7 +1403,14 @@ func main() {
 	defer lis.Close()
 
 	srv := grpc.NewServer()
-	systemtestpb.RegisterCoordinatorPluginServer(srv, &kindPlugin{})
+	plugin := &kindPlugin{}
+	if os.Getenv("SPACE_SYSTEMTEST_DRY_RUN") != "1" {
+		plugin.root, err = fixtureRoot()
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+	systemtestpb.RegisterCoordinatorPluginServer(srv, plugin)
 	if err := srv.Serve(lis); err != nil {
 		fmt.Fprintf(os.Stderr, "kind-plugin: serving gRPC: %v\n", err)
 		os.Exit(1)

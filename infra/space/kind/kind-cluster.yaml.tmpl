@@ -20,11 +20,11 @@
 #   SPACE_VENDOR_ROOT     default ~/.space-devbox/space/vendor
 #   SPACE_KIND_NODE_IMAGE default: the content-addressed SPACE node image
 #                         (scripts/kind-node-image.sh ref)
-#   SPACE_KIND_BASE_NODE_IMAGE the kindest/node that image is built FROM
+#   SPACE_KIND_BASE_NODE_IMAGE the kindest/node that image is built on
 #                         (scripts/kind-node-image.sh cluster-base)
 #
 # Node images: sandbox workers and builders run the SPACE Kind node image
-# (node/Dockerfile), which bakes in the node layer a production worker's or
+# (//bazel/kind_node:image), which bakes in the node layer a production worker's or
 # builder's node image provides — btrfs /space/cache, cgroup subtree, loop
 # devices, device permissions, /space skeleton — as units that run before
 # kubelet on every boot. The control-plane and infra nodes run its pinned base
@@ -108,6 +108,7 @@ nodes:
     labels:
       space.pplx.net/node-pool: infra
     extraPortMappings:
+      # @BAZEL_APPLICATION_PORTS@
       - containerPort: 30080
         hostPort: 8080
         listenAddress: 127.0.0.1

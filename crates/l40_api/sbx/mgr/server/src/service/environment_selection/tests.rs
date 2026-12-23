@@ -7,10 +7,7 @@ use pplx_space_node_runtime_core::catalog::CompiledEnvironment;
 
 #[tokio::test]
 async fn only_missing_acknowledgement_retains_the_exact_source_during_rollout() {
-    if !crate::service::tests::enter_route_test_process(&[
-        ("EPPO_SDK_KEY", None),
-        ("SPACE_FLAGD_ENABLED", None),
-    ]) {
+    if !crate::service::tests::enter_route_test_process(&[("SPACE_FLAGD_ENABLED", None)]) {
         return;
     }
     let catalog = CompiledEnvironment::for_architecture(Arch::X86_64).unwrap();
@@ -115,7 +112,7 @@ async fn only_missing_acknowledgement_retains_the_exact_source_during_rollout() 
 async fn exact_execution_sends_boot_component_and_fails_closed_when_ignored() {
     use pplx_space_content_digest::Digest;
     use std::time::Duration;
-    let env_vars = [("EPPO_SDK_KEY", None), ("SPACE_FLAGD_ENABLED", None)];
+    let env_vars = [("SPACE_FLAGD_ENABLED", None)];
     if !crate::service::tests::enter_route_test_process(&env_vars) {
         return;
     }

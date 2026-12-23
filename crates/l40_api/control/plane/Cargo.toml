@@ -42,7 +42,7 @@ datadog = ["otel", "pplx-space-observability/datadog"]
 datadog-otel = ["otel", "datadog"]
 
 [dependencies]
-axum = { workspace = true }
+axum = { workspace = true, features = ["ws"] }
 base64 = { workspace = true }
 bcrypt = { workspace = true }
 flate2 = { workspace = true }
@@ -68,6 +68,7 @@ pplx-space-node-drain = { workspace = true, features = ["serde"] }
 pplx-space-snapshot-model = { workspace = true, features = ["serde"] }
 pplx-space-template-model = { workspace = true }
 rand = { workspace = true }
+ssh-key = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
 regex = { workspace = true }
@@ -96,6 +97,7 @@ pplx-space-accounts-auth = { workspace = true }
 pplx-space-admin-audit-store = { workspace = true }
 pplx-space-api-route = { workspace = true }
 pplx-space-auto-lifecycle = { workspace = true, features = ["serde"] }
+pplx-space-guest-config = { workspace = true, features = ["serde"] }
 pplx-space-bearer-token = { workspace = true }
 pplx-space-build-mgr = { workspace = true }
 pplx-space-build-mgr-client = { workspace = true }
@@ -182,6 +184,7 @@ pplx-space-template-builds = { workspace = true }
 pplx-space-template-mgr-client = { workspace = true }
 pplx-space-template-store = { workspace = true }
 pplx-space-test-hooks = { workspace = true }
+pplx-space-volume-store = { workspace = true }
 
 [dev-dependencies]
 pplx-space-accounts-auth = { workspace = true, features = ["test-support"] }

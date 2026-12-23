@@ -31,6 +31,12 @@ space_rust_test(
     ],
     crate_name = "pplx_space_uuid_id",
     crate_root = "src/lib.rs",
+    # Dev-dependencies only a documentation example uses.
+    doc_test_extra_deps = [
+        "//crates/l10_foundation/sql/codec:lib",
+        "@crates//:rusqlite-0.41.1",
+        "@crates//:serde-1.0.229",
+    ],
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [

@@ -1054,3 +1054,43 @@ async fn a_sealed_refusal_reaches_only_the_sealed_wait() {
     assert!(unsealed.recorded_sealed().is_none());
     assert!(unsealed.recorded(true).is_none());
 }
+
+/// sandbox-manager's refusal of a declared size reaches the create only as
+/// kubelet event text, so the classifier must read the message sbx-mgr
+/// writes: a create that waits on it ends as a caller error, not a timeout.
+#[tokio::test(flavor = "current_thread")]
+async fn a_declared_memory_refusal_ends_the_create() {
+    let rejections = PodSandboxRejections::default();
+    let status = pplx_space_sbx_mgr_client::memory_policy_refusal_status(40960, 32896);
+    let message = format!(
+        "Failed to create pod sandbox: sbx-manager Start [space-err=FailedPrecondition]: {}",
+        status.message()
+    );
+    observed(&rejections, "pod-oversized", &message);
+    let wait = rejections.register("pod-oversized");
+    for fail_fast in [false, true] {
+        assert!(
+            matches!(
+                wait.recorded(fail_fast),
+                Some(SubstrateError::FailedPrecondition { message })
+                    if message.contains("40960") && message.contains("32896")
+            ),
+            "fail fast: {fail_fast}"
+        );
+    }
+    assert!(wait.recorded_sealed().is_none());
+}
+
+#[test]
+fn a_vcpu_bound_refusal_is_node_admission_like_memory() {
+    let message = format!(
+        "Failed to create pod sandbox: sbx-manager Start [space-err=ResourceExhausted]: \
+         network allocate failed: {} node has 12 configured vCPUs",
+        pplx_space_node_mgr_client::VCPU_ADMISSION_REFUSAL_PREFIX
+    );
+    assert!(matches!(
+        parse_refusal(&message),
+        Some(ParsedRefusal::MemoryAdmission(reason))
+            if reason.starts_with(pplx_space_node_mgr_client::VCPU_ADMISSION_REFUSAL_PREFIX)
+    ));
+}

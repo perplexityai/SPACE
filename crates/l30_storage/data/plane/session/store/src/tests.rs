@@ -730,6 +730,63 @@ async fn sweep_keeps_a_closed_command_session_until_it_expires() -> TestResult {
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn sweep_respects_limit_across_expired_and_ended_branches() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let sandbox_id = insert_suspended_sandbox(
+        pool,
+        OrgId::from_uuid(SEED_ORG_ID),
+        UserId::from_uuid(SEED_USER_ID),
+    )
+    .await?;
+    // Two expired + revoked rows (eligible in both branches) with older
+    // updated_at, plus two revoked-only rows with newer updated_at.
+    // Excluding expired_candidates from ended_candidates ensures limit 3
+    // deletes 3 distinct rows rather than returning a short 2-row batch.
+    let rows = [
+        ("proc_00000000-0000-7000-8000-000000000021", "revoked", true, 4_i64),
+        ("proc_00000000-0000-7000-8000-000000000022", "revoked", true, 3_i64),
+        ("proc_00000000-0000-7000-8000-000000000023", "revoked", false, 2_i64),
+        ("proc_00000000-0000-7000-8000-000000000024", "revoked", false, 1_i64),
+    ];
+    for (session_id, state, expired, updated_hours_ago) in rows {
+        sqlx::query(sql!(
+            "INSERT INTO data_plane_sessions (
+                 session_id, org_id, sandbox_id, kind, state, expires_at, updated_at,
+                 backend_process_id
+             )
+             SELECT $1, org_id, id, 'process', $2,
+                    NOW() + CASE WHEN $3 THEN INTERVAL '-2 hours' ELSE INTERVAL '20 hours' END,
+                    NOW() - ($4::BIGINT * INTERVAL '1 hour') - INTERVAL '1 hour',
+                    $1
+               FROM sandboxes
+              WHERE id = $5"
+        ))
+        .bind(session_id)
+        .bind(state)
+        .bind(expired)
+        .bind(updated_hours_ago)
+        .bind(sandbox_id)
+        .execute(pool)
+        .await?;
+    }
+
+    // Limit 3 takes both expired rows plus 1 non-expired revoked row, leaving 1 row.
+    let first = delete_ended_sessions(pool, 3600, 3).await?;
+    assert_eq!(first, 3);
+    assert_eq!(
+        remaining_sessions(pool).await?,
+        vec!["proc_00000000-0000-7000-8000-000000000024".to_owned()]
+    );
+
+    // Second sweep drains the remaining ended row.
+    let second = delete_ended_sessions(pool, 3600, 3).await?;
+    assert_eq!(second, 1);
+    assert_eq!(remaining_sessions(pool).await?, Vec::<String>::new());
+    Ok(())
+}
+
 async fn remaining_sessions(pool: &sqlx::PgPool) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(sql!(
         "SELECT session_id FROM data_plane_sessions ORDER BY session_id"

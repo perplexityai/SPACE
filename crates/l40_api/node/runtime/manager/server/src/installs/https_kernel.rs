@@ -9,8 +9,8 @@ use futures_util::TryStreamExt;
 use pplx_space_cpu_arch::Arch;
 use pplx_space_execution_spec::RuntimeKind;
 
-const BASE: &str = "https://github.com/cloud-hypervisor/linux/releases/download";
 const RELEASE: &str = "ch-release-v7.2.8-20261009";
+const VERSION: &str = "7.2.8+-20261125";
 
 pub(crate) struct CloudHypervisorKernels {
     transport: GitHubReleaseSource,
@@ -27,8 +27,7 @@ pub enum KernelSourceBuildError {
     Transport(#[from] super::github::GitHubReleaseSourceError),
 }
 impl CloudHypervisorKernels {
-    pub(crate) fn new() -> Result<Self, KernelSourceBuildError> {
-        let base: ReleaseUrl = BASE.parse()?;
+    pub(crate) fn new(base: ReleaseUrl) -> Result<Self, KernelSourceBuildError> {
         Ok(Self {
             kernels: [
                 (Arch::Aarch64, "Image-arm64", 24_177_152),
@@ -37,7 +36,7 @@ impl CloudHypervisorKernels {
             .into_iter()
             .map(|(architecture, asset, size)| {
                 Ok(SourceKernel {
-                    version: "7.2.8+".parse()?,
+                    version: VERSION.parse()?,
                     line: RuntimeLine::new(RuntimeKind::CloudHypervisor, ReleaseLine::new(54, 0)),
                     architecture,
                     location: KernelLocation::Https(base.join(&format!("{RELEASE}/{asset}"))),

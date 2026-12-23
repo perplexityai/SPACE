@@ -182,13 +182,16 @@ fn a_name_that_isnt_utf8_is_left_out() {
     write_snapshot_dir(&snapshots, replaced, Contents::Complete);
     write_snapshot_dir(&snapshots, UNRECORDED, Contents::Complete);
 
-    let found = crate::service::eviction::unrecorded_snapshots(
+    let found = crate::service::eviction::inspect_eviction_snapshots(
         &snapshots,
-        &std::collections::HashSet::new(),
+        Some(&std::collections::HashSet::new()),
     )
     .unwrap();
 
-    assert_eq!(found, vec![UNRECORDED.to_string(), replaced.to_string()]);
+    assert_eq!(
+        found,
+        (None, vec![UNRECORDED.to_string(), replaced.to_string()])
+    );
 }
 
 impl Fixture {
@@ -265,6 +268,38 @@ async fn assert_holds_off_the_disk_pressure_eviction(name: &'static str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unrecorded_snapshot_holds_off_the_replacement() {
     assert_holds_off_the_replacement(UNRECORDED).await;
+}
+
+/// An unretired restore-upgrade backup beside a backed-up stale copy holds off
+/// replacement with `FailedPrecondition` and retention metadata intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unretired_restore_upgrade_backup_holds_off_the_replacement_with_retention_metadata() {
+    let prefix = crate::service::eviction::RESTORE_UPGRADE_BACKUP_PREFIX;
+    let backup = format!("{prefix}{}", uuid::Uuid::now_v7());
+    with_cluster_api(BackupReadiness::backs(STALE), async move || {
+        let (f, cleanups) = stale_copy(false, Some(STALE));
+        let backup_dir = f.add_snapshot_dir(&backup);
+
+        let refused = f.pod_upgrade_error(operation()).await;
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+        assert!(pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&refused));
+        let skip = crate::sandbox_eviction::claim_refusal_skip_reason(&refused, true);
+        assert_eq!(
+            skip,
+            crate::sandbox_eviction::SkipReason::RetainedFilesystemOnlyCopy
+        );
+        assert!(refused.message().contains(&backup), "{refused}");
+        f.assert_copy_untouched(Some(STALE), &cleanups);
+        assert!(backup_dir.exists());
+
+        assert_eq!(
+            crate::sandbox_eviction::evict_tick_for_test(&f.service).await,
+            (0, 1)
+        );
+        f.assert_copy_untouched(Some(STALE), &cleanups);
+        assert!(backup_dir.exists());
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -454,6 +489,11 @@ async fn an_unreadable_unrecorded_snapshot_holds_off_both_evictions() {
                 tonic::Code::Unavailable,
                 "{fault:?}: {refused}"
             );
+            assert!(
+                refused.metadata().is_empty(),
+                "{fault:?}: {:?}",
+                refused.metadata()
+            );
             f.assert_copy_untouched(Some(STALE), &cleanups);
             assert!(snapshot.exists(), "{fault:?}");
         })
@@ -466,7 +506,7 @@ async fn an_unreadable_unrecorded_snapshot_holds_off_both_evictions() {
 
             let (evicted, skipped) = crate::sandbox_eviction::evict_tick_for_test(&f.service).await;
 
-            assert_eq!((evicted, skipped), (0, 0), "{fault:?}");
+            assert_eq!((evicted, skipped), (0, 1), "{fault:?}");
             f.assert_copy_untouched(Some(STALE), &cleanups);
             assert!(snapshot.exists(), "{fault:?}");
         })

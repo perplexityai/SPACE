@@ -32,7 +32,12 @@ on:
       # identity file they bake in.
       - infra/space/packer/**
       - infra/space/identity/**
-      # The tool installers both jobs run.
+      # The Bazel tests and the pinned tools the validate job runs.
+      - infra/space/aws/BUILD.bazel
+      - bazel/iac/**
+      - MODULE.bazel
+      - .github/actions/setup-buildbuddy/**
+      # The Terraform installer the apply jobs run.
       - ci/scripts/tfswitch-lite.sh
       - ci/scripts/ensure-uv.sh
       - .github/workflows/reference-deployment.yml
@@ -55,91 +60,66 @@ jobs:
     name: Validate reference roots
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+      BB_READ_ONLY: "1"
     steps:
       - name: Check out SPACE
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Terraform
-        # tfswitch-lite reads the version from the nearest .terraform-version.
-        working-directory: ${{ env.REFERENCE_DIR }}
+      - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
+
+      # Every reference check runs as a Bazel test with tools pinned in
+      # //bazel/iac:
+      # - static: Terraform and Packer fmt, the add-on charts' helm lint, and
+      #   shellcheck on verify.sh;
+      # - functional (tagged functional_test): init and validate for each
+      #   root, the eks-cluster module's mocked `terraform test`, and packer
+      #   init and validate for the node AMI recipes with the pinned amazon
+      #   plugin. Nothing bakes in CI, so this is where a broken recipe shows
+      #   up before the next bake does.
+      # None needs AWS credentials. --test_tag_filters clears test:ci's
+      # -external filter.
+      - name: Check and validate with Bazel
         run: |
           set -euo pipefail
-          UV_BIN="$(bash "${GITHUB_WORKSPACE}/ci/scripts/ensure-uv.sh")" TFSWITCH_INSTALL_DIR="${RUNNER_TEMP}/bin" \
-            bash "${GITHUB_WORKSPACE}/ci/scripts/tfswitch-lite.sh"
-          echo "${RUNNER_TEMP}/bin" >>"${GITHUB_PATH}"
-
-      - name: Check formatting
-        working-directory: ${{ env.REFERENCE_DIR }}
-        run: terraform fmt -check -recursive -diff
-
-      - name: Validate each root
-        working-directory: ${{ env.REFERENCE_DIR }}
-        run: |
-          set -euo pipefail
-          # The roots pin the same AWS provider; download it once.
-          export TF_PLUGIN_CACHE_DIR="${RUNNER_TEMP}/terraform-plugin-cache"
-          mkdir -p "${TF_PLUGIN_CACHE_DIR}"
-          for root in bootstrap cluster addons; do
-            echo "::group::${root}"
-            terraform -chdir="${root}" init -backend=false -input=false -lockfile=readonly
-            terraform -chdir="${root}" validate
-            echo "::endgroup::"
-          done
-
-      # Mocked providers, so no AWS credentials. The module has no lock file of
-      # its own (the roots that call it pin the providers).
-      - name: Test the eks-cluster module
-        working-directory: infra/space/aws/eks/modules/eks-cluster
-        run: |
-          set -euo pipefail
-          export TF_PLUGIN_CACHE_DIR="${RUNNER_TEMP}/terraform-plugin-cache"
-          terraform init -backend=false -input=false
-          terraform test
-
-      # The add-on charts render only at apply time otherwise. The password and
-      # image are stand-ins: both charts refuse to render without them.
-      - name: Lint the add-on charts
-        working-directory: ${{ env.REFERENCE_DIR }}/addons
-        run: |
-          set -euo pipefail
-          helm version --short
-          helm lint --strict charts/postgresql --set credentials.password=lint --set image=lint
-          helm lint --strict charts/valkey --set password=lint --set image=lint
-          shellcheck verify.sh
-
-      - name: Install Packer
-        env:
-          PACKER_VERSION: 1.15.3
-          # From https://releases.hashicorp.com/packer/1.15.3/packer_1.15.3_SHA256SUMS.
-          PACKER_SHA256: 9ed712c9a8f223c7985d7d21c6b65744bf1c66b8aca333232b96f5ae3fd9c90d
-        run: |
-          set -euo pipefail
-          zip="${RUNNER_TEMP}/packer.zip"
-          curl -fsSL -o "${zip}" "https://releases.hashicorp.com/packer/${PACKER_VERSION}/packer_${PACKER_VERSION}_linux_amd64.zip"
-          echo "${PACKER_SHA256}  ${zip}" | sha256sum -c -
-          mkdir -p "${RUNNER_TEMP}/bin"
-          unzip -o -q "${zip}" -d "${RUNNER_TEMP}/bin"
-          "${RUNNER_TEMP}/bin/packer" version
-
-      # Nothing bakes in CI, so this is where a broken recipe shows up before
-      # the next bake does. Validation needs no AWS credentials.
-      - name: Validate the node AMI recipes
-        working-directory: infra/space/packer/aws
-        env:
-          # packer init fetches the amazon plugin from GitHub's API, which rate
-          # limits anonymous calls.
-          PACKER_GITHUB_API_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          packer fmt -check -diff .
-          for recipe in space-worker.pkr.hcl space-builder.pkr.hcl; do
-            echo "::group::${recipe}"
-            packer init "${recipe}"
-            packer validate -var kubernetes_version=1.36 "${recipe}"
-            echo "::endgroup::"
-          done
+          # Weakened Safeguards Are Justified: bazel-rust-static-ci.yml enforces Clippy and rustfmt.
+          bazel test --config=ci \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            --test_tag_filters= --test_output=errors \
+            //infra/space/aws:terraform_fmt_test \
+            //infra/space/aws:postgresql_chart_lint_test \
+            //infra/space/aws:valkey_chart_lint_test \
+            //infra/space/aws:addons_verify_shellcheck_test \
+            //infra/space/aws:cluster_check_nodes_shellcheck_test \
+            //infra/space/aws:reference_deployment_run_test \
+            //infra/space/aws:reference_validate_test \
+            //infra/space/aws:eks_cluster_module_test \
+            //infra/space/packer:packer_fmt_test \
+            //infra/space/packer:packer_validate_test
+          # Exercise the same build-and-dry-run launcher handoff the deployment
+          # jobs use (with --remote_download_outputs=toplevel overriding
+          # bb-workflow's minimal mode) on the already-warm Bazel server.
+          bazel build --config=ci --remote_download_outputs=toplevel \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            //infra/space/aws:reference_cluster_terraform \
+            //infra/space/aws:reference_cluster_check_nodes \
+            //infra/space/aws:reference_addons_terraform \
+            //infra/space/aws:reference_addons_verify
+          bazel_bin="$(bazel info --config=ci bazel-bin)"
+          refdeploy_bin="${bazel_bin}/infra/space/aws"
+          BUILD_WORKSPACE_DIRECTORY="${GITHUB_WORKSPACE}" IAC_RUN_DRY_RUN=1 \
+            "${refdeploy_bin}/reference_cluster_terraform" version >/dev/null
+          BUILD_WORKSPACE_DIRECTORY="${GITHUB_WORKSPACE}" IAC_RUN_DRY_RUN=1 \
+            "${refdeploy_bin}/reference_cluster_check_nodes" >/dev/null
+          BUILD_WORKSPACE_DIRECTORY="${GITHUB_WORKSPACE}" IAC_RUN_DRY_RUN=1 \
+            "${refdeploy_bin}/reference_addons_terraform" version >/dev/null
+          BUILD_WORKSPACE_DIRECTORY="${GITHUB_WORKSPACE}" IAC_RUN_DRY_RUN=1 \
+            "${refdeploy_bin}/reference_addons_verify" metrics-server >/dev/null
 
   apply:
     name: Plan and apply the reference cluster
@@ -174,6 +154,8 @@ jobs:
       cluster_name: ${{ steps.nodes.outputs.cluster_name }}
     env:
       AWS_REGION: ${{ vars.REFERENCE_AWS_REGION || 'us-east-1' }}
+      BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+      BB_READ_ONLY: "1"
       TF_IN_AUTOMATION: "1"
       TF_INPUT: "0"
     steps:
@@ -182,14 +164,30 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Terraform
-        # tfswitch-lite reads the version from the nearest .terraform-version.
-        working-directory: ${{ env.REFERENCE_DIR }}
+      - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
+
+      # Materialize and dry-run every runner before any mutating Terraform step
+      # so post-apply checks do not depend on Bazel or the remote cache.
+      # --remote_download_outputs=toplevel overrides bb-workflow's minimal mode
+      # so the launchers and their runfiles are downloaded to local disk.
+      - name: Build reference runners
         run: |
           set -euo pipefail
-          UV_BIN="$(bash "${GITHUB_WORKSPACE}/ci/scripts/ensure-uv.sh")" TFSWITCH_INSTALL_DIR="${RUNNER_TEMP}/bin" \
-            bash "${GITHUB_WORKSPACE}/ci/scripts/tfswitch-lite.sh"
-          echo "${RUNNER_TEMP}/bin" >>"${GITHUB_PATH}"
+          bazel build --config=ci --remote_download_outputs=toplevel \
+            //infra/space/aws:reference_cluster_terraform \
+            //infra/space/aws:reference_cluster_check_nodes
+          bazel_bin="$(bazel info --config=ci bazel-bin)"
+          refdeploy_bin="${bazel_bin}/infra/space/aws"
+          BUILD_WORKSPACE_DIRECTORY="${GITHUB_WORKSPACE}" IAC_RUN_DRY_RUN=1 \
+            "${refdeploy_bin}/reference_cluster_terraform" version >/dev/null
+          BUILD_WORKSPACE_DIRECTORY="${GITHUB_WORKSPACE}" IAC_RUN_DRY_RUN=1 \
+            "${refdeploy_bin}/reference_cluster_check_nodes" >/dev/null
+          {
+            echo "BUILD_WORKSPACE_DIRECTORY=${GITHUB_WORKSPACE}"
+            echo "REFDEPLOY_BIN=${refdeploy_bin}"
+          } >>"${GITHUB_ENV}"
 
       - name: Assume the apply role
         uses: ./.github/actions/assume-reference-role
@@ -200,17 +198,16 @@ jobs:
           duration-seconds: "14400"
 
       - name: Initialize
-        working-directory: ${{ env.REFERENCE_DIR }}/cluster
         env:
           STATE_BUCKET: ${{ vars.REFERENCE_TF_STATE_BUCKET }}
         run: |
-          terraform init -lockfile=readonly \
+          "${REFDEPLOY_BIN}/reference_cluster_terraform" \
+            init -lockfile=readonly \
             -backend-config="bucket=${STATE_BUCKET}" \
             -backend-config="region=${AWS_REGION}"
 
       - name: Plan
         id: plan
-        working-directory: ${{ env.REFERENCE_DIR }}/cluster
         env:
           # The root's default AZs are us-east-1's; another region needs its
           # own list, e.g. ["eu-west-1a","eu-west-1b","eu-west-1c"].
@@ -220,12 +217,19 @@ jobs:
           if [[ -n "${AVAILABILITY_ZONES}" ]]; then
             var_args+=(-var="availability_zones=${AVAILABILITY_ZONES}")
           fi
+          rm -f "${REFERENCE_DIR}/cluster/tfplan"
           status=0
-          terraform plan -detailed-exitcode -out=tfplan "${var_args[@]}" || status=$?
-          # 0 = no changes, 2 = changes present; anything else is a failure.
+          "${REFDEPLOY_BIN}/reference_cluster_terraform" \
+            plan -detailed-exitcode -out=tfplan "${var_args[@]}" || status=$?
+          # 0 = no changes, 2 = changes present (with tfplan written); anything else is a failure.
           case "${status}" in
             0) echo "changes=false" >>"${GITHUB_OUTPUT}" ;;
-            2) echo "changes=true" >>"${GITHUB_OUTPUT}" ;;
+            2)
+              if [[ ! -f "${REFERENCE_DIR}/cluster/tfplan" ]]; then
+                exit "${status}"
+              fi
+              echo "changes=true" >>"${GITHUB_OUTPUT}"
+              ;;
             *) exit "${status}" ;;
           esac
 
@@ -234,8 +238,7 @@ jobs:
         if: >-
           steps.plan.outputs.changes == 'true'
           && (github.event_name == 'schedule' || inputs.apply)
-        working-directory: ${{ env.REFERENCE_DIR }}/cluster
-        run: terraform apply tfplan
+        run: '"${REFDEPLOY_BIN}/reference_cluster_terraform" apply tfplan'
 
       # A cluster that exists isn't the goal; one whose nodes register is. Runs
       # whenever the cluster should match the configuration: after an apply, or
@@ -246,56 +249,7 @@ jobs:
       - name: Check that nodes are Ready
         id: nodes
         if: steps.apply.outcome == 'success' || steps.plan.outputs.changes == 'false'
-        working-directory: ${{ env.REFERENCE_DIR }}/cluster
-        run: |
-          set -euo pipefail
-          cluster="$(terraform output -raw cluster_name)"
-          echo "cluster_name=${cluster}" >>"${GITHUB_OUTPUT}"
-          aws eks update-kubeconfig --region "${AWS_REGION}" --name "${cluster}"
-          # Pool names from Terraform, sizes from EKS: a plan with nothing to
-          # change doesn't refresh state, so a resize done through the EKS API
-          # would otherwise be read stale. Each call is its own assignment, so
-          # a failure stops the step instead of dropping a pool from the check.
-          pools="$(terraform output -json node_pool_sizes | jq -r 'keys[]')"
-          if [[ -z "${pools}" ]]; then
-            echo "::error::The cluster root reports no node pools"
-            exit 1
-          fi
-          sizes='{}'
-          for pool in ${pools}; do
-            size="$(aws eks describe-nodegroup --region "${AWS_REGION}" --cluster-name "${cluster}" --nodegroup-name "${pool}" \
-              --query nodegroup.scalingConfig.desiredSize --output text)"
-            sizes="$(jq -c --arg pool "${pool}" --argjson size "${size}" '. + {($pool): $size}' <<<"${sizes}")"
-          done
-          # Twenty minutes: a metal node scaled up by a size change can still be
-          # booting when the apply returns.
-          deadline=$((SECONDS + 1200))
-          while :; do
-            pending=()
-            for pool in $(jq -r 'keys[]' <<<"${sizes}"); do
-              want="$(jq -r --arg pool "${pool}" '.[$pool]' <<<"${sizes}")"
-              # A failed query is a pool not known to be Ready yet, not a
-              # reason to stop waiting.
-              if ! ready="$(kubectl get nodes -l "space.pplx.net/node-pool=${pool}" -o json |
-                jq '[.items[] | select(any(.status.conditions // [] | .[]; .type == "Ready" and .status == "True"))] | length')"; then
-                pending+=("${pool}: query failed")
-                continue
-              fi
-              if [[ "${ready}" != "${want}" ]]; then
-                pending+=("${pool}: ${ready} of ${want} Ready")
-              fi
-            done
-            if [[ "${#pending[@]}" -eq 0 ]]; then
-              break
-            fi
-            if (( SECONDS >= deadline )); then
-              printf '::error::Node pools not Ready after 20 minutes: %s\n' "${pending[*]}"
-              kubectl get nodes -L space.pplx.net/node-pool -o wide
-              exit 1
-            fi
-            sleep 15
-          done
-          kubectl get nodes -L space.pplx.net/node-pool -o wide
+        run: '"${REFDEPLOY_BIN}/reference_cluster_check_nodes"'
 
   # The add-ons are their own root and their own job, so none of them gates the
   # cluster: this runs only once the cluster job has left every pool Ready,
@@ -320,6 +274,8 @@ jobs:
       id-token: write
     env:
       AWS_REGION: ${{ vars.REFERENCE_AWS_REGION || 'us-east-1' }}
+      BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+      BB_READ_ONLY: "1"
       TF_IN_AUTOMATION: "1"
       TF_INPUT: "0"
     steps:
@@ -328,14 +284,30 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Terraform
-        # tfswitch-lite reads the version from the nearest .terraform-version.
-        working-directory: ${{ env.REFERENCE_DIR }}
+      - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
+
+      # Materialize and dry-run every runner before any mutating Terraform step
+      # so post-apply verification steps do not depend on Bazel or the remote cache.
+      # --remote_download_outputs=toplevel overrides bb-workflow's minimal mode
+      # so the launchers and their runfiles are downloaded to local disk.
+      - name: Build reference runners
         run: |
           set -euo pipefail
-          UV_BIN="$(bash "${GITHUB_WORKSPACE}/ci/scripts/ensure-uv.sh")" TFSWITCH_INSTALL_DIR="${RUNNER_TEMP}/bin" \
-            bash "${GITHUB_WORKSPACE}/ci/scripts/tfswitch-lite.sh"
-          echo "${RUNNER_TEMP}/bin" >>"${GITHUB_PATH}"
+          bazel build --config=ci --remote_download_outputs=toplevel \
+            //infra/space/aws:reference_addons_terraform \
+            //infra/space/aws:reference_addons_verify
+          bazel_bin="$(bazel info --config=ci bazel-bin)"
+          refdeploy_bin="${bazel_bin}/infra/space/aws"
+          BUILD_WORKSPACE_DIRECTORY="${GITHUB_WORKSPACE}" IAC_RUN_DRY_RUN=1 \
+            "${refdeploy_bin}/reference_addons_terraform" version >/dev/null
+          BUILD_WORKSPACE_DIRECTORY="${GITHUB_WORKSPACE}" IAC_RUN_DRY_RUN=1 \
+            "${refdeploy_bin}/reference_addons_verify" metrics-server >/dev/null
+          {
+            echo "BUILD_WORKSPACE_DIRECTORY=${GITHUB_WORKSPACE}"
+            echo "REFDEPLOY_BIN=${refdeploy_bin}"
+          } >>"${GITHUB_ENV}"
 
       - name: Assume the apply role
         uses: ./.github/actions/assume-reference-role
@@ -346,28 +318,34 @@ jobs:
           duration-seconds: "5400"
 
       - name: Initialize
-        working-directory: ${{ env.REFERENCE_DIR }}/addons
         env:
           STATE_BUCKET: ${{ vars.REFERENCE_TF_STATE_BUCKET }}
         run: |
-          terraform init -lockfile=readonly \
+          "${REFDEPLOY_BIN}/reference_addons_terraform" \
+            init -lockfile=readonly \
             -backend-config="bucket=${STATE_BUCKET}" \
             -backend-config="region=${AWS_REGION}"
 
       - name: Plan
         id: plan
-        working-directory: ${{ env.REFERENCE_DIR }}/addons
         env:
           # The cluster the cluster job just checked, so the plan and kubectl
           # can't target different ones.
           CLUSTER_NAME: ${{ needs.apply.outputs.cluster_name }}
         run: |
+          rm -f "${REFERENCE_DIR}/addons/tfplan"
           status=0
-          terraform plan -detailed-exitcode -out=tfplan -var="region=${AWS_REGION}" -var="cluster_name=${CLUSTER_NAME}" || status=$?
-          # 0 = no changes, 2 = changes present; anything else is a failure.
+          "${REFDEPLOY_BIN}/reference_addons_terraform" \
+            plan -detailed-exitcode -out=tfplan -var="region=${AWS_REGION}" -var="cluster_name=${CLUSTER_NAME}" || status=$?
+          # 0 = no changes, 2 = changes present (with tfplan written); anything else is a failure.
           case "${status}" in
             0) echo "changes=false" >>"${GITHUB_OUTPUT}" ;;
-            2) echo "changes=true" >>"${GITHUB_OUTPUT}" ;;
+            2)
+              if [[ ! -f "${REFERENCE_DIR}/addons/tfplan" ]]; then
+                exit "${status}"
+              fi
+              echo "changes=true" >>"${GITHUB_OUTPUT}"
+              ;;
             *) exit "${status}" ;;
           esac
 
@@ -376,8 +354,7 @@ jobs:
         if: >-
           steps.plan.outputs.changes == 'true'
           && (github.event_name == 'schedule' || inputs.apply)
-        working-directory: ${{ env.REFERENCE_DIR }}/addons
-        run: terraform apply tfplan
+        run: '"${REFDEPLOY_BIN}/reference_addons_terraform" apply tfplan'
 
       # After a failed apply too: Terraform keeps whatever it did create, so
       # the checks still say which add-ons work.
@@ -393,18 +370,15 @@ jobs:
 
       - name: Verify metrics-server
         if: ${{ !cancelled() && steps.kubeconfig.outcome == 'success' }}
-        working-directory: ${{ env.REFERENCE_DIR }}/addons
-        run: ./verify.sh metrics-server
+        run: '"${REFDEPLOY_BIN}/reference_addons_verify" metrics-server'
 
       - name: Verify PostgreSQL
         if: ${{ !cancelled() && steps.kubeconfig.outcome == 'success' }}
-        working-directory: ${{ env.REFERENCE_DIR }}/addons
-        run: ./verify.sh postgresql
+        run: '"${REFDEPLOY_BIN}/reference_addons_verify" postgresql'
 
       - name: Verify Valkey
         if: ${{ !cancelled() && steps.kubeconfig.outcome == 'success' }}
-        working-directory: ${{ env.REFERENCE_DIR }}/addons
-        run: ./verify.sh valkey
+        run: '"${REFDEPLOY_BIN}/reference_addons_verify" valkey'
 
   report-failure:
     name: Report a failed scheduled run

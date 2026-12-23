@@ -87,6 +87,7 @@ fn create_request() -> TestResult<CreateSandboxRequest> {
         metadata: Default::default(),
         resources: None,
         network_policy: None,
+        guest_config: None,
         auto_lifecycle: None,
         idle_timeout: None,
         idle_action: None,
@@ -282,6 +283,7 @@ fn update_payload_fixture_decodes_and_re_encodes() -> TestResult {
     let update = |request| UpdateSandboxOperationPayload {
         sandbox_id: SANDBOX,
         request,
+        legacy_guest_config: None,
     };
     assert_payload_fixture(
         "update-sandbox.json",
@@ -326,9 +328,14 @@ fn update_payload_fixture_decodes_and_re_encodes() -> TestResult {
             let UpdateSandboxOperationPayload {
                 sandbox_id,
                 request,
+                legacy_guest_config,
             } = got;
             assert_eq!(sandbox_id, &want.sandbox_id, "{case}: sandbox_id");
             assert_eq!(request, &want.request, "{case}: request");
+            assert_eq!(
+                legacy_guest_config, &want.legacy_guest_config,
+                "{case}: legacy_guest_config"
+            );
         },
     )
 }

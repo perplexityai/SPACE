@@ -207,19 +207,25 @@ fn defaults_use_disk_pressure_retention_policy() {
 
 #[test]
 fn skip_reason_scan_policy_is_exhaustive() {
-    for (reason, should_back_off, halts_scan) in [
-        (SkipReason::NoReadyBackup, true, false),
-        (SkipReason::LocalNewerThanBackup, true, false),
-        (SkipReason::UnknownLocalGeneration, true, false),
-        (SkipReason::CurrentArtifactUnproven, true, false),
-        (SkipReason::GenerationUnproven, true, false),
-        (SkipReason::RetryBackoff, false, false),
-        (SkipReason::NotSuspendedAtExecute, false, false),
-        (SkipReason::LocalReadError, true, false),
-        (SkipReason::RpcError, true, false),
-        (SkipReason::RpcTransportError, false, true),
-        (SkipReason::NoBackedCopy, true, false),
-    ] {
+    for &reason in SkipReason::ALL {
+        let (should_back_off, halts_scan) = match reason {
+            SkipReason::NoReadyBackup => (true, false),
+            SkipReason::LocalNewerThanBackup => (true, false),
+            SkipReason::UnknownLocalGeneration => (true, false),
+            SkipReason::CurrentArtifactUnproven => (true, false),
+            SkipReason::GenerationUnproven => (true, false),
+            SkipReason::RetryBackoff => (false, false),
+            SkipReason::NotSuspendedAtExecute => (false, false),
+            SkipReason::HeldAtExecute => (false, false),
+            SkipReason::UnrecordedSnapshot => (true, false),
+            SkipReason::RetainedFilesystemOnlyCopy => (true, false),
+            SkipReason::LocalReadError => (true, false),
+            SkipReason::RpcError => (true, false),
+            SkipReason::RpcTransportError => (false, true),
+            SkipReason::LocalArtifactAwaitingBackup => (false, false),
+            SkipReason::LocalArtifactStampFailed => (false, false),
+            SkipReason::NoBackedCopy => (true, false),
+        };
         assert_eq!(reason.should_back_off(), should_back_off, "{reason:?}");
         assert_eq!(reason.halts_scan(), halts_scan, "{reason:?}");
     }

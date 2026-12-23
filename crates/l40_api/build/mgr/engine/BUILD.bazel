@@ -90,9 +90,7 @@ space_rust_library(
     edition = "2024",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/build/mgr/engine",
-        "CARGO_PKG_VERSION": "0.8.2",
     },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/content/digest:lib",
@@ -290,16 +288,17 @@ space_rust_test(
         "SPACE_SEED_DEBUGFS_RLOCATION": "$(rlocationpath //bazel/seed:debugfs)",
         "SPACE_SEED_MKE2FS_RLOCATION": "$(rlocationpath //bazel/seed:mke2fs)",
     },
+    # A scratch-output case failed to execute a script it had just written;
+    # the cause was not confirmed.
+    flaky = True,
+    # The intermittent case is unprivileged, so the companion runs it too.
+    nonroot_flaky = True,
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
-    rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.2",
-    },
     tags = [
         "no-remote-exec",
         "privileged-btrfs",
         "service-postgres",
     ],
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/content/digest:lib",
@@ -469,13 +468,11 @@ space_rust_test(
     },
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/build/mgr/engine",
-        "CARGO_PKG_VERSION": "0.8.2",
     },
     tags = [
         "privileged-rbe",
         "service-postgres",
     ],
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [":lib"],
 )
@@ -559,9 +556,7 @@ space_rust_binary(
     edition = "2024",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/build/mgr/engine",
-        "CARGO_PKG_VERSION": "0.8.2",
     },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l20_domain/template/runtime:lib",

@@ -28,7 +28,7 @@ enum AdmissionPhase {
     Closed,
 }
 
-pub(super) struct TransferAdmissionLease {
+pub(crate) struct TransferAdmissionLease {
     admission: TransferAdmission,
 }
 

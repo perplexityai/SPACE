@@ -190,11 +190,56 @@ impl PoolCreateObservation {
     }
 }
 
+const MAX_SANDBOX_GPU_COUNT: u32 = 8;
+
 fn pool_bypass_observation(
     placement_requested: bool,
     restore_requested: bool,
+    gpu_requested: bool,
 ) -> Option<PoolCreateObservation> {
-    (placement_requested || restore_requested).then_some(PoolCreateObservation::cold_direct())
+    (placement_requested || restore_requested || gpu_requested)
+        .then_some(PoolCreateObservation::cold_direct())
+}
+
+fn validate_create_gpu_request(
+    req: &CreateSandboxRequest,
+    boot_mode: CreateBootMode,
+    restore_requested: bool,
+) -> Result<Option<pplx_space_substrate::GpuExecutionSpec>, ControllerError> {
+    match req.gpu_count {
+        Some(gpu_count) if gpu_count > MAX_SANDBOX_GPU_COUNT => Err(ControllerError::bad_request(
+            format!("gpu_count must be at most {MAX_SANDBOX_GPU_COUNT}"),
+        )),
+        Some(gpu_count) if gpu_count > 0 => {
+            if restore_requested {
+                return Err(ControllerError::bad_request(
+                    "GPU execution is not supported for fork disk restores",
+                ));
+            }
+            if matches!(
+                boot_mode,
+                CreateBootMode::Pool | CreateBootMode::BaseSnapshot
+            ) {
+                return Err(ControllerError::bad_request(
+                    "GPU execution is incompatible with boot_mode=pool or boot_mode=snapshot",
+                ));
+            }
+            Ok(Some(pplx_space_substrate::GpuExecutionSpec {
+                gpu_count,
+                queue_name: req.gpu_queue_name.clone(),
+                priority_class_name: req.gpu_priority_class.clone(),
+                active_deadline_seconds: None,
+            }))
+        }
+        _ => {
+            if req.gpu_queue_name.is_some() || req.gpu_priority_class.is_some() {
+                return Err(ControllerError::bad_request(
+                    "gpu_queue_name and gpu_priority_class require gpu_count > 0",
+                ));
+            }
+            Ok(None)
+        }
+    }
 }
 
 struct PoolCreateResult {
@@ -680,13 +725,17 @@ struct KubernetesPoolAssignment {
     source: CreateShapeSource,
 }
 
-/// Stamps `shape_source` on a `create_completed` event and counts it.
-fn with_shape_source(
+/// The source explains how the request was resolved, not what the node
+/// applied. Forks have no source and can still have an observed allocation.
+fn completed_create_details(
     details: SandboxEventDetails,
     source: Option<CreateShapeSource>,
+    applied: Option<pplx_space_substrate::AppliedSandboxResources>,
     runtime: &str,
     template: &str,
 ) -> SandboxEventDetails {
+    let shape = applied.unwrap_or_default();
+    let details = details.applied_shape(shape.vcpu, shape.memory_mib);
     let Some(source) = source else {
         return details;
     };
@@ -1229,6 +1278,7 @@ impl SandboxController {
             || req.memory_mib.is_some()
             || req.disk_mib.is_some()
             || req.node_pool.is_some()
+            || req.gpu_count.is_some_and(|count| count > 0)
         {
             return AdmissionPoolPlan::Ineligible;
         }
@@ -1459,6 +1509,13 @@ impl SandboxController {
                 ControllerError::bad_request,
             )?;
         }
+        if let Some(guest_config) = req.guest_config.as_ref() {
+            pplx_space_guest_config::admit_guest_config(
+                guest_config,
+                pplx_space_guest_config::create_environment(runtime),
+            )
+            .map_err(|err| ControllerError::bad_request(format!("guest_config rejected: {err}")))?;
+        }
         let tls_interception =
             effective_tls_interception(network_policy_override.as_ref(), &template_network_policy);
         let tls_interception_on = !tls_interception.is_off();
@@ -1506,6 +1563,8 @@ impl SandboxController {
                 "node_pool placement is incompatible with boot_mode=pool",
             ));
         }
+        let gpu_spec = validate_create_gpu_request(req, boot_mode, restore_from.is_some())?;
+        let gpu_requested = gpu_spec.is_some();
         // The live cap runs before the create branches between an admitted
         // claim, a pool bypass and a pool attempt, so forks and pinned creates
         // are capped too and a warm pod isn't claimed only to be refused. A
@@ -1578,7 +1637,7 @@ impl SandboxController {
             }
             skip_pool_reserved_generation = true;
         } else if let Some(observation) =
-            pool_bypass_observation(placement_requested, restore_from.is_some())
+            pool_bypass_observation(placement_requested, restore_from.is_some(), gpu_requested)
         {
             create_path.set_observation(observation);
         } else {
@@ -1615,6 +1674,7 @@ impl SandboxController {
                 "boot_mode=pool requested but no warm-pool sandbox is available",
             ));
         }
+        let requested_memory_mib = requested_resources.memory_mib;
         let (resources, disk_io_limits, shape_source) = resolve_cold_create_resources(
             db,
             ColdCreateShapeInput {
@@ -1629,6 +1689,11 @@ impl SandboxController {
             },
         )
         .await?;
+        // Only a size the caller asked for may be refused by a node; a pool,
+        // template or snapshot shape is clamped as before.
+        let memory_declared = restore_from.is_none()
+            && requested_memory_mib.is_some()
+            && resources.memory_mib == requested_memory_mib;
 
         // A warm-pool hit returned above, so this create builds a new pod.
         let admission = self.admit_cluster_cold_create().await;
@@ -1669,16 +1734,50 @@ impl SandboxController {
             activating_client_id: client_id.as_ref(),
         };
         let inserted_at = match (federated_owner, federated_service_grant) {
-            (None, None) => pplx_space_sandbox_store::create::insert_unplaced_at(
-                db,
-                &insert,
-                federated.tenant,
-                volume_encryption,
-                restore_operation_id.map(|operation_id| operation_id.as_uuid()),
-                i64::from(restore_lease_seconds),
-            )
-            .await
-            .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?,
+            (None, None) => {
+                if let Some(guest_config) = req.guest_config.clone() {
+                    let mut tx = db.begin().await.map_err(|err| {
+                        db_contention_error("failed to start sandbox create transaction", &err)
+                    })?;
+                    let inserted_at = pplx_space_sandbox_store::create::insert_unplaced_at(
+                        &mut tx,
+                        &insert,
+                        federated.tenant,
+                        volume_encryption,
+                        restore_operation_id.map(|operation_id| operation_id.as_uuid()),
+                        i64::from(restore_lease_seconds),
+                    )
+                    .await
+                    .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?;
+                    pplx_space_sandbox_store::guest_config::set_override(
+                        &mut tx,
+                        sandbox_id,
+                        Some(&guest_config.for_create_at(time::OffsetDateTime::now_utc())),
+                    )
+                    .await
+                    .map_err(|err| {
+                        db_contention_error(
+                            "failed to persist guest_config override on sandbox create",
+                            &sandbox_store_db_error(err),
+                        )
+                    })?;
+                    tx.commit().await.map_err(|err| {
+                        db_contention_error("failed to commit sandbox create transaction", &err)
+                    })?;
+                    inserted_at
+                } else {
+                    pplx_space_sandbox_store::create::insert_unplaced_at(
+                        db,
+                        &insert,
+                        federated.tenant,
+                        volume_encryption,
+                        restore_operation_id.map(|operation_id| operation_id.as_uuid()),
+                        i64::from(restore_lease_seconds),
+                    )
+                    .await
+                    .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?
+                }
+            }
             (Some(owner), Some(grant)) => {
                 let mut tx = db.begin().await.map_err(|err| {
                     db_contention_error(
@@ -1696,6 +1795,20 @@ impl SandboxController {
                 )
                 .await
                 .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?;
+                if let Some(guest_config) = req.guest_config.clone() {
+                    pplx_space_sandbox_store::guest_config::set_override(
+                        &mut tx,
+                        sandbox_id,
+                        Some(&guest_config.for_create_at(time::OffsetDateTime::now_utc())),
+                    )
+                    .await
+                    .map_err(|err| {
+                        db_contention_error(
+                            "failed to persist guest_config override on federated sandbox create",
+                            &sandbox_store_db_error(err),
+                        )
+                    })?;
+                }
                 crate::federated_identity::upsert_sandbox_federated_service_grant_tx(
                     &mut tx,
                     sandbox_uuid,
@@ -1788,6 +1901,7 @@ impl SandboxController {
                 actor: &actor_ref,
                 template_ref: &template_ref,
                 resources: &resources,
+                memory_declared,
                 disk_io_limits,
                 env: &env,
                 auto_lifecycle: &auto_lifecycle,
@@ -1800,6 +1914,7 @@ impl SandboxController {
                 command_ready_wait: req.command_ready_wait,
                 volume_encryption,
                 node_pool: req.node_pool.as_ref(),
+                gpu: gpu_spec.as_ref(),
                 client_id: client_id.as_ref(),
             })
             .await
@@ -2134,7 +2249,13 @@ impl SandboxController {
             .lifecycle_state(&sandbox.lifecycle)
             .placement(&sandbox.placement);
         let (create_event, details) = if outcome.command_ready {
-            let details = with_shape_source(details, shape_source, &backend, template);
+            let details = completed_create_details(
+                details,
+                shape_source,
+                outcome.effective_shape,
+                &backend,
+                template,
+            );
             (SandboxEventType::CreateCompleted, details)
         } else {
             (SandboxEventType::CreatePending, details)
@@ -2509,7 +2630,7 @@ impl SandboxController {
                 pool_slot_claimed_event_details(&claim, &create_event_context),
             );
 
-            let in_place_prepare_attempts = match Self::prepare_pooled_execution_with_retries(
+            let prepared = Self::prepare_pooled_execution_with_retries(
                 substrate,
                 input.metric_identity,
                 &claim_request,
@@ -2518,9 +2639,9 @@ impl SandboxController {
                 input.req.wait_until_ready,
                 prepare_attempt,
             )
-            .await
-            {
-                Ok(attempts) => attempts,
+            .await;
+            let (in_place_prepare_attempts, effective_shape) = match prepared {
+                Ok(result) => result,
                 Err(PooledPrepareAttemptError {
                     error,
                     attempts: in_place_prepare_attempts,
@@ -2689,17 +2810,19 @@ impl SandboxController {
                         internal_error("pooled sandbox created but DB fetch failed", err)
                     })?
             };
+            let completed_details = completed_create_details(
+                create_event_details()
+                    .lifecycle_state(&sandbox.lifecycle)
+                    .placement(&sandbox.placement),
+                Some(CreateShapeSource::PoolConfig),
+                effective_shape,
+                input.backend,
+                input.template,
+            );
             emit_create_sandbox_event(
                 sandbox.id,
                 SandboxEventType::CreateCompleted,
-                with_shape_source(
-                    create_event_details()
-                        .lifecycle_state(&sandbox.lifecycle)
-                        .placement(&sandbox.placement),
-                    Some(CreateShapeSource::PoolConfig),
-                    input.backend,
-                    input.template,
-                ),
+                completed_details,
             );
             requested_size_metrics::record_pool_claim(
                 input.metric_identity.surface,
@@ -2754,7 +2877,7 @@ impl SandboxController {
         boot_mode: CreateBootMode,
         backend: &str,
     ) -> bool {
-        if req.node_pool.is_some() {
+        if req.node_pool.is_some() || req.gpu_count.is_some_and(|count| count > 0) {
             return false;
         }
         let file_changes_enabled = req
@@ -2938,7 +3061,7 @@ impl SandboxController {
             pool_slot_claimed_event_details(&claim, &create_event_context),
         );
 
-        let in_place_prepare_attempts = match Self::prepare_pooled_execution_with_retries(
+        let prepared = Self::prepare_pooled_execution_with_retries(
             substrate,
             input.metric_identity,
             &claim_request,
@@ -2947,9 +3070,9 @@ impl SandboxController {
             true,
             1,
         )
-        .await
-        {
-            Ok(attempts) => attempts,
+        .await;
+        let (in_place_prepare_attempts, effective_shape) = match prepared {
+            Ok(result) => result,
             Err(PooledPrepareAttemptError { error, attempts }) => {
                 let error = error.without_retry_after();
                 crate::metrics::sandbox::api::create_step_error(
@@ -2993,17 +3116,19 @@ impl SandboxController {
         let sandbox =
             update_and_fetch_post_wake_sandbox(input.db, sandbox_uuid, claim.active_node_id)
                 .await?;
+        let completed_details = completed_create_details(
+            create_event_details()
+                .lifecycle_state(&sandbox.lifecycle)
+                .placement(&sandbox.placement),
+            Some(CreateShapeSource::PoolConfig),
+            effective_shape,
+            input.backend,
+            input.template,
+        );
         emit_create_sandbox_event(
             sandbox.id,
             SandboxEventType::CreateCompleted,
-            with_shape_source(
-                create_event_details()
-                    .lifecycle_state(&sandbox.lifecycle)
-                    .placement(&sandbox.placement),
-                Some(CreateShapeSource::PoolConfig),
-                input.backend,
-                input.template,
-            ),
+            completed_details,
         );
         requested_size_metrics::record_pool_claim(
             input.metric_identity.surface,
@@ -3034,7 +3159,10 @@ impl SandboxController {
         db: &Db,
         wait_until_ready: bool,
         reclaim_attempt: usize,
-    ) -> Result<usize, PooledPrepareAttemptError> {
+    ) -> Result<
+        (usize, Option<pplx_space_substrate::AppliedSandboxResources>),
+        PooledPrepareAttemptError,
+    > {
         let mut in_place_attempt = 1;
         loop {
             let prepare = async {
@@ -3062,7 +3190,7 @@ impl SandboxController {
                     .await
             };
             match prepare.await {
-                Ok(()) => return Ok(in_place_attempt),
+                Ok(effective_shape) => return Ok((in_place_attempt, effective_shape)),
                 Err(error)
                     if in_place_attempt < MAX_POOLED_PREPARE_IN_PLACE_ATTEMPTS
                         && pooled_prepare_error_is_reclaimable(&error) =>
@@ -3363,6 +3491,37 @@ async fn insert_pooled_sandbox(
             &sandbox_store_db_error(err),
         )
     })?;
+
+    if let Some(guest_config) = input.req.guest_config.clone() {
+        let pooled_id = claim.sandbox_id;
+        pplx_space_sandbox_store::guest_config::set_override(
+            &mut *tx,
+            pooled_id,
+            Some(&guest_config.for_create_at(time::OffsetDateTime::now_utc())),
+        )
+        .await
+        .map_err(|err| {
+            db_contention_error(
+                "failed to persist guest_config override on pooled sandbox",
+                &sandbox_store_db_error(err),
+            )
+        })?;
+        crate::reconcile_queue::enqueue_sandbox_reconcile_and_trigger_tx(
+            &mut *tx,
+            pooled_id,
+            &[crate::reconcile_queue::ReconcileRef::sandbox_desired_state(
+                pooled_id,
+            )],
+            crate::reconcile_queue::ReconcileReason::SandboxDesiredStateUpdated,
+        )
+        .await
+        .map_err(|err| {
+            db_contention_error(
+                "failed to enqueue guest_config reconcile on pooled sandbox",
+                &err,
+            )
+        })?;
+    }
 
     Ok(claim.sandbox_id)
 }

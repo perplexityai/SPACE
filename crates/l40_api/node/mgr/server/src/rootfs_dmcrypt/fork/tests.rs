@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use super::super::{PrepareParams, prepare, release};
 use super::*;
 use std::os::unix::fs::MetadataExt;
@@ -5,19 +7,17 @@ use std::os::unix::fs::MetadataExt;
 #[tokio::test]
 #[ignore = "requires an explicitly supplied disposable btrfs fixture and root with loop/dm-crypt"]
 async fn encrypted_disk_copy_is_independent_sparse_and_replay_safe() {
-    let Some(root) = std::env::var_os("SPACE_NODEMGR_TEST_BTRFS_DIR") else {
+    let Some((root, [source, child])) = crate::device_backing::tests::enter_isolated_btrfs_test_ids(
+        "rootfs_dmcrypt::fork::tests::encrypted_disk_copy_is_independent_sparse_and_replay_safe",
+    ) else {
         return;
     };
-    assert!(nix::unistd::geteuid().is_root());
-    let fixture = tempfile::tempdir_in(root).unwrap();
-    let root = fixture.path().canonicalize().unwrap();
+    let root = tempfile::tempdir_in(root).unwrap().keep();
     let origin = root.join("rootfs.ext4");
     File::create(&origin)
         .unwrap()
         .set_len(16 * 1024 * 1024)
         .unwrap();
-    let source = SandboxId::new();
-    let child = SandboxId::new();
     let source_cow = root.join("source.luks");
     let child_cow = root.join("child.luks");
     let source_key = zeroize::Zeroizing::new(vec![11; 32]);

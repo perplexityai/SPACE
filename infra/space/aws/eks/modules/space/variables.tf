@@ -729,6 +729,18 @@ variable "workers_cgnat_retired" {
   default     = false
 }
 
+variable "workers_1_retired" {
+  description = "Whether the workers-1 MNG has been retired after a later rollout moved the fleet onto another worker MNG. Default `false` keeps workers-1. `true` removes only the workers-1 node group and its ASG tags and drops it from the cluster-controller and rollout-orchestrator worker IAM scope; the shared worker launch template, node IAM role, EKS access entry and IRSA service-account role stay, because every other worker MNG runs on them. Set it only once workers-1 runs no nodes. Terraform ignores live scaling on workers-1, so the apply deletes the node group with whatever instances it still has. Needs `workers_cgnat_retired = true`."
+  type        = bool
+  default     = false
+  nullable    = false
+
+  validation {
+    condition     = !var.workers_1_retired || var.workers_cgnat_retired
+    error_message = "workers_1_retired needs workers_cgnat_retired = true; workers-1 is the target of the workers-cgnat rollout until then."
+  }
+}
+
 variable "worker_capacity_groups" {
   description = "Optional permanent worker MNGs for capacity expansion. Keys reserve entries in the cluster-wide generic workers-N sequence after workers-1; a later rollout must use an index above every allocated capacity or rollout MNG. Every group starts at min=0 and desired=0, uses the normal worker launch template and identity, and has a Terraform-enforced ceiling below 100 nodes. An optional availability_zone narrows a named subnet pool to exactly one subnet in that zone. Splitting MNGs does not bound the scheduler's cross-group feasible set; validate placement before the total matching worker fleet exceeds 100. An optional launch_template_version pins the group to that version of the shared worker launch template; null, the default, tracks the latest version and is what empty or dormant groups should keep. A pin must not exceed the template's latest version. Pin every populated group to the version it runs so a template change reaches only unpinned groups. Changing a populated group's pin, or a template change on a populated unpinned group, starts an EKS managed node group update of the whole group; the comment at the top of worker_capacity.tf describes its effect and the alternatives."
   type = map(object({
@@ -1074,7 +1086,7 @@ variable "general_blue_green_node_group" {
 }
 
 variable "general_per_az_node_groups" {
-  description = "Optional general MNGs, one per availability zone and each in that zone's private subnet only, named general-<zone>. They run on general's launch template and node role, with its labels and taints, so general workloads move onto them without a Helm change. A single-zone group has no other zone to rebalance into, so EC2 Auto Scaling's AZRebalance never terminates one of its nodes. zones maps each zone to its group's min_size and max_size. min_size is the group's size at creation, its minimum while general_serving_node_group is general-per-az (zero otherwise), and the floor capacity checks use. Size each zone explicitly. Over three zones, a min_size of ceil(min/3) each keeps at least a pool-wide floor; a max_size of floor(max/3) each stays within a pool-wide ceiling, and ceil(max/3) can exceed it by up to two nodes. Terraform applies each group's minimum and max_size; its desired size is left to operators or, while the groups serve, cluster-autoscaler. Changing instance_types destroys every group and its nodes before recreating it, since the fixed names rule out creating the new group first. The plan refuses it until, in earlier applies, general or general-2 serves (declared again if need be) and each per-AZ group is drained and scaled to zero through EKS. general_capacity_type replaces these groups the same way, and general and general-2 with them, so it has no safe path while any general group serves. Declaring this makes every plan read the cluster's node groups from AWS, to refuse removing a general group that still runs nodes or that cluster-autoscaler still discovers. Setting it back to null turns those reads off, so that removal isn't checked unless general is retired: park the groups by hand first. Don't put this module behind a module-level depends_on, which defers the reads and fails the plan."
+  description = "Optional general MNGs, one per availability zone and each in that zone's private subnet only, named general-<zone>. They run on general's launch template and node role, with its labels and taints, so general workloads move onto them without a Helm change. A single-zone group has no other zone to rebalance into, so EC2 Auto Scaling's AZRebalance never terminates one of its nodes. zones maps each zone to its group's min_size and max_size. min_size is the group's size at creation, its minimum while general_serving_node_group is general-per-az (zero otherwise), and the floor capacity checks use. Size each zone explicitly. Over three zones, a min_size of ceil(min/3) each keeps at least a pool-wide floor; a max_size of floor(max/3) each stays within a pool-wide ceiling, and ceil(max/3) can exceed it by up to two nodes. Terraform applies each group's minimum and max_size; its desired size is left to operators or, while the groups serve, cluster-autoscaler. Changing instance_types destroys every group and its nodes before recreating it, since the fixed names rule out creating the new group first. The plan refuses it until, in earlier applies, general or general-2 serves (declared again if need be) and each per-AZ group is drained and scaled to zero through EKS. general_capacity_type replaces these groups the same way, and general and general-2 with them, so it has no safe path while any general group serves. Every plan lists the cluster's node groups from AWS to refuse removing any module-managed general group (including dropping general_per_az_node_groups back to null) while it still runs nodes or carries cluster-autoscaler discovery. Don't put this module behind a module-level depends_on, which defers those reads and fails the plan."
   type = object({
     instance_types = list(string)
     zones = map(object({
@@ -1128,7 +1140,7 @@ variable "general_serving_node_group" {
 }
 
 variable "general_node_group_retired" {
-  description = "Whether the original `general` MNG has been removed, leaving general-2 or the per-AZ groups as the general pool. Its launch template, node IAM role, and service-account role stay, because the other general groups run on the first two. Set `true` only once another general group serves and general is drained and parked at zero nodes. The plan fails while general's ASG still wants or runs any instance, and on a cluster that doesn't exist yet: a new cluster comes up with general, because the cluster's addons wait only on node groups inside module.eks. Those checks read AWS at plan time, so while retiring, don't put this module behind a module-level depends_on, which defers the reads and fails the plan."
+  description = "Whether the original `general` MNG has been removed, leaving general-2 or the per-AZ groups as the general pool. Its launch template, node IAM role, and service-account role stay, because the other general groups run on the first two. Set `true` only once another general group serves and general is drained and parked at zero nodes. The plan fails while general's ASG still wants or runs any instance, and on a cluster that doesn't exist yet: a new cluster comes up with general, because the cluster's addons wait only on node groups inside module.eks. Those checks read AWS at plan time on every plan, so don't put this module behind a module-level depends_on, which defers the reads and fails the plan."
   type        = bool
   default     = false
   nullable    = false
@@ -1276,7 +1288,7 @@ variable "mitm_root_ca_external_secret_enabled" {
 }
 
 variable "credmgr_authority_s3_access_enabled" {
-  description = "Grant the credmgr authority the S3 access it vends to forwarding node-local credmgr agents (template artifact pull and publish, snapshot transfers) and create its S3 vend role. Disable only on a cluster whose node-local credmgr doesn't forward to the authority; if a forwarding cluster disables it, the credentials the authority vends carry no S3 access and template and snapshot operations fail."
+  description = "Grant the credmgr authority the S3 access it vends to forwarding node-local credmgr agents (template artifact pull and publish, snapshot transfers) and create its S3 vend role. Disable only on a cluster that issues no storage credentials through credmgr. The node-local credmgr's own role carries no S3 access, so with this off the credentials the authority vends carry no S3 access and template and snapshot operations that go through credmgr fail."
   type        = bool
   default     = true
   nullable    = false
@@ -1321,25 +1333,4 @@ variable "cluster_smoke_slack_webhook_external_secret_enabled" {
   description = "Sync the Slack webhook the in-cluster smoke Job posts its own run summary to. Independent of the key gate above: a cluster can run the smoke and report through logs, its summary artifact, and its metrics without ever posting to Slack. Off until the webhook value is in this account."
   type        = bool
   default     = false
-}
-
-# Why the empty string rather than the `null` + `nullable = true` shape
-# load_test_api_key_secret_id uses: that one is consumed by a `count` on a
-# whole module, where a null never reaches an attribute. This one flows into
-# an external_secrets entry whose `remote_key` is a non-optional string, so a
-# null would have to be coalesced back to "" before the grant's trimspace saw
-# it — two spellings of unset instead of one.
-variable "eppo_secret_id" {
-  description = "AWS Secrets Manager secret ID holding the SPACE Eppo SDK key as JSON with an EPPO_SDK_KEY field, synced into secret/space-eppo. Account-level and shared by every cluster in the account; no stack creates it, so a new cluster names the one its account already has rather than expecting a per-cluster secret to appear. Naming one is also the gate: empty is the provider-free deployment, where the space-eppo ExternalSecret does not render and no Secrets Manager grant is derived for it. Defaulted here rather than in the root stack: this module is reusable, so omitting the input means provider-free, while the root keeps it required so each new cluster it declares states its choice."
-  type        = string
-  # Not nullable, or `null` would be the second spelling of unset the
-  # note above says this shape avoids — and it would fail inside
-  # `trimspace` rather than through the error_message below.
-  nullable = false
-  default  = ""
-
-  validation {
-    condition     = var.eppo_secret_id == trimspace(var.eppo_secret_id)
-    error_message = "eppo_secret_id must be either empty — the provider-free deployment, which renders no space-eppo ExternalSecret — or a trimmed Secrets Manager secret name. A whitespace-only or space-padded value is neither: it is non-empty, so the entry renders, and the external-secrets read grant is interpolated from the same string."
-  }
 }

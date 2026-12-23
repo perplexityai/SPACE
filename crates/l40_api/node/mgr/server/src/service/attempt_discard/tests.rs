@@ -21,13 +21,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Option<Self> {
-        let Some(root) = std::env::var_os("SPACE_NODEMGR_TEST_BTRFS_DIR") else {
-            eprintln!(
-                "not opted in: set SPACE_NODEMGR_TEST_BTRFS_DIR to a disposable btrfs directory"
-            );
-            return None;
-        };
-        assert!(nix::unistd::geteuid().is_root());
+        let root = crate::device_backing::tests::btrfs_fixture_dir()?;
         let temp = tempfile::tempdir_in(root).unwrap();
         let root = temp.path().canonicalize().unwrap();
         let sandbox = trusted_paths::open_directory(&root).unwrap();
@@ -287,10 +281,19 @@ fn a_read_only_stand_in_or_a_nested_subvolume_is_refused_unchanged() {
 #[test]
 #[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
 fn a_live_vm_proven_on_instance_doesnt_block_the_discard() {
+    use super::super::encrypted_attempt::Backings;
     let Some(fx) = Fixture::new() else { return };
-    fx.make_clone();
-    let on_instance = file_identity(&fx.dir("instance"), ROOTFS).unwrap();
-    assert!(discard_in(&fx.sandbox, &fx.disk, on_instance, true).unwrap());
+    let clone = fx.make_clone().unwrap();
+    let inst = file_identity(&fx.dir("instance"), ROOTFS).unwrap().unwrap();
+    let call = |b| discard_in_booted(&fx.sandbox, &fx.disk, || Ok(Some(b)), || Ok(true));
+    let comp = |origin, cow| BootedFiles::Composite(Backings { origin, cow });
+    refused(call(comp(inst, clone)), "PENDING_BOOTED");
+    let other = [1, 2, 3].into_iter().find(|&d| d != inst.0 && d != clone.0);
+    refused(call(comp(inst, (other.unwrap(), 1))), "RUNNING");
+    let err = || Err(Status::failed_precondition("sysfs unavailable"));
+    let res = discard_in_booted(&fx.sandbox, &fx.disk, err, || Ok(false));
+    refused(res, "UNPROVEN");
+    assert!(discard_in(&fx.sandbox, &fx.disk, Some(inst), true).unwrap());
     assert!(!fx.clone_path().exists());
     assert_eq!(bytes(&fx.root.join("instance")), b"E0");
     fx.remove_subvolumes();
@@ -299,9 +302,14 @@ fn a_live_vm_proven_on_instance_doesnt_block_the_discard() {
 #[test]
 fn an_absent_attempt_on_a_non_btrfs_cache_is_a_clean_no_op() {
     let temp = tempfile::tempdir().unwrap();
-    let sandbox = File::open(temp.path()).unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let sandbox = File::open(&root).unwrap();
     let disk = AttemptDisk::parse(SANDBOX, ATTEMPT).unwrap();
     assert!(!discard_in(&sandbox, &disk, None, true).unwrap());
-    std::fs::create_dir(temp.path().join("snapshots")).unwrap();
+    std::fs::create_dir(root.join("snapshots")).unwrap();
     assert!(!discard_in(&sandbox, &disk, None, false).unwrap());
+    let (bad_jail, gone) = (root.join("bad-jail"), root.join("gone"));
+    std::fs::write(&bad_jail, "").unwrap();
+    assert!(!discard_at(&root, &bad_jail, &disk, || unreachable!()).unwrap());
+    assert!(!discard_at(&gone, &bad_jail, &disk, || unreachable!()).unwrap());
 }

@@ -403,28 +403,132 @@ impl EphemeralSetupError {
 /// Shared by RPC host work and recovery, including cleanup with no active lease.
 /// Entries exist only while a claim is alive; blocking work can retain a clone.
 pub(crate) struct SandboxMutationClaim {
-    active: std::sync::Arc<Mutex<HashMap<String, SandboxMutationOwnership>>>,
+    active: std::sync::Arc<Mutex<SandboxClaims>>,
     released: std::sync::Arc<tokio::sync::Notify>,
     sandbox_id: String,
 }
 
+/// Every sandbox's claim, and the watches waiters keep on them.
+#[derive(Default)]
+struct SandboxClaims {
+    owners: HashMap<String, SandboxMutationOwnership>,
+    /// Entries exist only while a [`SandboxClaimWatch`] is alive.
+    watches: HashMap<String, ClaimWatchState>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SandboxMutationOwnership {
-    Exclusive,
+    Exclusive(ExclusiveClaimKind),
     Work(usize),
+}
+
+/// What the holder of a sandbox's exclusive claim may do to it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExclusiveClaimKind {
+    /// Work admitted through `run_artifact_mutation`. It may change the
+    /// sandbox's disk artifacts, and briefly quiesce a live VM's encrypted
+    /// disk while capturing it, but never changes Firecracker's pause or run
+    /// state and never changes the sandbox's slot lease.
+    ArtifactWork,
+    /// Any other holder, such as cleanup, reset, delete or an execution
+    /// fence, which may change the VM or its slot.
+    MayChangeVm,
+}
+
+impl ExclusiveClaimKind {
+    const fn may_change_vm(self) -> bool {
+        match self {
+            Self::ArtifactWork => false,
+            Self::MayChangeVm => true,
+        }
+    }
+}
+
+impl SandboxMutationOwnership {
+    /// Whether this holder may change the VM or its slot, so a waiter behind
+    /// it must not tell its caller the VM is as it was. Shared work may.
+    const fn may_change_vm(self) -> bool {
+        match self {
+            Self::Exclusive(kind) => kind.may_change_vm(),
+            Self::Work(_) => true,
+        }
+    }
+}
+
+struct ClaimWatchState {
+    watchers: usize,
+    /// Claims of any kind but [`ExclusiveClaimKind::ArtifactWork`] taken while
+    /// the entry lived.
+    other_claims: u64,
+}
+
+/// Watches the claims one sandbox sees from its creation until it drops, for
+/// a waiter that must know what held the sandbox while it waited.
+pub(crate) struct SandboxClaimWatch {
+    claims: std::sync::Arc<Mutex<SandboxClaims>>,
+    sandbox_id: String,
+    other_holder_at_start: bool,
+    other_claims_at_start: u64,
+}
+
+impl SandboxClaimWatch {
+    /// Whether nothing but [`ExclusiveClaimKind::ArtifactWork`] held the
+    /// sandbox's claim since this watch began, which includes nothing holding
+    /// it at all. A holder present when it began counts, and so does one,
+    /// exclusive or shared, that took and released the claim between two of
+    /// the waiter's attempts.
+    pub(crate) fn no_holder_but_artifact_work(&self) -> bool {
+        let claims = self
+            .claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !self.other_holder_at_start
+            && claims
+                .watches
+                .get(&self.sandbox_id)
+                .is_some_and(|state| state.other_claims == self.other_claims_at_start)
+    }
+}
+
+impl SandboxClaims {
+    /// Count a claim just taken by `holder` against any watch on the sandbox.
+    fn record_claim(&mut self, sandbox_id: &str, holder: SandboxMutationOwnership) {
+        if holder.may_change_vm()
+            && let Some(state) = self.watches.get_mut(sandbox_id)
+        {
+            state.other_claims += 1;
+        }
+    }
+}
+
+impl Drop for SandboxClaimWatch {
+    fn drop(&mut self) {
+        let mut claims = self
+            .claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = claims.watches.get_mut(&self.sandbox_id)
+            && state.watchers > 1
+        {
+            state.watchers -= 1;
+        } else {
+            claims.watches.remove(&self.sandbox_id);
+        }
+    }
 }
 
 impl Drop for SandboxMutationClaim {
     fn drop(&mut self) {
-        let mut active = self
+        let mut claims = self
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(SandboxMutationOwnership::Work(count)) = active.get_mut(&self.sandbox_id)
+        if let Some(SandboxMutationOwnership::Work(count)) = claims.owners.get_mut(&self.sandbox_id)
             && *count > 1
         {
             *count -= 1;
         } else {
-            active.remove(&self.sandbox_id);
+            claims.owners.remove(&self.sandbox_id);
             self.released.notify_waiters();
         }
     }
@@ -452,7 +556,7 @@ pub struct NetworkPool {
     // Slots owned by a live `reset::SlotGuard`; only a guard inserts or removes
     // an entry. The scheduler and worker read it directly; one test seeds it.
     active_resets: Mutex<HashSet<u32>>,
-    sandbox_mutations: std::sync::Arc<Mutex<HashMap<String, SandboxMutationOwnership>>>,
+    sandbox_mutations: std::sync::Arc<Mutex<SandboxClaims>>,
     sandbox_mutations_released: std::sync::Arc<tokio::sync::Notify>,
     cleanup_reset_db_failures: DashMap<ResetKey, u32>,
     transient_setup_failures: DashMap<SetupRetryKey, u32>,
@@ -480,18 +584,31 @@ impl NetworkPool {
         self.node_status_dirty.mark_node_status_dirty();
     }
 
+    /// An exclusive claim for a holder that may change the VM or its slot.
     pub(crate) fn try_claim_sandbox_mutation(
         &self,
         sandbox_id: &str,
     ) -> Option<std::sync::Arc<SandboxMutationClaim>> {
-        let mut active = self
+        self.try_claim_exclusive(sandbox_id, ExclusiveClaimKind::MayChangeVm)
+    }
+
+    pub(crate) fn try_claim_exclusive(
+        &self,
+        sandbox_id: &str,
+        kind: ExclusiveClaimKind,
+    ) -> Option<std::sync::Arc<SandboxMutationClaim>> {
+        let mut claims = self
             .sandbox_mutations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if active.contains_key(sandbox_id) {
+        if claims.owners.contains_key(sandbox_id) {
             return None;
         }
-        active.insert(sandbox_id.to_string(), SandboxMutationOwnership::Exclusive);
+        claims.owners.insert(
+            sandbox_id.to_string(),
+            SandboxMutationOwnership::Exclusive(kind),
+        );
+        claims.record_claim(sandbox_id, SandboxMutationOwnership::Exclusive(kind));
         Some(std::sync::Arc::new(SandboxMutationClaim {
             active: self.sandbox_mutations.clone(),
             released: self.sandbox_mutations_released.clone(),
@@ -525,6 +642,7 @@ impl NetworkPool {
                 .sandbox_mutations
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .owners
                 .contains_key(sandbox_id)
             {
                 return;
@@ -540,24 +658,66 @@ impl NetworkPool {
         &self,
         sandbox_id: &str,
     ) -> Option<std::sync::Arc<SandboxMutationClaim>> {
-        let mut active = self
+        let mut claims = self
             .sandbox_mutations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match active.entry(sandbox_id.to_string()) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => match entry.get_mut() {
-                SandboxMutationOwnership::Exclusive => return None,
-                SandboxMutationOwnership::Work(count) => *count += 1,
-            },
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(SandboxMutationOwnership::Work(1));
+        let holder = match claims.owners.entry(sandbox_id.to_string()) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let holder = entry.get_mut();
+                match holder {
+                    SandboxMutationOwnership::Exclusive(_) => return None,
+                    SandboxMutationOwnership::Work(count) => *count += 1,
+                }
+                *holder
             }
-        }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                *entry.insert(SandboxMutationOwnership::Work(1))
+            }
+        };
+        claims.record_claim(sandbox_id, holder);
         Some(std::sync::Arc::new(SandboxMutationClaim {
             active: self.sandbox_mutations.clone(),
             released: self.sandbox_mutations_released.clone(),
             sandbox_id: sandbox_id.to_string(),
         }))
+    }
+
+    /// Whether a [`SandboxClaimWatch`] on `sandbox_id` is alive.
+    #[cfg(test)]
+    pub(crate) fn sandbox_claims_watched(&self, sandbox_id: &str) -> bool {
+        self.sandbox_mutations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .watches
+            .contains_key(sandbox_id)
+    }
+
+    /// Start a [`SandboxClaimWatch`] on `sandbox_id`. Take it before the wait
+    /// it describes starts, so no holder precedes it unseen.
+    pub(crate) fn watch_sandbox_claims(&self, sandbox_id: &str) -> SandboxClaimWatch {
+        let mut claims = self
+            .sandbox_mutations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let other_holder_at_start = claims
+            .owners
+            .get(sandbox_id)
+            .is_some_and(|owner| owner.may_change_vm());
+        let state = claims
+            .watches
+            .entry(sandbox_id.to_string())
+            .or_insert(ClaimWatchState {
+                watchers: 0,
+                other_claims: 0,
+            });
+        state.watchers += 1;
+        SandboxClaimWatch {
+            claims: self.sandbox_mutations.clone(),
+            sandbox_id: sandbox_id.to_string(),
+            other_holder_at_start,
+            other_claims_at_start: state.other_claims,
+        }
     }
 
     /// Wait without holding host locks or admission permits. Register before
@@ -1502,6 +1662,26 @@ impl NetworkPool {
                 },
             )
             .collect()
+    }
+
+    /// Raises `lease`'s persisted memory reservation to `memory_reservation_mib`
+    /// so later admission decisions count it. Never lowers a reservation.
+    pub(crate) fn raise_memory_reservation(
+        &self,
+        lease: &ActiveLeaseMemoryReservation,
+        memory_reservation_mib: u64,
+    ) -> Result<bool, ActiveLeaseMemoryReservationError> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| ActiveLeaseMemoryReservationError::LockPoisoned)?;
+        Ok(slots::raise_memory_reservation(
+            &conn,
+            lease.slot_id,
+            lease.generation,
+            &lease.sandbox_id.to_string(),
+            memory_reservation_mib,
+        )? > 0)
     }
 
     pub fn dirty_infos_for_sandbox(

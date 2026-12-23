@@ -160,9 +160,14 @@ but it counts every retried teardown release too, so it makes a noisy alert.
 what may be the only copy, and a control-plane delete answers `409`. Once the
 filesystem is known to be expendable, an operator on the node discards it
 explicitly. The discard needs a cluster administrator's approval of the
-target, the blast radius, the rollback and the verification plan first. Deploy a sandbox-manager that supports the discard first: an older
-one ignores the flag and runs an ordinary delete, which refuses this sandbox
-but makes none of the checks below and records no reason.
+target, the blast radius, the rollback and the verification plan first. Require
+a marker-aware sandbox-manager and CLI for `restore_upgrade_retained_backup`,
+and never roll readers behind that floor once writers are deployed: a
+pre-discard manager ignores `--discard-retained-filesystem` and runs an ordinary
+delete (refusing only the two legacy suspend retention reasons), while an
+intermediate discard-capable manager before this marker refuses discard on
+`restore_upgrade_retained_backup` and permits ordinary delete. The CLI refuses
+to send a restore-upgrade discard unless `State` advertises support.
 
 ```bash
 space-sbxmgr delete <sandbox-uuid> --discard-retained-filesystem \
@@ -171,11 +176,14 @@ space-sbxmgr delete <sandbox-uuid> --discard-retained-filesystem \
 
 The command takes the sandbox's full UUID and runs as root or as an account
 sandbox-manager grants its local operator role; a service account, such as
-node-api's, is refused. It's refused for every sandbox that isn't quarantined
-(or failed) with one of those two failure reasons, and for a sandbox that
-isn't on the node. The command reads the sandbox's state and failure reason
-before it sends anything, and sandbox-manager checks them again under the
-sandbox's cleanup lock. It also refuses while a capture could still finish:
+node-api's, is refused. It applies to a sandbox in `quarantined` or `failed`
+with either one of those suspend retention failure reasons or
+`restore_upgrade_retained_backup`, and is refused for every other sandbox or
+for a sandbox that isn't on the node. Note that discarding removes the entire
+sandbox and its filesystem, not just the restore-upgrade backup.
+The command reads the sandbox's state and failure reason before it sends
+anything, and sandbox-manager checks them again under the sandbox's cleanup
+lock. It also refuses while a capture could still finish:
 while the sandbox's suspend attempt is inside its six-hour window, while a
 backup of its artifacts is being admitted or its upload is pending, running
 or cancelling, and while its runtime is live or its liveness can't be read.

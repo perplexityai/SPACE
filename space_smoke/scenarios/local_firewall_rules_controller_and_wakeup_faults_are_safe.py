@@ -1,4 +1,4 @@
-"""Controller crashes mid-issue and lost or held wakeups in a firewall rules rollout end somewhere correct."""
+"""Controller crashes mid-issue and a lost wakeup in a firewall rules rollout end somewhere correct."""
 
 import uuid
 
@@ -12,15 +12,17 @@ TIMEOUT_MINUTES = 100
 # Turns the firewall rules path on for the run and puts it back, as
 # `local.firewall_rules_rollout_proves_and_adopts` does, and ends
 # inconclusive for the same preflight reasons, or when a fault never lands at
-# its moment (`space_smoke/firewall_rules_faults.py`).
+# its moment (`space_smoke/firewall_rules_faults.py`). The held wakeup that
+# fails at max_attempts waits out the controller's attempt deadline, so it runs
+# on its own bench as `local.firewall_rules_held_wakeup_fails_at_max_attempts`.
 @smoke.scenario(
     "local.firewall_rules_controller_and_wakeup_faults_are_safe",
     tier="manual",
     manual_reason=(
         "Rolls the Internal API, every worker node-manager and node-ctl, the cluster controller and "
         "the public APIs to turn the firewall rules path on, and back, kills every cluster controller "
-        "twice, and cuts a worker's node-api for over ten minutes; it can't share the bench with "
-        "another firewall rules scenario."
+        "twice, and cuts a worker's node-api; it can't share the bench with another firewall rules "
+        "scenario."
     ),
     # Node readbacks aren't access; no guest may idle out within the run.
     sandbox=smoke.SandboxConfig(timeout=TIMEOUT_MINUTES * 60),
@@ -36,9 +38,7 @@ def firewall_rules_controller_and_wakeup_faults_are_safe(test: smoke.KindAdmin) 
     enforced and checked on new launches. Then, with the canary's node-api cut
     and its trigger held before the push, the issuance's wake is lost and
     node-ctl's fetch at its restart delivers the revision; once wakes flow,
-    it is done, and aborted. Last, a rolling target whose trigger stays held
-    fails as never asked at max_attempts, the rollout unadopted, and an
-    abort moves both workers back."""
+    it is done, and aborted."""
 
     firewall = test.firewall_rules
     faults = test.firewall_rules_faults
@@ -70,9 +70,6 @@ def firewall_rules_controller_and_wakeup_faults_are_safe(test: smoke.KindAdmin) 
 
     with test.phase("a wake lost to the canary is recovered by node-ctl's fetch at its start"):
         faults.lost_wake(run, b, canary, [guests[canary]])
-
-    with test.phase("a rolling target whose trigger stays held fails at max_attempts"):
-        faults.wake_held_fails(run, b, guests, canary, other)
 
     firewall.expect_node_managers_unchanged("by the end of the run")
 

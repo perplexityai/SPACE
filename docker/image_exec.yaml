@@ -1,0 +1,149 @@
+# Builder is a scratch transfer bundle with no runtime filesystem.
+payload_only: [builder]
+
+# Match every product CLI in these directories, excluding helper scripts.
+# Explicit lists fail on both missing and newly untested binaries.
+placements:
+  - image: api
+    directory: /space/bin
+    pattern: &cli 'space-[a-z0-9-]+'
+    runtime: image
+    binaries: [space-api-svc, space-db-migrator, space-template-publish]
+  - image: cluster-controller
+    directory: /space/bin
+    pattern: *cli
+    runtime: image
+    binaries: [space-cluster-controller]
+  - image: data-plane
+    directory: /space/bin
+    pattern: *cli
+    runtime: image
+    binaries: [space-data-plane-svc]
+  - image: openshell-driver
+    directory: /space/bin
+    pattern: *cli
+    runtime: image
+    binaries: [space-openshell-driver-svc]
+  - image: worker
+    directory: /opt/space/bin
+    pattern: *cli
+    runtime: image
+    binaries:
+      - space-buildmgr
+      - space-buildmgr-svc
+      - space-credmgr-svc
+      - space-db-migrator
+      - space-internal-api-svc
+      - space-netgtw-svc
+      - space-node-api-svc
+      - space-nodectl
+      - space-nodectl-svc
+      - space-nodemgr-svc
+      - space-rtmgr
+      - space-rtmgr-svc
+      - space-runtime-supervisor-svc
+      - space-sbxmgr
+      - space-sbxmgr-svc
+      - space-spaced-host-svc
+      - space-tmplmgr
+      - space-tmplmgr-svc
+      - space-volmgr
+      - space-volmgr-svc
+  - image: worker
+    directory: /opt/space/data/spaced
+    pattern: 'spaced[a-z0-9-]*'
+    runtime: seed
+    destination: /usr/local/bin
+    binaries: [spaced, spaced-svc]
+  # Scratch is a transfer bundle. Launching these requires the consumer rootfs.
+  - image: builder
+    directory: /bundle/space/bin
+    pattern: *cli
+    runtime: payload
+    binaries: [space-buildmgr, space-db-migrator, space-tmplmgr]
+
+# argv follows the image entrypoint unless entrypoint overrides it. Omit user
+# and workdir to keep the image defaults. Match combined stdout and stderr.
+command_probes:
+  - {image: worker, entrypoint: /opt/space/bin/grpc_health_probe, argv: [-version], exit_code: 0, output_regex: '(?m)^v?[0-9]+\.[0-9]+\.[0-9]+\b'}
+  - {image: worker, entrypoint: /usr/local/bin/aws, argv: [--version], exit_code: 0, output_regex: 'aws-cli/[0-9]'}
+  - {image: worker, entrypoint: /usr/local/sbin/btrfs, argv: [--version], exit_code: 0, output_regex: 'btrfs-progs v[0-9]'}
+  - {image: worker, entrypoint: /usr/local/sbin/dumpe2fs, argv: [-V], exit_code: 0, output_regex: 'dumpe2fs [0-9]'}
+  - {image: worker, entrypoint: /usr/local/sbin/e2fsck, argv: [-V], exit_code: 0, output_regex: 'e2fsck [0-9]'}
+  - {image: worker, entrypoint: /usr/local/sbin/resize2fs, argv: [-h], exit_code: 1, output_regex: 'Usage: .*resize2fs '}
+  - {image: openshell-driver, argv: [--help], exit_code: 0, output_regex: '(?i)usage:'}
+  - {image: openshell-driver, entrypoint: /usr/bin/perl, argv: ['-MIO::Socket::UNIX', -e, 'print "socket loaded"'], exit_code: 0, output_regex: 'socket loaded'}
+  - {image: worker, entrypoint: /usr/bin/ip, argv: [-Version], exit_code: 0, output_regex: 'iproute2'}
+  - {image: worker, entrypoint: /usr/sbin/nft, argv: [--version], exit_code: 0, output_regex: 'nftables v'}
+  - {image: worker, entrypoint: /usr/bin/ctr, argv: [--version], exit_code: 0, output_regex: 'ctr .+'}
+  - {image: worker, entrypoint: /usr/bin/ssh, argv: [-V], exit_code: 0, output_regex: 'OpenSSH_'}
+  - {image: worker, entrypoint: /usr/sbin/cryptsetup, argv: [--version], exit_code: 0, output_regex: 'cryptsetup [0-9]'}
+  - {image: worker, entrypoint: /usr/sbin/dmsetup, argv: [help], exit_code: 0, output_regex: 'Usage:'}
+  - {image: worker, entrypoint: /usr/sbin/modprobe, argv: [--version], exit_code: 0, output_regex: 'kmod version'}
+  - {image: worker, entrypoint: /usr/bin/sudo, argv: [-h], exit_code: 0, output_regex: '(?m)^usage: sudo '}
+  - image: worker
+    entrypoint: /usr/local/bin/aws
+    argv: [s3, cp, /etc/os-release, 's3://example.invalid/kernel', --dryrun, --no-sign-request, --region, us-east-1]
+    exit_code: 0
+    output_regex: 'dryrun.*upload:'
+  - {image: rollout-mng, argv: [--help], exit_code: 0, output_regex: 'usage:'}
+  - {image: rollout-mng, entrypoint: /usr/local/bin/kubectl, argv: [version, --client], exit_code: 0, output_regex: 'Client Version: v[0-9]'}
+  # The documented runner invokes the suite with sys.executable. Selecting
+  # manual tests by category is rejected after loading the adapters but
+  # before any cluster work. Use only offline fixture settings.
+  - image: api
+    entrypoint: /usr/bin/env
+    # The runner creates a TemporaryDirectory for suite failure details.
+    scratch_tmp: true
+    argv:
+      - -i
+      - E2B_DOMAIN=example.invalid
+      - E2B_API_KEY=fixture
+      - SPACE_METRICS_SINK=off
+      - SPACE_SMOKE_SUITES=network-policy
+      - SPACE_SMOKE_TIERS=manual
+      - /space/smoke/venv/bin/python
+      - /space/smoke/suites/scripts/space-cluster-smoke.py
+    exit_code: 1
+    output_regex: 'manual scenarios run only by name'
+  - image: api
+    entrypoint: /usr/bin/env
+    workdir: /space/smoke/suites
+    argv:
+      - -i
+      - /space/smoke/venv/bin/python
+      - -c
+      - |
+        import subprocess, sys
+        import space_smoke, e2b, e2b_code_interpreter, pydantic, boto3
+        subprocess.run([sys.executable, "-c", "import e2b, space_smoke.adapters"], check=True)
+        print("suite imports OK")
+    exit_code: 0
+    output_regex: 'suite imports OK'
+  # Keep the image's default user, working directory and origins. Wait for
+  # server.listen's callback, not a fixed delay, before the loopback request.
+  - image: ui
+    entrypoint: /usr/local/bin/node
+    argv:
+      - --input-type=module
+      - -e
+      - |
+        import { spawn } from 'node:child_process';
+        import { createInterface } from 'node:readline';
+        const server = spawn(process.execPath, ['server.js'], {
+          stdio: ['ignore', 'pipe', 'inherit'],
+        });
+        try {
+          const lines = createInterface({ input: server.stdout });
+          for await (const line of lines) {
+            if (!line.startsWith('space-ui listening on ')) continue;
+            const res = await fetch('http://127.0.0.1:3000/healthz', { redirect: 'error' });
+            if (res.status !== 200 || await res.text() !== 'ok') throw Error('unhealthy UI');
+            console.log('UI health OK');
+            break;
+          }
+        } finally {
+          server.kill();
+        }
+    exit_code: 0
+    output_regex: 'UI health OK'

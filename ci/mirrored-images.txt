@@ -51,9 +51,6 @@ public.ecr.aws/aws-cli/aws-cli:2.27.41              sha256:7637f1a9537dd19b1f74f
 # its own digest).
 moby/buildkit:v0.32.2@sha256:28a898719c18a33f4e8000685287fa36fd0dd9560c6440227d3a732d79bb41d8 sha256:040d34121c27906c4ff9ac152a30d52bf2c5d328d3bb748916bb3d2743c02528 ghcr.io/perplexityai/space-ci-mirror:buildkit-v0.32.2
 
-# Base of ci/Dockerfile.ci.
-docker.io/library/rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea sha256:198cd28b4ba92b20fe849d5d8b119ace1bd28423d9e82e9c4de5ee1300d453a0 ghcr.io/perplexityai/space-ci-mirror:rust-1.100.0-bookworm public.ecr.aws/docker/library/rust
-
 # Base of the guest kernel build, templates/firecracker/kernel/Dockerfile
 # (Main CI's guest_kernel job).
 ubuntu:24.04@sha256:a2d43bffc46670d7108bb3c0468c67c5557c4c92e83e1e34cbff1322ad1b94dc sha256:a2d43bffc46670d7108bb3c0468c67c5557c4c92e83e1e34cbff1322ad1b94dc ghcr.io/perplexityai/space-ci-mirror:ubuntu-24.04-guest-kernel public.ecr.aws/docker/library/ubuntu
@@ -61,9 +58,9 @@ ubuntu:24.04@sha256:a2d43bffc46670d7108bb3c0468c67c5557c4c92e83e1e34cbff1322ad1b
 # Base of the seed builder, templates/firecracker/seed/Dockerfile (Kind).
 ubuntu:26.04@sha256:da6fc2be547864451aa253836dd926da33623312df4a9a243e35dc877c378a78 sha256:61ebaa5cc23ca45450db85eac015435199ec569e28ec222ea13f2aed2110b8a6 ghcr.io/perplexityai/space-ci-mirror:ubuntu-26.04
 
-# Base of the SPACE Kind node image, infra/space/kind/node/Dockerfile
-# (infra/space/kind/scripts/kind-node-image.sh builds it from this copy), and
-# the image the Kind control-plane and infra nodes run (its `ensure` pulls it).
+# Base of the SPACE Kind node image (//bazel/kind_node:image builds on the
+# linux/amd64 digest, pinned in MODULE.bazel), and the image the Kind
+# control-plane and infra nodes run (kind-node-image.sh `ensure` pulls it).
 kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a sha256:ede5bb6984830375d264e41b7169d03643f586d3e35316bf5229eaeb12bb18e0 ghcr.io/perplexityai/space-ci-mirror:kindest-node-v1.34.0
 
 # Images the Kind charts run (infra/space/kind/charts/*/values.yaml), which
@@ -83,7 +80,7 @@ docker.io/library/python:3.12-slim-bookworm@sha256:2ed6491b93cd49272ee6de2b5a384
 # index in infra/space/observability/charts/*/values.yaml. The Kind profiles
 # name them by tag, and infra/space/kind/scripts/install-observability.sh loads
 # this digest into the cluster under that tag.
-otel/opentelemetry-collector-contrib:0.161.0@sha256:fd328de2552466ad78385e1b1289c3f2402b1c45f265b252aab1955b42845ac1 sha256:b5cf983651c32c3ca13f936deb51742015a54d121f388cac248923ddeb8cc9fc ghcr.io/perplexityai/space-ci-mirror:opentelemetry-collector-contrib-0.161.0
+otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0 sha256:cdae41ea60d3fda9039c190dfa63a520258087b16cfaef4aae5e4777ba739a5f ghcr.io/perplexityai/space-ci-mirror:opentelemetry-collector-contrib-0.167.0
 prom/prometheus:v3.14.0@sha256:5ce7540c3c00ef4ab0c9d2c995c6a5b9c421f44b4a115d97a2c7af3b1c21cbb0 sha256:e906cef998316bbe319f98711e1b4d8613ad37e14b08ff831d7036e77b7464f9 ghcr.io/perplexityai/space-ci-mirror:prometheus-v3.14.0
 grafana/tempo:3.0.3@sha256:0296560ac66f8a3600d7fb3014a52c189d4d9c3549ad6ff441bf2409855d68d5 sha256:05321ebf1f191fde34282b3dc86e68f511d489133df7963cd1670a2e1e11b33c ghcr.io/perplexityai/space-ci-mirror:tempo-3.0.3
 grafana/loki:3.7.8@sha256:1107dd5274e0ada47e42472b7a7e71f3b2a2fe878878108f3e2f9e51528f0193 sha256:81a6802ec4bd1b88c564494f06376889ed022998a188826190d26d2754ac2aae ghcr.io/perplexityai/space-ci-mirror:loki-3.7.8

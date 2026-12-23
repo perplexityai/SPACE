@@ -462,6 +462,69 @@ fn source_refreeze_is_bounded_and_clears_capture_progress() -> TestResult {
 }
 
 #[test]
+fn borrowed_source_artifact_keeps_source_ids_out_of_fork_copy_fields() -> TestResult {
+    let source = SandboxId::new();
+    let source_snapshot = SnapshotId::new();
+    let source_location = Uuid::now_v7();
+    let copy_snapshot = SnapshotId::new();
+    let copy_location = Uuid::now_v7();
+    let mut borrowed = ForkSandboxPayloadV1::new(
+        source,
+        ForkRequest::from_wire(Some(60), Some(1))?,
+        "e2b.example.test".to_string(),
+    );
+    borrowed.freeze_source(
+        0,
+        ForkSourceLifecycle::Suspended,
+        test_target_config(),
+        Some((source_snapshot, source_location)),
+    );
+    assert!(!borrowed.uses_borrowed_source_artifact());
+    borrowed.resolve_borrowed_source_snapshot(
+        copy_snapshot,
+        copy_location,
+        source_snapshot,
+        source_location,
+    );
+    assert!(borrowed.uses_borrowed_source_artifact());
+    let restored = decode_fork_payload(serde_json::to_value(ForkSandboxPayload::v1(borrowed))?)?;
+    assert!(restored.uses_borrowed_source_artifact());
+    // Disposable copy fields must never carry the source sandbox's suspend
+    // snapshot IDs, so a mixed-version executor cannot retire the source
+    // checkpoint.
+    assert_eq!(restored.fork_snapshot_id(), Some(copy_snapshot));
+    assert_eq!(
+        restored.fork_snapshot_storage_location_id(),
+        Some(copy_location)
+    );
+    assert_eq!(
+        restored.borrowed_source_artifact(),
+        Some((source_snapshot, source_location))
+    );
+    assert_eq!(restored.restore_snapshot_id(), Some(source_snapshot));
+
+    let mut copied = ForkSandboxPayloadV1::new(
+        source,
+        ForkRequest::from_wire(Some(60), Some(1))?,
+        "e2b.example.test".to_string(),
+    );
+    copied.freeze_source(
+        0,
+        ForkSourceLifecycle::Suspended,
+        test_target_config(),
+        Some((source_snapshot, source_location)),
+    );
+    copied.resolve_fork_snapshot(copy_snapshot, copy_location);
+    assert!(!copied.uses_borrowed_source_artifact());
+    let restored_copied =
+        decode_fork_payload(serde_json::to_value(ForkSandboxPayload::v1(copied))?)?;
+    assert!(!restored_copied.uses_borrowed_source_artifact());
+    assert_eq!(restored_copied.borrowed_source_artifact(), None);
+    assert_eq!(restored_copied.restore_snapshot_id(), Some(copy_snapshot));
+    Ok(())
+}
+
+#[test]
 fn fork_deadline_must_be_strictly_shorter_than_both_graces() {
     let config = ForkAvailabilityConfig::validate(600, 601, 900).unwrap();
     assert_eq!(config.hard_deadline(), std::time::Duration::from_secs(600));

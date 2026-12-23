@@ -41,6 +41,7 @@ pplx-space-template-model = { workspace = true }
 prost-types = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+base64 = { workspace = true }
 sha2 = { workspace = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }
@@ -58,6 +59,7 @@ pplx-space-accounts = { workspace = true, features = ["serde"] }
 pplx-space-accounts-store = { workspace = true }
 pplx-space-api-route = { workspace = true }
 pplx-space-auto-lifecycle = { workspace = true, features = ["serde"] }
+pplx-space-guest-config = { workspace = true, features = ["serde"] }
 pplx-space-auto-lifecycle-receipt = { workspace = true }
 pplx-space-cluster-pool = { workspace = true }
 pplx-space-cluster-trigger-queue = { workspace = true }

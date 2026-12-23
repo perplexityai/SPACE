@@ -15,6 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use pplx_space_http_server::HttpSpanMetadata;
+use pplx_space_public_api::routes::{NATIVE_V1_OPERATIONS, NativeSurface};
 use pplx_space_public_api_http::{PublicApiError, respond_with_public_request_id};
 use pplx_space_rate_limit::{Taken, charge};
 #[cfg(not(feature = "kubernetes"))]
@@ -24,13 +25,47 @@ use pplx_space_request_rate_limits::{
 };
 use pplx_space_sandbox_admission_store::RequestRateBucket;
 
-use super::ApiHttpSpanMetadata;
 use super::metrics::normalized_route_segments;
+use super::{ApiHttpSpanMetadata, session_auth};
 use crate::e2b::errors::E2bApiError;
 
 const KEY_PREFIX: &str = "space:rate_limit";
 /// A take slower than this fails open.
 const TAKE_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Declared operations across public and shared hosts, not an allowlist.
+/// Keep the public spec's native visibility and action suffixes. Implicit
+/// methods such as HEAD and custom overrides remain editable by key.
+pub fn route_catalog() -> Vec<String> {
+    let mut routes = Vec::new();
+    for prefix in [super::PUBLIC_API_ROOT, super::PUBLIC_API_SHARED_ROOT] {
+        for operation in NATIVE_V1_OPERATIONS {
+            if operation.surface() == NativeSurface::ControlPlane
+                && !operation.status().is_hidden_by_default()
+            {
+                let method = operation.method().openapi_name().to_ascii_uppercase();
+                routes.push(format!("{method} {prefix}{}", operation.relative_path()));
+            }
+        }
+    }
+    for prefix in ["", super::E2B_API_PATH_ROOT] {
+        for (method, path) in super::e2b::operations() {
+            routes.push(format!("{method} {prefix}{path}"));
+        }
+    }
+    for (method, path) in session_auth::PUBLIC_OPERATIONS
+        .iter()
+        .chain(session_auth::PROTECTED_OPERATIONS)
+    {
+        routes.push(format!("{method} {}{path}", session_auth::ROOT));
+    }
+    for root in super::DOC_ROOTS {
+        for (path, _) in super::DOCUMENTS {
+            routes.push(format!("GET {root}{path}"));
+        }
+    }
+    routes
+}
 
 /// space-api's request-rate limiter. Off unless the mode is set and the
 /// store URL is.

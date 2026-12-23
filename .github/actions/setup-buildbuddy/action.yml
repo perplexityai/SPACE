@@ -13,10 +13,18 @@ inputs:
     description: Save full content-addressed Bazel --repository_cache on main push misses
     required: false
     default: "false"
+  download-cache-prefix:
+    description: Optional namespace for a workload that warms its own download cache on main
+    required: false
+    default: ""
   repo-cache-prefix:
     description: Cache key prefix for Bazel repo_contents_cache
     required: false
     default: "bazel-repo-contents-v2"
+  runner-fingerprint:
+    description: Compute SPACE_RUNNER_FINGERPRINT for Bazel build metadata and host-local test cache keys; set "false" for jobs that run only `bazel query`
+    required: false
+    default: "true"
   runner-fingerprint-pin:
     description: Optional repo-relative pin file (e.g. bazel/systemtest/kind_host_salt.txt) enforced against SPACE_RUNNER_FINGERPRINT
     required: false
@@ -31,17 +39,33 @@ runs:
         # so lockfile bumps start fresh on the saving main job instead of
         # accumulating stale archives across lockfile versions.
         repository-cache: false
-    # Content-addressed --repository_cache (~126 MB): holds both Bzlmod
-    # registry metadata and fetched source/.deb archives by sha256 so jobs do
-    # not hit upstream hosts at build time (including non-reproducible rules
-    # like rules_distroless deb_filemap that --repo_contents_cache cannot hold).
+    # The content-addressed --repository_cache holds registry metadata and
+    # the source archives fetched by the job that saved it, not every archive
+    # in the lockfile. Separate writers must not race for the same key.
     # Omit restore-keys on the saving job so lockfile bumps do not bloat.
     - id: download-cache-save
       if: ${{ inputs.save-download-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' }}
+      # Weakened Safeguards Are Justified: a scoped cache is optional; Bazel fetches missing inputs.
+      continue-on-error: ${{ inputs.download-cache-prefix != '' }}
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ runner.temp }}/bazel-repository-cache
-        key: bazel-repo-download-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
+        key: ${{ inputs.download-cache-prefix || 'bazel-repo-download-cache-v1' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
+    - id: download-cache-restore
+      if: ${{ !(inputs.save-download-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE') }}
+      # Weakened Safeguards Are Justified: a scoped cache is optional; Bazel fetches missing inputs.
+      continue-on-error: ${{ inputs.download-cache-prefix != '' }}
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/bazel-repository-cache
+        key: ${{ inputs.download-cache-prefix || 'bazel-repo-download-cache-v1' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
+        restore-keys: |
+          ${{ inputs.download-cache-prefix || 'bazel-repo-download-cache-v1' }}-${{ runner.os }}-${{ runner.arch }}-
+    # A failed extraction can leave truncated files even when the cache
+    # action reports a miss. Start with a clean directory in that case.
+    - if: ${{ inputs.download-cache-prefix != '' && steps.download-cache-save.outputs.cache-hit != 'true' && steps.download-cache-restore.outputs.cache-matched-key == '' }}
+      shell: bash
+      run: rm -rf -- "${RUNNER_TEMP:?}/bazel-repository-cache"
     - id: bcr-cache-populate
       if: ${{ steps.download-cache-save.outputs.cache-hit != 'true' && inputs.save-download-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' }}
       continue-on-error: true
@@ -51,20 +75,12 @@ runs:
         timeout 30 python3 "${{ github.action_path }}/populate_bcr_cache.py" \
           "${{ github.workspace }}/MODULE.bazel.lock" \
           "${{ runner.temp }}/bazel-repository-cache"
-    - id: download-cache-restore
-      if: ${{ !(inputs.save-download-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE') }}
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ${{ runner.temp }}/bazel-repository-cache
-        key: bazel-repo-download-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
-        restore-keys: |
-          bazel-repo-download-cache-v1-${{ runner.os }}-${{ runner.arch }}-
     # Fallback to the legacy BCR-only cache until the first main push populates
     # bazel-repo-download-cache-v1. Restore at its original path because
     # actions/cache hashes the path into the cache version, then copy into
     # bazel-repository-cache.
     - id: bcr-cache-fallback-restore
-      if: ${{ !(inputs.save-download-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE') && steps.download-cache-restore.outputs.cache-matched-key == '' }}
+      if: ${{ inputs.download-cache-prefix == '' && steps.download-cache-restore.outcome == 'success' && steps.download-cache-restore.outputs.cache-matched-key == '' }}
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/bazel-bcr-cache
@@ -96,6 +112,7 @@ runs:
     - shell: bash
       env:
         REPO_CACHE: ${{ inputs.repo-cache }}
+        RUNNER_FINGERPRINT: ${{ inputs.runner-fingerprint }}
         RUNNER_FINGERPRINT_PIN: ${{ inputs.runner-fingerprint-pin }}
       run: |
         set -euo pipefail
@@ -109,7 +126,7 @@ runs:
         fi
         ln -s "$GITHUB_WORKSPACE/tools/ci/bazel.sh" "$RUNNER_TEMP/space-ci-bin/bazel"
         echo "$RUNNER_TEMP/space-ci-bin" >> "$GITHUB_PATH"
-        if [[ -x "$GITHUB_WORKSPACE/ci/scripts/runner-fingerprint.sh" ]]; then
+        if [[ "$RUNNER_FINGERPRINT" != "false" && -x "$GITHUB_WORKSPACE/ci/scripts/runner-fingerprint.sh" ]]; then
           if [[ -n "$RUNNER_FINGERPRINT_PIN" ]]; then
             runner_fp="$(bash "$GITHUB_WORKSPACE/ci/scripts/runner-fingerprint.sh" verify --pin "$GITHUB_WORKSPACE/$RUNNER_FINGERPRINT_PIN")"
           else

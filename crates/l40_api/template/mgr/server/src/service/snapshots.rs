@@ -46,6 +46,7 @@ fn base_snapshot_start_request(
         suspend_restore_storage_uri: None,
         suspend_restore_source_node: None,
         route_identity: None,
+        memory_declared: false,
     }
 }
 
@@ -72,6 +73,7 @@ pub(super) fn base_snapshot_create_request(
         ),
     };
     pplx_space_sbx_mgr_client::proto::CreateRequest {
+        expected_policy_ref: String::new(),
         environment,
         template,
         owner: TEMPLATE_MANAGER_SANDBOX_OWNER.to_string(),
@@ -98,6 +100,8 @@ pub(super) fn base_snapshot_create_request(
         template_network_policy_generation: 0,
         template_network_policy_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
         route_identity: None,
+        guest_config_json: None,
+        guest_config_generation: 0,
     }
 }
 

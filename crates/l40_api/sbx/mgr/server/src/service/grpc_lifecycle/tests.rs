@@ -104,6 +104,7 @@ async fn set_network_policy_rejects_local_authority_from_forwarded_service_peer(
             // Keep the update on the async path: this test exercises the peer
             // gate, not a gateway round-trip.
             sync_to_gateway: false,
+            ..Default::default()
         });
         request
             .extensions_mut()
@@ -248,6 +249,7 @@ async fn template_notification_matches_inherited_sandboxes_of_both_authorities()
                 )),
                 authority: crate::db::PolicyAuthority::Local.as_proto_i32(),
                 generation: 1,
+                policy_ref: String::new(),
             },
         ))
         .await
@@ -255,6 +257,117 @@ async fn template_notification_matches_inherited_sandboxes_of_both_authorities()
         .into_inner();
     assert_eq!(response.matched_sandboxes, 2);
     assert_eq!(response.notified_gateways, 0);
+}
+
+/// A template notification only triggers: Sandbox Manager drops the cached
+/// default and queues the template's live inheriting gateways, which read the
+/// default again through a checked read. A reference that doesn't match the
+/// notified policy, or doesn't parse, is reported once that work is done, so
+/// Template Manager keeps the notification and sends it again.
+#[tokio::test]
+async fn a_template_notification_must_match_its_reference() {
+    use crate::db::PolicyAuthority::Cluster;
+    use crate::service::activation_support::internal_request;
+    use crate::service::network_policy::EffectiveNetworkPolicy;
+    use pplx_space_net_common::{
+        EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope, NetworkPolicy,
+        network_policy_hash,
+    };
+    let service = crate::service::SandboxManagerService::for_test(crate::db::test_conn());
+    let cached = EffectiveNetworkPolicy::new(NetworkPolicy::deny_all(), 1, Cluster, true);
+    let seed = || {
+        let seeded = cached.clone();
+        let service = &service;
+        async move {
+            service
+                .template_network_policies
+                .get_or_fetch_with("seed", move |_| async move { Ok(seeded) })
+                .await
+                .unwrap();
+        }
+    };
+    let notified = NetworkPolicy::allow_all();
+    let reference = |policy: &NetworkPolicy| {
+        EffectiveNetworkPolicyRef::cluster(
+            EffectiveNetworkPolicyRefScope::Template,
+            "seed",
+            2,
+            network_policy_hash(policy),
+        )
+        .unwrap()
+        .to_string()
+    };
+    let notification = |policy_ref: String| {
+        internal_request(crate::proto::TemplateNetworkPolicyUpdatedRequest {
+            template: "seed".into(),
+            policy: Some(crate::service::network_policy::network_policy_to_proto(
+                &notified,
+            )),
+            authority: Cluster.as_proto_i32(),
+            generation: 2,
+            policy_ref,
+        })
+    };
+
+    seed().await;
+    let error = service
+        .template_network_policy_updated(notification(reference(&NetworkPolicy::deny_all())))
+        .await
+        .expect_err("the reference names another policy");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert!(
+        pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+        "{error}"
+    );
+    assert!(
+        !service
+            .template_network_policies
+            .still_holds("seed", &cached)
+            .await
+    );
+
+    seed().await;
+    let error = service
+        .template_network_policy_updated(notification("not-a-reference".into()))
+        .await
+        .expect_err("the reference doesn't parse");
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert!(
+        !service
+            .template_network_policies
+            .still_holds("seed", &cached)
+            .await
+    );
+
+    seed().await;
+    service
+        .template_network_policy_updated(notification(reference(&notified)))
+        .await
+        .expect("the reference matches");
+    assert!(
+        !service
+            .template_network_policies
+            .still_holds("seed", &cached)
+            .await
+    );
+
+    // Template Manager names a default by the template name it stores,
+    // surrounding spaces included.
+    let mut spaced = notification(
+        EffectiveNetworkPolicyRef::cluster(
+            EffectiveNetworkPolicyRefScope::Template,
+            " seed ",
+            2,
+            network_policy_hash(&notified),
+        )
+        .unwrap()
+        .to_string(),
+    );
+    spaced.get_mut().template = " seed ".into();
+    service
+        .template_network_policy_updated(spaced)
+        .await
+        .expect("the reference names the stored template name");
 }
 
 #[tokio::test(start_paused = true)]
@@ -3174,4 +3287,53 @@ async fn teardown_suspend_waits_while_a_stay_stopped_upgrade_runs() {
         crate::db::TeardownSuspendOperationStatus::Running,
         "the job stays for a later drive"
     );
+}
+
+/// A template notification checks, drops and refreshes the template it
+/// names, as Template Manager stores the name: it trims the name only to
+/// refuse an empty one.
+#[tokio::test]
+async fn a_template_notification_acts_on_the_name_it_was_sent() {
+    use crate::db::PolicyAuthority::Cluster;
+    use crate::service::activation_support::internal_request;
+    use crate::service::network_policy::EffectiveNetworkPolicy;
+    use pplx_space_net_common::{
+        EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope, NetworkPolicy,
+        network_policy_hash,
+    };
+    let svc = crate::service::SandboxManagerService::for_test(crate::db::test_conn());
+    let cached = EffectiveNetworkPolicy::new(NetworkPolicy::deny_all(), 1, Cluster, true);
+    for name in [" seed ", "seed"] {
+        let policy = cached.clone();
+        svc.template_network_policies
+            .get_or_fetch_with(name, move |_| async move { Ok(policy) })
+            .await
+            .unwrap();
+    }
+    let policy = NetworkPolicy::allow_all();
+
+    svc.template_network_policy_updated(internal_request(
+        crate::proto::TemplateNetworkPolicyUpdatedRequest {
+            template: " seed ".into(),
+            policy: Some(crate::service::network_policy::network_policy_to_proto(
+                &policy,
+            )),
+            generation: 2,
+            authority: Cluster.as_proto_i32(),
+            policy_ref: EffectiveNetworkPolicyRef::cluster(
+                EffectiveNetworkPolicyRefScope::Template,
+                " seed ",
+                2,
+                network_policy_hash(&policy),
+            )
+            .unwrap()
+            .to_string(),
+        },
+    ))
+    .await
+    .unwrap();
+
+    let cache = &svc.template_network_policies;
+    assert!(!cache.still_holds(" seed ", &cached).await);
+    assert!(cache.still_holds("seed", &cached).await);
 }

@@ -13,6 +13,7 @@ postgres = [
   "node_local_backup_pending",
   "sandbox_ecw_credential_epochs",
   "sandbox_k8s_executions",
+  "sandbox_migration_claims",
   "sandbox_port_exposures",
   "sandbox_runtime_upgrade_dispatches",
   "sandbox_snapshot_inventory",
@@ -54,6 +55,7 @@ uuid = { workspace = true, features = ["v7"] }
 pplx-space-accounts = { workspace = true, features = ["sqlx", "serde"] }
 pplx-space-artifact-model = { workspace = true }
 pplx-space-auto-lifecycle = { workspace = true, features = ["serde"] }
+pplx-space-guest-config = { workspace = true, features = ["serde"] }
 pplx-space-cluster-pool = { workspace = true }
 pplx-space-sandbox-model = { workspace = true, features = ["serde", "sqlx"] }
 pplx-space-node-model = { workspace = true, features = ["serde", "sqlx"] }

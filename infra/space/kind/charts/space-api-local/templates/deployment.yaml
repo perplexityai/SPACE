@@ -220,6 +220,14 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.spaceApiRouteToken.ed25519.signingSecretName }}
                   key: SPACE_API_ROUTE_ED25519_ISSUER
+            # Signs sandbox SSH certificates. Without the Secret, SSH sessions
+            # answer 503.
+            - name: SPACE_SSH_USER_CA_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: space-ssh-user-ca
+                  key: user_ca
+                  optional: true
             - name: SPACE_CLUSTER_ID
               value: {{ .Values.clusterId | quote }}
             {{- with .Values.ecwHosts }}
@@ -230,7 +238,7 @@ spec:
             {{- end }}
             # The env masters, then the provider. Env off is a hard off no
             # assignment can reopen, so these two are what a bench with no
-            # EPPO_SDK_KEY sets instead of a flag. Rendered unconditionally
+            # feature-flag provider sets instead of a flag. Rendered unconditionally
             # and empty by default: an empty value reads as "not configured"
             # and leaves the binary's own default, so the chart offers the
             # knob without asserting a value.
@@ -359,8 +367,10 @@ spec:
             httpGet:
               path: /readyz
               port: http
-            initialDelaySeconds: 3
-            periodSeconds: 5
+            # Cadence and unready window (values.yaml readinessProbe).
+            initialDelaySeconds: {{ .Values.readinessProbe.initialDelaySeconds | int }}
+            periodSeconds: {{ .Values.readinessProbe.periodSeconds | int }}
+            failureThreshold: {{ .Values.readinessProbe.failureThreshold | int }}
           livenessProbe:
             httpGet:
               path: /healthz

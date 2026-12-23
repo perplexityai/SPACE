@@ -25,10 +25,7 @@ pub(super) const CREATE_WAIT: Duration = Duration::from_secs(30);
 /// settings, so service construction cannot start a provider. Call before
 /// constructing any service; return when false.
 pub(super) fn enter_isolated_test_process() -> bool {
-    crate::service::tests::enter_route_test_process(&[
-        ("EPPO_SDK_KEY", None),
-        ("SPACE_FLAGD_ENABLED", None),
-    ])
+    crate::service::tests::enter_route_test_process(&[("SPACE_FLAGD_ENABLED", None)])
 }
 
 /// The environment rows are seeded with, distinct from every request's.
@@ -518,8 +515,9 @@ async fn pool_create_adopts_a_donor_of_the_resolved_build_with_the_templates_def
         crate::db::PolicyAuthority::Local
     );
     // Create looks the template up, and adoption resolves the inherited
-    // network policy the request sent no hint for, as checking a hint would.
-    fixture.assert_lookups(2, "pool adoption");
+    // network policy the request sent no hint for. That lookup tries the
+    // policy read, which this build's answer can't satisfy, then GetTemplate.
+    fixture.assert_lookups(3, "pool adoption");
     assert!(fixture.node_manager.calls().is_empty());
     assert_eq!(fixture.row_count(), 1);
 }

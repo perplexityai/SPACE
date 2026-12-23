@@ -175,9 +175,9 @@ resource "aws_iam_policy" "builder_template_artifacts_publish" {
 
 # Read-side counterpart to `builder_template_artifacts_publish`. Workers and
 # builders both pull template artifacts and content-addressed build inputs from
-# S3 via space-credmgr-svc (which signs requests with its own IRSA identity).
-# ListBucket is included so credmgr can scope HeadBucket / directory
-# enumeration calls.
+# S3 with credentials the credential authority issues (credmgr_s3_vend.tf).
+# ListBucket is included so HeadBucket / directory enumeration calls can be
+# scoped.
 data "aws_iam_policy_document" "template_artifacts_pull" {
   statement {
     actions = [

@@ -45,7 +45,24 @@ SPACE_SMOKE_PREREQ_SUPPORT=(unzip)
 # Pinned, like every other tool this repo downloads: two devboxes built a week
 # apart otherwise run different AWS CLIs, and a bad upstream day has nothing to
 # roll back to. Bump deliberately. Amazon keeps versioned URLs indefinitely.
-SPACE_AWS_CLI_VERSION="${SPACE_AWS_CLI_VERSION:-2.36.25}"
+#
+# The bundle is checked against its sha256 before it is unpacked. To install
+# another version, set SPACE_AWS_CLI_VERSION and SPACE_AWS_CLI_SHA256 together,
+# the sha256 of that version's bundle for this machine; a version without its
+# checksum is refused. Amazon signs each bundle (`<bundle>.zip.sig`, the AWS
+# CLI team's PGP key in the AWS CLI install guide); each value below is of a
+# bundle whose signature verified.
+SPACE_AWS_CLI_DEFAULT_VERSION=2.36.25
+if [[ -n "${SPACE_AWS_CLI_VERSION:-}" && "$SPACE_AWS_CLI_VERSION" != "$SPACE_AWS_CLI_DEFAULT_VERSION" ]]; then
+  SPACE_AWS_CLI_SHA256="${SPACE_AWS_CLI_SHA256:-}"
+else
+  case "$(uname -m)" in
+    x86_64) SPACE_AWS_CLI_SHA256="${SPACE_AWS_CLI_SHA256:-7c09cb85649d9fafef78993df08cd0672c8615c97f9b9f657c229fa5445f35c8}" ;;
+    aarch64) SPACE_AWS_CLI_SHA256="${SPACE_AWS_CLI_SHA256:-f2eb71f9a9412d51670cd7f2f383691262c5c5f0646be60369499e6a9aaa7168}" ;;
+    *) SPACE_AWS_CLI_SHA256="${SPACE_AWS_CLI_SHA256:-}" ;;
+  esac
+fi
+SPACE_AWS_CLI_VERSION="${SPACE_AWS_CLI_VERSION:-$SPACE_AWS_CLI_DEFAULT_VERSION}"
 
 # Where the bundle lands. The defaults need root; a caller without it points
 # these at a directory it owns, which is what keeps the kind bring-up usable on
@@ -158,6 +175,12 @@ space_smoke_install_aws_cli() {
       ;;
   esac
 
+  if ! [[ "$SPACE_AWS_CLI_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+    printf 'ERROR: SPACE_AWS_CLI_VERSION=%s needs SPACE_AWS_CLI_SHA256, the sha256 of awscli-exe-linux-%s-%s.zip\n' \
+      "$SPACE_AWS_CLI_VERSION" "$arch" "$SPACE_AWS_CLI_VERSION" >&2
+    return 1
+  fi
+
   printf 'installing AWS CLI v2 %s (%s) into %s\n' \
     "$SPACE_AWS_CLI_VERSION" "$arch" "$SPACE_AWS_CLI_BIN_DIR"
   # Download and unpack in a subshell with an EXIT trap: the unpacked bundle is a
@@ -170,10 +193,18 @@ space_smoke_install_aws_cli() {
     trap 'rm -rf "$tmp"' EXIT
     # Retry policy matches every other devbox download rather than giving up on
     # the first 5xx. The URL is a literal: an env var that redirected what runs
-    # next under sudo would be a poor trade for testability.
-    curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
+    # next under sudo would be a poor trade for testability. `set -e` does not
+    # hold in a subshell run under `||`, so the download and the check exit
+    # explicitly.
+    curl --proto '=https' --proto-redir '=https' -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
       "https://awscli.amazonaws.com/awscli-exe-linux-${arch}-${SPACE_AWS_CLI_VERSION}.zip" \
-      -o "$tmp/awscliv2.zip"
+      -o "$tmp/awscliv2.zip" || exit 1
+    got="$(sha256sum "$tmp/awscliv2.zip" | awk '{print $1}')"
+    if [[ "$got" != "$SPACE_AWS_CLI_SHA256" ]]; then
+      printf 'ERROR: awscli-exe-linux-%s-%s.zip has sha256 %s, not the pinned %s\n' \
+        "$arch" "$SPACE_AWS_CLI_VERSION" "$got" "$SPACE_AWS_CLI_SHA256" >&2
+      exit 1
+    fi
     unzip -q "$tmp/awscliv2.zip" -d "$tmp"
     # `--update` so a box that already has a bundle installed somewhere PATH does
     # not reach is repaired rather than refused.

@@ -1,0 +1,106 @@
+# A package of its own so other Bazel modules can depend on these charts
+# without loading the root package, which needs SPACE's npm repositories.
+# `<chart>/charts/` is excluded: it is untracked `helm dependency build` output.
+
+load("//bazel:pytest.bzl", "space_py_test")
+load("//bazel/helm:helm_chart.bzl", "space_helm_packaged_chart")
+
+_CHARTS = [
+    "common",
+    "grafana",
+    "logs",
+    "metrics",
+    "space-observability",
+    "traces",
+]
+
+_PACKAGED_SIGNALS = [
+    "grafana",
+    "logs",
+    "metrics",
+    "traces",
+]
+
+[
+    filegroup(
+        name = chart + "_chart",
+        srcs = glob(
+            ["%s/**" % chart],
+            exclude = ["%s/charts/**" % chart],
+        ),
+        visibility = ["//visibility:public"],
+    )
+    for chart in _CHARTS
+]
+
+# Lets a consumer find a chart's directory from a single label.
+[
+    filegroup(
+        name = chart + "_chart_yaml",
+        srcs = ["%s/Chart.yaml" % chart],
+        visibility = ["//visibility:public"],
+    )
+    for chart in _CHARTS
+]
+
+space_helm_packaged_chart(
+    name = "common_packaged",
+    srcs = [":common_chart"],
+    out = "common-0.1.0.tgz",
+    chart_yaml = "common/Chart.yaml",
+    visibility = ["//visibility:public"],
+)
+
+[
+    space_helm_packaged_chart(
+        name = signal + "_packaged",
+        srcs = [":%s_chart" % signal],
+        out = "%s.tgz" % signal,
+        chart_yaml = "%s/Chart.yaml" % signal,
+        visibility = ["//visibility:public"],
+        deps = [":common_packaged"],
+    )
+    for signal in _PACKAGED_SIGNALS
+]
+
+filegroup(
+    name = "packaged_charts",
+    srcs = [":%s_packaged" % signal for signal in _PACKAGED_SIGNALS],
+    visibility = ["//visibility:public"],
+)
+
+space_helm_packaged_chart(
+    name = "metrics_repack",
+    testonly = True,
+    srcs = [":metrics_chart"],
+    chart_yaml = "metrics/Chart.yaml",
+    deps = [":common_packaged"],
+)
+
+space_py_test(
+    name = "test_packaged_charts",
+    size = "small",
+    srcs = ["test_packaged_charts.py"],
+    data = [
+        ":grafana_chart",
+        ":logs_chart",
+        ":metrics_chart",
+        ":metrics_repack",
+        ":packaged_charts",
+        ":traces_chart",
+    ],
+    system_tools = ["//bazel/system_tools:kind_helm"],
+)
+
+filegroup(
+    name = "charts",
+    srcs = glob(
+        ["**"],
+        exclude = [
+            "*/charts/**",
+            "BUILD.bazel",
+            "test_packaged_charts.py",
+        ],
+    ),
+    visibility = ["//:__pkg__"],
+)

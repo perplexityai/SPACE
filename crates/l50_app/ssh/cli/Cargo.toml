@@ -15,12 +15,22 @@ name = "space-ssh"
 path = "src/main.rs"
 
 [dependencies]
+base64 = { workspace = true }
+futures-util = { workspace = true }
+nix = { workspace = true, features = ["poll"] }
 pplx-space-net-common = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+reqwest = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+time = { workspace = true, features = ["serde-human-readable"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-std", "io-util", "time"] }
+tokio-tungstenite = { workspace = true }
 
 # internal
 pplx-space-common-cli = { workspace = true }
+pplx-space-rustls-provider = { workspace = true }
 pplx-space-sandbox-model = { workspace = true }
 pplx-space-execution-spec = { workspace = true }
 pplx-space-guest-process = { workspace = true }

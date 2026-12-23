@@ -871,19 +871,39 @@ impl SandboxManagerService {
             None => reupload_format_from_sidecar(snapshot_dir)
                 .map_err(|error| ArtifactBackupSubmissionError::Other(error.to_string()))?,
         };
-        self.enqueue_suspend_artifact_backup(
-            sandbox,
-            SuspendArtifactBackup {
-                local_artifact_id,
-                snapshot_dir,
-                format,
-                registration_generation: node_local_registration_generation(sandbox),
-                // The current execution just took this capture.
-                capture_vouched: true,
-                push_priority,
-            },
-        )
-        .await
+        // Kind can lose the handoff acknowledgement after durable submission,
+        // or fail the next capture before the upload worker sees it.
+        #[cfg(feature = "test-hooks")]
+        let fault = std::path::Path::new(snapshot_dir)
+            .parent()
+            .and_then(|dir| std::fs::read_to_string(dir.join(".smoke-suspend-handoff")).ok());
+        #[cfg(feature = "test-hooks")]
+        if fault.as_deref() == Some("before") {
+            return Err(ArtifactBackupSubmissionError::Other(
+                "injected failure before suspend backup registration".to_owned(),
+            ));
+        }
+        let submitted = self
+            .enqueue_suspend_artifact_backup(
+                sandbox,
+                SuspendArtifactBackup {
+                    local_artifact_id,
+                    snapshot_dir,
+                    format,
+                    registration_generation: node_local_registration_generation(sandbox),
+                    // The current execution just took this capture.
+                    capture_vouched: true,
+                    push_priority,
+                },
+            )
+            .await?;
+        #[cfg(feature = "test-hooks")]
+        if fault.as_deref() == Some("after") {
+            return Err(ArtifactBackupSubmissionError::Other(
+                "injected lost suspend backup acknowledgement".to_owned(),
+            ));
+        }
+        Ok(submitted)
     }
 
     pub(super) async fn enqueue_suspend_artifact_backup(

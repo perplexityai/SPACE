@@ -82,7 +82,7 @@ use tracing::Instrument;
 
 use crate::metrics::sandbox::memory_clamp::{MemoryClampCap, MemoryClampOperation};
 
-mod restore_staging;
+pub(super) mod restore_staging;
 mod restore_upgrade_failure;
 
 #[cfg(test)]
@@ -500,11 +500,22 @@ pub(super) struct NodeSandboxMemoryPolicy {
     pub(super) cgroup_memory_mib: u64,
     pub(super) guest_memory_max_mib: u32,
     pub(super) headroom_mib: u64,
+    /// The node's opt-in headroom scaling; `None` keeps `headroom_mib` fixed.
+    pub(super) headroom_guest_mib_per_mib: Option<std::num::NonZeroU64>,
 }
 
 impl NodeSandboxMemoryPolicy {
+    pub(super) fn headroom_mib_for_guest(self, guest_memory_mib: u32) -> u64 {
+        pplx_space_node_runtime_core::cgroup::sandbox_memory_headroom_for_guest_mib(
+            u64::from(guest_memory_mib),
+            self.headroom_mib,
+            self.headroom_guest_mib_per_mib,
+        )
+    }
+
     pub(super) fn cgroup_memory_mib_for_guest(self, guest_memory_mib: u32) -> u64 {
-        (u64::from(guest_memory_mib) + self.headroom_mib).min(self.cgroup_memory_mib)
+        (u64::from(guest_memory_mib) + self.headroom_mib_for_guest(guest_memory_mib))
+            .min(self.cgroup_memory_mib)
     }
 }
 
@@ -642,7 +653,7 @@ impl SandboxManagerService {
         node_client: &mut NodeManagerGrpcClient,
     ) -> Result<NodeSandboxMemoryPolicy, Status> {
         let response = node_client
-            .get_network_pool_status(NetworkPoolStatusRequest {})
+            .get_network_pool_status(NetworkPoolStatusRequest::default())
             .await
             .map_err(memory_policy_lookup_error)?
             .into_inner();
@@ -660,8 +671,15 @@ impl SandboxManagerService {
             response.sandbox_memory_headroom_mib,
             "sandbox_memory_headroom_mib",
         )?;
+        let headroom_guest_mib_per_mib =
+            std::num::NonZeroU64::new(response.sandbox_memory_headroom_guest_mib_per_mib);
         let computed_guest_memory_max_mib =
-            cgroup_memory_mib.checked_sub(headroom_mib).ok_or_else(|| {
+            pplx_space_node_runtime_core::cgroup::sandbox_guest_memory_max_scaled_mib(
+                cgroup_memory_mib,
+                headroom_mib,
+                headroom_guest_mib_per_mib,
+            )
+            .ok_or_else(|| {
                 Status::internal(format!(
                     "invalid node sandbox memory policy: cgroup={cgroup_memory_mib} MiB headroom={headroom_mib} MiB"
                 ))
@@ -687,6 +705,7 @@ impl SandboxManagerService {
             cgroup_memory_mib,
             guest_memory_max_mib,
             headroom_mib,
+            headroom_guest_mib_per_mib,
         })
     }
 
@@ -705,9 +724,25 @@ impl SandboxManagerService {
             cgroup_memory_mib: node_memory_policy.cgroup_memory_mib_for_guest(effective_memory_mib),
             guest_memory_max_mib: node_memory_policy.guest_memory_max_mib,
             cgroup_memory_max_mib: node_memory_policy.cgroup_memory_mib,
-            memory_headroom_mib: node_memory_policy.headroom_mib,
+            memory_headroom_mib: node_memory_policy.headroom_mib_for_guest(effective_memory_mib),
             sandbox_config_max_memory_mib: self.config.max_memory_mib,
         }
+    }
+
+    fn reject_oversized_declared_memory(&self, sandbox_id: &str) -> bool {
+        let attributes = pplx_space_cluster_id::process_cluster_id()
+            .map(|cluster_id| {
+                pplx_space_feature_flags::Attributes::from([(
+                    "cluster_id".to_owned(),
+                    cluster_id.as_str().to_owned().into(),
+                )])
+            })
+            .unwrap_or_default();
+        self.feature_flags.bool_value_with_attributes(
+            pplx_space_feature_flags::SPACE_SBX_MGR_REJECT_OVERSIZED_MEMORY_FLAG,
+            sandbox_id,
+            attributes,
+        )
     }
 
     pub(super) async fn resolve_sandbox_memory_policy_for_request(
@@ -738,7 +773,7 @@ impl SandboxManagerService {
                 let mut client = node_manager.clone();
                 async move {
                     client
-                        .get_network_pool_status(NetworkPoolStatusRequest {})
+                        .get_network_pool_status(NetworkPoolStatusRequest::default())
                         .await
                 }
             },
@@ -1504,9 +1539,6 @@ impl SandboxManagerService {
             sandbox = self.lookup_sandbox(&sandbox.id)?;
         }
 
-        let claim = ctx
-            .preparation_claim(self)
-            .filter(|_| !sandbox.volume_encryption);
         if !remote_stage_completed && restored_snapshot.preparation.is_none() {
             let staging_lock = self.auto_lifecycle.staging_lock(&sandbox.id);
             let staging_guard = start_stage(
@@ -1515,13 +1547,14 @@ impl SandboxManagerService {
                 wait_for_activation_admission(&sandbox.id, staging_lock.lock()),
             )
             .await?;
-            let binding = claim
+            let candidate = ctx
+                .preparation_claim(self)
+                .filter(|_| !sandbox.volume_encryption && restored_snapshot.storage_uri.is_none());
+            let claim = if let Some((claim, uri)) = candidate
                 .as_ref()
-                .zip(ctx.suspend_restore_storage_uri.as_deref());
-            if let Some((claim, uri)) = binding
-                && restored_snapshot.storage_uri.is_none()
+                .zip(ctx.suspend_restore_storage_uri.as_deref())
             {
-                super::restore_preparation::require_current(&sandbox.id, claim).await?;
+                let bound = self.retry_preparation_claim(&sandbox, claim).await?;
                 let source = pplx_space_artifact_model::ExactStorageUri::parse(uri)
                     .map_err(|e| Status::invalid_argument(e.to_string()))?;
                 if (self.sandbox_runtime_live)(&sandbox.id) || sandbox.has_runtime_fields() {
@@ -1529,15 +1562,19 @@ impl SandboxManagerService {
                         "refusing to stage over a live instance",
                     ));
                 }
-                if let Some(prepared) = self
-                    .prepared_restore(&sandbox, claim, &source, ctx.restore_target)
-                    .await?
+                if let Some(claim) = bound
+                    && let Some(prepared) = self
+                        .prepared_restore(&sandbox, claim, &source, ctx.restore_target)
+                        .await?
                 {
                     restored_snapshot.storage_uri = Some(uri.to_owned());
                     restored_snapshot.local_artifact_id = Some(prepared.artifact.to_string());
                     restored_snapshot.preparation = Some(prepared);
                 }
-            }
+                bound
+            } else {
+                None
+            };
             if restored_snapshot.preparation.is_none() {
                 start_stage(
                     "restore.remote_suspend_stage",
@@ -1556,7 +1593,7 @@ impl SandboxManagerService {
                                 storage_uri,
                                 ctx.execution_generation,
                                 ctx.space_api_route_identity.activation_attempt_id,
-                                claim.as_ref(),
+                                claim,
                             )
                         },
                     ),
@@ -2303,6 +2340,24 @@ impl SandboxManagerService {
         let memory_policy =
             self.resolve_sandbox_memory_policy(requested_memory_mib, node_memory_policy);
         let mem_mib = memory_policy.effective_memory_mib;
+        if req.memory_declared
+            && req_memory_mib.is_some()
+            && mem_mib < requested_memory_mib
+            && self.reject_oversized_declared_memory(id)
+        {
+            tracing::info!(
+                sandbox_id = %id,
+                requested_memory_mib,
+                allowed_memory_mib = mem_mib,
+                "refused declared sandbox guest memory above node policy"
+            );
+            return Err(activation_cleanup.failure(
+                pplx_space_sbx_mgr_client::memory_policy_refusal_status(
+                    requested_memory_mib,
+                    mem_mib,
+                ),
+            ));
+        }
         // Like boot args, the balloon device exists only from a cold boot:
         // snapshots carry the device state they were taken with.
         let balloon = template_defaults
@@ -2318,6 +2373,9 @@ impl SandboxManagerService {
             activation_cleanup.failure(Status::failed_precondition(error.to_string()))
         })?;
 
+        let vcpu_default = template_defaults.vcpu.unwrap_or(2);
+        let vcpu = optional_positive_or_default("vcpu", req_vcpu, vcpu_default)
+            .map_err(|error| activation_cleanup.failure(error))?;
         let execution_fence = read_node_execution_fence(&self.db, id)?.ok_or_else(|| {
             Status::failed_precondition("activation has no durable node execution identity")
         })?;
@@ -2341,6 +2399,7 @@ impl SandboxManagerService {
                 sandbox_id: id.clone(),
                 netns_path,
                 sandbox_cgroup_memory_mib: memory_policy.cgroup_memory_mib,
+                vcpu_count: Some(vcpu),
             })
             .instrument(tracing::info_span!(
                 "sbxmgr.start.node.allocate_network",
@@ -2409,9 +2468,6 @@ impl SandboxManagerService {
         .map_err(|error| activation_cleanup.failure(error))?;
 
         // The runtime adapter owns device names and configuration syntax.
-        let vcpu_default = template_defaults.vcpu.unwrap_or(2);
-        let vcpu = optional_positive_or_default("vcpu", req_vcpu, vcpu_default)
-            .map_err(|error| activation_cleanup.failure(error))?;
         let is_builder = sandbox.user.kind() == SandboxOwnerKind::Builder;
         let guest_cid = alloc.slot.checked_add(3).ok_or_else(|| {
             activation_cleanup.failure(Status::internal("allocated guest CID overflows"))
@@ -2497,6 +2553,7 @@ impl SandboxManagerService {
                             pplx_space_byte_size::MemorySize::mib(u64::from(mem_mib))
                                 .map_err(|error| Status::invalid_argument(error.to_string()))?,
                         ),
+                        None,
                     )?,
                     runtime: sandbox.runtime.clone(),
                     template_dir: prepare_template_dir,
@@ -2939,6 +2996,14 @@ impl SandboxManagerService {
                 },
             )?;
         }
+        let effective_shape = super::tail_support::live_shape(
+            id,
+            Some(vcpu),
+            Some(pplx_space_node_runtime_core::cgroup::MemoryAllocation {
+                guest_mib: mem_mib,
+                cgroup_mib: memory_policy.cgroup_memory_mib,
+            }),
+        );
         drop(activation_fence);
         drop(activation_lock_owner);
         emit_runtime_activated_event(RuntimeActivatedEvent {
@@ -2955,6 +3020,7 @@ impl SandboxManagerService {
             namespace: &alloc.namespace,
             vcpu: Some(vcpu),
             memory_mib: u32::try_from(memory_policy.cgroup_memory_mib).unwrap_or(u32::MAX),
+            shape: effective_shape,
             has_netns_path: has_netns,
             execution: &resolved_execution_metadata,
             execution_generation: start_ctx.execution_generation.map(|value| value.get()),
@@ -3033,6 +3099,7 @@ impl SandboxManagerService {
             log_path,
             vsock_uds_path,
             route_identity: response_route_identity,
+            effective_shape,
         }))
     }
 }

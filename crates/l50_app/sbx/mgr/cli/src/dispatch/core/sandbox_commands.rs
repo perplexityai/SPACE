@@ -121,6 +121,7 @@ fn local_create_request(
     auto_lifecycle: Option<AutoLifecyclePolicy>,
 ) -> CreateRequest {
     let mut request = CreateRequest {
+        expected_policy_ref: String::new(),
         environment: None,
         template: input.template,
         owner,
@@ -153,6 +154,8 @@ fn local_create_request(
         disk_io_max_operations_per_sec: None,
         disk_io_max_bandwidth_mib_per_sec: None,
         required_environment: None,
+        guest_config_json: None,
+        guest_config_generation: 0,
     };
     if let Some(reference) = input.environment {
         pplx_space_sbx_mgr_client::environment::bind(&mut request, reference);
@@ -249,6 +252,11 @@ fn local_start_request(
     blocking: bool,
     ready_timeout_secs: Option<u32>,
 ) -> StartRequest {
+    // An explicit `--memory` on a cold start is the caller's own size; a
+    // restore keeps its captured memory, and an omitted one is the default.
+    // An empty checkpoint is a cold start, as sandbox-manager treats it.
+    let cold_boot = checkpoint.as_deref().unwrap_or("").is_empty();
+    let memory_declared = memory.is_some() && cold_boot && !from_warm;
     StartRequest {
         activation_auto_lifecycle: None,
         operation_activation_attempt_id: None,
@@ -267,6 +275,7 @@ fn local_start_request(
         suspend_restore_storage_uri: None,
         suspend_restore_source_node: None,
         route_identity: None,
+        memory_declared,
     }
 }
 
@@ -325,22 +334,24 @@ async fn handle_discard_delete(
     reason: String,
 ) {
     let sandbox_id = discard_target(id).unwrap_or_else(|error| exit_error(error));
-    // Checked here as well as by sandbox-manager: one that predates the
-    // discard ignores the field and would run an ordinary delete.
-    let sandbox = client
+    let response = client
         .state(StateRequest {
             sandbox_ids: vec![sandbox_id.to_string()],
         })
         .await
         .unwrap_or_else(|status| {
             exit_error(format!("read sandbox {sandbox_id}: {}", status.message()))
-        })
+        });
+    let server_supports_restore_upgrade_retention =
+        pplx_space_sbx_mgr_client::response_supports_restore_upgrade_retention(response.metadata());
+    let sandbox = response
         .into_inner()
         .sandboxes
         .into_iter()
         .next()
         .unwrap_or_else(|| exit_error(format!("no sandbox {sandbox_id} on this node")));
-    discard_precheck(&sandbox).unwrap_or_else(|error| exit_error(error));
+    discard_precheck(&sandbox, server_supports_restore_upgrade_retention)
+        .unwrap_or_else(|error| exit_error(error));
     let deleted = client
         .delete(DeleteRequest {
             sandbox_id: sandbox_id.to_string(),
@@ -369,29 +380,50 @@ async fn handle_discard_delete(
 
 /// A discard applies only to a sandbox quarantined, or failed, with the
 /// failure reason that marks its retained filesystem as possibly its only
-/// copy.
-fn discard_precheck(sandbox: &SandboxInfo) -> Result<(), String> {
+/// copy. A restore-upgrade retained backup additionally requires positive
+/// server support from `State` metadata so a pre-discard manager cannot treat
+/// the request as an ordinary destructive delete.
+fn discard_precheck(
+    sandbox: &SandboxInfo,
+    server_supports_restore_upgrade_retention: bool,
+) -> Result<(), String> {
     use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState;
     let lifecycle = sandbox
         .lifecycle
         .and_then(|value| SandboxLifecycleState::try_from(value).ok());
-    let held = matches!(
+    let reason = sandbox.failure_reason.as_deref();
+    let lifecycle_held = matches!(
         lifecycle,
         Some(SandboxLifecycleState::Quarantined | SandboxLifecycleState::Failed)
-    ) && pplx_space_sbx_mgr_client::suspend_evidence_requires_retention(
-        sandbox.failure_reason.as_deref(),
     );
-    if held {
+    if lifecycle_held
+        && pplx_space_sbx_mgr_client::legacy_suspend_evidence_requires_retention(reason)
+    {
         return Ok(());
+    }
+    if lifecycle_held
+        && pplx_space_sbx_mgr_client::is_restore_upgrade_retained_backup_reason(reason)
+    {
+        if server_supports_restore_upgrade_retention {
+            return Ok(());
+        }
+        return Err(format!(
+            "sandbox {} carries {} but this sandbox-manager does not advertise restore-upgrade \
+             retention support; upgrade sandbox-manager before discarding so an older server \
+             cannot treat the request as an ordinary delete",
+            sandbox.sandbox_id,
+            reason.unwrap_or(pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP),
+        ));
     }
     Err(format!(
         "sandbox {} is {} with failure reason {}; --discard-retained-filesystem applies only to a \
-         sandbox quarantined or failed with {} or {}",
+         sandbox quarantined or failed with {}, {}, or {}",
         sandbox.sandbox_id,
         lifecycle.map_or("in an unknown lifecycle", |state| state.as_str_name()),
-        sandbox.failure_reason.as_deref().unwrap_or("none"),
+        reason.unwrap_or("none"),
         pplx_space_sbx_mgr_client::SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
-        pplx_space_sbx_mgr_client::SUSPEND_CAPTURE_UNRESOLVED
+        pplx_space_sbx_mgr_client::SUSPEND_CAPTURE_UNRESOLVED,
+        pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP,
     ))
 }
 

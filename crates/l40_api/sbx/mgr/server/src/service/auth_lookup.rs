@@ -607,11 +607,22 @@ impl SandboxManagerService {
         &self,
         sandbox_id: &str,
         until: tokio::time::Instant,
-    ) -> Result<crate::db::SandboxRow, Status> {
+    ) -> Result<
+        (
+            crate::db::SandboxRow,
+            Option<super::write_gate::ArtifactReadGuard>,
+        ),
+        Status,
+    > {
         loop {
             // Created before the read, so a start that commits after it
             // still ends the wait.
             let committed = super::activation_support::start_succeeded_notify().notified();
+            // Fence the existing row read and the caller's sample together.
+            // An activation in progress must never delay a readiness probe.
+            let guard = self
+                .write_gate
+                .try_lock_for_read(sandbox_id, super::write_gate::Reader::ActivationReceipt);
             let sandbox = self.lookup_sandbox(sandbox_id)?;
             let remaining = until.saturating_duration_since(tokio::time::Instant::now());
             if !matches!(
@@ -619,8 +630,12 @@ impl SandboxManagerService {
                 Some(SandboxState::Creating | SandboxState::Starting)
             ) || remaining.is_zero()
             {
-                return require_started(sandbox);
+                // A prefix can resolve successfully but does not lock the
+                // canonical ID used by activation writers.
+                let guard = guard.filter(|_| sandbox.id == sandbox_id);
+                return Ok((require_started(sandbox)?, guard));
             }
+            drop(guard);
             tokio::select! {
                 () = tokio::time::sleep(remaining.min(STARTED_WAIT_POLL_INTERVAL)) => {}
                 () = committed => {}
@@ -903,6 +918,11 @@ impl SandboxManagerService {
             AdmissionPermitOutcome::Failed
         });
         if let Err(e) = resumed {
+            if e.code() == tonic::Code::Unavailable
+                && pplx_space_common_grpc::is_refused_before_start(&e)
+            {
+                return Err(resident_resume_refused_error(&self.db, &sandbox.id, e));
+            }
             let reason = format!("resume failed: {e}");
             let (vm_state, probe_error) = observe_after_failed_resident_mutation(
                 sandbox_id_typed,
@@ -1175,6 +1195,17 @@ impl SandboxManagerService {
         &self,
         sandbox: &crate::db::SandboxRow,
     ) -> Result<EffectiveNetworkPolicy, Status> {
+        self.effective_network_policy_with_default(sandbox, None)
+            .await
+    }
+
+    /// As [`Self::effective_network_policy`], taking `template_default`, when
+    /// given, as the template's default instead of looking it up.
+    pub(super) async fn effective_network_policy_with_default(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+        template_default: Option<EffectiveNetworkPolicy>,
+    ) -> Result<EffectiveNetworkPolicy, Status> {
         if let Some(policy) = sandbox.network_policy_override.as_ref() {
             return Ok(EffectiveNetworkPolicy::new(
                 policy.clone(),
@@ -1183,10 +1214,19 @@ impl SandboxManagerService {
                 false,
             ));
         }
+        self.inherited_network_policy(sandbox, template_default)
+            .await
+    }
 
-        if sandbox.template == ORPHANED_SANDBOX_TEMPLATE
-            || sandbox.user.kind() == SandboxOwnerKind::Orphaned
-        {
+    /// The policy `sandbox` has, or would have, without an override: the
+    /// template's default, or deny-all for an orphan. `template_default`, when
+    /// given, is taken instead of looking the default up.
+    pub(super) async fn inherited_network_policy(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+        template_default: Option<EffectiveNetworkPolicy>,
+    ) -> Result<EffectiveNetworkPolicy, Status> {
+        if sandbox_is_orphaned(sandbox) {
             return Ok(EffectiveNetworkPolicy::new(
                 NetworkPolicyV1::deny_all(),
                 0,
@@ -1195,11 +1235,14 @@ impl SandboxManagerService {
             ));
         }
 
-        let policy = self
-            .template_network_policies
-            .get_or_fetch(&sandbox.template)
-            .await?;
-        Ok(policy)
+        match template_default {
+            Some(policy) => Ok(policy),
+            None => {
+                self.template_network_policies
+                    .get_or_fetch(&sandbox.template)
+                    .await
+            }
+        }
     }
 
     pub(super) fn network_policy_applied_source(
@@ -1270,14 +1313,17 @@ impl SandboxManagerService {
         else {
             return Ok(());
         };
-        refresh_network_policy(&self.db, sandbox_id, Some(&effective_policy_ref), reason)
-            .await
-            .map_err(network_policy_refresh_error_to_status)?;
+        let digest =
+            refresh_network_policy(&self.db, sandbox_id, Some(&effective_policy_ref), reason)
+                .await
+                .map_err(network_policy_refresh_error_to_status)?;
         self.mark_network_policy_applied(
             sandbox_id,
             effective_policy.inherited,
             effective_policy.generation,
+            effective_policy.authority,
             sandbox.netgtw_pid,
+            &digest.installed_reference(&effective_policy_ref),
         )
     }
 
@@ -1292,7 +1338,9 @@ impl SandboxManagerService {
         sandbox_id: &str,
         inherited: bool,
         generation: u64,
+        authority: crate::db::PolicyAuthority,
         netgtw_pid: Option<u32>,
+        applied_policy_ref: &str,
     ) -> Result<(), Status> {
         let db = self.db_conn()?;
         let recorded = crate::db::mark_network_policy_applied(
@@ -1300,7 +1348,9 @@ impl SandboxManagerService {
             sandbox_id,
             Self::network_policy_applied_source(inherited),
             generation,
+            authority,
             netgtw_pid,
+            applied_policy_ref,
         )
         .map_err(|e| Status::internal(format!("db network_policy applied failed: {e}")))?;
         if !recorded
@@ -1324,7 +1374,7 @@ impl SandboxManagerService {
         node_client: &mut NodeManagerGrpcClient,
     ) -> Result<(), Status> {
         let status = node_client
-            .get_network_pool_status(NetworkPoolStatusRequest {})
+            .get_network_pool_status(NetworkPoolStatusRequest::default())
             .await
             .map_err(|error| {
                 Status::new(
@@ -1352,6 +1402,36 @@ fn resident_resume_connect_error(
     // connection retryable instead of stranding the sandbox in Resuming.
     match restore_resident_resume_prior_state(db, sandbox_id) {
         Ok(()) => Status::unavailable(format!("cannot connect to node-manager: {error}")),
+        Err(status) => status,
+    }
+}
+
+fn resident_resume_refused_error(
+    db: &crate::db::SharedConnection,
+    sandbox_id: &str,
+    refusal: Status,
+) -> Status {
+    // Node-manager refused the resume before any of its work started, and
+    // marks that only when nothing else that holds the sandbox could have
+    // changed the VM during node-manager's wait. The refusal is relayed
+    // unchanged, with its mark and retry hint, so a caller that keeps the
+    // mark can answer it as retryable.
+    // "Refused before start" describes node-manager's work: this side made an
+    // idempotent compare-and-set to resuming and undoes it here, as the
+    // connect-error path does. The rollback restores the lifecycle state
+    // only: an activation policy that resume-begin installed with it stays,
+    // as on the connect-error path.
+    // Paused is inferred from the refusal, not read. A VM that died during
+    // the wait returns to paused too, and the next resume's observation of
+    // the runtime settles it.
+    match restore_resident_resume_prior_state(db, sandbox_id) {
+        Ok(()) => {
+            tracing::info!(
+                sandbox_id,
+                "resident resume refused before start behind artifact work; sandbox returned to paused"
+            );
+            refusal
+        }
         Err(status) => status,
     }
 }
@@ -1639,4 +1719,11 @@ fn require_started(sandbox: crate::db::SandboxRow) -> Result<crate::db::SandboxR
         )));
     }
     Ok(sandbox)
+}
+
+/// Whether `sandbox` is orphaned, which makes its effective network policy
+/// deny-all whatever its template's default.
+pub(super) fn sandbox_is_orphaned(sandbox: &crate::db::SandboxRow) -> bool {
+    sandbox.template == ORPHANED_SANDBOX_TEMPLATE
+        || sandbox.user.kind() == SandboxOwnerKind::Orphaned
 }

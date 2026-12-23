@@ -51,6 +51,12 @@ service TemplateManager {
   // Get template build metadata, resolve tag/hash, match snapshot.
   rpc GetTemplate(GetTemplateRequest) returns (GetTemplateResponse);
 
+  // Read a template's network policy from its settings, without resolving or
+  // pulling a build. NOT_FOUND when this template-manager holds no settings
+  // for the template, which GetTemplate seeds when it pulls a build. A server
+  // that predates it answers Unimplemented.
+  rpc GetTemplateNetworkPolicy(GetTemplateNetworkPolicyRequest) returns (GetTemplateNetworkPolicyResponse);
+
   // Delete a specific build (refuses if referenced by sandboxes/pools).
   // Refuses with a retryable ABORTED while a pull, import, registration,
   // compression, delete or startup check holds the digest; pulls, imports
@@ -289,6 +295,24 @@ message GetTemplateResponse {
   // checks. A caller that needs them treats an answer without it, such as one
   // from a template-manager that predates cached_only, as no answer.
   bool cached_only = 21;
+  // The reference of network_policy as this template-manager stores it:
+  // cluster:template:<name>:generation:<g>:sha256:<digest>, or
+  // local:template:<name>:sha256:<digest>. Empty for a cluster default at
+  // generation 0, and from a template-manager that predates references.
+  string network_policy_ref = 22;
+}
+
+message GetTemplateNetworkPolicyRequest {
+  string template = 1;
+}
+
+// The policy, generation and authority GetTemplate answers with.
+message GetTemplateNetworkPolicyResponse {
+  space.net.policy.v1.NetworkPolicyV1 network_policy = 1;
+  uint64 network_policy_generation = 2;
+  space.net.policy.v1.PolicyAuthority network_policy_authority = 3;
+  // The reference of network_policy, as in GetTemplateResponse.
+  string network_policy_ref = 4;
 }
 
 message UpdateTemplateSettingsRequest {
@@ -298,10 +322,21 @@ message UpdateTemplateSettingsRequest {
   uint64 network_policy_generation = 4;
   space.net.policy.v1.PolicyAuthority network_policy_authority = 5;
   space.net.policy.v1.PolicyAuthority auto_lifecycle_authority = 6;
+  optional string default_guest_config_json = 7;
+  // The reference network_policy must produce at network_policy_generation
+  // and network_policy_authority. When set, a policy that doesn't produce it
+  // is refused and nothing is written. Empty sends an unguarded update, which
+  // is refused when the stored or requested default has forward rules. A
+  // template-manager that predates references ignores the field; the caller
+  // then gets no network_policy_ref back.
+  string expected_policy_ref = 8;
 }
 
 message UpdateTemplateSettingsResponse {
   space.net.policy.v1.NetworkPolicyApplyDecision network_policy_apply_decision = 1;
+  // The reference of the default stored after the call, whatever the
+  // decision, when the request carried a network policy.
+  string network_policy_ref = 2;
 }
 
 message UpdateTemplateSnapshotPolicyRequest {

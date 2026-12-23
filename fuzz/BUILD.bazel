@@ -1,4 +1,12 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+_FUZZ_RUST_SRCS = glob(["**/*.rs"])
+
+exports_files(
+    ["Cargo.lock"],
+    visibility = ["//bazel/version:__pkg__"],
+)
 
 filegroup(
     name = "slot_dhcp_seeds",
@@ -29,4 +37,71 @@ space_rust_test(
         ":space_fuzz",
         "//crates/l20_domain/net/common:lib",
     ],
+)
+
+# `fuzz/fuzz_targets/*.rs` depend on `libfuzzer-sys` (which lives only in the
+# separate `fuzz/Cargo.lock`, not in the root `@crates` hub), so they have no
+# Bazel Rust compile target for `rustfmt_aspect` to visit. Check every `.rs`
+# source under `fuzz/` directly with Bazel's pinned `rustfmt`.
+sh_test(
+    name = "fuzz_rustfmt_test",
+    size = "small",
+    srcs = ["//bazel:rustfmt_check_test.sh"],
+    args = [
+        "--rustfmt",
+        "$(rlocationpath @rules_rust//rust/toolchain:current_rustfmt_files)",
+        "--edition",
+        "2024",
+        "--",
+    ] + [
+        "$(rlocationpath %s)" % src
+        for src in _FUZZ_RUST_SRCS
+    ],
+    data = [
+        "@rules_rust//rust/toolchain:current_rustc_lib_files",
+        "@rules_rust//rust/toolchain:current_rustfmt_files",
+    ] + _FUZZ_RUST_SRCS,
+    tags = ["rust-format"],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
+filegroup(
+    name = "slot_dhcp_workspace",
+    srcs = [
+        "Cargo.lock",
+        "Cargo.toml",
+        "cargo-fuzz.version",
+        "fuzz_targets/slot_dhcp.rs",
+        "rust-toolchain.toml",
+        "src/lib.rs",
+        ":slot_dhcp_seeds",
+        "//:Cargo.toml",
+        "//:fuzz_crate_sources",
+        "//proto:net/policy/v1/policy.proto",
+    ],
+)
+
+sh_test(
+    name = "slot_dhcp_fuzz_test",
+    timeout = "moderate",
+    srcs = ["slot_dhcp_fuzz_test.sh"],
+    data = [
+        ":slot_dhcp_workspace",
+        "//bazel/core:protoc",
+    ],
+    env = {
+        "FUZZ_INPUTS": "$(rlocationpaths :slot_dhcp_workspace)",
+        "FUZZ_PROTOC": "$(rlocationpath //bazel/core:protoc)",
+    },
+    # Cargo's sanitizer build still needs host clang and rustup (CI passes
+    # the executable path). It downloads the date-pinned nightly, the pinned
+    # cargo-fuzz runner and locked dependencies. Never cache the timed run.
+    tags = [
+        "external",
+        "functional_test",
+        "no-cache",
+        "no-remote-exec",
+        "requires-network",
+    ],
+    deps = ["@rules_shell//shell/runfiles"],
 )

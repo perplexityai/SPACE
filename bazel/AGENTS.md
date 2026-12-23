@@ -57,7 +57,9 @@ and Bazel CI workflows in SPACE.
   `glob(["**"])`), and unnecessary configuration transitions (`transition`,
   `cfg`, `--platforms` splits). Never pass `--stamp` into non-release build or
   test targets; reserve `--config=release` (`--stamp` +
-  `bazel/workspace_status.sh`) for deployable release builds.
+  `bazel/workspace_status.sh`) for deployable release builds, and add
+  `--config=release-opt` (opt, ThinLTO, stripped symbols) when building the
+  artifacts that ship.
 - **Do not mask hermeticity bugs with escape tags**: Avoid `local`,
   `no-sandbox`, `no-remote`, `no-remote-exec`, `no-cache`, and
   `requires-network`. Opt out only when a host boundary is unavoidable (host
@@ -113,19 +115,62 @@ and Bazel CI workflows in SPACE.
   Python, Rust, and TypeScript) own generated `BUILD.bazel` files. Avoid
   `# keep` or broad `# gazelle:ignore` directives without a documented reason,
   and keep targets alongside their sources.
+- **Workspace version**: `WORKSPACE_VERSION` in `bazel/core/version.bzl` is
+  the only hand-edited copy. Bump it with
+  `bazel run //bazel/version:sync_workspace_version -- --set X.Y.Z`, which
+  regenerates `Cargo.toml`, `MODULE.bazel`, `Cargo.lock` and `fuzz/Cargo.lock`;
+  never edit those version fields by hand. Never set `version` or
+  `CARGO_PKG_VERSION` in a `BUILD.bazel` file; the Rust macros and
+  `guest_update_catalog_dir` default to `WORKSPACE_VERSION`. Load
+  `//bazel/core:version.bzl` when a new rule needs the version.
 - **Local git hooks (`lefthook.yaml`)**: Install hooks with `lefthook install`.
   `pre-commit` auto-fixes `buildifier` and `rustfmt` (`stage_fixed: true`) and
-  checks shell syntax (`bash -n`), while `pre-push` runs Gazelle drift,
-  `repo_structure_test`, and Rust/Go static checks. `Bazel shadow lint` enforces
+  checks shell syntax (`bash -n`), while `pre-push` only checks: Gazelle and
+  Buildifier drift, `repo_structure_test`, archcheck, migration guards, and
+  Rust/Go static checks, all with Bazel's pinned toolchains. Do not call a host
+  `cargo`, `go` or `rustfmt` from a hook. `Bazel lint` enforces
   zero drift in CI (`lefthook validate` and
   `lefthook run pre-commit --all-files --command buildifier --command shell-syntax`).
+- **Infrastructure checks**: Terraform, Packer, Helm and ShellCheck static
+  checks for `infra/space/aws` and `infra/space/packer` are `iac_test`
+  targets (`//bazel/iac:iac_test.bzl`). They run `//bazel/iac:static_check.sh`
+  on declared sources staged by runfiles key, with tools pinned by checksum in
+  `MODULE.bazel` (`//bazel/iac:terraform`, `:packer`, `:shellcheck`) or the
+  `rules_helm` toolchain (`//bazel/system_tools:helm`). Do not fall back to a
+  tool on the host `PATH`; bump the pin instead.
+  The networked checks (`terraform init`/`validate` and `terraform test`, with
+  `-lockfile=readonly`, and `packer init`/`validate` with the amazon plugin
+  pinned in `MODULE.bazel`) are tagged `functional_test` and `external`, so
+  `test:ci` skips them. `oss-registry.yml` and `reference-deployment.yml` run
+  them with `--test_tag_filters=`.
+- **Where a check belongs**: A check that compares against a base commit or
+  diff (archcheck's baseline comparison, the migration guards) is a
+  `lefthook.yaml` `pre-push` command; CI runs it with
+  `lefthook run pre-push --all-files --command <name>` (`bazel-ci.yml`,
+  `bazel-rust-static-ci.yml`). A hermetic check is a Bazel test. A
+  non-hermetic check (network, host tools, timed runs) is a Bazel test tagged
+  `functional_test`, `external` and `no-cache` (plus the escape tags it needs,
+  each justified), run by its lane with `--test_tag_filters=functional_test`.
+- **Adding a test**: Declare it in the `BUILD.bazel` beside its sources with the
+  `bazel/*.bzl` macros (Gazelle generates Rust, Go, Python and TypeScript
+  targets). `bazel-ci.yml` runs `bazel test --config=ci //...`, so a new target
+  runs in Pull and Main CI unless a tag that `test:ci` in `.bazelrc` excludes
+  routes it to its host lane. A new tag needs that lane. If the test cannot run
+  on a plain Linux host, also exclude the tag in the default `test` filter
+  there. The defaults apply to explicitly named targets as well, so a lane
+  without a config must pass `--test_tag_filters=`.
+- **Windows guest tests (exception)**: Bazel cross-compiles the Windows guest
+  test binaries, but the `windows-guest` job in `bazel-ci.yml` runs them with
+  PowerShell on a Windows runner, because there is no Windows execution
+  platform. That run is a documented exception to running tests through
+  `bazel test`.
 - **Module upgrades**: When upgrading Bazel, rulesets, or BCR modules, drop
   patches fixed upstream and verify any remaining patches still apply cleanly.
 
 ## CI Performance and Cache-Correctness Rules
 
 - **Opt out of monolithic `repo-cache` on lightweight/static lanes**: Do not
-  attach the ~4 GB `bazel-repo-contents-cache` archive to every shadow workflow.
+  attach the ~4 GB `bazel-repo-contents-cache` archive to every Bazel workflow.
   Pass `repo-cache: "false"` to `./.github/actions/setup-buildbuddy` on static,
   vetting, and RBE-only lanes where downloading and restoring the tarball on
   4-core runners costs more than fetching needed repo rules; keep `repo-cache`
@@ -170,8 +215,13 @@ and Bazel CI workflows in SPACE.
 ## Common commands
 
 ```bash
-# Full shadow CI build + test lane (runs Clippy and rustfmt aspects by default)
+# Main Bazel CI build + test lane, as bazel-ci.yml runs it (runs Clippy and
+# rustfmt aspects by default)
 bazel test --config=ci --build_tests_only=false --test_output=errors //...
+
+# Refresh MODULE.bazel.lock after changing MODULE.bazel, Cargo.lock or another
+# module extension input; CI runs every command with --lockfile_mode=error
+bazel mod deps --lockfile_mode=update
 
 # Regenerate or verify Gazelle-managed BUILD.bazel files (Go, Python, Rust, TS)
 bazel run //bazel/gazelle:gazelle
@@ -181,10 +231,10 @@ bazel run //bazel/gazelle:gazelle -- -mode=diff
 bazel run @buildifier_prebuilt//:buildifier -- -mode=check -lint=warn "$PWD/MODULE.bazel" "$PWD/bazel/BUILD.bazel"
 
 # Check Rust formatting without compiling crates or running Clippy
-bazel build --config=ci --config=rustfmt //crates/... //scripts:env_contract_generator
+bazel build --config=ci --config=rustfmt --build_tag_filters=-itest-wrapper //crates/... //fuzz/... //scripts:env_contract_generator
 
 # Run Clippy without rustfmt or linking final binaries
-bazel build --config=ci --config=clippy //crates/... //scripts:env_contract_generator //bazel:isolated_feature_clippy
+bazel build --config=ci --config=clippy --build_tag_filters=-itest-wrapper //crates/... //fuzz/... //scripts:env_contract_generator //bazel:isolated_feature_clippy //bazel:windows_guest_clippy
 
 # Run repository architecture checks (archcheck)
 bazel test --config=ci //bazel:repo_structure_test
@@ -192,9 +242,17 @@ bazel test --config=ci //bazel:repo_structure_test
 # Run OCI container-structure tests
 bazel test --config=ci //bazel:main_ci_artifact_tests
 
-# Run Bazel-native Kind direct smoke test (requires host KVM and Docker)
-bazel test --config=kind-direct //bazel/systemtest:kind_direct_smoke_test
+# Run one Bazel-native Kind direct smoke shard (requires host KVM and Docker);
+# :kind_direct_smoke_test runs all five
+SPACE_REPO_ROOT="$PWD" bazel test --config=kind-direct //bazel/systemtest:kind_direct_smoke_shard_1_test
+
+# Run one Kubernetes Kind smoke shard (requires host KVM and Docker)
+SPACE_REPO_ROOT="$PWD" bazel test --config=kind //bazel/systemtest:kind_smoke_shard_1_test
 ```
+
+Each `bazel-*-ci.yml` workflow is the exact command for its lane, including
+the host lanes (`bazel-host-tests-ci.yml`, `bazel-gateway-traffic-ci.yml`) that
+need root or a dedicated runner.
 
 ## Reference docs
 

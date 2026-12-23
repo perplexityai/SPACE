@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import { Link } from 'wouter';
 import { Button, Space, Table, Typography } from 'antd';
 import { IconPlus } from '@tabler/icons-react';
-import { StatusPill } from '@/components/ui-primitives';
+import { SectionPanel, StatusPill, stackColumns } from '@/components/ui-primitives';
 import type { ColumnsType } from 'antd/es/table';
 import type { WarmPoolPolicy } from '@/lib/types';
 import type { TemplateActions } from './template-actions';
@@ -29,7 +29,7 @@ export default function WarmPoolPoliciesTable({ data, actions, templateName }: P
     ...(templateName ? [] : [{
       title: 'Template',
       dataIndex: 'template_name',
-      width: 240,
+      width: 152,
       render: (value: string, record: WarmPoolPolicy) => (
         <Space orientation="vertical" size={0} style={{ width: '100%' }}>
           <Link
@@ -38,18 +38,18 @@ export default function WarmPoolPoliciesTable({ data, actions, templateName }: P
           >
             {value}
           </Link>
-          <Text type="secondary" style={{ fontSize: 12 }}>({record.runtime})</Text>
+          <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>({record.runtime})</Text>
         </Space>
       ),
     }]),
     {
       title: 'Shape',
-      width: 140,
+      width: 124,
       render: (_, record) => (
         <Space orientation="vertical" size={0}>
           <span className="space-tabular">{record.vcpu}c / {record.memory_mib} MiB</span>
           {warmPoolPolicyCapabilities.disk_capacity ? (
-            <Text type="secondary" className="space-tabular" style={{ fontSize: 12 }}>
+            <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-caption)' }}>
               {record.disk_mib ? `${record.disk_mib} MiB disk` : 'Template disk'}
             </Text>
           ) : null}
@@ -58,7 +58,7 @@ export default function WarmPoolPoliciesTable({ data, actions, templateName }: P
     },
     ...(warmPoolPolicyCapabilities.disk_io ? [{
       title: 'Disk I/O',
-      width: 200,
+      width: 162,
       render: (_: unknown, record: WarmPoolPolicy) => {
         const diskIo = warmPoolPolicyCapabilities.disk_io!;
         if (record.disk_io_max_operations_per_sec !== undefined
@@ -78,43 +78,43 @@ export default function WarmPoolPoliciesTable({ data, actions, templateName }: P
     }] : []),
     {
       title: 'Ready / release',
-      width: 135,
+      width: 96,
       render: (_, record) => <span className="space-tabular">{record.min_ready_slots} - {record.max_ready_slots}</span>,
     },
     {
       title: 'Refill / tick',
       dataIndex: 'refill_per_tick',
-      width: 105,
+      width: 82,
       render: (value: number) => <span className="space-tabular">{value}</span>,
     },
     {
       title: 'Warming slots',
       dataIndex: 'max_warming_slots',
-      width: 120,
+      width: 94,
       render: (value: number) => <span className="space-tabular">{value}</span>,
     },
     {
       title: 'Retained releases',
       dataIndex: 'retain_releases',
-      width: 135,
+      width: 100,
       render: (value: number) => <span className="space-tabular">{value}</span>,
     },
     {
       title: 'Baseline slots',
-      width: 125,
+      width: 92,
       render: (_, record) => <span className="space-tabular">{record.min_ready_slots * record.retain_releases}</span>,
     },
     {
       title: 'Status',
       dataIndex: 'enabled',
-      width: 105,
+      width: 84,
       render: (enabled: boolean) => (
         <StatusPill tone={enabled ? 'positive' : 'neutral'}>{enabled ? 'Enabled' : 'Disabled'}</StatusPill>
       ),
     },
     {
       title: 'Actions',
-      width: 75,
+      width: 60,
       render: (_, record) => (
         canAdminTemplates ? (
           <Button type="text" size="small" onClick={() => openWarmPoolPolicyModal(record)}>
@@ -126,45 +126,33 @@ export default function WarmPoolPoliciesTable({ data, actions, templateName }: P
   ];
 
   return (
-    <Space orientation="vertical" size={12} style={{ width: '100%' }}>
-      <div
-        className="space-filter-bar"
-        style={{
-          backgroundColor: 'var(--bg-subtle)',
-          border: 'none',
-          marginBottom: 0,
-          justifyContent: 'space-between',
-        }}
-      >
-        <div style={{ minWidth: 0 }}>
-          <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--fg-primary)' }}>
-            Rolling Warm Pool Policies
-          </div>
-          <Text type="secondary" style={{ fontSize: 12.5 }}>
-            Deployment-like policies create release-specific pools; baseline is minimum ready slots multiplied by retained releases.
-          </Text>
-        </div>
-        {canAdminTemplates ? (
-          <Button
-            type="primary"
-            icon={<IconPlus size={15} stroke={1.75} />}
-            onClick={() => openWarmPoolPolicyModal(null, templateName ?? null)}
-          >
-            New Policy
-          </Button>
-        ) : null}
-      </div>
+    <SectionPanel
+      title="Rolling Warm Pool Policies"
+      subtitle="Deployment-like policies create release-specific pools; baseline is minimum ready slots multiplied by retained releases."
+      extra={canAdminTemplates ? (
+        <Button
+          type="primary"
+          size="small"
+          icon={<IconPlus size={15} stroke={1.75} />}
+          onClick={() => openWarmPoolPolicyModal(null, templateName ?? null)}
+        >
+          New Policy
+        </Button>
+      ) : null}
+      noPadding
+    >
       <Table
-        columns={columns}
+        className="compact-table space-stacked-table"
+        columns={stackColumns(columns)}
         dataSource={shown}
         rowKey={(policy) => `${policy.template_name}:${policy.runtime}:${policy.vcpu}:${policy.memory_mib}`}
         loading={loadingReleases}
         size="small"
         tableLayout="fixed"
         pagination={false}
-        scroll={{ x: 1080 }}
+        scroll={{ x: 1000 }}
         locale={templateName ? { emptyText: 'No rolling policy for this template' } : undefined}
       />
-    </Space>
+    </SectionPanel>
   );
 }

@@ -107,16 +107,24 @@ spec:
             - name: postgres
               containerPort: 5432
               protocol: TCP
+          # During initdb only the Unix socket is available. Gate both probes
+          # on the final TCP server. Cadence and budgets are in values.yaml.
+          {{- $probe := "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB -h 127.0.0.1" }}
+          startupProbe:
+            exec:
+              command: ["sh", "-c", {{ $probe | quote }}]
+            periodSeconds: {{ .Values.startupProbe.periodSeconds | int }}
+            failureThreshold: {{ .Values.startupProbe.failureThreshold | int }}
           readinessProbe:
             exec:
-              command: ["sh", "-c", "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB -h 127.0.0.1"]
-            initialDelaySeconds: 5
-            periodSeconds: 5
+              command: ["sh", "-c", {{ $probe | quote }}]
+            periodSeconds: {{ .Values.readinessProbe.periodSeconds | int }}
+            failureThreshold: {{ .Values.readinessProbe.failureThreshold | int }}
           livenessProbe:
             exec:
-              command: ["sh", "-c", "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB -h 127.0.0.1"]
-            initialDelaySeconds: 30
+              command: ["sh", "-c", {{ $probe | quote }}]
             periodSeconds: 15
+            failureThreshold: 3
           volumeMounts:
             - name: data
               mountPath: /var/lib/postgresql/data

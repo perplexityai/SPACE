@@ -16,9 +16,21 @@ fn effective_network_policy_ref_round_trips_cluster() {
         serialized,
         format!("cluster:sandbox:sbx-1:generation:7:sha256:{hash}")
     );
+    let upper = hash.to_ascii_uppercase();
+    assert_eq!(
+        EffectiveNetworkPolicyRef::cluster(
+            EffectiveNetworkPolicyRefScope::Sandbox,
+            "sbx-1",
+            7,
+            &upper,
+        )
+        .unwrap(),
+        policy_ref
+    );
     for wire in [
         serialized.clone(),
         format!("cluster:sandbox:sbx-1:generation:0007:sha256:{hash}"),
+        format!("cluster:sandbox:sbx-1:generation:7:sha256:{upper}"),
     ] {
         let parsed = wire.parse::<EffectiveNetworkPolicyRef>().unwrap();
         assert_eq!(parsed, policy_ref);
@@ -51,6 +63,13 @@ fn effective_network_policy_ref_round_trips_local_and_no_identity() {
         serialized.parse::<EffectiveNetworkPolicyRef>().unwrap(),
         local
     );
+    let upper = format!(
+        "local:template:app-runtime:sha256:{}",
+        hash.to_ascii_uppercase()
+    );
+    let parsed = upper.parse::<EffectiveNetworkPolicyRef>().unwrap();
+    assert_eq!(parsed, local);
+    assert_eq!(parsed.to_string(), serialized);
     assert_eq!(
         "no-identity".parse::<EffectiveNetworkPolicyRef>().unwrap(),
         EffectiveNetworkPolicyRef::no_identity()
@@ -1313,7 +1332,7 @@ fn effective_ref_names_its_digest() {
     let parsed = format!("local:sandbox:sbx-1:sha256:{upper}")
         .parse::<EffectiveNetworkPolicyRef>()
         .unwrap();
-    assert_eq!(parsed.sha256(), Some(upper.as_str()));
+    assert_eq!(parsed.sha256(), Some(digest.as_str()));
 }
 
 /// Sandbox Manager hashes the policy it holds; the gateway hashes the policy

@@ -55,7 +55,6 @@ fn enter_route_identity_test_process(bundle_path: Option<&OsStr>) -> bool {
         ),
         (SPACE_API_ROUTE_ED25519_VERIFICATION_BUNDLE_ENV, None),
         (CLUSTER_ID_ENV, Some(OsStr::new(ROUTE_TEST_CLUSTER))),
-        ("EPPO_SDK_KEY", None),
         ("SPACE_FLAGD_ENABLED", None),
     ])
 }

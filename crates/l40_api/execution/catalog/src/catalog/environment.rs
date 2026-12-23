@@ -205,6 +205,13 @@ const CERTIFIED_UPGRADE_EDGES: &[(&str, &str)] = &[
     ("fc-1.17.0-linux-6.1.155", "e0"),
 ];
 
+/// Compiled environments kept only for nodes that already hold their artifacts,
+/// by name: runtime-manager's built-in source no longer offers one of them. When a
+/// source drops an artifact, list the environments that need it here instead of
+/// removing them, so stored references keep resolving. Runtime-manager's tests
+/// check this list against its Cloud Hypervisor kernel source.
+const EXISTING_INSTALLS_ONLY: &[&str] = &["ch-54.0-linux-7.2.8"];
+
 /// A complete approved binding, including the operations qualified for it.
 /// Installing an artifact alone never adds an entry to this catalog.
 #[derive(Clone, Debug)]
@@ -398,7 +405,18 @@ impl CompiledEnvironment {
             })
         })
         .collect::<Result<_, CatalogError>>()?;
-        environments.push(Self::cloud_hypervisor(&catalog, architecture)?);
+        environments.push(Self::cloud_hypervisor(
+            &catalog,
+            architecture,
+            "7.2.8+",
+            "ch-54.0-linux-7.2.8",
+        )?);
+        environments.push(Self::cloud_hypervisor(
+            &catalog,
+            architecture,
+            "7.2.8+-20261125",
+            "ch-54.0-linux-7.2.8-20261125",
+        )?);
         environments.push(Self::cloud_hypervisor_windows(&catalog, architecture)?);
         record_upgrade_edges(&mut environments, CERTIFIED_UPGRADE_EDGES);
         Ok(environments)
@@ -489,10 +507,12 @@ impl CompiledEnvironment {
     fn cloud_hypervisor(
         catalog: &RuntimeCatalog,
         architecture: Arch,
+        kernel_version: &'static str,
+        name: &'static str,
     ) -> Result<Self, CatalogError> {
         let missing = || CatalogError::MissingEnvironmentPins {
             runtime: "54.0",
-            kernel: "7.2.8+",
+            kernel: kernel_version,
         };
         let release = catalog
             .releases(RuntimeKind::CloudHypervisor, architecture)
@@ -502,7 +522,8 @@ impl CompiledEnvironment {
         let kernel = catalog
             .all_kernels(architecture)
             .find(|pin| {
-                pin.runtime == RuntimeKind::CloudHypervisor && pin.version.as_str() == "7.2.8+"
+                pin.runtime == RuntimeKind::CloudHypervisor
+                    && pin.version.as_str() == kernel_version
             })
             .ok_or_else(missing)?
             .clone();
@@ -517,7 +538,7 @@ impl CompiledEnvironment {
             definition,
             memory_state: true,
             guest_image: QualifiedGuestImage::LinuxDirect,
-            name: "ch-54.0-linux-7.2.8",
+            name,
             upgrade_targets: Vec::new(),
         })
     }
@@ -532,6 +553,13 @@ impl CompiledEnvironment {
 
     pub fn name(&self) -> &'static str {
         self.name
+    }
+
+    /// Whether a node missing this environment's artifacts should ask for them.
+    /// `false` changes nothing else: the environment is still known, and usable
+    /// wherever its artifacts are installed.
+    pub fn is_provisionable(&self) -> bool {
+        !EXISTING_INSTALLS_ONLY.contains(&self.name)
     }
 
     pub fn release(&self) -> &PinnedRelease {

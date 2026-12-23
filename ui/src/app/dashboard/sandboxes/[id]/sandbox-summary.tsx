@@ -143,7 +143,7 @@ export function SandboxAttention({ reads, nowMs, addressOf, onOpen }: {
                       {item.next.afterMs !== null ? <>, <Relative atMs={item.next.afterMs} nowMs={nowMs} ahead /></> : null}
                     </Text>
                   ) : null}
-                  {item.detail ? <div><Text type="secondary" style={{ fontSize: 12.5 }}>{item.detail}</Text></div> : null}
+                  {item.detail ? <div><Text type="secondary" style={{ fontSize: 'var(--type-compact)' }}>{item.detail}</Text></div> : null}
                 </div>
                 {item.target ? (
                   <a
@@ -173,25 +173,27 @@ function nodeLink(id: string | null | undefined, label: string) {
 // Role and address, on one line under a node's name.
 const nodeFacts = (...facts: (string | null | undefined)[]) => {
   const shown = facts.filter(Boolean);
-  return shown.length ? <Text type="secondary" style={{ fontSize: 12.5 }}>{shown.join(' · ')}</Text> : null;
+  return shown.length ? <Text type="secondary" style={{ fontSize: 'var(--type-compact)' }}>{shown.join(' · ')}</Text> : null;
 };
 
 const notRead = (pending: boolean) => <Text type="secondary">{pending ? 'loading' : 'not known'}</Text>;
 
 function Group({ title, extra, lead, children }: { title: string; extra?: ReactNode; lead?: ReactNode; children: ReactNode }) {
   return (
-    <section aria-label={title} style={{ minWidth: 0 }}>
-      <div style={{ display: 'flex', gap: 8, alignItems: 'baseline', justifyContent: 'space-between', flexWrap: 'wrap', marginBottom: 6 }}>
-        <span style={{ fontSize: 13, fontWeight: 'var(--fw-semibold)', color: 'var(--fg-primary)' }}>{title}</span>
+    <section aria-label={title} className="space-summary-group">
+      <div className="space-summary-heading">
+        <h2 className="space-panel-title">{title}</h2>
         {extra}
       </div>
-      {lead ? <div style={{ marginBottom: 8 }}>{lead}</div> : null}
-      <Descriptions size="small" column={1}>{children}</Descriptions>
+      {lead ? <div className="space-summary-lead">{lead}</div> : null}
+      <Descriptions size="small" column={1} colon={false}>
+        {children}
+      </Descriptions>
     </section>
   );
 }
 
-// The sandbox at a glance, in four groups side by side. Every value comes from
+// The sandbox at a glance, in four groups. Every value comes from
 // the row, the debug view or the operations; a field the API does not send
 // is left out, and a debug fact that could not be read says so.
 export function SandboxSummary({ reads, nowMs, fields }: {
@@ -220,19 +222,12 @@ export function SandboxSummary({ reads, nowMs, fields }: {
   const managedBy = facts.lifecycle?.managed_by;
 
   return (
-    <SectionPanel>
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 250px), 1fr))',
-          gap: '16px 28px',
-          overflowWrap: 'anywhere',
-        }}
-      >
+    <SectionPanel noPadding>
+      <div className="space-summary-grid">
         <Group
-          title="State"
+          title="Lifecycle"
           extra={facts.fetchedAtMs !== null ? (
-            <Text type="secondary" className="space-tabular" style={{ fontSize: 12 }}>debug view read at {new Date(facts.fetchedAtMs).toLocaleTimeString()}</Text>
+            <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-caption)' }}>Debug data as of {new Date(facts.fetchedAtMs).toLocaleTimeString()}</Text>
           ) : null}
           lead={pending && !nodeOnlyRow ? null : <Text>{stateSentence(state)}</Text>}
         >
@@ -292,7 +287,7 @@ export function SandboxSummary({ reads, nowMs, fields }: {
           ) : null}
         </Group>
 
-        <Group title="Where">
+        <Group title="Node & Runtime">
           <Descriptions.Item label="Node">
             {node ? (
               <Space orientation="vertical" size={0}>
@@ -315,11 +310,11 @@ export function SandboxSummary({ reads, nowMs, fields }: {
             <Descriptions.Item label="Pod">
               <Space orientation="vertical" size={0}>
                 <Tooltip title={activePod.pod_name}>
-                  <Text code copyable={{ text: activePod.pod_name }} className="space-mono" style={{ fontSize: 11.5 }}>
+                  <Text code copyable={{ text: activePod.pod_name }} className="space-mono" style={{ fontSize: 'var(--type-caption)' }}>
                     {activePod.pod_name.length > 34 ? `${activePod.pod_name.slice(0, 18)}…${activePod.pod_name.slice(-10)}` : activePod.pod_name}
                   </Text>
                 </Tooltip>
-                <Text type="secondary" style={{ fontSize: 12.5 }}>{activePod.state}, generation {activePod.generation}{activePod.pod_ip ? `, ${activePod.pod_ip}` : ''}</Text>
+                <Text type="secondary" style={{ fontSize: 'var(--type-compact)' }}>{activePod.state}, generation {activePod.generation}{activePod.pod_ip ? `, ${activePod.pod_ip}` : ''}</Text>
               </Space>
             </Descriptions.Item>
           ) : null}
@@ -329,7 +324,7 @@ export function SandboxSummary({ reads, nowMs, fields }: {
           ) : null}
         </Group>
 
-        <Group title="What">
+        <Group title="Template & Resources">
           <Descriptions.Item label="Template">{fields.template}</Descriptions.Item>
           {fields.releaseTags ? <Descriptions.Item label="Release tags">{fields.releaseTags}</Descriptions.Item> : null}
           {fields.spaced ? <Descriptions.Item label="spaced">{fields.spaced}</Descriptions.Item> : null}
@@ -351,8 +346,8 @@ export function SandboxSummary({ reads, nowMs, fields }: {
           ) : null}
         </Group>
 
-        <Group title="Who and when">
-          <Descriptions.Item label="Org"><OrgLink orgId={sandbox.org_id} /></Descriptions.Item>
+        <Group title="Ownership & Activity">
+          <Descriptions.Item label="Organization"><OrgLink orgId={sandbox.org_id} /></Descriptions.Item>
           <Descriptions.Item label="Owner">
             {sandbox.user_id || !sandbox.user ? <UserLink userId={sandbox.user_id} /> : <Text>{sandbox.user}</Text>}
           </Descriptions.Item>

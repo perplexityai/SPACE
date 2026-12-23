@@ -43,13 +43,25 @@ async fn main() {
     pplx_space_common_cli::init_logging("space-sbxmgr");
     let cli = Cli::parse();
 
-    let mut client = pplx_space_sbx_mgr_client::connect()
-        .await
-        .unwrap_or_else(|e| {
-            exit_error(format!(
-                "cannot connect to sbx-manager: {e}\nIs space-sbx-manager running?"
-            ));
-        });
+    let mut client = if matches!(
+        cli.command,
+        Commands::Delete {
+            discard_retained_filesystem: true,
+            ..
+        }
+    ) {
+        // Pin `State` and `Delete` to one non-reconnecting socket so a server
+        // swap between calls fails closed instead of redialing an older daemon
+        // that ignores `discard_retained_filesystem_reason`.
+        pplx_space_sbx_mgr_client::connect_single_connection().await
+    } else {
+        pplx_space_sbx_mgr_client::connect().await
+    }
+    .unwrap_or_else(|e| {
+        exit_error(format!(
+            "cannot connect to sbx-manager: {e}\nIs space-sbx-manager running?"
+        ));
+    });
 
     dispatch::dispatch(cli.command, &mut client).await;
 }

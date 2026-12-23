@@ -6,6 +6,10 @@ pub const MEMORY_CAPTURE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration
 /// Events. Distinguishes memory admission from other ResourceExhausted errors.
 pub const MEMORY_ADMISSION_REFUSAL_PREFIX: &str = "node memory admission refused:";
 
+/// Stable allocation-status prefix for a refusal by the node's optional
+/// configured-vCPU bound. Retried elsewhere like a memory admission refusal.
+pub const VCPU_ADMISSION_REFUSAL_PREFIX: &str = "node vcpu admission refused:";
+
 /// `UNAVAILABLE` message node-manager returns for a call it refuses because
 /// its shutdown has begun. Clients match it by its exact text to tell a
 /// restart from other `UNAVAILABLE` answers, and released clients compare
@@ -331,6 +335,14 @@ fn validate_resource_status_response(
     cache_disk_status(&response)?;
     Ok(response)
 }
+
+/// The longest node-manager waits for cleanup, reset or other exclusive work to
+/// release a sandbox before it refuses a call that needs the sandbox. A caller
+/// that must see node-manager's answer, rather than give up first, waits at
+/// least this long: sandbox-manager sets no shorter deadline on
+/// `ResumeSandbox`, or its refused-before-start mark is lost
+/// (`resume_refused_before_start_returns_to_paused_without_a_state_read`).
+pub const SANDBOX_CLAIM_WAIT_LIMIT: Duration = Duration::from_secs(30);
 
 /// Unix socket path for the node-manager gRPC service.
 pub const SOCKET_PATH: &str = pplx_space_host_layout::paths::NODE_MANAGER_SOCKET;

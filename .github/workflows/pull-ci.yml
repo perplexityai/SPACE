@@ -3,7 +3,7 @@ name: Pull CI
 on:
   pull_request:
     # The defaults, plus ready_for_review: a draft defers the Kind smoke (see
-    # kind_paths), and marking it ready runs it on the same head.
+    # kind_gate), and marking it ready runs it on the same head.
     types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
@@ -28,16 +28,27 @@ jobs:
     permissions:
       contents: read
 
-  # Native windows-2025 guest checks; Linux static checks moved to bazel_rust_static.
-  rust_static:
+  # Bazel build and test of //..., lint and migration guards, and the
+  # Windows guest tests on a native windows-2025 runner.
+  bazel_ci:
     if: github.repository == 'perplexityai/SPACE'
-    uses: ./.github/workflows/rust-static-ci.yml
+    uses: ./.github/workflows/bazel-ci.yml
+    permissions:
+      actions: read
+      contents: read
+
+  # The privileged btrfs Rust tests, on a host runner.
+  bazel_host_tests:
+    needs: diff-gate
+    if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' }}
+    uses: ./.github/workflows/bazel-host-tests-ci.yml
+    with:
+      skip_btrfs: ${{ needs.diff-gate.result == 'success' && needs.diff-gate.outputs.run_btrfs == 'false' }}
+      skip_ext4: ${{ needs.diff-gate.result == 'success' && needs.diff-gate.outputs.run_ext4 == 'false' }}
+      skip_host_tools: ${{ needs.diff-gate.result == 'success' && needs.diff-gate.outputs.run_host_tools == 'false' }}
+      skip_fuzz: ${{ needs.diff-gate.result == 'success' && needs.diff-gate.outputs.run_fuzz == 'false' }}
     permissions:
       contents: read
-    # Each check skips when the change touches nothing it reads
-    # (ci/check-scopes/README.md).
-    with:
-      scope_base: ${{ github.event.pull_request.base.sha }}
 
   bazel_dependency_vetting:
     if: github.repository == 'perplexityai/SPACE'
@@ -45,95 +56,36 @@ jobs:
     permissions:
       contents: read
 
-  bazel_guest_kernel:
+  # One graph walk on a standard runner. Only a successful gate can skip work.
+  diff-gate:
+    name: Bazel diff gate
     if: github.repository == 'perplexityai/SPACE'
-    uses: ./.github/workflows/bazel-guest-kernel-ci.yml
-    permissions:
-      contents: read
-      packages: read
-
-  # Reads the CI image from this repository's GHCR package; see ci/scripts/ci-image.sh.
-  common:
-    if: github.repository == 'perplexityai/SPACE'
-    uses: ./.github/workflows/common-ci.yml
-    permissions:
-      contents: read
-      packages: read
-    with:
-      base_sha: ${{ github.event.pull_request.base.sha }}
-      scope_base: ${{ github.event.pull_request.base.sha }}
-
-  # Without the kind-smoke label, the Kind smoke runs only when the PR changes
-  # a path it exercises (ci/kind-pull-paths.txt, ci/kind-placement-paths.txt).
-  # Selecting it here rather than with a workflow `paths:` filter lets the
-  # required space-pull-ci check depend on it: a filtered-out workflow reports
-  # nothing, which a required check cannot use.
-  #
-  # A draft defers it: most Kind runs were drafts' intermediate pushes, each
-  # taking a large runner per shard. A deferred run fails space-pull-ci, so a
-  # pull request cannot merge on a run that skipped Kind; marking it ready
-  # runs the smoke on that head. The kind-smoke label opts a draft in, and
-  # runs the smoke on any pull request whatever paths it changes, so an author
-  # can get Kind evidence for a runtime change the path list does not select;
-  # the label is read from the event, so it applies from the next push.
-  kind_paths:
-    if: github.repository == 'perplexityai/SPACE'
-    name: Select Kind smoke
+    env:
+      # Weakened Safeguards Are Justified: PRs including forks only get read-only cache access.
+      BB_RO_KEY: ${{ vars.BB_RO_KEY }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     outputs:
-      needed: ${{ steps.select.outputs.needed }}
-      console: ${{ steps.select.outputs.console }}
-      placement: ${{ steps.select.outputs.placement }}
       record: ${{ steps.record.outputs.name }}
+      guest: ${{ steps.selection.outputs.guest }}
+      run_btrfs: ${{ steps.selection.outputs.run_btrfs }}
+      run_ext4: ${{ steps.selection.outputs.run_ext4 }}
+      run_host_tools: ${{ steps.selection.outputs.run_host_tools }}
+      run_fuzz: ${{ steps.selection.outputs.run_fuzz }}
+      gateway: ${{ steps.selection.outputs.gateway }}
+      smoke: ${{ steps.selection.outputs.smoke }}
+      firewall: ${{ steps.selection.outputs.firewall }}
+      direct: ${{ steps.selection.outputs.direct }}
+      artifacts: ${{ steps.selection.outputs.artifacts }}
+      probe: ${{ steps.selection.outputs.probe }}
     steps:
-      - name: Check out SPACE
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The merge commit and both parents are all the gate reads: the base
+      # worktree and pull-ci-reuse.py use HEAD^1, precheck.sh checks HEAD^2.
+      # run-gate.sh and precheck.sh fetch any other commit they need by SHA.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The synthetic merge and both of its parents.
           fetch-depth: 2
           persist-credentials: false
-
-      - name: Decide whether this PR needs the Kind smoke
-        id: select
-        env:
-          PULL_REQUEST_HEAD: ${{ github.event.pull_request.head.sha }}
-          SPACE_KIND_PULL_DRAFT: ${{ github.event.pull_request.draft }}
-          SPACE_KIND_PULL_OPT_IN: ${{ contains(github.event.pull_request.labels.*.name, 'kind-smoke') }}
-          # The admin console smoke: off until the Kind runners carry
-          # Playwright (`uv sync --group console`) and its Chromium. Off, the
-          # console paths are not read, select nothing, and run no Kind smoke;
-          # `on` requires the local.console_* scenarios when a path in
-          # ci/kind-console-paths.txt changes, and runs the Kind smoke for it:
-          # a runner without the browser then fails the smoke, never skips.
-          SPACE_KIND_CONSOLE_SMOKE: 'off'
-        run: |
-          set -euo pipefail
-          # Only the main path list honours the label's force: placement and
-          # console scenarios still run only for their own paths.
-          needed="$(SPACE_KIND_PULL_FORCE="${SPACE_KIND_PULL_OPT_IN}" \
-            bash ci/scripts/kind-pull-needed.sh "${PULL_REQUEST_HEAD}")"
-          placement="$(SPACE_KIND_PULL_PATHS=ci/kind-placement-paths.txt \
-            bash ci/scripts/kind-pull-needed.sh "${PULL_REQUEST_HEAD}")"
-          if [[ "${needed}" == false ]]; then
-            needed="${placement}"
-          fi
-          console=false
-          case "${SPACE_KIND_CONSOLE_SMOKE}" in
-            on)
-              # A console change needs the Kind smoke as any Kind path does,
-              # deferred on a draft alike.
-              console="$(SPACE_KIND_PULL_PATHS=ci/kind-console-paths.txt \
-                bash ci/scripts/kind-pull-needed.sh "${PULL_REQUEST_HEAD}")"
-              if [[ "${needed}" == false ]]; then
-                needed="${console}"
-              fi
-              ;;
-            off) ;;
-            *) echo "SPACE_KIND_CONSOLE_SMOKE must be on or off, not '${SPACE_KIND_CONSOLE_SMOKE}'." >&2; exit 1 ;;
-          esac
-          printf 'needed=%s\nconsole=%s\nplacement=%s\n' "${needed}" "${console}" "${placement}" >>"${GITHUB_OUTPUT}"
-
       # Named here, where the synthetic merge is checked out; space-pull-ci
       # records it once every check passed (ci/scripts/pull-ci-reuse.py).
       - name: Name the trees this run tests
@@ -146,22 +98,147 @@ jobs:
           name="$(python3 -I ci/scripts/pull-ci-reuse.py name)"
           printf 'name=%s\n' "${name}" >>"${GITHUB_OUTPUT}"
 
-  # Includes same-repository PRs: no package write token. The read token
-  # reaches the third-party image mirror and the main-produced layer cache;
-  # once both are public, forks read them anonymously. A missing or
-  # inaccessible cache can use the existing read-only Actions cache bridge; if
-  # both miss, build cold. Neither case permits publication from PRs.
-  kind_smoke:
-    needs: kind_paths
-    if: github.repository == 'perplexityai/SPACE' && needs.kind_paths.outputs.needed == 'true'
-    uses: ./.github/workflows/kind-ci.yml
+      - id: gate
+        uses: ./.github/actions/bazel-diff-gate
+        with:
+          mode: gate
+          groups: |
+            guest=//bazel/guest_kernel:guest_kernel_smoke_*test,//scripts/tests:test_firecracker_kernel_build,//ci/scripts:test_guest_kernel_ci
+            probe=//bazel:image_exec_test
+            artifacts=//bazel:main_ci_artifacts,//bazel:main_ci_artifact_tests,//bazel:release_features_test,//bazel:image_exec_test
+            run_btrfs=//bazel:privileged_btrfs_rust_tests,//bazel:run_privileged_test,//ci/scripts:with-nocow-test-filesystem.sh,//scripts:lib/space-smoke-prereqs.sh
+            run_ext4=//templates/firecracker/seed/tests:test_ext4_population,//bazel:run_privileged_test
+            run_host_tools=//ci/scripts:test_guest_kernel_publish,//scripts/tests:test_seed_download_verification
+            run_fuzz=//fuzz:slot_dhcp_fuzz_test
+            gateway=//bazel:gateway_traffic_bins,//bazel:gateway_traffic_test,//bazel/gateway:*_test
+            smoke=//bazel/systemtest:kind_smoke_shard_*_test
+            firewall=//bazel/systemtest:kind_firewall_rules_*_test
+            direct=//bazel/systemtest:kind_direct_smoke_shard_*_test
+      - id: selection
+        env:
+          DECISIONS: ${{ steps.gate.outputs.groups_json }}
+        run: |
+          # Only an explicit string "false" certifies a skip. Missing, malformed
+          # or unexpected output leaves the corresponding work enabled.
+          jq -rs '
+            (if length == 1 and (.[0] | type) == "object" then .[0] else {} end) as $groups |
+            ("guest", "artifacts", "probe", "gateway", "smoke", "firewall", "direct",
+             "run_btrfs", "run_ext4", "run_host_tools", "run_fuzz") as $name |
+            "\($name)=\($groups[$name] != "false")"
+          ' <<< "$DECISIONS" >> "$GITHUB_OUTPUT" || echo "::warning::Invalid gate output; running all groups"
+
+  bazel_guest_kernel:
+    needs: diff-gate
+    if: >-
+      ${{ !cancelled() && github.repository == 'perplexityai/SPACE' &&
+          (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.guest != 'false') }}
+    uses: ./.github/workflows/bazel-guest-kernel-ci.yml
     permissions:
-      actions: read
+      contents: read
+
+  # Call even on a negative: the reusable job reports a skipped check rather
+  # than leaving a required context pending. Still outside space-pull-ci.
+  bazel_main_artifacts:
+    needs: diff-gate
+    if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' }}
+    uses: ./.github/workflows/bazel-main-artifacts-ci.yml
+    permissions:
+      contents: read
+    with:
+      skip_artifacts: ${{ needs.diff-gate.result == 'success' && needs.diff-gate.outputs.artifacts == 'false' }}
+      skip_probe: ${{ needs.diff-gate.result == 'success' && needs.diff-gate.outputs.probe == 'false' }}
+
+  # The gateway's traffic suites run via Bazel, on a host runner.
+  bazel_gateway_traffic:
+    needs: diff-gate
+    if: >-
+      ${{ !cancelled() && github.repository == 'perplexityai/SPACE' &&
+          (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.gateway != 'false') }}
+    uses: ./.github/workflows/bazel-gateway-traffic-ci.yml
+    permissions:
+      contents: read
+
+  # Apply draft and label policy even if the diff job failed. No checkout
+  # or second graph walk: unknown impact selects the group.
+  kind_gate:
+    needs: diff-gate
+    if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' }}
+    name: Select Bazel Kind tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      smoke: ${{ steps.select.outputs.smoke }}
+      firewall: ${{ steps.select.outputs.firewall }}
+      direct: ${{ steps.select.outputs.direct }}
+      deferred: ${{ steps.select.outputs.deferred }}
+    steps:
+      - name: Apply draft and kind-smoke label policy
+        id: select
+        env:
+          DRAFT: ${{ github.event.pull_request.draft }}
+          FORCE: ${{ contains(github.event.pull_request.labels.*.name, 'kind-smoke') }}
+          IMPACT_SMOKE: ${{ needs.diff-gate.result != 'success' || needs.diff-gate.outputs.smoke != 'false' }}
+          IMPACT_FIREWALL: ${{ needs.diff-gate.result != 'success' || needs.diff-gate.outputs.firewall != 'false' }}
+          IMPACT_DIRECT: ${{ needs.diff-gate.result != 'success' || needs.diff-gate.outputs.direct != 'false' }}
+        run: |
+          set -euo pipefail
+          # Only an explicit negative can skip. The label forces Kubernetes
+          # smoke and lifts draft deferral for other affected groups.
+          # Firewall is advisory (bazel_kind_firewall), so a draft skips it
+          # instead of deferring the required check.
+          smoke=true
+          firewall=true
+          direct=true
+          deferred=false
+          if [[ "$IMPACT_SMOKE" == false && "$FORCE" != true ]]; then smoke=false; fi
+          if [[ "$IMPACT_FIREWALL" == false ]]; then firewall=false; fi
+          if [[ "$IMPACT_DIRECT" == false ]]; then direct=false; fi
+          if [[ "$DRAFT" == true && "$FORCE" != true ]]; then
+            firewall=false
+            if [[ "$smoke" == true || "$direct" == true ]]; then deferred=true; fi
+          fi
+          printf 'smoke=%s\nfirewall=%s\ndirect=%s\ndeferred=%s\n' \
+            "$smoke" "$firewall" "$direct" "$deferred" >>"$GITHUB_OUTPUT"
+
+  bazel_kind_matrix:
+    needs: kind_gate
+    if: >-
+      !cancelled() && needs.kind_gate.result == 'success' && needs.kind_gate.outputs.deferred == 'false' &&
+      needs.kind_gate.outputs.smoke == 'true'
+    uses: ./.github/workflows/bazel-kind-matrix-ci.yml
+    permissions:
       contents: read
       packages: read
     with:
-      console_scenarios: ${{ needs.kind_paths.outputs.console == 'true' }}
-      placement_scenarios: ${{ needs.kind_paths.outputs.placement == 'true' }}
+      run_kind_smoke: true
+
+  # Advisory, outside space-pull-ci. Weakened Safeguards Are Justified: the
+  # firewall scenarios hold for the product's own rollout timings, so the
+  # slowest one alone outlasts every required lane. They still run on each
+  # affected pull request and nightly, and a failure still shows on the pull
+  # request; it just does not hold the merge.
+  bazel_kind_firewall:
+    needs: kind_gate
+    if: >-
+      !cancelled() && needs.kind_gate.result == 'success' &&
+      needs.kind_gate.outputs.firewall == 'true'
+    uses: ./.github/workflows/bazel-kind-matrix-ci.yml
+    permissions:
+      contents: read
+      packages: read
+    with:
+      run_kind_smoke: false
+      run_kind_firewall_rules: true
+
+  bazel_kind_direct:
+    needs: kind_gate
+    if: >-
+      !cancelled() && needs.kind_gate.result == 'success' && needs.kind_gate.outputs.deferred == 'false' &&
+      needs.kind_gate.outputs.direct == 'true'
+    uses: ./.github/workflows/bazel-kind-direct-ci.yml
+    permissions:
+      contents: read
+      packages: read
 
   space-pull-ci:
     if: always() && github.repository == 'perplexityai/SPACE'
@@ -172,24 +249,45 @@ jobs:
       actions: read
     needs:
       - bazel_rust_static
-      - rust_static
+      - bazel_ci
+      - bazel_host_tests
       - bazel_dependency_vetting
+      - diff-gate
       - bazel_guest_kernel
-      - common
-      - kind_paths
-      - kind_smoke
+      - bazel_gateway_traffic
+      - kind_gate
+      - bazel_kind_matrix
+      - bazel_kind_direct
+    env:
+      # Normalize only certified skips, for both the check and the record.
+      BAZEL_HOST_TESTS_RESULT: >-
+        ${{ needs.bazel_host_tests.result == 'skipped' &&
+            needs.diff-gate.result == 'success' && needs.diff-gate.outputs.run_btrfs == 'false' &&
+            needs.diff-gate.outputs.run_ext4 == 'false' &&
+            needs.diff-gate.outputs.run_host_tools == 'false' &&
+            needs.diff-gate.outputs.run_fuzz == 'false' &&
+            'success' || needs.bazel_host_tests.result }}
+      BAZEL_GATEWAY_TRAFFIC_RESULT: >-
+        ${{ needs.bazel_gateway_traffic.result == 'skipped' &&
+            needs.diff-gate.result == 'success' && needs.diff-gate.outputs.gateway == 'false' &&
+            'success' || needs.bazel_gateway_traffic.result }}
+      BAZEL_GUEST_KERNEL_RESULT: >-
+        ${{ needs.bazel_guest_kernel.result == 'skipped' &&
+            needs.diff-gate.result == 'success' && needs.diff-gate.outputs.guest == 'false' &&
+            'success' || needs.bazel_guest_kernel.result }}
     steps:
       - name: Require every pull-request check
         env:
           BAZEL_RUST_STATIC_RESULT: ${{ needs.bazel_rust_static.result }}
-          RUST_STATIC_RESULT: ${{ needs.rust_static.result }}
+          BAZEL_CI_RESULT: ${{ needs.bazel_ci.result }}
           BAZEL_DEPENDENCY_VETTING_RESULT: ${{ needs.bazel_dependency_vetting.result }}
-          BAZEL_GUEST_KERNEL_RESULT: ${{ needs.bazel_guest_kernel.result }}
-          COMMON_RESULT: ${{ needs.common.result }}
-          KIND_PATHS_RESULT: ${{ needs.kind_paths.result }}
-          KIND_NEEDED: ${{ needs.kind_paths.outputs.needed }}
-          KIND_SMOKE_RESULT: ${{ needs.kind_smoke.result }}
-          RECORD: ${{ needs.kind_paths.outputs.record }}
+          KIND_GATE_RESULT: ${{ needs.kind_gate.result }}
+          KIND_SMOKE: ${{ needs.kind_gate.outputs.smoke }}
+          KIND_DIRECT: ${{ needs.kind_gate.outputs.direct }}
+          KIND_DEFERRED: ${{ needs.kind_gate.outputs.deferred }}
+          KIND_MATRIX_RESULT: ${{ needs.bazel_kind_matrix.result }}
+          KIND_DIRECT_RESULT: ${{ needs.bazel_kind_direct.result }}
+          RECORD: ${{ needs.diff-gate.outputs.record }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
@@ -203,45 +301,63 @@ jobs:
           # there (always()), and its failure can post after the newer run's
           # success and turn the pull request red. Pass only when a newer run
           # of this workflow for the same PR, head, and base succeeded, and
-          # (whenever kind_paths computed the synthetic merge record) proved the
+          # (whenever diff-gate computed the synthetic merge record) proved the
           # exact same base+merge trees and Kind selection.
           cancelled_any=false
           failed_any=false
           all_top_cancelled=true
-          for result in "${BAZEL_RUST_STATIC_RESULT}" "${RUST_STATIC_RESULT}" \
+          for result in "${BAZEL_RUST_STATIC_RESULT}" "${BAZEL_CI_RESULT}" \
+            "${BAZEL_HOST_TESTS_RESULT}" \
             "${BAZEL_DEPENDENCY_VETTING_RESULT}" "${BAZEL_GUEST_KERNEL_RESULT}" \
-            "${COMMON_RESULT}" "${KIND_PATHS_RESULT}"; do
+            "${BAZEL_GATEWAY_TRAFFIC_RESULT}" \
+            "${KIND_GATE_RESULT}"; do
             if [ "${result}" != cancelled ]; then
               all_top_cancelled=false
             fi
           done
-          for result in "${BAZEL_RUST_STATIC_RESULT}" "${RUST_STATIC_RESULT}" \
+          for result in "${BAZEL_RUST_STATIC_RESULT}" "${BAZEL_CI_RESULT}" \
+            "${BAZEL_HOST_TESTS_RESULT}" \
             "${BAZEL_DEPENDENCY_VETTING_RESULT}" "${BAZEL_GUEST_KERNEL_RESULT}" \
-            "${COMMON_RESULT}" "${KIND_PATHS_RESULT}" "${KIND_SMOKE_RESULT}"; do
+            "${BAZEL_GATEWAY_TRAFFIC_RESULT}" \
+            "${KIND_GATE_RESULT}" "${KIND_MATRIX_RESULT}" "${KIND_DIRECT_RESULT}"; do
             case "${result}" in
               cancelled) cancelled_any=true ;;
               success|skipped) ;;
               *) failed_any=true ;;
             esac
           done
-          if [ "${cancelled_any}" = true ] && [ "${failed_any}" = false ] && [ "${KIND_NEEDED}" != deferred ]; then
+          if [ "${cancelled_any}" = true ] && [ "${failed_any}" = false ] && [ "${KIND_DEFERRED}" != true ]; then
             if [ -n "${RECORD}" ] || [ "${all_top_cancelled}" = true ]; then
-              candidates="$(gh api "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&event=pull_request&status=success&per_page=100" \
+              candidates="$(gh api --paginate "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&event=pull_request&per_page=100" \
                 --jq ".workflow_runs[] | select(.id > ${RUN_ID} and .path == \".github/workflows/pull-ci.yml\"
                   and any(.pull_requests[]; .number == ${PR_NUMBER} and .base.sha == \"${BASE_SHA}\")) | .id")"
               for candidate in ${candidates}; do
+                # An advisory job can fail or still be running after the required
+                # check passes. Look for that exact check across all job pages.
+                if ! jobs="$(gh api --paginate --slurp "repos/${REPO}/actions/runs/${candidate}/jobs?filter=latest&per_page=100")"; then
+                  echo "::warning::Could not fetch jobs for a newer run; checking remaining candidates."
+                  continue
+                fi
+                if ! jq -e 'any(.[].jobs[]; .name == "space-pull-ci" and .conclusion == "success")' <<< "${jobs}" >/dev/null; then
+                  continue
+                fi
                 if [ -n "${RECORD}" ]; then
-                  has_record="$(gh api "repos/${REPO}/actions/runs/${candidate}/artifacts?per_page=100" \
-                    --jq "any(.artifacts[]; .name == \"${RECORD}\" and (.expired | not))")"
+                  if ! has_record="$(gh api "repos/${REPO}/actions/runs/${candidate}/artifacts?per_page=100" \
+                    --jq "any(.artifacts[]; .name == \"${RECORD}\" and (.expired | not))")"; then
+                    echo "::warning::Could not fetch artifacts for a newer run; checking remaining candidates."
+                    continue
+                  fi
                   if [ "${has_record}" != true ]; then
                     continue
                   fi
-                  if [ "${KIND_NEEDED}" = true ]; then
-                    has_kind="$(gh api "repos/${REPO}/actions/runs/${candidate}/jobs?filter=latest&per_page=100" \
-                      --jq 'any(.jobs[]; (.name | startswith("kind_smoke /")) and .conclusion == "success")')"
-                    if [ "${has_kind}" != true ]; then
-                      continue
-                    fi
+                  # A successful replacement can have skipped an entire
+                  # group. Require evidence for each group selected here.
+                  passed="$(jq -r '.[].jobs[] | select(.conclusion == "success") | .name' <<< "${jobs}")"
+                  if [[ "$KIND_SMOKE" == true ]] && ! grep -q '^bazel_kind_matrix / Kind / Firecracker Smoke' <<<"$passed"; then
+                    continue
+                  fi
+                  if [[ "$KIND_DIRECT" == true ]] && ! grep -q '^bazel_kind_direct / Kind Direct Smoke' <<<"$passed"; then
+                    continue
                   fi
                 fi
                 echo "This run was cancelled; newer run ${candidate} for the same PR, head, base, and merge passed."
@@ -250,21 +366,31 @@ jobs:
             fi
           fi
           test "${BAZEL_RUST_STATIC_RESULT}" = success
-          test "${RUST_STATIC_RESULT}" = success
+          test "${BAZEL_CI_RESULT}" = success
+          test "${BAZEL_HOST_TESTS_RESULT}" = success
           test "${BAZEL_DEPENDENCY_VETTING_RESULT}" = success
           test "${BAZEL_GUEST_KERNEL_RESULT}" = success
-          test "${COMMON_RESULT}" = success
+          test "${BAZEL_GATEWAY_TRAFFIC_RESULT}" = success
           # An unknown selection fails rather than skipping Kind.
-          test "${KIND_PATHS_RESULT}" = success
-          case "${KIND_NEEDED}" in
-            true) test "${KIND_SMOKE_RESULT}" = success ;;
-            false) test "${KIND_SMOKE_RESULT}" = skipped ;;
-            # A run, or a rerun, that skipped Kind on a draft never passes.
-            deferred)
-              echo "The Kind smoke was deferred on this draft: mark the pull request ready for review, or add the kind-smoke label and push." >&2
-              exit 1 ;;
-            *) echo "Kind smoke selection returned '${KIND_NEEDED}'" >&2; exit 1 ;;
-          esac
+          test "$KIND_GATE_RESULT" = success
+          if [[ "$KIND_DEFERRED" == true ]]; then
+            echo "Kind deferred: mark the PR ready for review or add the kind-smoke label and push." >&2
+            exit 1
+          fi
+          test "$KIND_DEFERRED" = false
+          for decision in "$KIND_SMOKE" "$KIND_DIRECT"; do
+            [[ "$decision" == true || "$decision" == false ]]
+          done
+          if [[ "$KIND_SMOKE" == true ]]; then
+            test "$KIND_MATRIX_RESULT" = success
+          else
+            test "$KIND_MATRIX_RESULT" = skipped
+          fi
+          if [[ "$KIND_DIRECT" == true ]]; then
+            test "$KIND_DIRECT_RESULT" = success
+          else
+            test "$KIND_DIRECT_RESULT" = skipped
+          fi
 
       # The merge queue skips its copies of these checks for an entry whose base
       # and merge trees match a record (merge-queue-ci.yml). A day covers a PR
@@ -274,27 +400,29 @@ jobs:
         # The results the record certifies, stated here as well as implied by
         # the gate above.
         if: >-
-          needs.kind_paths.outputs.record != '' &&
-          needs.bazel_rust_static.result == 'success' && needs.rust_static.result == 'success' &&
-          needs.bazel_dependency_vetting.result == 'success' && needs.bazel_guest_kernel.result == 'success' &&
-          needs.common.result == 'success'
+          needs.diff-gate.outputs.record != '' &&
+          needs.bazel_rust_static.result == 'success' && needs.bazel_ci.result == 'success' &&
+          env.BAZEL_HOST_TESTS_RESULT == 'success' &&
+          needs.bazel_dependency_vetting.result == 'success' && env.BAZEL_GUEST_KERNEL_RESULT == 'success' &&
+          env.BAZEL_GATEWAY_TRAFFIC_RESULT == 'success'
         env:
-          RECORD: ${{ needs.kind_paths.outputs.record }}
+          RECORD: ${{ needs.diff-gate.outputs.record }}
         run: printf '%s\n' "${RECORD}" >"${RUNNER_TEMP}/pull-ci-passed.txt"
 
       - name: Publish the record
         if: >-
-          needs.kind_paths.outputs.record != '' &&
-          needs.bazel_rust_static.result == 'success' && needs.rust_static.result == 'success' &&
-          needs.bazel_dependency_vetting.result == 'success' && needs.bazel_guest_kernel.result == 'success' &&
-          needs.common.result == 'success'
+          needs.diff-gate.outputs.record != '' &&
+          needs.bazel_rust_static.result == 'success' && needs.bazel_ci.result == 'success' &&
+          env.BAZEL_HOST_TESTS_RESULT == 'success' &&
+          needs.bazel_dependency_vetting.result == 'success' && env.BAZEL_GUEST_KERNEL_RESULT == 'success' &&
+          env.BAZEL_GATEWAY_TRAFFIC_RESULT == 'success'
         continue-on-error: true
         # This job made no network call before; a stalled upload must not
         # hold the required check.
         timeout-minutes: 2
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ${{ needs.kind_paths.outputs.record }}
+          name: ${{ needs.diff-gate.outputs.record }}
           path: ${{ runner.temp }}/pull-ci-passed.txt
           retention-days: 1
           if-no-files-found: error

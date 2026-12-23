@@ -51,7 +51,7 @@ loopback-diagnostic = []
 
 [dependencies]
 futures-util = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time", "io-util", "net", "sync", "fs", "process"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time", "io-std", "io-util", "net", "sync", "fs", "process"] }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
 tonic = { workspace = true }
@@ -65,6 +65,9 @@ pplx-space-spaced-guest-protocol = { workspace = true }
 hyper-util = { workspace = true, features = ["tokio"] }
 nix = { workspace = true, features = ["signal", "process", "user", "fs", "term", "time"] }
 libc = { workspace = true }
+rand = { workspace = true }
+russh = { workspace = true }
+russh-sftp = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true, features = ["codec"] }
@@ -72,7 +75,9 @@ tokio-vsock = { workspace = true, features = ["tonic014"] }
 tower = { workspace = true }
 
 # internal
+pplx-space-guest-config = { workspace = true }
 pplx-space-guest-process = { workspace = true }
+pplx-space-pty = { workspace = true }
 pplx-space-service-host = { workspace = true, optional = true }
 pplx-space-service-lifecycle = { workspace = true, optional = true }
 pplx-space-spaced-guest-execution = { workspace = true }

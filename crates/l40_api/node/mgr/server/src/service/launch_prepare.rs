@@ -729,6 +729,19 @@ impl NodeManagerService {
         } else {
             None
         };
+        let typed_sandbox_id = sandbox_id
+            .parse::<pplx_space_sandbox_model::SandboxId>()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let resource_limits = self.launch_cgroup_limits(req);
+        self.admit_resource_charges(
+            typed_sandbox_id,
+            Some(
+                req.vcpu_count
+                    .unwrap_or_else(|| self.default_sandbox_vcpus()),
+            ),
+            resource_limits.memory_mib,
+        )
+        .await?;
         let request = pplx_space_node_runtime_core::proto::LaunchRuntimeRequest {
             sandbox_id: sandbox_id.to_string(),
             execution_id: req
@@ -746,7 +759,7 @@ impl NodeManagerService {
             log_path: fc_log,
             metrics_path: fc_metrics,
             console_path: fc_console,
-            resource_limits: Some(self.launch_cgroup_limits(req)),
+            resource_limits: Some(resource_limits),
             verified_runtime,
         };
         if self

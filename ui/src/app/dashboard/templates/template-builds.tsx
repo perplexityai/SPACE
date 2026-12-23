@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Space, Table, Tooltip, Typography, theme } from 'antd';
+import { SectionPanel, stackColumns } from '@/components/ui-primitives';
 import { adminApi } from '@/lib/api';
 import { buildsRead, errorMessage, shortHash, type BuildsView } from '@/lib/template-format';
 import { isMissingRoute, pageRows } from '@/lib/admin-fallback';
@@ -74,54 +75,58 @@ export function TemplateBuildsPanel({ templateName, open, reloadKey }: { templat
           style={{ margin: '8px 0' }}
         />
       ) : null}
-      <Table<TemplateBuildListEntry>
-        size="small"
-        rowKey="job_id"
-        loading={builds === null}
-        dataSource={builds ?? []}
-        pagination={false}
-        locale={{ emptyText: error ? 'Not loaded' : 'No builds recorded' }}
-        columns={[
-          {
-            title: 'Created',
-            dataIndex: 'created_at',
-            width: 190,
-            render: (value: string) => new Date(value).toLocaleString(),
-          },
-          {
-            title: 'State',
-            dataIndex: 'state',
-            width: 130,
-            render: (state: TemplateBuildListEntry['state'], row) => <BuildStateTag state={state} statusError={row.status_error} />,
-          },
-          {
-            title: 'Content hash',
-            dataIndex: 'content_hash',
-            width: 140,
-            render: (hash: string | null) => hash
-              ? <Tooltip title={hash}><Text code>{shortHash(hash)}</Text></Tooltip>
-              : <Text type="secondary">—</Text>,
-          },
-          {
-            title: 'Error',
-            render: (_, row) => (
-              <Space orientation="vertical" size={0}>
-                {row.error ? <Text type="danger">{row.error}</Text> : null}
-                {row.status_error ? (
-                  <Text style={{ color: token.colorTextTertiary }}>Status not read: {row.status_error}</Text>
-                ) : null}
-                {!row.error && !row.status_error ? <Text type="secondary">—</Text> : null}
-              </Space>
-            ),
-          },
-          {
-            title: 'Job',
-            dataIndex: 'job_id',
-            width: 140,
-            render: (jobId: string) => <Text code copyable={{ text: jobId }}>{jobId.slice(0, 8)}</Text>,
-          },
-        ]}
-      />
+      <SectionPanel noPadding>
+        <Table<TemplateBuildListEntry>
+          className="compact-table space-stacked-table"
+          size="small"
+          rowKey="job_id"
+          loading={builds === null}
+          dataSource={builds ?? []}
+          scroll={{ x: 720 }}
+          pagination={false}
+          locale={{ emptyText: error ? 'Not loaded' : 'No builds recorded' }}
+          columns={stackColumns<TemplateBuildListEntry>([
+            {
+              title: 'Created',
+              dataIndex: 'created_at',
+              width: 190,
+              render: (value: string) => new Date(value).toLocaleString(),
+            },
+            {
+              title: 'State',
+              dataIndex: 'state',
+              width: 130,
+              render: (state: TemplateBuildListEntry['state'], row) => <BuildStateTag state={state} statusError={row.status_error} />,
+            },
+            {
+              title: 'Content hash',
+              dataIndex: 'content_hash',
+              width: 140,
+              render: (hash: string | null) => hash
+                ? <Tooltip title={hash}><Text code>{shortHash(hash)}</Text></Tooltip>
+                : <Text type="secondary">—</Text>,
+            },
+            {
+              title: 'Error',
+              render: (_, row) => (
+                <Space orientation="vertical" size={0}>
+                  {row.error ? <Text type="danger">{row.error}</Text> : null}
+                  {row.status_error ? (
+                    <Text style={{ color: token.colorTextTertiary }}>Status not read: {row.status_error}</Text>
+                  ) : null}
+                  {!row.error && !row.status_error ? <Text type="secondary">—</Text> : null}
+                </Space>
+              ),
+            },
+            {
+              title: 'Job',
+              dataIndex: 'job_id',
+              width: 140,
+              render: (jobId: string) => <Text code copyable={{ text: jobId }}>{jobId.slice(0, 8)}</Text>,
+            },
+          ])}
+        />
+      </SectionPanel>
     </div>
   );
 }

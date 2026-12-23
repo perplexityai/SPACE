@@ -308,8 +308,8 @@ why this is a mechanical move rather than a refactor:
   `tests/`) is what breaks this, not moving them to another file.
 - **Nextest test IDs are unchanged.** Local `--filter-expr` / `-E` selectors
   and muscle-memory test names keep working, and a moved-tests diff can be
-  verified by an empty `cargo nextest list` delta. (CI itself never names
-  tests — `scripts/check_ci_test_completeness.py` forbids selectors there.)
+  verified by an empty `cargo nextest list` delta. (CI runs Bazel test
+  targets, not nextest selectors.)
 - **insta snapshot *filenames* are unchanged**, because insta derives them from
   the module path. Only the snapshot *directory* moves, and only when the host
   file's directory changes: `foo.rs` → `foo/tests.rs` means insta now looks for
@@ -448,29 +448,31 @@ DDL that works under them.
 
 ## Test duration: 2 seconds per test
 
-Each test in the Rust tests job should take up to 2 s. After each nextest
-run, CI reads nextest's JUnit report (`ci/scripts/check-test-durations.py`,
-`ci/test-duration-budget.toml`). It reports each test over 2 s as a warning
-and fails the job when a test takes over 10 s, or, for a listed test, over
-its own ceiling. The gap absorbs CI's run-to-run variance, which can
-multiply a test's time several times on a loaded runner. A test over the 2 s limit is still
-too slow: test the behaviour at a smaller size, against an injected clock, or
-without a fixed wait. A new test does not get an entry. Make a listed test
-faster and delete its entry; never raise a ceiling.
+Each test should take up to 2 s. The per-test-case duration budget the legacy
+Rust tests job enforced (a 10 s ceiling per test from nextest's JUnit report)
+is retired. Bazel's per-target test timeouts replace it: a Rust test target
+gets Bazel's `short` timeout (60 s) unless its BUILD file sets `timeout`, and
+`test:ci` passes `--test_verbose_timeout_warnings`, which warns about a test
+target whose timeout is far above its measured run time. A test over the 2 s
+limit is still too slow even when its target passes: test the behaviour at a
+smaller size, against an injected clock, or without a fixed wait. Do not set
+`timeout` to make a slow test pass; split, shard or speed it up, and never
+raise a target's existing timeout.
 
 ## Privileged tests and the CI host
 
-The GitHub Rust test job runs the whole workspace, ignored tests included
-(`ci/scripts/run-rust-checks.sh`), in two containers on one runner
-(`.github/workflows/common-ci.yml`). Everything outside the nextest test group
-`privileged` (`.config/nextest.toml`) runs as an unprivileged user with no
-capabilities, no Docker socket and no host network; the runner starts its
-Postgres and Redis. The group then runs from the same build as root in a
-`--privileged --cgroupns private` container with the host's Docker socket and
-a writable cgroup v2 mount at `/sys/fs/cgroup`. The embedding probe requires
-`SPACE_TEST_EXECUTION_PRIVATE_CGROUP_NS=1` and creates only its own subtree.
-Containers started through the socket are siblings on the Docker host: do not
-interpret their cgroup paths as paths inside the test container's namespace.
+CI runs the whole workspace under Bazel, except the targets tagged `external`,
+which `test:ci`'s tag filter in `.bazelrc` leaves out, and the ignored tests
+that need the network. The nextest test group `privileged`
+(`.config/nextest.toml`) names the tests that need root;
+`//bazel:suite_parity_test` keeps `bazel/rust_suites.bzl` in step with it. A
+privileged target runs as root on Firecracker RBE or, for the btrfs ones, on
+the runner in `.github/workflows/bazel-host-tests-ci.yml`, with
+`SPACE_CI_REQUIRE_TEST_PRIVILEGE=1`; its `nonroot_<name>` companion runs the
+same binary's tests outside the group as a non-root user
+(`//bazel:nonroot_runner`). Containers a test starts through a Docker socket
+are siblings on the Docker host: do not interpret their cgroup paths as paths
+inside the test's own namespace.
 
 A test belongs in that group when it needs root, CAP_SYS_ADMIN, loop devices,
 a relaxed seccomp profile, or its own containers. So does a test whose root
@@ -480,34 +482,31 @@ exercising its root assertions. Either list it in the group or split it into a
 root test there and an unprivileged test outside it. Make a privileged test
 assert its requirement rather than return early. For root, call
 `pplx_space_test_env::root_or_skip(...)` and return when it returns false:
-run locally without root, it prints a SKIPPED line, and when CI sets
-`SPACE_CI_REQUIRE_TEST_PRIVILEGE` to anything but empty or `0` it fails, so a
-test missing from the group fails the unprivileged half instead of passing
-there without testing anything. Keep the group small; a test that needs
+without root it skips locally but fails with `SPACE_CI_REQUIRE_TEST_PRIVILEGE=1`.
+Bazel sets `unprivileged` in the ordinary partition, so an unlisted root test
+fails even as container uid 0. Bazel also rejects privileged selectors that
+match no compiled test. Keep the group small; a test that needs
 privilege only for an incidental step should lose that step instead.
 A test of what an unprivileged caller is refused has the opposite need, since
 root bypasses permission checks: call
 `pplx_space_test_env::unprivileged_or_skip(...)` and return when it returns
-false, so a root run prints a SKIPPED line instead of passing silently. The
-unprivileged CI step refuses to run as root, so these tests run there.
-Both CI steps keep `/tmp` on a tmpfs, which buffers O_DIRECT without
-checking alignment. A test whose meaning depends on the filesystem enforcing
+false, so a root run prints a SKIPPED line instead of passing silently. A
+privileged target runs as root, where such a test prints SKIPPED, and its
+`nonroot_<name>` companion runs it as a non-root user. `/tmp` may be a tmpfs,
+which buffers O_DIRECT without checking alignment. A test whose meaning depends on the filesystem enforcing
 O_DIRECT takes its directory from `pplx_space_test_env::disk_tempdir()`,
 which CI points at the workspace disk through `SPACE_TEST_DISK_TMPDIR`.
 
-The group's filter has one clause per line. The job checks that each clause
-matches at least one test and that every test it matches is in the group, so
-a rename or typo fails CI rather than moving a test to the unprivileged half.
-The check cannot find a privileged test that no clause names; only that test's
-own assertion can.
+The group's filter has one clause per line. `//bazel:suite_parity_test` fails
+when the Bazel suites drift from the group's clauses, and
+`//bazel:nonroot_runner` rejects a clause that matches no compiled test, so a
+rename or typo fails CI rather than moving a test to the unprivileged half.
+Neither can find a privileged test that no clause names; only that test's own
+assertion can.
 
 The split keeps ordinary tests from mutating the host by accident. It is not a
-trust boundary: the unprivileged half has the whole checkout read-write, so it
-can write everything the root half runs from. That is the target directory
-(the test binaries, nextest's metadata and the privileged test list) and the
-scripts and configuration the root half executes (`ci/scripts/run-rust-checks.sh`,
-`.config/nextest.toml` and the nextest setup scripts). A hostile test or build
-script in the unprivileged half still reaches root.
+trust boundary: a hostile test or build script can still reach whatever its
+own half's host offers.
 
 The privileged half can reach whatever its host offers, and the unprivileged
 half can still reach the network, so tests must not touch host state they do

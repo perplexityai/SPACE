@@ -360,7 +360,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
         Commands::Status { sandbox_ids } => {
             let pool = client
-                .get_network_pool_status(NetworkPoolStatusRequest {})
+                .get_network_pool_status(NetworkPoolStatusRequest::default())
                 .await
                 .map_err(|e| format!("ERROR: {e}"))?
                 .into_inner();
@@ -665,6 +665,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     sandbox_id: sandbox_id.clone(),
                     netns_path: None,
                     sandbox_cgroup_memory_mib: sandbox_cgroup_memory_mib.get(),
+                    vcpu_count: None,
                 })
                 .await
                 .map_err(|e| format!("ERROR: {e}"))?
@@ -745,7 +746,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 && min_ready.is_none()
             {
                 let resp = client
-                    .get_network_pool_status(NetworkPoolStatusRequest {})
+                    .get_network_pool_status(NetworkPoolStatusRequest::default())
                     .await
                     .map_err(|e| format!("ERROR: {e}"))?
                     .into_inner();

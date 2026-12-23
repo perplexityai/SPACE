@@ -60,8 +60,10 @@ pub enum KernelSourceConfig {
     S3(StorageUri),
     /// A source the deployment supplies.
     Custom(Arc<dyn KernelSource>),
+    /// Cloud Hypervisor's upstream Linux guest-kernel download base, or a mirror
+    /// with the same `<tag>/<asset>` layout.
     #[cfg(feature = "github")]
-    CloudHypervisor,
+    CloudHypervisor(crate::ReleaseUrl),
 }
 
 impl std::fmt::Debug for KernelSourceConfig {
@@ -69,7 +71,10 @@ impl std::fmt::Debug for KernelSourceConfig {
         match self {
             Self::S3(root) => formatter.debug_tuple("S3").field(root).finish(),
             #[cfg(feature = "github")]
-            Self::CloudHypervisor => formatter.write_str("CloudHypervisor"),
+            Self::CloudHypervisor(base) => formatter
+                .debug_tuple("CloudHypervisor")
+                .field(base)
+                .finish(),
             Self::Custom(source) => formatter
                 .debug_tuple("Custom")
                 .field(&source.root())
@@ -84,8 +89,8 @@ impl KernelSourceConfig {
             Self::S3(root) => Ok(Arc::new(crate::installs::S3KernelSource::new(root))),
             Self::Custom(source) => Ok(source),
             #[cfg(feature = "github")]
-            Self::CloudHypervisor => Ok(Arc::new(
-                crate::installs::https_kernel::CloudHypervisorKernels::new()
+            Self::CloudHypervisor(base) => Ok(Arc::new(
+                crate::installs::https_kernel::CloudHypervisorKernels::new(base)
                     .map_err(RunRuntimeManagerError::KernelSource)?,
             )),
         }

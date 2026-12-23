@@ -417,7 +417,7 @@ canary rollback. No production-readiness or Datadog-parity claim follows from
 successful ingestion.
 
 References: [Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/),
-[Collector delta conversion](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/v0.161.0/processor/deltatocumulativeprocessor),
+[Collector delta conversion](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/v0.167.0/processor/deltatocumulativeprocessor),
 [Prometheus OTLP](https://prometheus.io/docs/guides/opentelemetry/),
 [Alloy journal source](https://grafana.com/docs/alloy/latest/reference/components/loki/loki.source.journal/),
 [Loki retention](https://grafana.com/docs/loki/latest/operations/storage/retention/),

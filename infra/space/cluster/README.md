@@ -269,6 +269,8 @@ namespace before installing anything. With the example values those are:
 | `space-internal` | `SPACE_INTERNAL_TOKEN`, `SPACE_INTERNAL_CONTROL_TOKEN`, `SPACE_PUBLIC_CURSOR_SECRET`, `ecw-credential-key` |
 | `space-route-signing` | `signing-key.pem`, `SPACE_API_ROUTE_ED25519_SIGNING_KEY_ID`, `SPACE_API_ROUTE_ED25519_ISSUER` |
 | `space-route-verification` | `verification-bundle.json` |
+| `space-ssh-user-ca` (optional) | `user_ca`: the private half of an `ssh-keygen -t ed25519` pair that signs sandbox SSH certificates, read by the API only. Without it sandbox SSH sessions answer 503 |
+| `space-ssh-user-ca-public` (optional) | `user_ca.pub`: the public half, read by sandbox-manager. A separate Secret, because a node can read every key of a Secret its pods use. Without it guests accept no SSH login |
 | `space-postgres` | `POSTGRES_CONNECTION_STRING`, read by the migrate Job and the services; the Job's bootstrap-roles step creates the managed logins, so its login must be able to create roles |
 | `space-db-roles` | `SPACE_DB_BOOTSTRAP_{SUPERADMIN,USER,RO,MIGRATOR,CREDS}_PASSWORD` |
 | `space-internal-rpc-ca` | `ca.crt` |

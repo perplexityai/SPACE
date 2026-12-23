@@ -688,25 +688,42 @@ pub async fn delete_ended_sessions(
     limit: i64,
 ) -> Result<usize, DbError> {
     Ok(sqlx::query_scalar::<_, String>(sql!(
-        "WITH candidates AS (
+        "WITH expired_candidates AS (
+                 SELECT session_id
+                   FROM data_plane_sessions
+                  WHERE expires_at IS NOT NULL
+                    AND expires_at < NOW() - ($1::BIGINT * INTERVAL '1 second')
+                    AND (backend_process_id IS NULL OR backend_process_id = session_id)
+                  ORDER BY expires_at ASC
+                  LIMIT $2
+             ),
+             ended_candidates AS (
                  SELECT session_id
                    FROM data_plane_sessions
                   WHERE (
-                            (
-                                expires_at IS NOT NULL
-                            AND expires_at < NOW() - ($1::BIGINT * INTERVAL '1 second')
-                            )
-                         OR (
-                                (
-                                    state IN ('revoked', 'failed')
-                                 OR (state = 'closed' AND kind NOT IN ('terminal', 'process'))
-                                )
-                            AND updated_at < NOW() - ($1::BIGINT * INTERVAL '1 second')
-                            )
-                        )
+                            CASE
+                                WHEN state IN ('revoked', 'failed')
+                                  OR (state = 'closed' AND kind NOT IN ('terminal', 'process'))
+                                THEN updated_at
+                                ELSE NULL
+                            END
+                        ) < NOW() - ($1::BIGINT * INTERVAL '1 second')
                     AND (backend_process_id IS NULL OR backend_process_id = session_id)
-                  ORDER BY updated_at ASC, session_id ASC
-                  LIMIT $2
+                    AND session_id NOT IN (SELECT session_id FROM expired_candidates)
+                  ORDER BY (
+                            CASE
+                                WHEN state IN ('revoked', 'failed')
+                                  OR (state = 'closed' AND kind NOT IN ('terminal', 'process'))
+                                THEN updated_at
+                                ELSE NULL
+                            END
+                        ) ASC
+                  LIMIT GREATEST($2 - (SELECT COUNT(*) FROM expired_candidates), 0)
+             ),
+             candidates AS (
+                 SELECT session_id FROM expired_candidates
+                 UNION
+                 SELECT session_id FROM ended_candidates
              )
              DELETE FROM data_plane_sessions AS d
               USING candidates AS c

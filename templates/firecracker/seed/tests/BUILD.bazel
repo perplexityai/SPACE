@@ -1,0 +1,20 @@
+load("//bazel:sh_test.bzl", "space_sh_test")
+
+# The privileged runner stages the executable in /tmp. Stage the launcher,
+# not the test: the latter sources rootfs-builder.sh relative to its own path.
+space_sh_test(
+    name = "test_ext4_population",
+    src = "//bazel/system_tools:system_tools.sh",
+    args = ["$(rlocationpath :test-ext4-population.sh)"],
+    data = [
+        "test-ext4-population.sh",
+        "//templates/firecracker/seed:rootfs-builder.sh",
+    ],
+    # Requires real loop mounts, mount namespaces and host filesystem tools.
+    tags = [
+        "local",
+        "no-cache",
+        "privileged-ext4",
+    ],
+    deps = ["@rules_shell//shell/runfiles"],
+)

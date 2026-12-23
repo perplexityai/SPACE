@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { App, Button, Popconfirm, Space, Tooltip, Typography } from 'antd';
+import { App, Button, Space, Tooltip, Typography } from 'antd';
 import { IconArrowBackUp } from '@tabler/icons-react';
 
 import { followRollback } from '@/lib/accepted-create';
 import { rollbackGateRefusal, rollbackRefusals } from '@/lib/hidden-operations';
 import { rollbackConsoleSandbox } from '@/lib/public-api';
 import { FULL_SNAPSHOT_RESTORE_NOTE, isFullSnapshotName } from '@/lib/rollback-targets';
+import { ConfirmAction } from './confirm-action';
 
 const { Text } = Typography;
 
 export interface SnapshotRollback {
+  sandboxId: string;
   // Why rollback is refused for the sandbox's organization, once the API has
   // said so in this session; Rollback is disabled while it is set.
   refusal: string | null;
@@ -96,7 +98,7 @@ export function useSnapshotRollback({
 
   const tryAgain = () => refusals.forget(orgId);
 
-  return { refusal, rollingBack, rollback, tryAgain };
+  return { sandboxId, refusal, rollingBack, rollback, tryAgain };
 }
 
 // Rollback for one of the node's snapshots (`rollbackTargets`). `unavailable`
@@ -116,28 +118,30 @@ export function RollbackButton({
   if (reason) {
     return (
       <Tooltip title={reason}>
-        <Button type="link" size="small" icon={<IconArrowBackUp size={14} stroke={1.75} />} disabled>Rollback</Button>
+        <Button type="link" size="small" icon={<IconArrowBackUp size={14} stroke={1.75} />} disabled>Roll back</Button>
       </Tooltip>
     );
   }
   return (
-    <Tooltip title="Roll back sandbox to this snapshot">
-      <Popconfirm
-        title={`Roll back to ${snapshotName}?`}
-        description={isFullSnapshotName(snapshotName) ? FULL_SNAPSHOT_RESTORE_NOTE : undefined}
-        onConfirm={() => state.rollback(snapshotName)}
+    <ConfirmAction
+      title={`Roll back sandbox ${state.sandboxId} to ${snapshotName}?`}
+      description={<>This replaces the current disk state. Changes made since this snapshot will be lost.
+        {isFullSnapshotName(snapshotName) && ` ${FULL_SNAPSHOT_RESTORE_NOTE}`}
+      </>}
+      okText="Roll back"
+      okType="danger"
+      onConfirm={() => void state.rollback(snapshotName)}
+    >
+      <Button
+        type="link"
+        size="small"
+        icon={<IconArrowBackUp size={14} stroke={1.75} />}
+        loading={state.rollingBack === snapshotName}
+        disabled={state.rollingBack !== null && state.rollingBack !== snapshotName}
       >
-        <Button
-          type="link"
-          size="small"
-          icon={<IconArrowBackUp size={14} stroke={1.75} />}
-          loading={state.rollingBack === snapshotName}
-          disabled={state.rollingBack !== null && state.rollingBack !== snapshotName}
-        >
-          Rollback
-        </Button>
-      </Popconfirm>
-    </Tooltip>
+        Roll back
+      </Button>
+    </ConfirmAction>
   );
 }
 
@@ -147,8 +151,8 @@ export function RollbackRefusalNote({ state }: { state: SnapshotRollback }) {
   if (!state.refusal) return null;
   return (
     <Space size={4} wrap>
-      <Text type="secondary" style={{ fontSize: 12 }}>{state.refusal}</Text>
-      <Button type="link" size="small" style={{ padding: 0, fontSize: 12 }} onClick={state.tryAgain}>Try again</Button>
+      <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>{state.refusal}</Text>
+      <Button type="link" size="small" style={{ padding: 0, fontSize: 'var(--type-caption)' }} onClick={state.tryAgain}>Try again</Button>
     </Space>
   );
 }

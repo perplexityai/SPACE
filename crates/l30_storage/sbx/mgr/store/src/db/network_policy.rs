@@ -88,6 +88,89 @@ pub fn set_network_policy_fields(
     Ok(())
 }
 
+/// [`set_network_policy_fields`] for a pool adoption, unless `forward_rules`
+/// refuses replacing the donor's stored override with
+/// `network_policy_override`. Answers whether it wrote. Run it in the
+/// adoption's transaction, so the refusal is decided against the override the
+/// write replaces.
+pub fn adopt_network_policy_fields(
+    conn: &Connection,
+    id: &str,
+    network_policy_override: Option<&NetworkPolicy>,
+    network_policy_generation: u64,
+    network_policy_authority: PolicyAuthority,
+    forward_rules: ForwardRulesWrite,
+) -> Result<bool> {
+    let stored_json = conn.query_row(
+        "SELECT network_policy_override_json FROM sandboxes WHERE id = ?1",
+        params![id],
+        |row| row.get::<_, Option<String>>(0),
+    )?;
+    if forward_rules.refuses(stored_json.as_deref(), network_policy_override) {
+        return Ok(false);
+    }
+    set_network_policy_fields(
+        conn,
+        id,
+        network_policy_override,
+        network_policy_generation,
+        network_policy_authority,
+    )?;
+    Ok(true)
+}
+
+/// Whether a write may change a sandbox's policy when forward rules are
+/// involved.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum ForwardRulesWrite {
+    /// The request names the policy it expects, so any write may proceed.
+    Guarded,
+    /// The request has no expected policy reference, so a write that replaces
+    /// or installs forward rules is refused. `template_default_has_rules`
+    /// says whether the template default the sandbox inherits, or would
+    /// inherit after the write, has them.
+    Unguarded { template_default_has_rules: bool },
+}
+
+impl ForwardRulesWrite {
+    /// Whether replacing the stored override (`None` inherits) with
+    /// `requested` is refused. A stored override that doesn't decode is read
+    /// as having no rules: writers reject rules until they accept them, and
+    /// refusing it would block the update that repairs the row.
+    fn refuses(self, stored_json: Option<&str>, requested: Option<&NetworkPolicy>) -> bool {
+        let Self::Unguarded {
+            template_default_has_rules,
+        } = self
+        else {
+            return false;
+        };
+        let stored_has_rules = match stored_json {
+            None => template_default_has_rules,
+            Some(json) => serde_json::from_str::<NetworkPolicy>(json)
+                .is_ok_and(|policy| policy.has_egress_forward_rules()),
+        };
+        stored_has_rules
+            || requested.map_or(
+                template_default_has_rules,
+                NetworkPolicy::has_egress_forward_rules,
+            )
+    }
+}
+
+const REFUSED_UNGUARDED: NetworkPolicyOverrideUpdateOutcome = NetworkPolicyOverrideUpdateOutcome {
+    decision: NetworkPolicyOverrideUpdate::RefusedUnguarded,
+    queued_live_gateway: false,
+    queued_dirty_ref: false,
+};
+
+/// Write a sandbox's override when the request's generation and authority
+/// allow it. A write that [`ForwardRulesWrite`] refuses is left undone and
+/// the answer is `RefusedUnguarded`, decided in the same transaction as the
+/// write. A request that changes nothing isn't refused.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the write, its precondition and what it queues"
+)]
 pub fn update_network_policy_override(
     conn: &Connection,
     id: &str,
@@ -96,6 +179,7 @@ pub fn update_network_policy_override(
     authority: PolicyAuthority,
     enqueue_live_gateway: bool,
     mark_dirty: bool,
+    forward_rules: ForwardRulesWrite,
 ) -> Result<NetworkPolicyOverrideUpdateOutcome> {
     let network_policy_override_json = network_policy_override
         .map(serde_json::to_string)
@@ -136,6 +220,9 @@ pub fn update_network_policy_override(
             generation,
             authority,
         } => {
+            if forward_rules.refuses(existing_json.as_deref(), network_policy_override) {
+                return Ok(REFUSED_UNGUARDED);
+            }
             tx.execute(
                 "UPDATE sandboxes
              SET network_policy_override_json = ?1,
@@ -180,17 +267,25 @@ pub fn update_network_policy_override(
     })
 }
 
+/// Hand a sandbox's local override back to the cluster, refusing what
+/// [`ForwardRulesWrite`] refuses as [`update_network_policy_override`] does.
 pub fn clear_local_network_policy(
     conn: &Connection,
     id: &str,
     enqueue_live_gateway: bool,
     mark_dirty: bool,
+    forward_rules: ForwardRulesWrite,
 ) -> Result<NetworkPolicyOverrideUpdateOutcome> {
     let tx = immediate_transaction(conn)?;
-    let existing_authority = tx.query_row(
-        "SELECT network_policy_authority FROM sandboxes WHERE id = ?1",
+    let (existing_json, existing_authority) = tx.query_row(
+        "SELECT network_policy_override_json, network_policy_authority FROM sandboxes WHERE id = ?1",
         params![id],
-        |row| parse_policy_authority(row.get::<_, String>(0)?.as_str(), 0),
+        |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                parse_policy_authority(row.get::<_, String>(1)?.as_str(), 1)?,
+            ))
+        },
     )?;
     let mut queued_live_gateway = false;
     let mut queued_dirty_ref = false;
@@ -204,6 +299,9 @@ pub fn clear_local_network_policy(
             NetworkPolicyOverrideUpdate::Skip
         }
     } else {
+        if forward_rules.refuses(existing_json.as_deref(), None) {
+            return Ok(REFUSED_UNGUARDED);
+        }
         tx.execute(
             "UPDATE sandboxes
              SET network_policy_override_json = NULL,
@@ -235,6 +333,9 @@ pub enum NetworkPolicyOverrideUpdate {
     Apply,
     Repair,
     Conflict,
+    /// A request without an expected policy reference would have changed an
+    /// override with forward rules, or stored one; nothing was written.
+    RefusedUnguarded,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -428,30 +529,67 @@ pub fn delete_node_dirty_refs(conn: &Connection, refs: &[NodeDirtyRefRow]) -> Re
 /// Record a policy the net-gateway confirmed. `netgtw_pid` is the gateway
 /// registered when the caller asked it to confirm. A different gateway
 /// registered since then hasn't applied the policy, so nothing is recorded.
+/// `applied_network_policy_ref` is the reference the gateway installed and
+/// checked, or empty, and is recorded with the generation and source it
+/// belongs to. A confirmation of an override is recorded only for the override
+/// the sandbox has now: its generation and owner. One of the template default
+/// is recorded unless the sandbox has an override or the confirmation is of an
+/// older generation from the owner already recorded; cluster and local
+/// defaults number their generations separately. An orphaned sandbox without
+/// an override has a generation-0, locally owned deny-all that isn't
+/// inherited, and that confirmation counts as an override's; a locally
+/// owned override never has generation 0.
 pub fn mark_network_policy_applied(
     conn: &Connection,
     id: &str,
     applied_network_policy_source: NetworkPolicyAppliedSource,
     applied_network_policy_generation: u64,
+    applied_network_policy_authority: PolicyAuthority,
     netgtw_pid: Option<u32>,
+    applied_network_policy_ref: &str,
 ) -> Result<bool> {
     let changed = conn.execute(
         "UPDATE sandboxes
          SET applied_network_policy_generation = ?1,
              applied_network_policy_source = ?2,
+             applied_network_policy_authority = ?7,
+             applied_network_policy_ref = ?6,
+             applied_network_policy_ref_netgtw_pid = ?5,
+             applied_network_policy_ref_generation = ?1,
+             applied_network_policy_ref_source = ?2,
              updated_at = ?3
          WHERE id = ?4
            AND netgtw_pid IS ?5
+           AND CASE ?2
+               WHEN 'override' THEN CASE
+                   WHEN network_policy_override_json IS NULL THEN ?1 = 0 AND ?7 = ?8
+                   ELSE network_policy_generation = ?1 AND network_policy_authority = ?7
+               END
+               ELSE network_policy_override_json IS NULL
+                   AND (
+                       ?1 >= applied_network_policy_generation
+                       OR applied_network_policy_source != ?2
+                       OR applied_network_policy_authority != ?7
+                   )
+           END
            AND (
-               ?1 > applied_network_policy_generation
+               ?1 != applied_network_policy_generation
                OR applied_network_policy_source != ?2
+               OR applied_network_policy_authority != ?7
+               OR applied_network_policy_ref != ?6
+               OR applied_network_policy_ref_netgtw_pid IS NOT ?5
+               OR applied_network_policy_ref_generation IS NOT ?1
+               OR applied_network_policy_ref_source IS NOT ?2
            )",
         params![
             u64_to_sql_i64(applied_network_policy_generation),
             applied_network_policy_source.as_str(),
             now()?,
             id,
-            netgtw_pid
+            netgtw_pid,
+            applied_network_policy_ref,
+            applied_network_policy_authority.as_str(),
+            PolicyAuthority::Local.as_str()
         ],
     )?;
     Ok(changed != 0)

@@ -46,6 +46,8 @@ fn memory_cli_config(memory_mib: Option<u64>) -> NodeMgrRunConfig {
         sandbox_cgroup_vcpu_count: None,
         sandbox_cgroup_parent_memory_reserve_mib: None,
         memory_admission_reserve_mib: None,
+        vcpu_admission_max_configured_vcpus: None,
+        memory_admission_max_configured_memory_mib: None,
     }
 }
 
@@ -117,6 +119,70 @@ fn sandbox_memory_environment_rejects_invalid_limits(#[case] value: &str) {
         Err(RunNodeMgrError::EnvNotU64 { .. }
             | RunNodeMgrError::SandboxCgroupMemoryBelowHeadroom { .. })
     ));
+}
+
+#[rstest::rstest]
+#[case(None, None, None, Some(None))]
+#[case(None, None, Some(65_536), Some(Some(65_536)))]
+#[case(Some("49152"), None, Some(65_536), Some(Some(49_152)))]
+#[case(Some("49152"), Some(32_768), Some(65_536), Some(Some(32_768)))]
+#[case(None, None, Some(0), None)]
+#[case(Some("0"), None, None, None)]
+// A CLI override wins without parsing a malformed environment value.
+#[case(Some("invalid"), Some(32_768), None, Some(Some(32_768)))]
+fn configured_memory_bound_is_opt_in_and_rejects_zero(
+    #[case] env: Option<&str>,
+    #[case] cli: Option<u64>,
+    #[case] file: Option<u64>,
+    #[case] expected: Option<Option<u64>>,
+) {
+    if !pplx_space_test_env::enter_test_process(&[(
+        "SPACE_NODEMGR_MEMORY_ADMISSION_MAX_CONFIGURED_MEMORY_MIB",
+        env.map(std::ffi::OsStr::new),
+    )]) {
+        return;
+    }
+    let file_config: NodeConfig = toml::from_str(&file.map_or(String::new(), |mib| {
+        format!("[memory_admission]\nmax_configured_memory_mib = {mib}")
+    }))
+    .unwrap();
+    let mut cli_config = memory_cli_config(None);
+    cli_config.memory_admission_max_configured_memory_mib = cli;
+
+    let resolved = resolve_memory_admission_config(&cli_config, &file_config.memory_admission);
+
+    match expected {
+        Some(expected) => assert_eq!(resolved.unwrap().max_configured_memory_mib, expected),
+        None => assert!(matches!(
+            resolved,
+            Err(RunNodeMgrError::MemoryAdmissionMaxZero)
+        )),
+    }
+}
+
+#[rstest::rstest]
+#[case(None, None, None)]
+#[case(Some("6"), None, Some(6))]
+#[case(Some("6"), Some(4), Some(4))]
+// A CLI override wins without parsing a malformed environment value.
+#[case(Some("invalid"), Some(4), Some(4))]
+fn configured_vcpu_bound_prefers_the_cli(
+    #[case] env: Option<&str>,
+    #[case] cli: Option<u32>,
+    #[case] expected: Option<u32>,
+) {
+    if !pplx_space_test_env::enter_test_process(&[(
+        "SPACE_NODEMGR_VCPU_ADMISSION_MAX_CONFIGURED_VCPUS",
+        env.map(std::ffi::OsStr::new),
+    )]) {
+        return;
+    }
+    let mut cli_config = memory_cli_config(None);
+    cli_config.vcpu_admission_max_configured_vcpus = cli;
+
+    let resolved = resolve_vcpu_admission_config(&cli_config, &Default::default()).unwrap();
+
+    assert_eq!(resolved.max_configured_vcpus, expected);
 }
 
 #[test]
@@ -428,4 +494,21 @@ fn guard_dropped_without_a_panic_releases_the_lock() {
     };
     drop(ExitOnPanic(std::sync::Arc::new(acquire().unwrap())));
     acquire().expect("a normal drop releases the lock");
+}
+
+/// An out-of-range weight must fail startup rather than writing a value
+/// cgroupfs refuses at every launch.
+#[rstest::rstest]
+#[case(0)]
+#[case(10_001)]
+fn sandbox_cgroup_cpu_weight_rejects_out_of_range_settings(#[case] cpu_weight_per_vcpu: u32) {
+    let file = SandboxCgroupFileConfig {
+        cpu_weight_per_vcpu: Some(cpu_weight_per_vcpu),
+        ..Default::default()
+    };
+    assert!(matches!(
+        resolve_sandbox_cgroup_config(&memory_cli_config(None), &file),
+        Err(RunNodeMgrError::SandboxCgroupCpuWeightOutOfRange(value))
+            if value == cpu_weight_per_vcpu
+    ));
 }

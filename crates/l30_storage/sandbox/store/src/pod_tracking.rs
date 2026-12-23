@@ -207,7 +207,13 @@ where
                 )
                 AND {agreed_revert_snapshot}
                 AND {restore_loads_pinned}
-                AND {k8s_loads_pinned}"
+                AND {k8s_loads_pinned}
+                AND (
+                    SELECT 1
+                      FROM sandbox_runtime_upgrade_dispatches d
+                     WHERE d.sandbox_id = s.id
+                       AND d.settled_at IS NULL
+                ) IS NULL"
     );
     sqlx::query(sqlx::AssertSqlSafe(sql!(query.as_str())))
         .bind(sandbox_id)

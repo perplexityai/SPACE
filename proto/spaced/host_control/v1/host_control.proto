@@ -4,10 +4,13 @@ package space.spaced.host.control.v1;
 import "net/policy/v1/policy.proto";
 import "credential/manager/v1/network_credential.proto";
 import "spaced/activity/v1/activity.proto";
+import "google/protobuf/empty.proto";
 
 // Host-control API exposed by sbx-manager for sandbox-scoped host-side requests
 // originating from sandbox sidecars.
 service HostControl {
+  // Best-effort foreground activity, authenticated from the host peer.
+  rpc ReportSshPresence(google.protobuf.Empty) returns (google.protobuf.Empty);
   rpc SetActivityState(space.spaced.activity.v1.SetActivityStateRequest) returns (space.spaced.activity.v1.SetActivityStateResponse);
   rpc RequestActiveFor(space.spaced.activity.v1.RequestActiveForRequest) returns (space.spaced.activity.v1.RequestActiveForResponse);
   rpc RequestShutdown(space.spaced.activity.v1.RequestShutdownRequest) returns (space.spaced.activity.v1.RequestShutdownResponse);

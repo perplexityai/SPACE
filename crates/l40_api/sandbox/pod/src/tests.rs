@@ -135,6 +135,8 @@ fn test_pod_config() -> SandboxPodConfig<'static> {
         ssd_headroom_tier_affinity: DEFAULT_SANDBOX_SSD_HEADROOM_TIER_AFFINITY,
         restore_source_node_hard_pin: DEFAULT_SANDBOX_RESTORE_SOURCE_NODE_HARD_PIN,
         node_services_ready_affinity: DEFAULT_SANDBOX_NODE_SERVICES_READY_AFFINITY,
+        sandbox_resource_requests: false,
+        sandbox_memory_headroom_guest_mib_per_mib: None,
     }
 }
 
@@ -519,6 +521,7 @@ fn test_runtime<'a>(
         runtime_kind: None,
         gvisor: None,
         gpu: None,
+        memory_declared: false,
     }
 }
 
@@ -882,6 +885,7 @@ fn build_sandbox_pod_source_pinned_restore_skips_node_services_bias() {
     let pod = build_sandbox_pod(
         &SandboxPodConfig {
             node_services_ready_affinity: true,
+            sandbox_resource_requests: false,
             restore_source_node_hard_pin: true,
             ..test_pod_config()
         },
@@ -1720,6 +1724,124 @@ fn every_sandbox_pod_shape_requests_one_network_slot() {
             Some(&one)
         );
     }
+}
+
+#[test]
+fn sandbox_resource_requests_follow_the_shape_only_when_enabled() {
+    let env = BTreeMap::new();
+    let auto_lifecycle_json = test_auto_lifecycle_json();
+    let network_policy_json = test_network_policy_json();
+    let sandbox_owner = SandboxOwner::parse("user@example.com").unwrap();
+    let unshaped = test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json);
+    let shaped = SandboxRuntimePodMetadata {
+        vcpu: Some(4),
+        memory_mib: Some(4096),
+        ..unshaped
+    };
+    let resources = |config: &SandboxPodConfig, request: SandboxPodRequest<'_>| {
+        let pod = build_sandbox_pod(config, request);
+        let resources = pod.spec.unwrap().containers[0].resources.clone().unwrap();
+        assert_eq!(resources.requests, resources.limits);
+        resources
+            .requests
+            .unwrap()
+            .into_iter()
+            .map(|(name, Quantity(value))| (name, value))
+            .collect::<Vec<_>>()
+    };
+    let on_demand = |runtime| SandboxPodRequest::OnDemand {
+        common: test_common("space-sbx-shape-g1", TEST_SANDBOX_ID, 1, &env),
+        runtime,
+        node_pool: None,
+        node_group_placement: None,
+    };
+    let pooled = || SandboxPodRequest::Pooled {
+        common: test_common("space-sbx-pooled-g1", TEST_POOL_SANDBOX_ID, 1, &env),
+        pool: SandboxPoolPodMetadata {
+            slot_id: TEST_POOL_SLOT_ID,
+            config_id: TEST_POOL_CONFIG_ID,
+            vcpu: VcpuCount::try_from_u32(8).unwrap(),
+            memory: MemorySize::mib(16_384).unwrap(),
+            disk_mib: None,
+            disk_io_limits: Default::default(),
+        },
+        node_group_placement: None,
+    };
+    let expected = |vcpu: &str, memory_mib: &str| {
+        vec![
+            (SANDBOX_NETWORK_SLOTS_RESOURCE.to_string(), "1".to_string()),
+            (
+                SANDBOX_MEMORY_MIB_RESOURCE.to_string(),
+                memory_mib.to_string(),
+            ),
+            (SANDBOX_VCPU_RESOURCE.to_string(), vcpu.to_string()),
+        ]
+    };
+
+    let disabled = test_pod_config();
+    assert_eq!(
+        resources(&disabled, on_demand(shaped)),
+        vec![(SANDBOX_NETWORK_SLOTS_RESOURCE.to_string(), "1".to_string())]
+    );
+
+    // Memory is requested in cgroup MiB, guest plus the fixed 128 MiB
+    // headroom, the unit node-manager reserves and the node advertises.
+    let enabled = SandboxPodConfig {
+        sandbox_resource_requests: true,
+        ..test_pod_config()
+    };
+    assert_eq!(
+        resources(&enabled, on_demand(shaped)),
+        expected("4", "4224")
+    );
+    assert_eq!(
+        resources(&enabled, on_demand(unshaped)),
+        expected("2", "8320")
+    );
+    assert_eq!(resources(&enabled, pooled()), expected("8", "16512"));
+
+    // With the nodes' headroom scaling, ceil(4096 / 256) = 16 MiB more.
+    let scaled = SandboxPodConfig {
+        sandbox_memory_headroom_guest_mib_per_mib: std::num::NonZeroU64::new(256),
+        ..enabled
+    };
+    assert_eq!(resources(&scaled, on_demand(shaped)), expected("4", "4240"));
+
+    // A node advertising a 12288 MiB bound must not take two 6144 MiB guests:
+    // each needs a 6272 MiB cgroup, and node-manager refuses the second.
+    let six_gib_guest = SandboxRuntimePodMetadata {
+        memory_mib: Some(6144),
+        ..shaped
+    };
+    let requested: u64 = resources(&enabled, on_demand(six_gib_guest))
+        .into_iter()
+        .find(|(name, _)| name == SANDBOX_MEMORY_MIB_RESOURCE)
+        .unwrap()
+        .1
+        .parse()
+        .unwrap();
+    assert_eq!(requested, 6272);
+    assert!(2 * requested > 12_288);
+}
+
+#[test]
+fn an_invalid_memory_headroom_scale_fails_the_pod_config() {
+    for raw in ["0", "-1", "k"] {
+        assert_eq!(
+            parse_optional_positive_u64(
+                SANDBOX_POD_MEMORY_HEADROOM_GUEST_MIB_PER_MIB_ENV,
+                Some(raw)
+            ),
+            Err(NodeSelectorLabelsParseError::InvalidPositiveInteger {
+                name: SANDBOX_POD_MEMORY_HEADROOM_GUEST_MIB_PER_MIB_ENV,
+                value: raw.to_string(),
+            })
+        );
+    }
+    assert_eq!(
+        parse_optional_positive_u64(SANDBOX_POD_MEMORY_HEADROOM_GUEST_MIB_PER_MIB_ENV, Some(" ")),
+        Ok(None)
+    );
 }
 
 #[test]
@@ -2749,6 +2871,7 @@ fn placement_test_runtime<'a>(
         runtime_kind: None,
         gvisor: None,
         gpu: None,
+        memory_declared: false,
     }
 }
 
@@ -4540,6 +4663,116 @@ fn gvisor_config_supports_custom_runtime_class_and_omits_unset_optional_gpu_fiel
         resources.limits.as_ref().unwrap().get(NVIDIA_GPU_RESOURCE),
         Some(&Quantity("1".into()))
     );
+}
+
+#[test]
+fn gvisor_bootstrap_renders_init_container_empty_dir_and_command() {
+    let config = test_pod_config();
+    let sandbox_owner = test_sandbox_owner();
+    let auto_lifecycle_json = test_auto_lifecycle_json();
+    let network_policy_json = test_network_policy_json();
+    let env = BTreeMap::new();
+    let gvisor = SandboxGvisorPodConfig::new().with_bootstrap(SandboxGvisorBootstrapConfig::new(
+        "registry.example.com/space/spaced-init:v1",
+    ));
+
+    let pod = build_sandbox_pod(
+        &config,
+        SandboxPodRequest::OnDemand {
+            common: test_common("space-sbx-gvisor-boot-g1", TEST_SANDBOX_ID, 1, &env),
+            runtime: SandboxRuntimePodMetadata {
+                runtime_kind: Some(RuntimeKind::Gvisor),
+                gvisor: Some(&gvisor),
+                gpu: None,
+                ..test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json)
+            },
+            node_pool: None,
+            node_group_placement: None,
+        },
+    );
+
+    let spec = pod.spec.as_ref().expect("gvisor pod spec");
+    let init_containers = spec.init_containers.as_ref().expect("init containers");
+    assert_eq!(init_containers.len(), 1);
+    assert_eq!(init_containers[0].name, GVISOR_SPACED_INIT_CONTAINER_NAME);
+    assert_eq!(
+        init_containers[0].image.as_deref(),
+        Some("registry.example.com/space/spaced-init:v1")
+    );
+    let volumes = spec.volumes.as_ref().expect("volumes");
+    assert_eq!(volumes.len(), 1);
+    assert_eq!(volumes[0].name, GVISOR_SPACED_BIN_VOLUME_NAME);
+    assert!(volumes[0].empty_dir.is_some());
+
+    let main = &spec.containers[0];
+    assert_eq!(
+        main.command.as_deref(),
+        Some(&[format!("{GVISOR_SPACED_BIN_MOUNT_PATH}/spaced-svc")][..])
+    );
+    assert!(
+        main.ports.is_none(),
+        "must not expose unserved spaced-grpc TCP port before spaced-svc serves TCP"
+    );
+    let mounts = main.volume_mounts.as_ref().expect("main volume mounts");
+    assert_eq!(mounts.len(), 1);
+    assert_eq!(mounts[0].mount_path, GVISOR_SPACED_BIN_MOUNT_PATH);
+    assert_eq!(mounts[0].read_only, Some(true));
+}
+
+#[test]
+fn gvisor_bootstrap_renders_only_for_gvisor_runtime_kind() {
+    let config = test_pod_config();
+    let sandbox_owner = test_sandbox_owner();
+    let auto_lifecycle_json = test_auto_lifecycle_json();
+    let network_policy_json = test_network_policy_json();
+    let env = BTreeMap::new();
+    let gvisor = SandboxGvisorPodConfig::new().with_bootstrap(SandboxGvisorBootstrapConfig::new(
+        "registry.example.com/space/spaced-init:v1",
+    ));
+
+    let runtime_kinds: Vec<Option<RuntimeKind>> = std::iter::once(None)
+        .chain(RuntimeKind::all().into_iter().map(Some))
+        .collect();
+    for runtime_kind in runtime_kinds {
+        let expect_bootstrap = matches!(runtime_kind, Some(RuntimeKind::Gvisor));
+        let pod = build_sandbox_pod(
+            &config,
+            SandboxPodRequest::OnDemand {
+                common: test_common("space-sbx-boot-matrix-g1", TEST_SANDBOX_ID, 1, &env),
+                runtime: SandboxRuntimePodMetadata {
+                    runtime_kind,
+                    gvisor: Some(&gvisor),
+                    gpu: None,
+                    ..test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json)
+                },
+                node_pool: None,
+                node_group_placement: None,
+            },
+        );
+
+        let spec = pod.spec.as_ref().expect("pod spec");
+        assert_eq!(
+            spec.init_containers.is_some(),
+            expect_bootstrap,
+            "init_containers mismatch for runtime_kind={runtime_kind:?}"
+        );
+        assert_eq!(
+            spec.volumes.is_some(),
+            expect_bootstrap,
+            "volumes mismatch for runtime_kind={runtime_kind:?}"
+        );
+        assert_eq!(
+            spec.containers[0].command.is_some(),
+            expect_bootstrap,
+            "command mismatch for runtime_kind={runtime_kind:?}"
+        );
+        assert!(spec.containers[0].ports.is_none());
+        assert_eq!(
+            spec.containers[0].volume_mounts.is_some(),
+            expect_bootstrap,
+            "volume_mounts mismatch for runtime_kind={runtime_kind:?}"
+        );
+    }
 }
 
 #[test]

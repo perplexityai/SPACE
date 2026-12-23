@@ -1,26 +1,33 @@
 module(
     name = "space",
-    version = "0.8.2",
+    version = "0.8.3",
     bazel_compatibility = [">=9.2.0"],
 )
 
+# rules_distroless 0.11.2 only requires aspect_bazel_lib 2.14.0, whose zstd
+# toolchains reference @local_config_platform (removed in Bazel 9). Raise the
+# floor non-dev so downstream modules that build //bazel/seed resolve a
+# Bazel 9-compatible release; SPACE itself already resolves 2.22.5.
+bazel_dep(name = "aspect_bazel_lib", version = "2.22.5")
 bazel_dep(name = "aws-lc", version = "5.1.0.bcr.2")
+bazel_dep(name = "bazel_lib", version = "3.7.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
+bazel_dep(name = "e2fsprogs", version = "1.47.4.bcr.1")
 bazel_dep(name = "gazelle", version = "0.53.0")
 bazel_dep(name = "jemalloc", version = "5.3.0-bcr.4")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.26")
+bazel_dep(name = "rules_distroless", version = "0.11.2")
 bazel_dep(name = "rules_go", version = "0.63.0")
+bazel_dep(name = "rules_python", version = "2.5.2")
 bazel_dep(name = "rules_rs", version = "0.1.0")
 bazel_dep(name = "with_cfg.bzl", version = "0.14.6")
 bazel_dep(name = "zstd", version = "1.5.7.bcr.1")
 
 bazel_dep(name = "aspect_rules_js", version = "3.6.1", dev_dependency = True)
 bazel_dep(name = "aspect_rules_ts", version = "3.10.1", dev_dependency = True)
-bazel_dep(name = "bazel_lib", version = "3.7.0", dev_dependency = True)
 bazel_dep(name = "buildifier_prebuilt", version = "8.2.1", dev_dependency = True)
 bazel_dep(name = "container_structure_test", version = "1.22.1", dev_dependency = True)
-bazel_dep(name = "e2fsprogs", version = "1.47.4.bcr.1", dev_dependency = True)
 bazel_dep(name = "gazelle_py", version = "0.8.16", dev_dependency = True)
 archive_override(
     module_name = "gazelle_py",
@@ -34,19 +41,18 @@ bazel_dep(name = "gazelle_ts", version = "0.6.5", dev_dependency = True)
 bazel_dep(name = "jq.bzl", version = "0.8.0", dev_dependency = True)
 bazel_dep(name = "llvm", version = "0.8.26", dev_dependency = True)
 bazel_dep(name = "lzo", version = "2.10", dev_dependency = True)
+bazel_dep(name = "patchelf", version = "0.19.1", dev_dependency = True)
 bazel_dep(name = "zlib", version = "1.4", dev_dependency = True)
 
 bazel_dep(name = "protobuf", version = "37.0")
 
 bazel_dep(name = "redis", version = "7.2.4.bcr.2", dev_dependency = True)
-bazel_dep(name = "rules_distroless", version = "0.11.2", dev_dependency = True)
 bazel_dep(name = "rules_helm", version = "0.39.0", dev_dependency = True)
 bazel_dep(name = "rules_itest", version = "0.0.61", dev_dependency = True)
 bazel_dep(name = "rules_java", version = "9.3.0", dev_dependency = True)
 bazel_dep(name = "rules_nodejs", version = "6.7.7", dev_dependency = True)
 bazel_dep(name = "rules_oci", version = "2.3.5", dev_dependency = True)
 bazel_dep(name = "rules_pkg", version = "1.2.0", dev_dependency = True)
-bazel_dep(name = "rules_python", version = "2.5.2", dev_dependency = True)
 bazel_dep(name = "rules_shell", version = "0.8.0", dev_dependency = True)
 
 archive_override(
@@ -70,11 +76,17 @@ single_version_override(
 # same `repo_metadata(reproducible = True)` return so all `rules_distroless++apt+*`
 # repos enter Bazel 9's `--repo_contents_cache` instead of re-downloading
 # `.deb` packages on every CI run. Drop once a BCR release includes both fixes.
+# Also export each dependency set's transitive package archives
+# (`resolved_packages.bzl`) so //bazel/seed:dpkg_database can register every
+# unpacked package, not only the requested ones `dpkg_status` records.
 archive_override(
     module_name = "rules_distroless",
     integrity = "sha256-QsyUvqBqhx3/6Fftqz+m38V9SR/8xO2gjqG1me9jFDA=",
     patch_strip = 1,
-    patches = ["//bazel/patches:rules-distroless-deb-filemap-reproducible.patch"],
+    patches = [
+        "//bazel/patches:rules-distroless-deb-filemap-reproducible.patch",
+        "//bazel/patches:rules-distroless-resolved-packages.patch",
+    ],
     strip_prefix = "rules_distroless-0.11.2",
     urls = ["https://github.com/bazel-contrib/rules_distroless/releases/download/v0.11.2/rules_distroless-v0.11.2.tar.gz"],
 )
@@ -190,6 +202,145 @@ http_file(
     urls = ["https://github.com/evilmartians/lefthook/releases/download/v2.3.2/lefthook_2.3.2_MacOS_x86_64"],
 )
 
+# Pinned infrastructure tools for //infra/space/aws and //infra/space/packer
+# checks (//bazel/iac). Terraform matches infra/space/aws/*/.terraform-version;
+# Packer matches reference-deployment.yml. Checksums are from each release's
+# SHA256SUMS file (ShellCheck: its GitHub release asset digests), for Linux
+# and macOS on x86_64 and arm64.
+http_archive(
+    name = "terraform_1_14_9_linux_x86_64",
+    build_file_content = 'exports_files(["terraform"])\n',
+    dev_dependency = True,
+    sha256 = "2e5cffc20a0b48a67a76268723bd5a10b8666f69b2aa4f04906e206726bedd63",
+    urls = ["https://releases.hashicorp.com/terraform/1.14.9/terraform_1.14.9_linux_amd64.zip"],
+)
+
+http_archive(
+    name = "terraform_1_14_9_linux_aarch64",
+    build_file_content = 'exports_files(["terraform"])\n',
+    dev_dependency = True,
+    sha256 = "863002085b886453795d9ff4b8989b8468784478150b70ba8a1df3e3ad66da99",
+    urls = ["https://releases.hashicorp.com/terraform/1.14.9/terraform_1.14.9_linux_arm64.zip"],
+)
+
+http_archive(
+    name = "terraform_1_14_9_darwin_x86_64",
+    build_file_content = 'exports_files(["terraform"])\n',
+    dev_dependency = True,
+    sha256 = "c15326e1af102d2767d40208a0157d1402057f80192991f56803b66457304cf3",
+    urls = ["https://releases.hashicorp.com/terraform/1.14.9/terraform_1.14.9_darwin_amd64.zip"],
+)
+
+http_archive(
+    name = "terraform_1_14_9_darwin_arm64",
+    build_file_content = 'exports_files(["terraform"])\n',
+    dev_dependency = True,
+    sha256 = "5bc0b11b7a63c8984a41d82523356df46f7833c2e9651a39a7f8919422de5cde",
+    urls = ["https://releases.hashicorp.com/terraform/1.14.9/terraform_1.14.9_darwin_arm64.zip"],
+)
+
+http_archive(
+    name = "packer_1_15_3_linux_x86_64",
+    build_file_content = 'exports_files(["packer"])\n',
+    dev_dependency = True,
+    sha256 = "9ed712c9a8f223c7985d7d21c6b65744bf1c66b8aca333232b96f5ae3fd9c90d",
+    urls = ["https://releases.hashicorp.com/packer/1.15.3/packer_1.15.3_linux_amd64.zip"],
+)
+
+http_archive(
+    name = "packer_1_15_3_linux_aarch64",
+    build_file_content = 'exports_files(["packer"])\n',
+    dev_dependency = True,
+    sha256 = "ebf06f8f30a7e3bc69fa33ac8a5dfffefd70187df4541cccc6ef3f325b8ae4f1",
+    urls = ["https://releases.hashicorp.com/packer/1.15.3/packer_1.15.3_linux_arm64.zip"],
+)
+
+http_archive(
+    name = "packer_1_15_3_darwin_x86_64",
+    build_file_content = 'exports_files(["packer"])\n',
+    dev_dependency = True,
+    sha256 = "7718bee4a580d7c486263f10a28d00db7e8c600af08102ae118592ee30a50892",
+    urls = ["https://releases.hashicorp.com/packer/1.15.3/packer_1.15.3_darwin_amd64.zip"],
+)
+
+http_archive(
+    name = "packer_1_15_3_darwin_arm64",
+    build_file_content = 'exports_files(["packer"])\n',
+    dev_dependency = True,
+    sha256 = "cca1601f2d187b084aa875183ae70e85521df0475fc0f61a7380e46df8980289",
+    urls = ["https://releases.hashicorp.com/packer/1.15.3/packer_1.15.3_darwin_arm64.zip"],
+)
+
+# The amazon plugin both node AMI recipes require (version = "= 1.8.2"). The
+# packer validate test installs it from here, so packer init downloads nothing.
+http_archive(
+    name = "packer_plugin_amazon_1_8_2_linux_x86_64",
+    build_file_content = 'exports_files(["packer-plugin-amazon_v1.8.2_x5.0_linux_amd64"])\n',
+    dev_dependency = True,
+    sha256 = "1b0f7af5fec3cfdb843c3dcf2fb9ab70bc634e6e27670893890af42b4a73e8bd",
+    urls = ["https://releases.hashicorp.com/packer-plugin-amazon/1.8.2/packer-plugin-amazon_1.8.2_linux_amd64.zip"],
+)
+
+http_archive(
+    name = "packer_plugin_amazon_1_8_2_linux_aarch64",
+    build_file_content = 'exports_files(["packer-plugin-amazon_v1.8.2_x5.0_linux_arm64"])\n',
+    dev_dependency = True,
+    sha256 = "2887caaabb783ae4e98a6266e34ad7af700924ee9cad9e49b316f85a3fa388f6",
+    urls = ["https://releases.hashicorp.com/packer-plugin-amazon/1.8.2/packer-plugin-amazon_1.8.2_linux_arm64.zip"],
+)
+
+http_archive(
+    name = "packer_plugin_amazon_1_8_2_darwin_x86_64",
+    build_file_content = 'exports_files(["packer-plugin-amazon_v1.8.2_x5.0_darwin_amd64"])\n',
+    dev_dependency = True,
+    sha256 = "92d6ca4c8e60eab97b514a1d96a7531e52ad5be7cbd295c301efe621aba032e1",
+    urls = ["https://releases.hashicorp.com/packer-plugin-amazon/1.8.2/packer-plugin-amazon_1.8.2_darwin_amd64.zip"],
+)
+
+http_archive(
+    name = "packer_plugin_amazon_1_8_2_darwin_arm64",
+    build_file_content = 'exports_files(["packer-plugin-amazon_v1.8.2_x5.0_darwin_arm64"])\n',
+    dev_dependency = True,
+    sha256 = "f0bfdedf37d840d82f2a9a75445d2878ee6561d5fa2158a4def1d2970d088f34",
+    urls = ["https://releases.hashicorp.com/packer-plugin-amazon/1.8.2/packer-plugin-amazon_1.8.2_darwin_arm64.zip"],
+)
+
+http_archive(
+    name = "shellcheck_0_11_0_linux_x86_64",
+    build_file_content = 'exports_files(["shellcheck"])\n',
+    dev_dependency = True,
+    sha256 = "b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6",
+    strip_prefix = "shellcheck-v0.11.0",
+    urls = ["https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.gz"],
+)
+
+http_archive(
+    name = "shellcheck_0_11_0_linux_aarch64",
+    build_file_content = 'exports_files(["shellcheck"])\n',
+    dev_dependency = True,
+    sha256 = "68a8133197a50beb8803f8d42f9908d1af1c5540d4bb05fdfca8c1fa47decefc",
+    strip_prefix = "shellcheck-v0.11.0",
+    urls = ["https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.aarch64.tar.gz"],
+)
+
+http_archive(
+    name = "shellcheck_0_11_0_darwin_x86_64",
+    build_file_content = 'exports_files(["shellcheck"])\n',
+    dev_dependency = True,
+    sha256 = "c2c15e08df0e8fbc374c335b230a7ee958c313fa5714817a59aa59f1aa594f51",
+    strip_prefix = "shellcheck-v0.11.0",
+    urls = ["https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.darwin.x86_64.tar.gz"],
+)
+
+http_archive(
+    name = "shellcheck_0_11_0_darwin_arm64",
+    build_file_content = 'exports_files(["shellcheck"])\n',
+    dev_dependency = True,
+    sha256 = "339b930feb1ea764467013cc1f72d09cd6b869ebf1013296ba9055ab2ffbd26f",
+    strip_prefix = "shellcheck-v0.11.0",
+    urls = ["https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.darwin.aarch64.tar.gz"],
+)
+
 # Pinned squawk v2.69.0 binary for Postgres migration linting (matches
 # SQUAWK_CLI_PACKAGE=squawk-cli==2.69.0 in scripts/check-postgres-migrations-squawk.sh).
 http_file(
@@ -274,6 +425,73 @@ http_file(
     urls = ["https://github.com/DataDog/helm-charts/releases/download/datadog-3.233.0/datadog-3.233.0.tgz"],
 )
 
+# Pinned Kind CLI v0.30.0 (matches KIND_DEFAULT_VERSION and digests in
+# infra/space/kind/scripts/install-prereqs.sh; guarded by
+# //bazel/system_tools:test_prereq_pins).
+http_file(
+    name = "kind_linux_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "kind",
+    executable = True,
+    sha256 = "517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889",
+    urls = ["https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64"],
+)
+
+http_file(
+    name = "kind_linux_aarch64",
+    dev_dependency = True,
+    downloaded_file_path = "kind",
+    executable = True,
+    sha256 = "7ea2de9d2d190022ed4a8a4e3ac0636c8a455e460b9a13ccf19f15d07f4f00eb",
+    urls = ["https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-arm64"],
+)
+
+http_file(
+    name = "kind_darwin_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "kind",
+    executable = True,
+    sha256 = "4f0b6e3b88bdc66d922c08469f05ef507d4903dd236e6319199bb9c868eed274",
+    urls = ["https://kind.sigs.k8s.io/dl/v0.30.0/kind-darwin-amd64"],
+)
+
+http_file(
+    name = "kind_darwin_arm64",
+    dev_dependency = True,
+    downloaded_file_path = "kind",
+    executable = True,
+    sha256 = "ceaf40df1d1551c481fb50e3deb5c3deecad5fd599df5469626b70ddf52a1518",
+    urls = ["https://kind.sigs.k8s.io/dl/v0.30.0/kind-darwin-arm64"],
+)
+
+# Match kubectl_linux_x86_64 above. Kind runs Kubernetes 1.34.0.
+http_file(
+    name = "kubectl_linux_aarch64",
+    dev_dependency = True,
+    downloaded_file_path = "kubectl",
+    executable = True,
+    sha256 = "58f82f9fe796c375c5c4b8439850b0f3f4d401a52434052f2df46035a8789e25",
+    urls = ["https://dl.k8s.io/release/v1.35.0/bin/linux/arm64/kubectl"],
+)
+
+http_file(
+    name = "kubectl_darwin_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "kubectl",
+    executable = True,
+    sha256 = "2447cb78911b10a667202b078eeb30541ec78d1280c3682921dc81607e148d96",
+    urls = ["https://dl.k8s.io/release/v1.35.0/bin/darwin/amd64/kubectl"],
+)
+
+http_file(
+    name = "kubectl_darwin_arm64",
+    dev_dependency = True,
+    downloaded_file_path = "kubectl",
+    executable = True,
+    sha256 = "cf699c56340dc775230fde4ef84237d27563ea6ef52164c7d078072b586c3918",
+    urls = ["https://dl.k8s.io/release/v1.35.0/bin/darwin/arm64/kubectl"],
+)
+
 # OpenAPI Generator v7.25.0, the release scripts/check-sdk-generation.sh
 # takes as a container image. The digest matches Maven Central's published
 # SHA-1 for the same file (56a9bb79e3bb565f477eddca2c6daa288a9c6f35).
@@ -294,6 +512,13 @@ oci.pull(
     digest = "sha256:f3034a6ec3c1205360777c4aae76234998866ad18806ae62b63a3f84ccad782b",
     image = "docker.io/library/debian",
 )
+
+# kindest/node:v1.34.0 linux/amd64 manifest (see ci/mirrored-images.txt).
+oci.pull(
+    name = "oci_kindest_node",
+    digest = "sha256:ede5bb6984830375d264e41b7169d03643f586d3e35316bf5229eaeb12bb18e0",
+    image = "docker.io/kindest/node",
+)
 oci.pull(
     name = "oci_node_22_bookworm_slim",
     digest = "sha256:25330af3531fb5e23318554a0aa911125b6e91b1b777edf7655501d207c067a2",
@@ -312,6 +537,7 @@ oci.pull(
 use_repo(
     oci,
     "oci_debian_bookworm_slim",
+    "oci_kindest_node",
     "oci_node_22_bookworm_slim",
     "oci_python_3_14_slim",
     "oci_ubuntu_24_04",
@@ -438,6 +664,15 @@ node = use_extension("@rules_nodejs//nodejs:extensions.bzl", "node", dev_depende
 node.toolchain(node_version = "22.23.3")
 use_repo(node, "nodejs_toolchains")
 
+# Match chromium-headless-shell in playwright-core 1.64.1 browsers.json.
+http_file(
+    name = "chromium_headless_shell_1248_linux_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "chrome-headless-shell-linux64.zip",
+    sha256 = "c3e50596aef52c58f8fda3c6b3411c33d34c88b177b3ed1c2243359fd3b8ba20",
+    urls = ["https://cdn.playwright.dev/builds/cft/156.0.8078.4/linux64/chrome-headless-shell-linux64.zip"],
+)
+
 pnpm = use_extension("@aspect_rules_js//npm:extensions.bzl", "pnpm", dev_dependency = True)
 use_repo(pnpm, "pnpm")
 
@@ -550,6 +785,9 @@ include("//bazel:crates.MODULE.bazel")
 dev_test_rules = use_extension("//bazel:dev_test_rules.bzl", "dev_test_rules")
 use_repo(dev_test_rules, "space_dev_test_rules")
 
+bazel_files = use_extension("//bazel:bazel_files_repo.bzl", "bazel_files", dev_dependency = True)
+use_repo(bazel_files, "space_bazel_files")
+
 go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk", dev_dependency = True)
 go_sdk.download(version = "1.26.0")
 go_sdk.nogo(
@@ -557,24 +795,13 @@ go_sdk.nogo(
     nogo = "@rules_go//:tools_nogo",
 )
 
-go_deps = use_extension("@gazelle//:extensions.bzl", "go_deps", dev_dependency = True)
+go_deps = use_extension("@gazelle//:extensions.bzl", "go_deps")
 go_deps.from_file(go_mod = "//shim:go.mod")
-
-# rules_helm transitively pulls google.golang.org/protobuf v1.36.12-0... (which
-# embeds PreRelease = "devel" in protoc-gen-go headers). Pin to shim/go.mod's
-# release tag v1.36.11 so go_proto_library output matches checked-in .pb.go files.
-go_deps.archive_override(
-    path = "google.golang.org/protobuf",
-    sha256 = "517b935001f3d43640489cd1aab531a3ed5927fb34379fa6cb1c1a514e9cb8e8",
-    strip_prefix = "protobuf-go-1.36.11",
-    urls = ["https://github.com/protocolbuffers/protobuf-go/archive/refs/tags/v1.36.11.tar.gz"],
-)
 go_deps.module(
     path = "google.golang.org/grpc/cmd/protoc-gen-go-grpc",
     sum = "h1:/WILD1UcXj/ujCxgoL/DvRgt2CP3txG8+FwkUbb9110=",
     version = "v1.6.1",
 )
-go_deps.gazelle_default_attributes(directives = ["gazelle:proto disable_global"])
 use_repo(
     go_deps,
     "com_github_containerd_cgroups_v3",
@@ -602,6 +829,21 @@ use_repo(
     "org_golang_google_protobuf",
     "org_golang_x_sys",
 )
+
+# Root-module-only go_deps overrides and Gazelle defaults must live on a
+# dev_dependency extension so non-root Bzlmod consumers can resolve @space//shim.
+go_deps_dev = use_extension("@gazelle//:extensions.bzl", "go_deps", dev_dependency = True)
+
+# rules_helm transitively pulls google.golang.org/protobuf v1.36.12-0... (which
+# embeds PreRelease = "devel" in protoc-gen-go headers). Pin to shim/go.mod's
+# release tag v1.36.11 so go_proto_library output matches checked-in .pb.go files.
+go_deps_dev.archive_override(
+    path = "google.golang.org/protobuf",
+    sha256 = "517b935001f3d43640489cd1aab531a3ed5927fb34379fa6cb1c1a514e9cb8e8",
+    strip_prefix = "protobuf-go-1.36.11",
+    urls = ["https://github.com/protocolbuffers/protobuf-go/archive/refs/tags/v1.36.11.tar.gz"],
+)
+go_deps_dev.gazelle_default_attributes(directives = ["gazelle:proto disable_global"])
 
 # Register windows_x86_64 after @platforms//host so cross-compiling Windows test
 # targets resolves @bazel_tools//tools/test:default_test_toolchain_type without
@@ -694,7 +936,7 @@ apt.sources_list(
         "noble-security",
     ],
     types = ["deb"],
-    uris = ["https://snapshot.ubuntu.com/ubuntu/20260401T000000Z"],
+    uris = ["https://snapshot.ubuntu.com/ubuntu/20261201T000000Z"],
 )
 apt.install(
     dependency_set = "worker_noble_apt",
@@ -710,7 +952,8 @@ apt.install(
         "nftables",
         "openssh-client",
         "procps",
-        "sudo",
+        # Require the concrete package, not sudo-ldap's unversioned Provides.
+        "sudo (= 1.9.15p5-3ubuntu5.24.04.4)",
         "util-linux",
     ],
     suites = [
@@ -725,7 +968,10 @@ use_repo(apt, "worker_noble_apt")
 # rules_distroless. Matches templates/firecracker/recipes/seed.toml: the
 # snapshot timestamp tracks the recipe's minimal cloud image date
 # (release-20260908), so both seed paths resolve the same archive state.
-apt.sources_list(
+# Non-dev so downstream modules can build @space//bazel/seed:rootfs; the other
+# apt dependency sets stay on the dev-only proxy above.
+seed_apt = use_extension("@rules_distroless//apt:extensions.bzl", "apt")
+seed_apt.sources_list(
     allow_unsigned = True,
     architectures = [
         "amd64",
@@ -743,7 +989,7 @@ apt.sources_list(
     types = ["deb"],
     uris = ["https://snapshot.ubuntu.com/ubuntu/20260908T000000Z"],
 )
-apt.install(
+seed_apt.install(
     dependency_set = "seed_resolute_apt",
     packages = [
         "apt",
@@ -793,7 +1039,7 @@ apt.install(
         "resolute-security",
     ],
 )
-use_repo(apt, "seed_resolute_apt")
+use_repo(seed_apt, "seed_resolute_apt")
 
 http_archive(
     name = "aws_cli_linux_x86_64",
@@ -873,3 +1119,124 @@ http_archive(
     strip_prefix = "util-linux-2.40.4",
     urls = ["https://www.kernel.org/pub/linux/utils/util-linux/v2.40/util-linux-2.40.4.tar.xz"],
 )
+
+# Firecracker guest kernel (Linux 6.1.155) source tarball and Firecracker v1.15
+# base configs, matching templates/firecracker/kernel/build.sh. Pinned as single
+# http_file blobs so Bazel/REAPI caches one archive instead of ~80k source files.
+http_file(
+    name = "guest_kernel_source",
+    dev_dependency = True,
+    downloaded_file_path = "linux-6.1.155.tar.gz",
+    sha256 = "ceb46180eff2f733b8e95ac641d3640fca6473cb72dc48064a6fd39d16e696cf",
+    urls = ["https://github.com/amazonlinux/linux/archive/069c93d2b7bddda87c472453c38c450faf86f999.tar.gz"],
+)
+
+http_file(
+    name = "guest_kernel_base_config_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "vmlinux-6.1.155-x86_64.config",
+    sha256 = "024b2aae62fe7131f9a9ab80f27619c882c0a37265dd105adae01d2867bef7c3",
+    urls = ["https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155.config"],
+)
+
+http_file(
+    name = "guest_kernel_base_config_aarch64",
+    dev_dependency = True,
+    downloaded_file_path = "vmlinux-6.1.155-aarch64.config",
+    sha256 = "3bf796f6dd0d2449d596d688ea5be1a0996e3ed3f404f0cc1116d3a8fa1bc3a2",
+    urls = ["https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/aarch64/vmlinux-6.1.155.config"],
+)
+
+# Hermetic Firecracker guest kernel build toolchain and QEMU boot-smoke runtime
+# (Ubuntu 22.04 jammy, glibc 2.35, matching the RBE executor image so extracted
+# binaries execute natively on RBE and newer Linux hosts without Docker).
+apt.sources_list(
+    allow_unsigned = True,
+    architectures = ["amd64"],
+    components = [
+        "main",
+        "universe",
+    ],
+    suites = [
+        "jammy",
+        "jammy-updates",
+        "jammy-security",
+    ],
+    types = ["deb"],
+    uris = ["https://snapshot.ubuntu.com/ubuntu/20260401T000000Z"],
+)
+apt.install(
+    dependency_set = "guest_kernel_toolchain_apt",
+    packages = [
+        "bash",
+        "bc",
+        "binutils",
+        "binutils-aarch64-linux-gnu",
+        "bison",
+        "coreutils",
+        "diffutils",
+        "dwarves",
+        "findutils",
+        "flex",
+        "gcc",
+        "gcc-aarch64-linux-gnu",
+        "grep",
+        "gzip",
+        "libc6-dev",
+        "libelf-dev",
+        "libssl-dev",
+        "m4",
+        "make",
+        "mawk",
+        "openssl",
+        "perl",
+        "pkg-config",
+        "python3",
+        "sed",
+        "tar",
+        "xz-utils",
+    ],
+    suites = [
+        "jammy",
+        "jammy-updates",
+        "jammy-security",
+    ],
+)
+apt.install(
+    dependency_set = "guest_kernel_qemu_apt",
+    packages = [
+        "qemu-system-arm",
+        "qemu-system-x86",
+    ],
+    suites = [
+        "jammy",
+        "jammy-updates",
+        "jammy-security",
+    ],
+)
+use_repo(apt, "guest_kernel_qemu_apt", "guest_kernel_toolchain_apt")
+
+# Standalone UI test runtime using the Jammy amd64 snapshot above.
+apt.install(
+    dependency_set = "ui_chromium_apt",
+    packages = [
+        "fonts-liberation",
+        # Pin ALSA itself, not liboss4-salsa-asound2's virtual Provides.
+        "libasound2 (= 1.2.6.1-1ubuntu1.1)",
+        "libatk-bridge2.0-0",
+        "libgbm1",
+        "libnss3",
+        "libudev1",
+        "libxcomposite1",
+        "libxdamage1",
+        "libxfixes3",
+        "libxkbcommon0",
+        "libxrandr2",
+    ],
+    suites = [
+        "jammy",
+        "jammy-updates",
+        "jammy-security",
+    ],
+)
+use_repo(apt, "ui_chromium_apt")

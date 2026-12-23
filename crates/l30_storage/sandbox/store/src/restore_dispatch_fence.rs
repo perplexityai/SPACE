@@ -291,6 +291,12 @@ where
             AND s.evacuation_restore_target IS NULL
             AND e.restore_dispatch_fence_token = s.restore_lease_token
             AND e.restore_dispatch_fence_expires_at <= NOW()
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = s.id
+                   AND d.settled_at IS NULL
+            ) IS NULL
          RETURNING e.generation"
     ))
     .bind(sandbox_id)
@@ -410,6 +416,12 @@ where
             )
             AND e.restore_dispatch_fence_expires_at <= NOW()
             AND e.restore_dispatch_fence_expires_at >= s.lifecycle_changed_at
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = s.id
+                   AND d.settled_at IS NULL
+            ) IS NULL
          RETURNING e.generation"
     ))
     .bind(sandbox_id)

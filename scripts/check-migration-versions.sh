@@ -14,37 +14,14 @@ readonly POSTGRES_TIMESTAMP_REGEX='^(20[0-9]{2}|21[0-9]{2})(0[1-9]|1[0-2])(0[1-9
 
 # shellcheck source=lib/migration-base.sh
 source "${repo_root}/scripts/lib/migration-base.sh"
-# A Buildkite PR build names its target branch, which may be a stacked PR's
-# parent rather than main.
-migration_base_configure "${MIGRATION_VERSION_GUARD_BASE_REF:-}" \
-  "${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-main}" exempt
+comparison_base_commit="$(migration_fork_point)"
 
 # Lists files under <pathspec> that this branch adds relative to the base.
 # Rename detection is off throughout, so a file moved into <pathspec> is listed
 # as an addition rather than hidden behind a rename entry.
 newly_added_migration_files() {
-  local label="$1"
-  local pathspec="$2"
-  local ref name
-  ref="$(migration_base_ref)"
-  name="$(migration_base_name)"
-
-  if git rev-parse --verify --quiet "${ref}^{commit}" >/dev/null; then
-    if git merge-base "${ref}" HEAD >/dev/null 2>&1; then
-      git diff --name-only --no-renames --diff-filter=A "${ref}...HEAD" -- "${pathspec}"
-    else
-      echo "WARN: no merge-base with ${name}; using a direct tree diff for new ${label} migrations." >&2
-      git diff --name-only --no-renames --diff-filter=A "${ref}" HEAD -- "${pathspec}"
-    fi
-  elif git rev-parse --verify --quiet HEAD^ >/dev/null; then
-    # Last resort, and it narrows the guard to a single commit: a bad migration
-    # added earlier on a multi-commit branch is outside this diff and passes.
-    echo "WARN: ${name} is unresolvable; inspecting only HEAD's own additions," \
-      "so ${label} migrations added earlier on this branch are not checked." >&2
-    git diff --name-only --no-renames --diff-filter=A HEAD^..HEAD -- "${pathspec}"
-  else
-    echo "WARN: could not establish a committed diff base for new ${label} migrations." >&2
-  fi
+  local pathspec="$1"
+  git diff --name-only --no-renames --diff-filter=A "${comparison_base_commit}" HEAD -- "${pathspec}" || return 1
 
   git status --porcelain --no-renames -- "${pathspec}" \
     | while read -r status file; do
@@ -59,74 +36,19 @@ newly_added_migration_files() {
 # catalog, so the listing is deliberately not recursive.
 base_max_up_version() {
   local dir="$1"
-  local label="$2"
-  local ref
-  local name
-  local file
-  local filename
-  local max_version=0
-  local version
-  ref="$(migration_base_ref)"
-  name="$(migration_base_name)"
-
-  if git rev-parse --verify --quiet "${ref}^{commit}" >/dev/null; then
-    while IFS= read -r file; do
-      filename="${file##*/}"
-      if [[ "${filename}" =~ ^([0-9]+)_.+\.up\.sql$ ]]; then
-        version=$((10#${BASH_REMATCH[1]}))
-        if ((version > max_version)); then
-          max_version="${version}"
-        fi
+  local files file filename version max_version=0
+  files="$(git ls-tree --name-only "${SPACE_MIGRATION_GUARD_BASE}" -- "${dir}/")" || return 1
+  while IFS= read -r file; do
+    filename="${file##*/}"
+    if [[ "${filename}" =~ ^([0-9]+)_.+\.up\.sql$ ]]; then
+      version=$((10#${BASH_REMATCH[1]}))
+      if ((version > max_version)); then
+        max_version="${version}"
       fi
-    done < <(git ls-tree --name-only "${ref}" -- "${dir}/")
-  else
-    # Returning 0 disables the not-newer-than-base check in the caller, so say
-    # so rather than quietly enforcing half the contract. A resolvable base
-    # whose tree simply holds no numbered migrations returns 0 too and is not
-    # worth warning about — that is a legitimately empty base, not a lost base.
-    echo "WARN: base ref ${name} is unresolvable; skipping the" \
-      "not-newer-than-base check for new ${label} migrations." >&2
-  fi
+    fi
+  done <<<"${files}"
 
   printf '%s\n' "${max_version}"
-}
-
-establish_base_ref() {
-  # The only freshening call, hoisted so it runs once before both consumers.
-  # Calling it from each instead costs a fetch per consumer: they each read the
-  # base ref inside a subshell, and while the fetched ref lands on disk and is
-  # perfectly visible from there, nothing dedupes the later fetches.
-  if ! migration_base_ensure; then
-    return 1
-  fi
-
-  # Fail closed in CI when no base could be established. With no base, the
-  # not-newer-than-base check is skipped outright and the newly-added set
-  # narrows to HEAD's own commit, so a bad migration added earlier on a
-  # multi-commit branch merges green behind nothing but a WARN. A guard that
-  # cannot compare must not report success.
-  #
-  # Scoped to CI on purpose: offline and air-gapped local runs are legitimate
-  # and still degrade to the WARNs below, so a developer without network keeps a
-  # usable check instead of a hard stop.
-  # Trunk merge-queue builds are exempt, matching
-  # check-postgres-migrations-isolated.sh: BUILDKITE_PULL_REQUEST is false there,
-  # so the host-side pre-command hook never fetches a base, and the queue must
-  # not go red on a path this change has no way to exercise. The PRs it batches
-  # were each guarded individually.
-  if migration_base_fails_closed \
-    && git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
-    && ! git rev-parse --verify --quiet "$(migration_base_ref)^{commit}" >/dev/null; then
-    echo "ERROR: no base ref to compare new migrations against." >&2
-    echo "  Wanted: $(migration_base_name)" >&2
-    echo "  Refusing to pass the migration checks with no base in CI; the" >&2
-    echo "  not-newer-than-base check cannot run and the newly-added set would" >&2
-    echo "  narrow to HEAD alone. If a WARN above names a fetch failure, that is" >&2
-    echo "  the cause; otherwise no remote is configured in this checkout." >&2
-    echo "  To pin a base explicitly, set MIGRATION_VERSION_GUARD_BASE_REF to a" >&2
-    echo "  ref that resolves in this checkout." >&2
-    return 1
-  fi
 }
 
 validate_new_postgres_migration_versions() {
@@ -137,9 +59,11 @@ validate_new_postgres_migration_versions() {
   local base_max_version
   local legacy_cutoff_files=()
   local invalid_timestamp_files=()
-  local not_newer_than_base_files=()
+  local stale_postgres_files=()
 
-  base_max_version="$(base_max_up_version db/postgres Postgres)"
+  local additions
+  base_max_version="$(base_max_up_version db/postgres)" || return 1
+  additions="$(newly_added_migration_files 'db/postgres/*.sql' | sort -u)" || return 1
 
   while IFS= read -r file; do
     [[ -n "${file}" ]] || continue
@@ -161,11 +85,11 @@ validate_new_postgres_migration_versions() {
     fi
 
     if ((base_max_version > 0 && version <= base_max_version)); then
-      not_newer_than_base_files+=("${file}")
+      stale_postgres_files+=("${file}")
     fi
-  done < <(newly_added_migration_files Postgres 'db/postgres/*.sql' | sort -u)
+  done <<<"${additions}"
 
-  if ((${#legacy_cutoff_files[@]} == 0 && ${#invalid_timestamp_files[@]} == 0 && ${#not_newer_than_base_files[@]} == 0)); then
+  if ((${#legacy_cutoff_files[@]} == 0 && ${#invalid_timestamp_files[@]} == 0 && ${#stale_postgres_files[@]} == 0)); then
     return 0
   fi
 
@@ -187,9 +111,9 @@ validate_new_postgres_migration_versions() {
     printf '    %s\n' "${invalid_timestamp_files[@]}" >&2
   fi
 
-  if ((${#not_newer_than_base_files[@]} > 0)); then
+  if ((${#stale_postgres_files[@]} > 0)); then
     echo "  Newly added file(s) not newer than the base branch max Postgres version:" >&2
-    printf '    %s\n' "${not_newer_than_base_files[@]}" >&2
+    printf '    %s\n' "${stale_postgres_files[@]}" >&2
   fi
   return 1
 }
@@ -197,22 +121,13 @@ validate_new_postgres_migration_versions() {
 # Prints "<catalog> <max up version>" for each SQLite catalog on the base: every
 # db/<store>/ directory except db/postgres.
 base_sqlite_catalog_max_versions() {
-  local ref
-  local name
-  local dir
-  ref="$(migration_base_ref)"
-  name="$(migration_base_name)"
-
-  if ! git rev-parse --verify --quiet "${ref}^{commit}" >/dev/null; then
-    echo "WARN: base ref ${name} is unresolvable; skipping the" \
-      "not-newer-than-base check for new SQLite migrations." >&2
-    return 0
-  fi
-
+  local dir dirs max
+  dirs="$(git ls-tree -d --name-only "${SPACE_MIGRATION_GUARD_BASE}" -- db/)" || return 1
   while IFS= read -r dir; do
-    [[ "${dir}" != db/postgres ]] || continue
-    printf '%s %s\n' "${dir}" "$(base_max_up_version "${dir}" "SQLite ${dir}")"
-  done < <(git ls-tree -d --name-only "${ref}" -- db/)
+    [[ -n "${dir}" && "${dir}" != db/postgres ]] || continue
+    max="$(base_max_up_version "${dir}")" || return 1
+    printf '%s %s\n' "${dir}" "${max}"
+  done <<<"${dirs}"
 }
 
 # Node-local SQLite catalogs are every other db/<store>/ directory.
@@ -239,7 +154,8 @@ validate_new_sqlite_migration_versions() {
   local -A thresholds=()
   local -A threshold_dirs=()
   local -A not_newer_than_base_files=()
-
+  local additions catalogs
+  additions="$(newly_added_migration_files 'db/*/*.up.sql' | sort -u)" || return 1
   while IFS= read -r file; do
     [[ -n "${file}" ]] || continue
     dir="${file%/*}"
@@ -249,19 +165,21 @@ validate_new_sqlite_migration_versions() {
     # The directory checks above already report names without a numeric version.
     [[ "${file##*/}" =~ ^[0-9]+_.+\.up\.sql$ ]] || continue
     new_files+=("${file}")
-  done < <(newly_added_migration_files SQLite 'db/*/*.up.sql' | sort -u)
+  done <<<"${additions}"
 
   if ((${#new_files[@]} == 0)); then
     return 0
   fi
 
+  catalogs="$(base_sqlite_catalog_max_versions)" || return 1
   while read -r dir catalog_max; do
+    [[ -n "${dir}" ]] || continue
     base_max_versions["${dir}"]="${catalog_max}"
     if ((catalog_max > all_max)); then
       all_max="${catalog_max}"
       all_max_dir="${dir}"
     fi
-  done < <(base_sqlite_catalog_max_versions)
+  done <<<"${catalogs}"
 
   for dir in "${!base_max_versions[@]}"; do
     if [[ "${dir}" == db/common ]]; then
@@ -382,15 +300,11 @@ for dir in "${migration_dirs[@]}"; do
   fi
 done
 
-if ! establish_base_ref; then
+if ! validate_new_postgres_migration_versions; then
   overall_status=1
-else
-  if ! validate_new_postgres_migration_versions; then
-    overall_status=1
-  fi
-  if ! validate_new_sqlite_migration_versions; then
-    overall_status=1
-  fi
+fi
+if ! validate_new_sqlite_migration_versions; then
+  overall_status=1
 fi
 
 if ((overall_status != 0)); then

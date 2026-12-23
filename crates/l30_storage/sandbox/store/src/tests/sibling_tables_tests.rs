@@ -555,3 +555,183 @@ async fn apply_state_reports_update_only_sandboxes_active_on_the_reporting_node(
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clearing_template_ssh_delivers_a_new_generation_without_a_sandbox_override() -> TestResult
+{
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let node = insert_node(&db.pool).await?;
+    let id = insert_sandbox(&db.pool, None, "started").await?;
+    place_on(&db.pool, id, node).await?;
+    let sandbox = SandboxId::from_uuid(id);
+    let template_id = Uuid::now_v7();
+    // An unreadable revision counts as none, with SSH closed, instead of
+    // failing the batch.
+    for (stored, revision, enabled) in [
+        (serde_json::json!("old"), 0, true),
+        (serde_json::json!(1), 1, true),
+        (serde_json::json!(2), 2, false),
+    ] {
+        let mut doc = serde_json::json!({"template_revision": stored});
+        if enabled {
+            doc["access"] = serde_json::json!({"ssh": {"state":"enabled"}});
+        }
+        sqlx::query(sql!(
+            "INSERT INTO templates (id, name, guest_config)
+                         VALUES ($1, 'tmpl-store-test', $2)
+                         ON CONFLICT (name) DO UPDATE SET guest_config = EXCLUDED.guest_config"
+        ))
+        .bind(template_id)
+        .bind(doc)
+        .execute(&db.pool)
+        .await?;
+        let row = crate::node_desired_state::partition(&db.pool, &[sandbox], node)
+            .await?
+            .pop()
+            .expect("assigned");
+        assert_eq!(row.guest_config_generation, revision);
+        assert_eq!(
+            row.guest_config
+                .expect("explicit delivery")
+                .ssh()
+                .is_some_and(|policy| policy.state.is_enabled()),
+            enabled && revision > 0
+        );
+        let api = crate::guest_config::get(&db.pool, sandbox)
+            .await?
+            .expect("row");
+        assert_eq!(api.generation, revision);
+        assert_eq!(
+            api.apply_state,
+            (revision > 0).then_some(pplx_space_guest_config::ApplyState::Pending)
+        );
+        let missed = crate::guest_config::record_apply_states(
+            &db.pool,
+            node,
+            &[crate::guest_config::GuestConfigApplyReport {
+                sandbox_id: sandbox,
+                attempted_generation: revision,
+                applied_generation: revision,
+                apply_state: pplx_space_guest_config::ApplyState::Applied,
+                error: None,
+                service_generation: None,
+                guest_capabilities: None,
+            }],
+        )
+        .await?;
+        assert!(missed.is_empty());
+    }
+    Ok(())
+}
+
+/// The first reported SSH host key is pinned inside the update itself: a
+/// report that raced it, read before the pin existed, still cannot replace it.
+#[tokio::test(flavor = "multi_thread")]
+async fn first_reported_ssh_host_key_stays_pinned() -> TestResult {
+    use pplx_space_guest_config::{ApplyState, ObservedGuestCapabilities};
+
+    use crate::guest_config::{self, GuestConfigApplyReport};
+
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let node = insert_node(&db.pool).await?;
+    let id = insert_sandbox(&db.pool, None, "started").await?;
+    place_on(&db.pool, id, node).await?;
+    let sandbox_id = SandboxId::from_uuid(id);
+    let caps = |key: Option<&str>| ObservedGuestCapabilities {
+        ssh_host_key_public: key.map(|key| format!("ssh-ed25519 {key}")),
+        ssh_host_key_fingerprint: key.map(|key| format!("SHA256:{key}")),
+        ..ObservedGuestCapabilities::default_hardware_vm_linux()
+    };
+    let report = async |key: Option<&str>, instance: &str| {
+        let mut observed = caps(key);
+        observed.ssh_host_instance = key.map(|_| instance.to_owned());
+        guest_config::record_apply_states(
+            &db.pool,
+            node,
+            &[GuestConfigApplyReport {
+                sandbox_id,
+                attempted_generation: 0,
+                applied_generation: 0,
+                apply_state: ApplyState::Applied,
+                error: None,
+                service_generation: None,
+                guest_capabilities: Some(&observed),
+            }],
+        )
+        .await
+    };
+
+    let (a, b) = tokio::join!(report(Some("a"), "1"), report(Some("b"), "1"));
+    assert!(a?.is_empty() && b?.is_empty());
+    let first = guest_config::get(&db.pool, sandbox_id)
+        .await?
+        .expect("row")
+        .guest_capabilities
+        .expect("pinned");
+    assert!(first.ssh_identity_conflict);
+    assert!(matches!(
+        first.ssh_host_key_fingerprint.as_deref(),
+        Some("SHA256:a" | "SHA256:b")
+    ));
+
+    assert!(
+        report(None, "1").await?.is_empty(),
+        "a report without a key lands"
+    );
+    assert!(
+        report(Some("c"), "1").await?.is_empty(),
+        "key conflicts do not discard policy reports"
+    );
+    let stored = guest_config::get(&db.pool, sandbox_id)
+        .await?
+        .and_then(|row| row.guest_capabilities)
+        .expect("capabilities stored");
+    assert_eq!(stored, first);
+    assert!(report(Some("fresh"), "2").await?.is_empty());
+    assert!(report(Some("old"), "1").await?.is_empty());
+    let refreshed = guest_config::get(&db.pool, sandbox_id)
+        .await?
+        .expect("row")
+        .guest_capabilities
+        .expect("key");
+    assert_eq!(
+        refreshed.ssh_host_key_fingerprint.as_deref(),
+        Some("SHA256:fresh")
+    );
+    assert!(!refreshed.ssh_identity_conflict);
+
+    // A pin whose report named no host instance is just as firm.
+    let id = insert_sandbox(&db.pool, None, "started").await?;
+    place_on(&db.pool, id, node).await?;
+    let sandbox_id = SandboxId::from_uuid(id);
+    for key in ["a", "b"] {
+        let observed = caps(Some(key));
+        guest_config::record_apply_states(
+            &db.pool,
+            node,
+            &[GuestConfigApplyReport {
+                sandbox_id,
+                attempted_generation: 0,
+                applied_generation: 0,
+                apply_state: ApplyState::Applied,
+                error: None,
+                service_generation: None,
+                guest_capabilities: Some(&observed),
+            }],
+        )
+        .await?;
+    }
+    let unnamed = guest_config::get(&db.pool, sandbox_id)
+        .await?
+        .expect("row")
+        .guest_capabilities
+        .expect("key");
+    assert_eq!(
+        unnamed.ssh_host_key_fingerprint.as_deref(),
+        Some("SHA256:a")
+    );
+    assert!(unnamed.ssh_identity_conflict);
+    Ok(())
+}

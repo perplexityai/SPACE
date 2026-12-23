@@ -1019,6 +1019,7 @@ async fn native_executor_persists_operator_policy_on_update_and_template_reset()
                 payload: UpdateSandboxOperationPayload {
                     sandbox_id,
                     request,
+                    legacy_guest_config: None,
                 }
                 .into_json(),
                 attempts: 1,
@@ -1707,6 +1708,7 @@ fn public_create_request() -> pplx_space_public_api::CreateSandboxRequest {
             disk_mib: None,
         }),
         network_policy: None,
+        guest_config: None,
         auto_lifecycle: None,
         idle_timeout: None,
         idle_action: None,

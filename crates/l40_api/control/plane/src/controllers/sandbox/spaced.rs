@@ -135,6 +135,36 @@ impl GuestAccess<'_> {
         })
     }
 
+    pub async fn relay_ssh<S>(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        metric_identity: SandboxApiMetricIdentity,
+        inbound: S,
+    ) -> Result<tonic::Streaming<pplx_space_sbx_mgr_client::proto::SshRelayChunk>, ControllerError>
+    where
+        S: Stream<Item = pplx_space_sbx_mgr_client::proto::SshRelayChunk> + Send + 'static,
+    {
+        let mut client = self
+            .spaced_client(
+                db,
+                sandbox,
+                metric_identity,
+                Some(ExecutionActivityKind::Access),
+            )
+            .await?;
+        let request = client.runtime_request(inbound)?;
+        let response = timeout_runtime_call(
+            sandbox.id,
+            "relay_ssh",
+            NodeApiOperationBudget::StreamOpen,
+            client.client.relay_ssh(request),
+        )
+        .await
+        .inspect_err(|err| client.retire_after_call_failure(err))?;
+        Ok(response.into_inner())
+    }
+
     pub async fn spaced_wait_ready(
         &self,
         db: &Db,

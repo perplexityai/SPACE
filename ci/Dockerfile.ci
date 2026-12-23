@@ -38,15 +38,18 @@ RUN sed -i \
       acl \
       attr \
       btrfs-progs \
-      e2fsprogs \
       ca-certificates \
+      cryptsetup-bin \
       curl \
+      dmsetup \
       docker.io \
+      e2fsprogs \
       gettext-base \
       gcc \
       gnupg \
       iproute2 \
       jq \
+      kmod \
       libc6-dev \
       libcap2-bin \
       make \

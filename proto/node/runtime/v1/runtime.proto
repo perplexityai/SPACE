@@ -30,6 +30,7 @@ message CgroupLimits {
   optional uint32 vcpu_count = 1;
   optional uint64 memory_mib = 2; // Host cgroup memory.max in MiB
   optional uint32 pids_max = 3;
+  optional uint32 cpu_weight = 4; // Opt-in cpu.weight, 1..=10000; unset keeps the kernel default
 }
 
 // Host-neutral integrity contract. The environment determines immutable sources
@@ -110,6 +111,8 @@ message UpdateCgroupRequest {
   string sandbox_id = 1;
   CgroupLimits cgroup_limits = 2;
   string execution_id = 3;
+  // Zero means fixed headroom. Absence means the sender's policy is unknown.
+  optional uint64 memory_headroom_guest_mib_per_mib = 4;
 }
 
 message UpdateCgroupResponse {}

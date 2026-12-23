@@ -1,8 +1,16 @@
+load("@aspect_rules_js//js:defs.bzl", "js_library")
 load("//bazel:ts.bzl", "space_ts_library")
+
+js_library(
+    name = "comparison_css",
+    srcs = ["comparison.module.css"],
+    visibility = ["//ui:__subpackages__"],
+)
 
 space_ts_library(
     name = "templates",
     srcs = [
+        "comparison.tsx",
         "links.ts",
         "node-availability-table.tsx",
         "page.tsx",

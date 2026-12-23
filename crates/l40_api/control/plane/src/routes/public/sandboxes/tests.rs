@@ -408,6 +408,7 @@ fn create_request_with_auto_lifecycle(
         metadata: Default::default(),
         resources: None,
         network_policy: None,
+        guest_config: None,
         auto_lifecycle,
         idle_timeout: None,
         idle_action: None,

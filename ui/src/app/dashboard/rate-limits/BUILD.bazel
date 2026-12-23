@@ -1,4 +1,11 @@
+load("@aspect_rules_js//js:defs.bzl", "js_library")
 load("//bazel:ts.bzl", "space_ts_library")
+
+js_library(
+    name = "rates_css",
+    srcs = ["rates.module.css"],
+    visibility = ["//ui:__subpackages__"],
+)
 
 space_ts_library(
     name = "rate-limits",
@@ -9,6 +16,7 @@ space_ts_library(
         "//:node_modules/@types/react",
         "//:node_modules/antd",
         "//:node_modules/react",
+        "//ui/src/components",
         "//ui/src/lib",
     ],
 )

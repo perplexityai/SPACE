@@ -16,21 +16,44 @@ func TestApplyColdBootRestoreRequest(t *testing.T) {
 		ActivationAttemptId: ptr("019de674-63d7-7ef0-a588-8e106a878093"),
 	}
 
-	t.Run("sets target for suspend-cold-boot checkpoint", func(t *testing.T) {
+	t.Run("sets target and blocking for suspend-cold-boot checkpoint", func(t *testing.T) {
 		req := &pb.StartRequest{Checkpoint: ptr(suspendColdBootCheckpoint), RouteIdentity: attempt}
-		if err := applyColdBootRestoreRequest(req, ptr(target)); err != nil {
+		if err := applyColdBootRestoreRequest(req, ptr(target), ""); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if req.ColdBootTargetEnvironment == nil || *req.ColdBootTargetEnvironment != target {
 			t.Fatalf("got ColdBootTargetEnvironment=%v, want %q", req.ColdBootTargetEnvironment, target)
 		}
+		if !req.Blocking {
+			t.Fatalf("got Blocking=false, want true for validated suspend-cold-boot upgrade")
+		}
 	})
 
 	t.Run("rejects suspend-cold-boot without target", func(t *testing.T) {
 		req := &pb.StartRequest{Checkpoint: ptr(suspendColdBootCheckpoint), RouteIdentity: attempt}
-		err := applyColdBootRestoreRequest(req, nil)
+		err := applyColdBootRestoreRequest(req, nil, "")
 		if status.Code(err) != codes.InvalidArgument {
 			t.Fatalf("got code %v (err=%v), want InvalidArgument", status.Code(err), err)
+		}
+		if req.Blocking {
+			t.Fatalf("a refused request must keep Blocking=false")
+		}
+		if req.ColdBootTargetEnvironment != nil {
+			t.Fatalf("a refused request must not carry the target")
+		}
+	})
+
+	t.Run("rejects suspend-cold-boot with conflicting stopped materialization artifact", func(t *testing.T) {
+		req := &pb.StartRequest{Checkpoint: ptr(suspendColdBootCheckpoint), RouteIdentity: attempt}
+		err := applyColdBootRestoreRequest(req, ptr(target), "019f8000-0000-7000-8000-000000000001")
+		if status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("got code %v (err=%v), want InvalidArgument", status.Code(err), err)
+		}
+		if req.Blocking {
+			t.Fatalf("a refused request must keep Blocking=false")
+		}
+		if req.ColdBootTargetEnvironment != nil {
+			t.Fatalf("a refused request must not carry the target")
 		}
 	})
 
@@ -40,9 +63,12 @@ func TestApplyColdBootRestoreRequest(t *testing.T) {
 			"no attempt in route": {RouteGeneration: ptr(uint64(3))},
 		} {
 			req := &pb.StartRequest{Checkpoint: ptr(suspendColdBootCheckpoint), RouteIdentity: route}
-			err := applyColdBootRestoreRequest(req, ptr(target))
+			err := applyColdBootRestoreRequest(req, ptr(target), "")
 			if status.Code(err) != codes.InvalidArgument {
 				t.Fatalf("%s: got code %v (err=%v), want InvalidArgument", name, status.Code(err), err)
+			}
+			if req.Blocking {
+				t.Fatalf("%s: a refused request must keep Blocking=false", name)
 			}
 			if req.ColdBootTargetEnvironment != nil {
 				t.Fatalf("%s: a refused request must not carry the target", name)
@@ -52,16 +78,25 @@ func TestApplyColdBootRestoreRequest(t *testing.T) {
 
 	t.Run("rejects stray target on ordinary suspend checkpoint", func(t *testing.T) {
 		req := &pb.StartRequest{Checkpoint: ptr("suspend"), RouteIdentity: attempt}
-		err := applyColdBootRestoreRequest(req, ptr(target))
+		err := applyColdBootRestoreRequest(req, ptr(target), "")
 		if status.Code(err) != codes.InvalidArgument {
 			t.Fatalf("got code %v (err=%v), want InvalidArgument", status.Code(err), err)
+		}
+		if req.Blocking {
+			t.Fatalf("a refused request must keep Blocking=false")
+		}
+		if req.ColdBootTargetEnvironment != nil {
+			t.Fatalf("a refused request must not carry the target")
 		}
 	})
 
 	t.Run("leaves ordinary suspend untouched without target", func(t *testing.T) {
 		req := &pb.StartRequest{Checkpoint: ptr("suspend")}
-		if err := applyColdBootRestoreRequest(req, nil); err != nil {
+		if err := applyColdBootRestoreRequest(req, nil, ""); err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+		if req.Blocking {
+			t.Fatalf("ordinary suspend must keep Blocking=false")
 		}
 		if req.ColdBootTargetEnvironment != nil {
 			t.Fatalf("unexpected ColdBootTargetEnvironment=%v", *req.ColdBootTargetEnvironment)

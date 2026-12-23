@@ -120,30 +120,51 @@ enum InstalledPolicy {
 /// part-way through an install, including a reload of the policy it already
 /// holds, the gateway still shows that policy, which isn't in force yet, and a
 /// pull would repeat the install. A gateway that doesn't report its state with
-/// its policy can't show that. Fails only when the policy read does.
+/// its policy can't show that. Also says whether the read gateway checks a
+/// pulled policy's digest; one not read is unchecked. Fails only when the
+/// policy read does.
 async fn installed_policy<I, P>(
     read_install: impl FnOnce() -> I,
     read_policy: impl FnOnce() -> P,
     holds_effective: impl FnOnce(&FetchedNetworkPolicy) -> bool,
-) -> Result<InstalledPolicy, Status>
+) -> Result<(InstalledPolicy, DigestCheck), Status>
 where
     I: std::future::Future<Output = NetGatewayInstall>,
     P: std::future::Future<Output = Result<FetchedNetworkPolicy, Status>>,
 {
     use pplx_space_net_gateway_client::proto::NetworkState;
     match read_install().await {
-        NetGatewayInstall::Installing => return Ok(InstalledPolicy::Pending),
-        NetGatewayInstall::Other => return Ok(InstalledPolicy::Differs),
+        NetGatewayInstall::Installing => {
+            return Ok((InstalledPolicy::Pending, DigestCheck::Unchecked));
+        }
+        NetGatewayInstall::Other => return Ok((InstalledPolicy::Differs, DigestCheck::Unchecked)),
         NetGatewayInstall::Ready => {}
     }
     let current = read_policy().await?;
     let held = holds_effective(&current);
-    Ok(match current.state {
+    let installed = match current.state {
         NetworkState::Ready if held => InstalledPolicy::Matches,
         NetworkState::PendingPolicy => InstalledPolicy::Pending,
         NetworkState::Unspecified if held => InstalledPolicy::Shown,
         _ => InstalledPolicy::Differs,
-    })
+    };
+    Ok((installed, current.digest))
+}
+
+/// Whether the applied record matches the effective policy: the same
+/// generation and source, and a recorded reference that is empty, as from a
+/// gateway that doesn't check digests or a release before references were
+/// recorded, or names the effective policy.
+fn network_policy_markers_match(
+    sandbox: &crate::db::SandboxRow,
+    effective_policy: &crate::service::network_policy::EffectiveNetworkPolicy,
+    effective_policy_ref: &pplx_space_net_common::EffectiveNetworkPolicyRef,
+) -> bool {
+    sandbox.applied_network_policy_generation == effective_policy.generation
+        && sandbox.applied_network_policy_source
+            == SandboxManagerService::network_policy_applied_source(effective_policy.inherited)
+        && (sandbox.applied_network_policy_ref.is_empty()
+            || sandbox.applied_network_policy_ref == effective_policy_ref.to_string())
 }
 
 /// How the per-sandbox reconcile delivers the effective policy.
@@ -1295,11 +1316,9 @@ impl SandboxManagerService {
     ) -> Result<ApplyDecisionKind, NetworkPolicyReconcileError> {
         let effective_policy = self.effective_network_policy(sandbox).await?;
         let effective_policy_ref = effective_network_policy_ref(sandbox, &effective_policy)?;
-        let applied_source = Self::network_policy_applied_source(effective_policy.inherited);
-        let markers_match = sandbox.applied_network_policy_generation
-            == effective_policy.generation
-            && sandbox.applied_network_policy_source == applied_source;
-        let installed = installed_policy(
+        let markers_match =
+            network_policy_markers_match(sandbox, &effective_policy, &effective_policy_ref);
+        let (installed, read_digest) = installed_policy(
             || net_gateway_install(&sandbox.id),
             || fetch_network_policy(&sandbox.id),
             |current| {
@@ -1319,7 +1338,7 @@ impl SandboxManagerService {
                     "failed to read net-gateway policy before repair; applying desired policy"
                 );
             }
-            InstalledPolicy::Differs
+            (InstalledPolicy::Differs, DigestCheck::Unchecked)
         });
         let (decision, pull) = match network_policy_delivery(markers_match, installed) {
             NetworkPolicyDelivery::Skip => {
@@ -1347,7 +1366,7 @@ impl SandboxManagerService {
         {
             return Ok(withheld);
         }
-        if pull {
+        let digest = if pull {
             refresh_network_policy(
                 &self.db,
                 &sandbox.id,
@@ -1357,13 +1376,17 @@ impl SandboxManagerService {
             .await
             .inspect_err(|_| {
                 crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "gateway");
-            })?;
-        }
+            })?
+        } else {
+            read_digest
+        };
         self.mark_network_policy_applied(
             &sandbox.id,
             effective_policy.inherited,
             effective_policy.generation,
+            effective_policy.authority,
             sandbox.netgtw_pid,
+            &digest.installed_reference(&effective_policy_ref),
         )?;
         crate::metrics::reconcile::apply_applied(FACET_NETWORK_POLICY, decision.as_str());
         Ok(decision)

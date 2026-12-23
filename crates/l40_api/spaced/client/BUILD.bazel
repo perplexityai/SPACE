@@ -63,6 +63,8 @@ space_rust_test(
     crate_features = ["default"],
     crate_name = "pplx_space_spaced_client",
     crate_root = "src/lib.rs",
+    # Match Cargo: merged ignored examples report ok without compiling their body; only runnable ones get coverage.
+    doc_test_flags = ["--test-args=--include-ignored"],
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [

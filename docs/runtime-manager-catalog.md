@@ -224,13 +224,15 @@ space-rtmgr list --kind runtime --wide
 
 The managed release is published under `/space/vendor/artifacts/cloud-hypervisor`,
 independently of Firecracker's store. Runtime-manager's
-`--cloud-hypervisor-release-source` can point at a mirror with the same release
-asset layout; it cannot change the compiled pins. An unsupported host architecture
+`--cloud-hypervisor-release-source` and `--cloud-hypervisor-kernel-source` can
+point at mirrors with the same `<tag>/<asset>` layout; neither can change the
+compiled pins. An unsupported host architecture
 is refused with `FailedPrecondition`. Omitting `--runtime` from `runtimes available`
 lists Firecracker releases; pass `--runtime cloud-hypervisor` to list CH.
 
-Release sources must use credential-free HTTPS URLs. Userinfo, query parameters
-and fragments are refused; authentication must not be embedded in these URLs.
+Release and kernel HTTPS sources must use credential-free HTTPS URLs. Userinfo,
+query parameters and fragments are refused; authentication must not be embedded
+in these URLs.
 
 Installation does not add a runnable environment, change defaults, or qualify
 any guest kernel, snapshot format or GPU. Diagnostics report the installed CH
@@ -241,24 +243,54 @@ Finish upgrading both artifact services before submitting CH installs. An older
 node-manager lacks the pin and refuses publication. Such a failed operation
 must be resubmitted after the upgrade; existing Firecracker work is unaffected.
 
-The ARM64 boot environment also pins upstream `Image-arm64` from
-[the Cloud Hypervisor Linux release](https://github.com/cloud-hypervisor/linux/releases/tag/ch-release-v7.2.8-20261009).
-The embedded kernel banner is `7.2.8+`; its file length is 24,177,152 bytes.
-The content SHA-256 is
-`8f8f3d5a983809f87a4e1e9a13053a3361fda47ef04e09c771a41c5e037cb6c2`;
-the SHA-256/4096-byte/no-salt fs-verity measurement is
-`26a86972db2461c90fea9945b577e24734f4ec7fcb9e4060c2dba401e5832176`.
-The latter was checked with the Linux enable/measure ioctls on a disposable
-btrfs copy. The HTTPS source uses the same bounded transport as release downloads;
+Cloud Hypervisor guest kernels are downloaded from
+[the Cloud Hypervisor Linux release](https://github.com/cloud-hypervisor/linux/releases/tag/ch-release-v7.2.8-20261009)
+(or a mirror configured via `--cloud-hypervisor-kernel-source`). Upstream
+rebuilt that non-immutable tag on 2026-11-25 from the same commit
+(`639d0886248cd90799b0b590f7a62a1a3565a815`) with identical toolchain and
+compile commands, changing only embedded build metadata (runner hostname, UTS
+timestamp, GNU Build-ID, and initramfs CPIO timestamps). Because artifact
+identities are never silently reassigned, the original 2026-10-09 `7.2.8+`
+pins (`edfeb8a8...` x86-64, `8f8f3d5a...` arm64) and their fs-verity
+measurements remain retained in the compiled catalog for existing on-disk
+installs, while the verified 2026-11-25 rebuild carries the distinct
+`7.2.8+-20261125` kernel version:
+
+- `vmlinux-x86_64` (48,205,848 bytes, embedded banner `7.2.8+`): SHA-256
+  `d18d6c3ba91d24e9d7776d2d69afc475674b3a2149bd610304acf9cd2ad4b315`, fs-verity
+  (SHA-256, 4096-byte blocks, no salt)
+  `5d242151b40391dc51b150971e2b018755e5177c5a662dc4c0f9b4c9525288ba`.
+- `Image-arm64` (24,177,152 bytes, embedded banner `7.2.8+`): SHA-256
+  `04ecc5b92bb62049053cf5815078bb00eaf9b79dc6593c225caf91051681f75c`, fs-verity
+  (SHA-256, 4096-byte blocks, no salt)
+  `46470d292910d1e8cd5bd1c545b14b545ce40cf5bc70e00dbc443014d2893dca`.
+
+When a source stops offering a kernel, keep its pins and add each environment
+that needs it to `EXISTING_INSTALLS_ONLY` in
+`crates/l40_api/execution/catalog/src/catalog/environment.rs`. Node-ctl then
+stops requesting it, and nodes that hold it are unaffected. The list describes
+the built-in sources: node-ctl doesn't request the environment even where a
+custom source still offers the kernel, so install it there explicitly. A
+runtime-manager test fails when that list and the Cloud Hypervisor kernel source disagree.
+It can't check Firecracker kernels, whose source is a live bucket listing.
+
+The HTTPS source uses the same bounded transport as release downloads;
 node-manager independently authenticates the staged bytes against its catalog.
+Queued kernel download jobs persist their resolved source URL in local state
+and are keyed by kernel version and digest (resubmitting while a job is still
+active returns the existing job without updating its URL), so drain pending CH
+kernel download jobs before changing `--cloud-hypervisor-kernel-source`, or wait
+for active jobs to reach a terminal state before submitting a new install.
 
 ```sh
 space-rtmgr kernels available --runtime cloud-hypervisor-54.0
-space-rtmgr kernels install '7.2.8+' --runtime cloud-hypervisor-54.0
+space-rtmgr kernels install '7.2.8+-20261125' --runtime cloud-hypervisor-54.0
 ```
 
 Artifacts referenced by compiled environments are retained by the removal guard,
-including CH. Installation remains separate from execution permission. See
+including both historical `7.2.8+` (`ch-54.0-linux-7.2.8`) and rebuilt
+`7.2.8+-20261125` (`ch-54.0-linux-7.2.8-20261125`) CH kernels. Installation
+remains separate from execution permission. See
 [the local builder and worker exercise](execution-environments.md#local-x86-64-builder-and-worker-exercise)
 for explicit policy configuration, template builds and sandbox creation.
 

@@ -1,4 +1,51 @@
 load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
+load("//bazel:rust_graph.bzl", "rust_normal_graph")
+
+_STORE = "pplx_space_sbx_mgr_store"
+
+_NO_STORE_TESTS = {_STORE: ["test-support"]}
+
+rust_normal_graph(
+    name = "service_graph",
+    allowed = {
+        "pplx_space_sqlite": [_STORE],
+        "rusqlite": [
+            _STORE,
+            "pplx_space_sqlite",
+            "pplx_space_common_jobs",
+            "pplx_space_sql_codec",
+        ],
+    },
+    forbidden = _NO_STORE_TESTS,
+    required = [
+        _STORE,
+        "pplx_space_sqlite",
+        "rusqlite",
+        "pplx_space_sbx_mgr",
+        "space_sbxmgr_svc",
+    ],
+    roots = [
+        ":space-sbxmgr-svc",
+        "//crates/l40_api/sbx/mgr/server:lib",
+    ],
+    visibility = ["//bazel:__pkg__"],
+)
+
+# Migration roots share the store feature restriction, not the SQLite boundary.
+rust_normal_graph(
+    name = "migration_graph",
+    forbidden = _NO_STORE_TESTS,
+    required = [
+        _STORE,
+        "pplx_space_db_migrate",
+        "space_db_migrator",
+    ],
+    roots = [
+        "//crates/l30_storage/db/migrate:lib",
+        "//crates/l50_app/db/migrator:space-db-migrator",
+    ],
+    visibility = ["//bazel:__pkg__"],
+)
 
 space_rust_binary(
     name = "space-sbxmgr-svc",
