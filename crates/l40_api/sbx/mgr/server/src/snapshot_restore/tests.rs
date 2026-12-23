@@ -14,6 +14,9 @@ tokio::task_local! {
 pub(crate) struct ScopedReceive {
     pub(crate) canonical: PathBuf,
     pub(crate) download: PathBuf,
+    /// Every scope a restore pulled metadata into, in order.
+    pub(crate) scopes:
+        std::sync::Arc<std::sync::Mutex<Vec<pplx_space_snapshot_model::TransferScopeId>>>,
 }
 
 pub(crate) fn canonical_or(path: PathBuf) -> PathBuf {
@@ -29,6 +32,7 @@ impl ScopedReceive {
         uri: &str,
         scope: pplx_space_snapshot_model::TransferScopeId,
     ) -> RestoreMetadataStaged {
+        self.scopes.lock().unwrap().push(scope);
         let meta = serde_json::from_slice(
             &std::fs::read(self.download.join("snapshot/snapshot.json")).unwrap(),
         )

@@ -160,9 +160,9 @@ pub fn retire_orphan_quarantine_restore_transfer_scope(
 /// Claim cleanup of a retryable interrupted-restore scope with the current or
 /// a strictly newer control-plane activation attempt.
 ///
-/// This deliberately retains the physical scope and staging path. Cancellation
-/// does not permanently close a volume-manager scope, so the new owner can
-/// reuse it after cleanup while a crash leaves a durable retry reference.
+/// This deliberately retains the physical scope and staging path, so a crash
+/// during cleanup leaves a durable reference to both. After cleanup the owner
+/// moves to a new scope with [`replace_cleaned_restore_transfer_scope`].
 pub fn claim_retryable_restore_transfer_scope_if_current_or_newer(
     conn: &Connection,
     sandbox_id: &str,
@@ -217,6 +217,64 @@ pub fn claim_retryable_restore_transfer_scope_if_current_or_newer(
             activation_attempt_id.to_string(),
             sandbox_id,
             transfer_scope_id.to_string(),
+            now()?,
+        ],
+    )?;
+    Ok(changed == 1)
+}
+
+/// Replace a retryable restore's scope, which its owner has cancelled and
+/// cleaned, with a new one.
+///
+/// Volume-manager can refuse new pulls for a scope it cancelled, so a retry
+/// needs a scope that was never cancelled. The caller must have confirmed
+/// that the old scope's writers stopped and its staging is gone: this row was
+/// the only durable reference to them. Returns `false` and changes nothing
+/// when another attempt owns the scope or the sandbox is no longer a
+/// runtime-free interrupted restore.
+pub fn replace_cleaned_restore_transfer_scope(
+    conn: &Connection,
+    sandbox_id: &str,
+    cleaned: pplx_space_snapshot_model::TransferScopeId,
+    execution_generation: ExecutionGeneration,
+    activation_attempt_id: SandboxActivationAttemptId,
+    replacement: pplx_space_snapshot_model::TransferScopeId,
+    staging_dir: &str,
+) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE sandbox_restore_transfer_scopes
+            SET transfer_scope_id = ?5,
+                staging_dir = ?6,
+                created_at = ?7
+          WHERE sandbox_id = ?1
+            AND transfer_scope_id = ?2
+            AND execution_generation = ?3
+            AND activation_attempt_id = ?4
+            AND EXISTS (
+                SELECT 1
+                  FROM sandboxes
+                 WHERE sandboxes.id = ?1
+                   AND sandboxes.state = 'restoring'
+                   AND sandboxes.restore_origin = 'remote'
+                   AND sandboxes.uid IS NULL
+                   AND sandboxes.slot IS NULL
+                   AND sandboxes.guest_cid IS NULL
+                   AND sandboxes.pid IS NULL
+                   AND sandboxes.spaced_host_pid IS NULL
+                   AND sandboxes.netgtw_pid IS NULL
+                   AND sandboxes.vsock_uds_path IS NULL
+                   AND sandboxes.api_socket_path IS NULL
+                   AND sandboxes.current_local_artifact_id IS NULL
+                   AND sandboxes.cleanup_completion IS NULL
+                   AND sandboxes.cleanup_keep_filesystem IS NULL
+            )",
+        params![
+            sandbox_id,
+            cleaned.to_string(),
+            execution_generation.get(),
+            activation_attempt_id.to_string(),
+            replacement.to_string(),
+            staging_dir,
             now()?,
         ],
     )?;

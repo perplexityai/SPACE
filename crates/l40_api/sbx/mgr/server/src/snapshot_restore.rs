@@ -670,6 +670,8 @@ pub(crate) fn publish_remote_restore_metadata(
     sandbox_id: SandboxId,
 ) -> Result<(), RestoreError> {
     let canonical_sandbox_dir = PathBuf::from(paths::sandbox_cache_dir(&sandbox_id.to_string()));
+    #[cfg(test)]
+    let canonical_sandbox_dir = tests::canonical_or(canonical_sandbox_dir);
     publish_remote_restore_metadata_to(stage, sandbox_id, canonical_sandbox_dir)
 }
 
@@ -2084,12 +2086,12 @@ pub async fn restore_pull_rootfs(
 ) -> Result<(), RestoreError> {
     use pplx_space_node_mgr_client::execution_fence::InstanceTarget;
     #[cfg(test)]
-    if tests::SCOPED_RECEIVE
-        .try_with(|receive| {
-            std::fs::rename(&receive.download, &stage.sandbox_dir).unwrap();
-        })
-        .is_ok()
-    {
+    if let Ok(download) = tests::SCOPED_RECEIVE.try_with(|receive| receive.download.clone()) {
+        node_manager
+            .connect()
+            .await
+            .map_err(|error| RestoreError::Other(format!("connect node-manager: {error}")))?;
+        std::fs::rename(download, &stage.sandbox_dir).unwrap();
         return Ok(());
     }
     let target = stage.filesystem_scope_id.map_or(
