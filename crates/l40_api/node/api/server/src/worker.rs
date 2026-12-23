@@ -1012,6 +1012,31 @@ impl WorkerApi for WorkerApiService {
         fwd_sbx_read!(self, "SandboxState", state, r)
     }
 
+    // ── Volumes ──────────────────────────────────────────────────────────────
+
+    // This worker has no code yet that puts a disk into a slot. It says so
+    // with an outcome instead of UNIMPLEMENTED, and sends no evidence: it has
+    // not looked at any slot, so it can prove nothing about the volume.
+    async fn attach_volume(
+        &self,
+        _: Request<crate::proto::AttachVolumeRequest>,
+    ) -> Result<Response<crate::proto::AttachVolumeResponse>, Status> {
+        Ok(Response::new(crate::proto::AttachVolumeResponse {
+            outcome: crate::proto::attach_volume_response::Outcome::LiveAttachUnsupported.into(),
+            cleanup: None,
+        }))
+    }
+
+    async fn detach_volume(
+        &self,
+        _: Request<crate::proto::DetachVolumeRequest>,
+    ) -> Result<Response<crate::proto::DetachVolumeResponse>, Status> {
+        Ok(Response::new(crate::proto::DetachVolumeResponse {
+            outcome: crate::proto::detach_volume_response::Outcome::LiveAttachUnsupported.into(),
+            cleanup: None,
+        }))
+    }
+
     // ── Sandbox state management (sandbox-manager) ───────────────────────────
 
     async fn pause_sandbox(
