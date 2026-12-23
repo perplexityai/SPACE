@@ -63,11 +63,6 @@ tee /etc/audit/rules.d/90-space.rules > /dev/null <<'EOF'
 -w /etc/subuid -p wa -k space-identity
 -w /etc/subgid -p wa -k space-identity
 
-## ── 5. SSH key access ──────────────────────────────────────────────────────
-## Sandbox private key — only root/builder should read this
--w /root/.ssh/sandbox_ed25519 -p r -k space-ssh-key
--w /space/etc/ssh/ -p wa -k space-ssh-config
-
 ## ── 6. Namespace & isolation syscalls ──────────────────────────────────────
 ## Log setns (entering namespaces) and unshare (creating namespaces)
 ## Exclude node-manager (UID 0, expected) — alert on unexpected callers

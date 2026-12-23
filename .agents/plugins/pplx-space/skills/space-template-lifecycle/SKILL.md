@@ -57,9 +57,7 @@ cache mounts. The kernel is a separate artifact, must be a real file on the
 cache filesystem, and is hard-linked into each jail. Failure to stage it must
 keep the node service unready.
 
-## Builder SSH trust
+## Operator SSH
 
-Read the SSH key guidance in `templates/firecracker/seed/README.md` before
-changing key generation, `sandboxSsh`, or seed pubkey injection. The key and seed are deliberately
-per-cluster. Enabling `sandboxSsh` is a cutover: rebuild the registered template
-chain to trust the secret before pods present it.
+Template builds use `spaced`. For optional recovery access, configure the
+operator CA and rebuild from the seed up as described in `docs/operator-ssh.md`.

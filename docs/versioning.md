@@ -109,6 +109,26 @@ Seeds trust no SSH key and have no SSH listener on the network. A builder from
 before `spaced` became the default transport can build from them only with
 `SPACE_BUILDER_TRANSPORT=spaced`, so set that when you roll one back.
 
+Before applying the EKS module that removes the sandbox SSH secret, verify
+that active and rollback builders use `spaced`. Check both the deployed and
+rollback manifests for pod specs that still require the secret. Remove those
+dependencies before applying.
+For each guest that still needs SSH recovery, verify login with a replacement
+identity. If a guest trusts only the retiring key, defer deletion until access
+is migrated or the guest retires. Review the deletion plan before applying.
+
+Helm retains the ExternalSecret
+on upgrade. Once the release no longer declares it, delete the retained
+`externalsecret.external-secrets.io/space-sandbox-ssh` in the SPACE namespace.
+Verify both it and its owned `secret/space-sandbox-ssh` return `NotFound`.
+If the Secret remains, verify ownership and remove it before declaring
+retirement complete. This does not revoke keys already trusted by guests.
+
+New host images have no default sandbox identity. For older Linux guests
+with a network listener, supply
+`space-ssh -i` with an independently provisioned identity. For new images,
+see [operator SSH](operator-ssh.md).
+
 Existing RPC fallbacks remain necessary at the 0.1.0 minimum. Features introduced
 later may require a newer guest and return an explicit unsupported-feature
 response; existing operations must continue working. Raising the minimum to

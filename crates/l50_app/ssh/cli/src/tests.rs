@@ -74,38 +74,29 @@ fn linux_ssh_preserves_namespace_credentials_and_environment_arguments() {
     use super::{Cli, linux_ssh_command};
     use clap::Parser;
     use std::{collections::BTreeMap, ffi::OsString};
-    for explicit in [false, true] {
-        let args = if explicit {
-            vec![
-                "space-ssh",
-                "--user",
-                "root",
-                "--identity-file",
-                "/tmp/key with spaces",
-                "01234567",
-                "printf",
-                "hello world",
-            ]
-        } else {
-            vec!["space-ssh", "01234567", "printf", "hello world"]
-        };
+    let bare = Cli::try_parse_from(["space-ssh", "01234567"]).unwrap();
+    assert!(linux_ssh_command(&bare, "sns-test", &BTreeMap::new()).is_none());
+    for (options, user) in [(&[][..], "user"), (&["--user", "root"][..], "root")] {
+        let mut args = vec!["space-ssh", "--identity-file", "/tmp/key with spaces"];
+        args.extend_from_slice(options);
+        args.extend(["01234567", "printf", "hello world"]);
         let cli = Cli::try_parse_from(args).unwrap();
         let env = BTreeMap::from([
             ("SAFE".into(), "with spaces".into()),
             ("UNSAFE".into(), "line\nbreak".into()),
         ]);
-        let command = linux_ssh_command(&cli, "sns-test", &env);
+        let command = linux_ssh_command(&cli, "sns-test", &env).unwrap();
         assert_eq!(command.get_program(), "sudo");
         let expected: Vec<OsString> = [
             "nsenter",
             "--net=/var/run/netns/sns-test",
             "ssh",
             "-i",
-            if explicit {
-                "/tmp/key with spaces"
-            } else {
-                "/root/.ssh/sandbox_ed25519"
-            },
+            "/tmp/key with spaces",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "IdentityFile=none",
             "-o",
             "StrictHostKeyChecking=no",
             "-o",
@@ -113,7 +104,7 @@ fn linux_ssh_preserves_namespace_credentials_and_environment_arguments() {
             "-o",
             "LogLevel=ERROR",
             "-l",
-            if explicit { "root" } else { "user" },
+            user,
             "-o",
             "SetEnv=SAFE=\"with spaces\"",
             "169.254.0.21",
