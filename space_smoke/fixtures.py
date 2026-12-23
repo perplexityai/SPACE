@@ -162,6 +162,7 @@ from space_smoke.invariants.lifecycle import prove_idle_deadline_reset
 from space_smoke.network_policy import NetworkPolicyAssertions
 from space_smoke.node_ctl_facets import sync_node_ctl_facet
 from space_smoke.runtime import (
+    BackgroundWork,
     Compensation,
     InconclusiveSmoke,
     InvariantViolation,
@@ -4420,6 +4421,139 @@ class SuspendCodecAssertions:
             "streamed_upload", {"job_id": streamed[-1].job_id, "kind": streamed[-1].kind}
         )
         return streamed[-1]
+
+    @contextmanager
+    def interrupting_streamed_restore(
+        self, node_name: str, *, payload_bytes: int, window_seconds: int = 900
+    ) -> Iterator[None]:
+        """Kill sandbox-manager on `node_name` while the body's restore streams its rootfs.
+
+        sandbox-manager is volume-manager's caller, so its death ends the
+        receive while node-manager and volume-manager keep running. The
+        restarted sandbox-manager then cancels the old transfer scope before
+        it retries, and volume-manager refuses a cancelled scope from then on.
+        When the body completes, requires:
+
+        - the kill landed mid-stream: the receiver had read less than the
+          `payload_bytes` of incompressible data the stream carries, and no
+          instance was published;
+        - node-manager ended the receive, and neither it nor volume-manager
+          restarted, so volume-manager still remembers what it cancelled;
+        - sandbox-manager's scope row moved to a new scope, which it does
+          only after volume-manager confirms the old scope's cancellation;
+        - volume-manager completed the snapshot's file downloads into that
+          scope, and it never downloaded the rootfs as a file, so the retry
+          streamed it.
+
+        sandbox-manager's pod is replaced first: the kubelet delays each
+        restart of a container that keeps dying, and after earlier kills that
+        delay can outlast the API's wait for the restore.
+
+        The cleanup is armed before the interrupter starts. It ends the
+        interrupter and waits for sandbox-manager to answer again.
+        """
+
+        self._control.restart_node_service(node_name, "sandbox-manager", timeout=300)
+        token = secrets.token_hex(8)
+        reports: list[Mapping[str, Any]] = []
+        sandbox_id = self._fixture.sandbox.sandbox_id
+        started: list[BackgroundWork] = []
+
+        def settle() -> None:
+            deadline = time.monotonic() + 60
+            while True:
+                # Repeated: a body that failed at once can get here first.
+                self._control.end_streamed_restore_interrupt(node_name, token=token)
+                running = any(work.running for work in started)
+                if not running and self._control.sandbox_manager_answers(node_name):
+                    return
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"the restore interrupter on {node_name} is still running"
+                        if running
+                        else f"sandbox-manager on {node_name} didn't come back"
+                    )
+                time.sleep(0.5)
+
+        end = self._scope.defer(f"end the restore interrupter on {node_name}", settle, critical=True)
+        work = background(
+            f"restore interrupter on {node_name}",
+            lambda: reports.append(
+                self._control.interrupt_streamed_restore(
+                    node_name, sandbox_id, token=token, window_seconds=window_seconds
+                )
+            ),
+        )
+        started.append(work)
+        try:
+            yield
+        finally:
+            end.release()
+            self._fixture.record("restore_interrupt", reports)
+        work.join(timeout=1)
+        self._expect_interrupted_restore_retried(node_name, reports[0], payload_bytes)
+
+    def _expect_interrupted_restore_retried(
+        self, node_name: str, report: Mapping[str, Any], payload_bytes: int
+    ) -> None:
+        verify = self._fixture.verify
+        cut = report["interrupted"]
+        verify(cut is not None, "the restore never streamed its rootfs, so nothing was interrupted", report=report)
+        verify(
+            0 < cut["received_bytes"] < payload_bytes
+            and cut["partial_instance"] and not cut["published_instance"]
+            and cut["killed"] and cut["receiver_state_after_kill"] == ["T"],
+            "sandbox-manager wasn't killed partway through the receive",
+            report=report,
+            payload_bytes=payload_bytes,
+        )
+        verify(cut["caller_gone"], "volume-manager kept the killed sandbox-manager's connections", report=report)
+        verify(report["receiver_ended"], "node-manager left the interrupted receive running", report=report)
+        verify(not report["completed_instance"], "the interrupted receive finished anyway", report=report)
+        verify(
+            all(len(cut[name]) == 1 and report[name] == cut[name] for name in ("volume_manager", "node_manager")),
+            "volume-manager or node-manager restarted, so the old scope's cancellation may be forgotten",
+            report=report,
+        )
+        verify(
+            len(report["scopes"]) > 1 and report["scopes"][0] == cut["scope"],
+            "the retry didn't move to a new transfer scope",
+            report=report,
+        )
+        retried = report["scopes"][-1]
+        verify(cut["scope"] not in report["received_scopes"], "a retry streamed into the old scope", report=report)
+        jobs = self._control.transfer_jobs(node_name, self._fixture.sandbox.sandbox_id)
+        pulled = {
+            PurePosixPath(job.local_path).name
+            for job in jobs
+            if job.status == "completed" and f".restore-{retried}/" in job.local_path
+        }
+        verify(
+            {"memory", "vmstate"} <= pulled,
+            "volume-manager didn't download the snapshot into the retry's scope",
+            pulled=sorted(pulled),
+            jobs=[(job.kind, job.status, PurePosixPath(job.local_path).name) for job in jobs],
+        )
+        # A streamed rootfs has no transfer job; the staged fallback downloads it
+        # as one. Checked in every scope, in case a later retry went unseen.
+        staged = [
+            job.local_path
+            for job in jobs
+            if job.status == "completed" and PurePosixPath(job.local_path).name.lstrip(".").startswith("rootfs")
+        ]
+        verify(not staged, "a retry fell back to a staged rootfs download", staged=staged)
+
+    def expect_no_restore_remnants(self, node_name: str, *, timeout: float = 60) -> None:
+        """The worker keeps no staging directory or transfer-scope row for the sandbox."""
+
+        deadline = time.monotonic() + timeout
+        while remnants := self._control.restore_remnants(node_name, self._fixture.sandbox.sandbox_id):
+            self._fixture.verify(
+                time.monotonic() < deadline,
+                "the restore left staging or a transfer-scope row behind",
+                remnants=remnants,
+            )
+            self._fixture.wait(1)
 
     @contextmanager
     def interrupting_btrfs_send(

@@ -1645,6 +1645,7 @@ ON CONFLICT (template_release_id, storage_connection_string) DO UPDATE
 # sandbox-manager's per-sandbox cache root (`SANDBOX_CACHE_DIR` in
 # host-layout's paths); cold eviction removes `<root>/<sandbox uuid>`.
 SANDBOX_CACHE_ROOT = "/space/cache/firecracker/sandboxes"
+SANDBOX_MANAGER_DB = "/space/run/sandbox-manager/sbx-manager.db"
 _COLD_EVICTION_DEFAULT_ENGAGE = 0.75
 _COLD_EVICTION_DEFAULT_TARGET = 0.70
 _COLD_EVICTION_DEFAULT_MIN_IDLE_SECONDS = 25 * 60 * 60
@@ -3684,6 +3685,40 @@ class KindHarness:
             self._node_shell_exec(node_name, script, timeout=60),
             f"end the btrfs-send interrupter on {node_name}",
         )
+
+    def interrupt_streamed_restore(
+        self, node_name: str, sandbox_id: str, *, token: str, window_seconds: int
+    ) -> Mapping[str, Any]:
+        if not re.fullmatch(r"[0-9a-f]{16}", token) or not 0 < window_seconds <= 3600:
+            raise ValueError(f"refusing restore interrupt {token!r} over {window_seconds} s")
+        self._require_isolated_kind("on-node process faults")
+        result = self._docker_exec(
+            node_name, "python3", "-c", _INTERRUPT_STREAMED_RESTORE_SCRIPT,
+            f"space-smoke-restore-interrupt-{token}", _sql_uuid(sandbox_id), str(window_seconds),
+            SANDBOX_CACHE_ROOT, SANDBOX_MANAGER_DB,
+            timeout=window_seconds + 60,
+        )
+        output = _require_ok(result, f"interrupt the streamed restore on {node_name}")
+        return json.loads(output.strip().splitlines()[-1])
+
+    def end_streamed_restore_interrupt(self, node_name: str, *, token: str) -> None:
+        self._require_isolated_kind("on-node process faults")
+        # pkill exits 1 when no interrupter runs: it already ended, or its
+        # exec hasn't started it yet, which is why the caller repeats this.
+        result = self._docker_exec(node_name, "pkill", "-TERM", "-f", f"space-smoke-restore-interrupt-{token}")
+        if result.returncode not in (0, 1):
+            _require_ok(result, f"end the restore interrupter on {node_name}")
+
+    def sandbox_manager_answers(self, node_name: str) -> bool:
+        return self._node_shell_exec(node_name, "/space/bin/space-sbxmgr list > /dev/null", timeout=15).returncode == 0
+
+    def restore_remnants(self, node_name: str, sandbox_id: str) -> list[str]:
+        self._require_isolated_kind("on-node operations")
+        result = self._docker_exec(
+            node_name, "python3", "-c", _RESTORE_REMNANTS_SCRIPT,
+            _sql_uuid(sandbox_id), SANDBOX_CACHE_ROOT, SANDBOX_MANAGER_DB,
+        )
+        return json.loads(_require_ok(result, f"read restore remnants on {node_name}"))
 
     def sandbox_snapshot_dirs(self, node_name: str, sandbox_id: str) -> tuple[str, ...]:
         path = f"{SANDBOX_CACHE_ROOT}/{_sql_uuid(sandbox_id)}/snapshots"
@@ -12663,6 +12698,188 @@ sandboxes="$(/space/bin/space-sbxmgr list)"
 row="$(printf '%s\n' "$sandboxes" | grep -F '__SHORT_ID__' || true)"
 [ -n "$row" ] || exit 3
 printf '%s\n' "$row" | grep -oE '┆ *(__STATES__) *┆' | head -n 1 | tr -d '┆ '
+"""
+
+# Kills sandbox-manager while the sandbox's `btrfs receive` runs, then follows
+# the restore's transfer scope through the retry; see `interrupt_streamed_restore`.
+# The receiver is stopped first, so the kill lands with the stream unfinished
+# however fast the bench is. It's continued once volume-manager has closed the
+# killed caller's connections, inside volume-manager's 10 s teardown wait:
+# node-manager can't answer while its pipe writer is blocked. A detached
+# process continues it too, in case this one is killed. The last line printed is
+# the report; SIGTERM ends the watch with what it has.
+_INTERRUPT_STREAMED_RESTORE_SCRIPT = r"""
+import contextlib, json, os, signal, sqlite3, stat, subprocess, sys, time
+sandbox, window, cache, database = sys.argv[2], float(sys.argv[3]), sys.argv[4], sys.argv[5]
+deadline = time.monotonic() + window
+MIN_RECEIVED = 1 << 20
+report = {"interrupted": None, "receiver_ended": False, "scopes": [], "received_scopes": [], "row_gone": False}
+stopped = backstop = None
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
+
+def release():
+    global stopped
+    if stopped is not None:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(stopped, signal.SIGCONT)
+        stopped = None
+        # Its delayed signal could reach a process that reused the pid.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(backstop.pid, signal.SIGKILL)
+
+def finish(*_):
+    release()
+    print(json.dumps(report), flush=True)
+    os._exit(0)
+
+signal.signal(signal.SIGTERM, finish)
+
+def processes(name):
+    return [int(p) for p in os.listdir("/proc") if p.isdigit() and read(f"/proc/{p}/comm").strip() == name]
+
+def identity(name):
+    # Start time too, so a restart that reused the pid still shows.
+    return [[pid, (read(f"/proc/{pid}/stat").rpartition(")")[2].split() + [""] * 20)[19]] for pid in processes(name)]
+
+def scope_row():
+    with contextlib.closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=5)) as conn:
+        row = conn.execute(
+            "SELECT transfer_scope_id FROM sandbox_restore_transfer_scopes WHERE sandbox_id = ?", (sandbox,)
+        ).fetchone()
+    return row and row[0]
+
+def staging(scope):
+    return f".{sandbox}.restore-{scope}"
+
+def receiver(scope):
+    # btrfs receive runs with this scope's staging directory as its mounted
+    # destination, which tells it from any other sandbox's receive. A streamed
+    # receive reads a pipe; the staged fallback reads a downloaded file.
+    for pid in processes("btrfs"):
+        try:
+            piped = stat.S_ISFIFO(os.stat(f"/proc/{pid}/fd/0").st_mode)
+        except OSError:
+            continue
+        if piped and "receive" in read(f"/proc/{pid}/cmdline").split("\0") and staging(scope) in read(f"/proc/{pid}/mountinfo"):
+            return pid
+    return None
+
+def received_bytes(pid):
+    fields = dict(line.split(": ") for line in read(f"/proc/{pid}/io").splitlines())
+    return int(fields.get("rchar", 0))
+
+def state(pid):
+    return read(f"/proc/{pid}/stat").rpartition(")")[2].split()[:1]
+
+def wait_for(condition, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if condition():
+            return True
+        time.sleep(0.01)
+    return False
+
+def sockets(name):
+    held = set()
+    for pid in processes(name):
+        for fd in os.listdir(f"/proc/{pid}/fd"):
+            with contextlib.suppress(FileNotFoundError):
+                held.add(os.readlink(f"/proc/{pid}/fd/{fd}"))
+    return held
+
+def callers_sockets(pid):
+    # volume-manager's ends of this process's connections to it. `ss` prints
+    # "u_str ESTAB 0 0 * <inode> * <peer inode> users:(...pid=N,...)".
+    listed = subprocess.run(["ss", "-xnpH"], capture_output=True, text=True, check=True, timeout=2).stdout
+    peers = {f"socket:[{line.split()[7]}]" for line in listed.splitlines() if f"pid={pid}," in line}
+    return peers & sockets("space-volmgr-sv")
+
+while time.monotonic() < deadline and report["interrupted"] is None:
+    scope = scope_row()
+    pid = receiver(scope) if scope else None
+    if pid is None or received_bytes(pid) < MIN_RECEIVED:
+        time.sleep(0.005)
+        continue
+    managers = processes("space-sbxmgr-sv")
+    if len(managers) != 1:
+        sys.exit(f"expected one sandbox-manager, found {managers}")
+    backstop = subprocess.Popen(["sh", "-c", f"sleep 8; kill -CONT {pid}"], start_new_session=True,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    stopped = pid
+    # Every wait below ends well before the detached process continues the receiver.
+    held_until = time.monotonic() + 6
+    remaining = lambda: held_until - time.monotonic()
+    try:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGSTOP)
+        if not wait_for(lambda: state(pid) == ["T"], 2):
+            sys.exit("the receive ended before it could be stopped")
+        root = f"{cache}/{staging(scope)}"
+        found = {
+            "scope": scope,
+            "received_bytes": received_bytes(pid),
+            "partial_instance": os.path.isdir(f"{root}/instance.ro"),
+            "published_instance": os.path.exists(f"{root}/instance"),
+            "volume_manager": identity("space-volmgr-sv"),
+            "node_manager": identity("space-nodemgr-s"),
+        }
+        calls = callers_sockets(managers[0])
+        if not calls:
+            sys.exit("volume-manager holds no connection from sandbox-manager")
+        if remaining() <= 0 or state(pid) != ["T"]:
+            sys.exit("the receive moved again before sandbox-manager could be killed")
+        os.kill(managers[0], signal.SIGKILL)
+        found["killed"] = wait_for(lambda: state(managers[0]) in ([], ["Z"]), remaining())
+        # volume-manager stops the transfer after it sees its caller go. This
+        # gives it that head start; `completed_instance` below checks that the
+        # transfer was cut.
+        found["caller_gone"] = wait_for(lambda: not calls & sockets("space-volmgr-sv"), remaining())
+        found["receiver_state_after_kill"] = state(pid)
+    finally:
+        release()
+    receiver_pid, released = pid, time.monotonic()
+    report["scopes"].append(scope)
+    report["interrupted"] = found
+    report["completed_instance"] = False
+
+while report["interrupted"] and time.monotonic() < deadline:
+    if not report["receiver_ended"] and state(receiver_pid) in ([], ["Z"]):
+        report["receiver_ended"] = True
+        report["teardown_seconds"] = round(time.monotonic() - released, 3)
+    # A receive that finished leaves this until the retry clears the old
+    # staging. Sampled: it's normally seen, since sandbox-manager has to restart first.
+    report["completed_instance"] |= os.path.exists(f"{root}/instance")
+    try:
+        scope = scope_row()
+    except sqlite3.OperationalError:
+        # The restarting sandbox-manager is opening its database.
+        time.sleep(0.05)
+        continue
+    report["row_gone"] = scope is None
+    if scope and scope not in report["scopes"]:
+        report["scopes"].append(scope)
+    if scope and scope not in report["received_scopes"] and receiver(scope) not in (None, receiver_pid):
+        report["received_scopes"].append(scope)
+    report["volume_manager"] = identity("space-volmgr-sv")
+    report["node_manager"] = identity("space-nodemgr-s")
+    time.sleep(0.01)
+finish()
+"""
+# What a finished restore must not leave: staging directories and a scope row.
+_RESTORE_REMNANTS_SCRIPT = r"""
+import contextlib, json, os, sqlite3, sys
+sandbox, cache, database = sys.argv[1:]
+found = [name for name in os.listdir(cache) if name.startswith(f".{sandbox}.restore-")]
+with contextlib.closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=5)) as conn:
+    found += [f"scope row {row[0]}" for row in conn.execute(
+        "SELECT transfer_scope_id FROM sandbox_restore_transfer_scopes WHERE sandbox_id = ?", (sandbox,))]
+print(json.dumps(sorted(found)))
 """
 
 # Watches the worker's node-manager and SIGSTOPs it (and an nft child) at a
