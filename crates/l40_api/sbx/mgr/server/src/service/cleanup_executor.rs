@@ -397,6 +397,12 @@ impl SandboxManagerService {
         }
     }
 
+    /// Whether [`Self::ensure_cleanup_executor`] has started the executor.
+    #[cfg(test)]
+    pub(super) fn cleanup_executor_started(&self) -> bool {
+        self.cleanup_executor.started.load(Ordering::Acquire)
+    }
+
     pub(super) fn ensure_cleanup_executor(&self) {
         self.cleanup_executor.wake.notify_one();
         if self.shutdown_token.is_cancelled()

@@ -2490,6 +2490,34 @@ fn record_started_runtime(
     fixture.mark_running(id);
 }
 
+/// Drives `call` until it holds a reference to `id`'s cleanup fence lock
+/// besides the lock map's and the held fence's. `Stop` and `StopExecution`
+/// take that reference only after selection, to wait on the fence, so the
+/// call has selected its target and is waiting there. Fails if the call
+/// answers first; the timeout only bounds a call that never gets there.
+async fn until_waiting_on_fence<T: std::fmt::Debug>(
+    fixture: &CleanupFixture,
+    id: &str,
+    call: std::pin::Pin<&mut impl std::future::Future<Output = T>>,
+    context: &str,
+) {
+    let mut call = call;
+    // The map's reference, the held fence's, and the one read here.
+    const HELD_HERE: usize = 3;
+    let waiting = async {
+        while Arc::strong_count(&fixture.service.cleanup_lock(id)) <= HELD_HERE {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        result = &mut call => panic!("{context}: answered under a held fence: {result:?}"),
+        reached = tokio::time::timeout(Duration::from_secs(10), waiting) => {
+            assert!(reached.is_ok(), "{context}: the call never reached the fence");
+        }
+    }
+}
+
 /// `StopExecution` naming the execution a Start is launching waits on the
 /// cleanup fence the Start holds, then finds the runtime it recorded and
 /// stops it.
@@ -2512,13 +2540,7 @@ async fn stop_execution_waits_for_the_start_it_names() {
                 blocking,
             );
             tokio::pin!(call);
-            // Shows only that the call isn't answered while the fence is
-            // held.
-            tokio::select! {
-                biased;
-                result = &mut call => panic!("{context}: answered under a held fence: {result:?}"),
-                () = tokio::time::sleep(Duration::from_millis(100)) => {}
-            }
+            until_waiting_on_fence(&fixture, &id, call.as_mut(), &context).await;
             record_started_runtime(&fixture, &id, episode.id, &starting);
             drop(fence);
             call.await
@@ -2535,8 +2557,9 @@ async fn stop_execution_waits_for_the_start_it_names() {
 }
 
 /// After a Start fails, its rollback holds the row until it completes:
-/// `StopExecution` naming the Start's execution answers `Unavailable` and
-/// admits nothing, then answers OK with no IDs once the rollback is done.
+/// `StopExecution` naming the Start's execution answers `Unavailable`,
+/// admits nothing and doesn't start the cleanup executor, then answers OK
+/// with no IDs once the rollback is done.
 #[tokio::test]
 async fn stop_execution_after_a_failed_start() {
     if !enter_isolated_test_process() {
@@ -2547,8 +2570,8 @@ async fn stop_execution_after_a_failed_start() {
     // Request the rollback and persist its job as `schedule_activation_cleanup`
     // does, without starting the cleanup executor: its worker would take the
     // cleanup fence and hold it while it waits for a dispatch permit, and the
-    // call below would wait on that fence. The executor starts once the
-    // refusal has been checked.
+    // call below would wait on that fence. The refused call doesn't start it;
+    // the test does, once the refusal has been checked.
     assert_eq!(
         crate::db::request_cleanup_episode(
             &fixture.service.db_conn().unwrap(),
@@ -2592,6 +2615,7 @@ async fn stop_execution_after_a_failed_start() {
     );
     assert_eq!(fixture.state(&id), Some(state));
     assert_eq!(fixture.active_cleanup_job(&id), Some(job));
+    assert!(!fixture.service.cleanup_executor_started());
 
     fixture.service.ensure_cleanup_executor();
     fixture.dispatch_permits.add_permits(1);
@@ -2627,6 +2651,15 @@ fn make_liveness_unreadable(fixture: &CleanupFixture, id: &str) {
     std::os::unix::fs::symlink(&process, sandbox_dir.join("fc.pid")).unwrap();
 }
 
+/// The sandbox's active cleanup job as persisted, if it has one, to
+/// compare before and after a call.
+fn persisted_cleanup_job(fixture: &CleanupFixture, id: &str) -> String {
+    let job = fixture.active_cleanup_job(id).map(|job| {
+        pplx_space_common_jobs::db::get_job(fixture.service.db_conn().unwrap().raw(), &job).unwrap()
+    });
+    format!("{job:?}")
+}
+
 /// A row in `state` with no runtime and nothing else.
 fn row_with_no_runtime(state: SandboxState) -> (CleanupFixture, String) {
     let conn = crate::db::test_conn();
@@ -2637,9 +2670,11 @@ fn row_with_no_runtime(state: SandboxState) -> (CleanupFixture, String) {
 
 /// `StopExecution` of a row with no running runtime. With no cleanup
 /// episode holding the row it answers OK with no IDs, whatever claim the
-/// row keeps; with an activation, its rollback or a recovery holding the
-/// row it compares and answers `Unavailable` or `FailedPrecondition`; with
-/// liveness it can't read, `Unavailable`. It admits nothing either way.
+/// row keeps and whatever cleanup job waits on it; with an activation, its
+/// rollback or a recovery holding the row it compares and answers
+/// `Unavailable` or `FailedPrecondition`; with liveness it can't read,
+/// `Unavailable`. Either way it admits nothing, leaves any cleanup job as it
+/// was, doesn't start the cleanup executor and emits no `StopRequested`.
 /// Plain `Stop` answers every row as before: OK with no IDs.
 #[tokio::test]
 async fn stop_execution_of_a_row_with_no_running_runtime() {
@@ -2731,6 +2766,52 @@ async fn stop_execution_of_a_row_with_no_running_runtime() {
             None,
         ),
         (
+            "stopping, its cleanup job waiting to retry",
+            Box::new(|| {
+                let (fixture, id) = row_with_no_runtime(SandboxState::Stopped);
+                let db = fixture.service.db_conn().unwrap();
+                db.execute(
+                    "UPDATE sandboxes
+                        SET state = 'stopping',
+                            cleanup_state = 'required',
+                            cleanup_completion = 'mark_stopped',
+                            cleanup_keep_filesystem = TRUE
+                      WHERE id = ?1",
+                    [&id],
+                )
+                .unwrap();
+                drop(db);
+                let job = fixture
+                    .service
+                    .persist_cleanup_request(
+                        crate::service::cleanup::AsyncCleanupRequest {
+                            sandbox_id: id.parse().unwrap(),
+                            uuid8: SandboxRuntimeLabel::from_sandbox_id(id.parse().unwrap()),
+                            keep_filesystem: true,
+                            context: "cleanup after stop",
+                            completion: CleanupCompletion::MarkStopped,
+                            immediate_kill: false,
+                            guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
+                            persist_intent: false,
+                            cleanup_id: None,
+                        },
+                        None,
+                    )
+                    .unwrap()
+                    .expect("the stop's job is persisted");
+                pplx_space_common_jobs::db::retry_job(
+                    fixture.service.db_conn().unwrap().raw(),
+                    &job,
+                    "runtime cleanup failed",
+                    600,
+                )
+                .unwrap();
+                (fixture, id)
+            }),
+            named.wire(),
+            None,
+        ),
+        (
             "created, its Create's claim kept",
             claimed(SandboxState::Created, named),
             named.wire(),
@@ -2807,9 +2888,17 @@ async fn stop_execution_of_a_row_with_no_running_runtime() {
         let episode = crate::db::cleanup_episode(&fixture.service.db_conn().unwrap(), &id)
             .unwrap()
             .map(|episode| episode.id);
-        let result = ExecutionRpc::Stop
-            .call(&fixture.service, root_peer(), &id, Some(wire))
-            .await;
+        let job = persisted_cleanup_job(&fixture, &id);
+        let events = crate::service::tests::service_tests::SandboxEventCapture::default();
+        let result = {
+            use tracing_subscriber::layer::SubscriberExt;
+            let _subscriber = tracing::subscriber::set_default(
+                tracing_subscriber::registry().with(events.clone()),
+            );
+            ExecutionRpc::Stop
+                .call(&fixture.service, root_peer(), &id, Some(wire))
+                .await
+        };
         match expected {
             None => assert_eq!(result.unwrap(), Vec::<String>::new(), "{shape}"),
             Some((code, message)) => {
@@ -2830,8 +2919,14 @@ async fn stop_execution_of_a_row_with_no_running_runtime() {
             episode,
             "{shape}"
         );
-        assert!(fixture.active_cleanup_job(&id).is_none(), "{shape}");
+        assert_eq!(persisted_cleanup_job(&fixture, &id), job, "{shape}");
         assert!(fixture.dirty_ids().is_empty(), "{shape}");
+        assert!(!fixture.service.cleanup_executor_started(), "{shape}");
+        let types = events.types.lock().unwrap().clone();
+        assert!(
+            !types.iter().any(|event| event == "stop_requested"),
+            "{shape}: {types:?}"
+        );
         fixture.shutdown().await;
 
         let (plain_fixture, plain_id) = build();
@@ -2936,11 +3031,7 @@ async fn stop_execution_waiting_on_a_suspend_that_completes() {
                     blocking,
                 );
                 tokio::pin!(call);
-                tokio::select! {
-                    biased;
-                    result = &mut call => panic!("{context}: answered under a held fence: {result:?}"),
-                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
-                }
+                until_waiting_on_fence(&fixture, &id, call.as_mut(), &context).await;
                 let artifact = complete_suspend(&fixture, &id);
                 drop(fence);
                 (call.await, artifact)
@@ -2969,11 +3060,7 @@ async fn stop_execution_waiting_on_a_suspend_that_completes() {
         let fence = fixture.service.cleanup_lock(&id).lock_owned().await;
         let call = CleanupRpc::Stop.call(&fixture.service, Some(root_peer()), &id, None, false);
         tokio::pin!(call);
-        tokio::select! {
-            biased;
-            result = &mut call => panic!("plain Stop answered under a held fence: {result:?}"),
-            () = tokio::time::sleep(Duration::from_millis(100)) => {}
-        }
+        until_waiting_on_fence(&fixture, &id, call.as_mut(), "plain Stop").await;
         complete_suspend(&fixture, &id);
         drop(fence);
         call.await
@@ -3002,11 +3089,13 @@ async fn stop_execution_reads_liveness_under_the_fence() {
         let call =
             ExecutionRpc::Stop.call(&fixture.service, root_peer(), &id, Some(running.wire()));
         tokio::pin!(call);
-        tokio::select! {
-            biased;
-            result = &mut call => panic!("answered under a held fence: {result:?}"),
-            () = tokio::time::sleep(Duration::from_millis(100)) => {}
-        }
+        until_waiting_on_fence(
+            &fixture,
+            &id,
+            call.as_mut(),
+            "liveness unreadable under the fence",
+        )
+        .await;
         std::fs::remove_dir_all(fixture.run_dir.path().join(&id)).unwrap();
         make_liveness_unreadable(&fixture, &id);
         drop(fence);

@@ -1069,8 +1069,8 @@ impl SandboxManagerService {
                 .await
             {
                 Ok(admission) => admission,
-                // No runtime and nothing holding the row: nothing was
-                // written, and nothing is stopped.
+                // No registered runtime running and nothing holding the row:
+                // nothing was compared or written, and nothing is stopped.
                 Err(super::cleanup::CleanupAdmissionError::NothingToStop) => {
                     return Ok(Response::new(StopResponse {
                         stopped_ids: Vec::new(),

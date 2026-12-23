@@ -124,9 +124,9 @@ pub(super) enum CleanupAdmissionError {
     },
     Status(Status),
     /// Only `StopExecution`'s admission returns it, and it isn't a failure:
-    /// under the cleanup fence the sandbox had no runtime and no episode
-    /// held its row, or it had no row. Nothing was written, and the call
-    /// answers OK with no IDs.
+    /// under the cleanup fence the sandbox had no registered runtime running
+    /// and no episode held its row, or it had no row. Nothing was compared or
+    /// written, and the call answers OK with no IDs.
     NothingToStop,
     /// Admission failed during or after its commit, so its cleanup job may
     /// be durable: a failed `COMMIT`, or the admission task ending without
@@ -1382,6 +1382,7 @@ impl SandboxManagerService {
         spec: CleanupAdmissionSpec,
     ) -> Result<CleanupAdmission, CleanupAdmissionError> {
         let id = sandbox_id.to_string();
+        let names_execution = spec.expected_execution.is_some();
         let fence = CleanupLockGuard::new(
             Arc::clone(&self.cleanup_locks),
             id.clone(),
@@ -1434,7 +1435,17 @@ impl SandboxManagerService {
             {
                 panic!("cleanup admission task stopped after admission");
             }
-            service.ensure_cleanup_executor();
+            // A call that names an execution and is refused wrote nothing,
+            // so it doesn't start the executor; neither does StopExecution's
+            // NothingToStop. Every other caller starts it whatever the result.
+            let refused = match &result {
+                Err(CleanupAdmissionError::NothingToStop) => true,
+                Err(error) => names_execution && !error.outcome_unknown(),
+                Ok(_) => false,
+            };
+            if !refused {
+                service.ensure_cleanup_executor();
+            }
             result
         })
         .await

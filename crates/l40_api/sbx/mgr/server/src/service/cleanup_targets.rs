@@ -241,7 +241,8 @@ fn liveness_unreadable(id: &str, error: std::io::Error) -> Status {
 
 impl SandboxManagerService {
     /// Whether the sandbox's `fc.pid` names a live process, `Err` when that
-    /// can't be read. `Stop`'s selection reads an unreadable link as no
+    /// can't be read. A missing `fc.pid` reads as no registered runtime, as
+    /// it does for `Stop`. `Stop`'s selection reads an unreadable link as no
     /// runtime; `StopExecution` doesn't.
     fn execution_runtime_alive(&self, sandbox_id: &str) -> std::io::Result<bool> {
         #[cfg(test)]
@@ -260,14 +261,15 @@ impl SandboxManagerService {
     /// - the runtime's liveness can't be read: `Unavailable`;
     /// - a runtime is running: `Ok`, and admission compares and admits as
     ///   for `DeleteExecution`;
-    /// - no runtime, and a cleanup episode holds the row (an activation, its
-    ///   rollback, or a quarantine recovery; on a quarantined row only a
-    ///   recovery's): the request is compared with the row's records.
-    ///   Another execution is `FailedPrecondition`; the named one, or no
-    ///   record, is `Unavailable`;
-    /// - no runtime and no episode, or no row:
-    ///   [`CleanupAdmissionError::NothingToStop`], answered as OK with no
-    ///   IDs.
+    /// - no registered runtime running, and a cleanup episode holds the row
+    ///   (an activation, its rollback, or a quarantine recovery; on a
+    ///   quarantined row only a recovery's): the request is compared with
+    ///   the row's records. Another execution is `FailedPrecondition`; the
+    ///   named one, or no record, is `Unavailable`;
+    /// - no registered runtime running and no episode, or no row (a cache
+    ///   directory without one): [`CleanupAdmissionError::NothingToStop`],
+    ///   answered as OK with no IDs. Nothing is compared, and a cleanup job
+    ///   still required or waiting to retry is left as it is.
     ///
     /// Each error is a refusal before admission, and nothing is written.
     pub(super) fn execution_stop_look(

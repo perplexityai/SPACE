@@ -144,40 +144,47 @@ type SandboxManagerClient interface {
 	GuardedCreate(ctx context.Context, in *CreateRequest, opts ...grpc.CallOption) (*CreateResponse, error)
 	GuardedStart(ctx context.Context, in *StartRequest, opts ...grpc.CallOption) (*StartResponse, error)
 	// Stop or Delete that applies only to the execution named in
-	// expected_execution. In the same transaction that admits the cleanup, the
-	// manager compares each field that the request sets with every record it
-	// holds of the sandbox's execution: the route the row records, and the open
-	// activation claim. Each record present must hold every field the request
-	// set, and at least one must be present; otherwise the call is refused with
-	// FailedPrecondition and this call admits nothing. A finished Stop keeps the
-	// route's pod_uid and execution_generation and clears its
-	// activation_attempt_id, so a later request that sets activation_attempt_id
-	// is refused, and one that sets only pod_uid and execution_generation is
-	// compared on those. StopExecution decides once, in the transaction that
-	// would admit it, after waiting for any activation or cleanup already running
-	// on the sandbox. A runtime whose state can't be read then refuses the call
-	// with Unavailable. A running runtime is stopped as Stop stops it, once the
-	// comparison above passes. With no runtime, an activation, its rollback or a
-	// quarantine recovery holding the row means the request is compared as above
-	// and, when no record names another execution, refused with Unavailable.
-	// Otherwise the call answers OK with no IDs and admits nothing, including for
-	// a row that a cleanup the call waited for has stopped, suspended or deleted,
-	// and for a row that keeps only an open claim. So StopExecution's empty OK
-	// means no runtime was running and no activation, rollback or recovery held
-	// the row when it decided. Like Delete, DeleteExecution answers OK with no
-	// IDs only for a sandbox with no row and no sandbox cache directory; a row
-	// that a cleanup the call waited for deletes is refused with
-	// FailedPrecondition. Every refusal before admission, including one the
-	// manager's restart admission returns, carries the x-space-stop-not-admitted
-	// trailer, which these methods share with Stop: it means this call admitted
-	// nothing, and says nothing about an earlier call; on DeleteExecution it
-	// means this delete was not admitted. An error from an admission that may
-	// have committed, such as a failed commit, carries no trailer; State then
-	// shows the sandbox's current state, not which call changed it. As with
-	// GuardedCreate and GuardedStart, an Unimplemented the Stop or Delete handler
-	// returns is answered as FailedPrecondition, with the same message, details
-	// and metadata, so Unimplemented from these methods only means the method
-	// isn't served.
+	// expected_execution. A sandbox with no row and no sandbox cache directory
+	// is answered at selection, before any admission, with OK and no IDs, as
+	// Stop and Delete answer it. Otherwise, in the same transaction that admits
+	// the cleanup, the manager compares each field that the request sets with
+	// every record it holds of the sandbox's execution: the route the row
+	// records, and the open activation claim. Each record present must hold
+	// every field the request set, and at least one must be present; otherwise
+	// the call is refused with FailedPrecondition and this call admits nothing.
+	// A finished Stop keeps the route's pod_uid and execution_generation and
+	// clears its activation_attempt_id, so a later DeleteExecution that sets
+	// activation_attempt_id is refused, and one that sets only pod_uid and
+	// execution_generation is compared on those. StopExecution decides once, in
+	// the transaction that would admit it, after waiting for any activation or
+	// cleanup already running on the sandbox. A runtime whose state can't be
+	// read then refuses the call with Unavailable. A running runtime is stopped
+	// as Stop stops it, once the comparison above passes. With no registered
+	// runtime running, an activation, its rollback or a quarantine recovery
+	// holding the row means the request is compared as above and, when no
+	// record names another execution, refused with Unavailable. Otherwise the
+	// call answers OK with no IDs before comparing anything, and admits
+	// nothing: that includes a row a finished Stop left stopped, a row that a
+	// cleanup the call waited for has stopped, suspended or deleted, a row
+	// that keeps only an open claim, and a stopping row whose cleanup is still
+	// required or waiting to retry. So StopExecution's empty OK means only that
+	// no registered runtime was running and no activation, rollback or recovery
+	// held the row when it decided. It doesn't confirm that the named execution
+	// was the sandbox's, and, blocking or not, it doesn't mean that an earlier
+	// cleanup has finished or that the sandbox's resources are released. Like
+	// Delete, DeleteExecution answers OK with no IDs only for a sandbox with no
+	// row and no sandbox cache directory; a row that a cleanup the call waited
+	// for deletes is refused with FailedPrecondition. Every refusal before
+	// admission, including one the manager's restart admission returns,
+	// carries the x-space-stop-not-admitted trailer, which these methods share
+	// with Stop: it means this call admitted nothing, and says nothing about an
+	// earlier call; on DeleteExecution it means this delete was not admitted.
+	// An error from an admission that may have committed, such as a failed
+	// commit, carries no trailer; State then shows the sandbox's current state,
+	// not which call changed it. As with GuardedCreate and GuardedStart, an
+	// Unimplemented the Stop or Delete handler returns is answered as
+	// FailedPrecondition, with the same message, details and metadata, so
+	// Unimplemented from these methods only means the method isn't served.
 	StopExecution(ctx context.Context, in *StopExecutionRequest, opts ...grpc.CallOption) (*StopResponse, error)
 	DeleteExecution(ctx context.Context, in *DeleteExecutionRequest, opts ...grpc.CallOption) (*DeleteResponse, error)
 	// Stop sandboxes (SIGTERM + grace period + SIGKILL, then cleanup).
@@ -1392,40 +1399,47 @@ type SandboxManagerServer interface {
 	GuardedCreate(context.Context, *CreateRequest) (*CreateResponse, error)
 	GuardedStart(context.Context, *StartRequest) (*StartResponse, error)
 	// Stop or Delete that applies only to the execution named in
-	// expected_execution. In the same transaction that admits the cleanup, the
-	// manager compares each field that the request sets with every record it
-	// holds of the sandbox's execution: the route the row records, and the open
-	// activation claim. Each record present must hold every field the request
-	// set, and at least one must be present; otherwise the call is refused with
-	// FailedPrecondition and this call admits nothing. A finished Stop keeps the
-	// route's pod_uid and execution_generation and clears its
-	// activation_attempt_id, so a later request that sets activation_attempt_id
-	// is refused, and one that sets only pod_uid and execution_generation is
-	// compared on those. StopExecution decides once, in the transaction that
-	// would admit it, after waiting for any activation or cleanup already running
-	// on the sandbox. A runtime whose state can't be read then refuses the call
-	// with Unavailable. A running runtime is stopped as Stop stops it, once the
-	// comparison above passes. With no runtime, an activation, its rollback or a
-	// quarantine recovery holding the row means the request is compared as above
-	// and, when no record names another execution, refused with Unavailable.
-	// Otherwise the call answers OK with no IDs and admits nothing, including for
-	// a row that a cleanup the call waited for has stopped, suspended or deleted,
-	// and for a row that keeps only an open claim. So StopExecution's empty OK
-	// means no runtime was running and no activation, rollback or recovery held
-	// the row when it decided. Like Delete, DeleteExecution answers OK with no
-	// IDs only for a sandbox with no row and no sandbox cache directory; a row
-	// that a cleanup the call waited for deletes is refused with
-	// FailedPrecondition. Every refusal before admission, including one the
-	// manager's restart admission returns, carries the x-space-stop-not-admitted
-	// trailer, which these methods share with Stop: it means this call admitted
-	// nothing, and says nothing about an earlier call; on DeleteExecution it
-	// means this delete was not admitted. An error from an admission that may
-	// have committed, such as a failed commit, carries no trailer; State then
-	// shows the sandbox's current state, not which call changed it. As with
-	// GuardedCreate and GuardedStart, an Unimplemented the Stop or Delete handler
-	// returns is answered as FailedPrecondition, with the same message, details
-	// and metadata, so Unimplemented from these methods only means the method
-	// isn't served.
+	// expected_execution. A sandbox with no row and no sandbox cache directory
+	// is answered at selection, before any admission, with OK and no IDs, as
+	// Stop and Delete answer it. Otherwise, in the same transaction that admits
+	// the cleanup, the manager compares each field that the request sets with
+	// every record it holds of the sandbox's execution: the route the row
+	// records, and the open activation claim. Each record present must hold
+	// every field the request set, and at least one must be present; otherwise
+	// the call is refused with FailedPrecondition and this call admits nothing.
+	// A finished Stop keeps the route's pod_uid and execution_generation and
+	// clears its activation_attempt_id, so a later DeleteExecution that sets
+	// activation_attempt_id is refused, and one that sets only pod_uid and
+	// execution_generation is compared on those. StopExecution decides once, in
+	// the transaction that would admit it, after waiting for any activation or
+	// cleanup already running on the sandbox. A runtime whose state can't be
+	// read then refuses the call with Unavailable. A running runtime is stopped
+	// as Stop stops it, once the comparison above passes. With no registered
+	// runtime running, an activation, its rollback or a quarantine recovery
+	// holding the row means the request is compared as above and, when no
+	// record names another execution, refused with Unavailable. Otherwise the
+	// call answers OK with no IDs before comparing anything, and admits
+	// nothing: that includes a row a finished Stop left stopped, a row that a
+	// cleanup the call waited for has stopped, suspended or deleted, a row
+	// that keeps only an open claim, and a stopping row whose cleanup is still
+	// required or waiting to retry. So StopExecution's empty OK means only that
+	// no registered runtime was running and no activation, rollback or recovery
+	// held the row when it decided. It doesn't confirm that the named execution
+	// was the sandbox's, and, blocking or not, it doesn't mean that an earlier
+	// cleanup has finished or that the sandbox's resources are released. Like
+	// Delete, DeleteExecution answers OK with no IDs only for a sandbox with no
+	// row and no sandbox cache directory; a row that a cleanup the call waited
+	// for deletes is refused with FailedPrecondition. Every refusal before
+	// admission, including one the manager's restart admission returns,
+	// carries the x-space-stop-not-admitted trailer, which these methods share
+	// with Stop: it means this call admitted nothing, and says nothing about an
+	// earlier call; on DeleteExecution it means this delete was not admitted.
+	// An error from an admission that may have committed, such as a failed
+	// commit, carries no trailer; State then shows the sandbox's current state,
+	// not which call changed it. As with GuardedCreate and GuardedStart, an
+	// Unimplemented the Stop or Delete handler returns is answered as
+	// FailedPrecondition, with the same message, details and metadata, so
+	// Unimplemented from these methods only means the method isn't served.
 	StopExecution(context.Context, *StopExecutionRequest) (*StopResponse, error)
 	DeleteExecution(context.Context, *DeleteExecutionRequest) (*DeleteResponse, error)
 	// Stop sandboxes (SIGTERM + grace period + SIGKILL, then cleanup).
