@@ -12,12 +12,13 @@ use std::collections::HashMap;
 
 use pplx_space_guest_process::{
     EnvMap, EnvSanitizationIssue, IdempotencyKey, ReadyTimeout, RelativeGlobPattern,
-    status::{ERROR_REASON_METADATA_KEY, INSTANCE_MISMATCH},
+    status::{CONFINEMENT_UNAVAILABLE, ERROR_REASON_METADATA_KEY, INSTANCE_MISMATCH},
 };
 use pplx_space_pii::Pii;
 use tonic::{Code, Status, metadata::MetadataValue};
 
 use crate::invalid_argument_status;
+use crate::proto::operations::ConfinementNetwork;
 
 /// Refuse a request meant for another instance of the guest agent. Handlers
 /// call it before any effect or retry lookup.
@@ -29,6 +30,40 @@ pub fn require_instance(expected: Option<&str>, instance_id: &str) -> Result<(),
     status.metadata_mut().insert(
         ERROR_REASON_METADATA_KEY,
         MetadataValue::from_static(INSTANCE_MISMATCH),
+    );
+    Err(status)
+}
+
+/// Refuse a start that asks to be confined: no guest can confine one command
+/// yet, and running it unconfined would break the caller's assumption.
+/// Handlers call it before any effect.
+pub fn require_no_confinement(
+    requested: Option<&crate::proto::operations::ConfinementRequest>,
+) -> Result<(), Status> {
+    let Some(requested) = requested else {
+        return Ok(());
+    };
+    if requested
+        .network
+        .is_some_and(|_| requested.network() == ConfinementNetwork::Unspecified)
+    {
+        return Err(Status::invalid_argument(
+            "confinement network must be a known value",
+        ));
+    }
+    if requested.folders.is_empty() && requested.network.is_none() {
+        return Ok(());
+    }
+    if requested.unconfined {
+        return Err(Status::invalid_argument(
+            "an unconfined start cannot also restrict folders or network",
+        ));
+    }
+    let mut status =
+        Status::failed_precondition("this guest cannot confine a command; nothing was run");
+    status.metadata_mut().insert(
+        ERROR_REASON_METADATA_KEY,
+        MetadataValue::from_static(CONFINEMENT_UNAVAILABLE),
     );
     Err(status)
 }

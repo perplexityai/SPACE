@@ -285,6 +285,7 @@ impl Record {
         };
         let prefix = if started {
             process_event::Event::Started(ProcessStarted {
+                enforcement: Enforcement::HostIsolated as i32,
                 start_time: Some(std::time::SystemTime::now().into()),
             })
         } else {
@@ -467,6 +468,7 @@ impl process_server::Process for Processes {
         let mut r = r.into_inner();
         self.admission
             .require_instance(r.expected_instance_id.take().as_deref())?;
+        pplx_space_spaced_guest_protocol::require_no_confinement(r.confinement.as_ref())?;
         let key = start_key(&r)?;
         self.identity.check_user(r.user.as_deref())?;
         ProcessCommand::new(r.command.clone())

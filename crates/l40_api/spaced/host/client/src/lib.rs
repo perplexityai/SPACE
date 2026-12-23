@@ -101,6 +101,10 @@ pub struct StartProcessOptions {
     /// How long the guest keeps the output after the exit. `None` keeps its
     /// default.
     pub output_retention: Option<std::time::Duration>,
+    /// Restrictions the guest must apply to the command, or refuse the start.
+    /// A service that predates the field drops it and starts the command
+    /// unconfined, so set it only once every service on the path knows it.
+    pub confinement: Option<proto::ConfinementRequest>,
 }
 
 impl StartProcessOptions {
@@ -117,6 +121,7 @@ impl StartProcessOptions {
             process_id: None,
             expected_instance_id: None,
             output_retention: None,
+            confinement: None,
             tag: None,
             stdin: false,
             pty: None,

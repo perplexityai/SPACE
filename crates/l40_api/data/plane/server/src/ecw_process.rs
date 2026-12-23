@@ -745,6 +745,7 @@ fn build_process_start_request(
         process_id: None,
         expected_instance_id: None,
         output_retention: None,
+        confinement: None,
     };
     let idempotency_key = match client_key {
         Some(client_key) => client_bound_process_start_key(client_key, &operation),

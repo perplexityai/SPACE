@@ -90,6 +90,10 @@ pub const PROCESS_REPLAY_EXPIRED: &str = "process-replay-expired";
 /// whether an earlier attempt ran.
 pub const INSTANCE_MISMATCH: &str = "instance-mismatch";
 
+/// [`ERROR_REASON_METADATA_KEY`] value of a FAILED_PRECONDITION refusing a
+/// start whose confinement the guest cannot apply. Nothing ran.
+pub const CONFINEMENT_UNAVAILABLE: &str = "confinement-unavailable";
+
 /// [`ERROR_REASON_METADATA_KEY`] value of an UNAVAILABLE a relay on the way
 /// to the guest answers because its own connection to the next hop failed
 /// before that hop answered, as opposed to a refusal any hop or the guest

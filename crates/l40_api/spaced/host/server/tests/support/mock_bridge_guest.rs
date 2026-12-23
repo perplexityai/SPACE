@@ -464,6 +464,7 @@ impl Process for MockBridgeGuest {
                     pplx_space_spaced_guest_protocol::proto::bridge_guest::process_event::Event::Started(
                         pplx_space_spaced_guest_protocol::proto::bridge_guest::ProcessStarted {
                             start_time: Some(timestamp_from_millis(1_000)),
+                            ..Default::default()
                         },
                     ),
                 ),

@@ -41,6 +41,7 @@ impl Meta {
                 GuestOperation::InstanceFencing as i32,
                 GuestOperation::OutputRetention as i32,
                 GuestOperation::FileDiscovery as i32,
+                GuestOperation::ConfinementRequest as i32,
             ]);
         }
         platform

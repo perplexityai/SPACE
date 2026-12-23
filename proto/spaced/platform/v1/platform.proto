@@ -39,6 +39,8 @@ enum GuestOperation {
   GUEST_OPERATION_FILE_DISCOVERY = 13;
   // WriteOpen.mode and WriteBatchEntry.mode.
   GUEST_OPERATION_FILE_MODE = 14;
+  // StartRequest.confinement and ProcessStarted.enforcement.
+  GUEST_OPERATION_CONFINEMENT_REQUEST = 15;
 }
 
 // Individual guest OS settings that a guest agent can apply via ConfigureGuest.

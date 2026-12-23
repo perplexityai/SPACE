@@ -43,6 +43,7 @@ impl SpacedHostClient {
         let clean_env = options.clean_env;
         let assigned_process_id = options.process_id;
         let expected_instance_id = options.expected_instance_id;
+        let confinement = options.confinement;
         let output_retention = options
             .output_retention
             .map(pplx_space_spaced_guest_protocol::duration_to_proto)
@@ -65,6 +66,7 @@ impl SpacedHostClient {
                 let idempotency_key = idempotency_key.clone();
                 let tag = tag.clone();
                 let expected_instance_id = expected_instance_id.clone();
+                let confinement = confinement.clone();
                 let process_id = assigned_process_id
                     .as_ref()
                     .map(|process_id| process_id.to_string());
@@ -85,6 +87,7 @@ impl SpacedHostClient {
                             process_id,
                             expected_instance_id,
                             output_retention,
+                            confinement,
                         })
                         .await
                         .map(Response::into_inner)

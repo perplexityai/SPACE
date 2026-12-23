@@ -1723,6 +1723,7 @@ fn start_process_options(
             "output_retention",
             operation.output_retention,
         )?,
+        confinement: operation.confinement.clone(),
     })
 }
 

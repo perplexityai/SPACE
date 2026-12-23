@@ -1532,7 +1532,7 @@ impl SpacedHostService {
             "bridge_guest_rename",
             Requirement::Features(
                 GuestOperation::Files,
-                [fencing(expected_instance_id.as_ref()), None],
+                [fencing(expected_instance_id.as_ref()), None, None],
             ),
             BridgeGuestOperationBudget::FilesystemMutation,
             move |mut client| {

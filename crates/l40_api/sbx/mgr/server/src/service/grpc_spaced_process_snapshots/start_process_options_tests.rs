@@ -26,6 +26,10 @@ fn populated_request() -> spaced_ops::StartRequest {
             seconds: 120,
             nanos: 0,
         }),
+        confinement: Some(spaced_ops::ConfinementRequest {
+            unconfined: true,
+            ..Default::default()
+        }),
     }
 }
 
@@ -71,6 +75,7 @@ fn start_process_options_carries_every_request_field() {
         request.process_id
     );
     assert_eq!(options.expected_instance_id, request.expected_instance_id);
+    assert_eq!(options.confinement, request.confinement);
     assert_eq!(
         options.output_retention,
         Some(std::time::Duration::from_secs(120))

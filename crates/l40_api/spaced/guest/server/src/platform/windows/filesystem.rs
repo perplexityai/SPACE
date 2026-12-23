@@ -88,6 +88,7 @@ impl Filesystem {
                     })?,
                 ),
                 platform: None,
+                confinement_available: false,
             })
         })
         .await

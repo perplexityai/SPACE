@@ -372,7 +372,9 @@ async fn operation_connection_does_not_inherit_readiness_capabilities() {
 // those that do not.
 #[tokio::test]
 async fn requests_using_a_feature_the_guest_lacks_are_refused() {
-    use pplx_space_spaced_guest_protocol::proto::operations::{WriteBatchEntry, WriteOpen};
+    use pplx_space_spaced_guest_protocol::proto::operations::{
+        ConfinementRequest, WriteBatchEntry, WriteOpen,
+    };
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("bridge.sock");
     let task =
@@ -460,8 +462,17 @@ async fn requests_using_a_feature_the_guest_lacks_are_refused() {
             })
             .await
             .map(drop);
+        let confinement = client
+            .start_process_stream_with_options(pplx_space_spaced_host_client::StartProcessOptions {
+                confinement: expected.as_ref().map(|_| ConfinementRequest::default()),
+                idempotency_key: Some("start-key".parse().expect("key")),
+                ..pplx_space_spaced_host_client::StartProcessOptions::new(command())
+            })
+            .await
+            .map(drop);
         for (name, result) in [
             ("start", start),
+            ("confinement", confinement),
             ("output_retention", retention),
             ("write", write),
             ("write_batch", batch),

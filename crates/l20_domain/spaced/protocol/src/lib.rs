@@ -95,6 +95,7 @@ pub fn allowed_guest_operations(
             OutputRetention,
             FileDiscovery,
             FileMode,
+            ConfinementRequest,
         ],
         QualifiedGuestAgent::WindowsV1 => &[
             Process,
@@ -105,6 +106,7 @@ pub fn allowed_guest_operations(
             InstanceFencing,
             OutputRetention,
             FileDiscovery,
+            ConfinementRequest,
         ],
     }
 }

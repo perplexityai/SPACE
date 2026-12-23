@@ -302,6 +302,43 @@ message StartRequest {
   // DiscoverResponse.max_output_retention. Absent keeps the default. The
   // guest's memory bound still applies, so output can be released earlier.
   optional google.protobuf.Duration output_retention = 14;
+  // Absent runs the command as today.
+  optional ConfinementRequest confinement = 15;
+}
+// Restrictions the caller wants on one command, beyond the sandbox itself.
+// A guest that cannot apply one refuses the start with FAILED_PRECONDITION
+// and the `confinement-unavailable` reason; nothing runs.
+message ConfinementRequest {
+  repeated ConfinementFolder folders = 1;
+  // Absent: no network restriction requested.
+  optional ConfinementNetwork network = 2;
+  // Explicitly ask for no restriction. Invalid with folders or network.
+  bool unconfined = 3;
+}
+message ConfinementFolder {
+  string path = 1;
+  FolderAccess access = 2;
+}
+enum FolderAccess {
+  // Treated as READ.
+  FOLDER_ACCESS_UNSPECIFIED = 0;
+  FOLDER_ACCESS_READ = 1;
+  FOLDER_ACCESS_WRITE = 2;
+}
+enum ConfinementNetwork {
+  // Refused as invalid.
+  CONFINEMENT_NETWORK_UNSPECIFIED = 0;
+  CONFINEMENT_NETWORK_LOCAL_IPC = 1;
+  CONFINEMENT_NETWORK_UNRESTRICTED = 2;
+}
+// What the guest applied to a started command.
+enum Enforcement {
+  // Not reported: an older guest.
+  ENFORCEMENT_UNSPECIFIED = 0;
+  ENFORCEMENT_CONFINED = 1;
+  ENFORCEMENT_UNCONFINED = 2;
+  // No per-command confinement; the virtual machine is the boundary.
+  ENFORCEMENT_HOST_ISOLATED = 3;
 }
 message PtySize {
   uint32 rows = 1;
@@ -392,7 +429,10 @@ message ProcessEvent {
     ProcessExit exit = 7;
   }
 }
-message ProcessStarted { optional google.protobuf.Timestamp start_time = 1; }
+message ProcessStarted {
+  optional google.protobuf.Timestamp start_time = 1;
+  Enforcement enforcement = 2;
+}
 message ProcessConnected {
   // The journal cursor of the first output this stream sends, when the
   // request set `output_cursor`: that cursor, or a later one when
@@ -434,6 +474,8 @@ message DiscoverResponse {
   google.protobuf.Duration max_output_retention = 8;
   // The OS and supported operations are in this descriptor.
   space.spaced.platform.v1.GuestPlatformDescriptor platform = 9;
+  // Whether the guest can apply ConfinementRequest folders or network.
+  bool confinement_available = 10;
 }
 message Shell {
   string path = 1;

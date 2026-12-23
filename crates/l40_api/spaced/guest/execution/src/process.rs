@@ -2135,6 +2135,7 @@ fn process_started_event(process_id: &ProcessId, pid: Option<u32>) -> Result<Pro
             pplx_space_spaced_guest_protocol::proto::bridge_guest::process_event::Event::Started(
                 pplx_space_spaced_guest_protocol::proto::bridge_guest::ProcessStarted {
                     start_time: Some(start_time),
+                    enforcement: pplx_space_spaced_guest_protocol::proto::bridge_guest::Enforcement::HostIsolated.into(),
                 },
             ),
         ),
@@ -2484,6 +2485,7 @@ impl Process for ExecutionService {
             request.expected_instance_id.as_deref(),
             &self.inner.instance_id,
         )?;
+        pplx_space_spaced_guest_protocol::require_no_confinement(request.confinement.as_ref())?;
         let process_command =
             ProcessCommand::new(request.command).map_err(invalid_argument_status)?;
         let requested_cwd = request.cwd;

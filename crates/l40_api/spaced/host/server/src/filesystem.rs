@@ -287,7 +287,7 @@ impl Filesystem for SpacedHostService {
                 .client()
                 .authorize(Requirement::Features(
                     GuestOperation::Files,
-                    [Some(feature), None],
+                    [Some(feature), None, None],
                 ))
                 .await
         };
@@ -373,6 +373,7 @@ impl Filesystem for SpacedHostService {
                             .iter()
                             .any(|entry| entry.mode.is_some())
                             .then_some(GuestOperation::FileMode),
+                        None,
                     ],
                 ),
             )

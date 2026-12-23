@@ -184,6 +184,7 @@ impl ExecutionService {
                     crate::process::COMPLETED_PROCESS_RETENTION,
                 )?),
                 platform: None,
+                confinement_available: false,
             })
         })
         .await

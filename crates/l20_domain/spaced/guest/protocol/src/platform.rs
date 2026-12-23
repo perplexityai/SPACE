@@ -53,6 +53,7 @@ impl GuestPlatform {
                 GuestOperation::OutputRetention,
                 GuestOperation::FileDiscovery,
                 GuestOperation::FileMode,
+                GuestOperation::ConfinementRequest,
             ]
             .map(|op| op as i32)
             .to_vec(),

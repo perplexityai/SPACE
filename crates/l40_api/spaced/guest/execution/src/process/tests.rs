@@ -2839,3 +2839,79 @@ async fn graceful_drain_waits_for_an_admitted_start_without_killing_it() {
     draining.await.expect("complete drain");
     assert!(!service.inner.shutdown.is_cancelled());
 }
+
+// Running a command that asked to be confined without confining it would break
+// the caller's assumption, so the start is refused before any effect.
+#[tokio::test]
+async fn a_start_that_asks_for_confinement_is_refused_before_any_effect() {
+    use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
+        ConfinementFolder, ConfinementNetwork, ConfinementRequest, Enforcement, FolderAccess,
+        process_event::Event,
+    };
+    let service = cancellation_service();
+    let directory = tempfile::tempdir().unwrap();
+    let folder = || ConfinementFolder {
+        path: "/tmp".into(),
+        access: FolderAccess::Write.into(),
+    };
+    let network = |network: ConfinementNetwork| Some(network.into());
+    let unavailable = Some(tonic::Code::FailedPrecondition);
+    let invalid = Some(tonic::Code::InvalidArgument);
+    for (name, folders, network, unconfined, refused) in [
+        ("nothing", vec![], None, false, None),
+        ("unconfined", vec![], None, true, None),
+        ("folders", vec![folder()], None, false, unavailable),
+        (
+            "network",
+            vec![],
+            network(ConfinementNetwork::LocalIpc),
+            false,
+            unavailable,
+        ),
+        ("contradiction", vec![folder()], None, true, invalid),
+        ("unknown network", vec![], Some(99), false, invalid),
+    ] {
+        let marker = directory.path().join(name);
+        let result = Process::start(
+            &service,
+            Request::new(StartRequest {
+                command: vec!["/usr/bin/touch".into(), marker.display().to_string()],
+                idempotency_key: Some(name.into()),
+                confinement: Some(ConfinementRequest {
+                    folders,
+                    network,
+                    unconfined,
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+        match result {
+            Ok(response) => {
+                assert_eq!(refused, None, "{name}");
+                let events = response
+                    .into_inner()
+                    .map(|event| event.unwrap().event.unwrap())
+                    .collect::<Vec<_>>()
+                    .await;
+                let Some(Event::Started(started)) = events.first() else {
+                    panic!("{name}: {events:?}");
+                };
+                assert_eq!(started.enforcement(), Enforcement::HostIsolated, "{name}");
+            }
+            Err(status) => {
+                assert_eq!(Some(status.code()), refused, "{name}");
+                assert_eq!(
+                    status
+                        .metadata()
+                        .get(pplx_space_guest_process::status::ERROR_REASON_METADATA_KEY)
+                        .is_some_and(|reason| reason
+                            == pplx_space_guest_process::status::CONFINEMENT_UNAVAILABLE),
+                    refused == unavailable,
+                    "{name}"
+                );
+            }
+        }
+        assert_eq!(marker.exists(), refused.is_none(), "{name}");
+    }
+}

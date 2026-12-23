@@ -66,6 +66,10 @@ impl Process for SpacedHostService {
                 request
                     .output_retention
                     .map(|_| GuestOperation::OutputRetention),
+                request
+                    .confinement
+                    .as_ref()
+                    .map(|_| GuestOperation::ConfinementRequest),
             ],
         );
         let guest_stream = self
