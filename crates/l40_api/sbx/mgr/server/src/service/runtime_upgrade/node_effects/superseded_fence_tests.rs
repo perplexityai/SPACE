@@ -11,33 +11,36 @@ use pplx_space_execution_common::environment::EnvironmentDefinition as Def;
 use pplx_space_execution_spec::{ExecutionMetadata as Ex, *};
 use pplx_space_node_mgr_client::environment_selection::SelectedEnvironment;
 use pplx_space_node_mgr_client::proto::{
-    ExecutionEnvironmentSelection as Sel, ResolveExecutionEnvironmentRequest as ResolveReq,
+    self as np, ExecutionEnvironmentSelection as Sel,
+    ResolveExecutionEnvironmentRequest as ResolveReq,
     ResolveExecutionEnvironmentResponse as ResolveResp,
-    resolve_execution_environment_request::Compatible, *,
+    resolve_execution_environment_request::Compatible,
 };
 use pplx_space_node_runtime_core::catalog::CompiledEnvironment;
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId as Pin};
+use pplx_space_snapshot_model::{
+    ArtifactKind, ArtifactOrigin, LocalArtifactId as Pin, TransferScopeId,
+};
 use tonic::Code::{Aborted as AB, FailedPrecondition as FP, Unavailable as UN};
 use tonic::Status as St;
 
 use super::{
-    CheckpointSidecarOptions as Opts, checkpoint_execution_metadata_for_sandbox as ckpt_meta,
+    CheckpointSidecarOptions as Opts, check_local_supersession as chk_loc,
+    check_rollback_full_snapshot_restore_with_client as chk_rb,
+    checkpoint_execution_metadata_for_sandbox as ckpt_meta,
     read_checkpoint_snapshot_execution as read_snap,
     refuse_superseded_checkpoint_with_node as ref_ckpt,
     refuse_superseded_execution_with_client as ref_exec, tests::environments, *,
 };
 use crate::db::{self, RestoreTransferScopeRow, SandboxRow};
-use crate::node_manager_transport::fake::{FakeNodeManager, ServedNodeManager};
+use crate::node_manager_transport::fake::{FakeNodeManager as FakeNm, ServedNodeManager as Node};
 use crate::proto::{RollbackRequest, StartRequest};
 use crate::service::activation_support::{self as act, internal_request};
 use crate::service::create_support::bind_disk_execution;
 use crate::service::environment_selection::select_restore_with_client;
-use crate::service::start::{
-    StartAdmission,
-    restore_staging::{
-        finish_in_place_restore as fin_rst, prepare_suspend_restore_dir as prep_rst,
-    },
+use crate::service::start::StartAdmission;
+use crate::service::start::restore_staging::{
+    finish_in_place_restore as fin_rst, prepare_suspend_restore_dir as prep_rst,
 };
 use crate::service::tail_support::{connect_node, sandbox_artifact_metadata_json};
 use crate::service::test_options::test_node_id;
@@ -51,7 +54,14 @@ const URI: &str = "s3://snapshots/suspend/e0?region=us-east-1";
 const PAST: &str = "sentinel-past-fence";
 const STOP: &str = "sentinel-stop";
 type Counter = Arc<AtomicUsize>;
-type FakeNode = (ServedNodeManager, Arc<AtomicBool>, Counter, Counter);
+type FakeNode = (Node, Arc<AtomicBool>, Counter, Counter);
+
+#[derive(Default)]
+struct OrdSt {
+    resolves: AtomicUsize,
+    saved_hits: AtomicUsize,
+    fail_2nd: AtomicBool,
+}
 
 fn wf(d: &Path, n: &str, b: &[u8]) {
     fs::write(d.join(n), b).unwrap();
@@ -62,8 +72,17 @@ fn wj<T: serde::Serialize>(d: &Path, n: &str, v: &T) {
 fn sem(e: &Ex) -> SnapshotExecutionMetadata {
     SnapshotExecutionMetadata::new(e.clone()).unwrap()
 }
+fn wmeta(d: &Path, sid: &str, ex: &Ex, pin: Option<Pin>) {
+    wj(d, "snapshot.json", &fmeta(sid, Some(ex), pin));
+}
+fn wrun(d: &Path, ex: &Ex) {
+    wj(d, "runtime.json", &sem(ex));
+}
 fn eh(e: St, c: tonic::Code, s: &str) {
     assert!(e.code() == c && e.message().contains(s), "{e}");
+}
+fn fp_err<T: std::fmt::Debug>(r: Result<T, St>) {
+    assert_eq!(r.unwrap_err().code(), FP);
 }
 fn row(svc: &Svc, id: &str) -> SandboxRow {
     svc.lookup_sandbox(id).unwrap()
@@ -77,9 +96,9 @@ fn adopt(svc: &Svc, id: &str, pin: Pin, d: &Path) {
     svc.local_artifacts().adopt_suspended(id, pin, &p).unwrap();
 }
 fn sm(v: u32, e: Option<SnapshotExecutionMetadata>) -> SnapshotMeta {
-    let id = SandboxId::new();
     let j = format!(
-        r#"{{"version":{v},"sandbox_id":"{id}","size_bytes":16,"created_at":"2026-01-01T00:00:00Z","source":{{"runtime":"fc","template_id":"default"}}}}"#
+        r#"{{"version":{v},"sandbox_id":"{}","size_bytes":16,"created_at":"2026-01-01T00:00:00Z","source":{{"runtime":"fc","template_id":"default"}}}}"#,
+        SandboxId::new()
     );
     let mut m: SnapshotMeta = serde_json::from_str(&j).unwrap();
     m.execution = e;
@@ -92,25 +111,89 @@ fn fmeta(sid: &str, ex: Option<&Ex>, pin: Option<Pin>) -> SnapshotMeta {
         (Some(ArtifactKind::Full), Some(ArtifactOrigin::Suspend));
     m
 }
+fn seed_dir(d: &Path, sid: &str, ex: &Ex, pin: Option<Pin>, run: bool) {
+    fs::create_dir_all(d).unwrap();
+    wf(d, "vmstate", b"vm");
+    wf(d, "memory", &[0u8; 4096]);
+    if run {
+        wrun(d, ex);
+    }
+    wmeta(d, sid, ex, pin);
+}
 fn seed_ckpt(svc: &Svc, s: &str, pin: Pin, ex: &Ex) -> (PathBuf, PathBuf) {
     let r = svc.cache_root().join(s);
     let sn = r.join("snapshot");
     fs::create_dir_all(r.join("instance")).unwrap();
-    fs::create_dir_all(&sn).unwrap();
     wf(&r, "instance/rootfs.ext4", b"x");
-    wf(&sn, "vmstate", b"vm");
-    wf(&sn, "memory", &[0u8; 4096]);
-    wj(&sn, "snapshot.json", &fmeta(s, Some(ex), Some(pin)));
+    seed_dir(&sn, s, ex, Some(pin), false);
     (r, sn)
 }
 fn seed_md(root: &Path, r: &SandboxRow, ex: &Ex) {
     let j = sandbox_artifact_metadata_json(r, ex.clone(), None, None).unwrap();
-    fs::write(root.join("metadata.json"), j).unwrap();
+    wf(root, "metadata.json", j.as_bytes());
 }
-type Node = ServedNodeManager;
+fn unb(e: &Ex) -> Ex {
+    let (r, sf) = (e.runtime().clone(), e.state_format().cloned());
+    Ex::new(r, e.guest(), sf, e.components().to_vec()).unwrap()
+}
+fn fc_unb(v: &str, g: GuestPlatform) -> Ex {
+    let rt = RuntimeIdentity {
+        kind: RuntimeKind::Firecracker,
+        version: v.parse().unwrap(),
+    };
+    let sf = StateFormatIdentity {
+        format: StateFormatName::parse(FIRECRACKER_STATE_FORMAT).unwrap(),
+        version: "10.0.0".parse().unwrap(),
+    };
+    Ex::new(rt, g, Some(sf), vec![]).unwrap()
+}
+fn base_nm() -> FakeNm {
+    let p = np::NetworkPoolStatusResponse {
+        sandbox_cgroup_memory_mib: 4096,
+        sandbox_memory_headroom_mib: 256,
+        sandbox_guest_memory_max_mib: 3840,
+        ..Default::default()
+    };
+    let net = move |_: np::NetworkPoolStatusRequest| Ok(p.clone());
+    let al = |_: np::AllocateRequest| Err::<np::AllocateResponse, _>(St::aborted(PAST));
+    let del = |_: np::BtrfsDeleteSandboxInstanceRequest| {
+        Ok(np::BtrfsDeleteSandboxInstanceResponse::default())
+    };
+    FakeNm::default()
+        .unary("GetNetworkPoolStatus", net)
+        .unary("Allocate", al)
+        .unary("BtrfsDeleteSandboxInstance", del)
+}
+fn seed_snap(root: &Path, sid: &str, name: &str, exec: &Ex) -> PathBuf {
+    let d = root.join("snapshots").join(name);
+    seed_dir(&d, sid, exec, None, true);
+    wf(&d, "rootfs.ext4", b"snap-rootfs");
+    d
+}
+fn mk_rb_svc(node: &Node, bind: &Ex, enc: bool) -> (TempDir, Svc, String, PathBuf) {
+    let (t, svc, s) = mk_svc(SandboxState::Started, Some(bind), Some(node));
+    let o = &pplx_space_accounts::ROOT_SANDBOX_OWNER;
+    db::update_user(&svc.db.lock().unwrap(), &s, o).unwrap();
+    if enc {
+        set(&svc, &s, "volume_encryption=1");
+    }
+    let r = svc.cache_root().join(&s);
+    fs::create_dir_all(r.join("instance")).unwrap();
+    wf(&r, "instance/rootfs.ext4", b"live-e1-disk");
+    (t, svc, s, r)
+}
+async fn rb_call(svc: &Svc, sid: &str, name: &str, auto: bool) -> St {
+    let r = RollbackRequest {
+        sandbox_id: sid.into(),
+        snapshot_name: name.into(),
+        auto_restart: auto,
+        ..Default::default()
+    };
+    svc.rollback(internal_request(r)).await.unwrap_err()
+}
 fn mk_svc(st: SandboxState, b: Option<&Ex>, nm: Option<&Node>) -> (TempDir, Svc, String) {
-    let tmp = tempfile::tempdir().unwrap();
-    let (conn, s) = (db::test_conn(), SandboxId::new().to_string());
+    let (tmp, conn) = (tempfile::tempdir().unwrap(), db::test_conn());
+    let s = SandboxId::new().to_string();
     db::fixture::insert_test_sandbox(&conn, &s, st);
     let q = "UPDATE sandboxes SET template_hash=?1, pool_template='seed' WHERE id=?2";
     conn.execute(q, [HASH_A, &s]).unwrap();
@@ -147,48 +230,27 @@ fn mk_node(e0: &Ex, e1: &Ex) -> FakeNode {
     let (cc, rc) = (Counter::default(), Counter::default());
     let cat = CompiledEnvironment::cached_for_architecture(e0.guest().architecture).unwrap();
     let (d0, d1) = (cat[0].definition().clone(), cat[1].definition().clone());
-    let (s0, s1) = (e0.environment().unwrap(), e1.environment().unwrap());
-    let (s0, s1) = (s0.to_string(), s1.to_string());
+    let env_s = |e: &Ex| e.environment().unwrap().to_string();
+    let (s0, s1) = (env_s(e0), env_s(e1));
     let (e0, e1, rj, c2, r2) = (e0.clone(), e1.clone(), rej.clone(), cc.clone(), rc.clone());
-    let p = NetworkPoolStatusResponse {
-        sandbox_cgroup_memory_mib: 4096,
-        sandbox_memory_headroom_mib: 256,
-        sandbox_guest_memory_max_mib: 3840,
-        ..Default::default()
-    };
     let res = move |req: ResolveReq| match req_env(&req) {
         Some(e) if e == s0 => Ok(rresp(&d0, &e0, Sel::Restore)),
         Some(e) if e == s1 && !rj.load(SEQ) => Ok(rresp(&d1, &e1, Sel::Restore)),
         _ => Err(St::failed_precondition("revoked")),
     };
-    let nm =
-        FakeNodeManager::default()
-            .unary(
-                "GetNetworkPoolStatus",
-                move |_: NetworkPoolStatusRequest| Ok(p.clone()),
-            )
-            .unary("ResolveExecutionEnvironment", res)
-            .unary("Allocate", |_: AllocateRequest| {
-                Err::<AllocateResponse, _>(St::aborted(PAST))
-            })
-            .unary(
-                "BtrfsDeleteSandboxInstance",
-                |_: BtrfsDeleteSandboxInstanceRequest| {
-                    Ok(BtrfsDeleteSandboxInstanceResponse::default())
-                },
-            )
-            .unary("CleanupSandbox", move |_: CleanupSandboxRequest| {
-                c2.fetch_add(1, SEQ);
-                Err::<CleanupSandboxResponse, _>(St::aborted(STOP))
-            })
-            .unary(
-                "RollbackBtrfsSnapshot",
-                move |_: RollbackBtrfsSnapshotRequest| {
-                    r2.fetch_add(1, SEQ);
-                    Err::<RollbackBtrfsSnapshotResponse, _>(St::aborted("sentinel-btrfs"))
-                },
-            )
-            .serve();
+    let cln = move |_: np::CleanupSandboxRequest| {
+        c2.fetch_add(1, SEQ);
+        Err::<np::CleanupSandboxResponse, _>(St::aborted(STOP))
+    };
+    let rbk = move |_: np::RollbackBtrfsSnapshotRequest| {
+        r2.fetch_add(1, SEQ);
+        Err::<np::RollbackBtrfsSnapshotResponse, _>(St::aborted("sentinel-btrfs"))
+    };
+    let nm = base_nm()
+        .unary("ResolveExecutionEnvironment", res)
+        .unary("CleanupSandbox", cln)
+        .unary("RollbackBtrfsSnapshot", rbk)
+        .serve();
     (nm, rej, cc, rc)
 }
 
@@ -198,11 +260,11 @@ async fn sidecar_decoding_symlink_and_pin_provenance() {
     let rd = |p: &Path, o: &Opts| read_ckpt_with_opts(p, &[], o, false);
     let sc = |rem, rt: &Ex, sn: &SnapshotMeta| {
         let d = tempfile::tempdir().unwrap();
-        wj(d.path(), "runtime.json", &sem(rt));
+        wrun(d.path(), rt);
         wj(d.path(), "snapshot.json", sn);
         let o = Opts {
             remote_staged: rem,
-            ..Opts::default()
+            ..Default::default()
         };
         rd(d.path(), &o).map(|(m, _)| m.into_execution().environment())
     };
@@ -216,21 +278,19 @@ async fn sidecar_decoding_symlink_and_pin_provenance() {
     let rdir = root.path().join(rsid.to_string()).join("snapshot");
     fs::create_dir_all(&rdir).unwrap();
     symlink(&rdir, root.path().join("link")).unwrap();
-    let rce = |s: &str| {
-        let (p, seg) = (root.path().to_path_buf(), s.to_owned());
-        async move {
-            read_snap("s", &p, &[&seg], Opts::default(), false)
-                .await
-                .unwrap_err()
-                .code()
-        }
+    let rp = root.path();
+    let rce = |s: &'static str| async move {
+        read_snap("s", rp, &[s], Opts::default(), false)
+            .await
+            .unwrap_err()
+            .code()
     };
     assert_eq!((rce("link").await, rce("missing").await), (FP, UN));
-    fs::create_dir_all(root.path().join("nonreg/runtime.json")).unwrap();
-    fs::create_dir_all(root.path().join("socksidecar")).unwrap();
-    let _sock = UnixListener::bind(root.path().join("socksidecar/runtime.json")).unwrap();
+    fs::create_dir_all(rp.join("nonreg/runtime.json")).unwrap();
+    fs::create_dir_all(rp.join("socksidecar")).unwrap();
+    let _sock = UnixListener::bind(rp.join("socksidecar/runtime.json")).unwrap();
     for seg in ["nonreg", "socksidecar"] {
-        let r = rd(&root.path().join(seg), &Opts::default());
+        let r = rd(&rp.join(seg), &Opts::default());
         assert!(matches!(r, Err(SidecarErr::Invalid(_))) && rce(seg).await == FP);
     }
 
@@ -241,13 +301,13 @@ async fn sidecar_decoding_symlink_and_pin_provenance() {
         "execution":{"schema_version":99,"missing_state_format":true}});
     let read = |s: &str, p: Pin| {
         let mut o = Opts::for_suspend_sandbox(&row_of(None), false);
-        o.allow_absent_dir = true;
-        (o.expected_sandbox_id, o.expected_pin) = (Some(s.into()), Some(p));
+        (o.allow_absent_dir, o.expected_sandbox_id, o.expected_pin) =
+            (true, Some(s.into()), Some(p));
         rd(dir.path(), &o)
     };
-    let b1 = serde_json::to_vec(&fmeta(&sid, None, Some(actual))).unwrap();
-    for bytes in [b1, serde_json::to_vec(&raw).unwrap()] {
-        wf(dir.path(), "snapshot.json", &bytes);
+    let bad_v = serde_json::to_value(fmeta(&sid, None, Some(actual))).unwrap();
+    for val in [&bad_v, &raw] {
+        wj(dir.path(), "snapshot.json", val);
         for (s, p) in [(sid.as_str(), expected), (other.as_str(), actual)] {
             assert!(matches!(read(s, p), Err(SidecarErr::WrongPin(_))));
         }
@@ -255,7 +315,7 @@ async fn sidecar_decoding_symlink_and_pin_provenance() {
     }
     let sched =
         |s: &str| serde_json::json!({"name":"n","timestamp":"2026-01-01T00:00:00Z","sandbox_id":s});
-    wj(dir.path(), "runtime.json", &sem(&e0));
+    wrun(dir.path(), &e0);
     wj(dir.path(), "snapshot.json", &sched(&other));
     assert!(matches!(read(&sid, actual), Err(SidecarErr::WrongPin(_))));
     wj(dir.path(), "snapshot.json", &sched(&sid));
@@ -264,15 +324,14 @@ async fn sidecar_decoding_symlink_and_pin_provenance() {
         let id = SandboxId::new().to_string();
         let snap = dir.path().join(&id).join("snapshot");
         fs::create_dir_all(&snap).unwrap();
-        wj(&snap, "runtime.json", &sem(&e0));
-        wj(&snap, "snapshot.json", &fmeta(&id, Some(&e1), pm));
+        wrun(&snap, &e0);
+        wmeta(&snap, &id, &e1, pm);
         let mut r = row_of(Some(&e0));
         (r.id, r.volume_encryption, r.current_local_artifact_id) = (id, enc, Some(expected));
-        let res = ckpt_meta(&r, dir.path()).await;
-        if enc {
-            assert_eq!(res.unwrap().execution(), &e0);
-        } else {
-            assert!(matches!(res, Err(Refusal::Retry(s)) if s.code() == FP));
+        match (enc, ckpt_meta(&r, dir.path()).await) {
+            (true, Ok(m)) => assert_eq!(m.execution(), &e0),
+            (false, Err(Refusal::Retry(s))) => assert_eq!(s.code(), FP),
+            other => panic!("{other:?}"),
         }
     }
 }
@@ -284,74 +343,317 @@ async fn supersession_node_selection_and_v_prefixed_legacy_symmetry() {
     let e0_d = CompiledEnvironment::of_execution(&cat, &e0)
         .unwrap()
         .definition();
-    let [(p_d, p), (x_d, x), (cb_d, cb)] = ["a", "9", "1"].map(|rc| {
+    let mk_env = |ver: Option<&str>, rc: &str, alt: bool| {
         let mut spec = e0_d.descriptor().spec().clone();
         let RuntimeBinding::ManagedRelease(rel) = &mut spec.runtime;
+        if let Some(v) = ver {
+            rel.runtime.version = v.parse().unwrap();
+        }
         rel.digest = format!("sha256:{}", rc.repeat(64)).parse().unwrap();
-        let def = Def::new(EnvironmentDescriptor::try_from(spec).unwrap());
-        (def.clone(), def.execution_requirements().unwrap())
-    });
-    let resolves = Arc::new(AtomicUsize::new(0));
-    let [pr, cr, xr] = [&p_d, &cb_d, &x_d].map(|d| d.reference().to_string());
-    let (rc, pd2, p2) = (resolves.clone(), p_d.clone(), p.clone());
-    let (cd2, c2) = (cb_d.clone(), cb.clone());
+        if alt && let BootProfile::ArtifactsV1 { artifacts, .. } = &mut spec.boot {
+            let a = &artifacts[0];
+            let mut c = a.component().clone();
+            c.digest = format!("sha256:{}", "f".repeat(64)).parse().unwrap();
+            artifacts[0] = BootArtifact::new(a.role().clone(), c, a.format().clone());
+        }
+        let d = Def::new(EnvironmentDescriptor::try_from(spec).unwrap());
+        (d.clone(), d.execution_requirements().unwrap())
+    };
+    let [p_p, p_lo, p_eqa, p_eqb, p_boot, p_hi, p_rev, p_x, p_cb] = [
+        (None, "a", false),
+        (Some("1.15.0"), "2", false),
+        (Some("1.15.1"), "3", false),
+        (Some("1.15.1"), "4", false),
+        (Some("1.15.1"), "5", true),
+        (Some("1.15.2"), "6", false),
+        (Some("1.15.1"), "7", false),
+        (None, "9", false),
+        (None, "1", false),
+    ]
+    .map(|(v, rc, b)| mk_env(v, rc, b));
+    let st = Arc::new(OrdSt::default());
+    let [s_res, s_cln] = [st.clone(), st.clone()];
+    let pairs = [&p_p, &p_lo, &p_eqa, &p_eqb, &p_boot, &p_hi].map(Clone::clone);
+    let [cr, xr, rev_ref, eqb_ref, e0_ref] =
+        [&p_cb.0, &p_x.0, &p_rev.0, &p_eqb.0, e0_d].map(|d| d.reference().to_string());
+    let (cd2, c2, guest) = (p_cb.0.clone(), p_cb.1.clone(), e0.guest());
+    let [u160, u161] = ["1.16.0", "1.16.1"].map(|v| fc_unb(v, guest));
     let res_fn = move |req: ResolveReq| {
-        rc.fetch_add(1, SEQ);
+        s_res.resolves.fetch_add(1, SEQ);
         match req_env(&req) {
-            Some(e) if e == pr => Ok(rresp(&pd2, &p2, Sel::Restore)),
             Some(e) if e == cr => Ok(rresp(&cd2, &c2, Sel::ColdBoot)),
             Some(e) if e == xr => Err(St::failed_precondition("revoked")),
-            _ => Err(St::not_found("unknown")),
+            Some(e) if e == rev_ref || e == e0_ref => {
+                Ok(rresp(&pairs[2].0, &pairs[2].1, Sel::Restore))
+            }
+            Some(e)
+                if e == eqb_ref
+                    && s_res.saved_hits.fetch_add(1, SEQ) > 0
+                    && s_res.fail_2nd.load(SEQ) =>
+            {
+                Err(St::unavailable("second-saved-lookup"))
+            }
+            env => pairs
+                .iter()
+                .find(|(d, _)| env == Some(d.reference().to_string().as_str()))
+                .map(|(d, e)| rresp(d, e, Sel::Restore))
+                .ok_or_else(|| St::not_found("unknown")),
         }
     };
-    let node = FakeNodeManager::default()
+    let cln_fn = move |_: np::CleanupSandboxRequest| {
+        if s_cln.fail_2nd.load(SEQ) {
+            assert_eq!(s_cln.saved_hits.load(SEQ), 1);
+        }
+        Ok(np::CleanupSandboxResponse::default())
+    };
+    let rbk =
+        |_: np::RollbackBtrfsSnapshotRequest| Ok(np::RollbackBtrfsSnapshotResponse::default());
+    let ord_node = base_nm()
         .unary("ResolveExecutionEnvironment", res_fn)
+        .unary("CleanupSandbox", cln_fn)
+        .unary("RollbackBtrfsSnapshot", rbk)
         .serve();
-    let conn = node.connector();
-    let [r0, r1, rp, ru] = [Some(&e0), Some(&e1), Some(&p), None].map(row_of);
+    let conn = ord_node.connector();
+    let [r0, r1, rp, ru] = [Some(&e0), Some(&e1), Some(&p_p.1), None].map(row_of);
     let d = tempfile::tempdir().unwrap();
     wf(d.path(), "vmstate", b"vm");
     wf(d.path(), "memory", &[0u8; 64]);
-    wj(d.path(), "runtime.json", &sem(&e0));
-    let chk = |r, b| ref_ckpt(&conn, r, (d.path(), &[]), Opts::default(), b);
-    chk(&r0, true).await.unwrap();
-    assert_eq!(chk(&r1, true).await.unwrap_err().code(), FP);
-    chk(&r1, false).await.unwrap();
-    chk(&ru, true).await.unwrap();
+    wrun(d.path(), &e0);
+    for (r, b, ok) in [
+        (&r0, true, true),
+        (&r1, true, false),
+        (&r1, false, true),
+        (&ru, true, true),
+    ] {
+        let res = ref_ckpt(&conn, r, (d.path(), &[]), Opts::default(), b).await;
+        if ok {
+            res.unwrap();
+        } else {
+            fp_err(res);
+        }
+    }
 
     let mut v1_v9 = sm(1, None);
     v1_v9.source.runtime_version = Some(e0.runtime().version.clone());
     v1_v9.source.state_format_version = Some("v9.0.0".parse().unwrap());
     let v9 = resolve_snap_exec(&v1_v9, e0.guest().architecture).unwrap();
     let ve = v9.execution();
-    let cases = [
+    for (a, b, exp) in [
         (ve, &e0, true),
         (&e0, ve, true),
         (&e1, ve, false),
         (ve, &e1, false),
-    ];
-    for (a, b, exp) in cases {
+    ] {
         assert_eq!(local_compat(a, b), Some(exp));
     }
     for (a, b) in [(sem(&e0), v9.clone()), (v9, sem(&e0))] {
         let got = reconcile_pair(d.path(), a, b).unwrap().into_execution();
         assert_eq!(got.environment(), e0.environment());
     }
-    let mut cl = connect_node(&conn).await.unwrap();
-    let before = resolves.load(SEQ);
-    let sel = SelectedEnvironment {
-        definition: p_d,
-        execution: p,
+
+    // Ordering-key rules (lower rejected, equal iff compat passes, higher admitted)
+    // and fail-closed revoked saved source in both local and node-backed checks.
+    let (r_eqb, r_rev) = (row_of(Some(&p_eqb.1)), row_of(Some(&p_rev.1)));
+    fp_err(chk_loc(&r_eqb, &unb(&p_lo.1)));
+    for (r, p) in [
+        (&r_eqb, &p_lo.1),
+        (&row_of(Some(&p_hi.1)), &e0),
+        (&r_eqb, &p_hi.1),
+    ] {
+        assert!(!chk_loc(r, p).unwrap());
+    }
+    for (c, ok) in [
+        (&p_lo, false),
+        (&p_eqa, true),
+        (&p_boot, false),
+        (&p_hi, true),
+    ] {
+        assert_eq!(defs_compat(&c.0, &c.1, &p_eqb.0, &p_eqb.1), ok);
+    }
+
+    let mut ocl = connect_node(&conn).await.unwrap();
+    let mk_sel = |(d, e): &(Def, Ex)| SelectedEnvironment {
+        definition: d.clone(),
+        execution: e.clone(),
     };
-    ref_exec(&mut cl, &rp, &e0, Some(Some(&sel))).await.unwrap();
-    assert_eq!(resolves.load(SEQ), before);
-    let ex = ref_exec(&mut cl, &rp, &x, None).await.unwrap_err();
-    let cbe = select_restore_with_client(&mut cl, &cb).await.unwrap_err();
-    assert_eq!((ex.code(), cbe.code()), (FP, FP));
+    let [sel_p, s_lo, s_eqa, s_eqb, s_boot, s_hi] =
+        [&p_p, &p_lo, &p_eqa, &p_eqb, &p_boot, &p_hi].map(mk_sel);
+    let before = st.resolves.load(SEQ);
+    ref_exec(&mut ocl, &rp, &e0, Some(Some(&sel_p)))
+        .await
+        .unwrap();
+    assert_eq!(st.resolves.load(SEQ), before);
+    fp_err(select_restore_with_client(&mut ocl, &p_cb.1).await);
+
+    let [r_unres, r_lo, r_u161] = [&p_x.1, &p_lo.1, &u161].map(|e| row_of(Some(e)));
+    for (row, prod, pr, ok) in [
+        (&rp, &p_x.1, None, false),
+        (&r_eqb, &p_lo.1, None, false),
+        (&r_eqb, &p_lo.1, Some(Some(&s_lo)), false),
+        (&r_eqb, &p_eqb.1, Some(Some(&s_lo)), false),
+        (&r_eqb, &p_boot.1, None, false),
+        (&r0, &e0, Some(Some(&s_boot)), false),
+        (&r_rev, &p_eqb.1, None, false),
+        (&r_rev, &p_hi.1, Some(Some(&s_hi)), false),
+        (&r_rev, &p_rev.1, Some(Some(&s_lo)), false),
+        (&r_unres, &p_hi.1, None, false),
+        (&r_eqb, &p_eqa.1, None, true),
+        (&r_eqb, &p_hi.1, None, true),
+        (&r_eqb, &p_lo.1, Some(Some(&s_eqb)), true),
+        (&r_rev, &p_rev.1, Some(Some(&s_hi)), true),
+        (&r_lo, &e0, Some(Some(&s_lo)), true),
+    ] {
+        let res = ref_exec(&mut ocl, row, prod, pr).await;
+        if ok { res.unwrap() } else { fp_err(res) }
+    }
+    // Unbound-to-unbound Firecracker takes main's behavior without inventory RPC.
+    let init_fc = Ex::initial_firecracker(guest.architecture, vec![]);
+    let before = st.resolves.load(SEQ);
+    assert!(chk_loc(&r_u161, &u160).unwrap() && chk_loc(&r_u161, &init_fc).unwrap());
+    ref_exec(&mut ocl, &r_u161, &u160, None).await.unwrap();
+    ref_exec(&mut ocl, &r_u161, &init_fc, None).await.unwrap();
+    assert_eq!(st.resolves.load(SEQ), before);
+
+    // Plaintext full-snapshot rollback carries preflight admission into restart.
+    st.saved_hits.store(0, SEQ);
+    st.fail_2nd.store(true, SEQ);
+    let (_trb, svrb, srb, rroot) = mk_rb_svc(&ord_node, &p_eqb.1, false);
+    let snap = seed_snap(&rroot, &srb, "f-eq", &p_eqa.1);
+    let srb_row = row(&svrb, &srb);
+    seed_md(&rroot, &srb_row, &p_eqb.1);
+    let segs: &[&str] = &[&srb, "snapshots", "f-eq"];
+    let adm = chk_rb(&mut ocl, &srb_row, (svrb.cache_root(), segs))
+        .await
+        .unwrap();
+    for (p, sv, sl, ok) in [
+        (&p_eqa.1, &p_eqb.1, &s_eqa, true),
+        (&p_hi.1, &p_eqb.1, &s_eqa, false),
+        (&p_eqa.1, &p_hi.1, &s_eqa, false),
+        (&p_eqa.1, &p_eqb.1, &s_hi, false),
+    ] {
+        assert_eq!(adm.admits(p, Some(sv), Some(Some(sl))), ok);
+    }
+    st.saved_hits.store(0, SEQ);
+    eh(rb_call(&svrb, &srb, "f-eq", true).await, AB, PAST);
+    assert_eq!(st.saved_hits.load(SEQ), 1);
+    st.fail_2nd.store(false, SEQ);
+    let ue = unb(&e0);
+    wrun(&snap, &ue);
+    wmeta(&snap, &srb, &ue, None);
+    let mut rev_row = srb_row;
+    rev_row.execution_metadata = Some(e0.clone());
+    fp_err(chk_rb(&mut ocl, &rev_row, (svrb.cache_root(), segs)).await);
+
+    // Ordinary E0 restore with no saved binding keeps literal runtime.json without RPC,
+    // including across failed-Allocate retries and without adopting extra snapshot CPU budget.
+    let (_tp, svp, sp, _, _, snp, pp) = mk_susp(None, &e0, None, &ord_node, true);
+    wrun(&snp, &ue);
+    let mut m_cpu = fmeta(&sp, Some(&e0), Some(pp));
+    let cpu4 = Some(VcpuCount::new(std::num::NonZeroU32::new(4).unwrap()));
+    m_cpu.execution = Some(sem(&e0).with_cpu_budget(cpu4));
+    wj(&snp, "snapshot.json", &m_cpu);
+    let o_unb = Opts::for_suspend_sandbox(&row(&svp, &sp), false);
+    let (got_rt, _) =
+        read_ckpt_with_opts(svp.cache_root(), &[&sp, "snapshot"], &o_unb, false).unwrap();
+    assert!(got_rt.execution().environment().is_none() && got_rt.cpu_budget().is_none());
+    let before = st.resolves.load(SEQ);
+    eh(start_susp(&svp, &sp).await, AB, PAST);
+    assert!(
+        row(&svp, &sp)
+            .execution_metadata
+            .as_ref()
+            .is_some_and(|m| m.environment().is_none())
+    );
+    eh(start_susp(&svp, &sp).await, AB, PAST);
+    assert_eq!(st.resolves.load(SEQ), before);
+
+    // Admitted legacy unbound E0 producer keeps bound saved E0 through Prepare and retry.
+    let rej_e0 = Arc::new(AtomicBool::new(false));
+    let prep_ctx: Arc<std::sync::Mutex<Option<(PathBuf, SandboxRow)>>> = Default::default();
+    let prep_seen: Arc<std::sync::Mutex<Option<Ex>>> = Default::default();
+    let (e0c, d0c, s0, rj, pc, ps) = (
+        e0.clone(),
+        e0_d.clone(),
+        e0_d.reference().to_string(),
+        rej_e0.clone(),
+        prep_ctx.clone(),
+        prep_seen.clone(),
+    );
+    let e0_node = base_nm()
+        .unary("ResolveExecutionEnvironment", move |req: ResolveReq| {
+            if req_env(&req) == Some(s0.as_str()) && !rj.load(SEQ) {
+                Ok(rresp(&d0c, &e0c, Sel::Restore))
+            } else {
+                Err(St::failed_precondition("revoked"))
+            }
+        })
+        .unary("Allocate", |_: np::AllocateRequest| {
+            Ok(np::AllocateResponse {
+                sandbox_uid: 10000,
+                slot: 1,
+                slot_label: "01234567".into(),
+                tap_device: "tap0".into(),
+                guest_mac: "02:00:00:00:00:01".into(),
+                ..Default::default()
+            })
+        })
+        .unary("PrepareSandbox", move |req: np::PrepareSandboxRequest| {
+            let ex = Ex::try_from(req.requested_execution.as_ref().unwrap()).unwrap();
+            let (root, r) = pc.lock().unwrap().clone().unwrap();
+            seed_md(&root, &r, &ex);
+            *ps.lock().unwrap() = Some(ex);
+            Err::<np::PrepareSandboxResponse, _>(St::aborted("after-prepare"))
+        })
+        .unary("CleanupSandbox", |_: np::CleanupSandboxRequest| {
+            Ok(np::CleanupSandboxResponse::default())
+        })
+        .unary("Release", |_: np::ReleaseRequest| {
+            Ok(np::ReleaseResponse::default())
+        })
+        .serve();
+    let (_tb, svb, sb, r_b, rt_b, snb, _) = mk_susp(Some(&e0), &init_fc, Some(&e0), &e0_node, true);
+    wrun(&snb, &init_fc);
+    *prep_ctx.lock().unwrap() = Some((rt_b, r_b));
+    eh(
+        start_susp(&svb, &sb).await,
+        tonic::Code::Internal,
+        "after-prepare",
+    );
+    assert_eq!(prep_seen.lock().unwrap().as_ref(), Some(&e0));
+    assert_eq!(row(&svb, &sb).execution_metadata.as_ref(), Some(&e0));
+    eh(
+        start_susp(&svb, &sb).await,
+        tonic::Code::Internal,
+        "after-prepare",
+    );
+    rej_e0.store(true, SEQ);
+    eh(start_susp(&svb, &sb).await, FP, "superseded");
+    // Mismatched-runtime unbound producers (1.15.2 / v1.15.1) against bound E0 fail
+    // closed in shared admission before Allocate/upsert or rollback stop.
+    rej_e0.store(false, SEQ);
+    for bad in [unb(&p_hi.1), fc_unb("v1.15.1", e0.guest())] {
+        let (_tu, svu, su, _, _, snu, _) = mk_susp(Some(&e0), &bad, Some(&e0), &e0_node, true);
+        wrun(&snu, &bad);
+        eh(start_susp(&svu, &su).await, FP, "superseded");
+        assert_eq!(row(&svu, &su).execution_metadata.as_ref(), Some(&e0));
+        let mut c = connect_node(&e0_node.connector()).await.unwrap();
+        let r = row(&svu, &su);
+        eh(
+            check_rollback_full_snapshot_restore_with_client(
+                &mut c,
+                &r,
+                (svu.cache_root(), &[&su, "snapshot"]),
+            )
+            .await
+            .unwrap_err(),
+            FP,
+            "superseded",
+        );
+    }
 }
 
 type Susp = (TempDir, Svc, String, SandboxRow, PathBuf, PathBuf, Pin);
-fn mk_susp(bind: Option<&Ex>, ck: &Ex, node: &ServedNodeManager, do_adopt: bool) -> Susp {
+fn mk_susp(bind: Option<&Ex>, ck: &Ex, md: Option<&Ex>, node: &Node, do_adopt: bool) -> Susp {
     let (t, sv, sid) = mk_svc(SandboxState::Suspended, bind, Some(node));
     let p0 = Pin::new();
     let (rt, sn) = seed_ckpt(&sv, &sid, p0, ck);
@@ -359,54 +661,59 @@ fn mk_susp(bind: Option<&Ex>, ck: &Ex, node: &ServedNodeManager, do_adopt: bool)
         adopt(&sv, &sid, p0, &sn);
     }
     let r = row(&sv, &sid);
+    if let Some(m) = md {
+        seed_md(&rt, &r, m);
+    }
     (t, sv, sid, r, rt, sn, p0)
 }
+fn sreq(id: &str, ck: Option<&str>, warm: bool) -> StartRequest {
+    let mut q = StartRequest::default();
+    (q.sandbox_id, q.checkpoint, q.from_warm) = (id.into(), ck.map(str::to_owned), warm);
+    q
+}
 async fn start_susp(svc: &Svc, id: &str) -> St {
-    let mut req = StartRequest::default();
-    (req.sandbox_id, req.checkpoint) = (id.into(), Some("suspend".into()));
+    let q = sreq(id, Some("suspend"), false);
     let a = act::IdentityFreeDirectActivationAuthority::LocalProducer;
-    let f = svc.start_sandbox_with_upgrade_authority(req, false, a, StartAdmission::default());
+    let f = svc.start_sandbox_with_upgrade_authority(q, false, a, StartAdmission::default());
     Box::pin(f).await.unwrap_err()
 }
-async fn warm(s: &Svc, sid: &str) -> St {
-    let mut q = StartRequest::default();
-    (q.sandbox_id, q.from_warm) = (sid.into(), true);
-    s.start_sandbox(q, false).await.unwrap_err()
+async fn warm(s: &Svc, id: &str) -> St {
+    s.start_sandbox(sreq(id, None, true), false)
+        .await
+        .unwrap_err()
 }
 async fn rst(s: &Svc, q: &StartRequest, u: Option<&str>) -> St {
-    let u = u.map(str::to_owned);
-    s.restore_suspended_for_test(q, u).await.unwrap_err()
+    let f = s.restore_suspended_for_test(q, u.map(str::to_owned));
+    f.await.unwrap_err()
 }
 
 #[tokio::test]
 async fn ordinary_restore_and_full_rollback_fences() {
     let (e0, e1) = environments();
     let (node, ..) = mk_node(&e0, &e1);
-    let (_t, svc, s, r0, root, snap, pin) = mk_susp(Some(&e0), &e1, &node, true);
-    wj(&snap, "runtime.json", &sem(&e1));
-    seed_md(&root, &r0, &e0);
+    let (_t, svc, s, _, root, snap, pin) = mk_susp(Some(&e0), &e1, Some(&e0), &node, true);
+    wrun(&snap, &e1);
     eh(start_susp(&svc, &s).await, FP, "superseded");
 
     let _ = seed_ckpt(&svc, &s, pin, &e0);
-    wj(&snap, "runtime.json", &sem(&e0));
+    wrun(&snap, &e0);
     db::upsert_sandbox_execution_metadata(&svc.db.lock().unwrap(), &s, &e1).unwrap();
     seed_md(&root, &row(&svc, &s), &e1);
     eh(start_susp(&svc, &s).await, FP, "superseded");
     set(&svc, &s, "volume_encryption=1");
     eh(start_susp(&svc, &s).await, AB, PAST);
 
-    let (_te, svce, se, re, roote, snape, _) = mk_susp(Some(&e1), &e0, &node, false);
-    wj(&snape, "runtime.json", &sem(&e0));
+    let (_te, svce, se, _, _, snape, _) = mk_susp(Some(&e1), &e0, Some(&e1), &node, false);
+    wrun(&snape, &e0);
     set(
         &svce,
         &se,
         "volume_encryption=1,current_local_artifact_id=NULL",
     );
-    seed_md(&roote, &re, &e1);
     eh(start_susp(&svce, &se).await, AB, PAST);
     assert!(row(&svce, &se).current_local_artifact_id.is_some());
 
-    let (_t2, svc2, s2, _, root2, _, _) = mk_susp(None, &e0, &node, true);
+    let (_t2, svc2, s2, _, root2, _, _) = mk_susp(None, &e0, None, &node, true);
     set(&svc2, &s2, "execution_metadata_json='{not-json'");
     let row_u = row(&svc2, &s2);
     assert!(row_u.execution_metadata.is_none());
@@ -414,42 +721,13 @@ async fn ordinary_restore_and_full_rollback_fences() {
     eh(start_susp(&svc2, &s2).await, AB, PAST);
 
     let (rb_node, rej, cc, rc) = mk_node(&e0, &e1);
-    let seed_snap = |root: &Path, sid: &str, name: &str, exec: &Ex| {
-        let d = root.join("snapshots").join(name);
-        fs::create_dir_all(&d).unwrap();
-        wf(&d, "rootfs.ext4", b"snap-rootfs");
-        wf(&d, "vmstate", b"v");
-        wf(&d, "memory", &[0u8; 4096]);
-        wj(&d, "runtime.json", &sem(exec));
-        wj(&d, "snapshot.json", &fmeta(sid, Some(exec), None));
-    };
-    async fn rb(svc: &Svc, sid: &str, name: &str, auto: bool) -> St {
-        let mut r = RollbackRequest::default();
-        (r.sandbox_id, r.snapshot_name, r.auto_restart) = (sid.into(), name.into(), auto);
-        svc.rollback(internal_request(r)).await.unwrap_err()
-    }
-    let mk_rb = |enc: bool| {
-        let (t, svc, s) = mk_svc(SandboxState::Started, Some(&e1), Some(&rb_node));
-        let owner = &pplx_space_accounts::ROOT_SANDBOX_OWNER;
-        db::update_user(&svc.db.lock().unwrap(), &s, owner).unwrap();
-        if enc {
-            set(&svc, &s, "volume_encryption=1");
-        }
-        let r = svc.cache_root().join(&s);
-        fs::create_dir_all(r.join("instance")).unwrap();
-        wf(&r, "instance/rootfs.ext4", b"live-e1-disk");
-        (t, svc, s, r)
-    };
-    let (_trb, svrb, srb, rrb) = mk_rb(false);
+    let (_trb, svrb, srb, rrb) = mk_rb_svc(&rb_node, &e1, false);
     seed_snap(&rrb, &srb, "f-e0-snap", &e0);
     seed_snap(&rrb, &srb, "f-e1-snap", &e1);
     seed_snap(&rrb, "other-sbx", "f-foreign", &e1);
-    eh(rb(&svrb, &srb, "f-e0-snap", true).await, FP, "superseded");
-    eh(
-        rb(&svrb, &srb, "f-foreign", true).await,
-        FP,
-        "another sandbox",
-    );
+    let rb = |n: &'static str| rb_call(&svrb, &srb, n, true);
+    eh(rb("f-e0-snap").await, FP, "superseded");
+    eh(rb("f-foreign").await, FP, "another sandbox");
     assert_eq!((cc.load(SEQ), rc.load(SEQ)), (0, 0));
     let after = row(&svrb, &srb);
     assert!(
@@ -462,27 +740,26 @@ async fn ordinary_restore_and_full_rollback_fences() {
     );
     assert!(!rrb.join("snapshot").exists());
     rej.store(true, SEQ);
-    eh(rb(&svrb, &srb, "f-e1-snap", true).await, FP, "revoked");
+    eh(rb("f-e1-snap").await, FP, "revoked");
     rej.store(false, SEQ);
     assert_eq!(cc.load(SEQ), 0);
-    eh(rb(&svrb, &srb, "f-e1-snap", true).await, AB, STOP);
+    eh(rb("f-e1-snap").await, AB, STOP);
     assert_eq!(cc.load(SEQ), 1);
-    for (enc, n, ex, auto) in [
-        (true, "f-e0", &e0, true),
-        (true, "f-e1", &e1, true),
-        (false, "f-e0", &e0, false),
+    let out = tempfile::tempdir().unwrap();
+    let rbd = "rollback destination";
+    for (enc, n, ex, auto, sym, c, msg) in [
+        (true, "f-e0", &e0, true, false, AB, STOP),
+        (true, "f-e1", &e1, true, false, AB, STOP),
+        (false, "f-e0", &e0, false, false, AB, STOP),
+        (false, "f-e1-snap", &e1, true, true, FP, rbd),
+        (true, "f-e1-snap", &e1, true, true, FP, rbd),
     ] {
-        let (_ti, svci, si, ri) = mk_rb(enc);
+        let (_ti, svci, si, ri) = mk_rb_svc(&rb_node, &e1, enc);
         seed_snap(&ri, &si, n, ex);
-        eh(rb(&svci, &si, n, auto).await, AB, STOP);
-    }
-    for enc in [false, true] {
-        let (_ts, svcs, ss, roots) = mk_rb(enc);
-        seed_snap(&roots, &ss, "f-e1-snap", &e1);
-        let out = tempfile::tempdir().unwrap();
-        symlink(out.path(), roots.join("snapshot")).unwrap();
-        let e = rb(&svcs, &ss, "f-e1-snap", true).await;
-        eh(e, FP, "rollback destination");
+        if sym {
+            symlink(out.path(), ri.join("snapshot")).unwrap();
+        }
+        eh(rb_call(&svci, &si, n, auto).await, c, msg);
     }
     assert_eq!(cc.load(SEQ), 4);
 }
@@ -492,115 +769,76 @@ async fn warm_start_and_source_node_remote_recovery_fences() {
     let (e0, e1) = environments();
     let (_t, svc, id) = mk_svc(SandboxState::Stopped, Some(&e1), None);
     let root = svc.cache_root().join(&id);
-    let (snap, disk) = (root.join("snapshot"), root.join("instance"));
+    let (snap, disk, dpin) = (root.join("snapshot"), root.join("instance"), Pin::new());
     fs::create_dir_all(&snap).unwrap();
     fs::create_dir_all(&disk).unwrap();
-    let dpin = Pin::new();
     wf(&disk, "rootfs.ext4", b"e1-disk");
     let (nex, dp) = (row(&svc, &id).node_execution_id, disk.to_string_lossy());
     svc.local_artifacts()
         .publish_stopped(&id, nex, dpin, &dp)
         .unwrap();
     wf(&snap, "vmstate", b"vm");
-    wj(&snap, "runtime.json", &sem(&e0));
+    wrun(&snap, &e0);
     eh(warm(&svc, &id).await, FP, "memory is missing");
     assert_eq!(row(&svc, &id).current_local_artifact_id, Some(dpin));
     wf(&snap, "memory", &[0u8; 64]);
     assert_eq!(warm(&svc, &id).await.code(), FP);
     let r = row(&svc, &id);
     assert!(r.state.is_unowned(SandboxState::Stopped) && r.current_local_artifact_id == Some(dpin));
-    wj(&snap, "runtime.json", &sem(&e1));
-    wj(
-        &snap,
-        "snapshot.json",
-        &fmeta(&id, Some(&e1), Some(Pin::new())),
-    );
+    wrun(&snap, &e1);
+    wmeta(&snap, &id, &e1, Some(Pin::new()));
     assert!(!warm(&svc, &id).await.message().contains("does not match"));
     assert!(row(&svc, &id).state.is_unowned(SandboxState::Suspended));
 
     let cat = CompiledEnvironment::for_architecture(Arch::X86_64).unwrap();
-    let e1_disk = cat[1..]
+    let mut reqs = cat[1..]
         .iter()
-        .map(|c| c.definition().execution_requirements().unwrap())
+        .map(|c| c.definition().execution_requirements().unwrap());
+    let e1_disk = reqs
         .find(|c| bind_disk_execution(Some(c), e0.clone()).is_ok())
         .unwrap();
     let (node, ..) = mk_node(&e0, &e1_disk);
     let this_node = test_node_id().to_string();
     let mk_sreq = |sid: &str| {
-        let mut q = StartRequest::default();
-        (q.sandbox_id, q.checkpoint) = (sid.into(), Some("suspend".into()));
+        let mut q = sreq(sid, Some("suspend"), false);
         q.suspend_restore_source_node = Some(this_node.clone());
         q.suspend_restore_storage_uri = Some(URI.into());
         q
     };
 
-    let (_tu, svcu, uid, urow, uroot, usnap, up0) = mk_susp(Some(&e0), &e0, &node, false);
-    seed_md(&uroot, &urow, &e0);
+    let (_tu, svcu, uid, _, _, usnap, up0) = mk_susp(Some(&e0), &e0, Some(&e0), &node, false);
     let ureq = mk_sreq(&uid);
-    wj(
-        &usnap,
-        "snapshot.json",
-        &fmeta("other-sbx", Some(&e0), Some(up0)),
-    );
+    wmeta(&usnap, "other-sbx", &e0, Some(up0));
     eh(rst(&svcu, &ureq, None).await, FP, "another sandbox");
     assert!(row(&svcu, &uid).current_local_artifact_id.is_none());
-    wj(&usnap, "snapshot.json", &fmeta(&uid, Some(&e0), Some(up0)));
+    wmeta(&usnap, &uid, &e0, Some(up0));
     eh(rst(&svcu, &ureq, None).await, AB, PAST);
     assert_eq!(row(&svcu, &uid).current_local_artifact_id, Some(up0));
-    ckpt_meta(&row(&svcu, &uid), svcu.cache_root())
-        .await
-        .unwrap();
+    let uc = svcu.cache_root();
+    ckpt_meta(&row(&svcu, &uid), uc).await.unwrap();
 
-    // Already-catalogued pin after auto-stop + warm restage must not collide or mint a mismatched pin.
-    let (_tc2, svcc2, cid2, crow2, croot2, csnap2, cp0) = mk_susp(Some(&e0), &e0, &node, true);
-    seed_md(&croot2, &crow2, &e0);
-    assert!(matches!(
-        db::stop_suspended_for_auto_lifecycle(&svcc2.db_conn().unwrap(), &cid2).unwrap(),
-        db::StateWriteOutcome::Applied { .. }
-    ));
-    assert!(matches!(
-        db::restage_for_warm_start(&svcc2.db_conn().unwrap(), &cid2).unwrap(),
-        db::StateWriteOutcome::Applied { .. }
-    ));
-    assert!(row(&svcc2, &cid2).current_local_artifact_id.is_none());
-    // A sidecar naming an artifact catalogued under a different sandbox/path is refused.
+    let (_tc2, svcc2, cid2, _, croot2, csnap2, cp0) =
+        mk_susp(Some(&e0), &e0, Some(&e0), &node, true);
+    let db2 = svcc2.db_conn().unwrap();
+    let app = |o| assert!(matches!(o, db::StateWriteOutcome::Applied { .. }));
+    app(db::stop_suspended_for_auto_lifecycle(&db2, &cid2).unwrap());
+    app(db::restage_for_warm_start(&db2, &cid2).unwrap());
     let (other_sbx, other_pin) = (SandboxId::new().to_string(), Pin::new());
-    db::fixture::insert_test_sandbox(
-        &svcc2.db_conn().unwrap(),
-        &other_sbx,
-        SandboxState::Suspended,
-    );
-    svcc2
-        .local_artifacts()
-        .adopt_suspended(
-            &other_sbx,
-            other_pin,
-            &croot2.join("other-path").to_string_lossy(),
-        )
-        .unwrap();
-    wj(
-        &csnap2,
-        "snapshot.json",
-        &fmeta(&cid2, Some(&e0), Some(other_pin)),
-    );
-    eh(
-        rst(&svcc2, &mk_sreq(&cid2), None).await,
-        FP,
-        "owned by another entry",
-    );
-    wj(
-        &csnap2,
-        "snapshot.json",
-        &fmeta(&cid2, Some(&e0), Some(cp0)),
-    );
-    eh(rst(&svcc2, &mk_sreq(&cid2), None).await, AB, PAST);
+    db::fixture::insert_test_sandbox(&db2, &other_sbx, SandboxState::Suspended);
+    drop(db2);
     assert!(row(&svcc2, &cid2).current_local_artifact_id.is_none());
-    ckpt_meta(&row(&svcc2, &cid2), svcc2.cache_root())
-        .await
-        .unwrap();
+    adopt(&svcc2, &other_sbx, other_pin, &croot2.join("other-path"));
+    wmeta(&csnap2, &cid2, &e0, Some(other_pin));
+    let q2 = mk_sreq(&cid2);
+    eh(rst(&svcc2, &q2, None).await, FP, "owned by another entry");
+    wmeta(&csnap2, &cid2, &e0, Some(cp0));
+    eh(rst(&svcc2, &q2, None).await, AB, PAST);
+    assert!(row(&svcc2, &cid2).current_local_artifact_id.is_none());
+    let c2 = svcc2.cache_root();
+    ckpt_meta(&row(&svcc2, &cid2), c2).await.unwrap();
 
-    let (_tr, svcr, sid, rrow, rroot, rsnap, p0) = mk_susp(Some(&e1_disk), &e0, &node, true);
-    seed_md(&rroot, &rrow, &e0);
+    let (_tr, svcr, sid, rrow, rroot, rsnap, p0) =
+        mk_susp(Some(&e1_disk), &e0, Some(&e0), &node, true);
     let sreq = mk_sreq(&sid);
     eh(rst(&svcr, &sreq, None).await, FP, "superseded");
     fs::remove_file(rsnap.join("vmstate")).unwrap();
@@ -611,99 +849,90 @@ async fn warm_start_and_source_node_remote_recovery_fences() {
     let mut gp = e0.guest();
     gp.architecture = [Arch::Aarch64, Arch::X86_64][(gp.architecture != Arch::X86_64) as usize];
     let bad = Ex::new(e0.runtime().clone(), gp, e0.state_format().cloned(), vec![]).unwrap();
-    wj(&rsnap, "snapshot.json", &fmeta(&sid, Some(&bad), Some(p0)));
+    wmeta(&rsnap, &sid, &bad, Some(p0));
     eh(rst(&svcr, &sreq, Some(URI)).await, FP, "runtime or guest");
 
-    // Unremovable runtime.json unwinds a newly-created uncontaminated scope even when rootfs.ext4 exists,
-    // while preserving an already-recorded dirty scope.
+    // Unremovable runtime.json unwinds a fresh scope while preserving an already-dirty scope.
     assert!(rroot.join("instance/rootfs.ext4").exists());
     let prep_f = |u: &str| prep_rst(&svcr, &rrow, sid.clone(), Some(u.into()), None, None, None);
-    fs::create_dir(rsnap.join("runtime.json")).unwrap();
+    let rtj = rsnap.join("runtime.json");
+    fs::create_dir(&rtj).unwrap();
     let _ = prep_f(URI).await.unwrap_err();
     assert!(!svcr.checkpoint_replacement_pending(&sid).unwrap());
-    fs::remove_dir(rsnap.join("runtime.json")).unwrap();
-    wj(&rsnap, "runtime.json", &sem(&e1_disk));
+    fs::remove_dir(&rtj).unwrap();
+    wrun(&rsnap, &e1_disk);
     let vl = tokio::net::UnixListener::bind(_tr.path().join("absent-volume-manager.sock")).unwrap();
     let vsvc = tower::service_fn(|req: http::Request<tonic::body::Body>| async move {
-        use crate::service::answer;
-        use pplx_space_volmgr_client::proto as vol;
-        let r = if req.uri().path().ends_with("/CancelTransfer") {
-            answer(req, |_: vol::CancelTransferRequest| {
-                Ok(vol::CancelTransferResponse::default())
-            })
-            .await
-        } else {
-            St::invalid_argument("stop").into_http::<tonic::body::Body>()
+        use pplx_space_volmgr_client::proto::{
+            CancelTransferRequest as Q, CancelTransferResponse as R,
+        };
+        let r = match req.uri().path().ends_with("/CancelTransfer") {
+            true => crate::service::answer(req, |_: Q| Ok(R::default())).await,
+            false => St::invalid_argument("stop").into_http::<tonic::body::Body>(),
         };
         Ok::<_, std::convert::Infallible>(r)
     });
-    let vsrv = tokio::spawn(
-        tonic::transport::Server::builder()
-            .serve_with_incoming(vsvc, tokio_stream::wrappers::UnixListenerStream::new(vl)),
-    );
+    let strm = tokio_stream::wrappers::UnixListenerStream::new(vl);
+    let vsrv = tokio::spawn(tonic::transport::Server::builder().serve_with_incoming(vsvc, strm));
     let _ = prep_f("not-a-uri").await.unwrap_err();
-    assert!(!rsnap.join("runtime.json").exists());
-    assert!(svcr.checkpoint_replacement_pending(&sid).unwrap());
+    assert!(!rtj.exists() && svcr.checkpoint_replacement_pending(&sid).unwrap());
     let cur_scope = || {
-        db::read::sandbox_view(&svcr.db_conn().unwrap(), &sid)
+        let c = svcr.db_conn().unwrap();
+        let sc = db::read::sandbox_view(&c, &sid)
             .restore_scope()
             .scope()
-            .unwrap()
-            .unwrap()
-            .transfer_scope_id
+            .unwrap();
+        sc.unwrap().transfer_scope_id
     };
     let scope_id_1 = cur_scope();
-    fs::create_dir(rsnap.join("runtime.json")).unwrap();
+    fs::create_dir(&rtj).unwrap();
     let err = prep_f(URI).await.unwrap_err();
     vsrv.abort();
-    assert!(
-        err.to_string().contains("remove stale runtime.json"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("remove stale runtime.json"));
     assert!(svcr.checkpoint_replacement_pending(&sid).unwrap());
     let scope_id = cur_scope();
     assert_ne!(scope_id, scope_id_1);
-    fs::remove_dir(rsnap.join("runtime.json")).unwrap();
-    let p_rem = Pin::new();
-    let meta = fmeta(&sid, Some(&e0), Some(p_rem));
-    wj(&rsnap, "snapshot.json", &meta);
-    let mk_prep = |d: &Path, p, m| RestorePrepared {
+    fs::remove_dir(&rtj).unwrap();
+    let mk_prep = |d: &Path, p, meta| RestorePrepared {
         snapshot_dir: d.to_path_buf(),
         storage_uri: URI.into(),
         local_artifact_id: Some(p),
         artifact_kind: Some(ArtifactKind::Full),
-        meta: m,
+        meta,
     };
-    fin_rst(&svcr, &rrow, scope_id, None, mk_prep(&rsnap, p_rem, meta))
-        .await
-        .unwrap();
+    let u_e0 = unb(&e0);
+    let (p_rem, mut meta) = (Pin::new(), fmeta(&sid, Some(&u_e0), None));
+    meta.local_artifact_id = Some(p_rem);
+    wj(&rsnap, "snapshot.json", &meta);
+    let pr = mk_prep(&rsnap, p_rem, meta);
+    fin_rst(&svcr, &rrow, scope_id, None, pr).await.unwrap();
     assert!(!svcr.checkpoint_replacement_pending(&sid).unwrap());
     assert_eq!(row(&svcr, &sid).current_local_artifact_id, Some(p_rem));
     assert_eq!(row(&svcr, &sid).execution_metadata.as_ref(), Some(&e1_disk));
     eh(rst(&svcr, &sreq, None).await, FP, "superseded");
     eh(rst(&svcr, &sreq, Some(URI)).await, AB, PAST);
+    assert_eq!(row(&svcr, &sid).execution_metadata.as_ref(), Some(&u_e0));
 
     // Unbound legacy row with no disk metadata.json stays unbound across finish_in_place_restore.
     let legacy = Ex::initial_firecracker(e0.guest().architecture, vec![]);
     for bind in [None, Some(&legacy)] {
-        let (_tc, svcc, cid, crow, croot, csnap, _) = mk_susp(bind, &e0, &node, true);
-        let (pl, sid_l) = (
-            Pin::new(),
-            pplx_space_snapshot_model::TransferScopeId::new(),
-        );
+        let (_tc, svcc, cid, crow, croot, csnap, _) = mk_susp(bind, &e0, None, &node, true);
+        let (pl, sid_l) = (Pin::new(), TransferScopeId::new());
         let ml = fmeta(&cid, Some(&e0), Some(pl));
         wj(&csnap, "snapshot.json", &ml);
+        let stg = croot.join("stage").to_string_lossy().into_owned();
         let sc = RestoreTransferScopeRow {
             transfer_scope_id: sid_l,
             execution_generation: None,
             activation_attempt_id: None,
-            staging_dir: croot.join("stage").to_string_lossy().into_owned(),
+            staging_dir: stg,
         };
         assert!(db::begin_in_place_restore(&svcc.db_conn().unwrap(), &crow, None, &sc).unwrap());
-        fin_rst(&svcc, &crow, sid_l, None, mk_prep(&csnap, pl, ml))
-            .await
-            .unwrap();
+        let pl_prep = mk_prep(&csnap, pl, ml);
+        fin_rst(&svcc, &crow, sid_l, None, pl_prep).await.unwrap();
         assert_eq!(row(&svcc, &cid).execution_metadata.as_ref(), bind);
         eh(rst(&svcc, &mk_sreq(&cid), Some(URI)).await, AB, PAST);
     }
+    let (_tn, svcn, nid, ..) = mk_susp(None, &e0, None, &node, true);
+    eh(start_susp(&svcn, &nid).await, AB, PAST);
 }

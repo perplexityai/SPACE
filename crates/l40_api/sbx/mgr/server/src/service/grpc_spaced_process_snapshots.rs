@@ -1387,6 +1387,7 @@ impl SandboxManagerService {
             .map_err(|e| Status::internal(format!("cannot connect to node-manager: {e}")))?;
 
         // Validate snapshot exists — check btrfs subvolumes for d-*, directories for f-*
+        let mut rollback_admission = None;
         if is_full {
             let snap_path = pplx_space_host_layout::paths::sandbox_snapshot_dir_in(
                 &self.cache_root().to_string_lossy(),
@@ -1407,12 +1408,14 @@ impl SandboxManagerService {
                 ne::check_rollback_destination_snapshot_dir_for_sandbox(root, &id).await?;
                 if !sandbox.volume_encryption {
                     let segs = [id.as_str(), "snapshots", snapshot_name.as_str()];
-                    ne::check_rollback_full_snapshot_restore_with_client(
-                        &mut node_client,
-                        &sandbox,
-                        (root, &segs),
-                    )
-                    .await?;
+                    rollback_admission = Some(
+                        ne::check_rollback_full_snapshot_restore_with_client(
+                            &mut node_client,
+                            &sandbox,
+                            (root, &segs),
+                        )
+                        .await?,
+                    );
                 }
             }
         } else {
@@ -1656,7 +1659,10 @@ impl SandboxManagerService {
                     route_identity_provenance:
                         crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::Unfenced,
                     open_activation_claim_eligible: false,
-                    restored_snapshot: RestoredSnapshotProvenance::default(),
+                    restored_snapshot: RestoredSnapshotProvenance {
+                        rollback_admission,
+                        ..Default::default()
+                    },
                     expected_node_execution: None,
                 })
                 .await

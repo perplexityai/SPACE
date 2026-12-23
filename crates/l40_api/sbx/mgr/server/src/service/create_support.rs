@@ -242,6 +242,8 @@ pub(super) struct RestoredSnapshotProvenance {
     pub(super) storage_uri: Option<String>,
     pub(super) local_artifact_id: Option<String>,
     pub(super) remote_snapshot_staged: bool,
+    pub(super) rollback_admission:
+        Option<super::runtime_upgrade::node_effects::RollbackSupersessionAdmission>,
 }
 
 pub(super) fn mark_restore_storage_uri_present(

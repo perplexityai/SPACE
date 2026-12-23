@@ -615,6 +615,8 @@ impl RuntimeUpgradeEffects for NodeRuntimeUpgradeEffects {
 use crate::snapshot_restore::MAX_SIDECAR_JSON_BYTES;
 type Exec = ExecutionMetadata;
 type SnapExec = SnapshotExecutionMetadata;
+type EnvDef = EnvironmentDefinition;
+type NmClient = NodeManagerGrpcClient;
 const SUPERSESSION_NODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(in crate::service) fn unlink_pinned_snapshot_file(
@@ -638,6 +640,7 @@ pub(in crate::service) fn unlink_pinned_snapshot_file(
 pub(in crate::service) struct CheckpointSidecarOptions {
     pub(in crate::service) remote_staged: bool,
     allow_absent_dir: bool,
+    pub(in crate::service) prefer_runtime_on_unbound: bool,
     pub(in crate::service) expected_sandbox_id: Option<String>,
     pub(in crate::service) expected_pin: Option<LocalArtifactId>,
 }
@@ -645,6 +648,10 @@ impl CheckpointSidecarOptions {
     pub(in crate::service) fn for_suspend_sandbox(s: &SandboxRow, remote: bool) -> Self {
         Self {
             remote_staged: remote,
+            prefer_runtime_on_unbound: s
+                .execution_metadata
+                .as_ref()
+                .is_none_or(|m| m.environment().is_none()),
             expected_sandbox_id: Some(s.id.clone()),
             ..Default::default()
         }
@@ -718,7 +725,7 @@ fn entry_for<'a>(cat: &'a [CompiledEnvironment], exec: &Exec) -> Option<&'a Comp
     })
 }
 
-fn def_accepts(def: &EnvironmentDefinition, exec: &Exec) -> bool {
+fn def_accepts(def: &EnvDef, exec: &Exec) -> bool {
     let ok = |e: &Exec| match e.environment().is_none() && e.components().is_empty() {
         true => def.check_runtime(e).is_ok(),
         false => def.check_execution(e).is_ok(),
@@ -726,12 +733,29 @@ fn def_accepts(def: &EnvironmentDefinition, exec: &Exec) -> bool {
     ok(exec) || normalize_unbound_legacy_execution(exec).is_some_and(|n| ok(&n))
 }
 
-fn defs_compat(
-    sdef: &EnvironmentDefinition,
-    prod: &Exec,
-    cdef: &EnvironmentDefinition,
-    cons: &Exec,
-) -> bool {
+fn fc_ver(v: &str) -> Option<semver::Version> {
+    semver::Version::parse(fc_sf_strip(v)).ok()
+}
+
+fn def_fc_key(def: &EnvDef) -> Option<semver::Version> {
+    let pplx_space_execution_spec::RuntimeBinding::ManagedRelease(r) =
+        &def.descriptor().spec().runtime;
+    (r.runtime.kind == RuntimeKind::Firecracker)
+        .then(|| fc_ver(r.runtime.version.as_str()))
+        .flatten()
+}
+
+/// Reject Firecracker producers/selections with a runtime ordering key lower
+/// than the saved binding; equal keys pass only when all compat checks pass.
+fn fc_key_ge(prod: &Exec, cons: &Exec) -> bool {
+    cons.runtime().kind != RuntimeKind::Firecracker
+        || (prod.runtime().kind == RuntimeKind::Firecracker
+            && fc_ver(prod.runtime().version.as_str())
+                .zip(fc_ver(cons.runtime().version.as_str()))
+                .is_some_and(|(pk, ck)| pk >= ck))
+}
+
+fn defs_spec_compat(sdef: &EnvDef, prod: &Exec, cdef: &EnvDef, cons: &Exec) -> bool {
     let (s, c) = (sdef.descriptor().spec(), cdef.descriptor().spec());
     let same = s.host == c.host
         && s.guest == c.guest
@@ -749,6 +773,17 @@ fn defs_compat(
         && (sdef.reference() == cdef.reference() || (fc && same))
 }
 
+fn defs_compat(sdef: &EnvDef, prod: &Exec, cdef: &EnvDef, cons: &Exec) -> bool {
+    // Reject Firecracker producers whose runtime ordering key is lower than the
+    // saved binding; equal keys are admitted only when all compat checks pass.
+    let key_ok = sdef.reference() == cdef.reference()
+        || (def_fc_key(sdef)
+            .zip(def_fc_key(cdef))
+            .is_some_and(|(pk, ck)| pk >= ck)
+            && fc_key_ge(prod, cons));
+    key_ok && defs_spec_compat(sdef, prod, cdef, cons)
+}
+
 fn fc_sf_strip(s: &str) -> &str {
     s.strip_prefix('v').unwrap_or(s)
 }
@@ -757,14 +792,13 @@ fn sf_compat(prod: &Exec, cons: &Exec) -> bool {
     if cons.runtime().kind != RuntimeKind::Firecracker {
         return prod.state_format() == cons.state_format();
     }
-    let ver = |v: &str| semver::Version::parse(fc_sf_strip(v)).ok();
     prod.state_format()
         .zip(cons.state_format())
         .is_some_and(|(pf, cf)| {
             pf.format == cf.format
                 && cf.format.as_str() == FIRECRACKER_STATE_FORMAT
-                && ver(pf.version.as_str())
-                    .zip(ver(cf.version.as_str()))
+                && fc_ver(pf.version.as_str())
+                    .zip(fc_ver(cf.version.as_str()))
                     .is_some_and(|(p, c)| c.major == p.major && p.minor <= c.minor)
         })
 }
@@ -777,29 +811,45 @@ fn entry_accepts(entry: &CompiledEnvironment, exec: &Exec) -> bool {
 
 /// `Some(true)` = compatible, `Some(false)` = incompatible, `None` = unknown to local catalog.
 fn local_compat(prod: &Exec, cons: &Exec) -> Option<bool> {
-    if cons.runtime().kind != prod.runtime().kind
-        || cons.guest() != prod.guest()
-        || !sf_compat(prod, cons)
-        || !execution_components_compatible(prod, cons)
-    {
+    if cons.runtime().kind != prod.runtime().kind || cons.guest() != prod.guest() {
         return Some(false);
     }
-    let is_def = |e: &Exec| e.environment().is_none() && !is_non_default_execution(e);
-    let (p_def, c_def) = (is_def(prod), is_def(cons));
-    if p_def && c_def {
+    if prod.environment().is_none()
+        && cons.environment().is_none()
+        && cons.runtime().kind == RuntimeKind::Firecracker
+    {
         return Some(true);
+    }
+    if !sf_compat(prod, cons) || !execution_components_compatible(prod, cons) {
+        return Some(false);
+    }
+    if prod.environment().is_none() && cons.environment().is_none() {
+        return Some(true);
+    }
+    if !fc_key_ge(prod, cons) {
+        // Bound producers delegate to ResolveExecutionEnvironment; unbound producer
+        // against a bound saved environment with a higher key is rejected immediately.
+        return prod.environment().is_none().then_some(false);
+    }
+    if prod.environment().is_none() {
+        if prod.runtime() != cons.runtime() {
+            return Some(false);
+        }
+        let cat = CompiledEnvironment::cached_for_architecture(prod.guest().architecture).ok()?;
+        let cand = entry_for(cat, cons)?;
+        return Some(entry_accepts(cand, cons) && def_accepts(cand.definition(), prod));
     }
     let cat = CompiledEnvironment::cached_for_architecture(prod.guest().architecture).ok()?;
     let cand = entry_for(cat, cons)?;
     if !entry_accepts(cand, cons) {
         return Some(false);
     }
-    if p_def && cand.is_initial() {
-        return Some(true);
-    }
     let src = entry_for(cat, prod)?;
     let (sd, cd) = (src.definition(), cand.definition());
     let fc = cand.release().release.kind == RuntimeKind::Firecracker;
+    if fc && src.runtime_ordering_key() < cand.runtime_ordering_key() {
+        return None;
+    }
     Some(
         entry_accepts(src, prod)
             && (sd.reference() == cd.reference() || (fc && defs_compat(sd, prod, cd, cons))),
@@ -1074,7 +1124,7 @@ fn read_ckpt_with_opts(
         SnapshotJson::Memory(m) => m.local_artifact_id,
         _ => None,
     };
-    let rt = if !rem && let Some(b) = read_sidecar_at(&fd, "runtime.json")? {
+    let rt: Option<SnapExec> = if !rem && let Some(b) = read_sidecar_at(&fd, "runtime.json")? {
         Some(serde_json::from_slice(&b).map_err(|e| E::Invalid(format!("runtime.json: {e}")))?)
     } else {
         None
@@ -1085,7 +1135,13 @@ fn read_ckpt_with_opts(
     };
     let resolved = match (rt, snap) {
         (Some(rt), SnapshotJson::Memory(m)) => {
-            reconcile_pair(&label, rt, res_mem(*m)?).map_err(E::Invalid)?
+            let snap = res_mem(*m)?;
+            let merged = reconcile_pair(&label, rt.clone(), snap).map_err(E::Invalid)?;
+            if opts.prefer_runtime_on_unbound && rt.execution().environment().is_none() {
+                rt
+            } else {
+                merged
+            }
         }
         (Some(rt), SnapshotJson::Absent | SnapshotJson::DiskOnly) => rt,
         (None, SnapshotJson::Memory(m)) => res_mem(*m)?,
@@ -1193,27 +1249,56 @@ fn sel_ok(sel: &SelectedEnvironment, input: &Exec) -> bool {
     }
 }
 
+fn is_perm_err(c: tonic::Code) -> bool {
+    use tonic::Code as C;
+    matches!(
+        c,
+        C::FailedPrecondition | C::NotFound | C::InvalidArgument | C::Unimplemented
+    )
+}
+
 pub(in crate::service) async fn refuse_superseded_execution_with_client(
-    client: &mut NodeManagerGrpcClient,
+    client: &mut NmClient,
     sandbox: &SandboxRow,
-    producer: &ExecutionMetadata,
+    producer: &Exec,
     prior: Option<Option<&SelectedEnvironment>>,
 ) -> Result<(), Status> {
-    use tonic::Code as C;
     let locally_ok = check_local_supersession(sandbox, producer)?;
     let Some(saved) = sandbox.execution_metadata.as_ref() else {
         return Ok(());
     };
+    let err = || superseded_error(sandbox, producer, saved);
+    let local_def = |e: &Exec| {
+        let c = CompiledEnvironment::cached_for_architecture(e.guest().architecture).ok()?;
+        let entry = entry_for(c, e)?;
+        entry_accepts(entry, e).then(|| entry.definition().clone())
+    };
     if locally_ok {
-        if let Some(Some(sel)) = prior
-            && !sel_eq(&sel.execution, saved)
-            && local_compat(&sel.execution, saved) == Some(false)
-        {
-            return Err(superseded_error(sandbox, &sel.execution, saved));
+        if let Some(Some(sel)) = prior {
+            let ok = sel_matches(sel, saved)
+                || match local_compat(&sel.execution, saved) {
+                    Some(v) => v,
+                    None => {
+                        fc_key_ge(&sel.execution, saved)
+                            && local_def(saved).is_some_and(|sd| {
+                                defs_compat(&sel.definition, &sel.execution, &sd, saved)
+                            })
+                    }
+                };
+            if !ok {
+                return Err(superseded_error(sandbox, &sel.execution, saved));
+            }
+        } else if producer.environment().is_none() && saved.environment().is_some() {
+            match select_restore_with_client(client, saved).await {
+                Ok(None) => {}
+                Ok(Some(sel)) if sel_matches(&sel, saved) => {}
+                Err(s) if s.code() == tonic::Code::Unimplemented => {}
+                Err(s) if !is_perm_err(s.code()) => return Err(s),
+                _ => return Err(err()),
+            }
         }
         return Ok(());
     }
-    let err = || superseded_error(sandbox, producer, saved);
     let owned_sel;
     let prod_sel = match prior {
         Some(Some(sel)) => Some(sel),
@@ -1228,36 +1313,41 @@ pub(in crate::service) async fn refuse_superseded_execution_with_client(
         None => None,
     };
     if let Some(sel) = prod_sel {
-        if !sel_ok(sel, producer) {
+        if !sel_ok(sel, producer) || !fc_key_ge(&sel.execution, saved) {
             return Err(err());
         }
         if sel_matches(sel, saved) {
-            return Ok(());
+            let ok = local_def(producer)
+                .is_none_or(|pd| defs_spec_compat(&sel.definition, &sel.execution, &pd, producer));
+            return ok.then_some(()).ok_or_else(err);
+        }
+        if sel_eq(producer, saved) {
+            let ok = local_def(saved)
+                .is_none_or(|sd| defs_compat(&sel.definition, &sel.execution, &sd, saved));
+            return ok.then_some(()).ok_or_else(err);
         }
     }
     if saved.environment().is_none() {
         return Err(err());
     }
+    // Fail closed if the saved binding itself is revoked or unresolvable:
+    // never substitute a fallback environment returned for `saved`.
     let saved_sel = match select_restore_with_client(client, saved).await {
-        Ok(Some(sel)) if sel_ok(&sel, saved) => sel,
-        Err(s)
-            if !matches!(
-                s.code(),
-                C::FailedPrecondition | C::NotFound | C::InvalidArgument | C::Unimplemented
-            ) =>
-        {
-            return Err(s);
-        }
+        Ok(Some(sel)) if sel_matches(&sel, saved) => sel,
+        Err(s) if !is_perm_err(s.code()) => return Err(s),
         _ => return Err(err()),
     };
-    let pe = prod_sel.map_or(producer, |s| &s.execution);
-    let pdef = prod_sel.map(|s| s.definition.clone()).or_else(|| {
-        let c = CompiledEnvironment::cached_for_architecture(pe.guest().architecture).ok()?;
-        let e = CompiledEnvironment::of_execution(c, pe)?;
-        entry_accepts(e, pe).then(|| e.definition().clone())
-    });
-    let compat = sel_matches(&saved_sel, pe)
-        || pdef.is_some_and(|d| defs_compat(&d, pe, &saved_sel.definition, &saved_sel.execution));
+    let compat = if producer.environment().is_none() {
+        def_accepts(&saved_sel.definition, producer)
+    } else {
+        let pe = prod_sel.map_or(producer, |s| &s.execution);
+        let pdef = prod_sel
+            .map(|s| s.definition.clone())
+            .or_else(|| local_def(pe));
+        sel_matches(&saved_sel, pe)
+            || pdef
+                .is_some_and(|d| defs_compat(&d, pe, &saved_sel.definition, &saved_sel.execution))
+    };
     compat.then_some(()).ok_or_else(err)
 }
 
@@ -1307,7 +1397,15 @@ pub(in crate::service) async fn refuse_superseded_checkpoint_with_node(
         read_checkpoint_snapshot_execution(&sbx.id, root, segs, opts, true).await?;
     let p = se.into_execution();
     check_sandbox_runtime_and_guest(sbx, &p)?;
-    if enforce && !rem && !check_local_supersession(sbx, &p)? {
+    if enforce
+        && !rem
+        && (!check_local_supersession(sbx, &p)?
+            || (p.environment().is_none()
+                && sbx
+                    .execution_metadata
+                    .as_ref()
+                    .is_some_and(|s| s.environment().is_some())))
+    {
         let id = &sbx.id;
         tokio::time::timeout(SUPERSESSION_NODE_TIMEOUT, async {
             let mut c = connect_node(nm)
@@ -1349,16 +1447,36 @@ pub(in crate::service) async fn check_rollback_destination_snapshot_dir_for_sand
     .map_err(|e| e.status(&format!("unreadable rollback destination for {id}")))
 }
 
+#[derive(Clone, Debug)]
+pub(in crate::service) struct RollbackSupersessionAdmission {
+    producer: Exec,
+    saved: Option<Exec>,
+    selection: Option<Option<(EnvDef, Exec)>>,
+}
+
+impl RollbackSupersessionAdmission {
+    pub(in crate::service) fn admits(
+        &self,
+        prod: &Exec,
+        saved: Option<&Exec>,
+        sel: Option<Option<&SelectedEnvironment>>,
+    ) -> bool {
+        let sel_same = match (&self.selection, sel) {
+            (Some(Some((ad, ae))), Some(Some(b))) => ad == &b.definition && ae == &b.execution,
+            (Some(None), Some(None)) | (None, None) => true,
+            _ => false,
+        };
+        &self.producer == prod && self.saved.as_ref() == saved && sel_same
+    }
+}
+
 pub(in crate::service) async fn check_rollback_full_snapshot_restore_with_client(
-    client: &mut NodeManagerGrpcClient,
+    client: &mut NmClient,
     sbx: &SandboxRow,
     (root, segs): (&Path, &[&str]),
-) -> Result<(), Status> {
+) -> Result<RollbackSupersessionAdmission, Status> {
     use crate::service::start_support::{START_NODE_METADATA_TIMEOUT as T, start_stage_timeout};
-    let opts = CheckpointSidecarOptions {
-        expected_sandbox_id: Some(sbx.id.clone()),
-        ..Default::default()
-    };
+    let opts = CheckpointSidecarOptions::for_suspend_sandbox(sbx, false);
     let (se, _) = read_checkpoint_snapshot_execution(&sbx.id, root, segs, opts, true).await?;
     let prod = se.into_execution();
     check_sandbox_runtime_and_guest(sbx, &prod)?;
@@ -1373,7 +1491,11 @@ pub(in crate::service) async fn check_rollback_full_snapshot_restore_with_client
         let f = refuse_superseded_execution_with_client(client, sbx, &prod, p);
         start_stage_timeout("rollback.check_checkpoint_supersession", T, &sbx.id, f).await?;
     }
-    Ok(())
+    Ok(RollbackSupersessionAdmission {
+        producer: prod,
+        saved: sbx.execution_metadata.clone(),
+        selection: prior.map(|o| o.map(|s| (s.definition, s.execution))),
+    })
 }
 
 #[cfg(test)]
