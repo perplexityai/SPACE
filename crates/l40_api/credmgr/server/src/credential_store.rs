@@ -32,12 +32,13 @@ pub enum SandboxOwnerScope {
     KubernetesNode { name: K8sNodeName, uid: K8sNodeUid },
 }
 
-/// The operation determines whether a recorded fork may read its source key.
+/// The key operation determines which recorded worker activity grants access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxKeyUse {
     Volume,
     ArtifactIssue,
-    /// A restoring fork downloads artifacts under their source sandbox ID.
+    /// Existing source artifacts may still be read by a restoring fork or
+    /// the recorded worker finishing a pending upload.
     ArtifactUnwrap,
 }
 
@@ -86,7 +87,13 @@ impl CredentialStore for PgCredentialStore {
                         )
                         .await?
                     }
-                    SandboxKeyUse::Volume | SandboxKeyUse::ArtifactUnwrap => {
+                    SandboxKeyUse::ArtifactUnwrap => {
+                        k8s_node_attribution::artifact_key_owner_for_k8s_node(
+                            &self.pool, sandbox_id, &name, &uid,
+                        )
+                        .await?
+                    }
+                    SandboxKeyUse::Volume => {
                         k8s_node_attribution::volume_key_owner_for_k8s_node(
                             &self.pool, sandbox_id, &name, &uid,
                         )

@@ -502,6 +502,16 @@ handling or forwarding the request. Both the node agent and local authority
 support this listener; existing sandbox-manager and template-manager clients
 continue to use the standard listener.
 
+The authority requires a verified Kubernetes worker identity for TCP calls to
+`GetOrIssueSandboxVolumeDek`, `IssueDek`, and `UnwrapDek`. A shared static token,
+including a direct-node `--allow-plaintext` connection, does not identify a
+worker and cannot call these methods. Direct installations can run the authority
+locally and use its authorized Unix socket. A node credential agent forwarding
+to a remote authority must authenticate upstream with a projected worker token.
+Before upgrading an installation that uses static-token TCP, move its encrypted
+volume and artifact clients to a supported connection and verify both new and
+queued transfers. Changing only the listener's TLS setting is insufficient.
+
 To prepare the additional listener:
 
 - Provision `/space/run/volume-credentials` with mode `0750`, owned by the

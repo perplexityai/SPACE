@@ -81,9 +81,9 @@ fn k8s_jwt_outside_allow_list_is_rejected() {
 }
 
 #[test]
-fn plaintext_is_authorized_for_any_operation() {
-    // Reachable only on direct-node plaintext profiles; by then the caller is
-    // the shared internal principal.
+fn plaintext_passes_the_service_allowlist_before_resource_checks() {
+    // This authenticates the shared principal. Key handlers separately require
+    // the worker identity needed to authorize a particular sandbox.
     plain_resolver()
         .authorize_caller(&ResolvedCaller::Plaintext, "UnwrapDek", &[], &[])
         .unwrap();

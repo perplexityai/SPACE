@@ -846,6 +846,16 @@ async fn artifact_keys_keep_the_existing_format_and_require_the_recorded_worker(
         *wrapper.unwrapped.lock().unwrap(),
         [Some(sandbox), Some(sandbox)]
     );
+    let local = service
+        .issue_dek(root_request(issue(org, aad.clone())))
+        .await?
+        .into_inner();
+    let opened = service
+        .unwrap_dek(root_request(unwrap(org, aad.clone(), &local.wrapped_dek)))
+        .await?
+        .into_inner();
+    assert!(opened.plaintext_dek == local.plaintext_dek);
+
     let restore_worker = pplx_space_node_test_fixtures::register_k8s_node_fixture(
         &db.pool,
         "restore-worker",
