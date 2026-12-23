@@ -15,7 +15,9 @@ It is separate from [the SSH access sandbox owners control](sandbox-ssh.md). Own
    ```
 
 2. Put `operator_ca.pub` on each builder and name it in build-manager's `SPACE_BUILDER_OPERATOR_SSH_CA_FILE`. To rotate, list the current and the next public key, one per line.
-3. Rebuild your templates from the base template up. Each build installs the login and the keys. Sandboxes made from older builds do not have it.
+3. Rebuild your templates from the base template up. Each build installs the login and the keys, including a build of the base template. Sandboxes made from older builds do not have it.
+
+A prebuilt seed marked immutable (`SPACE_SEED_PREBUILT_IMMUTABLE`) is published exactly as supplied, so it does not get the login. Build a template from it and start sandboxes from that one. No build removes a login that a prebuilt seed already has: replace that seed.
 
 A template inherits the login from the one it is built from. To remove it, unset the variable and rebuild from the base template up; to withdraw a CA, list only the new one and rebuild the same way. Existing sandboxes keep what they were built with.
 

@@ -256,6 +256,7 @@ _SH_TEST_DATA = {
     "test-seed-build-metadata.sh": [
         "//:Cargo.toml",
         "//crates/l40_api/build/mgr/engine:scripts/build-seed.sh",
+        "//crates/l40_api/build/mgr/engine:src/operator_ssh/install.sh",
         "//templates/firecracker/seed:rootfs-builder.sh",
     ],
     "test-seed-download-verification.sh": [

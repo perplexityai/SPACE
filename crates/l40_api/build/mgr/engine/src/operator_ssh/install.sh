@@ -1,11 +1,20 @@
 set -eu
 umask 022
-dir=/etc/space/operator-ssh
-units=/etc/systemd/system
+root=${1:-}
+dir=$root/etc/space/operator-ssh
+units=$root/etc/systemd/system
 # sshd refuses a principals file the image left writable to others.
 rm -rf "$dir" "$units"/space-operator-ssh*
 mkdir -p "$dir" "$units/space.target.wants"
 cat > "$dir/ca.pub"
+# Every sandbox carries this file, so it must hold nothing but public keys.
+# ssh-keygen lists the keys it can read and skips the others.
+keys=$(grep -c '^[[:space:]]*ssh-ed25519 ' "$dir/ca.pub") || true
+if [ "$keys" = 0 ] || grep -Eqv '^[[:space:]]*(ssh-ed25519 |#|$)' "$dir/ca.pub" \
+  || [ "$(ssh-keygen -l -f "$dir/ca.pub" | grep -c .)" != "$keys" ]; then
+  echo "the operator CA file must hold only OpenSSH Ed25519 public keys" >&2
+  exit 1
+fi
 echo space-operator > "$dir/principals"
 
 # Separate from /etc/ssh/sshd_config, so nothing the image configures there can
@@ -66,4 +75,4 @@ OOMScoreAdjust=-900
 OOMPolicy=continue
 EOF
 
-ln -sfn "$units/space-operator-ssh.socket" "$units/space.target.wants/space-operator-ssh.socket"
+ln -sfn /etc/systemd/system/space-operator-ssh.socket "$units/space.target.wants/space-operator-ssh.socket"

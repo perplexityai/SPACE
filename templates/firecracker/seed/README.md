@@ -61,9 +61,8 @@ first. For separate auth and admin endpoints, pass `--auth-url URL` to
 `space-admin-cli login`; see the [login examples](../../../crates/l50_app/admin/cli/README.md#logging-in).
 
 The builder must already have the guest binaries, containerd, configured
-artifact storage and cluster credentials, the pinned guest kernel, and the
-cluster's sandbox SSH key. API and builder versions must be compatible. Local
-recipe edits take effect only after deploying the updated API; local guest
+artifact storage and cluster credentials, and the pinned guest kernel. API and
+builder versions must be compatible. Local recipe edits take effect only after deploying the updated API; local guest
 binary edits require updating the builder.
 
 To publish the system-template chain and intentionally move each `latest` tag:
@@ -111,7 +110,7 @@ The generic recipe-build API remains available for custom templates.
 Builders upload artifacts and register releases through the normal publication
 path. Workers resolve releases and pull through template-manager; publication
 does not eagerly populate every worker cache. Verify sandbox creation on the
-target deployment, including kernel availability and SSH trust, before relying
+target deployment, including kernel availability, before relying
 on a new lineage. Keep the previous digest for rollback through the existing
 admin release-tag API.
 
@@ -353,13 +352,13 @@ cd templates/firecracker/seed
 
 ## Guest authentication
 
-The guest `user` account has a locked password. SSH access uses keys, and SSH
-password authentication is disabled. Sandbox commands and passwordless `sudo`
-continue to work. The seed builder does not accept a password or password hash.
-
-The seed must trust the SSH key used by its target builders. Pass the matching
-public key to `build.sh --pubkey /path/to/sandbox_ed25519.pub`; a seed with a
-stale key can boot successfully while SSH-based recipe builds fail.
+The guest `user` account has a locked password. The image trusts no
+shared SSH key and nothing listens for SSH on its network. A builder with an
+operator CA adds the [operators' login](../../../docs/operator-ssh.md), which
+accepts that CA's certificates for root over vsock. This describes seeds
+built from this source: a prebuilt image keeps the SSH setup it was supplied
+with, and an immutable one gets no operators' login, so build a template from it. Sandbox commands and
+passwordless `sudo` continue to work. The seed builder does not accept a password or password hash.
 
 Existing images and sandboxes retain their previous password state. Rebuild the
 seed and its derived templates to remove the old built-in password.

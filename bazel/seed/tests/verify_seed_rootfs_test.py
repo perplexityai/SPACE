@@ -508,8 +508,6 @@ class VerifySeedRootfsTest(unittest.TestCase):
             "/etc/systemd/system/space-sessions.slice",
             "/etc/systemd/system/default.target",
             "/etc/systemd/system/space.target.wants/spaced.service",
-            "/etc/systemd/system/sockets.target.wants/ssh.socket",
-            "/etc/systemd/system/ssh.socket.d/00-space-fast-boot.conf",
             "/etc/systemd/system/ssh.service.d/00-space-sessions.conf",
             "/etc/systemd/journald.conf.d/00-volatile.conf",
             "/etc/tmpfiles.d/systemd-nologin.conf",

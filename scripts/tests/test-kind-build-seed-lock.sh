@@ -69,13 +69,10 @@ export SPACE_TILT_STATE_DIR="$work/state"
 export SPACE_VENDOR_ROOT="$work/vendor"
 export SPACE_SEED_GUEST_BIN_DIR="$work/guest-bin"
 unset SPACE_SEED_REBUILD SPACE_KIND_BUILD_CACHE_REPOSITORY SPACE_KIND_BUILD_CACHE_WRITE SPACE_CI_IMAGE_MIRROR
-mkdir -p "$SPACE_VENDOR_ROOT/firecracker/default/kernel" "$SPACE_SEED_GUEST_BIN_DIR" \
-    "$HOME/.space-devbox/kind/ssh"
+mkdir -p "$SPACE_VENDOR_ROOT/firecracker/default/kernel" "$SPACE_SEED_GUEST_BIN_DIR" "$HOME"
 printf 'kernel\n' >"$SPACE_VENDOR_ROOT/firecracker/default/kernel/vmlinux.bin"
 printf 'spaced\n' >"$SPACE_SEED_GUEST_BIN_DIR/spaced"
 printf 'spaced-svc\n' >"$SPACE_SEED_GUEST_BIN_DIR/spaced-svc"
-printf 'key\n' >"$HOME/.space-devbox/kind/ssh/sandbox_ed25519"
-printf 'pubkey\n' >"$HOME/.space-devbox/kind/ssh/sandbox_ed25519.pub"
 
 # The stub docker: image builds succeed, except the cloud-image export, which
 # the script tolerates. The rootfs builder run writes the outputs it names and
@@ -189,14 +186,12 @@ fi
 
 # Case 4: --builder-only (Kind CI runs it while the Rust producer builds)
 # writes the cloud image cache a seed build reads, so it waits for the lock
-# like a build, and it builds no rootfs and needs no guest binaries. It
-# creates the sandbox SSH keypair, in a HOME that has none.
+# like a build, and it builds no rootfs and needs no guest binaries.
 out="$work/out4"
-home4="$work/home4"
-mkdir -p "$out" "$home4"
+mkdir -p "$out"
 exec 9>>"$out/.build.lock"
 flock -x 9
-HOME="$home4" SPACE_SEED_OUTPUT_DIR="$out" SPACE_SEED_GUEST_BIN_DIR="$work/absent" PATH="$base_path" \
+SPACE_SEED_OUTPUT_DIR="$out" SPACE_SEED_GUEST_BIN_DIR="$work/absent" PATH="$base_path" \
     bash "$script" --builder-only >"$work/case4.log" 2>&1 9>&- &
 pids+=("$!")
 builder=$!
@@ -212,12 +207,8 @@ fi
 if grep -q "^$out " "$STUB_RUNS" || [[ -e "$out/rootfs.ext4" || -e "$out/.inputs-sha256" ]]; then
     fail "case 4: --builder-only built or stamped a seed" "$work/case4.log"
 fi
-for key in sandbox_ed25519 sandbox_ed25519.pub; do
-    [[ -f "$home4/.space-devbox/kind/ssh/$key" ]] \
-        || fail "case 4: --builder-only did not create $key" "$work/case4.log"
-done
 
 if (( status == 0 )); then
-    echo "ok: build-seed.sh reads its inputs only once it holds its lock, a build waits for a --read-lock reader, it refuses to run without flock, and --builder-only builds only the builder and the SSH keypair"
+    echo "ok: build-seed.sh reads its inputs only once it holds its lock, a build waits for a --read-lock reader, it refuses to run without flock, and --builder-only builds only the builder"
 fi
 exit "$status"

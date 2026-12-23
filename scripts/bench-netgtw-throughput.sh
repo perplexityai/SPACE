@@ -37,7 +37,6 @@ fi
 # ─── From here on, we are running on the worker node ─────────────────────────
 
 BIN="${BIN_DIR:-/space/bin}"
-SSH="$BIN/space-ssh"
 SBXMGR="$BIN/space-sbxmgr"
 
 # 100 MB test file
@@ -48,11 +47,11 @@ LATENCY_URL="https://httpbin.org/get"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
-wait_for_ssh() {
+wait_for_guest() {
     local id="$1" max=30
-    echo -n "Waiting for SSH..."
+    echo -n "Waiting for the guest..."
     for i in $(seq 1 $max); do
-        if $SSH "$id" --user root echo ok 2>/dev/null | grep -q ok; then
+        if guest_run "$id" true; then
             echo " ready (${i}s)"
             return 0
         fi
@@ -64,8 +63,12 @@ wait_for_ssh() {
 }
 
 guest_run() {
-    local id="$1"; shift
-    $SSH "$id" --user root "$@" 2>/dev/null
+    local id="$1" out; shift
+    out=$("$BIN/spaced-host" --sandbox "$id" run --user root -- /bin/sh -c "$*" 2>/dev/null) || return
+    # The CLI frames the output with a "started" line and the command's outcome.
+    out=${out#*$'\n'}
+    printf '%s' "${out%exit_code=*}"
+    [[ "$out" == *exit_code=0 ]]
 }
 
 get_namespace() {
@@ -77,11 +80,9 @@ get_namespace() {
 
 # ─── Setup ────────────────────────────────────────────────────────────────────
 
-SBX_ID="${1:-}"
-
 if [ -z "$SBX_ID" ]; then
     echo "Creating sandbox..."
-    SBX_ID=$($SBXMGR create --backend fc --template seed --autostart --blocking 2>&1 | awk '/^Sandbox:/{print $2}')
+    SBX_ID=$($SBXMGR create --runtime fc --template seed --autostart --blocking 2>&1 | awk '/^Sandbox:/{print $2}')
     [ -z "$SBX_ID" ] && die "Failed to create sandbox"
     echo "Created and started: $SBX_ID"
     CREATED=1
@@ -89,15 +90,16 @@ else
     CREATED=0
 fi
 
-SHORT="${SBX_ID:0:8}"
+SBX_ID=$("$BIN/space-nodemgr" inspect "$SBX_ID" | awk '/^Sandbox:/{print $2}')
+SHORT="${SBX_ID: -8}"
 NS=$(get_namespace "$SBX_ID")
 echo "Sandbox: $SHORT  Namespace: $NS"
 echo
 
-wait_for_ssh "$SHORT" || die "SSH not available"
+wait_for_guest "$SBX_ID" || die "guest not available"
 
 echo "Checking guest tools..."
-guest_run "$SHORT" curl --version >/dev/null || die "curl not available in guest"
+guest_run "$SBX_ID" curl --version >/dev/null || die "curl not available in guest"
 echo "  curl: OK"
 
 # ─── Test functions ───────────────────────────────────────────────────────────
@@ -106,7 +108,7 @@ test_download() {
     local label="$1"
     echo "  [$label] Download 100MB..."
     local result
-    result=$(guest_run "$SHORT" "curl -o /dev/null -w 'SPEED=%{speed_download} TIME=%{time_total}' -s --connect-timeout 15 --max-time 120 $DOWNLOAD_URL" 2>&1)
+    result=$(guest_run "$SBX_ID" "curl -o /dev/null -w 'SPEED=%{speed_download} TIME=%{time_total}' -s --connect-timeout 15 --max-time 120 $DOWNLOAD_URL" 2>&1)
     local speed=$(echo "$result" | sed -n 's/.*SPEED=\([0-9.]*\).*/\1/p' | tail -1)
     local time=$(echo "$result" | sed -n 's/.*TIME=\([0-9.]*\).*/\1/p' | tail -1)
     speed=$(echo "${speed:-0}" | awk '{printf "%.2f", $1/1048576}')
@@ -120,7 +122,7 @@ test_latency() {
     local label="$1"
     echo "  [$label] HTTP latency..."
     local result
-    result=$(guest_run "$SHORT" "curl -o /dev/null -w 'CONN=%{time_connect} TTFB=%{time_starttransfer} TOTAL=%{time_total}' -s $LATENCY_URL" 2>&1)
+    result=$(guest_run "$SBX_ID" "curl -o /dev/null -w 'CONN=%{time_connect} TTFB=%{time_starttransfer} TOTAL=%{time_total}' -s $LATENCY_URL" 2>&1)
     local connect=$(echo "$result" | sed -n 's/.*CONN=\([0-9.]*\).*/\1/p' | tail -1)
     local ttfb=$(echo "$result" | sed -n 's/.*TTFB=\([0-9.]*\).*/\1/p' | tail -1)
     local total=$(echo "$result" | sed -n 's/.*TOTAL=\([0-9.]*\).*/\1/p' | tail -1)
@@ -137,7 +139,7 @@ test_dns() {
     local label="$1"
     echo "  [$label] DNS lookup..."
     local result
-    result=$(guest_run "$SHORT" "curl -o /dev/null -s -w 'DNS=%{time_namelookup}' https://github.com" 2>&1)
+    result=$(guest_run "$SBX_ID" "curl -o /dev/null -s -w 'DNS=%{time_namelookup}' https://github.com" 2>&1)
     local dns=$(echo "$result" | sed -n 's/.*DNS=\([0-9.]*\).*/\1/p' | tail -1)
     dns=$(echo "${dns:-0}" | awk '{printf "%.0f", $1*1000}')
     echo "    DNS resolve: ${dns}ms"

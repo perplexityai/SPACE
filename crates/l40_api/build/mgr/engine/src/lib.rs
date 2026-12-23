@@ -95,6 +95,7 @@ struct ScratchScriptBundle {
     _tempdir: TempDir,
     helper_path: PathBuf,
     rootfs_builder_path: PathBuf,
+    operator_ssh_dir: Option<PathBuf>,
 }
 
 pub struct BuildOutcome {
@@ -1486,6 +1487,9 @@ impl TemplateBuilder {
                 cmd.env("SPACE_SEED_GUEST_BIN_DIR", dir);
             }
             cmd.env("SPACE_SEED_ROOTFS_BUILDER_SCRIPT", &rootfs_builder_path);
+            if let Some(dir) = &scripts.operator_ssh_dir {
+                cmd.env("SPACE_SEED_OPERATOR_SSH_DIR", dir);
+            }
             if let Some(prebuilt) = &prebuilt_seed {
                 cmd.env(PREBUILT_SEED_ROOTFS_ENV, &prebuilt.rootfs_path);
                 cmd.env(PREBUILT_SEED_ROOTFS_SHA256_ENV, &prebuilt.sha256);
@@ -2470,11 +2474,13 @@ fn write_scratch_scripts() -> Result<ScratchScriptBundle, BuildError> {
 
     write_executable_script(&helper_path, BUNDLED_BUILD_SEED_SCRIPT)?;
     write_executable_script(&rootfs_builder_path, BUNDLED_ROOTFS_BUILDER_SCRIPT)?;
+    let operator_ssh_dir = operator_ssh::write_seed_inputs(tempdir.path())?;
 
     Ok(ScratchScriptBundle {
         _tempdir: tempdir,
         helper_path,
         rootfs_builder_path,
+        operator_ssh_dir,
     })
 }
 
