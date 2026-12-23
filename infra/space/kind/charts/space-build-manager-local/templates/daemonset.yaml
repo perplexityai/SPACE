@@ -178,6 +178,10 @@ spec:
               value: {{ join "," .Values.egress.denyCidrs | quote }}
             - name: SPACE_BUILDER_EGRESS_ALLOW_CIDRS
               value: {{ join "," .Values.egress.allowCidrs | quote }}
+            {{- if .Values.operatorSsh.caSecretName }}
+            - name: SPACE_BUILDER_OPERATOR_SSH_CA_FILE
+              value: /etc/space-operator-ssh/ca.pub
+            {{- end }}
           startupProbe:
             exec:
               command: ["/opt/space/bin/grpc_health_probe", "-addr={{ .Values.probeAddr }}", "-tls", "-tls-ca-cert=/etc/space-rpc-ca/ca.crt", "-tls-server-name=space-builder-build-manager", "-service=build.manager.v1.BuildManager", "-connect-timeout=2s"]
@@ -233,6 +237,11 @@ spec:
             - name: sandbox-ssh
               mountPath: /root/.ssh
               readOnly: true
+            {{- if .Values.operatorSsh.caSecretName }}
+            - name: operator-ssh-ca
+              mountPath: /etc/space-operator-ssh
+              readOnly: true
+            {{- end }}
           {{- with .Values.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -262,6 +271,14 @@ spec:
           secret:
             secretName: {{ .Values.sandboxSsh.secretName }}
             defaultMode: 0400
+        {{- if .Values.operatorSsh.caSecretName }}
+        - name: operator-ssh-ca
+          secret:
+            secretName: {{ .Values.operatorSsh.caSecretName }}
+            items:
+              - key: ca.pub
+                path: ca.pub
+        {{- end }}
 ---
 # node-api reaches its own node's build-manager by the name its TLS leaf
 # carries (space-builder-build-manager, internal-rpc-tls.sh). Local: jobs live

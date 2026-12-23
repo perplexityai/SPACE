@@ -119,6 +119,8 @@ def oci_recipe(image: str = OCI_IMAGE) -> TemplateRecipe:
         f"COPY copy-marker.txt {OCI_COPY_MARKER_PATH}\n"
         f'RUN test "$(cat {OCI_COPY_MARKER_PATH})" = "{COPY_MARKER_TEXT.rstrip()}"\n'
         f"RUN printf build-step-ran > {OCI_BUILD_MARKER_PATH}\n"
+        # Hardened images do this; the operators' login must survive it.
+        "RUN passwd -l root\n"
         "USER user\n"
         "WORKDIR /home/user\n"
         f"RUN printf user-step-ran > {OCI_USER_MARKER_PATH}\n"
@@ -567,6 +569,17 @@ class TemplateBuildAssertions:
             passed.append(name)
         self._fixture.record("guest_checks_passed", passed)
         return sandbox.sandbox_id
+
+    def expect_operator_login_without_spaced(self) -> None:
+        """The operators' break-glass login works while the guest daemon is stopped."""
+
+        assert self._sandbox is not None
+        output = self._control.operator_login_without_spaced(self._sandbox.sandbox_id)
+        self._fixture.verify(
+            output.split() == ["root", "inactive", "active"],
+            "operator SSH over vsock did not work with spaced stopped",
+            output=output[-1_000:],
+        )
 
     # --- teardown -------------------------------------------------------------
 

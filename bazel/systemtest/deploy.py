@@ -168,6 +168,20 @@ def sandbox_key() -> None:
             name,
             "--from-file=" + str(source),
         )
+    # Signs the operators' break-glass certificates. The private half is here for
+    # the smoke tests; a real cluster keeps it out of the cluster.
+    operator_ca = ssh / "operator_ca"
+    _keygen(operator_ca, "space-operator-ssh-ca-local")
+    kubectl(
+        "-n",
+        "space",
+        "create",
+        "secret",
+        "generic",
+        "space-operator-ssh-ca",
+        "--from-file=ca=" + str(operator_ca),
+        "--from-file=ca.pub=" + str(operator_ca) + ".pub",
+    )
 
 
 def telemetry_settings() -> list[str]:

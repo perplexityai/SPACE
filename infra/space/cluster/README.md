@@ -280,6 +280,7 @@ namespace before installing anything. With the example values those are:
 | `space-key-broker-token`, `space-key-broker-ca` | `token`; `ca.crt` |
 | `space-object-store` | `SPACE_OBJECT_STORE_STATIC_ACCESS_KEY_ID`, `SPACE_OBJECT_STORE_STATIC_SECRET_ACCESS_KEY` |
 | `space-sandbox-ssh` | `sandbox_ed25519`, `sandbox_ed25519.pub` |
+| any name (optional) | `ca.pub`: the CA for the [operators' break-glass login](../../../docs/operator-ssh.md). Name it in `space-build-manager-local.operatorSsh.caSecretName`; without that, builds do not add the login |
 
 `kind/scripts/internal-rpc-tls.sh` issues the TLS Secrets only for a Kind
 context. On another cluster, issue the same names, keys and DNS SANs yourself.

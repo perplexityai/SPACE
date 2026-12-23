@@ -739,6 +739,13 @@ kubectl --context kind-{cluster} -n {ns} create secret generic space-ssh-user-ca
 kubectl --context kind-{cluster} -n {ns} create secret generic space-ssh-user-ca-public \\
   --from-file=user_ca.pub="$dir/user_ca.pub" \\
   --dry-run=client -o yaml | kubectl --context kind-{cluster} apply -f -
+# Signs the operators' break-glass certificates. The private half is here for the
+# smoke tests; a real cluster keeps it out of the cluster.
+[ -f "$dir/operator_ca" ] || ssh-keygen -q -t ed25519 -N '' -C space-operator-ssh-ca-local -f "$dir/operator_ca"
+kubectl --context kind-{cluster} -n {ns} create secret generic space-operator-ssh-ca \\
+  --from-file=ca="$dir/operator_ca" \\
+  --from-file=ca.pub="$dir/operator_ca.pub" \\
+  --dry-run=client -o yaml | kubectl --context kind-{cluster} apply -f -
 """.format(cluster = KIND_CLUSTER, ns = NAMESPACE),
     labels = ["bootstrap"],
 )

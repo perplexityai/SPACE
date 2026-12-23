@@ -295,3 +295,16 @@ fn a_discard_reaches_an_older_node_only_where_its_ordinary_delete_refuses() {
         );
     }
 }
+
+#[test]
+fn guest_vsock_takes_the_ids_the_api_returns() {
+    let uuid = "019d84bd-280d-7331-99c6-b63377f3a3a2";
+    for id in [uuid.to_string(), format!("sbx_{uuid}")] {
+        let cli = Cli::try_parse_from(["space-sbxmgr", "guest-vsock", &id]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::GuestVsock { sandbox_id, port: 22 } if sandbox_id.to_string() == uuid
+        ));
+    }
+    assert!(Cli::try_parse_from(["space-sbxmgr", "guest-vsock", "77f3"]).is_err());
+}
