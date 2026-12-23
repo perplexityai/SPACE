@@ -35,21 +35,21 @@ def orphaned_restore_pod_gc_removes_suspended_warm_pod(test: smoke.KindEcw) -> N
     marker = f"{MARKER}-{test.sandbox.sandbox_id}"
     gc = test.orphaned_restore_pod_gc
 
-    with test.phase("write state on a claimed warm pod, then suspend and leave the pod behind"):
+    with test.phase("write state on a claimed warm pod"):
         test.expect_warm_pool_claim()
         written = test.run_command_when_ready(
             f"printf %s {shlex.quote(marker)} | tee {DISK_PATH} > {MEMORY_PATH} && sync"
         )
         test.verify(written.exit_code == 0, "failed to write state", command_stderr=written.stderr)
-        leftover = gc.suspend_leaving_warm_pod()
 
     with gc.scoped_live_gc():
-        with test.phase("switch off: the live GC leaves the pod alone"):
+        with test.phase("switch off: suspend, and the live GC leaves the pod alone"):
             gc.go_live(
                 threshold_seconds=THRESHOLD_SECONDS,
                 interval_seconds=INTERVAL_SECONDS,
                 lease_held=True,
             )
+            leftover = gc.suspend_leaving_warm_pod()
             gc.expect_leftover_kept(leftover)
 
         with test.phase("switch on: the pod is removed and the sandbox stays suspended"):

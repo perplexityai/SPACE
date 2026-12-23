@@ -89,10 +89,13 @@ pub trait SandboxStore: Send + Sync {
     /// in `floors`, where the floor is the lowest generation among that
     /// sandbox's restore pods: the rows returned are the active execution and
     /// those at or above the floor. Ids with no `sandboxes` row are simply absent from the
-    /// map (the caller treats a missing entry as `SandboxMissing`). No lock:
+    /// map (the caller treats a missing entry as `SandboxMissing`, or for a warm
+    /// pod as unclaimed). No lock:
     /// the reaper only deletes provably-superseded pods (see
-    /// [`super::classify::classify_disposition`]), which no restore can adopt,
-    /// so a stale read can never cause a live pod to be reaped.
+    /// [`super::classify::classify_disposition`]) and backed-up retired warm
+    /// pods (see [`super::classify::classify_suspended_warm_pod`]), which no
+    /// restore can adopt, so a stale read can never cause a live pod to be
+    /// reaped.
     fn classify_sandboxes(
         &self,
         floors: &[(SandboxId, i64)],

@@ -414,7 +414,9 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
                     .retired_pod_is_backed_up(pod.sandbox_id, pod.generation, &pod.uid),
             )
             .await;
-            if fresh_positions.contains(&position) {
+            // A read cut short by the ones before it this tick goes first in the
+            // next, with the whole budget. One that used it all up is passed.
+            if fresh_positions.contains(&position) && (read.is_ok() || position == 0) {
                 self.proof_cursor = Some(pod.uid.clone());
             }
             if matches!(read, Ok(Ok(_))) {
@@ -1195,7 +1197,8 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
 /// companion: it only reaps a pod the owning row has provably superseded (row
 /// deleted, a strictly-higher active generation, or no active execution with
 /// the pod's generation superseded, on a non-transient row), so the row
-/// already reflects the desired state and deleting the stranded pod converges
+/// already reflects the desired state (as it does for a completed suspend's
+/// leftover warm pod) and deleting the stranded pod converges
 /// Kubernetes to it without leaving a lifecycle for another reconciler to
 /// retire. Ships default-disabled; when enabled, starts in
 /// dry-run.

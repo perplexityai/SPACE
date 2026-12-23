@@ -251,7 +251,7 @@
 //!   terminal pods outside the warm pool, and with `running_pods` on, running
 //!   or pending pods outside the warm pool older than its age floor; with
 //!   `running_pods` off a running or pending fresh-create pod is skipped at
-//!   the source.
+//!   the source. `suspended_warm_pods` adds the warm pods described above.
 //! - **Supersession disposition.** A row that is `restoring` (including a
 //!   same-generation re-drive) or in any other transient lifecycle, or whose
 //!   active execution is at or above the pod's generation, is never reaped.
@@ -260,20 +260,20 @@
 //!   fence supersedes — is an orphan; `quarantined` rows and rows the loop
 //!   can't vouch for are skipped. A deleted row is also an orphan (its pod is
 //!   unadoptable), which the row-driven orphaned-sandbox reconciler can't
-//!   discover, so this pod-driven loop owns it.
+//!   discover, so this pod-driven loop owns it. A leftover warm pod is held to
+//!   the rules above instead: its row must exist, and its backup be proven.
 //! - **Continuous-orphan age.** A pod is a candidate only once it has
-//!   classified as superseded continuously for [`ReconcilerConfig::threshold`]
+//!   classified as an orphan continuously for [`ReconcilerConfig::threshold`]
 //!   on an in-memory observation clock keyed on pod UID. Defense in depth:
 //!   an in-flight restore's execution claim is inserted at the pod's
 //!   generation before the pod is created, so the fence already skips it; the
 //!   threshold rides out cache-vs-Postgres skew on top. The clock resets on
 //!   controller restart (orphans re-age over one threshold), on a cold cache
 //!   or failed scan, when the pod's fresh read or Postgres recheck fails, and
-//!   whenever the pod stops classifying as superseded.
+//!   whenever the pod stops classifying as an orphan.
 //! - **Verify before destroy.** Immediately before deleting, the pod is
 //!   re-read authoritatively (cache-bypassing GET) — same UID, still a pod
-//!   this loop scans (a restore pod, or a terminal pod outside the warm pool
-//!   with `terminal_pods` on), same sandbox id and generation, and not
+//!   this loop scans, same sandbox id and generation, and not
 //!   terminating — and the owning row is re-classified from Postgres — so a
 //!   pod the row re-claimed (a same-generation re-drive → `restoring`) or
 //!   that became the current runtime between the cached scan and the delete

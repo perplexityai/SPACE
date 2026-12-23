@@ -195,6 +195,8 @@ enum BackupRead {
     Unproven,
     Error,
     Hang,
+    /// Answers after 400 ms.
+    Slow(bool),
 }
 
 impl FakeStore {
@@ -293,6 +295,10 @@ impl SandboxStore for FakeStore {
             BackupRead::Unproven => Ok(false),
             BackupRead::Error => Err(DbError::from(sqlx::Error::PoolClosed)),
             BackupRead::Hang => std::future::pending().await,
+            BackupRead::Slow(proven) => {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                Ok(proven)
+            }
         }
     }
 }
@@ -3203,6 +3209,39 @@ async fn a_suspended_warm_pod_waits_for_the_threshold_and_dry_run_only_reports_i
 
         assert_eq!((report.too_young, report.reaped), (too_young, reaped));
         assert!(r.pod_backend.deletes().is_empty(), "dry_run={dry_run}");
+    }
+}
+
+/// A proof the earlier ones left too little time for goes first in the next
+/// tick, and one that hangs for the whole budget lets the next pod go.
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_backup_proof_does_not_hold_up_the_queue() {
+    for (first, second) in [
+        (BackupRead::Slow(false), BackupRead::Slow(true)),
+        (BackupRead::Hang, BackupRead::Proven),
+    ] {
+        let ids = [sandbox_id(), sandbox_id()];
+        let mut config = suspended_warm_config(false);
+        // Proofs get half: enough for one slow read, not two.
+        config.tick_budget = Duration::from_secs(1);
+        let mut r = reconciler(
+            config,
+            FakePods::new(vec![
+                warm_pod("sbx-0-g1", "uid-0", ids[0]),
+                warm_pod("sbx-1-g1", "uid-1", ids[1]),
+            ]),
+            FakeStore::default()
+                .with(ids[0], suspended_row())
+                .with(ids[1], suspended_row())
+                .with_backup(ids[0], first, first)
+                .with_backup(ids[1], second, second),
+            fixed_clock(Instant::now(), Duration::ZERO),
+        );
+
+        r.tick().await;
+        assert_eq!(r.observed_count(), 0, "{first:?}");
+        r.tick().await;
+        assert_eq!(r.observed_count(), 1, "{first:?}");
     }
 }
 
