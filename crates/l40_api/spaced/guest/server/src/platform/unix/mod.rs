@@ -415,7 +415,6 @@ impl SpacedGuestService {
         let (ready, _) = watch::channel(false);
         let (ready_events, _) = watch::channel(0);
         let loopback_bridge = LoopbackBridgeManager::new(shutdown.clone());
-        let service_generation = uuid::Uuid::now_v7().to_string();
         let execution = ExecutionService::with_cgroups(
             shutdown.clone(),
             ExecutionServiceConfig {
@@ -453,7 +452,7 @@ impl SpacedGuestService {
                 ready,
                 ready_events,
                 loopback_bridge,
-                service_generation,
+                service_generation: execution.instance_id().to_owned(),
                 execution,
                 guest_config: guest_config::GuestConfigController::new(
                     config.default_operation_user,

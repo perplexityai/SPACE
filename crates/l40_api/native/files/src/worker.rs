@@ -89,6 +89,7 @@ pub fn spaced_write_requests(
                 append,
                 idempotency_key: Some(idempotency_key.as_str().to_string()),
                 user: user.map(|user| user.as_str().to_string()),
+                expected_instance_id: None,
             })),
         }),
     });
@@ -140,6 +141,7 @@ pub fn write_batch_request(
             entries,
             idempotency_key: Some(idempotency_key.as_str().to_string()),
             user: user_name(user),
+            expected_instance_id: None,
         }),
     }
 }
@@ -194,6 +196,7 @@ pub fn rename_request(
             new_path,
             idempotency_key: Some(guest_key.as_str().to_string()),
             user: user_name(user),
+            expected_instance_id: None,
         }),
     }
 }

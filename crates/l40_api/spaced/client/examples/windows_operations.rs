@@ -212,6 +212,7 @@ async fn run(channel: Channel, host: bool) -> anyhow::Result<()> {
         append: false,
         idempotency_key: Some(uuid::Uuid::now_v7().to_string()),
         user: None,
+        ..Default::default()
     };
     files
         .write(tokio_stream::iter([
@@ -391,6 +392,7 @@ async fn run(channel: Channel, host: bool) -> anyhow::Result<()> {
             new_path: renamed,
             idempotency_key: Some(uuid::Uuid::now_v7().to_string()),
             user: None,
+            ..Default::default()
         })
         .await?;
     let mut list = files

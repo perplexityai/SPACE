@@ -1527,9 +1527,13 @@ impl SpacedHostService {
             .map(GuestUserName::parse)
             .transpose()
             .map_err(invalid_argument_status)?;
+        let expected_instance_id = request.expected_instance_id;
         self.call_bridge_guest_filesystem(
             "bridge_guest_rename",
-            Requirement::Operations(&[GuestOperation::Files]),
+            Requirement::Features(
+                GuestOperation::Files,
+                [fencing(expected_instance_id.as_ref())],
+            ),
             BridgeGuestOperationBudget::FilesystemMutation,
             move |mut client| {
                 let old_path = old_path.expose().to_string();
@@ -1538,6 +1542,7 @@ impl SpacedHostService {
                     .as_ref()
                     .map(|idempotency_key| idempotency_key.as_str().to_string());
                 let user = user.as_ref().map(|user| user.as_str().to_string());
+                let expected_instance_id = expected_instance_id.clone();
                 async move {
                     client
                         .rename(BridgeGuestRenameRequest {
@@ -1545,6 +1550,7 @@ impl SpacedHostService {
                             new_path,
                             idempotency_key,
                             user,
+                            expected_instance_id,
                         })
                         .await
                 }

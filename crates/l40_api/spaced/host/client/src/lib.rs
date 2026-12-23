@@ -96,6 +96,8 @@ pub struct StartProcessOptions {
     pub clean_env: bool,
     /// Caller-assigned process identity. `None` lets the guest mint one.
     pub process_id: Option<ProcessId>,
+    /// Refuse the start unless this is the guest agent's instance.
+    pub expected_instance_id: Option<String>,
 }
 
 impl StartProcessOptions {
@@ -110,6 +112,7 @@ impl StartProcessOptions {
             background: false,
             idempotency_key: None,
             process_id: None,
+            expected_instance_id: None,
             tag: None,
             stdin: false,
             pty: None,

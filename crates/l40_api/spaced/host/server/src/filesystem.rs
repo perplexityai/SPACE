@@ -23,6 +23,7 @@ impl SpacedHostService {
     async fn authorized_write_client(
         &self,
         command: &'static str,
+        requirement: Requirement,
     ) -> Result<
         pplx_space_spaced_client::LazyClientLease<
             OperationClient<BridgeGuestFilesystemClient<tonic::transport::Channel>>,
@@ -41,10 +42,7 @@ impl SpacedHostService {
                 let lease = self.bridge_guest_filesystem_client().await?;
                 failed.set(lease.generation());
                 // Negotiate on the connection retained for dispatch.
-                lease
-                    .client()
-                    .authorize(Requirement::Operations(&[GuestOperation::Files]))
-                    .await?;
+                lease.client().authorize(requirement).await?;
                 failed.clear();
                 Ok(lease)
             },
@@ -263,14 +261,34 @@ impl Filesystem for SpacedHostService {
     ) -> Result<Response<WriteResponse>, Status> {
         let input = request.into_inner();
         let lease = self
-            .authorized_write_client("bridge_guest_write_connect")
+            .authorized_write_client(
+                "bridge_guest_write_connect",
+                Requirement::Operations(&[GuestOperation::Files]),
+            )
             .await?;
+        // The open message says which features the write uses, and it arrives
+        // with the body. The connection is already negotiated, so asking now
+        // sends nothing.
+        let can_fence = lease
+            .client()
+            .authorize(Requirement::Features(
+                GuestOperation::Files,
+                [Some(GuestOperation::InstanceFencing)],
+            ))
+            .await;
         let client_generation = lease.generation();
         let mut client = lease.into_client().client;
 
         let body_started_at = Instant::now();
-        let input =
-            futures_util::StreamExt::map(input, |message| message.and_then(map_write_request));
+        let input = futures_util::StreamExt::map(input, move |message| {
+            let message = message?;
+            if let Some(proto::write_request::Message::Open(open)) = &message.message
+                && open.expected_instance_id.is_some()
+            {
+                can_fence.clone()?;
+            }
+            map_write_request(message)
+        });
         let result =
             write_relay::relay(input, move |body| async move { client.write(body).await }).await;
         match result {
@@ -324,7 +342,13 @@ impl Filesystem for SpacedHostService {
     ) -> Result<Response<WriteBatchResponse>, Status> {
         let request = bridge_write_batch_request(request.into_inner())?;
         let lease = self
-            .authorized_write_client("bridge_guest_write_batch_connect")
+            .authorized_write_client(
+                "bridge_guest_write_batch_connect",
+                Requirement::Features(
+                    GuestOperation::Files,
+                    [fencing(request.expected_instance_id.as_ref())],
+                ),
+            )
             .await?;
         let client_generation = lease.generation();
         let mut client = lease.into_client().client;

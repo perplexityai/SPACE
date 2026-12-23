@@ -172,7 +172,7 @@ async fn interrupted_upload_through_host_and_guest_is_not_successful_eof() {
                 path: path.display().to_string(),
                 append: true,
                 idempotency_key: Some(format!("host-upload-{invalid_input}")),
-                user: None,
+                ..Default::default()
             })),
         };
         let data = WriteRequest {
@@ -250,7 +250,7 @@ async fn interrupted_upload_through_host_and_guest_is_not_successful_eof() {
                     path: completed.display().to_string(),
                     append: true,
                     idempotency_key: Some("normal-eof".into()),
-                    user: None,
+                    ..Default::default()
                 })),
             },
             WriteRequest {
@@ -311,6 +311,7 @@ async fn failed_input_mid_stream_commits_nothing_in_the_guest() {
             client.write_stream_with_idempotency(
                 target.display().to_string(),
                 false,
+                None,
                 None,
                 None,
                 data,

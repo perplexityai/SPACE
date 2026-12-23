@@ -3,6 +3,7 @@ package space.spaced.operations.v1;
 
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
+import "spaced/platform/v1/platform.proto";
 
 // Canonical data-plane operation payloads forwarded across sandbox routing,
 // spaced-host-svc, and spaced-guest-svc.
@@ -69,6 +70,10 @@ message WriteOpen {
   bool append = 2;
   optional string idempotency_key = 3;
   optional string user = 4;
+  // Refuse before any effect, with FAILED_PRECONDITION and the
+  // `instance-mismatch` reason, unless this is the guest agent's instance ID.
+  // Older guests ignore it: check GUEST_OPERATION_INSTANCE_FENCING.
+  optional string expected_instance_id = 5;
 }
 message WriteResponse { uint64 bytes_written = 1; }
 
@@ -81,6 +86,10 @@ message WriteBatchRequest {
   repeated WriteBatchEntry entries = 1;
   optional string idempotency_key = 2;
   optional string user = 3;
+  // Refuse before any effect, with FAILED_PRECONDITION and the
+  // `instance-mismatch` reason, unless this is the guest agent's instance ID.
+  // Older guests ignore it: check GUEST_OPERATION_INSTANCE_FENCING.
+  optional string expected_instance_id = 4;
 }
 message WriteBatchResponse { uint64 files_written = 1; }
 
@@ -105,6 +114,10 @@ message RenameRequest {
   string new_path = 2;
   optional string idempotency_key = 3;
   optional string user = 4;
+  // Refuse before any effect, with FAILED_PRECONDITION and the
+  // `instance-mismatch` reason, unless this is the guest agent's instance ID.
+  // Older guests ignore it: check GUEST_OPERATION_INSTANCE_FENCING.
+  optional string expected_instance_id = 5;
 }
 message RenameResponse {}
 
@@ -232,6 +245,10 @@ message StartRequest {
   // process exits, for as long as the guest retains the exit (15 minutes, or
   // less once many newer processes start).
   optional string process_id = 12;
+  // Refuse before any effect, with FAILED_PRECONDITION and the
+  // `instance-mismatch` reason, unless this is the guest agent's instance ID.
+  // Older guests ignore it: check GUEST_OPERATION_INSTANCE_FENCING.
+  optional string expected_instance_id = 13;
 }
 message PtySize {
   uint32 rows = 1;
@@ -346,6 +363,32 @@ message ProcessSignaled { optional int32 signal = 1; }
 // Linux signal numbering; absent when timeout termination has no POSIX signal.
 message ProcessTimedOut { optional int32 signal = 1; }
 message ProcessUnknown {}
+
+message DiscoverRequest {
+  // Whose home directory and shell to report. Absent is the default user.
+  optional string user = 1;
+}
+message DiscoverResponse {
+  // New each time the guest agent starts. It survives a memory snapshot and
+  // restore, because the agent does.
+  string instance_id = 1;
+  string architecture = 2;
+  PathStyle path_style = 3;
+  string home_directory = 4;
+  string default_working_directory = 5;
+  repeated Shell shells = 6;
+  // The OS and supported operations are in this descriptor.
+  space.spaced.platform.v1.GuestPlatformDescriptor platform = 9;
+}
+message Shell {
+  string path = 1;
+  bool is_default = 2;
+}
+enum PathStyle {
+  PATH_STYLE_UNSPECIFIED = 0;
+  PATH_STYLE_POSIX = 1;
+  PATH_STYLE_WINDOWS = 2;
+}
 
 message OpenLoopbackBridgeRequest {
   uint32 port = 1;

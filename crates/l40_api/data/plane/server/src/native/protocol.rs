@@ -34,6 +34,7 @@ pub(crate) fn process_start_request(
                 pty: Some(pty_config(request.size)),
                 clean_env: false,
                 process_id,
+                expected_instance_id: None,
             })
         }
         SessionKind::Process => {
@@ -55,6 +56,7 @@ pub(crate) fn process_start_request(
                 pty: request.pty.map(|size| pty_config(Some(size))),
                 clean_env: false,
                 process_id,
+                expected_instance_id: None,
             })
         }
         SessionKind::FileWatch | SessionKind::Port | SessionKind::Protocol => {

@@ -750,6 +750,7 @@ impl SandboxManagerService {
             open.append,
             open.idempotency_key,
             user,
+            open.expected_instance_id,
             data,
         );
         // Dropping the write on an identity change cancels it, so the guest
@@ -791,6 +792,7 @@ impl SandboxManagerService {
                 operation.entries,
                 operation.idempotency_key,
                 parse_operation_user(operation.user)?,
+                operation.expected_instance_id,
             )
             .await
             .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
@@ -872,6 +874,7 @@ impl SandboxManagerService {
                 operation.new_path,
                 operation.idempotency_key,
                 parse_operation_user(operation.user)?,
+                operation.expected_instance_id,
             )
             .await
             .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;

@@ -201,6 +201,7 @@ async fn worker_admission_rejection_allows_same_key_retry_after_capacity_recover
                                 append: true,
                                 idempotency_key: Some(format!("retry-{kind:?}")),
                                 user: None,
+                                ..Default::default()
                             })),
                         },
                         WriteRequest {
@@ -218,6 +219,7 @@ async fn worker_admission_rejection_allows_same_key_retry_after_capacity_recover
                         }],
                         idempotency_key: Some(format!("retry-{kind:?}")),
                         user: None,
+                        ..Default::default()
                     })
                     .await
                     .map(|_| ()),
@@ -227,6 +229,7 @@ async fn worker_admission_rejection_allows_same_key_retry_after_capacity_recover
                         new_path: destination.display().to_string(),
                         idempotency_key: Some(format!("retry-{kind:?}")),
                         user: None,
+                        ..Default::default()
                     })
                     .await
                     .map(|_| ()),
@@ -296,6 +299,7 @@ async fn large_duplicate_batches_share_native_and_transport_budget_and_recover()
                     }],
                     idempotency_key: Some(key),
                     user: None,
+                    ..Default::default()
                 };
                 if index % 2 == round % 2 {
                     native.write_batch(Request::new(request)).await
@@ -381,6 +385,7 @@ async fn cancelled_batch_keeps_payload_admission_until_blocking_io_settles() {
             ],
             idempotency_key: Some("cancelled-batch".into()),
             user: None,
+            ..Default::default()
         };
         let service = router.clone();
         let upload = tokio::spawn(async move {

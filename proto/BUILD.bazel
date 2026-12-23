@@ -63,9 +63,17 @@ proto_library(
     strip_import_prefix = "/proto",
     visibility = ["//shim/proto:__subpackages__"],
     deps = [
+        ":spaced_platform_v1_proto",
         "@protobuf//:duration_proto",
         "@protobuf//:timestamp_proto",
     ],
+)
+
+proto_library(
+    name = "spaced_platform_v1_proto",
+    srcs = ["spaced/platform/v1/platform.proto"],
+    strip_import_prefix = "/proto",
+    visibility = ["//shim/proto:__subpackages__"],
 )
 
 proto_library(

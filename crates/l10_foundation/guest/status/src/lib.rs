@@ -84,6 +84,12 @@ pub const PROCESS_START_USER: &str = "process-start-user";
 /// have run, so it is not a start that failed.
 pub const PROCESS_REPLAY_EXPIRED: &str = "process-replay-expired";
 
+/// [`ERROR_REASON_METADATA_KEY`] value of a FAILED_PRECONDITION refusing a
+/// request that expected another instance of the guest agent. The agent
+/// restarted and lost its retry records, so the caller cannot tell from it
+/// whether an earlier attempt ran.
+pub const INSTANCE_MISMATCH: &str = "instance-mismatch";
+
 /// [`ERROR_REASON_METADATA_KEY`] value of an UNAVAILABLE a relay on the way
 /// to the guest answers because its own connection to the next hop failed
 /// before that hop answered, as opposed to a refusal any hop or the guest

@@ -194,7 +194,7 @@ pub(super) async fn run() {
             append: true,
         }],
         idempotency_key: Some("embedding-write".into()),
-        user: None,
+        ..Default::default()
     };
     let native = service.filesystem_service();
     native
@@ -210,7 +210,7 @@ pub(super) async fn run() {
                 path: upload_path.display().to_string(),
                 append: true,
                 idempotency_key: Some("embedding-upload".into()),
-                user: None,
+                ..Default::default()
             })),
         },
         WriteRequest {

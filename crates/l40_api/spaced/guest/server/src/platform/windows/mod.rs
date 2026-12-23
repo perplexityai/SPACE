@@ -127,13 +127,13 @@ fn serve(
         });
         let service = SpacedGuestService {
             inner: Arc::new(ServiceInner {
+                service_generation: admission.instance_id().to_owned(),
                 update: update::UpdateRuntime::new(),
                 execution: execution::Execution {
                     admission,
                     filesystem: filesystem.clone(),
                     processes: processes.clone(),
                 },
-                service_generation: uuid::Uuid::now_v7().to_string(),
                 shutdown: shutdown.clone(),
                 loopback_bridge: Forwarding,
                 ready: watch::channel(false).0,

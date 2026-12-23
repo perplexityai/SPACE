@@ -74,19 +74,19 @@ use proto::{
     CloseStdinRequest, CloseStdinResponse, ConfigureGuestRequest, ConfigureGuestResponse,
     ConfigureProcessEnvRequest, ConfigureProcessEnvResponse, ConnectProcessRequest,
     CreateWatcherRequest, CreateWatcherResponse, DisableFileChangesRequest,
-    DisableFileChangesResponse, EnableFileChangesRequest, EnableFileChangesResponse, FileChunk,
-    FileEvent, FileInfo, FlushGuestFilesystemsRequest, FlushGuestFilesystemsResponse,
-    GetModifiedFilesRequest, GetModifiedFilesResponse, GetStatusRequest, GetStatusResponse,
-    GetWatcherEventsRequest, GetWatcherEventsResponse, IsConnectedRequest, IsConnectedResponse,
-    KillRequest, KillResponse, ListProcessesRequest, ListRequest, MkdirRequest, MkdirResponse,
-    NormalizeWatchRootRequest, NormalizeWatchRootResponse, NotifyResumeRequest,
-    NotifyResumeResponse, PingGuestRequest, PingGuestResponse, PingRequest, PingResponse,
-    PrepareSuspendRequest, PrepareSuspendResponse, ProcessEvent, ProcessInfo, ReadRequest,
-    RemoveRequest, RemoveResponse, RemoveWatcherRequest, RemoveWatcherResponse, RenameRequest,
-    RenameResponse, ResizePtyRequest, ResizePtyResponse, SendInputRequest, SendInputResponse,
-    SendSignalRequest, SendSignalResponse, StartRequest, StatRequest, StatResponse,
-    WaitReadyRequest, WaitReadyResponse, WatchRequest, WriteBatchRequest, WriteBatchResponse,
-    WriteRequest, WriteResponse,
+    DisableFileChangesResponse, DiscoverRequest, DiscoverResponse, EnableFileChangesRequest,
+    EnableFileChangesResponse, FileChunk, FileEvent, FileInfo, FlushGuestFilesystemsRequest,
+    FlushGuestFilesystemsResponse, GetModifiedFilesRequest, GetModifiedFilesResponse,
+    GetStatusRequest, GetStatusResponse, GetWatcherEventsRequest, GetWatcherEventsResponse,
+    IsConnectedRequest, IsConnectedResponse, KillRequest, KillResponse, ListProcessesRequest,
+    ListRequest, MkdirRequest, MkdirResponse, NormalizeWatchRootRequest,
+    NormalizeWatchRootResponse, NotifyResumeRequest, NotifyResumeResponse, PingGuestRequest,
+    PingGuestResponse, PingRequest, PingResponse, PrepareSuspendRequest, PrepareSuspendResponse,
+    ProcessEvent, ProcessInfo, ReadRequest, RemoveRequest, RemoveResponse, RemoveWatcherRequest,
+    RemoveWatcherResponse, RenameRequest, RenameResponse, ResizePtyRequest, ResizePtyResponse,
+    SendInputRequest, SendInputResponse, SendSignalRequest, SendSignalResponse, StartRequest,
+    StatRequest, StatResponse, WaitReadyRequest, WaitReadyResponse, WatchRequest,
+    WriteBatchRequest, WriteBatchResponse, WriteRequest, WriteResponse,
 };
 use tokio_util::sync::CancellationToken;
 use tonic::metadata::MetadataValue;
@@ -291,4 +291,4 @@ fn payload_admission(slots: usize) -> pplx_space_common_grpc::QueuedSlots {
         )
 }
 
-use guest_connection::Requirement;
+use guest_connection::{Requirement, fencing};

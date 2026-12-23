@@ -1,6 +1,10 @@
 //! Process and filesystem state shared by the guest daemon adapters.
 use super::*;
-use pplx_space_spaced_guest_protocol::proto::bridge_guest::{WriteRequest, WriteResponse};
+use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
+    DiscoverResponse, PathStyle, Shell, WriteRequest, WriteResponse,
+};
+
+const MAX_DISCOVERED_SHELLS: usize = 32;
 
 pub(crate) const DEFAULT_NATIVE_UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -87,7 +91,12 @@ pub struct ExecutionService {
     pub(super) inner: Arc<ExecutionServiceInner>,
 }
 
+/// Discoveries that run at once; the rest wait. Each blocks a thread on the
+/// account lookup, which must not take every thread that starts need.
+const MAX_CONCURRENT_DISCOVERIES: usize = 4;
+
 pub(super) struct ExecutionServiceInner {
+    pub(super) instance_id: Arc<str>,
     pub(super) shutdown: CancellationToken,
     pub(super) lifecycle: crate::lifecycle::Lifecycle,
     drain_gate: Mutex<()>,
@@ -97,6 +106,7 @@ pub(super) struct ExecutionServiceInner {
     pub(super) start_gate: std::sync::Mutex<()>,
     pub(super) process_payload_slots: Arc<Semaphore>,
     pub(super) start_admission: process::StartAdmissionBound,
+    discover_slots: Arc<Semaphore>,
     pub(super) default_operation_user: GuestUserName,
     pub(super) default_working_dir: Option<std::path::PathBuf>,
     pub(super) identity_policy: IdentityPolicy,
@@ -107,7 +117,71 @@ pub(super) struct ExecutionServiceInner {
     pub(super) guest_cgroups: Option<Arc<ExecutionCgroups>>,
 }
 
+/// The account's shell first, then the others `/etc/shells` lists that exist.
+fn shells(account_shell: &str) -> Vec<Shell> {
+    let listed = std::fs::read_to_string("/etc/shells").unwrap_or_default();
+    let mut shells = Vec::<Shell>::new();
+    for path in std::iter::once(account_shell).chain(listed.lines().map(str::trim)) {
+        if path.starts_with('/')
+            && shells.len() < MAX_DISCOVERED_SHELLS
+            && !shells.iter().any(|shell| shell.path == path)
+            && std::path::Path::new(path).is_file()
+        {
+            shells.push(Shell {
+                path: path.to_owned(),
+                is_default: path == account_shell,
+            });
+        }
+    }
+    shells
+}
+
 impl ExecutionService {
+    /// Names this service's lifetime. Retry records and processes do not
+    /// outlive it, so a caller fences a retry with it. It lives in the guest's
+    /// memory: sandboxes cloned from one memory snapshot share it, so it does
+    /// not say which of them answered.
+    pub fn instance_id(&self) -> &str {
+        &self.inner.instance_id
+    }
+
+    /// Facts a caller needs to build commands and paths for `user`, or for the
+    /// default user. The adapter adds the platform descriptor it advertises.
+    pub async fn discover(&self, user: Option<String>) -> Result<DiscoverResponse, Status> {
+        let operation = self.inner.lifecycle.admit()?;
+        let user = crate::guest_path::effective_user(user, &self.inner.default_operation_user)?;
+        let default_working_dir = self.inner.default_working_dir.clone();
+        let instance_id = self.inner.instance_id.to_string();
+        let slot = Arc::clone(&self.inner.discover_slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| Status::unavailable("guest is shutting down"))?;
+        tokio::task::spawn_blocking(move || {
+            // Drain waits for this work even if the caller has gone.
+            let _held = (operation, slot);
+            let account = crate::identity::GuestAccount::resolve(user)
+                .map_err(|error| error.into_status())?;
+            let utf8 = |path: &std::path::Path| {
+                path.to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| Status::internal("guest path is not UTF-8"))
+            };
+            Ok(DiscoverResponse {
+                instance_id,
+                architecture: std::env::consts::ARCH.to_owned(),
+                path_style: PathStyle::Posix as i32,
+                home_directory: utf8(account.home())?,
+                default_working_directory: utf8(
+                    default_working_dir.as_deref().unwrap_or(account.home()),
+                )?,
+                shells: shells(&utf8(account.shell())?),
+                platform: None,
+            })
+        })
+        .await
+        .map_err(|error| Status::internal(format!("guest discovery failed: {error}")))?
+    }
+
     /// Extend the same admission lifetime to daemon-owned forwarding operations.
     pub fn admit_external_operation(
         &self,
@@ -201,6 +275,7 @@ impl ExecutionService {
             .validate(config.filesystem_execution)?;
         Ok(Self {
             inner: Arc::new(ExecutionServiceInner {
+                instance_id: filesystem.instance_id.clone(),
                 lifecycle: filesystem.lifecycle.clone(),
                 drain_gate: Mutex::new(()),
                 shutdown,
@@ -210,6 +285,7 @@ impl ExecutionService {
                     pplx_space_spaced_guest_protocol::process_limits::PAYLOAD_SLOTS,
                 )),
                 start_admission: process::StartAdmissionBound::default(),
+                discover_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_DISCOVERIES)),
                 default_operation_user: config.default_operation_user,
                 default_working_dir: config.default_working_dir,
                 identity_policy: config.identity_policy,

@@ -76,6 +76,31 @@ impl Meta for SpacedHostService {
         }))
     }
 
+    async fn discover(
+        &self,
+        request: Request<DiscoverRequest>,
+    ) -> Result<Response<DiscoverResponse>, Status> {
+        let request = request.into_inner();
+        request
+            .user
+            .as_ref()
+            .map(pplx_space_guest_process::GuestUserName::parse)
+            .transpose()
+            .map_err(invalid_argument_status)?;
+        let response = self
+            .call_bridge_guest_once(
+                "bridge_guest_discover",
+                Requirement::Operations(&[GuestOperation::InstanceFencing]),
+                BridgeGuestOperationBudget::RuntimeMetadata,
+                |mut client| {
+                    let request = request.clone();
+                    async move { client.discover(request).await }
+                },
+            )
+            .await?;
+        Ok(Response::new(response))
+    }
+
     async fn configure_process_env(
         &self,
         request: Request<ConfigureProcessEnvRequest>,

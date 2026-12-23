@@ -59,10 +59,14 @@ impl Process for SpacedHostService {
     ) -> Result<Response<Self::StartStream>, Status> {
         let request = bridge_process_start_request(request.into_inner(), self.inner.guest_agent)
             .map_err(pplx_space_rpc_status_protocol::mark_guest_process_error)?;
+        let requirement = Requirement::Features(
+            GuestOperation::Process,
+            [fencing(request.expected_instance_id.as_ref())],
+        );
         let guest_stream = self
             .call_bridge_guest_process(
                 "bridge_guest_process_start",
-                Requirement::Operations(&[GuestOperation::Process]),
+                requirement,
                 BridgeGuestOperationBudget::ProcessStreamOpen,
                 move |mut client| {
                     let request = request.clone();

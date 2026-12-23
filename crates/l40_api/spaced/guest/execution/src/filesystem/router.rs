@@ -144,6 +144,7 @@ enum LedgerEvidence {
 /// [`Self::write_file`]. Clones share all capacity and lifecycle state.
 #[derive(Clone)]
 pub struct FilesystemHandle {
+    pub(crate) instance_id: Arc<str>,
     default_user: GuestUserName,
     operations: Operations,
     tasks: TaskTracker,
@@ -414,6 +415,10 @@ impl FilesystemHandle {
         let Some(Message::Open(open)) = first.message else {
             return Err(Status::invalid_argument("first write message must be open"));
         };
+        pplx_space_spaced_guest_protocol::require_instance(
+            open.expected_instance_id.as_deref(),
+            &self.instance_id,
+        )?;
         let direct_owner = open
             .user
             .clone()
@@ -576,6 +581,7 @@ impl FilesystemHandle {
             }
         };
         Ok(Self {
+            instance_id: uuid::Uuid::now_v7().to_string().into(),
             default_user,
             operations: Operations::new(),
             tasks: TaskTracker::new(),
@@ -1213,6 +1219,10 @@ impl Filesystem for FilesystemHandle {
             filesystem_limits::MAX_MESSAGE_BYTES,
         )?;
         let request = request.into_inner();
+        pplx_space_spaced_guest_protocol::require_instance(
+            request.expected_instance_id.as_deref(),
+            &self.instance_id,
+        )?;
         if request.entries.len() > pplx_space_guest_process::MAX_WRITE_BATCH_ENTRIES {
             return Err(Status::invalid_argument("too many write_batch entries"));
         }
@@ -1297,6 +1307,10 @@ impl Filesystem for FilesystemHandle {
             filesystem_limits::MAX_MESSAGE_BYTES,
         )?;
         let request = request.into_inner();
+        pplx_space_spaced_guest_protocol::require_instance(
+            request.expected_instance_id.as_deref(),
+            &self.instance_id,
+        )?;
         let user = self.effective_user(request.user)?;
         let key = Some(require_idempotency_key(request.idempotency_key, "rename")?);
         let command = Command::Rename(worker::RenameCommand {

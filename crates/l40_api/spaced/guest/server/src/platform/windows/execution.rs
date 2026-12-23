@@ -16,6 +16,7 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub(super) struct Admission(Arc<AdmissionInner>);
 struct AdmissionInner {
+    instance_id: String,
     owner: Mutex<Option<Uuid>>,
     operations: TaskTracker,
     shutdown: CancellationToken,
@@ -41,11 +42,18 @@ impl Drop for MaintenanceHold {
 impl Admission {
     pub(super) fn new(shutdown: CancellationToken) -> Self {
         Self(Arc::new(AdmissionInner {
+            instance_id: Uuid::now_v7().to_string(),
             owner: Mutex::new(None),
             operations: TaskTracker::new(),
             shutdown,
             environment: Mutex::new(HashMap::new()),
         }))
+    }
+    pub(super) fn instance_id(&self) -> &str {
+        &self.0.instance_id
+    }
+    pub(super) fn require_instance(&self, expected: Option<&str>) -> Result<(), Status> {
+        pplx_space_spaced_guest_protocol::require_instance(expected, self.instance_id())
     }
     pub(super) fn admit(&self) -> Result<TaskTrackerToken, Status> {
         let owner = self

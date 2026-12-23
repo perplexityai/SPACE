@@ -735,6 +735,7 @@ async fn write_input_failure_preserves_the_routed_worker() {
                     append: false,
                     idempotency_key: Some("partial-write-key".to_string()),
                     user: None,
+                    ..Default::default()
                 },
             ),
         ),
@@ -784,6 +785,7 @@ async fn dropped_write_relay_releases_input() {
                         append: true,
                         idempotency_key: Some("drop-relay".into()),
                         user: None,
+                        ..Default::default()
                     },
                 ),
             ),
@@ -818,6 +820,7 @@ async fn partial_append_retry_survives_worker_replacement() {
             append: true,
             idempotency_key: Some("replacement-append".into()),
             user: None,
+            ..Default::default()
         })),
     };
     let data = WriteRequest {

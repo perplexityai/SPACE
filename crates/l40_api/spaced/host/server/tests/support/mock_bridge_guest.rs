@@ -10,11 +10,11 @@ use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_server::{
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
     CloseStdinRequest, CloseStdinResponse, ConfigureProcessEnvRequest, ConfigureProcessEnvResponse,
     ConnectProcessRequest, CreateWatcherRequest, CreateWatcherResponse, DisableFileChangesRequest,
-    DisableFileChangesResponse, EnableFileChangesRequest, EnableFileChangesResponse, FileChunk,
-    FileEvent, FileType, FlushFilesystemsRequest, FlushFilesystemsResponse,
-    GetModifiedFilesRequest, GetModifiedFilesResponse, GetWatcherEventsRequest,
-    GetWatcherEventsResponse, LegacyDirEntry, LegacyStatResponse, ListProcessesRequest,
-    ListRequest, MkdirRequest, MkdirResponse, NormalizeWatchRootRequest,
+    DisableFileChangesResponse, DiscoverRequest, DiscoverResponse, EnableFileChangesRequest,
+    EnableFileChangesResponse, FileChunk, FileEvent, FileType, FlushFilesystemsRequest,
+    FlushFilesystemsResponse, GetModifiedFilesRequest, GetModifiedFilesResponse,
+    GetWatcherEventsRequest, GetWatcherEventsResponse, LegacyDirEntry, LegacyStatResponse,
+    ListProcessesRequest, ListRequest, MkdirRequest, MkdirResponse, NormalizeWatchRootRequest,
     NormalizeWatchRootResponse, NotifyResumeRequest, NotifyResumeResponse, PingRequest,
     PingResponse, ProcessEvent, ProcessInfo, ReadRequest, RemoveRequest, RemoveResponse,
     RemoveWatcherRequest, RemoveWatcherResponse, RenameRequest, RenameResponse, ResizePtyRequest,
@@ -590,6 +590,16 @@ impl Meta for MockBridgeGuest {
                 .expect("test version is valid SemVer"),
             mem_total_bytes: None,
             vcpu_count: None,
+        }))
+    }
+
+    async fn discover(
+        &self,
+        _request: Request<DiscoverRequest>,
+    ) -> Result<Response<DiscoverResponse>, Status> {
+        Ok(Response::new(DiscoverResponse {
+            instance_id: "mock-instance".into(),
+            ..Default::default()
         }))
     }
 

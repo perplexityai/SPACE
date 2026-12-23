@@ -375,6 +375,7 @@ async fn spaced_mkdir_write_read_stat_rename_remove_round_trip() {
                         append: false,
                         idempotency_key: None,
                         user: None,
+                        ..Default::default()
                     },
                 )),
             }),
@@ -437,6 +438,7 @@ async fn spaced_mkdir_write_read_stat_rename_remove_round_trip() {
             new_path: "/home/user/data/hello-renamed.txt".into(),
             idempotency_key: None,
             user: None,
+            ..Default::default()
         }),
     }))
     .await
@@ -484,6 +486,7 @@ async fn spaced_write_rejects_path_traversal() {
                         append: false,
                         idempotency_key: None,
                         user: None,
+                        ..Default::default()
                     },
                 )),
             }),

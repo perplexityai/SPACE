@@ -257,7 +257,7 @@ async fn run() -> anyhow::Result<()> {
             user,
         } => {
             client
-                .rename_as_user(old_path, new_path, idempotency_key, user)
+                .rename_as_user(old_path, new_path, idempotency_key, user, None)
                 .await?;
             println!("ok=true");
         }

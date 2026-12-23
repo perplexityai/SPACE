@@ -21,6 +21,7 @@ fn populated_request() -> spaced_ops::StartRequest {
         }),
         clean_env: true,
         process_id: Some("assigned-proc".into()),
+        expected_instance_id: Some("instance-1".into()),
     }
 }
 
@@ -65,6 +66,7 @@ fn start_process_options_carries_every_request_field() {
             .map(|process_id| process_id.as_str().to_string()),
         request.process_id
     );
+    assert_eq!(options.expected_instance_id, request.expected_instance_id);
 }
 
 #[test]

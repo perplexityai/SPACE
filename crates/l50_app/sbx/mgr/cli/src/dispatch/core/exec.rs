@@ -34,6 +34,7 @@ async fn run_exec_stream(
                 pty: None,
                 clean_env: false,
                 process_id: None,
+                expected_instance_id: None,
             }),
         })
         .await

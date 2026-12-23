@@ -12,12 +12,26 @@ use std::collections::HashMap;
 
 use pplx_space_guest_process::{
     EnvMap, EnvSanitizationIssue, IdempotencyKey, ReadyTimeout, RelativeGlobPattern,
-    status::ERROR_REASON_METADATA_KEY,
+    status::{ERROR_REASON_METADATA_KEY, INSTANCE_MISMATCH},
 };
 use pplx_space_pii::Pii;
 use tonic::{Code, Status, metadata::MetadataValue};
 
 use crate::invalid_argument_status;
+
+/// Refuse a request meant for another instance of the guest agent. Handlers
+/// call it before any effect or retry lookup.
+pub fn require_instance(expected: Option<&str>, instance_id: &str) -> Result<(), Status> {
+    if expected.is_none_or(|expected| expected == instance_id) {
+        return Ok(());
+    }
+    let mut status = Status::failed_precondition("the guest agent restarted; nothing was run");
+    status.metadata_mut().insert(
+        ERROR_REASON_METADATA_KEY,
+        MetadataValue::from_static(INSTANCE_MISMATCH),
+    );
+    Err(status)
+}
 
 /// Encode a duration without wrapping seconds that exceed the wire range.
 pub fn duration_to_proto(duration: std::time::Duration) -> Result<prost_types::Duration, Status> {

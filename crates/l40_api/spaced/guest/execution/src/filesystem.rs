@@ -456,6 +456,7 @@ impl WorkerFilesystem for FilesystemWorkerService {
                 entries: request.entries,
                 idempotency_key: None,
                 user: None,
+                expected_instance_id: None,
             };
             write::write_batch(request, &account, tasks)
                 .await

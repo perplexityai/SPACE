@@ -62,6 +62,26 @@ impl Filesystem {
         });
         !records.is_empty()
     }
+    pub(super) async fn discover(&self, user: Option<String>) -> Result<DiscoverResponse, Status> {
+        self.identity.check_user(user.as_deref())?;
+        let instance_id = self.admission.instance_id().to_owned();
+        self.work(move |identity| {
+            let home = identity
+                .home
+                .to_str()
+                .ok_or_else(|| Status::internal("guest path is not UTF-8"))?;
+            Ok(DiscoverResponse {
+                instance_id,
+                architecture: std::env::consts::ARCH.to_owned(),
+                path_style: PathStyle::Windows as i32,
+                home_directory: home.to_owned(),
+                default_working_directory: home.to_owned(),
+                shells: shells(),
+                platform: None,
+            })
+        })
+        .await
+    }
     fn path(&self, path: &str, user: Option<&str>) -> Result<LocalPath, Status> {
         self.identity.check_user(user)?;
         LocalPath::parse(path, &self.identity.home)
@@ -157,6 +177,27 @@ impl Filesystem {
         })
         .await
     }
+}
+/// The installed command interpreters. `cmd.exe` is the system's default.
+fn shells() -> Vec<Shell> {
+    [
+        ("SystemRoot", "System32\\cmd.exe", true),
+        (
+            "SystemRoot",
+            "System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            false,
+        ),
+        ("ProgramFiles", "PowerShell\\7\\pwsh.exe", false),
+    ]
+    .into_iter()
+    .filter_map(|(root, path, is_default)| {
+        let path = std::path::PathBuf::from(std::env::var_os(root)?).join(path);
+        path.is_file().then_some(Shell {
+            path: path.into_os_string().into_string().ok()?,
+            is_default,
+        })
+    })
+    .collect()
 }
 fn fingerprint<T: prost::Message>(kind: &str, request: &T) -> blake3::Hash {
     let mut h = blake3::Hasher::new();
@@ -454,9 +495,11 @@ impl filesystem_server::Filesystem for Filesystem {
             .message()
             .await?
             .ok_or_else(|| Status::invalid_argument("write open missing"))?;
-        let Some(write_request::Message::Open(open)) = first.message else {
+        let Some(write_request::Message::Open(mut open)) = first.message else {
             return Err(Status::invalid_argument("first write message must open"));
         };
+        self.admission
+            .require_instance(open.expected_instance_id.take().as_deref())?;
         let p = self.path(&open.path, open.user.as_deref())?;
         if open.append && open.idempotency_key.is_none() {
             return Err(Status::failed_precondition(
@@ -490,7 +533,9 @@ impl filesystem_server::Filesystem for Filesystem {
         &self,
         r: Request<WriteBatchRequest>,
     ) -> Result<Response<WriteBatchResponse>, Status> {
-        let r = r.into_inner();
+        let mut r = r.into_inner();
+        self.admission
+            .require_instance(r.expected_instance_id.take().as_deref())?;
         if r.entries.len() > pplx_space_guest_process::MAX_WRITE_BATCH_ENTRIES
             || r.entries.iter().map(|e| e.data.len()).sum::<usize>() > MAX_BYTES
         {
@@ -570,7 +615,9 @@ impl filesystem_server::Filesystem for Filesystem {
         Ok(Response::new(RemoveResponse {}))
     }
     async fn rename(&self, r: Request<RenameRequest>) -> Result<Response<RenameResponse>, Status> {
-        let r = r.into_inner();
+        let mut r = r.into_inner();
+        self.admission
+            .require_instance(r.expected_instance_id.take().as_deref())?;
         let a = self.path(&r.old_path, r.user.as_deref())?;
         let b = self.path(&r.new_path, r.user.as_deref())?;
         let hash = fingerprint("rename", &r);

@@ -150,6 +150,7 @@ impl SpacedHostClient {
                             append,
                             idempotency_key: proto_idempotency_key(idempotency_key),
                             user: user.map(|user| user.as_str().to_string()),
+                            expected_instance_id: None,
                         })),
                     };
                     // Retries share the supplied payload; only the next frame
@@ -183,6 +184,7 @@ impl SpacedHostClient {
         append: bool,
         idempotency_key: Option<String>,
         user: Option<GuestUserName>,
+        expected_instance_id: Option<String>,
         data: S,
     ) -> Result<proto::WriteResponse, tonic::Status>
     where
@@ -198,6 +200,7 @@ impl SpacedHostClient {
                 append,
                 idempotency_key: proto_idempotency_key(idempotency_key),
                 user: user.map(|user| user.as_str().to_string()),
+                expected_instance_id,
             })),
         };
         let (input_failed, input_failure) = tokio::sync::oneshot::channel();
@@ -294,6 +297,7 @@ impl SpacedHostClient {
         new_path: String,
         idempotency_key: Option<String>,
         user: Option<GuestUserName>,
+        expected_instance_id: Option<String>,
     ) -> Result<proto::RenameResponse, tonic::Status> {
         let old_path = GuestPath::parse(old_path).map_err(invalid_argument_status)?;
         let new_path = GuestPath::parse(new_path).map_err(invalid_argument_status)?;
@@ -303,6 +307,7 @@ impl SpacedHostClient {
             let new_path = new_path.clone();
             let idempotency_key = idempotency_key.clone();
             let user = user.clone();
+            let expected_instance_id = expected_instance_id.clone();
             async move {
                 client
                     .rename(RenameRequest {
@@ -310,6 +315,7 @@ impl SpacedHostClient {
                         new_path: new_path.expose().to_string(),
                         idempotency_key: proto_idempotency_key(idempotency_key),
                         user: user.map(|user| user.as_str().to_string()),
+                        expected_instance_id,
                     })
                     .await
             }
@@ -322,6 +328,7 @@ impl SpacedHostClient {
         entries: Vec<WriteBatchEntry>,
         idempotency_key: Option<String>,
         user: Option<GuestUserName>,
+        expected_instance_id: Option<String>,
     ) -> Result<proto::WriteBatchResponse, tonic::Status> {
         let entries = entries
             .into_iter()
@@ -335,6 +342,7 @@ impl SpacedHostClient {
             let entries = entries.clone();
             let idempotency_key = idempotency_key.clone();
             let user = user.clone();
+            let expected_instance_id = expected_instance_id.clone();
             async move {
                 client
                     .write_batch(WriteBatchRequest {
@@ -348,6 +356,7 @@ impl SpacedHostClient {
                             .collect(),
                         idempotency_key: proto_idempotency_key(idempotency_key),
                         user: user.map(|user| user.as_str().to_string()),
+                        expected_instance_id,
                     })
                     .await
             }

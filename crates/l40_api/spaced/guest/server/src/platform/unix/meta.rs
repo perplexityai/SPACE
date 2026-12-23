@@ -1,4 +1,5 @@
 use super::*;
+use pplx_space_spaced_guest_protocol::proto::bridge_guest::{DiscoverRequest, DiscoverResponse};
 
 const GUEST_MEMORY_READ_TIMEOUT: Duration = Duration::from_millis(100);
 
@@ -308,6 +309,20 @@ impl BridgeGuestMeta for SpacedGuestService {
             ready = response.ready,
             "spaced bridge guest readiness wait completed"
         );
+        Ok(Response::new(response))
+    }
+
+    async fn discover(
+        &self,
+        request: Request<DiscoverRequest>,
+    ) -> Result<Response<DiscoverResponse>, Status> {
+        let mut response = self
+            .inner
+            .execution
+            .discover(request.into_inner().user)
+            .await?;
+        response.platform =
+            Some(pplx_space_spaced_guest_protocol::platform::GuestPlatform::for_target().wire());
         Ok(Response::new(response))
     }
 

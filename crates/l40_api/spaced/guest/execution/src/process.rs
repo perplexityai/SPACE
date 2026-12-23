@@ -2373,6 +2373,10 @@ impl Process for ExecutionService {
             .extensions_mut()
             .remove::<pplx_space_common_grpc::RequestPermit>();
         let request = request.into_inner();
+        pplx_space_spaced_guest_protocol::require_instance(
+            request.expected_instance_id.as_deref(),
+            &self.inner.instance_id,
+        )?;
         let process_command =
             ProcessCommand::new(request.command).map_err(invalid_argument_status)?;
         let requested_cwd = request.cwd;

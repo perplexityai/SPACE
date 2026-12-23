@@ -680,6 +680,7 @@ pub(super) async fn filesystem_move(
             new_path: destination.clone(),
             idempotency_key: None,
             user: user.clone().map(|user| user.as_str().to_string()),
+            expected_instance_id: None,
         }),
     };
     let (_, route) = bounded_node_api_unary(
@@ -1058,6 +1059,7 @@ where
                             append: false,
                             idempotency_key: None,
                             user: state.user.clone().map(|user| user.as_str().to_string()),
+                            expected_instance_id: None,
                         })),
                     }),
                 };
@@ -1136,6 +1138,7 @@ impl ReplayableSpacedWrite {
                     append: false,
                     idempotency_key: None,
                     user: user.as_ref().map(|user| user.as_str().to_string()),
+                    expected_instance_id: None,
                 })
             } else {
                 let start = (index - 1) * E2B_FILE_WRITE_CHUNK_BYTES;

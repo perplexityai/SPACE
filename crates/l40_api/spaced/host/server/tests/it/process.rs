@@ -366,3 +366,79 @@ async fn operation_connection_does_not_inherit_readiness_capabilities() {
     fixture.stop().await;
     task.abort();
 }
+
+// An older guest ignores `expected_instance_id` and would run the request, so
+// the host refuses every request that carries it, and still runs those that
+// do not.
+#[tokio::test]
+async fn fenced_requests_are_refused_for_a_guest_that_cannot_check_them() {
+    use pplx_space_spaced_guest_protocol::proto::operations::WriteBatchEntry;
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("bridge.sock");
+    let task =
+        start_mock_bridge_guest_with_service(socket.clone(), MockBridgeGuest::default()).await;
+    let fixture = HostFixture::start(Some(socket)).await;
+    let client = fixture.client().await;
+    let command = || {
+        pplx_space_guest_process::ProcessCommand::new(vec!["echo".to_owned(), "hello".to_owned()])
+            .expect("command")
+    };
+    for expected in [None, Some("instance".to_owned())] {
+        let start = client
+            .start_process_stream_with_options(pplx_space_spaced_host_client::StartProcessOptions {
+                expected_instance_id: expected.clone(),
+                idempotency_key: Some("start-key".parse().expect("key")),
+                ..pplx_space_spaced_host_client::StartProcessOptions::new(command())
+            })
+            .await
+            .map(drop);
+        let write = client
+            .write_stream_with_idempotency(
+                "/tmp/test-file".into(),
+                false,
+                None,
+                None,
+                expected.clone(),
+                futures_util::stream::iter([Ok(b"hello".to_vec())]),
+            )
+            .await
+            .map(drop);
+        let batch = client
+            .write_batch_as_user(
+                vec![WriteBatchEntry {
+                    path: "/tmp/test-file".into(),
+                    ..Default::default()
+                }],
+                None,
+                None,
+                expected.clone(),
+            )
+            .await
+            .map(drop);
+        let rename = client
+            .rename_as_user(
+                "/tmp/old".into(),
+                "/tmp/new".into(),
+                Some("key-1".to_owned()),
+                None,
+                expected.clone(),
+            )
+            .await
+            .map(drop);
+        for (name, result) in [
+            ("start", start),
+            ("write", write),
+            ("write_batch", batch),
+            ("rename", rename),
+        ] {
+            let refused = result
+                .as_ref()
+                .err()
+                .and_then(pplx_space_guest_capability::GuestCapabilityUnsupported::from_status);
+            assert_eq!(refused.is_some(), expected.is_some(), "{name}: {result:?}");
+            assert_eq!(result.is_ok(), expected.is_none(), "{name}: {result:?}");
+        }
+    }
+    fixture.stop().await;
+    task.abort();
+}

@@ -28,6 +28,7 @@ service Meta {
   rpc PingGuest(PingGuestRequest) returns (PingGuestResponse);
   rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
   rpc WaitReady(WaitReadyRequest) returns (WaitReadyResponse);
+  rpc Discover(space.spaced.operations.v1.DiscoverRequest) returns (space.spaced.operations.v1.DiscoverResponse);
   rpc ConfigureProcessEnv(ConfigureProcessEnvRequest) returns (ConfigureProcessEnvResponse);
   rpc ConfigureGuest(ConfigureGuestRequest) returns (ConfigureGuestResponse);
   rpc NotifyResume(NotifyResumeRequest) returns (NotifyResumeResponse);

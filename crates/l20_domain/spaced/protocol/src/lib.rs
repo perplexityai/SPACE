@@ -91,10 +91,16 @@ pub fn allowed_guest_operations(
             LoopbackForward,
             InteractiveProcessControl,
             GuestConfig,
+            InstanceFencing,
         ],
-        QualifiedGuestAgent::WindowsV1 => {
-            &[Process, Files, Flush, Resume, InteractiveProcessControl]
-        }
+        QualifiedGuestAgent::WindowsV1 => &[
+            Process,
+            Files,
+            Flush,
+            Resume,
+            InteractiveProcessControl,
+            InstanceFencing,
+        ],
     }
 }
 

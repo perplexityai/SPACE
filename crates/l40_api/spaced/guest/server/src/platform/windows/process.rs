@@ -462,7 +462,9 @@ impl process_server::Process for Processes {
         std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessInfo, Status>> + Send>>;
     async fn start(&self, r: Request<StartRequest>) -> Result<Response<Stream>, Status> {
         let _admission = self.admission.admit()?;
-        let r = r.into_inner();
+        let mut r = r.into_inner();
+        self.admission
+            .require_instance(r.expected_instance_id.take().as_deref())?;
         let key = start_key(&r)?;
         self.identity.check_user(r.user.as_deref())?;
         ProcessCommand::new(r.command.clone())

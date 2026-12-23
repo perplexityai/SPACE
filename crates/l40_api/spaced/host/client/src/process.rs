@@ -42,6 +42,7 @@ impl SpacedHostClient {
         let pty = options.pty;
         let clean_env = options.clean_env;
         let assigned_process_id = options.process_id;
+        let expected_instance_id = options.expected_instance_id;
         let idempotency_key = Some(match options.idempotency_key {
             Some(key) => key,
             None => IdempotencyKey::parse(uuid::Uuid::now_v7().to_string())
@@ -59,6 +60,7 @@ impl SpacedHostClient {
                 let user = user.as_ref().map(|user| user.as_str().to_string());
                 let idempotency_key = idempotency_key.clone();
                 let tag = tag.clone();
+                let expected_instance_id = expected_instance_id.clone();
                 let process_id = assigned_process_id
                     .as_ref()
                     .map(|process_id| process_id.to_string());
@@ -77,6 +79,7 @@ impl SpacedHostClient {
                             pty,
                             clean_env,
                             process_id,
+                            expected_instance_id,
                         })
                         .await
                         .map(Response::into_inner)

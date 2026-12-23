@@ -2,7 +2,7 @@ use pplx_space_spaced_guest_protocol::{
     platform::{GuestPlatform, require_host_contract},
     proto::{
         bridge_guest::*,
-        platform::{GuestOperation, GuestOs},
+        platform::{GuestOperation, GuestOs, GuestPlatformDescriptor},
     },
 };
 use tonic::{Request, Response, Status};
@@ -27,6 +27,24 @@ pub(super) fn service(
     .max_encoding_message_size(64 * 1024)
 }
 
+impl Meta {
+    fn platform(&self) -> GuestPlatformDescriptor {
+        let mut platform = GuestPlatform::for_target().wire();
+        platform
+            .operations
+            .extend([GuestOperation::Flush as i32, GuestOperation::Resume as i32]);
+        if self.operations {
+            platform.operations.extend([
+                GuestOperation::Process as i32,
+                GuestOperation::Files as i32,
+                GuestOperation::InteractiveProcessControl as i32,
+                GuestOperation::InstanceFencing as i32,
+            ]);
+        }
+        platform
+    }
+}
+
 #[tonic::async_trait]
 impl meta_server::Meta for Meta {
     async fn ping(&self, _: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
@@ -47,17 +65,6 @@ impl meta_server::Meta for Meta {
         // SAFETY: GetTickCount64 takes no pointers and is available on all supported Windows versions.
         let milliseconds =
             unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
-        let mut platform = GuestPlatform::for_target().wire();
-        platform
-            .operations
-            .extend([GuestOperation::Flush as i32, GuestOperation::Resume as i32]);
-        if self.operations {
-            platform.operations.extend([
-                GuestOperation::Process as i32,
-                GuestOperation::Files as i32,
-                GuestOperation::InteractiveProcessControl as i32,
-            ]);
-        }
         Ok(Response::new(WaitReadyResponse {
             ready: *self.service.inner.ready.borrow(),
             guest_uptime: Some(prost_types::Duration {
@@ -70,8 +77,21 @@ impl meta_server::Meta for Meta {
             vcpu_count: std::thread::available_parallelism()
                 .ok()
                 .and_then(|n| u32::try_from(n.get()).ok()),
-            platform: Some(platform),
+            platform: Some(self.platform()),
         }))
+    }
+    async fn discover(
+        &self,
+        request: Request<DiscoverRequest>,
+    ) -> Result<Response<DiscoverResponse>, Status> {
+        let execution = &self.service.inner.execution;
+        let filesystem = execution
+            .filesystem
+            .as_ref()
+            .ok_or_else(|| super::unsupported("the guest has no provisioned account"))?;
+        let mut response = filesystem.discover(request.into_inner().user).await?;
+        response.platform = Some(self.platform());
+        Ok(Response::new(response))
     }
     async fn configure_process_env(
         &self,

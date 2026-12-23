@@ -304,3 +304,120 @@ async fn drain_retains_cancelled_direct_io_and_temporary_file_cleanup() {
     assert_eq!(names, ["blocked", "started"]);
     assert_eq!(tokio::fs::read(&marker).await.unwrap(), b"first effect");
 }
+
+// A caller that retries across a guest agent restart names the instance it
+// started with. The new instance has no retry records, so it must refuse
+// before any effect.
+#[tokio::test]
+async fn a_request_for_another_instance_is_refused_before_any_effect() {
+    use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
+        RenameRequest, StartRequest, WriteBatchEntry, WriteBatchRequest, WriteOpen, WriteRequest,
+        filesystem_server::Filesystem, process_server::Process, write_request::Message,
+    };
+    let user = nix::unistd::User::from_uid(nix::unistd::Uid::current())
+        .unwrap()
+        .unwrap();
+    let service = ExecutionService::with_config(
+        CancellationToken::new(),
+        ExecutionServiceConfig {
+            filesystem_execution: FilesystemExecutionMode::Direct,
+            identity_policy: IdentityPolicy::Guest,
+            default_operation_user: GuestUserName::parse(user.name).unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let discovered = service.discover(None).await.expect("discover");
+    assert_eq!(discovered.instance_id, service.instance_id());
+    assert_eq!(discovered.home_directory, user.dir.to_str().unwrap());
+    assert_eq!(
+        discovered
+            .shells
+            .iter()
+            .filter(|shell| shell.is_default)
+            .map(|shell| shell.path.as_str())
+            .collect::<Vec<_>>(),
+        [user.shell.to_str().unwrap()]
+    );
+
+    let files = service.filesystem_service();
+    for (instance, runs) in [
+        ("another-instance".to_owned(), false),
+        (discovered.instance_id, true),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name).display().to_string();
+        std::fs::write(path("old"), "old").unwrap();
+        let expected_instance_id = Some(instance);
+        let start = service
+            .start(Request::new(StartRequest {
+                command: vec!["/usr/bin/touch".into(), path("started")],
+                idempotency_key: Some(format!("start-{runs}")),
+                expected_instance_id: expected_instance_id.clone(),
+                ..Default::default()
+            }))
+            .await;
+        let start = match start {
+            Ok(response) => {
+                use futures_util::StreamExt;
+                response.into_inner().collect::<Vec<_>>().await;
+                Ok(())
+            }
+            Err(status) => Err(status),
+        };
+        let write = files
+            .write_file(Request::new(futures_util::stream::iter([Ok(
+                WriteRequest {
+                    message: Some(Message::Open(WriteOpen {
+                        path: path("written"),
+                        expected_instance_id: expected_instance_id.clone(),
+                        ..Default::default()
+                    })),
+                },
+            )])))
+            .await
+            .map(drop);
+        let batch = files
+            .write_batch(Request::new(WriteBatchRequest {
+                entries: vec![WriteBatchEntry {
+                    path: path("batched"),
+                    ..Default::default()
+                }],
+                expected_instance_id: expected_instance_id.clone(),
+                ..Default::default()
+            }))
+            .await
+            .map(drop);
+        let rename = files
+            .rename(Request::new(RenameRequest {
+                old_path: path("old"),
+                new_path: path("renamed"),
+                idempotency_key: Some(format!("rename-{runs}")),
+                expected_instance_id,
+                ..Default::default()
+            }))
+            .await
+            .map(drop);
+        for (name, effect, result) in [
+            ("start", "started", start),
+            ("write", "written", write),
+            ("write_batch", "batched", batch),
+            ("rename", "renamed", rename),
+        ] {
+            assert_eq!(result.is_ok(), runs, "{name}: {result:?}");
+            assert_eq!(std::path::Path::new(&path(effect)).exists(), runs, "{name}");
+            if let Err(status) = result {
+                assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{name}");
+                assert_eq!(
+                    status
+                        .metadata()
+                        .get(pplx_space_guest_process::status::ERROR_REASON_METADATA_KEY)
+                        .and_then(|reason| reason.to_str().ok()),
+                    Some(pplx_space_guest_process::status::INSTANCE_MISMATCH),
+                    "{name}"
+                );
+            }
+        }
+    }
+    service.drain().await.expect("drained");
+}

@@ -303,6 +303,7 @@ async fn bridge_guest_write_creates_file() {
                         append: false,
                         idempotency_key: None,
                         user: None,
+                        ..Default::default()
                     },
                 ),
             ),
@@ -342,6 +343,7 @@ async fn bridge_guest_write_rejects_unknown_user() {
                         append: false,
                         idempotency_key: None,
                         user: Some("definitely-not-a-real-user-3a7c91".to_string()),
+                        ..Default::default()
                     },
                 ),
             ),
@@ -386,6 +388,7 @@ async fn bridge_guest_write_rejects_symlink_path() {
                         append: false,
                         idempotency_key: None,
                         user: None,
+                        ..Default::default()
                     },
                 ),
             ),
@@ -701,6 +704,7 @@ async fn bridge_guest_write_batch_creates_files() {
                 ],
                 idempotency_key: Some("batch-1".into()),
                 user: None,
+                ..Default::default()
             },
         )
         .await
@@ -736,6 +740,7 @@ async fn bridge_guest_write_batch_failure_replays_error_without_rewrite() {
         ],
         idempotency_key: Some("batch-partial".into()),
         user: None,
+        ..Default::default()
     };
 
     let error = client
@@ -816,6 +821,7 @@ async fn bridge_guest_rename_requires_and_dedups_idempotency_key() {
             new_path: new_path.display().to_string(),
             idempotency_key: None,
             user: None,
+            ..Default::default()
         })
         .await
         .expect_err("rename without key rejected");
@@ -827,6 +833,7 @@ async fn bridge_guest_rename_requires_and_dedups_idempotency_key() {
             new_path: new_path.display().to_string(),
             idempotency_key: Some("rename-1".into()),
             user: None,
+            ..Default::default()
         })
         .await
         .expect("rename response");
@@ -836,6 +843,7 @@ async fn bridge_guest_rename_requires_and_dedups_idempotency_key() {
             new_path: new_path.display().to_string(),
             idempotency_key: Some("rename-1".into()),
             user: None,
+            ..Default::default()
         })
         .await
         .expect("rename dedup response");

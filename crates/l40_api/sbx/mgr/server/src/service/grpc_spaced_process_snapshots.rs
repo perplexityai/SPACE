@@ -1718,6 +1718,7 @@ fn start_process_options(
             .map(pplx_space_guest_process::ProcessId::parse)
             .transpose()
             .map_err(|error| invalid(format_args!("{error}")))?,
+        expected_instance_id: operation.expected_instance_id.clone(),
     })
 }
 

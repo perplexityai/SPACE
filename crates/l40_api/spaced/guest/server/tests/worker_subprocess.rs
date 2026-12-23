@@ -135,6 +135,7 @@ async fn run() {
                 }],
                 idempotency_key: keyed.then(|| "k".to_owned()),
                 user: None,
+                ..Default::default()
             };
             let overhead = batch.encoded_len() - limit;
             batch
@@ -201,6 +202,7 @@ async fn run() {
             ],
             idempotency_key: Some("partial-enospc".into()),
             user: None,
+            ..Default::default()
         };
         for _ in 0..2 {
             assert_eq!(
@@ -230,6 +232,7 @@ async fn run() {
                 append: true,
                 idempotency_key: Some(format!("append-{kill_worker}")),
                 user: None,
+                ..Default::default()
             })),
         };
         let data = WriteRequest {
@@ -339,6 +342,7 @@ async fn run() {
             ],
             idempotency_key: Some(format!("partial-batch-{kill_worker}")),
             user: None,
+            ..Default::default()
         };
         let mut batch_client = client.clone();
         let dispatch = batch.clone();
@@ -406,6 +410,7 @@ async fn run() {
         new_path: new.display().to_string(),
         idempotency_key: Some("rename".into()),
         user: None,
+        ..Default::default()
     };
     client.rename(rename.clone()).await.expect("rename");
     let owned = children().await;
