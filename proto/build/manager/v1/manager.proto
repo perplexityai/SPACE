@@ -14,6 +14,44 @@ service BuildManager {
   // by content hash and returns the canonical sha256 the caller should
   // reference. Idempotent: re-uploading the same bytes is a no-op.
   rpc UploadBlob(stream UploadBlobChunk) returns (UploadBlobResponse);
+
+  // Operator drain for builder replacement. While draining, StartBuild is
+  // refused with the retryable draining status before anything is enqueued,
+  // and jobs already accepted (pending or running) keep running to
+  // completion, with GetBuildStatus answering throughout. The setting is
+  // persisted on the node, so a restarted build-manager stays draining.
+  // Idempotent; `draining = false` reopens admission. Requires trusted
+  // deployment authority.
+  rpc SetDraining(SetDrainingRequest) returns (DrainStatus);
+  // Read-only drain progress. Counts come from one successful read of the
+  // node's job store; a failed read is an error, never a zero.
+  rpc GetDrainStatus(GetDrainStatusRequest) returns (DrainStatus);
+}
+
+message SetDrainingRequest {
+  bool draining = 1;
+}
+
+message GetDrainStatusRequest {}
+
+message DrainStatus {
+  // New submissions are refused: operator drain or process shutdown.
+  bool draining = 1;
+  // Accepted build jobs not yet claimed by a worker.
+  uint64 pending_jobs = 2;
+  // Claimed build jobs still running, across every build-manager process
+  // sharing this node's job store.
+  uint64 running_jobs = 3;
+  // An operator drain is set and pending_jobs == 0 && running_jobs == 0: safe
+  // to retire the node. A shutdown alone never reports drained, because the
+  // next build-manager on the node would open admission again, and neither
+  // does a drain whose marker write failed. Drained means no accepted build is
+  // left to run, not that callers have read finished results: those live only
+  // in the node's job store, so keep the node up until callers have read the
+  // outcomes they need.
+  bool drained = 4;
+  // The process received its shutdown signal; admission cannot be reopened.
+  bool shutting_down = 5;
 }
 
 message StartBuildRequest {

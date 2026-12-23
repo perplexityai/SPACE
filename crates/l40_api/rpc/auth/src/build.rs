@@ -172,6 +172,8 @@ impl BuildAuthenticator {
             node: None,
             tenant: TenantTemplateAuthority::Granted,
             system: SystemTemplateAuthority::Granted,
+            lifecycle: false,
+            drain_only: false,
         }))
     }
 
@@ -197,7 +199,15 @@ impl BuildAuthenticator {
         };
         let is_static = constant_time_eq(token, &self.static_token);
         let mode = if is_static { "static" } else { self.mode() };
-        let result = self.authenticate_token(token, is_static).await;
+        let result =
+            self.authenticate_token(token, is_static)
+                .await
+                .and_then(|caller| match caller {
+                    Some(caller) if caller.drain_only && !is_build_manager_drain_rpc(path) => Err(
+                        Status::permission_denied("lifecycle-only caller may only call drain RPCs"),
+                    ),
+                    caller => Ok(caller),
+                });
         let (outcome, reason) = match &result {
             Ok(_) => ("allow", "ok"),
             Err(status) => (
@@ -276,6 +286,13 @@ pub struct BuildAuthenticatedCaller {
     node: Option<AuthenticatedBuildNode>,
     tenant: TenantTemplateAuthority,
     system: SystemTemplateAuthority,
+    /// May change build-manager admission. Kubernetes callers get it only
+    /// from `SPACE_BUILD_MANAGER_LIFECYCLE_SERVICE_ACCOUNTS`, never from
+    /// their build authorities.
+    lifecycle: bool,
+    /// Admitted only for lifecycle work: every other build-manager RPC
+    /// (builds, uploads, status) is refused.
+    drain_only: bool,
 }
 
 pub use super::AuthenticatedKubernetesNode as AuthenticatedBuildNode;
@@ -294,6 +311,8 @@ impl BuildAuthenticatedCaller {
             node: None,
             tenant: TenantTemplateAuthority::Unconditional,
             system: SystemTemplateAuthority::Unconditional,
+            lifecycle: true,
+            drain_only: false,
         }
     }
 
@@ -322,6 +341,34 @@ pub fn authorize_template_build<T>(
             "system build requires system publisher authority",
         )),
         _ => Ok(()),
+    }
+}
+
+/// The build-manager RPCs a lifecycle-only caller may reach.
+fn is_build_manager_drain_rpc(path: &str) -> bool {
+    matches!(
+        path,
+        "/build.manager.v1.BuildManager/SetDraining"
+            | "/build.manager.v1.BuildManager/GetDrainStatus"
+    )
+}
+
+/// Builder lifecycle changes (drain and undrain) change admission for every
+/// caller, so they need lifecycle authority of their own. A static trusted
+/// deployment credential carries it; a Kubernetes caller carries it only when
+/// listed in `SPACE_BUILD_MANAGER_LIFECYCLE_SERVICE_ACCOUNTS`, so the
+/// identity that forwards builds cannot drain its builder.
+pub fn authorize_build_manager_lifecycle<T>(request: &Request<T>) -> Result<(), Status> {
+    if request
+        .extensions()
+        .get::<BuildAuthenticatedCaller>()
+        .is_some_and(|caller| caller.lifecycle)
+    {
+        Ok(())
+    } else {
+        Err(Status::permission_denied(
+            "changing build-manager drain requires build-manager lifecycle authority",
+        ))
     }
 }
 

@@ -432,6 +432,7 @@ Prefetch requires the catalog to confirm generic-only release resolution from th
 | `SPACE_BUILD_MANAGER_ENDPOINT` | `127.0.0.1:9900` | |
 | `SPACE_BUILD_MANAGER_TLS_SERVER_NAME` | from endpoint | |
 | `SPACE_BUILD_MANAGER_AUTH_ALLOWED_SERVICE_ACCOUNTS` | empty | |
+| `SPACE_BUILD_MANAGER_LIFECYCLE_SERVICE_ACCOUNTS` | empty | With Kubernetes auth on: accounts that may drain and undrain build-manager (`SetDraining`). An account listed only here reaches only `SetDraining` and `GetDrainStatus`; build authority never grants drain changes. Empty refuses every drain change. With static credentials, the deployment's internal token may drain. |
 | `SPACE_BUILD_EXPORT_<NAME>` | unset = not exported | Opt a value into recipe `env_refs` as guest variable `NAME`; see [build environment exports](../templates/firecracker/seed/README.md#build-environment-exports). |
 | `SPACE_BUILDER_ECR_REPOSITORIES` | unset | JSON. |
 | `SPACE_BUILDER_OPERATOR_SSH_CA_FILE` | unset = as the parent template has it | build-manager: file of OpenSSH Ed25519 CA public keys, one per line. Each build, including a seed's unless it publishes an immutable prebuilt image, installs the operators' break-glass login, which accepts certificates from these keys. A file that is missing or holds anything else fails the build. |

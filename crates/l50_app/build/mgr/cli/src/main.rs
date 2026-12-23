@@ -5,8 +5,9 @@ use std::process::{Command, Stdio};
 use clap::Parser;
 use pplx_space_build_mgr::recipe::{RecipeAdapterError, TomlRecipe, TomlStep};
 use pplx_space_build_mgr_client::proto::{
-    BuildOptions, BuildState, ClientContext, GetBuildStatusRequest, StartBuildRequest,
-    UploadBlobChunk, recipe as recipe_proto,
+    BuildOptions, BuildState, ClientContext, DrainStatus, GetBuildStatusRequest,
+    GetDrainStatusRequest, SetDrainingRequest, StartBuildRequest, UploadBlobChunk,
+    recipe as recipe_proto,
 };
 use pplx_space_build_mgr_client::{BLOB_UPLOAD_CHUNK_BYTES, BlobUploadSender};
 use tokio::io::AsyncReadExt;
@@ -65,7 +66,30 @@ enum Commands {
         #[arg(long)]
         job_id: String,
     },
+    /// Stop accepting new builds on this node; accepted builds keep running.
+    /// Persists across build-manager restarts until `undrain`.
+    Drain {
+        /// Wait until no build is pending or running, failing on timeout.
+        #[arg(long)]
+        wait: bool,
+
+        /// How long `--wait` waits before failing.
+        #[arg(long, default_value_t = DEFAULT_DRAIN_WAIT_SECONDS)]
+        timeout_seconds: u64,
+    },
+    /// Accept new builds again after `drain`.
+    Undrain,
+    /// Show whether this node is draining and how many builds remain.
+    DrainStatus {
+        /// Exit non-zero unless the node is draining with no pending or running builds.
+        #[arg(long)]
+        require_drained: bool,
+    },
 }
+
+/// Template builds are long; a drain may need hours to finish them.
+const DEFAULT_DRAIN_WAIT_SECONDS: u64 = 2 * 60 * 60;
+const DRAIN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -151,9 +175,121 @@ async fn main() -> anyhow::Result<()> {
                 .into_inner();
             print_job_status(&job_id, &status)?;
         }
+        Commands::Drain {
+            wait,
+            timeout_seconds,
+        } => {
+            let mut client = pplx_space_build_mgr_client::connect().await?;
+            let status = client
+                .set_draining(SetDrainingRequest { draining: true })
+                .await?
+                .into_inner();
+            print!("{}", format_drain_status(&status));
+            if wait && !status.drained {
+                let status = wait_until_drained(
+                    std::time::Duration::from_secs(timeout_seconds),
+                    DRAIN_POLL_INTERVAL,
+                    || {
+                        let mut client = client.clone();
+                        async move {
+                            Ok(client
+                                .get_drain_status(GetDrainStatusRequest {})
+                                .await?
+                                .into_inner())
+                        }
+                    },
+                )
+                .await?;
+                print!("{}", format_drain_status(&status));
+            }
+        }
+        Commands::Undrain => {
+            let mut client = pplx_space_build_mgr_client::connect().await?;
+            let status = client
+                .set_draining(SetDrainingRequest { draining: false })
+                .await?
+                .into_inner();
+            print!("{}", format_drain_status(&status));
+        }
+        Commands::DrainStatus { require_drained } => {
+            let mut client = pplx_space_build_mgr_client::connect().await?;
+            let status = client
+                .get_drain_status(GetDrainStatusRequest {})
+                .await?
+                .into_inner();
+            print!("{}", format_drain_status(&status));
+            if require_drained && !status.drained {
+                anyhow::bail!("build-manager is not drained");
+            }
+        }
     }
 
     Ok(())
+}
+
+fn format_drain_status(status: &DrainStatus) -> String {
+    format!(
+        "Draining:      {}\nShutting down: {}\nPending jobs:  {}\nRunning jobs:  {}\nDrained:       {}\n",
+        status.draining,
+        status.shutting_down,
+        status.pending_jobs,
+        status.running_jobs,
+        status.drained,
+    )
+}
+
+/// Polls `read` until the node reports drained. A failed read ends the wait
+/// with that error rather than being treated as progress. Only the first read
+/// may start at or after the deadline; a later poll that wakes there fails
+/// with the last counts instead of reading. A read still running at the
+/// deadline is dropped, and one that finishes at the deadline is refused, so
+/// nothing at or after the deadline can report success.
+async fn wait_until_drained<F, Fut>(
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+    mut read: F,
+) -> anyhow::Result<DrainStatus>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<DrainStatus>>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let status = tokio::time::timeout_at(deadline, read())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "build-manager did not drain within {}s: drain status read did not finish",
+                    timeout.as_secs()
+                )
+            })??;
+        // A read that finishes as the deadline fires is polled first, so its
+        // answer arrives on time only if the clock says so. A zero timeout
+        // still gets its one read.
+        let late = !timeout.is_zero() && tokio::time::Instant::now() >= deadline;
+        if status.drained && !late {
+            return Ok(status);
+        }
+        if late {
+            anyhow::bail!(
+                "build-manager did not drain within {}s: drain status read finished at the deadline",
+                timeout.as_secs()
+            );
+        }
+        if !status.draining {
+            anyhow::bail!("build-manager stopped draining before it drained");
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(poll_interval.min(remaining)).await;
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!(
+                "build-manager did not drain within {}s: {} pending, {} running",
+                timeout.as_secs(),
+                status.pending_jobs,
+                status.running_jobs
+            );
+        }
+    }
 }
 
 async fn wait_for_job(

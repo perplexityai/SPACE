@@ -1,6 +1,6 @@
 use super::super::{
-    BuildAuthenticator, authorize_template_build, system_publication_requires_grant,
-    tenant_publication_requires_grant,
+    BuildAuthenticator, authorize_build_manager_lifecycle, authorize_template_build,
+    system_publication_requires_grant, tenant_publication_requires_grant,
 };
 use super::*;
 use crate::test_support::{
@@ -645,4 +645,87 @@ async fn publication_reviews_every_call() {
     }
 
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn only_listed_lifecycle_accounts_may_change_admission() {
+    let policy =
+        policy("space-build-manager").with_lifecycle(accounts(&["space-builder-retirement"]));
+    let authorize = |account: &str| {
+        policy.authorize(&ReviewedBuildToken {
+            username: format!("system:serviceaccount:space:{account}"),
+            node: None,
+        })
+    };
+    let request_with = |caller: BuildAuthenticatedCaller| {
+        let mut request = tonic::Request::new(());
+        request.extensions_mut().insert(caller);
+        request
+    };
+
+    // The forwarding identity holds both build authorities but no lifecycle.
+    let forwarder = authorize("space-builder").unwrap();
+    assert_eq!(
+        authorize_build_manager_lifecycle(&request_with(forwarder.clone()))
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    authorize_template_build(&request_with(forwarder), None).unwrap();
+
+    // The lifecycle account is admitted for drain, and for nothing else.
+    let retirement = authorize("space-builder-retirement").unwrap();
+    authorize_build_manager_lifecycle(&request_with(retirement.clone())).unwrap();
+    for owner in [None, Some("018f0000-0000-7000-8000-000000000002")] {
+        assert_eq!(
+            authorize_template_build(&request_with(retirement.clone()), owner)
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+    }
+
+    assert_eq!(
+        authorize("workers").unwrap_err().code(),
+        Code::PermissionDenied
+    );
+}
+
+#[tokio::test]
+async fn a_lifecycle_only_account_reaches_only_the_drain_rpcs() {
+    let (mut reviewer, _) = reviewer(
+        service_account_status(
+            "space-build-manager",
+            "system:serviceaccount:space:space-builder-retirement",
+        ),
+        "space-build-manager",
+    );
+    reviewer.policy =
+        policy("space-build-manager").with_lifecycle(accounts(&["space-builder-retirement"]));
+    let auth = authenticator(reviewer, false);
+    for (method, expected) in [
+        ("SetDraining", None),
+        ("GetDrainStatus", None),
+        ("StartBuild", Some(Code::PermissionDenied)),
+        ("UploadBlob", Some(Code::PermissionDenied)),
+        ("GetBuildStatus", Some(Code::PermissionDenied)),
+    ] {
+        let result = auth
+            .authenticate(
+                &format!("/build.manager.v1.BuildManager/{method}"),
+                Some(&format!("Bearer {TOKEN}")),
+            )
+            .await;
+        match expected {
+            None => assert!(
+                matches!(result, Ok(Some(_))),
+                "{method} must authenticate the caller"
+            ),
+            Some(code) => assert_eq!(
+                result.err().map(|error| error.code()),
+                Some(code),
+                "{method}"
+            ),
+        }
+    }
 }

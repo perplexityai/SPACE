@@ -36,6 +36,11 @@ auth:
     - space-builder-node-api
   SPACE_BUILD_AUTH_TENANT_SERVICE_ACCOUNTS:
     - space-builder-node-api
+  # Accounts that may drain and undrain build-manager (SetDraining). Build
+  # authority never implies it, so the forwarding node-api can't drain its
+  # builder. Empty refuses every drain change; list the account whose token
+  # the retirement operator presents (docs/troubleshooting.md).
+  SPACE_BUILD_MANAGER_LIFECYCLE_SERVICE_ACCOUNTS: []
 
 # Kind sizing: one build at a time fits the 40 GiB local btrfs cache with the
 # 20 GiB default build disk.

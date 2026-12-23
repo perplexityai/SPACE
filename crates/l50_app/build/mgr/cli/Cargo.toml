@@ -34,3 +34,5 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 prost = { workspace = true }
 pplx-space-node-api-client = { workspace = true }
+# `test-util` enables `#[tokio::test(start_paused = true)]`.
+tokio = { workspace = true, features = ["test-util"] }

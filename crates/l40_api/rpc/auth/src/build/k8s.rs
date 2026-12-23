@@ -65,6 +65,12 @@ pub(super) struct BuildPolicy {
     /// issued build grant.
     granted_system: BTreeSet<String>,
     tenant: BTreeSet<String>,
+    /// Accounts that may change build-manager admission (drain and undrain).
+    /// Build authority never implies it.
+    lifecycle: BTreeSet<String>,
+    /// Lifecycle accounts admitted only for that: they reach the drain RPCs
+    /// and nothing else on build-manager.
+    drain_only: BTreeSet<String>,
     /// Whether tenant authority on this surface is limited to dispatched
     /// builds' grants. Publication asserts ownership of an output; build
     /// submission asserts the requester the gateway resolved.
@@ -92,8 +98,19 @@ impl BuildPolicy {
             system: system.difference(&granted_system).cloned().collect(),
             granted_system,
             tenant,
+            lifecycle: BTreeSet::new(),
+            drain_only: BTreeSet::new(),
             tenant_requires_grant: matches!(surface, BuildSurface::Publication),
         }
+    }
+
+    /// Admits `lifecycle` accounts and lets only them change admission. An
+    /// account admitted only through this list reaches only the drain RPCs.
+    fn with_lifecycle(mut self, lifecycle: BTreeSet<String>) -> Self {
+        self.drain_only = lifecycle.difference(&self.allowed).cloned().collect();
+        self.allowed.extend(lifecycle.iter().cloned());
+        self.lifecycle = lifecycle;
+        self
     }
 }
 
@@ -145,7 +162,12 @@ impl BuildTokenReviewer {
         if allowed.is_empty() {
             return Err(BuildAuthError::AllowedServiceAccountsMissing);
         }
-        let policy = BuildPolicy::new(surface, audience, allowed, system, tenant);
+        let lifecycle = match surface {
+            BuildSurface::Manager => accounts("SPACE_BUILD_MANAGER_LIFECYCLE_SERVICE_ACCOUNTS"),
+            BuildSurface::NodeApi | BuildSurface::Publication => BTreeSet::new(),
+        };
+        let policy =
+            BuildPolicy::new(surface, audience, allowed, system, tenant).with_lifecycle(lifecycle);
         if !policy.granted_system.is_empty() {
             tracing::info!(
                 accounts = ?policy.granted_system,
@@ -385,6 +407,8 @@ impl BuildPolicy {
             tenant,
             system,
             node,
+            lifecycle: self.lifecycle.contains(username),
+            drain_only: self.drain_only.contains(username),
         })
     }
 }
