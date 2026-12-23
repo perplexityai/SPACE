@@ -1,8 +1,7 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -302,12 +301,15 @@ fn only_a_known_outcome_or_an_old_worker_is_a_clear_answer() {
     assert!(!detach.disconnected());
 }
 
-/// A worker that knows no method: it counts each request and answers every
-/// path with `code`, as a worker built before the volume calls does with
-/// UNIMPLEMENTED.
+/// The method and the `authorization` header of each request, in order.
+type Received = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+/// A worker that knows no method: it keeps what each request carried and
+/// answers every path with `code`, as a worker built before the volume calls
+/// does with UNIMPLEMENTED.
 #[derive(Clone)]
 struct CountingWorker {
-    calls: Arc<AtomicUsize>,
+    received: Received,
     code: Code,
 }
 
@@ -320,8 +322,13 @@ impl tower::Service<http::Request<Body>> for CountingWorker {
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, _request: http::Request<Body>) -> Self::Future {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        let method = request.uri().path().rsplit('/').next();
+        let authorization = request.headers().get(http::header::AUTHORIZATION);
+        self.received.lock().unwrap().push((
+            method.unwrap_or_default().to_owned(),
+            authorization.and_then(|value| value.to_str().ok().map(str::to_owned)),
+        ));
         let response = http::Response::builder()
             .status(200)
             .header("content-type", "application/grpc")
@@ -332,12 +339,12 @@ impl tower::Service<http::Request<Body>> for CountingWorker {
     }
 }
 
-async fn client_of(code: Code) -> (RuntimeClient, Arc<AtomicUsize>) {
+async fn client_of(code: Code) -> (RuntimeClient, Received) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    let calls = Arc::new(AtomicUsize::new(0));
+    let received = Received::default();
     let worker = CountingWorker {
-        calls: calls.clone(),
+        received: received.clone(),
         code,
     };
     tokio::spawn(async move {
@@ -355,7 +362,7 @@ async fn client_of(code: Code) -> (RuntimeClient, Arc<AtomicUsize>) {
         .connect()
         .await
         .unwrap();
-    (RuntimeClient::new(channel, addr), calls)
+    (RuntimeClient::new(channel, addr), received)
 }
 
 const OWNED_TOKEN: &str = "volume-test-token-of-a-file";
@@ -385,22 +392,27 @@ async fn each_volume_call_is_sent_once_and_an_invalid_one_is_not_sent() {
     if !enter_client_process() {
         return;
     }
-    // The client sends the token of this test's file, whatever the host has.
+    // This process resolves the node API token from this test's file.
     assert_eq!(
         space_bearer_token(SpaceBearerToken::NodeApi)
             .ok()
             .as_deref(),
         Some(OWNED_TOKEN)
     );
+    let bearer = Some(format!("Bearer {OWNED_TOKEN}"));
+    let one_of_each = [
+        ("AttachVolume".to_owned(), bearer.clone()),
+        ("DetachVolume".to_owned(), bearer),
+    ];
 
     // An old worker: one request each, a refusal that proves nothing.
-    let (mut client, calls) = client_of(Code::Unimplemented).await;
+    let (mut client, received) = client_of(Code::Unimplemented).await;
     let attach = client.attach_volume_once(attach_request()).await.unwrap();
     assert_eq!(attach.outcome(), AttachOutcome::LiveAttachUnsupported);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(received.lock().unwrap().len(), 1);
     let detach = client.detach_volume_once(detach_request()).await.unwrap();
     assert_eq!(detach.outcome(), DetachOutcome::LiveAttachUnsupported);
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(received.lock().unwrap().len(), 2);
 
     // A request that fails its check never reaches the worker.
     let invalid = AttachVolumeRequest {
@@ -419,10 +431,10 @@ async fn each_volume_call_is_sent_once_and_an_invalid_one_is_not_sent() {
         client.detach_volume_once(invalid).await,
         Err(VolumeRequestError::Missing("attach_operation_id"))
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(*received.lock().unwrap(), one_of_each);
 
     // A worker that answers "unavailable" is not asked a second time.
-    let (mut client, calls) = client_of(Code::Unavailable).await;
+    let (mut client, received) = client_of(Code::Unavailable).await;
     let attach = client.attach_volume_once(attach_request()).await.unwrap();
     assert_eq!(attach.outcome(), AttachOutcome::AttachOutcomeUnknown);
     assert_eq!(
@@ -431,5 +443,5 @@ async fn each_volume_call_is_sent_once_and_an_invalid_one_is_not_sent() {
     );
     let detach = client.detach_volume_once(detach_request()).await.unwrap();
     assert_eq!(detach.outcome(), DetachOutcome::DetachOutcomeUnknown);
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(*received.lock().unwrap(), one_of_each);
 }
