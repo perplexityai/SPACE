@@ -82,8 +82,8 @@ fn peer_of<T>(
 
 /// Only Template Manager's own Create, with no policy, no template default
 /// and its own owner, passes without a reference. The same Create from
-/// another peer, with a policy, with a template default or for another
-/// owner is refused.
+/// another peer, with a cluster policy, with a template default or for
+/// another owner is refused.
 #[tokio::test]
 async fn only_template_managers_own_create_passes_without_a_reference() {
     let service = SandboxManagerService::for_test(crate::db::test_conn());
@@ -126,7 +126,7 @@ async fn only_template_managers_own_create_passes_without_a_reference() {
             template_manager_create(),
         ),
         (
-            "with a policy",
+            "with a cluster policy",
             &template_manager,
             &template_manager_owner,
             with_policy,
@@ -371,13 +371,23 @@ async fn a_clone_from_another_caller_is_refused_before_the_donor_lookup() {
         .clone_from_donor(tmplmgr_request(clone()))
         .await
         .expect_err("the donor doesn't exist");
-    assert!(!is_required(&error), "Template Manager: {error:?}");
+    assert_donor_not_found("Template Manager", &error);
     let off = SandboxManagerService::for_test(crate::db::test_conn());
     let error = off
         .clone_from_donor(internal_request(clone()))
         .await
         .expect_err("the donor doesn't exist");
-    assert!(!is_required(&error), "setting off: {error:?}");
+    assert_donor_not_found("setting off", &error);
+}
+
+/// The next step past the check: the donor lookup finds no donor.
+fn assert_donor_not_found(case: &str, error: &tonic::Status) {
+    assert!(!is_required(error), "{case}: {error:?}");
+    assert_eq!(error.code(), tonic::Code::NotFound, "{case}: {error:?}");
+    assert!(
+        error.message().starts_with("sandbox not found: "),
+        "{case}: {error:?}"
+    );
 }
 
 fn set_policy(id: &str, authority: i32, inherit_template: bool) -> SetNetworkPolicyRequest {
@@ -486,8 +496,9 @@ fn with_local_override(conn: &crate::db::Connection) -> String {
 
 /// A clear sent under local authority returns the sandbox to cluster
 /// authority and its template's default, so without a reference it is
-/// refused and the local override stays. The same clear naming the served default is stored,
-/// and with the setting off the unguarded clear is stored as before.
+/// refused and the local override stays. The same clear naming the served
+/// default is stored, and with the setting off the unguarded clear is stored
+/// as before.
 #[tokio::test(start_paused = true)]
 async fn an_unguarded_clear_of_a_local_override_is_refused() {
     let conn = crate::db::test_conn();

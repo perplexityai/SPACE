@@ -990,11 +990,11 @@ fn an_unguarded_cluster_start_rpc_is_refused_while_guarded_writes_are_required()
 /// A Start that restores an artifact as a new sandbox for a named owner,
 /// over the row an earlier attempt materialized, is refused without a
 /// reference before anything launches. The row stays as it was, so the same
-/// Start with a reference gets past the check and a Delete hands the row to
-/// cleanup. The test starts from a present row: materializing a missing one
-/// needs the cluster API's snapshot location, the artifact download and
-/// node-manager's disk restore, which these unit fixtures don't run end to
-/// end.
+/// Start with a reference gets past the check to its next step, and a Delete
+/// hands the row to cleanup. The test starts from a present row:
+/// materializing a missing one needs the cluster API's snapshot location, the
+/// artifact download and node-manager's disk restore, which these unit
+/// fixtures don't run end to end.
 #[test]
 fn an_unguarded_restore_as_new_start_is_refused_and_leaves_a_retryable_row() {
     if !crate::service::tests::enter_route_test_process(&[]) {
@@ -1061,18 +1061,20 @@ fn an_unguarded_restore_as_new_start_is_refused_and_leaves_a_retryable_row() {
                 3,
                 &network_policy_hash(&default),
             );
-            if let Err(error) = service
+            // Past the check the restore asks Template Manager, which this
+            // fixture doesn't run.
+            let next = service
                 .start(crate::service::activation_support::internal_request(
                     restore(reference),
                 ))
                 .await
-            {
-                assert!(
-                    !pplx_space_sbx_mgr_client::is_guarded_policy_write_required(&error)
-                        && !pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
-                    "{error:?}"
-                );
-            }
+                .expect_err("Template Manager isn't running");
+            assert_eq!(next.code(), tonic::Code::Internal, "{next:?}");
+            assert!(
+                next.message()
+                    .starts_with("cannot connect to template-manager: "),
+                "{next:?}"
+            );
 
             // A Delete is admitted and hands the row to durable cleanup. A
             // unit test has no node-manager to finish it with, so the row

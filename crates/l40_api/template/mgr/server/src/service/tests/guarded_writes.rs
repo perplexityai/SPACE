@@ -130,7 +130,7 @@ async fn a_register_template_with_a_policy_is_refused() {
         .register_template(register(None))
         .await
         .expect_err("the staging directory is missing");
-    assert!(!is_required(&error), "{error:?}");
+    assert_staging_missing("no policy", &error);
     let off_root = tempfile::tempdir().unwrap();
     let error =
         TemplateManagerService::new_with_template_root(crate::db::test_conn(), off_root.path())
@@ -138,5 +138,16 @@ async fn a_register_template_with_a_policy_is_refused() {
             .register_template(register(policy))
             .await
             .expect_err("the staging directory is missing");
-    assert!(!is_required(&error), "setting off: {error:?}");
+    assert_staging_missing("setting off", &error);
+}
+
+/// The next step past the check: the staging directory isn't there.
+fn assert_staging_missing(case: &str, error: &tonic::Status) {
+    assert!(!is_required(error), "{case}: {error:?}");
+    assert_eq!(error.code(), tonic::Code::NotFound, "{case}: {error:?}");
+    assert_eq!(
+        error.message(),
+        "build staging dir for template 'seed' not found on disk",
+        "{case}"
+    );
 }

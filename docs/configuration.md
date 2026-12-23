@@ -223,8 +223,9 @@ With the setting on, Sandbox Manager refuses, without an expected reference:
   authority passes, such as Build Manager's. Template Manager's own `Create` of
   a pool seed or snapshot builder passes: sent by Template Manager, for
   Template Manager's own owner, with no policy and no template default. The
-  same `Create` from another caller, with a policy, with a template default or
-  for another owner is refused.
+  same `Create` from another caller, with a template default or for another
+  owner is refused. With a policy it only loses that exemption and the rules
+  above apply, so a policy under local authority still passes.
 - A pool adoption without the expected policy's digest (an adoption carries a
   digest, not a reference), unless it carries a policy under local authority.
 - A `CloneFromDonor` from any caller other than Template Manager, before the
@@ -235,7 +236,8 @@ With the setting on, Sandbox Manager refuses, without an expected reference:
   authority and its template's default, whatever authority it names, so a
   clear of a local override is refused too.
 - A `Start` of a sandbox whose policy, its override or else its template's
-  default, is under cluster authority. A pool member holds no policy and
+  default, is under cluster authority, including a `Start` that only places a
+  stopped sandbox and leaves it stopped. A pool member holds no policy and
   passes. A `Start` that restores an artifact as a new sandbox is refused
   before anything launches. On a node without its row, the row and disk it
   restored first stay, so it can be sent again with a reference or deleted.
@@ -247,7 +249,8 @@ that carries a network policy, since it has no reference to carry. An
 
 Not covered: Template Manager's own `Start` of its sandboxes, wake from
 suspend, autostart and runtime upgrades start a sandbox with no new policy
-write and are unchanged.
+write and are unchanged. Template Manager can still seed its own fixed
+deny-all default at generation 0.
 
 While the setting is on, these hand-sent writes are refused, with no way
 around them short of turning the setting off:
@@ -266,7 +269,8 @@ Turn it on only when all of these hold:
    `SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES` on; node-ctl passing them on both
    `SetNetworkPolicy` to Sandbox Manager and `UpdateTemplateSettings` to
    Template Manager; the shim sending the Pod's reference on `Create` and
-   `Start`; and the Kubernetes warm pool sending one on the `SetNetworkPolicy`
+   `Start`, the `stopped-materialization` Pod the restore sweep creates
+   included; and the Kubernetes warm pool sending one on the `SetNetworkPolicy`
    of a claimed pod.
 2. The direct substrate sends none yet: not on a cold `Create`, a pool
    adoption, a restore `Start`, resident activation's `Start` or the `Start`
@@ -282,26 +286,32 @@ Turned on early, the refused senders stop working on that node:
 
 - A node-ctl that sends no references, or any node-ctl while the cluster API's
   emit setting is off: overrides and clears are refused, and template defaults
-  are refused with their inheritors held. Each refusal is an error for that
-  item only, and the cluster retries it, so policy stops converging on that
-  node.
+  are refused with their inheritors held. With a node-ctl from this release,
+  each refusal is an error for that item only, and the cluster retries it, so
+  policy stops converging on that node. An older node-ctl ends its sandbox pass
+  at the first refusal.
 - node-ctl's clear of an orphaned sandbox's override
   (`SPACE_NODECTL_CLEAR_ORPHANED_SANDBOX_OVERRIDES`) is refused, since it
   carries no reference.
 - A shim that sends no reference: Kubernetes `Create` and `Start` fail, so
-  pods on that node don't start.
+  pods on that node don't start. Evacuating a stopped sandbox to that node
+  (`SPACE_NODE_DRAIN_REPLACE_STOPPED_EVACUATIONS`) isn't acknowledged until the
+  `Start` carries a reference; the restored disk and row stay for the retry.
 - A Kubernetes warm-pool claim without a reference: its `SetNetworkPolicy` is
   refused and the claim is rolled back.
 - Direct substrate: a refused `Create` marks the worker degraded for a while
-  and tries the next one; a refused restore can leave a restored row and disk
-  on each worker it tries; a refused `Start` after `Create` deletes the new
-  sandbox; resident activation's `Start` is refused.
+  and tries the next one; a refused pool adoption doesn't try the next worker
+  and fails with an internal error; a refused restore can leave a restored row
+  and disk on each worker it tries; a refused `Start` after `Create` deletes
+  the new sandbox; resident activation's `Start` is refused.
 
 Rollback: restart the Managers with the setting off. The setting stores
 nothing. Writes their senders retry, such as node-ctl's items, go through on
-their next send. A write nobody resends, such as a client's failed `Create`,
-has to be sent again. A sandbox deleted after a refused `Start`, or an extra
-restored copy on another worker, isn't undone.
+their next send. A node-ctl item the cluster claimed is dead-lettered after 16
+failed attempts, so after a long time with the setting on it waits for a later
+full pass or a requeue. A write nobody resends, such as a client's failed
+`Create`, has to be sent again. A sandbox deleted after a refused `Start`, or
+an extra restored copy on another worker, isn't undone.
 
 ## API, admission and limits
 
