@@ -204,11 +204,24 @@ pub async fn volume_by_id(
 ///
 /// The statement does not look at `user_id`. A caller that lets only the
 /// owner delete reads the row with [`volume_by_id`] first and checks the
-/// owner there. That check still holds at the delete, because no statement
-/// changes the `user_id` or the `org_id` of a row after its insert: this
-/// crate, which owns the table, has no `UPDATE` of it. A verb that changes
-/// either must lock the row first, and this delete must then check the owner
-/// under that lock.
+/// owner there. That check still holds at the delete because of two facts.
+///
+/// The first: no statement changes the `user_id` or the `org_id` of a row
+/// after its insert. This crate, which owns the table, has no `UPDATE` of
+/// it. A verb that changes either must lock the row first, and this delete
+/// must then check the owner under that lock.
+///
+/// The second: an id is not used a second time, so a row that this delete
+/// finds is the row that the caller read. The primary key of the table is
+/// `id`, and [`insert_volume`] takes the id from its caller. The one
+/// production caller, the control plane's route that creates a volume,
+/// makes a new id for each row, a version 7 UUID. The table does not keep
+/// the id of a deleted row, so nothing in the database stops a second use.
+/// With an id that is used again after a delete, this delete could remove a
+/// row of another owner in the same organization. This fact ends when a
+/// caller of [`insert_volume`] takes the id from outside the service, as
+/// from a request. A caller of this delete must then not rely on its
+/// earlier read, and this delete must check the owner in its own statement.
 pub async fn delete_volume(
     executor: impl Executor<'_>,
     org_id: OrgId,
