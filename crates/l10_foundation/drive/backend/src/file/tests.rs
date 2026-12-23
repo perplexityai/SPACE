@@ -126,29 +126,29 @@ impl Host {
     /// `create` as a caller runs it: with the drive's lock held.
     fn create(&self, size: DiskSize) -> Result<(), DriveError> {
         let drive = self.drive();
-        let lock = drive.lock()?;
-        drive.create(&lock, size)
+        let mut lock = drive.lock()?;
+        drive.create(&mut lock, size)
     }
 
     /// A raise of the save counter as a caller runs it.
     fn raise(&self) -> Result<u64, DriveError> {
         let drive = self.drive();
-        let lock = drive.lock()?;
-        drive.raise_save_counter(&lock)
+        let mut lock = drive.lock()?;
+        drive.raise_save_counter(&mut lock)
     }
 
     /// `retire` as a caller runs it.
     fn retire(&self, others: &[&str]) -> Result<(), DriveError> {
         let drive = self.drive();
-        let lock = drive.lock()?;
-        drive.retire(&lock, others)
+        let mut lock = drive.lock()?;
+        drive.retire(&mut lock, others)
     }
 
     /// `discard` as a caller runs it.
     fn discard(&self, others: &[&str]) -> Result<(), DriveError> {
         let drive = self.drive();
-        let lock = drive.lock()?;
-        drive.discard(&lock, others)
+        let mut lock = drive.lock()?;
+        drive.discard(&mut lock, others)
     }
 
     /// The drive's kept directory.
@@ -448,8 +448,8 @@ fn directories_synced_by(call: impl FnOnce()) -> Vec<(u64, u64)> {
 /// Runs `create` on `host`, under a lock taken before, and gives the
 /// directories it synced, in order.
 fn directories_synced_by_create(host: &Host) -> Vec<(u64, u64)> {
-    let lock = host.lock();
-    directories_synced_by(|| host.drive().create(&lock, size()).unwrap())
+    let mut lock = host.lock();
+    directories_synced_by(|| host.drive().create(&mut lock, size()).unwrap())
 }
 
 /// The root holds the name of the drive's directory, so a new drive is
@@ -571,8 +571,8 @@ fn creates_with_different_sizes_at_the_same_time_keep_the_file_of_the_first() {
 /// `create` as a caller runs it on a drive that it named read-only.
 fn create_read_only(host: &Host) -> Result<(), DriveError> {
     let drive = FileDrive::new(&host.root, DIRECTORY, true)?;
-    let lock = drive.lock()?;
-    drive.create(&lock, size())
+    let mut lock = drive.lock()?;
+    drive.create(&mut lock, size())
 }
 
 /// The kind alone does not tell this refusal from the refusal of another

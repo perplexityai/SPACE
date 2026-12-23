@@ -105,8 +105,8 @@ fn a_create_after_a_discard_makes_a_new_drive() {
 #[test]
 fn discard_syncs_the_root_and_the_kept_directory_after_the_move_and_after_the_removal() {
     let host = Host::with_drive();
-    let lock = host.lock();
-    let synced = directories_synced_by(|| host.drive().discard(&lock, &[]).unwrap());
+    let mut lock = host.lock();
+    let synced = directories_synced_by(|| host.drive().discard(&mut lock, &[]).unwrap());
     let (kept, root) = (directory_id(&host.kept()), directory_id(&host.root));
     assert_eq!(synced, [kept, root, kept, kept]);
 }
@@ -126,8 +126,8 @@ fn a_discard_that_finds_no_drive_syncs_the_kept_directory_and_the_root() {
         ("never made", Host::empty()),
     ];
     for (case, host) in cases {
-        let lock = host.lock();
-        let synced = directories_synced_by(|| host.drive().discard(&lock, &[]).unwrap());
+        let mut lock = host.lock();
+        let synced = directories_synced_by(|| host.drive().discard(&mut lock, &[]).unwrap());
         let want = [directory_id(&host.kept()), directory_id(&host.root)];
         assert_eq!(synced, want, "{case}");
     }
@@ -275,10 +275,10 @@ fn discard_refuses_a_symbolic_link_on_the_way_and_what_is_not_a_directory() {
 #[test]
 fn discard_needs_the_root_and_makes_nothing() {
     let host = Host::with_drive();
-    let lock = host.lock();
+    let mut lock = host.lock();
     fs::rename(&host.root, host.outside("moved-root")).unwrap();
     let before = host.listing();
-    let error = host.drive().discard(&lock, &[]).unwrap_err();
+    let error = host.drive().discard(&mut lock, &[]).unwrap_err();
     assert!(is_missing(&error), "{error:?}");
     assert_eq!(host.listing(), before);
 }
@@ -401,23 +401,28 @@ fn a_discard_that_cannot_finish_an_earlier_one_fails_until_it_is_given_the_name(
 }
 
 /// A root that takes no change of its names stops `discard` at the move,
-/// and the drive is as it was. For a process that no mode stops, as root
-/// is, this test shows nothing.
+/// and the drive is as it was. No mode stops root, so as root this test is
+/// skipped, with a line that says so.
 #[test]
 fn a_discard_that_cannot_move_the_directory_fails_and_changes_nothing() {
+    if !pplx_space_test_env::unprivileged_or_skip("be refused a new name in a directory") {
+        return;
+    }
     let host = Host::with_drive();
     fs::write(host.directory().join("record"), "kept").unwrap();
-    let lock = host.lock();
+    let mut lock = host.lock();
 
     let open = fs::metadata(&host.root).unwrap().permissions();
     fs::set_permissions(&host.root, fs::Permissions::from_mode(0o500)).unwrap();
     let stopped = fs::create_dir(host.root.join("probe")).is_err();
     let before = host.listing();
-    let answer = stopped.then(|| host.drive().discard(&lock, &["record"]));
+    let answer = stopped.then(|| host.drive().discard(&mut lock, &["record"]));
     let after = host.listing();
     fs::set_permissions(&host.root, open).unwrap();
+    // After the mode is back: a failure here leaves a root that the end of
+    // the test can remove.
     let Some(answer) = answer else {
-        return;
+        panic!("the mode did not stop a new name in the root");
     };
 
     let error = answer.unwrap_err();
@@ -430,21 +435,26 @@ fn a_discard_that_cannot_move_the_directory_fails_and_changes_nothing() {
     assert_eq!(drive.prepare().unwrap().size(), size());
 }
 
-/// A look for the mark that fails is not read as "never attached". For a
-/// process that no mode stops, as root is, this test shows nothing.
+/// A look for the mark that fails is not read as "never attached". No mode
+/// stops root, so as root this test is skipped, with a line that says so.
 #[test]
 fn a_discard_that_cannot_look_for_the_mark_fails_and_changes_nothing() {
+    if !pplx_space_test_env::unprivileged_or_skip("be refused a look at a name in a directory") {
+        return;
+    }
     let host = Host::with_drive();
-    let lock = host.lock();
+    let mut lock = host.lock();
 
     let open = fs::metadata(host.directory()).unwrap().permissions();
     // The names can be read, and nothing can be asked about one of them.
     fs::set_permissions(host.directory(), fs::Permissions::from_mode(0o600)).unwrap();
     let stopped = fs::symlink_metadata(host.file()).is_err();
-    let answer = stopped.then(|| host.drive().discard(&lock, &[]));
+    let answer = stopped.then(|| host.drive().discard(&mut lock, &[]));
     fs::set_permissions(host.directory(), open).unwrap();
+    // After the mode is back: a failure here leaves a directory that the
+    // end of the test can remove.
     let Some(answer) = answer else {
-        return;
+        panic!("the mode did not stop a look at a name");
     };
 
     let error = answer.unwrap_err();

@@ -232,8 +232,8 @@ pub(super) fn write_record(host: &Host) {
 /// left.
 fn assert_retire_syncs_the_record_first(case: &str, host: &Host) {
     let directory = directory_id(&host.directory());
-    let lock = host.lock();
-    let synced = directories_synced_by(|| host.drive().retire(&lock, &[]).unwrap());
+    let mut lock = host.lock();
+    let synced = directories_synced_by(|| host.drive().retire(&mut lock, &[]).unwrap());
     let records = directory_id(&host.root.join(RETIRED_DIRECTORY_NAME));
     let (kept, root) = (directory_id(&host.kept()), directory_id(&host.root));
     assert_eq!(synced, [kept, records, root, directory, root], "{case}");
@@ -264,9 +264,9 @@ fn retire_syncs_the_records_and_the_root_before_the_drive_when_it_finds_the_reco
 #[test]
 fn a_repeat_of_retire_syncs_the_records_and_the_root() {
     let host = Host::with_drive();
-    let lock = host.lock();
-    host.drive().retire(&lock, &[]).unwrap();
-    let synced = directories_synced_by(|| host.drive().retire(&lock, &[]).unwrap());
+    let mut lock = host.lock();
+    host.drive().retire(&mut lock, &[]).unwrap();
+    let synced = directories_synced_by(|| host.drive().retire(&mut lock, &[]).unwrap());
     let records = directory_id(&host.root.join(RETIRED_DIRECTORY_NAME));
     let (kept, root) = (directory_id(&host.kept()), directory_id(&host.root));
     assert_eq!(synced, [kept, records, root]);
@@ -435,25 +435,67 @@ fn check_refuses_a_retired_drive_while_its_file_is_there() {
     assert_eq!(host.listing(), before, "the host changed");
 }
 
+/// A handle that pinned the file before the drive was retired through
+/// another handle: `prepare` refuses it as it refuses a new handle, and
+/// does not answer from the pin. The pin stays until `release`.
+#[test]
+fn prepare_refuses_a_retired_drive_on_a_handle_that_pinned_it_before() {
+    let host = Host::with_drive();
+    let mut drive = host.drive();
+    let attachment = drive.prepare().unwrap();
+    assert_eq!(drive.prepare().unwrap(), attachment, "before the record");
+    let pinned = pinned_inode(&drive);
+    host.retire(&[]).unwrap();
+    let before = host.listing();
+    let error = drive.prepare().unwrap_err();
+    assert!(is_missing(&error), "{error:?}");
+    assert_eq!(pinned_inode(&drive), pinned, "the pin moved");
+    drive.release().unwrap();
+    let error = drive.prepare().unwrap_err();
+    assert!(is_missing(&error), "after release: {error:?}");
+    assert_eq!(host.listing(), before, "the host changed");
+}
+
+/// With the file pinned too, a place of the records that cannot be
+/// trusted is not read as "not retired".
+#[test]
+fn prepare_on_a_handle_that_pinned_fails_when_the_records_are_not_a_directory() {
+    let host = Host::with_drive();
+    let mut drive = host.drive();
+    drive.prepare().unwrap();
+    let pinned = pinned_inode(&drive);
+    fs::write(host.root.join(RETIRED_DIRECTORY_NAME), "").unwrap();
+    let before = host.listing();
+    let error = drive.prepare().unwrap_err();
+    assert!(is_unsafe(&error), "{error:?}");
+    assert_eq!(pinned_inode(&drive), pinned, "the pin moved");
+    assert_eq!(host.listing(), before, "the host changed");
+}
+
 /// A root that takes no change of its names stops `retire` at its last
-/// step, with the drive gone and the empty directory there. For a process
-/// that no mode stops, as root is, this test shows nothing.
+/// step, with the drive gone and the empty directory there. No mode stops
+/// root, so as root this test is skipped, with a line that says so.
 #[test]
 fn a_retire_that_cannot_remove_the_directory_fails_and_the_next_one_finishes() {
+    if !pplx_space_test_env::unprivileged_or_skip("be refused a new name in a directory") {
+        return;
+    }
     let host = Host::with_drive();
     // The records are there, so the root needs a new name for nothing.
     let beside = FileDrive::new(&host.root, "drive-b", false).unwrap();
-    let lock_beside = beside.lock().unwrap();
-    beside.retire(&lock_beside, &[]).unwrap();
-    let lock = host.lock();
+    let mut lock_beside = beside.lock().unwrap();
+    beside.retire(&mut lock_beside, &[]).unwrap();
+    let mut lock = host.lock();
 
     let open = fs::metadata(&host.root).unwrap().permissions();
     fs::set_permissions(&host.root, fs::Permissions::from_mode(0o500)).unwrap();
     let stopped = fs::create_dir(host.root.join("probe")).is_err();
-    let answer = stopped.then(|| host.drive().retire(&lock, &[]));
+    let answer = stopped.then(|| host.drive().retire(&mut lock, &[]));
     fs::set_permissions(&host.root, open).unwrap();
+    // After the mode is back: a failure here leaves a root that the end of
+    // the test can remove.
     let Some(answer) = answer else {
-        return;
+        panic!("the mode did not stop a new name in the root");
     };
 
     let error = answer.unwrap_err();

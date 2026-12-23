@@ -278,12 +278,16 @@ fn new_refuses_the_name_of_the_kept_directories() {
 fn create_raise_retire_and_discard_refuse_the_lock_of_another_drive_and_change_nothing() {
     for host in [Host::empty(), Host::with_drive()] {
         let beside = FileDrive::new(&host.root, "drive-b", false).unwrap();
-        let beside = beside.lock().unwrap();
+        let mut beside = beside.lock().unwrap();
         fs::create_dir(host.outside("root")).unwrap();
         let elsewhere = FileDrive::new(&host.outside("root"), DIRECTORY, false).unwrap();
-        let elsewhere = elsewhere.lock().unwrap();
+        let mut elsewhere = elsewhere.lock().unwrap();
         let before = host.listing();
-        for (case, lock) in [("another directory", &beside), ("another root", &elsewhere)] {
+        let locks = [
+            ("another directory", &mut beside),
+            ("another root", &mut elsewhere),
+        ];
+        for (case, lock) in locks {
             let error = host.drive().create(lock, size()).unwrap_err();
             assert!(is_other_lock(&error), "{case}, create: {error:?}");
             let error = host.drive().raise_save_counter(lock).unwrap_err();

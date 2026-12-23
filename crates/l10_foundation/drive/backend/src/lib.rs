@@ -54,11 +54,18 @@ pub trait DriveBackend: Send {
     /// Checks the endpoint and holds it open. It never creates, resizes or
     /// writes the endpoint. With nothing pinned, a call that fails leaves
     /// nothing pinned. With an endpoint pinned, it does not open the path
-    /// again and does not fail: it returns the attachment that the pinning
-    /// call returned and leaves the pin as it is, even when the path is
-    /// empty or leads to another endpoint. That attachment's size and other
-    /// fields are those found at the pinning call; a caller that needs new
-    /// ones calls `release` and then `prepare`.
+    /// again and does not fail for what is at the path: it returns the
+    /// attachment that the pinning call returned and leaves the pin as it
+    /// is, even when the path is empty or leads to another endpoint. That
+    /// attachment's size and other fields are those found at the pinning
+    /// call; a caller that needs new ones calls `release` and then
+    /// `prepare`.
+    ///
+    /// One case fails with an endpoint pinned: a backend that keeps a
+    /// record that a drive is gone for good looks for it on each call, and
+    /// fails when it finds it or cannot tell. It says so, and it leaves
+    /// the pin as it is. [`file::FileDrive`] does this for a retired
+    /// drive.
     fn prepare(&mut self) -> Result<Attachment, DriveError>;
 
     /// The descriptor `prepare` checked. Binding this descriptor, not a

@@ -72,7 +72,7 @@ impl FileDrive {
     /// - with [`DriveError::Io`] when `lock` is not this drive's or the
     ///   directory holds a name that is not the drive's and not one of the
     ///   `others`.
-    pub fn discard(self, lock: &DriveLock, others: &[&str]) -> Result<(), DriveError> {
+    pub fn discard(self, lock: &mut DriveLock, others: &[&str]) -> Result<(), DriveError> {
         if !others.iter().copied().all(is_one_name) {
             return Err(DriveError::Unsafe);
         }

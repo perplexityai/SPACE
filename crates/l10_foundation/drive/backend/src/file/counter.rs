@@ -54,10 +54,11 @@ impl FileDrive {
     ///
     /// `lock` is the drive's lock, held by the caller: see
     /// [`FileDrive::lock`]. So raises of one drive at the same time, from
-    /// any process on the host, are all counted. Fails as
+    /// any process on the host, are all counted: each has a lock of its
+    /// own, and no two can use one lock at the same time. Fails as
     /// [`FileDrive::save_counter`] does, and with [`DriveError::Io`] when
     /// the counter is at the last number or `lock` is not this drive's.
-    pub fn raise_save_counter(&self, lock: &DriveLock) -> Result<u64, DriveError> {
+    pub fn raise_save_counter(&self, lock: &mut DriveLock) -> Result<u64, DriveError> {
         self.require_lock(lock)?;
         self.refuse_retired()?;
         let directory = self.open_directory()?;

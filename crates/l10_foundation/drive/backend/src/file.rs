@@ -156,7 +156,7 @@ impl FileDrive {
     /// with it. Fails with [`DriveError::Io`] of the kind `ResourceBusy`,
     /// and makes nothing, when a `discard` moved the drive away and did
     /// not remove it: a `discard` or a `retire` finishes that first.
-    pub fn create(&self, lock: &DriveLock, size: DiskSize) -> Result<(), DriveError> {
+    pub fn create(&self, lock: &mut DriveLock, size: DiskSize) -> Result<(), DriveError> {
         self.refuse_read_only()?;
         if !size.as_bytes().is_multiple_of(SECTOR_BYTES) {
             return Err(DriveError::InvalidSize(size.as_bytes()));
@@ -237,7 +237,7 @@ impl FileDrive {
     /// into the directory while it runs. The drive is then retired and is
     /// whole, or has no counter, or is its directory with no file. The
     /// counter is gone, and durably so, before the file is touched.
-    pub fn retire(self, lock: &DriveLock, others: &[&str]) -> Result<(), DriveError> {
+    pub fn retire(self, lock: &mut DriveLock, others: &[&str]) -> Result<(), DriveError> {
         if !others.iter().copied().all(is_one_name) {
             return Err(DriveError::Unsafe);
         }
@@ -384,11 +384,20 @@ impl DriveBackend for FileDrive {
     /// and 0 for a read-only one. It does not subtract the blocks the file
     /// has: a file system can change that count with no write to the file,
     /// and an unchanged drive must give an equal attachment.
+    ///
+    /// Besides what the trait says: it looks for the drive's record each
+    /// time, also with the file pinned. So a handle that pinned the file
+    /// before the drive was retired gets [`DriveError::Missing`] from then
+    /// on, as a new handle does, and not the attachment it got before.
+    /// With the file pinned it fails as [`FileDrive::is_retired`] does
+    /// too, and the pin stays as it is until `release`.
     fn prepare(&mut self) -> Result<Attachment, DriveError> {
+        // Before the answer from the pin: the record can be younger than
+        // the pin.
+        self.refuse_retired()?;
         if let Some(pin) = &self.pin {
             return Ok(pin.attachment.clone());
         }
-        self.refuse_retired()?;
         let file = self.open_beneath_root(&self.path)?;
         let metadata = self.checked_metadata(&file)?;
         let length = metadata.len();
@@ -406,6 +415,11 @@ impl DriveBackend for FileDrive {
 
     /// The descriptor is read-only, also on a writable drive: it is for
     /// binding the file where the hypervisor opens it, not for I/O.
+    ///
+    /// It reads the pin only, and not the drive's record: a handle that
+    /// pinned the file before the drive was retired gets the same
+    /// descriptor here until `release`. `prepare` and `check` tell that
+    /// the drive is retired.
     fn pinned(&self) -> Result<BorrowedFd<'_>, DriveError> {
         let pin = self.pin.as_ref().ok_or(DriveError::NotPrepared)?;
         Ok(pin.file.as_fd())
