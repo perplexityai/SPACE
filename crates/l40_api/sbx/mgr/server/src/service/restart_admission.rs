@@ -197,6 +197,8 @@ restart_rpcs! {
     HealthWatch => ("/grpc.health.v1.Health/Watch", ReadOnly),
     SandboxCreate => ("/space.sandbox.manager.v1.SandboxManager/Create", StateWriter),
     SandboxStart => ("/space.sandbox.manager.v1.SandboxManager/Start", StateWriter),
+    SandboxGuardedCreate => ("/space.sandbox.manager.v1.SandboxManager/GuardedCreate", StateWriter),
+    SandboxGuardedStart => ("/space.sandbox.manager.v1.SandboxManager/GuardedStart", StateWriter),
     SandboxStop => ("/space.sandbox.manager.v1.SandboxManager/Stop", StateWriter),
     SandboxKill => ("/space.sandbox.manager.v1.SandboxManager/Kill", StateWriter),
     SandboxDelete => ("/space.sandbox.manager.v1.SandboxManager/Delete", StateWriter),

@@ -28,6 +28,8 @@ const (
 	SandboxManager_Create_FullMethodName                                 = "/space.sandbox.manager.v1.SandboxManager/Create"
 	SandboxManager_SetGuestConfig_FullMethodName                         = "/space.sandbox.manager.v1.SandboxManager/SetGuestConfig"
 	SandboxManager_Start_FullMethodName                                  = "/space.sandbox.manager.v1.SandboxManager/Start"
+	SandboxManager_GuardedCreate_FullMethodName                          = "/space.sandbox.manager.v1.SandboxManager/GuardedCreate"
+	SandboxManager_GuardedStart_FullMethodName                           = "/space.sandbox.manager.v1.SandboxManager/GuardedStart"
 	SandboxManager_Stop_FullMethodName                                   = "/space.sandbox.manager.v1.SandboxManager/Stop"
 	SandboxManager_Kill_FullMethodName                                   = "/space.sandbox.manager.v1.SandboxManager/Kill"
 	SandboxManager_Delete_FullMethodName                                 = "/space.sandbox.manager.v1.SandboxManager/Delete"
@@ -128,6 +130,17 @@ type SandboxManagerClient interface {
 	SetGuestConfig(ctx context.Context, in *SetGuestConfigRequest, opts ...grpc.CallOption) (*SetGuestConfigResponse, error)
 	// Start a sandbox: fresh boot, or restore from checkpoint/suspend state.
 	Start(ctx context.Context, in *StartRequest, opts ...grpc.CallOption) (*StartResponse, error)
+	// Create or Start that requires CreateRequest/StartRequest.expected_policy_ref.
+	// An empty reference is refused with InvalidArgument before anything runs;
+	// otherwise each runs as Create or Start with that reference. The answer
+	// differs in one case: an Unimplemented the Create or Start handler returns
+	// is answered as FailedPrecondition, with the same message, details and
+	// metadata, so Unimplemented from these methods only means the method isn't
+	// served. A sandbox-manager that doesn't serve them runs nothing for them,
+	// so a caller that must deliver a reference calls these rather than Create
+	// or Start.
+	GuardedCreate(ctx context.Context, in *CreateRequest, opts ...grpc.CallOption) (*CreateResponse, error)
+	GuardedStart(ctx context.Context, in *StartRequest, opts ...grpc.CallOption) (*StartResponse, error)
 	// Stop sandboxes (SIGTERM + grace period + SIGKILL, then cleanup).
 	Stop(ctx context.Context, in *StopRequest, opts ...grpc.CallOption) (*StopResponse, error)
 	// Send a signal to a sandbox's VM process, then cleanup.
@@ -458,6 +471,26 @@ func (c *sandboxManagerClient) Start(ctx context.Context, in *StartRequest, opts
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(StartResponse)
 	err := c.cc.Invoke(ctx, SandboxManager_Start_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *sandboxManagerClient) GuardedCreate(ctx context.Context, in *CreateRequest, opts ...grpc.CallOption) (*CreateResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CreateResponse)
+	err := c.cc.Invoke(ctx, SandboxManager_GuardedCreate_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *sandboxManagerClient) GuardedStart(ctx context.Context, in *StartRequest, opts ...grpc.CallOption) (*StartResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StartResponse)
+	err := c.cc.Invoke(ctx, SandboxManager_GuardedStart_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1288,6 +1321,17 @@ type SandboxManagerServer interface {
 	SetGuestConfig(context.Context, *SetGuestConfigRequest) (*SetGuestConfigResponse, error)
 	// Start a sandbox: fresh boot, or restore from checkpoint/suspend state.
 	Start(context.Context, *StartRequest) (*StartResponse, error)
+	// Create or Start that requires CreateRequest/StartRequest.expected_policy_ref.
+	// An empty reference is refused with InvalidArgument before anything runs;
+	// otherwise each runs as Create or Start with that reference. The answer
+	// differs in one case: an Unimplemented the Create or Start handler returns
+	// is answered as FailedPrecondition, with the same message, details and
+	// metadata, so Unimplemented from these methods only means the method isn't
+	// served. A sandbox-manager that doesn't serve them runs nothing for them,
+	// so a caller that must deliver a reference calls these rather than Create
+	// or Start.
+	GuardedCreate(context.Context, *CreateRequest) (*CreateResponse, error)
+	GuardedStart(context.Context, *StartRequest) (*StartResponse, error)
 	// Stop sandboxes (SIGTERM + grace period + SIGKILL, then cleanup).
 	Stop(context.Context, *StopRequest) (*StopResponse, error)
 	// Send a signal to a sandbox's VM process, then cleanup.
@@ -1574,6 +1618,12 @@ func (UnimplementedSandboxManagerServer) SetGuestConfig(context.Context, *SetGue
 }
 func (UnimplementedSandboxManagerServer) Start(context.Context, *StartRequest) (*StartResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Start not implemented")
+}
+func (UnimplementedSandboxManagerServer) GuardedCreate(context.Context, *CreateRequest) (*CreateResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GuardedCreate not implemented")
+}
+func (UnimplementedSandboxManagerServer) GuardedStart(context.Context, *StartRequest) (*StartResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GuardedStart not implemented")
 }
 func (UnimplementedSandboxManagerServer) Stop(context.Context, *StopRequest) (*StopResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Stop not implemented")
@@ -1940,6 +1990,42 @@ func _SandboxManager_Start_Handler(srv interface{}, ctx context.Context, dec fun
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(SandboxManagerServer).Start(ctx, req.(*StartRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SandboxManager_GuardedCreate_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SandboxManagerServer).GuardedCreate(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SandboxManager_GuardedCreate_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SandboxManagerServer).GuardedCreate(ctx, req.(*CreateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SandboxManager_GuardedStart_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StartRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SandboxManagerServer).GuardedStart(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SandboxManager_GuardedStart_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SandboxManagerServer).GuardedStart(ctx, req.(*StartRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3246,6 +3332,14 @@ var SandboxManager_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Start",
 			Handler:    _SandboxManager_Start_Handler,
+		},
+		{
+			MethodName: "GuardedCreate",
+			Handler:    _SandboxManager_GuardedCreate_Handler,
+		},
+		{
+			MethodName: "GuardedStart",
+			Handler:    _SandboxManager_GuardedStart_Handler,
 		},
 		{
 			MethodName: "Stop",

@@ -1302,3 +1302,98 @@ async fn the_cluster_start_check_reads_the_held_policy() {
         .await
         .expect("a pool member");
 }
+
+/// GuardedStart answers as Start does for a request with a reference, and
+/// refuses one without a reference before anything runs. Only root and the
+/// local operator role may send it.
+#[test]
+fn guarded_start_is_start_with_a_required_reference() {
+    if !crate::service::tests::enter_route_test_process(&[]) {
+        return;
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            use crate::service::tests::service_tests::{
+                node_api_trusted_lifecycle_request, node_ctl_request, service_for_teardown_test,
+                tmplmgr_request,
+            };
+            use EffectiveNetworkPolicyRefScope::Sandbox;
+            let stored = policy("api.example.test");
+            let other_hash = network_policy_hash(&policy("other.example.test"));
+            let conn = crate::db::test_conn();
+            let id = insert_failed_sandbox(
+                &conn,
+                "root@local",
+                Some((&stored, 5, PolicyAuthority::Cluster)),
+            );
+            let service = service_for_teardown_test(conn);
+            let request = |reference: String| StartRequest {
+                sandbox_id: id.clone(),
+                expected_policy_ref: reference,
+                ..Default::default()
+            };
+            let internal = crate::service::activation_support::internal_request;
+
+            let matching = cluster(Sandbox, &id, 5, &network_policy_hash(&stored));
+            let other = cluster(Sandbox, &id, 5, &other_hash);
+            for reference in [matching.clone(), other] {
+                let start = service
+                    .start(internal(request(reference.clone())))
+                    .await
+                    .expect_err("a failed row never starts");
+                let guarded = service
+                    .guarded_start(internal(request(reference.clone())))
+                    .await
+                    .expect_err("a failed row never starts");
+                assert_eq!(guarded.code(), start.code(), "{reference}");
+                assert_eq!(guarded.message(), start.message(), "{reference}");
+                assert_eq!(
+                    pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&guarded),
+                    reference != matching,
+                    "{reference}: {guarded:?}"
+                );
+            }
+
+            // Start without a reference gets past every check; GuardedStart
+            // refuses it first and leaves the row as it was.
+            let row = || {
+                let row = crate::db::get_sandbox(&service.db_conn().unwrap(), &id)
+                    .unwrap()
+                    .unwrap();
+                (format!("{:?}", row.state), row.updated_at)
+            };
+            let before = row();
+            let empty = service
+                .guarded_start(internal(request(String::new())))
+                .await
+                .expect_err("GuardedStart requires a reference");
+            assert_eq!(empty.code(), tonic::Code::InvalidArgument, "{empty:?}");
+            assert_eq!(row(), before);
+            let unguarded = service
+                .start(internal(request(String::new())))
+                .await
+                .expect_err("a failed row never starts");
+            assert!(passed_the_checks(&unguarded), "{unguarded:?}");
+
+            for (caller, peer) in [
+                (
+                    "template manager",
+                    tmplmgr_request(request(matching.clone())),
+                ),
+                ("node-ctl", node_ctl_request(request(matching.clone()))),
+                (
+                    "node-api",
+                    node_api_trusted_lifecycle_request(request(matching.clone())),
+                ),
+            ] {
+                let error = service
+                    .guarded_start(peer)
+                    .await
+                    .expect_err("GuardedStart admits only root and the operator role");
+                assert_eq!(error.code(), tonic::Code::PermissionDenied, "{caller}");
+            }
+        });
+}

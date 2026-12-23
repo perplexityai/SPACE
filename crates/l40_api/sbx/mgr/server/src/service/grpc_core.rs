@@ -24,6 +24,32 @@ use pplx_space_node_mgr_client::proto::{
     MissingDiskUsageReason as NodeMissingDiskUsageReason,
 };
 
+/// Refuses a guarded lifecycle request whose `expected_policy_ref` is empty.
+fn require_expected_policy_ref(method: &str, expected_policy_ref: &str) -> Result<(), Status> {
+    if expected_policy_ref.is_empty() {
+        return Err(Status::invalid_argument(format!(
+            "{method} requires expected_policy_ref"
+        )));
+    }
+    Ok(())
+}
+
+/// A guarded method's answer from the handler it runs. `Unimplemented` from
+/// a guarded method means only that the method isn't served, so a handler's
+/// own `Unimplemented` is answered as `FailedPrecondition`, with the same
+/// message, details and metadata. Every other answer is returned unchanged.
+pub(super) fn guarded_handler_status(status: Status) -> Status {
+    if status.code() != tonic::Code::Unimplemented {
+        return status;
+    }
+    Status::with_details_and_metadata(
+        tonic::Code::FailedPrecondition,
+        status.message().to_owned(),
+        status.details().to_vec().into(),
+        status.metadata().clone(),
+    )
+}
+
 /// Project an on-node sandbox row onto the cheap wire inventory shape shared by
 /// `list` and `list_build_referencing_sandboxes`. Keeping one projection means
 /// a new `SandboxListElement` field is wired in both RPCs at once.
@@ -772,6 +798,34 @@ impl SandboxManagerService {
         .await
     }
 
+    /// `GuardedCreate`: [`Self::create`] for a caller that always carries
+    /// `expected_policy_ref`. An empty reference is refused with
+    /// `InvalidArgument` before any row or node call; otherwise the request
+    /// runs as `Create`, and a handler's `Unimplemented` is answered as
+    /// `FailedPrecondition` (see [`guarded_handler_status`]).
+    pub(super) async fn guarded_create(
+        &self,
+        request: Request<CreateRequest>,
+    ) -> Result<Response<CreateResponse>, Status> {
+        self.authorize_peer(&request, "GuardedCreate", ALLOW_SANDBOX_GUARDED_LIFECYCLE)?;
+        require_expected_policy_ref("GuardedCreate", &request.get_ref().expected_policy_ref)?;
+        self.create(request).await.map_err(guarded_handler_status)
+    }
+
+    /// `GuardedStart`: [`Self::start`] for a caller that always carries
+    /// `expected_policy_ref`. An empty reference is refused with
+    /// `InvalidArgument` before any row or node call; otherwise the request
+    /// runs as `Start`, and a handler's `Unimplemented` is answered as
+    /// `FailedPrecondition` (see [`guarded_handler_status`]).
+    pub(super) async fn guarded_start(
+        &self,
+        request: Request<StartRequest>,
+    ) -> Result<Response<StartResponse>, Status> {
+        self.authorize_peer(&request, "GuardedStart", ALLOW_SANDBOX_GUARDED_LIFECYCLE)?;
+        require_expected_policy_ref("GuardedStart", &request.get_ref().expected_policy_ref)?;
+        self.start(request).await.map_err(guarded_handler_status)
+    }
+
     /// [`Self::start`] with what sandbox-manager's own caller may claim
     /// beyond the wire request: the cold boot of a runtime upgrade, which may
     /// pass that upgrade's activation fence, or the node execution the start
@@ -1460,6 +1514,8 @@ mod create_required_environment_tests;
 mod create_template_lookup_tests;
 #[cfg(test)]
 mod guarded_create_tests;
+#[cfg(test)]
+mod guarded_methods_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
