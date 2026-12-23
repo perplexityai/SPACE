@@ -1047,7 +1047,7 @@ impl TemplateNetworkPolicyCacheState {
 /// template-policy dependency marker, as for a conflict at the expected
 /// generation. node-controller then holds the template's inheritors: for a newer
 /// cluster default, until the cluster sends that default; for a local one,
-/// until it is removed or has the expected content.
+/// until it is removed, has the expected content or is exactly deny-all.
 fn require_expected_default_content(
     served: &EffectiveNetworkPolicy,
     expected: &EffectiveNetworkPolicy,
