@@ -78,3 +78,10 @@ space_py_test(
     target_compatible_with = LINUX_SEED_COMPATIBLE,
     deps = ["@rules_python//python/runfiles"],
 )
+
+space_py_test(
+    name = "build_dpkg_database_test",
+    size = "small",
+    srcs = ["build_dpkg_database_test.py"],
+    deps = ["//bazel/seed:build_dpkg_database_lib"],
+)

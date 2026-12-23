@@ -6,6 +6,7 @@ load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_distroless//distroless:defs.bzl", "cacerts")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+load("@seed_resolute_apt//:resolved_packages.bzl", "RESOLVED_PACKAGES")
 load("//bazel/core:version.bzl", "WORKSPACE_VERSION")
 load(":seed.bzl", "LINUX_SEED_COMPATIBLE", "SEED_ARCH_FLAG")
 
@@ -118,6 +119,57 @@ py_binary(
     deps = [":build_seed_rootfs_lib"],
 )
 
+py_library(
+    name = "build_dpkg_database_lib",
+    srcs = ["build_dpkg_database.py"],
+    imports = ["."],
+)
+
+py_binary(
+    name = "build_dpkg_database_bin",
+    srcs = ["build_dpkg_database.py"],
+    main = "build_dpkg_database.py",
+    deps = [":build_dpkg_database_lib"],
+)
+
+# Every package unpacked into the seed, including transitive dependencies that
+# @seed_resolute_apt//:dpkg_status leaves out.
+_SEED_PACKAGES = {
+    "//bazel/core:linux_aarch64": RESOLVED_PACKAGES["arm64"],
+    "//bazel/core:linux_x86_64": RESOLVED_PACKAGES["amd64"],
+}
+
+# /var/lib/dpkg for those packages, so APT and dpkg in the guest see what is
+# installed and can upgrade or remove it.
+run_binary(
+    name = "dpkg_database",
+    srcs = select({
+        setting: [str(p.control) for p in packages] + [str(p.data) for p in packages]
+        for setting, packages in _SEED_PACKAGES.items()
+    }),
+    outs = ["dpkg_database.tar"],
+    args = [
+        "--zstd",
+        "$(execpath @zstd//:zstd_cli)",
+        "--output",
+        "$(execpath dpkg_database.tar)",
+    ] + select({
+        setting: [
+            arg
+            for package in packages
+            for arg in (
+                "--package",
+                "$(execpath %s)" % package.control,
+                "$(execpath %s)" % package.data,
+            )
+        ]
+        for setting, packages in _SEED_PACKAGES.items()
+    }),
+    target_compatible_with = LINUX_SEED_COMPATIBLE,
+    tool = ":build_dpkg_database_bin",
+    tools = ["@zstd//:zstd_cli"],
+)
+
 # Stage 1a: Cached Ubuntu 26.04 base ext4 rootfs (apt packages + CA bundle +
 # static guest config). Has zero dependency on spaced/spaced-svc or Cargo.toml
 # so Rust edits reuse this cached base image without re-unpacking .debs.
@@ -127,6 +179,7 @@ run_binary(
         "e2fsck.conf",
         "mke2fs.conf",
         "rootfs_files/etc/passwd",
+        ":dpkg_database",
         ":rootfs_files",
         ":seed_cacerts",
         "@seed_resolute_apt//:flat",
@@ -140,6 +193,8 @@ run_binary(
         "$(execpath @seed_resolute_apt//:flat)",
         "--cacerts-tar",
         "$(execpath :seed_cacerts)",
+        "--dpkg-database",
+        "$(execpath :dpkg_database)",
         "--rootfs-files-marker",
         "$(execpath rootfs_files/etc/passwd)",
         "--mke2fs-config",
@@ -227,6 +282,7 @@ run_binary(
     name = "base_rootfs_tar",
     srcs = [
         "rootfs_files/etc/passwd",
+        ":dpkg_database",
         ":rootfs_files",
         ":seed_cacerts",
         "@seed_resolute_apt//:flat",
@@ -240,6 +296,8 @@ run_binary(
         "$(execpath @seed_resolute_apt//:flat)",
         "--cacerts-tar",
         "$(execpath :seed_cacerts)",
+        "--dpkg-database",
+        "$(execpath :dpkg_database)",
         "--rootfs-files-marker",
         "$(execpath rootfs_files/etc/passwd)",
         "--output",

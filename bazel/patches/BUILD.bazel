@@ -1,6 +1,7 @@
 exports_files([
     "aws-lc-windows-clang-cl.patch",
     "rules-distroless-deb-filemap-reproducible.patch",
+    "rules-distroless-resolved-packages.patch",
     "rules-rs-cfg-and-optional-deps.patch",
     "rules-systemtest-env-inherit.patch",
     "rules-systemtest-src-crate-hub-name.patch",

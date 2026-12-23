@@ -764,6 +764,7 @@ def _stage_base_tree(
     *,
     apt_tar: Path,
     cacerts_tar: Path,
+    dpkg_database: Path,
     rootfs_files_dir: Path | None,
     arch: str,
 ) -> dict[str, InodeMeta]:
@@ -771,6 +772,8 @@ def _stage_base_tree(
     staging.mkdir(mode=0o755)
     meta: dict[str, InodeMeta] = {}
     extract_tar_usrmerge(apt_tar, staging, meta, apply_usrmerge=True, prune=True)
+    # Replaces the status file in apt_tar, which lists only requested packages.
+    extract_tar_usrmerge(dpkg_database, staging, meta, apply_usrmerge=False, prune=False)
     extract_tar_usrmerge(cacerts_tar, staging, meta, apply_usrmerge=False, prune=False)
     populate_base_overlay(staging, meta, rootfs_files_dir=rootfs_files_dir, arch=arch)
     return meta
@@ -780,6 +783,7 @@ def build_base_ext4_image(
     *,
     apt_tar: Path,
     cacerts_tar: Path,
+    dpkg_database: Path,
     e2fsprogs_bins: dict[str, Path],
     output_path: Path,
     rootfs_files_dir: Path | None = None,
@@ -797,6 +801,7 @@ def build_base_ext4_image(
             staging,
             apt_tar=apt_tar,
             cacerts_tar=cacerts_tar,
+            dpkg_database=dpkg_database,
             rootfs_files_dir=rootfs_files_dir,
             arch=arch,
         )
@@ -941,6 +946,7 @@ def build_base_tar(
     *,
     apt_tar: Path,
     cacerts_tar: Path,
+    dpkg_database: Path,
     output_path: Path,
     rootfs_files_dir: Path | None = None,
     arch: str = "amd64",
@@ -952,6 +958,7 @@ def build_base_tar(
             staging,
             apt_tar=apt_tar,
             cacerts_tar=cacerts_tar,
+            dpkg_database=dpkg_database,
             rootfs_files_dir=rootfs_files_dir,
             arch=arch,
         )
@@ -1042,6 +1049,7 @@ def _add_base_inputs(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--arch", choices=("amd64", "arm64"), default="amd64")
     parser.add_argument("--apt-tar", required=True, type=Path)
     parser.add_argument("--cacerts-tar", required=True, type=Path)
+    parser.add_argument("--dpkg-database", required=True, type=Path)
     parser.add_argument("--rootfs-files-dir", type=Path, default=None)
     # A file inside rootfs_files/ locates the directory under both _main and
     # external/<repo>/ execroots, which a fixed relative directory cannot.
@@ -1101,6 +1109,7 @@ def main() -> None:
         build_base_ext4_image(
             apt_tar=args.apt_tar,
             cacerts_tar=args.cacerts_tar,
+            dpkg_database=args.dpkg_database,
             rootfs_files_dir=args.rootfs_files_dir,
             e2fsprogs_bins=e2fsprogs_bins,
             output_path=args.output,
@@ -1126,6 +1135,7 @@ def main() -> None:
         build_base_tar(
             apt_tar=args.apt_tar,
             cacerts_tar=args.cacerts_tar,
+            dpkg_database=args.dpkg_database,
             rootfs_files_dir=args.rootfs_files_dir,
             output_path=args.output,
             arch=args.arch,

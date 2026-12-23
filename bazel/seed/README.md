@@ -4,7 +4,7 @@ This package builds the SPACE Firecracker guest seed rootfs (`//bazel/seed:rootf
 
 ## Downstream Consumption
 
-Other Bzlmod modules can build `@space//bazel/seed:rootfs`, `:base_rootfs`, `:rootfs_tar`, `:base_rootfs_tar`, `:seed_manifest` and the e2fsprogs aliases. The `rules_distroless` apt proxy for `seed_resolute_apt` is a non-dev dependency, and `//bazel:downstream_load_guard_test` keeps `//bazel/seed` free of dev-only loads. The OCI image (`//bazel/seed/image`) and the tests (`//bazel/seed/tests`) stay root-only. SPACE's `rules_distroless` `archive_override` applies only when SPACE is the root module, so consumers must provide their own `rules_distroless` override (0.11.2 is not on BCR).
+Other Bzlmod modules can build `@space//bazel/seed:rootfs`, `:base_rootfs`, `:rootfs_tar`, `:base_rootfs_tar`, `:seed_manifest` and the e2fsprogs aliases. The `rules_distroless` apt proxy for `seed_resolute_apt` is a non-dev dependency, and `//bazel:downstream_load_guard_test` keeps `//bazel/seed` free of dev-only loads. The OCI image (`//bazel/seed/image`) and the tests (`//bazel/seed/tests`) stay root-only. SPACE's `rules_distroless` `archive_override` applies only when SPACE is the root module, so consumers must provide their own `rules_distroless` override (0.11.2 is not on BCR) that applies `//bazel/patches:rules-distroless-resolved-packages.patch`, which exports the resolved package set `:dpkg_database` reads.
 
 `:rootfs`, `:rootfs_tar` and `:seed_manifest` also compile the guest Rust binaries. SPACE registers its toolchains as dev dependencies, and Bazel honors `inject_repo` only in the root module, so the consumer must provide both. `:base_rootfs`, `:base_rootfs_tar` and the e2fsprogs aliases do not need this:
 
@@ -51,6 +51,7 @@ Seed creation is split into a cacheable build-time stage and an unprivileged run
 `bazel build //bazel/seed:rootfs` produces `bazel-bin/bazel/seed/rootfs.ext4` (build `//bazel/seed:seed_manifest` to produce the matching `rootfs.ext4.sha256` digest file and `seed-manifest.json`):
 
 1. Extracts `@seed_resolute_apt//:flat` (Ubuntu 26.04 `resolute` packages from `rules_distroless`) with `usrmerge` normalization (`/bin`, `/sbin`, `/lib`, `/lib64` normalized under `/usr/*`).
+   It then writes `/var/lib/dpkg` from `:dpkg_database`, which registers every unpacked package, including transitive dependencies, with its file list, checksums, conffiles, maintainer scripts and trigger interests, so APT and dpkg in the guest can install, upgrade and remove packages against the seed.
 2. Installs the Bazel-built guest binaries (`//crates/l50_app/spaced/guest/cli:spaced` and `//crates/l50_app/spaced/guest/svc:spaced-svc`), CA certificate bundle (`:seed_cacerts`), and synthesized Debian `postinst` / SPACE systemd configuration (`/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/gshadow`, PAM, OpenSSH, `space.target`, `spaced.service`, `ssh.socket`).
 3. Populates the ext4 filesystem unprivileged via upstream BCR `e2fsprogs@1.47.4.bcr.1` (`mke2fs -d`, `debugfs -w`, `e2fsck -fn`, `tune2fs -T`, `resize2fs -M`, +100 MiB headroom resize, and final `e2fsck -fn`).
 
@@ -106,4 +107,4 @@ Building byte-identical ext4 images across hosts and RBE workers required enforc
 
 ### Known Limitations
 
-- `rules_distroless`'s `:flat` tar archive extracts package payloads and dpkg status metadata but omits per-package `/var/lib/dpkg/info/<pkg>.list` files. Most runtime tools and `apt-get install` of new packages are unaffected, though tools that inspect installed file lists via `dpkg -L` for pre-installed base packages will not see those `.list` entries until a follow-up populates them.
+- The seed's packages are unpacked without dpkg, so their maintainer scripts never run. `:dpkg_database` records them as configured, and the rootfs builder synthesizes the users, groups, alternatives and units those scripts would have created.
