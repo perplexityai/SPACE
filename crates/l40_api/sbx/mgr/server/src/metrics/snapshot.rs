@@ -282,6 +282,14 @@ pub fn restore_retry_preserved_cleanup_intent() {
     );
 }
 
+/// A memory restore, warm-start, rollback auto-restart, or runtime upgrade was
+/// refused because the sandbox's saved `execution_metadata_json` could not be
+/// parsed. Cheap counter with no DB I/O; spikes point to a metadata schema
+/// skew or rollback incompatibility.
+pub fn restore_execution_metadata_undecodable() {
+    counter("snapshot.restore.execution_metadata_undecodable", 1, &[]);
+}
+
 /// One uploaded rootfs diff stream (`rootfs.btrfs-send`) reclaimed from
 /// the published snapshot directory after its backup finalized ready.
 /// `bytes` is the logical file size at unlink time (CoW sharing makes

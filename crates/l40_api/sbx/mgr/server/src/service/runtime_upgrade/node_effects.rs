@@ -1642,8 +1642,12 @@ async fn check_superseded_execution_with_client(
 
 pub(in crate::service) fn require_decodable_execution(sbx: &SandboxRow) -> Result<(), Status> {
     if sbx.execution_metadata_undecodable {
+        crate::metrics::snapshot::restore_execution_metadata_undecodable();
         return Err(Status::failed_precondition(format!(
-            "{} execution undecodable",
+            "{} execution undecodable: saved execution metadata cannot be parsed; \
+             repair or restore compatible metadata before resuming memory state \
+             (for full rollback, retry with auto_restart=false; or cold-start from \
+             an intact disk if memory loss is acceptable and guest-image policy permits)",
             sbx.id
         )));
     }

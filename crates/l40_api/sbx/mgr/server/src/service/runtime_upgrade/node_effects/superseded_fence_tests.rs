@@ -82,6 +82,12 @@ fn wrun(d: &Path, ex: &Ex) {
 fn eh(e: St, c: tonic::Code, s: &str) {
     assert!(e.code() == c && e.message().contains(s), "{e}");
 }
+fn eh2(e: St, c: tonic::Code, a: &str, b: &str) {
+    assert!(
+        e.code() == c && e.message().contains(a) && e.message().contains(b),
+        "{e}"
+    );
+}
 fn fp_err<T: std::fmt::Debug>(r: Result<T, St>) {
     assert_eq!(r.unwrap_err().code(), FP);
 }
@@ -1366,7 +1372,7 @@ async fn verified_target_checkpoint_refuses_remote_staging_and_enforces_uri_iden
         eh(
             verified_start(&svc, &s, Some(&ruri), src, e1_ref, pin).await,
             FP,
-            "decided target",
+            "verified remote replica provenance",
         );
         assert_untouched();
     }
@@ -1381,16 +1387,18 @@ async fn verified_target_checkpoint_refuses_remote_staging_and_enforces_uri_iden
             tm,
         );
         assert_untouched();
-        eh(
+        eh2(
             verified_start(&svc, &s, Some(&other_uri), src, e1_ref, pin).await,
             FP,
-            "decided target",
+            "verified remote replica provenance",
+            "verify the backup URI",
         );
         assert_untouched();
-        eh(
+        eh2(
             verified_start(&svc, &s, Some(&ruri), src, e1_ref, Pin::new()).await,
             FP,
-            "decided target",
+            "local artifact pin drifted",
+            "re-evaluate",
         );
         assert_untouched();
     }
@@ -1398,10 +1406,11 @@ async fn verified_target_checkpoint_refuses_remote_staging_and_enforces_uri_iden
     // Missing plaintext rootfs or vmstate (even with encrypted files in instance/) refuses.
     fs::remove_file(root.join("instance/rootfs.ext4")).unwrap();
     for (u, src) in [(Some(ruri.as_str()), Some("other-node")), (None, None)] {
-        eh(
+        eh2(
             verified_start(&svc, &s, u, src, e1_ref, pin).await,
             FP,
-            "cannot stage",
+            "local plaintext rootfs unusable",
+            "intact backup instead of cold-starting",
         );
         assert_untouched();
     }
@@ -1410,11 +1419,25 @@ async fn verified_target_checkpoint_refuses_remote_staging_and_enforces_uri_iden
     for a in crate::snapshot_upload::encrypted_vm_artifacts() {
         wf(&root.join("instance"), a.local_name, b"luks");
     }
-    for (u, src) in [(Some(ruri.as_str()), Some("other-node")), (None, None)] {
-        eh(
+    for (u, src, cause, step) in [
+        (
+            Some(ruri.as_str()),
+            Some("other-node"),
+            "verified remote replica provenance",
+            "verify the backup URI",
+        ),
+        (
+            None,
+            None,
+            "local suspend checkpoint files",
+            "confirmed backup",
+        ),
+    ] {
+        eh2(
             verified_start(&svc, &s, u, src, e1_ref, pin).await,
             FP,
-            "cannot stage",
+            cause,
+            step,
         );
         assert_untouched();
     }
@@ -1614,12 +1637,17 @@ async fn retried_remote_direct_wake_and_pre_allocate_failure_does_not_strand() {
         "Prepare failure must retain committed execution_metadata"
     );
     for src in [Some(other_node.as_str()), None] {
-        eh(wake_err(&ruri, src, Some(pin)).await, FP, "cannot stage");
+        eh(
+            wake_err(&ruri, src, Some(pin)).await,
+            FP,
+            "prior activation attempt",
+        );
     }
-    eh(
+    eh2(
         verified_start(&svc, &s, None, None, e1_ref, pin).await,
         FP,
-        "cannot stage",
+        "prior activation attempt",
+        "do not delete local state",
     );
     // Partial provenance loss (deleting `.snapshot.json.volmgr-replica.json` while
     // payload markers remain) must still classify the checkpoint as remote-staged
@@ -1630,7 +1658,7 @@ async fn retried_remote_direct_wake_and_pre_allocate_failure_does_not_strand() {
     eh(
         verified_start(&svc, &s, None, None, e1_ref, pin).await,
         FP,
-        "cannot stage",
+        "prior activation attempt",
     );
     assert_eq!(row(&svc, &s).current_local_artifact_id, Some(pin));
 }
@@ -1745,14 +1773,15 @@ async fn verified_target_source_local_downgrade_shape_and_early_undecodable_fenc
     eh(
         verified_start(&svc, &s, None, None, e1_ref, pin).await,
         FP,
-        "cannot stage",
+        "local plaintext rootfs unusable",
     );
     assert_eq!(allocs.load(SEQ), 1);
     fs::remove_dir(&rootfs).unwrap();
     wf(&root.join("instance"), "rootfs.ext4", b"disk");
 
-    // 4. Encrypted row with plaintext `snapshot.json` (or mismatched encrypted
-    // template digest) is refused before Allocate even when `instance/*.luks` exist.
+    // 4. Encrypted row with plaintext `snapshot.json`, malformed manifest, or
+    // mismatched encrypted template digest is refused before Allocate with
+    // recovery guidance even when `instance/*.luks` exist.
     const HASH_B: &str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     set(&svc, &s, "volume_encryption=1");
     wf(&root.join("instance"), "cow.luks", b"cow");
@@ -1760,8 +1789,21 @@ async fn verified_target_source_local_downgrade_shape_and_early_undecodable_fenc
     eh(
         verified_start(&svc, &s, None, None, e1_ref, pin).await,
         FP,
-        "cannot stage",
+        "shape, encryption, or template",
     );
+    wf(&snap, "snapshot.json", b"{corrupt");
+    let bm = verified_start(&svc, &s, None, None, e1_ref, pin).await;
+    eh2(bm.clone(), FP, "parse snapshot.json", "confirmed backup");
+    eh2(bm, FP, &e1_ref.to_string(), &pin.to_string());
+    let gone = root.with_extension("gone");
+    fs::rename(&root, &gone).unwrap();
+    eh2(
+        verified_start(&svc, &s, None, None, e1_ref, pin).await,
+        UN,
+        "verify checkpoint provenance",
+        "check local filesystem access and retry",
+    );
+    fs::rename(&gone, &root).unwrap();
     let mut enc_meta = fmeta(&s, Some(&e1), Some(pin));
     enc_meta.encrypted = true;
     enc_meta.source.content_hash = Some(HASH_B.into());
@@ -1769,7 +1811,7 @@ async fn verified_target_source_local_downgrade_shape_and_early_undecodable_fenc
     eh(
         verified_start(&svc, &s, None, None, e1_ref, pin).await,
         FP,
-        "cannot stage",
+        "shape, encryption, or template",
     );
     assert_eq!(allocs.load(SEQ), 1);
     enc_meta.source.content_hash = Some(HASH_A.into());
@@ -1784,19 +1826,25 @@ async fn verified_target_source_local_downgrade_shape_and_early_undecodable_fenc
 
     // 5. Undecodable `execution_metadata_json` refuses early before mutation on
     // encrypted ordinary restore, encrypted rollback (before stopping VM), and
-    // warm-start (before touching snapshot files).
+    // warm-start (before touching snapshot files), with actionable guidance.
     set(&svc, &s, "execution_metadata_json='{corrupt'");
-    eh(start_susp(&svc, &s).await, FP, "execution undecodable");
+    eh2(
+        start_susp(&svc, &s).await,
+        FP,
+        "execution undecodable",
+        "repair or restore compatible metadata",
+    );
     assert_eq!(allocs.load(SEQ), 2);
 
     let (rb_node, _, cc, _) = mk_node(&e0, &e1);
     let (_trb, svrb, srb, rrb) = mk_rb_svc(&rb_node, &e1, true);
     seed_snap(&rrb, &srb, "f-enc", &e1);
     set(&svrb, &srb, "execution_metadata_json='{corrupt'");
-    eh(
+    eh2(
         rb_call(&svrb, &srb, "f-enc", true).await,
         FP,
         "execution undecodable",
+        "auto_restart=false",
     );
     assert_eq!(cc.load(SEQ), 0);
 
@@ -1812,7 +1860,11 @@ async fn verified_target_source_local_downgrade_shape_and_early_undecodable_fenc
         .publish_stopped(&sw, wnex, wdpin, &wdp)
         .unwrap();
     set(&svw, &sw, "execution_metadata_json='{corrupt'");
-    eh(warm(&svw, &sw).await, FP, "execution undecodable");
+    eh(
+        warm(&svw, &sw).await,
+        FP,
+        "repair or restore compatible metadata",
+    );
     assert_eq!(fs::read(wsnap.join("snapshot.json")).unwrap(), b"keep-me");
     assert_eq!(row(&svw, &sw).current_local_artifact_id, Some(wdpin));
 }

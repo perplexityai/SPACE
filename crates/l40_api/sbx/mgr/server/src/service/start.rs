@@ -930,7 +930,8 @@ impl SandboxManagerService {
         if let Some((target, pin)) = ctx.verified_target_checkpoint {
             return Err(Status::failed_precondition(format!(
                 "sandbox {sandbox_id} no longer holds the runtime upgrade's decided target \
-                 {target} and artifact pin {pin}"
+                 {target} and artifact pin {pin}: local sandbox row is missing; \
+                 re-read sandbox state and re-evaluate the target checkpoint or restore from backup"
             )));
         }
         // Even without a URI in the request, resolve the latest ready backup from
@@ -1401,9 +1402,15 @@ impl SandboxManagerService {
             && (!sandbox.state.is_unowned(SandboxState::Suspended)
                 || sandbox.current_local_artifact_id != Some(pin))
         {
+            let cause = if !sandbox.state.is_unowned(SandboxState::Suspended) {
+                format!("local state is {} instead of Suspended", sandbox.state)
+            } else {
+                "local artifact pin drifted".to_owned()
+            };
             return Err(Status::failed_precondition(format!(
                 "sandbox {}'s checkpoint no longer matches the runtime upgrade's decided target \
-                 {target} and artifact pin {pin}",
+                 {target} and artifact pin {pin}: {cause}; re-read sandbox state and re-evaluate \
+                 the target checkpoint",
                 sandbox.id
             )));
         }
@@ -1606,100 +1613,138 @@ impl SandboxManagerService {
                 ctx.restore_placement,
                 SuspendRestorePlacement::OtherNode | SuspendRestorePlacement::RemoteOnly
             );
-            let pre_refused = sandbox.current_local_artifact_id != Some(pin)
-                || remote_stage_completed
-                || restored_snapshot.preparation.is_some()
-                || restored_snapshot.storage_uri.is_some();
-            let local_checkpoint = if pre_refused {
-                None
-            } else {
-                Some(
-                    super::runtime_upgrade::node_effects::inspect_verified_local_checkpoint(
-                        self.cache_root(),
-                        &sandbox,
-                        pin,
-                    )
-                    .await?,
+            let refuse = |code, cause: &str, step: &str| {
+                Status::new(
+                    code,
+                    format!(
+                        "cannot restore sandbox {} for decided target {target} (artifact pin \
+                         {pin}): {cause}; {step}",
+                        sandbox.id
+                    ),
                 )
             };
-            let is_remote_checkpoint = is_remote_placement
-                || local_checkpoint
-                    .as_ref()
-                    .is_some_and(|ckpt| ckpt.has_remote_provenance);
-            let remote_staged_disk_consumed = is_remote_checkpoint
-                && (sandbox.execution_metadata.is_some() || sandbox.execution_metadata_undecodable);
-            // When this is a remote placement or a remotely staged checkpoint
-            // and the caller explicitly names `suspend_restore_storage_uri`,
-            // never silently substitute a local checkpoint whose verified replica
-            // provenance does not prove it came from that exact storage URI.
-            let requested_uri_mismatch = match (
-                &local_checkpoint,
-                is_remote_checkpoint,
-                ctx.suspend_restore_storage_uri.as_deref(),
-            ) {
-                (Some(ckpt), true, Some(requested_uri)) => {
-                    let parsed =
-                        pplx_space_artifact_model::ExactStorageUri::parse(requested_uri).ok();
-                    parsed.is_none() || ckpt.verified_remote_source != parsed
+            let fp = tonic::Code::FailedPrecondition;
+            if sandbox.current_local_artifact_id != Some(pin) {
+                return Err(refuse(
+                    fp,
+                    "local artifact pin drifted from decided pin",
+                    "re-read sandbox state and re-evaluate the target checkpoint",
+                ));
+            }
+            if remote_stage_completed
+                || restored_snapshot.preparation.is_some()
+                || restored_snapshot.storage_uri.is_some()
+            {
+                return Err(refuse(
+                    fp,
+                    "remote staging or prepared restore already ran for this activation",
+                    "re-read sandbox state and retry against a clean checkpoint",
+                ));
+            }
+            let local_checkpoint =
+                super::runtime_upgrade::node_effects::inspect_verified_local_checkpoint(
+                    self.cache_root(),
+                    &sandbox,
+                    pin,
+                )
+                .await
+                .map_err(|err| {
+                    let step = if err.code() == tonic::Code::Unavailable {
+                        "check local filesystem access and retry"
+                    } else {
+                        "re-evaluate the decided checkpoint or restore a clean checkpoint from a \
+                         confirmed backup"
+                    };
+                    refuse(err.code(), err.message(), step)
+                })?;
+            let is_remote_checkpoint =
+                is_remote_placement || local_checkpoint.has_remote_provenance;
+            if is_remote_checkpoint
+                && (sandbox.execution_metadata.is_some() || sandbox.execution_metadata_undecodable)
+            {
+                return Err(refuse(
+                    fp,
+                    "remote placement or replica provenance conflicts with an existing execution \
+                     binding (local disk may have been modified by a prior activation attempt)",
+                    "verify the source node and a confirmed backup before restoring a clean \
+                     checkpoint (do not delete local state until a confirmed backup exists)",
+                ));
+            }
+            if !local_checkpoint.matches_row_shape {
+                return Err(refuse(
+                    fp,
+                    "pinned local checkpoint manifest is missing, unreadable, or does not match \
+                     sandbox shape, encryption, or template",
+                    "verify the local checkpoint and restore a clean checkpoint matching the \
+                     decided runtime environment from a confirmed backup",
+                ));
+            }
+            if is_remote_checkpoint
+                && let Some(requested_uri) = ctx.suspend_restore_storage_uri.as_deref()
+            {
+                let parsed = pplx_space_artifact_model::ExactStorageUri::parse(requested_uri).ok();
+                if parsed.is_none() || local_checkpoint.verified_remote_source != parsed {
+                    return Err(refuse(
+                        fp,
+                        "requested suspend_restore_storage_uri does not match verified remote \
+                         replica provenance",
+                        "verify the backup URI and restore a clean checkpoint matching the \
+                         decided runtime environment",
+                    ));
                 }
-                _ => false,
-            };
-            let shape_mismatch = local_checkpoint
-                .as_ref()
-                .is_none_or(|ckpt| !ckpt.matches_row_shape);
-            let pre_fs_refused = pre_refused
-                || shape_mismatch
-                || remote_staged_disk_consumed
-                || requested_uri_mismatch;
+            }
             // Older node-managers left `instance/` `0700` to the VM uid. Repair
             // traversal before checking local materialization for BOTH encrypted
             // (same-node `instance/{cow,snapshot}.luks`) and plaintext
             // (`instance/rootfs.ext4`) checkpoints so a legacy private `instance/`
             // is not falsely rejected as unmaterialized.
-            if !pre_fs_refused {
-                start_stage_timeout(
-                    "restore.repair_retained_instance",
-                    START_TEMPLATE_RESOLUTION_TIMEOUT,
-                    &sandbox.id,
-                    super::create_support::repair_retained_instance_traversal(
-                        &self.node_manager,
-                        self.cache_root(),
-                        &sandbox.id,
-                    ),
-                )
-                .await?;
-            }
-            // When the row still pins `pin`, no remote staging or preparation ran
-            // for this start, the pinned manifest matches the row's shape,
-            // encryption, and (when encrypted) template digest, a remote-staged
-            // disk has not been consumed by an activation attempt, any requested
-            // storage URI on a remote checkpoint matches verified provenance,
-            // matching-encryption local checkpoint files are non-empty single-link
-            // regular files on disk, and (for plaintext) `instance/rootfs.ext4` is
-            // a restorable regular single-link file, complete the local restore
-            // without re-staging or mutating the pin. Otherwise refuse before
-            // touching any checkpoint file or DB pin.
-            let refuses_verified_target = pre_fs_refused
-                || !restore_staging::local_suspend_snapshot_materialized_for_encryption(
+            start_stage_timeout(
+                "restore.repair_retained_instance",
+                START_TEMPLATE_RESOLUTION_TIMEOUT,
+                &sandbox.id,
+                super::create_support::repair_retained_instance_traversal(
+                    &self.node_manager,
                     self.cache_root(),
                     &sandbox.id,
-                    sandbox.volume_encryption,
+                ),
+            )
+            .await?;
+            // Complete the local restore without re-staging or mutating the pin
+            // once the local checkpoint files and (for plaintext) rootfs pass
+            // regular single-link checks; otherwise refuse before mutating
+            // checkpoint contents or DB state.
+            if !restore_staging::local_suspend_snapshot_materialized_for_encryption(
+                self.cache_root(),
+                &sandbox.id,
+                sandbox.volume_encryption,
+            ) {
+                return Err(refuse(
+                    fp,
+                    "local suspend checkpoint files are missing, empty, or not accessible regular \
+                     single-link files",
+                    "check local filesystem access, or recover from a confirmed backup (or \
+                     cold-start from an intact disk if memory loss is acceptable)",
+                ));
+            }
+            if !sandbox.volume_encryption
+                && let Err(err) = super::runtime_upgrade::node_effects::require_plaintext_rootfs(
+                    &self
+                        .cache_root()
+                        .join(&sandbox.id)
+                        .join("instance")
+                        .join("rootfs.ext4"),
                 )
-                || (!sandbox.volume_encryption
-                    && super::runtime_upgrade::node_effects::require_plaintext_rootfs(
-                        &self
-                            .cache_root()
-                            .join(&sandbox.id)
-                            .join("instance")
-                            .join("rootfs.ext4"),
-                    )
-                    .is_err());
-            if refuses_verified_target {
-                return Err(Status::failed_precondition(format!(
-                    "cannot stage a remote suspend checkpoint over the runtime upgrade's decided \
-                     target {target} and artifact pin {pin} for sandbox {}",
-                    sandbox.id
-                )));
+            {
+                let detail = format!(
+                    "local plaintext rootfs unusable ({})",
+                    err.into_status().message()
+                );
+                return Err(refuse(
+                    fp,
+                    &detail,
+                    "check local filesystem access or recover from a matching intact backup \
+                     instead of cold-starting",
+                ));
             }
         } else if !remote_stage_completed && restored_snapshot.preparation.is_none() {
             let staging_lock = self.auto_lifecycle.staging_lock(&sandbox.id);
