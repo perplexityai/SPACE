@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst as SEQ};
 use std::{fs, sync::Arc};
 use tempfile::TempDir;
 
+use pplx_space_artifact_model::SnapshotArtifact as Art;
 use pplx_space_cpu_arch::Arch;
 use pplx_space_execution_common::environment::EnvironmentDefinition as Def;
 use pplx_space_execution_spec::{ExecutionMetadata as Ex, *};
@@ -21,6 +22,8 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::{
     ArtifactKind, ArtifactOrigin, LocalArtifactId as Pin, TransferScopeId,
 };
+use pplx_space_subject_model::SubjectId;
+use pplx_space_volmgr_client::*;
 use tonic::Code::{Aborted as AB, FailedPrecondition as FP, Unavailable as UN};
 use tonic::Status as St;
 
@@ -574,12 +577,7 @@ async fn supersession_node_selection_and_v_prefixed_legacy_symmetry() {
     assert!(got_rt.execution().environment().is_none() && got_rt.cpu_budget().is_none());
     let before = st.resolves.load(SEQ);
     eh(start_susp(&svp, &sp).await, AB, PAST);
-    assert!(
-        row(&svp, &sp)
-            .execution_metadata
-            .as_ref()
-            .is_some_and(|m| m.environment().is_none())
-    );
+    assert!(row(&svp, &sp).execution_metadata.is_none());
     eh(start_susp(&svp, &sp).await, AB, PAST);
     assert_eq!(st.resolves.load(SEQ), before);
 
@@ -677,7 +675,7 @@ async fn warm(s: &Svc, id: &str) -> St {
         .unwrap_err()
 }
 async fn rst(s: &Svc, q: &StartRequest, u: Option<&str>) -> St {
-    let f = s.restore_suspended_for_test(q, u.map(str::to_owned));
+    let f = s.restore_suspended_for_test(q, u.map(str::to_owned), None);
     f.await.unwrap_err()
 }
 
@@ -710,9 +708,9 @@ async fn ordinary_restore_and_full_rollback_fences() {
     let (_t2, svc2, s2, _, root2, _, _) = mk_susp(None, &e0, None, &node, true);
     set(&svc2, &s2, "execution_metadata_json='{not-json'");
     let row_u = row(&svc2, &s2);
-    assert!(row_u.execution_metadata.is_none());
+    assert!(row_u.execution_metadata.is_none() && row_u.execution_metadata_undecodable);
     seed_md(&root2, &row_u, &e0);
-    eh(start_susp(&svc2, &s2).await, AB, PAST);
+    eh(start_susp(&svc2, &s2).await, FP, "execution undecodable");
 
     let (rb_node, rej, cc, rc) = mk_node(&e0, &e1);
     let (_trb, svrb, srb, rrb) = mk_rb_svc(&rb_node, &e1, false);
@@ -721,7 +719,9 @@ async fn ordinary_restore_and_full_rollback_fences() {
     }
     seed_snap(&rrb, "other-sbx", "f-foreign", &e1);
     let rb = |n: &'static str| rb_call(&svrb, &srb, n, true);
-    eh(rb("f-e0-snap").await, FP, "superseded");
+    let rb_err = rb("f-e0-snap").await;
+    eh(rb_err.clone(), FP, "superseded");
+    eh(rb_err, FP, "auto_restart=false");
     eh(rb("f-foreign").await, FP, "another sandbox");
     assert_eq!((cc.load(SEQ), rc.load(SEQ)), (0, 0));
     let after = row(&svrb, &srb);
@@ -886,6 +886,14 @@ async fn warm_start_and_source_node_remote_recovery_fences() {
         rr.current_local_artifact_id == Some(p_rem)
             && rr.execution_metadata.as_ref() == Some(&e1_disk)
     );
+    eh(rst(&svcr, &sreq, None).await, FP, "superseded");
+    eh(rst(&svcr, &sreq, Some(URI)).await, FP, "superseded");
+    assert_eq!(row(&svcr, &sid).execution_metadata.as_ref(), Some(&e1_disk));
+    // A compatible remote-staged unbound producer is admitted and retains the saved binding.
+    let u_e1 = unb(&e1_disk);
+    let mut meta_ok = fmeta(&sid, Some(&u_e1), Some(p_rem));
+    meta_ok.local_artifact_id = Some(p_rem);
+    wj(&rsnap, "snapshot.json", &meta_ok);
     eh(rst(&svcr, &sreq, Some(URI)).await, AB, PAST);
     assert_eq!(row(&svcr, &sid).execution_metadata.as_ref(), Some(&e1_disk));
 
@@ -1008,4 +1016,850 @@ async fn mixed_version_fallback_and_current_node_refusal() {
     mode.store(0, SEQ);
     eh(start_susp(&svc, &id).await, AB, PAST);
     assert_eq!(allocs.load(SEQ), 1);
+}
+
+fn write_replica_provenance(dir: &Path, sid: SandboxId, base_uri: &str) {
+    let (base_path, query) = base_uri
+        .split_once('?')
+        .expect("base_uri must include query");
+    for (local_name, art) in [
+        ("snapshot.json", Art::Metadata),
+        ("vmstate", Art::VmState),
+        ("memory", Art::Memory),
+    ] {
+        let len = fs::metadata(dir.join(local_name)).unwrap().len();
+        let prov = verified_replica_provenance_path(local_name);
+        let pname = prov.file_name().unwrap().to_str().unwrap();
+        let val = serde_json::json!({
+            "version": VERIFIED_REPLICA_PROVENANCE_VERSION,
+            "raw": false,
+            "snapshot_artifact": art,
+            "subject_id": SubjectId::Sandbox(sid).to_string(),
+            "object_size": len,
+            "local_size": len,
+            "s3_uri": format!("{base_path}/{}?{query}", art.file_name()),
+        });
+        wj(dir, pname, &val);
+    }
+}
+
+async fn verified_start(
+    svc: &Svc,
+    id: &str,
+    uri: Option<&str>,
+    source_node: Option<&str>,
+    target: EnvironmentReference,
+    pin: Pin,
+) -> St {
+    let mut req = sreq(id, Some("suspend"), false);
+    req.suspend_restore_storage_uri = uri.map(ToOwned::to_owned);
+    req.suspend_restore_source_node = source_node.map(ToOwned::to_owned);
+    Box::pin(svc.start_sandbox_with_upgrade_authority(
+        req,
+        false,
+        act::IdentityFreeDirectActivationAuthority::LocalProducer,
+        StartAdmission {
+            verified_target_checkpoint: Some((target, pin)),
+            ..Default::default()
+        },
+    ))
+    .await
+    .unwrap_err()
+}
+
+#[tokio::test]
+async fn verified_replica_provenance_and_local_codec_fifo_safety() {
+    let (e0, e1) = environments();
+    let e1e = e1.environment();
+    let (root, rsid, aid) = (tempfile::tempdir().unwrap(), SandboxId::new(), Pin::new());
+    let rdir = root.path().join(rsid.to_string()).join("snapshot");
+    fs::create_dir_all(&rdir).unwrap();
+    let rm = fmeta(&rsid.to_string(), Some(&e1), Some(aid));
+    wrun(&rdir, &e0);
+    wj(&rdir, "snapshot.json", &rm);
+    wf(&rdir, "vmstate", b"v");
+    wf(&rdir, "memory", b"m");
+    let base_uri = format!("s3://bucket/suspend_snapshots/{rsid}?region=us-east-1");
+    write_replica_provenance(&rdir, rsid, &base_uri);
+
+    let mut rr = row_of(Some(&e1));
+    (
+        rr.id,
+        rr.current_local_artifact_id,
+        rr.current_local_artifact_origin,
+    ) = (rsid.to_string(), Some(aid), Some(ArtifactOrigin::Suspend));
+    let rp = [rr.id.as_str(), "snapshot"];
+    let opts = Opts::for_suspend_sandbox(&rr, false);
+    assert_eq!(
+        read_ckpt_with_opts(root.path(), &rp, &opts, false)
+            .unwrap()
+            .0
+            .into_execution()
+            .environment(),
+        e1e
+    );
+    let upg = ckpt_meta(&rr, root.path()).await.unwrap();
+    assert_eq!(upg.into_execution().environment(), e1e);
+    let st = inspect_verified_local_checkpoint(root.path(), &rr, aid)
+        .await
+        .unwrap();
+    assert!(st.matches_row_shape && st.has_remote_provenance);
+    assert_eq!(
+        st.verified_remote_source,
+        pplx_space_artifact_model::ExactStorageUri::parse(&base_uri).ok()
+    );
+    let wrong_uri = format!("s3://bucket/suspend_snapshots/{rsid}/other?region=us-east-1");
+    assert_ne!(
+        st.verified_remote_source,
+        pplx_space_artifact_model::ExactStorageUri::parse(&wrong_uri).ok()
+    );
+
+    // A FIFO `snapshot.json` must not block the async worker during codec lookup.
+    let (_t, svc, id) = mk_svc(SandboxState::Stopped, Some(&e1), None);
+    let snap = svc.cache_root().join(&id).join("snapshot");
+    fs::create_dir_all(&snap).unwrap();
+    nix::unistd::mkfifo(&snap.join("snapshot.json"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let codec = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        read_local_sidecar_codec(svc.cache_root(), &id),
+    )
+    .await
+    .expect("codec lookup must not block on FIFO");
+    assert_eq!(codec, crate::metrics::snapshot::CODEC_FULL);
+}
+
+#[tokio::test]
+async fn already_on_target_restore_fence_directional_and_pin_contracts() {
+    let cat = CompiledEnvironment::cached_for_architecture(Arch::X86_64).unwrap();
+    let (e0_entry, e1_entry) = cat
+        .iter()
+        .find_map(|f| {
+            f.upgrade_targets().iter().find_map(|t| {
+                let to = cat.iter().find(|e| e.definition().reference() == *t)?;
+                (f.runtime_ordering_key() < to.runtime_ordering_key()).then_some((f, to))
+            })
+        })
+        .expect("compiled catalog must contain a forward certified upgrade edge");
+    let (e0, e1) = (
+        e0_entry.definition().execution_requirements().unwrap(),
+        e1_entry.definition().execution_requirements().unwrap(),
+    );
+    let (e0_ref, e1_ref) = (e0.environment().unwrap(), e1.environment().unwrap());
+    let (d0, e0_2, d1, e1_2) = (
+        e0_entry.definition().clone(),
+        e0.clone(),
+        e1_entry.definition().clone(),
+        e1.clone(),
+    );
+    let e0_s = e0_ref.to_string();
+    let node = base_nm()
+        .unary("ResolveExecutionEnvironment", move |req: ResolveReq| {
+            let (d, e) = if req_env(&req) == Some(e0_s.as_str()) {
+                (&d0, &e0_2)
+            } else {
+                (&d1, &e1_2)
+            };
+            Ok(rresp(d, e, Sel::Restore))
+        })
+        .serve();
+    let (_t, svc, s, mut r, root, snap, pin) = mk_susp(Some(&e0), &e1, Some(&e0), &node, false);
+    wrun(&snap, &e1);
+    r.current_local_artifact_id = Some(pin);
+    let md = fs::read(root.join("metadata.json")).unwrap();
+
+    async fn launch(
+        svc: &Svc,
+        sbx: &SandboxRow,
+        vtc: Option<(EnvironmentReference, Pin)>,
+        remote_staged: bool,
+    ) -> St {
+        svc.start_from_checkpoint(crate::service::create::StartFromCheckpointLaunch {
+            vcpu: None,
+            activation_auto_lifecycle: None,
+            operation_activation_attempt_id: None,
+            sandbox: sbx,
+            blocking: false,
+            netns_path: None,
+            target_state: SandboxState::Started,
+            execution_generation: None,
+            space_api_route_identity: Default::default(),
+            route_identity_provenance:
+                crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::Unfenced,
+            open_activation_claim_eligible: false,
+            restored_snapshot: crate::service::create_support::RestoredSnapshotProvenance {
+                remote_snapshot_staged: remote_staged,
+                verified_target_checkpoint: vtc,
+                ..Default::default()
+            },
+            expected_node_execution: None,
+        })
+        .await
+        .unwrap_err()
+    }
+
+    eh(launch(&svc, &r, None, false).await, FP, "superseded");
+    eh(
+        launch(&svc, &r, Some((e1_ref, Pin::new())), false).await,
+        FP,
+        "does not match the checkpoint it pins",
+    );
+    let mut r_wrong_pin = r.clone();
+    r_wrong_pin.current_local_artifact_id = Some(Pin::new());
+    eh(
+        launch(&svc, &r_wrong_pin, Some((e1_ref, pin)), false).await,
+        FP,
+        "artifact pin",
+    );
+    eh(launch(&svc, &r, Some((e1_ref, pin)), false).await, AB, PAST);
+
+    // Same environment reference with a differing pinned kernel digest must still be refused.
+    let mut comps = e1.components().to_vec();
+    comps[0].digest = Some(format!("sha256:{}", "c".repeat(64)).parse().unwrap());
+    let custom_e1 = Ex::new(
+        e1.runtime().clone(),
+        e1.guest(),
+        e1.state_format().cloned(),
+        comps,
+    )
+    .unwrap()
+    .with_environment(e1_ref);
+    let mut r_custom_e1 = r.clone();
+    r_custom_e1.execution_metadata = Some(custom_e1.clone());
+    seed_md(&root, &r_custom_e1, &custom_e1);
+    assert!(matches!(
+        super::super::residual_saved_binding_admits_target_checkpoint(&r_custom_e1, e1_ref, &e1),
+        Err(Refusal::FinalOn(..))
+    ));
+    eh(
+        launch(&svc, &r_custom_e1, Some((e1_ref, pin)), false).await,
+        FP,
+        "incompatible execution components",
+    );
+    wf(&root, "metadata.json", &md);
+
+    // Reverse downgrade (`saved = E1`, pinned `E0` checkpoint, `target = E0`) must be refused.
+    let _ = seed_ckpt(&svc, &s, pin, &e0);
+    wrun(&snap, &e0);
+    let mut r_e1 = r.clone();
+    r_e1.execution_metadata = Some(e1.clone());
+    assert!(matches!(
+        super::super::residual_saved_binding_admits_target_checkpoint(&r_e1, e0_ref, &e0),
+        Err(Refusal::FinalOn(..))
+    ));
+    eh(
+        launch(&svc, &r_e1, Some((e0_ref, pin)), false).await,
+        FP,
+        "certified upgrade edge",
+    );
+    eh(launch(&svc, &r_e1, None, false).await, FP, "superseded");
+
+    // Unparseable saved execution metadata is refused on both `verified_target_checkpoint`
+    // and ordinary checkpoint checks once `execution_metadata_undecodable` is flagged.
+    let (_t2, svc2, _s2, mut r_u, root2, _, pin2) = mk_susp(None, &e0, None, &node, false);
+    r_u.current_local_artifact_id = Some(pin2);
+    r_u.execution_metadata_undecodable = true;
+    seed_md(&root2, &r_u, &e0);
+    eh(
+        launch(&svc2, &r_u, Some((e0_ref, pin2)), false).await,
+        FP,
+        "execution undecodable",
+    );
+    eh(
+        launch(&svc2, &r_u, None, false).await,
+        FP,
+        "execution undecodable",
+    );
+    eh(
+        launch(&svc2, &r_u, None, true).await,
+        FP,
+        "execution undecodable",
+    );
+}
+
+#[tokio::test]
+async fn remote_staged_superseded_restore_refuses_before_persisting_and_keeps_binding() {
+    let (e0, e1) = environments();
+    let cat = CompiledEnvironment::cached_for_architecture(e0.guest().architecture).unwrap();
+    let (d0, d1) = (cat[0].definition().clone(), cat[1].definition().clone());
+    let (s0, s1) = (
+        e0.environment().unwrap().to_string(),
+        e1.environment().unwrap().to_string(),
+    );
+    let allocs = Counter::default();
+    let al = allocs.clone();
+    let (e0c, e1c) = (e0.clone(), e1.clone());
+    let node = base_nm()
+        .unary(
+            "ResolveExecutionEnvironment",
+            move |req: ResolveReq| match req_env(&req) {
+                Some(e) if e == s0 => Ok(rresp(&d0, &e0c, Sel::Restore)),
+                Some(e) if e == s1 => Ok(rresp(&d1, &e1c, Sel::Restore)),
+                _ => Err(St::failed_precondition("revoked")),
+            },
+        )
+        .unary("Allocate", move |_: np::AllocateRequest| {
+            al.fetch_add(1, SEQ);
+            Err::<np::AllocateResponse, _>(St::aborted(PAST))
+        })
+        .serve();
+
+    // Both a bound older producer (E0) and an unbound older producer (unb(E0)) staged
+    // remotely onto a sandbox with saved binding E1 must refuse before Allocate and
+    // before persisting consumer metadata, leaving the saved binding unchanged.
+    for prod in [e0.clone(), unb(&e0)] {
+        let (_t, svc, id, _, _, snap, pin) = mk_susp(Some(&e1), &prod, Some(&e1), &node, true);
+        wrun(&snap, &prod);
+        let q = sreq(&id, Some("suspend"), false);
+        eh(rst(&svc, &q, Some(URI)).await, FP, "superseded");
+        let after = row(&svc, &id);
+        assert!(after.state.is_unowned(SandboxState::Suspended));
+        assert_eq!(after.current_local_artifact_id, Some(pin));
+        assert_eq!(after.execution_metadata.as_ref(), Some(&e1));
+        assert_eq!(allocs.load(SEQ), 0);
+    }
+
+    // A compatible remote-staged unbound E1 producer passes to Allocate and keeps E1.
+    let u_e1 = unb(&e1);
+    let (_t, svc, id, _, _, snap, _) = mk_susp(Some(&e1), &u_e1, Some(&e1), &node, true);
+    wrun(&snap, &u_e1);
+    let q = sreq(&id, Some("suspend"), false);
+    eh(rst(&svc, &q, Some(URI)).await, AB, PAST);
+    assert_eq!(allocs.load(SEQ), 1);
+    assert_eq!(row(&svc, &id).execution_metadata.as_ref(), Some(&e1));
+}
+
+#[tokio::test]
+async fn verified_target_checkpoint_refuses_remote_staging_and_enforces_uri_identity() {
+    let (_e0, e1_exec) = environments();
+    let e1_ref = e1_exec.environment().unwrap();
+    let (_tmp, svc, s) = mk_svc(SandboxState::Suspended, None, None);
+    let sid: SandboxId = s.parse().unwrap();
+    let pin = Pin::new();
+    let (root, snap) = seed_ckpt(&svc, &s, pin, &e1_exec);
+    let orig = fs::read(snap.join("snapshot.json")).unwrap();
+    adopt(&svc, &s, pin, &snap);
+    let r = row(&svc, &s);
+    assert_eq!(r.current_local_artifact_id, Some(pin));
+    seed_md(&root, &r, &e1_exec);
+    let ruri = format!("s3://space-test/suspend_snapshots/{s}/staged?region=us-east-1");
+    let other_uri = format!("s3://space-test/suspend_snapshots/{s}/other?region=us-east-1");
+    let (tm, ok) = ("cannot connect to node-manager", tonic::Code::Internal);
+    let assert_untouched = || {
+        assert_eq!(fs::read(snap.join("snapshot.json")).unwrap(), orig);
+        let after = row(&svc, &s);
+        assert!(
+            after.current_local_artifact_id == Some(pin)
+                && after.state.is_unowned(SandboxState::Suspended)
+        );
+    };
+
+    // Without verified replica provenance, local-only start succeeds, whereas
+    // any explicit remote storage URI MUST be refused rather than silently
+    // substituting the local checkpoint.
+    eh(
+        verified_start(&svc, &s, None, None, e1_ref, pin).await,
+        ok,
+        tm,
+    );
+    assert_untouched();
+    for src in [Some("other-node"), None] {
+        eh(
+            verified_start(&svc, &s, Some(&ruri), src, e1_ref, pin).await,
+            FP,
+            "decided target",
+        );
+        assert_untouched();
+    }
+
+    // With verified replica provenance for `ruri`, `ruri` is admitted, while
+    // a different URI or wrong pin is still refused before touching disk/pin.
+    write_replica_provenance(&snap, sid, &ruri);
+    for src in [Some("other-node"), None] {
+        eh(
+            verified_start(&svc, &s, Some(&ruri), src, e1_ref, pin).await,
+            ok,
+            tm,
+        );
+        assert_untouched();
+        eh(
+            verified_start(&svc, &s, Some(&other_uri), src, e1_ref, pin).await,
+            FP,
+            "decided target",
+        );
+        assert_untouched();
+        eh(
+            verified_start(&svc, &s, Some(&ruri), src, e1_ref, Pin::new()).await,
+            FP,
+            "decided target",
+        );
+        assert_untouched();
+    }
+
+    // Missing plaintext rootfs or vmstate (even with encrypted files in instance/) refuses.
+    fs::remove_file(root.join("instance/rootfs.ext4")).unwrap();
+    for (u, src) in [(Some(ruri.as_str()), Some("other-node")), (None, None)] {
+        eh(
+            verified_start(&svc, &s, u, src, e1_ref, pin).await,
+            FP,
+            "cannot stage",
+        );
+        assert_untouched();
+    }
+    wf(&root.join("instance"), "rootfs.ext4", b"x");
+    fs::remove_file(snap.join("vmstate")).unwrap();
+    for a in crate::snapshot_upload::encrypted_vm_artifacts() {
+        wf(&root.join("instance"), a.local_name, b"luks");
+    }
+    for (u, src) in [(Some(ruri.as_str()), Some("other-node")), (None, None)] {
+        eh(
+            verified_start(&svc, &s, u, src, e1_ref, pin).await,
+            FP,
+            "cannot stage",
+        );
+        assert_untouched();
+    }
+
+    // Absent sandbox refuses without inserting a row.
+    let absent = SandboxId::new().to_string();
+    eh(
+        verified_start(&svc, &absent, Some(&ruri), Some("other-node"), e1_ref, pin).await,
+        FP,
+        "decided target",
+    );
+    assert!(matches!(svc.lookup_sandbox(&absent), Err(st) if st.code() == tonic::Code::NotFound));
+}
+
+#[tokio::test]
+async fn retried_remote_direct_wake_and_pre_allocate_failure_does_not_strand() {
+    let cat = CompiledEnvironment::cached_for_architecture(Arch::X86_64).unwrap();
+    let e1_entry = cat
+        .iter()
+        .rfind(|e| {
+            e.definition()
+                .execution_requirements()
+                .ok()
+                .is_some_and(|x| x.runtime().kind == RuntimeKind::Firecracker)
+        })
+        .expect("catalog must have a Firecracker environment");
+    let e1_exec = e1_entry.definition().execution_requirements().unwrap();
+    let e1_ref = e1_exec.environment().unwrap();
+    let (e1_def, e1_exec2) = (e1_entry.definition().clone(), e1_exec.clone());
+
+    let fail_allocate = Arc::new(AtomicBool::new(true));
+    let fa = Arc::clone(&fail_allocate);
+    let node = base_nm()
+        .unary("ResolveExecutionEnvironment", move |_: ResolveReq| {
+            Ok(rresp(&e1_def, &e1_exec2, Sel::Restore))
+        })
+        .unary("Allocate", move |_: np::AllocateRequest| {
+            if fa.load(SEQ) {
+                Err(St::resource_exhausted("sentinel-no-slot"))
+            } else {
+                Ok(np::AllocateResponse {
+                    sandbox_uid: 10001,
+                    ..Default::default()
+                })
+            }
+        })
+        .unary("PrepareSandbox", |_: np::PrepareSandboxRequest| {
+            Err::<np::PrepareSandboxResponse, _>(St::aborted("sentinel-prepare-failed"))
+        })
+        .unary("Release", |_: np::ReleaseRequest| {
+            Ok(np::ReleaseResponse {})
+        })
+        .unary("CleanupSandbox", |_: np::CleanupSandboxRequest| {
+            Ok(np::CleanupSandboxResponse::default())
+        })
+        .serve();
+
+    let (_tmp, svc, s) = mk_svc(SandboxState::Restoring, None, Some(&node));
+    let sid: SandboxId = s.parse().unwrap();
+    let pin = Pin::new();
+    let (root, snap) = seed_ckpt(&svc, &s, pin, &e1_exec);
+    let orig = fs::read(snap.join("snapshot.json")).unwrap();
+    db::publish_restored_suspended_artifact(
+        &svc.db.lock().unwrap(),
+        &s,
+        pin,
+        &snap.to_string_lossy(),
+    )
+    .unwrap();
+    let ruri = format!("s3://space-test/suspend_snapshots/{s}/staged?region=us-east-1");
+    let other_uri = format!("s3://space-test/suspend_snapshots/{s}/different?region=us-east-1");
+    write_replica_provenance(&snap, sid, &ruri);
+    let r = row(&svc, &s);
+    assert!(
+        r.state.is_unowned(SandboxState::Suspended)
+            && r.current_local_artifact_id == Some(pin)
+            && r.execution_metadata.is_none()
+    );
+    seed_md(&root, &r, &e1_exec);
+
+    let this_node = test_node_id().to_string();
+    let other_node = format!("other-node-{}", uuid::Uuid::now_v7());
+    let op_id = crate::db::RuntimeUpgradeOperationId::from_uuid(uuid::Uuid::now_v7()).to_string();
+    let mut stage_req = sreq(&s, Some("suspend"), false);
+    stage_req.suspend_restore_storage_uri = Some(ruri.clone());
+    stage_req.suspend_restore_source_node = Some(other_node.clone());
+    Box::pin(svc.stage_missing_checkpoint(stage_req))
+        .await
+        .unwrap();
+
+    let next_gen = std::sync::atomic::AtomicU64::new(1);
+    let wake_err = |uri: &str, src: Option<&str>, cp: Option<Pin>| {
+        let g = next_gen.fetch_add(1, SEQ);
+        let req = internal_request(crate::proto::WakeRequest {
+            sandbox_id: s.clone(),
+            blocking: true,
+            start_context: Some(crate::proto::WakeStartContext {
+                route_identity: Some(crate::proto::SpaceApiRouteIdentity {
+                    sandbox_id: Some(s.clone()),
+                    route_generation: Some(g),
+                    current_node_id: Some(this_node.clone()),
+                    substrate_kind: crate::proto::SandboxSubstrateKind::Direct as i32,
+                    execution_generation: Some(g as i64),
+                    ..Default::default()
+                }),
+                suspend_restore_storage_uri: Some(uri.to_owned()),
+                suspend_restore_source_node: src.map(ToOwned::to_owned),
+                ..Default::default()
+            }),
+            runtime_upgrade: Some(crate::proto::WakeRuntimeUpgrade {
+                operation_id: op_id.clone(),
+                target_environment: e1_ref.to_string(),
+                authorization: Some(crate::proto::RuntimeUpgradeAuthorization {
+                    authorization_id: "auth-1".into(),
+                    reason: "test".into(),
+                    memory_loss: true,
+                }),
+                checkpoint_local_artifact_id: cp.map(|id| id.to_string()),
+            }),
+            ..Default::default()
+        });
+        let (svc, s, snap, orig) = (&svc, &s, &snap, &orig);
+        async move {
+            let err = Box::pin(svc.wake(req)).await.unwrap_err();
+            assert_eq!(fs::read(snap.join("snapshot.json")).unwrap(), *orig);
+            assert_eq!(row(svc, s).current_local_artifact_id, Some(pin));
+            err
+        }
+    };
+
+    // Wrong URI or wrong/missing pin is refused before reaching Allocate.
+    eh(
+        wake_err(&other_uri, Some(&other_node), Some(pin)).await,
+        FP,
+        "decided target",
+    );
+    for wp in [Some(Pin::new()), None] {
+        assert_eq!(wake_err(&ruri, Some(&other_node), wp).await.code(), FP);
+    }
+
+    async fn wait_suspended(svc: &Svc, id: &str) -> SandboxRow {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let r = row(svc, id);
+                if r.state.is_unowned(SandboxState::Suspended) {
+                    return r;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("activation cleanup must return sandbox to Suspended")
+    }
+
+    // Pre-Prepare Allocate failure leaves `execution_metadata` NULL so the
+    // subsequent identical remote Wake is NOT falsely stranded as disk-consumed.
+    for src in [Some(other_node.as_str()), None] {
+        eh(
+            wake_err(&ruri, src, Some(pin)).await,
+            tonic::Code::ResourceExhausted,
+            "sentinel-no-slot",
+        );
+        let after_alloc = wait_suspended(&svc, &s).await;
+        assert!(
+            after_alloc.execution_metadata.is_none(),
+            "Allocate failure must not commit execution_metadata or strand retries: {:?}",
+            after_alloc.execution_metadata,
+        );
+    }
+    crate::db::test_fixtures::other_release::failure_reason(
+        &svc.db.lock().unwrap(),
+        &s,
+        "cross-node restore artifact staging failed: transient s3 error",
+    );
+    eh(
+        wake_err(&ruri, Some(&other_node), Some(pin)).await,
+        tonic::Code::ResourceExhausted,
+        "sentinel-no-slot",
+    );
+    let _ = wait_suspended(&svc, &s).await;
+
+    // Once Allocate succeeds and execution reaches PrepareSandbox, the consumer
+    // is committed right before Prepare; a Prepare failure leaves `execution_metadata`
+    // populated so ANY retry against this remotely staged checkpoint refuses reuse
+    // (including retries that omit the storage URI or source node, keyed by durable
+    // `.volmgr-replica.json` provenance rather than caller hints).
+    fail_allocate.store(false, SEQ);
+    eh(
+        wake_err(&ruri, Some(&other_node), Some(pin)).await,
+        tonic::Code::Internal,
+        "sentinel-prepare-failed",
+    );
+    let after_prepare = wait_suspended(&svc, &s).await;
+    assert!(
+        after_prepare.current_local_artifact_id == Some(pin)
+            && after_prepare.execution_metadata.is_some(),
+        "Prepare failure must retain committed execution_metadata"
+    );
+    for src in [Some(other_node.as_str()), None] {
+        eh(wake_err(&ruri, src, Some(pin)).await, FP, "cannot stage");
+    }
+    eh(
+        verified_start(&svc, &s, None, None, e1_ref, pin).await,
+        FP,
+        "cannot stage",
+    );
+    // Partial provenance loss (deleting `.snapshot.json.volmgr-replica.json` while
+    // payload markers remain) must still classify the checkpoint as remote-staged
+    // and refuse reuse on no-hints retries and mismatched fallback URIs.
+    let snap_marker =
+        pplx_space_volmgr_client::verified_replica_provenance_path(snap.join("snapshot.json"));
+    fs::remove_file(&snap_marker).unwrap();
+    eh(
+        verified_start(&svc, &s, None, None, e1_ref, pin).await,
+        FP,
+        "cannot stage",
+    );
+    assert_eq!(row(&svc, &s).current_local_artifact_id, Some(pin));
+}
+
+#[tokio::test]
+async fn verified_target_source_local_downgrade_shape_and_early_undecodable_fences() {
+    let (e0, e1) = environments();
+    let e1_ref = e1.environment().unwrap();
+    let cat = CompiledEnvironment::cached_for_architecture(Arch::X86_64).unwrap();
+    let e1_def = cat
+        .iter()
+        .find(|e| e.definition().reference() == e1_ref)
+        .unwrap()
+        .definition()
+        .clone();
+    // Synthesize a distinct consumer environment with the SAME state format and
+    // boot artifacts as `e1` (so `select_restore_with_client` accepts it) but a
+    // different EnvironmentReference, ensuring `start_from_checkpoint`'s own
+    // `requested_execution.environment() == Some(target)` guard is exercised.
+    let mut alt_spec = e1_def.descriptor().spec().clone();
+    let RuntimeBinding::ManagedRelease(rel) = &mut alt_spec.runtime;
+    rel.digest = format!("sha256:{}", "d".repeat(64)).parse().unwrap();
+    let alt_def = Def::new(EnvironmentDescriptor::try_from(alt_spec).unwrap());
+    let alt_exec = alt_def.execution_requirements().unwrap();
+    assert_ne!(alt_exec.environment(), Some(e1_ref));
+
+    async fn wait_susp(svc: &Svc, id: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if row(svc, id).state.is_unowned(SandboxState::Suspended) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("activation cleanup must return sandbox to Suspended");
+    }
+
+    // 1. Source-local checkpoint on SourceNode WITH a fallback backup URI and
+    // retained `execution_metadata = Some(e1)` (no `.volmgr-replica.json`) must
+    // be admitted past the verified-target gate instead of misclassified as a
+    // consumed remote disk.
+    let allocs = Arc::new(AtomicUsize::new(0));
+    let resolves = Arc::new(AtomicUsize::new(0));
+    let downgrade = Arc::new(AtomicBool::new(false));
+    let (al, rs, dg, d_alt, d1, x_alt, x1) = (
+        Arc::clone(&allocs),
+        Arc::clone(&resolves),
+        Arc::clone(&downgrade),
+        alt_def,
+        e1_def,
+        alt_exec,
+        e1.clone(),
+    );
+    let node = base_nm()
+        .unary("ResolveExecutionEnvironment", move |_: ResolveReq| {
+            rs.fetch_add(1, SEQ);
+            if dg.load(SEQ) {
+                Ok(rresp(&d_alt, &x_alt, Sel::Restore))
+            } else {
+                Ok(rresp(&d1, &x1, Sel::Restore))
+            }
+        })
+        .unary("Allocate", move |_: np::AllocateRequest| {
+            al.fetch_add(1, SEQ);
+            Err::<np::AllocateResponse, _>(St::aborted(PAST))
+        })
+        .unary("Release", |_: np::ReleaseRequest| {
+            Ok(np::ReleaseResponse {})
+        })
+        .unary("CleanupSandbox", |_: np::CleanupSandboxRequest| {
+            Ok(np::CleanupSandboxResponse::default())
+        })
+        .serve();
+    let (_t, svc, s, _, root, snap, pin) = mk_susp(Some(&e1), &e1, Some(&e1), &node, true);
+    let backup_uri = format!("s3://space-test/suspend_snapshots/{s}/backup?region=us-east-1");
+    let mut src_req = sreq(&s, Some("suspend"), false);
+    src_req.suspend_restore_storage_uri = Some(backup_uri);
+    eh(
+        svc.restore_suspended_for_test(&src_req, None, Some((e1_ref, pin)))
+            .await
+            .unwrap_err(),
+        AB,
+        PAST,
+    );
+    wait_susp(&svc, &s).await;
+    assert_eq!(allocs.load(SEQ), 1);
+    assert_eq!(resolves.load(SEQ), 1);
+
+    // 2. If node-manager returns a different consumer environment for a
+    // verified-target (`e1`) checkpoint, `start_from_checkpoint` refuses before
+    // Allocate and leaves the sandbox binding unchanged.
+    downgrade.store(true, SEQ);
+    eh(
+        svc.restore_suspended_for_test(&src_req, None, Some((e1_ref, pin)))
+            .await
+            .unwrap_err(),
+        FP,
+        "decided target",
+    );
+    assert_eq!(resolves.load(SEQ), 2);
+    assert_eq!(allocs.load(SEQ), 1);
+    assert_eq!(row(&svc, &s).execution_metadata.as_ref(), Some(&e1));
+    downgrade.store(false, SEQ);
+
+    // 3. Non-regular plaintext `instance/rootfs.ext4` (directory) is refused
+    // before Allocate.
+    let rootfs = root.join("instance/rootfs.ext4");
+    fs::remove_file(&rootfs).unwrap();
+    fs::create_dir(&rootfs).unwrap();
+    eh(
+        verified_start(&svc, &s, None, None, e1_ref, pin).await,
+        FP,
+        "cannot stage",
+    );
+    assert_eq!(allocs.load(SEQ), 1);
+    fs::remove_dir(&rootfs).unwrap();
+    wf(&root.join("instance"), "rootfs.ext4", b"disk");
+
+    // 4. Encrypted row with plaintext `snapshot.json` (or mismatched encrypted
+    // template digest) is refused before Allocate even when `instance/*.luks` exist.
+    const HASH_B: &str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    set(&svc, &s, "volume_encryption=1");
+    wf(&root.join("instance"), "cow.luks", b"cow");
+    wf(&root.join("instance"), "snapshot.luks", b"snap");
+    eh(
+        verified_start(&svc, &s, None, None, e1_ref, pin).await,
+        FP,
+        "cannot stage",
+    );
+    let mut enc_meta = fmeta(&s, Some(&e1), Some(pin));
+    enc_meta.encrypted = true;
+    enc_meta.source.content_hash = Some(HASH_B.into());
+    wj(&snap, "snapshot.json", &enc_meta);
+    eh(
+        verified_start(&svc, &s, None, None, e1_ref, pin).await,
+        FP,
+        "cannot stage",
+    );
+    assert_eq!(allocs.load(SEQ), 1);
+    enc_meta.source.content_hash = Some(HASH_A.into());
+    wj(&snap, "snapshot.json", &enc_meta);
+    eh(
+        verified_start(&svc, &s, None, None, e1_ref, pin).await,
+        AB,
+        PAST,
+    );
+    wait_susp(&svc, &s).await;
+    assert_eq!(allocs.load(SEQ), 2);
+
+    // 5. Undecodable `execution_metadata_json` refuses early before mutation on
+    // encrypted ordinary restore, encrypted rollback (before stopping VM), and
+    // warm-start (before touching snapshot files).
+    set(&svc, &s, "execution_metadata_json='{corrupt'");
+    eh(start_susp(&svc, &s).await, FP, "execution undecodable");
+    assert_eq!(allocs.load(SEQ), 2);
+
+    let (rb_node, _, cc, _) = mk_node(&e0, &e1);
+    let (_trb, svrb, srb, rrb) = mk_rb_svc(&rb_node, &e1, true);
+    seed_snap(&rrb, &srb, "f-enc", &e1);
+    set(&svrb, &srb, "execution_metadata_json='{corrupt'");
+    eh(
+        rb_call(&svrb, &srb, "f-enc", true).await,
+        FP,
+        "execution undecodable",
+    );
+    assert_eq!(cc.load(SEQ), 0);
+
+    let (_tw, svw, sw) = mk_svc(SandboxState::Stopped, Some(&e1), None);
+    let wroot = svw.cache_root().join(&sw);
+    let (wsnap, winst, wdpin) = (wroot.join("snapshot"), wroot.join("instance"), Pin::new());
+    fs::create_dir_all(&wsnap).unwrap();
+    fs::create_dir_all(&winst).unwrap();
+    wf(&winst, "rootfs.ext4", b"disk");
+    wf(&wsnap, "snapshot.json", b"keep-me");
+    let (wnex, wdp) = (row(&svw, &sw).node_execution_id, winst.to_string_lossy());
+    svw.local_artifacts()
+        .publish_stopped(&sw, wnex, wdpin, &wdp)
+        .unwrap();
+    set(&svw, &sw, "execution_metadata_json='{corrupt'");
+    eh(warm(&svw, &sw).await, FP, "execution undecodable");
+    assert_eq!(fs::read(wsnap.join("snapshot.json")).unwrap(), b"keep-me");
+    assert_eq!(row(&svw, &sw).current_local_artifact_id, Some(wdpin));
+}
+
+#[test]
+fn local_suspend_snapshot_materialized_rejects_mixed_encrypted_dirs_symlinks_and_hardlinks() {
+    use crate::service::start::restore_staging::local_suspend_snapshot_materialized_for_encryption as chk;
+    let tmp = tempfile::tempdir().unwrap();
+    let sid = "sbx-enc-check";
+    let (snap, inst) = (
+        tmp.path().join(sid).join("snapshot"),
+        tmp.path().join(sid).join("instance"),
+    );
+    fs::create_dir_all(&snap).unwrap();
+    fs::create_dir_all(&inst).unwrap();
+    let c = |enc| chk(tmp.path(), sid, enc);
+    wf(&inst, "cow.luks", b"cow");
+    wf(&inst, "snapshot.luks", b"snap");
+    assert!(c(true) && !c(false));
+    wf(&inst, "snapshot.luks", b"");
+    assert!(!c(true));
+    wf(&inst, "snapshot.luks", b"snap");
+    wf(&snap, "cow.luks", b"partial-cow");
+    assert!(!c(true));
+    wf(&snap, "snapshot.luks", b"");
+    assert!(!c(true));
+    wf(&snap, "snapshot.luks", b"staged-snap");
+    assert!(c(true));
+    wf(&snap, "vmstate", b"v");
+    wf(&snap, "memory", b"");
+    assert!(!c(false));
+    wf(&snap, "memory", b"m");
+    assert!(c(false));
+    #[cfg(unix)]
+    {
+        let alias = tmp.path().join("memory-hardlink");
+        fs::hard_link(snap.join("memory"), &alias).unwrap();
+        assert!(!c(false));
+        fs::remove_file(&alias).unwrap();
+        assert!(c(false));
+        let real = tmp.path().join("real-vmstate");
+        wf(tmp.path(), "real-vmstate", b"v");
+        fs::remove_file(snap.join("vmstate")).unwrap();
+        symlink(&real, snap.join("vmstate")).unwrap();
+        assert!(!c(false));
+    }
+    fs::remove_dir_all(&snap).unwrap();
+    fs::write(&snap, b"not-a-dir").unwrap();
+    assert!(!c(true));
 }

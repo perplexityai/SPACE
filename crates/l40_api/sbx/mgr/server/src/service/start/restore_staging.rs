@@ -25,6 +25,71 @@ fn snapshot_artifacts_materialized(
         .all(|artifact| dir.join(artifact.local_name).exists())
 }
 
+fn unlinked_regular_snapshot_artifact(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path)
+            .map(|meta| meta.file_type().is_file() && meta.len() > 0 && meta.nlink() == 1)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::symlink_metadata(path)
+            .map(|meta| meta.file_type().is_file() && meta.len() > 0)
+            .unwrap_or(false)
+    }
+}
+
+fn regular_snapshot_artifacts_materialized(
+    dir: &std::path::Path,
+    artifacts: &[crate::snapshot_upload::Artifact],
+) -> bool {
+    artifacts
+        .iter()
+        .all(|artifact| unlinked_regular_snapshot_artifact(&dir.join(artifact.local_name)))
+}
+
+fn all_snapshot_artifacts_absent(
+    dir: &std::path::Path,
+    artifacts: &[crate::snapshot_upload::Artifact],
+) -> bool {
+    artifacts.iter().all(|artifact| {
+        matches!(
+            crate::rootfs_encryption::path_present(&dir.join(artifact.local_name)),
+            Ok(false)
+        )
+    })
+}
+
+pub(in crate::service) fn local_suspend_snapshot_materialized_for_encryption(
+    cache_dir: &std::path::Path,
+    sandbox_id: &str,
+    volume_encryption: bool,
+) -> bool {
+    let sandbox_dir = cache_dir.join(sandbox_id);
+    let snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
+    let instance_dir = sandbox_dir.join(LOCAL_INSTANCE_DIR);
+
+    if volume_encryption {
+        let encrypted_artifacts = crate::snapshot_upload::encrypted_vm_artifacts();
+        if all_snapshot_artifacts_absent(&snapshot_dir, &encrypted_artifacts) {
+            regular_snapshot_artifacts_materialized(&instance_dir, &encrypted_artifacts)
+        } else {
+            // `reconstruct_encrypted_restore_devices` picks each encrypted file from
+            // `snapshot/` independently when present, so any present or unreadable
+            // entry there requires the complete regular non-empty pair in `snapshot/`
+            // rather than mixing with `instance/`.
+            regular_snapshot_artifacts_materialized(&snapshot_dir, &encrypted_artifacts)
+        }
+    } else {
+        regular_snapshot_artifacts_materialized(
+            &snapshot_dir,
+            crate::snapshot_upload::COMMON_VM_ARTIFACTS,
+        )
+    }
+}
+
 pub(in crate::service) fn local_suspend_snapshot_materialized(
     cache_dir: &std::path::Path,
     sandbox_id: &str,
@@ -114,6 +179,38 @@ pub(in crate::service) async fn prepare_suspend_restore_dir(
     {
         return Err(RestoreError::AdmissionRejected(Status::aborted(
             "restore execution changed before staging",
+        )));
+    }
+    if !sandbox.volume_encryption
+        && let Err(e) = crate::service::runtime_upgrade::node_effects::unlink_pinned_snapshot_file(
+            service.cache_root(),
+            &sandbox_id,
+            "runtime.json",
+        )
+    {
+        if existing_scope.is_none() {
+            let unwind = service.db_conn().and_then(|c| {
+                crate::db::consume_prepared_checkpoint(&c, sandbox, &scope)
+                    .map_err(|u| Status::internal(u.to_string()))
+            });
+            match unwind {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(sandbox_id = %sandbox_id, "restore scope lost ownership unwinding stale runtime.json failure");
+                    return Err(RestoreError::AdmissionRejected(Status::aborted(
+                        "restore execution changed while unwinding stale runtime.json failure",
+                    )));
+                }
+                Err(u) => {
+                    tracing::warn!(sandbox_id = %sandbox_id, error = %u, "failed to unwind restore scope after stale runtime.json failure");
+                    return Err(RestoreError::Other(format!(
+                        "remove stale runtime.json: {e}; unwind scope failed: {u}"
+                    )));
+                }
+            }
+        }
+        return Err(RestoreError::Other(format!(
+            "remove stale runtime.json: {e}"
         )));
     }
     let owner = &sandbox.user;

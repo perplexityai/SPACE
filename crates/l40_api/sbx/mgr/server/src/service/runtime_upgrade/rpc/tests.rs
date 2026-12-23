@@ -16,7 +16,8 @@ use tonic::Status;
 
 use super::super::Refusal;
 use super::super::node_effects::tests::{
-    Fixture, certified_target, checkpoint_sidecar, environments, fixture, recording, resolution_of,
+    DIGEST, Fixture, certified_target, checkpoint_sidecar, environments, fixture,
+    fixture_with_template_hash, recording, resolution_of,
 };
 use crate::db::{RuntimeUpgradeOperationId, RuntimeUpgradePhase};
 use crate::node_manager_transport::fake::FakeNodeManager;
@@ -1012,10 +1013,11 @@ async fn a_suspended_sandbox_already_on_its_target_is_restored_in_place() {
 #[tokio::test]
 async fn a_checkpoint_on_the_target_counts_only_if_it_is_the_pinned_one() {
     for encrypted in [false, true] {
-        let f = fixture(
+        let f = fixture_with_template_hash(
             SandboxState::Suspended,
             encrypted,
             FakeNodeManager::default(),
+            Some(DIGEST),
         );
         let target = certified_target(&f.source);
         std::fs::write(
