@@ -7,9 +7,9 @@
 //! snapshot's source node. The statement reads `snapshots`, which
 //! `pplx-space-snapshot-store` owns, and resolves each node through
 //! `node_k8s`, which `pplx-space-node-registration-store` owns. The volume-key
-//! owner lookup also reads `public_operations`, owned by
-//! `pplx-space-public-operation-store`, to find destinations being restored
-//! from that sandbox. These queries write nothing.
+//! owner lookup also reads the `credmgr_restoring_fork_targets` projection of
+//! `public_operations`, owned by `pplx-space-public-operation-store`, to find
+//! destinations being restored from that sandbox. These queries write nothing.
 
 use pplx_space_accounts::OrgId;
 use pplx_space_k8s_ids::{K8sNodeName, K8sNodeUid};
@@ -134,9 +134,8 @@ pub async fn volume_key_owner_for_k8s_node(
     Ok(allowed.then_some(owner))
 }
 
-/// Read the versioned fork relationship recorded by the operation engine.
-/// Validate the stored target before casting it so malformed old payloads
-/// grant no access while the join can still use the sandbox UUID index.
+/// The database exposes only validated restoring-fork IDs, without giving the
+/// credential role access to operation payloads and their service grants.
 async fn restoring_fork_targets(
     executor: impl Executor<'_>,
     source: SandboxId,
@@ -144,21 +143,13 @@ async fn restoring_fork_targets(
 ) -> Result<Vec<SandboxId>, DbError> {
     Ok(sqlx::query_scalar(sql!(
         "SELECT DISTINCT target.id
-         FROM public_operations operation
+         FROM credmgr_restoring_fork_targets operation
          JOIN sandboxes target
-           ON target.id = CASE
-               WHEN pg_input_is_valid(operation.payload_json #>> '{payload,target_sandbox_id}', 'uuid')
-               THEN (operation.payload_json #>> '{payload,target_sandbox_id}')::UUID
-           END
+           ON target.id = operation.target_sandbox_id
          WHERE operation.org_id = $2 AND target.org_id = $2
-           AND operation.kind = 'fork_sandbox'
-           AND operation.target_id IN ($1, 'sbx_' || $1)
-           AND operation.state IN ('queued', 'running')
-           AND operation.payload_json ->> 'version' = '1'
-           AND operation.payload_json #>> '{payload,source_sandbox_id}' = $1
-           AND operation.payload_json #>> '{payload,workflow,phase}' = 'restoring_target'"
+           AND operation.source_sandbox_id = $1"
     ))
-    .bind(source.to_string())
+    .bind(source)
     .bind(org_id)
     .fetch_all(executor.into_sqlx())
     .await?)

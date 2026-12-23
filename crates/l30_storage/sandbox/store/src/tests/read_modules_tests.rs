@@ -533,6 +533,11 @@ async fn volume_key_copy_access_requires_a_recorded_restoring_target() -> TestRe
         })
         .connect(&db.database_url)
         .await?;
+    assert!(!sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT has_column_privilege(current_user, 'public.public_operations', 'payload_json', 'SELECT')"
+    ))
+    .fetch_one(&restricted)
+    .await?);
     let source = insert_sandbox(pool, None, "started").await?;
     let target = insert_sandbox(pool, None, "restoring").await?;
     let node = insert_k8s_node(pool, "uid-copy").await?;
@@ -617,6 +622,10 @@ async fn volume_key_copy_access_requires_a_recorded_restoring_target() -> TestRe
                     "/payload/source_sandbox_id",
                     Uuid::now_v7().to_string().into(),
                 ),
+                false,
+            ),
+            (
+                changed("/payload/source_sandbox_id", "invalid-id".into()),
                 false,
             ),
             (
