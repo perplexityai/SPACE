@@ -2237,6 +2237,13 @@ message RestoreArtifactAsNewContext {
   // Immutable target assignment. Artifact metadata must match it before any
   // restore files or node-local sandbox state are published.
   bool volume_encryption = 7;
+  // Effective target network policy seeded from the pod annotation so
+  // net-gateway enforces it before guest_ready, matching cold create.
+  // Older shims omit these fields; sbx-mgr then inherits template policy until
+  // node-ctl reconciles.
+  optional space.net.policy.v1.NetworkPolicyV1 network_policy = 8;
+  uint64 network_policy_generation = 9;
+  space.net.policy.v1.PolicyAuthority network_policy_authority = 10;
 }
 
 message AutoLifecycleDeleteReceipt {

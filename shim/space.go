@@ -526,8 +526,24 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		return nil, err
 	}
 	if artifactRestore != nil {
+		// A restore-as-new fork creates a brand-new sandbox from an artifact,
+		// so it has no stored node-local policy and must seed net-gateway from
+		// the pod annotation before guest_ready just like cold create.
+		sandboxNetworkPolicy, err := spec.sandboxNetworkPolicy()
+		if err != nil {
+			emitShimStepError("create", "parse_network_policy", "parse_network_policy", err)
+			return nil, status.Errorf(codes.InvalidArgument, "parse sandbox network policy: %v", err)
+		}
+		if len(sandboxNetworkPolicy.Policy.GetEgressForwardRules()) > 0 {
+			err := errors.New(egressForwardRulesNotSupported)
+			emitShimStepError("create", "unsupported_network_policy", "unsupported_network_policy", err)
+			return nil, status.Errorf(codes.InvalidArgument, "parse sandbox network policy: %v", err)
+		}
 		artifactRestore.DiskIoMaxOperationsPerSec = sandboxDiskIOMaxOperationsPerSec
 		artifactRestore.DiskIoMaxBandwidthMibPerSec = sandboxDiskIOMaxBandwidthMiBPerSec
+		artifactRestore.NetworkPolicy = sandboxNetworkPolicy.Policy
+		artifactRestore.NetworkPolicyGeneration = sandboxNetworkPolicy.Generation
+		artifactRestore.NetworkPolicyAuthority = sandboxNetworkPolicy.Authority
 	}
 	if useStartRPC {
 		if requestedSandboxID == nil {
