@@ -446,6 +446,39 @@ async fn attributed_k8s_nodes_take_only_the_latest_execution_and_need_a_uid() ->
     assert!(volume_key_allowed(pool, id, newer, "uid-newer").await?);
     assert!(!volume_key_allowed(pool, id, older, "uid-older").await?);
     sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET state = 'creating'
+         WHERE sandbox_id = $1 AND generation = 2"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    for (lifecycle, allowed) in [
+        ("created", true),
+        ("stopped", true),
+        ("failed", false),
+        ("suspended", false),
+    ] {
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET lifecycle = $2, target_node_id = $3 WHERE id = $1"
+        ))
+        .bind(id)
+        .bind(lifecycle)
+        .bind(older)
+        .execute(pool)
+        .await?;
+        assert_eq!(
+            volume_key_allowed(pool, id, newer, "uid-newer").await?,
+            allowed
+        );
+        assert!(!volume_key_allowed(pool, id, older, "uid-older").await?);
+    }
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'started', target_node_id = NULL WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
         "UPDATE node_k8s SET k8s_node_uid = 'uid-replacement' WHERE node_id = $1"
     ))
     .bind(newer)

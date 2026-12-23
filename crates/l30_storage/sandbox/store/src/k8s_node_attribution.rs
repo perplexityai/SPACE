@@ -28,7 +28,7 @@ pub struct AttributedK8sNode {
 }
 
 /// The registered nodes named by the sandbox's active placement, target
-/// placement, or active Kubernetes execution while it occupies a worker.
+/// placement while it occupies a worker, or its live Kubernetes execution.
 /// Snapshot source nodes are not included. Placement resolves through the
 /// current node registration; it does not retain a replaced Kubernetes UID.
 pub async fn attributed_k8s_nodes_for_sandbox(
@@ -43,25 +43,28 @@ async fn read_attributed_k8s_nodes(
     sandbox_ids: &[SandboxId],
     snapshot_id: Option<SnapshotId>,
 ) -> Result<Vec<AttributedK8sNode>, DbError> {
-    // The subject CTE applies one lifecycle fence to every placement source.
-    // Snapshot vending retains historical attribution; a saved target on a
-    // suspended sandbox is an artifact location, not current execution work.
+    // Cold starts keep `created` or `stopped` until the worker succeeds, so
+    // their live execution is evidence even before the lifecycle advances.
+    // Saved placement remains fenced: a suspended target can be an artifact pin.
     Ok(sqlx::query_as::<_, AttributedK8sNode>(sql!(
         "WITH subjects AS (
-             SELECT id, org_id, active_node_id, target_node_id FROM sandboxes
+             SELECT id, org_id, lifecycle, active_node_id, target_node_id FROM sandboxes
              WHERE id = ANY($1::UUID[])
-               AND ($2::UUID IS NOT NULL OR lifecycle = ANY($3::TEXT[]))
+         ), placements AS (
+             SELECT active_node_id, target_node_id FROM subjects
+             WHERE $2::UUID IS NOT NULL OR lifecycle = ANY($3::TEXT[])
          ), latest_execution AS (
              SELECT DISTINCT ON (e.sandbox_id) e.k8s_node_name
              FROM sandbox_k8s_executions e JOIN subjects s ON s.id = e.sandbox_id
              WHERE e.k8s_node_name IS NOT NULL
                AND ($2::UUID IS NOT NULL OR
-                    (e.active AND e.state IN ('creating', 'created', 'running', 'recovering')))
+                    (e.active AND e.state IN ('creating', 'created', 'running', 'recovering')
+                     AND (s.lifecycle = ANY($3::TEXT[]) OR s.lifecycle IN ('created', 'stopped'))))
              ORDER BY e.sandbox_id, e.generation DESC
          ), candidate_nodes AS (
-             SELECT active_node_id AS node_id FROM subjects
+             SELECT active_node_id AS node_id FROM placements
              UNION
-             SELECT target_node_id AS node_id FROM subjects
+             SELECT target_node_id AS node_id FROM placements
              UNION
              SELECT snapshot.source_node_id AS node_id
              FROM snapshots snapshot
