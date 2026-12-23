@@ -921,7 +921,11 @@ enum Egress {
     /// Default deny with one allow rule, one deny rule, and one credential
     /// rule (which requires TLS interception).
     Ruled,
+    /// Default deny with one allow rule other than [`Egress::Ruled`]'s.
+    RuledOther,
 }
+
+const RULED_OTHER_ALLOW_DOMAIN: &str = "docs.example.com";
 
 const RULED_ALLOW_DOMAIN: &str = "api.example.com";
 const RULED_DENY_CIDR: &str = "203.0.113.0/24";
@@ -943,6 +947,12 @@ fn wire_policy(egress: Egress) -> policy_proto::NetworkPolicyV1 {
     match egress {
         Egress::Allow => rule_less(policy_proto::EgressDefaultAction::Allow),
         Egress::Deny => rule_less(policy_proto::EgressDefaultAction::Deny),
+        Egress::RuledOther => policy_proto::NetworkPolicyV1 {
+            allow: vec![policy_proto::EgressDestinationV1 {
+                destination: Some(Destination::Domain(RULED_OTHER_ALLOW_DOMAIN.to_string())),
+            }],
+            ..rule_less(policy_proto::EgressDefaultAction::Deny)
+        },
         Egress::Ruled => policy_proto::NetworkPolicyV1 {
             version,
             egress_default_action: policy_proto::EgressDefaultAction::Deny as i32,
@@ -984,6 +994,13 @@ fn stored_policy(egress: Egress) -> NetworkPolicyV1 {
     match egress {
         Egress::Allow => NetworkPolicyV1::allow_all(),
         Egress::Deny => NetworkPolicyV1::deny_all(),
+        Egress::RuledOther => {
+            let mut policy = NetworkPolicyV1::deny_all();
+            policy.egress.allow = vec![EgressDestinationV1::Domain(
+                RULED_OTHER_ALLOW_DOMAIN.parse().unwrap(),
+            )];
+            policy
+        }
         Egress::Ruled => NetworkPolicyV1 {
             version: NetworkPolicyVersion::V1,
             egress: EgressPolicyV1 {
@@ -1793,17 +1810,19 @@ fn fake_template_manager_serving(
 async fn override_with_cached_default(
     template_manager: Arc<crate::template_resolver::fake::FakeTemplateResolver>,
 ) -> (SandboxManagerService, String) {
+    override_with_cached_default_holding(template_manager, &NetworkPolicyV1::deny_all()).await
+}
+
+/// [`override_with_cached_default`] with `held` as the override.
+async fn override_with_cached_default_holding(
+    template_manager: Arc<crate::template_resolver::fake::FakeTemplateResolver>,
+    held: &NetworkPolicyV1,
+) -> (SandboxManagerService, String) {
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &id, SandboxState::Stopped);
-    crate::db::set_network_policy_fields(
-        &conn,
-        &id,
-        Some(&NetworkPolicyV1::deny_all()),
-        2,
-        PolicyAuthority::Cluster,
-    )
-    .unwrap();
+    crate::db::set_network_policy_fields(&conn, &id, Some(held), 2, PolicyAuthority::Cluster)
+        .unwrap();
     let service = SandboxManagerService::new_with_options(
         conn,
         SandboxManagerServiceOptions {
@@ -3673,8 +3692,9 @@ fn assert_override_kept(service: &SandboxManagerService, id: &str, case: &str) {
 }
 
 /// A guarded clear expecting the template's default at generation 5 clears
-/// the override only onto a served default with the expected content, under
-/// any authority or generation, or onto deny-all. A local or newer default
+/// the override only onto a served default with the expected content, a
+/// local one or one at the same or a newer cluster generation, or onto
+/// deny-all. A local or newer default
 /// with other content is refused with the template-policy dependency marker
 /// and the row is unchanged; an older default is still unavailable.
 #[tokio::test(start_paused = true)]
@@ -3738,8 +3758,9 @@ async fn a_guarded_clear_over_a_served_default_other_than_the_expected_one() {
     }
 }
 
-/// After a refusal for other content, the sender expecting the served
-/// default clears the override onto it.
+/// After a refusal for other content, a cluster hint with the served
+/// default's content clears the override onto it, a served local default
+/// included.
 #[tokio::test(start_paused = true)]
 async fn a_refused_guarded_clear_converges_once_the_served_default_is_expected() {
     use PolicyAuthority::{Cluster, Local};
@@ -3763,12 +3784,7 @@ async fn a_refused_guarded_clear_converges_once_the_served_default_is_expected()
         assert_override_kept(&service, &id, &case);
 
         service
-            .set_network_policy(guarded_clear_expecting(
-                &id,
-                authority,
-                generation,
-                Egress::Ruled,
-            ))
+            .set_network_policy(guarded_clear_expecting(&id, Cluster, 6, Egress::Ruled))
             .await
             .expect(&case);
         let row = service.lookup_sandbox(&id).unwrap();
@@ -3798,4 +3814,170 @@ async fn an_unguarded_clear_takes_a_newer_or_local_default_with_other_content() 
         assert!(row.network_policy_override.is_none(), "{case}");
         drain_service_tasks(&service).await;
     }
+}
+
+/// A refused guarded clear keeps the override even when it allows more than
+/// both the expected default and the served one.
+#[tokio::test(start_paused = true)]
+async fn a_refused_guarded_clear_keeps_an_allow_all_override() {
+    use PolicyAuthority::{Cluster, Local};
+    for (authority, generation) in [(Local, 0), (Cluster, 6)] {
+        let case = format!("{authority:?} generation {generation}");
+        let (service, id) = override_with_cached_default_holding(
+            template_manager_serving_under(authority, generation, Egress::RuledOther),
+            &NetworkPolicyV1::allow_all(),
+        )
+        .await;
+
+        let error = service
+            .set_network_policy(guarded_clear_expecting(&id, Cluster, 5, Egress::Ruled))
+            .await
+            .expect_err(&case);
+
+        assert_eq!(
+            error.code(),
+            tonic::Code::FailedPrecondition,
+            "{case}: {error}"
+        );
+        assert!(
+            pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+            "{case}"
+        );
+        let row = service.lookup_sandbox(&id).unwrap();
+        assert_eq!(
+            row.network_policy_override,
+            Some(NetworkPolicyV1::allow_all()),
+            "{case}"
+        );
+        assert_eq!(row.network_policy_generation, 2, "{case}");
+        drain_service_tasks(&service).await;
+    }
+}
+
+/// Template Manager without the current-read RPC, serving `egress` at
+/// `generation` under cluster authority, `answers` shared so a test can
+/// change it between sends.
+fn template_manager_without_read(
+    answers: Arc<std::sync::Mutex<(u64, Egress)>>,
+) -> Arc<crate::template_resolver::fake::FakeTemplateResolver> {
+    Arc::new(
+        crate::template_resolver::fake::FakeTemplateResolver::new(move || {
+            let (generation, egress) = *answers.lock().unwrap();
+            let mut response =
+                tonic::Response::new(pplx_space_template_mgr_client::proto::GetTemplateResponse {
+                    network_policy: Some(wire_policy(egress)),
+                    network_policy_generation: generation,
+                    network_policy_authority: policy_proto::PolicyAuthority::Cluster as i32,
+                    ..Default::default()
+                });
+            pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+                .receipt(&mut response);
+            Ok(response)
+        })
+        .refusing_policy_reads(tonic::Status::unimplemented("no such method")),
+    )
+}
+
+/// With a Template Manager answering only through the cache, a cached
+/// default that fails only the content check isn't kept: once the default
+/// changes, the next guarded clear reads the new one and clears onto it.
+#[tokio::test(start_paused = true)]
+async fn a_cached_default_refused_for_its_content_is_read_again() {
+    let answers = Arc::new(std::sync::Mutex::new((6, Egress::RuledOther)));
+    let (service, id) =
+        override_with_cached_default(template_manager_without_read(answers.clone())).await;
+
+    let error = service
+        .set_network_policy(guarded_clear_expecting(
+            &id,
+            PolicyAuthority::Cluster,
+            5,
+            Egress::Allow,
+        ))
+        .await
+        .expect_err("the served default has other content");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert!(pplx_space_sbx_mgr_client::is_template_policy_dependency(
+        &error
+    ));
+    assert_override_kept(&service, &id, "refused");
+    assert!(
+        service
+            .template_network_policies
+            .cached("seed")
+            .await
+            .is_none(),
+        "the refused default isn't kept"
+    );
+
+    *answers.lock().unwrap() = (7, Egress::Allow);
+    service
+        .set_network_policy(guarded_clear_expecting(
+            &id,
+            PolicyAuthority::Cluster,
+            7,
+            Egress::Allow,
+        ))
+        .await
+        .expect("the new default is read without waiting for the cache to expire");
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert!(row.network_policy_override.is_none());
+    drain_service_tasks(&service).await;
+}
+
+/// With a Template Manager answering only through the cache, a guarded
+/// clear expecting a default Template Manager doesn't serve yet is still
+/// retried and takes it once served; a clear without a reference still
+/// takes a newer default with other content.
+#[tokio::test(start_paused = true)]
+async fn the_cache_only_path_keeps_its_retry_and_unguarded_clears() {
+    let answers = Arc::new(std::sync::Mutex::new((4, Egress::Allow)));
+    let (service, id) =
+        override_with_cached_default(template_manager_without_read(answers.clone())).await;
+
+    let error = service
+        .set_network_policy(guarded_clear_expecting(
+            &id,
+            PolicyAuthority::Cluster,
+            5,
+            Egress::Allow,
+        ))
+        .await
+        .expect_err("the served default is older");
+    assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
+    assert_override_kept(&service, &id, "older");
+
+    *answers.lock().unwrap() = (5, Egress::Allow);
+    service
+        .set_network_policy(guarded_clear_expecting(
+            &id,
+            PolicyAuthority::Cluster,
+            5,
+            Egress::Allow,
+        ))
+        .await
+        .expect("the expected default is served now");
+    assert!(
+        service
+            .lookup_sandbox(&id)
+            .unwrap()
+            .network_policy_override
+            .is_none()
+    );
+    drain_service_tasks(&service).await;
+
+    let answers = Arc::new(std::sync::Mutex::new((6, Egress::RuledOther)));
+    let (service, id) = override_with_cached_default(template_manager_without_read(answers)).await;
+    service
+        .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+        .await
+        .expect("a clear without a reference takes the newer default");
+    assert!(
+        service
+            .lookup_sandbox(&id)
+            .unwrap()
+            .network_policy_override
+            .is_none()
+    );
+    drain_service_tasks(&service).await;
 }

@@ -2007,7 +2007,10 @@ message SetNetworkPolicyRequest {
   // generation or a locally owned override, answering SKIP with that policy
   // as effective_policy, and an inheriting sandbox takes the default Sandbox
   // Manager serves once it meets the expected one, which can be newer or
-  // owned locally. applied_policy_ref reports what the gateway installed.
+  // owned locally. With a reference, that served default must also have the
+  // expected content or be exactly deny-all; otherwise the update is
+  // FAILED_PRECONDITION with the template-policy dependency marker and the
+  // override is kept. applied_policy_ref reports what the gateway installed.
   // Empty means unguarded: such an update is refused when the sandbox's
   // current or proposed policy has forward rules, unless it changes nothing.
   string expected_policy_ref = 10;

@@ -222,20 +222,18 @@ impl SandboxManagerService {
         // Both checks share one wait, so a slow Template Manager can't double it.
         let deadline = tokio::time::Instant::now()
             + crate::service::network_policy::TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT;
-        match policies.check_hint(template, &expected, deadline).await {
+        match policies
+            .check_hint(template, &expected, guarded, deadline)
+            .await
+        {
             Err(status) if status.code() == tonic::Code::Unavailable => {
-                policies.check_hint(template, &expected, deadline).await
+                policies
+                    .check_hint(template, &expected, guarded, deadline)
+                    .await
             }
             checked => checked,
         }
-        .and_then(|(served, changes)| {
-            if guarded {
-                crate::service::network_policy::require_expected_default_content(
-                    &served, &expected,
-                )?;
-            }
-            Ok(Some((served, changes)))
-        })
+        .map(Some)
     }
 
     pub(in crate::service) async fn get_network_policy(
