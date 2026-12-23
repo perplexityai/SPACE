@@ -2300,21 +2300,6 @@ struct SharedDocuments {
     metadata_execution: Option<pplx_space_execution_spec::ExecutionMetadata>,
 }
 
-// Legacy releases may omit the name. The local cache always serves rootfs.ext4,
-// so an explicit name must identify that same file before we plan a pull.
-fn validate_pull_filenames(
-    manifest: &pplx_space_template_manifest::TemplateManifest,
-) -> Result<(), PullFailure> {
-    manifest
-        .validate_filenames()
-        .map_err(|_| PullFailure::ManifestUnsafeFilename)?;
-    if !manifest.bootable_artifact.is_empty() && manifest.bootable_artifact != TEMPLATE_ROOTFS_FILE
-    {
-        return Err(PullFailure::ManifestMalformed);
-    }
-    Ok(())
-}
-
 /// Reads a release's shared files, refusing them as the full pull would: a
 /// manifest that doesn't parse or whose execution fails its schema is
 /// `ManifestMalformed`. Metadata that doesn't parse, whose execution fails
@@ -2335,7 +2320,6 @@ fn read_shared_documents(
     use pplx_space_template_manifest::{TemplateManifest, TemplateMetadata};
     let manifest: TemplateManifest =
         serde_json::from_slice(manifest_bytes).map_err(|_| PullFailure::ManifestMalformed)?;
-    validate_pull_filenames(&manifest)?;
     let metadata: TemplateMetadata = if metadata_bytes.is_empty() {
         TemplateMetadata::default()
     } else {
@@ -2764,15 +2748,15 @@ async fn try_pull_from(
     // `manifest.files` key (and `bootable_artifact`) is interpolated
     // into a local path below. See [`TemplateManifest::validate_filenames`]
     // for the rejection rules. Run at the manifest parse boundary,
-    // before anything reads `manifest.files`.
-    if let Err(failure) = validate_pull_filenames(&parsed_manifest) {
+    // once per pull, before anything reads `manifest.files`.
+    if let Err(err) = parsed_manifest.validate_filenames() {
         warn!(
             template = name,
             content_hash,
-            reason = failure.metric_reason(),
+            error = %err,
             "manifest filename validation rejected the pulled manifest"
         );
-        return Err(PullError::Failure(failure));
+        return Err(PullError::Failure(PullFailure::ManifestUnsafeFilename));
     }
 
     let metadata = crate::service::validate_guest_documents(&metadata_bytes, &manifest_bytes)
@@ -2852,10 +2836,15 @@ async fn try_pull_from(
     //    to publish them unless they match the manifest's expanded
     //    digest; the bootable rootfs first checks that digest equals the
     //    resolved release hash.
+    let rootfs_filename = if parsed_manifest.bootable_artifact.is_empty() {
+        TEMPLATE_ROOTFS_FILE
+    } else {
+        parsed_manifest.bootable_artifact.as_str()
+    };
     let rootfs_outcome = materialize_rootfs(
         &parsed_manifest,
         &digest_dir,
-        TEMPLATE_ROOTFS_FILE,
+        rootfs_filename,
         base_tags,
         name,
         content_hash,

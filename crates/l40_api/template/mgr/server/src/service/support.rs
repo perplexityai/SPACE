@@ -1,8 +1,6 @@
 use super::*;
 
 use pplx_space_page_cache as page_cache;
-use pplx_space_sandbox_model::sandbox_storage::MAX_SANDBOX_ROOTFS_BYTES;
-use rustix::fs::OFlags;
 
 /// RAII guard that removes a key from the importing_templates set on drop.
 pub(super) struct ImportGuard {
@@ -108,21 +106,9 @@ pub(super) fn compute_content_hash(
     algorithm: HashAlg,
     read_mode: TemplateReadMode,
 ) -> std::io::Result<String> {
-    let file = std::fs::File::open(rootfs_path)?;
-    hash_open_file(Path::new(rootfs_path), file, algorithm, read_mode, u64::MAX)
-        .map(|digest| digest.to_string())
-}
-
-fn hash_open_file(
-    path: &Path,
-    input: std::fs::File,
-    algorithm: HashAlg,
-    read_mode: TemplateReadMode,
-    limit: u64,
-) -> io::Result<Digest> {
     use std::io::Read;
 
-    let mut file = read_mode.reader(input)?.take(limit);
+    let mut file = read_mode.reader(std::fs::File::open(rootfs_path)?)?;
     let mut hasher = crate::content_hash::ContentHasher::new(algorithm);
     let mut buf = vec![0u8; 512 * 1024]; // 512KB read buffer
     loop {
@@ -139,8 +125,12 @@ fn hash_open_file(
         hasher.update(bytes);
     }
 
-    page_cache::advise_dontneed(file.get_ref().file(), path, "hash template file input");
-    Ok(hasher.finish())
+    page_cache::advise_dontneed(
+        file.file(),
+        Path::new(rootfs_path),
+        "hash template file input",
+    );
+    Ok(hasher.finish().to_string())
 }
 
 /// Compute a hash of snapshot.base + vmstate.base in a snapshot dir.
@@ -210,217 +200,18 @@ pub(super) struct TemplateSelection {
     pub(super) partition: PartitionChoice,
 }
 
-// Bind a cached result to a file version, not just the catalog key. Replacing
-// a partition's build or updating the file in place requires a new check.
-#[derive(Clone, Eq, Hash, PartialEq)]
-struct RootfsVersion {
-    path: PathBuf,
-    expected: Digest,
-    readonly_subvolume: Option<Uuid>,
-    device: u64,
-    inode: u64,
-    size: u64,
-    changed: (i64, i64),
-    modified: (i64, i64),
-}
-
-impl RootfsVersion {
-    // A plain directory or a failed probe permits sharing an in-flight read
-    // only. File timestamps alone cannot establish immutability.
-    fn readonly_subvolume(path: &Path, device: u64) -> Option<Uuid> {
-        let directory = open_without_blocking(path.parent()?, OFlags::DIRECTORY).ok()?;
-        if directory.metadata().ok()?.dev() != device
-            || !pplx_space_btrfs::fd::is_readonly(&directory).ok()?
-        {
-            return None;
-        }
-        pplx_space_btrfs::fd::info(&directory).ok()?.1.uuid
-    }
-
-    fn new(path: PathBuf, expected: Digest, metadata: &std::fs::Metadata) -> Result<Self, Status> {
-        if !metadata.is_file() {
-            return Err(Status::failed_precondition(
-                "template rootfs is not a regular file",
-            ));
-        }
-        // No sandbox can use a larger rootfs, so never queue a read of one.
-        if metadata.len() > MAX_SANDBOX_ROOTFS_BYTES {
-            return Err(Status::failed_precondition(
-                "template rootfs exceeds the sandbox rootfs size limit",
-            ));
-        }
-        Ok(Self {
-            readonly_subvolume: Self::readonly_subvolume(&path, metadata.dev()),
-            path,
-            expected,
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            size: metadata.len(),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-        })
-    }
-
-    fn check(&self, metadata: &std::fs::Metadata) -> Result<(), Status> {
-        if *self != Self::new(self.path.clone(), self.expected, metadata)? {
-            return Err(Status::unavailable(
-                "template rootfs changed during verification",
-            ));
-        }
-        Ok(())
-    }
-}
-
-type RootfsCheck = Arc<tokio::sync::Mutex<Option<bool>>>;
-
-/// Lets a test count lookups and reads, and hold a read before its open.
-#[cfg(test)]
-#[derive(Default)]
-pub(super) struct RootfsReadProbe {
-    /// Lookups that reached the check of their file version.
-    pub(super) joined: tokio::sync::watch::Sender<usize>,
-    /// Reads that hold a permit and are about to open the file.
-    pub(super) started: tokio::sync::watch::Sender<usize>,
-    /// Held for writing, keeps started reads from opening the file.
-    pub(super) gate: tokio::sync::RwLock<()>,
-}
-
-pub(super) struct RootfsVerifier {
-    checks: Mutex<HashMap<RootfsVersion, RootfsCheck>>,
-    reads: Arc<Semaphore>,
-    #[cfg(test)]
-    pub(super) probe: RootfsReadProbe,
-}
-
-impl RootfsVerifier {
-    pub(super) fn new() -> Self {
-        Self {
-            checks: Mutex::new(HashMap::new()),
-            // Bound cold reads separately from GC so recovery can still progress.
-            reads: Arc::new(Semaphore::new(2)),
-            #[cfg(test)]
-            probe: RootfsReadProbe::default(),
-        }
-    }
-
-    fn check_for(&self, version: &RootfsVersion) -> Result<RootfsCheck, Status> {
-        const MAX_VERSIONS: usize = 1024;
-        let mut checks = self
-            .checks
-            .lock()
-            .map_err(|_| Status::internal("rootfs verifier poisoned"))?;
-        if let Some(check) = checks.get(version) {
-            return Ok(check.clone());
-        }
-        if checks.len() >= MAX_VERSIONS {
-            // Never evict a check with an owner or waiters.
-            let idle = checks
-                .iter()
-                .find(|(_, check)| Arc::strong_count(check) == 1)
-                .map(|(version, _)| version.clone())
-                .ok_or_else(|| Status::resource_exhausted("too many rootfs checks in flight"))?;
-            checks.remove(&idle);
-        }
-        let check = RootfsCheck::default();
-        checks.insert(version.clone(), check.clone());
-        Ok(check)
-    }
-
-    async fn verify(
-        self: &Arc<Self>,
-        version: RootfsVersion,
-        read_mode: TemplateReadMode,
-    ) -> Result<(), Status> {
-        let check = self.check_for(&version)?;
-        #[cfg(test)]
-        self.probe.joined.send_modify(|lookups| *lookups += 1);
-        let mut result = check.lock_owned().await;
-        let matches = if let Some(matches) = *result {
-            drop(result);
-            tokio::task::spawn_blocking(move || {
-                version.check(&std::fs::symlink_metadata(&version.path).map_err(rootfs_io_error)?)
-            })
-            .await
-            .map_err(|_| Status::internal("rootfs identity check failed"))??;
-            matches
-        } else {
-            let permit = self
-                .reads
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| Status::unavailable("rootfs verifier closed"))?;
-            let verifier = self.clone();
-            tokio::task::spawn_blocking(move || {
-                // The read owns both guards even if the initiating RPC is cancelled.
-                let _permit = permit;
-                #[cfg(test)]
-                {
-                    verifier.probe.started.send_modify(|reads| *reads += 1);
-                    drop(verifier.probe.gate.blocking_read());
-                }
-                let file = open_without_blocking(&version.path, OFlags::empty())
-                    .map_err(rootfs_io_error)?;
-                version.check(&file.metadata().map_err(rootfs_io_error)?)?;
-                let digest = hash_open_file(
-                    &version.path,
-                    file,
-                    version.expected.algorithm(),
-                    read_mode,
-                    version.size,
-                )
-                .map_err(rootfs_io_error)?;
-                version
-                    .check(&std::fs::symlink_metadata(&version.path).map_err(rootfs_io_error)?)?;
-                let matches = digest == version.expected;
-                // Waiters already hold their own references to this flight.
-                // A later lookup must retry after a failure or on a mutable file.
-                if !matches || version.readonly_subvolume.is_none() {
-                    verifier
-                        .checks
-                        .lock()
-                        .map_err(|_| Status::internal("rootfs verifier poisoned"))?
-                        .remove(&version);
-                }
-                *result = Some(matches);
-                Ok::<_, Status>(matches)
-            })
-            .await
-            .map_err(|_| Status::internal("rootfs verification task failed"))??
-        };
-        if !matches {
-            return Err(Status::data_loss("template rootfs digest mismatch"));
-        }
-        Ok(())
-    }
-}
-
-// The path can change between a check and an open. Never wait on what it
-// names by then, such as a FIFO with no writer, and never follow a link
-// there. The caller checks the opened file.
-fn open_without_blocking(path: &Path, kind: OFlags) -> io::Result<std::fs::File> {
-    let flags = kind | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    Ok(rustix::fs::open(path, flags, rustix::fs::Mode::empty())?.into())
-}
-
-fn rootfs_io_error(_: io::Error) -> Status {
-    Status::unavailable("cannot read template rootfs")
-}
-
 /// Builds a `GetTemplateResponse` from a local SQLite lookup. Returns
 /// `Status::not_found` when the build row isn't there. Used both for
 /// the initial lookup in [`TemplateManagerService::get_template`] and
 /// for the re-lookup after an auto-pull from the configured volume.
 pub(super) async fn build_get_template_response(
-    service: &TemplateManagerService,
+    template_root: PathBuf,
+    db: crate::db::SharedConnection,
     selection: TemplateSelection,
     snapshot_selector: Option<(u32, u32)>,
     policy_snapshot_memory_mib: Option<u32>,
 ) -> Result<crate::proto::GetTemplateResponse, Status> {
-    let template_root = service.artifact_store.root.clone();
-    let db = service.db.clone();
-    let read_mode = service.template_read_mode(&selection.name);
-    let (response, version) = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let conn = db
             .lock()
             .map_err(|e| Status::internal(format!("db mutex poisoned: {e}")))?;
@@ -533,21 +324,7 @@ pub(super) async fn build_get_template_response(
             ))
         })?;
 
-        // Authorized releases and exact offline requests supply the expected
-        // digest. A local name-only lookup can only check catalog consistency.
-        let expected = if selection.content_hash.is_empty() {
-            &content_hash
-        } else {
-            &selection.content_hash
-        };
-        let digest = expected
-            .parse::<pplx_space_content_digest::ContentHash>()
-            .map_err(|_| Status::data_loss("invalid template rootfs digest"))?
-            .digest();
-        let path = Path::new(&template_dir_path).join(TEMPLATE_ROOTFS_FILE);
-        let metadata = std::fs::symlink_metadata(&path).map_err(rootfs_io_error)?;
-        let version = RootfsVersion::new(path, digest, &metadata)?;
-        let response = crate::proto::GetTemplateResponse {
+        Ok::<_, Status>(crate::proto::GetTemplateResponse {
             authorized_org_id: None,
             template: Some(crate::proto::TemplateRef {
                 name: build.name,
@@ -577,13 +354,10 @@ pub(super) async fn build_get_template_response(
             // Set by the `cached_only` lookup once its checks pass.
             cached_only: false,
             network_policy_ref,
-        };
-        Ok::<_, Status>((response, version))
+        })
     })
     .await
-    .map_err(|e| Status::internal(format!("spawn_blocking: {e}")))??;
-    service.rootfs_verifier.verify(version, read_mode).await?;
-    Ok(response)
+    .map_err(|e| Status::internal(format!("spawn_blocking: {e}")))?
 }
 
 /// Renders a "what was the request shape" hint for `not_found` errors,
