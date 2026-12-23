@@ -1016,6 +1016,18 @@ space_py_test(
 )
 
 space_py_test(
+    name = "test_volumes_created_at_id_index_test",
+    timeout = "moderate",
+    srcs = ["test_volumes_created_at_id_index.py"],
+    data = ["//:db_inputs"],
+    tags = ["service-postgres"],
+    deps = [
+        ":firewall_rules_postgres",
+        "@pip//psycopg",
+    ],
+)
+
+space_py_test(
     name = "test_volumes_table_test",
     timeout = "moderate",
     srcs = ["test_volumes_table.py"],
