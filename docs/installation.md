@@ -512,6 +512,15 @@ Before upgrading an installation that uses static-token TCP, move its encrypted
 volume and artifact clients to a supported connection and verify both new and
 queued transfers. Changing only the listener's TLS setting is insufficient.
 
+Drain standalone encrypted artifact transfers before upgrading the authority or
+releasing their worker placement. A registered snapshot upload can finish while
+its snapshot is `creating`; accepting a standalone transfer does not reserve
+future key access. If a transfer fails after placement changes, first restore
+an authorized placement with the required local files, then resubmit through
+`PushFilesAsync` or `PullFilesAsync` using the same artifact ID. A terminally
+failed attempt creates a fresh job. For uploads, persist the new response's
+wrapped key before using the completed artifact for a later download.
+
 To prepare the additional listener:
 
 - Provision `/space/run/volume-credentials` with mode `0750`, owned by the

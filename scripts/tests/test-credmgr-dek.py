@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """
-Quick IssueDek / UnwrapDek round-trip against a local credmgr UDS.
+Quick IssueDek / UnwrapDek round-trip against the credential authority's UDS.
+
+SOCKET must belong to the authority itself. A node credential agent forwards
+with a worker identity, which requires a real placed sandbox and its artifact
+context; the synthetic organization and context used here are authority-only.
 
 Must run as root (to seteuid into space-sbxmgr before connecting, so the
 credmgr's UdsPeerAuthorizer accepts the caller as Service(space-sbxmgr)):
@@ -25,8 +29,9 @@ from grpc_tools import protoc
 # (canonical source: infra/space/identity/node-identities.sh).
 FALLBACK_UIDS = {"space-sbxmgr": 950, "space-tmplmgr": 955}
 
-ap = argparse.ArgumentParser()
-ap.add_argument("socket", nargs="?", default="/space/run/credential-manager.sock")
+ap = argparse.ArgumentParser(description="Test the local credential authority's key backend")
+ap.add_argument("socket", nargs="?", default="/space/run/credential-manager.sock",
+                help="authority-owned Unix socket (not a node credential agent socket)")
 ap.add_argument("--as", dest="as_user", default="space-sbxmgr",
                 choices=["space-sbxmgr", "space-tmplmgr"])
 args = ap.parse_args()
