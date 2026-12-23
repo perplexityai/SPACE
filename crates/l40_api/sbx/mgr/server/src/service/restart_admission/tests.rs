@@ -65,6 +65,95 @@ async fn execution_teardown_takes_a_reserved_writer_when_every_slot_is_held() {
     );
 }
 
+/// The grpc-status and the not-admitted and retry-on-successor marks of the
+/// answer `service` gives each of `paths`.
+async fn refusal_marks<S>(
+    service: &mut S,
+    paths: &[&str],
+) -> Vec<(Option<String>, Option<String>, Option<String>)>
+where
+    S: Service<Request<()>, Response = Response<tonic::body::Body>>,
+    S::Error: fmt::Debug,
+{
+    let header = |response: &Response<tonic::body::Body>, name: &str| {
+        response
+            .headers()
+            .get(name)
+            .map(|value| value.to_str().unwrap().to_string())
+    };
+    let mut marks = Vec::new();
+    for path in paths {
+        let response = service
+            .call(Request::builder().uri(*path).body(()).unwrap())
+            .await
+            .unwrap();
+        marks.push((
+            header(&response, "grpc-status"),
+            header(
+                &response,
+                pplx_space_sbx_mgr_client::STOP_NOT_ADMITTED_METADATA,
+            ),
+            header(
+                &response,
+                pplx_space_sbx_mgr_client::RESTART_RETRY_ON_SUCCESSOR_METADATA,
+            ),
+        ));
+    }
+    marks
+}
+
+#[tokio::test]
+async fn execution_teardown_refused_by_restart_admission_is_marked_not_admitted() {
+    let paths = [
+        "/space.sandbox.manager.v1.SandboxManager/StopExecution",
+        "/space.sandbox.manager.v1.SandboxManager/DeleteExecution",
+        "/space.sandbox.manager.v1.SandboxManager/Stop",
+    ];
+    let marked = |code: &str, successor: bool| {
+        (
+            Some(code.to_string()),
+            Some("true".to_string()),
+            successor.then(|| "true".to_string()),
+        )
+    };
+    let unmarked = |code: &str, successor: bool| {
+        (
+            Some(code.to_string()),
+            None,
+            successor.then(|| "true".to_string()),
+        )
+    };
+    let handler = || {
+        tower::service_fn(|_request: Request<()>| async {
+            Ok::<_, Infallible>(Response::new(tonic::body::Body::default()))
+        })
+    };
+
+    // Every slot, reserved teardown writers included, is held.
+    let manager = test_service();
+    let mut service = manager.restart_admission_layer().layer(handler());
+    let _writers = std::iter::from_fn(|| {
+        manager
+            .state_writer_lease("/space.sandbox.manager.v1.SandboxManager/Stop")
+            .ok()
+    })
+    .take(2 * super::super::drain::MAX_ACTIVE_STATE_WRITERS)
+    .collect::<Vec<_>>();
+    assert_eq!(
+        refusal_marks(&mut service, &paths).await,
+        [marked("8", false), marked("8", false), unmarked("8", false)]
+    );
+
+    // A restart drain keeps the retry-on-successor mark on both.
+    let manager = test_service();
+    let mut service = manager.restart_admission_layer().layer(handler());
+    manager.begin_draining_for_restart();
+    assert_eq!(
+        refusal_marks(&mut service, &paths).await,
+        [marked("14", true), marked("14", true), unmarked("14", true)]
+    );
+}
+
 #[tokio::test]
 async fn stats_is_served_while_lifecycle_writers_hold_every_slot() {
     let manager = test_service();
