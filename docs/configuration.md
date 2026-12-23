@@ -251,7 +251,8 @@ same clear of a sandbox that isn't orphaned, or one under local authority, is
 refused. Otherwise the clear behaves as with the setting off:
 
 - An orphan inherits deny-all whatever its template, so once the clear
-  applies, the sandbox follows deny-all.
+  applies, the sandbox's desired policy is deny-all. A running gateway takes
+  it when the policy is next reconciled.
 - As for any cluster clear, a local override, or one at a newer generation,
   stays, and the clear answers OK.
 - If the override has egress forward rules, the clear is refused with
