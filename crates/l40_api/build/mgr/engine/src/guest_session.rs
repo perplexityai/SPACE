@@ -22,7 +22,8 @@ pub(crate) const BUILDER_TRANSPORT_ENV: &str = "SPACE_BUILDER_TRANSPORT";
 
 const STDIN_CHUNK_SIZE: usize = 64 * 1024;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(90);
-const COPY_TIMEOUT: Duration = Duration::from_secs(600);
+/// Room for the largest blob, 8 GiB, at under 3 MiB/s.
+const COPY_TIMEOUT: Duration = Duration::from_secs(3600);
 /// Bounds the read only: comments and repeated names count here, but not against
 /// the environment limit, which `EnvMap` applies.
 const LOGIN_FILES_LIMIT: usize = 1024 * 1024;
@@ -50,7 +51,7 @@ where
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
     else {
-        return Ok(BuilderTransport::Ssh);
+        return Ok(BuilderTransport::Spaced);
     };
 
     match raw.to_ascii_lowercase().as_str() {

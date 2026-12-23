@@ -971,7 +971,7 @@ impl TemplateBuilder {
             pplx_space_sandbox_model::ids::sandbox_label(&sandbox_id)?,
         );
 
-        // Wait for guest transport readiness (SSH by default, or spaced vsock when opted in).
+        // Wait for guest transport readiness (spaced by default, or SSH when opted out).
         let session = match builder_transport {
             BuilderTransport::Ssh => GuestSession::Ssh(SshSession::new(
                 vm::GUEST_IP.to_string(),
