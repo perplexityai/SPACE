@@ -517,6 +517,21 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 	if parseErr != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid sandbox runtime upgrade annotations: %v", parseErr)
 	}
+	// A runtime upgrade isn't guarded: sandbox-manager refuses a reference on
+	// it, and the gateway still takes the stored policy from its own pull.
+	var expectedRef *policyRef
+	if _, ok := spec.Annotations[sandboxExpectedNetworkPolicyRefAnnotation]; ok && runtimeUpgrade != nil {
+		logShim("Create: a runtime upgrade sends no expected network policy reference; ignoring %s", sandboxExpectedNetworkPolicyRefAnnotation)
+	} else if ok {
+		refSandboxID := ""
+		if requestedSandboxID != nil {
+			refSandboxID = requestedSandboxID.String()
+		}
+		if expectedRef, err = spec.expectedNetworkPolicyRef(refSandboxID, sandboxTemplate); err != nil {
+			emitShimStepError("create", "parse_expected_policy_ref", "parse_expected_policy_ref", err)
+			return nil, status.Errorf(codes.InvalidArgument, "parse expected network policy reference: %v", err)
+		}
+	}
 	// A restore target only means something on a cold-boot checkpoint start.
 	// Without a checkpoint the pod would take the ordinary create path below,
 	// so refuse it here rather than silently creating a fresh sandbox.
@@ -616,6 +631,17 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 			startRequest.ActivationAutoLifecycle = sandboxAutoLifecycle
 			err = requireActivationPolicySupport(startCtx, conn)
 		}
+		if err == nil && expectedRef != nil {
+			err = requireGuardedPolicyDeliverySupport(startCtx, conn)
+		}
+		start := func(ctx context.Context, opts ...grpc.CallOption) (*pb.StartResponse, error) {
+			if materializeStopped || (sandboxCheckpoint != nil && *sandboxCheckpoint == "stopped" && startRequest.Checkpoint != nil) {
+				return startStoppedCheckpoint(ctx, client, startRequest, opts...)
+			}
+			return callPastUnreadableSeal(ctx, func(ctx context.Context) (*pb.StartResponse, error) {
+				return client.Start(ctx, startRequest, opts...)
+			})
+		}
 		if err == nil {
 			switch {
 			case runtimeUpgrade != nil:
@@ -623,12 +649,10 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 				// failure fails it, and nothing here falls back to a Start,
 				// which would boot the environment the upgrade moves off.
 				startResp, err = upgradeRuntime(startCtx, client, startRequest, runtimeUpgrade)
-			case materializeStopped || (sandboxCheckpoint != nil && *sandboxCheckpoint == "stopped" && startRequest.Checkpoint != nil):
-				startResp, err = startStoppedCheckpoint(startCtx, client, startRequest)
+			case expectedRef != nil:
+				startResp, err = guardedStart(startCtx, spec, startRequest, *expectedRef, start)
 			default:
-				startResp, err = callPastUnreadableSeal(startCtx, func(ctx context.Context) (*pb.StartResponse, error) {
-					return client.Start(ctx, startRequest)
-				})
+				startResp, err = start(startCtx)
 			}
 		}
 		startSpanSbxmgr.End(err)
@@ -636,6 +660,12 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		if err != nil {
 			if redirect.podIP != "" {
 				removeDataPlaneRedirect(netnsPath, sbxID)
+			}
+			// A launching Start may have left a VM running under a policy
+			// it didn't confirm. A stopped materialization launched nothing.
+			var unconfirmed *errStartUnconfirmed
+			if errors.As(err, &unconfirmed) && !materializeStopped {
+				tearDownUnconfirmedStart(ctx, client, t, sbxID)
 			}
 			emitShimStepError("create", startStep, startStep, err, metricTag("template", sandboxTemplate))
 			return nil, annotateStatus(startLabel, err)
@@ -713,10 +743,7 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		emitShimStepError("create", "parse_network_policy", "parse_network_policy", err)
 		return nil, status.Errorf(codes.InvalidArgument, "parse sandbox network policy: %v", err)
 	}
-	// Forward rules travel only through guarded create, which keeps traffic
-	// closed until the gateway enforces them. Until then, refuse them here.
-	if len(sandboxNetworkPolicy.Policy.GetEgressForwardRules()) > 0 {
-		err := errors.New(egressForwardRulesNotSupported)
+	if err := checkColdCreatePolicyRef(expectedRef, sandboxNetworkPolicy); err != nil {
 		emitShimStepError("create", "unsupported_network_policy", "unsupported_network_policy", err)
 		return nil, status.Errorf(codes.InvalidArgument, "parse sandbox network policy: %v", err)
 	}
@@ -759,9 +786,20 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		// probe above and this create, if a rollback swaps the manager.
 		createReq.Runtime = ""
 	}
+	if expectedRef != nil {
+		if err := requireGuardedPolicyDeliverySupport(ctx, conn); err != nil {
+			emitShimStepError("create", "guarded_policy_support", "guarded_policy_support", err)
+			return nil, err
+		}
+	}
 	createRPCStartedAt := time.Now()
 	createSpan, createCtx := startSpan(ctx, "shim.sbxmgr.create", attribute.String("template", sandboxTemplate))
-	createResp, err := spec.createSandbox(createCtx, client, createReq)
+	var createResp *pb.CreateResponse
+	if expectedRef != nil {
+		createResp, err = guardedCreate(createCtx, spec, client, createReq, *expectedRef)
+	} else {
+		createResp, err = spec.createSandbox(createCtx, client, createReq)
+	}
 	createSpan.End(err)
 	if err != nil {
 		emitShimStepError("create", "sbxmgr_create", "sbxmgr_create", err, metricTag("template", sandboxTemplate))
@@ -776,11 +814,7 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		if reusedExisting {
 			return
 		}
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if _, cleanupErr := client.Delete(cleanupCtx, &pb.DeleteRequest{SandboxId: sbxID}); cleanupErr != nil {
-			logShim("Create: cleanup after %s failed for sandbox %s: %v", stage, sbxID, cleanupErr)
-		}
+		deleteCreatedSandbox(client, sbxID, stage)
 	}
 
 	// Wake the sandbox. For newly-created sandboxes this starts it; for existing
@@ -1315,14 +1349,14 @@ func stoppedRestartCheckpoint(ctx context.Context, client pb.SandboxManagerClien
 // Retry the same intent for at most 30 seconds of admission waiting. An
 // admitted transfer keeps the caller's original RPC deadline: the wait budget
 // must not repeatedly cancel a healthy artifact pull that takes longer.
-func startStoppedCheckpoint(ctx context.Context, client pb.SandboxManagerClient, request *pb.StartRequest) (*pb.StartResponse, error) {
+func startStoppedCheckpoint(ctx context.Context, client pb.SandboxManagerClient, request *pb.StartRequest, opts ...grpc.CallOption) (*pb.StartResponse, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	for {
 		if err := waitCtx.Err(); err != nil {
 			return nil, status.FromContextError(err).Err()
 		}
-		response, err := client.Start(ctx, request)
+		response, err := client.Start(ctx, request, opts...)
 		if status.Code(err) != codes.Unavailable {
 			return response, err
 		}
@@ -1441,11 +1475,6 @@ func (s *spaceTaskService) waitForTaskTeardownRelease(
 	}
 	return detach, err
 }
-
-// The refusal for a policy that carries egress forward rules, the same text as
-// EGRESS_FORWARD_RULES_NOT_SUPPORTED in crates/l20_domain/net/common/src/lib.rs.
-// Guarded create replaces the refusal once a node can enforce the rules.
-const egressForwardRulesNotSupported = "egress.forward_rules is not supported yet"
 
 // The health services naming sandbox-manager capabilities the shim probes
 // for. They mirror ACTIVATION_POLICY_HEALTH_SERVICE and
@@ -3328,14 +3357,14 @@ func (s *ociSpec) traceparent() string {
 }
 
 // createSandbox assembles the initial manager request before the caller can Wake.
-func (s *ociSpec) createSandbox(ctx context.Context, client pb.SandboxManagerClient, request *pb.CreateRequest) (*pb.CreateResponse, error) {
+func (s *ociSpec) createSandbox(ctx context.Context, client pb.SandboxManagerClient, request *pb.CreateRequest, opts ...grpc.CallOption) (*pb.CreateResponse, error) {
 	env, err := s.initialSandboxEnv()
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "invalid cold-create environment metadata")
 	}
 	request.Env = env
 	return callPastUnreadableSeal(ctx, func(ctx context.Context) (*pb.CreateResponse, error) {
-		return client.Create(ctx, request)
+		return client.Create(ctx, request, opts...)
 	})
 }
 

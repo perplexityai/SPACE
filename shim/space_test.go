@@ -1345,9 +1345,9 @@ func TestSandboxNetworkPolicyForwardRules(t *testing.T) {
 	}
 }
 
-// Until guarded create lands, a cold create whose policy carries a forward
-// rule is refused before the shim asks Sandbox Manager anything.
-func TestCreateRefusesEgressForwardRules(t *testing.T) {
+// A cold create whose policy carries a forward rule and no expected policy
+// reference is refused before the shim asks Sandbox Manager anything.
+func TestCreateRefusesEgressForwardRulesWithoutAReference(t *testing.T) {
 	policy := func(rules string) map[string]string {
 		return map[string]string{
 			sandboxNetworkPolicyAnnotation:           `{"version":"v1","egress":{"default_action":"deny","allow":[{"domain":"api.example.test"}],"forward_rules":` + rules + `},"tls_interception":"on"}`,
@@ -1361,8 +1361,8 @@ func TestCreateRefusesEgressForwardRules(t *testing.T) {
 	refused[sandboxEnvironmentRequiredAnnotation] = "true"
 	client := &requiredEnvironmentClient{supported: true}
 	err := createPod(t, client, refused)
-	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), egressForwardRulesNotSupported) {
-		t.Fatalf("Create error = %v, want InvalidArgument %q", err, egressForwardRulesNotSupported)
+	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), sandboxExpectedNetworkPolicyRefAnnotation) {
+		t.Fatalf("Create error = %v, want InvalidArgument naming %s", err, sandboxExpectedNetworkPolicyRefAnnotation)
 	}
 	if len(client.creates) != 0 || client.probes != 0 {
 		t.Fatalf("sandbox-manager saw %d creates and %d probes, want none", len(client.creates), client.probes)
