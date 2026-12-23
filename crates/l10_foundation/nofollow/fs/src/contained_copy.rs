@@ -121,44 +121,94 @@ pub fn stage_disk_file_contained(
     stage_contained(root, src, dst, true)
 }
 
+/// Open the file at `path` (absolute, beneath `root`) read-only, without
+/// following a symlink at `root`'s last component or at any component below
+/// it. Symlinks above `root` are followed, and `root` is opened again on every
+/// call, so the result is what the path names now. `..` is refused; `.`
+/// components and repeated or trailing slashes are dropped before the walk.
+/// They are dropped from `root` too before it is opened: after `root/` or
+/// `root/.` the OS would follow a symlink at `root`. A `..` in `root` is left
+/// to the OS, as a link above `root` is, and `path` must spell it the same.
+///
+/// The last component may be any file type and is opened `O_NONBLOCK`, so a
+/// FIFO there cannot block the open: check the type on the returned
+/// descriptor, for a regular file with [`require_single_link_regular_file`].
+/// The descriptor is for checks and for binding the inode it pins, not for
+/// I/O by the caller.
+///
+/// A symlink below `root`, a `..`, and a path not beneath `root` are
+/// [`ContainedCopyError::Escape`]. So is a `root` or a `path` that is not
+/// absolute, before anything is opened: a relative pair that matches would
+/// otherwise be opened from the working directory. Anything else is
+/// [`ContainedCopyError::Io`] with the OS error: a missing file, or a `root`
+/// whose own last component is a symlink, however it is spelled (the open of
+/// `root` asks for a directory and fails).
+pub fn open_contained(root: &Path, path: &Path) -> Result<File, ContainedCopyError> {
+    if !root.is_absolute() || !path.is_absolute() {
+        return Err(ContainedCopyError::escape(
+            root,
+            path,
+            "the root and the path must be absolute",
+        ));
+    }
+    open_beneath(root, path)
+}
+
+/// [`open_contained`] without its refusal of a `root` or a `path` that is not
+/// absolute. The copy opens its source with this, so it takes the roots and
+/// paths it took before.
+fn open_beneath(root: &Path, path: &Path) -> Result<File, ContainedCopyError> {
+    let (dir, name) = resolve_parent(root, path)?;
+    let fd = openat(
+        &dir,
+        name.as_os_str(),
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| walk_error(root, path, path, &dir, &name, errno))?;
+    Ok(File::from(fd))
+}
+
+/// Refuse `file` unless it is a regular file with no more than one link, and
+/// return its metadata. The metadata is read from the open descriptor, not
+/// from what `path` names now; `root` and `path` only label the error. A hard
+/// link planted inside the root can name an inode whose other name is outside
+/// it, which the symlink walk cannot see. An inode with no link left is
+/// accepted: no other name aliases it. The error text calls the file
+/// "source", as the copy does.
+pub fn require_single_link_regular_file(
+    root: &Path,
+    path: &Path,
+    file: &File,
+) -> Result<std::fs::Metadata, ContainedCopyError> {
+    let meta = file
+        .metadata()
+        .map_err(|e| ContainedCopyError::io("stat", path, e))?;
+    if !meta.is_file() {
+        return Err(ContainedCopyError::escape(
+            root,
+            path,
+            "source is not a regular file",
+        ));
+    }
+    if meta.nlink() > 1 {
+        return Err(ContainedCopyError::escape(
+            root,
+            path,
+            format!("source has {} hard links; refusing", meta.nlink()),
+        ));
+    }
+    Ok(meta)
+}
+
 fn stage_contained(
     root: &Path,
     src: &Path,
     dst: &Path,
     refuse_empty: bool,
 ) -> Result<File, ContainedCopyError> {
-    // Source: pin the parent, then open the final component O_NOFOLLOW so a
-    // symlinked source file is refused. O_NONBLOCK so a planted FIFO fails the
-    // regular-file check below instead of blocking the open forever.
-    let (src_dir, src_name) = resolve_parent(root, src)?;
-    let src_fd = openat(
-        &src_dir,
-        src_name.as_os_str(),
-        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|errno| walk_error(root, src, src, &src_dir, &src_name, errno))?;
-    let src_file = File::from(src_fd);
-    let src_meta = src_file
-        .metadata()
-        .map_err(|e| ContainedCopyError::io("stat", src, e))?;
-    if !src_meta.is_file() {
-        return Err(ContainedCopyError::escape(
-            root,
-            src,
-            "source is not a regular file",
-        ));
-    }
-    // A hard link the caller planted inside the root can point at an inode
-    // whose other name lives outside — the symlink walk can't see that, so
-    // refuse any multiply-linked source. Legitimate staged files are single-link.
-    if src_meta.nlink() > 1 {
-        return Err(ContainedCopyError::escape(
-            root,
-            src,
-            format!("source has {} hard links; refusing", src_meta.nlink()),
-        ));
-    }
+    let src_file = open_beneath(root, src)?;
+    let src_meta = require_single_link_regular_file(root, src, &src_file)?;
     if refuse_empty && src_meta.len() == 0 {
         return Err(ContainedCopyError::escape(
             root,
@@ -270,7 +320,10 @@ fn resolve_parent(root: &Path, path: &Path) -> Result<(OwnedFd, OsString), Conta
     };
 
     let dir_flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    let mut dir = open(root, dir_flags, Mode::empty())
+    // A trailing separator or `.` makes the OS follow a symlink at the root's
+    // last name whatever the flags ask; the root's components have neither.
+    let root_dir: PathBuf = root.components().collect();
+    let mut dir = open(root_dir.as_path(), dir_flags, Mode::empty())
         .map_err(|errno| ContainedCopyError::io("open", root, errno.into()))?;
     let mut walked = root.to_path_buf();
     for name in dirs {
