@@ -595,10 +595,11 @@ fn vm_state_reads(node_manager: &ServedNodeManager) -> usize {
 /// gone, and a refused-before-start mark on any code but `Unavailable`.
 #[tokio::test]
 async fn failed_resident_resume_settles_from_the_runtime_state() {
-    use WireVmState::{Paused, Running};
+    use WireVmState::{NotStarted, Paused, Running, Shutdown};
     let unavailable = || Status::unavailable("test resume failed");
     let refused = || Status::failed_precondition("test resume failed");
     let timed_out = || Status::deadline_exceeded("test resume failed");
+    let cancelled = || Status::cancelled("test resume failed");
     // The mark is not reserved to `Unavailable`: the shared transport
     // admission marks a `ResourceExhausted`. Only a marked `Unavailable`
     // skips the observation.
@@ -645,6 +646,15 @@ async fn failed_resident_resume_settles_from_the_runtime_state() {
             1,
         ),
         (timed_out(), &[Some(Paused)][..], Settled::Resuming, 1),
+        (cancelled(), &[None][..], Settled::Resuming, 1),
+        // A VM that is gone is affirmative evidence, whatever the failure.
+        (
+            timed_out(),
+            &[Some(NotStarted)][..],
+            Settled::Quarantined,
+            1,
+        ),
+        (timed_out(), &[Some(Shutdown)][..], Settled::Quarantined, 1),
         // A first read that answers is used as it is.
         (unavailable(), &[Some(Paused)][..], Settled::Paused, 1),
         (
@@ -673,6 +683,9 @@ async fn failed_resident_resume_settles_from_the_runtime_state() {
             "{case}: {error:?}"
         );
         assert_eq!(settled, expected, "{case}: {error:?}");
+        if settled == Settled::Resuming {
+            assert_eq!(error.code(), Code::Unavailable, "{case}: {error:?}");
+        }
         assert_eq!(vm_state_reads(&node_manager), expected_reads, "{case}");
     }
 }
@@ -682,7 +695,7 @@ async fn failed_resident_resume_settles_from_the_runtime_state() {
 /// thaw the VM. The caller gets a retryable error and the row stays
 /// `resuming`; once the runtime answers `running`, resident recovery settles
 /// it `started` instead of the sandbox staying quarantined.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn timed_out_resume_with_unreadable_state_recovers_to_started() {
     use WireVmState::Running;
     let node_manager = FakeNodeManager::default()
@@ -846,6 +859,23 @@ fn only_an_unavailable_without_a_transport_failure_is_read_again() {
     for code in [Code::DeadlineExceeded, Code::FailedPrecondition] {
         assert!(
             !is_unavailable_without_transport_failure(&Status::new(code, "synthetic failure")),
+            "{code:?}"
+        );
+    }
+    // A client transport failure may have reached node-manager, unlike a
+    // node-made refusal; a deadline or cancellation leaves the change running.
+    use super::super::resident_mutation_outcome_unknown;
+    assert!(resident_mutation_outcome_unknown(&transport));
+    for (code, unknown) in [
+        (Code::DeadlineExceeded, true),
+        (Code::Cancelled, true),
+        (Code::Unavailable, false),
+        (Code::FailedPrecondition, false),
+        (Code::Internal, false),
+    ] {
+        assert_eq!(
+            resident_mutation_outcome_unknown(&Status::new(code, "synthetic failure")),
+            unknown,
             "{code:?}"
         );
     }

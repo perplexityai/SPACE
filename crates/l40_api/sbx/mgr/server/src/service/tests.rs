@@ -16184,7 +16184,7 @@ pub(crate) mod service_tests {
         use tonic::Code;
         // `defers` marks evidence that cannot settle a resume entered less
         // than its settle bound ago, since the resume may still thaw the VM.
-        // An aged row, as after a manager restart, settles as `expected`.
+        // Past the bound the row settles as `expected`.
         for state in [SandboxState::Resuming, SandboxState::Checkpointing] {
             for (observations, runtime, setup_error, expected, defers) in [
                 (
@@ -16237,7 +16237,7 @@ pub(crate) mod service_tests {
                     true,
                     Some(Code::Unavailable),
                     SandboxState::Quarantined,
-                    false,
+                    true,
                 ),
                 (
                     vec![Some(VmState::Running); 3],
@@ -16246,10 +16246,22 @@ pub(crate) mod service_tests {
                     SandboxState::Quarantined,
                     true,
                 ),
+                // A failed endpoint attestation is a refusal, not slowness.
+                (
+                    vec![Some(VmState::Running); 3],
+                    true,
+                    Some(Code::PermissionDenied),
+                    SandboxState::Quarantined,
+                    false,
+                ),
             ] {
-                for aged in [false, true] {
-                    let deferred = defers && !aged && state == SandboxState::Resuming;
-                    let case = format!("{state} {observations:?} {setup_error:?} aged={aged}");
+                // `None` enters the state now. A long-past entry, as after a
+                // manager restart, and one ahead of the clock, as after a
+                // backward clock step, settle as before.
+                for entered in [None, Some("1"), Some("99999999999")] {
+                    let deferred = defers && entered.is_none() && state == SandboxState::Resuming;
+                    let case =
+                        format!("{state} {observations:?} {setup_error:?} entered={entered:?}");
                     let conn = crate::db::test_conn();
                     let id = SandboxId::new().to_string();
                     if runtime {
@@ -16257,8 +16269,10 @@ pub(crate) mod service_tests {
                     } else {
                         insert_test_sandbox(&conn, &id, state);
                     }
-                    if aged {
-                        crate::db::test_fixtures::aged::sandbox_state_changed_at(&conn, &id, "1");
+                    if let Some(entered) = entered {
+                        crate::db::test_fixtures::aged::sandbox_state_changed_at(
+                            &conn, &id, entered,
+                        );
                     }
                     use tracing_subscriber::prelude::*;
                     let capture = SandboxEventCapture::default();
