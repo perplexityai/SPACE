@@ -3172,7 +3172,11 @@ type CreateResponse struct {
 	// the create checked or a newer one it took, which a later default
 	// replaces as it does for any inheriting sandbox. On reuse, the existing
 	// sandbox's current reference, read after expected_policy_ref met the
-	// policy it held, so a policy written since can make it newer.
+	// policy it held. A reuse whose sandbox's override, generation or
+	// authority changes during the comparison is refused with the mismatch
+	// marker, but a template default an inheriting sandbox holds can be
+	// replaced meanwhile, so the reference answered can differ from the one
+	// compared, and the caller compares the answer.
 	// Empty otherwise, and from a Sandbox Manager that predates the field,
 	// which a guarded caller treats as not guarded.
 	AcceptedPolicyRef string `protobuf:"bytes,12,opt,name=accepted_policy_ref,json=acceptedPolicyRef,proto3" json:"accepted_policy_ref,omitempty"`

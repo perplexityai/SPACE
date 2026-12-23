@@ -315,6 +315,20 @@ fn seed_template_ref(
     .map_err(|error| Status::invalid_argument(format!("template: {error}")))
 }
 
+/// Refuses an expected reference on `rpc` of a pool member, which holds no
+/// network policy until adoption.
+pub(crate) fn refuse_reference_on_pool_member(
+    sandbox: &crate::db::SandboxRow,
+    rpc: &str,
+) -> Result<(), Status> {
+    if sandbox.pool_template.is_some() {
+        return Err(Status::invalid_argument(format!(
+            "expected_policy_ref on a {rpc} of a pool member, which holds no network policy until adoption"
+        )));
+    }
+    Ok(())
+}
+
 /// A guarded Start's reference is checked against the policy `sandbox`
 /// holds, `held`, since Start carries none, and the reference `held` has is
 /// answered. It passes when the two are equal, when `held` is a cluster

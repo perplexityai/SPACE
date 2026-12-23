@@ -512,30 +512,55 @@ impl SandboxManagerService {
                     check_requested_reuse(&existing, &requested)?;
                     // A reuse writes no policy, so its reference is compared
                     // with the policy the sandbox holds, as a Start's is,
-                    // before the reuse writes anything. The template lookup
-                    // this can need may wait on Template Manager, so the
-                    // artifact lock is let go across it, then taken again
-                    // with the row read again and checked again.
+                    // before the reuse writes anything. An inheriting
+                    // sandbox's template default may wait on Template
+                    // Manager, so it is fetched without the artifact lock;
+                    // the lock is then taken again, the row read again and
+                    // checked again, and the reference compared with that
+                    // row's policy. A later read must still hold the
+                    // override, generation and authority compared; a
+                    // template default replaced meanwhile isn't caught, and
+                    // shows in the answer.
+                    let mut compared = None;
                     if let Some(reference) = &expected_policy_ref {
-                        drop(receipt_guard.take());
-                        let held = self.effective_network_policy(&existing).await?;
+                        super::network_policy::refuse_reference_on_pool_member(
+                            &existing, "Create",
+                        )?;
+                        let mut fetched_default = None;
+                        if existing.network_policy_override.is_none()
+                            && !super::auth_lookup::sandbox_is_orphaned(&existing)
+                        {
+                            drop(receipt_guard.take());
+                            fetched_default = Some(
+                                self.template_network_policies
+                                    .get_or_fetch(&existing.template)
+                                    .await,
+                            );
+                            receipt_guard = self.write_gate.try_lock_for_read(
+                                &existing.id, super::write_gate::Reader::ActivationReceipt,
+                            );
+                            existing = self
+                                .lookup_requested_sandbox(requested_id)?
+                                .ok_or_else(|| {
+                                    Status::not_found(format!(
+                                        "requested sandbox {} disappeared",
+                                        existing.id
+                                    ))
+                                })?;
+                            check_requested_reuse(&existing, &requested)?;
+                            super::network_policy::refuse_reference_on_pool_member(
+                                &existing, "Create",
+                            )?;
+                            auto_lifecycle_changed =
+                                requested_sandbox_create_auto_lifecycle_changed(&existing, &requested);
+                        }
+                        let held = self
+                            .reused_sandbox_policy(&existing, fetched_default)
+                            .await?;
                         super::network_policy::require_start_policy_ref(
                             &existing, &held, reference,
                         )?;
-                        receipt_guard = self.write_gate.try_lock_for_read(
-                            &existing.id, super::write_gate::Reader::ActivationReceipt,
-                        );
-                        existing = self
-                            .lookup_requested_sandbox(requested_id)?
-                            .ok_or_else(|| {
-                                Status::not_found(format!(
-                                    "requested sandbox {} disappeared",
-                                    existing.id
-                                ))
-                            })?;
-                        check_requested_reuse(&existing, &requested)?;
-                        auto_lifecycle_changed =
-                            requested_sandbox_create_auto_lifecycle_changed(&existing, &requested);
+                        compared = Some(super::create_support::ComparedPolicy::of(&existing));
                     }
 
                     if auto_lifecycle_changed {
@@ -575,6 +600,9 @@ impl SandboxManagerService {
                                     "requested sandbox {} already exists in state {}",
                                     existing.id, existing.state
                                 )));
+                            }
+                            if let Some(compared) = &compared {
+                                super::create_support::require_compared_policy(compared, &existing)?;
                             }
                             super::validation::validate_execution_lifecycle_policy(existing.execution_metadata.as_ref(), &auto_lifecycle)?;
                             if existing.auto_lifecycle != auto_lifecycle {
