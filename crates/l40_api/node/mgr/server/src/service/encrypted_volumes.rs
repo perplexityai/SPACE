@@ -29,6 +29,7 @@
 use pplx_space_accounts::OrgId;
 
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use pplx_space_host_layout::paths;
 use pplx_space_sandbox_model::SandboxId;
@@ -50,6 +51,10 @@ const ROOTFS_ORIGIN_FILE: &str = "rootfs.ext4";
 
 /// Per-sandbox encrypted rootfs COW backing file inside `instance/`.
 pub(super) const ROOTFS_COW_FILE: &str = "cow.luks";
+
+const DEK_PLACEMENT_RETRY_DELAY: Duration = Duration::from_millis(100);
+const DEK_PLACEMENT_MAX_ATTEMPTS: usize = 10;
+const DEK_FETCH_BUDGET: Duration = Duration::from_secs(45);
 
 /// Upper bound on `volume_name`. The name lands in a dm mapper name
 /// (`sbxvol-<uuid>-<name>`, kernel limit 127 chars) and in derived paths, so
@@ -594,9 +599,12 @@ fn stage_ciphertext(root: &Path, src: &Path, dst: &Path, reader_gid: u32) -> Res
 
 /// Resolve the sandbox's single volume DEK from credmgr. The plaintext lives
 /// in [`Zeroizing`] so it scrubs on drop; keep the binding short-lived.
-/// Connect failures surface as `Unavailable` (retryable by the orchestrator);
-/// credmgr's own status code passes through otherwise, preserving its
-/// permanent-vs-transient taxonomy.
+/// Connect failures surface as `Unavailable` (retryable by the orchestrator).
+/// A `NotFound` is retried with at most nine 100-ms delays: kubelet can start
+/// the shim before the control plane has recorded its scheduled node. Other
+/// statuses, and the final `NotFound`, pass through unchanged. Connection and
+/// all attempts share a 45-second budget so a stalled authority cannot retain
+/// the device-operation lock and lifecycle permit indefinitely.
 ///
 /// `expected_org` makes credmgr verify the sandbox's resolved owner before
 /// issuing or unwrapping anything — callers that assert ownership (the
@@ -625,28 +633,42 @@ async fn fetch_sandbox_volume_key(
 
     byok::dek_fetch_attempted();
     let started = std::time::Instant::now();
-    let mut client = pplx_space_credmgr_client::connect_from_env()
-        .await
-        .map_err(|e| {
-            // Never reached credmgr at all: the node-local socket is missing or
-            // its peer is down. Distinct from a refusal, and distinct from an
-            // authority-side error, because the remedy is on this node.
-            byok::dek_fetch_failed(byok::DEK_UNREACHABLE);
-            Status::unavailable(format!("credmgr connect: {e}"))
-        })?;
-    let mut resp = client
-        .get_or_issue_sandbox_volume_dek(
-            pplx_space_credmgr_client::proto::GetOrIssueSandboxVolumeDekRequest {
-                sandbox_id: sandbox_id.to_string(),
-                expected_org_id: expected_org.map(|org| org.to_string()).unwrap_or_default(),
-            },
-        )
-        .await
-        .map_err(|status| {
-            byok::dek_fetch_failed(dek_failure_reason(status.code()));
-            credmgr_status_with_context(status)
-        })?
-        .into_inner();
+    let mut connected = false;
+    let connect = async {
+        let client = pplx_space_credmgr_client::connect_from_env()
+            .await
+            .map_err(|e| {
+                // Never reached credmgr at all: the node-local socket is missing or
+                // its peer is down. Distinct from a refusal, and distinct from an
+                // authority-side error, because the remedy is on this node.
+                Status::unavailable(format!("credmgr connect: {e}"))
+            })?;
+        connected = true;
+        Ok(client)
+    };
+    let request = pplx_space_credmgr_client::proto::GetOrIssueSandboxVolumeDekRequest {
+        sandbox_id: sandbox_id.to_string(),
+        expected_org_id: expected_org.map(|org| org.to_string()).unwrap_or_default(),
+    };
+    let mut resp = fetch_dek_with_placement_retry(connect, |mut client| {
+        let request = request.clone();
+        async move {
+            client
+                .get_or_issue_sandbox_volume_dek(request)
+                .await
+                .map(Response::into_inner)
+        }
+    })
+    .await
+    .map_err(|status| {
+        let reason = if connected {
+            dek_failure_reason(status.code())
+        } else {
+            byok::DEK_UNREACHABLE
+        };
+        byok::dek_fetch_failed(reason);
+        credmgr_status_with_context(status)
+    })?;
     byok::dek_fetch_duration(started);
     let org_id = (!resp.org_id.is_empty())
         .then(|| resp.org_id.parse::<OrgId>())
@@ -660,6 +682,36 @@ async fn fetch_sandbox_volume_key(
     })
 }
 
+async fn fetch_dek_with_placement_retry<C, T, Connect, F, Fut>(
+    connect: Connect,
+    mut fetch: F,
+) -> Result<T, Status>
+where
+    C: Clone,
+    Connect: std::future::Future<Output = Result<C, Status>>,
+    F: FnMut(C) -> Fut,
+    Fut: std::future::Future<Output = Result<T, Status>>,
+{
+    tokio::time::timeout(DEK_FETCH_BUDGET, async {
+        let client = connect.await?;
+        let mut attempt = 1;
+        loop {
+            match fetch(client.clone()).await {
+                Err(status)
+                    if status.code() == tonic::Code::NotFound
+                        && attempt < DEK_PLACEMENT_MAX_ATTEMPTS =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(DEK_PLACEMENT_RETRY_DELAY).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
+    .map_err(|_| Status::unavailable("credmgr volume-key fetch timed out"))?
+}
+
 fn credmgr_status_with_context(status: Status) -> Status {
     let message = format!("credmgr GetOrIssueSandboxVolumeDek: {}", status.message());
     let details = tonic::codegen::Bytes::copy_from_slice(status.details());
@@ -667,7 +719,8 @@ fn credmgr_status_with_context(status: Status) -> Status {
     Status::with_details_and_metadata(status.code(), message, details, metadata)
 }
 
-/// Bucket a credmgr DEK-fetch status into the metric `reason` vocabulary.
+/// Bucket a credmgr DEK-fetch status after connecting into the metric `reason`
+/// vocabulary. Connection failures are counted separately.
 ///
 /// The split that matters operationally is "credmgr decided no" versus
 /// "credmgr could not answer": a refusal means an org is unenrolled, or its
@@ -681,7 +734,6 @@ fn dek_failure_reason(code: tonic::Code) -> &'static str {
         | tonic::Code::Unauthenticated
         | tonic::Code::NotFound
         | tonic::Code::InvalidArgument => byok::DEK_REFUSED,
-        tonic::Code::Unavailable => byok::DEK_UNREACHABLE,
         _ => byok::DEK_ERROR,
     }
 }

@@ -72,7 +72,7 @@ pub const DEK_UNREACHABLE: &str = "unreachable";
 /// credmgr answered and refused: org not enrolled, KEK revoked, purpose
 /// not permitted. Retrying without an operator change will keep failing.
 pub const DEK_REFUSED: &str = "refused";
-/// credmgr answered with something else — internal error, timeout.
+/// The credmgr connection succeeded, but the RPC failed or timed out.
 pub const DEK_ERROR: &str = "error";
 
 /// One encrypted device prepare was attempted.

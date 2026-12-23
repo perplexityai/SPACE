@@ -1,6 +1,99 @@
 use super::*;
 use uuid::Uuid;
 
+#[tokio::test(start_paused = true)]
+async fn dek_fetch_bounds_connection_and_retries_only_not_found() {
+    let calls = std::cell::Cell::new(0);
+    let started = tokio::time::Instant::now();
+    let value = fetch_dek_with_placement_retry(std::future::ready(Ok(())), |()| {
+        let attempt = calls.get() + 1;
+        calls.set(attempt);
+        async move {
+            if attempt < 3 {
+                Err(Status::not_found("placement not recorded"))
+            } else {
+                Ok(7)
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(value, 7);
+    assert_eq!(calls.get(), 3);
+    assert_eq!(started.elapsed(), DEK_PLACEMENT_RETRY_DELAY * 2);
+
+    for (code, expected_calls) in [
+        (tonic::Code::NotFound, DEK_PLACEMENT_MAX_ATTEMPTS),
+        (tonic::Code::Unavailable, 1),
+        (tonic::Code::PermissionDenied, 1),
+        (tonic::Code::FailedPrecondition, 1),
+    ] {
+        calls.set(0);
+        let error = fetch_dek_with_placement_retry(std::future::ready(Ok(())), |()| {
+            calls.set(calls.get() + 1);
+            async move {
+                Err::<(), _>(Status::with_details(
+                    code,
+                    "final status",
+                    tonic::codegen::Bytes::from_static(b"final-detail"),
+                ))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls.get(), expected_calls);
+        assert_eq!(error.code(), code);
+        assert_eq!(error.details(), b"final-detail");
+    }
+
+    for stall_connect in [true, false] {
+        let started = tokio::time::Instant::now();
+        let fetch = fetch_dek_with_placement_retry(
+            async move {
+                if stall_connect {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            },
+            |()| std::future::pending::<Result<(), Status>>(),
+        );
+        let error = tokio::time::timeout(DEK_FETCH_BUDGET + Duration::from_secs(1), fetch)
+            .await
+            .expect("the key fetch must release a stalled connection or RPC")
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert_eq!(started.elapsed(), DEK_FETCH_BUDGET);
+    }
+
+    calls.set(0);
+    let started = tokio::time::Instant::now();
+    let fetch = fetch_dek_with_placement_retry(
+        async {
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            Ok(())
+        },
+        |()| {
+            let attempt = calls.get() + 1;
+            calls.set(attempt);
+            async move {
+                if attempt == 1 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    Err(Status::not_found("sandbox not found"))
+                } else {
+                    std::future::pending::<Result<(), Status>>().await
+                }
+            }
+        },
+    );
+    let error = tokio::time::timeout(DEK_FETCH_BUDGET + Duration::from_secs(1), fetch)
+        .await
+        .expect("connection and all attempts must share one deadline")
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    assert_eq!(calls.get(), 2);
+    assert_eq!(started.elapsed(), DEK_FETCH_BUDGET);
+}
+
 /// Root reads the copy across the uploader's actual DAC boundary, as uid 65534
 /// in the copy's group, without changing this test process's credentials.
 #[test]

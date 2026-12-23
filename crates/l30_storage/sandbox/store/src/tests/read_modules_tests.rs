@@ -14,7 +14,7 @@ use crate::{
     active_quarantines, debug_reads, deleted_rows, k8s_executions, k8s_node_attribution,
     port_exposures, row_reads,
 };
-use pplx_space_sandbox_model::SandboxActivationAttemptId;
+use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxLifecycle};
 
 async fn insert_port_exposure(
     pool: &PgPool,
@@ -297,6 +297,7 @@ async fn attributed_k8s_nodes_include_the_target_placement() -> TestResult {
         attributed_uids(pool, id, snapshot_id).await?,
         Vec::<String>::new()
     );
+    assert!(!volume_key_allowed(pool, id, target, "uid-target").await?);
 
     sqlx::query(sql!(
         "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
@@ -309,6 +310,7 @@ async fn attributed_k8s_nodes_include_the_target_placement() -> TestResult {
         attributed_uids(pool, id, snapshot_id).await?,
         ["uid-target"]
     );
+    assert!(volume_key_allowed(pool, id, target, "uid-target").await?);
     Ok(())
 }
 
@@ -386,6 +388,14 @@ async fn attributed_k8s_nodes_include_a_same_org_fork_copys_source_node() -> Tes
             expected,
             "{why}"
         );
+        assert!(
+            k8s_node_attribution::attributed_k8s_nodes_for_sandbox(
+                pool,
+                SandboxId::from_uuid(subject),
+            )
+            .await?
+            .is_empty()
+        );
     }
     Ok(())
 }
@@ -433,6 +443,278 @@ async fn attributed_k8s_nodes_take_only_the_latest_execution_and_need_a_uid() ->
         attributed_uids(pool, id, SnapshotId::new()).await?,
         ["uid-newer"]
     );
+    assert!(volume_key_allowed(pool, id, newer, "uid-newer").await?);
+    assert!(!volume_key_allowed(pool, id, older, "uid-older").await?);
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET state = 'creating'
+         WHERE sandbox_id = $1 AND generation = 2"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    for &lifecycle in SandboxLifecycle::all() {
+        let (execution_allowed, placement_allowed) = match lifecycle {
+            SandboxLifecycle::Creating
+            | SandboxLifecycle::Starting
+            | SandboxLifecycle::Started
+            | SandboxLifecycle::Restoring
+            | SandboxLifecycle::Pausing
+            | SandboxLifecycle::Paused
+            | SandboxLifecycle::Resuming
+            | SandboxLifecycle::Suspending
+            | SandboxLifecycle::Stopping
+            | SandboxLifecycle::Checkpointing => (true, true),
+            SandboxLifecycle::Created | SandboxLifecycle::Stopped => (true, false),
+            SandboxLifecycle::Suspended
+            | SandboxLifecycle::Deleting
+            | SandboxLifecycle::Quarantined
+            | SandboxLifecycle::Failed => (false, false),
+        };
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET lifecycle = $2, target_node_id = $3 WHERE id = $1"
+        ))
+        .bind(id)
+        .bind(lifecycle.as_str())
+        .bind(older)
+        .execute(pool)
+        .await?;
+        assert_eq!(
+            volume_key_allowed(pool, id, newer, "uid-newer").await?,
+            execution_allowed,
+            "live execution in {lifecycle}"
+        );
+        assert_eq!(
+            volume_key_allowed(pool, id, older, "uid-older").await?,
+            placement_allowed,
+            "saved target in {lifecycle}"
+        );
+    }
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'started', target_node_id = NULL WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE node_k8s SET k8s_node_uid = 'uid-replacement' WHERE node_id = $1"
+    ))
+    .bind(newer)
+    .execute(pool)
+    .await?;
+    assert!(!volume_key_allowed(pool, id, newer, "uid-newer").await?);
+    assert!(volume_key_allowed(pool, id, newer, "uid-replacement").await?);
+
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'suspended', active_node_id = NULL,
+                              target_node_id = $2 WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(newer)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET active = FALSE, state = 'suspended'
+         WHERE sandbox_id = $1 AND generation = 2"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        attributed_uids(pool, id, SnapshotId::new()).await?,
+        ["uid-replacement"],
+        "snapshot credentials retain historical node attribution"
+    );
+    assert!(!volume_key_allowed(pool, id, newer, "uid-replacement").await?);
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'restoring', target_node_id = NULL WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    insert_execution(pool, id, 3, "pod-uid-3", None, "creating", true).await?;
+    assert!(!volume_key_allowed(pool, id, newer, "uid-replacement").await?);
+    for state in ["suspended", "recovery_failed", "forgotten", "failed"] {
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions SET k8s_node_name = $2, state = $3
+             WHERE sandbox_id = $1 AND generation = 3"
+        ))
+        .bind(id)
+        .bind(&newer_name)
+        .bind(state)
+        .execute(pool)
+        .await?;
+        assert!(!volume_key_allowed(pool, id, newer, "uid-replacement").await?);
+    }
+    Ok(())
+}
+
+async fn volume_key_allowed(
+    pool: &PgPool,
+    sandbox_id: Uuid,
+    node_id: NodeId,
+    uid: &str,
+) -> TestResult<bool> {
+    Ok(k8s_node_attribution::volume_key_owner_for_k8s_node(
+        &pool.clone().into(),
+        SandboxId::from_uuid(sandbox_id),
+        &format!("ip-{node_id}.ec2.internal").parse()?,
+        &uid.parse()?,
+    )
+    .await?
+    .is_some())
+}
+
+#[tokio::test]
+async fn volume_key_copy_access_requires_a_recorded_restoring_target() -> TestResult {
+    use pplx_space_public_api::{OperationId, OperationKind, OperationTargetType};
+    use pplx_space_public_operation_store::operations;
+
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let pool = &db.pool;
+    let restricted = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query(sql!("SET ROLE space_credmgr"))
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&db.database_url)
+        .await?;
+    assert!(!sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT has_column_privilege(current_user, 'public.public_operations', 'payload_json', 'SELECT')"
+    ))
+    .fetch_one(&restricted)
+    .await?);
+    let source = insert_sandbox(pool, None, "started").await?;
+    let target = insert_sandbox(pool, None, "restoring").await?;
+    let node = insert_k8s_node(pool, "uid-copy").await?;
+    insert_execution(
+        pool,
+        target,
+        1,
+        "retired-copy-pod",
+        Some(&format!("ip-{node}.ec2.internal")),
+        "forgotten",
+        false,
+    )
+    .await?;
+    insert_execution(pool, target, 2, "pending-copy-pod", None, "creating", true).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
+    ))
+    .bind(target)
+    .bind(node)
+    .execute(pool)
+    .await?;
+    let org = OrgId::from_uuid(SEED_ORG);
+    let valid = serde_json::json!({"version": "1", "payload": {
+        "source_sandbox_id": source,
+        "target_sandbox_id": target,
+        "workflow": {"phase": "restoring_target"}
+    }});
+    let changed = |path: &str, value: serde_json::Value| {
+        let mut payload = valid.clone();
+        *payload.pointer_mut(path).unwrap() = value;
+        payload
+    };
+    assert!(!volume_key_allowed(&restricted, source, node, "uid-copy").await?);
+    for source_name in [source.to_string(), format!("sbx_{source}")] {
+        let operation = OperationId::new();
+        operations::insert(
+            pool,
+            operations::NewOperation {
+                operation_id: operation,
+                org_id: org,
+                actor_user_id: None,
+                api_product: "native",
+                kind: OperationKind::ForkSandbox,
+                target_type: Some(&OperationTargetType::Sandbox),
+                target_id: Some(&source_name),
+                payload_json: valid.clone(),
+                gc_after_days: 7,
+                traceparent: None,
+            },
+        )
+        .await?;
+        assert!(volume_key_allowed(&restricted, source, node, "uid-copy").await?);
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET target_node_id = NULL WHERE id = $1"
+        ))
+        .bind(target)
+        .execute(pool)
+        .await?;
+        assert!(!volume_key_allowed(&restricted, source, node, "uid-copy").await?);
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
+        ))
+        .bind(target)
+        .bind(node)
+        .execute(pool)
+        .await?;
+        sqlx::query(sql!("UPDATE sandboxes SET org_id = $2 WHERE id = $1"))
+            .bind(target)
+            .bind(Uuid::from_u128(2))
+            .execute(pool)
+            .await?;
+        assert!(!volume_key_allowed(&restricted, source, node, "uid-copy").await?);
+        sqlx::query(sql!("UPDATE sandboxes SET org_id = $2 WHERE id = $1"))
+            .bind(target)
+            .bind(SEED_ORG)
+            .execute(pool)
+            .await?;
+        for (payload, allowed) in [
+            (changed("/version", "2".into()), false),
+            (
+                changed(
+                    "/payload/source_sandbox_id",
+                    Uuid::now_v7().to_string().into(),
+                ),
+                false,
+            ),
+            (
+                changed("/payload/source_sandbox_id", "invalid-id".into()),
+                false,
+            ),
+            (
+                changed("/payload/target_sandbox_id", "invalid-id".into()),
+                false,
+            ),
+            (
+                changed("/payload/workflow/phase", "materializing_artifact".into()),
+                false,
+            ),
+            (
+                changed("/payload/workflow/phase", "target_completed".into()),
+                false,
+            ),
+            (valid.clone(), true),
+        ] {
+            assert!(operations::set_active_fork_payload(pool, org, operation, payload).await?);
+            assert_eq!(
+                volume_key_allowed(&restricted, source, node, "uid-copy").await?,
+                allowed
+            );
+        }
+        let mut tx = pool.begin().await?;
+        operations::claim_created(&mut *tx, operation, "copy-test").await?;
+        tx.commit().await?;
+        assert!(volume_key_allowed(&restricted, source, node, "uid-copy").await?);
+        assert!(
+            operations::complete_claimed(
+                pool,
+                operation,
+                "copy-test",
+                "done",
+                serde_json::json!({})
+            )
+            .await?
+        );
+        assert!(!volume_key_allowed(&restricted, source, node, "uid-copy").await?);
+    }
+    restricted.close().await;
     Ok(())
 }
 

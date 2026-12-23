@@ -76,14 +76,14 @@ FROM node_identities
 WHERE managed_by = 'k8s'
 WITH CASCADED CHECK OPTION;
 
--- The credential manager's capability role reads four execution columns and
+-- The credential manager's capability role reads five execution columns and
 -- three node columns, and the view grants are those columns. Through an
 -- invoker view Postgres also checks the caller's privileges on every base
 -- column the view's query reads, whichever view columns the caller selects:
 -- the whole select list and `managed_by`. The renames kept the base grants
 -- the role already held, so these add the rest. The role can then read those
 -- base columns directly, a wider fence than the old table's column grants.
-GRANT SELECT (sandbox_id, generation, k8s_node_name, active)
+GRANT SELECT (sandbox_id, generation, k8s_node_name, state, active)
     ON sandbox_k8s_executions TO space_credmgr;
 GRANT SELECT (
     id, pod_name, pod_namespace, pod_uid, pod_ip, state, created_at,
