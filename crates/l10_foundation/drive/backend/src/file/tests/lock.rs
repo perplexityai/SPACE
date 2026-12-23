@@ -4,6 +4,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use super::*;
+use crate::file::lock::{LOCK_ATTEMPTS, in_attempts};
 
 fn kept_directories(host: &Host) -> PathBuf {
     host.root.join(KEPT_DIRECTORY_NAME)
@@ -16,8 +17,17 @@ fn lock_file(host: &Host) -> PathBuf {
 /// Asks, with a descriptor of the test's own and with no wait, whether the
 /// drive's lock is held.
 fn is_held(host: &Host) -> bool {
-    match File::open(lock_file(host)).unwrap().try_lock() {
-        Ok(()) => false,
+    is_locked(&File::open(lock_file(host)).unwrap())
+}
+
+/// Asks with no wait whether a descriptor other than `file` holds a lock on
+/// the file of `file`.
+fn is_locked(file: &File) -> bool {
+    match file.try_lock() {
+        Ok(()) => {
+            file.unlock().unwrap();
+            false
+        }
         Err(TryLockError::WouldBlock) => true,
         Err(TryLockError::Error(error)) => panic!("{error}"),
     }
@@ -194,18 +204,23 @@ fn a_lock_is_held_until_it_is_dropped_and_holds_one_drive_only() {
     assert!(!is_held(&host));
 }
 
-/// The second lock is taken on another thread and comes back over a
-/// channel: a held lock can go to another thread.
-#[test]
-fn a_second_lock_of_a_drive_waits_for_the_first() {
-    let host = Host::empty();
+/// Holds the drive's lock, starts a second lock and, once that one waits,
+/// runs `change` and lets the first go. Gives the answer of the lock that
+/// waited, and a descriptor of the lock file of before the change. The
+/// second lock is taken on another thread and comes back over a channel: a
+/// held lock can go to another thread.
+fn answer_of_a_lock_that_waited_through(
+    host: &Host,
+    change: impl FnOnce(),
+) -> (Result<DriveLock, DriveError>, File) {
     let first = host.lock();
+    let before = File::open(lock_file(host)).unwrap();
     let (started, starts) = mpsc::channel();
     let (taken, wait) = mpsc::channel();
     std::thread::scope(|scope| {
         scope.spawn(|| {
             started.send(()).unwrap();
-            taken.send(host.lock()).unwrap();
+            taken.send(host.drive().lock()).unwrap();
         });
         wait_for_starts(&starts, 1);
         // A lock that does not wait is here long before this.
@@ -214,12 +229,126 @@ fn a_second_lock_of_a_drive_waits_for_the_first() {
             matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
             "the second lock did not wait"
         );
+        change();
         drop(first);
-        let second = wait.recv().unwrap();
-        assert!(is_held(&host));
-        drop(second);
-        assert!(!is_held(&host));
+        (wait.recv().unwrap(), before)
+    })
+}
+
+fn lock_that_waited_through(host: &Host, change: impl FnOnce()) -> (DriveLock, File) {
+    let (answer, before) = answer_of_a_lock_that_waited_through(host, change);
+    (answer.unwrap(), before)
+}
+
+#[test]
+fn a_second_lock_of_a_drive_waits_for_the_first() {
+    let host = Host::empty();
+    let (second, _) = lock_that_waited_through(&host, || {});
+    assert!(is_held(&host));
+    drop(second);
+    assert!(!is_held(&host));
+}
+
+/// `lock` is a lock on the lock file that is at the drive's path now, in
+/// the kept directory that is at its path now: the next call locks the
+/// file at the path, and waits for no other.
+fn assert_lock_is_at_the_path(host: &Host, lock: &DriveLock) {
+    let id = |metadata: fs::Metadata| (metadata.dev(), metadata.ino());
+    assert_eq!(
+        lock.kept().metadata().ok().map(id),
+        fs::metadata(host.kept()).ok().map(id),
+        "the lock is in a kept directory that is not the one at the path"
+    );
+    assert!(
+        lock_file(host).exists() && is_held(host),
+        "the lock file at the path is not held"
+    );
+}
+
+/// The host renames the kept directory away while a lock waits for the
+/// file in it. The lock that waited is taken again, at the path.
+#[test]
+fn a_lock_that_waited_is_at_the_path_when_the_kept_directory_was_renamed_away() {
+    let host = Host::empty();
+    let moved = host.outside("moved-kept");
+    let (second, before) =
+        lock_that_waited_through(&host, || fs::rename(host.kept(), &moved).unwrap());
+    assert_lock_is_at_the_path(&host, &second);
+    assert!(!is_locked(&before), "the lock file that went away is held");
+    assert_eq!(names_in(&moved), [LOCK_FILE_NAME]);
+}
+
+/// The host puts a new kept directory at the path while a lock waits, and
+/// moves the lock file into it. The lock that waited is on the file at
+/// the path; the directory that it gives must be the one at the path too.
+#[test]
+fn a_lock_that_waited_is_at_the_path_when_the_lock_file_went_to_a_new_kept_directory() {
+    let host = Host::empty();
+    let moved = host.outside("moved-kept");
+    let (second, before) = lock_that_waited_through(&host, || {
+        fs::rename(host.kept(), &moved).unwrap();
+        fs::create_dir(host.kept()).unwrap();
+        fs::rename(moved.join(LOCK_FILE_NAME), lock_file(&host)).unwrap();
     });
+    assert_lock_is_at_the_path(&host, &second);
+    assert!(is_locked(&before), "the lock file was made again");
+}
+
+/// The host removes the lock file while a lock waits for it. The lock that
+/// waited is taken again, on the file that the call makes at the path.
+#[test]
+fn a_lock_that_waited_is_at_the_path_when_the_lock_file_was_removed() {
+    let host = Host::empty();
+    let (second, before) =
+        lock_that_waited_through(&host, || fs::remove_file(lock_file(&host)).unwrap());
+    assert_lock_is_at_the_path(&host, &second);
+    assert!(!is_locked(&before), "the lock file that went away is held");
+}
+
+/// The host puts a symbolic link to the kept directory at its path while a
+/// lock waits. No lock is given through the link: the call starts again
+/// and refuses the link, as every call does.
+#[test]
+fn a_lock_that_waited_is_not_given_through_a_link_at_the_path_of_the_kept_directory() {
+    let host = Host::empty();
+    let moved = host.outside("moved-kept");
+    let (answer, before) = answer_of_a_lock_that_waited_through(&host, || {
+        fs::rename(host.kept(), &moved).unwrap();
+        symlink(&moved, host.kept()).unwrap();
+    });
+    let Err(error) = answer else {
+        panic!("a lock was given through the link");
+    };
+    assert!(is_unsafe(&error), "{error:?}");
+    assert!(!is_locked(&before), "the lock file behind the link is held");
+}
+
+/// `lock` starts again a fixed number of times and then fails with an
+/// error of its own. An attempt that fails ends it at once.
+#[test]
+fn lock_gives_up_after_a_fixed_count_of_attempts_with_an_error_of_its_own() {
+    let mut attempts = 0;
+    let never: Result<(), _> = in_attempts(|| {
+        attempts += 1;
+        Ok(None)
+    });
+    assert!(matches!(never, Err(DriveError::LockMoved)), "{never:?}");
+    assert_eq!(attempts, LOCK_ATTEMPTS);
+
+    let mut attempts = 0;
+    let last = in_attempts(|| {
+        attempts += 1;
+        Ok((attempts == LOCK_ATTEMPTS).then_some(attempts))
+    });
+    assert_eq!(last.unwrap(), LOCK_ATTEMPTS);
+
+    let mut attempts = 0;
+    let failed: Result<(), _> = in_attempts(|| {
+        attempts += 1;
+        Err(DriveError::Missing)
+    });
+    assert!(matches!(failed, Err(DriveError::Missing)), "{failed:?}");
+    assert_eq!(attempts, 1);
 }
 
 /// The flags of each descriptor that this process has open on `file`.

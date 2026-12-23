@@ -23,7 +23,7 @@ use nix::unistd::{UnlinkatFlags, unlinkat};
 
 use super::counter::{SAVE_COUNTER_FILE_NAME, SAVE_COUNTER_TEMPORARY_NAME};
 use super::{
-    DISK_FILE_NAME, DriveLock, FileDrive, io_error, is_one_name, remove_name, sync_directory,
+    DISK_FILE_NAME, DriveLock, FileDrive, is_one_name, open_error, remove_name, sync_directory,
 };
 use crate::DriveError;
 
@@ -101,7 +101,7 @@ impl FileDrive {
         self.refuse_attached_once()?;
         self.refuse_unknown_names(others)?;
         self.refuse_a_directory_in_it()?;
-        let root = File::open(&self.root).map_err(io_error)?;
+        let root = File::open(&self.root).map_err(open_error)?;
         renameat(
             &root,
             self.directory_name()?,

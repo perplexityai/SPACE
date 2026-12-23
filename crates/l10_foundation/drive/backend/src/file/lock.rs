@@ -7,11 +7,12 @@
 //! after it is retired or discarded, and nothing here removes it. The
 //! caller can keep files of its own in it, under other names.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use super::{FileDrive, sync_directory};
+use super::{FileDrive, io_error, sync_directory};
 use crate::DriveError;
 
 /// The name, in the root, of the directory that holds the kept directory
@@ -20,6 +21,9 @@ pub const KEPT_DIRECTORY_NAME: &str = ".kept";
 
 /// The name of a drive's lock file in the drive's kept directory.
 pub const LOCK_FILE_NAME: &str = "lock";
+
+/// How many times [`FileDrive::lock`] takes the lock before it gives up.
+pub(super) const LOCK_ATTEMPTS: usize = 3;
 
 /// The lock of one drive, held until it is dropped.
 ///
@@ -77,16 +81,34 @@ impl FileDrive {
     /// A thread that holds the lock of a drive and takes it again waits for
     /// itself, for ever.
     ///
+    /// The lock that it gives is on the file that was at the path of the
+    /// lock when the wait was over. Nothing here renames the kept
+    /// directory or removes the lock file, but the host can: the call
+    /// then holds a file that the next call does not find, and the next
+    /// call would make a new one and hold that. So with the lock held it
+    /// looks at the two paths again, and when one leads elsewhere it lets
+    /// the lock go and starts again, `LOCK_ATTEMPTS` times in all. A
+    /// name that changes after the call is back is not seen.
+    ///
     /// Fails with [`DriveError::Missing`] when the root is absent, and with
     /// [`DriveError::Unsafe`] when a symbolic link is on the way to the
     /// lock file, a directory on the way is not one, or the lock file is
-    /// not a regular file with one name.
+    /// not a regular file with one name. Fails with
+    /// [`DriveError::LockMoved`] when the lock was not at its path after
+    /// each of the attempts.
     pub fn lock(&self) -> Result<DriveLock, DriveError> {
+        in_attempts(|| self.lock_once())
+    }
+
+    /// One attempt of `lock`. `None`: the lock was taken and let go,
+    /// because it was not at its path.
+    fn lock_once(&self) -> Result<Option<DriveLock>, DriveError> {
         let all = self.open_or_make_directory(&self.root.join(KEPT_DIRECTORY_NAME))?;
         let kept_path = self.kept_path()?;
         let kept = self.open_or_make_directory(&kept_path)?;
+        let lock_path = kept_path.join(LOCK_FILE_NAME);
         let locked = self
-            .open_empty_file(&kept, &kept_path.join(LOCK_FILE_NAME), true)?
+            .open_empty_file(&kept, &lock_path, true)?
             .ok_or(DriveError::Missing)?;
         // Each time, not only when a name was made: a call that made one
         // and failed before its sync has no later call that knows of it.
@@ -94,11 +116,15 @@ impl FileDrive {
         sync_directory(&all).map_err(DriveError::Io)?;
         self.sync_root()?;
         locked.lock().map_err(DriveError::Io)?;
-        Ok(DriveLock {
+        // The wait can have been long. The drop lets the lock go.
+        if !is_at(&kept, &kept_path)? || !is_at(&locked, &lock_path)? {
+            return Ok(None);
+        }
+        Ok(Some(DriveLock {
             kept,
             kept_path,
             _locked: locked,
-        })
+        }))
     }
 
     /// Refuses a lock that is not this drive's: one of a drive with another
@@ -136,6 +162,28 @@ impl FileDrive {
             .root
             .join(KEPT_DIRECTORY_NAME)
             .join(self.directory_name()?))
+    }
+}
+
+/// Runs `attempt` until it gives a value, [`LOCK_ATTEMPTS`] times at most.
+pub(super) fn in_attempts<T>(
+    mut attempt: impl FnMut() -> Result<Option<T>, DriveError>,
+) -> Result<T, DriveError> {
+    for _ in 0..LOCK_ATTEMPTS {
+        if let Some(taken) = attempt()? {
+            return Ok(taken);
+        }
+    }
+    Err(DriveError::LockMoved)
+}
+
+/// Whether `path` leads to `held` now: to the same device and inode.
+fn is_at(held: &File, path: &Path) -> Result<bool, DriveError> {
+    let held = held.metadata().map_err(DriveError::Io)?;
+    match fs::symlink_metadata(path) {
+        Ok(at_path) => Ok((at_path.dev(), at_path.ino()) == (held.dev(), held.ino())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error(error)),
     }
 }
 

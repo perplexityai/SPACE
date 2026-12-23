@@ -7,7 +7,7 @@
 
 use std::fs::File;
 
-use super::{FileDrive, io_error, sync_directory};
+use super::{FileDrive, open_error, sync_directory};
 use crate::DriveError;
 
 /// The name, in the root, of the directory that holds the records of the
@@ -26,7 +26,7 @@ impl FileDrive {
         let records = match self.open_directory_at(&self.records()) {
             // No drive of this root is retired, when there is a root.
             Err(DriveError::Missing) => {
-                return File::open(&self.root).map(|_| false).map_err(io_error);
+                return File::open(&self.root).map(|_| false).map_err(open_error);
             }
             records => records?,
         };

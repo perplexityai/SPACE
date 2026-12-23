@@ -182,6 +182,10 @@ pub enum DriveError {
     /// [`DriveBackend::flush`].
     #[error("an earlier flush of the drive endpoint failed")]
     FlushFailed,
+    /// A lock was taken a fixed number of times, and each time the file
+    /// that was locked was no longer at the path of the lock.
+    #[error("the drive's lock was not at its path when it was held")]
+    LockMoved,
 }
 
 #[cfg(test)]
