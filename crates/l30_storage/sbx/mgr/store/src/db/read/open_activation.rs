@@ -64,16 +64,28 @@ pub fn open_activation_execution(
 }
 
 /// Whether `sandbox_id`'s route columns were kept from an execution that
-/// has since finished while an activation episode holds the row: Stop and
-/// suspend keep the route's execution generation and pod UID and clear its
-/// provenance, and every runtime the manager records sets the provenance
-/// again. False without a row.
+/// has since finished, while an activation that began from `stopped` or
+/// `suspended` holds the row. False without a row.
+///
+/// A Stop or suspend completion keeps the route's execution generation and
+/// pod UID, clears its provenance and clears the row's pid. An activation
+/// keeps its episode, and the state the episode entered from, until the
+/// activation or its rollback completes, and the runtime it records writes
+/// the pid, the route columns and a provenance in one update. So while such
+/// an activation holds the row, a row with neither a provenance nor a pid
+/// still holds the finished execution's columns. Rows other episodes hold
+/// (a quarantine recovery, which records its generation without a
+/// provenance), and rows whose runtime was recorded without a provenance,
+/// are compared as they are.
 pub fn route_kept_from_a_finished_execution(conn: &Connection, sandbox_id: &str) -> Result<bool> {
     let kept = conn
         .query_row(
             "SELECT space_api_route_identity_provenance IS NULL
+                    AND pid IS NULL
                     AND EXISTS (
-                        SELECT 1 FROM sandbox_cleanup_episodes WHERE sandbox_id = ?1
+                        SELECT 1 FROM sandbox_cleanup_episodes
+                         WHERE sandbox_id = ?1
+                           AND entered_from_state IN ('stopped', 'suspended')
                     )
                FROM sandboxes
               WHERE id = ?1",

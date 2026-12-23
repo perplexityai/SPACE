@@ -543,8 +543,9 @@ impl ExpectedExecution {
     /// activation claim, when there is one. Every record present must hold
     /// each field the request set, and at least one must be present. The
     /// error names the record that differs. Route columns that a Stop or
-    /// suspend kept are not a record once an activation holds the row and
-    /// until it records its runtime: they name the execution before it.
+    /// suspend kept are not a record while an activation that began from
+    /// `stopped` or `suspended` holds the row and no runtime has been
+    /// recorded since: they name the execution before it.
     fn admit(
         &self,
         sandbox_id: &str,
