@@ -10,12 +10,15 @@
 //! runs them.
 //!
 //! A later migration can add a table whose rows point at the sandbox that a
-//! volume is bound to. The down of that migration runs before this one's, so
-//! a test that runs this down to its end first removes such a table
-//! ([`drop_later_tables`]).
+//! volume is bound to, or a `CHECK` of `volumes` that reads a column of this
+//! migration. The down of that migration runs before this one's, so a test
+//! that runs this down to its end first removes such a table and such a
+//! `CHECK` ([`drop_later_tables`], [`drop_later_checks`]).
 //!
 //! No verb of the store writes a state or a mount row yet, so the tests write
 //! them with their own statements.
+//!
+//! The tests of the migration after this one use the helpers of this file.
 
 use std::time::{Duration, Instant};
 
@@ -38,15 +41,15 @@ const DOWN: &str =
 
 const CHECK_VIOLATION: &str = "23514";
 const NOT_NULL_VIOLATION: &str = "23502";
-const FOREIGN_KEY_VIOLATION: &str = "23503";
-const UNIQUE_VIOLATION: &str = "23505";
-const OBJECT_IN_USE: &str = "55006";
-const DEPENDENT_OBJECTS_STILL_EXIST: &str = "2BP01";
-const DUPLICATE_TABLE: &str = "42P07";
-const LOCK_NOT_AVAILABLE: &str = "55P03";
+pub(super) const FOREIGN_KEY_VIOLATION: &str = "23503";
+pub(super) const UNIQUE_VIOLATION: &str = "23505";
+pub(super) const OBJECT_IN_USE: &str = "55006";
+pub(super) const DEPENDENT_OBJECTS_STILL_EXIST: &str = "2BP01";
+pub(super) const DUPLICATE_TABLE: &str = "42P07";
+pub(super) const LOCK_NOT_AVAILABLE: &str = "55P03";
 
 /// Run one migration file as the migrator does: all of it in one transaction.
-async fn migrate(pool: &PgPool, file: &'static str) -> Result<(), sqlx::Error> {
+pub(super) async fn migrate(pool: &PgPool, file: &'static str) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(file))
         .execute(&mut *tx)
@@ -54,11 +57,47 @@ async fn migrate(pool: &PgPool, file: &'static str) -> Result<(), sqlx::Error> {
     tx.commit().await
 }
 
+/// Remove every `CHECK` of `volumes` that a migration after the bind state
+/// added: every one but the two of the bind state that reads the bound
+/// sandbox or whether the file system is made. A migration that adds such a
+/// `CHECK` removes it in its own down, which runs before the down of the
+/// migration that added the column. Without that order PostgreSQL drops the
+/// `CHECK` with the column and says nothing.
+pub(super) async fn drop_later_checks(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(sql!(
+        "DO $$
+         DECLARE
+             later NAME;
+         BEGIN
+             FOR later IN
+                 SELECT c.conname
+                   FROM pg_constraint c
+                  WHERE c.conrelid = 'volumes'::REGCLASS
+                    AND c.contype = 'c'
+                    AND c.conname NOT IN
+                        ('volumes_bound_sandbox_id_check', 'volumes_failure_reason_check')
+                    AND EXISTS (SELECT 1
+                                  FROM pg_attribute a
+                                 WHERE a.attrelid = c.conrelid
+                                   AND a.attnum = ANY (c.conkey)
+                                   AND a.attname IN ('bound_sandbox_id', 'formatted_at'))
+             LOOP
+                 EXECUTE format('ALTER TABLE volumes DROP CONSTRAINT %I', later);
+             END LOOP;
+         END;
+         $$"
+    ))
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
 /// Remove every table, other than `volume_mounts`, that has a foreign key to
-/// the sandbox that a volume is bound to. A migration after this one that
-/// adds such a table removes it in its own down, which runs before this
-/// one's.
+/// the sandbox that a volume is bound to, and every later `CHECK`
+/// ([`drop_later_checks`]). A migration after this one that adds such a
+/// table removes it in its own down, which runs before this one's.
 async fn drop_later_tables(pool: &PgPool) -> Result<(), sqlx::Error> {
+    drop_later_checks(pool).await?;
     sqlx::query(sql!(
         "DO $$
          DECLARE
@@ -82,7 +121,7 @@ async fn drop_later_tables(pool: &PgPool) -> Result<(), sqlx::Error> {
 }
 
 /// The SQLSTATE of a database error and the constraint that it names.
-fn refusal(error: &sqlx::Error) -> (String, Option<String>) {
+pub(super) fn refusal(error: &sqlx::Error) -> (String, Option<String>) {
     let Some(error) = error.as_database_error() else {
         panic!("not an error of the database: {error}");
     };
@@ -95,13 +134,13 @@ fn refusal(error: &sqlx::Error) -> (String, Option<String>) {
     )
 }
 
-fn refused_by(constraint: &str, sqlstate: &str) -> (String, Option<String>) {
+pub(super) fn refused_by(constraint: &str, sqlstate: &str) -> (String, Option<String>) {
     (sqlstate.to_owned(), Some(constraint.to_owned()))
 }
 
 /// Insert a volume with the store's own verb, which names none of the new
 /// columns.
-async fn new_volume(pool: &PgPool) -> TestResult<Uuid> {
+pub(super) async fn new_volume(pool: &PgPool) -> TestResult<Uuid> {
     let volume = NewVolume {
         id: Uuid::now_v7(),
         org_id: OrgId::from_uuid(SEED_ORG_ID),
@@ -118,11 +157,11 @@ async fn new_volume(pool: &PgPool) -> TestResult<Uuid> {
 /// the latest operation and the failure reason.
 type Bind = (String, Option<Uuid>, Option<Uuid>, Option<String>);
 
-fn available() -> Bind {
+pub(super) fn available() -> Bind {
     ("available".to_owned(), None, None, None)
 }
 
-async fn set_state(
+pub(super) async fn set_state(
     pool: &PgPool,
     id: Uuid,
     state: Option<&str>,
@@ -142,7 +181,7 @@ async fn set_state(
     .map(|_| ())
 }
 
-async fn state(pool: &PgPool, id: Uuid) -> TestResult<Bind> {
+pub(super) async fn state(pool: &PgPool, id: Uuid) -> TestResult<Bind> {
     Ok(sqlx::query_as(sql!(
         "SELECT bind_state, bound_sandbox_id, latest_operation_id, failure_reason
            FROM volumes WHERE id = $1"
@@ -153,7 +192,7 @@ async fn state(pool: &PgPool, id: Uuid) -> TestResult<Bind> {
 }
 
 /// A new volume that is attached to `sandbox_id`, with no mount row yet.
-async fn attached_volume(pool: &PgPool, sandbox_id: Uuid) -> TestResult<Uuid> {
+pub(super) async fn attached_volume(pool: &PgPool, sandbox_id: Uuid) -> TestResult<Uuid> {
     let id = new_volume(pool).await?;
     set_state(pool, id, Some("attached"), Some(sandbox_id), None).await?;
     Ok(id)
@@ -188,7 +227,7 @@ async fn mount_count(pool: &PgPool) -> TestResult<i64> {
     )
 }
 
-async fn volume_count(pool: &PgPool) -> TestResult<i64> {
+pub(super) async fn volume_count(pool: &PgPool) -> TestResult<i64> {
     Ok(sqlx::query_scalar(sql!("SELECT COUNT(*) FROM volumes"))
         .fetch_one(pool)
         .await?)
@@ -200,7 +239,7 @@ async fn volume_count(pool: &PgPool) -> TestResult<i64> {
 /// a table are in the order of their names: a column that is dropped and
 /// added again gets a new position, behind the columns that a later
 /// migration added. The tables and the constraints are in byte order.
-async fn catalog(pool: &PgPool) -> TestResult<[Vec<String>; 3]> {
+pub(super) async fn catalog(pool: &PgPool) -> TestResult<[Vec<String>; 3]> {
     let mut relations: Vec<String> = sqlx::query_scalar(sql!(
         "SELECT (c.relname || ' ' || c.relkind::text)::text
            FROM pg_class c
@@ -233,7 +272,7 @@ async fn catalog(pool: &PgPool) -> TestResult<[Vec<String>; 3]> {
 }
 
 /// The lines of `with` that `without` does not have, in the order of `with`.
-fn added(with: &[String], without: &[String]) -> Vec<String> {
+pub(super) fn added(with: &[String], without: &[String]) -> Vec<String> {
     with.iter()
         .filter(|line| !without.contains(line))
         .cloned()
@@ -712,7 +751,7 @@ async fn the_down_refuses_a_volume_reserved_while_it_waited_for_its_lock() -> Te
 
     let pool = db.pool.clone();
     let down = tokio::spawn(async move { migrate(&pool, DOWN).await });
-    let seen = wait_until_blocked(&mut writer, || down.is_finished()).await;
+    let seen = wait_until_blocked(&mut *writer, || down.is_finished()).await;
     // The writer ends before any assert, so a failure leaves no blocked task.
     writer.commit().await?;
     let down = down.await?;
