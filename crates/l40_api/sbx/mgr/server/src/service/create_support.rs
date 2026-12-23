@@ -538,10 +538,10 @@ impl SandboxManagerService {
     /// The policy `existing`, a guarded reuse's row as last read, holds:
     /// its override, deny-all for an orphan, or else the template default
     /// fetched before the row was read, `fetched_default`. Nothing is looked
-    /// up here. A row that inherits with no default fetched held an
-    /// override when the reuse began, and is refused with the mismatch
-    /// marker to retry. A failed fetch is returned only when the row still
-    /// inherits.
+    /// up here. A failed fetch is returned only when the row still
+    /// inherits. Today's caller fetches a default whenever the row it
+    /// compares inherits, so an inheriting row with no default fetched is a
+    /// guard against a future caller, refused with the mismatch marker.
     pub(super) async fn reused_sandbox_policy(
         &self,
         existing: &crate::db::SandboxRow,

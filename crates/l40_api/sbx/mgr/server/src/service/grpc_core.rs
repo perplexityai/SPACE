@@ -517,10 +517,10 @@ impl SandboxManagerService {
                     // Manager, so it is fetched without the artifact lock;
                     // the lock is then taken again, the row read again and
                     // checked again, and the reference compared with that
-                    // row's policy. A later read must still hold the
-                    // override, generation and authority compared; a
-                    // template default replaced meanwhile isn't caught, and
-                    // shows in the answer.
+                    // row's policy. The read under the wake lock must
+                    // still hold the override, generation and authority
+                    // compared. A policy written after that read shows in
+                    // the answer, which the caller compares.
                     let mut compared = None;
                     if let Some(reference) = &expected_policy_ref {
                         super::network_policy::refuse_reference_on_pool_member(

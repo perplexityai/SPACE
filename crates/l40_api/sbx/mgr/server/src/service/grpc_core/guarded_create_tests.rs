@@ -1270,9 +1270,10 @@ async fn a_row_deleted_during_the_lookup_is_not_found() {
     assert!(fixture.row(&id).is_none());
 }
 
-/// A sandbox whose override was compared and is then changed or cleared
-/// while the reuse waits for its wake lock is refused with the mismatch
-/// marker before the lifecycle update.
+/// A sandbox whose override was compared and is then changed or cleared,
+/// or keeps its override at another generation or authority, while the
+/// reuse waits for its wake lock is refused with the mismatch marker before
+/// the lifecycle update.
 #[tokio::test]
 async fn a_policy_changed_while_the_reuse_waits_for_the_wake_lock_refuses_it() {
     if !enter_isolated_test_process() {
@@ -1280,9 +1281,16 @@ async fn a_policy_changed_while_the_reuse_waits_for_the_wake_lock_refuses_it() {
     }
     let held_policy = policy("held.example.test");
     let other = policy("other.example.test");
-    for (case, change) in [
-        ("changed", Some((&other, 6))),
-        ("cleared", None::<(&NetworkPolicyV1, u64)>),
+    for (case, changed_policy, generation, authority) in [
+        ("changed", Some(&other), 6, PolicyAuthority::Cluster),
+        ("cleared", None, 5, PolicyAuthority::Cluster),
+        (
+            "generation",
+            Some(&held_policy),
+            6,
+            PolicyAuthority::Cluster,
+        ),
+        ("authority", Some(&held_policy), 5, PolicyAuthority::Local),
     ] {
         let (fixture, id, _build) = inheriting_reuse_fixture(&policy("served.example.test"), None);
         crate::db::set_network_policy_fields(
@@ -1300,13 +1308,12 @@ async fn a_policy_changed_while_the_reuse_waits_for_the_wake_lock_refuses_it() {
         let create = fixture.create(reuse_with_override(&id, &held_policy, 5));
         let change_while_waiting = async {
             wait_for_wake_lock_waiter(&wake_lock).await;
-            let (policy, generation) = change.map_or((None, 5), |(p, g)| (Some(p), g));
             crate::db::set_network_policy_fields(
                 &fixture.service.db_conn().unwrap(),
                 &id,
-                policy,
+                changed_policy,
                 generation,
-                PolicyAuthority::Cluster,
+                authority,
             )
             .unwrap();
             drop(held);
