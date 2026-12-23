@@ -8578,6 +8578,7 @@ name = "pplx-space-node-runtime-supervisor"
 version = "0.8.3"
 dependencies = [
  "dashmap",
+ "jiff",
  "libc",
  "nix 0.31.3",
  "pplx-space-artifact-model",

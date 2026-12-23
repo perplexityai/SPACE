@@ -17,17 +17,29 @@ const VERIFIED: Transition = Transition::VerifiedRunning {
 struct Node {
     root: tempfile::TempDir,
     meters: UsageMeters,
+    sink: Arc<Recorded>,
     sandbox: SandboxId,
     execution: SandboxActivationAttemptId,
     continuity: Uuid,
     start: Instant,
 }
 
+#[derive(Default)]
+struct Recorded(Mutex<Vec<Observation>>);
+
+impl ObservationSink for Recorded {
+    fn observe(&self, observation: Observation) {
+        self.0.lock().unwrap().push(observation);
+    }
+}
+
 impl Node {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
+        let sink = Arc::<Recorded>::default();
         let node = Self {
-            meters: UsageMeters::at(root.path().to_owned()),
+            meters: UsageMeters::at(root.path().to_owned(), sink.clone()),
+            sink,
             root,
             sandbox: SandboxId::new(),
             execution: SandboxActivationAttemptId::new(),
@@ -84,6 +96,26 @@ impl Node {
         self.meters
             .record(self.sandbox, self.execution, self.fact(seconds, transition))
             .unwrap();
+    }
+
+    fn observe(&self) {
+        self.meters.observe_slot(0, 1);
+    }
+
+    /// Running seconds and whether final, for each observation so far.
+    fn observed(&self) -> Vec<(u64, bool)> {
+        self.sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|seen| (seen.counters.running_ms / 1000, seen.is_final))
+            .collect()
+    }
+
+    /// The supervisor process restarted; the VM and its cgroup did not.
+    fn restart_supervisor(&mut self) {
+        self.meters = UsageMeters::at(self.root.path().to_owned(), self.sink.clone());
     }
 
     fn counters(&self) -> Option<Counters> {
@@ -419,5 +451,243 @@ fn a_report_that_expires_during_the_kernel_read_changes_nothing() {
             .expect("the report never reached the cpu.stat read");
         assert_eq!(result, Err(OutOfDate));
         assert_eq!(node.counters(), before);
+    }
+}
+
+/// Only newly confirmed usage is reported, and the time since the last
+/// confirmation is not made up.
+#[test]
+fn a_running_vm_is_observed_up_to_its_last_confirmation() {
+    let node = Node::new();
+    node.report(0, VERIFIED);
+    node.report(60, VERIFIED);
+    node.observe();
+    node.observe();
+    // The observations of the next intervals were lost: the total is not.
+    node.report(300, VERIFIED);
+    node.report(600, VERIFIED);
+    node.observe();
+    assert_eq!(node.observed(), [(60, false), (600, false)]);
+}
+
+#[test]
+fn a_pause_is_observed_once_at_its_boundary() {
+    let node = Node::new();
+    node.report(0, VERIFIED);
+    node.report(120, Transition::HaltRequested);
+    node.report(121, Transition::Paused);
+    node.cpu(9_000);
+    node.observe();
+    assert_eq!(node.observed(), [(120, false)]);
+
+    // A resident resume continues the epoch in a new segment.
+    node.report(1000, VERIFIED);
+    node.report(1240, Transition::HaltRequested);
+    node.meters.ended(node.sandbox);
+    assert_eq!(node.observed(), [(120, false), (360, true)]);
+    let seen = node.sink.0.lock().unwrap();
+    assert_eq!(
+        seen[0].counters.counter_epoch,
+        seen[1].counters.counter_epoch
+    );
+    assert_eq!(seen[1].counters.segment_id, 1);
+}
+
+/// A run shorter than one interval has only its final observation.
+#[test]
+fn an_epoch_has_exactly_one_final() {
+    type Step = fn(&Node);
+    let pass: Step = Node::observe;
+    let stop: Step = |node| node.meters.ended(node.sandbox);
+    // The pass and the stop both find the VM gone, in either order.
+    for steps in [[pass, stop], [stop, pass]] {
+        for cgroup_removed in [false, true] {
+            let node = Node::new();
+            node.report(0, VERIFIED);
+            node.cpu(5_000 + 30_000);
+            node.report(20, Transition::HaltRequested);
+            node.cpu(5_000 + 90_000);
+            node.populated(false);
+            if cgroup_removed {
+                std::fs::remove_dir_all(node.cgroup()).unwrap();
+            }
+            for step in steps {
+                step(&node);
+            }
+            node.meters.ended_all();
+            assert_eq!(node.observed(), [(20, true)]);
+            let seen = node.sink.0.lock().unwrap();
+            assert_eq!(seen[0].counters.cpu_usage_usec, Some(30_000));
+        }
+    }
+}
+
+#[test]
+fn a_vm_that_died_alone_gets_a_final_without_the_unconfirmed_time() {
+    for paused in [false, true] {
+        let node = Node::new();
+        node.report(0, VERIFIED);
+        node.report(360, VERIFIED);
+        if paused {
+            node.report(360, Transition::HaltRequested);
+            node.report(361, Transition::Paused);
+        }
+        node.populated(false);
+        node.observe();
+        assert_eq!(node.observed().last(), Some(&(360, true)));
+        assert_eq!(node.counters(), None);
+    }
+}
+
+/// A crash loses the final, and what the last observation confirmed stands. The
+/// new epoch starts from the surviving kernel counter instead of adding it.
+#[test]
+fn a_restarted_supervisor_never_counts_twice() {
+    for crashed in [true, false] {
+        let mut node = Node::new();
+        node.report(0, VERIFIED);
+        node.cpu(5_000 + 360_000);
+        node.report(360, VERIFIED);
+        node.observe();
+        node.cpu(5_000 + 400_000);
+        node.report(400, VERIFIED);
+        if !crashed {
+            node.meters.ended_all();
+        }
+        node.restart_supervisor();
+        node.report(420, VERIFIED);
+        node.cpu(5_000 + 450_000);
+        node.report(450, Transition::HaltRequested);
+        node.meters.ended(node.sandbox);
+
+        let mut expected = vec![(360, false)];
+        expected.extend((!crashed).then_some((400, true)));
+        expected.push((30, true));
+        assert_eq!(node.observed(), expected);
+        let seen = node.sink.0.lock().unwrap();
+        let last = seen.last().unwrap();
+        assert_ne!(last.counters.counter_epoch, seen[0].counters.counter_epoch);
+        assert_eq!(last.counters.cpu_usage_usec, Some(50_000));
+    }
+}
+
+/// A restored VM is a new execution with a new cgroup.
+#[test]
+fn a_restore_adds_an_epoch_and_the_old_final_names_the_old_one() {
+    let mut node = Node::new();
+    node.report(0, VERIFIED);
+    node.report(120, Transition::HaltRequested);
+    let old = node.epoch();
+    node.meters.ended(node.sandbox);
+
+    node.execution = SandboxActivationAttemptId::new();
+    node.cpu(0);
+    node.report(1000, VERIFIED);
+    node.report(1240, VERIFIED);
+    node.observe();
+    assert_eq!(node.observed(), [(120, true), (240, false)]);
+    let seen = node.sink.0.lock().unwrap();
+    assert_eq!(seen[0].counters.counter_epoch, old);
+    assert_ne!(seen[1].counters.counter_epoch, old);
+    assert_ne!(seen[1].execution, seen[0].execution);
+}
+
+/// Every VM belongs to exactly one slot, even when its counters change between
+/// all of them.
+#[test]
+fn one_interval_observes_each_vm_once() {
+    let node = Node::new();
+    let due = node.sandbox.as_uuid().as_bytes()[15] % 60;
+    for slot in 0..60 {
+        node.report(slot.into(), VERIFIED);
+        node.meters.observe_slot(slot, 60);
+    }
+    assert_eq!(node.observed(), [(due.into(), false)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_loop_observes_within_one_interval_and_stops_at_shutdown() {
+    let node = Node::new();
+    node.report(0, VERIFIED);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let interval = Duration::from_secs(60);
+    let run = tokio::spawn(super::super::periodic::run(
+        node.meters.clone(),
+        interval,
+        shutdown.clone(),
+    ));
+    tokio::time::sleep(interval).await;
+    shutdown.cancel();
+    run.await.unwrap();
+    assert_eq!(node.observed(), [(0, false)]);
+}
+
+/// Whatever finds the VM gone first, the last confirmed counters stand.
+#[test]
+fn a_vm_found_gone_adds_nothing() {
+    type Step = fn(&Node);
+    let find: [Step; 3] = [
+        |node| node.report(90, VERIFIED),
+        |node| node.report(90, Transition::HaltRequested),
+        Node::observe,
+    ];
+    for step in find {
+        for cgroup_removed in [false, true] {
+            let node = Node::new();
+            node.report(0, VERIFIED);
+            node.cpu(5_000 + 30_000);
+            node.report(60, VERIFIED);
+            node.cpu(5_000 + 90_000);
+            node.populated(false);
+            if cgroup_removed {
+                std::fs::remove_dir_all(node.cgroup()).unwrap();
+            }
+            step(&node);
+            node.meters.ended(node.sandbox);
+            assert_eq!(node.observed(), [(60, true)]);
+            let seen = node.sink.0.lock().unwrap();
+            assert_eq!(seen[0].counters.cpu_usage_usec, Some(30_000));
+        }
+    }
+}
+
+/// The epoch's last counters leave before a crash can lose them, dated when
+/// they were confirmed.
+#[test]
+fn a_broken_epoch_is_final_at_once_and_keeps_its_own_time() {
+    type Break = fn(&mut Node);
+    let breaks: [Break; 3] = [
+        |node| {
+            node.continuity = Uuid::now_v7();
+            node.report(600, Transition::HaltRequested);
+        },
+        |node| {
+            node.report(60, Transition::HaltRequested);
+            node.report(600, Transition::HaltRequested);
+        },
+        |node| {
+            node.report(60, Transition::HaltRequested);
+            node.cpu(0);
+            node.report(600, Transition::Paused);
+        },
+    ];
+    for break_epoch in breaks {
+        let mut node = Node::new();
+        node.report(0, VERIFIED);
+        node.report(60, VERIFIED);
+        let confirmed = lock(&node.meters.vm(node.sandbox).unwrap()).updated_at;
+        break_epoch(&mut node);
+        assert_eq!(node.observed(), [(60, true)]);
+        assert_eq!(node.sink.0.lock().unwrap()[0].observed_at, confirmed);
+
+        // Neither a pass nor the stop repeats it, and it still orders facts.
+        node.observe();
+        let late = node.fact(599, VERIFIED);
+        assert_eq!(
+            node.meters.record(node.sandbox, node.execution, late),
+            Err(OutOfDate)
+        );
+        node.meters.ended(node.sandbox);
+        assert_eq!(node.observed().len(), 1);
     }
 }

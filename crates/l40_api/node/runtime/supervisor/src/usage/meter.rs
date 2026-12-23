@@ -184,13 +184,6 @@ impl Meter {
         self.phase
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "observations, the first reader, are added separately"
-        )
-    )]
     pub fn counters(&self) -> Counters {
         Counters {
             counter_epoch: self.epoch,
@@ -283,18 +276,8 @@ impl Meter {
         Ok(true)
     }
 
-    /// The VM is gone and when it stopped is unknown. CPU it had used is still
-    /// evidence; running time after the last confirmation is not.
-    pub fn vm_lost(&mut self, cpu_usage_usec: Option<u64>) {
-        if matches!(self.phase, Phase::Running | Phase::Held)
-            && self.cpu.check(cpu_usage_usec).is_ok()
-        {
-            self.cpu.read(cpu_usage_usec);
-        }
-        self.close();
-    }
-
-    /// No more usage can be added, and anything unconfirmed is left out.
+    /// No more usage can be added, and anything unconfirmed is left out. Also
+    /// for a VM found gone: when it stopped is unknown.
     pub fn close(&mut self) {
         self.phase = Phase::Closed;
     }

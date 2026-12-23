@@ -14,7 +14,10 @@ async fn reports_follow_the_bound_execution_until_the_stop_completes() {
     std::fs::write(cgroup.join("cgroup.events"), "populated 1\n").unwrap();
     let service = RuntimeSupervisorService {
         execution_store: crate::execution_store::ExecutionStore::at(temp.path().join("executions")),
-        usage: crate::usage::UsageMeters::at(temp.path().join("cgroup")),
+        usage: crate::usage::UsageMeters::at(
+            temp.path().join("cgroup"),
+            Arc::new(crate::usage::LogSink),
+        ),
         ..Default::default()
     };
     service.execution_store.write(sandbox, execution).unwrap();
