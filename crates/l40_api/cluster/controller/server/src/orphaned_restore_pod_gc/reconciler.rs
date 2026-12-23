@@ -370,9 +370,9 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
     /// Read the backup of the pods whose verdict needs one.
     ///
     /// Each proof is a point read, so at most `max_deletes_per_minute` run per
-    /// tick, in at most half its budget. Pods aging toward the threshold go
-    /// first, as a missed proof restarts their clock; the rest take turns. A pod
-    /// whose read fails is left unproven.
+    /// tick, in at most half the time it has left. Pods aging toward the
+    /// threshold go first, as a missed proof restarts their clock; the rest take
+    /// turns. A pod whose read fails is left unproven.
     async fn prove_backups(
         &mut self,
         eligible: &[EligiblePod],
@@ -400,7 +400,9 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
             rest.rotate_left(start);
         }
 
-        let deadline = deadline.min(tokio::time::Instant::now() + self.config.tick_budget / 2);
+        // The other half is for the deletes, which other kinds of orphan need too.
+        let start = tokio::time::Instant::now();
+        let deadline = start + deadline.saturating_duration_since(start) / 2;
         let cap = usize::try_from(self.config.max_deletes_per_minute).unwrap_or(usize::MAX);
         let mut proven = HashSet::new();
         let aging_count = aging.len();

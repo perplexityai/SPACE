@@ -178,6 +178,8 @@ struct FakeStore {
     /// When true, the scan call (call index 0 for an id) blocks effectively
     /// forever, so a test can drive the scan's tick-budget timeout.
     block_scan: bool,
+    /// How long the scan takes to answer.
+    scan_delay: Duration,
     /// When true, the recheck call (call index >= 1 for an id) blocks
     /// effectively forever, so a test can drive the tick-budget timeout on the
     /// recheck specifically (the scan call at index 0 still succeeds).
@@ -234,6 +236,9 @@ impl SandboxStore for FakeStore {
     ) -> Result<HashMap<SandboxId, SandboxRestoreState>, DbError> {
         if self.fail {
             return Err(DbError::from(sqlx::Error::PoolClosed));
+        }
+        if self.calls.lock().expect("calls lock").is_empty() {
+            tokio::time::sleep(self.scan_delay).await;
         }
         self.floors
             .lock()
@@ -3274,6 +3279,33 @@ async fn a_timed_out_backup_proof_does_not_hold_up_the_queue() {
         r.tick().await;
         assert_eq!(r.observed_count(), 1, "{first:?}");
     }
+}
+
+/// However late the scan leaves the tick, a hung proof keeps time for the
+/// orphans that need no proof.
+#[tokio::test(start_paused = true)]
+async fn a_hung_backup_proof_leaves_time_for_other_orphans() {
+    let (warm, other) = (sandbox_id(), sandbox_id());
+    let base = Instant::now();
+    let mut r = reconciler(
+        suspended_warm_config(false),
+        FakePods::new(vec![
+            warm_pod("sbx-0-g1", "uid-0", warm),
+            restore_pod("sbx-1", "uid-1", other, Some("node-1")),
+        ]),
+        FakeStore {
+            scan_delay: config(false).tick_budget * 3 / 4,
+            ..FakeStore::default()
+        }
+        .with(warm, suspended_row())
+        .with(other, orphan_state())
+        .with_backup(warm, BackupRead::Hang, BackupRead::Hang),
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-1", base - Duration::from_secs(301));
+
+    assert_eq!(r.tick().await.delete_requested, 1);
+    assert_eq!(r.pod_backend.deletes()[0].pod_name, "sbx-1");
 }
 
 /// A failed read says nothing new, so it doesn't get the pod reported again.
