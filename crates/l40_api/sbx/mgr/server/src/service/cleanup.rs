@@ -123,9 +123,23 @@ pub(super) enum CleanupAdmissionError {
         reason: &'static str,
     },
     Status(Status),
+    /// Only `StopExecution`'s admission returns it, and it isn't a failure:
+    /// under the cleanup fence the sandbox had no registered runtime running
+    /// and no episode held its row, or it had no row. Nothing was compared or
+    /// written, and the call answers OK with no IDs.
+    NothingToStop,
+    /// Admission failed during or after its commit, so its cleanup job may
+    /// be durable: a failed `COMMIT`, or the admission task ending without
+    /// a result.
+    OutcomeUnknown(Status),
 }
 
 impl CleanupAdmissionError {
+    /// Whether admission may have persisted its cleanup job before failing.
+    pub(super) fn outcome_unknown(&self) -> bool {
+        matches!(self, Self::OutcomeUnknown(_))
+    }
+
     fn retained_row(sandbox_id: SandboxId, reason: Option<&str>) -> Self {
         let detail = pplx_space_sbx_mgr_client::is_restore_upgrade_retained_backup_reason(reason)
             .then(|| format!("sandbox {sandbox_id} is marked with a restore-upgrade retention hold; inspect or recover its filesystem, or use an operator discard delete to erase the sandbox and its filesystem"));
@@ -193,7 +207,10 @@ impl CleanupAdmissionError {
                      delete waits until it can't race it"
                 ))
             }
-            Self::Status(status) => status,
+            Self::NothingToStop => {
+                Status::internal("StopExecution's admission found nothing to stop")
+            }
+            Self::Status(status) | Self::OutcomeUnknown(status) => status,
         }
     }
 }
@@ -480,6 +497,142 @@ struct CleanupAdmissionSpec {
     /// filesystem may be its only copy, which every other delete refuses,
     /// and refused for every other row.
     discard_retained_filesystem: bool,
+    /// `StopExecution`/`DeleteExecution`: admitted only while the row holds
+    /// this execution.
+    expected_execution: Option<ExpectedExecution>,
+}
+
+/// Why [`ExpectedExecution::compare`] didn't match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ExecutionMismatch {
+    /// The row records no execution: no route columns of its own and no open
+    /// claim.
+    NoRecord(String),
+    /// A record holds another execution.
+    Another(String),
+}
+
+impl ExecutionMismatch {
+    pub(super) fn into_message(self) -> String {
+        match self {
+            Self::NoRecord(message) | Self::Another(message) => message,
+        }
+    }
+}
+
+/// The execution a `StopExecution` or `DeleteExecution` names. Each field
+/// the request set must be held by every record of the sandbox's execution
+/// ([`Self::compare`]); a record that doesn't hold a field the request set
+/// holds another execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ExpectedExecution {
+    pod_uid: Option<pplx_space_k8s_ids::PodUid>,
+    execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
+    activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+}
+
+impl ExpectedExecution {
+    /// Reads `expected_execution` from the wire. It must set the pod UID or
+    /// the execution generation, and a set `sandbox_id` must name
+    /// `sandbox_id`. A pod UID that is present but blank is refused, as a
+    /// blank `sandbox_id` or `activation_attempt_id` is, rather than read as
+    /// unset.
+    pub(super) fn from_wire(
+        method: &str,
+        sandbox_id: &str,
+        wire: Option<&crate::proto::SpaceApiRouteIdentity>,
+    ) -> Result<Self, Status> {
+        if wire
+            .and_then(|wire| wire.pod_uid.as_deref())
+            .is_some_and(|pod_uid| pod_uid.trim().is_empty())
+        {
+            return Err(Status::invalid_argument(format!(
+                "{method} expected_execution sets a blank pod_uid"
+            )));
+        }
+        let identity = super::activation_support::space_api_route_identity_from_wire(wire)?;
+        super::activation_support::validate_route_identity_sandbox(&identity, sandbox_id)?;
+        if identity.pod_uid.is_none() && identity.execution_generation.is_none() {
+            return Err(Status::invalid_argument(format!(
+                "{method} requires expected_execution with pod_uid or execution_generation"
+            )));
+        }
+        Ok(Self {
+            pod_uid: identity.pod_uid,
+            execution_generation: identity.execution_generation,
+            activation_attempt_id: identity.activation_attempt_id,
+        })
+    }
+
+    /// Compares the request with each record of the sandbox's execution: the
+    /// execution the row's route columns name ([`crate::db::read::row_execution`],
+    /// which leaves out columns kept from a finished execution), and the
+    /// open activation claim, when there is one. Every record present must
+    /// hold each field the request set, and at least one must be present.
+    /// The error names the record that differs.
+    pub(super) fn compare(
+        &self,
+        sandbox_id: &str,
+        route: Option<&crate::db::read::RouteExecution>,
+        claim: Option<&crate::db::read::OpenActivationExecution>,
+    ) -> Result<(), ExecutionMismatch> {
+        if route.is_none() && claim.is_none() {
+            return Err(ExecutionMismatch::NoRecord(format!(
+                "sandbox {sandbox_id} records no execution to compare with expected_execution"
+            )));
+        }
+        if let Some(route) = route
+            && let Some(field) = self.mismatch(
+                route.pod_uid.as_ref(),
+                route.execution_generation,
+                route.activation_attempt_id,
+            )
+        {
+            return Err(ExecutionMismatch::Another(format!(
+                "sandbox {sandbox_id} holds another execution: the route's {field} differs from expected_execution"
+            )));
+        }
+        if let Some(claim) = claim
+            && let Some(field) = self.mismatch(
+                claim.pod_uid.as_ref(),
+                Some(claim.execution_generation),
+                Some(claim.activation_attempt_id),
+            )
+        {
+            return Err(ExecutionMismatch::Another(format!(
+                "sandbox {sandbox_id} holds another execution: the open activation's {field} differs from expected_execution"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The first field the request set that the record doesn't equal, if
+    /// any.
+    fn mismatch(
+        &self,
+        pod_uid: Option<&pplx_space_k8s_ids::PodUid>,
+        execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
+        activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+    ) -> Option<&'static str> {
+        fn differs<T: PartialEq>(expected: Option<&T>, current: Option<&T>) -> bool {
+            expected.is_some_and(|expected| current != Some(expected))
+        }
+        if differs(self.pod_uid.as_ref(), pod_uid) {
+            Some("pod_uid")
+        } else if differs(
+            self.execution_generation.as_ref(),
+            execution_generation.as_ref(),
+        ) {
+            Some("execution_generation")
+        } else if differs(
+            self.activation_attempt_id.as_ref(),
+            activation_attempt_id.as_ref(),
+        ) {
+            Some("activation_attempt_id")
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -906,6 +1059,7 @@ impl SandboxManagerService {
                 immediate_kill: true,
                 guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
                 discard_retained_filesystem: false,
+                expected_execution: None,
                 persist_intent: true,
             }, fence)?;
             service.ensure_cleanup_executor();
@@ -934,6 +1088,7 @@ impl SandboxManagerService {
                 immediate_kill: Self::cleanup_immediate_kill(claim.completion),
                 guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
                 discard_retained_filesystem: false,
+                expected_execution: None,
                 persist_intent: claim.persist_intent,
             },
         )
@@ -972,6 +1127,7 @@ impl SandboxManagerService {
                 immediate_kill: false,
                 guest_flush: crate::db::cleanup_jobs::GuestFlush::BeforeTermination,
                 discard_retained_filesystem: false,
+                expected_execution: None,
                 persist_intent: false,
             },
         )
@@ -1007,6 +1163,7 @@ impl SandboxManagerService {
                 immediate_kill: Self::cleanup_immediate_kill(completion),
                 guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
                 discard_retained_filesystem: false,
+                expected_execution: None,
                 persist_intent,
             },
         )
@@ -1030,6 +1187,7 @@ impl SandboxManagerService {
                 immediate_kill: false,
                 guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
                 discard_retained_filesystem: false,
+                expected_execution: None,
                 persist_intent: true,
             },
         )
@@ -1066,6 +1224,8 @@ impl SandboxManagerService {
         Ok(())
     }
 
+    /// [`Self::admit_selected_cleanup_of_execution`] with no execution named.
+    #[cfg(test)]
     pub(super) async fn admit_selected_cleanup(
         &self,
         sandbox_id: SandboxId,
@@ -1074,6 +1234,34 @@ impl SandboxManagerService {
         persist_intent: bool,
         template_filter: Option<&str>,
         require_template_owner: bool,
+    ) -> Result<CleanupAdmission, CleanupAdmissionError> {
+        self.admit_selected_cleanup_of_execution(
+            sandbox_id,
+            completion,
+            immediate_kill,
+            persist_intent,
+            template_filter,
+            require_template_owner,
+            None,
+        )
+        .await
+    }
+
+    /// Admit the cleanup a Stop or Delete selected. Given
+    /// `expected_execution`, admit it only while the row holds that execution.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the selected cleanup's arguments plus the execution it names"
+    )]
+    pub(super) async fn admit_selected_cleanup_of_execution(
+        &self,
+        sandbox_id: SandboxId,
+        completion: CleanupCompletion,
+        immediate_kill: bool,
+        persist_intent: bool,
+        template_filter: Option<&str>,
+        require_template_owner: bool,
+        expected_execution: Option<ExpectedExecution>,
     ) -> Result<CleanupAdmission, CleanupAdmissionError> {
         let template_filter = template_filter
             .map(pplx_space_template_model::TemplateName::parse)
@@ -1110,6 +1298,7 @@ impl SandboxManagerService {
                 immediate_kill,
                 guest_flush,
                 discard_retained_filesystem: false,
+                expected_execution,
             },
         )
         .await
@@ -1159,9 +1348,10 @@ impl SandboxManagerService {
     }
 
     /// Admit an operator's discard delete of `sandbox_id`: the delete
-    /// [`Self::admit_selected_cleanup`] admits, except that it proceeds only
-    /// for a row whose retained filesystem may be its only copy and refuses
-    /// every other row with [`CleanupAdmissionError::DiscardNotApplicable`].
+    /// [`Self::admit_selected_cleanup_of_execution`] admits, except that it
+    /// proceeds only for a row whose retained filesystem may be its only copy
+    /// and refuses every other row with
+    /// [`CleanupAdmissionError::DiscardNotApplicable`].
     pub(super) async fn admit_retained_filesystem_discard(
         &self,
         sandbox_id: SandboxId,
@@ -1180,6 +1370,7 @@ impl SandboxManagerService {
                 immediate_kill: false,
                 guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
                 discard_retained_filesystem: true,
+                expected_execution: None,
             },
         )
         .await
@@ -1191,6 +1382,7 @@ impl SandboxManagerService {
         spec: CleanupAdmissionSpec,
     ) -> Result<CleanupAdmission, CleanupAdmissionError> {
         let id = sandbox_id.to_string();
+        let names_execution = spec.expected_execution.is_some();
         let fence = CleanupLockGuard::new(
             Arc::clone(&self.cleanup_locks),
             id.clone(),
@@ -1235,11 +1427,33 @@ impl SandboxManagerService {
             let _writer = service.state_writer_lease("CleanupAdmission")?;
             // Ownership travels with the transaction if its caller disappears.
             let result = service.admit_lifecycle_cleanup_fenced(sandbox_id, spec, fence);
-            service.ensure_cleanup_executor();
+            #[cfg(test)]
+            if service
+                .cleanup_executor
+                .panic_after_admission
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                panic!("cleanup admission task stopped after admission");
+            }
+            // A call that names an execution and is refused wrote nothing,
+            // so it doesn't start the executor; neither does StopExecution's
+            // NothingToStop. Every other caller starts it whatever the result.
+            let refused = match &result {
+                Err(CleanupAdmissionError::NothingToStop) => true,
+                Err(error) => names_execution && !error.outcome_unknown(),
+                Ok(_) => false,
+            };
+            if !refused {
+                service.ensure_cleanup_executor();
+            }
             result
         })
         .await
-        .map_err(|error| Status::internal(format!("cleanup admission task: {error}")))?;
+        .map_err(|error| {
+            CleanupAdmissionError::OutcomeUnknown(Status::internal(format!(
+                "cleanup admission task: {error}"
+            )))
+        })?;
         #[cfg(test)]
         {
             let barrier = self
@@ -1273,21 +1487,25 @@ impl SandboxManagerService {
             immediate_kill,
             guest_flush,
             discard_retained_filesystem,
+            expected_execution,
         } = spec;
         // Fenced callers depend on readable generation lineage. Auto-lifecycle
         // deletion requires the lifecycle claim and intent write to be atomic;
         // observed-generation cleanup retains its best-effort local cleanup
         // fallback when those writes fail.
         let require_selection_check = template_filter.is_some() || require_template_owner;
+        // An execution-named cleanup is decided by the row it reads, so it
+        // refuses rather than falling back to unpersisted cleanup, and claims
+        // atomically.
+        let require_row_check = require_selection_check || expected_execution.is_some();
         // A discard must reach the erase-safety check below or do nothing, so
         // a persistence failure refuses it instead of admitting best-effort
         // cleanup.
         let require_generation_inspection = mode.requires_generation_inspection()
-            || require_selection_check
+            || require_row_check
             || discard_retained_filesystem;
-        let require_atomic_admission = mode.requires_atomic_admission()
-            || require_selection_check
-            || discard_retained_filesystem;
+        let require_atomic_admission =
+            mode.requires_atomic_admission() || require_row_check || discard_retained_filesystem;
         let sandbox_id_string = sandbox_id.to_string();
         let db = self
             .db
@@ -1311,8 +1529,7 @@ impl SandboxManagerService {
                     !guest_flush_is_qualified(row.guest_image, row.execution_metadata.as_ref())
                 })
             });
-        let transaction = match if mode.requires_immediate_transaction() || require_selection_check
-        {
+        let transaction = match if mode.requires_immediate_transaction() || require_row_check {
             crate::db::Transaction::immediate(&db)
         } else {
             crate::db::Transaction::deferred(&db)
@@ -1335,6 +1552,14 @@ impl SandboxManagerService {
             }
         };
 
+        // `StopExecution` decides in this transaction, under the fence: a
+        // runtime is stopped as `Stop` stops it, and a row with none answers
+        // by what holds it ([`Self::execution_stop_look`]).
+        if let Some(expected) = &expected_execution
+            && completion == CleanupCompletion::MarkStopped
+        {
+            self.execution_stop_look(&transaction, &sandbox_id_string, expected)?;
+        }
         if require_selection_check {
             Self::check_cleanup_selection(
                 &transaction,
@@ -1385,6 +1610,33 @@ impl SandboxManagerService {
                 ))
                 .into());
             }
+        }
+        // Read under the same fence, so a Start that takes the sandbox for a
+        // newer execution either committed before this read or waits for the
+        // claim below.
+        if let Some(expected) = &expected_execution {
+            let current = crate::db::read::row_execution(&transaction, &sandbox_id_string)
+                .map_err(|error| {
+                    Status::internal(format!(
+                        "inspect execution during cleanup admission failed: {error}"
+                    ))
+                })?;
+            let Some(current) = current else {
+                return Err(Status::failed_precondition(format!(
+                    "sandbox {sandbox_id} has no row to compare with expected_execution"
+                ))
+                .into());
+            };
+            let claim =
+                crate::db::read::open_activation_execution(&transaction, &sandbox_id_string)
+                    .map_err(|error| {
+                        Status::internal(format!(
+                            "inspect open activation during cleanup admission failed: {error}"
+                        ))
+                    })?;
+            expected
+                .compare(&sandbox_id_string, current.route.as_ref(), claim.as_ref())
+                .map_err(|mismatch| Status::failed_precondition(mismatch.into_message()))?;
         }
         if target_state == SandboxState::Deleting && completion.deletes_row() {
             let erase_safety = crate::db::read::sandbox(&transaction, &sandbox_id_string)
@@ -1800,10 +2052,9 @@ impl SandboxManagerService {
         }
         if let Err(error) = transaction.commit() {
             if require_atomic_admission {
-                return Err(Status::unavailable(format!(
-                    "commit atomic cleanup admission failed: {error}"
-                ))
-                .into());
+                return Err(CleanupAdmissionError::OutcomeUnknown(Status::unavailable(
+                    format!("commit atomic cleanup admission failed: {error}"),
+                )));
             }
             return Ok(CleanupAdmission::unpersisted(
                 sandbox_id,

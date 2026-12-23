@@ -202,6 +202,8 @@ restart_rpcs! {
     SandboxStop => ("/space.sandbox.manager.v1.SandboxManager/Stop", StateWriter),
     SandboxKill => ("/space.sandbox.manager.v1.SandboxManager/Kill", StateWriter),
     SandboxDelete => ("/space.sandbox.manager.v1.SandboxManager/Delete", StateWriter),
+    SandboxStopExecution => ("/space.sandbox.manager.v1.SandboxManager/StopExecution", StateWriter),
+    SandboxDeleteExecution => ("/space.sandbox.manager.v1.SandboxManager/DeleteExecution", StateWriter),
     SandboxListAutoLifecycleDeleteReceipts => ("/space.sandbox.manager.v1.SandboxManager/ListAutoLifecycleDeleteReceipts", ReadOnlyWithNarrowStateWrites),
     SandboxAcknowledgeAutoLifecycleDeleteReceipts => ("/space.sandbox.manager.v1.SandboxManager/AcknowledgeAutoLifecycleDeleteReceipts", StateWriter),
     SandboxListPendingLocalBackups => ("/space.sandbox.manager.v1.SandboxManager/ListPendingLocalBackups", ReadOnly),
@@ -324,6 +326,22 @@ impl<S> Layer<S> for SandboxManagerRestartAdmissionLayer {
     }
 }
 
+impl RestartRpc {
+    /// `status`, a refusal this layer answers before the handler runs, with
+    /// the not-admitted mark `StopExecution` and `DeleteExecution` set on
+    /// every refusal before admission. Code, message, details and other
+    /// metadata, such as the retry-on-successor mark, are kept. Other
+    /// methods' refusals are returned unchanged.
+    fn mark_refusal(self, status: tonic::Status) -> tonic::Status {
+        match self {
+            Self::SandboxStopExecution | Self::SandboxDeleteExecution => {
+                pplx_space_sbx_mgr_client::stop_not_admitted_status(status)
+            }
+            _ => status,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SandboxManagerRestartAdmissionService<S> {
     inner: S,
@@ -366,6 +384,7 @@ where
                     Ok(writer) => Some(writer),
                     Err(status) => {
                         tracing::debug!(method = %rpc, %admission, "rejecting RPC during restart drain");
+                        let status = rpc.mark_refusal(status);
                         return Box::pin(async move { Ok(status.into_http()) });
                     }
                 }

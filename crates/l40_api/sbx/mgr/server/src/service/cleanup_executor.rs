@@ -40,6 +40,9 @@ pub(super) struct CleanupExecutor {
     pub(super) dispatch: Mutex<Option<TestDispatch>>,
     #[cfg(test)]
     pub(super) admission_barrier: Mutex<Option<Arc<TestAdmissionBarrier>>>,
+    /// Ends the next admission task with a panic after admission returns.
+    #[cfg(test)]
+    pub(super) panic_after_admission: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     waiter_read_barrier: Mutex<Option<Arc<TestAdmissionBarrier>>>,
     #[cfg(test)]
@@ -68,6 +71,8 @@ impl Default for CleanupExecutor {
             dispatch: Mutex::new(None),
             #[cfg(test)]
             admission_barrier: Mutex::new(None),
+            #[cfg(test)]
+            panic_after_admission: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             waiter_read_barrier: Mutex::new(None),
             #[cfg(test)]
@@ -390,6 +395,12 @@ impl SandboxManagerService {
             permit = Arc::clone(&self.cleanup_executor.admission).acquire_owned() =>
                 permit.map_err(|_| Status::unavailable("cleanup admission closed")),
         }
+    }
+
+    /// Whether [`Self::ensure_cleanup_executor`] has started the executor.
+    #[cfg(test)]
+    pub(super) fn cleanup_executor_started(&self) -> bool {
+        self.cleanup_executor.started.load(Ordering::Acquire)
     }
 
     pub(super) fn ensure_cleanup_executor(&self) {

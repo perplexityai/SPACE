@@ -1111,6 +1111,7 @@ pub async fn run_with(
         .await;
     crate::gateway_capabilities::advertise_policy_acceptance(&health_reporter).await;
     crate::gateway_capabilities::advertise_guarded_policy_delivery(&health_reporter).await;
+    crate::gateway_capabilities::advertise_guarded_lifecycle(&health_reporter).await;
     tokio::spawn(crate::gateway_capabilities::run_advertiser(
         health_reporter.clone(),
         production_shutdown_token.clone(),
