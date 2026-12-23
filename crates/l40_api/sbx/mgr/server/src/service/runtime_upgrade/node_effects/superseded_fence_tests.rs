@@ -936,3 +936,50 @@ async fn warm_start_and_source_node_remote_recovery_fences() {
     let (_tn, svcn, nid, ..) = mk_susp(None, &e0, None, &node, true);
     eh(start_susp(&svcn, &nid).await, AB, PAST);
 }
+
+#[tokio::test]
+async fn mixed_version_fallback_and_current_node_refusal() {
+    let (e0, e1) = environments();
+    let (_t, svc, id) = mk_svc(SandboxState::Suspended, Some(&e0), None);
+    let (r, same_prod, other_prod) = (row(&svc, &id), unb(&e0), unb(&e1));
+    // Older nodes that do not expose ResolveExecutionEnvironment (Unimplemented) or return a
+    // legacy/unsupported empty selection (accepted_selection == 0 -> Ok(None)) remain admitted
+    // only for identical-runtime unbound producers under a bound saved environment.
+    let mode = Arc::new(AtomicUsize::new(0));
+    let m = mode.clone();
+    let node = base_nm()
+        .unary(
+            "ResolveExecutionEnvironment",
+            move |_: ResolveReq| match m.load(SEQ) {
+                0 => Err(St::unimplemented("old node")),
+                1 => Ok(ResolveResp::default()),
+                2 => Err(St::not_found("unknown")),
+                3 => Err(St::failed_precondition("revoked")),
+                _ => Err(St::unavailable("transient")),
+            },
+        )
+        .serve();
+    let mut cl = connect_node(&node.connector()).await.unwrap();
+    for allow in [0, 1] {
+        mode.store(allow, SEQ);
+        ref_exec(&mut cl, &r, &same_prod, None).await.unwrap();
+        eh(
+            ref_exec(&mut cl, &r, &other_prod, None).await.unwrap_err(),
+            FP,
+            "superseded",
+        );
+    }
+    // Current nodes returning NotFound or FailedPrecondition (revoked) refuse, and transient
+    // errors propagate rather than fail open or misclassify as superseded.
+    for deny in [2, 3] {
+        mode.store(deny, SEQ);
+        eh(
+            ref_exec(&mut cl, &r, &same_prod, None).await.unwrap_err(),
+            FP,
+            "superseded",
+        );
+    }
+    mode.store(4, SEQ);
+    let err = ref_exec(&mut cl, &r, &same_prod, None).await.unwrap_err();
+    assert_eq!(err.code(), UN);
+}
