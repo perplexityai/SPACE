@@ -565,6 +565,41 @@ free-page hinting then runs one hinting pass bounded by this time; timeouts and
 errors are logged and the snapshot proceeds. Unset, suspend makes no balloon
 calls.
 
+### Empty disk slots
+
+A Firecracker sandbox can cold-boot with empty disk slots: small placeholder
+drives after its root disk, so that a disk can be put in one later without a
+restart of the VM. `empty_disk_slots` in the node's `/space/etc/sandbox.toml`
+sets how many:
+
+```toml
+empty_disk_slots = 2
+```
+
+The default is 0: the VM boots with its root disk alone, and its configuration
+is the one from before slots existed. The largest count is
+`EmptyDiskSlots::MAX` in `crates/l20_domain/execution/spec`; a node refuses to
+load a larger one.
+
+The setting counts when a sandbox cold-boots: when it is created without a
+snapshot to restore, started after a stop, or moved to a new runtime version.
+It does not count for Cloud Hypervisor or gVisor sandboxes, nor for the sandbox
+of a template build; those boot with no slot.
+
+A VM restored from a snapshot has the slots that snapshot recorded, whatever
+the setting is at that time. A pool donor or a template's base snapshot made
+before the setting was raised gives its sandboxes the old count until it is
+made again.
+
+A sandbox keeps the slots it had. Its cold boot takes the larger of the setting
+and the count the sandbox recorded on the node at its last boot or restore, so
+a lower setting takes no slot away, and neither does 0.
+
+Slot `i` is the drive `slot_<i>`, a sparse 1 MiB file `slot_<i>.img` in the
+sandbox's instance directory, writable, with the rate limiter of the root disk.
+The node creates the files when it launches the VM and refuses the launch when
+it cannot.
+
 
 ## Object storage and snapshots
 

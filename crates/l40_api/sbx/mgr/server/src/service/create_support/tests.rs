@@ -50,6 +50,48 @@ fn base_snapshot_staging_preserves_cpu_evidence_without_inventing_it() {
     assert!(!target.path().join("runtime.json").exists());
 }
 
+/// A base snapshot's record of empty disk slots is staged with it, so the
+/// restore that follows boots the drives the snapshot names.
+#[test]
+fn base_snapshot_staging_keeps_the_empty_disk_slots_of_the_record() {
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_spec::{
+        EmptyDiskSlots, ExecutionMetadata, SnapshotExecutionMetadata, VcpuCount,
+    };
+
+    for count in [0_u8, 3] {
+        let slots = EmptyDiskSlots::new(count).unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let record = SnapshotExecutionMetadata::new(ExecutionMetadata::initial_firecracker(
+            Arch::Aarch64,
+            vec![],
+        ))
+        .unwrap()
+        .with_empty_disk_slots(slots);
+        std::fs::write(
+            source.path().join("metadata.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        stage_base_snapshot_runtime_metadata(
+            source.path(),
+            target.path(),
+            VcpuCount::try_from_u32(8).ok(),
+        )
+        .unwrap();
+
+        let bytes = std::fs::read(target.path().join("runtime.json")).unwrap();
+        let staged: SnapshotExecutionMetadata = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(staged.empty_disk_slots(), slots);
+        assert_eq!(
+            String::from_utf8_lossy(&bytes).contains("empty_disk_slots"),
+            count != 0
+        );
+    }
+}
+
 const MISSING_TEMPLATE_BUILD: &str =
     "build not found: app-runtime-restricted-automations (tag=latest (default))";
 const INTERNAL_TEMPLATE_ERROR: &str = "template DB mutex poisoned";

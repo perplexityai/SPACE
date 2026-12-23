@@ -1052,6 +1052,12 @@ message LaunchSandboxRequest {
   // Boot from this attempt's disk clone instead of instance/. Refused with
   // rootfs_block_device_path, and for an encrypted disk.
   optional LaunchDiskSource launch_disk_source = 13;
+  // Empty Firecracker drives whose placeholder files this launch creates in
+  // the jail: the count the cold boot's VM config renders, or the count the
+  // restored snapshot was taken with. 0, the default and all an older sender
+  // ever sends, creates nothing. A count over the slot limit, or over 0 for
+  // another runtime, is refused.
+  uint32 empty_disk_slots = 14;
 }
 
 // A writable btrfs snapshot of the sandbox's own instance/, named

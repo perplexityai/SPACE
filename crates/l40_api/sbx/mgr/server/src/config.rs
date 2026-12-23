@@ -1,6 +1,8 @@
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
+use pplx_space_accounts::SandboxOwnerKind;
+use pplx_space_execution_spec::{EmptyDiskSlots, RuntimeKind};
 use serde::Deserialize;
 
 const CONFIG_PATH: &str = "/space/etc/sandbox.toml";
@@ -25,6 +27,13 @@ pub struct SandboxConfig {
     /// At most [`MAX_BALLOON_HINT_TIMEOUT_MS`]. Default: unset, which makes
     /// no balloon calls at suspend.
     pub balloon_hint_timeout_ms: Option<NonZeroU32>,
+    /// Empty disk slots a Firecracker sandbox cold-boots with after its root
+    /// disk, so that a volume can take one later without a restart. At most
+    /// [`EmptyDiskSlots::MAX`]. A sandbox that booted with more keeps them
+    /// ([`Self::cold_boot_empty_disk_slots`]), and a restore boots the count
+    /// its snapshot recorded. Default: 0, which boots the root disk alone.
+    #[serde(default)]
+    pub empty_disk_slots: EmptyDiskSlots,
 }
 
 /// Upper bound on `balloon_hint_timeout_ms`: a suspend holds the sandbox's
@@ -32,6 +41,35 @@ pub struct SandboxConfig {
 pub const MAX_BALLOON_HINT_TIMEOUT_MS: u32 = 30_000;
 
 impl SandboxConfig {
+    /// The empty disk slots a cold boot gives a VM: the larger of this node's
+    /// setting and `recorded`, the count the sandbox booted with before. A
+    /// volume may sit in a slot the sandbox had, so a lower setting, zero
+    /// too, takes none away.
+    ///
+    /// The setting counts only for Firecracker, the one runtime that boots
+    /// slots, and not for a builder, which produces a template's disk. Every
+    /// other owner takes it, the template manager's pool donors and
+    /// base-snapshot producers too: a sandbox restored from their snapshots
+    /// boots the drives those snapshots recorded.
+    pub fn cold_boot_empty_disk_slots(
+        &self,
+        runtime: RuntimeKind,
+        owner: &SandboxOwnerKind,
+        recorded: EmptyDiskSlots,
+    ) -> EmptyDiskSlots {
+        let setting = if runtime == RuntimeKind::Firecracker && *owner != SandboxOwnerKind::Builder
+        {
+            self.empty_disk_slots
+        } else {
+            EmptyDiskSlots::default()
+        };
+        if recorded.count() > setting.count() {
+            recorded
+        } else {
+            setting
+        }
+    }
+
     pub fn disk_io_burst_secs(&self) -> NonZeroU32 {
         self.disk_io_burst_secs
             .unwrap_or(pplx_space_execution_spec::DEFAULT_DISK_IO_BURST_SECS)

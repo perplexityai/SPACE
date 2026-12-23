@@ -175,6 +175,7 @@ fn restored_metadata_records_the_captured_guest_for_later_lookups() {
         vcpus(8),
         vcpus(2),
         Some(4096),
+        pplx_space_execution_spec::EmptyDiskSlots::default(),
     )
     .unwrap();
     std::fs::write(root.path().join(&id).join("metadata.json"), json).unwrap();
@@ -305,4 +306,114 @@ fn codec_environment_falls_back_to_the_row_binding_when_the_sidecar_is_unreadabl
         codec_environment(&id, Err(RuntimeArtifactReadError::MissingBinding), None),
         None
     );
+}
+
+/// The count a VM boots with is written to its metadata, a snapshot of the VM
+/// reads it from there, and a restore of that snapshot boots and records the
+/// same count. Zero writes nothing, and a checkpoint from before the count
+/// existed restores without slots.
+#[test]
+fn empty_disk_slots_follow_a_vm_from_boot_to_snapshot_to_restore() {
+    use pplx_space_execution_spec::{EmptyDiskSlots, SnapshotExecutionMetadata};
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    crate::service::tests::service_tests::insert_test_sandbox(&conn, &id, SandboxState::Paused);
+    let mut row = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+    row.template_hash = None;
+    let root = tempfile::tempdir().unwrap();
+    let sandbox_dir = root.path().join(&id);
+    std::fs::create_dir(&sandbox_dir).unwrap();
+    let checkpoint = root.path().join("checkpoint");
+    std::fs::create_dir(&checkpoint).unwrap();
+    let checkpoint_dir = checkpoint.to_str().unwrap();
+
+    let before_the_count = checkpoint_execution_metadata(checkpoint_dir).unwrap();
+    assert_eq!(
+        super::super::create::restore_empty_disk_slots(&before_the_count).unwrap(),
+        EmptyDiskSlots::default()
+    );
+
+    for count in [0, 3] {
+        let slots = EmptyDiskSlots::new(count).unwrap();
+        let booted = activation_metadata_json(&row, None, None, None, slots).unwrap();
+        assert_eq!(booted.contains("empty_disk_slots"), count != 0, "{booted}");
+        std::fs::write(sandbox_dir.join("metadata.json"), &booted).unwrap();
+
+        let captured = sandbox_snapshot_execution_metadata_in(root.path(), &row).unwrap();
+        assert_eq!(captured.empty_disk_slots(), slots);
+        std::fs::write(
+            checkpoint.join("runtime.json"),
+            serde_json::to_vec(&captured).unwrap(),
+        )
+        .unwrap();
+
+        let restored = checkpoint_execution_metadata(checkpoint_dir).unwrap();
+        let restored_slots = super::super::create::restore_empty_disk_slots(&restored).unwrap();
+        assert_eq!(restored_slots, slots);
+        assert_eq!(
+            activation_metadata_json(&row, None, None, None, restored_slots).unwrap(),
+            booted
+        );
+    }
+
+    let catalog = pplx_space_execution_catalog::catalog::CompiledEnvironment::for_architecture(
+        pplx_space_cpu_arch::Arch::X86_64,
+    )
+    .unwrap();
+    let cloud_hypervisor = catalog
+        .iter()
+        .find(|entry| entry.name() == "ch-54.0-windows-uefi")
+        .unwrap()
+        .definition()
+        .execution_requirements()
+        .unwrap();
+    let snapshot = SnapshotExecutionMetadata::new(cloud_hypervisor).unwrap();
+    assert_eq!(
+        super::super::create::restore_empty_disk_slots(&snapshot).unwrap(),
+        EmptyDiskSlots::default()
+    );
+    assert_eq!(
+        super::super::create::restore_empty_disk_slots(
+            &snapshot.with_empty_disk_slots(EmptyDiskSlots::new(1).unwrap())
+        )
+        .unwrap_err()
+        .code(),
+        tonic::Code::FailedPrecondition
+    );
+}
+
+/// The count a cold boot reads back is the one the sandbox's last boot wrote.
+/// A sandbox with no record on this node had no slot here; a record that does
+/// not parse is an error for the caller to decide, not a count of zero.
+#[test]
+fn the_recorded_empty_disk_slots_are_the_ones_the_last_boot_wrote() {
+    use pplx_space_execution_spec::EmptyDiskSlots;
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    crate::service::tests::service_tests::insert_test_sandbox(&conn, &id, SandboxState::Paused);
+    let mut row = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+    row.template_hash = None;
+    let root = tempfile::tempdir().unwrap();
+    assert_eq!(
+        recorded_empty_disk_slots(root.path(), &id).unwrap(),
+        EmptyDiskSlots::default()
+    );
+
+    let sandbox_dir = root.path().join(&id);
+    std::fs::create_dir(&sandbox_dir).unwrap();
+    for count in [0, 3] {
+        let slots = EmptyDiskSlots::new(count).unwrap();
+        std::fs::write(
+            sandbox_dir.join("metadata.json"),
+            activation_metadata_json(&row, None, None, None, slots).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(recorded_empty_disk_slots(root.path(), &id).unwrap(), slots);
+    }
+
+    std::fs::write(sandbox_dir.join("metadata.json"), b"not a record").unwrap();
+    assert!(matches!(
+        recorded_empty_disk_slots(root.path(), &id),
+        Err(RuntimeArtifactReadError::Parse { .. })
+    ));
 }

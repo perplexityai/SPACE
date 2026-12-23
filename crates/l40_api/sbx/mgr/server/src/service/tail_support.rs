@@ -52,6 +52,18 @@ fn sandbox_artifact_metadata_in(
     }
 }
 
+/// The empty disk slots the sandbox's last boot or restore recorded on this
+/// node: none when it has no `metadata.json` here. A record that cannot be
+/// read is an error for the caller to decide, not a count of zero.
+pub(super) fn recorded_empty_disk_slots(
+    cache_dir: &std::path::Path,
+    sandbox_id: &str,
+) -> Result<pplx_space_execution_spec::EmptyDiskSlots, RuntimeArtifactReadError> {
+    Ok(sandbox_artifact_metadata_in(cache_dir, sandbox_id)?
+        .map(|metadata| metadata.empty_disk_slots)
+        .unwrap_or_default())
+}
+
 /// The guest memory a sandbox's activation recorded on the node, if its
 /// artifact metadata names one.
 pub(super) fn sandbox_guest_memory(sandbox_id: &str) -> Option<pplx_space_byte_size::MemorySize> {
@@ -202,7 +214,8 @@ pub(super) fn sandbox_snapshot_execution_metadata_in(
     if let Some(metadata) = metadata {
         snapshot = snapshot
             .with_cpu_budget(metadata.cpu_budget)
-            .with_guest_memory(metadata.guest_memory);
+            .with_guest_memory(metadata.guest_memory)
+            .with_empty_disk_slots(metadata.empty_disk_slots);
     }
     Ok(snapshot)
 }
@@ -233,11 +246,14 @@ pub(super) fn codec_environment(
 /// `guest_vcpu` is the guest's vCPU topology when it may differ from
 /// `cpu_budget` (a restore); see
 /// [`pplx_space_artifact_model::SandboxArtifactMetadata::record_guest_vcpu`].
+/// `empty_disk_slots` is the count the VM boots with: a cold boot's own, or
+/// the one a restore's snapshot recorded.
 pub(super) fn activation_metadata_json(
     sandbox: &crate::db::SandboxRow,
     cpu_budget: Option<pplx_space_execution_spec::VcpuCount>,
     guest_memory: Option<pplx_space_byte_size::MemorySize>,
     guest_vcpu: Option<pplx_space_execution_spec::VcpuCount>,
+    empty_disk_slots: pplx_space_execution_spec::EmptyDiskSlots,
 ) -> Result<String, Status> {
     let execution = match sandbox.execution_metadata.clone() {
         Some(execution) => execution,
@@ -246,22 +262,23 @@ pub(super) fn activation_metadata_json(
     };
     let mut metadata = sandbox_artifact_metadata(sandbox, execution, cpu_budget, guest_memory)?;
     metadata.record_guest_vcpu(guest_vcpu);
+    metadata.empty_disk_slots = empty_disk_slots;
     serialize_activation_metadata(&metadata)
 }
 
 /// The sandbox's `metadata.json`, recording `execution` as its disk's.
+/// `empty_disk_slots` is the count the sandbox had when the disk was
+/// written; the next snapshot of the sandbox reads it from this record.
 pub(super) fn sandbox_artifact_metadata_json(
     sandbox: &crate::db::SandboxRow,
     execution: pplx_space_execution_spec::ExecutionMetadata,
     cpu_budget: Option<pplx_space_execution_spec::VcpuCount>,
     guest_memory: Option<pplx_space_byte_size::MemorySize>,
+    empty_disk_slots: pplx_space_execution_spec::EmptyDiskSlots,
 ) -> Result<String, Status> {
-    serialize_activation_metadata(&sandbox_artifact_metadata(
-        sandbox,
-        execution,
-        cpu_budget,
-        guest_memory,
-    )?)
+    let mut metadata = sandbox_artifact_metadata(sandbox, execution, cpu_budget, guest_memory)?;
+    metadata.empty_disk_slots = empty_disk_slots;
+    serialize_activation_metadata(&metadata)
 }
 
 fn serialize_activation_metadata(

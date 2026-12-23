@@ -2,7 +2,9 @@
 
 use pplx_space_byte_size::MemorySize;
 use pplx_space_content_digest::ContentHash;
-use pplx_space_execution_spec::{ExecutionMetadata, VcpuCount, guest_image::GuestImageContract};
+use pplx_space_execution_spec::{
+    EmptyDiskSlots, ExecutionMetadata, VcpuCount, guest_image::GuestImageContract,
+};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_template_model::TemplateName;
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -35,6 +37,13 @@ pub struct SandboxArtifactMetadata {
     guest_vcpu: Option<VcpuCount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     guest_image: Option<GuestImageContract>,
+    /// Empty disk slots the VM booted with, which a snapshot of it records.
+    /// Absent means zero. A release that predates the field cannot boot the
+    /// slots, so a count above zero is written to a guest-image (schema 4)
+    /// file too: that release refuses the file instead of restoring the VM
+    /// without the drives its saved state names.
+    #[serde(default, skip_serializing_if = "EmptyDiskSlots::is_zero")]
+    pub empty_disk_slots: EmptyDiskSlots,
 }
 
 impl SandboxArtifactMetadata {
@@ -54,6 +63,7 @@ impl SandboxArtifactMetadata {
             guest_memory: None,
             guest_vcpu: None,
             guest_image: None,
+            empty_disk_slots: EmptyDiskSlots::default(),
         }
     }
 
@@ -64,6 +74,11 @@ impl SandboxArtifactMetadata {
 
     pub fn with_guest_memory(mut self, memory: Option<MemorySize>) -> Self {
         self.guest_memory = memory;
+        self
+    }
+
+    pub fn with_empty_disk_slots(mut self, slots: EmptyDiskSlots) -> Self {
+        self.empty_disk_slots = slots;
         self
     }
 
@@ -115,6 +130,8 @@ struct SandboxArtifactMetadataWire {
     guest_vcpu: Option<VcpuCount>,
     #[serde(default)]
     guest_image: Option<GuestImageContract>,
+    #[serde(default)]
+    empty_disk_slots: EmptyDiskSlots,
     #[serde(flatten)]
     unknown: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
 }
@@ -146,6 +163,7 @@ impl<'de> Deserialize<'de> for SandboxArtifactMetadata {
             guest_memory: wire.guest_memory,
             guest_vcpu: wire.guest_vcpu,
             guest_image: wire.guest_image,
+            empty_disk_slots: wire.empty_disk_slots,
         })
     }
 }

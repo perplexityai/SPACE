@@ -8,6 +8,7 @@ fn only_an_absent_config_uses_defaults() {
     assert_eq!(defaults.max_memory_mib, None);
     assert!(!defaults.hugepages);
     assert_eq!(defaults.balloon_hint_timeout_ms, None);
+    assert_eq!(defaults.empty_disk_slots, EmptyDiskSlots::default());
     assert_eq!(
         defaults.disk_io_burst_secs(),
         pplx_space_execution_spec::DEFAULT_DISK_IO_BURST_SECS
@@ -87,4 +88,101 @@ fn balloon_hint_timeout_is_bounded() {
         load_from(&path),
         Err(ConfigLoadError::InvalidBalloonHintTimeout { .. })
     ));
+}
+
+#[test]
+fn empty_disk_slots_load_from_zero_to_the_maximum_and_no_further() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("sandbox.toml");
+    for count in [0, 1, EmptyDiskSlots::MAX] {
+        std::fs::write(&path, format!("empty_disk_slots = {count}")).unwrap();
+        assert_eq!(load_from(&path).unwrap().empty_disk_slots.count(), count);
+    }
+    // A count that is refused never loads as the default or as the maximum.
+    for count in [
+        (u32::from(EmptyDiskSlots::MAX) + 1).to_string(),
+        (u32::from(u8::MAX) + 1).to_string(),
+        "-1".to_owned(),
+        "'1'".to_owned(),
+        "1.0".to_owned(),
+    ] {
+        std::fs::write(&path, format!("empty_disk_slots = {count}")).unwrap();
+        let error = load_from(&path).unwrap_err();
+        assert!(
+            matches!(error, ConfigLoadError::Parse { .. }),
+            "{count}: {error}"
+        );
+    }
+}
+
+/// A cold boot takes the larger of the setting and the count the sandbox
+/// booted with before, so a setting that went down, to zero too, takes no
+/// slot from a sandbox that had one.
+#[test]
+fn a_cold_boot_takes_the_larger_of_the_setting_and_the_recorded_count() {
+    let slots = |count| EmptyDiskSlots::new(count).unwrap();
+    let node = |setting| SandboxConfig {
+        empty_disk_slots: slots(setting),
+        ..SandboxConfig::default()
+    };
+    let max = EmptyDiskSlots::MAX;
+    for (setting, recorded, booted) in [
+        (0, 0, 0),
+        (2, 0, 2),
+        (0, 3, 3),
+        (2, 3, 3),
+        (3, 2, 3),
+        (3, 3, 3),
+        (max, 1, max),
+        (1, max, max),
+    ] {
+        assert_eq!(
+            node(setting).cold_boot_empty_disk_slots(
+                RuntimeKind::Firecracker,
+                &SandboxOwnerKind::Root,
+                slots(recorded),
+            ),
+            slots(booted),
+            "setting {setting}, recorded {recorded}"
+        );
+    }
+}
+
+/// The setting gives slots to Firecracker sandboxes that are not builders,
+/// and to no other. The recorded count is not the setting's to drop.
+#[test]
+fn the_setting_counts_for_firecracker_sandboxes_that_are_not_builders() {
+    let slots = |count| EmptyDiskSlots::new(count).unwrap();
+    let node = SandboxConfig {
+        empty_disk_slots: slots(2),
+        ..SandboxConfig::default()
+    };
+    for owner in [
+        SandboxOwnerKind::Root,
+        SandboxOwnerKind::Deploy,
+        SandboxOwnerKind::Dev,
+        SandboxOwnerKind::TemplateManager,
+    ] {
+        assert_eq!(
+            node.cold_boot_empty_disk_slots(RuntimeKind::Firecracker, &owner, slots(0)),
+            slots(2),
+            "{owner:?}"
+        );
+    }
+    for (runtime, owner) in [
+        (RuntimeKind::Firecracker, SandboxOwnerKind::Builder),
+        (RuntimeKind::CloudHypervisor, SandboxOwnerKind::Root),
+        (RuntimeKind::Gvisor, SandboxOwnerKind::Root),
+    ] {
+        assert_eq!(
+            node.cold_boot_empty_disk_slots(runtime, &owner, slots(0)),
+            slots(0),
+            "{runtime:?} {owner:?}"
+        );
+        assert_eq!(
+            node.cold_boot_empty_disk_slots(runtime, &owner, slots(1)),
+            slots(1),
+            "{runtime:?} {owner:?}"
+        );
+    }
 }

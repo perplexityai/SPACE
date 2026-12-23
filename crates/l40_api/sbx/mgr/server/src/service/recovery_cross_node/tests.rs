@@ -3324,3 +3324,30 @@ async fn orphan_restore_declines_a_plan_for_a_different_quarantine_reason() {
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
+
+/// A snapshot restored on another node publishes the slot count it recorded,
+/// so the metadata on the new node describes the VM the snapshot holds.
+#[test]
+fn restore_artifact_as_new_publishes_the_empty_disk_slots_of_its_snapshot() {
+    use pplx_space_execution_spec::EmptyDiskSlots;
+
+    for count in [0, 3] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut meta, _) = disk_artifact_meta();
+        let slots = EmptyDiskSlots::new(count).unwrap();
+        meta.execution = meta
+            .execution
+            .map(|execution| execution.with_empty_disk_slots(slots));
+        assert!(
+            meta.execution.is_some(),
+            "test artifact has execution metadata"
+        );
+
+        publish_rebound_sandbox_artifact_metadata(&meta, temp.path()).unwrap();
+
+        let published: pplx_space_artifact_model::SandboxArtifactMetadata =
+            serde_json::from_slice(&std::fs::read(temp.path().join("metadata.json")).unwrap())
+                .unwrap();
+        assert_eq!(published.empty_disk_slots, slots);
+    }
+}

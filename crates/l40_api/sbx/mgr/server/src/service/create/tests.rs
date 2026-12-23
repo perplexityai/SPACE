@@ -889,3 +889,227 @@ async fn a_successful_restore_touches_its_local_snapshot_artifact() {
         .await
         .expect("service tasks stop within 30 seconds of shutdown");
 }
+
+/// What a restore asked the node manager to change.
+#[derive(Default)]
+struct RestoreAsks {
+    allocations: Arc<std::sync::atomic::AtomicUsize>,
+    /// The `metadata.json` of each `PrepareSandbox`.
+    prepared: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The slot count of each `LaunchSandbox`.
+    launched: Arc<std::sync::Mutex<Vec<u32>>>,
+}
+
+/// A node manager that records what a restore of `snapshot` asks of it and
+/// refuses the VM launch, so the restore stops there.
+fn node_manager_recording_a_restore(
+    snapshot: &SuspendedLocalSnapshot,
+    asks: &RestoreAsks,
+) -> crate::node_manager_transport::fake::ServedNodeManager {
+    use pplx_space_node_mgr_client::proto::{LaunchSandboxResponse, PrepareSandboxResponse};
+
+    restore_node_manager(snapshot, &asks.allocations)
+        .unary("PrepareSandbox", {
+            let prepared = Arc::clone(&asks.prepared);
+            move |request: PrepareSandboxRequest| {
+                prepared.lock().unwrap().push(request.metadata_json);
+                Ok(PrepareSandboxResponse {
+                    resolved_execution: request.requested_execution,
+                    ..Default::default()
+                })
+            }
+        })
+        .unary("LaunchSandbox", {
+            let launched = Arc::clone(&asks.launched);
+            move |request: LaunchSandboxRequest| -> Result<LaunchSandboxResponse, Status> {
+                launched.lock().unwrap().push(request.empty_disk_slots);
+                Err(Status::unavailable(
+                    "firecracker launch refused by the test",
+                ))
+            }
+        })
+        .serve()
+}
+
+/// Writes `execution` as the snapshot's `runtime.json`. The slot count goes in
+/// as plain JSON, so a test can record a count the type refuses.
+fn write_snapshot_sidecar(
+    cache: &std::path::Path,
+    snapshot: &SuspendedLocalSnapshot,
+    execution: &pplx_space_execution_spec::ExecutionMetadata,
+    empty_disk_slots: Option<u64>,
+) {
+    let mut sidecar = serde_json::to_value(
+        pplx_space_execution_spec::SnapshotExecutionMetadata::new(execution.clone()).unwrap(),
+    )
+    .unwrap();
+    if let Some(count) = empty_disk_slots {
+        sidecar["empty_disk_slots"] = count.into();
+    }
+    std::fs::write(
+        cache
+            .join(&snapshot.id)
+            .join("snapshot")
+            .join("runtime.json"),
+        serde_json::to_vec(&sidecar).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Restores `id` from its suspend snapshot and returns why the restore failed.
+async fn failed_suspend_restore(service: &SandboxManagerService, id: &str) -> Status {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        service.start_sandbox_with_upgrade_authority(
+            StartRequest {
+                sandbox_id: id.to_owned(),
+                checkpoint: Some("suspend".into()),
+                ..Default::default()
+            },
+            false,
+            crate::service::activation_support::IdentityFreeDirectActivationAuthority::LocalProducer,
+            crate::service::start::StartAdmission::default(),
+        ),
+    )
+    .await
+    .expect("the restore finishes within 30 seconds")
+    .expect_err("the restore fails")
+}
+
+async fn stop_service_tasks(service: &SandboxManagerService) {
+    service.shutdown_token.cancel();
+    service.task_tracker.close();
+    tokio::time::timeout(Duration::from_secs(30), service.task_tracker.wait())
+        .await
+        .expect("service tasks stop within 30 seconds of shutdown");
+}
+
+/// A restore boots the empty disk slots its snapshot recorded: the saved VM
+/// state names those drives, so the node must create their files whatever a
+/// cold boot would take now. The same count goes into the sandbox's metadata,
+/// so the next snapshot records it again. A snapshot without a count boots
+/// no slot and writes the metadata it wrote before the count existed.
+///
+/// The node prepares the sandbox and then refuses the launch, which is a
+/// failure between the two calls that carry the count: the snapshot is
+/// whole and free for the next restore.
+#[rstest::rstest]
+#[case::a_snapshot_without_a_count(None, 0)]
+#[case::a_snapshot_of_a_vm_with_three_slots(Some(3), 3)]
+#[tokio::test]
+async fn a_restore_boots_the_empty_disk_slots_its_snapshot_recorded(
+    #[case] recorded: Option<u64>,
+    #[case] booted: u8,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let conn = crate::db::test_conn();
+    let snapshot = suspended_local_snapshot(&conn, &cache);
+    write_snapshot_sidecar(&cache, &snapshot, &snapshot.producer, recorded);
+    let asks = RestoreAsks::default();
+    let node = node_manager_recording_a_restore(&snapshot, &asks);
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions {
+            node_manager: node.connector(),
+            create_cache_dir: Some(cache),
+            ..SandboxManagerServiceOptions::for_test()
+        },
+    );
+
+    let error = failed_suspend_restore(&service, &snapshot.id).await;
+
+    assert_eq!(
+        *asks.launched.lock().unwrap(),
+        vec![u32::from(booted)],
+        "{error:?}"
+    );
+    let prepared = asks.prepared.lock().unwrap().clone();
+    assert_eq!(prepared.len(), 1, "{prepared:?}");
+    let metadata: pplx_space_artifact_model::SandboxArtifactMetadata =
+        serde_json::from_str(&prepared[0]).unwrap();
+    assert_eq!(metadata.empty_disk_slots.count(), booted);
+    assert_eq!(
+        prepared[0].contains("empty_disk_slots"),
+        booted != 0,
+        "{prepared:?}"
+    );
+    assert_eq!(
+        local_artifact_state_and_touch(&service, &snapshot),
+        ("ready".to_owned(), 0),
+        "the failed restore returns its artifact untouched"
+    );
+    stop_service_tasks(&service).await;
+}
+
+/// A restore refuses a slot count it cannot boot before it changes anything:
+/// more slots than the maximum, or any slot for a runtime that boots none.
+/// It allocates no network, prepares and launches nothing on the node, leaves
+/// every row as it was and returns the snapshot's artifact untouched. The
+/// last case holds the runtime and drops the count: that snapshot is refused
+/// for its runtime alone, so the refusal of the case before it is the count's.
+#[rstest::rstest]
+#[case::more_slots_than_the_maximum(false, Some(9), "empty disk slots exceed the maximum")]
+#[case::a_slot_for_a_runtime_that_boots_none(true, Some(1), "for a runtime that boots none")]
+#[case::that_runtime_without_a_count(true, None, "differs from the sandbox binding")]
+#[tokio::test]
+async fn a_restore_refuses_empty_disk_slots_it_cannot_boot_before_it_changes_anything(
+    #[case] cloud_hypervisor: bool,
+    #[case] recorded: Option<u64>,
+    #[case] names: &str,
+) {
+    use pplx_space_execution_spec::RuntimeKind;
+
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let conn = crate::db::test_conn();
+    let snapshot = suspended_local_snapshot(&conn, &cache);
+    let execution = if cloud_hypervisor {
+        pplx_space_node_runtime_core::catalog::CompiledEnvironment::for_architecture(
+            pplx_space_cpu_arch::Arch::X86_64,
+        )
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry.definition().execution_requirements().ok())
+        .find(|execution| execution.runtime().kind == RuntimeKind::CloudHypervisor)
+        .expect("the catalog has a Cloud Hypervisor environment")
+    } else {
+        snapshot.producer.clone()
+    };
+    write_snapshot_sidecar(&cache, &snapshot, &execution, recorded);
+    let asks = RestoreAsks::default();
+    let node = node_manager_recording_a_restore(&snapshot, &asks);
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions {
+            node_manager: node.connector(),
+            create_cache_dir: Some(cache),
+            ..SandboxManagerServiceOptions::for_test()
+        },
+    );
+    let before =
+        crate::db::test_fixtures::state_write_fixtures::snapshot(&service.db.lock().unwrap());
+
+    let error = failed_suspend_restore(&service, &snapshot.id).await;
+
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error:?}");
+    assert!(error.message().contains(names), "{error:?}");
+    assert_eq!(
+        asks.allocations.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "refused before the network allocation"
+    );
+    assert_eq!(*asks.prepared.lock().unwrap(), Vec::<String>::new());
+    assert_eq!(*asks.launched.lock().unwrap(), Vec::<u32>::new());
+    crate::db::test_fixtures::state_write_fixtures::assert_unchanged(
+        names,
+        &before,
+        &service.db.lock().unwrap(),
+    );
+    assert_eq!(
+        local_artifact_state_and_touch(&service, &snapshot),
+        ("ready".to_owned(), 0),
+        "the restore returns its artifact untouched"
+    );
+    stop_service_tasks(&service).await;
+}
