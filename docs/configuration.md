@@ -183,6 +183,7 @@ because disabling it by mistake would leave every create queued forever.
 | `SPACE_SBX_GC_ENABLED`, `SPACE_SBX_GC_ENGAGE_FRACTION` | off, 0.50 | |
 | `SPACE_UDS_PEER_PROCESS_CHECK` | off | The peer uid check always applies. |
 | `SPACE_ENABLE_GUEST_CONSOLE_LOGS` | off | Debug: attach the guest serial console and write `guest-console.log` per sandbox (node manager and sandbox manager). |
+| `SPACE_SANDBOX_USAGE_ACCOUNTING` | off | Node-manager: meter the usage of each Firecracker sandbox that sandbox-manager reports running, in the runtime supervisor (see [architecture.md](architecture.md)). `1`, `true`, `yes` or `on` turns it on; read at startup. It can be turned on before sandbox-manager and the runtime supervisor are upgraded, but nothing is metered until all three run a release that has it. To stop, turn it off and restart node-manager. |
 | `SPACE_FIRECRACKER_VENDOR_DIR`, `SPACE_FIRECRACKER_ASSET_DIR`, `SPACE_FIRECRACKER_KERNEL_ASSET_DIR` | built-in paths | Node-manager runtime asset locations. |
 | `SPACE_SUSPEND_WAKE_ARBITRATION` | on | Kill switch: off lets a suspend that queued behind a concurrent wake through instead of rejecting it as superseded. |
 | `SPACE_SUSPEND_DEFAULT_FORMAT` | `btrfs-send` | Set `full` to roll the suspend codec default back. |

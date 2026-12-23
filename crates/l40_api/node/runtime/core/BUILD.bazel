@@ -73,6 +73,7 @@ space_rust_library(
         "src/selection.rs",
         "src/selection/policy.rs",
         "src/snapshot_files.rs",
+        "src/usage_report.rs",
         "src/vm_state.rs",
     ],
     aliases = {
@@ -219,6 +220,7 @@ space_rust_test(
         "src/snapshot_files.rs",
         "src/snapshot_files/tests.rs",
         "src/tests.rs",
+        "src/usage_report.rs",
         "src/vm_state.rs",
     ],
     aliases = {

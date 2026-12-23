@@ -184,6 +184,13 @@ impl Meter {
         self.phase
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "observations, the first reader, are added separately"
+        )
+    )]
     pub fn counters(&self) -> Counters {
         Counters {
             counter_epoch: self.epoch,

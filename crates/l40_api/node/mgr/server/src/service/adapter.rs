@@ -442,6 +442,13 @@ impl NodeManager for NodeManagerService {
         NodeManagerService::update_cgroup(self, request).await
     }
 
+    async fn report_sandbox_running(
+        &self,
+        request: Request<crate::proto::ReportSandboxRunningRequest>,
+    ) -> Result<Response<crate::proto::ReportSandboxRunningResponse>, Status> {
+        NodeManagerService::report_sandbox_running(self, request).await
+    }
+
     async fn clone_sandbox_into_prepared_root(
         &self,
         request: Request<CloneSandboxRequest>,

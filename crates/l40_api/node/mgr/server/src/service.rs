@@ -268,6 +268,7 @@ pub struct NodeManagerService {
     runtime_paths: crate::config::RuntimePaths,
     execution_policy: std::sync::Arc<execution_policy::ExecutionPolicyState>,
     guest_console_logs: bool,
+    usage_reports: usage::UsageReports,
     lifecycle_limiter: std::sync::Arc<crate::lifecycle_limiter::LifecycleLimiter>,
     disk_admission: std::sync::Arc<DiskAdmission>,
     prepared_rootfs_reservations: prepared_rootfs::PreparedRootfsReservations,
@@ -367,6 +368,16 @@ impl SandboxCgroupConfig {
 
     fn update_memory_mib(self, requested: Option<u64>) -> Option<u64> {
         requested.map(|requested| self.clamp_requested_memory_mib(requested))
+    }
+
+    /// The cgroup limit a launch gives a guest of this size on this node.
+    fn cgroup_memory_mib_for(self, guest_mib: u32) -> u64 {
+        self.clamp_requested_memory_mib(
+            pplx_space_sandbox_model::sandbox_cgroup_memory_mib_for_guest(
+                u64::from(guest_mib),
+                self.memory_headroom_guest_mib_per_mib,
+            ),
+        )
     }
 
     fn allocation_memory_mib(self, requested: u64) -> Result<u64, Status> {
@@ -515,6 +526,7 @@ impl NodeManagerService {
             runtime_paths: settings.runtime_paths,
             execution_policy: std::sync::Arc::new(execution_policy),
             guest_console_logs: settings.guest_console_logs,
+            usage_reports: usage::UsageReports::new(settings.usage_accounting),
             lifecycle_limiter: std::sync::Arc::new(
                 settings
                     .lifecycle_limiter
@@ -924,6 +936,7 @@ mod snapshots;
 #[cfg(test)]
 mod tests;
 pub(crate) mod trusted_paths;
+mod usage;
 pub(crate) mod validation;
 
 pub(crate) use cleanup_helpers::RetainedCacheCleanupError;
