@@ -255,6 +255,31 @@ impl SandboxManagerService {
         cache_cleanup::runtime_alive_in(&run_dir, sandbox_id)
     }
 
+    /// `StopExecution` for a sandbox with no row and no sandbox cache
+    /// directory, which selection doesn't return: it reads the runtime's
+    /// liveness off the async worker. No registered runtime running is `Ok`,
+    /// answered as OK with no IDs. A running runtime, or one whose liveness
+    /// can't be read, is `Unavailable`, and nothing is admitted.
+    pub(super) async fn unselected_execution_stop_look(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<(), Status> {
+        let id = sandbox_id.to_string();
+        self.blocking_io(move |service| {
+            if service
+                .execution_runtime_alive(&id)
+                .map_err(|error| liveness_unreadable(&id, error))?
+            {
+                return Err(Status::unavailable(format!(
+                    "sandbox {id} has a running runtime and no row or sandbox cache directory; \
+                     nothing was admitted"
+                )));
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// `StopExecution`'s decision, made in its admission transaction under
     /// the cleanup fence, which an activation holds until it records its
     /// runtime and a cleanup holds until it finishes:

@@ -1027,6 +1027,13 @@ impl SandboxManagerService {
                 .await
                 .map_err(not_admitted)?,
         };
+        // With no row and no sandbox cache directory, `StopExecution` answers
+        // OK with no IDs only once no registered runtime is running.
+        if names_execution && to_stop.is_none() {
+            self.unselected_execution_stop_look(requested_id)
+                .await
+                .map_err(not_admitted)?;
+        }
 
         let mut stopped_ids: Vec<String> = Vec::new();
         if let Some((id, runtime_label)) = &to_stop {

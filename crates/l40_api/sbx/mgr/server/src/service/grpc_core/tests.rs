@@ -1664,13 +1664,7 @@ async fn execution_cleanup_compares_under_the_cleanup_fence() {
             let fence = fixture.service.cleanup_lock(&id).lock_owned().await;
             let call = rpc.call(&fixture.service, root_peer(), &id, Some(launched.wire()));
             tokio::pin!(call);
-            // Shows only that the call isn't answered while the fence is
-            // held.
-            tokio::select! {
-                biased;
-                result = &mut call => panic!("{context}: answered under a held fence: {result:?}"),
-                () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
-            }
+            until_waiting_on_fence(&fixture, &id, call.as_mut(), &context).await;
             starting.write_claim(&fixture.service.db_conn().unwrap(), &id);
             drop(fence);
             call.await
@@ -1839,6 +1833,72 @@ async fn execution_cleanup_of_a_missing_sandbox_answers_no_ids() {
     }
 }
 
+/// With no row and no sandbox cache directory, `StopExecution` reads the
+/// runtime's liveness: no `fc.pid` answers OK with no IDs, and a live or
+/// unreadable one answers `Unavailable` with the not-admitted trailer. Either
+/// way nothing is written and the cleanup executor isn't started. Plain
+/// `Stop` answers each as before: OK with no IDs.
+#[tokio::test]
+async fn stop_execution_of_a_missing_sandbox_reads_its_liveness() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let named = NamedExecution::new(3, "pod-uid-launched");
+    type Case = (
+        &'static str,
+        fn(&CleanupFixture, &str),
+        Option<&'static str>,
+    );
+    let cases: [Case; 3] = [
+        ("no fc.pid", |_, _| {}, None),
+        (
+            "a live fc.pid",
+            |fixture, id| fixture.mark_running(id),
+            Some("has a running runtime"),
+        ),
+        (
+            "an unreadable fc.pid",
+            |fixture, id| make_liveness_unreadable(fixture, id),
+            Some("liveness can't be read"),
+        ),
+    ];
+    for (shape, prepare, refusal) in cases {
+        let fixture = CleanupFixture::new(crate::db::test_conn(), 0);
+        let id = SandboxId::new().to_string();
+        prepare(&fixture, &id);
+        let result = ExecutionRpc::Stop
+            .call(&fixture.service, root_peer(), &id, Some(named.wire()))
+            .await;
+        match refusal {
+            None => assert_eq!(result.unwrap(), Vec::<String>::new(), "{shape}"),
+            Some(message) => {
+                let error = result.expect_err(shape);
+                assert_eq!(error.code(), tonic::Code::Unavailable, "{shape}: {error}");
+                assert!(error.message().contains(message), "{shape}: {error}");
+                assert!(
+                    pplx_space_sbx_mgr_client::is_stop_not_admitted(&error),
+                    "{shape}: {error}"
+                );
+            }
+        }
+        assert_eq!(fixture.state(&id), None, "{shape}");
+        assert!(fixture.active_cleanup_job(&id).is_none(), "{shape}");
+        assert!(fixture.dirty_ids().is_empty(), "{shape}");
+        assert!(!fixture.service.cleanup_executor_started(), "{shape}");
+
+        let plain = CleanupRpc::Stop
+            .call(&fixture.service, Some(root_peer()), &id, None, false)
+            .await;
+        assert_eq!(
+            plain.unwrap(),
+            Vec::<String>::new(),
+            "plain Stop of {shape}"
+        );
+        assert_eq!(fixture.state(&id), None, "plain Stop of {shape}");
+        fixture.shutdown().await;
+    }
+}
+
 /// A call repeated while the first one's cleanup attempt runs waits for the
 /// attempt, then compares with what it left. A finished Stop keeps the
 /// route's pod_uid and execution_generation but not its
@@ -1913,11 +1973,7 @@ async fn execution_cleanup_repeated_during_an_attempt_waits_for_it() {
         let result = {
             let call = second.call(&fixture.service, root_peer(), &id, Some(again));
             tokio::pin!(call);
-            tokio::select! {
-                biased;
-                result = &mut call => panic!("{context}: answered during the attempt: {result:?}"),
-                () = tokio::time::sleep(Duration::from_millis(100)) => {}
-            }
+            until_waiting_on_fence(&fixture, &id, call.as_mut(), &context).await;
             fixture.dispatch_permits.add_permits(1);
             within_cleanup_wait(&context, fixture.service.wait_cleanup_job(job))
                 .await
@@ -2040,13 +2096,7 @@ async fn execution_cleanup_of_a_stopped_execution_refuses_an_identity_free_start
                     let fence = fixture.service.cleanup_lock(&id).lock_owned().await;
                     let call = rpc.call(&fixture.service, root_peer(), &id, Some(named.clone()));
                     tokio::pin!(call);
-                    // Shows only that the call isn't answered while the
-                    // fence is held.
-                    tokio::select! {
-                        biased;
-                        result = &mut call => panic!("{context}: answered under a held fence: {result:?}"),
-                        () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
-                    }
+                    until_waiting_on_fence(&fixture, &id, call.as_mut(), &context).await;
                     record_identity_free_runtime(&fixture, &id, episode);
                     drop(fence);
                     call.await
@@ -2491,10 +2541,13 @@ fn record_started_runtime(
 }
 
 /// Drives `call` until it holds a reference to `id`'s cleanup fence lock
-/// besides the lock map's and the held fence's. `Stop` and `StopExecution`
-/// take that reference only after selection, to wait on the fence, so the
-/// call has selected its target and is waiting there. Fails if the call
-/// answers first; the timeout only bounds a call that never gets there.
+/// beyond those held before it first runs: the lock map's, the holder's (a
+/// test's guard, or a cleanup attempt's) and any the test keeps. `Stop`,
+/// `StopExecution` and `DeleteExecution` take that reference only after
+/// selection, to wait on the fence, so the call has selected its target and
+/// is waiting there. Call it before `call` is first polled, while the
+/// holder keeps the fence. Fails if the call answers first; the timeout
+/// only bounds a call that never gets there.
 async fn until_waiting_on_fence<T: std::fmt::Debug>(
     fixture: &CleanupFixture,
     id: &str,
@@ -2502,10 +2555,10 @@ async fn until_waiting_on_fence<T: std::fmt::Debug>(
     context: &str,
 ) {
     let mut call = call;
-    // The map's reference, the held fence's, and the one read here.
-    const HELD_HERE: usize = 3;
+    let lock = fixture.service.cleanup_lock(id);
+    let before = Arc::strong_count(&lock);
     let waiting = async {
-        while Arc::strong_count(&fixture.service.cleanup_lock(id)) <= HELD_HERE {
+        while Arc::strong_count(&lock) <= before {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     };
@@ -2689,6 +2742,51 @@ async fn stop_execution_of_a_row_with_no_running_runtime() {
             (fixture, id)
         })
     }
+    /// A stopping row whose cleanup job failed and waits `delay_secs` to
+    /// retry.
+    fn stopping_with_retry_job(delay_secs: u64) -> Build<'static> {
+        Box::new(move || {
+            let (fixture, id) = row_with_no_runtime(SandboxState::Stopped);
+            let db = fixture.service.db_conn().unwrap();
+            db.execute(
+                "UPDATE sandboxes
+                        SET state = 'stopping',
+                            cleanup_state = 'required',
+                            cleanup_completion = 'mark_stopped',
+                            cleanup_keep_filesystem = TRUE
+                      WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+            drop(db);
+            let job = fixture
+                .service
+                .persist_cleanup_request(
+                    crate::service::cleanup::AsyncCleanupRequest {
+                        sandbox_id: id.parse().unwrap(),
+                        uuid8: SandboxRuntimeLabel::from_sandbox_id(id.parse().unwrap()),
+                        keep_filesystem: true,
+                        context: "cleanup after stop",
+                        completion: CleanupCompletion::MarkStopped,
+                        immediate_kill: false,
+                        guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
+                        persist_intent: false,
+                        cleanup_id: None,
+                    },
+                    None,
+                )
+                .unwrap()
+                .expect("the stop's job is persisted");
+            pplx_space_common_jobs::db::retry_job(
+                fixture.service.db_conn().unwrap().raw(),
+                &job,
+                "runtime cleanup failed",
+                delay_secs,
+            )
+            .unwrap();
+            (fixture, id)
+        })
+    }
     let named = &NamedExecution::new(4, "pod-uid-named");
     let other = &NamedExecution::new(5, "pod-uid-other");
     type Answer = Option<(tonic::Code, &'static str)>;
@@ -2766,48 +2864,14 @@ async fn stop_execution_of_a_row_with_no_running_runtime() {
             None,
         ),
         (
-            "stopping, its cleanup job waiting to retry",
-            Box::new(|| {
-                let (fixture, id) = row_with_no_runtime(SandboxState::Stopped);
-                let db = fixture.service.db_conn().unwrap();
-                db.execute(
-                    "UPDATE sandboxes
-                        SET state = 'stopping',
-                            cleanup_state = 'required',
-                            cleanup_completion = 'mark_stopped',
-                            cleanup_keep_filesystem = TRUE
-                      WHERE id = ?1",
-                    [&id],
-                )
-                .unwrap();
-                drop(db);
-                let job = fixture
-                    .service
-                    .persist_cleanup_request(
-                        crate::service::cleanup::AsyncCleanupRequest {
-                            sandbox_id: id.parse().unwrap(),
-                            uuid8: SandboxRuntimeLabel::from_sandbox_id(id.parse().unwrap()),
-                            keep_filesystem: true,
-                            context: "cleanup after stop",
-                            completion: CleanupCompletion::MarkStopped,
-                            immediate_kill: false,
-                            guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
-                            persist_intent: false,
-                            cleanup_id: None,
-                        },
-                        None,
-                    )
-                    .unwrap()
-                    .expect("the stop's job is persisted");
-                pplx_space_common_jobs::db::retry_job(
-                    fixture.service.db_conn().unwrap().raw(),
-                    &job,
-                    "runtime cleanup failed",
-                    600,
-                )
-                .unwrap();
-                (fixture, id)
-            }),
+            "stopping, its cleanup job waiting 600 s to retry",
+            stopping_with_retry_job(600),
+            named.wire(),
+            None,
+        ),
+        (
+            "stopping, its cleanup job due to retry now",
+            stopping_with_retry_job(0),
             named.wire(),
             None,
         ),

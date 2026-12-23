@@ -145,9 +145,13 @@ type SandboxManagerClient interface {
 	GuardedStart(ctx context.Context, in *StartRequest, opts ...grpc.CallOption) (*StartResponse, error)
 	// Stop or Delete that applies only to the execution named in
 	// expected_execution. A sandbox with no row and no sandbox cache directory
-	// is answered at selection, before any admission, with OK and no IDs, as
-	// Stop and Delete answer it. Otherwise, in the same transaction that admits
-	// the cleanup, the manager compares each field that the request sets with
+	// is answered at selection, before any admission. DeleteExecution answers it
+	// with OK and no IDs, as Delete does. StopExecution first reads whether a
+	// registered runtime is running: with none, it answers OK and no IDs, as
+	// Stop does; a running runtime, or one whose state can't be read, is
+	// refused with Unavailable. Otherwise, in the same transaction that admits
+	// the cleanup, the manager checks each compared field that the request
+	// sets (pod_uid, execution_generation, activation_attempt_id) against
 	// every record it holds of the sandbox's execution: the route the row
 	// records, and the open activation claim. Each record present must hold
 	// every field the request set, and at least one must be present; otherwise
@@ -1400,9 +1404,13 @@ type SandboxManagerServer interface {
 	GuardedStart(context.Context, *StartRequest) (*StartResponse, error)
 	// Stop or Delete that applies only to the execution named in
 	// expected_execution. A sandbox with no row and no sandbox cache directory
-	// is answered at selection, before any admission, with OK and no IDs, as
-	// Stop and Delete answer it. Otherwise, in the same transaction that admits
-	// the cleanup, the manager compares each field that the request sets with
+	// is answered at selection, before any admission. DeleteExecution answers it
+	// with OK and no IDs, as Delete does. StopExecution first reads whether a
+	// registered runtime is running: with none, it answers OK and no IDs, as
+	// Stop does; a running runtime, or one whose state can't be read, is
+	// refused with Unavailable. Otherwise, in the same transaction that admits
+	// the cleanup, the manager checks each compared field that the request
+	// sets (pod_uid, execution_generation, activation_attempt_id) against
 	// every record it holds of the sandbox's execution: the route the row
 	// records, and the open activation claim. Each record present must hold
 	// every field the request set, and at least one must be present; otherwise
