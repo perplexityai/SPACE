@@ -361,7 +361,7 @@ func deleteCreatedSandbox(client pb.SandboxManagerClient, sandboxID, stage strin
 // policy. The sandbox may run.
 type errStartUnconfirmed struct {
 	err error
-	// The execution the Start answered for, or the one it asked for.
+	// The execution the Start asked for and the one its answer names.
 	launched launchedExecution
 }
 
@@ -404,14 +404,14 @@ type launchedExecution struct {
 
 // unconfirmedStartTeardownTimeout bounds the teardown after an unconfirmed
 // Start. It runs detached from the Create's context.
-var unconfirmedStartTeardownTimeout = 30 * time.Second
+const unconfirmedStartTeardownTimeout = 30 * time.Second
 
 // tearDownUnconfirmedStart tears down a launching Start whose policy wasn't
 // confirmed, never with a Delete, which would discard the sandbox's disk: the
 // generation suspend for a durable-teardown Pod, otherwise a single Stop.
 // launched is the execution the Start asked for and the one it answered for.
-// It returns what finished,
-// or an error when the sandbox may still be running.
+// It returns what finished, or an error when the sandbox may still be
+// running.
 func tearDownUnconfirmedStart(ctx context.Context, client pb.SandboxManagerClient, t *task, sandboxID string, launched launchedExecution) (string, error) {
 	identity := t.teardownIdentity()
 	identity.sandboxID = sandboxID
@@ -503,16 +503,22 @@ func stopUnconfirmedLegacyStart(ctx context.Context, client pb.SandboxManagerCli
 			}
 			settled := lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED ||
 				lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDED
-			// State names a PID only while the runtime process is alive, and
-			// a degraded row omits it, so neither shows the VM is gone.
-			live := sandbox.GetPid() != 0 || sandbox.GetStateDegraded()
+			// A missing PID alone doesn't show the VM is gone: finishing a
+			// cleanup to STOPPED clears the row's PID while the process may
+			// still be exiting. State's runtime_alive reports the process
+			// (from the runtime monitor, or the live-process check once a
+			// Stop has dropped the sandbox from that monitor), State names a
+			// PID only while the process is alive, and a degraded read omits
+			// both. Any of the three keeps the row from counting as stopped.
+			running := sandbox.GetRuntimeAlive() || sandbox.GetPid() != 0
+			live := running || sandbox.GetStateDegraded()
 			last = lifecycle.String()
 			switch {
 			case owned:
 				last += " under a cleanup"
-			case settled && sandbox.GetPid() != 0:
+			case settled && running:
 				last += " with a live process"
-			case settled && sandbox.GetStateDegraded():
+			case sandbox.GetStateDegraded():
 				last += " read degraded"
 			}
 			switch {
@@ -524,11 +530,22 @@ func stopUnconfirmedLegacyStart(ctx context.Context, client pb.SandboxManagerCli
 				lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING,
 				lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_DELETING:
 			default:
+				if sandbox.GetStateDegraded() && lacksSentExecution(sandbox, launched.sent) {
+					// A degraded read can omit the row's execution; with a
+					// field the request sent missing, nothing could be
+					// compared, so read again rather than Stop by ID alone.
+					last += " without its execution"
+					break
+				}
 				if other := otherExecution(sandbox, launched); other != "" {
 					return status.Errorf(codes.FailedPrecondition, "sandbox %s now holds another execution (%s); it wasn't stopped", sandboxID, other)
 				}
 				var trailer metadata.MD
 				_, stopErr = client.Stop(ctx, &pb.StopRequest{SandboxId: sandboxID}, grpc.Trailer(&trailer))
+				// Only a refusal carrying the not-admitted marker counts as
+				// not admitted. Anything else, the rate limiter's
+				// ResourceExhausted included, may have been admitted, so the
+				// Stop isn't sent again.
 				stopSent = !stopNotAdmitted(trailer)
 				if !stopSent && !stopRefusalClears(stopErr) {
 					return status.Errorf(status.Code(stopErr), "sandbox %s is %s; its Stop was refused: %v", sandboxID, last, stopErr)
@@ -572,6 +589,14 @@ func stopRefusalClears(err error) bool {
 	default:
 		return false
 	}
+}
+
+// lacksSentExecution reports whether the row is missing a pod UID, execution
+// generation or activation attempt that the Start request sent.
+func lacksSentExecution(sandbox *pb.SandboxInfo, sent *gatewaypb.SpaceApiRouteIdentity) bool {
+	return sent.GetPodUid() != "" && sandbox.GetPodUid() == "" ||
+		sent.GetExecutionGeneration() > 0 && sandbox.GetExecutionGeneration() <= 0 ||
+		sent.GetActivationAttemptId() != "" && sandbox.GetActivationAttemptId() == ""
 }
 
 // otherExecution names the first execution field that shows the row, or the

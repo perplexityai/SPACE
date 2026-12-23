@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	taskAPI "github.com/containerd/containerd/api/runtime/task/v3"
@@ -87,9 +88,13 @@ type guardedClient struct {
 	stopLeaves pb.SandboxLifecycleState
 	// The execution State reports and the one Start answers for.
 	rowID, answerID *gatewaypb.SpaceApiRouteIdentity
-	// State names a PID for a live lifecycle, and for STOPPED or SUSPENDED
-	// only with stoppedPID; degraded marks the read degraded.
-	stoppedPID, degraded bool
+	// State names a PID and runtime_alive for a live lifecycle; for STOPPED
+	// or SUSPENDED, a PID only with stoppedPID and runtime_alive only with
+	// stoppedAlive. degraded marks every read degraded, degradedReads only the
+	// first ones; a degraded read omits the PID, runtime_alive and the
+	// execution, as sandbox-manager's does.
+	stoppedPID, stoppedAlive, degraded bool
+	degradedReads                      int
 	// startFn, when set, answers each Start in place of starts.
 	startFn func() guardedCall
 }
@@ -172,6 +177,7 @@ func (c *guardedClient) State(_ context.Context, r *pb.StateRequest, _ ...grpc.C
 	if len(c.lifecycles) > 0 {
 		lifecycle = c.lifecycles[min(c.stateCalls, len(c.lifecycles)-1)]
 	}
+	degraded := c.degraded || c.stateCalls < c.degradedReads
 	c.stateCalls++
 	if c.stopped {
 		lifecycle = c.stopLeaves
@@ -182,14 +188,19 @@ func (c *guardedClient) State(_ context.Context, r *pb.StateRequest, _ ...grpc.C
 	if lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_UNSPECIFIED {
 		lifecycle = pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTED
 	}
-	info := &pb.SandboxInfo{SandboxId: r.SandboxIds[0], Lifecycle: lifecycle.Enum(), StateDegraded: c.degraded}
+	info := &pb.SandboxInfo{SandboxId: r.SandboxIds[0], Lifecycle: lifecycle.Enum(), StateDegraded: degraded}
+	if degraded {
+		return &pb.StateResponse{Sandboxes: []*pb.SandboxInfo{info}}, nil
+	}
 	switch lifecycle {
 	case pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED, pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDED:
 		if c.stoppedPID {
 			info.Pid = ptr(uint32(123))
 		}
+		info.RuntimeAlive = c.stoppedAlive
 	default:
 		info.Pid = ptr(uint32(123))
+		info.RuntimeAlive = true
 	}
 	if c.rowID != nil {
 		info.PodUid = c.rowID.PodUid
@@ -908,7 +919,6 @@ func TestGuardedStartWithoutConfirmation(t *testing.T) {
 // finished. A restoring row is waited on before the stop, since a
 // non-blocking checkpoint Start answers while its row is still RESTORING.
 func TestUnconfirmedStartReportsItsTeardown(t *testing.T) {
-	fastTeardownReads(t)
 	restoring := pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_RESTORING
 	started := pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTED
 	shortRetries(t, 50*time.Millisecond)
@@ -941,6 +951,7 @@ func TestUnconfirmedStartReportsItsTeardown(t *testing.T) {
 		{"stop not admitted until the end", &guardedClient{notAdmitted: 1000}, "no Stop was admitted: rpc error: code = Unavailable desc = not admitted", -1, 0, false},
 		{"stopped with a live process", &guardedClient{stoppedPID: true}, "STOPPED with a live process", 1, 0, false},
 		{"stopped, read degraded", &guardedClient{degraded: true}, "STOPPED read degraded", 1, 0, false},
+		{"stopped with no PID, runtime alive", &guardedClient{stoppedAlive: true}, "STOPPED with a live process", 1, 0, false},
 		{"already stopped with a live process", &guardedClient{lifecycles: []pb.SandboxLifecycleState{pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED}, stoppedPID: true}, "STOPPED with a live process; no Stop was admitted", 0, 0, false},
 		{"suspend unavailable, then done", &guardedClient{teardownErrs: []error{transient}}, "this execution was torn down", 0, 2, true},
 		{"suspend deadline exceeded, then done", &guardedClient{teardownErrs: []error{status.Error(codes.DeadlineExceeded, "slow")}}, "this execution was torn down", 0, 2, true},
@@ -950,7 +961,7 @@ func TestUnconfirmedStartReportsItsTeardown(t *testing.T) {
 		{"still restoring", &guardedClient{lifecycles: []pb.SandboxLifecycleState{restoring}}, "RESTORING", 0, 0, false},
 	} {
 
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.name, inBubble(func(t *testing.T) {
 			tc.client.starts = []guardedCall{{accepted: ""}}
 			kind, annotations := "checkpoint restore", withRef(sandboxPolicyRef("2"))
 			if tc.generated {
@@ -960,7 +971,11 @@ func TestUnconfirmedStartReportsItsTeardown(t *testing.T) {
 			}
 			began := time.Now()
 			_, err := runGuardedPod(t, tc.client, startPod(kind, annotations))
-			withinTheBudget(t, began)
+			// The teardown runs detached from the Create's context, for
+			// at most its own timeout after the guarded budget.
+			if elapsed := time.Since(began); elapsed > guardedPolicyRetryBudget+unconfirmedStartTeardownTimeout {
+				t.Fatalf("ran %s, past the budget and the teardown's timeout", elapsed)
+			}
 			if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want FailedPrecondition with %q; calls = %v, states = %d", err, tc.want, tc.client.calls, tc.client.stateCalls)
 			}
@@ -971,7 +986,7 @@ func TestUnconfirmedStartReportsItsTeardown(t *testing.T) {
 			if (tc.stops >= 0 && stops != tc.stops) || (tc.stops < 0 && stops < 2) || tc.client.count("teardown-suspend") != tc.suspends {
 				t.Fatalf("calls = %v, want %d stops and %d suspends", tc.client.calls, tc.stops, tc.suspends)
 			}
-		})
+		}))
 	}
 }
 
@@ -1012,15 +1027,6 @@ func TestStoppedRestartHandsMarkedRefusalsToTheGuardedLoop(t *testing.T) {
 	}
 }
 
-// fastTeardownReads shortens the unconfirmed-Start teardown to 300 ms and its
-// State reads to every 10 ms, so each case still gets about 30 reads.
-func fastTeardownReads(t *testing.T) {
-	t.Helper()
-	savedTimeout, savedDelay := unconfirmedStartTeardownTimeout, sandboxStateRetryDelay
-	unconfirmedStartTeardownTimeout, sandboxStateRetryDelay = 300*time.Millisecond, 10*time.Millisecond
-	t.Cleanup(func() { unconfirmedStartTeardownTimeout, sandboxStateRetryDelay = savedTimeout, savedDelay })
-}
-
 func execution(podUID string, generation int64, attempt string) *gatewaypb.SpaceApiRouteIdentity {
 	id := &gatewaypb.SpaceApiRouteIdentity{}
 	if podUID != "" {
@@ -1042,7 +1048,6 @@ func execution(podUID string, generation int64, attempt string) *gatewaypb.Space
 // the attempt counts only when the request sent one and the pod UID and
 // generation don't already settle it.
 func TestUnconfirmedLegacyStopComparesTheExecution(t *testing.T) {
-	fastTeardownReads(t)
 	shortRetries(t, 50*time.Millisecond)
 	const attemptA, attemptB = "019f8000-0000-7000-8000-0000000000a1", "019f8000-0000-7000-8000-0000000000b1"
 	for _, tc := range []struct {
@@ -1066,7 +1071,7 @@ func TestUnconfirmedLegacyStopComparesTheExecution(t *testing.T) {
 		{"answer fills the generation the request left out", "", "", 0, execution("", 5, ""), execution("", 6, ""), 0},
 		{"answer used only where the request is empty", "pod-a", "", 0, execution("", 5, ""), execution("pod-a", 5, ""), 1},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.name, inBubble(func(t *testing.T) {
 			client := &guardedClient{starts: []guardedCall{{accepted: ""}}, answerID: tc.answer, rowID: tc.row}
 			annotations := withRef(sandboxPolicyRef("2"))
 			if tc.podUID != "" {
@@ -1089,7 +1094,51 @@ func TestUnconfirmedLegacyStopComparesTheExecution(t *testing.T) {
 			if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), want) {
 				t.Fatalf("err = %v, want %q", err, want)
 			}
-		})
+		}))
+	}
+}
+
+// A degraded read can omit the row's execution. While it lacks a field the
+// Start request sent, the shim reads again and sends no Stop; once a read
+// carries it, the usual comparison decides.
+func TestUnconfirmedLegacyStopRereadsADegradedRow(t *testing.T) {
+	shortRetries(t, 50*time.Millisecond)
+	const attempt = "019f8000-0000-7000-8000-0000000000a1"
+	for _, tc := range []struct {
+		name            string
+		podUID, attempt string
+		generation      int64
+		client          *guardedClient
+		stops           int
+		want            string
+	}{
+		{"pod UID sent, never readable", "pod-a", "", 0, &guardedClient{degraded: true}, 0, "STARTED read degraded without its execution; no Stop was admitted"},
+		{"generation sent, never readable", "", "", 1, &guardedClient{degraded: true}, 0, "read degraded without its execution"},
+		{"attempt sent, never readable", "", attempt, 0, &guardedClient{degraded: true}, 0, "read degraded without its execution"},
+		{"readable after three reads", "pod-a", attempt, 1, &guardedClient{degradedReads: 3, rowID: execution("pod-a", 1, attempt)}, 1, "the sandbox was stopped"},
+		{"readable after three reads, another pod", "pod-a", "", 0, &guardedClient{degradedReads: 3, rowID: execution("pod-b", 0, "")}, 0, "another execution"},
+		{"nothing sent, Stop by ID", "", "", 0, &guardedClient{degraded: true}, 1, "STOPPED read degraded after its Stop was admitted"},
+	} {
+		t.Run(tc.name, inBubble(func(t *testing.T) {
+			tc.client.starts = []guardedCall{{accepted: ""}}
+			annotations := withRef(sandboxPolicyRef("2"))
+			if tc.podUID != "" {
+				annotations[sandboxPodUIDAnnotation] = tc.podUID
+			}
+			if tc.generation > 0 {
+				annotations[sandboxExecutionGenerationAnnotation] = strconv.FormatInt(tc.generation, 10)
+			}
+			if tc.attempt != "" {
+				annotations[sandboxActivationAttemptIDAnnotation] = tc.attempt
+			}
+			_, err := runGuardedPod(t, tc.client, startPod("checkpoint restore", annotations))
+			if got := tc.client.count("stop"); got != tc.stops {
+				t.Fatalf("calls = %v, want %d stops; err = %v", tc.client.calls, tc.stops, err)
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		}))
 	}
 }
 
@@ -1109,11 +1158,24 @@ func TestGuardedAttemptWaitTakesWhatRemains(t *testing.T) {
 	}
 }
 
+// inBubble makes a test that runs f in a synctest bubble, after starting the shim's tracer and
+// metrics sink outside it: they start once per process, and their background
+// goroutines and exporter sockets must not belong to the bubble.
+func inBubble(f func(*testing.T)) func(*testing.T) {
+	return func(t *testing.T) {
+		t.Helper()
+		initTracer()
+		telemetry()
+		synctest.Test(t, f)
+	}
+}
+
 // lateRetry is a client whose first Start spends 1.8 s and answers a
-// mismatch, so the guarded retry starts with 200 ms left of a 2 s budget;
-// every later Start answers then, counted in the returned count. A late
-// attempt capped at what remains ends near 2 s; one given a fresh 2 s runs
-// to at least 3.8 s.
+// mismatch, so the guarded retry starts with about 200 ms left of a 2 s
+// budget; every later Start answers then, counted in the returned count. Run
+// inside synctest.Test, the 1.8 s passes on the bubble's clock: a late
+// attempt capped at what remains ends at 2 s, and one given a fresh wait runs
+// past it.
 func lateRetry(then guardedCall) (*guardedClient, *int) {
 	var calls, answered int
 	return &guardedClient{startFn: func() guardedCall {
@@ -1128,36 +1190,41 @@ func lateRetry(then guardedCall) (*guardedClient, *int) {
 }
 
 // A guarded retry that starts late in the budget gets only what remains of it
-// for a stopped restart's admission wait, not a fresh wait.
+// for a stopped restart's admission wait, not a fresh wait. The test runs on
+// synctest's clock, so the run ends exactly when the budget does.
 func TestStoppedRestartAdmissionWaitEndsWithTheGuardedBudget(t *testing.T) {
-	shortRetries(t, 2*time.Second)
-	saved := stoppedCheckpointAdmissionWait
-	stoppedCheckpointAdmissionWait = 10 * time.Second
-	t.Cleanup(func() { stoppedCheckpointAdmissionWait = saved })
-	client, staged := lateRetry(guardedCall{err: status.Error(codes.Unavailable, "staging")})
-	began := time.Now()
-	_, err := runGuardedPod(t, client, startPod("stopped restart", withRef(sandboxPolicyRef("2"))))
-	if elapsed := time.Since(began); elapsed > 3*time.Second {
-		t.Fatalf("ran %s with a 2s budget, err = %v", elapsed, err)
-	}
-	if *staged == 0 || status.Code(err) != codes.DeadlineExceeded {
-		t.Fatalf("err = %v after %d staging refusals, calls = %v", err, *staged, client.calls)
-	}
+	inBubble(func(t *testing.T) {
+		shortRetries(t, 2*time.Second)
+		saved := stoppedCheckpointAdmissionWait
+		stoppedCheckpointAdmissionWait = 10 * time.Second
+		t.Cleanup(func() { stoppedCheckpointAdmissionWait = saved })
+		client, staged := lateRetry(guardedCall{err: status.Error(codes.Unavailable, "staging")})
+		began := time.Now()
+		_, err := runGuardedPod(t, client, startPod("stopped restart", withRef(sandboxPolicyRef("2"))))
+		if elapsed := time.Since(began); elapsed != 2*time.Second {
+			t.Fatalf("ran %s with a 2s budget, err = %v", elapsed, err)
+		}
+		if *staged == 0 || status.Code(err) != codes.DeadlineExceeded {
+			t.Fatalf("err = %v after %d staging refusals, calls = %v", err, *staged, client.calls)
+		}
+	})(t)
 }
 
 // The same holds for the wait while sandbox-manager can't read its
 // activation seal: a late guarded retry waits only what the budget has left.
 func TestActivationSealWaitEndsWithTheGuardedBudget(t *testing.T) {
-	shortRetries(t, 2*time.Second)
-	client, sealed := lateRetry(guardedCall{err: status.Error(codes.Unavailable, activationSealUnreadableMarker)})
-	began := time.Now()
-	_, err := runGuardedPod(t, client, startPod("checkpoint restore", withRef(sandboxPolicyRef("2"))))
-	if elapsed := time.Since(began); elapsed > 3*time.Second {
-		t.Fatalf("ran %s with a 2s budget, err = %v", elapsed, err)
-	}
-	if *sealed == 0 || status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), activationSealUnreadableMarker) {
-		t.Fatalf("err = %v after %d seal refusals, calls = %v", err, *sealed, client.calls)
-	}
+	inBubble(func(t *testing.T) {
+		shortRetries(t, 2*time.Second)
+		client, sealed := lateRetry(guardedCall{err: status.Error(codes.Unavailable, activationSealUnreadableMarker)})
+		began := time.Now()
+		_, err := runGuardedPod(t, client, startPod("checkpoint restore", withRef(sandboxPolicyRef("2"))))
+		if elapsed := time.Since(began); elapsed != 2*time.Second {
+			t.Fatalf("ran %s with a 2s budget, err = %v", elapsed, err)
+		}
+		if *sealed == 0 || status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), activationSealUnreadableMarker) {
+			t.Fatalf("err = %v after %d seal refusals, calls = %v", err, *sealed, client.calls)
+		}
+	})(t)
 }
 
 // --print-capabilities alone prints one JSON line; any other arguments go to
