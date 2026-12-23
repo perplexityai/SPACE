@@ -234,21 +234,35 @@ With the setting on, Sandbox Manager refuses, without an expected reference:
 - A `SetNetworkPolicy` other than an explicit policy under local authority: a
   cluster override, or a clear. A clear returns the sandbox to cluster
   authority and its template's default, whatever authority it names, so a
-  clear of a local override is refused too. One clear passes: node-ctl's clear
-  of an orphaned sandbox's override, sent under cluster authority with
-  `only_if_orphaned` (`SPACE_NODECTL_CLEAR_ORPHANED_SANDBOX_OVERRIDES`). An
-  orphan inherits deny-all whatever its template, so the clear leaves it with
-  deny-all, and Sandbox Manager writes it only if the sandbox is still orphaned
-  when the write takes the database lock. A sandbox that stopped being
-  orphaned keeps its override and the clear is `ABORTED`, as without this
-  setting. The same clear of a sandbox that isn't orphaned, or one under local
-  authority, is refused.
+  clear of a local override is refused too, except for node-ctl's clear of
+  an orphaned sandbox's override, described after this list.
 - A `Start` of a sandbox whose policy, its override or else its template's
   default, is under cluster authority, including a `Start` that only places a
   stopped sandbox and leaves it stopped. A pool member holds no policy and
   passes. A `Start` that restores an artifact as a new sandbox is refused
   before anything launches. On a node without its row, the row and disk it
   restored first stay, so it can be sent again with a reference or deleted.
+
+node-ctl's clear of an orphaned sandbox's override
+(`SPACE_NODECTL_CLEAR_ORPHANED_SANDBOX_OVERRIDES`) is exempt from this
+setting's reference check. The exemption covers only a clear sent under
+cluster authority with `only_if_orphaned`, for a sandbox that is orphaned. The
+same clear of a sandbox that isn't orphaned, or one under local authority, is
+refused. Otherwise the clear behaves as with the setting off:
+
+- An orphan inherits deny-all whatever its template, so once the clear
+  applies, the sandbox follows deny-all.
+- As for any cluster clear, a local override, or one at a newer generation,
+  stays, and the clear answers OK.
+- If the override has egress forward rules, the clear is refused with
+  `FAILED_PRECONDITION` and the `x-space-unguarded-forward-rules` marker.
+- Sandbox Manager writes the clear only if the sandbox is still orphaned when
+  the write takes the database lock. A sandbox that stopped being orphaned
+  keeps its override, and the clear is `ABORTED`.
+- If a sandbox whose clear applied is later restored under its owner and
+  template, it inherits that template's default. A `Start` sent to Sandbox
+  Manager then needs a reference, and a wake doesn't, as listed under "Not
+  covered".
 
 Template Manager refuses an `UpdateTemplateSettings` that sets a network
 policy under cluster authority without a reference, and any `RegisterTemplate`

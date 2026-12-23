@@ -303,7 +303,9 @@ impl SandboxManagerService {
         // the sandbox to cluster authority and its template's default,
         // whatever authority it names, so it is a cluster write too. An
         // orphan's clear under cluster authority with `only_if_orphaned` is
-        // the exception: it leaves the sandbox with deny-all.
+        // the exception: once applied, the sandbox follows deny-all. A local
+        // override, or one at a newer generation, stays, and an override
+        // with forward rules is still refused, as for any unguarded clear.
         if self.requires_guarded_cluster_policy_writes
             && expected_policy_ref.is_none()
             && !crate::service::guarded_writes::is_local_write(
