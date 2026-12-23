@@ -200,9 +200,14 @@ fn a_lock_is_held_until_it_is_dropped_and_holds_one_drive_only() {
 fn a_second_lock_of_a_drive_waits_for_the_first() {
     let host = Host::empty();
     let first = host.lock();
+    let (started, starts) = mpsc::channel();
     let (taken, wait) = mpsc::channel();
     std::thread::scope(|scope| {
-        scope.spawn(|| taken.send(host.lock()).unwrap());
+        scope.spawn(|| {
+            started.send(()).unwrap();
+            taken.send(host.lock()).unwrap();
+        });
+        wait_for_starts(&starts, 1);
         // A lock that does not wait is here long before this.
         let early = wait.recv_timeout(Duration::from_millis(300));
         assert!(
