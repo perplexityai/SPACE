@@ -805,6 +805,81 @@ async fn grpc_writer_during_pre_handoff_drain_returns_retry_on_successor() {
     ));
 }
 
+/// Requests here come from root, as the UDS peer layer would record them.
+fn from_root<B>(mut request: http::Request<B>) -> http::Request<B> {
+    request
+        .extensions_mut()
+        .insert(pplx_space_uds_peer_auth::PeerIdentity::new(0, 0, None));
+    request
+}
+
+/// The served stack routes GuardedCreate and GuardedStart to their handlers,
+/// past restart admission: a request without a reference is answered
+/// InvalidArgument, never Unimplemented.
+#[tokio::test]
+async fn grpc_serves_guarded_create_and_guarded_start() {
+    let dir = temp_socket_dir();
+    let socket_path = dir.path().join("sandbox-manager.sock");
+    let listener =
+        pplx_space_unix_socket_bind::bind_unix_socket(&socket_path, UnixSocketOptions::new(0o600))
+            .unwrap();
+    let service = SandboxManagerService::for_test(crate::db::Connection::open_in_memory());
+    let rpc_drain_token = CancellationToken::new();
+    let shutdown_token = CancellationToken::new();
+    let server_shutdown = shutdown_token.clone();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .layer(HandoffStreamCancellationLayer::new(
+                rpc_drain_token.clone(),
+                ActiveResponseStreams::default(),
+            ))
+            .layer(tower::util::MapRequestLayer::new(from_root))
+            .layer(service.restart_admission_layer())
+            .add_service(InterceptedService::new(
+                SandboxManagerServer::new(service.clone()),
+                HandoffDrainInterceptor::new(rpc_drain_token),
+            ))
+            .serve_with_incoming_shutdown(UnixListenerStream::new(listener), async move {
+                server_shutdown.cancelled().await
+            }),
+    );
+    let channel = pplx_space_common_grpc::connect_uds_channel("sandbox-manager", &socket_path)
+        .await
+        .unwrap();
+    let mut client = crate::proto::sandbox_manager_client::SandboxManagerClient::new(channel);
+
+    let create = client
+        .guarded_create(crate::proto::CreateRequest {
+            template: "seed".to_string(),
+            ..Default::default()
+        })
+        .await;
+    let start = client
+        .guarded_start(crate::proto::StartRequest {
+            sandbox_id: "sandbox".to_string(),
+            ..Default::default()
+        })
+        .await;
+    shutdown_token.cancel();
+    server.await.unwrap().unwrap();
+
+    for (method, result) in [
+        ("GuardedCreate", create.map(|_| ())),
+        ("GuardedStart", start.map(|_| ())),
+    ] {
+        let status = result.expect_err("a request without a reference is refused");
+        assert_eq!(
+            status.code(),
+            tonic::Code::InvalidArgument,
+            "{method}: {status:?}"
+        );
+        assert!(
+            status.message().contains("requires expected_policy_ref"),
+            "{method}: {status:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn grpc_in_flight_request_interrupted_at_handoff_is_not_marked_replayable() {
     let dir = temp_socket_dir();

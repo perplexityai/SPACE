@@ -27,6 +27,13 @@ pub(super) const ALLOW_SANDBOX_OPERATOR: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Role(LocalRole::Operator),
     UdsPeerPrincipal::Service(user_names::SPACE_NODEAPI),
 ];
+/// GuardedCreate and GuardedStart are sent by the SPACE shim, which runs as
+/// root; the local operator role may send them by hand. Other services keep
+/// using Create and Start.
+pub(super) const ALLOW_SANDBOX_GUARDED_LIFECYCLE: &[UdsPeerPrincipal] = &[
+    UdsPeerPrincipal::Root,
+    UdsPeerPrincipal::Role(LocalRole::Operator),
+];
 /// A discard delete erases what may be a sandbox's only copy, so only root
 /// and the local operator role may send one: no service principal is
 /// admitted. Nothing in the tree sends it but the CLI.
