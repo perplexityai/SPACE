@@ -3,10 +3,12 @@
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 //! Upstream tests that need ComboIndex (2 of 18, plus their helper), carried
-//! with one edit: each call of `ReadOnlyIndex::new`, `ReadOnlyIndex::merge`,
+//! with two edits. Each call of `ReadOnlyIndex::new`, `ReadOnlyIndex::merge`,
 //! `ComboIndex::new` and `MutableIndex::insert` ends in `.unwrap()`, because all
 //! four return a `Result` here, and rustfmt lays out the lines of those calls
-//! anew. The rest is byte-identical (indentation moved out of the inline module).
+//! anew. The helper passes its count of layers as it is, where the source casts
+//! it to a `u8`, because `ComboIndex::new` takes a `usize` here. The rest is
+//! byte-identical (indentation moved out of the inline module).
 
 use super::carried_index_rw::{assert_mappings_eq, sm, sm_tag};
 use crate::lsmt_index::index::{
@@ -31,7 +33,7 @@ fn run_merge_combo_test(indexes: &[&ReadOnlyIndex], expected: &[SegmentMapping])
         None
     };
 
-    let ro_layers_count = (n - 1) as u8;
+    let ro_layers_count = n - 1;
     let ci = ComboIndex::new(idx0, mi, ro_layers_count).unwrap();
 
     let mut out = Vec::new();

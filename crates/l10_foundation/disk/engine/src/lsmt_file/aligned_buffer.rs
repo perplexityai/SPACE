@@ -60,6 +60,10 @@ impl AlignedBuffer {
     }
 
     /// Narrow the visible slice to `range` (analogous to `&buf[start..end]`).
+    ///
+    /// Only the bounds of `range` are checked. The slice starts at the alignment of the
+    /// allocation only when `range.start` is a multiple of it, and its length is that of the
+    /// range: a caller that gives the slice to direct I/O picks a range that keeps both aligned.
     pub fn into_sub_range(mut self, range: Range<usize>) -> io::Result<Self> {
         if range.start >= range.end || range.end > self.layout.size() {
             return Err(io::Error::new(

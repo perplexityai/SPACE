@@ -37,6 +37,10 @@ pub fn direct_io_open_flag() -> Option<i32> {
 /// Point 3 is fine for why this is used here — avoiding a second copy of data
 /// overlaybd already caches itself — but would silently defeat anyone reaching
 /// for direct I/O to bypass caching for correctness.
+///
+/// Point 2 is a rule for the caller. This function checks no offset, length or
+/// buffer, macOS does not either, and no code of this crate does yet: a caller
+/// keeps the Linux alignment rules on macOS itself.
 pub fn enable_direct_io(file: &File) -> SysResult<()> {
     imp::enable_direct_io(file)
 }
