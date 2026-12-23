@@ -284,7 +284,7 @@ async fn restore_selects_its_consumer_from_the_checkpoint(
             assert_eq!(row.state, SandboxStatus::from(SandboxState::Restoring));
             let prior_allocs =
                 observed_allocations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let expected_before_prepare = if prior_allocs == 0 {
+            let expected_before_prepare = if sandbox_uid < 10000 || prior_allocs == 0 {
                 &expected_producer_alloc
             } else {
                 &expected_consumer_alloc
@@ -331,8 +331,7 @@ async fn restore_selects_its_consumer_from_the_checkpoint(
         .adopt_suspended(&id.to_string(), pin, &snapshot.to_string_lossy())
         .unwrap();
     let invalid_uid = sandbox_uid < 10000;
-    let attempts = if invalid_uid { 1 } else { 2 };
-    for attempt in 1..=attempts {
+    for attempt in 1..=2 {
         let row = service.lookup_sandbox(&id.to_string()).unwrap();
         assert_eq!(row.state, SandboxStatus::from(SandboxState::Suspended));
         let error = tokio::time::timeout(
@@ -363,12 +362,20 @@ async fn restore_selects_its_consumer_from_the_checkpoint(
                 error.message(),
                 format!("node-manager returned invalid sandbox uid {sandbox_uid}")
             );
-            assert_eq!(releases.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(
+                allocations.load(std::sync::atomic::Ordering::SeqCst),
+                attempt
+            );
+            assert_eq!(releases.load(std::sync::atomic::Ordering::SeqCst), attempt);
             assert_eq!(prepares.load(std::sync::atomic::Ordering::SeqCst), 0);
             let after = service.lookup_sandbox(&id.to_string()).unwrap();
             assert_eq!(after.state, SandboxStatus::from(SandboxState::Suspended));
             assert!(after.cleanup_completion.is_none());
             assert_eq!(after.execution_metadata, Some(producer.clone()));
+            assert_eq!(
+                std::fs::read(snapshot.join("runtime.json")).unwrap(),
+                checkpoint
+            );
             continue;
         }
         assert!(error.message().contains("sentinel-prepare"), "{error}");
