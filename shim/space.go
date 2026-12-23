@@ -665,7 +665,7 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 			// it didn't confirm. A stopped materialization launched nothing.
 			var unconfirmed *errStartUnconfirmed
 			if errors.As(err, &unconfirmed) && !materializeStopped {
-				tearDownUnconfirmedStart(ctx, client, t, sbxID)
+				err = unconfirmedStartError(err, tearDownUnconfirmedStart(ctx, client, t, sbxID))
 			}
 			emitShimStepError("create", startStep, startStep, err, metricTag("template", sandboxTemplate))
 			return nil, annotateStatus(startLabel, err)
@@ -1345,22 +1345,65 @@ func stoppedRestartCheckpoint(ctx context.Context, client pb.SandboxManagerClien
 	}
 }
 
+// stoppedCheckpointAdmissionWait bounds how long a stopped checkpoint Start
+// waits for admission.
+var stoppedCheckpointAdmissionWait = 30 * time.Second
+
 // A selected checkpoint Start may find another request staging its artifact.
 // Retry the same intent for at most 30 seconds of admission waiting. An
 // admitted transfer keeps the caller's original RPC deadline: the wait budget
 // must not repeatedly cancel a healthy artifact pull that takes longer.
+//
+// A Start without an expected policy reference sends opts unchanged. A
+// guarded Start's refusal marked as the guarded loop's own is returned at
+// once, so that loop decides on it, and a trailer option in opts receives
+// only the trailer of the call whose answer is returned: a wait that ends
+// here leaves it empty, so its timeout isn't read as sandbox-manager's
+// refusal.
 func startStoppedCheckpoint(ctx context.Context, client pb.SandboxManagerClient, request *pb.StartRequest, opts ...grpc.CallOption) (*pb.StartResponse, error) {
-	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	waitCtx, cancel := context.WithTimeout(ctx, stoppedCheckpointAdmissionWait)
 	defer cancel()
+	if request.GetExpectedPolicyRef() == "" {
+		for {
+			if err := waitCtx.Err(); err != nil {
+				return nil, status.FromContextError(err).Err()
+			}
+			response, err := client.Start(ctx, request, opts...)
+			if status.Code(err) != codes.Unavailable {
+				return response, err
+			}
+			if err := sleepContext(waitCtx, sandboxStateRetryDelay); err != nil {
+				return nil, status.FromContextError(err).Err()
+			}
+		}
+	}
+	var callerTrailer *metadata.MD
+	callOpts := make([]grpc.CallOption, 0, len(opts)+1)
+	for _, opt := range opts {
+		if option, ok := opt.(grpc.TrailerCallOption); ok {
+			callerTrailer = option.TrailerAddr
+			continue
+		}
+		callOpts = append(callOpts, opt)
+	}
+	answer := func(trailer metadata.MD) {
+		if callerTrailer != nil {
+			*callerTrailer = trailer
+		}
+	}
 	for {
 		if err := waitCtx.Err(); err != nil {
+			answer(nil)
 			return nil, status.FromContextError(err).Err()
 		}
-		response, err := client.Start(ctx, request, opts...)
-		if status.Code(err) != codes.Unavailable {
+		var trailer metadata.MD
+		response, err := client.Start(ctx, request, append(callOpts, grpc.Trailer(&trailer))...)
+		if status.Code(err) != codes.Unavailable || guardedRefusalMarked(trailer) {
+			answer(trailer)
 			return response, err
 		}
 		if err := sleepContext(waitCtx, sandboxStateRetryDelay); err != nil {
+			answer(nil)
 			return nil, status.FromContextError(err).Err()
 		}
 	}

@@ -84,6 +84,9 @@ func parsePolicyRef(value string) (policyRef, error) {
 	var ref policyRef
 	switch {
 	case len(parts) == 7 && parts[0] == "cluster" && parts[3] == "generation" && parts[5] == "sha256":
+		// Go is stricter here than Rust's u64 parse, which also accepts a
+		// leading "+". Rust never prints that form, so no reference it
+		// writes is refused.
 		generation, err := strconv.ParseUint(parts[4], 10, 64)
 		if err != nil {
 			return policyRef{}, fmt.Errorf("the reference's generation is invalid")
@@ -189,7 +192,10 @@ const (
 	guardedAnswerFinal guardedAnswer = iota
 	// The row holds another policy, possibly one a delivery will replace.
 	guardedAnswerMismatch
-	// The template's default couldn't be read; nothing was written.
+	// The template's default couldn't be read, and this call wrote nothing:
+	// Create reads it before committing, and after committing only to
+	// acknowledge a reused row that holds no policy of its own. A failed
+	// acknowledgement of a row this Create wrote carries no marker.
 	guardedAnswerDependency
 	// A cluster policy write needs a reference; terminal.
 	guardedAnswerWriteRequired
@@ -197,6 +203,14 @@ const (
 
 func markedTrue(trailer metadata.MD, key string) bool {
 	return slices.Contains(trailer.Get(key), "true")
+}
+
+// guardedRefusalMarked reports whether trailer marks a refusal the guarded
+// loop classifies.
+func guardedRefusalMarked(trailer metadata.MD) bool {
+	return markedTrue(trailer, policyRefMismatchTrailer) ||
+		markedTrue(trailer, guardedPolicyWriteRequiredTrailer) ||
+		markedTrue(trailer, templatePolicyDependencyTrailer)
 }
 
 func classifyGuardedRefusal(err error, trailer metadata.MD) guardedAnswer {
@@ -303,20 +317,26 @@ func guardedCreate(ctx context.Context, spec *ociSpec, client pb.SandboxManagerC
 		case response.GetReusedExisting():
 			return status.Error(codes.FailedPrecondition, failure)
 		}
-		deleteCreatedSandbox(client, sandboxID, "an unconfirmed network policy")
+		if err := deleteCreatedSandbox(client, sandboxID, "an unconfirmed network policy"); err != nil {
+			failure += fmt.Sprintf("; the created sandbox may remain: its cleanup Delete failed: %v", err)
+		} else {
+			failure += "; the created sandbox was deleted"
+		}
 		return status.Error(codes.FailedPrecondition, failure)
 	})
 	return answer, err
 }
 
 // deleteCreatedSandbox deletes a sandbox this Create created, never one it
-// reused.
-func deleteCreatedSandbox(client pb.SandboxManagerClient, sandboxID, stage string) {
+// reused, and returns the Delete's error.
+func deleteCreatedSandbox(client pb.SandboxManagerClient, sandboxID, stage string) error {
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err := client.Delete(cleanupCtx, &pb.DeleteRequest{SandboxId: sandboxID}); err != nil {
+	_, err := client.Delete(cleanupCtx, &pb.DeleteRequest{SandboxId: sandboxID})
+	if err != nil {
 		logShim("Create: cleanup after %s failed for sandbox %s: %v", stage, sandboxID, err)
 	}
+	return err
 }
 
 // errStartUnconfirmed is a Start that succeeded without confirming the Pod's
@@ -351,24 +371,99 @@ func guardedStart(ctx context.Context, spec *ociSpec, request *pb.StartRequest, 
 	return answer, err
 }
 
+// unconfirmedStartTeardownTimeout bounds the teardown after an unconfirmed
+// Start. It runs detached from the Create's context.
+var unconfirmedStartTeardownTimeout = 30 * time.Second
+
 // tearDownUnconfirmedStart runs the teardown the Pod's own Delete would run
 // for a launching Start whose policy wasn't confirmed: the generation suspend
 // for a durable-teardown Pod, otherwise the legacy stop. Never a Delete,
-// which would discard the sandbox's disk.
-func tearDownUnconfirmedStart(ctx context.Context, client pb.SandboxManagerClient, t *task, sandboxID string) {
+// which would discard the sandbox's disk. It returns nil only when the
+// teardown finished, so the caller can say whether the sandbox may still run.
+func tearDownUnconfirmedStart(ctx context.Context, client pb.SandboxManagerClient, t *task, sandboxID string) error {
 	identity := t.teardownIdentity()
 	identity.sandboxID = sandboxID
-	teardownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	teardownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unconfirmedStartTeardownTimeout)
 	defer cancel()
-	var err error
-	if identity.generationTeardown {
-		err = releaseTaskAfterGenerationTeardown(teardownCtx, client, identity)
-	} else {
-		_, err = releaseLegacyTaskTeardown(teardownCtx, client, "kill", identity, nil)
-	}
+	err := retryTransientTeardown(teardownCtx, func() error {
+		if identity.generationTeardown {
+			return releaseTaskAfterGenerationTeardown(teardownCtx, client, identity)
+		}
+		if err := waitPastRestoring(teardownCtx, client, sandboxID); err != nil {
+			return err
+		}
+		_, err := releaseLegacyTaskTeardown(teardownCtx, client, "kill", identity, nil)
+		return err
+	})
 	if err != nil {
 		logShim("Create: teardown after an unconfirmed Start failed for sandbox %s (%s): %v", sandboxID, identity.logContext(), err)
 	}
+	return err
+}
+
+// retryTransientTeardown repeats teardown while it fails with Unavailable,
+// DeadlineExceeded or Aborted and ctx lasts, backing off as the guarded calls
+// do. Each repeat starts over: the durable call names this Start's execution
+// generation, which sbx-manager answers as superseded once a newer execution
+// holds the sandbox, and the legacy call reads the row again before any Stop.
+func retryTransientTeardown(ctx context.Context, teardown func() error) error {
+	delay := guardedPolicyRetryInitial
+	for {
+		err := teardown()
+		switch status.Code(err) {
+		case codes.Unavailable, codes.DeadlineExceeded, codes.Aborted:
+		default:
+			return err
+		}
+		if ctx.Err() != nil || sleepContext(ctx, delay) != nil {
+			return err
+		}
+		delay = min(2*delay, guardedPolicyRetryMax)
+	}
+}
+
+// waitPastRestoring waits while the sandbox's row is RESTORING. A
+// non-blocking Start of a checkpoint answers once the VM is launched and
+// leaves the row RESTORING until the restore finishes, and the legacy
+// teardown sends no Stop for a RESTORING row, since a suspend or restore
+// handoff owns it there. After an unconfirmed Start the restoring VM is this
+// Start's own, so the teardown waits for the row to leave RESTORING, and
+// reports the sandbox as not torn down if ctx ends first. SUSPENDING and
+// SUSPENDED rows are left as the legacy teardown leaves them: a suspend
+// ends the VM.
+func waitPastRestoring(ctx context.Context, client pb.SandboxManagerClient, sandboxID string) error {
+	for {
+		resp, err := sandboxStateWithRetry(ctx, client, sandboxID)
+		if err != nil {
+			if status.Code(err) == codes.NotFound {
+				return nil
+			}
+			return annotateStatus("sbx-manager State", err)
+		}
+		sandbox := firstSandboxState(resp)
+		if sandbox == nil {
+			return nil
+		}
+		lifecycle, err := observedSandboxLifecycle(sandbox)
+		if err != nil {
+			return err
+		}
+		if lifecycle != pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_RESTORING {
+			return nil
+		}
+		if err := sleepContext(ctx, sandboxStateRetryDelay); err != nil {
+			return status.Errorf(codes.DeadlineExceeded, "sandbox %s is still restoring: %v", sandboxID, err)
+		}
+	}
+}
+
+// unconfirmedStartError adds the teardown's outcome to an unconfirmed
+// Start's error, keeping its code.
+func unconfirmedStartError(err, teardown error) error {
+	if teardown != nil {
+		return status.Errorf(status.Code(err), "%s; the sandbox may still be running: its teardown failed: %v", status.Convert(err).Message(), teardown)
+	}
+	return status.Errorf(status.Code(err), "%s; the sandbox was torn down", status.Convert(err).Message())
 }
 
 // The capabilities --print-capabilities names. guarded_policy_delivery: the
@@ -378,12 +473,16 @@ var shimCapabilities = []string{"guarded_policy_delivery", "egress_forward_rules
 
 // printCapabilities writes the shim's capabilities as one JSON line and
 // reports true when args, the arguments after the program name, are exactly
-// --print-capabilities. Any other arguments go to the shim unchanged.
-func printCapabilities(args []string, w io.Writer) bool {
+// --print-capabilities, with the write's error. Any other arguments go to the
+// shim unchanged.
+func printCapabilities(args []string, w io.Writer) (bool, error) {
 	if len(args) != 1 || args[0] != "--print-capabilities" {
-		return false
+		return false, nil
 	}
-	line, _ := json.Marshal(map[string][]string{"capabilities": shimCapabilities})
-	fmt.Fprintf(w, "%s\n", line)
-	return true
+	line, err := json.Marshal(map[string][]string{"capabilities": shimCapabilities})
+	if err != nil {
+		return true, err
+	}
+	_, err = fmt.Fprintf(w, "%s\n", line)
+	return true, err
 }

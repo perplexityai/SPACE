@@ -62,6 +62,17 @@ type guardedClient struct {
 	callOptions int
 	deletes     []string
 	lifecycle   pb.SandboxLifecycleState
+	// lifecycles, when set, scripts State's answers in order (the last
+	// entry repeats) in place of lifecycle.
+	lifecycles []pb.SandboxLifecycleState
+	stateCalls int
+	stopErr    error
+	stopBlocks bool // Stop waits for its context to end
+	deleteErr  error
+	// Errors the first Stop and PrepareTeardownSuspend calls answer, in
+	// order; later calls succeed.
+	stopErrs     []error
+	teardownErrs []error
 }
 
 func (c *guardedClient) Close() error { return nil }
@@ -133,6 +144,10 @@ func (c *guardedClient) Wake(_ context.Context, r *pb.WakeRequest, opts ...grpc.
 
 func (c *guardedClient) State(_ context.Context, r *pb.StateRequest, _ ...grpc.CallOption) (*pb.StateResponse, error) {
 	lifecycle := c.lifecycle
+	if len(c.lifecycles) > 0 {
+		lifecycle = c.lifecycles[min(c.stateCalls, len(c.lifecycles)-1)]
+	}
+	c.stateCalls++
 	if lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_UNSPECIFIED {
 		lifecycle = pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTED
 	}
@@ -142,16 +157,36 @@ func (c *guardedClient) State(_ context.Context, r *pb.StateRequest, _ ...grpc.C
 func (c *guardedClient) Delete(_ context.Context, r *pb.DeleteRequest, _ ...grpc.CallOption) (*pb.DeleteResponse, error) {
 	c.calls = append(c.calls, "delete")
 	c.deletes = append(c.deletes, r.GetSandboxId())
+	if c.deleteErr != nil {
+		return nil, c.deleteErr
+	}
 	return &pb.DeleteResponse{}, nil
 }
 
-func (c *guardedClient) Stop(context.Context, *pb.StopRequest, ...grpc.CallOption) (*pb.StopResponse, error) {
+func (c *guardedClient) Stop(ctx context.Context, _ *pb.StopRequest, _ ...grpc.CallOption) (*pb.StopResponse, error) {
 	c.calls = append(c.calls, "stop")
+	if c.stopBlocks {
+		<-ctx.Done()
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+	if c.stopErr != nil {
+		return nil, c.stopErr
+	}
+	if len(c.stopErrs) > 0 {
+		err := c.stopErrs[0]
+		c.stopErrs = c.stopErrs[1:]
+		return nil, err
+	}
 	return &pb.StopResponse{}, nil
 }
 
 func (c *guardedClient) PrepareTeardownSuspend(context.Context, *pb.PrepareTeardownSuspendRequest, ...grpc.CallOption) (*pb.PrepareTeardownSuspendResponse, error) {
 	c.calls = append(c.calls, "teardown-suspend")
+	if len(c.teardownErrs) > 0 {
+		err := c.teardownErrs[0]
+		c.teardownErrs = c.teardownErrs[1:]
+		return nil, err
+	}
 	return &pb.PrepareTeardownSuspendResponse{Outcome: pb.TeardownSuspendOutcome_TEARDOWN_SUSPEND_OUTCOME_DURABLE}, nil
 }
 
@@ -378,10 +413,15 @@ func TestGuardedCreateWithoutConfirmation(t *testing.T) {
 			if len(client.deletes) != tc.wantDeletes || client.count("wake") != 0 || client.count("create") != tc.wantCreates {
 				t.Fatalf("calls = %v, want %d deletes, %d creates and no wake", client.calls, tc.wantDeletes, tc.wantCreates)
 			}
-			if tc.wantDeletes == 1 && client.deletes[0] != guardedSandboxID {
-				t.Fatalf("deleted %v", client.deletes)
+			if tc.wantDeletes == 1 && (client.deletes[0] != guardedSandboxID || !strings.Contains(err.Error(), "the created sandbox was deleted")) {
+				t.Fatalf("deleted %v, err = %v", client.deletes, err)
 			}
 		})
+	}
+	client := &guardedClient{creates: []guardedCall{{}}, deleteErr: status.Error(codes.Unavailable, "delete failed")}
+	_, err := runGuardedPod(t, client, coldPod(withRef(sandboxPolicyRef("2"))))
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "may remain: its cleanup Delete failed") || strings.Contains(err.Error(), "was deleted") {
+		t.Fatalf("failed cleanup: err = %v", err)
 	}
 }
 
@@ -690,21 +730,24 @@ func TestGuardedDependencyRefusalIsRetried(t *testing.T) {
 	dependency := func(code codes.Code) guardedCall {
 		return guardedCall{err: status.Error(code, "template default unavailable"), trailer: marked(templatePolicyDependencyTrailer)}
 	}
-	for _, code := range []codes.Code{codes.Internal, codes.DeadlineExceeded, codes.Unavailable, codes.Aborted} {
-		t.Run(code.String(), func(t *testing.T) {
+	retried := map[codes.Code]bool{codes.Internal: true, codes.DeadlineExceeded: true, codes.Unavailable: true, codes.Aborted: true}
+	for code := codes.Canceled; code <= codes.Unauthenticated; code++ {
+		want, calls := "retried", 2
+		if !retried[code] {
+			want, calls = "terminal", 1
+		}
+		t.Run(code.String()+"/create/"+want, func(t *testing.T) {
 			client := &guardedClient{creates: []guardedCall{dependency(code), {accepted: sandboxPolicyRef("2")}}}
-			if _, err := runGuardedPod(t, client, coldPod(withRef(sandboxPolicyRef("2")))); err != nil {
-				t.Fatalf("Create: %v", err)
+			_, err := runGuardedPod(t, client, coldPod(withRef(sandboxPolicyRef("2"))))
+			if (err == nil) != retried[code] || client.count("create") != calls || client.count("delete") != 0 {
+				t.Fatalf("err = %v, calls = %v", err, client.calls)
 			}
-			if client.count("create") != 2 {
-				t.Fatalf("calls = %v", client.calls)
-			}
-			client = &guardedClient{starts: []guardedCall{dependency(code), {accepted: sandboxPolicyRef("2")}}}
-			if _, err := runGuardedPod(t, client, startPod("checkpoint restore", withRef(sandboxPolicyRef("2")))); err != nil {
-				t.Fatalf("Start: %v", err)
-			}
-			if client.count("start") != 2 {
-				t.Fatalf("calls = %v", client.calls)
+		})
+		t.Run(code.String()+"/start/"+want, func(t *testing.T) {
+			client := &guardedClient{starts: []guardedCall{dependency(code), {accepted: sandboxPolicyRef("2")}}}
+			_, err := runGuardedPod(t, client, startPod("checkpoint restore", withRef(sandboxPolicyRef("2"))))
+			if (err == nil) != retried[code] || client.count("start") != calls || client.count("delete") != 0 {
+				t.Fatalf("err = %v, calls = %v", err, client.calls)
 			}
 		})
 	}
@@ -802,20 +845,117 @@ func TestGuardedStartWithoutConfirmation(t *testing.T) {
 	}
 }
 
+// The Create error says whether the teardown after an unconfirmed Start
+// finished. A restoring row is waited on before the stop, since a
+// non-blocking checkpoint Start answers while its row is still RESTORING.
+func TestUnconfirmedStartReportsItsTeardown(t *testing.T) {
+	saved := unconfirmedStartTeardownTimeout
+	unconfirmedStartTeardownTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { unconfirmedStartTeardownTimeout = saved })
+	restoring := pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_RESTORING
+	started := pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTED
+	shortRetries(t, 50*time.Millisecond)
+	transient := status.Error(codes.Unavailable, "sbx-manager restarting")
+	for _, tc := range []struct {
+		name      string
+		client    *guardedClient
+		want      string
+		stops     int
+		suspends  int
+		generated bool
+	}{
+		{"torn down", &guardedClient{}, "the sandbox was torn down", 1, 0, false},
+		{"stop fails", &guardedClient{stopErr: status.Error(codes.Internal, "stop failed")}, "may still be running", 1, 0, false},
+		{"stop times out", &guardedClient{stopBlocks: true}, "may still be running", 1, 0, false},
+		{"stop unavailable, then torn down", &guardedClient{stopErrs: []error{transient}}, "the sandbox was torn down", 2, 0, false},
+		{"stop unavailable throughout", &guardedClient{stopErr: transient}, "may still be running", -1, 0, false},
+		{"suspend unavailable, then torn down", &guardedClient{teardownErrs: []error{transient}}, "the sandbox was torn down", 0, 2, true},
+		{"restoring, then started", &guardedClient{lifecycles: []pb.SandboxLifecycleState{restoring, restoring, started}}, "the sandbox was torn down", 1, 0, false},
+		{"still restoring", &guardedClient{lifecycles: []pb.SandboxLifecycleState{restoring}}, "still restoring", 0, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.client.starts = []guardedCall{{accepted: ""}}
+			kind, annotations := "checkpoint restore", withRef(sandboxPolicyRef("2"))
+			if tc.generated {
+				kind = "restore-as-new"
+				annotations[sandboxTeardownProtocolAnnotation] = sandboxTeardownProtocolDurableSuspend
+				annotations[sandboxExecutionGenerationAnnotation] = "2"
+			}
+			began := time.Now()
+			_, err := runGuardedPod(t, tc.client, startPod(kind, annotations))
+			withinTheBudget(t, began)
+			if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want FailedPrecondition with %q", err, tc.want)
+			}
+			if tc.want != "the sandbox was torn down" && strings.Contains(err.Error(), "the sandbox was torn down") {
+				t.Fatalf("err = %v reports a teardown that didn't finish", err)
+			}
+			stops := tc.client.count("stop")
+			if (tc.stops >= 0 && stops != tc.stops) || (tc.stops < 0 && stops < 2) || tc.client.count("teardown-suspend") != tc.suspends {
+				t.Fatalf("calls = %v, want %d stops and %d suspends", tc.client.calls, tc.stops, tc.suspends)
+			}
+		})
+	}
+}
+
+// A stopped restart's own admission wait hands a marked refusal to the
+// guarded loop at once, and its own timeout is never read as a refusal.
+func TestStoppedRestartHandsMarkedRefusalsToTheGuardedLoop(t *testing.T) {
+	shortRetries(t, 30*time.Millisecond)
+	dependency := guardedCall{err: status.Error(codes.Unavailable, "template default unavailable"), trailer: marked(templatePolicyDependencyTrailer)}
+	client := &guardedClient{starts: []guardedCall{dependency}}
+	began := time.Now()
+	_, err := runGuardedPod(t, client, startPod("stopped restart", withRef(sandboxPolicyRef("2"))))
+	withinTheBudget(t, began)
+	if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "default network policy") {
+		t.Fatalf("err = %v, calls = %v", err, client.calls)
+	}
+
+	saved := stoppedCheckpointAdmissionWait
+	stoppedCheckpointAdmissionWait = 250 * time.Millisecond
+	t.Cleanup(func() { stoppedCheckpointAdmissionWait = saved })
+	shortRetries(t, time.Second)
+	// Unguarded, every Unavailable is still retried here, marked or not.
+	client = &guardedClient{starts: []guardedCall{{err: status.Error(codes.Unavailable, "staging"), trailer: marked(templatePolicyDependencyTrailer)}}}
+	request := &pb.StartRequest{SandboxId: guardedSandboxID}
+	if _, err := startStoppedCheckpoint(context.Background(), client, request); status.Code(err) != codes.DeadlineExceeded || client.count("start") < 2 {
+		t.Fatalf("unguarded: err = %v, calls = %v", err, client.calls)
+	}
+
+	client = &guardedClient{starts: []guardedCall{{err: status.Error(codes.Unavailable, "staging"), trailer: metadata.Pairs("x-other", "1")}}}
+	request.ExpectedPolicyRef = sandboxPolicyRef("2")
+	trailerSeen := metadata.MD{}
+	_, err = startStoppedCheckpoint(context.Background(), client, request, grpc.Trailer(&trailerSeen))
+	if status.Code(err) != codes.DeadlineExceeded || len(trailerSeen) != 0 || client.count("start") < 2 {
+		t.Fatalf("local timeout: err = %v, trailer = %v, calls = %v", err, trailerSeen, client.calls)
+	}
+	// Each call gets only its own trailer, never the caller's.
+	if client.callOptions != client.count("start") {
+		t.Fatalf("local timeout: %d call options over %d calls", client.callOptions, client.count("start"))
+	}
+}
+
 // --print-capabilities alone prints one JSON line; any other arguments go to
 // the shim.
 func TestPrintCapabilities(t *testing.T) {
 	var out bytes.Buffer
-	if !printCapabilities([]string{"--print-capabilities"}, &out) {
-		t.Fatal("not intercepted")
+	if handled, err := printCapabilities([]string{"--print-capabilities"}, &out); !handled || err != nil {
+		t.Fatalf("handled = %v, err = %v", handled, err)
 	}
 	if got := out.String(); got != `{"capabilities":["guarded_policy_delivery","egress_forward_rules"]}`+"\n" {
 		t.Fatalf("printed %q", got)
 	}
 	for _, args := range [][]string{nil, {"start"}, {"--print-capabilities", "start"}, {"-namespace", "k8s.io", "--print-capabilities"}} {
 		out.Reset()
-		if printCapabilities(args, &out) || out.Len() != 0 {
+		if handled, err := printCapabilities(args, &out); handled || err != nil || out.Len() != 0 {
 			t.Fatalf("%q intercepted", args)
 		}
 	}
+	if handled, err := printCapabilities([]string{"--print-capabilities"}, failingWriter{}); !handled || err == nil {
+		t.Fatalf("failing writer: handled = %v, err = %v", handled, err)
+	}
 }
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
