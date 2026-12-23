@@ -102,7 +102,6 @@ const (
 	kubernetesCriSandboxUIDAnnotation    = "io.kubernetes.cri.sandbox-uid"
 
 	sandboxStateMaxAttempts       = 3
-	sandboxStateRetryDelay        = 100 * time.Millisecond
 	teardownSuspendMaxWait        = 45 * time.Second
 	teardownSuspendNoDeadlineWait = 5 * time.Second
 	teardownSuspendPoll           = 250 * time.Millisecond
@@ -115,6 +114,9 @@ const (
 	connectRetryMaxDelay      = 1 * time.Second
 	connectRetryJitterPercent = 20
 )
+
+// sandboxStateRetryDelay spaces repeated State reads; tests shorten it.
+var sandboxStateRetryDelay = 100 * time.Millisecond
 
 var (
 	errReadOCISpec  = errors.New("read OCI spec")

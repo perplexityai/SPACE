@@ -362,7 +362,7 @@ func deleteCreatedSandbox(client pb.SandboxManagerClient, sandboxID, stage strin
 type errStartUnconfirmed struct {
 	err error
 	// The execution the Start answered for, or the one it asked for.
-	launched *gatewaypb.SpaceApiRouteIdentity
+	launched launchedExecution
 }
 
 func (e *errStartUnconfirmed) Error() string              { return e.err.Error() }
@@ -383,23 +383,23 @@ func guardedStart(ctx context.Context, spec *ociSpec, request *pb.StartRequest, 
 		answer = response
 		acceptedRaw := response.GetAcceptedPolicyRef()
 		if acceptedRaw == "" {
-			return &errStartUnconfirmed{status.Errorf(codes.FailedPrecondition, "sandbox-manager Start didn't acknowledge expected network policy reference %s", ref), launchedExecution(request, response)}
+			return &errStartUnconfirmed{status.Errorf(codes.FailedPrecondition, "sandbox-manager Start didn't acknowledge expected network policy reference %s", ref), launchedExecution{request.GetRouteIdentity(), response.GetRouteIdentity()}}
 		}
 		if accepted, parseErr := parsePolicyRef(acceptedRaw); parseErr != nil || !acceptedPolicyMatches(ref, accepted, request.GetSandboxId(), true) {
-			return &errStartUnconfirmed{status.Errorf(codes.FailedPrecondition, "sandbox-manager Start answered network policy %q, not expected policy reference %s", acceptedRaw, ref), launchedExecution(request, response)}
+			return &errStartUnconfirmed{status.Errorf(codes.FailedPrecondition, "sandbox-manager Start answered network policy %q, not expected policy reference %s", acceptedRaw, ref), launchedExecution{request.GetRouteIdentity(), response.GetRouteIdentity()}}
 		}
 		return nil
 	})
 	return answer, err
 }
 
-// launchedExecution is the execution a Start answered for, or, when its
-// answer names none, the one it asked for.
-func launchedExecution(request *pb.StartRequest, response *pb.StartResponse) *gatewaypb.SpaceApiRouteIdentity {
-	if launched := response.GetRouteIdentity(); launched != nil {
-		return launched
-	}
-	return request.GetRouteIdentity()
+// launchedExecution is the execution a Start asked for (sent) and the one
+// its answer names (answered). An answer can name another execution than the
+// request: a Start that reattaches to a started sandbox answers with that
+// sandbox's identity, and one sent without an activation attempt is answered
+// with a provisional attempt that a later Wake may replace.
+type launchedExecution struct {
+	sent, answered *gatewaypb.SpaceApiRouteIdentity
 }
 
 // unconfirmedStartTeardownTimeout bounds the teardown after an unconfirmed
@@ -409,9 +409,10 @@ var unconfirmedStartTeardownTimeout = 30 * time.Second
 // tearDownUnconfirmedStart tears down a launching Start whose policy wasn't
 // confirmed, never with a Delete, which would discard the sandbox's disk: the
 // generation suspend for a durable-teardown Pod, otherwise a single Stop.
-// launched is the execution the Start answered for. It returns what finished,
+// launched is the execution the Start asked for and the one it answered for.
+// It returns what finished,
 // or an error when the sandbox may still be running.
-func tearDownUnconfirmedStart(ctx context.Context, client pb.SandboxManagerClient, t *task, sandboxID string, launched *gatewaypb.SpaceApiRouteIdentity) (string, error) {
+func tearDownUnconfirmedStart(ctx context.Context, client pb.SandboxManagerClient, t *task, sandboxID string, launched launchedExecution) (string, error) {
 	identity := t.teardownIdentity()
 	identity.sandboxID = sandboxID
 	teardownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unconfirmedStartTeardownTimeout)
@@ -457,7 +458,8 @@ func retryTransientTeardown(ctx context.Context, teardown func() error) error {
 
 // stopUnconfirmedLegacyStart stops a legacy Pod's unconfirmed launch and
 // waits, until ctx ends, for the row to show it stopped. It returns nil only
-// once the row is gone, or STOPPED or SUSPENDED with no cleanup owning it.
+// once the row is gone, or STOPPED or SUSPENDED with no cleanup owning it, no
+// live process and a full (not degraded) read.
 // The Pod's own Kill and Delete keep their teardown.
 //
 // It sends at most one Stop that may have been admitted: a Stop is sent
@@ -468,11 +470,14 @@ func retryTransientTeardown(ctx context.Context, teardown func() error) error {
 // owned by a cleanup, no Stop is sent. A suspend that rolls back to a live
 // state gets the Stop then, if none was sent.
 //
-// Before the Stop, the row's execution is compared with launched where both
-// name a pod UID, an execution generation or an activation attempt, and a
-// row held by another execution isn't stopped. Where they don't both name
-// one, the Stop is by sandbox ID alone.
-func stopUnconfirmedLegacyStart(ctx context.Context, client pb.SandboxManagerClient, sandboxID string, launched *gatewaypb.SpaceApiRouteIdentity) error {
+// A Stop refused before admission is sent again only when its code can
+// clear (stopRefusalClears); any other refusal is returned at once.
+//
+// Before the Stop, otherExecution compares the execution the Start asked for
+// with its answer and the row, and a row held by another execution isn't
+// stopped. Where no field is known on both sides, the Stop is by sandbox ID
+// alone.
+func stopUnconfirmedLegacyStart(ctx context.Context, client pb.SandboxManagerClient, sandboxID string, launched launchedExecution) error {
 	stopSent := false
 	var stopErr error
 	last := "unread"
@@ -496,15 +501,24 @@ func stopUnconfirmedLegacyStart(ctx context.Context, client pb.SandboxManagerCli
 			if err != nil {
 				return err
 			}
+			settled := lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED ||
+				lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDED
+			// State names a PID only while the runtime process is alive, and
+			// a degraded row omits it, so neither shows the VM is gone.
+			live := sandbox.GetPid() != 0 || sandbox.GetStateDegraded()
 			last = lifecycle.String()
-			if owned {
+			switch {
+			case owned:
 				last += " under a cleanup"
+			case settled && sandbox.GetPid() != 0:
+				last += " with a live process"
+			case settled && sandbox.GetStateDegraded():
+				last += " read degraded"
 			}
 			switch {
-			case !owned && (lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED ||
-				lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDED):
+			case !owned && settled && !live:
 				return nil
-			case owned, stopSent,
+			case owned, stopSent, settled,
 				lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_RESTORING,
 				lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDING,
 				lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING,
@@ -516,6 +530,9 @@ func stopUnconfirmedLegacyStart(ctx context.Context, client pb.SandboxManagerCli
 				var trailer metadata.MD
 				_, stopErr = client.Stop(ctx, &pb.StopRequest{SandboxId: sandboxID}, grpc.Trailer(&trailer))
 				stopSent = !stopNotAdmitted(trailer)
+				if !stopSent && !stopRefusalClears(stopErr) {
+					return status.Errorf(status.Code(stopErr), "sandbox %s is %s; its Stop was refused: %v", sandboxID, last, stopErr)
+				}
 			}
 		}
 		if err := sleepContext(ctx, sandboxStateRetryDelay); err != nil {
@@ -525,6 +542,8 @@ func stopUnconfirmedLegacyStart(ctx context.Context, client pb.SandboxManagerCli
 				message += fmt.Sprintf(" after its Stop answered: %v", stopErr)
 			case stopSent:
 				message += " after its Stop was admitted"
+			case stopErr != nil:
+				message += fmt.Sprintf("; no Stop was admitted: %v", stopErr)
 			default:
 				message += "; no Stop was admitted"
 			}
@@ -540,20 +559,63 @@ func stopNotAdmitted(trailer metadata.MD) bool {
 		slices.Contains(trailer.Get(retryOnSuccessorTrailer), "true")
 }
 
-// otherExecution names the first execution field where the row and launched
-// both carry a value and differ, or returns "".
-func otherExecution(sandbox *pb.SandboxInfo, launched *gatewaypb.SpaceApiRouteIdentity) string {
-	if launched == nil {
+// stopRefusalClears reports whether a Stop refused before admission may be
+// admitted when sent again. sandbox-manager refuses with Unavailable while
+// its cleanup admission or storage is closing, a quarantine recovery is
+// finishing or a restart drains, and with Aborted when the row moved under
+// the admission's comparison. Its other refusals (permission, argument,
+// precondition, internal) don't clear on their own.
+func stopRefusalClears(err error) bool {
+	switch status.Code(err) {
+	case codes.Unavailable, codes.Aborted:
+		return true
+	default:
+		return false
+	}
+}
+
+// otherExecution names the first execution field that shows the row, or the
+// Start's answer, isn't the execution the Start asked for, or returns "".
+//
+// The pod UID and the execution generation the Start sent are compared with
+// the answer's and the row's; the answer's value stands in only for a field
+// the request left out. The activation attempt is compared only when the
+// request sent one, and not when the pod UID and the execution generation
+// are both known on each side and match: an attempt the request left out is
+// answered with a provisional one that a later Wake may replace on the same
+// VM.
+func otherExecution(sandbox *pb.SandboxInfo, launched launchedExecution) string {
+	sent, answered := launched.sent, launched.answered
+	podUID := sent.GetPodUid()
+	if podUID == "" {
+		podUID = answered.GetPodUid()
+	} else if got := answered.GetPodUid(); got != "" && got != podUID {
+		return fmt.Sprintf("the Start answered for pod UID %s, not %s", got, podUID)
+	}
+	if got := sandbox.GetPodUid(); podUID != "" && got != "" && got != podUID {
+		return fmt.Sprintf("pod UID %s, not %s", got, podUID)
+	}
+	generation := sent.GetExecutionGeneration()
+	if generation <= 0 {
+		generation = answered.GetExecutionGeneration()
+	} else if got := answered.GetExecutionGeneration(); got > 0 && got != generation {
+		return fmt.Sprintf("the Start answered for execution generation %d, not %d", got, generation)
+	}
+	if got := sandbox.GetExecutionGeneration(); generation > 0 && got > 0 && got != generation {
+		return fmt.Sprintf("execution generation %d, not %d", got, generation)
+	}
+	if podUID != "" && sandbox.GetPodUid() != "" && generation > 0 && sandbox.GetExecutionGeneration() > 0 {
 		return ""
 	}
-	if want, got := launched.GetPodUid(), sandbox.GetPodUid(); want != "" && got != "" && want != got {
-		return fmt.Sprintf("pod UID %s, not %s", got, want)
+	attempt := sent.GetActivationAttemptId()
+	if attempt == "" {
+		return ""
 	}
-	if want, got := launched.GetExecutionGeneration(), sandbox.GetExecutionGeneration(); want > 0 && got > 0 && want != got {
-		return fmt.Sprintf("execution generation %d, not %d", got, want)
+	if got := answered.GetActivationAttemptId(); got != "" && got != attempt {
+		return fmt.Sprintf("the Start answered for activation attempt %s, not %s", got, attempt)
 	}
-	if want, got := launched.GetActivationAttemptId(), sandbox.GetActivationAttemptId(); want != "" && got != "" && want != got {
-		return fmt.Sprintf("activation attempt %s, not %s", got, want)
+	if got := sandbox.GetActivationAttemptId(); got != "" && got != attempt {
+		return fmt.Sprintf("activation attempt %s, not %s", got, attempt)
 	}
 	return ""
 }
