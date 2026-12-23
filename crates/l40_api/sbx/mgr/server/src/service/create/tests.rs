@@ -132,18 +132,42 @@ async fn restore_persists_consumer_before_prepare_and_reselects_from_checkpoint(
     restore_selects_its_consumer_from_the_checkpoint(
         initial.definition().execution_requirements().unwrap(),
         patched_e0,
+        10001,
     )
     .await;
     restore_selects_its_consumer_from_the_checkpoint(
         upgrade.execution_requirements().unwrap(),
         upgrade,
+        10001,
     )
     .await;
+}
+
+#[tokio::test]
+async fn restore_rejects_sandbox_uid_below_10000_releases_and_rolls_back() {
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_common::environment::EnvironmentDefinition;
+    use pplx_space_execution_spec::{EnvironmentDescriptor, RuntimeBinding};
+    if !crate::service::tests::enter_route_test_process(&[("SPACE_FLAGD_ENABLED", None)]) {
+        return;
+    }
+    let catalog =
+        pplx_space_node_runtime_core::catalog::CompiledEnvironment::for_architecture(Arch::X86_64)
+            .unwrap();
+    let initial = catalog[0].definition();
+    let producer = initial.execution_requirements().unwrap();
+    let mut spec = initial.descriptor().spec().clone();
+    let RuntimeBinding::ManagedRelease(release) = &mut spec.runtime;
+    release.runtime.version = "1.15.2".parse().unwrap();
+    let patched_e0 = EnvironmentDefinition::new(EnvironmentDescriptor::try_from(spec).unwrap());
+    assert_ne!(producer, patched_e0.execution_requirements().unwrap());
+    restore_selects_its_consumer_from_the_checkpoint(producer, patched_e0, 1).await;
 }
 
 async fn restore_selects_its_consumer_from_the_checkpoint(
     producer: pplx_space_execution_spec::ExecutionMetadata,
     consumer_definition: pplx_space_execution_common::environment::EnvironmentDefinition,
+    sandbox_uid: u32,
 ) {
     use crate::node_manager_transport::fake::FakeNodeManager;
     use pplx_space_artifact_model::SandboxArtifactMetadata;
@@ -220,6 +244,12 @@ async fn restore_selects_its_consumer_from_the_checkpoint(
     let observed_db_prepare = db_path.clone();
     let allocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed_allocations = allocations.clone();
+    let prepares = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_prepares = prepares.clone();
+    let releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_releases = releases.clone();
+    let cleanups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_cleanups = cleanups.clone();
     let node = FakeNodeManager::default()
         .unary("GetNetworkPoolStatus", |_: NetworkPoolStatusRequest| {
             Ok(NetworkPoolStatusResponse {
@@ -264,11 +294,12 @@ async fn restore_selects_its_consumer_from_the_checkpoint(
                 Some(expected_before_prepare.clone())
             );
             Ok(AllocateResponse {
-                sandbox_uid: 10001,
+                sandbox_uid,
                 ..Default::default()
             })
         })
         .unary("PrepareSandbox", move |request: PrepareSandboxRequest| {
+            observed_prepares.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let db = crate::db::Connection::open_at(&observed_db_prepare).unwrap();
             let row = crate::db::get_sandbox(&db, &request.sandbox_id)
                 .unwrap()
@@ -277,11 +308,12 @@ async fn restore_selects_its_consumer_from_the_checkpoint(
             assert_eq!(row.execution_metadata, Some(expected_consumer.clone()));
             Err::<PrepareSandboxResponse, _>(tonic::Status::aborted("sentinel-prepare"))
         })
-        .unary(
-            "Release",
-            |_: ReleaseRequest| Ok(ReleaseResponse::default()),
-        )
-        .unary("CleanupSandbox", |_: CleanupSandboxRequest| {
+        .unary("Release", move |_: ReleaseRequest| {
+            observed_releases.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ReleaseResponse::default())
+        })
+        .unary("CleanupSandbox", move |_: CleanupSandboxRequest| {
+            observed_cleanups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(CleanupSandboxResponse::default())
         })
         .serve();
@@ -298,7 +330,9 @@ async fn restore_selects_its_consumer_from_the_checkpoint(
         .local_artifacts()
         .adopt_suspended(&id.to_string(), pin, &snapshot.to_string_lossy())
         .unwrap();
-    for attempt in 1..=2 {
+    let invalid_uid = sandbox_uid < 10000;
+    let attempts = if invalid_uid { 1 } else { 2 };
+    for attempt in 1..=attempts {
         let row = service.lookup_sandbox(&id.to_string()).unwrap();
         assert_eq!(row.state, SandboxStatus::from(SandboxState::Suspended));
         let error = tokio::time::timeout(
@@ -323,6 +357,20 @@ async fn restore_selects_its_consumer_from_the_checkpoint(
         .await
         .unwrap()
         .unwrap_err();
+        if invalid_uid {
+            assert_eq!(error.code(), tonic::Code::Internal);
+            assert_eq!(
+                error.message(),
+                format!("node-manager returned invalid sandbox uid {sandbox_uid}")
+            );
+            assert_eq!(releases.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(prepares.load(std::sync::atomic::Ordering::SeqCst), 0);
+            let after = service.lookup_sandbox(&id.to_string()).unwrap();
+            assert_eq!(after.state, SandboxStatus::from(SandboxState::Suspended));
+            assert!(after.cleanup_completion.is_none());
+            assert_eq!(after.execution_metadata, Some(producer.clone()));
+            continue;
+        }
         assert!(error.message().contains("sentinel-prepare"), "{error}");
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -362,6 +410,9 @@ async fn restore_selects_its_consumer_from_the_checkpoint(
     tokio::time::timeout(Duration::from_secs(20), service.task_tracker.wait())
         .await
         .unwrap();
+    if invalid_uid {
+        assert_eq!(cleanups.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
 }
 
 /// A runtime upgrade's fence refuses a concurrent resume at the activation
