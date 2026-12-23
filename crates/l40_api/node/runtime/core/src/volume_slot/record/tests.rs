@@ -1336,3 +1336,45 @@ fn a_write_takes_away_what_a_cut_write_left_under_its_pending_name() {
         "a leftover of a cut write after the next write: {names:?}"
     );
 }
+
+// A write stops at a leftover that it cannot take away, and its error is
+// the one of the take-away. With that error passed over, the make of the new
+// file fails too, with "already exists": so the kind of the error is what
+// shows that the first failure is the answer.
+#[test]
+fn a_leftover_that_cannot_be_taken_away_is_the_error_of_the_write_and_stays() {
+    for kept in [Kept::Operation, Kept::Counter] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = RecordFile::lock(dir.path()).unwrap();
+        file.write(kept, b"old").unwrap();
+        // Under the pending name is a directory that is not empty: the
+        // removal of a file does not take a directory away.
+        let leftover = dir.path().join(kept.pending_name());
+        fs::create_dir(&leftover).unwrap();
+        fs::write(leftover.join("inside"), b"kept").unwrap();
+
+        let written = file.write(kept, b"new");
+
+        assert!(
+            matches!(&written, Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::IsADirectory),
+            "{kept:?}: {written:?}"
+        );
+        // Nothing was written: the file has its old bytes, and the
+        // directory and what is in it are still there.
+        assert_eq!(
+            fs::read(dir.path().join(kept.file_name())).unwrap(),
+            b"old",
+            "{kept:?}"
+        );
+        assert_eq!(
+            names(dir.path()),
+            [kept.file_name(), kept.pending_name()],
+            "{kept:?}"
+        );
+        assert_eq!(
+            fs::read(leftover.join("inside")).unwrap(),
+            b"kept",
+            "{kept:?}"
+        );
+    }
+}
