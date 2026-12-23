@@ -3,7 +3,7 @@
 //! `volume_mounts` row and every `volume_device_slots` row is as it was.
 
 use pplx_space_accounts::OrgId;
-use pplx_space_db_test_fixtures::{SEED_ORG_ID, pg_test_db};
+use pplx_space_db_test_fixtures::SEED_ORG_ID;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
@@ -12,7 +12,7 @@ use uuid::Uuid;
 use super::tests::{
     Ask, DATA, ask, begin, bind, bind_of, data_mount, everything, facts_of, fail_writes,
     filesystem, id, insert_for, insert_org_with_user, let_writes_pass, mounts_of, node, operation,
-    reservation, sandbox, seed_org, slot_of, volume_after,
+    reservation, sandbox, seed_org, slot_of, test_db, volume_after,
 };
 use super::{
     AbandonedAttach, Begin, BindFailureReason, BindState, MountReservation, NodeFile,
@@ -30,7 +30,7 @@ const ENDED_WITHOUT_SUCCESS: [&str; 3] = ["failed", "canceled", "expired"];
 const NOT_FINISHED: [&str; 2] = ["queued", "running"];
 
 /// Insert the row of the operation of case `n` for `org_id`, in `state`.
-async fn operation_in(pool: &PgPool, n: u128, org_id: Uuid, state: &str) -> TestResult {
+pub(crate) async fn operation_in(pool: &PgPool, n: u128, org_id: Uuid, state: &str) -> TestResult {
     sqlx::query(sql!(
         "INSERT INTO public_operations (operation_id, org_id, kind, state)
          VALUES ($1, $2, 'update_sandbox', $3)"
@@ -68,7 +68,11 @@ async fn operations(pool: &PgPool) -> TestResult<Vec<String>> {
 /// End the attach of volume `n` of the seed organization, for a caller that
 /// read the operation of case `expected` as the latest, in a transaction of
 /// its own, committed.
-async fn end_committed(pool: &PgPool, n: u128, expected: u128) -> TestResult<AbandonedAttach> {
+pub(crate) async fn end_committed(
+    pool: &PgPool,
+    n: u128,
+    expected: u128,
+) -> TestResult<AbandonedAttach> {
     let mut tx = begin(pool).await?;
     let answer = end_abandoned_attach(&mut tx, seed_org(), id(n), operation(expected)).await?;
     tx.commit().await?;
@@ -82,7 +86,7 @@ async fn end_committed(pool: &PgPool, n: u128, expected: u128) -> TestResult<Aba
 /// that arrives late is refused and changes nothing.
 #[tokio::test]
 async fn an_attach_whose_operation_ended_before_a_node_was_asked_is_cancelled() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     for (n, state) in (1..).zip(ENDED_WITHOUT_SUCCESS) {
         volume_after(&db.pool, n, &[]).await?;
         operation_in(&db.pool, n, SEED_ORG_ID, state).await?;
@@ -126,7 +130,7 @@ async fn an_attach_whose_operation_ended_before_a_node_was_asked_is_cancelled() 
 #[tokio::test]
 async fn an_attach_whose_operation_ended_after_a_node_was_asked_stays_bound_as_failed() -> TestResult
 {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_after(&db.pool, 1, &[Ask::Node]).await?;
     volume_after(&db.pool, 2, &[Ask::Node, Ask::Formatted]).await?;
     for (n, state) in (1..).zip(["failed", "expired"]) {
@@ -184,7 +188,7 @@ async fn an_attach_whose_operation_ended_after_a_node_was_asked_stays_bound_as_f
 /// operation is finished the same call ends the attach.
 #[tokio::test]
 async fn an_attach_whose_operation_is_not_finished_is_left_as_it_is() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_after(&db.pool, 1, &[]).await?;
     volume_after(&db.pool, 2, &[Ask::Node]).await?;
     let before = everything(&db.pool).await?;
@@ -222,7 +226,7 @@ async fn an_attach_whose_operation_is_not_finished_is_left_as_it_is() -> TestRes
 /// still there.
 #[tokio::test]
 async fn an_attach_whose_operation_succeeded_is_neither_freed_nor_failed() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_after(&db.pool, 1, &[]).await?;
     volume_after(&db.pool, 2, &[Ask::Node]).await?;
     volume_after(&db.pool, 3, &[Ask::Node, Ask::Formatted]).await?;
@@ -260,7 +264,7 @@ async fn an_attach_whose_operation_succeeded_is_neither_freed_nor_failed() -> Te
 /// found. Nothing changes.
 #[tokio::test]
 async fn only_an_attaching_volume_under_the_expected_operation_is_ended() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_after(&db.pool, 1, &[Ask::Cancel]).await?;
     volume_after(&db.pool, 2, &[Ask::Node, Ask::Formatted, Ask::Confirm]).await?;
     volume_after(&db.pool, 3, &[Ask::Node, Ask::Fail]).await?;
@@ -312,7 +316,7 @@ async fn only_an_attaching_volume_under_the_expected_operation_is_ended() -> Tes
 ///   succeeded.
 #[tokio::test]
 async fn the_statements_that_end_an_abandoned_attach_test_what_the_verb_tests() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_after(&db.pool, 1, &[]).await?;
     volume_after(&db.pool, 2, &[Ask::Node]).await?;
     volume_after(&db.pool, 3, &[Ask::Node, Ask::Formatted, Ask::Confirm]).await?;
@@ -365,7 +369,7 @@ async fn the_statements_that_end_an_abandoned_attach_test_what_the_verb_tests() 
 /// so the volume is not freed. It stays bound, as `failed_bound`.
 #[tokio::test]
 async fn an_end_that_waits_for_the_mark_keeps_the_volume_bound() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_after(&db.pool, 1, &[]).await?;
     operation_in(&db.pool, 1, SEED_ORG_ID, "expired").await?;
 
@@ -411,7 +415,7 @@ async fn an_end_that_waits_for_the_mark_keeps_the_volume_bound() -> TestResult {
 /// commits nothing of the verb. Without the failure the same call is done.
 #[tokio::test]
 async fn an_end_whose_last_write_fails_changes_nothing_and_the_transaction_goes_on() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_after(&db.pool, 1, &[]).await?;
     operation_in(&db.pool, 1, SEED_ORG_ID, "failed").await?;
     let before = everything(&db.pool).await?;
@@ -434,7 +438,7 @@ async fn an_end_whose_last_write_fails_changes_nothing_and_the_transaction_goes_
 /// A volume of another organization is ended only for that organization.
 #[tokio::test]
 async fn an_abandoned_attach_is_ended_only_for_its_organization() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     insert_org_with_user(&db.pool, id(101), id(201)).await?;
     insert_for(&db.pool, id(1), id(101), id(201)).await?;
     let other_org = OrgId::from_uuid(id(101));

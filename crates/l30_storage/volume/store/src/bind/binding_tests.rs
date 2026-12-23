@@ -3,7 +3,7 @@
 //! use, its sandbox, its slot and its mounts.
 
 use pplx_space_accounts::OrgId;
-use pplx_space_db_test_fixtures::pg_test_db;
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID};
 use pplx_space_postgres_pool::{DbErrorKind, Executor};
 use pplx_space_public_api::mounts::MountAccess;
 use pplx_space_sql_locator::sql;
@@ -12,7 +12,7 @@ use sqlx::PgPool;
 
 use super::tests::{
     Ask, DATA, ask, backdate, begin, filesystem, id, insert, insert_for, insert_org_with_user,
-    node, operation, reservation, sandbox, seed_org, volume_after, volume_in,
+    node, operation, owner, reservation, sandbox, seed_org, test_db, volume_after, volume_in,
 };
 use super::{
     Begin, BindFailureReason, BindState, BoundMount, BoundMounts, BoundState, BoundVolume,
@@ -20,6 +20,7 @@ use super::{
     VolumeOperation, begin_volume_operation, fail_volume_attach, release_volume, reserve_volume,
     volume_binding,
 };
+use crate::in_use_tests::insert_sandbox;
 
 const HOUR: i64 = 60 * 60;
 
@@ -44,6 +45,7 @@ const NO_FILE: VolumeFile = VolumeFile {
     node_id: None,
     filesystem_uuid: None,
     formatted: false,
+    owner: None,
 };
 
 /// The file of a volume whose mount asked the node of case 1.
@@ -52,6 +54,7 @@ fn file_on_node(formatted: bool) -> VolumeFile {
         node_id: Some(node(1)),
         filesystem_uuid: Some(filesystem(1)),
         formatted,
+        owner: Some(owner(1)),
     }
 }
 
@@ -72,7 +75,7 @@ async fn released(pool: &PgPool, n: u128, node_file: NodeFile) -> TestResult {
 /// is left it keeps only the UUID.
 #[tokio::test]
 async fn volume_binding_reads_an_available_volume_with_what_the_store_keeps_of_it() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     insert(&db.pool, id(1)).await?;
     volume_after(&db.pool, 2, &[Ask::Cancel]).await?;
     for n in [3, 4] {
@@ -85,6 +88,7 @@ async fn volume_binding_reads_an_available_volume_with_what_the_store_keeps_of_i
         node_id: None,
         filesystem_uuid: Some(filesystem(1)),
         formatted: false,
+        owner: None,
     };
     for (n, latest_operation_id, command_counter, file) in [
         (1, None, 0, NO_FILE),
@@ -120,7 +124,7 @@ async fn volume_binding_reads_an_available_volume_with_what_the_store_keeps_of_i
 #[tokio::test]
 async fn volume_binding_reads_a_volume_in_use_with_its_sandbox_its_slot_and_its_mounts()
 -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     let mut cases = vec![
         (BoundState::Attaching, BindState::Attaching),
         (BoundState::Attached, BindState::Attached),
@@ -190,7 +194,7 @@ async fn volume_binding_reads_a_volume_in_use_with_its_sandbox_its_slot_and_its_
 /// its own mount and not those of the others.
 #[tokio::test]
 async fn volume_binding_reads_the_slot_and_the_mounts_of_its_own_volume() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     let cases = [
         (1, DATA),
         (2, LOGS),
@@ -241,7 +245,7 @@ async fn volume_binding_reads_the_slot_and_the_mounts_of_its_own_volume() -> Tes
 /// operation that reserved it.
 #[tokio::test]
 async fn volume_binding_reads_the_operation_and_the_counter_of_a_cleanup_pass() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_after(&db.pool, 1, &[Ask::Node, Ask::Fail]).await?;
     let mut tx = begin(&db.pool).await?;
     let pass = VolumeOperation {
@@ -286,7 +290,7 @@ async fn volume_binding_reads_the_operation_and_the_counter_of_a_cleanup_pass() 
 #[tokio::test]
 async fn volume_binding_tells_the_node_of_an_earlier_mount_from_a_node_asked_for_this_one()
 -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_after(&db.pool, 1, &[Ask::Node, Ask::Formatted, Ask::Fail]).await?;
     released(&db.pool, 1, NodeFile::MayBeLeft).await?;
     let mut tx = begin(&db.pool).await?;
@@ -320,7 +324,7 @@ async fn volume_binding_tells_the_node_of_an_earlier_mount_from_a_node_asked_for
 /// gives a lock two seconds, so a read that waited would be an error.
 #[tokio::test]
 async fn volume_binding_does_not_wait_for_a_verb_that_holds_the_row() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_after(&db.pool, 1, &[]).await?;
     let mut holder = begin(&db.pool).await?;
     let answer = ask(&mut holder, Ask::Node, id(1), operation(1)).await?;
@@ -349,7 +353,7 @@ async fn volume_binding_does_not_wait_for_a_verb_that_holds_the_row() -> TestRes
 /// volume is read until it expires, and a volume in use is read at any age.
 #[tokio::test]
 async fn volume_binding_finds_no_volume_of_another_organization_and_no_expired_one() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     insert_org_with_user(&db.pool, id(101), id(201)).await?;
     insert_for(&db.pool, id(1), id(101), id(201)).await?;
     insert(&db.pool, id(2)).await?;
@@ -428,7 +432,7 @@ async fn assert_unreadable_after(
 /// the three. A volume that the test does not change still reads.
 #[tokio::test]
 async fn volume_binding_is_a_decode_error_for_a_row_that_no_verb_writes() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_in(
         &db.pool,
         id(9),
@@ -486,7 +490,7 @@ async fn volume_binding_is_a_decode_error_for_a_row_that_no_verb_writes() -> Tes
 /// `CHECK`s of `volumes` that refuse them, in its own database.
 #[tokio::test]
 async fn volume_binding_is_a_decode_error_for_a_row_that_the_schema_refuses() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     sqlx::query(sql!(
         "ALTER TABLE volumes
            DROP CONSTRAINT volumes_bound_sandbox_id_check,
@@ -509,6 +513,9 @@ async fn volume_binding_is_a_decode_error_for_a_row_that_the_schema_refuses() ->
             sql!("UPDATE volumes SET bound_sandbox_id = id WHERE id = $1"),
         ),
     ];
+    // The statement of the third case binds the volume to a sandbox that
+    // has the id of the volume.
+    insert_sandbox(&db.pool, id(3), SEED_ORG_ID, SEED_USER_ID).await?;
     for (n, (state, statement)) in (1..).zip(cases) {
         assert_unreadable_after(&db.pool, n, state, statement).await?;
     }
