@@ -117,9 +117,12 @@ pub const SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION: &str =
 pub const SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION: &str =
     "space.pplx.net/network-policy-authority";
 /// The effective network policy reference the Pod expects its sandbox to
-/// hold. The shim sends it on the sandbox's Create or Start and fails the Pod
-/// unless Sandbox Manager answers with that policy; its constant is
+/// hold. The SPACE shim sends it on the sandbox's Create or Start and fails
+/// the Pod unless Sandbox Manager answers with that policy or one the shim
+/// accepts in its place; its constant is
 /// `sandboxExpectedNetworkPolicyRefAnnotation` in `shim/guarded_policy.go`.
+/// Only Pods the SPACE shim runs check it; a gVisor Pod uses another runtime
+/// class. It holds a cluster reference only; the shim refuses any other.
 pub const SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION: &str =
     "space.pplx.net/expected-network-policy-ref";
 pub const SANDBOX_TRACEPARENT_ANNOTATION: &str = "space.pplx.net/traceparent";
@@ -800,6 +803,7 @@ pub struct SandboxRuntimePodMetadata<'a> {
     /// Rendered as [`SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION`] when
     /// `Some`, except on a runtime-upgrade Pod: Sandbox Manager refuses a
     /// reference on an upgrade's Start, so that Pod never carries one.
+    /// Cluster reference only; the shim refuses any other.
     pub expected_network_policy_ref: Option<&'a EffectiveNetworkPolicyRef>,
     pub vcpu: Option<u32>,
     pub memory_mib: Option<u32>,

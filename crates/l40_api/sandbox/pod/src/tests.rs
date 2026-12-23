@@ -5064,15 +5064,20 @@ fn a_runtime_upgrade_pod_renders_no_expected_policy_ref() {
 }
 
 /// The shim reads the annotation under its own constant; both name the same
-/// key.
+/// key. The declaration may stand alone or sit in a `const` block, where
+/// gofmt aligns the `=`, so whitespace is collapsed before matching.
 #[test]
 fn the_shim_reads_the_expected_policy_ref_annotation_by_the_same_name() {
     let shim = include_str!("../../../../../shim/guarded_policy.go");
     let declaration = format!(
-        "const sandboxExpectedNetworkPolicyRefAnnotation = \"{SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION}\""
+        "sandboxExpectedNetworkPolicyRefAnnotation = \"{SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION}\""
     );
     assert!(
-        shim.lines().any(|line| line.trim() == declaration),
+        shim.lines().any(|line| {
+            let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            !line.starts_with("//")
+                && (line == declaration || line == format!("const {declaration}"))
+        }),
         "shim/guarded_policy.go must declare {declaration}"
     );
 }
