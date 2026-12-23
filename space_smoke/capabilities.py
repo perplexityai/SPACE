@@ -1216,6 +1216,16 @@ class OrphanedRestorePodGcControl(Protocol):
         """Delete the pods carrying this plant token's label; absent is success."""
         ...
 
+    def retire_paused_suspend(self, sandbox_id: str, *, generation: int, pod_uid: str) -> str | None:
+        """Finalize the row of a sandbox whose suspend left its VM paused, leaving the pod behind.
+
+        Makes the main writes of the product's suspend finalization, except
+        that the current artifact ends up unset. It does nothing until a full
+        suspend snapshot is ready with a stored copy. Returns the row's
+        `target_node_id` (`""` if unset), or None when nothing changed.
+        """
+        ...
+
     def sandbox_executions(self, sandbox_id: str) -> list[ExecutionRow]: ...
 
     def sandbox_pods(self, sandbox_id: str) -> list[SandboxPodView]: ...

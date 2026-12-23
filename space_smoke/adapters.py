@@ -1484,6 +1484,52 @@ SELECT generation, state, active, pod_name
  WHERE sandbox_id = '{sandbox_id}'
  ORDER BY generation ASC;
 """
+# The main writes of a suspend's finalization, for an execution whose VM stayed
+# paused with a ready suspend backup. The current artifact ends up unset.
+RETIRE_PAUSED_SUSPEND_SQL = """\
+WITH ready AS MATERIALIZED (
+    SELECT s.id
+      FROM sandboxes s
+      JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
+     WHERE s.id = '{sandbox_id}'
+       AND s.lifecycle IN ('started', 'suspending', 'paused')
+       AND e.generation = {generation}
+       AND e.pod_uid = '{pod_uid}'
+       AND e.active
+       AND EXISTS (
+           SELECT 1
+             FROM snapshots sn
+             JOIN snapshot_storage_locations l ON l.snapshot_id = sn.id
+            WHERE sn.sandbox_id = s.id
+              AND sn.type = 'full'
+              AND sn.state = 'ready'
+              AND sn.artifact_origin = 'suspend'
+              AND l.orphaned_at IS NULL)
+       FOR UPDATE OF s, e
+), execution AS (
+    UPDATE sandbox_k8s_executions e
+       SET active = FALSE, state = 'suspended', pod_ip = NULL,
+           terminated_at = NOW(), updated_at = NOW()
+      FROM ready
+     WHERE e.sandbox_id = ready.id AND e.active
+), slot AS (
+    DELETE FROM kubernetes_pool_slots p
+     USING ready
+     WHERE p.reserved_sandbox_id = ready.id AND p.state IN ('bound', 'claimed')
+)
+UPDATE sandboxes s
+   SET lifecycle = 'suspended',
+       placement = 'unplaced',
+       target_node_id = COALESCE(s.target_node_id, s.active_node_id),
+       active_node_id = NULL,
+       command_ready_pending = FALSE,
+       current_local_artifact_id = NULL,
+       current_local_artifact_kind = NULL,
+       current_local_artifact_origin = NULL
+  FROM ready
+ WHERE s.id = ready.id
+RETURNING 'target=' || COALESCE(s.target_node_id::text, '');
+"""
 EXECUTION_GENERATION_ANNOTATION = "space.pplx.net/execution-generation"
 # template-manager's on-node cache layout and unix identities, as the node
 # layer and the service's identity create them. The CLI the operator shell
@@ -10497,6 +10543,20 @@ console.log(JSON.stringify({
             ),
             f"remove planted orphan pods {token}",
         )
+
+    def retire_paused_suspend(self, sandbox_id: str, *, generation: int, pod_uid: str) -> str | None:
+        self._require_isolated_kind("retiring a paused execution as suspended")
+        target = self._returned_value(
+            self._psql(
+                RETIRE_PAUSED_SUSPEND_SQL.format(
+                    sandbox_id=_sql_uuid(sandbox_id),
+                    generation=int(generation),
+                    pod_uid=_sql_uuid(pod_uid),
+                ),
+                action="retire a paused execution as suspended",
+            )
+        )
+        return target.removeprefix("target=") if target else None
 
     # --- node-ctl's unanswered-template wait ---------------------------------
     #
