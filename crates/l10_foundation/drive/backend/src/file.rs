@@ -93,7 +93,12 @@ impl FileDrive {
     /// its data, whatever `size` is, with one exception: a file of length
     /// zero holds no data and gets the size. So a `create` that a crash cut
     /// short is finished by the next one. A `create` that fails can leave
-    /// the directory, or the directory and a file of length zero.
+    /// the directory, the directory and a file of length zero, or the whole
+    /// drive with a sync still to do; the next `create` does what is left.
+    ///
+    /// One `create` at a time works in a drive's directory. Another waits
+    /// for it, in this process and in every other on the host, and then
+    /// finds the file that the first one made.
     ///
     /// It does not tell whether it made the file. A caller that must put a
     /// file system on a new drive looks at the drive's content: a crash
@@ -107,7 +112,7 @@ impl FileDrive {
         if !size.as_bytes().is_multiple_of(SECTOR_BYTES) {
             return Err(DriveError::InvalidSize(size.as_bytes()));
         }
-        let (directory, made_directory) = match self.open_directory() {
+        let directory = match self.open_directory() {
             Err(DriveError::Missing) => {
                 match DirBuilder::new().mode(0o700).create(&self.directory) {
                     // Another `create` can have made it since the open.
@@ -116,10 +121,14 @@ impl FileDrive {
                     }
                     _ => {}
                 }
-                (self.open_directory()?, true)
+                self.open_directory()?
             }
-            other => (other?, false),
+            other => other?,
         };
+        // One `create` at a time in the directory, so that the length read
+        // below is still the file's when the file gets its size. Held until
+        // the directory closes.
+        directory.lock().map_err(DriveError::Io)?;
         // From the directory's descriptor, so that a link put at the
         // directory's name after the walk cannot move the file.
         let flags = OFlag::O_RDWR
@@ -135,8 +144,8 @@ impl FileDrive {
         )
         .map(File::from)
         .map_err(|errno| match errno {
-            // The name is a symbolic link, or a directory.
-            Errno::ELOOP | Errno::EISDIR => DriveError::Unsafe,
+            // The name is a symbolic link, a directory, or a socket.
+            Errno::ELOOP | Errno::EISDIR | Errno::ENXIO => DriveError::Unsafe,
             errno => DriveError::Io(errno.into()),
         })?;
         let metadata = self.checked_metadata(&file)?;
@@ -145,11 +154,12 @@ impl FileDrive {
         }
         file.sync_all().map_err(DriveError::Io)?;
         directory.sync_all().map_err(DriveError::Io)?;
-        if made_directory {
-            File::open(&self.root)
-                .and_then(|root| root.sync_all())
-                .map_err(DriveError::Io)?;
-        }
+        // Each time, not only when this call made the directory: a call
+        // that made it and stopped before this sync has no later call that
+        // knows of it.
+        File::open(&self.root)
+            .and_then(|root| root.sync_all())
+            .map_err(DriveError::Io)?;
         Ok(())
     }
 
@@ -208,9 +218,10 @@ impl DriveBackend for FileDrive {
     }
 
     /// Besides what the trait says: fails with [`DriveError::Unsafe`] when
-    /// a symbolic link is on the way or the file has got a second name, and
-    /// with [`DriveError::Unavailable`] when its length is no longer the
-    /// size `prepare` found.
+    /// a symbolic link is on the way, a socket is at the file's name or
+    /// the file has got a second name, and with
+    /// [`DriveError::Unavailable`] when its length is no longer the size
+    /// `prepare` found.
     fn check(&self) -> Result<(), DriveError> {
         let pin = self.pin.as_ref().ok_or(DriveError::NotPrepared)?;
         let found = self
@@ -254,6 +265,10 @@ fn walk_error(error: ContainedCopyError) -> DriveError {
 }
 
 fn io_error(error: io::Error) -> DriveError {
+    // The name is a socket: the open itself refuses it.
+    if error.raw_os_error() == Some(Errno::ENXIO as i32) {
+        return DriveError::Unsafe;
+    }
     match error.kind() {
         io::ErrorKind::NotFound => DriveError::Missing,
         // A name on the way is not a directory. A symbolic link at the

@@ -1,8 +1,10 @@
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
-use nix::sys::stat::Mode;
+use nix::sys::stat::{Mode, SFlag, mknod};
 use pplx_space_byte_size::DiskSize;
 use tempfile::TempDir;
 
@@ -125,6 +127,13 @@ impl Host {
     fn put_fifo_at_file(&self) {
         fs::remove_file(self.file()).unwrap();
         nix::unistd::mkfifo(self.file().as_path(), Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+    }
+
+    /// A socket's name, with nothing that listens: every open of it fails.
+    fn put_socket_at_file(&self) {
+        fs::remove_file(self.file()).unwrap();
+        let mode = Mode::S_IRUSR | Mode::S_IWUSR;
+        mknod(self.file().as_path(), SFlag::S_IFSOCK, mode, 0).unwrap();
     }
 
     fn put_file_at_directory(&self) {
@@ -351,6 +360,44 @@ fn create_finishes_a_file_of_length_zero() {
     assert_eq!(host.drive().prepare().unwrap().size(), size());
 }
 
+/// Two calls that both found a file of length zero must not both give it a
+/// size: the later one would cut off what a guest wrote after the first.
+#[test]
+fn create_waits_for_another_in_the_directory_and_keeps_the_file_it_made() {
+    let host = Host::with_unfinished_drive();
+    let larger = SIZE_BYTES * 2;
+    let (done, wait) = mpsc::channel();
+    std::thread::scope(|scope| {
+        // What a `create` holds while it works. It is let go when this
+        // block ends, also by a failed assertion, so the thread ends.
+        let other = File::open(host.directory()).unwrap();
+        other.lock().unwrap();
+        scope.spawn(|| done.send(host.drive().create(size())).unwrap());
+        // A `create` that does not wait is here long before this.
+        let early = wait.recv_timeout(Duration::from_millis(300));
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "create did not wait: {early:?}"
+        );
+        assert_eq!(fs::symlink_metadata(host.file()).unwrap().len(), 0);
+
+        // The other call gives the file a larger size, and a guest writes
+        // beyond the size that the waiting call asks for.
+        host.set_len(larger);
+        let file = OpenOptions::new().write(true).open(host.file()).unwrap();
+        file.write_all_at(DATA, SIZE_BYTES + DATA_AT).unwrap();
+        drop(other);
+        wait.recv().unwrap().unwrap();
+    });
+    assert_eq!(fs::symlink_metadata(host.file()).unwrap().len(), larger);
+    let mut data = vec![0; DATA.len()];
+    File::open(host.file())
+        .unwrap()
+        .read_exact_at(&mut data, SIZE_BYTES + DATA_AT)
+        .unwrap();
+    assert_eq!(data, DATA, "the waiting create cut the file");
+}
+
 #[test]
 fn creates_at_the_same_time_leave_one_good_file() {
     let host = Host::empty();
@@ -451,6 +498,12 @@ fn create_refuses_what_is_not_a_regular_file_in_a_directory() {
         "fifo at the file",
         Host::with_unfinished_drive(),
         |host| host.put_fifo_at_file(),
+        is_unsafe,
+    );
+    assert_create_refuses(
+        "socket at the file",
+        Host::with_unfinished_drive(),
+        |host| host.put_socket_at_file(),
         is_unsafe,
     );
     assert_create_refuses(
@@ -559,6 +612,11 @@ fn prepare_refuses_what_is_not_a_regular_file_in_a_directory() {
         is_unsafe,
     );
     assert_prepare_refuses(
+        "socket at the file",
+        |host| host.put_socket_at_file(),
+        is_unsafe,
+    );
+    assert_prepare_refuses(
         "file at the directory",
         |host| host.put_file_at_directory(),
         is_unsafe,
@@ -653,6 +711,20 @@ fn check_sees_a_symbolic_link_on_the_way_to_the_same_file() {
             fs::remove_file(host.directory()).unwrap();
             fs::rename(host.outside("moved"), host.directory()).unwrap();
         },
+        is_unsafe,
+    );
+}
+
+#[test]
+fn check_sees_a_socket_at_the_name_of_the_file() {
+    assert_check_fails(
+        "socket",
+        |host| {
+            fs::rename(host.file(), host.outside("moved.img")).unwrap();
+            File::create(host.file()).unwrap();
+            host.put_socket_at_file();
+        },
+        |host| fs::rename(host.outside("moved.img"), host.file()).unwrap(),
         is_unsafe,
     );
 }
