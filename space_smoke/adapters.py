@@ -12703,11 +12703,11 @@ printf '%s\n' "$row" | grep -oE '┆ *(__STATES__) *┆' | head -n 1 | tr -d '�
 # Kills sandbox-manager while the sandbox's `btrfs receive` runs, then follows
 # the restore's transfer scope through the retry; see `interrupt_streamed_restore`.
 # The receiver is stopped first, so the kill lands with the stream unfinished
-# however fast the bench is. It's continued after about a second, inside
-# volume-manager's 10 s teardown wait: node-manager can't answer while its pipe
-# writer is blocked. A detached process continues it too, in case this one is
-# killed. The last line printed is the report; SIGTERM ends the watch with what
-# it has.
+# however fast the bench is. It's continued once volume-manager has closed the
+# killed caller's connections, inside volume-manager's 10 s teardown wait:
+# node-manager can't answer while its pipe writer is blocked. A detached
+# process continues it too, in case this one is killed. The last line printed is
+# the report; SIGTERM ends the watch with what it has.
 _INTERRUPT_STREAMED_RESTORE_SCRIPT = r"""
 import contextlib, json, os, signal, sqlite3, stat, subprocess, sys, time
 sandbox, window, cache, database = sys.argv[2], float(sys.argv[3]), sys.argv[4], sys.argv[5]
@@ -12785,6 +12785,21 @@ def wait_for(condition, seconds):
         time.sleep(0.01)
     return False
 
+def sockets(name):
+    held = set()
+    for pid in processes(name):
+        for fd in os.listdir(f"/proc/{pid}/fd"):
+            with contextlib.suppress(FileNotFoundError):
+                held.add(os.readlink(f"/proc/{pid}/fd/{fd}"))
+    return held
+
+def callers_sockets(pid):
+    # volume-manager's ends of this process's connections to it. `ss` prints
+    # "u_str ESTAB 0 0 * <inode> * <peer inode> users:(...pid=N,...)".
+    listed = subprocess.run(["ss", "-xnpH"], capture_output=True, text=True, check=True, timeout=2).stdout
+    peers = {f"socket:[{line.split()[7]}]" for line in listed.splitlines() if f"pid={pid}," in line}
+    return peers & sockets("space-volmgr-sv")
+
 while time.monotonic() < deadline and report["interrupted"] is None:
     scope = scope_row()
     pid = receiver(scope) if scope else None
@@ -12797,6 +12812,9 @@ while time.monotonic() < deadline and report["interrupted"] is None:
     backstop = subprocess.Popen(["sh", "-c", f"sleep 8; kill -CONT {pid}"], start_new_session=True,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     stopped = pid
+    # Every wait below ends well before the detached process continues the receiver.
+    held_until = time.monotonic() + 6
+    remaining = lambda: held_until - time.monotonic()
     try:
         with contextlib.suppress(ProcessLookupError):
             os.kill(pid, signal.SIGSTOP)
@@ -12811,21 +12829,32 @@ while time.monotonic() < deadline and report["interrupted"] is None:
             "volume_manager": identity("space-volmgr-sv"),
             "node_manager": identity("space-nodemgr-s"),
         }
+        calls = callers_sockets(managers[0])
+        if not calls:
+            sys.exit("volume-manager holds no connection from sandbox-manager")
+        if remaining() <= 0 or state(pid) != ["T"]:
+            sys.exit("the receive moved again before sandbox-manager could be killed")
         os.kill(managers[0], signal.SIGKILL)
-        found["killed"] = wait_for(lambda: state(managers[0]) in ([], ["Z"]), 5)
-        # Time for volume-manager to see its caller go before the stream moves again.
-        time.sleep(1)
+        found["killed"] = wait_for(lambda: state(managers[0]) in ([], ["Z"]), remaining())
+        # volume-manager stops the transfer after it sees its caller go. This
+        # gives it that head start; `completed_instance` below checks that the
+        # transfer was cut.
+        found["caller_gone"] = wait_for(lambda: not calls & sockets("space-volmgr-sv"), remaining())
         found["receiver_state_after_kill"] = state(pid)
     finally:
         release()
     receiver_pid, released = pid, time.monotonic()
     report["scopes"].append(scope)
     report["interrupted"] = found
+    report["completed_instance"] = False
 
 while report["interrupted"] and time.monotonic() < deadline:
     if not report["receiver_ended"] and state(receiver_pid) in ([], ["Z"]):
         report["receiver_ended"] = True
         report["teardown_seconds"] = round(time.monotonic() - released, 3)
+    # A receive that finished leaves this until the retry clears the old
+    # staging. Sampled: it's normally seen, since sandbox-manager has to restart first.
+    report["completed_instance"] |= os.path.exists(f"{root}/instance")
     try:
         scope = scope_row()
     except sqlite3.OperationalError:

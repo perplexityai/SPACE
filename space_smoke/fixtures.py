@@ -4507,7 +4507,9 @@ class SuspendCodecAssertions:
             report=report,
             payload_bytes=payload_bytes,
         )
+        verify(cut["caller_gone"], "volume-manager kept the killed sandbox-manager's connections", report=report)
         verify(report["receiver_ended"], "node-manager left the interrupted receive running", report=report)
+        verify(not report["completed_instance"], "the interrupted receive finished anyway", report=report)
         verify(
             all(len(cut[name]) == 1 and report[name] == cut[name] for name in ("volume_manager", "node_manager")),
             "volume-manager or node-manager restarted, so the old scope's cancellation may be forgotten",

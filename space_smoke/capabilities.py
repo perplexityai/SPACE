@@ -3215,10 +3215,12 @@ class SuspendCodecControl(CrossNodeRestoreControl, Protocol):
         Blocks until `end_streamed_restore_interrupt` or the window ends, and
         returns what it saw. `interrupted` is None if no receive ran; else the
         transfer scope and how much of the stream the receiver had read.
-        `receiver_ended` says whether it ended once released. `scopes` lists the scopes the
+        `receiver_ended` says whether it ended once released, and
+        `completed_instance` whether it finished its rootfs. `scopes` lists the scopes the
         sandbox's row then held in order, and `received_scopes` those a
-        streamed receive ran under after the kill. The receiver is held stopped for
-        about a second and always continued; the kubelet restarts
+        streamed receive ran under after the kill. The receiver is held stopped
+        until volume-manager drops the killed caller's connections, for a few
+        seconds at most, and always continued; the kubelet restarts
         sandbox-manager.
         """
         ...
