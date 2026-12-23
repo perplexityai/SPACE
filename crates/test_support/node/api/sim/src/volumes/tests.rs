@@ -363,6 +363,89 @@ async fn a_repeated_operation_gets_its_first_answer_and_no_second_effect() {
 }
 
 #[tokio::test]
+async fn an_operation_id_of_one_call_is_refused_for_the_other_call() {
+    let (_dir, svc, state) = worker().await;
+    let attached = attach(&svc, attach_request("op-1", VOLUME_1, 0)).await;
+    assert_eq!(attached.outcome(), A::Attached);
+    let held = (
+        state.volume_slots("sbx-a").await,
+        state.volume_steps().await,
+    );
+
+    // A detach under the ID of the attach it names: refused, and the volume
+    // keeps its slot.
+    let reused = detach_request("op-1", VOLUME_1, "op-1");
+    let refused = svc.detach_volume(Request::new(reused)).await;
+    assert_eq!(
+        refused
+            .map(|reply| reply.into_inner().outcome())
+            .map_err(|status| status.code()),
+        Err(Code::AlreadyExists)
+    );
+    let after = (
+        state.volume_slots("sbx-a").await,
+        state.volume_steps().await,
+    );
+    assert_eq!(after, held);
+
+    // The other way: an attach under the ID of a detach puts nothing into
+    // the slot that the detach made free.
+    let detached = detach(&svc, detach_request("op-2", VOLUME_1, "op-1")).await;
+    assert_eq!(detached.outcome(), D::Detached);
+    let free = state.volume_steps().await;
+    let reused = attach_request("op-2", VOLUME_1, 0);
+    let refused = svc.attach_volume(Request::new(reused)).await;
+    assert_eq!(
+        refused
+            .map(|reply| reply.into_inner().outcome())
+            .map_err(|status| status.code()),
+        Err(Code::AlreadyExists)
+    );
+    assert_eq!(state.volume_slots("sbx-a").await, vec![]);
+    assert_eq!(state.volume_steps().await, free);
+}
+
+#[tokio::test]
+async fn one_attach_uses_up_one_mount_fault() {
+    let out_again = evidence(true, false);
+    let stays = evidence(false, false);
+    for (queued, left) in [
+        (
+            [Fault::Mount, Fault::MountAndDeviceDetach],
+            [out_again, stays],
+        ),
+        (
+            [Fault::MountAndDeviceDetach, Fault::Mount],
+            [stays, out_again],
+        ),
+    ] {
+        let (_dir, svc, state) = worker().await;
+        for fault in queued {
+            state.fail_next_volume_step(fault).await;
+        }
+
+        // Each attach fails once, in the order of the queue.
+        let first = attach(&svc, attach_request("op-1", VOLUME_1, 0)).await;
+        assert_eq!((first.outcome(), first.cleanup), (A::MountFailed, left[0]));
+        assert_eq!(state.volume_steps().await, steps(1, 1, 0, 1));
+        let second = attach(&svc, attach_request("op-2", VOLUME_2, 1)).await;
+        assert_eq!(
+            (second.outcome(), second.cleanup),
+            (A::MountFailed, left[1])
+        );
+        assert_eq!(state.volume_steps().await, steps(2, 2, 0, 2));
+
+        // One disk came out again and one stays in its slot, not mounted.
+        let stuck = u32::from(left[1] == stays);
+        let held = state.volume_slots("sbx-a").await;
+        assert_eq!(
+            (held.len(), held[0].slot, held[0].mounted),
+            (1, stuck, false)
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_malformed_request_is_refused_and_leaves_no_record() {
     let (_dir, svc, state) = worker().await;
 

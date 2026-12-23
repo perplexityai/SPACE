@@ -119,7 +119,9 @@ service WorkerApi {
   // same request to the same worker again; do not try another worker.
   rpc AttachVolume(AttachVolumeRequest) returns (AttachVolumeResponse);
   // Unmounts the volume in the guest, then takes its disk out of the slot.
-  // Answers each operation_id once, as AttachVolume does.
+  // Answers each operation_id once, as AttachVolume does. The two calls share
+  // one space of operation_id: an ID that an attach used is other input for a
+  // detach and is refused, and the other way.
   rpc DetachVolume(DetachVolumeRequest) returns (DetachVolumeResponse);
 
   // ── Node-level orchestration ───────────────────────────────────────────────
@@ -163,11 +165,11 @@ message AttachVolumeResponse {
     OUTCOME_MOUNT_FAILED = 3;
     // The worker cannot say whether the disk is in the slot.
     OUTCOME_ATTACH_OUTCOME_UNKNOWN = 4;
+    // The outcomes below refuse the request before any step is taken.
+    //
     // The sandbox cannot take a disk while it runs: it started without a
     // drive slot, or the worker predates this call.
     OUTCOME_LIVE_ATTACH_UNSUPPORTED = 5;
-    // The outcomes below refuse the request before any step is taken.
-    //
     // The sandbox is not running on this worker.
     OUTCOME_SANDBOX_NOT_RUNNING = 6;
     // The sandbox has no slot with this number.

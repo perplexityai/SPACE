@@ -77,7 +77,8 @@ impl AttachVolumeRequest {
     /// the volume and its file system are named by UUID, the access is READ
     /// or WRITE, and the path and the subpath are already in the canonical
     /// form the public API admits. Whether the slot exists is the worker's
-    /// answer, not a check here.
+    /// answer, not a check here. Protected paths and paths that overlap are
+    /// still the caller's or the worker's to refuse.
     pub fn validate(&self) -> Result<(), VolumeRequestError> {
         present(&self.operation_id, "operation_id")?;
         present(&self.sandbox_id, "sandbox_id")?;
@@ -137,6 +138,9 @@ impl AttachVolumeResponse {
     /// A volume that another attachment holds and an unknown outcome are
     /// never proof, whatever evidence comes along. A worker that predates
     /// the call sends no evidence, so its refusal is no proof either.
+    ///
+    /// The answer tells of this operation at the time of the answer. It is
+    /// no proof of who holds the volume now.
     pub fn safe_to_reuse(&self) -> bool {
         matches!(
             self.outcome(),
@@ -155,6 +159,9 @@ impl AttachVolumeResponse {
 impl DetachVolumeResponse {
     /// True only when the worker says that the disk is in no slot of the
     /// sandbox: after a detach, or when it found no such attachment.
+    ///
+    /// The answer tells of this operation at the time of the answer. It is
+    /// no proof of who holds the volume now.
     pub fn disconnected(&self) -> bool {
         matches!(
             self.outcome(),

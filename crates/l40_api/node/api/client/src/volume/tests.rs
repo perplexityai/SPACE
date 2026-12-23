@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use pplx_space_bearer_token::{
+    SPACE_NODE_API_TOKEN_PATH_ENV, SpaceBearerToken, space_bearer_token,
+};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::body::Body;
 use tonic::codegen::http;
@@ -355,7 +358,15 @@ async fn client_of(code: Code) -> (RuntimeClient, Arc<AtomicUsize>) {
     (RuntimeClient::new(channel, addr), calls)
 }
 
+const OWNED_TOKEN: &str = "volume-test-token-of-a-file";
+
+// The token path names a file of this test, as the simulator's test process
+// does: with none, the client reads the token file of the host when it has
+// one. The parent keeps the file until its child exits.
 fn enter_client_process() -> bool {
+    let tokens = tempfile::tempdir().expect("create test token directory");
+    let node_api = tokens.path().join("node-api.token");
+    std::fs::write(&node_api, OWNED_TOKEN).expect("write node-api token");
     pplx_space_test_env::enter_test_process(&[
         (
             "SPACE_INTERNAL_RPC_INSECURE_DEV",
@@ -365,6 +376,7 @@ fn enter_client_process() -> bool {
             "SPACE_INTERNAL_TOKEN",
             Some(std::ffi::OsStr::new("volume-test-token")),
         ),
+        (SPACE_NODE_API_TOKEN_PATH_ENV, Some(node_api.as_os_str())),
     ])
 }
 
@@ -373,6 +385,13 @@ async fn each_volume_call_is_sent_once_and_an_invalid_one_is_not_sent() {
     if !enter_client_process() {
         return;
     }
+    // The client sends the token of this test's file, whatever the host has.
+    assert_eq!(
+        space_bearer_token(SpaceBearerToken::NodeApi)
+            .ok()
+            .as_deref(),
+        Some(OWNED_TOKEN)
+    );
 
     // An old worker: one request each, a refusal that proves nothing.
     let (mut client, calls) = client_of(Code::Unimplemented).await;
