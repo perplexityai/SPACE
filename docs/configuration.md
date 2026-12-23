@@ -281,6 +281,15 @@ Turn it on only when all of these hold:
    capacity included, runs a release that knows the setting. An older one
    ignores it.
 5. Emit is on everywhere before require is on anywhere.
+6. node-ctl's clear of an orphaned sandbox's override
+   (`SPACE_NODECTL_CLEAR_ORPHANED_SANDBOX_OVERRIDES`) is off on every node
+   where this setting is on, or this setting stays off on nodes that need that
+   clear. The clear carries no reference, and emitting references doesn't
+   change that: it is sent only for a sandbox whose cluster record names no
+   template, so there is no template default for the reference to name. Sandbox
+   Manager refuses the clear and writes nothing, so the override stays in force
+   until the cluster replaces it or the clear is retried with this setting off.
+   This holds until the clear has a form this setting accepts.
 
 Turned on early, the refused senders stop working on that node:
 
@@ -290,9 +299,6 @@ Turned on early, the refused senders stop working on that node:
   each refusal is an error for that item only, and the cluster retries it, so
   policy stops converging on that node. An older node-ctl ends its sandbox pass
   at the first refusal.
-- node-ctl's clear of an orphaned sandbox's override
-  (`SPACE_NODECTL_CLEAR_ORPHANED_SANDBOX_OVERRIDES`) is refused, since it
-  carries no reference.
 - A shim that sends no reference: Kubernetes `Create` and `Start` fail, so
   pods on that node don't start. Evacuating a stopped sandbox to that node
   (`SPACE_NODE_DRAIN_REPLACE_STOPPED_EVACUATIONS`) isn't acknowledged until the
