@@ -1,0 +1,37 @@
+-- no-transaction
+-- squawk-disable-assume-in-transaction
+-- The volumes that are bound to one sandbox, for the check of the foreign key
+-- that the next migration adds from volumes.bound_sandbox_id to sandboxes: a
+-- statement that removes a sandbox row looks for a volume that is still bound
+-- to it.
+-- The key of the bind state, (id, bound_sandbox_id), leads with the volume, so
+-- without this index that read is a scan of volumes. Not partial on
+-- bound volumes: the migration guard forbids partial indexes (see
+-- db/README.md). An available volume has NULL here; B-tree deduplication
+-- stores those entries as posting lists.
+--
+-- bound_sandbox_id becomes an indexed column, so the updates that set or clear
+-- it (a reservation, a cancel, a release) are no longer HOT. They already
+-- change it in volumes_id_bound_sandbox_id_key, so they were not HOT before.
+--
+-- CONCURRENTLY because volumes takes writes on every mount and every release:
+-- a plain build holds SHARE on the table and would stall them for its
+-- duration. That makes this a single-statement `-- no-transaction` migration,
+-- which the migrator does not retry. A failed build can leave an INVALID index
+-- behind with no history row. There is no IF NOT EXISTS so that a rerun fails
+-- on that index instead of skipping it and recording the migration as applied.
+-- To recover, run this migration's down statement by hand and rerun; the
+-- migrator's `down` would roll back the previous migration, since this one has
+-- no history row.
+--
+-- The statement must be the file's only one, so it cannot set its own lock or
+-- statement timeout and runs under the session's (see db/README.md). Building
+-- concurrently takes SHARE UPDATE EXCLUSIVE, which does not block writers. It
+-- waits for every transaction in the database whose snapshot is older than its
+-- second scan, whatever tables that transaction reads, so a long-running one
+-- can hold the build past the session's lock timeout and leave an INVALID
+-- index.
+-- prefer-robust-stmts asks for the IF NOT EXISTS left out above.
+-- squawk-ignore require-lock-timeout, require-statement-timeout, prefer-robust-stmts
+CREATE INDEX CONCURRENTLY volumes_bound_sandbox_id_idx
+    ON public.volumes USING btree (bound_sandbox_id);
