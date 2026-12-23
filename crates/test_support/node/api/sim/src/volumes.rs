@@ -19,7 +19,7 @@ use tonic::Status;
 use crate::state::SimState;
 
 /// A step that fails the next time a volume call reaches it. Each fault is
-/// used up by one call.
+/// used up by one call, and one attach uses up one mount fault at most.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SimVolumeFault {
     /// The guest path holds entries; the disk is not put into the slot.
@@ -90,10 +90,12 @@ fn first_answer<Q: PartialEq, R: Clone>(
     Some(if first == request {
         Ok(reply.clone())
     } else {
-        Err(Status::already_exists(
-            "operation_id was used with other input",
-        ))
+        Err(other_input())
     })
+}
+
+fn other_input() -> Status {
+    Status::already_exists("operation_id was used with other input")
 }
 
 impl SimVolumes {
@@ -106,6 +108,17 @@ impl SimVolumes {
     fn take(&mut self, fault: SimVolumeFault) -> bool {
         let found = self.faults.iter().position(|next| *next == fault);
         found.map(|index| self.faults.remove(index)).is_some()
+    }
+
+    // The mount fault that was queued first, of either kind.
+    fn take_mount_fault(&mut self) -> Option<SimVolumeFault> {
+        let found = self.faults.iter().position(|next| {
+            matches!(
+                next,
+                SimVolumeFault::Mount | SimVolumeFault::MountAndDeviceDetach
+            )
+        })?;
+        Some(self.faults.remove(found))
     }
 
     fn in_sandbox(&self, sandbox_id: &str, volume_id: &str) -> bool {
@@ -132,6 +145,11 @@ impl SimVolumes {
         request
             .validate()
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        // The two calls share one space of operation_id: under the ID of a
+        // detach an attach is other input.
+        if self.detaches.contains_key(&request.operation_id) {
+            return Err(other_input());
+        }
         if let Some(answer) = first_answer(&self.attaches, &request.operation_id, &request) {
             return answer;
         }
@@ -194,8 +212,9 @@ impl SimVolumes {
             return (AttachOutcome::DeviceAttachFailed, unused);
         }
         self.steps.mounts += 1;
-        let mounted = !self.take(SimVolumeFault::Mount);
-        let stuck = self.take(SimVolumeFault::MountAndDeviceDetach);
+        let fault = self.take_mount_fault();
+        let mounted = fault != Some(SimVolumeFault::Mount);
+        let stuck = fault == Some(SimVolumeFault::MountAndDeviceDetach);
         if !mounted || stuck {
             self.steps.device_detaches += 1;
         }
@@ -231,6 +250,9 @@ impl SimVolumes {
         request
             .validate()
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        if self.attaches.contains_key(&request.operation_id) {
+            return Err(other_input());
+        }
         if let Some(answer) = first_answer(&self.detaches, &request.operation_id, &request) {
             return answer;
         }
