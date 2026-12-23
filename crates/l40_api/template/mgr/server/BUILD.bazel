@@ -227,6 +227,7 @@ space_rust_test(
         "src/service/tests/capabilities_rpc.rs",
         "src/service/tests/digest_claim.rs",
         "src/service/tests/export.rs",
+        "src/service/tests/guarded_writes.rs",
         "src/service/tests/import_rpc.rs",
         "src/service/tests/lookup_rpc.rs",
         "src/service/tests/manifest_write.rs",
