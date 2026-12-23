@@ -1378,16 +1378,20 @@ impl NodeCtlService {
             .ok_or_else(refused)?;
         facets::validate_refs(std::slice::from_ref(&reference))
             .map_err(Status::invalid_argument)?;
-        let Some(pending) = self.pending_refreshes.claim(reference.clone()) else {
-            return Ok(Response::new(RefreshFacetStateResponse {}));
-        };
-        self.tx
-            .send(WorkItem::ManualRefresh {
-                refs: vec![reference],
-                pending: Some(pending),
-            })
+        // The ref is recorded as waiting only once a queue slot is held, and
+        // queued in the same step, so no request is answered as already
+        // waiting for an item that a cancelled request never queued.
+        let permit = self
+            .tx
+            .reserve()
             .await
             .map_err(|_closed| Status::unavailable("node-ctl worker stopped"))?;
+        if let Some(pending) = self.pending_refreshes.claim(reference.clone()) {
+            permit.send(WorkItem::ManualRefresh {
+                refs: vec![reference],
+                pending: Some(pending),
+            });
+        }
         Ok(Response::new(RefreshFacetStateResponse {}))
     }
 }

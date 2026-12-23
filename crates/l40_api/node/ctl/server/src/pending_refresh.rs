@@ -45,8 +45,9 @@ impl PendingRefreshes {
 }
 
 /// A ref recorded as waiting, released when this is dropped: by the worker
-/// as it takes the item, or with the item when its send fails or the
-/// request is cancelled before the send completes.
+/// as it takes the item, or with an item dropped unrun when the worker
+/// stops. A request claims only while it holds a queue slot and queues in
+/// the same step, so a claim never outlives a request that didn't queue.
 #[derive(Debug)]
 pub(crate) struct PendingClaim {
     reference: FacetRef,

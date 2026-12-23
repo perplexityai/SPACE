@@ -56,6 +56,8 @@ impl SandboxManagerServiceOptions {
     /// - template-manager is a socket under `scratch` that nothing binds, so a
     ///   dialed lookup fails to connect and a shared-channel lookup is
     ///   `Unavailable`.
+    /// - policy refresh requests are answered without being sent anywhere; a
+    ///   test that records them installs its own sender.
     pub(crate) fn for_test_in(scratch: &Path) -> Self {
         let run_dir = scratch.to_owned();
         Self {
@@ -87,6 +89,7 @@ impl SandboxManagerServiceOptions {
             create_cache_dir: Some(scratch.join("cache")),
             pause_reconciliation_backoff: None,
             snapshot_upload_retry_backoff_secs: None,
+            policy_refresh_sender: Some(Arc::new(|_| Box::pin(std::future::ready(Ok(()))))),
         }
     }
 }
@@ -95,5 +98,25 @@ impl SandboxManagerService {
     /// A service built from [`SandboxManagerServiceOptions::for_test`].
     pub(crate) fn for_test(conn: crate::db::Connection) -> Self {
         Self::new_with_options(conn, SandboxManagerServiceOptions::for_test())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::FutureExt as _;
+
+    use super::*;
+
+    /// Test services answer a policy refresh without sending it anywhere,
+    /// so a mismatch in a test never reaches the host's node-ctl.
+    #[test]
+    fn test_options_send_no_policy_refresh() {
+        let send = SandboxManagerServiceOptions::for_test()
+            .policy_refresh_sender
+            .expect("a test-owned sender");
+
+        let answer = send(pplx_space_sandbox_model::SandboxId::new()).now_or_never();
+
+        assert!(matches!(answer, Some(Ok(()))));
     }
 }

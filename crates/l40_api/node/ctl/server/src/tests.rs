@@ -1499,8 +1499,8 @@ async fn a_sandbox_refresh_during_its_run_queues_one_more() {
     task.await.expect("worker task");
 }
 
-/// A refresh whose send fails leaves nothing recorded, so the next request
-/// tries again rather than being answered as already waiting.
+/// A refresh sent after the worker stopped leaves nothing recorded, so the
+/// next request tries again rather than being answered as already waiting.
 #[tokio::test]
 async fn a_failed_send_leaves_no_refresh_waiting() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1520,10 +1520,12 @@ async fn a_failed_send_leaves_no_refresh_waiting() {
     }
 }
 
-/// A request cancelled while its send waits on a full queue leaves nothing
-/// recorded.
+/// A request waiting on a full queue records nothing until it queues. When
+/// it is cancelled, a second request for the same sandbox that was waiting
+/// with it still queues the refresh once there's room, rather than being
+/// answered as already waiting.
 #[tokio::test]
-async fn a_cancelled_send_leaves_no_refresh_waiting() {
+async fn a_cancelled_send_leaves_the_next_request_to_queue() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (service, mut rx) = refresh_test_service(dir.path()).await;
     let mut fillers = 0;
@@ -1531,25 +1533,38 @@ async fn a_cancelled_send_leaves_no_refresh_waiting() {
         fillers += 1;
     }
     let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
-    let send = refresh_as(
-        &service,
-        sandbox_manager_peer(),
-        vec![sandbox_policy_ref(&sandbox_id)],
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), send)
-            .await
-            .is_err(),
-        "the send waits on the full queue"
-    );
+    let send = || {
+        refresh_as(
+            &service,
+            sandbox_manager_peer(),
+            vec![sandbox_policy_ref(&sandbox_id)],
+        )
+    };
+    let mut first = Box::pin(send());
+    let mut second = Box::pin(send());
+    for (name, request) in [("first", &mut first), ("second", &mut second)] {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), request.as_mut())
+                .await
+                .is_err(),
+            "the {name} request waits on the full queue"
+        );
+    }
     assert!(service.pending_refreshes.is_empty());
-    assert_eq!(queued_refreshes(&mut rx).len(), fillers);
-    refresh_as(
-        &service,
-        sandbox_manager_peer(),
-        vec![sandbox_policy_ref(&sandbox_id)],
-    )
-    .await
-    .expect("queued once there's room");
-    assert_eq!(queued_refreshes(&mut rx).len(), 1);
+
+    drop(first);
+    rx.recv().await.expect("a filler");
+    tokio::time::timeout(Duration::from_secs(30), second)
+        .await
+        .expect("queued once there's room")
+        .expect("answered");
+
+    let queued = queued_refreshes(&mut rx);
+    assert_eq!(queued.len(), fillers);
+    let facet_ref =
+        dirty_state::FacetRef::from_proto(sandbox_policy_ref(&sandbox_id)).expect("ref");
+    assert!(
+        matches!(queued.last(), Some(WorkItem::ManualRefresh { refs, .. }) if *refs == [facet_ref]),
+        "the refresh is queued: {queued:?}"
+    );
 }

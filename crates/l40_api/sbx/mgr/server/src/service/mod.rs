@@ -1041,6 +1041,10 @@ pub struct SandboxManagerServiceOptions {
     /// keeps the job queue's production schedule.
     #[cfg(test)]
     pub(crate) snapshot_upload_retry_backoff_secs: Option<Vec<u64>>,
+    /// Sends Sandbox Manager's policy refresh requests. `None` sends them
+    /// to node-ctl.
+    #[cfg(test)]
+    pub(crate) policy_refresh_sender: Option<policy_refresh::SendRefresh>,
 }
 
 impl Default for SandboxManagerServiceOptions {
@@ -1078,8 +1082,23 @@ impl Default for SandboxManagerServiceOptions {
             pause_reconciliation_backoff: None,
             #[cfg(test)]
             snapshot_upload_retry_backoff_secs: None,
+            #[cfg(test)]
+            policy_refresh_sender: None,
         }
     }
+}
+
+/// The service's policy refresh: requests go to node-ctl, unless a test's
+/// options name another sender.
+fn policy_refresh_for(options: &SandboxManagerServiceOptions) -> policy_refresh::PolicyRefresh {
+    #[cfg(test)]
+    if let Some(send) = &options.policy_refresh_sender {
+        return policy_refresh::PolicyRefresh::with_sender(
+            options.task_tracker.clone(),
+            send.clone(),
+        );
+    }
+    policy_refresh::PolicyRefresh::new(options.task_tracker.clone())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1689,6 +1708,7 @@ impl SandboxManagerService {
         options: SandboxManagerServiceOptions,
         config: crate::config::SandboxConfig,
     ) -> Self {
+        let policy_refresh = policy_refresh_for(&options);
         let expected_route_verification_key_generation = options
             .route_ed25519_verification_bundle
             .as_ref()
@@ -1880,7 +1900,7 @@ impl SandboxManagerService {
                 false,
             ),
             requires_guarded_cluster_policy_writes: guarded_writes::required_from_env(),
-            policy_refresh: policy_refresh::PolicyRefresh::new(options.task_tracker.clone()),
+            policy_refresh,
             runtime_upgrade_attempt_finality: pplx_space_env_vars::env_flag_var(
                 runtime_upgrade::ATTEMPT_FINALITY_ENABLED_ENV,
                 false,
