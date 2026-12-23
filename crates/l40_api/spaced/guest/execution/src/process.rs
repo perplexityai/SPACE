@@ -40,6 +40,10 @@ const PROCESS_OUTPUT_RETENTION_MIN_BYTES: usize = 16 * 1024 * 1024;
 // cap them as well as the output bytes. Completed records are evicted first
 // under pressure; if every slot belongs to a running process, admission fails.
 const PROCESS_RECORD_LIMIT: usize = 128;
+// Ids of completed records evicted under pressure, kept claimed until the
+// record's retention would have ended. Past this many, the one whose process
+// completed first is forgotten.
+const EVICTED_PROCESS_ID_LIMIT: usize = 4_096;
 // How long a completed record, and so its exit, stays connectable: a client
 // that reattaches after the command ends still reads `process_exited`. Its
 // output is released `COMPLETED_PROCESS_OUTPUT_RETENTION` after the exit, so
@@ -649,6 +653,7 @@ fn bound_start_admission_hold(
 #[derive(Clone)]
 pub(super) struct ProcessRegistry {
     records: Arc<DashMap<ProcessId, ProcessEntry>>,
+    evicted_ids: Arc<std::sync::Mutex<EvictedProcessIds>>,
     record_slots: Arc<Semaphore>,
     shared_output_slots: Arc<Semaphore>,
     /// Whether the retention reaper is running. It runs only while a
@@ -676,8 +681,45 @@ impl ProcessEntry {
     }
 }
 
+/// Evicted process ids, each with the completion time of its process, which
+/// sets when the id is free again.
+#[derive(Default)]
+struct EvictedProcessIds(std::collections::HashMap<ProcessId, tokio::time::Instant>);
+
+impl EvictedProcessIds {
+    fn insert(&mut self, process_id: ProcessId, completed_at: tokio::time::Instant) {
+        // An eviction can be overtaken by a later one of the same id.
+        self.0
+            .entry(process_id)
+            .and_modify(|claimed| *claimed = completed_at.max(*claimed))
+            .or_insert(completed_at);
+        if self.0.len() <= EVICTED_PROCESS_ID_LIMIT {
+            return;
+        }
+        self.0
+            .retain(|_, completed_at| completed_at.elapsed() <= COMPLETED_PROCESS_RETENTION);
+        if self.0.len() > EVICTED_PROCESS_ID_LIMIT
+            && let Some(oldest) = self
+                .0
+                .iter()
+                .min_by_key(|(_, completed_at)| **completed_at)
+                .map(|(process_id, _)| process_id.clone())
+        {
+            self.0.remove(&oldest);
+        }
+    }
+
+    fn contains(&self, process_id: &ProcessId) -> bool {
+        self.0
+            .get(process_id)
+            .is_some_and(|completed_at| completed_at.elapsed() <= COMPLETED_PROCESS_RETENTION)
+    }
+}
+
 /// Why a process id could not be claimed.
 enum ProcessIdTaken {
+    /// Its process completed and its record was evicted.
+    Evicted,
     /// Another admitted start holds it and has not published its process.
     Starting,
     Published,
@@ -796,6 +838,7 @@ impl ProcessRegistry {
     pub(super) fn new(output_budget: ProcessOutputBudget) -> Self {
         Self {
             records: Arc::new(DashMap::new()),
+            evicted_ids: Arc::default(),
             record_slots: Arc::new(Semaphore::new(PROCESS_RECORD_LIMIT)),
             shared_output_slots: Arc::new(Semaphore::new(output_budget.shared)),
             reaper_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1646,6 +1689,9 @@ impl ProcessRegistry {
                 ProcessEntry::Published(_) => ProcessIdTaken::Published,
             }),
             dashmap::Entry::Vacant(vacant) => {
+                if self.evicted_ids().contains(process_id) {
+                    return Err(ProcessIdTaken::Evicted);
+                }
                 vacant.insert(ProcessEntry::Starting);
                 Ok(ProcessIdClaim {
                     records: Arc::clone(&self.records),
@@ -1654,6 +1700,12 @@ impl ProcessRegistry {
                 })
             }
         }
+    }
+
+    fn evicted_ids(&self) -> std::sync::MutexGuard<'_, EvictedProcessIds> {
+        self.evicted_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn is_published(&self, process_id: &ProcessId) -> bool {
@@ -1691,13 +1743,25 @@ impl ProcessRegistry {
                         .map(|completed_at| (entry.key().clone(), completed_at))
                 })
                 .min_by_key(|(_, completed_at)| *completed_at);
-            let Some((process_id, _)) = completed else {
+            let Some((process_id, completed_at)) = completed else {
                 return Err(crate::refused(Status::resource_exhausted(
                     PROCESS_CAPACITY_MESSAGE,
                 )));
             };
-            self.records.remove(&process_id);
+            // Before the removal, so a claim never finds the id in neither place.
+            self.evicted_ids().insert(process_id.clone(), completed_at);
+            self.remove_completed(&process_id, completed_at);
         }
+    }
+
+    /// Removes the record of the process that completed at `completed_at`. A
+    /// later process can have taken its id since, and keeps its own record.
+    fn remove_completed(&self, process_id: &ProcessId, completed_at: tokio::time::Instant) {
+        self.records.remove_if(process_id, |_, entry| {
+            entry
+                .record()
+                .is_some_and(|record| record.journal.completed_at() == Some(completed_at))
+        });
     }
 
     fn get_record(&self, process_id: &ProcessId) -> Option<Arc<ProcessRecord>> {
@@ -1705,8 +1769,10 @@ impl ProcessRegistry {
             .records
             .get(process_id)
             .and_then(|entry| entry.record().cloned())?;
-        if record.journal.is_expired() {
-            self.records.remove(process_id);
+        if let Some(completed_at) = record.journal.completed_at()
+            && record.journal.is_expired()
+        {
+            self.remove_completed(process_id, completed_at);
             return None;
         }
         Some(record)
@@ -1840,7 +1906,8 @@ impl ProcessRegistry {
             })
             .collect();
         for process_id in expired {
-            self.records.remove(&process_id);
+            // Removes the record only if it is still the expired one.
+            self.get_record(&process_id);
         }
         listed
     }
@@ -2163,6 +2230,14 @@ enum ProcessExitOutcome {
 
 fn process_id_in_use() -> Status {
     Status::already_exists("process id is already in use by a running or retained process")
+}
+
+/// The command may have run: say so, rather than read as a start that failed.
+fn process_replay_expired() -> Status {
+    with_start_reason(
+        Status::failed_precondition("process replay state expired"),
+        pplx_space_guest_process::status::PROCESS_REPLAY_EXPIRED,
+    )
 }
 
 fn validate_process_tag(tag: Option<String>) -> Result<Option<String>, Status> {
@@ -2494,14 +2569,7 @@ impl Process for ExecutionService {
                     .inner
                     .processes
                     .replay(&process_id, Some(0), false)
-                    .ok_or_else(|| {
-                        // The command may have run: say so, rather than read as
-                        // a start that failed.
-                        with_start_reason(
-                            Status::failed_precondition("process replay state expired"),
-                            pplx_space_guest_process::status::PROCESS_REPLAY_EXPIRED,
-                        )
-                    })?;
+                    .ok_or_else(process_replay_expired)?;
                 return Ok(Response::new(
                     replay_process_event_stream(replay) as Self::StartStream
                 ));
@@ -2510,6 +2578,11 @@ impl Process for ExecutionService {
             IdempotencyLookup::Reserved(reservation) => reservation,
         };
 
+        // Before the reservation, which may evict another process's record: a
+        // start that cannot run must not cost anyone their history.
+        if self.inner.processes.evicted_ids().contains(&process_id) {
+            return Err(process_replay_expired());
+        }
         let process_reservation = self.inner.processes.reserve()?;
         // Before the start begins: a refused thread ends this start with its
         // key released, so a retry with the same key can succeed.
@@ -2540,6 +2613,8 @@ impl Process for ExecutionService {
         let process_id_claim = match self.inner.processes.claim(&process_id) {
             Ok(claim) => claim,
             Err(ProcessIdTaken::Published) => return Err(process_id_in_use()),
+            // A reconnect cannot succeed either: the record is gone.
+            Err(ProcessIdTaken::Evicted) => return Err(process_replay_expired()),
             // `AlreadyExists` would send the caller to reconnect, which cannot
             // succeed until the other start publishes its process.
             Err(ProcessIdTaken::Starting) => {
