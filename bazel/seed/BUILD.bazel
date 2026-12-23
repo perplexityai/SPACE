@@ -144,7 +144,7 @@ _SEED_PACKAGES = {
 run_binary(
     name = "dpkg_database",
     srcs = select({
-        setting: [str(label) for package in packages for label in (package.control, package.data)]
+        setting: [str(p.control) for p in packages] + [str(p.data) for p in packages]
         for setting, packages in _SEED_PACKAGES.items()
     }),
     outs = ["dpkg_database.tar"],

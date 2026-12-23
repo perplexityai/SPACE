@@ -175,6 +175,10 @@ def _read_payload(path: Path, zstd: Path | None) -> tuple[tuple[str, ...], dict[
             elif member.islnk():
                 hardlinks[name] = _member_path(member.linkname)
     for name, target in hardlinks.items():
+        seen = {name}
+        while target in hardlinks and target not in seen:
+            seen.add(target)
+            target = hardlinks[target]
         if target not in checksums:
             raise ValueError(f"hard link {name} has no regular target {target}")
         checksums[name] = checksums[target]

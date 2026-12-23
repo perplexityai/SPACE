@@ -120,6 +120,138 @@ def _resolve_symlink_chain(
     raise AssertionError(f"symlink chain exceeded {max_hops} hops starting at {path} (at {cur})")
 
 
+def _debian_order(char: str) -> int:
+    if char.isdigit():
+        return 0
+    if char.isalpha():
+        return ord(char)
+    if char == "~":
+        return -1
+    return ord(char) + 256
+
+
+def _verrevcmp(left: str, right: str) -> int:
+    # A port of dpkg's lib/dpkg/version.c verrevcmp().
+    i = j = 0
+    while i < len(left) or j < len(right):
+        while (i < len(left) and not left[i].isdigit()) or (
+            j < len(right) and not right[j].isdigit()
+        ):
+            left_order = _debian_order(left[i]) if i < len(left) else 0
+            right_order = _debian_order(right[j]) if j < len(right) else 0
+            if left_order != right_order:
+                return left_order - right_order
+            i += 1
+            j += 1
+        while i < len(left) and left[i] == "0":
+            i += 1
+        while j < len(right) and right[j] == "0":
+            j += 1
+        first_diff = 0
+        while i < len(left) and left[i].isdigit() and j < len(right) and right[j].isdigit():
+            first_diff = first_diff or ord(left[i]) - ord(right[j])
+            i += 1
+            j += 1
+        if i < len(left) and left[i].isdigit():
+            return 1
+        if j < len(right) and right[j].isdigit():
+            return -1
+        if first_diff:
+            return first_diff
+    return 0
+
+
+def _compare_versions(left: str, right: str) -> int:
+    """Order two Debian versions as dpkg does; the result's sign is what matters."""
+
+    def split(version: str) -> tuple[int, str, str]:
+        epoch, _, rest = version.partition(":") if ":" in version else ("0", "", version)
+        upstream, _, revision = rest.rpartition("-") if "-" in rest else (rest, "", "")
+        return int(epoch), upstream, revision
+
+    left_epoch, left_upstream, left_revision = split(left)
+    right_epoch, right_upstream, right_revision = split(right)
+    if left_epoch != right_epoch:
+        return left_epoch - right_epoch
+    return _verrevcmp(left_upstream, right_upstream) or _verrevcmp(left_revision, right_revision)
+
+
+_RELATIONS = {
+    "<<": lambda c: c < 0,
+    "<=": lambda c: c <= 0,
+    "=": lambda c: c == 0,
+    ">=": lambda c: c >= 0,
+    ">>": lambda c: c > 0,
+}
+_RELATION = re.compile(
+    r"^([a-z0-9][a-z0-9+.-]*)(?::[a-z0-9-]+)?\s*(?:\((<<|<=|=|>=|>>)\s*(\S+)\))?$"
+)
+
+
+def _unmet_dependencies(records: dict[str, dict[str, str]]) -> list[str]:
+    """Depends/Pre-Depends of installed packages that no installed package satisfies."""
+    provided: dict[str, list[str | None]] = {}
+    for name, fields in records.items():
+        provided.setdefault(name, []).append(fields["Version"])
+        for entry in filter(None, (e.strip() for e in fields.get("Provides", "").split(","))):
+            match = _RELATION.match(entry)
+            if match is None:
+                raise AssertionError(f"{name}: unparsable Provides entry {entry!r}")
+            provided.setdefault(match.group(1), []).append(match.group(3))
+
+    def satisfied(alternative: str) -> bool:
+        match = _RELATION.match(alternative.strip())
+        if match is None:
+            raise AssertionError(f"unparsable dependency {alternative!r}")
+        name, relation, version = match.groups()
+        for candidate in provided.get(name, []):
+            if relation is None:
+                return True
+            if candidate is not None and _RELATIONS[relation](
+                _compare_versions(candidate, version)
+            ):
+                return True
+        return False
+
+    unmet = []
+    for name, fields in sorted(records.items()):
+        for field in ("Pre-Depends", "Depends"):
+            for clause in filter(None, (c.strip() for c in fields.get(field, "").split(","))):
+                if not any(satisfied(alternative) for alternative in clause.split("|")):
+                    unmet.append(f"{name} {field}: {clause}")
+    return unmet
+
+
+class DebianVersionTest(unittest.TestCase):
+    def test_compare_versions(self) -> None:
+        for older, newer in (
+            ("1.0", "1.1"),
+            ("1.0~rc1", "1.0"),
+            ("1.0", "1.0a"),
+            ("1.0-1", "1.0-1ubuntu1"),
+            ("2.9", "2.10"),
+            ("1:2.0", "2:1.0"),
+            ("1.0", "1.0+b1"),
+            ("2.43-2ubuntu2", "2.43-2ubuntu2.3"),
+        ):
+            with self.subTest(older=older, newer=newer):
+                self.assertLess(_compare_versions(older, newer), 0)
+                self.assertGreater(_compare_versions(newer, older), 0)
+        self.assertEqual(_compare_versions("1.0", "0:1.0-0"), 0)
+
+    def test_unmet_dependencies(self) -> None:
+        records = {
+            "app": {"Version": "1", "Depends": "libc6 (>= 2.40), mail-transport-agent | exim4"},
+            "libc6": {"Version": "2.43-2"},
+            "postfix": {"Version": "3", "Provides": "mail-transport-agent"},
+            "tool": {"Version": "1", "Pre-Depends": "libc6 (>> 2.43-2)", "Depends": "missing"},
+        }
+        self.assertEqual(
+            _unmet_dependencies(records),
+            ["tool Pre-Depends: libc6 (>> 2.43-2)", "tool Depends: missing"],
+        )
+
+
 class VerifySeedRootfsTest(unittest.TestCase):
     def setUp(self) -> None:
         if "TEST_SRCDIR" not in os.environ and not os.environ.get("SEED_ROOTFS"):
@@ -249,6 +381,8 @@ class VerifySeedRootfsTest(unittest.TestCase):
                 )
                 if "Package" in fields:
                     records[fields["Package"]] = fields
+            # The seed must be a consistent install for apt-get to add packages on top.
+            self.assertEqual(_unmet_dependencies(records), [])
             # libc6 is only a transitive dependency of the requested packages.
             libc = records["libc6"]
             self.assertEqual(libc["Status"], "install ok installed")
@@ -259,8 +393,11 @@ class VerifySeedRootfsTest(unittest.TestCase):
                 qualified = f"{package}:{fields['Architecture']}"
                 with self.subTest(package=package):
                     self.assertTrue(
-                        {f"./var/lib/dpkg/info/{package}.list",
-                         f"./var/lib/dpkg/info/{qualified}.list"} & names
+                        {
+                            f"./var/lib/dpkg/info/{package}.list",
+                            f"./var/lib/dpkg/info/{qualified}.list",
+                        }
+                        & names
                     )
 
     def test_critical_permissions_and_ownership(self) -> None:
