@@ -21,7 +21,10 @@ import (
 )
 
 // The reference to the network policy a cluster-built Pod expects its sandbox
-// to hold. No Pod renderer sets it yet.
+// to hold. The Pod renderer's constant for it is
+// SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION in
+// crates/l40_api/sandbox/pod/src/lib.rs; a test there checks both name the same
+// key.
 const sandboxExpectedNetworkPolicyRefAnnotation = "space.pplx.net/expected-network-policy-ref"
 
 // The health service a sandbox-manager serves when it checks an expected

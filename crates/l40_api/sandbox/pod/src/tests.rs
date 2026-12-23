@@ -513,6 +513,7 @@ fn test_runtime<'a>(
         network_policy_json,
         network_policy_generation: 1,
         network_policy_authority: PolicyAuthority::Cluster,
+        expected_network_policy_ref: None,
         vcpu: None,
         memory_mib: None,
         disk_mib: None,
@@ -1863,6 +1864,7 @@ fn sandbox_pod_renders_local_policy_authorities_and_disk_io_limits() {
             runtime: SandboxRuntimePodMetadata {
                 auto_lifecycle_authority: PolicyAuthority::Local,
                 network_policy_authority: PolicyAuthority::Local,
+                expected_network_policy_ref: None,
                 disk_io_limits: pplx_space_execution_spec::DiskIoLimits::try_new(5_000, 200)
                     .unwrap(),
                 ..test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json)
@@ -2863,6 +2865,7 @@ fn placement_test_runtime<'a>(
         network_policy_json,
         network_policy_generation: 1,
         network_policy_authority: PolicyAuthority::Cluster,
+        expected_network_policy_ref: None,
         vcpu: None,
         memory_mib: None,
         disk_mib: None,
@@ -4931,4 +4934,145 @@ fn an_ordinary_suspended_restore_renders_no_cold_boot_intent() {
         Some("suspend")
     );
     assert!(!annotations.contains_key(SANDBOX_RESTORE_TARGET_ENVIRONMENT_ANNOTATION));
+}
+
+fn expected_policy_ref_test_value() -> pplx_space_net_common::EffectiveNetworkPolicyRef {
+    pplx_space_net_common::EffectiveNetworkPolicyRef::cluster(
+        pplx_space_net_common::EffectiveNetworkPolicyRefScope::Sandbox,
+        TEST_SANDBOX_ID.to_string(),
+        3,
+        "a".repeat(64),
+    )
+    .unwrap()
+}
+
+fn expected_policy_ref_annotation(pod: &Pod) -> Option<&str> {
+    pod.metadata
+        .annotations
+        .as_ref()?
+        .get(SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION)
+        .map(String::as_str)
+}
+
+fn expected_policy_ref_restore_pod(
+    runtime: SandboxRuntimePodMetadata<'_>,
+    runtime_upgrade: Option<PodRuntimeUpgrade<'_>>,
+) -> Pod {
+    let env = BTreeMap::new();
+    build_sandbox_pod(
+        &test_pod_config(),
+        SandboxPodRequest::Restore {
+            stopped_materialization: None,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Disk,
+            common: test_common("space-sbx-expected-ref-g2", TEST_SANDBOX_ID, 2, &env),
+            runtime,
+            suspend_restore_storage_uri: None,
+            suspend_restore_source_node: Some("worker-source"),
+            fork_disk_restore: None,
+            direct_node_name: Some("worker-source"),
+            preferred_node_name: None,
+            restore_node_shortlist: Vec::new(),
+            extra_tolerations: &[],
+            extra_required_affinity: None,
+            node_group_placement: None,
+            runtime_upgrade: runtime_upgrade.map(Box::new),
+            cold_boot_target_environment: None,
+        },
+    )
+}
+
+/// A cold-create or restore Pod carries the expected reference in the form
+/// the shim parses; a Pod without one renders no annotation.
+#[test]
+fn an_expected_policy_ref_renders_on_cold_create_and_restore_pods() {
+    let auto_lifecycle_json = test_auto_lifecycle_json();
+    let network_policy_json = test_network_policy_json();
+    let sandbox_owner = test_sandbox_owner();
+    let expected = expected_policy_ref_test_value();
+    let rendered = format!(
+        "cluster:sandbox:{TEST_SANDBOX_ID}:generation:3:sha256:{}",
+        "a".repeat(64)
+    );
+    let without = test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json);
+    let with = SandboxRuntimePodMetadata {
+        expected_network_policy_ref: Some(&expected),
+        ..without
+    };
+    let env = BTreeMap::new();
+
+    let cold = |runtime| {
+        build_sandbox_pod(
+            &test_pod_config(),
+            on_demand_request(
+                test_common("space-sbx-expected-ref-g1", TEST_SANDBOX_ID, 1, &env),
+                runtime,
+            ),
+        )
+    };
+    assert_eq!(
+        expected_policy_ref_annotation(&cold(with)),
+        Some(rendered.as_str())
+    );
+    assert_eq!(expected_policy_ref_annotation(&cold(without)), None);
+
+    assert_eq!(
+        expected_policy_ref_annotation(&expected_policy_ref_restore_pod(with, None)),
+        Some(rendered.as_str())
+    );
+    assert_eq!(
+        expected_policy_ref_annotation(&expected_policy_ref_restore_pod(without, None)),
+        None
+    );
+}
+
+/// Sandbox Manager refuses a reference on a runtime upgrade's Start, so an
+/// upgrade Pod renders none even when its runtime carries one.
+#[test]
+fn a_runtime_upgrade_pod_renders_no_expected_policy_ref() {
+    let auto_lifecycle_json = test_auto_lifecycle_json();
+    let network_policy_json = test_network_policy_json();
+    let sandbox_owner = test_sandbox_owner();
+    let expected = expected_policy_ref_test_value();
+    let runtime = SandboxRuntimePodMetadata {
+        expected_network_policy_ref: Some(&expected),
+        ..test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json)
+    };
+    let upgrade = PodRuntimeUpgrade {
+        operation_id: Uuid::from_u128(0x019f_8000_0000_7000_8000_0000_0000_0011),
+        target_environment: pplx_space_execution_spec::EnvironmentReference::new(
+            pplx_space_content_digest::Digest::sha256([7; 32]),
+        ),
+        authorization_id: "environment-block-e0",
+        authorization_reason: "e0 runs a blocked runtime",
+        memory_loss: false,
+        target_state: PodRuntimeUpgradeTargetState::Started,
+        checkpoint_local_artifact_id: None,
+    };
+
+    let pod = expected_policy_ref_restore_pod(runtime, Some(upgrade));
+
+    assert_eq!(
+        pod.metadata
+            .annotations
+            .as_ref()
+            .unwrap()
+            .get(SANDBOX_CHECKPOINT_ANNOTATION)
+            .map(String::as_str),
+        Some(RUNTIME_UPGRADE_CHECKPOINT)
+    );
+    assert_eq!(expected_policy_ref_annotation(&pod), None);
+}
+
+/// The shim reads the annotation under its own constant; both name the same
+/// key.
+#[test]
+fn the_shim_reads_the_expected_policy_ref_annotation_by_the_same_name() {
+    let shim = include_str!("../../../../../shim/guarded_policy.go");
+    let declaration = format!(
+        "const sandboxExpectedNetworkPolicyRefAnnotation = \"{SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION}\""
+    );
+    assert!(
+        shim.lines().any(|line| line.trim() == declaration),
+        "shim/guarded_policy.go must declare {declaration}"
+    );
 }

@@ -396,6 +396,7 @@ impl KubernetesSubstrate {
                 u64::try_from(sandbox.network_policy_generation).unwrap_or(0),
             ),
             network_policy_authority: PolicyAuthority::Cluster,
+            expected_network_policy_ref: None,
             vcpu: sandbox_vcpu_option(sandbox),
             memory_mib: sandbox_memory_mib_option(sandbox),
             disk_mib: sandbox_disk_mib_option(sandbox),

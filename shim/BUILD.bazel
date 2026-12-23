@@ -46,6 +46,11 @@ exports_files(
     visibility = ["//scripts/tests:__pkg__"],
 )
 
+exports_files(
+    ["guarded_policy.go"],
+    visibility = ["//crates/l40_api/sandbox/pod:__pkg__"],
+)
+
 go_library(
     name = "shim_lib",
     srcs = [
