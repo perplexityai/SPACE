@@ -417,6 +417,7 @@ pub(crate) async fn with_cluster_api_suspending_as<S>(
         ("SPACE_SNAPSHOT_BUCKET", Some(OsStr::new("test-bucket"))),
         ("SPACE_SNAPSHOT_REGION", Some(OsStr::new("us-east-1"))),
         ("SPACE_SUSPEND_DEFAULT_FORMAT", Some(OsStr::new(format))),
+        ("SPACE_SNAPSHOT_STREAM_BTRFS_SEND", None),
         // Service construction reads its feature-flag provider from the
         // environment; keep the child off any provider the host configures.
         ("SPACE_FLAGD_ENABLED", None),

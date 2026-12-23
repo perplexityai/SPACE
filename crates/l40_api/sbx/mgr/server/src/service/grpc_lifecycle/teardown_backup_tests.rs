@@ -1533,6 +1533,110 @@ async fn idle_retries_an_unanswered_source_inspection(#[case] retain: bool) {
     .await;
 }
 
+/// Never answers, and reports when it is asked.
+struct SilentInspector(std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
+
+#[async_trait::async_trait]
+impl crate::retained_source::RetainedSourceInspector for SilentInspector {
+    async fn inspect(
+        &self,
+        _: &crate::retained_source::RetainedSource,
+        _: crate::retained_source::InspectionLane,
+    ) -> crate::retained_source::RetainedSourceCheck {
+        if let Some(asked) = self.0.lock().unwrap().take() {
+            asked.send(()).unwrap();
+        }
+        std::future::pending().await
+    }
+}
+
+/// A slow lookup can leave an inspection less than its own deadline. Running
+/// out of time still retries, unless the upload job was already stored.
+#[rstest::rstest]
+#[case::inspecting(false)]
+#[case::submitted(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_retries_a_handoff_timeout_that_submitted_nothing(#[case] submitted: bool) {
+    use super::retired_teardown_tests::{drain, with_cluster_api_suspending_as};
+    use tokio::time::{advance, pause, resume, timeout};
+    let exercise = async move {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let (mut service, _node, sandbox) = due_capture_service_on(
+            retained_capture_node().await,
+            scratch.path(),
+            &volume,
+            SandboxState::Paused,
+        );
+        service.drain_retain_paused_capture = false;
+        let id = sandbox.to_string();
+        // The caller's own socket tells its staging from the worker's.
+        let mut caller = service.clone();
+        let staging = FakeVolumeManager::serve(Transfers::Completed);
+        caller.volume_manager_socket_path = staging.socket.clone();
+        let (pushing, _release) = staging.hold_next_push();
+        let stalled = if submitted {
+            caller = caller.with_retained_source_inspector(Arc::new(
+                crate::retained_source::FakeInspector::new(
+                    crate::retained_source::RetainedSourceCheck::Present { rootfs_bytes: 1 },
+                ),
+            ));
+            pushing
+        } else {
+            let (asked, inspecting) = tokio::sync::oneshot::channel();
+            caller = caller.with_retained_source_inspector(Arc::new(SilentInspector(
+                std::sync::Mutex::new(Some(asked)),
+            )));
+            inspecting
+        };
+        let suspending = id.clone();
+        let idle = tokio::spawn(async move { caller.run_due_auto_lifecycle(&suspending).await });
+        let wait = Duration::from_secs(5);
+        timeout(wait, stalled).await.unwrap().unwrap();
+        pause();
+        advance(Duration::from_secs(31)).await;
+        resume();
+        let error = timeout(wait, idle).await.unwrap().unwrap().unwrap_err();
+        assert!(error.message().contains("timed out"), "{error:?}");
+        service
+            .handle_auto_lifecycle_error(&id, sandbox, &error)
+            .await;
+        assert_eq!(uploads(&service, &id).len(), usize::from(submitted));
+        let state = service.lookup_sandbox(&id).unwrap().auto_lifecycle_state;
+        assert_eq!(state.next_auto_event_at.is_none(), submitted);
+        drain(&service).await;
+    };
+    with_cluster_api_suspending_as("btrfs-send", BackupControlPlane::default(), async || {
+        // Only a current-thread runtime can advance Tokio time.
+        tokio::task::spawn_blocking(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(exercise);
+        })
+        .await
+        .unwrap();
+    })
+    .await;
+}
+
+/// Jobs are pruned, so a missing one proves nothing about an old capture.
+#[test]
+fn a_missing_upload_job_is_evidence_only_while_jobs_are_kept() {
+    use super::artifact_backup::upload_jobs_kept_since_capture;
+    let artifact = LocalArtifactId::new();
+    let captured = crate::sandbox_eviction::uuid_v7_epoch_secs(artifact.as_uuid()).unwrap();
+    let kept = crate::db::jobs::COMPLETED_JOB_RETENTION.as_secs();
+    assert!(upload_jobs_kept_since_capture(
+        artifact,
+        captured + kept - 1
+    ));
+    assert!(!upload_jobs_kept_since_capture(artifact, captured + kept));
+    let undated = LocalArtifactId::from_uuid(uuid::Uuid::nil());
+    assert!(!upload_jobs_kept_since_capture(undated, captured));
+}
+
 /// Node-manager's verdict against a source is final for these bytes, so a
 /// retry would only take another capture.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

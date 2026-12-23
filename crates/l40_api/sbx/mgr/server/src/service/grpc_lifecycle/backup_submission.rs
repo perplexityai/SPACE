@@ -276,11 +276,7 @@ impl SandboxManagerService {
             self.enqueue_node_local_suspend_backup(&row, artifact, &path, None, 0),
         )
         .await
-        .unwrap_or_else(|_| {
-            Err(ArtifactBackupSubmissionError::Other(
-                "backup handoff attempt timed out".to_owned(),
-            ))
-        });
+        .unwrap_or(Err(ArtifactBackupSubmissionError::TimedOut));
         // Charge the awaited attempt against the same immutable admission.
         let age = age_at(now());
         match result {

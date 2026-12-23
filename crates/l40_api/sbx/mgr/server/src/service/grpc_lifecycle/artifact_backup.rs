@@ -1515,7 +1515,9 @@ impl SandboxManagerService {
         // A handoff that failed before its job was stored, such as on an
         // unanswered source inspection, registered nothing. The capture's own
         // record names its generation, and the new Begin is fenced by it.
-        let first_attempt = previous_job.is_none() && hold == CaptureHold::Unconfirmed;
+        let first_attempt = previous_job.is_none()
+            && hold == CaptureHold::Unconfirmed
+            && upload_jobs_kept_since_capture(id, crate::auto_lifecycle::now_secs());
         if !first_attempt {
             let job = previous_job
                 .filter(|job| job.is_terminal() && job.failure.is_some())
@@ -1636,6 +1638,15 @@ impl SandboxManagerService {
             )),
         }
     }
+}
+
+/// Whether every upload job `artifact` ever had would still be stored at
+/// `now`, in Unix seconds. Later, a missing job may only mean it was pruned.
+pub(super) fn upload_jobs_kept_since_capture(artifact: LocalArtifactId, now: u64) -> bool {
+    crate::sandbox_eviction::uuid_v7_epoch_secs(artifact.as_uuid()).is_some_and(|captured| {
+        // Completed jobs are pruned before failed ones.
+        now.saturating_sub(captured) < crate::db::jobs::COMPLETED_JOB_RETENTION.as_secs()
+    })
 }
 
 /// Whether `previous_job`, the bytes' earlier upload, recorded `generation`

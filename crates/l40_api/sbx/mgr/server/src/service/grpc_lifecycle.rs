@@ -368,6 +368,9 @@ pub(super) const AUTO_LIFECYCLE_SUSPEND_BACKUP_FENCE_FAILED_METADATA: &str =
 enum ArtifactBackupSubmissionError {
     #[error("{0}")]
     Other(String),
+    /// The attempt's time ran out, before or after its upload job was stored.
+    #[error("backup handoff attempt timed out")]
+    TimedOut,
     #[error("terminal backup handoff: {0}")]
     TerminalHandoff(String),
     /// `superseded_generation` is the generation the control plane named
@@ -387,7 +390,7 @@ impl ArtifactBackupSubmissionError {
         match self {
             Self::TerminalHandoff(_) => true,
             Self::Begin { error, .. } => error.kind() == crate::db::jobs::JobFailureKind::Permanent,
-            Self::Other(_) | Self::RetainedUpload(_) => false,
+            Self::Other(_) | Self::TimedOut | Self::RetainedUpload(_) => false,
         }
     }
 }

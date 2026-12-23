@@ -1354,14 +1354,27 @@ impl SandboxManagerService {
             }
             return teardown_suspend::teardown_artifact_backup_status(error, artifact);
         }
+        let nothing_submitted = match &error {
+            // Inspection comes before the upload job is stored, and no answer
+            // says nothing about the source.
+            ArtifactBackupSubmissionError::RetainedUpload(RetainedUploadError::NotBackable {
+                check: crate::retained_source::RetainedSourceCheck::Unavailable { .. },
+                ..
+            }) => true,
+            // The job is stored before any remote attempt, so a timeout
+            // without one stopped at a lookup or an inspection.
+            ArtifactBackupSubmissionError::TimedOut => matches!(
+                self.snapshot_upload_worker.find_job_by_dedup_key(
+                    crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
+                    &crate::snapshot_upload_jobs::artifact_backup_dedup_key(artifact),
+                ),
+                Ok(None)
+            ),
+            _ => false,
+        };
         let mut status = artifact_backup_fence_status(error.to_string());
-        if let ArtifactBackupSubmissionError::RetainedUpload(RetainedUploadError::NotBackable {
-            check: crate::retained_source::RetainedSourceCheck::Unavailable { .. },
-            ..
-        }) = error
-        {
-            // No answer says nothing about the source, and inspection comes
-            // before any job or remote attempt, so an idle suspend may retry.
+        if nothing_submitted {
+            // An idle suspend may retry.
             status
                 .metadata_mut()
                 .remove(AUTO_LIFECYCLE_SUSPEND_BACKUP_FENCE_FAILED_METADATA);
@@ -1394,11 +1407,7 @@ impl SandboxManagerService {
                 ),
             )
             .await
-            .unwrap_or_else(|_| {
-                Err(ArtifactBackupSubmissionError::Other(
-                    "backup handoff attempt timed out".to_owned(),
-                ))
-            })
+            .unwrap_or(Err(ArtifactBackupSubmissionError::TimedOut))
             && (self.sandbox_runtime_live)(&sandbox.id)
         {
             let applied = crate::db::rollback_published_suspend_to_paused(
@@ -1431,11 +1440,8 @@ impl SandboxManagerService {
                 ),
             )
             .await
-            .unwrap_or_else(|_| {
-                Err(ArtifactBackupSubmissionError::Other(
-                    "backup handoff attempt timed out".to_owned(),
-                ))
-            }) {
+            .unwrap_or(Err(ArtifactBackupSubmissionError::TimedOut))
+            {
                 tracing::warn!(
                     sandbox_id = %sandbox.id,
                     %artifact,
