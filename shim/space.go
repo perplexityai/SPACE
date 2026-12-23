@@ -665,7 +665,8 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 			// it didn't confirm. A stopped materialization launched nothing.
 			var unconfirmed *errStartUnconfirmed
 			if errors.As(err, &unconfirmed) && !materializeStopped {
-				err = unconfirmedStartError(err, tearDownUnconfirmedStart(ctx, client, t, sbxID))
+				done, teardownErr := tearDownUnconfirmedStart(ctx, client, t, sbxID, unconfirmed.launched)
+				err = unconfirmedStartError(err, done, teardownErr)
 			}
 			emitShimStepError("create", startStep, startStep, err, metricTag("template", sandboxTemplate))
 			return nil, annotateStatus(startLabel, err)
@@ -1361,9 +1362,9 @@ var stoppedCheckpointAdmissionWait = 30 * time.Second
 // here leaves it empty, so its timeout isn't read as sandbox-manager's
 // refusal.
 func startStoppedCheckpoint(ctx context.Context, client pb.SandboxManagerClient, request *pb.StartRequest, opts ...grpc.CallOption) (*pb.StartResponse, error) {
-	waitCtx, cancel := context.WithTimeout(ctx, stoppedCheckpointAdmissionWait)
-	defer cancel()
 	if request.GetExpectedPolicyRef() == "" {
+		waitCtx, cancel := context.WithTimeout(ctx, stoppedCheckpointAdmissionWait)
+		defer cancel()
 		for {
 			if err := waitCtx.Err(); err != nil {
 				return nil, status.FromContextError(err).Err()
@@ -1391,11 +1392,11 @@ func startStoppedCheckpoint(ctx context.Context, client pb.SandboxManagerClient,
 			*callerTrailer = trailer
 		}
 	}
+	// A guarded attempt's admission wait ends with the guarded budget; the
+	// Start itself keeps ctx's deadline, and the first is always sent.
+	waitCtx, cancel := context.WithTimeout(ctx, guardedAttemptWait(ctx, stoppedCheckpointAdmissionWait))
+	defer cancel()
 	for {
-		if err := waitCtx.Err(); err != nil {
-			answer(nil)
-			return nil, status.FromContextError(err).Err()
-		}
 		var trailer metadata.MD
 		response, err := client.Start(ctx, request, append(callOpts, grpc.Trailer(&trailer))...)
 		if status.Code(err) != codes.Unavailable || guardedRefusalMarked(trailer) {
@@ -1426,12 +1427,13 @@ const (
 // callPastUnreadableSeal makes call, and makes it again, with the same
 // request, while sandbox-manager refuses the work because it can't
 // read its activation seal: after 100 ms, then twice as long each time up to
-// 2 s, for at most activationSealUnreadableWait and never past ctx's
+// 2 s, for at most activationSealUnreadableWait, or what remains of the
+// guarded retry budget when ctx is a guarded attempt's, and never past ctx's
 // deadline. Each call keeps ctx's own deadline. Any other answer, a sealed
 // node's FailedPrecondition or another Unavailable included, is returned at
 // once.
 func callPastUnreadableSeal[T any](ctx context.Context, call func(context.Context) (T, error)) (T, error) {
-	waitCtx, cancel := context.WithTimeout(ctx, activationSealUnreadableWait)
+	waitCtx, cancel := context.WithTimeout(ctx, guardedAttemptWait(ctx, activationSealUnreadableWait))
 	defer cancel()
 	delay := activationSealRetryInitial
 	for {

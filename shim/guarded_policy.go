@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	gatewaypb "github.com/perplexityai/SPACE/shim/proto/net/gateway/v1"
 	netpb "github.com/perplexityai/SPACE/shim/proto/net/policy/v1"
 	pb "github.com/perplexityai/SPACE/shim/proto/sandbox/manager/v1"
 	"google.golang.org/grpc"
@@ -246,16 +247,19 @@ func (e *errGuardedRetry) final() error {
 // errGuardedRetry: after 100 ms, then twice as long each time up to 2 s,
 // each plus jitter, while guardedPolicyRetryBudget lasts from the first
 // attempt and ctx hasn't ended. No attempt starts once either has. Each
-// attempt keeps ctx's own deadline and may wait inside itself as before (for
-// an unreadable activation seal, or a stopped restart's admission), so the
-// longest the loop runs is the budget plus one attempt's own wait, never past
-// ctx. Past the budget it answers the last refusal's message.
+// attempt keeps ctx's own deadline for its calls, and the waits between calls
+// inside an attempt (for an unreadable activation seal, or a stopped
+// restart's admission) end with the budget, so the longest the loop runs is
+// the budget plus one call already in flight, never past ctx. Past the budget
+// it answers the last refusal's message.
 func retryGuardedPolicy(ctx context.Context, attempt func(context.Context) error) error {
-	budget, cancel := context.WithTimeout(ctx, guardedPolicyRetryBudget)
+	deadline := time.Now().Add(guardedPolicyRetryBudget)
+	budget, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
+	attemptCtx := context.WithValue(ctx, guardedBudgetDeadline{}, deadline)
 	delay := guardedPolicyRetryInitial
 	for {
-		err := attempt(ctx)
+		err := attempt(attemptCtx)
 		retry, ok := err.(*errGuardedRetry)
 		if !ok {
 			return err
@@ -266,6 +270,20 @@ func retryGuardedPolicy(ctx context.Context, attempt func(context.Context) error
 		}
 		delay = min(2*delay, guardedPolicyRetryMax)
 	}
+}
+
+// guardedBudgetDeadline keys the end of the guarded retry budget in an
+// attempt's context.
+type guardedBudgetDeadline struct{}
+
+// guardedAttemptWait caps wait, a wait between calls inside one attempt, at
+// what remains of the guarded retry budget, when ctx is an attempt's. The
+// calls themselves keep ctx's deadline.
+func guardedAttemptWait(ctx context.Context, wait time.Duration) time.Duration {
+	if deadline, ok := ctx.Value(guardedBudgetDeadline{}).(time.Time); ok {
+		return min(wait, time.Until(deadline))
+	}
+	return wait
 }
 
 // refusalAnswer turns a guarded call's refusal into the loop's answer: a
@@ -320,7 +338,7 @@ func guardedCreate(ctx context.Context, spec *ociSpec, client pb.SandboxManagerC
 		if err := deleteCreatedSandbox(client, sandboxID, "an unconfirmed network policy"); err != nil {
 			failure += fmt.Sprintf("; the created sandbox may remain: its cleanup Delete failed: %v", err)
 		} else {
-			failure += "; the created sandbox was deleted"
+			failure += "; the created sandbox's deletion was requested"
 		}
 		return status.Error(codes.FailedPrecondition, failure)
 	})
@@ -341,7 +359,11 @@ func deleteCreatedSandbox(client pb.SandboxManagerClient, sandboxID, stage strin
 
 // errStartUnconfirmed is a Start that succeeded without confirming the Pod's
 // policy. The sandbox may run.
-type errStartUnconfirmed struct{ err error }
+type errStartUnconfirmed struct {
+	err error
+	// The execution the Start answered for, or the one it asked for.
+	launched *gatewaypb.SpaceApiRouteIdentity
+}
 
 func (e *errStartUnconfirmed) Error() string              { return e.err.Error() }
 func (e *errStartUnconfirmed) GRPCStatus() *status.Status { return status.Convert(e.err) }
@@ -361,51 +383,62 @@ func guardedStart(ctx context.Context, spec *ociSpec, request *pb.StartRequest, 
 		answer = response
 		acceptedRaw := response.GetAcceptedPolicyRef()
 		if acceptedRaw == "" {
-			return &errStartUnconfirmed{status.Errorf(codes.FailedPrecondition, "sandbox-manager Start didn't acknowledge expected network policy reference %s", ref)}
+			return &errStartUnconfirmed{status.Errorf(codes.FailedPrecondition, "sandbox-manager Start didn't acknowledge expected network policy reference %s", ref), launchedExecution(request, response)}
 		}
 		if accepted, parseErr := parsePolicyRef(acceptedRaw); parseErr != nil || !acceptedPolicyMatches(ref, accepted, request.GetSandboxId(), true) {
-			return &errStartUnconfirmed{status.Errorf(codes.FailedPrecondition, "sandbox-manager Start answered network policy %q, not expected policy reference %s", acceptedRaw, ref)}
+			return &errStartUnconfirmed{status.Errorf(codes.FailedPrecondition, "sandbox-manager Start answered network policy %q, not expected policy reference %s", acceptedRaw, ref), launchedExecution(request, response)}
 		}
 		return nil
 	})
 	return answer, err
 }
 
+// launchedExecution is the execution a Start answered for, or, when its
+// answer names none, the one it asked for.
+func launchedExecution(request *pb.StartRequest, response *pb.StartResponse) *gatewaypb.SpaceApiRouteIdentity {
+	if launched := response.GetRouteIdentity(); launched != nil {
+		return launched
+	}
+	return request.GetRouteIdentity()
+}
+
 // unconfirmedStartTeardownTimeout bounds the teardown after an unconfirmed
 // Start. It runs detached from the Create's context.
 var unconfirmedStartTeardownTimeout = 30 * time.Second
 
-// tearDownUnconfirmedStart runs the teardown the Pod's own Delete would run
-// for a launching Start whose policy wasn't confirmed: the generation suspend
-// for a durable-teardown Pod, otherwise the legacy stop. Never a Delete,
-// which would discard the sandbox's disk. It returns nil only when the
-// teardown finished, so the caller can say whether the sandbox may still run.
-func tearDownUnconfirmedStart(ctx context.Context, client pb.SandboxManagerClient, t *task, sandboxID string) error {
+// tearDownUnconfirmedStart tears down a launching Start whose policy wasn't
+// confirmed, never with a Delete, which would discard the sandbox's disk: the
+// generation suspend for a durable-teardown Pod, otherwise a single Stop.
+// launched is the execution the Start answered for. It returns what finished,
+// or an error when the sandbox may still be running.
+func tearDownUnconfirmedStart(ctx context.Context, client pb.SandboxManagerClient, t *task, sandboxID string, launched *gatewaypb.SpaceApiRouteIdentity) (string, error) {
 	identity := t.teardownIdentity()
 	identity.sandboxID = sandboxID
 	teardownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unconfirmedStartTeardownTimeout)
 	defer cancel()
-	err := retryTransientTeardown(teardownCtx, func() error {
-		if identity.generationTeardown {
+	var done string
+	var err error
+	if identity.generationTeardown {
+		// The suspend names this execution's generation, which sbx-manager
+		// answers as superseded once a newer execution holds the sandbox,
+		// so a repeat never reaches another execution.
+		done = "this execution was torn down"
+		err = retryTransientTeardown(teardownCtx, func() error {
 			return releaseTaskAfterGenerationTeardown(teardownCtx, client, identity)
-		}
-		if err := waitPastRestoring(teardownCtx, client, sandboxID); err != nil {
-			return err
-		}
-		_, err := releaseLegacyTaskTeardown(teardownCtx, client, "kill", identity, nil)
-		return err
-	})
+		})
+	} else {
+		done = "the sandbox was stopped"
+		err = stopUnconfirmedLegacyStart(teardownCtx, client, sandboxID, launched)
+	}
 	if err != nil {
 		logShim("Create: teardown after an unconfirmed Start failed for sandbox %s (%s): %v", sandboxID, identity.logContext(), err)
 	}
-	return err
+	return done, err
 }
 
 // retryTransientTeardown repeats teardown while it fails with Unavailable,
 // DeadlineExceeded or Aborted and ctx lasts, backing off as the guarded calls
-// do. Each repeat starts over: the durable call names this Start's execution
-// generation, which sbx-manager answers as superseded once a newer execution
-// holds the sandbox, and the legacy call reads the row again before any Stop.
+// do.
 func retryTransientTeardown(ctx context.Context, teardown func() error) error {
 	delay := guardedPolicyRetryInitial
 	for {
@@ -422,48 +455,116 @@ func retryTransientTeardown(ctx context.Context, teardown func() error) error {
 	}
 }
 
-// waitPastRestoring waits while the sandbox's row is RESTORING. A
-// non-blocking Start of a checkpoint answers once the VM is launched and
-// leaves the row RESTORING until the restore finishes, and the legacy
-// teardown sends no Stop for a RESTORING row, since a suspend or restore
-// handoff owns it there. After an unconfirmed Start the restoring VM is this
-// Start's own, so the teardown waits for the row to leave RESTORING, and
-// reports the sandbox as not torn down if ctx ends first. SUSPENDING and
-// SUSPENDED rows are left as the legacy teardown leaves them: a suspend
-// ends the VM.
-func waitPastRestoring(ctx context.Context, client pb.SandboxManagerClient, sandboxID string) error {
+// stopUnconfirmedLegacyStart stops a legacy Pod's unconfirmed launch and
+// waits, until ctx ends, for the row to show it stopped. It returns nil only
+// once the row is gone, or STOPPED or SUSPENDED with no cleanup owning it.
+// The Pod's own Kill and Delete keep their teardown.
+//
+// It sends at most one Stop that may have been admitted: a Stop is sent
+// again only when its trailer marks it as not admitted. The Stop is
+// non-blocking, so its answer only admits it, and the row is read until it
+// settles. While the row is RESTORING (a non-blocking checkpoint Start
+// answers before the restore finishes), SUSPENDING, STOPPING, DELETING, or
+// owned by a cleanup, no Stop is sent. A suspend that rolls back to a live
+// state gets the Stop then, if none was sent.
+//
+// Before the Stop, the row's execution is compared with launched where both
+// name a pod UID, an execution generation or an activation attempt, and a
+// row held by another execution isn't stopped. Where they don't both name
+// one, the Stop is by sandbox ID alone.
+func stopUnconfirmedLegacyStart(ctx context.Context, client pb.SandboxManagerClient, sandboxID string, launched *gatewaypb.SpaceApiRouteIdentity) error {
+	stopSent := false
+	var stopErr error
+	last := "unread"
 	for {
 		resp, err := sandboxStateWithRetry(ctx, client, sandboxID)
-		if err != nil {
-			if status.Code(err) == codes.NotFound {
+		switch {
+		case status.Code(err) == codes.NotFound:
+			return nil
+		case err != nil:
+			last = fmt.Sprintf("unread (%v)", err)
+		default:
+			sandbox := firstSandboxState(resp)
+			if sandbox == nil {
 				return nil
 			}
-			return annotateStatus("sbx-manager State", err)
-		}
-		sandbox := firstSandboxState(resp)
-		if sandbox == nil {
-			return nil
-		}
-		lifecycle, err := observedSandboxLifecycle(sandbox)
-		if err != nil {
-			return err
-		}
-		if lifecycle != pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_RESTORING {
-			return nil
+			lifecycle, err := observedSandboxLifecycle(sandbox)
+			if err != nil {
+				return err
+			}
+			owned, err := cleanupOwned(sandbox, lifecycle)
+			if err != nil {
+				return err
+			}
+			last = lifecycle.String()
+			if owned {
+				last += " under a cleanup"
+			}
+			switch {
+			case !owned && (lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED ||
+				lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDED):
+				return nil
+			case owned, stopSent,
+				lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_RESTORING,
+				lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDING,
+				lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING,
+				lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_DELETING:
+			default:
+				if other := otherExecution(sandbox, launched); other != "" {
+					return status.Errorf(codes.FailedPrecondition, "sandbox %s now holds another execution (%s); it wasn't stopped", sandboxID, other)
+				}
+				var trailer metadata.MD
+				_, stopErr = client.Stop(ctx, &pb.StopRequest{SandboxId: sandboxID}, grpc.Trailer(&trailer))
+				stopSent = !stopNotAdmitted(trailer)
+			}
 		}
 		if err := sleepContext(ctx, sandboxStateRetryDelay); err != nil {
-			return status.Errorf(codes.DeadlineExceeded, "sandbox %s is still restoring: %v", sandboxID, err)
+			message := fmt.Sprintf("sandbox %s is %s", sandboxID, last)
+			switch {
+			case stopSent && stopErr != nil:
+				message += fmt.Sprintf(" after its Stop answered: %v", stopErr)
+			case stopSent:
+				message += " after its Stop was admitted"
+			default:
+				message += "; no Stop was admitted"
+			}
+			return status.Error(codes.DeadlineExceeded, message)
 		}
 	}
 }
 
+// stopNotAdmitted reports whether a Stop's trailer marks it as not admitted,
+// with the markers stopRefused reads.
+func stopNotAdmitted(trailer metadata.MD) bool {
+	return slices.Contains(trailer.Get(stopNotAdmittedTrailer), "true") ||
+		slices.Contains(trailer.Get(retryOnSuccessorTrailer), "true")
+}
+
+// otherExecution names the first execution field where the row and launched
+// both carry a value and differ, or returns "".
+func otherExecution(sandbox *pb.SandboxInfo, launched *gatewaypb.SpaceApiRouteIdentity) string {
+	if launched == nil {
+		return ""
+	}
+	if want, got := launched.GetPodUid(), sandbox.GetPodUid(); want != "" && got != "" && want != got {
+		return fmt.Sprintf("pod UID %s, not %s", got, want)
+	}
+	if want, got := launched.GetExecutionGeneration(), sandbox.GetExecutionGeneration(); want > 0 && got > 0 && want != got {
+		return fmt.Sprintf("execution generation %d, not %d", got, want)
+	}
+	if want, got := launched.GetActivationAttemptId(), sandbox.GetActivationAttemptId(); want != "" && got != "" && want != got {
+		return fmt.Sprintf("activation attempt %s, not %s", got, want)
+	}
+	return ""
+}
+
 // unconfirmedStartError adds the teardown's outcome to an unconfirmed
 // Start's error, keeping its code.
-func unconfirmedStartError(err, teardown error) error {
+func unconfirmedStartError(err error, done string, teardown error) error {
 	if teardown != nil {
-		return status.Errorf(status.Code(err), "%s; the sandbox may still be running: its teardown failed: %v", status.Convert(err).Message(), teardown)
+		return status.Errorf(status.Code(err), "%s; the sandbox may still be running: its teardown didn't finish: %v", status.Convert(err).Message(), teardown)
 	}
-	return status.Errorf(status.Code(err), "%s; the sandbox was torn down", status.Convert(err).Message())
+	return status.Errorf(status.Code(err), "%s; %s", status.Convert(err).Message(), done)
 }
 
 // The capabilities --print-capabilities names. guarded_policy_delivery: the
