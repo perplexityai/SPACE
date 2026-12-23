@@ -487,7 +487,7 @@ async fn a_detach_that_cannot_finish_keeps_the_disk_in_its_slot() {
     assert_eq!(reply.outcome(), D::AttachmentNotFound);
     assert_eq!(reply.cleanup, evidence(false, false));
     assert!(!reply.disconnected());
-    // A volume that is in no slot of the sandbox.
+    // A volume that is in no slot of any sandbox.
     let reply = detach(&svc, detach_request("op-3", VOLUME_2, "op-1")).await;
     assert_eq!(reply.outcome(), D::AttachmentNotFound);
     assert!(reply.disconnected());
@@ -522,6 +522,32 @@ async fn a_detach_that_cannot_finish_keeps_the_disk_in_its_slot() {
     assert_eq!(reply.outcome(), D::Detached);
     assert_eq!(state.volume_slots("sbx-a").await, vec![]);
     assert_eq!(state.volume_steps().await, steps(1, 1, 2, 2));
+}
+
+#[tokio::test]
+async fn a_detach_from_another_sandbox_does_not_say_that_the_disk_is_out() {
+    let (_dir, svc, state) = worker().await;
+    assert_eq!(
+        attach(&svc, attach_request("op-1", VOLUME_1, 0))
+            .await
+            .outcome(),
+        A::Attached
+    );
+    let held = state.volume_slots("sbx-a").await;
+
+    // No slot of `sbx-b` holds the volume, but a slot of `sbx-a` holds its
+    // disk: the worker proves nothing about the disk.
+    let elsewhere = DetachVolumeRequest {
+        sandbox_id: "sbx-b".into(),
+        ..detach_request("op-2", VOLUME_1, "op-1")
+    };
+    let reply = detach(&svc, elsewhere).await;
+    assert_eq!(reply.outcome(), D::AttachmentNotFound);
+    assert_eq!(reply.cleanup, evidence(false, false));
+    assert!(!reply.disconnected());
+    assert_eq!(state.volume_slots("sbx-a").await, held);
+    assert_eq!(state.volume_slots("sbx-b").await, vec![]);
+    assert_eq!(state.volume_steps().await, steps(1, 1, 0, 0));
 }
 
 #[tokio::test]
