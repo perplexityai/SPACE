@@ -455,9 +455,11 @@ async fn attributed_k8s_nodes_take_only_the_latest_execution_and_need_a_uid() ->
     assert!(volume_key_allowed(pool, id, newer, "uid-replacement").await?);
 
     sqlx::query(sql!(
-        "UPDATE sandboxes SET active_node_id = NULL, target_node_id = NULL WHERE id = $1"
+        "UPDATE sandboxes SET lifecycle = 'suspended', active_node_id = NULL,
+                              target_node_id = $2 WHERE id = $1"
     ))
     .bind(id)
+    .bind(newer)
     .execute(pool)
     .await?;
     sqlx::query(sql!(
@@ -473,17 +475,26 @@ async fn attributed_k8s_nodes_take_only_the_latest_execution_and_need_a_uid() ->
         "snapshot credentials retain historical node attribution"
     );
     assert!(!volume_key_allowed(pool, id, newer, "uid-replacement").await?);
-    insert_execution(pool, id, 3, "pod-uid-3", None, "creating", true).await?;
-    assert!(!volume_key_allowed(pool, id, newer, "uid-replacement").await?);
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET k8s_node_name = $2, state = 'forgotten'
-         WHERE sandbox_id = $1 AND generation = 3"
+        "UPDATE sandboxes SET lifecycle = 'restoring', target_node_id = NULL WHERE id = $1"
     ))
     .bind(id)
-    .bind(&newer_name)
     .execute(pool)
     .await?;
+    insert_execution(pool, id, 3, "pod-uid-3", None, "creating", true).await?;
     assert!(!volume_key_allowed(pool, id, newer, "uid-replacement").await?);
+    for state in ["suspended", "recovery_failed", "forgotten", "failed"] {
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions SET k8s_node_name = $2, state = $3
+             WHERE sandbox_id = $1 AND generation = 3"
+        ))
+        .bind(id)
+        .bind(&newer_name)
+        .bind(state)
+        .execute(pool)
+        .await?;
+        assert!(!volume_key_allowed(pool, id, newer, "uid-replacement").await?);
+    }
     Ok(())
 }
 
@@ -510,6 +521,18 @@ async fn volume_key_copy_access_requires_a_recorded_restoring_target() -> TestRe
 
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = &db.pool;
+    let restricted = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query(sql!("SET ROLE space_credmgr"))
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&db.database_url)
+        .await?;
     let source = insert_sandbox(pool, None, "started").await?;
     let target = insert_sandbox(pool, None, "restoring").await?;
     let node = insert_k8s_node(pool, "uid-copy").await?;
@@ -542,7 +565,7 @@ async fn volume_key_copy_access_requires_a_recorded_restoring_target() -> TestRe
         *payload.pointer_mut(path).unwrap() = value;
         payload
     };
-    assert!(!volume_key_allowed(pool, source, node, "uid-copy").await?);
+    assert!(!volume_key_allowed(&restricted, source, node, "uid-copy").await?);
     for source_name in [source.to_string(), format!("sbx_{source}")] {
         let operation = OperationId::new();
         operations::insert(
@@ -561,14 +584,14 @@ async fn volume_key_copy_access_requires_a_recorded_restoring_target() -> TestRe
             },
         )
         .await?;
-        assert!(volume_key_allowed(pool, source, node, "uid-copy").await?);
+        assert!(volume_key_allowed(&restricted, source, node, "uid-copy").await?);
         sqlx::query(sql!(
             "UPDATE sandboxes SET target_node_id = NULL WHERE id = $1"
         ))
         .bind(target)
         .execute(pool)
         .await?;
-        assert!(!volume_key_allowed(pool, source, node, "uid-copy").await?);
+        assert!(!volume_key_allowed(&restricted, source, node, "uid-copy").await?);
         sqlx::query(sql!(
             "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
         ))
@@ -581,7 +604,7 @@ async fn volume_key_copy_access_requires_a_recorded_restoring_target() -> TestRe
             .bind(Uuid::from_u128(2))
             .execute(pool)
             .await?;
-        assert!(!volume_key_allowed(pool, source, node, "uid-copy").await?);
+        assert!(!volume_key_allowed(&restricted, source, node, "uid-copy").await?);
         sqlx::query(sql!("UPDATE sandboxes SET org_id = $2 WHERE id = $1"))
             .bind(target)
             .bind(SEED_ORG)
@@ -612,14 +635,14 @@ async fn volume_key_copy_access_requires_a_recorded_restoring_target() -> TestRe
         ] {
             assert!(operations::set_active_fork_payload(pool, org, operation, payload).await?);
             assert_eq!(
-                volume_key_allowed(pool, source, node, "uid-copy").await?,
+                volume_key_allowed(&restricted, source, node, "uid-copy").await?,
                 allowed
             );
         }
         let mut tx = pool.begin().await?;
         operations::claim_created(&mut *tx, operation, "copy-test").await?;
         tx.commit().await?;
-        assert!(volume_key_allowed(pool, source, node, "uid-copy").await?);
+        assert!(volume_key_allowed(&restricted, source, node, "uid-copy").await?);
         assert!(
             operations::complete_claimed(
                 pool,
@@ -630,8 +653,9 @@ async fn volume_key_copy_access_requires_a_recorded_restoring_target() -> TestRe
             )
             .await?
         );
-        assert!(!volume_key_allowed(pool, source, node, "uid-copy").await?);
+        assert!(!volume_key_allowed(&restricted, source, node, "uid-copy").await?);
     }
+    restricted.close().await;
     Ok(())
 }
 

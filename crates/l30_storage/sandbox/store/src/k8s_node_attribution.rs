@@ -28,9 +28,9 @@ pub struct AttributedK8sNode {
 }
 
 /// The registered nodes named by the sandbox's active placement, target
-/// placement, or active Kubernetes execution. Snapshot source nodes are not
-/// included. Placement resolves through the current node registration; it
-/// does not retain the UID of a replaced Kubernetes Node.
+/// placement, or active Kubernetes execution while it occupies a worker.
+/// Snapshot source nodes are not included. Placement resolves through the
+/// current node registration; it does not retain a replaced Kubernetes UID.
 pub async fn attributed_k8s_nodes_for_sandbox(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -43,23 +43,29 @@ async fn read_attributed_k8s_nodes(
     sandbox_ids: &[SandboxId],
     snapshot_id: Option<SnapshotId>,
 ) -> Result<Vec<AttributedK8sNode>, DbError> {
-    // Snapshot vending also needs historical execution attribution. Without a
-    // snapshot, only the active execution may supplement current placement.
+    // The subject CTE applies one lifecycle fence to every placement source.
+    // Snapshot vending retains historical attribution; a saved target on a
+    // suspended sandbox is an artifact location, not current execution work.
     Ok(sqlx::query_as::<_, AttributedK8sNode>(sql!(
-        "WITH latest_execution AS (
-             SELECT DISTINCT ON (sandbox_id) k8s_node_name
-             FROM sandbox_k8s_executions
-             WHERE sandbox_id = ANY($1::UUID[]) AND k8s_node_name IS NOT NULL
-               AND ($2::UUID IS NOT NULL OR (active AND state <> 'forgotten'))
-             ORDER BY sandbox_id, generation DESC
+        "WITH subjects AS (
+             SELECT id, org_id, active_node_id, target_node_id FROM sandboxes
+             WHERE id = ANY($1::UUID[])
+               AND ($2::UUID IS NOT NULL OR lifecycle = ANY($3::TEXT[]))
+         ), latest_execution AS (
+             SELECT DISTINCT ON (e.sandbox_id) e.k8s_node_name
+             FROM sandbox_k8s_executions e JOIN subjects s ON s.id = e.sandbox_id
+             WHERE e.k8s_node_name IS NOT NULL
+               AND ($2::UUID IS NOT NULL OR
+                    (e.active AND e.state IN ('creating', 'created', 'running', 'recovering')))
+             ORDER BY e.sandbox_id, e.generation DESC
          ), candidate_nodes AS (
-             SELECT active_node_id AS node_id FROM sandboxes WHERE id = ANY($1::UUID[])
+             SELECT active_node_id AS node_id FROM subjects
              UNION
-             SELECT target_node_id AS node_id FROM sandboxes WHERE id = ANY($1::UUID[])
+             SELECT target_node_id AS node_id FROM subjects
              UNION
              SELECT snapshot.source_node_id AS node_id
              FROM snapshots snapshot
-             JOIN sandboxes subject ON subject.id = ANY($1::UUID[])
+             CROSS JOIN subjects subject
              WHERE snapshot.id = $2
                AND snapshot.source_node_id IS NOT NULL
                AND (
@@ -86,6 +92,7 @@ async fn read_attributed_k8s_nodes(
             .collect::<Vec<_>>(),
     )
     .bind(snapshot_id)
+    .bind(pplx_space_sandbox_residency::resident_lifecycle_strs())
     .fetch_all(executor.into_sqlx())
     .await?)
 }
