@@ -3374,8 +3374,10 @@ type StartRequest struct {
 	// from its own policy pull. A cluster override at generation 0 matches a
 	// template-scope reference to the sandbox's template by digest, as on
 	// Create. A mismatch is FAILED_PRECONDITION with the
-	// policy-reference-mismatch marker, and a pool member, which holds no
-	// policy until adoption, is INVALID_ARGUMENT. Empty means unguarded: such a
+	// policy-reference-mismatch marker. It doesn't mean the sandbox isn't
+	// running: a retried checkpoint Start reattaches only with the current
+	// reference. A pool member, which holds no policy until adoption, is
+	// INVALID_ARGUMENT. Empty means unguarded: such a
 	// Start is refused when the sandbox's persisted cluster policy has forward
 	// rules, unless Template Manager sends it. An upgrade's Start
 	// (UpgradeRuntimeRequest.start) takes none: a non-empty one is

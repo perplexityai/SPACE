@@ -462,12 +462,95 @@ async fn a_guarded_checkpoint_reattach_answers_the_persisted_reference() {
     }
 }
 
+/// A checkpoint Start that reattached, but whose answer the caller lost, is
+/// followed by a network policy update that moves the sandbox from its
+/// template's default to an override. The same retry is then a mismatch and
+/// leaves the sandbox started; a retry with the current reference reattaches
+/// and is answered with it.
+#[tokio::test]
+async fn a_lost_reattach_answer_is_recovered_with_the_current_reference() {
+    use crate::service::tests::service_tests::{
+        insert_test_sandbox_with_runtime, service_with_runtime_probe,
+    };
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox_with_runtime(&conn, &id, SandboxState::Started);
+    let service = service_with_runtime_probe(conn, true);
+    let default = policy("default.example.test");
+    seed_template_default(&service, &default, 4).await;
+    let inherited = cluster(
+        EffectiveNetworkPolicyRefScope::Template,
+        TEMPLATE,
+        4,
+        &network_policy_hash(&default),
+    );
+    let reattach = |reference: &str| StartRequest {
+        sandbox_id: id.clone(),
+        checkpoint: Some(crate::service::create_support::SUSPEND_CHECKPOINT.to_owned()),
+        expected_policy_ref: reference.to_owned(),
+        ..Default::default()
+    };
+    let lost = service
+        .start_sandbox(reattach(&inherited), false)
+        .await
+        .expect("the first retry reattaches")
+        .into_inner();
+    assert_eq!(lost.accepted_policy_ref, inherited);
+    let current = policy("current.example.test");
+    service
+        .set_network_policy(crate::service::activation_support::internal_request(
+            crate::proto::SetNetworkPolicyRequest {
+                sandbox_id: id.clone(),
+                policy: Some(pplx_space_net_common::proto::NetworkPolicyV1::from(
+                    &current,
+                )),
+                policy_generation: 7,
+                authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
+                sync_to_gateway: false,
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("a started sandbox takes a network policy update");
+
+    let refused = service
+        .start_sandbox(reattach(&inherited), false)
+        .await
+        .expect_err("the template default is no longer the sandbox's policy");
+
+    assert!(
+        pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&refused),
+        "{refused:?}"
+    );
+    assert_eq!(
+        service.lookup_sandbox(&id).unwrap().state,
+        crate::state::SandboxStatus::from(SandboxState::Started)
+    );
+    let override_ref = cluster(
+        EffectiveNetworkPolicyRefScope::Sandbox,
+        &id,
+        7,
+        &network_policy_hash(&current),
+    );
+    let response = service
+        .start_sandbox(reattach(&override_ref), false)
+        .await
+        .expect("the current reference reattaches")
+        .into_inner();
+    assert_eq!(response.sandbox_id, id);
+    assert_eq!(response.accepted_policy_ref, override_ref);
+    assert_eq!(
+        service.lookup_sandbox(&id).unwrap().state,
+        crate::state::SandboxStatus::from(SandboxState::Started)
+    );
+}
+
 /// A guarded retry of an interrupted restore whose persisted policy is older
 /// than the reference is refused and leaves the row as it was. A network
 /// policy update still lands on the restoring row, and the same retry then
 /// passes the check and goes on to restore staging, which keeps the row
 /// restoring when it can't reach the snapshot.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_refused_restoring_retry_reaches_restore_staging_once_the_policy_is_updated() {
     use crate::restore_operation::{RestoreOrigin, RestorePhase};
     use crate::service::tests::service_tests::{
@@ -542,6 +625,12 @@ async fn a_refused_restoring_retry_reaches_restore_staging_once_the_policy_is_up
         .expect_err("the test has no reachable snapshot to stage");
 
     assert_eq!(error.code(), tonic::Code::Unavailable, "{error:?}");
+    assert!(
+        error
+            .message()
+            .starts_with("resume interrupted cross-node restore staging failed"),
+        "{error:?}"
+    );
     let row = service.lookup_sandbox(&id).unwrap();
     assert_eq!(
         row.state,
