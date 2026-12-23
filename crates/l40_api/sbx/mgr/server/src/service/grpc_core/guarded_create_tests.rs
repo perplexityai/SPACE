@@ -344,10 +344,20 @@ fn serving_default(
     default: &NetworkPolicyV1,
     generation: u64,
 ) -> std::sync::Arc<crate::template_resolver::fake::FakeTemplateResolver> {
+    serving_default_under(build, default, generation, PolicyAuthority::Cluster)
+}
+
+/// [`serving_default`], with the default under `authority`.
+fn serving_default_under(
+    build: &TemplateBuild,
+    default: &NetworkPolicyV1,
+    generation: u64,
+    authority: PolicyAuthority,
+) -> std::sync::Arc<crate::template_resolver::fake::FakeTemplateResolver> {
     let mut response = build.response(BUILD);
     response.network_policy = Some(policy_proto(default));
     response.network_policy_generation = generation;
-    response.network_policy_authority = PolicyAuthority::Cluster.as_proto_i32();
+    response.network_policy_authority = authority.as_proto_i32();
     std::sync::Arc::new(crate::template_resolver::fake::FakeTemplateResolver::new(
         move || {
             let mut response = tonic::Response::new(response.clone());
@@ -356,6 +366,59 @@ fn serving_default(
             Ok(response)
         },
     ))
+}
+
+/// A resolver whose template serves `default` under each `(generation,
+/// authority)` in turn, the last one from then on, with the count of
+/// lookups answered.
+fn serving_default_in_turn(
+    build: &TemplateBuild,
+    default: &NetworkPolicyV1,
+    served: Vec<(u64, PolicyAuthority)>,
+) -> (
+    std::sync::Arc<crate::template_resolver::fake::FakeTemplateResolver>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let responses: Vec<_> = served
+        .into_iter()
+        .map(|(generation, authority)| {
+            let mut response = build.response(BUILD);
+            response.network_policy = Some(policy_proto(default));
+            response.network_policy_generation = generation;
+            response.network_policy_authority = authority.as_proto_i32();
+            response
+        })
+        .collect();
+    let answered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = answered.clone();
+    let resolver = std::sync::Arc::new(crate::template_resolver::fake::FakeTemplateResolver::new(
+        move || {
+            let turn = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let served = &responses[turn.min(responses.len() - 1)];
+            let mut response = tonic::Response::new(served.clone());
+            pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+                .receipt(&mut response);
+            Ok(response)
+        },
+    ));
+    (resolver, answered)
+}
+
+fn assert_local_default_refusal(case: &str, error: &tonic::Status) {
+    assert_eq!(
+        error.code(),
+        tonic::Code::FailedPrecondition,
+        "{case}: {error}"
+    );
+    assert_eq!(
+        error.message(),
+        crate::service::network_policy::LOCAL_TEMPLATE_DEFAULT,
+        "{case}"
+    );
+    assert!(
+        !pplx_space_sbx_mgr_client::is_policy_ref_mismatch(error),
+        "{case}: {error}"
+    );
 }
 
 /// An inheriting Create's reference names the template default it was sent
@@ -432,6 +495,290 @@ async fn a_guarded_inheriting_create_checks_its_reference_against_the_hint() {
         assert_eq!(fixture.row_count(), 0, "{case}");
         assert!(fixture.node_manager.calls().is_empty(), "{case}");
     }
+}
+
+/// A guarded inheriting Create is refused when the template default on
+/// this node is under local authority and its hint is a cluster policy:
+/// the sandbox would hold the local default, which its reference doesn't
+/// name. The refusal has its own message and no mismatch marker, and comes
+/// before any row or node-manager call. An unguarded Create, a cluster
+/// default, and a local hint equal to the local default are unchanged.
+#[tokio::test]
+async fn a_guarded_inheriting_create_is_refused_under_a_local_template_default() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    use EffectiveNetworkPolicyRefScope::Template;
+    use PolicyAuthority::{Cluster, Local};
+    let default = policy("api.example.test");
+    let hash = network_policy_hash(&default);
+    let cluster_ref = EffectiveNetworkPolicyRef::cluster(Template, TEMPLATE, 3, &hash)
+        .unwrap()
+        .to_string();
+    let local_ref = EffectiveNetworkPolicyRef::local(Template, TEMPLATE, &hash)
+        .unwrap()
+        .to_string();
+    // (case, served default's authority, hint's authority and generation,
+    // reference, refused)
+    let cases = [
+        (
+            "guarded, local default",
+            Local,
+            (Cluster, 3),
+            cluster_ref.clone(),
+            true,
+        ),
+        (
+            "unguarded, local default",
+            Local,
+            (Cluster, 3),
+            String::new(),
+            false,
+        ),
+        (
+            "guarded, cluster default",
+            Cluster,
+            (Cluster, 3),
+            cluster_ref,
+            false,
+        ),
+        (
+            "guarded, equal local hint",
+            Local,
+            (Local, 0),
+            local_ref,
+            false,
+        ),
+    ];
+    for (case, served, (hint_authority, hint_generation), reference, refused) in cases {
+        let build = TemplateBuild::new();
+        let served_generation = if served == Local { 0 } else { 3 };
+        let fixture = Fixture::new(
+            crate::db::test_conn(),
+            serving_default_under(&build, &default, served_generation, served),
+            FakeNodeManager::default(),
+        );
+
+        let error = fixture
+            .create(CreateRequest {
+                sandbox_id: Some(SandboxId::new().to_string()),
+                template_network_policy: Some(policy_proto(&default)),
+                template_network_policy_generation: hint_generation,
+                template_network_policy_authority: hint_authority.as_proto_i32(),
+                expected_policy_ref: reference,
+                ..create_request()
+            })
+            .await
+            .unwrap_err();
+
+        if refused {
+            assert_eq!(
+                error.code(),
+                tonic::Code::FailedPrecondition,
+                "{case}: {error}"
+            );
+            assert_eq!(
+                error.message(),
+                crate::service::network_policy::LOCAL_TEMPLATE_DEFAULT,
+                "{case}"
+            );
+            assert!(
+                !pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+                "{case}: {error}"
+            );
+        } else {
+            assert!(reached_insert(&error), "{case}: {error}");
+        }
+        assert_eq!(fixture.row_count(), 0, "{case}");
+        assert!(fixture.node_manager.calls().is_empty(), "{case}");
+    }
+}
+
+/// A cold guarded Create is refused when the default resolved with the
+/// template, whose authority its row would store, is under local authority,
+/// even though the later read its hint was checked against serves a cluster
+/// default.
+#[tokio::test]
+async fn a_guarded_create_is_refused_when_the_default_it_would_store_is_local() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    use PolicyAuthority::{Cluster, Local};
+    let default = policy("api.example.test");
+    let build = TemplateBuild::new();
+    // The template lookup sees a local default, the hint check a cluster one.
+    let (resolver, _) = serving_default_in_turn(&build, &default, vec![(0, Local), (3, Cluster)]);
+    let fixture = Fixture::new(crate::db::test_conn(), resolver, FakeNodeManager::default());
+
+    let error = fixture
+        .create(CreateRequest {
+            sandbox_id: Some(SandboxId::new().to_string()),
+            ..guarded_cluster_hint_request(&default)
+        })
+        .await
+        .unwrap_err();
+
+    assert_local_default_refusal("stored local", &error);
+    assert_eq!(fixture.row_count(), 0);
+    assert!(fixture.node_manager.calls().is_empty());
+}
+
+/// A guarded inheriting Create with a cluster hint, naming generation 3.
+fn guarded_cluster_hint_request(default: &NetworkPolicyV1) -> CreateRequest {
+    CreateRequest {
+        template_network_policy: Some(policy_proto(default)),
+        template_network_policy_generation: 3,
+        template_network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+        expected_policy_ref: EffectiveNetworkPolicyRef::cluster(
+            EffectiveNetworkPolicyRefScope::Template,
+            TEMPLATE,
+            3,
+            network_policy_hash(default),
+        )
+        .unwrap()
+        .to_string(),
+        ..create_request()
+    }
+}
+
+/// A guarded pool Create under a local template default is refused before
+/// the adoption runs when Create's own reads see the local default, and by
+/// the adoption, before any donor is claimed, when only the adoption's
+/// read does. The donor stays in the pool either way.
+#[tokio::test]
+async fn a_guarded_pool_create_is_refused_under_a_local_template_default() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    use PolicyAuthority::{Cluster, Local};
+    let default = policy("api.example.test");
+    // (case, defaults served in turn, lookups answered)
+    let cases = [
+        ("create sees it", vec![(0, Local)], 2),
+        (
+            "adoption sees it",
+            vec![(3, Cluster), (3, Cluster), (0, Local)],
+            3,
+        ),
+    ];
+    for (case, served, lookups) in cases {
+        let conn = crate::db::test_conn();
+        let donor = super::create_after_lookup_tests::insert_pool_donor(&conn, BUILD);
+        let build = TemplateBuild::new();
+        let (resolver, answered) = serving_default_in_turn(&build, &default, served);
+        let fixture = Fixture::new(conn, resolver, FakeNodeManager::default());
+
+        let error = fixture
+            .create(CreateRequest {
+                boot_mode: BootMode::Pool as i32,
+                ..guarded_cluster_hint_request(&default)
+            })
+            .await
+            .unwrap_err();
+
+        assert_local_default_refusal(case, &error);
+        assert_eq!(
+            answered.load(std::sync::atomic::Ordering::SeqCst),
+            lookups,
+            "{case}"
+        );
+        assert_eq!(fixture.row_count(), 1, "{case}");
+        let row = fixture.row(&donor).unwrap();
+        assert_eq!(row.pool_template.as_deref(), Some(TEMPLATE), "{case}");
+        assert!(fixture.node_manager.calls().is_empty(), "{case}");
+    }
+}
+
+/// A guarded inheriting pool Create under a cluster default skips a donor
+/// stored under local authority, which would keep that authority once
+/// adopted, and creates without the pool.
+#[tokio::test]
+async fn a_guarded_pool_create_skips_a_donor_stored_under_local_authority() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let default = policy("api.example.test");
+    let conn = crate::db::test_conn();
+    let donor = super::create_after_lookup_tests::insert_pool_donor(&conn, BUILD);
+    conn.execute(
+        "UPDATE sandboxes SET network_policy_authority = 'local' WHERE id = ?1",
+        [&donor],
+    )
+    .unwrap();
+    let build = TemplateBuild::new();
+    let fixture = Fixture::new(
+        conn,
+        serving_default(&build, &default, 3),
+        FakeNodeManager::default(),
+    );
+
+    let error = fixture
+        .create(CreateRequest {
+            boot_mode: BootMode::Pool as i32,
+            ..guarded_cluster_hint_request(&default)
+        })
+        .await
+        .unwrap_err();
+
+    assert!(reached_insert(&error), "{error}");
+    assert_eq!(
+        fixture.row(&donor).unwrap().pool_template.as_deref(),
+        Some(TEMPLATE)
+    );
+}
+
+/// A guarded inheriting Create that reuses its requested sandbox under a
+/// local template default is compared by the policy the sandbox holds, as
+/// any reuse is, rather than refused for the node's default.
+#[tokio::test]
+async fn a_guarded_reuse_under_a_local_template_default_is_compared_not_refused() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let default = policy("api.example.test");
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    crate::db::seed_historical_lifecycle_rows(&conn, |conn| {
+        super::create_after_lookup_tests::insert_created_row(
+            conn,
+            &id,
+            SandboxState::Created,
+            BUILD,
+            &SandboxOwner::parse(super::create_after_lookup_tests::OWNER.to_owned()).unwrap(),
+            None,
+        );
+    });
+    let build = TemplateBuild::new();
+    let fixture = Fixture::new(
+        conn,
+        serving_default_under(&build, &default, 0, PolicyAuthority::Local),
+        FakeNodeManager::default(),
+    );
+    let reference = EffectiveNetworkPolicyRef::cluster(
+        EffectiveNetworkPolicyRefScope::Template,
+        TEMPLATE,
+        3,
+        network_policy_hash(&default),
+    )
+    .unwrap()
+    .to_string();
+
+    let error = fixture
+        .create(CreateRequest {
+            sandbox_id: Some(id),
+            template_network_policy: Some(policy_proto(&default)),
+            template_network_policy_generation: 3,
+            template_network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+            expected_policy_ref: reference,
+            ..create_request()
+        })
+        .await
+        .expect_err("the held local default doesn't match a cluster reference");
+
+    assert!(
+        pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+        "{error}"
+    );
 }
 
 #[tokio::test]

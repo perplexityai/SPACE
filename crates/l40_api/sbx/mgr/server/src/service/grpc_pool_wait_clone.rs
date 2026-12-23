@@ -404,6 +404,29 @@ impl SandboxManagerService {
             }
             None => None,
         };
+        // A guarded adoption that inherits under a cluster hint is refused
+        // when the default it was checked against is under local authority,
+        // before any donor is looked at, as a guarded Create is. A donor
+        // stored under local authority would keep that authority, so such
+        // an adoption skips it below.
+        let inherits_cluster_hint = match template_network_policy.as_ref() {
+            Some(hint) => {
+                super::network_policy::refuse_guarded_local_default(
+                    expected_policy_sha256.is_some(),
+                    owner_template_policy.as_ref(),
+                    owner_template_policy
+                        .as_ref()
+                        .map_or(crate::db::PolicyAuthority::Cluster, |checked| {
+                            checked.authority
+                        }),
+                    hint,
+                )?;
+                expected_policy_sha256.is_some()
+                    && owner_template_policy.is_some()
+                    && hint.authority == crate::db::PolicyAuthority::Cluster
+            }
+            None => false,
+        };
         // A guarded adoption without a hint checks the default before it
         // looks at any donor, so neither admission nor a claim comes first.
         let guarded_default = match (
@@ -474,6 +497,10 @@ impl SandboxManagerService {
             .into_iter()
             .filter(|candidate| !lost.contains(&candidate.id))
             .filter(|candidate| !own_template_only || candidate.template == *template)
+            .filter(|candidate| {
+                !inherits_cluster_hint
+                    || candidate.network_policy_authority != crate::db::PolicyAuthority::Local
+            })
             .collect();
             if candidates.is_empty() {
                 // None of this build, or every one taken while this call ran:
