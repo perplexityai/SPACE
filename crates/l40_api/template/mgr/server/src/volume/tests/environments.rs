@@ -1236,9 +1236,28 @@ fn the_probe_refuses_shared_files_the_full_pull_would_refuse() {
         metadata.set_guest_image(image(with_image));
         serde_json::to_vec(&metadata).unwrap()
     };
+    let with_boot_file = |name: &str| {
+        serde_json::to_vec(&TemplateManifest {
+            bootable_artifact: name.to_string(),
+            ..unbound()
+        })
+        .unwrap()
+    };
     let unbound = serde_json::to_vec(&unbound()).unwrap();
     let invalid = Err(PullFailure::ExecutionMetadataInvalid);
     let cases = [
+        (
+            "canonical rootfs",
+            with_boot_file("rootfs.ext4"),
+            Vec::new(),
+            Ok(()),
+        ),
+        (
+            "unsupported boot filename",
+            with_boot_file("disk.img"),
+            Vec::new(),
+            Err(PullFailure::ManifestMalformed),
+        ),
         ("empty metadata", unbound.clone(), Vec::new(), Ok(())),
         ("unbound metadata", unbound.clone(), b"{}".to_vec(), Ok(())),
         (

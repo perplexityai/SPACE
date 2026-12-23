@@ -1545,13 +1545,26 @@ struct CachedBaseFixture {
     hash_b: String,
 }
 
+fn lookup_hash(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)))
+}
+
+fn write_lookup_rootfs(build_dir: &Path, bytes: &[u8]) {
+    std::fs::create_dir_all(build_dir).unwrap();
+    std::fs::write(build_dir.join(TEMPLATE_ROOTFS_FILE), bytes).unwrap();
+}
+
 #[rstest::fixture]
 fn cached_base_fixture() -> CachedBaseFixture {
     let root = tempfile::tempdir().unwrap();
     let conn = crate::db::test_conn();
     let org = OrgId::new();
-    let hash_a = format!("sha256:{}", "a".repeat(64));
-    let hash_b = format!("sha256:{}", "b".repeat(64));
+    let hash_a = lookup_hash(b"first");
+    let hash_b =
+        "blake3:6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85".to_string();
+    write_lookup_rootfs(&root.path().join("base").join(&hash_a), b"first");
+    write_lookup_rootfs(&root.path().join("base").join(&hash_b), b"abc");
     insert_ready_build(&conn, "base", &hash_a);
     insert_ready_build_dated(&conn, "base", &hash_b, "2026-09-16T00:00:00Z");
     crate::db::try_upsert_template_network_policy(
@@ -1729,6 +1742,229 @@ async fn get_template_authorizes_and_resolves_before_using_cached_builds(
     }
 }
 
+#[tokio::test]
+async fn lookup_rechecks_a_replaced_rootfs_before_serving_it() {
+    let CachedBaseFixture {
+        root,
+        service,
+        hash_a,
+        ..
+    } = cached_base_fixture();
+    let lookup = || lookup_build(&service, &hash_a);
+    // Nothing shows that a file outside a read-only subvolume is unchanged,
+    // so each lookup reads it again.
+    lookup().await.unwrap();
+    lookup().await.unwrap();
+    assert_eq!(*service.rootfs_verifier.probe.started.borrow(), 2);
+
+    let dir = root.path().join("base").join(&hash_a);
+    let replacement = dir.join("replacement");
+    std::fs::write(&replacement, b"other").unwrap();
+    std::fs::rename(replacement, dir.join(TEMPLATE_ROOTFS_FILE)).unwrap();
+    assert_eq!(lookup().await.unwrap_err().code(), tonic::Code::DataLoss);
+    write_lookup_rootfs(&dir, b"first");
+    lookup().await.unwrap();
+}
+
+async fn lookup_build(
+    service: &TemplateManagerService,
+    hash: &str,
+) -> Result<crate::proto::GetTemplateResponse, Status> {
+    let mut request = cached_only_lookup(Some(hash.to_string()));
+    request.get_mut().cached_only = false;
+    get_cached_only(service, request).await
+}
+
+/// Polls `lookup` until it finishes or `count` reaches `target`.
+async fn drive_until<T>(
+    lookup: std::pin::Pin<&mut impl Future<Output = T>>,
+    count: &tokio::sync::watch::Sender<usize>,
+    target: usize,
+) -> Option<T> {
+    let mut count = count.subscribe();
+    tokio::select! {
+        biased;
+        finished = lookup => Some(finished),
+        reached = count.wait_for(|count| *count >= target) => {
+            reached.unwrap();
+            None
+        }
+    }
+}
+
+/// Overlapping lookups of one file version share one read, which still
+/// answers the waiter when the lookup that started it is cancelled.
+#[rstest::rstest]
+#[tokio::test]
+async fn overlapping_lookups_share_one_rootfs_read(#[values(false, true)] cancel_first: bool) {
+    let CachedBaseFixture {
+        root: _root,
+        service,
+        hash_a,
+        ..
+    } = cached_base_fixture();
+    let probe = &service.rootfs_verifier.probe;
+    let paused = probe.gate.write().await;
+    let mut first = Box::pin(lookup_build(&service, &hash_a));
+    assert!(
+        drive_until(first.as_mut(), &probe.started, 1)
+            .await
+            .is_none()
+    );
+    let mut second = Box::pin(lookup_build(&service, &hash_a));
+    assert!(
+        drive_until(second.as_mut(), &probe.joined, 2)
+            .await
+            .is_none()
+    );
+    if cancel_first {
+        drop(first);
+        drop(paused);
+    } else {
+        drop(paused);
+        first.await.unwrap();
+    }
+    second.await.unwrap();
+    assert_eq!(*probe.started.borrow(), 1);
+}
+
+/// A FIFO put in place of the rootfs after the lookup inspected it fails the
+/// lookup. Opening it must not wait for a writer while holding a read permit.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn lookup_rejects_a_fifo_swapped_in_before_the_read() {
+    use rustix::fs::{CWD, FileType, Mode, mknodat};
+    let CachedBaseFixture {
+        root,
+        service,
+        hash_a,
+        ..
+    } = cached_base_fixture();
+    let probe = &service.rootfs_verifier.probe;
+    let dir = root.path().join("base").join(&hash_a);
+    let rootfs = dir.join(TEMPLATE_ROOTFS_FILE);
+    // One more round than there are read permits: a permit lost in each
+    // round would leave none for the last one.
+    for _ in 0..3 {
+        let reads = *probe.started.borrow();
+        let paused = probe.gate.write().await;
+        let mut lookup = Box::pin(lookup_build(&service, &hash_a));
+        assert!(
+            drive_until(lookup.as_mut(), &probe.started, reads + 1)
+                .await
+                .is_none()
+        );
+        std::fs::remove_file(&rootfs).unwrap();
+        mknodat(CWD, &rootfs, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+        drop(paused);
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_secs(10), lookup.as_mut()).await;
+        if outcome.is_err() {
+            // Give a blocked open its writer so that the failing test can end.
+            let _writer = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(&rootfs)
+                .unwrap();
+            let _ = lookup.await;
+        }
+        let error = outcome
+            .expect("the read must not wait for a FIFO writer")
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+
+        std::fs::remove_file(&rootfs).unwrap();
+        write_lookup_rootfs(&dir, b"first");
+        lookup_build(&service, &hash_a).await.unwrap();
+    }
+}
+
+/// A rootfs over the sandbox rootfs size limit is rejected before a read is
+/// queued. One exactly at the limit still reaches its read.
+#[rstest::rstest]
+#[tokio::test]
+async fn lookup_bounds_the_rootfs_size_before_reading(#[values(false, true)] oversized: bool) {
+    use pplx_space_sandbox_model::sandbox_storage::MAX_SANDBOX_ROOTFS_BYTES;
+    let CachedBaseFixture {
+        root,
+        service,
+        hash_a,
+        ..
+    } = cached_base_fixture();
+    let probe = &service.rootfs_verifier.probe;
+    let rootfs = std::fs::File::options()
+        .write(true)
+        .open(
+            root.path()
+                .join("base")
+                .join(&hash_a)
+                .join(TEMPLATE_ROOTFS_FILE),
+        )
+        .unwrap();
+    rootfs
+        .set_len(MAX_SANDBOX_ROOTFS_BYTES + u64::from(oversized))
+        .unwrap();
+    // Hold the read, then shrink the sparse file before releasing it, so
+    // that no case hashes the file: a held read ends at its identity check.
+    let paused = probe.gate.write().await;
+    let mut lookup = Box::pin(lookup_build(&service, &hash_a));
+    let outcome = drive_until(lookup.as_mut(), &probe.started, 1).await;
+    rootfs.set_len(0).unwrap();
+    drop(paused);
+    if oversized {
+        let error = outcome
+            .expect("an oversized rootfs must not reach a read")
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(*probe.joined.borrow(), 0);
+    } else {
+        assert!(outcome.is_none(), "a rootfs at the limit must be read");
+        assert_eq!(lookup.await.unwrap_err().code(), tonic::Code::Unavailable);
+    }
+}
+
+/// A read-only Btrfs subvolume keeps a successful check across lookups. The
+/// same build made writable is read again on each lookup.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sequential_lookups_reuse_a_check_only_on_a_read_only_subvolume() {
+    let Some(btrfs) = std::env::var_os("SPACE_NOCOW_TEST_BTRFS_DIR") else {
+        assert!(
+            std::env::var_os("CI").is_none()
+                && std::env::var_os("SPACE_CI_REQUIRE_TEST_DEPS").is_none(),
+            "CI must provide the disposable NoCoW btrfs fixture"
+        );
+        eprintln!("not opted in: set SPACE_NOCOW_TEST_BTRFS_DIR to a disposable btrfs directory");
+        return;
+    };
+    let root = tempfile::tempdir_in(btrfs).unwrap();
+    let hash = lookup_hash(b"first");
+    let name_dir = root.path().join("base");
+    std::fs::create_dir(&name_dir).unwrap();
+    pplx_space_btrfs::fd::create_subvolume(&std::fs::File::open(&name_dir).unwrap(), hash.as_ref())
+        .unwrap();
+    let build_dir = name_dir.join(&hash);
+    write_lookup_rootfs(&build_dir, b"first");
+    let build = std::fs::File::open(&build_dir).unwrap();
+    pplx_space_btrfs::fd::set_readonly(&build, true).unwrap();
+    let conn = crate::db::test_conn();
+    insert_ready_build(&conn, "base", &hash);
+    let service = TemplateManagerService::new_with_template_root(conn, root.path()).unwrap();
+
+    let first = lookup_build(&service, &hash).await;
+    let second = lookup_build(&service, &hash).await;
+    let reads_while_read_only = *service.rootfs_verifier.probe.started.borrow();
+    // Writable again before any assertion, so that the directory can be removed.
+    pplx_space_btrfs::fd::set_readonly(&build, false).unwrap();
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(reads_while_read_only, 1);
+
+    lookup_build(&service, &hash).await.unwrap();
+    lookup_build(&service, &hash).await.unwrap();
+    assert_eq!(*service.rootfs_verifier.probe.started.borrow(), 3);
+}
+
 fn cached_only_lookup(hash: Option<String>) -> Request<crate::proto::GetTemplateRequest> {
     internal_request(crate::proto::GetTemplateRequest {
         template: Some(crate::proto::TemplateRef {
@@ -1774,7 +2010,7 @@ async fn get_cached_only(
 #[tokio::test]
 async fn a_cached_only_lookup_skips_a_rowless_dir_for_a_verified_sibling() {
     let root = tempfile::tempdir().unwrap();
-    let hash = format!("sha256:{}", "a".repeat(64));
+    let hash = lookup_hash(b"partial");
     let build_dir = root.path().join("base").join(&hash);
     std::fs::create_dir_all(&build_dir).unwrap();
     std::fs::write(build_dir.join("rootfs.ext4"), b"partial").unwrap();
@@ -1848,7 +2084,7 @@ fn sized_ready_build(
 #[tokio::test]
 async fn a_cached_only_hit_refreshes_its_build_s_lru_recency() {
     let root = tempfile::tempdir().unwrap();
-    let hash = format!("sha256:{}", "a".repeat(64));
+    let hash = lookup_hash(b"partial");
     let (service, _) = sized_ready_build(root.path(), &hash, |rootfs| {
         std::fs::write(rootfs, b"partial").unwrap()
     });
@@ -1877,7 +2113,7 @@ async fn a_cached_only_lookup_needs_a_regular_rootfs_file() {
     let root = tempfile::tempdir().unwrap();
     let elsewhere = root.path().join("elsewhere");
     std::fs::write(&elsewhere, b"partial").unwrap();
-    let hash = format!("sha256:{}", "a".repeat(64));
+    let hash = lookup_hash(b"partial");
     let (service, build_dir) = sized_ready_build(root.path(), &hash, |rootfs| {
         std::os::unix::fs::symlink(&elsewhere, rootfs).unwrap()
     });

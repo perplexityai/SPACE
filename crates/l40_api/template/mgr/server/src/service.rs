@@ -400,6 +400,7 @@ pub struct TemplateManagerService {
     snapshot_reconcile_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     snapshot_retry_backoff: Arc<Mutex<snapshots::RetryBackoff>>,
     normalized_template_dirs: Arc<Mutex<HashSet<String>>>,
+    rootfs_verifier: Arc<RootfsVerifier>,
     /// Prevents concurrent imports of the same (name, content_hash).
     importing_templates: Arc<Mutex<std::collections::HashSet<String>>>,
     peer_authorizer: UdsPeerAuthorizer,
@@ -1822,6 +1823,7 @@ impl TemplateManagerService {
             snapshot_reconcile_locks: Arc::new(Mutex::new(HashMap::new())),
             snapshot_retry_backoff: Arc::new(Mutex::new(snapshots::RetryBackoff::default())),
             normalized_template_dirs: Arc::new(Mutex::new(HashSet::new())),
+            rootfs_verifier: Arc::new(RootfsVerifier::new()),
             importing_templates: Arc::new(Mutex::new(std::collections::HashSet::new())),
             volume_puller: crate::volume::VolumePuller::new_with_background_worker(
                 background_worker.clone(),
