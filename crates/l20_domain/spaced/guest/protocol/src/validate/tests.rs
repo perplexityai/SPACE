@@ -249,6 +249,20 @@ fn every_protected_path_refuses_itself_and_what_is_under_it() {
     }
 }
 
+// The paths are written out here and not read from the constant. The test
+// above walks the constant, so it still passes when a path is taken off the
+// list and cannot show that a volume may now be mounted there.
+#[test]
+fn the_protected_paths_are_the_ones_written_in_this_test() {
+    assert_eq!(
+        PROTECTED_VOLUME_MOUNT_PATHS,
+        [
+            "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/run", "/sbin", "/sys",
+            "/usr",
+        ]
+    );
+}
+
 #[test]
 fn mount_refusals_do_not_repeat_guest_paths() {
     for request in [
