@@ -217,7 +217,8 @@ impl TemplateManagerService {
                 ));
             }
             let mut response = build_get_template_response(
-                self,
+                self.artifact_store.root.clone(),
+                self.db.clone(),
                 TemplateSelection {
                     name: template_id.clone(),
                     content_hash: req_hash,
@@ -382,7 +383,8 @@ impl TemplateManagerService {
 
         // First attempt: local-only lookup.
         match build_get_template_response(
-            self,
+            self.artifact_store.root.clone(),
+            self.db.clone(),
             selection(req_hash.clone()),
             snapshot_selector,
             policy_snapshot_memory_mib,
@@ -401,13 +403,10 @@ impl TemplateManagerService {
                 return Ok(Response::new(resp));
             }
             Err(status) if status.code() != tonic::Code::NotFound => {
-                // Only the rootfs check returns the middle three codes here.
-                let reason = match status.code() {
-                    tonic::Code::FailedPrecondition => "template_rootfs_unavailable",
-                    tonic::Code::DataLoss => "local_hash_mismatch",
-                    tonic::Code::Unavailable => "local_io_error",
-                    tonic::Code::ResourceExhausted => "resource_exhausted",
-                    _ => "local_db_error",
+                let reason = if status.code() == tonic::Code::FailedPrecondition {
+                    "template_rootfs_unavailable"
+                } else {
+                    "local_db_error"
                 };
                 record_fetch_error(template_id, &requested_hash, &req_tag, reason);
                 return Err(status);
@@ -450,7 +449,8 @@ impl TemplateManagerService {
                 let req_hash_for_err = requested_hash.clone();
                 let req_tag_for_err = req_tag.clone();
                 build_get_template_response(
-                    self,
+                    self.artifact_store.root.clone(),
+                    self.db.clone(),
                     selection(req_hash),
                     snapshot_selector,
                     policy_snapshot_memory_mib,

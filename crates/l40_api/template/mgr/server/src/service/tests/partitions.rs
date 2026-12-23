@@ -10,21 +10,7 @@ use pplx_space_template_manifest::TemplateManifest;
 const NAME: &str = "seed";
 
 fn hash() -> String {
-    lookup_hash(b"verified")
-}
-
-fn write_partition(root: &Path, partition: TemplateCachePartition) {
-    write_lookup_rootfs(
-        &root.join(NAME).join(partition.build_dir_name(&hash())),
-        b"verified",
-    );
-}
-
-fn lookup_fixture() -> (tempfile::TempDir, TemplateManagerService) {
-    let (root, service) = twin_fixture();
-    write_partition(root.path(), TemplateCachePartition::Legacy);
-    write_partition(root.path(), twin());
-    (root, service)
+    format!("sha256:{}", "6".repeat(64))
 }
 
 fn initial() -> EnvironmentReference {
@@ -125,7 +111,7 @@ async fn get_template_resolves_each_environment_build_of_one_rootfs(
     #[case] partition: TemplateCachePartition,
     #[case] bound: EnvironmentReference,
 ) {
-    let (root, service) = lookup_fixture();
+    let (root, service) = twin_fixture();
     let response = service
         .get_template_resolving(
             lookup(selected),
@@ -164,7 +150,7 @@ async fn get_template_resolves_each_environment_build_of_one_rootfs(
 /// doesn't keep its legacy sibling from eviction.
 #[tokio::test]
 async fn a_lookup_touches_only_the_build_it_serves() {
-    let (_root, service) = lookup_fixture();
+    let (_root, service) = twin_fixture();
     let last_used = |partition: TemplateCachePartition| {
         crate::db::last_used_at_for_test(&service.db.lock().unwrap(), NAME, &hash(), partition)
     };
@@ -190,7 +176,7 @@ async fn a_lookup_touches_only_the_build_it_serves() {
 
 #[tokio::test]
 async fn an_environment_without_its_own_build_falls_back_to_the_legacy_build() {
-    let (root, service) = lookup_fixture();
+    let (root, service) = twin_fixture();
     let other = EnvironmentReference::new(Digest::sha256([3; 32]));
     let response = service
         .get_template_resolving(
@@ -236,7 +222,6 @@ async fn an_uncached_digest_pulls_without_a_partition_selector() {
             async |_, _, _| {
                 // The release's manifest decides the partition; here it's a
                 // twin bound to the selected environment.
-                write_partition(root.path(), twin());
                 insert_bound_build(&service.db.lock().unwrap(), twin_environment());
                 materialized.set(true);
                 PullOutcome::Materialized
@@ -922,7 +907,7 @@ async fn a_required_lookup_answers_with_the_environment_s_own_build(
     #[case] required: EnvironmentReference,
     #[case] partition: TemplateCachePartition,
 ) {
-    let (root, service) = lookup_fixture();
+    let (root, service) = twin_fixture();
     let response = service
         .get_template_resolving(
             required_lookup(required),
@@ -963,7 +948,6 @@ async fn a_required_lookup_pulls_the_environment_s_build_of_a_digest_held_under_
                     Some(twin_environment()),
                     "the pull resolves the release bound to the required environment"
                 );
-                write_partition(root.path(), twin());
                 insert_bound_build(&service.db.lock().unwrap(), twin_environment());
                 materialized.set(true);
                 crate::volume::PullOutcome::Materialized
@@ -1018,7 +1002,6 @@ async fn a_required_lookup_on_the_default_path_pulls_rather_than_answer_with_the
                     Some(twin_environment()),
                     "the pull resolves the release bound to the required environment"
                 );
-                write_partition(root.path(), twin());
                 insert_bound_build(&service.db.lock().unwrap(), twin_environment());
                 pulled.set(true);
                 crate::volume::PullOutcome::Materialized
@@ -1041,7 +1024,7 @@ async fn a_required_lookup_on_the_default_path_pulls_rather_than_answer_with_the
 /// adopts a legacy-layout build in place, is that environment's build.
 #[tokio::test]
 async fn a_required_lookup_answers_with_an_adopted_legacy_build_bound_to_it() {
-    let (root, service) = lookup_fixture();
+    let (root, service) = twin_fixture();
     {
         let conn = service.db.lock().unwrap();
         crate::db::delete_build(&conn, NAME, &hash(), TemplateCachePartition::Legacy).unwrap();
@@ -1117,7 +1100,7 @@ async fn a_required_lookup_needs_an_environment_and_an_exact_digest_and_isn_t_ca
 /// serve.
 #[tokio::test]
 async fn a_required_lookup_touches_no_other_environment_s_build() {
-    let (root, service) = legacy_only_fixture();
+    let (_root, service) = legacy_only_fixture();
     let legacy_last_used = || {
         crate::db::last_used_at_for_test(
             &service.db.lock().unwrap(),
@@ -1139,7 +1122,6 @@ async fn a_required_lookup_touches_no_other_environment_s_build() {
             async |_, _, _, _| panic!("exact digests aren't resolved before the cache"),
             async |_, _, _| panic!("the default path pulls through the puller"),
             async |_, _| {
-                write_partition(root.path(), twin());
                 insert_bound_build(&service.db.lock().unwrap(), twin_environment());
                 crate::volume::PullOutcome::Materialized
             },

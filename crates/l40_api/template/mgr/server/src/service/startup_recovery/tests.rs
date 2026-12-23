@@ -162,18 +162,6 @@ fn manifest_self_consistency_rejects_empty_bootable_artifact() {
 }
 
 #[test]
-fn manifest_self_consistency_requires_the_local_rootfs_name() {
-    let fixture = write_digest_fixture(b"rootfs-bytes", b"zst-bytes");
-    let mut manifest = canonical_manifest(&fixture);
-    manifest.bootable_artifact = "disk.img".to_string();
-    let err = validate_manifest_self_consistency(&fixture.rootfs_hash, &manifest).unwrap_err();
-    assert!(matches!(
-        err,
-        DigestDirRejection::UnsupportedBootableArtifact
-    ));
-}
-
-#[test]
 fn manifest_self_consistency_rejects_missing_bootable_entry() {
     let fixture = write_digest_fixture(b"rootfs-bytes", b"zst-bytes");
     let mut manifest = canonical_manifest(&fixture);

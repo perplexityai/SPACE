@@ -74,8 +74,6 @@ enum DigestDirRejection {
     ExecutionMetadataInvalid { reason: String, transient: bool },
     #[error("manifest does not declare a bootable_artifact")]
     BootableArtifactNotDeclared,
-    #[error("manifest bootable artifact must be {TEMPLATE_ROOTFS_FILE}")]
-    UnsupportedBootableArtifact,
     #[error("manifest.files map has no entry for bootable artifact {0:?}")]
     BootableEntryAbsentFromFilesMap(String),
     #[error("bootable artifact entry digest {found:?} does not match digest dir name {expected:?}")]
@@ -228,12 +226,12 @@ fn validate_manifest_self_consistency(
     if manifest.bootable_artifact.is_empty() {
         return Err(DigestDirRejection::BootableArtifactNotDeclared);
     }
-    if manifest.bootable_artifact != TEMPLATE_ROOTFS_FILE {
-        return Err(DigestDirRejection::UnsupportedBootableArtifact);
-    }
-    let bootable_entry = manifest.files.get(TEMPLATE_ROOTFS_FILE).ok_or_else(|| {
-        DigestDirRejection::BootableEntryAbsentFromFilesMap(TEMPLATE_ROOTFS_FILE.to_string())
-    })?;
+    let bootable_entry = manifest
+        .files
+        .get(&manifest.bootable_artifact)
+        .ok_or_else(|| {
+            DigestDirRejection::BootableEntryAbsentFromFilesMap(manifest.bootable_artifact.clone())
+        })?;
     if bootable_entry.digest != hash_name {
         return Err(
             DigestDirRejection::BootableEntryDigestDisagreesWithDirName {
@@ -832,7 +830,7 @@ async fn reconcile_digest_dir_against_db(
 
     if let Err(rejection) = verify_bootable_artifact_hash(
         digest_dir,
-        TEMPLATE_ROOTFS_FILE,
+        &manifest.bootable_artifact,
         hash_name,
         service.template_read_mode(name),
     )
@@ -869,13 +867,13 @@ async fn reconcile_digest_dir_against_db(
     let arch = template_arch(&metadata, &manifest);
     let Some(bootable_size) = manifest
         .files
-        .get(TEMPLATE_ROOTFS_FILE)
+        .get(&manifest.bootable_artifact)
         .and_then(|entry| entry.size)
     else {
         // self-consistency already passed, but the size could still be
         // None for non-canonical manifests; treat as invalid.
         let rejection = DigestDirRejection::FileSizeNotDeclared {
-            filename: TEMPLATE_ROOTFS_FILE.to_string(),
+            filename: manifest.bootable_artifact.clone(),
         };
         drop_invalid_digest_dir(service, build, &rejection, dependents).await;
         return;
