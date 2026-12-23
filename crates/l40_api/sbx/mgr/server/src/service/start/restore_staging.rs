@@ -181,37 +181,64 @@ pub(in crate::service) async fn prepare_suspend_restore_dir(
             "restore execution changed before staging",
         )));
     }
-    if !sandbox.volume_encryption
-        && let Err(e) = crate::service::runtime_upgrade::node_effects::unlink_pinned_snapshot_file(
-            service.cache_root(),
-            &sandbox_id,
-            "runtime.json",
-        )
-    {
-        if existing_scope.is_none() {
-            let unwind = service.db_conn().and_then(|c| {
-                crate::db::consume_prepared_checkpoint(&c, sandbox, &scope)
-                    .map_err(|u| Status::internal(u.to_string()))
-            });
-            match unwind {
-                Ok(true) => {}
-                Ok(false) => {
-                    tracing::warn!(sandbox_id = %sandbox_id, "restore scope lost ownership unwinding stale runtime.json failure");
-                    return Err(RestoreError::AdmissionRejected(Status::aborted(
-                        "restore execution changed while unwinding stale runtime.json failure",
-                    )));
-                }
-                Err(u) => {
-                    tracing::warn!(sandbox_id = %sandbox_id, error = %u, "failed to unwind restore scope after stale runtime.json failure");
-                    return Err(RestoreError::Other(format!(
-                        "remove stale runtime.json: {e}; unwind scope failed: {u}"
-                    )));
-                }
+    if !sandbox.volume_encryption {
+        let (root, sid, db, scope_c, sbx, exec_id, unwind_fresh) = (
+            service.cache_root().to_path_buf(),
+            sandbox_id.clone(),
+            service.db.clone(),
+            scope.clone(),
+            sandbox.clone(),
+            execution_fence.current(),
+            existing_scope.is_none(),
+        );
+        tokio::task::spawn_blocking(move || -> Result<(), RestoreError> {
+            let db = db
+                .lock()
+                .map_err(|_| RestoreError::Other("sandbox database mutex poisoned".into()))?;
+            let view = crate::db::read::sandbox_view(&db, &sid);
+            let owned = view
+                .restore_scope()
+                .scope()
+                .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
+                .is_some_and(|s| s.transfer_scope_id == scope_c.transfer_scope_id)
+                && view
+                    .node_execution_fence()
+                    .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
+                    .is_some_and(|f| f.current() == exec_id);
+            if !owned {
+                return Err(RestoreError::AdmissionRejected(Status::aborted(
+                    "restore execution changed before removing stale runtime.json",
+                )));
             }
-        }
-        return Err(RestoreError::Other(format!(
-            "remove stale runtime.json: {e}"
-        )));
+            if let Err(e) = crate::service::runtime_upgrade::node_effects::unlink_pinned_snapshot_file(
+                &root,
+                &sid,
+                "runtime.json",
+            ) {
+                if unwind_fresh {
+                    match crate::db::consume_prepared_checkpoint(&db, &sbx, &scope_c) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err(RestoreError::AdmissionRejected(Status::aborted(
+                                "restore execution changed while unwinding stale runtime.json failure",
+                            )));
+                        }
+                        Err(u) => {
+                            tracing::warn!(sandbox_id = %sid, error = %u, "failed to unwind restore scope after stale runtime.json failure");
+                            return Err(RestoreError::Other(format!(
+                                "remove stale runtime.json: {e}; unwind scope failed: {u}"
+                            )));
+                        }
+                    }
+                }
+                return Err(RestoreError::Other(format!(
+                    "remove stale runtime.json: {e}"
+                )));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| RestoreError::Other(format!("remove stale runtime.json task failed: {e}")))??;
     }
     let owner = &sandbox.user;
     let prepared = match storage_uri.as_deref() {

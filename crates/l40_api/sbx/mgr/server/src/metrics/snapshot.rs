@@ -4,11 +4,14 @@
 //! `snapshot.create.*`, `snapshot.restore.*`, and `snapshot.fork_copy.*`.
 //! The on-node snapshot reaper's metrics are under `snapshot.gc.*`, and the
 //! scheduled-snapshot retention gate's under `snapshot.scheduler.*`; neither
-//! carries the codec or encryption dimension below.
+//! carries the codec or encryption dimension below. The preflight counter
+//! `snapshot.restore.execution_metadata_undecodable` is likewise an aggregate
+//! (untagged) preflight counter.
 //!
 //! ## Codec dimension
 //!
-//! Every metric here carries a `codec:` tag whose vocabulary mirrors the
+//! Lifecycle metrics here (other than the aggregate preflight counter above)
+//! carry a `codec:` tag whose vocabulary mirrors the
 //! suspend-snapshot rootfs codec used for the operation:
 //!
 //! - `codec:btrfs_send_v1` — the btrfs-send codec, and the default: rootfs
@@ -26,7 +29,8 @@
 //!
 //! ## Encryption dimension
 //!
-//! Every metric here also carries `encrypted:true|false`, sourced from the
+//! Lifecycle metrics here (other than the aggregate preflight counter above)
+//! also carry `encrypted:true|false`, sourced from the
 //! sandbox's immutable `volume_encryption` stamp rather than from any
 //! runtime detail, so a suspend and its later restore always agree. It is
 //! what makes "how many encrypted suspends/restores happened, and do they

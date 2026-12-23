@@ -1599,16 +1599,12 @@ impl SandboxManagerService {
 
         if let Some((target, pin)) = ctx.verified_target_checkpoint {
             // AlreadyOnTarget proved this node's local canonical checkpoint `pin`.
-            // Clean cross-node staging leaves `execution_metadata_json` NULL until
-            // `start_from_checkpoint` commits the restore consumer right before
-            // `prepare_sandbox` can touch the disk (`create.rs`). Once a restore
-            // activation reaches `prepare_sandbox` and rolls back to `Suspended`
-            // via `MarkSuspended`, `execution_metadata` remains populated and the
-            // retained disk may carry guest writes that no longer match the saved
-            // VM memory. Key this check on remote placement OR persisted remote
-            // replica provenance — NOT on the request URI alone, because a
-            // source-node restore legitimately retains `execution_metadata` while
-            // carrying a fallback backup URI.
+            // Verify pin stability, manifest shape/encryption/template, remote
+            // replica provenance URI when remote + URI requested, and local
+            // checkpoint/rootfs files without re-staging or mutating the pin.
+            // Per-artifact-pin consumption tracking (cleared on clean restage
+            // and repin) is tracked as a pre-enable follow-up rather than
+            // inferred from row-level `execution_metadata`.
             let is_remote_placement = matches!(
                 ctx.restore_placement,
                 SuspendRestorePlacement::OtherNode | SuspendRestorePlacement::RemoteOnly
@@ -1657,19 +1653,6 @@ impl SandboxManagerService {
                     };
                     refuse(err.code(), err.message(), step)
                 })?;
-            let is_remote_checkpoint =
-                is_remote_placement || local_checkpoint.has_remote_provenance;
-            if is_remote_checkpoint
-                && (sandbox.execution_metadata.is_some() || sandbox.execution_metadata_undecodable)
-            {
-                return Err(refuse(
-                    fp,
-                    "remote placement or replica provenance conflicts with an existing execution \
-                     binding (local disk may have been modified by a prior activation attempt)",
-                    "verify the source node and a confirmed backup before restoring a clean \
-                     checkpoint (do not delete local state until a confirmed backup exists)",
-                ));
-            }
             if !local_checkpoint.matches_row_shape {
                 return Err(refuse(
                     fp,
@@ -1679,11 +1662,22 @@ impl SandboxManagerService {
                      decided runtime environment from a confirmed backup",
                 ));
             }
+            let is_remote_checkpoint =
+                is_remote_placement || local_checkpoint.has_remote_provenance;
             if is_remote_checkpoint
                 && let Some(requested_uri) = ctx.suspend_restore_storage_uri.as_deref()
             {
+                let Some(verified_source) = local_checkpoint.verified_remote_source.as_ref() else {
+                    return Err(refuse(
+                        fp,
+                        "remote replica provenance is missing or incomplete for the pinned local \
+                         checkpoint",
+                        "verify the local checkpoint files and restore a clean checkpoint matching \
+                         the decided runtime environment from a confirmed backup",
+                    ));
+                };
                 let parsed = pplx_space_artifact_model::ExactStorageUri::parse(requested_uri).ok();
-                if parsed.is_none() || local_checkpoint.verified_remote_source != parsed {
+                if parsed.as_ref() != Some(verified_source) {
                     return Err(refuse(
                         fp,
                         "requested suspend_restore_storage_uri does not match verified remote \
@@ -1709,15 +1703,33 @@ impl SandboxManagerService {
                 ),
             )
             .await?;
-            // Complete the local restore without re-staging or mutating the pin
-            // once the local checkpoint files and (for plaintext) rootfs pass
-            // regular single-link checks; otherwise refuse before mutating
-            // checkpoint contents or DB state.
-            if !restore_staging::local_suspend_snapshot_materialized_for_encryption(
-                self.cache_root(),
-                &sandbox.id,
-                sandbox.volume_encryption,
-            ) {
+            // Run post-repair local checkpoint and plaintext rootfs filesystem
+            // checks on a blocking thread before completing the local restore.
+            let cache_root = self.cache_root().to_path_buf();
+            let sid = sandbox.id.clone();
+            let volume_encryption = sandbox.volume_encryption;
+            let (materialized, rootfs_err) = tokio::task::spawn_blocking(move || {
+                let mat = restore_staging::local_suspend_snapshot_materialized_for_encryption(
+                    &cache_root,
+                    &sid,
+                    volume_encryption,
+                );
+                let rootfs = if mat && !volume_encryption {
+                    super::runtime_upgrade::node_effects::require_plaintext_rootfs(
+                        &cache_root.join(&sid).join("instance").join("rootfs.ext4"),
+                    )
+                    .err()
+                    .map(|e| e.into_status().message().to_owned())
+                } else {
+                    None
+                };
+                (mat, rootfs)
+            })
+            .await
+            .map_err(|e| {
+                Status::internal(format!("verified-target local check task failed: {e}"))
+            })?;
+            if !materialized {
                 return Err(refuse(
                     fp,
                     "local suspend checkpoint files are missing, empty, or not accessible regular \
@@ -1726,22 +1738,10 @@ impl SandboxManagerService {
                      cold-start from an intact disk if memory loss is acceptable)",
                 ));
             }
-            if !sandbox.volume_encryption
-                && let Err(err) = super::runtime_upgrade::node_effects::require_plaintext_rootfs(
-                    &self
-                        .cache_root()
-                        .join(&sandbox.id)
-                        .join("instance")
-                        .join("rootfs.ext4"),
-                )
-            {
-                let detail = format!(
-                    "local plaintext rootfs unusable ({})",
-                    err.into_status().message()
-                );
+            if let Some(detail) = rootfs_err {
                 return Err(refuse(
                     fp,
-                    &detail,
+                    &format!("local plaintext rootfs unusable ({detail})"),
                     "check local filesystem access or recover from a matching intact backup \
                      instead of cold-starting",
                 ));

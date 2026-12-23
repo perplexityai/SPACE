@@ -833,71 +833,78 @@ impl SandboxManagerService {
             ne::check_sandbox_runtime_and_guest(sandbox, &prod)?;
         }
         let t = START_NODE_METADATA_TIMEOUT;
-        let mut requested_execution =
-            if let Some((target, pin)) = restored_snapshot.verified_target_checkpoint {
-                let sel = if prod.environment().is_some() {
-                    let f = super::environment_selection::select_restore_with_client(
-                        &mut node_client,
-                        &prod,
-                    );
-                    Some(start_stage_timeout("restore.select_consumer", t, id, f).await?)
-                } else {
-                    None
-                };
-                let exec = sel.flatten().map_or_else(|| prod.clone(), |s| s.execution);
-                if prod.environment() != Some(target)
-                    || exec.environment() != Some(target)
-                    || sandbox.current_local_artifact_id != Some(pin)
-                    || snap_pin != Some(pin)
-                {
-                    return Err(Status::failed_precondition(format!(
-                        "sandbox {id}'s checkpoint no longer matches the runtime upgrade's decided \
-                         target {target} and artifact pin {pin}"
-                    )));
-                }
-                super::runtime_upgrade::residual_saved_binding_admits_target_checkpoint(
-                    sandbox, target, &prod,
-                )
-                .map_err(super::runtime_upgrade::Refusal::into_status)?;
-                exec
+        let mut requested_execution = if let Some((target, pin)) =
+            restored_snapshot.verified_target_checkpoint
+        {
+            let sel = if prod.environment().is_some() {
+                let f = super::environment_selection::select_restore_with_client(
+                    &mut node_client,
+                    &prod,
+                );
+                Some(start_stage_timeout("restore.select_consumer", t, id, f).await?)
             } else {
-                let admitted = (!sandbox.volume_encryption && !sandbox.execution_metadata_undecodable)
-                    .then(|| {
-                        restored_snapshot
-                            .supersession_admission
-                            .as_ref()
-                            .and_then(|a| a.admitted_execution(sandbox, &prod))
-                    })
-                    .flatten();
-                match admitted {
-                    Some(exec) => exec,
-                    None => {
-                        let sel = if prod.environment().is_some() {
-                            let f = super::environment_selection::select_restore_with_client(
-                                &mut node_client,
-                                &prod,
-                            );
-                            Some(start_stage_timeout("restore.select_consumer", t, id, f).await?)
-                        } else {
-                            None
-                        };
-                        if !sandbox.volume_encryption
-                            && (sandbox.execution_metadata.is_some()
-                                || sandbox.execution_metadata_undecodable)
-                        {
-                            let f = ne::refuse_superseded_execution_with_client(
-                                &mut node_client,
-                                sandbox,
-                                &prod,
-                                sel.as_ref().map(Option::as_ref),
-                            );
-                            start_stage_timeout("restore.check_checkpoint_supersession", t, id, f)
-                                .await?;
-                        }
-                        sel.flatten().map_or_else(|| prod.clone(), |s| s.execution)
-                    }
-                }
+                None
             };
+            let exec = sel.flatten().map_or_else(|| prod.clone(), |s| s.execution);
+            let drift = if prod.environment() != Some(target) {
+                Some("checkpoint producer environment no longer matches decided target")
+            } else if exec.environment() != Some(target) {
+                Some("node-selected restore consumer environment no longer matches decided target")
+            } else if sandbox.current_local_artifact_id != Some(pin) || snap_pin != Some(pin) {
+                Some("sandbox or checkpoint artifact pin no longer matches decided pin")
+            } else {
+                None
+            };
+            if let Some(cause) = drift {
+                return Err(Status::failed_precondition(format!(
+                    "cannot restore sandbox {id} for decided target {target} (artifact pin \
+                         {pin}): {cause}; re-read sandbox state and re-evaluate the target \
+                         checkpoint"
+                )));
+            }
+            super::runtime_upgrade::residual_saved_binding_admits_target_checkpoint(
+                sandbox, target, &prod,
+            )
+            .map_err(super::runtime_upgrade::Refusal::into_status)?;
+            exec
+        } else {
+            let admitted = (!sandbox.volume_encryption && !sandbox.execution_metadata_undecodable)
+                .then(|| {
+                    restored_snapshot
+                        .supersession_admission
+                        .as_ref()
+                        .and_then(|a| a.admitted_execution(sandbox, &prod))
+                })
+                .flatten();
+            match admitted {
+                Some(exec) => exec,
+                None => {
+                    let sel = if prod.environment().is_some() {
+                        let f = super::environment_selection::select_restore_with_client(
+                            &mut node_client,
+                            &prod,
+                        );
+                        Some(start_stage_timeout("restore.select_consumer", t, id, f).await?)
+                    } else {
+                        None
+                    };
+                    if !sandbox.volume_encryption
+                        && (sandbox.execution_metadata.is_some()
+                            || sandbox.execution_metadata_undecodable)
+                    {
+                        let f = ne::refuse_superseded_execution_with_client(
+                            &mut node_client,
+                            sandbox,
+                            &prod,
+                            sel.as_ref().map(Option::as_ref),
+                        );
+                        start_stage_timeout("restore.check_checkpoint_supersession", t, id, f)
+                            .await?;
+                    }
+                    sel.flatten().map_or_else(|| prod.clone(), |s| s.execution)
+                }
+            }
+        };
         if !sandbox.volume_encryption
             && restored_snapshot.verified_target_checkpoint.is_none()
             && prod.environment().is_none()
@@ -1058,10 +1065,8 @@ impl SandboxManagerService {
             },
         )?;
 
-        // Allocate network slot before persisting restore consumer metadata:
-        // an Allocate failure never touches the disk, so leaving
-        // `execution_metadata` untouched avoids falsely marking a remote-staged
-        // checkpoint disk as consumed on retry.
+        // Allocate network slot before persisting restore consumer metadata so
+        // an Allocate failure leaves `execution_metadata` untouched.
         let execution_fence = read_node_execution_fence(&self.db, id)?.ok_or_else(|| {
             Status::failed_precondition("activation has no durable node execution identity")
         })?;
@@ -1216,7 +1221,7 @@ impl SandboxManagerService {
         // checkpoint manifest remains producer evidence; an attempt cancelled
         // once Prepare can touch disk retains the consumer for a later cold
         // start, while a pre-Prepare Allocate failure leaves `execution_metadata`
-        // untouched so an identical remote Wake can retry without stranding.
+        // untouched.
         {
             let db = self
                 .db_conn()
