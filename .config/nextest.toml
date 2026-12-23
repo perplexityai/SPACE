@@ -131,7 +131,9 @@ test-group = "state-render"
 # Root halves of split tests, whose unprivileged halves run outside the group:
 # encrypted_volumes reads the published copy as uid 65534; permission_tree
 # rewrites ownership between distinct uids and covers the private shelter;
-# netns enters its own network namespace, which only root may.
+# netns enters its own network namespace, which only root may; the guest
+# volume mount binds a directory, which an ordinary user is refused, and gives
+# a volume's root an owner that is not the user of the test.
 # gateway_isolation and the net-gateway-client test (which mounts a private
 # root over the node's fixed paths) skip when not root, and fail instead when
 # CI sets SPACE_CI_REQUIRE_TEST_PRIVILEGE, as the root halves do.
@@ -238,6 +240,8 @@ or (package(pplx-space-credmgr) and test(=run::tests::volume_socket::real_peers_
 or (package(pplx-space-credmgr) and test(=run::volume_socket::tests::preflight_checks_real_permissions_without_replacing_live_socket))
 or binary_id(pplx-space-spaced-guest-server::worker_subprocess)
 or (package(pplx-space-spaced-guest-update) and test(streaming_stage_enforces_two_slots_and_does_not_unlink_an_open_previous_release))
+or (package(pplx-space-spaced-guest-volume-mount) and test(=linux::tests::a_bind_by_root_shows_the_held_source_on_the_held_target))
+or (package(pplx-space-spaced-guest-volume-mount) and test(=linux::tests::a_directory_made_in_a_volume_of_another_owner_carries_the_owner_of_its_root))
 or (package(pplx-space-spaced-guest-server) and test(=platform::unix::update::tests::transfer_error_after_complete_payload_does_not_publish_staged_authority))
 or (package(pplx-space-spaced-guest-server) and test(=platform::unix::ssh::tests::turning_root_login_off_disconnects_root))
 or binary_id(pplx-space-spaced-guest-worker::embedding)

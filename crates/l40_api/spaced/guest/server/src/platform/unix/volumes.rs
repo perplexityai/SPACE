@@ -8,27 +8,71 @@ use pplx_space_spaced_guest_execution::DefaultOperationOwnerError;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::volumes_server::Volumes as BridgeGuestVolumes;
 use pplx_space_spaced_guest_protocol::proto::volumes::{
     CheckVolumeMountRequest, CheckVolumeMountResponse, MountVolumeRequest, MountVolumeResponse,
-    UnmountVolumeRequest, UnmountVolumeResponse, VolumeOwner,
+    UnmountVolumeRequest, UnmountVolumeResponse, VolumeOwner, VolumeSlotContent, VolumeSlotState,
 };
 use pplx_space_spaced_guest_protocol::{
     VolumeFailure, VolumeMount, VolumeMountAftermath, VolumeMountCheck, VolumeUnmount,
     validate_check_volume_mount, validate_mount_volume, validate_unmount_volume,
 };
 use pplx_space_spaced_guest_volume_mount::{
-    MountError, NoAnswer, SlotContent, SlotHost, VolumeError, VolumeSystem, Volumes,
+    MountError, NoAnswer, SlotContent, SlotHost, SlotState, VolumeError, VolumeSystem, Volumes,
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Request, Response, Status};
 
 use crate::platform::unix::SpacedGuestService;
 
+/// The most volume calls that run at one time, a check, a mount or an
+/// unmount each. A call runs on a thread of the blocking pool to its end,
+/// also after its caller left, and may wait there for the host or for the
+/// call in progress. So the calls that run are counted, and a call over the
+/// bound is refused at once: a call that waited for a place would hold its
+/// request with no bound, and its caller could not tell it from one that
+/// runs. The bound also leaves most of the calls to the host, of which each
+/// mount and unmount makes one, to the other work of the guest.
+const MAX_CONCURRENT_VOLUME_CALLS: usize = 8;
+
 /// The volume mounts of a guest, over the system calls it is built with.
 #[derive(Clone)]
-pub struct GuestVolumes(Arc<dyn Mounts>);
+pub struct GuestVolumes {
+    mounts: Arc<dyn Mounts>,
+    /// One permit for each call that runs.
+    calls: Arc<Semaphore>,
+}
 
 impl GuestVolumes {
     pub fn new(system: impl VolumeSystem + 'static) -> Self {
-        Self(Arc::new(Volumes::new(system)))
+        Self::over(Arc::new(Volumes::new(system)))
     }
+
+    fn over(mounts: Arc<dyn Mounts>) -> Self {
+        Self {
+            mounts,
+            calls: Arc::new(Semaphore::new(MAX_CONCURRENT_VOLUME_CALLS)),
+        }
+    }
+
+    /// Gives one call its place among the calls that run, or refuses it
+    /// before any of its work when [`MAX_CONCURRENT_VOLUME_CALLS`] run.
+    fn admit(&self) -> Result<AdmittedCall, Status> {
+        let place = Arc::clone(&self.calls).try_acquire_owned().map_err(|_| {
+            crate::platform::unix::refused(Status::resource_exhausted(
+                "too many concurrent volume calls",
+            ))
+        })?;
+        Ok(AdmittedCall {
+            mounts: Arc::clone(&self.mounts),
+            _place: place,
+        })
+    }
+}
+
+/// A volume call that has its place. Only [`run`] reaches the mounts through
+/// it, so no volume work starts without a place, and the place is given back
+/// when the work ends.
+struct AdmittedCall {
+    mounts: Arc<dyn Mounts>,
+    _place: OwnedSemaphorePermit,
 }
 
 impl std::fmt::Debug for GuestVolumes {
@@ -79,10 +123,16 @@ impl SlotHost for BridgeSlotHost {
             // The call was cut off, as when the agent stops.
             .unwrap_or_else(|cut| Err(Status::cancelled(cut.to_string())));
         match answer {
-            Ok(answer) => Ok(answer.content.map(|content| SlotContent {
-                volume_id: content.volume_id,
-                counter: content.counter,
-            })),
+            Ok(answer) => answer
+                .content
+                .map(slot_content)
+                .transpose()
+                .inspect_err(|NoAnswer| {
+                    tracing::warn!(
+                        slot,
+                        "the host did not say whether the volume in the slot may be mounted"
+                    );
+                }),
             Err(status) => {
                 tracing::warn!(
                     slot,
@@ -93,6 +143,22 @@ impl SlotHost for BridgeSlotHost {
             }
         }
     }
+}
+
+/// What the host said a slot holds. An answer that does not say whether the
+/// volume may be mounted, or says it in a way this guest does not know, is no
+/// answer: the guest neither mounts nor unmounts on it.
+fn slot_content(content: VolumeSlotContent) -> Result<SlotContent, NoAnswer> {
+    let state = match content.state() {
+        VolumeSlotState::Mountable => SlotState::Mountable,
+        VolumeSlotState::Leaving => SlotState::Leaving,
+        VolumeSlotState::Unspecified => return Err(NoAnswer),
+    };
+    Ok(SlotContent {
+        volume_id: content.volume_id,
+        counter: content.counter,
+        state,
+    })
 }
 
 /// Why volume work was refused or failed: the reason, words for people that
@@ -122,12 +188,15 @@ impl From<MountError> for Refusal {
     }
 }
 
-/// Runs volume work off the async runtime. The work owns the admission, so a
-/// caller that goes away does not end it early and an update waits for it.
+/// Runs the volume work of an admitted call off the async runtime. The work
+/// owns the admission and the place of the call, so a caller that goes away
+/// does not end it early, an update waits for it, and its place is taken
+/// until it ends.
 async fn run<T, E>(
+    call: AdmittedCall,
     admission: impl Send + 'static,
     stopped: VolumeFailure,
-    work: impl FnOnce() -> Result<T, E> + Send + 'static,
+    work: impl FnOnce(&dyn Mounts) -> Result<T, E> + Send + 'static,
 ) -> Result<T, Status>
 where
     T: Send + 'static,
@@ -135,7 +204,10 @@ where
 {
     let outcome = tokio::task::spawn_blocking(move || {
         let _admission = admission;
-        work()
+        // The place moves in with the mounts and is given back here, when
+        // the work has ended.
+        let AdmittedCall { mounts, _place } = call;
+        work(mounts.as_ref())
     })
     .await;
     match outcome {
@@ -200,12 +272,13 @@ impl BridgeGuestVolumes for SpacedGuestService {
         self.require_ready()?;
         let admission = self.inner.execution.admit_external_operation()?;
         let check = validate_check_volume_mount(request.into_inner())?;
+        let call = volumes.admit()?;
         let execution = self.inner.execution.clone();
         // A guest that cannot name the owner cannot take a new volume, so
         // that is asked first and the path is not read.
-        let owner = run(admission, VolumeFailure::MountFailed, move || {
+        let owner = run(call, admission, VolumeFailure::MountFailed, move |mounts| {
             let owner = default_owner(execution.default_operation_owner())?;
-            volumes.0.check(&check)?;
+            mounts.check(&check)?;
             Ok::<_, Refusal>(owner)
         })
         .await?;
@@ -222,9 +295,10 @@ impl BridgeGuestVolumes for SpacedGuestService {
         self.require_ready()?;
         let admission = self.inner.execution.admit_external_operation()?;
         let mount = validate_mount_volume(request.into_inner())?;
+        let call = volumes.admit()?;
         let host = self.slot_host();
-        run(admission, VolumeFailure::MountFailed, move || {
-            volumes.0.mount(&mount, &host)
+        run(call, admission, VolumeFailure::MountFailed, move |mounts| {
+            mounts.mount(&mount, &host)
         })
         .await?;
         Ok(Response::new(MountVolumeResponse {}))
@@ -238,10 +312,14 @@ impl BridgeGuestVolumes for SpacedGuestService {
         self.require_ready()?;
         let admission = self.inner.execution.admit_external_operation()?;
         let unmount = validate_unmount_volume(request.into_inner())?;
+        let call = volumes.admit()?;
         let host = self.slot_host();
-        run(admission, VolumeFailure::UnmountFailed, move || {
-            volumes.0.unmount(&unmount, &host)
-        })
+        run(
+            call,
+            admission,
+            VolumeFailure::UnmountFailed,
+            move |mounts| mounts.unmount(&unmount, &host),
+        )
         .await?;
         Ok(Response::new(UnmountVolumeResponse {}))
     }

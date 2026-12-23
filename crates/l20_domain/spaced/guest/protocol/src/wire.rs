@@ -149,6 +149,10 @@ pub enum VolumeFailure {
     /// The host holds another volume or another counter in the slot than the
     /// call names, or nothing. Nothing changed in the guest.
     SlotMismatch,
+    /// The host holds the volume and the counter of the call in the slot and
+    /// says that the volume is leaving, so the guest does not mount it.
+    /// Nothing changed in the guest.
+    SlotLeaving,
     /// The mount path, or a part of it, exists and is not a directory.
     PathNotDirectory,
     /// The mount path is a directory that has entries.
@@ -179,7 +183,7 @@ pub enum VolumeFailure {
 }
 
 impl VolumeFailure {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::EntriesInvalid,
         Self::EntriesUnsupported,
         Self::AccessInvalid,
@@ -192,6 +196,7 @@ impl VolumeFailure {
         Self::CounterInvalid,
         Self::SlotUnconfirmed,
         Self::SlotMismatch,
+        Self::SlotLeaving,
         Self::PathNotDirectory,
         Self::PathNotEmpty,
         Self::PathIsMountPoint,
@@ -220,6 +225,7 @@ impl VolumeFailure {
             Self::CounterInvalid => "volume-counter-invalid",
             Self::SlotUnconfirmed => "volume-slot-unconfirmed",
             Self::SlotMismatch => "volume-slot-mismatch",
+            Self::SlotLeaving => "volume-slot-leaving",
             Self::PathNotDirectory => "volume-path-not-directory",
             Self::PathNotEmpty => "volume-path-not-empty",
             Self::PathIsMountPoint => "volume-path-is-mount-point",
@@ -252,6 +258,7 @@ impl VolumeFailure {
             | Self::CounterInvalid => Code::InvalidArgument,
             Self::SlotUnconfirmed => Code::Aborted,
             Self::SlotMismatch
+            | Self::SlotLeaving
             | Self::PathNotDirectory
             | Self::PathNotEmpty
             | Self::PathIsMountPoint

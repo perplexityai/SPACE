@@ -141,6 +141,16 @@ impl VolumeSystem for LinuxSystem {
         parse_mount_table(&fs::read_to_string(&self.mount_table)?)
     }
 
+    fn mount_at(&self, path: &Path) -> io::Result<Option<MountEntry>> {
+        let Walk::Folder(folder) = walk(path, None)? else {
+            return Ok(None);
+        };
+        // The kernel names the mount of an open directory, so the answer is
+        // the mount the walk ended in, whatever the table has at that path.
+        let id = mount_id(&fs::read_to_string(descriptor_info(&folder))?)?;
+        mount_with_id(&fs::read_to_string(&self.mount_table)?, id)
+    }
+
     fn find_folder(&self, path: &Path) -> io::Result<Found<OwnedFd>> {
         found(walk(path, None)?)
     }
@@ -244,8 +254,11 @@ impl VolumeSystem for LinuxSystem {
     }
 }
 
-/// What an exclusive open of the disk says. It passes when nothing holds the
-/// disk; the kernel answers "busy" while a mount or another open holds it.
+/// What an exclusive open of the disk says. It passes when the kernel has no
+/// mount of the disk and no exclusive holder; the kernel answers "busy"
+/// while a mount or another exclusive open holds it. A plain open of the
+/// node holds no claim, so a process that reads or writes the disk that way
+/// is not seen.
 fn free(opened: nix::Result<OwnedFd>) -> io::Result<bool> {
     match opened {
         Ok(_) => Ok(true),
@@ -406,6 +419,27 @@ fn parse_mount_row(row: &str) -> Option<MountEntry> {
     })
 }
 
+/// The row of the mount with that id; `None` when the table has none. The
+/// row itself must be readable.
+fn mount_with_id(table: &str, id: u64) -> io::Result<Option<MountEntry>> {
+    let is_the_mount =
+        |row: &&str| row.split(' ').next().and_then(|id| id.parse().ok()) == Some(id);
+    table
+        .lines()
+        .find(is_the_mount)
+        .map(|row| parse_mount_row(row).ok_or_else(|| invalid("a mount table row of unknown form")))
+        .transpose()
+}
+
+/// The id of the mount an open file is in, from its `/proc/<pid>/fdinfo`.
+/// The kernel writes one for each open file, so a text without it is an
+/// error and not "no mount".
+fn mount_id(info: &str) -> io::Result<u64> {
+    info.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
+        .ok_or_else(|| invalid("an open file without a mount id"))
+}
+
 fn has_read_only(options: &str) -> bool {
     options.split(',').any(|option| option == "ro")
 }
@@ -505,6 +539,10 @@ fn folder_flags() -> OFlag {
 
 fn descriptor_path(folder: &OwnedFd) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd()))
+}
+
+fn descriptor_info(folder: &OwnedFd) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fdinfo/{}", folder.as_raw_fd()))
 }
 
 fn invalid(message: &'static str) -> io::Error {

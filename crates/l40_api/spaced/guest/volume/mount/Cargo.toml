@@ -22,3 +22,6 @@ nix = { workspace = true, features = ["fs", "mount", "user"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+pplx-space-test-env = { workspace = true }

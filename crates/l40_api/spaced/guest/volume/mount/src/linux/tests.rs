@@ -6,6 +6,8 @@ use tempfile::TempDir;
 use super::*;
 
 const UUID: &str = "0191d8c2-7b5a-7c11-9d3e-5a4b3c2d1e0f";
+/// A user and a group that no test runs as.
+const OTHER_OWNER: (u32, u32) = (4_242, 4_343);
 
 /// A directory with no symbolic link in its own path.
 fn real_tempdir() -> (TempDir, PathBuf) {
@@ -329,6 +331,76 @@ fn the_guests_own_mount_table_is_read() {
     assert!(mounts.iter().any(|mount| mount.path == Path::new("/")));
 }
 
+/// The mount of a path is the row with the id the kernel gives, not the last
+/// row with that path: here a later mount on `/mnt` hides the one at
+/// `/mnt/data` and leaves its row in the table.
+#[test]
+fn the_mount_of_a_path_is_the_row_with_the_kernels_id_of_it() {
+    let table = "\
+22 1 254:0 / / rw,relatime shared:1 - ext4 /dev/root rw
+31 22 254:16 / /mnt/data rw,nosuid,nodev,relatime shared:9 - ext4 /dev/vdb rw
+40 22 0:44 / /mnt rw,relatime - tmpfs tmpfs rw
+";
+    let entry = |path: &str, major, minor| MountEntry {
+        path: PathBuf::from(path),
+        device: DeviceNumber { major, minor },
+        root: PathBuf::from("/"),
+        read_only: false,
+    };
+
+    assert_eq!(
+        mount_with_id(table, 40).unwrap(),
+        Some(entry("/mnt", 0, 44))
+    );
+    assert_eq!(
+        mount_with_id(table, 31).unwrap(),
+        Some(entry("/mnt/data", 254, 16))
+    );
+    assert_eq!(mount_with_id(table, 4).unwrap(), None);
+    assert_eq!(mount_with_id(table, 3).unwrap(), None);
+
+    let unreadable = "40 22 0:44 / /mnt - tmpfs tmpfs rw\n";
+    let error = mount_with_id(unreadable, 40).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn the_mount_id_of_an_open_file_is_read_from_its_own_row_only() {
+    assert_eq!(
+        mount_id("pos:\t0\nflags:\t012200000\nmnt_id:\t31\nino:\t2\n").ok(),
+        Some(31)
+    );
+}
+
+/// "No mount" would let a caller go on as if the path were on no mount.
+#[test]
+fn an_open_file_without_a_mount_id_is_an_error_and_not_no_mount() {
+    for no_id in ["pos:\t31\nflags:\t012200000\nino:\t2\n", "mnt_id:\tnone\n"] {
+        let error = mount_id(no_id).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{no_id:?}");
+    }
+}
+
+/// With the guest's own kernel: a directory and a directory made in it are
+/// in one mount, whose row is at the directory or above it. A path that is
+/// no directory has no mount to answer.
+#[test]
+fn the_mount_of_a_directory_is_asked_of_the_kernel_without_following_a_link() {
+    let (_directory, base) = real_tempdir();
+    fs::create_dir(base.join("inner")).unwrap();
+    fs::write(base.join("file"), b"").unwrap();
+    symlink(base.join("inner"), base.join("link")).unwrap();
+    let system = LinuxSystem::new();
+
+    let mount = system.mount_at(&base).unwrap().expect("a mount holds it");
+
+    assert!(base.starts_with(&mount.path), "{mount:?}");
+    assert_eq!(system.mount_at(&base.join("inner")).unwrap(), Some(mount));
+    for missing in ["absent", "file", "link"] {
+        assert_eq!(system.mount_at(&base.join(missing)).unwrap(), None);
+    }
+}
+
 fn kind(found: &Found<OwnedFd>) -> &'static str {
     match found {
         Found::Absent => "absent",
@@ -601,6 +673,45 @@ fn a_directory_of_a_volume_is_found_or_made_below_the_held_root_with_the_owner_o
     assert_eq!(made, Vec::<PathBuf>::new());
 }
 
+/// Needs root. In the test above one user owns the root and makes the
+/// directories, so a directory that kept the owner of its maker would pass
+/// there. Here the root of the volume has an owner that is not the maker.
+#[test]
+fn a_directory_made_in_a_volume_of_another_owner_carries_the_owner_of_its_root() {
+    if !pplx_space_test_env::root_or_skip("give the root of a volume another owner") {
+        return;
+    }
+    let (_directory, base) = real_tempdir();
+    let system = system(&base);
+    let root = volume(&base);
+    fs::create_dir(base.join("volume/models")).unwrap();
+    let owner = |path: &str| {
+        let metadata = fs::metadata(base.join(path)).unwrap();
+        (metadata.uid(), metadata.gid())
+    };
+    let maker = owner("volume/models");
+    assert_ne!(maker.0, OTHER_OWNER.0);
+    assert_ne!(maker.1, OTHER_OWNER.1);
+    std::os::unix::fs::chown(
+        base.join("volume"),
+        Some(OTHER_OWNER.0),
+        Some(OTHER_OWNER.1),
+    )
+    .unwrap();
+    let mut made = Vec::new();
+
+    system
+        .folder_below(&root, Path::new("models/v1/weights"), &mut made)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(made, ["models/v1", "models/v1/weights"].map(PathBuf::from));
+    assert_eq!(owner("volume/models/v1"), OTHER_OWNER);
+    assert_eq!(owner("volume/models/v1/weights"), OTHER_OWNER);
+    // A directory that was there keeps its owner.
+    assert_eq!(owner("volume/models"), maker);
+}
+
 /// Each row is a subpath that leads out of the volume or to no directory.
 /// Nothing is made, in the volume or outside it.
 #[test]
@@ -704,30 +815,60 @@ fn a_link_that_takes_the_name_between_the_walk_and_the_removal_is_refused() {
     assert!(base.join("outside").is_dir());
 }
 
-/// A user that may not mount is refused and nothing changes. The agent of a
-/// guest may: then the target shows the source, and the bind goes again.
-#[test]
-fn a_bind_shows_the_held_source_on_the_held_target_or_is_refused() {
-    let (_directory, base) = real_tempdir();
-    let system = system(&base);
-    let root = volume(&base);
+/// A directory below a volume with a file in it, and an empty directory to
+/// bind it on, both held.
+fn bind_ends(system: &LinuxSystem, base: &Path) -> (OwnedFd, OwnedFd) {
+    let root = volume(base);
     fs::create_dir(base.join("target")).unwrap();
-    let target = held(&system, &base.join("target"));
+    let target = held(system, &base.join("target"));
     let source = system
         .folder_below(&root, Path::new("models"), &mut Vec::new())
         .unwrap()
         .unwrap();
     fs::write(base.join("volume/models/file"), "x").unwrap();
+    (source, target)
+}
 
-    match system.bind(&source, &target) {
-        Ok(()) => {
-            assert!(base.join("target/file").is_file());
-            system.unmount(&base.join("target")).unwrap();
-        }
-        Err(error) => assert_eq!(error.raw_os_error(), Some(Errno::EPERM as i32)),
+/// A user that may not mount is refused and nothing changes. The agent of a
+/// guest may: that half is the next test.
+#[test]
+fn a_bind_by_a_user_that_may_not_mount_is_refused_and_changes_nothing() {
+    if !pplx_space_test_env::unprivileged_or_skip("be refused a mount") {
+        return;
     }
+    let (_directory, base) = real_tempdir();
+    let system = system(&base);
+    let (source, target) = bind_ends(&system, &base);
 
+    let error = system.bind(&source, &target).unwrap_err();
+
+    assert_eq!(error.raw_os_error(), Some(Errno::EPERM as i32));
     assert!(!base.join("target/file").exists());
+    assert!(base.join("volume/models/file").is_file());
+}
+
+/// Needs root. A bind that is refused, or that answers and binds nothing,
+/// fails here.
+#[test]
+fn a_bind_by_root_shows_the_held_source_on_the_held_target() {
+    if !pplx_space_test_env::root_or_skip("bind a directory of a volume on a path") {
+        return;
+    }
+    let (_directory, base) = real_tempdir();
+    let system = system(&base);
+    let (source, target) = bind_ends(&system, &base);
+
+    let bound = system.bind(&source, &target);
+    // The bind is read and taken off before any check, so a check that
+    // fails leaves no mount behind.
+    let shown = fs::read_to_string(base.join("target/file"));
+    let taken_off = system.unmount(&base.join("target"));
+
+    bound.unwrap();
+    assert_eq!(shown.unwrap(), "x");
+    taken_off.unwrap();
+    assert!(!base.join("target/file").exists());
+    assert!(base.join("volume/models/file").is_file());
 }
 
 #[test]

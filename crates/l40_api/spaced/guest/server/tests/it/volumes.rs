@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pplx_space_guest_capability::{GuestCapability, GuestCapabilityUnsupported};
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::WaitReadyRequest;
@@ -15,7 +15,7 @@ use pplx_space_spaced_guest_protocol::proto::bridge_guest::volumes_server::Volum
 use pplx_space_spaced_guest_protocol::proto::platform::GuestOperation;
 use pplx_space_spaced_guest_protocol::proto::volumes::{
     CheckVolumeMountRequest, MountVolumeRequest, UnmountVolumeRequest, VolumeAccess,
-    VolumeMountEntry, VolumeOwner, VolumeSlotContent,
+    VolumeMountEntry, VolumeOwner, VolumeSlotContent, VolumeSlotState,
 };
 use pplx_space_spaced_guest_protocol::{VolumeFailure, VolumeMountAftermath};
 use pplx_space_spaced_guest_server::{GuestVolumes, SpacedGuestServiceConfig};
@@ -23,7 +23,7 @@ use pplx_space_spaced_guest_volume_mount::{
     DeviceNumber, Found, MountEntry, UnmountError, VirtioDisk, VolumeSystem,
 };
 use tokio_util::sync::CancellationToken;
-use tonic::Code;
+use tonic::{Code, Status};
 use uuid::Uuid;
 
 use crate::guest_meta::duration_from_millis;
@@ -45,6 +45,15 @@ const SLOT_0: DeviceNumber = DeviceNumber {
 
 const BASE: &str = "/run/space-volumes/0";
 
+/// The most volume calls the guest runs at one time.
+const VOLUME_CALLS_AT_ONE_TIME: u32 = 8;
+
+/// The longest that the fake system holds a call. A test that passes lets
+/// the call go long before. A test that fails may let nothing go, and the
+/// runtime of a test ends only when the work it started has ended: so the
+/// hold ends by itself, and the test ends and tells its failure.
+const LONGEST_HOLD: Duration = Duration::from_secs(30);
+
 /// A directory the guest holds: one of its own, or one of the volume.
 #[derive(Debug)]
 enum Folder {
@@ -64,7 +73,8 @@ struct State {
 
 #[derive(Default)]
 struct Gate {
-    hold: bool,
+    /// The call of the system that waits, by name.
+    held: Option<&'static str>,
     entered: bool,
 }
 
@@ -72,7 +82,7 @@ struct Gate {
 #[derive(Clone, Default)]
 struct FakeSystem {
     state: Arc<Mutex<State>>,
-    /// Holds a mount call inside the system until the test lets it go.
+    /// Holds a call inside the system until the test lets it go.
     gate: Arc<(Mutex<Gate>, Condvar)>,
 }
 
@@ -113,17 +123,37 @@ impl FakeSystem {
         self.state().mounts.clone()
     }
 
-    fn hold_mount_calls(&self) {
-        self.gate.0.lock().expect("gate lock").hold = true;
+    /// From here a call of that name waits inside the system.
+    fn hold_calls_of(&self, name: &'static str) {
+        self.gate.0.lock().expect("gate lock").held = Some(name);
     }
 
-    fn a_mount_call_is_held(&self) -> bool {
+    fn a_call_is_held(&self) -> bool {
         self.gate.0.lock().expect("gate lock").entered
     }
 
-    fn release_mount_calls(&self) {
-        self.gate.0.lock().expect("gate lock").hold = false;
+    fn release_calls(&self) {
+        self.gate.0.lock().expect("gate lock").held = None;
         self.gate.1.notify_all();
+    }
+
+    /// Waits here while a test holds the calls of that name, and no longer
+    /// than [`LONGEST_HOLD`].
+    fn pass_gate(&self, name: &'static str) {
+        let (gate, released) = &*self.gate;
+        let until = Instant::now() + LONGEST_HOLD;
+        let mut gate = gate.lock().unwrap_or_else(PoisonError::into_inner);
+        while gate.held == Some(name) {
+            gate.entered = true;
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            gate = released
+                .wait_timeout(gate, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
     }
 }
 
@@ -160,6 +190,17 @@ impl VolumeSystem for FakeSystem {
         Ok(self.called("mounts").mounts.clone())
     }
 
+    /// No test here covers a mount with a later one, so a path leads into
+    /// the newest mount at it.
+    fn mount_at(&self, path: &Path) -> io::Result<Option<MountEntry>> {
+        let state = self.called("mount_at");
+        Ok(state
+            .mounts
+            .iter()
+            .rfind(|mount| mount.path == path)
+            .cloned())
+    }
+
     fn find_folder(&self, path: &Path) -> io::Result<Found<Folder>> {
         let state = self.called("find_folder");
         Ok(match state.folders.get(path) {
@@ -181,14 +222,7 @@ impl VolumeSystem for FakeSystem {
     }
 
     fn mount(&self, disk: &VirtioDisk, onto: &Folder) -> io::Result<()> {
-        {
-            let (gate, released) = &*self.gate;
-            let mut gate = gate.lock().unwrap_or_else(PoisonError::into_inner);
-            while gate.hold {
-                gate.entered = true;
-                gate = released.wait(gate).unwrap_or_else(PoisonError::into_inner);
-            }
-        }
+        self.pass_gate("mount");
         let Folder::Guest(path) = onto else {
             return Err(io::Error::other("a mount onto a directory of a volume"));
         };
@@ -240,6 +274,7 @@ impl VolumeSystem for FakeSystem {
     }
 
     fn unmount(&self, path: &Path) -> Result<(), UnmountError> {
+        self.pass_gate("unmount");
         let mut state = self.called("unmount");
         let top = state
             .mounts
@@ -362,14 +397,31 @@ impl Guest {
     }
 }
 
-async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+async fn wait_until(what: &str, done: impl FnMut() -> bool) {
+    assert!(came_true(done).await, "timed out waiting until {what}");
+}
+
+/// Whether it came true in the time. It never panics, so a test can let the
+/// calls it holds go before it fails.
+async fn came_true(mut done: impl FnMut() -> bool) -> bool {
     for _ in 0..1000 {
         if done() {
-            return;
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    panic!("timed out waiting until {what}");
+    false
+}
+
+/// The refusal of a call that the guest must refuse at once, or why there is
+/// none. It never panics and does not wait for a call that waits in the
+/// guest, so a test can let the calls it holds go before it fails.
+async fn refusal<T>(call: impl Future<Output = Result<T, Status>>) -> Result<Status, &'static str> {
+    match tokio::time::timeout(Duration::from_secs(2), call).await {
+        Ok(Err(status)) => Ok(status),
+        Ok(Ok(_)) => Err("was taken"),
+        Err(_) => Err("got no answer: it waits in the guest"),
+    }
 }
 
 fn mount_request(path: &str, access: VolumeAccess) -> MountVolumeRequest {
@@ -394,12 +446,27 @@ fn unmount_request() -> UnmountVolumeRequest {
     }
 }
 
+/// The slot holds that volume, and it may be mounted.
 fn slot_content(volume_id: &str, counter: u64) -> VolumeSlotContent {
     VolumeSlotContent {
         volume_id: volume_id.into(),
         counter,
+        state: VolumeSlotState::Mountable as i32,
     }
 }
+
+/// The slot holds that volume, and the host is taking it out.
+fn leaving_content(volume_id: &str, counter: u64) -> VolumeSlotContent {
+    VolumeSlotContent {
+        state: VolumeSlotState::Leaving as i32,
+        ..slot_content(volume_id, counter)
+    }
+}
+
+const NOT_KNOWN: VolumeMountAftermath = VolumeMountAftermath {
+    path_bound: None,
+    undo_complete: None,
+};
 
 /// A mount of the slot's device that shows that directory of it.
 fn mount_entry(path: &str, shows: &str) -> MountEntry {
@@ -664,7 +731,7 @@ async fn a_failed_mount_answers_what_it_left_in_the_guest_beside_its_reason() {
 #[tokio::test]
 async fn a_caller_that_goes_away_does_not_stop_a_mount_half_way() {
     let system = FakeSystem::default();
-    system.hold_mount_calls();
+    system.hold_calls_of("mount");
     let guest = Guest::start(Some(GuestVolumes::new(system.clone()))).await;
 
     let mut client = guest.volumes();
@@ -674,7 +741,7 @@ async fn a_caller_that_goes_away_does_not_stop_a_mount_half_way() {
             .await
     });
     wait_until("the mount call is inside the system", || {
-        system.a_mount_call_is_held()
+        system.a_call_is_held()
     })
     .await;
     call.abort();
@@ -682,7 +749,7 @@ async fn a_caller_that_goes_away_does_not_stop_a_mount_half_way() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(system.mounts(), vec![]);
 
-    system.release_mount_calls();
+    system.release_calls();
     wait_until("the mount is made", || system.mounts().len() == 2).await;
 
     guest
@@ -693,6 +760,276 @@ async fn a_caller_that_goes_away_does_not_stop_a_mount_half_way() {
     assert_eq!(system.calls("mount"), 1);
     assert_eq!(system.calls("unmount"), 0);
     guest.stop().await;
+}
+
+/// Whether the guest refuses a check now because too many volume calls run.
+/// `None` when the check has another answer or none in two seconds.
+async fn a_check_is_over_the_bound(guest: &Guest) -> Option<bool> {
+    let answer = tokio::time::timeout(
+        Duration::from_secs(2),
+        guest.volumes().check_mount(check_request("/free")),
+    )
+    .await
+    .ok()?;
+    match answer {
+        Ok(_) => Some(false),
+        Err(status) if status.code() == Code::ResourceExhausted => Some(true),
+        Err(_) => None,
+    }
+}
+
+/// The guest runs at most eight volume calls at one time. Here it takes
+/// eight mounts: the mount of slot 0 is held inside its mount call, and the
+/// mounts of seven other slots asked the host and wait behind it. Each call
+/// over that is refused before any of its work, also after the eight callers
+/// left, because the work of a caller that left still runs. When the work
+/// ends the next call is taken, and the mount of slot 0 is made.
+#[tokio::test]
+async fn a_volume_call_over_the_bound_is_refused_before_any_work_until_a_call_that_runs_ends() {
+    let system = FakeSystem::default();
+    system.hold_calls_of("mount");
+    let guest = Guest::start(Some(GuestVolumes::new(system.clone()))).await;
+    // Nothing from here to the line that lets the held work go may panic:
+    // each thing that can go wrong is kept, and told after that line.
+    let mount_of = |slot: u32| {
+        let mut client = guest.volumes();
+        tokio::spawn(async move {
+            let request = MountVolumeRequest {
+                slot,
+                ..mount_request("/data", VolumeAccess::Write)
+            };
+            client.mount(request).await
+        })
+    };
+
+    let mut callers = vec![mount_of(0)];
+    let first_is_held = came_true(|| system.a_call_is_held()).await;
+    for slot in 1..VOLUME_CALLS_AT_ONE_TIME {
+        guest.host_holds(slot, Some(slot_content(VOLUME_ID, 1)));
+        callers.push(mount_of(slot));
+    }
+    let each_asked = came_true(|| guest.asked_slots().len() == callers.len()).await;
+    let calls = system.all_calls();
+
+    let over_slot = VOLUME_CALLS_AT_ONE_TIME;
+    guest.host_holds(over_slot, Some(slot_content(VOLUME_ID, 1)));
+    let over = [
+        refusal(guest.volumes().check_mount(check_request("/free"))).await,
+        refusal(guest.volumes().mount(MountVolumeRequest {
+            slot: over_slot,
+            ..mount_request("/free", VolumeAccess::Write)
+        }))
+        .await,
+        refusal(guest.volumes().unmount(UnmountVolumeRequest {
+            slot: over_slot,
+            ..unmount_request()
+        }))
+        .await,
+    ];
+    let asked_while_full = guest.asked_slots().len();
+    let calls_while_full = system.all_calls();
+
+    let mut each_caller_left = true;
+    for caller in callers {
+        caller.abort();
+        each_caller_left &= caller.await.is_err_and(|ended| ended.is_cancelled());
+    }
+    // The gate holds the work, so the places stay taken while this looks.
+    // A guest that gave a place back with its caller would take a check
+    // within this time.
+    let mut after_the_callers_left = Some(true);
+    let until = Instant::now() + Duration::from_millis(300);
+    while after_the_callers_left == Some(true) && Instant::now() < until {
+        after_the_callers_left = a_check_is_over_the_bound(&guest).await;
+    }
+
+    // The held work is let go before a failure is told, so a failure does
+    // not leave it waiting.
+    system.release_calls();
+    assert!(
+        first_is_held,
+        "the mount of slot 0 is not in its mount call"
+    );
+    assert!(each_asked, "not each of the eight mounts asked the host");
+    assert!(
+        each_caller_left,
+        "a call ended before its caller left: it did not wait behind the held mount"
+    );
+    for (call, answer) in ["a check", "a mount", "an unmount"].into_iter().zip(over) {
+        let status = answer.unwrap_or_else(|why| panic!("{call} over the bound {why}"));
+        assert_eq!(status.code(), Code::ResourceExhausted, "{call}");
+        assert!(
+            pplx_space_common_grpc::is_refused_before_start(&status),
+            "{call} says that none of its work started"
+        );
+        assert!(
+            pplx_space_common_grpc::retry_after(&status).is_some(),
+            "{call} says when to ask again"
+        );
+        assert_eq!(VolumeFailure::from_status(&status), None, "{call}");
+    }
+    assert_eq!(asked_while_full, 8, "a call over the bound asked the host");
+    assert_eq!(
+        calls_while_full, calls,
+        "a call over the bound called the system"
+    );
+    assert_eq!(
+        after_the_callers_left,
+        Some(true),
+        "the place of a caller that left was given back before its work ended"
+    );
+
+    let mut over_the_bound = Some(true);
+    for _ in 0..1000 {
+        over_the_bound = a_check_is_over_the_bound(&guest).await;
+        if over_the_bound != Some(true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        over_the_bound,
+        Some(false),
+        "a call after the work ended is taken"
+    );
+    wait_until("the mount of slot 0 is made", || system.mounts().len() == 2).await;
+    assert_eq!(
+        system.mounts(),
+        vec![mount_entry(BASE, "/"), mount_entry("/data", "/")]
+    );
+    guest.stop().await;
+}
+
+/// The host makes a slot "leaving" before it sends the unmount of the volume
+/// in it. Here the unmount is held inside the system, so it holds the slot,
+/// and a mount of the same claim comes then. When the unmount has answered,
+/// the mount is not taken: it calls no system and mounts nothing.
+#[tokio::test]
+async fn a_mount_that_waits_for_the_unmount_of_its_claim_is_refused_and_mounts_nothing() {
+    let system = FakeSystem::default();
+    let guest = Guest::start(Some(GuestVolumes::new(system.clone()))).await;
+    guest
+        .volumes()
+        .mount(mount_request("/data", VolumeAccess::Write))
+        .await
+        .expect("mount answer");
+    guest.host_holds(0, Some(leaving_content(VOLUME_ID, 1)));
+    system.hold_calls_of("unmount");
+
+    let mut client = guest.volumes();
+    let unmount = tokio::spawn(async move { client.unmount(unmount_request()).await });
+    let unmount_is_held = came_true(|| system.a_call_is_held()).await;
+    let mut client = guest.volumes();
+    let mount = tokio::spawn(async move {
+        client
+            .mount(mount_request("/data", VolumeAccess::Write))
+            .await
+    });
+    // The mount waits for the slot, or has not come yet: in both cases it
+    // asks the host only after the unmount, and the answer must be the same.
+    let asked_inside = guest.asked_slots().len();
+    system.release_calls();
+    let unmounted = unmount.await.expect("the unmount call ended");
+    let mounted = mount.await.expect("the mount call ended");
+
+    assert!(unmount_is_held, "the unmount is not in its unmount call");
+    assert_eq!(asked_inside, 2, "the first mount and the unmount asked");
+    unmounted.expect("the unmount answers");
+    let status = mounted.expect_err("the mount after the unmount of its claim");
+    assert_eq!(
+        VolumeFailure::from_status(&status),
+        Some(VolumeFailure::SlotLeaving)
+    );
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert_eq!(VolumeMountAftermath::from_status(&status), NOT_KNOWN);
+    assert_eq!(guest.asked_slots(), [0, 0, 0]);
+    assert_eq!(system.calls("mount"), 1, "the first mount alone");
+    assert_eq!(system.calls("bind"), 1, "the first mount alone");
+    assert_eq!(system.mounts(), vec![]);
+    guest.stop().await;
+}
+
+/// An unmount is taken of a volume that is leaving its slot, and so is its
+/// repeat. A mount of that volume is not, and calls no system.
+#[tokio::test]
+async fn a_volume_that_is_leaving_its_slot_is_unmounted_also_twice_and_is_not_mounted() {
+    let system = FakeSystem::default();
+    let guest = Guest::start(Some(GuestVolumes::new(system.clone()))).await;
+    guest
+        .volumes()
+        .mount(mount_request("/data", VolumeAccess::Write))
+        .await
+        .expect("mount answer");
+    guest.host_holds(0, Some(leaving_content(VOLUME_ID, 1)));
+
+    for row in ["the unmount", "its repeat"] {
+        guest.volumes().unmount(unmount_request()).await.expect(row);
+        assert_eq!(system.mounts(), vec![], "{row}");
+    }
+    assert_eq!(system.calls("unmount"), 2, "the repeat took nothing off");
+    let calls = system.all_calls();
+
+    let status = guest
+        .volumes()
+        .mount(mount_request("/data", VolumeAccess::Write))
+        .await
+        .expect_err("a mount of a volume that is leaving");
+
+    assert_eq!(
+        VolumeFailure::from_status(&status),
+        Some(VolumeFailure::SlotLeaving)
+    );
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert_eq!(VolumeMountAftermath::from_status(&status), NOT_KNOWN);
+    assert_eq!(system.all_calls(), calls);
+    assert_eq!(system.mounts(), vec![]);
+    assert_eq!(guest.asked_slots(), [0, 0, 0, 0]);
+    guest.stop().await;
+}
+
+/// A host that names the volume and the counter and does not say whether
+/// the volume may be mounted, or says it with a word this guest does not
+/// know, gave no answer: the guest takes neither call and calls no system.
+#[tokio::test]
+async fn a_host_that_does_not_say_whether_the_volume_may_be_mounted_gave_no_answer() {
+    for (row, state) in [("no word", 0), ("a word the guest does not know", 99)] {
+        let system = FakeSystem::default();
+        let guest = Guest::start(Some(GuestVolumes::new(system.clone()))).await;
+        guest.host_holds(
+            0,
+            Some(VolumeSlotContent {
+                state,
+                ..slot_content(VOLUME_ID, 1)
+            }),
+        );
+
+        let mount = guest
+            .volumes()
+            .mount(mount_request("/data", VolumeAccess::Write))
+            .await
+            .expect_err(row);
+        let unmount = guest
+            .volumes()
+            .unmount(unmount_request())
+            .await
+            .expect_err(row);
+
+        for status in [&mount, &unmount] {
+            assert_eq!(
+                VolumeFailure::from_status(status),
+                Some(VolumeFailure::SlotUnconfirmed),
+                "{row}"
+            );
+            assert_eq!(status.code(), Code::Aborted, "{row}");
+        }
+        assert_eq!(
+            VolumeMountAftermath::from_status(&mount),
+            NOT_KNOWN,
+            "{row}"
+        );
+        assert_eq!(system.all_calls(), 0, "{row}");
+        guest.stop().await;
+    }
 }
 
 #[tokio::test]
@@ -986,9 +1323,14 @@ async fn a_guest_without_volumes_names_the_capability_for_a_check() {
 async fn a_check_answers_the_uid_and_gid_of_the_default_user() {
     let system = FakeSystem::default();
     let guest = Guest::start(Some(GuestVolumes::new(system.clone()))).await;
+    // The owner is the account's uid and its primary group, which need not
+    // be the group this process runs with.
+    let account = nix::unistd::User::from_uid(nix::unistd::Uid::current())
+        .expect("the account of the test user is looked up")
+        .expect("the test user has an account");
     let owner = Some(VolumeOwner {
-        uid: nix::unistd::Uid::current().as_raw(),
-        gid: nix::unistd::Gid::current().as_raw(),
+        uid: account.uid.as_raw(),
+        gid: account.gid.as_raw(),
     });
 
     for _ in 0..2 {

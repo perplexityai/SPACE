@@ -50,7 +50,12 @@ message MountVolumeRequest {
   uint64 counter = 7;
   // The places the volume is mounted at, 1 to 16. No path may equal another
   // or be inside another. Two entries may name the same subpath, and the
-  // root may stand beside a subpath. The call mounts all of them or none.
+  // root may stand beside a subpath. A call that succeeds has mounted all of
+  // them. A call that fails after the device was mounted takes every mount
+  // of the slot's device off again, also the mount of the device that an
+  // earlier call left. A mount that is in use stays, and the failure then
+  // says `space-volume-undo-complete: false`. A directory the guest made for
+  // a path stays.
   //
   // One call makes the paths of a volume. When a path of the guest shows the
   // volume already, a request whose paths all show it is a repeat: it
@@ -91,9 +96,11 @@ message VolumeOwner {
 
 // Takes the volume of a slot out of the guest: every mount of the slot's
 // device, each path and then the guest's own mount of the device. The call
-// succeeds only when no mount of the device is left and nothing in the guest
-// holds the device, so the caller may take the disk away. A repeat succeeds
-// and changes nothing. A mount that is in use stays, and the call fails.
+// succeeds only when no mount of the device is left and an exclusive open of
+// the device passes, which says that the guest's kernel has no mount and no
+// exclusive holder of it. A process that holds the device by a plain open is
+// not seen. A repeat succeeds and changes nothing. A mount that is in use
+// stays, and the call fails.
 message UnmountVolumeRequest {
   reserved 2;
   reserved "path";
@@ -120,8 +127,29 @@ message GetVolumeSlotResponse {
   VolumeSlotContent content = 1;
 }
 
-// The volume in a slot and the counter value it was put there with.
+// Whether the volume in a slot may be mounted.
+enum VolumeSlotState {
+  // The answer does not say. The guest reads it as no answer: nothing
+  // changes, and the call fails with `volume-slot-unconfirmed`.
+  VOLUME_SLOT_STATE_UNSPECIFIED = 0;
+  VOLUME_SLOT_STATE_MOUNTABLE = 1;
+  // The volume is on its way out of the slot.
+  VOLUME_SLOT_STATE_LEAVING = 2;
+}
+
+// The volume in a slot, the counter value it was put there with, and whether
+// it may be mounted.
 message VolumeSlotContent {
   string volume_id = 1;
   uint64 counter = 2;
+  // The guest takes a mount of the volume only on MOUNTABLE and refuses it on
+  // LEAVING with `volume-slot-leaving`. It takes an unmount on both, so the
+  // repeat of an unmount is still taken.
+  //
+  // The guest keeps no list of the calls it answered. A mount that waited,
+  // or that comes late, mounts nothing after an unmount of the same volume
+  // and counter only when the host made the state LEAVING before it sent
+  // that unmount and does not make it MOUNTABLE again for that counter. That
+  // is the host's rule; the guest cannot check it.
+  VolumeSlotState state = 3;
 }

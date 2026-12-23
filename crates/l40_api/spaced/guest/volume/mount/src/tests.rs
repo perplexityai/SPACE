@@ -59,6 +59,8 @@ enum Fault {
     Filesystem,
     /// That read of the mount table fails, counted from 1.
     MountsRead(usize),
+    /// The mount that a path leads into cannot be read.
+    MountAt,
     FindFolder,
     MakeFolder,
     /// Another fills the directory while the guest makes it.
@@ -162,13 +164,22 @@ impl Drop for Hold {
     }
 }
 
+/// The mount calls of the fake that have begun and not ended.
+#[derive(Default)]
+struct MountCalls {
+    /// A mount call waits inside the call until a test lets it go.
+    held: bool,
+    inside: usize,
+    /// The most that were inside at one time.
+    most_inside: usize,
+}
+
 /// A guest in memory that counts each call and fails the steps it is told to.
 #[derive(Clone, Default)]
 struct Fake {
     state: Arc<Mutex<State>>,
     held: Arc<AtomicUsize>,
-    mounting: Arc<AtomicBool>,
-    overlaps: Arc<AtomicUsize>,
+    mount_calls: Arc<(Mutex<MountCalls>, Condvar)>,
 }
 
 impl Fake {
@@ -201,6 +212,35 @@ impl Fake {
             root: PathBuf::from(shows),
             read_only,
         });
+    }
+
+    fn mount_calls(&self) -> MutexGuard<'_, MountCalls> {
+        self.mount_calls
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// From here a mount call waits inside the call, where the guest holds
+    /// its lock, until [`Self::let_mount_calls_go`].
+    fn hold_mount_calls(&self) {
+        self.mount_calls().held = true;
+    }
+
+    fn let_mount_calls_go(&self) {
+        self.mount_calls().held = false;
+        self.mount_calls.1.notify_all();
+    }
+
+    /// The mount calls that are inside the call now.
+    fn mount_calls_inside(&self) -> usize {
+        self.mount_calls().inside
+    }
+
+    /// Whether a mount call came to wait inside the call. It never panics,
+    /// so a test can let its threads go before it fails.
+    fn a_mount_call_is_held(&self) -> bool {
+        came_true(Duration::from_secs(10), || self.mount_calls_inside() > 0)
     }
 
     fn changes(&self) -> Vec<Change> {
@@ -287,11 +327,39 @@ impl SlotHost for Fake {
     }
 }
 
+/// The slot holds that volume, and it may be mounted.
 fn holds(volume_id: &str, counter: u64) -> SlotContent {
     SlotContent {
         volume_id: volume_id.to_owned(),
         counter,
+        state: SlotState::Mountable,
     }
+}
+
+/// The slot holds that volume, and the host is taking it out.
+fn leaving(volume_id: &str, counter: u64) -> SlotContent {
+    SlotContent {
+        state: SlotState::Leaving,
+        ..holds(volume_id, counter)
+    }
+}
+
+/// As the kernel walks a path: a mount that a later mount covers, at its own
+/// path or at a directory above it, is not reached, and of the others the
+/// path leads into the deepest.
+fn reached<'a>(mounts: &'a [MountEntry], path: &Path) -> Option<&'a MountEntry> {
+    mounts
+        .iter()
+        .enumerate()
+        .filter(|(_, mount)| path.starts_with(&mount.path))
+        .filter(|(index, mount)| {
+            !mounts
+                .iter()
+                .skip(index + 1)
+                .any(|later| mount.path.starts_with(&later.path))
+        })
+        .map(|(_, mount)| mount)
+        .max_by_key(|mount| mount.path.components().count())
 }
 
 /// The volumes of a guest whose host is the fake, so each mount and each
@@ -367,6 +435,11 @@ impl VolumeSystem for Fake {
         Ok(state.mounts.clone())
     }
 
+    fn mount_at(&self, path: &Path) -> io::Result<Option<MountEntry>> {
+        let state = self.read(Fault::MountAt)?;
+        Ok(reached(&state.mounts, path).cloned())
+    }
+
     fn find_folder(&self, path: &Path) -> io::Result<Found<Folder>> {
         let state = self.read(Fault::FindFolder)?;
         Ok(match state.paths.get(path) {
@@ -404,12 +477,19 @@ impl VolumeSystem for Fake {
     }
 
     fn mount(&self, disk: &VirtioDisk, onto: &Folder) -> io::Result<()> {
-        // A second mount call that starts while this one sleeps is counted.
-        if self.mounting.swap(true, Ordering::SeqCst) {
-            self.overlaps.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut calls = self.mount_calls();
+            calls.inside += 1;
+            calls.most_inside = calls.most_inside.max(calls.inside);
+            while calls.held {
+                calls = self
+                    .mount_calls
+                    .1
+                    .wait(calls)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            calls.inside -= 1;
         }
-        std::thread::sleep(Duration::from_millis(10));
-        self.mounting.store(false, Ordering::SeqCst);
 
         let onto = guest_path(onto)?;
         let mut state = self.change(Change::Mount {
@@ -1221,67 +1301,133 @@ fn a_check_with_an_entry_that_is_not_for_writing_is_refused_before_any_system_ca
     }
 }
 
-/// Waits until the mount of another thread is inside its mount call, where
-/// it holds the lock of the guest, or has mounted.
-fn wait_for_the_mount_call(
-    fake: &Fake,
-    mount: &std::thread::ScopedJoinHandle<'_, Result<(), MountError>>,
-) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !fake.mounting.load(Ordering::SeqCst) && fake.mount_table().is_empty() {
-        assert!(
-            !mount.is_finished(),
-            "the mount ended and mounted nothing, so nothing waited for a mount"
-        );
-        assert!(
-            Instant::now() < deadline,
-            "the mount did not reach its mount call in ten seconds"
-        );
-        std::thread::yield_now();
-    }
-}
+/// How long a test waits for what must not come. A call that does not wait
+/// where it must comes within a few instructions, so the wrong order is seen
+/// well inside this time; the right order is held by a gate, not by this time.
+const MUST_NOT_COME: Duration = Duration::from_millis(300);
 
 /// A mount makes its directory before it binds. A check that ran between
-/// the two would pass a path that is taken.
+/// the two would pass a path that is taken. Here the mount is held inside
+/// its mount call, with its directory made, and the check starts then.
 #[test]
 fn a_check_waits_for_a_mount_in_progress() {
     let (volumes, fake) = guest();
+    fake.hold_mount_calls();
+    let started = AtomicBool::new(false);
 
     std::thread::scope(|scope| {
         let mount = scope.spawn(|| volumes.mount(&write_first()));
-        wait_for_the_mount_call(&fake, &mount);
+        let mount_held = fake.a_mount_call_is_held();
+        let reads = fake.reads();
+        let check = scope.spawn(|| {
+            started.store(true, Ordering::SeqCst);
+            volumes
+                .check(&check_request(vec![root_at(PATH)]))
+                .map_err(|error| error.failure())
+        });
+        let check_started = came_true(Duration::from_secs(10), || started.load(Ordering::SeqCst));
+        // The mount is held, so a read of the guest can only be the check's.
+        let ran_inside = came_true(MUST_NOT_COME, || {
+            check.is_finished() || fake.reads() != reads
+        });
+        fake.let_mount_calls_go();
 
-        let checked = volumes
-            .check(&check_request(vec![root_at(PATH)]))
-            .map_err(|error| error.failure());
-
-        assert_eq!(checked, Err(VolumeFailure::PathIsMountPoint));
+        assert!(mount_held, "the mount did not reach its mount call");
+        assert!(check_started, "the check did not start");
+        assert!(!ran_inside, "the check ran inside the mount in progress");
+        assert_eq!(
+            check.join().ok(),
+            Some(Err(VolumeFailure::PathIsMountPoint)),
+            "the check after the mount"
+        );
         assert_eq!(mount.join().ok(), Some(Ok(())), "the mount in progress");
     });
 }
 
 /// An unmount that ran inside a mount would find no mount to take off, and
-/// the mount would then stay.
+/// the mount would then stay. Here the mount is held inside its first mount
+/// call, and the unmount starts then.
 #[test]
 fn an_unmount_waits_for_a_mount_in_progress() {
     let (volumes, fake) = guest();
+    fake.hold_mount_calls();
+    let started = AtomicBool::new(false);
 
     std::thread::scope(|scope| {
         let mount = scope.spawn(|| volumes.mount(&three_places()));
-        wait_for_the_mount_call(&fake, &mount);
+        let mount_held = fake.a_mount_call_is_held();
+        let unmount = scope.spawn(|| {
+            started.store(true, Ordering::SeqCst);
+            volumes.unmount(&unmount_request(0))
+        });
+        let unmount_started = came_true(Duration::from_secs(10), || started.load(Ordering::SeqCst));
+        // The mount asked the host once. An unmount that does not wait asks
+        // next, before the mount is let go.
+        let ran_inside = came_true(MUST_NOT_COME, || {
+            unmount.is_finished() || fake.state().asks.len() > 1
+        });
+        fake.let_mount_calls_go();
 
-        assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()));
+        assert!(mount_held, "the mount did not reach its mount call");
+        assert!(unmount_started, "the unmount did not start");
+        assert!(!ran_inside, "the unmount ran inside the mount in progress");
         assert_eq!(mount.join().ok(), Some(Ok(())), "the mount in progress");
+        assert_eq!(unmount.join().ok(), Some(Ok(())), "the unmount after it");
     });
 
+    assert_eq!(fake.state().asks, [0, 0]);
     assert_eq!(fake.mount_table(), NO_MOUNT);
+}
+
+/// The unmount of another slot changes the same mount table, so it waits as
+/// well. The lock of its own slot is free: the host is asked, and then the
+/// unmount stands before the lock of the guest and reads nothing of the
+/// guest until the mount is done.
+#[test]
+fn an_unmount_of_another_slot_waits_for_a_mount_in_progress() {
+    let (volumes, fake) = guest();
+    let second = mount_of(1, SECOND, vec![root_at("/mnt/two")]);
+    assert_eq!(volumes.mount(&second), Ok(()));
+    fake.hold_mount_calls();
+
+    std::thread::scope(|scope| {
+        let mount = scope.spawn(|| volumes.mount(&three_places()));
+        let mount_held = fake.a_mount_call_is_held();
+        let reads = fake.reads();
+        let unmount = scope.spawn(|| volumes.unmount(&unmount_request(1)));
+        let unmount_taken = came_true(Duration::from_secs(10), || fake.state().asks == [1, 0, 1]);
+        // The mount is held, so a read of the guest can only be the
+        // unmount's.
+        let ran_inside = came_true(MUST_NOT_COME, || {
+            unmount.is_finished() || fake.reads() != reads
+        });
+        fake.let_mount_calls_go();
+
+        assert!(mount_held, "the mount did not reach its mount call");
+        assert!(unmount_taken, "the unmount did not ask the host");
+        assert!(!ran_inside, "the unmount ran inside the mount in progress");
+        assert_eq!(mount.join().ok(), Some(Ok(())), "the mount in progress");
+        assert_eq!(unmount.join().ok(), Some(Ok(())), "the unmount after it");
+    });
+
+    assert_eq!(fake.mount_table(), three_places_table());
 }
 
 /// What the host can say of slot 0 that takes no call for [`VOLUME_ID`] at
 /// counter 1, and the reason of each. A host at counter 2 is the case of an
 /// older call that comes after a newer one.
-fn answers_that_take_no_call() -> [(&'static str, HostSays, VolumeFailure); 5] {
+fn answers_that_take_no_call() -> [(&'static str, HostSays, VolumeFailure); 7] {
     [
+        (
+            "another volume that is leaving",
+            Ok(Some(leaving("volume-b", 1))),
+            VolumeFailure::SlotMismatch,
+        ),
+        (
+            "a newer counter of the volume, leaving",
+            Ok(Some(leaving(VOLUME_ID, 2))),
+            VolumeFailure::SlotMismatch,
+        ),
         ("no answer", Err(NoAnswer), VolumeFailure::SlotUnconfirmed),
         ("an empty slot", Ok(None), VolumeFailure::SlotMismatch),
         (
@@ -1304,7 +1450,16 @@ fn answers_that_take_no_call() -> [(&'static str, HostSays, VolumeFailure); 5] {
 
 #[test]
 fn a_mount_the_host_does_not_take_reads_nothing_and_changes_nothing() {
-    for (row, says, failure) in answers_that_take_no_call() {
+    // An unmount is taken of a volume that is leaving; a mount is not.
+    let leaving_volume = (
+        "the volume of the call, leaving",
+        Ok(Some(leaving(VOLUME_ID, 1))),
+        VolumeFailure::SlotLeaving,
+    );
+    for (row, says, failure) in answers_that_take_no_call()
+        .into_iter()
+        .chain([leaving_volume])
+    {
         let (volumes, fake) = guest();
         fake.state().host_says.insert(0, says);
 
@@ -1386,6 +1541,112 @@ fn a_call_is_taken_by_the_answer_for_its_own_slot() {
     );
     assert_eq!(volumes.unmount(&unmount_request(1)), Ok(()));
     assert_eq!(fake.state().asks, [1, 0, 1]);
+}
+
+/// The host makes a slot "leaving" before it sends the unmount. An unmount
+/// is taken on that answer, and so is its repeat, which changes nothing.
+#[test]
+fn an_unmount_is_taken_of_a_volume_that_is_leaving_and_so_is_its_repeat() {
+    let (volumes, fake, others) = two_volumes();
+    fake.state()
+        .host_says
+        .insert(0, Ok(Some(leaving(VOLUME_ID, 1))));
+    let before = fake.changes().len();
+
+    assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()));
+
+    assert_eq!(
+        unmounts_since(&fake, before),
+        [CACHE, MODELS, PATH, BASE].map(unmount_change)
+    );
+    assert_eq!(fake.mount_table(), others);
+    let after = fake.changes().len();
+
+    assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()), "the repeat");
+
+    assert_eq!(unmounts_since(&fake, after), NO_CHANGE);
+    assert_eq!(fake.mount_table(), others);
+}
+
+/// A mount of a claim can wait for the lock of its slot while the unmount of
+/// that claim runs. The host made the slot "leaving" before it sent the
+/// unmount, so the mount is not taken when its turn comes: it would mount the
+/// disk after the unmount answered. Here the unmount holds the slot until
+/// the host answers it, and the mount starts then.
+#[test]
+fn a_mount_that_waits_for_the_unmount_of_its_claim_mounts_nothing() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&three_places()), Ok(()));
+    fake.state()
+        .host_says
+        .insert(0, Ok(Some(leaving(VOLUME_ID, 1))));
+    let slow = SlowHost::new(&fake, 0);
+    let before = fake.changes().len();
+    let started = AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        let unmount = scope.spawn(|| volumes.volumes.unmount(&unmount_request(0), &slow));
+        let unmount_asked = came_true(Duration::from_secs(10), || {
+            slow.asked.load(Ordering::SeqCst)
+        });
+        let mount = scope.spawn(|| {
+            started.store(true, Ordering::SeqCst);
+            volumes.mount(&three_places())
+        });
+        let mount_started = came_true(Duration::from_secs(10), || started.load(Ordering::SeqCst));
+        // The fake was asked once, by the mount that made the three places.
+        // Before the slow host answers, a second question can only be the
+        // one of the mount that must wait.
+        let ran_inside = came_true(MUST_NOT_COME, || {
+            mount.is_finished() || fake.state().asks.len() > 1
+        });
+        slow.answer();
+        let unmounted = unmount.join().ok();
+        let mounted = mount.join().ok();
+
+        assert!(unmount_asked, "the unmount did not ask the host");
+        assert!(mount_started, "the mount did not start");
+        assert!(!ran_inside, "the mount ran inside the unmount in progress");
+        assert_eq!(unmounted, Some(Ok(())), "the unmount in progress");
+        let refused = mounted
+            .expect("the mount ended")
+            .expect_err("the mount after the unmount of its claim is refused");
+        assert_eq!(refused.failure(), VolumeFailure::SlotLeaving);
+        assert_eq!(refused.aftermath(), NOT_KNOWN);
+    });
+
+    // The unmount asked, then the mount.
+    assert_eq!(fake.state().asks, [0, 0, 0]);
+    assert_eq!(
+        unmounts_since(&fake, before),
+        [CACHE, MODELS, PATH, BASE].map(unmount_change),
+        "the unmount alone changed the guest"
+    );
+    assert_eq!(fake.mount_table(), NO_MOUNT);
+}
+
+/// The same for a mount that comes late, after the unmount of its claim
+/// answered: it reads nothing and mounts nothing.
+#[test]
+fn a_mount_that_comes_after_the_unmount_of_its_claim_mounts_nothing() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&three_places()), Ok(()));
+    fake.state()
+        .host_says
+        .insert(0, Ok(Some(leaving(VOLUME_ID, 1))));
+    assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()));
+    let (changes, reads, folders) = (fake.changes(), fake.reads(), fake.folders());
+
+    let refused = volumes.mount(&three_places()).unwrap_err();
+
+    assert_eq!(refused.failure(), VolumeFailure::SlotLeaving);
+    assert_eq!(refused.message(), "the volume is leaving the slot");
+    assert_eq!(refused.aftermath(), NOT_KNOWN);
+    assert_eq!(fake.state().asks, [0, 0, 0]);
+    assert_eq!(fake.reads(), reads);
+    assert_eq!(fake.changes(), changes);
+    assert_eq!(fake.folders(), folders);
+    assert_eq!(fake.mount_table(), NO_MOUNT);
 }
 
 /// A request this guest cannot mount is refused as it stands, so the host is
@@ -2025,6 +2286,70 @@ fn a_mount_that_names_only_paths_that_show_the_volume_succeeds_and_changes_nothi
     }
 }
 
+/// A later mount on a directory above a path of the volume leaves the row of
+/// the path's mount in the mount table and hides the mount: the path then
+/// leads into the later mount. A repeat that names the path is refused,
+/// because the path does not show the volume, and it changes nothing.
+#[test]
+fn a_repeat_whose_path_a_later_mount_above_it_hides_is_refused_and_changes_nothing() {
+    let rows = [
+        ("one path of one", write_first()),
+        ("the first path of three", three_places()),
+    ];
+    for (name, request) in rows {
+        let (volumes, fake) = guest();
+        assert_eq!(volumes.mount(&request), Ok(()), "{name}");
+        assert_eq!(volumes.mount(&request), Ok(()), "the repeat, {name}");
+        fake.mounted("/mnt", "tmpfs", "/", false);
+        let (changes, mounts) = (fake.changes(), fake.mount_table());
+        let (folders, inside) = (fake.folders(), fake.folders_inside("vdb"));
+
+        let error = volumes.mount(&request).unwrap_err();
+
+        assert_eq!(error.failure(), VolumeFailure::PathIsMountPoint, "{name}");
+        assert_eq!(error.aftermath(), aftermath(true, false), "{name}");
+        assert_eq!(fake.changes(), changes, "{name}");
+        assert_eq!(fake.mount_table(), mounts, "{name}");
+        assert_eq!(fake.folders(), folders, "{name}");
+        assert_eq!(fake.folders_inside("vdb"), inside, "{name}");
+    }
+}
+
+/// A mount on a directory above the path that was there before the volume's
+/// mount hides nothing: the path still leads into the volume.
+#[test]
+fn a_repeat_whose_path_is_inside_an_older_mount_of_another_device_succeeds() {
+    let (volumes, fake) = guest();
+    fake.mounted("/mnt", "tmpfs", "/", false);
+    assert_eq!(volumes.mount(&three_places()), Ok(()));
+    let changes = fake.changes();
+
+    assert_eq!(volumes.mount(&three_places()), Ok(()), "the repeat");
+
+    assert_eq!(fake.changes(), changes);
+}
+
+/// A repeat cannot say that its path shows the volume when the guest cannot
+/// read which mount the path leads into. It fails and changes nothing.
+#[test]
+fn a_repeat_that_cannot_read_the_mount_at_its_path_fails_and_changes_nothing() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&three_places()), Ok(()));
+    fake.fault(Fault::MountAt);
+    let (changes, mounts) = (fake.changes(), fake.mount_table());
+
+    let error = volumes.mount(&three_places()).unwrap_err();
+
+    assert_eq!(error.failure(), VolumeFailure::MountFailed);
+    assert_eq!(
+        error.message(),
+        "the mount at the mount path could not be read"
+    );
+    assert_eq!(error.aftermath(), aftermath(true, false));
+    assert_eq!(fake.changes(), changes);
+    assert_eq!(fake.mount_table(), mounts);
+}
+
 /// The agent dies right after that change of [`three_places`] in a new
 /// guest; what it mounted stays. The answer is the guest as a new agent
 /// finds it.
@@ -2119,19 +2444,37 @@ fn a_call_after_a_call_that_died_still_runs() {
     assert_eq!(fake.mount_table(), three_places_table());
 }
 
+/// The mount of one slot is held inside its mount call. The mount of another
+/// slot is taken by the host and then waits: it makes no mount call of its
+/// own until the first is done.
 #[test]
 fn mounts_run_one_at_a_time() {
     let (volumes, fake) = guest();
     let first = mount_of(0, FIRST, vec![root_at("/mnt/one")]);
     let second = mount_of(1, SECOND, vec![root_at("/mnt/two")]);
+    fake.hold_mount_calls();
 
     std::thread::scope(|scope| {
-        scope.spawn(|| assert_eq!(volumes.mount(&first), Ok(())));
-        scope.spawn(|| assert_eq!(volumes.mount(&second), Ok(())));
+        let first_mount = scope.spawn(|| volumes.mount(&first));
+        let first_held = fake.a_mount_call_is_held();
+        let second_mount = scope.spawn(|| volumes.mount(&second));
+        // The host is asked under the lock of the slot alone, so the second
+        // mount is past it and stands before the lock of the guest.
+        let second_taken = came_true(Duration::from_secs(10), || fake.state().asks.contains(&1));
+        let ran_inside = came_true(MUST_NOT_COME, || {
+            second_mount.is_finished() || fake.mount_calls_inside() > 1
+        });
+        fake.let_mount_calls_go();
+
+        assert!(first_held, "the first mount did not reach its mount call");
+        assert!(second_taken, "the second mount did not ask the host");
+        assert!(!ran_inside, "the second mount ran inside the first");
+        assert_eq!(first_mount.join().ok(), Some(Ok(())), "the first mount");
+        assert_eq!(second_mount.join().ok(), Some(Ok(())), "the second mount");
     });
 
     assert_eq!(fake.mount_table().len(), 4);
-    assert_eq!(fake.overlaps.load(Ordering::SeqCst), 0);
+    assert_eq!(fake.mount_calls().most_inside, 1);
 }
 
 /// The second volume at one path, beside the first volume at three.

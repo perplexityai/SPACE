@@ -13,7 +13,9 @@
 //! The guest keeps no record of what a slot holds. Each mount and each
 //! unmount names a volume and a counter value, and the guest asks the host
 //! through [`SlotHost`] what the slot holds before it changes anything. The
-//! call is taken only when the answer is that volume and that counter.
+//! call is taken only when the answer is that volume and that counter. The
+//! answer also says whether the volume may be mounted or is leaving: a mount
+//! is taken only of a volume that may be mounted, an unmount of both.
 //!
 //! Every system call goes through [`VolumeSystem`], so the rules in
 //! [`Volumes`] run in tests against a fake, without root.
@@ -117,6 +119,13 @@ pub trait VolumeSystem: Send + Sync {
     /// The mount table, in the order the mounts were made.
     fn mounts(&self) -> io::Result<Vec<MountEntry>>;
 
+    /// The row of the mount table for the mount that the path leads into
+    /// now, found without following a symbolic link. A mount that a later
+    /// mount covers, at its own path or at a directory above it, keeps its
+    /// row in the table and is not the answer. `None` when nothing is at the
+    /// path, or when the table has no row for that mount.
+    fn mount_at(&self, path: &Path) -> io::Result<Option<MountEntry>>;
+
     /// What is at the path. It changes nothing.
     fn find_folder(&self, path: &Path) -> io::Result<Found<Self::Folder>>;
 
@@ -159,8 +168,9 @@ pub trait VolumeSystem: Send + Sync {
     /// Unmounts what is mounted at the path. It never detaches a busy mount.
     fn unmount(&self, path: &Path) -> Result<(), UnmountError>;
 
-    /// Whether nothing in the guest holds the disk: an exclusive open of its
-    /// node passes. It changes nothing.
+    /// Whether an exclusive open of the disk's node passes: the kernel has
+    /// no mount of the disk and no exclusive holder. A process that holds
+    /// the disk by a plain open is not seen. It changes nothing.
     fn device_free(&self, disk: &VirtioDisk) -> io::Result<bool>;
 }
 
@@ -302,12 +312,22 @@ impl MountError {
     }
 }
 
-/// What the host holds in a slot: a volume and the counter value it was put
-/// there with.
+/// Whether the host lets the volume of a slot be mounted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SlotState {
+    Mountable,
+    /// The host is taking the volume out of the slot. It says so before it
+    /// sends the unmount, so a mount that comes after is not taken.
+    Leaving,
+}
+
+/// What the host holds in a slot: a volume, the counter value it was put
+/// there with, and whether the volume may be mounted.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SlotContent {
     pub volume_id: String,
     pub counter: u64,
+    pub state: SlotState,
 }
 
 /// The host did not say what a slot holds.
@@ -362,13 +382,14 @@ impl Drop for SlotLock<'_> {
 }
 
 /// Asks the host what the slot holds. The call is taken only when that is the
-/// volume and the counter value the call names.
-fn taken(slot: u32, claim: &VolumeClaim, host: &dyn SlotHost) -> Result<(), VolumeError> {
+/// volume and the counter value the call names. The answer is the state of
+/// that volume; an unmount is taken in each state, a mount is not.
+fn taken(slot: u32, claim: &VolumeClaim, host: &dyn SlotHost) -> Result<SlotState, VolumeError> {
     match host.slot(slot) {
         Ok(Some(content))
             if content.volume_id == claim.volume_id() && content.counter == claim.counter() =>
         {
-            Ok(())
+            Ok(content.state)
         }
         Ok(_) => Err(VolumeError::new(
             VolumeFailure::SlotMismatch,
@@ -491,9 +512,11 @@ impl<S: VolumeSystem> Volumes<S> {
     /// directory it made for a path of the request stays.
     ///
     /// Before all of that the call asks `host` what the slot holds, under the
-    /// lock of the slot. A call the host does not confirm, and a call that
-    /// names another volume or counter than the slot holds, reads nothing and
-    /// changes nothing in the guest.
+    /// lock of the slot. A call the host does not confirm, a call that names
+    /// another volume or counter than the slot holds, and a call for a volume
+    /// that is leaving the slot read nothing and change nothing in the guest.
+    /// So a mount that waited for the lock, or that comes late, mounts
+    /// nothing once the host has made the slot "leaving".
     pub fn mount(&self, request: &VolumeMount, host: &dyn SlotHost) -> Result<(), MountError> {
         let unknown = |error| MountError {
             error,
@@ -507,7 +530,12 @@ impl<S: VolumeSystem> Volumes<S> {
         // Held to the end of the call: a newer call of the slot asks the host
         // only after this one is done.
         let _slot = self.slots.hold(slot);
-        taken(slot, request.claim(), host).map_err(unknown)?;
+        if taken(slot, request.claim(), host).map_err(unknown)? == SlotState::Leaving {
+            return Err(unknown(VolumeError::new(
+                VolumeFailure::SlotLeaving,
+                "the volume is leaving the slot",
+            )));
+        }
         // The lock guards no data, so a panic of another call leaves nothing
         // to distrust.
         let _serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
@@ -594,7 +622,10 @@ impl<S: VolumeSystem> Volumes<S> {
             let path = Path::new(place.path().expose());
             let target = if let Some(occupant) = top_mount(mounts, path) {
                 let ours = device.is_some_and(|device| shows(occupant, device, &shown_root(place)));
-                if !ours {
+                // A later mount on a directory above the path leaves the row
+                // in the table and hides its mount: the path then leads
+                // somewhere else, and is not a path that shows the volume.
+                if !ours || !self.leads_into(path, occupant, slot)? {
                     return Err(mount_point());
                 }
                 Target::Bound
@@ -608,6 +639,18 @@ impl<S: VolumeSystem> Volumes<S> {
             targets.push(target);
         }
         Ok(targets)
+    }
+
+    /// Whether the path leads into that mount now.
+    fn leads_into(&self, path: &Path, mount: &MountEntry, slot: u32) -> Result<bool, VolumeError> {
+        let reached = self.system.mount_at(path).map_err(|error| {
+            failed(
+                "the mount at the mount path could not be read",
+                slot,
+                &error,
+            )
+        })?;
+        Ok(reached.as_ref() == Some(mount))
     }
 
     /// The rest of step one, after every test passed: each missing path is
@@ -819,22 +862,25 @@ impl<S: VolumeSystem> Volumes<S> {
     /// slot's device, each path before the base.
     ///
     /// It succeeds only when the mount table shows no mount of the device and
-    /// nothing in the guest holds the device, so a repeat succeeds and changes
-    /// nothing. A mount that is in use stays; the other mounts of the device
-    /// are still taken off, and the volume stays in the guest. A mount of
-    /// another device is never touched.
+    /// an exclusive open of the device passes, so a repeat succeeds and
+    /// changes nothing. A mount that is in use stays; the other mounts of the
+    /// device are still taken off, and the volume stays in the guest. A mount
+    /// of another device is never touched.
     ///
     /// Before all of that the call asks `host` what the slot holds, as a
-    /// mount does. A call that is not taken leaves every mount as it is.
+    /// mount does. A call that is not taken leaves every mount as it is. An
+    /// unmount is taken also of a volume that is leaving the slot, so its
+    /// repeat is taken too.
     pub fn unmount(&self, request: &VolumeUnmount, host: &dyn SlotHost) -> Result<(), VolumeError> {
         let slot = request.slot();
         let _slot = self.slots.hold(slot);
+        // Taken in each state of the volume.
         taken(slot, request.claim(), host)?;
         let _serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
         let disk = self.disk(slot, VolumeFailure::UnmountFailed)?;
         self.unmount_device(disk.number, slot)?;
-        // No mount is left. The device is free only when the kernel also lets
-        // go of it.
+        // No mount is left. The exclusive open says whether the kernel still
+        // has a mount or an exclusive holder of the device.
         match self.system.device_free(&disk) {
             Ok(true) => Ok(()),
             Ok(false) => Err(VolumeError::new(

@@ -10405,6 +10405,7 @@ version = "0.8.3"
 dependencies = [
  "nix 0.31.3",
  "pplx-space-spaced-guest-protocol",
+ "pplx-space-test-env",
  "tempfile",
  "tracing",
  "uuid",

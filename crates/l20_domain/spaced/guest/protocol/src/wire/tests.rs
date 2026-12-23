@@ -188,6 +188,7 @@ fn volume_failures_keep_their_wire_reason_and_code() {
             "volume-slot-mismatch",
             Code::FailedPrecondition,
         ),
+        (SlotLeaving, "volume-slot-leaving", Code::FailedPrecondition),
         (
             PathNotDirectory,
             "volume-path-not-directory",
@@ -332,17 +333,33 @@ fn volume_calls_keep_their_wire_form() {
 fn the_question_of_a_slot_keeps_its_wire_form() {
     use prost::Message;
 
-    use crate::proto::volumes::{GetVolumeSlotRequest, GetVolumeSlotResponse, VolumeSlotContent};
+    use crate::proto::volumes::{
+        GetVolumeSlotRequest, GetVolumeSlotResponse, VolumeSlotContent, VolumeSlotState,
+    };
 
     assert_eq!(GetVolumeSlotRequest { slot: 1 }.encode_to_vec(), [0x08, 1]);
     let holds = GetVolumeSlotResponse {
         content: Some(VolumeSlotContent {
             volume_id: "v".to_string(),
             counter: 3,
+            state: VolumeSlotState::Leaving as i32,
         }),
     };
-    // content: volume id, counter
-    assert_eq!(holds.encode_to_vec(), [0x0a, 5, 0x0a, 1, b'v', 0x10, 3]);
+    // content: volume id, counter, state
+    assert_eq!(
+        holds.encode_to_vec(),
+        [0x0a, 7, 0x0a, 1, b'v', 0x10, 3, 0x18, 2]
+    );
+    assert_eq!(VolumeSlotState::Mountable as i32, 1);
+    // An answer from before the state has none, and reads as "not said".
+    let before_the_state = [0x0a, 5, 0x0a, 1, b'v', 0x10, 3];
+    let content = GetVolumeSlotResponse::decode(&before_the_state[..])
+        .ok()
+        .and_then(|answer| answer.content);
+    assert_eq!(
+        content.map(|content| content.state()),
+        Some(VolumeSlotState::Unspecified)
+    );
     // A slot that holds nothing is the answer with no content.
     assert_eq!(
         GetVolumeSlotResponse::decode(&[][..]),
