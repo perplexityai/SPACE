@@ -5,10 +5,10 @@ SET LOCAL statement_timeout = '30s';
 CREATE VIEW public.credmgr_restoring_fork_targets WITH (security_barrier = true) AS
 WITH forks AS (
     SELECT org_id, target_id,
-        CASE WHEN pg_input_is_valid(payload_json #>> '{payload,source_sandbox_id}', 'uuid')
+        CASE WHEN pg_input_is_valid(payload_json #>> '{payload,source_sandbox_id}', 'pg_catalog.uuid')
              THEN (payload_json #>> '{payload,source_sandbox_id}')::UUID
         END AS source_sandbox_id,
-        CASE WHEN pg_input_is_valid(payload_json #>> '{payload,target_sandbox_id}', 'uuid')
+        CASE WHEN pg_input_is_valid(payload_json #>> '{payload,target_sandbox_id}', 'pg_catalog.uuid')
              THEN (payload_json #>> '{payload,target_sandbox_id}')::UUID
         END AS target_sandbox_id
     FROM public.public_operations
