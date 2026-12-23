@@ -440,6 +440,9 @@ An inspection that a backup is waiting on has a ten-second deadline, because a
 btrfs commit can stall a healthy source for seconds. If an idle suspend's
 inspection still goes unanswered, or its backup runs out of time before storing
 an upload job, its timer stays armed and the suspend retries.
+A capture held by `SPACE_DRAIN_RETAIN_PAUSED_CAPTURE` can be submitted this way
+for four days. After that, a missing upload job may only mean it was pruned, so
+the capture stays held until an explicit suspend or a proven backup.
 
 Answers are not cached across batches. Background inspections run two at a
 time, with a two-second deadline and a ten-second budget per batch. Periodic
