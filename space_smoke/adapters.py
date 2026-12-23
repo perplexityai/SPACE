@@ -1154,6 +1154,34 @@ OBJECT_STORE_STATIC_KEYS = (
 # tool, an identity or a privilege for the harness's sake.
 KIND_NODE_SHELL_SELECTOR = "app.kubernetes.io/name=space-node-debug"
 KIND_NODE_SHELL_CONTAINER = "shell"
+OPERATOR_SSH_CA_SECRET = "space-operator-ssh-ca"
+# $1: the CA's private key, base64. $2: the sandbox. Each login is a new
+# connection, so the second one starts with spaced already stopped.
+_OPERATOR_LOGIN_SCRIPT = r"""
+set -eu
+umask 077
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+printf %s "$1" | base64 -d > "$dir/ca"
+ssh-keygen -q -t ed25519 -N '' -f "$dir/key"
+for name in uncertified wrong-principal; do cp "$dir/key" "$dir/$name"; done
+cp "$dir/key.pub" "$dir/wrong-principal.pub"
+ssh-keygen -q -s "$dir/ca" -I space-smoke -n space-operator -V -1m:+5m "$dir/key.pub"
+ssh-keygen -q -s "$dir/ca" -I space-smoke -n root -V -1m:+5m "$dir/wrong-principal.pub"
+proxy="space-sbxmgr guest-vsock $2"
+login() {
+  timeout 30 ssh -F none -i "$dir/$1" -o BatchMode=yes -o LogLevel=ERROR \
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o ProxyCommand="$proxy" root@sandbox "$2"
+}
+# Known to the guest, a bare key is refused only if sshd ignores authorized_keys.
+login key 'umask 077; mkdir -p .ssh; cat > .ssh/authorized_keys' < "$dir/key.pub"
+for name in uncertified wrong-principal; do
+  ! login "$name" true 2>/dev/null || echo "accepted $name"
+done
+login key 'rm .ssh/authorized_keys; id -un; systemctl stop spaced.service'
+login key 'systemctl is-active spaced.service; systemctl start spaced.service; systemctl is-active spaced.service'
+"""
 # Two builder node-apis sit behind one Service on kind.
 KIND_BUILDER_SERVICE = "space-builder-node-api"
 BUILDER_ROUTING_LABEL = "space.pplx.net/routing-smoke"
@@ -6746,6 +6774,21 @@ class KindHarness:
         # A failed listing is an inspection failure, not a clean result.
         _require_ok(result, f"inspect containerd build residue on {node_name}")
         return [line for line in result.stdout.splitlines() if line.strip()]
+
+    def operator_login_without_spaced(self, sandbox_id: str) -> str:
+        node = self.sandbox_node_name(sandbox_id)
+        if node is None:
+            raise RuntimeError(f"sandbox {sandbox_id} is on no node")
+        secret = _require_ok(
+            self.kubectl("get", "secret", OPERATOR_SSH_CA_SECRET, "-o", "jsonpath={.data.ca}"),
+            "read the local operator SSH CA",
+        )
+        return _require_ok(
+            self._node_shell_exec(
+                node, _OPERATOR_LOGIN_SCRIPT, secret.strip(), _sql_uuid(sandbox_id)
+            ),
+            f"log in to sandbox {sandbox_id} as an operator",
+        )
 
     def delete_template_as_admin(self, alias: str) -> str | None:
         self._require_isolated_kind("admin template delete")

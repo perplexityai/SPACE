@@ -1539,6 +1539,11 @@ class TemplateBuildControl(Protocol):
         """Source-image records, temporary image records and temporary paths left behind; empty when clean."""
         ...
 
+    def operator_login_without_spaced(self, sandbox_id: str) -> str:
+        """From the sandbox's worker, log in with an operator certificate, stop
+        `spaced` there, then log in again and start it; what both logins printed."""
+        ...
+
     def delete_template_as_admin(self, alias: str) -> str | None:
         """`DELETE /admin/api/v1/templates/{alias}`; the operation id, or None when already gone."""
         ...

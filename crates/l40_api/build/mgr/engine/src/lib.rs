@@ -9,6 +9,7 @@ mod guest_session;
 pub mod metrics;
 pub mod object_store;
 pub mod oci;
+mod operator_ssh;
 pub mod publish;
 pub mod recipe;
 mod runtime;
@@ -997,6 +998,7 @@ impl TemplateBuilder {
             let runtime = runtime::RuntimeBuild::prepare(&session, recipe).await?;
             configure_guest_apt_mirror(&session).await?;
             configure_guest_mitm_ca(&session).await?;
+            operator_ssh::configure_guest(&session).await?;
             Ok::<_, BuildError>(runtime)
         })
         .await

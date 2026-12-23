@@ -33,6 +33,7 @@ const FACET_SANDBOX_DESIRED_STATE: &str = "sandbox-desired-state";
 
 mod args;
 mod dispatch;
+mod guest_vsock;
 mod helpers;
 
 use args::*;
@@ -42,6 +43,14 @@ use helpers::*;
 async fn main() {
     pplx_space_common_cli::init_logging("space-sbxmgr");
     let cli = Cli::parse();
+
+    if let Commands::GuestVsock { sandbox_id, port } = cli.command {
+        guest_vsock::relay(sandbox_id, port)
+            .await
+            .unwrap_or_else(|error| exit_error(error));
+        // A pending read of stdin must not keep this alive.
+        std::process::exit(0);
+    }
 
     let mut client = if matches!(
         cli.command,

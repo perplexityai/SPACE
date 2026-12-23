@@ -91,6 +91,11 @@ egress:
 sandboxSsh:
   secretName: space-sandbox-ssh
 
+# Secret whose `ca.pub` is the CA for the operators' break-glass login
+# (docs/operator-ssh.md). Empty adds no login; a parent template's stays.
+operatorSsh:
+  caSecretName: ""
+
 # Kind sizing: requests only (see space-node-manager-local/values.yaml).
 resources:
   requests:

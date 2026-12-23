@@ -17,7 +17,8 @@ def ecw_template_build_from_oci_boots(test: smoke.KindAdmin) -> None:
     assembly residue; and a sandbox created from the alias runs the Dockerfile's
     state, the SDK's environment and start command, SPACE's guest services, the
     UID 2000 user, filesystem I/O, processes, injected SSH keys and the source
-    image's Python 3.12 on bookworm."""
+    image's Python 3.12 on bookworm; and an operator's certificate logs in from
+    the worker while the guest's `spaced` is stopped."""
 
     build = test.template_build
 
@@ -35,6 +36,9 @@ def ecw_template_build_from_oci_boots(test: smoke.KindAdmin) -> None:
 
     with test.phase("a sandbox from the alias boots with the Dockerfile, SDK and SPACE state"):
         build.boot_and_verify_guest()
+
+    with test.phase("an operator logs in over vsock with spaced stopped"):
+        build.expect_operator_login_without_spaced()
 
     with test.phase("kill the booted sandbox; delete the template"):
         build.retire()
