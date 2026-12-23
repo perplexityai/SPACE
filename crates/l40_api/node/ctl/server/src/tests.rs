@@ -686,6 +686,7 @@ async fn an_outbound_sync_with_nothing_dirty_publishes_and_reconciles_nothing() 
             facets::FacetKind::NetworkPolicy.name(),
             None::<String>,
         )],
+        pending: None,
     })
     .await
     .expect("queue a refresh");
@@ -1220,4 +1221,260 @@ async fn dirty_node_status_syncs_do_not_put_off_the_inventory_retry() {
         starts.last().is_some_and(|last| *last >= outage_end - cap),
         "sandbox inventory stopped retrying before the outage ended: {starts:?}"
     );
+}
+
+/// A service on a fresh node-ctl database, queueing to the receiver it
+/// answers, which no worker reads.
+async fn refresh_test_service(dir: &Path) -> (NodeCtlService, mpsc::Receiver<WorkItem>) {
+    let db_path = dir.join("node-ctl.db");
+    pplx_space_node_ctl_store::database::migrate(&db_path)
+        .await
+        .expect("migrate node-ctl database");
+    let conn = pplx_space_node_ctl_store::database::open(&db_path).expect("open node-ctl database");
+    let (tx, rx) = mpsc::channel(WORK_QUEUE_CAPACITY);
+    let trigger = ClusterReconcileTrigger::new(tx.clone(), "node-under-test");
+    (
+        NodeCtlService::new(tx, trigger, SharedConnection::new(conn), None),
+        rx,
+    )
+}
+
+fn sandbox_manager_peer() -> pplx_space_uds_peer_auth::PeerIdentity {
+    pplx_space_uds_peer_auth::PeerIdentity::new(
+        users::SPACE_SBXMGR.uid,
+        users::SPACE_SBXMGR.primary_group.gid,
+        None,
+    )
+}
+
+fn sandbox_policy_ref(sandbox_id: &pplx_space_sandbox_model::SandboxId) -> ProtoFacetRef {
+    ProtoFacetRef {
+        facet: pplx_space_node_api_client::proto::ReconcileFacet::NetworkPolicy as i32,
+        element: Some(
+            pplx_space_node_api_client::proto::facet_ref::Element::NetworkPolicyTarget(
+                pplx_space_node_api_client::proto::NetworkPolicyTargetRef {
+                    target: Some(
+                        pplx_space_node_api_client::proto::network_policy_target_ref::Target::SandboxId(
+                            sandbox_id.to_string(),
+                        ),
+                    ),
+                },
+            ),
+        ),
+    }
+}
+
+async fn refresh_as(
+    service: &NodeCtlService,
+    peer: pplx_space_uds_peer_auth::PeerIdentity,
+    refs: Vec<ProtoFacetRef>,
+) -> Result<(), Status> {
+    let mut request = Request::new(RefreshFacetStateRequest { refs });
+    request.extensions_mut().insert(peer);
+    service.refresh_facet_state(request).await.map(|_| ())
+}
+
+fn queued_refreshes(rx: &mut mpsc::Receiver<WorkItem>) -> Vec<WorkItem> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+/// Sandbox Manager may ask only for network-policy refs that name a
+/// sandbox; anything else is refused before anything is queued, while the
+/// other callers' requests are as before.
+#[tokio::test]
+async fn sandbox_manager_refreshes_only_sandbox_network_policies() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (service, mut rx) = refresh_test_service(dir.path()).await;
+    let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
+    let template_ref = ProtoFacetRef {
+        facet: pplx_space_node_api_client::proto::ReconcileFacet::NetworkPolicy as i32,
+        element: Some(
+            pplx_space_node_api_client::proto::facet_ref::Element::NetworkPolicyTarget(
+                pplx_space_node_api_client::proto::NetworkPolicyTargetRef {
+                    target: Some(
+                        pplx_space_node_api_client::proto::network_policy_target_ref::Target::Template(
+                            "python".to_string(),
+                        ),
+                    ),
+                },
+            ),
+        ),
+    };
+    let whole_facet_ref = ProtoFacetRef {
+        facet: pplx_space_node_api_client::proto::ReconcileFacet::NetworkPolicy as i32,
+        element: None,
+    };
+    let inventory_ref = ProtoFacetRef {
+        facet: pplx_space_node_api_client::proto::ReconcileFacet::SandboxInventory as i32,
+        element: Some(
+            pplx_space_node_api_client::proto::facet_ref::Element::SandboxId(
+                sandbox_id.to_string(),
+            ),
+        ),
+    };
+    for refs in [
+        Vec::new(),
+        vec![template_ref],
+        vec![whole_facet_ref.clone()],
+        vec![inventory_ref],
+        vec![sandbox_policy_ref(&sandbox_id), whole_facet_ref.clone()],
+    ] {
+        let error = refresh_as(&service, sandbox_manager_peer(), refs.clone())
+            .await
+            .expect_err("refused");
+        assert_eq!(error.code(), tonic::Code::PermissionDenied, "{refs:?}");
+    }
+    assert!(queued_refreshes(&mut rx).is_empty());
+    assert!(service.pending_refreshes.is_empty());
+
+    refresh_as(
+        &service,
+        sandbox_manager_peer(),
+        vec![sandbox_policy_ref(&sandbox_id)],
+    )
+    .await
+    .expect("a sandbox's policy refresh is queued");
+    let queued = queued_refreshes(&mut rx);
+    assert_eq!(queued.len(), 1);
+    let WorkItem::ManualRefresh { refs, pending } = &queued[0] else {
+        panic!("a manual refresh: {queued:?}");
+    };
+    assert_eq!(
+        refs,
+        &[dirty_state::FacetRef::from_proto(sandbox_policy_ref(&sandbox_id)).expect("ref")]
+    );
+    assert!(pending.is_some());
+
+    // Root's requests, an empty list included, are queued as before and
+    // aren't recorded as Sandbox Manager's.
+    for refs in [Vec::new(), vec![whole_facet_ref]] {
+        refresh_as(
+            &service,
+            pplx_space_uds_peer_auth::PeerIdentity::new(0, 0, None),
+            refs,
+        )
+        .await
+        .expect("root's refresh is queued");
+    }
+    let queued = queued_refreshes(&mut rx);
+    assert_eq!(queued.len(), 2);
+    assert!(
+        queued
+            .iter()
+            .all(|work| matches!(work, WorkItem::ManualRefresh { pending: None, .. }))
+    );
+}
+
+/// A sandbox's refresh asked for again while the first waits behind a busy
+/// worker isn't queued again. Once the worker takes the item, before it
+/// runs, the next request queues one more.
+#[tokio::test]
+async fn a_waiting_sandbox_refresh_is_queued_once_and_again_during_its_run() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (service, mut rx) = refresh_test_service(dir.path()).await;
+    let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
+    let other_id = pplx_space_sandbox_model::SandboxId::new();
+
+    for _ in 0..3 {
+        refresh_as(
+            &service,
+            sandbox_manager_peer(),
+            vec![sandbox_policy_ref(&sandbox_id)],
+        )
+        .await
+        .expect("answered");
+    }
+    // Another sandbox's refresh isn't held back by the first.
+    refresh_as(
+        &service,
+        sandbox_manager_peer(),
+        vec![
+            sandbox_policy_ref(&sandbox_id),
+            sandbox_policy_ref(&other_id),
+        ],
+    )
+    .await
+    .expect("answered");
+    let mut queued = queued_refreshes(&mut rx);
+    assert_eq!(queued.len(), 2, "{queued:?}");
+    let other_item = queued.pop().expect("the other sandbox's item");
+    let WorkItem::ManualRefresh { refs, .. } = &other_item else {
+        panic!("a manual refresh");
+    };
+    assert_eq!(
+        refs,
+        &[dirty_state::FacetRef::from_proto(sandbox_policy_ref(&other_id)).expect("ref")]
+    );
+
+    // The worker takes the first item; it's running.
+    let running = queued.pop().expect("the first item").taken();
+    assert!(matches!(
+        running,
+        WorkItem::ManualRefresh { pending: None, .. }
+    ));
+    refresh_as(
+        &service,
+        sandbox_manager_peer(),
+        vec![sandbox_policy_ref(&sandbox_id)],
+    )
+    .await
+    .expect("answered");
+    assert_eq!(queued_refreshes(&mut rx).len(), 1);
+    drop(other_item);
+    drop(running);
+}
+
+/// A refresh whose send fails leaves nothing recorded, so the next request
+/// tries again rather than being answered as already waiting.
+#[tokio::test]
+async fn a_failed_send_leaves_no_refresh_waiting() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (service, rx) = refresh_test_service(dir.path()).await;
+    drop(rx);
+    let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
+    for _ in 0..2 {
+        let error = refresh_as(
+            &service,
+            sandbox_manager_peer(),
+            vec![sandbox_policy_ref(&sandbox_id)],
+        )
+        .await
+        .expect_err("the worker has stopped");
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert!(service.pending_refreshes.is_empty());
+    }
+}
+
+/// A request cancelled while its send waits on a full queue leaves nothing
+/// recorded.
+#[tokio::test]
+async fn a_cancelled_send_leaves_no_refresh_waiting() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (service, mut rx) = refresh_test_service(dir.path()).await;
+    let mut fillers = 0;
+    while service.tx.try_send(WorkItem::SyncDirty).is_ok() {
+        fillers += 1;
+    }
+    let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
+    let send = refresh_as(
+        &service,
+        sandbox_manager_peer(),
+        vec![sandbox_policy_ref(&sandbox_id)],
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), send)
+            .await
+            .is_err(),
+        "the send waits on the full queue"
+    );
+    assert!(service.pending_refreshes.is_empty());
+    assert_eq!(queued_refreshes(&mut rx).len(), fillers);
+    refresh_as(
+        &service,
+        sandbox_manager_peer(),
+        vec![sandbox_policy_ref(&sandbox_id)],
+    )
+    .await
+    .expect("queued once there's room");
+    assert_eq!(queued_refreshes(&mut rx).len(), 1);
 }

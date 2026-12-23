@@ -79,6 +79,7 @@ pub(crate) mod fork_artifact;
 mod gateway_authority;
 mod guest_update;
 pub(crate) mod network_policy;
+pub(crate) mod policy_refresh;
 mod restart_admission;
 mod restore_preparation;
 mod runtime_upgrade;
@@ -351,6 +352,9 @@ pub struct SandboxManagerService {
     /// ([`pplx_space_sbx_mgr_client::REQUIRE_GUARDED_CLUSTER_POLICY_WRITES_ENV`],
     /// off by default), read once at startup.
     requires_guarded_cluster_policy_writes: bool,
+    /// Refreshes of a sandbox's network policy asked of node-ctl after a
+    /// caller's reference didn't match it.
+    policy_refresh: policy_refresh::PolicyRefresh,
     /// Whether runtime upgrade attempts are final
     /// ([`runtime_upgrade::ATTEMPT_FINALITY_ENABLED_ENV`], off by default).
     runtime_upgrade_attempt_finality: bool,
@@ -1844,7 +1848,7 @@ impl SandboxManagerService {
                 fork_artifact::CopyOperationReservations::default(),
             ),
             shutdown_token: options.shutdown_token,
-            task_tracker: options.task_tracker,
+            task_tracker: options.task_tracker.clone(),
             node_role: options.node_role,
             node_managed_by: options.node_managed_by,
             cleanup_metrics: Arc::new(CleanupMetrics::default()),
@@ -1876,6 +1880,7 @@ impl SandboxManagerService {
                 false,
             ),
             requires_guarded_cluster_policy_writes: guarded_writes::required_from_env(),
+            policy_refresh: policy_refresh::PolicyRefresh::new(options.task_tracker.clone()),
             runtime_upgrade_attempt_finality: pplx_space_env_vars::env_flag_var(
                 runtime_upgrade::ATTEMPT_FINALITY_ENABLED_ENV,
                 false,
