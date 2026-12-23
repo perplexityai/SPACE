@@ -213,7 +213,11 @@ async fn a_retired_pod_is_backed_up_only_by_the_capture_its_wake_loads() -> Test
         // The node reports a local artifact that isn't backed up.
         (
             "another artifact queued on the wake target",
-            queued_backup("target_node_id", "gen_random_uuid()"),
+            format!(
+                "WITH source AS (UPDATE snapshots SET source_node_id = NULL WHERE sandbox_id = $1)
+                 {}",
+                queued_backup("target_node_id", "gen_random_uuid()")
+            ),
             false,
         ),
         (
@@ -228,6 +232,11 @@ async fn a_retired_pod_is_backed_up_only_by_the_capture_its_wake_loads() -> Test
         (
             "the capture itself still queued",
             queued_backup("target_node_id", captured),
+            true,
+        ),
+        (
+            "no recorded source node",
+            snapshot("source_node_id = NULL"),
             true,
         ),
         (

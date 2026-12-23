@@ -3430,20 +3430,18 @@ async fn reported_pods_take_turns_at_a_backup_proof() {
     }
     assert_eq!(reaped, 2, "both are reported");
 
-    r.store
-        .backups
-        .insert(ids[1], [BackupRead::Unproven, BackupRead::Unproven]);
-    let mut unproven = 0;
-    for _ in 0..2 {
-        advance();
-        let report = r.tick().await;
-        unproven += report
-            .skipped
-            .get(&SkipClass::BackupUnproven)
-            .copied()
-            .unwrap_or_default();
+    // The second stays unproven for good, which must not hide the first.
+    for id in [ids[1], ids[0]] {
+        r.store
+            .backups
+            .insert(id, [BackupRead::Unproven, BackupRead::Unproven]);
+        let mut still_reported = 0;
+        for _ in 0..3 {
+            advance();
+            still_reported = r.tick().await.already_previewed;
+        }
+        assert_eq!(still_reported, u32::from(id == ids[1]));
     }
-    assert_eq!(unproven, 1);
 }
 
 /// A deleted pod whose phase turns terminal while it shuts down is out of
