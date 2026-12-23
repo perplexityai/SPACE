@@ -1,0 +1,630 @@
+// Ported from AgentENV storage/overlaybd/src/lsmt/index.rs L1-291 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/index.rs L526-714 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
+// see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
+// Differs from the ported source in six ways. `SegmentMapping::check_physical_range` is not in
+// it, and `ReadOnlyIndex::new` and `MutableIndex::insert` refuse a mapping that fails it.
+// `ReadOnlyIndex::new` also refuses a list of mappings that `lookup` cannot search, and
+// `MutableIndex::insert` a mapping that ends past `u64::MAX`. Both refuse a data mapping whose
+// physical offset is `NO_PHYSICAL_OFFSET`, as `DiskSegmentMapping::to_memory` does. Each `lookup`
+// takes the end of its query as a saturating sum. `ReadOnlyIndex::merge` refuses more than 256
+// indexes, and `ComboIndex::new` a count of layers that takes a tag of the upper index past 255.
+
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use super::format::NO_PHYSICAL_OFFSET;
+
+/// Represents a range in the virtual file
+/// The unit of `offset` and `length` are sector/block (i.e., 512B)
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Default)]
+pub struct Segment {
+    /// in units of ALIGNMENT
+    pub offset: u64,
+    /// in units of ALIGNMENT
+    pub length: u32,
+}
+
+impl Segment {
+    pub const MAX_LENGTH: u32 = (1 << 14) - 1;
+
+    pub fn new(offset: u64, length: u32) -> Self {
+        Self { offset, length }
+    }
+
+    /// Known quirk, kept from upstream: the sum is unchecked. Past `u64::MAX` it
+    /// panics when overflow checks are on (debug) and wraps when they are off.
+    pub fn end(&self) -> u64 {
+        self.offset + self.length as u64
+    }
+
+    /// Not in the ported source: the end of a `lookup` query, `offset + length` held at
+    /// `u64::MAX`. Every mapping in an index ends at or below `u64::MAX`, so no index
+    /// holds the sector `u64::MAX`, and a query cut there gets every mapping it covers.
+    fn saturating_end(&self) -> u64 {
+        self.offset.saturating_add(u64::from(self.length))
+    }
+
+    pub fn forward_offset_to(&mut self, x: u64) -> u64 {
+        if x <= self.offset {
+            return 0;
+        }
+        let delta = x - self.offset;
+        if delta >= self.length as u64 {
+            self.length = 0;
+            self.offset = x;
+            delta
+        } else {
+            self.length -= delta as u32;
+            self.offset = x;
+            delta
+        }
+    }
+
+    /// Known quirk, kept from upstream: the new length `x - offset` is cut to its low
+    /// 32 bits and is not held to `MAX_LENGTH`, so a far `x` gives a wrong length.
+    pub fn backward_end_to(&mut self, x: u64) {
+        if x > self.offset {
+            let new_len = x - self.offset;
+            self.length = new_len as u32;
+        } else {
+            self.length = 0;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Default)]
+pub struct SegmentMapping {
+    pub segment: Segment,
+    /// Physical offset in sectors, or NO_PHYSICAL_OFFSET for an unbacked zero.
+    /// A backed zero retains this range but still reads as zero.
+    pub moffset: u64,
+    pub zeroed: bool,
+    pub tag: u8,
+}
+
+impl SegmentMapping {
+    /// - `offset`: Offset with respect to virtual size, in units of ALIGNMENT
+    /// - `length`: The size of this segement, in units of ALIGNMENT
+    /// - `moffset`: The physical offset of this segement in corresponding layer file, in units of
+    ///   ALIGNMENT
+    /// - `tag`: An identifier of the layer that this segment locates at.
+    pub fn new(offset: u64, length: u32, moffset: u64, zeroed: bool, tag: u8) -> Self {
+        Self {
+            segment: Segment::new(offset, length),
+            moffset,
+            zeroed,
+            tag,
+        }
+    }
+
+    pub fn offset(&self) -> u64 {
+        self.segment.offset
+    }
+    pub fn length(&self) -> u32 {
+        self.segment.length
+    }
+    pub fn end(&self) -> u64 {
+        self.segment.end()
+    }
+
+    /// Whether this mapping retains a physical range. This does not imply
+    /// that the range is readable data: `zeroed` controls read visibility.
+    pub fn has_physical_range(&self) -> bool {
+        self.moffset != NO_PHYSICAL_OFFSET
+    }
+
+    /// Physical end, or NO_PHYSICAL_OFFSET for an unbacked zero.
+    /// Known quirk, kept from upstream: the sum is unchecked, as in [`Segment::end`].
+    pub fn mend(&self) -> u64 {
+        if self.has_physical_range() {
+            self.moffset + self.segment.length as u64
+        } else {
+            NO_PHYSICAL_OFFSET
+        }
+    }
+
+    /// Not in the ported source. A backed mapping must keep every sector below the
+    /// marker: `moffset + length <= NO_PHYSICAL_OFFSET`. Past that, a step of the
+    /// front lands on the marker and the rest of the mapping reads as unbacked.
+    pub fn check_physical_range(&self) -> Result<(), IndexError> {
+        let length = self.segment.length;
+        if self.has_physical_range() && self.moffset > NO_PHYSICAL_OFFSET - u64::from(length) {
+            return Err(IndexError::PhysicalRangePastMarker {
+                moffset: self.moffset,
+                length,
+            });
+        }
+        Ok(())
+    }
+
+    /// What `ReadOnlyIndex::new` and `MutableIndex::insert` ask of a mapping, and
+    /// `DiskSegmentMapping::to_memory` of a data record. Not in the ported source: it
+    /// passes [`Self::check_physical_range`], and a data mapping (not zeroed) has a
+    /// physical range. A data mapping at the marker would be data without backing; the
+    /// decode and the indexes of the source take it.
+    pub(crate) fn check_backing(&self) -> Result<(), IndexError> {
+        if !self.zeroed && !self.has_physical_range() {
+            return Err(IndexError::PhysicalRangePastMarker {
+                moffset: self.moffset,
+                length: self.segment.length,
+            });
+        }
+        self.check_physical_range()
+    }
+
+    /// Known quirk, kept from upstream: `moffset += delta` is unchecked, so a
+    /// physical offset near `u64::MAX` overflows as in [`Segment::end`]. A mapping
+    /// that passes [`Self::check_physical_range`] stays backed for every `x < end()`.
+    /// For `x >= end()` the mapping comes out empty at `x`, and the physical offset of
+    /// a backed one has moved by the whole `x - offset()`, to its physical end or past
+    /// it, where it can reach the marker. The indexes of this crate call this with
+    /// `x < end()` only.
+    pub fn forward_offset_to(&mut self, x: u64) {
+        let delta = self.segment.forward_offset_to(x);
+
+        if self.has_physical_range() && delta > 0 {
+            self.moffset += delta;
+        }
+    }
+
+    pub fn backward_end_to(&mut self, x: u64) {
+        self.segment.backward_end_to(x);
+    }
+
+    /// Known quirk, kept from upstream: `end()` and `mend()` are unchecked sums, as
+    /// in [`Segment::end`]. For a mapping that ends past `u64::MAX` this panics when
+    /// overflow checks are on; when they are off the end wraps, and a mapping near
+    /// `u64::MAX` can pass as adjacent to one near 0. A mapping that an index took, or
+    /// that was decoded from a record (50 bits of offset), does not end past `u64::MAX`.
+    fn can_merge_with(&self, next: &Self) -> bool {
+        self.end() == next.offset()
+            && self.zeroed == next.zeroed
+            && self.tag == next.tag
+            && self.has_physical_range() == next.has_physical_range()
+            && self.mend() == next.moffset
+            && u64::from(self.length()) + u64::from(next.length()) <= u64::from(Segment::MAX_LENGTH)
+    }
+}
+
+/// Known quirk, kept from upstream: the order looks at the offset only, while `==`
+/// looks at every field, so two mappings can compare `Equal` and still differ.
+impl Ord for SegmentMapping {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.segment.offset.cmp(&other.segment.offset)
+    }
+}
+
+impl PartialOrd for SegmentMapping {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Merges each mapping into the one before it when the two are adjacent in the
+/// virtual disk and in the layer file, agree on `zeroed` and `tag`, and together
+/// are at most [`Segment::MAX_LENGTH`] long. Returns the new length of `mapping`.
+///
+/// Known quirk, kept from upstream: the input is not checked. Unsorted or
+/// overlapping mappings stay as they are, in the order given.
+pub fn compress_raw_index(mapping: &mut Vec<SegmentMapping>) -> usize {
+    // `Vec::dedup_by` runs the upstream loop without indexing: it hands the closure
+    // each element `m_j` with the last kept element `m_i`, and removes `m_j` on `true`.
+    mapping.dedup_by(|m_j, m_i| {
+        let merge = m_i.can_merge_with(m_j);
+        if merge {
+            m_i.segment.length += m_j.length();
+        }
+        merge
+    });
+    mapping.len()
+}
+
+/// The length [`compress_raw_index`] would return for `mapping`, without changing it.
+pub fn compress_raw_index_predict(mapping: &[SegmentMapping]) -> usize {
+    let Some((first, rest)) = mapping.split_first() else {
+        return 0;
+    };
+
+    let mut i = 0;
+    let mut m = *first;
+
+    for item in rest {
+        if m.can_merge_with(item) {
+            m.segment.length += item.length();
+        } else {
+            m = *item;
+            i += 1;
+        }
+    }
+
+    i + 1
+}
+
+/// Why a record or an index operation was refused.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
+pub enum IndexError {
+    /// A backed mapping fails [`SegmentMapping::check_physical_range`], or a data
+    /// mapping (not zeroed) has the marker as its physical offset.
+    #[error("physical range of {length} sectors at {moffset} is not below the no-backing marker")]
+    PhysicalRangePastMarker { moffset: u64, length: u32 },
+    /// `DiskSegmentMapping::from_memory` got a value that does not fit its field of
+    /// the record: offset 50 bits, length 14, physical offset 55.
+    #[error("offset {offset}, length {length} or physical offset {moffset} does not fit its field")]
+    RecordFieldOverflow {
+        offset: u64,
+        length: u32,
+        moffset: u64,
+    },
+    #[error("lower index tag {tag} has no room under a new top layer")]
+    LowerTagFull { tag: u8 },
+    /// [`ReadOnlyIndex::merge`] got more than 256 indexes: a tag holds the number of a
+    /// layer in 8 bits.
+    #[error("{count} indexes to merge, and a tag can name 256 layers")]
+    TooManyLayers { count: usize },
+    /// [`ComboIndex::new`]: the count of read-only layers takes an upper tag past
+    /// `u8::MAX`.
+    #[error("upper tag {tag} plus {layers} read-only layers is past 255")]
+    UpperTagFull { tag: u8, layers: u8 },
+    /// The list given to [`ReadOnlyIndex::new`] is not one that `lookup` can search.
+    /// [`MutableIndex::insert`] gives it too, with position 0, for a mapping that
+    /// ends past `u64::MAX`.
+    #[error("mapping {position} is empty, starts before the previous ends, or ends past u64::MAX")]
+    InvalidMappingList { position: usize },
+}
+
+pub trait LogIndex: Send + Sync {
+    /// Not in the ported source: the three indexes of this crate take the end of the
+    /// query as a saturating sum, `offset + length` held at `u64::MAX`, where the source
+    /// takes the plain sum. A query that ends at or below `u64::MAX` gets the same answer.
+    fn lookup(&self, segment: Segment, dst: &mut Vec<SegmentMapping>) -> usize;
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ReadOnlyIndex {
+    mappings: Vec<SegmentMapping>,
+}
+
+impl ReadOnlyIndex {
+    /// Not in the ported source: refuses a mapping that fails
+    /// [`SegmentMapping::check_physical_range`] once the zeroed ones are normalized,
+    /// and a data mapping (not zeroed) whose physical offset is the marker.
+    /// It also refuses a list that `lookup` cannot search: every mapping must be at
+    /// least one sector long, start at or after the end of the mapping before it,
+    /// and end at or below `u64::MAX`. The list is not sorted here.
+    pub fn new(mut mappings: Vec<SegmentMapping>) -> Result<Self, IndexError> {
+        // Lower layers never lend physical space to a writable upper. Legacy
+        // zero offsets are arbitrary placeholders; normalize before lookup or
+        // merge can interpret them as backed zeros. This constructor is also
+        // used when loading a premerged index artifact. RW replay must not do
+        // this, since it must preserve backed-zero offsets across reopen.
+        let mut floor = 0;
+        for (position, mapping) in mappings.iter_mut().enumerate() {
+            if mapping.zeroed {
+                mapping.moffset = NO_PHYSICAL_OFFSET;
+            }
+            mapping.check_backing()?;
+            match mapping.offset().checked_add(u64::from(mapping.length())) {
+                Some(end) if mapping.length() > 0 && mapping.offset() >= floor => floor = end,
+                _ => return Err(IndexError::InvalidMappingList { position }),
+            }
+        }
+        Ok(Self { mappings })
+    }
+
+    /// The tag of a mapping is the position of its index in `indexes`. Not in the
+    /// ported source, which cuts the position to its low 8 bits, so that two layers
+    /// share a tag: more than 256 indexes are refused with
+    /// [`IndexError::TooManyLayers`].
+    pub fn merge(indexes: &[&ReadOnlyIndex]) -> Result<Self, IndexError> {
+        if indexes.len() > usize::from(u8::MAX) + 1 {
+            return Err(IndexError::TooManyLayers {
+                count: indexes.len(),
+            });
+        }
+        let mut mi = MutableIndex::new();
+
+        for (i, idx) in indexes.iter().enumerate().rev() {
+            for m in &idx.mappings {
+                let mut m_new = *m;
+                // tag = 0 means the newest/top layer
+                // The smaller the tag is, the newer the data is
+                m_new.tag = i as u8;
+                mi.insert_checked(m_new);
+            }
+        }
+
+        // Every mapping came out of a `ReadOnlyIndex`: normalized and checked.
+        Ok(Self {
+            mappings: mi.dump(),
+        })
+    }
+
+    /// Stack `self`, a single layer, as the new top (tag 0) of `lower`, an
+    /// index already merged from its layers. This gives the same index as
+    /// merging every layer again, without loading the lower indexes: `merge`
+    /// inserts the layers from the bottom up, so inserting `lower` with its
+    /// tags shifted by one and then `self` repeats its final step.
+    ///
+    /// Fails when a lower tag has no room to shift, i.e. `lower` already holds
+    /// a mapping with tag `u8::MAX`.
+    pub fn stack_onto(&self, lower: &ReadOnlyIndex) -> Result<Self, IndexError> {
+        let mut mi = MutableIndex::new();
+        for m in &lower.mappings {
+            let mut m_new = *m;
+            let Some(tag) = m.tag.checked_add(1) else {
+                return Err(IndexError::LowerTagFull { tag: m.tag });
+            };
+            m_new.tag = tag;
+            mi.insert_checked(m_new);
+        }
+        for m in &self.mappings {
+            let mut m_new = *m;
+            m_new.tag = 0;
+            mi.insert_checked(m_new);
+        }
+        // As in `merge`: every mapping is normalized and checked.
+        Ok(Self {
+            mappings: mi.dump(),
+        })
+    }
+
+    pub fn mappings(&self) -> &[SegmentMapping] {
+        &self.mappings
+    }
+}
+
+impl LogIndex for ReadOnlyIndex {
+    fn lookup(&self, query: Segment, dst: &mut Vec<SegmentMapping>) -> usize {
+        if query.length == 0 || self.mappings.is_empty() {
+            return 0;
+        }
+        let end_offset = query.saturating_end();
+
+        let idx = self.mappings.partition_point(|m| m.end() <= query.offset);
+
+        let start_len = dst.len();
+
+        for m in self.mappings.iter().skip(idx) {
+            if m.offset() >= end_offset {
+                break;
+            }
+
+            let mut mp = *m;
+            if mp.offset() < query.offset {
+                mp.forward_offset_to(query.offset);
+            }
+            if mp.end() > end_offset {
+                mp.backward_end_to(end_offset);
+            }
+
+            if mp.length() > 0 {
+                dst.push(mp);
+            }
+        }
+
+        dst.len() - start_len
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct MutableIndex {
+    mappings: BTreeSet<SegmentMapping>,
+}
+
+impl MutableIndex {
+    pub fn new() -> Self {
+        Self {
+            mappings: BTreeSet::new(),
+        }
+    }
+
+    /// Not in the ported source: refuses a mapping that fails
+    /// [`SegmentMapping::check_physical_range`], a data mapping (not zeroed) whose
+    /// physical offset is the marker, and a mapping that ends past `u64::MAX`
+    /// ([`IndexError::InvalidMappingList`] with position 0, since the overlap scan
+    /// needs that end). A refused mapping leaves the index as it was.
+    pub fn insert(&mut self, m: SegmentMapping) -> Result<(), IndexError> {
+        m.check_backing()?;
+        if m.offset().checked_add(u64::from(m.length())).is_none() {
+            return Err(IndexError::InvalidMappingList { position: 0 });
+        }
+        self.insert_checked(m);
+        Ok(())
+    }
+
+    /// `insert` without the check, for a mapping that an index has checked before.
+    fn insert_checked(&mut self, m: SegmentMapping) {
+        if m.length() == 0 {
+            return;
+        }
+
+        let mut to_remove = Vec::new();
+
+        let scan_end_key = SegmentMapping {
+            segment: Segment::new(m.end(), 0),
+            moffset: 0,
+            zeroed: false,
+            tag: 0,
+        };
+
+        for other in self.mappings.range(..scan_end_key).rev() {
+            if other.end() <= m.offset() {
+                break;
+            }
+            to_remove.push(*other);
+        }
+
+        for old in to_remove {
+            self.mappings.remove(&old);
+
+            if old.offset() < m.offset() {
+                // old overlay with m like:
+                // old: [============
+                // m  :      [=============]
+                let mut left = old;
+                left.backward_end_to(m.offset());
+                if left.length() > 0 {
+                    self.mappings.insert(left);
+                }
+            }
+
+            if old.end() > m.end() {
+                // old overlay with m like:
+                // old:          ==========]
+                // m  :      [=========]
+                let mut right = old;
+                right.forward_offset_to(m.end());
+                if right.length() > 0 {
+                    self.mappings.insert(right);
+                }
+            }
+        }
+
+        self.mappings.insert(m);
+    }
+
+    pub fn len(&self) -> usize {
+        self.mappings.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.mappings.is_empty()
+    }
+
+    pub fn dump(&self) -> Vec<SegmentMapping> {
+        self.mappings.iter().cloned().collect()
+    }
+}
+
+impl LogIndex for MutableIndex {
+    fn lookup(&self, query: Segment, dst: &mut Vec<SegmentMapping>) -> usize {
+        if query.length == 0 {
+            return 0;
+        }
+        let end_offset = query.saturating_end();
+        let start_len = dst.len();
+
+        let query_start_key = SegmentMapping::new(query.offset, 0, 0, false, 0);
+        if let Some(left) = self.mappings.range(..query_start_key).next_back()
+            && left.end() > query.offset
+        {
+            let mut mp = *left;
+            if mp.offset() < query.offset {
+                mp.forward_offset_to(query.offset);
+            }
+            if mp.end() > end_offset {
+                mp.backward_end_to(end_offset);
+            }
+            if mp.length() > 0 {
+                dst.push(mp);
+            }
+        }
+
+        let scan_end_key = SegmentMapping::new(end_offset, 0, 0, false, 0);
+        for m in self.mappings.range(query_start_key..scan_end_key) {
+            let mut mp = *m;
+            // Here mp.offset >= query.offset, so the front needs no clipping.
+            if mp.end() > end_offset {
+                mp.backward_end_to(end_offset);
+            }
+            if mp.length() > 0 {
+                dst.push(mp);
+            }
+        }
+
+        dst.len() - start_len
+    }
+}
+
+pub struct ComboIndex {
+    pub upper: MutableIndex,
+    pub lower: Option<Arc<ReadOnlyIndex>>,
+}
+
+impl ComboIndex {
+    /// Not in the ported source, whose `tag += ro_layers_count` is unchecked: an upper
+    /// tag that the count takes past `u8::MAX` is refused with
+    /// [`IndexError::UpperTagFull`], before the upper index is rebuilt. `upper` is
+    /// taken by value and is not handed back with the error.
+    pub fn new(
+        mut upper: MutableIndex,
+        lower: Option<Arc<ReadOnlyIndex>>,
+        ro_layers_count: u8,
+    ) -> Result<Self, IndexError> {
+        if ro_layers_count > 0 {
+            // FIXME: why do not alter upper directly?
+            let old_mappings: Vec<_> = upper.mappings.iter().cloned().collect();
+            let room = u8::MAX - ro_layers_count;
+            if let Some(m) = old_mappings.iter().find(|m| m.tag > room) {
+                return Err(IndexError::UpperTagFull {
+                    tag: m.tag,
+                    layers: ro_layers_count,
+                });
+            }
+            upper.mappings.clear();
+            for mut m in old_mappings {
+                m.tag += ro_layers_count;
+                upper.mappings.insert(m);
+            }
+        }
+        Ok(Self { upper, lower })
+    }
+
+    /// Known quirk, kept from upstream: `m.tag` is stored as given. Only `new` adds
+    /// `ro_layers_count` to a tag; a mapping inserted later keeps its own.
+    ///
+    /// Not in the ported source: refuses a mapping as [`MutableIndex::insert`] does.
+    pub fn insert(&mut self, m: SegmentMapping) -> Result<(), IndexError> {
+        self.upper.insert(m)
+    }
+
+    pub fn upper_len(&self) -> usize {
+        self.upper.len()
+    }
+}
+
+impl LogIndex for ComboIndex {
+    fn lookup(&self, query: Segment, dst: &mut Vec<SegmentMapping>) -> usize {
+        if query.length == 0 {
+            return 0;
+        }
+
+        let start_len = dst.len();
+
+        let mut upper_results = Vec::new();
+        self.upper.lookup(query, &mut upper_results);
+
+        let Some(lower) = self.lower.as_ref() else {
+            dst.extend(upper_results);
+            return dst.len() - start_len;
+        };
+
+        let mut current_pos = query.offset;
+        let end_pos = query.saturating_end();
+
+        for m in upper_results {
+            if m.offset() > current_pos {
+                let gap_len = (m.offset() - current_pos) as u32;
+                let gap_segment = Segment::new(current_pos, gap_len);
+                lower.lookup(gap_segment, dst);
+            }
+
+            dst.push(m);
+
+            current_pos = m.end();
+        }
+
+        if current_pos < end_pos {
+            let gap_len = (end_pos - current_pos) as u32;
+            let gap_segment = Segment::new(current_pos, gap_len);
+            lower.lookup(gap_segment, dst);
+        }
+
+        dst.len() - start_len
+    }
+}
+
+#[cfg(test)]
+mod tests;

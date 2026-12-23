@@ -6810,6 +6810,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-disk-engine"
+version = "0.8.3"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "libc",
+ "nix 0.31.3",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "uuid",
+ "zerocopy",
+]
+
+[[package]]
 name = "pplx-space-disk-headroom"
 version = "0.8.3"
 dependencies = [
