@@ -20,6 +20,7 @@ use uuid::Uuid;
 use pplx_space_accounts::{ROOT_SANDBOX_OWNER, SandboxOwner};
 use pplx_space_byte_size::MemorySize;
 use pplx_space_execution_spec::{RuntimeKind, VcpuCount};
+use pplx_space_net_common::EffectiveNetworkPolicyRef;
 use pplx_space_node_model::NodePoolName;
 use pplx_space_policy_authority::PolicyAuthority;
 use pplx_space_template_model::TemplateReference;
@@ -115,6 +116,15 @@ pub const SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION: &str =
     "space.pplx.net/network-policy-generation";
 pub const SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION: &str =
     "space.pplx.net/network-policy-authority";
+/// The effective network policy reference the Pod expects its sandbox to
+/// hold. The SPACE shim sends it on the sandbox's Create or Start and fails
+/// the Pod unless Sandbox Manager answers with that policy or one the shim
+/// accepts in its place; its constant is
+/// `sandboxExpectedNetworkPolicyRefAnnotation` in `shim/guarded_policy.go`.
+/// Only Pods the SPACE shim runs check it; a gVisor Pod uses another runtime
+/// class. It holds a cluster reference only; the shim refuses any other.
+pub const SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION: &str =
+    "space.pplx.net/expected-network-policy-ref";
 pub const SANDBOX_TRACEPARENT_ANNOTATION: &str = "space.pplx.net/traceparent";
 pub const SANDBOX_OWNER_ANNOTATION: &str = "space.pplx.net/sandbox-owner";
 pub const SANDBOX_USER_ANNOTATION: &str = "space.pplx.net/sandbox-user";
@@ -790,6 +800,11 @@ pub struct SandboxRuntimePodMetadata<'a> {
     pub network_policy_json: &'a str,
     pub network_policy_generation: u64,
     pub network_policy_authority: PolicyAuthority,
+    /// Rendered as [`SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION`] when
+    /// `Some`, except on a runtime-upgrade Pod: Sandbox Manager refuses a
+    /// reference on an upgrade's Start, so that Pod never carries one.
+    /// Cluster reference only; the shim refuses any other.
+    pub expected_network_policy_ref: Option<&'a EffectiveNetworkPolicyRef>,
     pub vcpu: Option<u32>,
     pub memory_mib: Option<u32>,
     /// Renders [`SANDBOX_MEMORY_DECLARED_ANNOTATION`] alongside `memory_mib`.
@@ -1426,6 +1441,14 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
             SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION.to_string(),
             runtime.network_policy_authority.to_string(),
         );
+        if let Some(expected) = runtime.expected_network_policy_ref
+            && runtime_upgrade.is_none()
+        {
+            annotations.insert(
+                SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION.to_string(),
+                expected.to_string(),
+            );
+        }
         let sandbox_owner = runtime.sandbox_owner.as_str().to_string();
         annotations.insert(SANDBOX_OWNER_ANNOTATION.to_string(), sandbox_owner.clone());
         annotations.insert(SANDBOX_USER_ANNOTATION.to_string(), sandbox_owner);
