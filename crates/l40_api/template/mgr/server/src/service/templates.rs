@@ -557,6 +557,13 @@ impl TemplateManagerService {
             .as_ref()
             .map(proto_network_policy_to_common)
             .transpose()?;
+        // A requested policy seeds the template's default under cluster
+        // authority, and RegisterTemplate carries no reference to check.
+        if self.requires_guarded_cluster_policy_writes && requested_network_policy.is_some() {
+            return Err(super::guarded_write_required(
+                "a RegisterTemplate network policy",
+            ));
+        }
 
         let name_dir = self
             .artifact_store

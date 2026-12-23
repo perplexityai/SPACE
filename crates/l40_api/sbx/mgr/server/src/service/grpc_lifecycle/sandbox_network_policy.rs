@@ -281,6 +281,14 @@ impl SandboxManagerService {
         refuse_synchronous_update_of_pool_member(&sandbox, req)?;
         let expected_policy_ref =
             crate::service::network_policy::expected_policy_ref(&req.expected_policy_ref)?;
+        if self.requires_guarded_cluster_policy_writes
+            && expected_policy_ref.is_none()
+            && requested_authority == crate::db::PolicyAuthority::Cluster
+        {
+            return Err(crate::service::guarded_writes::guarded_write_required(
+                "a SetNetworkPolicy under cluster authority",
+            ));
+        }
         if req.inherit_template
             && let Some(reference) = &expected_policy_ref
         {

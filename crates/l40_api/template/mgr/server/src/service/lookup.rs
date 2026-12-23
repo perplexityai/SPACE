@@ -620,6 +620,15 @@ impl TemplateManagerService {
             )?;
         }
         let network_policy_guarded = !req.expected_policy_ref.is_empty();
+        if self.requires_guarded_cluster_policy_writes
+            && network_policy.is_some()
+            && !network_policy_guarded
+            && network_policy_authority == crate::db::PolicyAuthority::Cluster
+        {
+            return Err(super::guarded_write_required(
+                "an UpdateTemplateSettings network policy under cluster authority",
+            ));
+        }
         if network_policy_guarded {
             let Some(policy) = network_policy.as_ref() else {
                 return Err(Status::invalid_argument(

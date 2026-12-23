@@ -136,6 +136,35 @@ pub fn is_unguarded_forward_rules_refusal(status: &tonic::Status) -> bool {
         .is_some_and(|value| value == "true")
 }
 
+/// Sandbox Manager's and Template Manager's setting that refuses a
+/// cluster-authority network policy write without an expected policy
+/// reference. Off by default; an unrecognized value reads as off.
+pub const REQUIRE_GUARDED_CLUSTER_POLICY_WRITES_ENV: &str =
+    "SPACE_REQUIRE_GUARDED_CLUSTER_POLICY_WRITES";
+
+const GUARDED_POLICY_WRITE_REQUIRED_METADATA: &str = "x-space-guarded-policy-write-required";
+
+/// `status`, keeping its code, marked as a cluster network policy write
+/// refused because it carried no expected policy reference while
+/// [`REQUIRE_GUARDED_CLUSTER_POLICY_WRITES_ENV`] is on. Nothing launched, no
+/// policy was written and no donor was claimed; a Start on a node without the
+/// sandbox's row may have restored the row and its disk first. The refusal
+/// says nothing about whether the sandbox runs.
+pub fn guarded_policy_write_required_status(mut status: tonic::Status) -> tonic::Status {
+    status.metadata_mut().insert(
+        GUARDED_POLICY_WRITE_REQUIRED_METADATA,
+        tonic::metadata::MetadataValue::from_static("true"),
+    );
+    status
+}
+
+pub fn is_guarded_policy_write_required(status: &tonic::Status) -> bool {
+    status
+        .metadata()
+        .get(GUARDED_POLICY_WRITE_REQUIRED_METADATA)
+        .is_some_and(|value| value == "true")
+}
+
 const MEMORY_POLICY_REFUSAL_PREFIX: &str = "requested memory_mib ";
 const MEMORY_POLICY_REFUSAL_INFIX: &str = " exceeds this node's allowed ";
 

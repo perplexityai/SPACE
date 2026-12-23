@@ -271,6 +271,12 @@ impl SandboxManagerService {
             }
             let expected_policy_ref =
                 super::network_policy::expected_policy_ref(&req.expected_policy_ref)?;
+            super::guarded_writes::refuse_unguarded_create(
+                self.requires_guarded_cluster_policy_writes,
+                &peer,
+                &sandbox_owner,
+                req,
+            )?;
             if req.auto_lifecycle.is_some() {
                 let authority =
                     crate::db::PolicyAuthority::try_from(req.auto_lifecycle_authority)
