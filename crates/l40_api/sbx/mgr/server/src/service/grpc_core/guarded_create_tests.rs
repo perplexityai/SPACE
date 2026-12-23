@@ -501,8 +501,11 @@ async fn a_guarded_inheriting_create_checks_its_reference_against_the_hint() {
 /// this node is under local authority and its hint is a cluster policy:
 /// the sandbox would hold the local default, which its reference doesn't
 /// name. The refusal has its own message and no mismatch marker, and comes
-/// before any row or node-manager call. An unguarded Create, a cluster
-/// default, and a local hint equal to the local default are unchanged.
+/// before any row, claim, artifact admission or execution selection. With
+/// an explicit environment, the environment preflight still calls
+/// node-manager first, as for every Create; these requests name none, so
+/// node-manager is not called. An unguarded Create, a cluster default, and a
+/// local hint equal to the local default are unchanged.
 #[tokio::test]
 async fn a_guarded_inheriting_create_is_refused_under_a_local_template_default() {
     if !enter_isolated_test_process() {
@@ -594,10 +597,10 @@ async fn a_guarded_inheriting_create_is_refused_under_a_local_template_default()
     }
 }
 
-/// A cold guarded Create is refused when the default resolved with the
-/// template, whose authority its row would store, is under local authority,
-/// even though the later read its hint was checked against serves a cluster
-/// default.
+/// A cold guarded Create is refused when either read of the template
+/// default is under local authority: the one resolved with the template,
+/// whose authority its row would store, or the later one its hint was
+/// checked against, whichever order the two are seen in.
 #[tokio::test]
 async fn a_guarded_create_is_refused_when_the_default_it_would_store_is_local() {
     if !enter_isolated_test_process() {
@@ -605,22 +608,33 @@ async fn a_guarded_create_is_refused_when_the_default_it_would_store_is_local() 
     }
     use PolicyAuthority::{Cluster, Local};
     let default = policy("api.example.test");
-    let build = TemplateBuild::new();
-    // The template lookup sees a local default, the hint check a cluster one.
-    let (resolver, _) = serving_default_in_turn(&build, &default, vec![(0, Local), (3, Cluster)]);
-    let fixture = Fixture::new(crate::db::test_conn(), resolver, FakeNodeManager::default());
+    // (case, the template lookup's default, then the hint check's)
+    let cases = [
+        ("stored local", vec![(0, Local), (3, Cluster)]),
+        ("checked local", vec![(3, Cluster), (0, Local)]),
+    ];
+    for (case, served) in cases {
+        let build = TemplateBuild::new();
+        let (resolver, answered) = serving_default_in_turn(&build, &default, served);
+        let fixture = Fixture::new(crate::db::test_conn(), resolver, FakeNodeManager::default());
 
-    let error = fixture
-        .create(CreateRequest {
-            sandbox_id: Some(SandboxId::new().to_string()),
-            ..guarded_cluster_hint_request(&default)
-        })
-        .await
-        .unwrap_err();
+        let error = fixture
+            .create(CreateRequest {
+                sandbox_id: Some(SandboxId::new().to_string()),
+                ..guarded_cluster_hint_request(&default)
+            })
+            .await
+            .unwrap_err();
 
-    assert_local_default_refusal("stored local", &error);
-    assert_eq!(fixture.row_count(), 0);
-    assert!(fixture.node_manager.calls().is_empty());
+        assert_local_default_refusal(case, &error);
+        assert_eq!(
+            answered.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "{case}"
+        );
+        assert_eq!(fixture.row_count(), 0, "{case}");
+        assert!(fixture.node_manager.calls().is_empty(), "{case}");
+    }
 }
 
 /// A guarded inheriting Create with a cluster hint, naming generation 3.
@@ -724,6 +738,129 @@ async fn a_guarded_pool_create_skips_a_donor_stored_under_local_authority() {
     assert_eq!(
         fixture.row(&donor).unwrap().pool_template.as_deref(),
         Some(TEMPLATE)
+    );
+}
+
+/// A guarded inheriting pool Create under a cluster default finds a donor
+/// stored under cluster authority behind a full scan's worth of older donors
+/// stored under local authority, and adopts it; the others stay pooled.
+#[tokio::test]
+async fn a_guarded_pool_create_finds_a_cluster_donor_behind_a_page_of_local_ones() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let default = policy("api.example.test");
+    let conn = crate::db::test_conn();
+    let older: Vec<String> = (0..crate::service::grpc_pool_wait_clone::POOL_DONOR_SCAN_LIMIT)
+        .map(|_| {
+            let donor = super::create_after_lookup_tests::insert_pool_donor(&conn, BUILD);
+            conn.execute(
+                "UPDATE sandboxes
+                 SET network_policy_authority = 'local',
+                     created_at = '2026-01-01T00:00:00Z'
+                 WHERE id = ?1",
+                [&donor],
+            )
+            .unwrap();
+            donor
+        })
+        .collect();
+    let cluster = super::create_after_lookup_tests::insert_pool_donor(&conn, BUILD);
+    conn.execute(
+        "UPDATE sandboxes SET created_at = '2026-01-02T00:00:00Z' WHERE id = ?1",
+        [&cluster],
+    )
+    .unwrap();
+    let build = TemplateBuild::new();
+    let fixture = Fixture::new(
+        conn,
+        serving_default(&build, &default, 3),
+        FakeNodeManager::default(),
+    );
+
+    let created = fixture
+        .create(CreateRequest {
+            boot_mode: BootMode::Pool as i32,
+            ..guarded_cluster_hint_request(&default)
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(created.sandbox_id, cluster);
+    assert_eq!(created.boot_mode_used, BootMode::Pool as i32);
+    for donor in &older {
+        let row = fixture.row(donor).unwrap();
+        assert_eq!(row.pool_template.as_deref(), Some(TEMPLATE), "{donor}");
+        assert_eq!(row.network_policy_authority, PolicyAuthority::Local);
+    }
+}
+
+/// A donor selected by a guarded inheriting pool Create, and written under
+/// local authority while its execution is admitted, is not claimed: it keeps
+/// its pool membership and Create goes on without the pool.
+#[tokio::test]
+async fn a_guarded_pool_create_leaves_a_donor_written_local_after_selection() {
+    use super::create_environment_tests::{UPGRADE, bound, bound_template, definition};
+    use pplx_space_node_mgr_client::proto::{
+        ResolveExecutionEnvironmentRequest, ResolveExecutionEnvironmentResponse,
+    };
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let default = policy("api.example.test");
+    let upgrade = definition(UPGRADE);
+    let conn = crate::db::test_conn();
+    let donor = super::create_after_lookup_tests::insert_pool_donor(&conn, BUILD);
+    crate::db::upsert_sandbox_execution_metadata(&conn, &donor, &bound(&upgrade)).unwrap();
+    // The node admits the donor's execution after the donor is written under
+    // local authority, as a SetNetworkPolicy without a gateway sync does.
+    let db = std::sync::Arc::new(std::sync::OnceLock::<crate::db::SharedConnection>::new());
+    let admitted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let node = {
+        let (db, admitted, donor) = (db.clone(), admitted.clone(), donor.clone());
+        let response = ResolveExecutionEnvironmentResponse {
+            accepted_selection: 0,
+            definition: Some((&upgrade).into()),
+            execution: Some((&bound(&upgrade)).into()),
+        };
+        FakeNodeManager::default().unary(
+            "ResolveExecutionEnvironment",
+            move |_: ResolveExecutionEnvironmentRequest| {
+                db.get()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE sandboxes SET network_policy_authority = 'local' WHERE id = ?1",
+                        [&donor],
+                    )
+                    .unwrap();
+                admitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(response.clone())
+            },
+        )
+    };
+    // The template names E0, which needs no admission on the cold path.
+    let build = bound_template(&bound(&definition("e0")));
+    let fixture = Fixture::new(conn, serving_default(&build, &default, 3), node);
+    assert!(db.set(fixture.service.db.clone()).is_ok());
+
+    let error = fixture
+        .create(CreateRequest {
+            boot_mode: BootMode::Pool as i32,
+            ..guarded_cluster_hint_request(&default)
+        })
+        .await
+        .unwrap_err();
+
+    assert!(reached_insert(&error), "{error}");
+    assert_eq!(admitted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let row = fixture.row(&donor).unwrap();
+    assert_eq!(row.pool_template.as_deref(), Some(TEMPLATE));
+    assert_eq!(row.network_policy_authority, PolicyAuthority::Local);
+    assert_eq!(
+        row.user.as_str(),
+        pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER.as_str()
     );
 }
 

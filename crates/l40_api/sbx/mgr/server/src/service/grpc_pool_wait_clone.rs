@@ -113,7 +113,7 @@ impl PoolAdoptionFailure {
 /// How many of a build's oldest donors adoption considers. Pools are small,
 /// and a node refuses at most a few distinct bindings among them. Past the
 /// bound a create boots without the pool, which is slower but correct.
-const POOL_DONOR_SCAN_LIMIT: u32 = 32;
+pub(super) const POOL_DONOR_SCAN_LIMIT: u32 = 32;
 
 /// What the node said about each donor execution this adoption asked about.
 #[derive(Default)]
@@ -408,7 +408,9 @@ impl SandboxManagerService {
         // when the default it was checked against is under local authority,
         // before any donor is looked at, as a guarded Create is. A donor
         // stored under local authority would keep that authority, so such
-        // an adoption skips it below.
+        // an adoption leaves it out of the scan, before its limit, and the
+        // claim rechecks it: a donor written under local authority after
+        // the scan is a lost donor and stays pooled.
         let inherits_cluster_hint = match template_network_policy.as_ref() {
             Some(hint) => {
                 super::network_policy::refuse_guarded_local_default(
@@ -490,6 +492,7 @@ impl SandboxManagerService {
                     template,
                     req.content_hash.as_deref(),
                     required_user,
+                    inherits_cluster_hint,
                     POOL_DONOR_SCAN_LIMIT,
                 )
                 .map_err(|e| Status::internal(format!("db error: {e}")))?
@@ -497,10 +500,6 @@ impl SandboxManagerService {
             .into_iter()
             .filter(|candidate| !lost.contains(&candidate.id))
             .filter(|candidate| !own_template_only || candidate.template == *template)
-            .filter(|candidate| {
-                !inherits_cluster_hint
-                    || candidate.network_policy_authority != crate::db::PolicyAuthority::Local
-            })
             .collect();
             if candidates.is_empty() {
                 // None of this build, or every one taken while this call ran:
@@ -548,6 +547,7 @@ impl SandboxManagerService {
                 template,
                 req.content_hash.as_deref(),
                 required_user,
+                inherits_cluster_hint,
                 &sandbox_owner,
                 &process_env,
             ) {
@@ -824,12 +824,20 @@ impl SandboxManagerService {
         }
     }
 
+    /// Claims pool donor `id`; with `cluster_policy_only`, a donor whose
+    /// policy is now stored under local authority is not claimed. A donor
+    /// that no longer matches is `Unavailable`, a lost donor.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each condition the claim rechecks is named at the call site"
+    )]
     fn claim_pool_donor(
         &self,
         id: &str,
         template: &str,
         content_hash: Option<&str>,
         required_user: Option<&SandboxOwner>,
+        cluster_policy_only: bool,
         owner: &SandboxOwner,
         process_env: &BTreeMap<String, String>,
     ) -> Result<
@@ -851,6 +859,7 @@ impl SandboxManagerService {
             template,
             content_hash,
             required_user,
+            cluster_policy_only,
             owner,
             process_env,
         )

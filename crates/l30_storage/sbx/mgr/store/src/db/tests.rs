@@ -3963,6 +3963,7 @@ fn claim_pool_sandbox_claims_matching_required_user() {
         "pool-seed",
         Some("hash"),
         Some(&pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER),
+        false,
         &adopter_owner,
         &adopted_env,
     )
@@ -3982,6 +3983,7 @@ fn claim_pool_sandbox_claims_matching_required_user() {
             "pool-seed",
             Some("hash"),
             None,
+            false,
             &adopter_owner,
             &BTreeMap::new(),
         )
@@ -4030,6 +4032,7 @@ fn pool_adoption_rollback_restores_donor_route_identity() {
         "pool-seed",
         Some("hash"),
         Some(&pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER),
+        false,
         &adopter_owner,
         &BTreeMap::new(),
     )
@@ -4060,6 +4063,7 @@ fn pool_adoption_rollback_restores_donor_route_identity() {
         "pool-seed",
         Some("hash"),
         Some(&pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER),
+        false,
         &adopter_owner,
         &BTreeMap::new(),
     )
@@ -4125,6 +4129,7 @@ fn claim_pool_sandbox_returns_none_without_required_user_match() {
         "pool-seed",
         Some("hash"),
         Some(&pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER),
+        false,
         &adopter_owner,
         &BTreeMap::new(),
     )
