@@ -75,11 +75,15 @@ fn clients_with_channel(channel: tonic::transport::Channel) -> BackendClients {
     }
 }
 fn wire_request(method: &str, body: tonic::body::Body) -> http::Request<tonic::body::Body> {
-    http::Request::builder()
+    let mut request = http::Request::builder()
         .uri(format!("/space.node.api.v1.BuilderApi/{method}"))
         .header("content-type", "application/grpc")
         .body(body)
-        .unwrap()
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(pplx_space_rpc_auth::build::BuildAuthenticatedCaller::trusted_by_configuration());
+    request
 }
 
 fn response_code(response: &http::Response<tonic::body::Body>) -> tonic::Code {
@@ -479,4 +483,80 @@ async fn a_write_keeps_the_shared_stream_connection_without_a_refusal() {
         let response = service.call(served_spaced_write()).await.unwrap();
         assert_eq!(response_code(&response), tonic::Code::NotFound);
     }
+}
+
+#[tokio::test]
+async fn status_and_upload_reject_missing_build_caller_without_polling_or_forwarding() {
+    use crate::proto::builder_api_server::BuilderApi;
+    use pplx_space_build_mgr_client::proto::GetBuildStatusRequest;
+    use std::sync::atomic::AtomicUsize;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let recorded = calls.clone();
+    let backend = axum::Router::new().fallback(axum::routing::any(move || {
+        let calls = recorded.clone();
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            http::Response::builder()
+                .header("content-type", "application/grpc")
+                .header("grpc-status", "0")
+                .body(axum::body::Body::from(vec![0u8; 5]))
+                .unwrap()
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let stopped = shutdown.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, backend)
+            .with_graceful_shutdown(stopped.cancelled_owned())
+            .await
+            .unwrap();
+    });
+    let channel = tonic::transport::Endpoint::from_shared(endpoint)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let clients = clients_with_channel(channel);
+    let svc = builder(clients.clone());
+    let mut wire = builder(clients).into_grpc_service(Arc::new(tokio::sync::Semaphore::new(1)));
+
+    let status_err = svc
+        .get_build_template_status(Request::new(GetBuildStatusRequest {
+            job_id: "job-1".into(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(status_err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let polled = Arc::new(AtomicBool::new(false));
+    let unauthenticated_upload = http::Request::builder()
+        .uri("/space.node.api.v1.BuilderApi/UploadBuildBlob")
+        .header("content-type", "application/grpc")
+        .body(tonic::body::Body::new(SilentBody {
+            dropped: dropped.clone(),
+            polled: polled.clone(),
+        }))
+        .unwrap();
+    let upload_response = wire.call(unauthenticated_upload).await.unwrap();
+    assert_eq!(
+        response_code(&upload_response),
+        tonic::Code::PermissionDenied
+    );
+    assert!(
+        !polled.load(Ordering::SeqCst),
+        "unauthenticated upload must not poll inbound body"
+    );
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "rejected upload must drop inbound body"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    shutdown.cancel();
+    server.await.unwrap();
 }

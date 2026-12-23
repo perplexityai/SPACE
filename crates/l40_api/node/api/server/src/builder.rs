@@ -7,7 +7,7 @@ use crate::proto::{
 use pplx_space_accounts::NodeId;
 use pplx_space_build_mgr_client::proto as build_proto;
 use pplx_space_common_grpc::{RequestAdmission, fwd_retry};
-use pplx_space_rpc_auth::build::authorize_template_build;
+use pplx_space_rpc_auth::build::{authorize_template_build, require_template_build_authority};
 use pplx_space_template_model::SystemTemplate;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -204,6 +204,7 @@ impl BuilderApi for BuilderApiService {
         &self,
         r: Request<build_proto::GetBuildStatusRequest>,
     ) -> Result<Response<build_proto::GetBuildStatusResponse>, Status> {
+        require_template_build_authority(&r)?;
         fwd_retry!(
             "build-manager",
             self.clients.build_mgr(),
@@ -217,6 +218,7 @@ impl BuilderApi for BuilderApiService {
         &self,
         request: Request<tonic::Streaming<build_proto::UploadBlobChunk>>,
     ) -> Result<Response<build_proto::UploadBlobResponse>, Status> {
+        require_template_build_authority(&request)?;
         let mut inbound = request.into_inner();
         let first = crate::client_stream::first(&mut inbound, "UploadBuildBlob").await?;
         let mut client = self.clients.build_mgr();
