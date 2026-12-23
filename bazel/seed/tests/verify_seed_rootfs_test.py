@@ -389,6 +389,12 @@ class VerifySeedRootfsTest(unittest.TestCase):
             libc_list = read(f"./var/lib/dpkg/info/libc6:{libc['Architecture']}.list")
             self.assertRegex(libc_list, r"(?m)^/usr/lib/[a-z0-9_]+-linux-gnu/libc\.so\.6$")
 
+            registered = {
+                name.removeprefix("./var/lib/dpkg/info/").removesuffix(".list").split(":")[0]
+                for name in names
+                if name.startswith("./var/lib/dpkg/info/") and name.endswith(".list")
+            }
+            self.assertEqual(registered, set(records))
             for package, fields in records.items():
                 qualified = f"{package}:{fields['Architecture']}"
                 with self.subTest(package=package):

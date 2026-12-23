@@ -41,6 +41,9 @@ _EXPLICIT_TRIGGER = re.compile(r"[A-Za-z0-9][A-Za-z0-9+_.:-]*\Z")
 # (system-systemd\x2dcryptsetup.slice). Other backslashes are rejected.
 _ESCAPED_UNIT_HYPHEN = re.compile(r"(?<=[A-Za-z0-9_])\\x2d(?=[A-Za-z0-9_])")
 
+# Database files under triggers/ that an explicit trigger name must not replace.
+_RESERVED_TRIGGER_FILES = frozenset({"File", "Lock", "Unincorp"})
+
 # dpkg derives these from the package itself, not from control.tar members.
 _DERIVED_CONTROL_MEMBERS = frozenset({"control", "md5sums"})
 
@@ -278,7 +281,7 @@ def _trigger_files(info: dict[str, bytes]) -> dict[str, bytes]:
             if trigger.startswith("/"):
                 _absolute_path(trigger)
                 file_interests.add(f"{trigger} {registrant}")
-            elif _EXPLICIT_TRIGGER.fullmatch(trigger):
+            elif _EXPLICIT_TRIGGER.fullmatch(trigger) and trigger not in _RESERVED_TRIGGER_FILES:
                 explicit_interests.setdefault(trigger, set()).add(registrant)
             else:
                 raise ValueError(f"unsafe trigger name: {trigger!r}")

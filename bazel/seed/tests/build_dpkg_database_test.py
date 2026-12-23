@@ -160,6 +160,15 @@ class BuildDpkgDatabaseTest(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 self._package("systemd", {"control": SYSTEMD_CONTROL}, {path: b"x"})
 
+    def test_rejects_reserved_trigger_names(self) -> None:
+        package = self._package(
+            "systemd",
+            {"control": SYSTEMD_CONTROL, "triggers": b"interest File\n"},
+            {"./a": b"x"},
+        )
+        with self.assertRaisesRegex(ValueError, "unsafe trigger name"):
+            build_dpkg_database.build_dpkg_database([package])
+
     def test_rejects_duplicate_registration(self) -> None:
         first = self._package("one", {"control": SYSTEMD_CONTROL}, {"./a": b"x"})
         second = self._package("two", {"control": SYSTEMD_CONTROL}, {"./b": b"x"})
