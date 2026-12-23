@@ -232,6 +232,37 @@ class VerifySeedRootfsTest(unittest.TestCase):
             }
             self.assertEqual(tar_hashes, ext4_hashes)
 
+    def test_dpkg_database_registers_unpacked_packages(self) -> None:
+        with tarfile.open(_resolve_runfile(os.environ["SEED_ROOTFS_TAR"]), "r:") as tf:
+            names = set(tf.getnames())
+
+            def read(path: str) -> str:
+                stream = tf.extractfile(path)
+                assert stream is not None, path
+                return stream.read().decode()
+
+            self.assertEqual(read("./var/lib/dpkg/info/format"), "1\n")
+            records = {}
+            for paragraph in read("./var/lib/dpkg/status").split("\n\n"):
+                fields = dict(
+                    line.split(": ", 1) for line in paragraph.splitlines() if ": " in line
+                )
+                if "Package" in fields:
+                    records[fields["Package"]] = fields
+            # libc6 is only a transitive dependency of the requested packages.
+            libc = records["libc6"]
+            self.assertEqual(libc["Status"], "install ok installed")
+            libc_list = read(f"./var/lib/dpkg/info/libc6:{libc['Architecture']}.list")
+            self.assertRegex(libc_list, r"(?m)^/usr/lib/[a-z0-9_]+-linux-gnu/libc\.so\.6$")
+
+            for package, fields in records.items():
+                qualified = f"{package}:{fields['Architecture']}"
+                with self.subTest(package=package):
+                    self.assertTrue(
+                        {f"./var/lib/dpkg/info/{package}.list",
+                         f"./var/lib/dpkg/info/{qualified}.list"} & names
+                    )
+
     def test_critical_permissions_and_ownership(self) -> None:
         checks = [
             ("/usr/lib/cargo/bin/sudo", "regular", "04755", "0", "0"),

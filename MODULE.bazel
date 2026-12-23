@@ -76,11 +76,17 @@ single_version_override(
 # same `repo_metadata(reproducible = True)` return so all `rules_distroless++apt+*`
 # repos enter Bazel 9's `--repo_contents_cache` instead of re-downloading
 # `.deb` packages on every CI run. Drop once a BCR release includes both fixes.
+# Also export each dependency set's transitive package archives
+# (`resolved_packages.bzl`) so //bazel/seed:dpkg_database can register every
+# unpacked package, not only the requested ones `dpkg_status` records.
 archive_override(
     module_name = "rules_distroless",
     integrity = "sha256-QsyUvqBqhx3/6Fftqz+m38V9SR/8xO2gjqG1me9jFDA=",
     patch_strip = 1,
-    patches = ["//bazel/patches:rules-distroless-deb-filemap-reproducible.patch"],
+    patches = [
+        "//bazel/patches:rules-distroless-deb-filemap-reproducible.patch",
+        "//bazel/patches:rules-distroless-resolved-packages.patch",
+    ],
     strip_prefix = "rules_distroless-0.11.2",
     urls = ["https://github.com/bazel-contrib/rules_distroless/releases/download/v0.11.2/rules_distroless-v0.11.2.tar.gz"],
 )
