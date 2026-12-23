@@ -10,6 +10,9 @@ pub mod proto {
     pub mod platform {
         tonic::include_proto!("space.spaced.platform.v1");
     }
+    pub mod volumes {
+        tonic::include_proto!("space.spaced.volumes.v1");
+    }
     pub mod operations {
         tonic::include_proto!("space.spaced.operations.v1");
     }

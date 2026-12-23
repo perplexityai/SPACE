@@ -29,6 +29,8 @@ enum GuestOperation {
   GUEST_OPERATION_RESUME = 7;
   GUEST_OPERATION_LOOPBACK_FORWARD = 8;
   GUEST_OPERATION_GUEST_CONFIG = 9;
+  // Mount and unmount the block device of a disk slot at a guest path.
+  GUEST_OPERATION_VOLUME_MOUNT = 10;
 }
 
 // Individual guest OS settings that a guest agent can apply via ConfigureGuest.

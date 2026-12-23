@@ -45,3 +45,16 @@ fn oversized_descriptor_is_a_terminal_contract_refusal() {
         }
     }
 }
+
+#[test]
+fn volume_mount_is_granted_only_by_an_explicit_claim() {
+    assert_eq!(GuestOperation::VolumeMount as i32, 10);
+    let mut wire = GuestPlatform::linux().wire();
+    wire.operations = vec![GuestOperation::Files as i32];
+    let without = GuestPlatform::parse(wire.clone(), GuestOs::Linux).unwrap();
+    assert!(!without.supports(GuestOperation::VolumeMount));
+
+    wire.operations.push(10);
+    let with = GuestPlatform::parse(wire, GuestOs::Linux).unwrap();
+    assert!(with.supports(GuestOperation::VolumeMount));
+}
