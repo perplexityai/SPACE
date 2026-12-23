@@ -515,6 +515,10 @@ stops volume-manager until the send blocks on its pipe, then stops and
 continues node-manager. It requires the restarted stream's upload attempt to
 fail retriable with node-manager's rejection, and the retried upload to restore
 cross-node with the payload's digest intact.
+`local.interrupted_streamed_restore_retries_with_new_scope` covers the download:
+it kills the destination's sandbox-manager partway through a streamed restore,
+and requires the retry to download the snapshot again under a new transfer
+scope and restore the payload.
 
 Before widening enablement, use a small canary and matched controls to verify:
 

@@ -3203,6 +3203,38 @@ class SuspendCodecControl(CrossNodeRestoreControl, Protocol):
         """Stop the interrupter and continue node-manager and volume-manager; idempotent."""
         ...
 
+    def restart_node_service(self, node_name: str, component: str, *, timeout: float) -> str:
+        """Delete that node service's pod and wait for its Ready replacement on the same node."""
+        ...
+
+    def interrupt_streamed_restore(
+        self, node_name: str, sandbox_id: str, *, token: str, window_seconds: int
+    ) -> Mapping[str, Any]:
+        """SIGKILL the worker's sandbox-manager while the sandbox's streamed `btrfs receive` runs.
+
+        Blocks until `end_streamed_restore_interrupt` or the window ends, and
+        returns what it saw. `interrupted` is None if no receive ran; else the
+        transfer scope and how much of the stream the receiver had read.
+        `receiver_ended` says whether it ended once released. `scopes` lists the scopes the
+        sandbox's row then held in order, and `received_scopes` those a
+        streamed receive ran under after the kill. The receiver is held stopped for
+        about a second and always continued; the kubelet restarts
+        sandbox-manager.
+        """
+        ...
+
+    def end_streamed_restore_interrupt(self, node_name: str, *, token: str) -> None:
+        """End that call if it's running on the worker, and continue anything it stopped."""
+        ...
+
+    def sandbox_manager_answers(self, node_name: str) -> bool:
+        """Whether the worker's sandbox-manager answers a request."""
+        ...
+
+    def restore_remnants(self, node_name: str, sandbox_id: str) -> list[str]:
+        """The sandbox's restore staging directories and transfer-scope rows on the worker."""
+        ...
+
     def restore_failures(self, sandbox_id: str, *, since_time: str) -> list[RestoreFailure]:
         """`snapshot_restore_failed` events for the sandbox since `since_time`."""
         ...

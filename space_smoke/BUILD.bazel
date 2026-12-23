@@ -133,6 +133,7 @@ py_library(
         "scenarios/local_garbage_collectors_reclaim_independent_resources.py",
         "scenarios/local_gentle_drain_leaves_sandbox_resident.py",
         "scenarios/local_idle_orphan_is_given_up_as_lost.py",
+        "scenarios/local_interrupted_streamed_restore_retries_with_new_scope.py",
         "scenarios/local_interrupted_suspend_keeps_only_copy_until_discard.py",
         "scenarios/local_leader_election_brownout_keeps_one_leader.py",
         "scenarios/local_legacy_restore_publishes_route.py",

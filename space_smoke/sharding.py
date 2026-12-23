@@ -75,6 +75,7 @@ _DURATION_SECONDS = {
         "local.garbage_collectors_reclaim_independent_resources": 135,
         "local.fork_suspended_cross_node": 11,
         "local.gentle_drain_leaves_sandbox_resident": 1,
+        "local.interrupted_streamed_restore_retries_with_new_scope": 60,
         "local.interrupted_suspend_keeps_only_copy_until_discard": 76,
         "local.leader_election_brownout_keeps_one_leader": 127,
         "local.no_free_slot_refuses_cold_create": 74,
