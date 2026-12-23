@@ -105,6 +105,10 @@ snapshot retry paths.
 This range is for running sandboxes. A template that you build from needs guest
 0.8.0 or later; rebuild an older one first.
 
+Seeds trust no SSH key and have no SSH listener on the network. A builder from
+before `spaced` became the default transport can build from them only with
+`SPACE_BUILDER_TRANSPORT=spaced`, so set that when you roll one back.
+
 Existing RPC fallbacks remain necessary at the 0.1.0 minimum. Features introduced
 later may require a newer guest and return an explicit unsupported-feature
 response; existing operations must continue working. Raising the minimum to

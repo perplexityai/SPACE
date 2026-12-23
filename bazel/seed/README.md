@@ -52,15 +52,15 @@ Seed creation is split into a cacheable build-time stage and an unprivileged run
 
 1. Extracts `@seed_resolute_apt//:flat` (Ubuntu 26.04 `resolute` packages from `rules_distroless`) with `usrmerge` normalization (`/bin`, `/sbin`, `/lib`, `/lib64` normalized under `/usr/*`).
    It then writes `/var/lib/dpkg` from `:dpkg_database`, which registers every unpacked package, including transitive dependencies, with its file list, checksums, conffiles, maintainer scripts and trigger interests, so APT and dpkg in the guest can install, upgrade and remove packages against the seed.
-2. Installs the Bazel-built guest binaries (`//crates/l50_app/spaced/guest/cli:spaced` and `//crates/l50_app/spaced/guest/svc:spaced-svc`), CA certificate bundle (`:seed_cacerts`), and synthesized Debian `postinst` / SPACE systemd configuration (`/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/gshadow`, PAM, OpenSSH, `space.target`, `spaced.service`, `ssh.socket`).
+2. Installs the Bazel-built guest binaries (`//crates/l50_app/spaced/guest/cli:spaced` and `//crates/l50_app/spaced/guest/svc:spaced-svc`), CA certificate bundle (`:seed_cacerts`), and synthesized Debian `postinst` / SPACE systemd configuration (`/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/gshadow`, PAM, OpenSSH, `space.target`, `spaced.service`).
 3. Populates the ext4 filesystem unprivileged via upstream BCR `e2fsprogs@1.47.4.bcr.1` (`mke2fs -d`, `debugfs -w`, `e2fsck -fn`, `tune2fs -T`, `resize2fs -M`, +100 MiB headroom resize, and final `e2fsck -fn`).
 
 ### Stage 2: Runtime Finalization (Per-Cluster, Unprivileged)
 
-Cluster-specific secrets and metadata are injected at runtime using `debugfs -w` (again without root or loop-mounts):
+Cluster-specific files and metadata are added at runtime, without root or loop mounts:
 
-- **Kind systemtests (`infra/space/kind/scripts/build-seed.sh`)**: When `SPACE_KIND_PREBUILT_SEED_ROOTFS` is set (wired automatically by `//bazel/systemtest/plugin`), copies the prebuilt `rootfs.ext4`, injects the per-devbox sandbox SSH public key (reused across builds sharing `HOME`, not rotated per run) into `/root/.ssh/authorized_keys` and `/home/user/.ssh/authorized_keys` via `debugfs -w`, verifies with `e2fsck -fn`, and writes `metadata.json` and `manifest.json`.
-- **Build Manager (`crates/l40_api/build/mgr/engine/scripts/build-seed.sh`)**: When `SPACE_SEED_PREBUILT_ROOTFS` and `SPACE_SEED_PREBUILT_ROOTFS_SHA256` are set, verifies the base image SHA-256, injects the cluster SSH public key, optional MITM root CA certificate (with OpenSSL hash symlinks in `/etc/ssl/certs`), and `/etc/space/build-git-sha` (injected only when at least one configured SHA source file is nonempty; otherwise omitted without failing the build) via `debugfs -w`, runs `e2fsck -fn`, and emits schema v2 `metadata.json`.
+- **Kind systemtests (`infra/space/kind/scripts/build-seed.sh`)**: When `SPACE_KIND_PREBUILT_SEED_ROOTFS` is set (wired automatically by `//bazel/systemtest/plugin`), copies the prebuilt `rootfs.ext4`, removes SSH keys and adds the [operators' login](../../docs/operator-ssh.md) via `debugfs -w`, verifies with `e2fsck -fn`, and writes `metadata.json` and `manifest.json`.
+- **Build Manager (`crates/l40_api/build/mgr/engine/scripts/build-seed.sh`)**: When `SPACE_SEED_PREBUILT_ROOTFS` and `SPACE_SEED_PREBUILT_ROOTFS_SHA256` are set, verifies the base image SHA-256, removes SSH keys, injects the operators' login when it has a CA, the optional MITM root CA certificate (with OpenSSL hash symlinks in `/etc/ssl/certs`), and `/etc/space/build-git-sha` (injected only when at least one configured SHA source file is nonempty; otherwise omitted without failing the build) via `debugfs -w`, runs `e2fsck -fn`, and emits schema v2 `metadata.json`.
 
 ## Standalone Bazel-Only Immutable Seed OCI Flow (Zero Stage 2)
 

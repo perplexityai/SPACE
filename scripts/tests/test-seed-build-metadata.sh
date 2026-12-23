@@ -100,11 +100,10 @@ make_case_dirs() {
   rootfs_builder="${case_root}/rootfs-builder.sh"
   captured_env="${case_root}/rootfs-builder.env"
   captured_container_id="${case_root}/container-id"
-  pubkey="${case_root}/sandbox_ed25519.pub"
   cargo_toml="${case_root}/Cargo.toml"
 
   mkdir -p "$out_dir" "$cache_dir" "$stage_root" "$guest_bin_dir"
-  touch "${guest_bin_dir}/spaced" "${guest_bin_dir}/spaced-svc" "$pubkey"
+  touch "${guest_bin_dir}/spaced" "${guest_bin_dir}/spaced-svc"
   printf '[workspace.package]\nversion = "0.1.2"\n' >"$cargo_toml"
   printf '#!/usr/bin/env bash\n' >"$rootfs_builder"
   chmod +x "$rootfs_builder" "${guest_bin_dir}/spaced" "${guest_bin_dir}/spaced-svc"
@@ -133,7 +132,7 @@ run_success() {
     SPACE_SEED_UBUNTU_VERSION="26.04" \
     SPACE_SEED_UBUNTU_DATE="release" \
     "$@" \
-    "$script" --id "$name" --pubkey "$pubkey" >/dev/null
+    "$script" --id "$name" >/dev/null
 }
 
 run_failure() {
@@ -159,7 +158,7 @@ run_failure() {
     SPACE_SEED_UBUNTU_VERSION="26.04" \
     SPACE_SEED_UBUNTU_DATE="release" \
     "$@" \
-    "$script" --id "$name" --pubkey "$pubkey" >"${case_root}/stdout" 2>"${case_root}/stderr"
+    "$script" --id "$name" >"${case_root}/stdout" 2>"${case_root}/stderr"
   exit_code=$?
   set -e
 
@@ -321,6 +320,17 @@ if [[ -n "$mke2fs_bin" && -n "$debugfs_bin" && -n "$e2fsck_bin" ]] && command -v
     -keyout "${prebuilt_dir}/base-ca.key" -out "${prebuilt_dir}/base-ca.crt" 2>/dev/null
   "$debugfs_bin" -w "$prebuilt_rootfs" >/dev/null <<EOF
 mkdir /etc
+mkdir /etc/systemd
+mkdir /etc/systemd/system
+mkdir /etc/systemd/system/space.target.wants
+symlink /etc/systemd/system/space.target.wants/space-operator-ssh.socket /dev/null
+mkdir /root
+mkdir /root/.ssh
+write $script /root/.ssh/authorized_keys
+mkdir /home
+mkdir /home/user
+mkdir /home/user/.ssh
+write $script /home/user/.ssh/authorized_keys
 mkdir /etc/ssl
 mkdir /etc/ssl/certs
 write ${prebuilt_dir}/base-ca.crt /etc/ssl/certs/ca-certificates.crt
@@ -339,9 +349,6 @@ EOF
 
   build_git_sha_file="${prebuilt_dir}/build-git-sha"
   printf 'deadbeef1234567890\n' >"$build_git_sha_file"
-  mkdir -p "${prebuilt_dir}/key dir with spaces"
-  prebuilt_pubkey="${prebuilt_dir}/key dir with spaces/sandbox_ed25519.pub"
-  printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestPrebuiltSeedKey test@space\n' >"$prebuilt_pubkey"
 
   # 1. Missing sha256 fails closed.
   prebuilt_pair_err="${prebuilt_dir}/pair.stderr"
@@ -351,7 +358,7 @@ EOF
     SPACE_SEED_CACHE_DIR="${prebuilt_dir}/cache" \
     SPACE_SEED_STAGE_ROOT="${prebuilt_dir}/stage" \
     SPACE_SEED_PREBUILT_ROOTFS="$prebuilt_rootfs" \
-    bash "$script" --id prebuilt-pair --pubkey "$prebuilt_pubkey" \
+    bash "$script" --id prebuilt-pair \
     >"${prebuilt_dir}/pair.stdout" 2>"$prebuilt_pair_err"
   pair_rc=$?
   set -e
@@ -377,7 +384,7 @@ EOF
     SPACE_SEED_SPACED_VERSION=0.4.2 \
     SPACE_SEED_DEBUGFS="$debugfs_bin" \
     SPACE_SEED_E2FSCK="$e2fsck_bin" \
-    bash "$script" --id prebuilt-bad --pubkey "$prebuilt_pubkey" \
+    bash "$script" --id prebuilt-bad \
     >"${prebuilt_dir}/bad-sha.stdout" 2>"$prebuilt_bad_err"
   bad_rc=$?
   set -e
@@ -402,50 +409,57 @@ exit 99
 EOF
   chmod +x "${no_ctr_bin}/ctr"
 
-  prebuilt_out="${prebuilt_dir}/out-ok"
-  PATH="${no_ctr_bin}:${PATH}" \
-    SPACE_SEED_OUTPUT_DIR="$prebuilt_out" \
-    SPACE_SEED_CACHE_DIR="${prebuilt_dir}/cache" \
-    SPACE_SEED_STAGE_ROOT="${prebuilt_dir}/stage" \
-    SPACE_SEED_PREBUILT_ROOTFS="$prebuilt_rootfs" \
-    SPACE_SEED_PREBUILT_ROOTFS_SHA256="sha256:${prebuilt_sha256^^}" \
-    SPACE_SEED_MITM_ROOT_CA_MOUNT="$mitm_ca_file" \
-    SPACE_SEED_BUILD_GIT_SHA_FILE="$build_git_sha_file" \
-    SPACE_SEED_RUNTIME=firecracker \
-    SPACE_SEED_RUNTIME_VERSION=1.15.1 \
-    SPACE_SEED_STATE_FORMAT_VERSION=9.0.0 \
-    SPACE_SEED_KERNEL_VERSION="$kernel_version" \
-    SPACE_SEED_KERNEL_DIGEST="$kernel_digest" \
-    SPACE_SEED_SPACED_VERSION=0.4.2 \
-    SPACE_SEED_DEBUGFS="$debugfs_bin" \
-    SPACE_SEED_E2FSCK="$e2fsck_bin" \
-    bash "$script" --id prebuilt-ok --pubkey "$prebuilt_pubkey" >"${prebuilt_dir}/ok.stdout"
+  operator_ssh_dir="${prebuilt_dir}/operator-ssh"
+  mkdir -p "$operator_ssh_dir"
+  cp "$repo_root/crates/l40_api/build/mgr/engine/src/operator_ssh/install.sh" "$operator_ssh_dir/"
+  operator_ca="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA5Xp+DJsXtWLmyMAlBmCjltfrduwVPIg/HGFTKaB/8+"
+  if printf '%s\nssh-ed25519 malformed\n' "$operator_ca" \
+    | sh "$operator_ssh_dir/install.sh" "${prebuilt_dir}/malformed-ca" 2>/dev/null; then
+    echo "prebuilt: expected a malformed operator CA key to fail the build" >&2
+    exit 1
+  fi
+  echo "$operator_ca" >"$operator_ssh_dir/ca.pub"
 
-  [[ -f "${prebuilt_out}/rootfs.ext4" && -f "${prebuilt_out}/metadata.json" ]] || {
-    echo "prebuilt: expected rootfs.ext4 and metadata.json in ${prebuilt_out}" >&2
-    exit 1
-  }
+  for operator_dir in "$operator_ssh_dir" ""; do
+    prebuilt_out="${prebuilt_dir}/out-ok${operator_dir:+-login}"
+    PATH="${no_ctr_bin}:${PATH}" \
+      SPACE_SEED_OUTPUT_DIR="$prebuilt_out" \
+      SPACE_SEED_CACHE_DIR="${prebuilt_dir}/cache" \
+      SPACE_SEED_STAGE_ROOT="${prebuilt_dir}/stage" \
+      SPACE_SEED_PREBUILT_ROOTFS="$prebuilt_rootfs" \
+      SPACE_SEED_PREBUILT_ROOTFS_SHA256="sha256:${prebuilt_sha256^^}" \
+      SPACE_SEED_MITM_ROOT_CA_MOUNT="$mitm_ca_file" \
+      SPACE_SEED_BUILD_GIT_SHA_FILE="$build_git_sha_file" \
+      SPACE_SEED_OPERATOR_SSH_DIR="$operator_dir" \
+      SPACE_SEED_RUNTIME=firecracker \
+      SPACE_SEED_RUNTIME_VERSION=1.15.1 \
+      SPACE_SEED_STATE_FORMAT_VERSION=9.0.0 \
+      SPACE_SEED_KERNEL_VERSION="$kernel_version" \
+      SPACE_SEED_KERNEL_DIGEST="$kernel_digest" \
+      SPACE_SEED_SPACED_VERSION=0.4.2 \
+      SPACE_SEED_DEBUGFS="$debugfs_bin" \
+      SPACE_SEED_E2FSCK="$e2fsck_bin" \
+      bash "$script" --id prebuilt-ok >"${prebuilt_dir}/ok.stdout"
 
-  # Verify SSH key content and permissions for both root and default user.
-  "$debugfs_bin" -R "stat /root/.ssh/authorized_keys" "${prebuilt_out}/rootfs.ext4" 2>/dev/null | grep -q "Mode:  0600" || {
-    echo "prebuilt: expected /root/.ssh/authorized_keys mode 0600" >&2
+    [[ -f "${prebuilt_out}/rootfs.ext4" && -f "${prebuilt_out}/metadata.json" ]] || {
+      echo "prebuilt: expected rootfs.ext4 and metadata.json in ${prebuilt_out}" >&2
+      exit 1
+    }
+    for home in root home/user; do
+      if "$debugfs_bin" -R "ls /$home/.ssh" "${prebuilt_out}/rootfs.ext4" 2>/dev/null | grep -q authorized_keys; then
+        echo "prebuilt: expected the supplied SSH key removed from /$home" >&2
+        exit 1
+      fi
+    done
+  done
+
+  "$debugfs_bin" -R "cat /etc/space/operator-ssh/ca.pub" "${prebuilt_out}-login/rootfs.ext4" 2>/dev/null | grep -aqxF "$operator_ca" || {
+    echo "prebuilt: expected the operators' login in the seed" >&2
     exit 1
   }
-  "$debugfs_bin" -R "cat /root/.ssh/authorized_keys" "${prebuilt_out}/rootfs.ext4" 2>/dev/null | grep -q "AAAAC3NzaC1lZDI1NTE5AAAAITestPrebuiltSeedKey" || {
-    echo "prebuilt: SSH public key missing from /root/.ssh/authorized_keys" >&2
-    exit 1
-  }
-  user_key_stat="$("$debugfs_bin" -R "stat /home/user/.ssh/authorized_keys" "${prebuilt_out}/rootfs.ext4" 2>/dev/null)"
-  printf '%s\n' "$user_key_stat" | grep -q "Mode:  0600" || {
-    echo "prebuilt: expected /home/user/.ssh/authorized_keys mode 0600" >&2
-    exit 1
-  }
-  printf '%s\n' "$user_key_stat" | grep -Eq "User:[[:space:]]+2000[[:space:]]+Group:[[:space:]]+2000" || {
-    echo "prebuilt: expected /home/user/.ssh/authorized_keys owned by 2000:2000" >&2
-    exit 1
-  }
-  "$debugfs_bin" -R "cat /home/user/.ssh/authorized_keys" "${prebuilt_out}/rootfs.ext4" 2>/dev/null | grep -q "AAAAC3NzaC1lZDI1NTE5AAAAITestPrebuiltSeedKey" || {
-    echo "prebuilt: SSH public key missing from /home/user/.ssh/authorized_keys" >&2
+  "$debugfs_bin" -R "stat /etc/systemd/system/space.target.wants/space-operator-ssh.socket" "${prebuilt_out}-login/rootfs.ext4" 2>/dev/null \
+    | grep -qF 'link dest: "/etc/systemd/system/space-operator-ssh.socket"' || {
+    echo "prebuilt: expected the operators' login to replace a stale enablement link" >&2
     exit 1
   }
   "$debugfs_bin" -R "stat /etc/ssh/sshd_config.d/00-space-prebuilt-auth.conf" "${prebuilt_out}/rootfs.ext4" 2>/dev/null | grep -q "Mode:  0644" || {
@@ -474,7 +488,7 @@ EOF
     SPACE_SEED_SPACED_VERSION=0.4.2 \
     SPACE_SEED_DEBUGFS="$debugfs_bin" \
     SPACE_SEED_E2FSCK="$e2fsck_bin" \
-    bash "$script" --id prebuilt-dirty --pubkey "$prebuilt_pubkey" \
+    bash "$script" --id prebuilt-dirty \
     >"${prebuilt_dir}/dirty-ca.stdout" 2>"$dirty_err"
   dirty_rc=$?
   set -e
@@ -559,7 +573,7 @@ EOF
     SPACE_SEED_SPACED_VERSION=0.4.2 \
     SPACE_SEED_DEBUGFS="$debugfs_bin" \
     SPACE_SEED_E2FSCK="$e2fsck_bin" \
-    bash "$script" --id prebuilt-retired-bundle --pubkey "$prebuilt_pubkey" \
+    bash "$script" --id prebuilt-retired-bundle \
     >"${prebuilt_dir}/retired-bundle.stdout" 2>"$retired_bundle_err"
   retired_bundle_rc=$?
   set -e
@@ -597,7 +611,7 @@ EOF
     SPACE_SEED_SPACED_VERSION=0.4.2 \
     SPACE_SEED_DEBUGFS="$debugfs_bin" \
     SPACE_SEED_E2FSCK="$e2fsck_bin" \
-    bash "$script" --id prebuilt-symlink-certs --pubkey "$prebuilt_pubkey" \
+    bash "$script" --id prebuilt-symlink-certs \
     >"${prebuilt_dir}/symlink-certs.stdout" 2>"$symlink_certs_err"
   symlink_certs_rc=$?
   set -e
@@ -626,7 +640,7 @@ EOF
     SPACE_SEED_SPACED_VERSION=0.4.2 \
     SPACE_SEED_DEBUGFS="$debugfs_bin" \
     SPACE_SEED_E2FSCK="$e2fsck_bin" \
-    bash "$script" --id prebuilt-bad-pem --pubkey "$prebuilt_pubkey" \
+    bash "$script" --id prebuilt-bad-pem \
     >"${prebuilt_dir}/bad-pem.stdout" 2>"$bad_pem_err"
   bad_pem_rc=$?
   set -e

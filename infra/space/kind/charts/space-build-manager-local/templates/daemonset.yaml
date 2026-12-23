@@ -224,9 +224,6 @@ spec:
               mountPath: /run/containerd
             - name: containerd-lib
               mountPath: /var/lib/containerd
-            - name: sandbox-ssh
-              mountPath: /root/.ssh
-              readOnly: true
             {{- if .Values.operatorSsh.caSecretName }}
             - name: operator-ssh-ca
               mountPath: /etc/space-operator-ssh
@@ -253,12 +250,6 @@ spec:
           hostPath:
             path: /var/lib/containerd
             type: Directory
-        - name: sandbox-ssh
-          secret:
-            secretName: {{ .Values.sandboxSsh.secretName }}
-            items:
-              - key: sandbox_ed25519.pub
-                path: sandbox_ed25519.pub
         {{- if .Values.operatorSsh.caSecretName }}
         - name: operator-ssh-ca
           secret:

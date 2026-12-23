@@ -21,7 +21,7 @@ detached in its own session, and returns once the stack is ready, printing its
 endpoints; [docs/installation.md](../../../docs/installation.md) walks through
 it on a fresh host. Have Bazelisk installed as `bazel` on PATH (the checkout
 pins Bazel in `.bazelversion`) and `debugfs` and `e2fsck` from e2fsprogs on
-PATH for local seed key injection. Docker still hosts the Kind nodes.
+PATH to add the operators' login to the seed. Docker still hosts the Kind nodes.
 
 ```bash
 bash infra/space/kind/scripts/install-prereqs.sh    # kind, kubectl, helm, grpcurl, tilt, go
@@ -71,7 +71,7 @@ By default, Tilt builds each SPACE image, including the UI, with Bazel and
 streams the `oci_load` tarball directly into containerd on the selected nodes.
 `--config=kind-test-hooks` is the default; `SPACE_KIND_RUST_BUILD=release`
 selects `--config=kind` without hooks. Tilt stages the Bazel seed rootfs
-with the local SSH key on the infra node; the publisher reads that mount.
+on the infra node; the publisher reads that mount.
 Set `SPACE_KIND_SKIP_UI=1` to omit the UI. The systemtest's prebuilt images
 take precedence and never start another Bazel build.
 
@@ -1750,9 +1750,9 @@ the vsock-listening `spaced-svc` and boots under real Firecracker:
 - `infra/space/kind/scripts/build-seed.sh` runs the builder (privileged
   docker run; downloads the Ubuntu minimal cloud squashfs on first run),
   injects the `spaced`/`spaced-svc` binaries from the worker Rust build
-  image, bakes the per-host sandbox SSH public key, and authors the
+  image, adds the operators' login, and authors the
   `manifest.json` next to the artifacts. Idempotent — it skips the build
-  when the inputs (guest binaries, builder script, recipe, pubkey) are
+  when the inputs (guest binaries, builder script, recipe, operator CA) are
   unchanged. Tilt's `seed-artifacts` resource runs it as soon as the Rust
   artifact image is ready. The `space-seed-publish` image build runs it
   again, waiting on the script's lock in `SPACE_SEED_OUTPUT_DIR` while

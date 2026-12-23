@@ -85,12 +85,6 @@ egress:
   denyCidrs: []
   allowCidrs: []
 
-# Per-devbox sandbox SSH keypair Secret, created by bootstrap from
-# ~/.space-devbox/kind/ssh (the local stand-in for the node image's
-# Packer-generated key). Seed builds install its public half in the image.
-sandboxSsh:
-  secretName: space-sandbox-ssh
-
 # Secret whose `ca.pub` is the CA for the operators' break-glass login
 # (docs/operator-ssh.md). Empty adds no login; a parent template's stays.
 operatorSsh:

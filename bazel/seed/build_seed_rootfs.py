@@ -103,7 +103,6 @@ _STATIC_ROOTFS_FILES: tuple[tuple[str, int, int, int], ...] = (
     ("etc/apt/sources.list.d/ubuntu.sources", 0o644, 0, 0),
     ("usr/local/sbin/space-configure-apt-mirror", 0o755, 0, 0),
     ("etc/systemd/network/10-eth.network", 0o644, 0, 0),
-    ("etc/systemd/system/ssh.socket.d/00-space-fast-boot.conf", 0o644, 0, 0),
     ("etc/systemd/system/ssh.service.d/00-space-sessions.conf", 0o644, 0, 0),
     ("etc/systemd/system/space.slice", 0o644, 0, 0),
     ("etc/systemd/system/space-sessions.slice", 0o644, 0, 0),
@@ -484,7 +483,6 @@ def populate_base_overlay(
         "etc/systemd/system",
         "etc/systemd/system/space.target.wants",
         "etc/systemd/system/sockets.target.wants",
-        "etc/systemd/system/ssh.socket.d",
         "etc/systemd/system/ssh.service.d",
         "home",
     ):
@@ -536,12 +534,6 @@ def populate_base_overlay(
         meta,
         "etc/systemd/system/space.target.wants/spaced.service",
         "/etc/systemd/system/spaced.service",
-    )
-    _symlink(
-        staging,
-        meta,
-        "etc/systemd/system/sockets.target.wants/ssh.socket",
-        "/usr/lib/systemd/system/ssh.socket",
     )
 
     for unit in MASKED_SYSTEMD_UNITS:

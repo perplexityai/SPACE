@@ -434,7 +434,7 @@ Prefetch requires the catalog to confirm generic-only release resolution from th
 | `SPACE_BUILD_MANAGER_AUTH_ALLOWED_SERVICE_ACCOUNTS` | empty | |
 | `SPACE_BUILD_EXPORT_<NAME>` | unset = not exported | Opt a value into recipe `env_refs` as guest variable `NAME`; see [build environment exports](../templates/firecracker/seed/README.md#build-environment-exports). |
 | `SPACE_BUILDER_ECR_REPOSITORIES` | unset | JSON. |
-| `SPACE_BUILDER_OPERATOR_SSH_CA_FILE` | unset = as the parent template has it | build-manager: file of OpenSSH Ed25519 CA public keys, one per line. Each build from a template or image installs the operators' break-glass login, which accepts certificates from these keys. A file that is missing or holds anything else fails the build. |
+| `SPACE_BUILDER_OPERATOR_SSH_CA_FILE` | unset = as the parent template has it | build-manager: file of OpenSSH Ed25519 CA public keys, one per line. Each build, including a seed's unless it publishes an immutable prebuilt image, installs the operators' break-glass login, which accepts certificates from these keys. A file that is missing or holds anything else fails the build. |
 | `SPACE_UBUNTU_APT_MIRROR` | preserve base sources when building from an image or template; `https://archive.ubuntu.com/ubuntu` when creating a seed | An explicit value rewrites Ubuntu archive/security sources during the build. Without it, inherited sources keep their transport and trust requirements, including in builds derived from older or custom templates. |
 
 Direct/systemd deployments can publish API-submitted template builds without

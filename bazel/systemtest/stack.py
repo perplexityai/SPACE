@@ -8,8 +8,8 @@ from deploy import (
     deploy,
     initialize,
     prepare_stack,
-    sandbox_key,
     shell,
+    ssh_cas,
     stage_seed,
     telemetry_settings,
     verify,
@@ -30,7 +30,7 @@ def main() -> None:
             raise ValueError(f"missing fixture input {key}")
     scratch = Path(os.environ["KUBECONFIG"]).parent
     os.environ.update(
-        SPACE_SANDBOX_SSH_DIR=str(scratch / "ssh"),
+        SPACE_BUILDER_OPERATOR_SSH_CA_FILE=str(scratch / "ssh/operator_ca.pub"),
         SPACE_SEED_OUTPUT_DIR=str(scratch / "seed"),
         KIND_CLUSTER=os.environ["SPACE_KIND_CLUSTER"],
         SPACE_KIND_API_URL="http://localhost:8080",
@@ -38,15 +38,15 @@ def main() -> None:
     shell("check-disk-headroom.sh")
     telemetry = telemetry_settings()
     initialize()
-    # The SSH key, seed staging, shim and internal certificates do not
+    # The SSH CAs, seed staging, shim and internal certificates do not
     # depend on chart rendering or image import. Join them at their users.
     with ThreadPoolExecutor(max_workers=12) as pool:
         tls = pool.submit(shell, "internal-rpc-tls.sh")
         shim = pool.submit(shell, "install-shim.sh")
-        key = pool.submit(sandbox_key)
-        staged = pool.submit(stage_seed, key)
+        cas = pool.submit(ssh_cas, scratch / "ssh")
+        staged = pool.submit(stage_seed, cas)
         groups, imports = prepare_stack(scratch, telemetry, pool)
-        key.result()
+        cas.result()
         tls.result()
         shim.result()
         deploy(groups, imports, staged)

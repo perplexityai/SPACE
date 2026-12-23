@@ -269,9 +269,9 @@ def guest_checks(image: str = OCI_IMAGE) -> dict[str, str]:
                 "dd if=/dev/zero of=/tmp/oci-smoke/payload bs=1M count=8 status=none && "
                 'test "$(stat -c %s /tmp/oci-smoke/payload)" = 8388608 && rm /tmp/oci-smoke/payload'
             ),
-            "SSH injection": (
-                "sudo test -s /root/.ssh/authorized_keys && test -s /home/user/.ssh/authorized_keys && "
-                "sudo cmp /root/.ssh/authorized_keys /home/user/.ssh/authorized_keys"
+            "no standing SSH access": (
+                "sudo test ! -e /root/.ssh/authorized_keys && test ! -e /home/user/.ssh/authorized_keys && "
+                "{ grep -qE ':0016 [0-9A-F]+:0000 0A' /proc/net/tcp*; test $? = 1; }"
             ),
         }
     )
@@ -569,15 +569,27 @@ class TemplateBuildAssertions:
         return sandbox.sandbox_id
 
     def expect_operator_login_without_spaced(self) -> None:
-        """The operators' break-glass login works while the guest daemon is stopped."""
+        """The operators' break-glass login works while the guest daemon is stopped,
+        in the built sandbox and in one from the seed itself."""
 
         assert self._sandbox is not None
-        output = self._control.operator_login_without_spaced(self._sandbox.sandbox_id)
-        self._fixture.verify(
-            output.split() == ["root", "inactive", "active"],
-            "operator SSH over vsock did not work with spaced stopped",
-            output=output[-1_000:],
+        seed = self._builder.create(
+            template="seed",
+            timeout=300,
+            metadata={"space_smoke_scenario": SCENARIO_ID, "space_smoke_run": secrets.token_hex(8)},
         )
+        kill = self._scope.defer("kill the sandbox booted from the seed", seed.kill, critical=True)
+        standing = seed.run(guest_checks()["no standing SSH access"], timeout=60)
+        self._fixture.verify(standing.exit_code == 0, "the seed has standing SSH access", stderr=standing.stderr[-1_000:])
+        for template, sandbox in ((self.alias, self._sandbox), ("seed", seed)):
+            output = self._control.operator_login_without_spaced(sandbox.sandbox_id)
+            self._fixture.verify(
+                output.split() == ["root", "inactive", "active"],
+                "operator SSH over vsock did not work with spaced stopped",
+                template=template,
+                output=output[-1_000:],
+            )
+        kill.release()
 
     # --- teardown -------------------------------------------------------------
 

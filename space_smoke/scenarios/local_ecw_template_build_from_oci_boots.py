@@ -16,9 +16,10 @@ def ecw_template_build_from_oci_boots(test: smoke.KindAdmin) -> None:
     and its compatibility family; containerd keeps no source, temporary image or
     assembly residue; and a sandbox created from the alias runs the Dockerfile's
     state, the SDK's environment and start command, SPACE's guest services, the
-    UID 2000 user, filesystem I/O, processes, injected SSH keys and the source
+    UID 2000 user, filesystem I/O, processes, no standing SSH access and the source
     image's Python 3.12 on bookworm; and an operator's certificate logs in from
-    the worker while the guest's `spaced` is stopped."""
+    the worker, there and to a sandbox from the seed itself, while the guest's
+    `spaced` is stopped."""
 
     build = test.template_build
 

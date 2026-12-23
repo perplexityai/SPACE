@@ -46,9 +46,13 @@ remote() {
 }
 
 # Run command inside sandbox with a timeout (default 30s)
-sandbox_ssh() {
-  local timeout_sec="${SANDBOX_TIMEOUT:-30}"
-  remote timeout "$timeout_sec" /space/bin/space-ssh "$SBX_ID" "$@"
+sandbox_exec() {
+  local timeout_sec="${SANDBOX_TIMEOUT:-30}" out
+  out=$(remote timeout "$timeout_sec" /space/bin/spaced-host --sandbox "$SBX_ID" run -- /bin/bash -c "$(printf %q "$*")") || return
+  # The CLI frames the output with a "started" line and the command's outcome.
+  out=${out#*$'\n'}
+  printf '%s' "${out%exit_code=*}"
+  [[ "$out" == *exit_code=0 ]]
 }
 
 # Read from the jailer-created cgroup (no sbx- prefix).
@@ -76,7 +80,7 @@ echo ""
 
 # Create sandbox
 echo "Creating sandbox..."
-CREATE_OUT=$(remote /space/bin/space-sbxmgr create --backend fc --template "$TEMPLATE" 2>&1)
+CREATE_OUT=$(remote /space/bin/space-sbxmgr create --runtime fc --autostart --blocking --template "$TEMPLATE" 2>&1)
 SBX_ID=$(echo "$CREATE_OUT" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -1)
 if [[ -z "$SBX_ID" ]]; then
   echo "ERROR: Failed to create sandbox"
@@ -85,20 +89,15 @@ if [[ -z "$SBX_ID" ]]; then
 fi
 echo "  sandbox: ${SBX_ID:0:12}..."
 
-# Start sandbox
-echo "Starting sandbox..."
-remote /space/bin/space-sbxmgr start "$SBX_ID" >/dev/null 2>&1
-echo "  started"
-
-# Wait for SSH
-echo "Waiting for SSH..."
+# Wait for the guest
+echo "Waiting for the guest..."
 for i in $(seq 1 30); do
-  if sandbox_ssh true 2>/dev/null; then
-    echo "  SSH ready (${i}s)"
+  if sandbox_exec true 2>/dev/null; then
+    echo "  guest ready (${i}s)"
     break
   fi
   if [[ $i -eq 30 ]]; then
-    echo "ERROR: SSH not ready after 30s"
+    echo "ERROR: guest not ready after 30s"
     exit 1
   fi
   sleep 1
@@ -133,7 +132,7 @@ test_cpu() {
 
   # Burn CPU for 5s using dd (reads from /dev/urandom, CPU-intensive)
   # Run 4 parallel dd processes to saturate 2 vCPUs
-  SANDBOX_TIMEOUT=20 sandbox_ssh "dd if=/dev/urandom of=/dev/null bs=64K count=100000 & dd if=/dev/urandom of=/dev/null bs=64K count=100000 & dd if=/dev/urandom of=/dev/null bs=64K count=100000 & dd if=/dev/urandom of=/dev/null bs=64K count=100000 & sleep 5; kill %1 %2 %3 %4 2>/dev/null; wait 2>/dev/null" 2>/dev/null || true
+  SANDBOX_TIMEOUT=20 sandbox_exec "dd if=/dev/urandom of=/dev/null bs=64K count=100000 & dd if=/dev/urandom of=/dev/null bs=64K count=100000 & dd if=/dev/urandom of=/dev/null bs=64K count=100000 & dd if=/dev/urandom of=/dev/null bs=64K count=100000 & sleep 5; kill %1 %2 %3 %4 2>/dev/null; wait 2>/dev/null" 2>/dev/null || true
 
   # Read usage after
   local usage_after
@@ -182,12 +181,12 @@ test_memory() {
 
   # Check guest sees correct memory
   local guest_total_m
-  guest_total_m=$(sandbox_ssh "free -m | awk '/Mem:/{print \$2}'" 2>/dev/null || echo "0")
+  guest_total_m=$(sandbox_exec "free -m | awk '/Mem:/{print \$2}'" 2>/dev/null || echo "0")
 
   # Try to allocate more than the VM has — the guest OOM killer should
   # terminate the offending process, NOT crash the Firecracker VM.
   local oom_exit=0
-  SANDBOX_TIMEOUT=15 sandbox_ssh "python3 -c \"
+  SANDBOX_TIMEOUT=15 sandbox_exec "python3 -c \"
 import sys
 try:
     b = bytearray(1100 * 1024 * 1024)
@@ -197,10 +196,10 @@ except MemoryError:
 \"" 2>/dev/null || oom_exit=$?
 
   # Critical: verify the sandbox is still alive after memory pressure.
-  # If the guest OOM crashed Firecracker, SSH will fail here.
+  # If the guest OOM crashed Firecracker, this fails.
   local alive=0
   for i in $(seq 1 10); do
-    if sandbox_ssh "true" 2>/dev/null; then
+    if sandbox_exec "true" 2>/dev/null; then
       alive=1
       break
     fi
@@ -237,7 +236,7 @@ test_pids() {
   fi
 
   # Try to fork 300 processes (limit is 256 for the whole cgroup)
-  SANDBOX_TIMEOUT=15 sandbox_ssh "python3 -c \"
+  SANDBOX_TIMEOUT=15 sandbox_exec "python3 -c \"
 import subprocess, sys
 procs = []
 try:
@@ -265,7 +264,7 @@ test_disk_io() {
   local name="Disk I/O"
 
   local dd_out
-  dd_out=$(SANDBOX_TIMEOUT=60 sandbox_ssh "dd if=/dev/zero of=/tmp/stresstest bs=1M count=300 conv=fsync 2>&1; rm -f /tmp/stresstest" 2>/dev/null) || true
+  dd_out=$(SANDBOX_TIMEOUT=60 sandbox_exec "dd if=/dev/zero of=/tmp/stresstest bs=1M count=300 conv=fsync 2>&1; rm -f /tmp/stresstest" 2>/dev/null) || true
 
   # dd reports: "314572800 bytes (315 MB, 300 MiB) copied, 3.12 s, 96.3 MB/s"
   local throughput
@@ -304,7 +303,7 @@ test_network() {
 
   # Quick connectivity check
   local can_reach=0
-  SANDBOX_TIMEOUT=15 sandbox_ssh "curl -s -o /dev/null --connect-timeout 5 --max-time 10 http://1.1.1.1" 2>/dev/null && can_reach=1
+  SANDBOX_TIMEOUT=15 sandbox_exec "curl -s -o /dev/null --connect-timeout 5 --max-time 10 http://1.1.1.1" 2>/dev/null && can_reach=1
 
   if [[ $can_reach -eq 0 ]]; then
     result_skip "$name" "no internet access from sandbox"
@@ -312,7 +311,7 @@ test_network() {
   fi
 
   local curl_out
-  curl_out=$(SANDBOX_TIMEOUT=45 sandbox_ssh "curl -o /dev/null -s -w '%{speed_download}' --max-time 30 http://speedtest.tele2.net/10MB.zip" 2>/dev/null) || true
+  curl_out=$(SANDBOX_TIMEOUT=45 sandbox_exec "curl -o /dev/null -s -w '%{speed_download}' --max-time 30 http://speedtest.tele2.net/10MB.zip" 2>/dev/null) || true
 
   if [[ -z "$curl_out" ]]; then
     result_skip "$name" "curl download failed"
@@ -348,11 +347,11 @@ test_fd() {
   # Check ulimit from inside the guest — the jailer sets RLIMIT_NOFILE=4096
   # which propagates to all processes inside the VM
   local ulimit_out
-  ulimit_out=$(SANDBOX_TIMEOUT=10 sandbox_ssh "ulimit -n" 2>/dev/null) || true
+  ulimit_out=$(SANDBOX_TIMEOUT=10 sandbox_exec "ulimit -n" 2>/dev/null) || true
 
   # Also try to open many fds with a simple shell command
   local ls_exit=0
-  sandbox_ssh "ls /proc/self/fd >/dev/null 2>&1 && head -c 0 /dev/null" 2>/dev/null || ls_exit=$?
+  sandbox_exec "ls /proc/self/fd >/dev/null 2>&1 && head -c 0 /dev/null" 2>/dev/null || ls_exit=$?
 
   if [[ "$ulimit_out" == "4096" ]]; then
     result_pass "$name" "ulimit -n=$ulimit_out inside guest (jailer limit: 4096)"

@@ -13,7 +13,7 @@ load(":seed.bzl", "LINUX_SEED_COMPATIBLE", "SEED_ARCH_FLAG")
 package(default_visibility = ["//bazel/seed:__subpackages__"])
 
 # Hermetic e2fsprogs binaries from BCR e2fsprogs@1.47.4.bcr.1 for the seed
-# rootfs builder and Kind runtime SSH key injection (build-seed.sh);
+# rootfs builder and the operators' login that Kind adds (build-seed.sh);
 # //bazel/seed/tests:verify_seed_rootfs_test exercises them end-to-end.
 alias(
     name = "debugfs",
