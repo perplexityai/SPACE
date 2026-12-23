@@ -2001,8 +2001,8 @@ async fn execution_cleanup_of_a_stopped_execution_refuses_an_identity_free_start
         return;
     }
     let stopped = NamedExecution::new(3, "pod-uid-stopped");
-    // StopExecution names all three fields; the attempt is cleared when the
-    // Stop completes, so the Pod's teardown names its pod UID and generation.
+    // A finished Stop clears the attempt, so the request names the Pod UID
+    // and generation.
     let mut named = stopped.wire();
     named.activation_attempt_id = None;
     for rpc in ExecutionRpc::ALL {
