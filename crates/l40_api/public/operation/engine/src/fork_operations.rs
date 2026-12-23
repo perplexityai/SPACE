@@ -226,11 +226,12 @@ impl From<ForkSandboxLifetimeSeconds> for u32 {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForkRequest {
     timeout: ForkSandboxLifetimeSeconds,
     count: ForkCount,
     delete_after_seconds: Option<u64>,
+    network_policy: Option<NetworkPolicyV1>,
 }
 
 impl ForkRequest {
@@ -239,26 +240,37 @@ impl ForkRequest {
             timeout: timeout.unwrap_or(DEFAULT_FORK_TIMEOUT_SECONDS).try_into()?,
             count: count.unwrap_or(DEFAULT_FORK_COUNT).try_into()?,
             delete_after_seconds: None,
+            network_policy: None,
         })
     }
 
     /// Gives the target an access-idle Delete stage this long after the
     /// suspend; `None` keeps the source's.
-    pub const fn with_delete_after_seconds(mut self, seconds: Option<u64>) -> Self {
+    pub fn with_delete_after_seconds(mut self, seconds: Option<u64>) -> Self {
         self.delete_after_seconds = seconds;
         self
     }
 
-    pub const fn timeout(self) -> ForkSandboxLifetimeSeconds {
+    /// Replaces the target sandbox's network policy; `None` keeps the source's.
+    pub fn with_network_policy(mut self, network_policy: Option<NetworkPolicyV1>) -> Self {
+        self.network_policy = network_policy;
+        self
+    }
+
+    pub const fn timeout(&self) -> ForkSandboxLifetimeSeconds {
         self.timeout
     }
 
-    pub const fn count(self) -> ForkCount {
+    pub const fn count(&self) -> ForkCount {
         self.count
     }
 
-    pub const fn delete_after_seconds(self) -> Option<u64> {
+    pub const fn delete_after_seconds(&self) -> Option<u64> {
         self.delete_after_seconds
+    }
+
+    pub fn network_policy(&self) -> Option<&NetworkPolicyV1> {
+        self.network_policy.as_ref()
     }
 }
 
@@ -277,6 +289,8 @@ pub struct ForkSandboxPayloadV1 {
     requested_count: ForkCount,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requested_delete_after_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_network_policy: Option<NetworkPolicyV1>,
     hard_deadline_seconds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ecw_host_domain: Option<String>,
@@ -632,6 +646,7 @@ impl ForkSandboxPayloadV1 {
             requested_timeout_seconds: request.timeout(),
             requested_count: request.count(),
             requested_delete_after_seconds: request.delete_after_seconds(),
+            requested_network_policy: request.network_policy().cloned(),
             hard_deadline_seconds: hard_deadline.as_secs(),
             ecw_host_domain: Some(ecw_host_domain),
             federated_create: None,
@@ -656,6 +671,10 @@ impl ForkSandboxPayloadV1 {
 
     pub const fn requested_delete_after_seconds(&self) -> Option<u64> {
         self.requested_delete_after_seconds
+    }
+
+    pub fn requested_network_policy(&self) -> Option<&NetworkPolicyV1> {
+        self.requested_network_policy.as_ref()
     }
 
     pub const fn hard_deadline(&self) -> Duration {
@@ -1108,7 +1127,7 @@ fn prepare_fork_operation(
 ) -> Result<PreparedForkOperation, AdmitForkOperationError> {
     let mut payload = ForkSandboxPayloadV1::new_with_deadline(
         input.source_sandbox_id,
-        input.request,
+        input.request.clone(),
         input.ecw_host_domain.to_string(),
         input.hard_deadline,
     );
@@ -1122,7 +1141,7 @@ fn prepare_fork_operation(
     }
     let fingerprint = fork_request_fingerprint(
         input.source_sandbox_id,
-        input.request,
+        &input.request,
         input.federated_owner.map(|owner| &owner.subject_id),
         input.egress_profile_additions,
     )?;
@@ -1164,7 +1183,7 @@ pub async fn begin_fork_operation_admission(
     store: &PublicOperationStore,
     org_id: OrgId,
     source_sandbox_id: SandboxId,
-    request: ForkRequest,
+    request: &ForkRequest,
     federated_subject_id: Option<&UpstreamSubjectId>,
     idempotency_key: &IdempotencyKey,
     egress_profile_additions: &crate::egress_profiles::EgressProfileSelection,
@@ -1194,7 +1213,7 @@ pub async fn observe_fork_operation_idempotency(
     store: &PublicOperationStore,
     org_id: OrgId,
     source_sandbox_id: SandboxId,
-    request: ForkRequest,
+    request: &ForkRequest,
     federated_subject_id: Option<&UpstreamSubjectId>,
     idempotency_key: &IdempotencyKey,
     egress_profile_additions: &crate::egress_profiles::EgressProfileSelection,
@@ -1221,12 +1240,14 @@ pub async fn observe_fork_operation_idempotency(
 }
 
 #[derive(Serialize)]
-struct ForkRequestFingerprint {
+struct ForkRequestFingerprint<'a> {
     source_sandbox_id: SandboxId,
     requested_timeout_seconds: ForkSandboxLifetimeSeconds,
     requested_count: ForkCount,
     #[serde(skip_serializing_if = "Option::is_none")]
     requested_delete_after_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_network_policy: Option<&'a NetworkPolicyV1>,
     #[serde(skip_serializing_if = "Option::is_none")]
     federated_subject_id: Option<UpstreamSubjectId>,
     // Omitted when empty so forks without additions keep their fingerprints.
@@ -1236,7 +1257,7 @@ struct ForkRequestFingerprint {
 
 fn fork_request_fingerprint(
     source_sandbox_id: SandboxId,
-    request: ForkRequest,
+    request: &ForkRequest,
     federated_subject_id: Option<&UpstreamSubjectId>,
     egress_profile_additions: &crate::egress_profiles::EgressProfileSelection,
 ) -> Result<RequestFingerprint, AdmitForkOperationError> {
@@ -1245,6 +1266,7 @@ fn fork_request_fingerprint(
         requested_timeout_seconds: request.timeout(),
         requested_count: request.count(),
         requested_delete_after_seconds: request.delete_after_seconds(),
+        requested_network_policy: request.network_policy(),
         federated_subject_id: federated_subject_id.cloned(),
         egress_profile_additions: egress_profile_additions.clone(),
     })?;
