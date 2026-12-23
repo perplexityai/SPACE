@@ -404,7 +404,7 @@ pub(crate) enum WorkItem {
     },
     ManualRefresh {
         refs: Vec<dirty_state::FacetRef>,
-        /// Sandbox Manager's refs recorded as waiting, released as the
+        /// Sandbox Manager's ref recorded as waiting, released as the
         /// worker takes the item.
         pending: Option<pending_refresh::PendingClaim>,
     },
@@ -413,8 +413,8 @@ pub(crate) enum WorkItem {
 }
 
 impl WorkItem {
-    /// The item as the worker takes it: the refs Sandbox Manager has waiting
-    /// are released before the item runs, so a request during the run
+    /// The item as the worker takes it: the ref Sandbox Manager has waiting
+    /// is released before the item runs, so a request during the run
     /// queues one more pass.
     fn taken(self) -> Self {
         match self {
@@ -1204,20 +1204,15 @@ impl NodeCtl for NodeCtlService {
             "RefreshFacetState",
             ALLOW_NODE_CTL_REFRESH_FACET,
         )?;
-        let from_sandbox_manager =
-            peer.principal() == UdsPeerPrincipal::Service(user_names::SPACE_SBXMGR);
-        let refs = request
-            .into_inner()
-            .refs
+        let refs = request.into_inner().refs;
+        if peer.principal() == UdsPeerPrincipal::Service(user_names::SPACE_SBXMGR) {
+            return self.refresh_for_sandbox_manager(refs).await;
+        }
+        let refs = refs
             .into_iter()
             .map(dirty_state::FacetRef::from_proto)
             .collect::<Result<Vec<_>, _>>()
             .map_err(Status::invalid_argument)?;
-        if from_sandbox_manager && !pending_refresh::are_sandbox_policy_refs(&refs) {
-            return Err(Status::permission_denied(
-                "Sandbox Manager may refresh only network policy refs that name a sandbox",
-            ));
-        }
         let refs = if refs.is_empty() {
             facets::default_inbound_refs()
         } else {
@@ -1234,18 +1229,11 @@ impl NodeCtl for NodeCtlService {
                 )));
             }
         }
-        // Sandbox Manager's refs already waiting aren't queued again; the
-        // pass that takes them reads the policy as it is then.
-        let (refs, pending) = if from_sandbox_manager {
-            match self.pending_refreshes.claim(refs) {
-                Some((refs, claim)) => (refs, Some(claim)),
-                None => return Ok(Response::new(RefreshFacetStateResponse {})),
-            }
-        } else {
-            (refs, None)
-        };
         self.tx
-            .send(WorkItem::ManualRefresh { refs, pending })
+            .send(WorkItem::ManualRefresh {
+                refs,
+                pending: None,
+            })
             .await
             .map_err(|_closed| Status::unavailable("node-ctl worker stopped"))?;
         Ok(Response::new(RefreshFacetStateResponse {}))
@@ -1366,6 +1354,41 @@ impl NodeCtl for NodeCtlService {
                 .map_err(|error| Status::internal(format!("clear facet sync override: {error}")))?;
         }
         Ok(Response::new(SetFacetSyncDisabledResponse {}))
+    }
+}
+
+impl NodeCtlService {
+    /// Sandbox Manager's refresh: exactly one network-policy ref naming a
+    /// sandbox, refused with `PERMISSION_DENIED` otherwise, before any ref
+    /// is converted. A ref already waiting isn't queued again; the pass
+    /// that takes it reads the policy as it is then.
+    async fn refresh_for_sandbox_manager(
+        &self,
+        refs: Vec<ProtoFacetRef>,
+    ) -> Result<Response<RefreshFacetStateResponse>, Status> {
+        let refused = || {
+            Status::permission_denied(
+                "Sandbox Manager may refresh only one network policy ref that names a sandbox",
+            )
+        };
+        let [reference] = <[ProtoFacetRef; 1]>::try_from(refs).map_err(|_count| refused())?;
+        let reference = dirty_state::FacetRef::from_proto(reference)
+            .ok()
+            .filter(pending_refresh::is_sandbox_policy_ref)
+            .ok_or_else(refused)?;
+        facets::validate_refs(std::slice::from_ref(&reference))
+            .map_err(Status::invalid_argument)?;
+        let Some(pending) = self.pending_refreshes.claim(reference.clone()) else {
+            return Ok(Response::new(RefreshFacetStateResponse {}));
+        };
+        self.tx
+            .send(WorkItem::ManualRefresh {
+                refs: vec![reference],
+                pending: Some(pending),
+            })
+            .await
+            .map_err(|_closed| Status::unavailable("node-ctl worker stopped"))?;
+        Ok(Response::new(RefreshFacetStateResponse {}))
     }
 }
 

@@ -1,11 +1,11 @@
 //! The refreshes Sandbox Manager has waiting in the work queue.
 //!
-//! Sandbox Manager asks for a sandbox's network policy to be refreshed when
-//! a Start or reused Create names a policy the node doesn't hold yet. Its
+//! Sandbox Manager asks for one sandbox's network policy to be refreshed
+//! when a Start or reused Create names a policy the node doesn't hold yet. Its
 //! callers retry, so the same sandbox can be asked for many times while the
 //! worker is busy with a long pass. A ref that's already waiting isn't
-//! queued again. The worker releases the refs of an item when it takes the
-//! item, before running it, so a request that arrives during the run queues
+//! queued again. The worker releases an item's ref when it takes the item,
+//! before running it, so a request that arrives during the run queues
 //! one more pass, which sees what changed since this one read.
 
 use std::collections::BTreeSet;
@@ -22,25 +22,17 @@ pub(crate) struct PendingRefreshes {
 }
 
 impl PendingRefreshes {
-    /// Records the refs of `refs` not already waiting, answering them and
-    /// the claim that releases them, or `None` when every ref is waiting.
-    pub(crate) fn claim(&self, refs: Vec<FacetRef>) -> Option<(Vec<FacetRef>, PendingClaim)> {
-        let mut pending = self.refs.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut claimed = Vec::new();
-        for reference in refs {
-            if pending.insert(reference.clone()) {
-                claimed.push(reference);
-            }
-        }
-        if claimed.is_empty() {
-            return None;
-        }
-        drop(pending);
-        let claim = PendingClaim {
-            refs: claimed.clone(),
-            pending: self.clone(),
-        };
-        Some((claimed, claim))
+    /// Records `reference` as waiting, answering the claim that releases
+    /// it, or `None` when it is already waiting.
+    pub(crate) fn claim(&self, reference: FacetRef) -> Option<PendingClaim> {
+        self.refs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(reference.clone())
+            .then(|| PendingClaim {
+                reference,
+                pending: self.clone(),
+            })
     }
 
     #[cfg(test)]
@@ -52,38 +44,32 @@ impl PendingRefreshes {
     }
 }
 
-/// Refs recorded as waiting, released when this is dropped: by the worker
+/// A ref recorded as waiting, released when this is dropped: by the worker
 /// as it takes the item, or with the item when its send fails or the
 /// request is cancelled before the send completes.
 #[derive(Debug)]
 pub(crate) struct PendingClaim {
-    refs: Vec<FacetRef>,
+    reference: FacetRef,
     pending: PendingRefreshes,
 }
 
 impl Drop for PendingClaim {
     fn drop(&mut self) {
-        let mut pending = self
-            .pending
+        self.pending
             .refs
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for reference in &self.refs {
-            pending.remove(reference);
-        }
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.reference);
     }
 }
 
-/// Whether `refs` is a refresh Sandbox Manager may ask for: one or more
-/// network-policy refs, each naming a sandbox.
-pub(crate) fn are_sandbox_policy_refs(refs: &[FacetRef]) -> bool {
-    !refs.is_empty()
-        && refs.iter().all(|reference| {
-            reference.facet == FACET_NETWORK_POLICY
-                && reference
-                    .element
-                    .as_deref()
-                    .and_then(|element| element.parse::<NetworkPolicyTarget>().ok())
-                    .is_some_and(|target| matches!(target, NetworkPolicyTarget::Sandbox(_)))
-        })
+/// Whether `reference` is a refresh Sandbox Manager may ask for: a
+/// network-policy ref naming a sandbox.
+pub(crate) fn is_sandbox_policy_ref(reference: &FacetRef) -> bool {
+    reference.facet == FACET_NETWORK_POLICY
+        && reference
+            .element
+            .as_deref()
+            .and_then(|element| element.parse::<NetworkPolicyTarget>().ok())
+            .is_some_and(|target| matches!(target, NetworkPolicyTarget::Sandbox(_)))
 }

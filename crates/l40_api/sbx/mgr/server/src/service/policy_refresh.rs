@@ -9,7 +9,10 @@
 //! in flight at a time, and node-ctl doesn't queue a sandbox's refresh again
 //! while one is waiting. Nothing is asked for a sandbox whose stored policy
 //! authority is local, since the store keeps a cluster write off such a row,
-//! or for an orphaned sandbox.
+//! or for an orphaned sandbox. A refusal that arrives after node-ctl
+//! has read the policy but before its answer reaches Sandbox Manager sends
+//! nothing, since the earlier request is still in flight; the next refusal
+//! or node-ctl's scheduled pass covers it.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};

@@ -1318,6 +1318,10 @@ async fn sandbox_manager_refreshes_only_sandbox_network_policies() {
         vec![whole_facet_ref.clone()],
         vec![inventory_ref],
         vec![sandbox_policy_ref(&sandbox_id), whole_facet_ref.clone()],
+        vec![
+            sandbox_policy_ref(&sandbox_id),
+            sandbox_policy_ref(&pplx_space_sandbox_model::SandboxId::new()),
+        ],
     ] {
         let error = refresh_as(&service, sandbox_manager_peer(), refs.clone())
             .await
@@ -1366,52 +1370,101 @@ async fn sandbox_manager_refreshes_only_sandbox_network_policies() {
 }
 
 /// A sandbox's refresh asked for again while the first waits behind a busy
-/// worker isn't queued again. Once the worker takes the item, before it
-/// runs, the next request queues one more.
+/// worker isn't queued again. Another sandbox's refresh isn't held back by
+/// the first.
 #[tokio::test]
-async fn a_waiting_sandbox_refresh_is_queued_once_and_again_during_its_run() {
+async fn a_waiting_sandbox_refresh_is_queued_once() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (service, mut rx) = refresh_test_service(dir.path()).await;
     let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
     let other_id = pplx_space_sandbox_model::SandboxId::new();
 
-    for _ in 0..3 {
+    for id in [&sandbox_id, &sandbox_id, &sandbox_id, &other_id] {
         refresh_as(
             &service,
             sandbox_manager_peer(),
-            vec![sandbox_policy_ref(&sandbox_id)],
+            vec![sandbox_policy_ref(id)],
         )
         .await
         .expect("answered");
     }
-    // Another sandbox's refresh isn't held back by the first.
-    refresh_as(
-        &service,
-        sandbox_manager_peer(),
-        vec![
-            sandbox_policy_ref(&sandbox_id),
-            sandbox_policy_ref(&other_id),
-        ],
-    )
-    .await
-    .expect("answered");
-    let mut queued = queued_refreshes(&mut rx);
-    assert_eq!(queued.len(), 2, "{queued:?}");
-    let other_item = queued.pop().expect("the other sandbox's item");
-    let WorkItem::ManualRefresh { refs, .. } = &other_item else {
-        panic!("a manual refresh");
-    };
+    let queued = queued_refreshes(&mut rx);
+    let refs: Vec<_> = queued
+        .iter()
+        .map(|work| match work {
+            WorkItem::ManualRefresh { refs, .. } => refs.clone(),
+            other => panic!("a manual refresh: {other:?}"),
+        })
+        .collect();
+    let facet_ref = |id| dirty_state::FacetRef::from_proto(sandbox_policy_ref(id)).expect("ref");
     assert_eq!(
         refs,
-        &[dirty_state::FacetRef::from_proto(sandbox_policy_ref(&other_id)).expect("ref")]
+        [vec![facet_ref(&sandbox_id)], vec![facet_ref(&other_id)]]
     );
+}
 
-    // The worker takes the first item; it's running.
-    let running = queued.pop().expect("the first item").taken();
-    assert!(matches!(
-        running,
-        WorkItem::ManualRefresh { pending: None, .. }
-    ));
+/// Publishes after `release` has a permit, telling `started` first, so a
+/// pass that publishes stays running until the test lets it go.
+struct HeldPublisher {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Semaphore,
+}
+
+#[tonic::async_trait]
+impl OutboundPublisher for HeldPublisher {
+    fn cluster_configured(&self) -> bool {
+        true
+    }
+
+    async fn publish(
+        &self,
+        _facet: facets::FacetKind,
+        _node_id: &str,
+        _node_role: Option<NodeRole>,
+        _scope: facets::FacetScope,
+        _node_status: Option<PublishedNodeStatus>,
+    ) -> Result<ReconcileStats, facets::OutboundError> {
+        self.started.notify_one();
+        self.release
+            .acquire()
+            .await
+            .expect("release semaphore open")
+            .forget();
+        Ok(ReconcileStats::default())
+    }
+}
+
+/// The real worker releases a waiting ref as it takes the item, before
+/// running it: a request for the same sandbox while that item runs queues
+/// one more pass.
+#[tokio::test]
+async fn a_sandbox_refresh_during_its_run_queues_one_more() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let publisher = Arc::new(HeldPublisher {
+        started: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let (worker, tx, db, _passes) =
+        worker_publishing_to(dir.path(), publisher.clone(), Box::new(NoOrphanInventory)).await;
+    let service = NodeCtlService::new(
+        tx.clone(),
+        ClusterReconcileTrigger::new(tx.clone(), "node-under-test"),
+        db.clone(),
+        None,
+    );
+    // Something to publish, so the refresh's outbound sync holds its run.
+    dirty_state::mark_refs(
+        &db.lock().expect("lock node-ctl db"),
+        &[dirty_state::FacetRef::new(
+            facets::FacetKind::NodeStatus.name(),
+            None::<String>,
+        )],
+    )
+    .expect("mark node status dirty");
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(worker.run(shutdown.child_token()));
+    let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
+
     refresh_as(
         &service,
         sandbox_manager_peer(),
@@ -1419,9 +1472,31 @@ async fn a_waiting_sandbox_refresh_is_queued_once_and_again_during_its_run() {
     )
     .await
     .expect("answered");
-    assert_eq!(queued_refreshes(&mut rx).len(), 1);
-    drop(other_item);
-    drop(running);
+    tokio::time::timeout(Duration::from_secs(30), publisher.started.notified())
+        .await
+        .expect("the refresh's pass started publishing");
+    assert_eq!(
+        tx.max_capacity() - tx.capacity(),
+        0,
+        "the worker took the item"
+    );
+
+    refresh_as(
+        &service,
+        sandbox_manager_peer(),
+        vec![sandbox_policy_ref(&sandbox_id)],
+    )
+    .await
+    .expect("answered");
+    assert_eq!(
+        tx.max_capacity() - tx.capacity(),
+        1,
+        "a request during the run queues one more pass"
+    );
+
+    publisher.release.add_permits(16);
+    shutdown.cancel();
+    task.await.expect("worker task");
 }
 
 /// A refresh whose send fails leaves nothing recorded, so the next request
