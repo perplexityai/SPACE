@@ -351,7 +351,7 @@ async fn prepared_restore_replaces_the_previous_suspend_pin() {
         std::fs::remove_file(staged.snapshot_dir.join("rootfs.btrfs-send")).unwrap();
         let retry = with_completed_restore_scope(
             &service,
-            id,
+            scope,
             service.prepared_restore(
                 &row,
                 &received.claim,
@@ -609,7 +609,7 @@ async fn check_in_place_replacement() {
             false,
         ))
     };
-    let response = with_completed_restore_scope(&service, id, async {
+    let response = with_completed_restore_scope(&service, scope, async {
         assert_eq!(retry().await.unwrap_err().code(), tonic::Code::Unavailable);
         refuse_local(&service, b).await;
         retry().await
@@ -626,26 +626,30 @@ async fn check_in_place_replacement() {
     service.task_tracker.wait().await;
 }
 
-/// Confirm every cancellation of the scope the row names at that moment.
 async fn with_completed_restore_scope<T>(
     service: &SandboxManagerService,
-    id: &str,
+    scope: pplx_space_snapshot_model::TransferScopeId,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
+    with_completed_restore_scopes(service, move || scope, operation).await
+}
+
+/// Confirm each cancellation, which must name the scope `expected` returns when
+/// it arrives.
+async fn with_completed_restore_scopes<T>(
+    service: &SandboxManagerService,
+    expected: impl Fn() -> pplx_space_snapshot_model::TransferScopeId + Clone + Send + Sync + 'static,
     operation: impl std::future::Future<Output = T>,
 ) -> T {
     use pplx_space_volmgr_client::proto as vol;
     let listener = tokio::net::UnixListener::bind(&service.volume_manager_socket_path).unwrap();
-    let (db, id) = (service.db.clone(), id.to_owned());
     let rpc = tower::service_fn(move |request: http::Request<tonic::body::Body>| {
-        let (db, id) = (db.clone(), id.clone());
+        let expected = expected.clone();
         async move {
             assert!(request.uri().path().ends_with("/CancelTransfer"));
             let response = answer(request, move |req: vol::CancelTransferRequest| {
-                let recorded = crate::db::restore_transfer_scope(&db.lock().unwrap(), &id)
-                    .unwrap()
-                    .unwrap();
-                let expected = vol::cancel_transfer_request::Selector::TransferScopeId(
-                    recorded.transfer_scope_id.to_string(),
-                );
+                let expected =
+                    vol::cancel_transfer_request::Selector::TransferScopeId(expected().to_string());
                 assert_eq!(req.selector, Some(expected));
                 Ok(vol::CancelTransferResponse::default())
             })
@@ -729,7 +733,7 @@ async fn prepared_restore_retries_only_the_proven_exchange_remnant() {
                 staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
             }))
         };
-        with_completed_restore_scope(&service, id, async {
+        with_completed_restore_scope(&service, scope, async {
             // Unknown contents do not authorize removal.
             assert!(matches!(retry().await, Err(crate::snapshot_restore::RestoreError::AdmissionRejected(error)) if error.code() == tonic::Code::FailedPrecondition));
             assert!(node.calls().is_empty());
@@ -774,26 +778,27 @@ async fn prepared_restore_upgrade_stage_retires_the_scope_before_cold_boot() {
             "CREATE TEMP TRIGGER interrupt_stage BEFORE DELETE ON sandbox_restore_transfer_scopes
              BEGIN SELECT RAISE(ABORT, 'interrupted retirement'); END;",
         ).unwrap();
-        let interrupted = with_completed_restore_scope(&service, &id, async {
-            service
-                .stage_missing_checkpoint(request.clone())
-                .await
-                .unwrap_err();
-            let interrupted = service.lookup_sandbox(&id).unwrap();
-            {
-                let db = service.db_conn().unwrap();
-                db.execute_batch("DROP TRIGGER interrupt_stage").unwrap();
-                assert_eq!(
-                    crate::db::restore_transfer_scope(&db, &id)
-                        .unwrap()
-                        .as_ref(),
-                    Some(&received.scope)
-                );
-            }
-            service.stage_missing_checkpoint(request).await.unwrap();
-            interrupted
-        })
-        .await;
+        let interrupted =
+            with_completed_restore_scope(&service, received.scope.transfer_scope_id, async {
+                service
+                    .stage_missing_checkpoint(request.clone())
+                    .await
+                    .unwrap_err();
+                let interrupted = service.lookup_sandbox(&id).unwrap();
+                {
+                    let db = service.db_conn().unwrap();
+                    db.execute_batch("DROP TRIGGER interrupt_stage").unwrap();
+                    assert_eq!(
+                        crate::db::restore_transfer_scope(&db, &id)
+                            .unwrap()
+                            .as_ref(),
+                        Some(&received.scope)
+                    );
+                }
+                service.stage_missing_checkpoint(request).await.unwrap();
+                interrupted
+            })
+            .await;
         let row = service.lookup_sandbox(&id).unwrap();
         assert!(row.state.is_unowned(SandboxState::Suspended));
         assert_eq!(row.current_local_artifact_id, Some(received.artifact));
@@ -1056,9 +1061,16 @@ async fn unpublished_route_restages_a_pinned_root_without_a_receipt() {
             download,
             scopes: Default::default(),
         };
-        let result = with_completed_restore_scope(
+        let (db, sandbox) = (service.db.clone(), id.clone());
+        let recorded = move || {
+            crate::db::restore_transfer_scope(&db.lock().unwrap(), &sandbox)
+                .unwrap()
+                .unwrap()
+                .transfer_scope_id
+        };
+        let result = with_completed_restore_scopes(
             &service,
-            id,
+            recorded,
             SCOPED_RECEIVE.scope(transfer, Box::pin(restore)),
         )
         .await
