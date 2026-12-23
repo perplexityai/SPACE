@@ -1,0 +1,871 @@
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{FileExt as _, MetadataExt as _, symlink};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use nix::sys::stat::Mode;
+use pplx_space_byte_size::DiskSize;
+use tempfile::TempDir;
+
+use super::{DISK_FILE_NAME, FileDrive};
+use crate::tests::model::check_drive_backend_model;
+use crate::tests::{Endpoint, assert_drive_backend_contract};
+use crate::{DriveBackend, DriveError};
+
+const DIRECTORY: &str = "drive-a";
+const SIZE_BYTES: u64 = 16 * 1024;
+const DATA: &[u8] = b"written by the guest";
+const DATA_AT: u64 = 4096;
+
+fn size() -> DiskSize {
+    DiskSize::b(SIZE_BYTES).unwrap()
+}
+
+/// A root for drives and, beside it, a place that is not under the root.
+/// Both are in one temporary directory, so one listing shows every change.
+struct Host {
+    temp: TempDir,
+    root: PathBuf,
+}
+
+/// One name in a [`Host`] listing. The change time of a directory moves
+/// when a name is made in it, even one that is removed again.
+#[derive(Debug, PartialEq)]
+struct Entry {
+    path: PathBuf,
+    mode: u32,
+    names: u64,
+    changed: (i64, i64),
+    content: Content,
+}
+
+#[derive(Debug, PartialEq)]
+enum Content {
+    File { bytes: Vec<u8>, blocks: u64 },
+    Link(PathBuf),
+    Directory,
+    Other,
+}
+
+impl Host {
+    /// A root with nothing in it.
+    fn empty() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(temp.path().join("outside")).unwrap();
+        Self { temp, root }
+    }
+
+    /// A root with one drive that `create` made and a guest wrote to.
+    fn with_drive() -> Self {
+        let host = Self::empty();
+        host.drive().create(size()).unwrap();
+        let file = OpenOptions::new().write(true).open(host.file()).unwrap();
+        file.write_all_at(DATA, DATA_AT).unwrap();
+        file.sync_all().unwrap();
+        host
+    }
+
+    /// A root with what a `create` leaves that stops before it sets the
+    /// size.
+    fn with_unfinished_drive() -> Self {
+        let host = Self::empty();
+        fs::create_dir(host.directory()).unwrap();
+        File::create(host.file()).unwrap();
+        host
+    }
+
+    fn directory(&self) -> PathBuf {
+        self.root.join(DIRECTORY)
+    }
+
+    fn file(&self) -> PathBuf {
+        self.directory().join(DISK_FILE_NAME)
+    }
+
+    fn outside(&self, name: &str) -> PathBuf {
+        self.temp.path().join("outside").join(name)
+    }
+
+    fn drive(&self) -> FileDrive {
+        FileDrive::new(&self.root, DIRECTORY, false).unwrap()
+    }
+
+    fn set_len(&self, length: u64) {
+        let file = OpenOptions::new().write(true).open(self.file()).unwrap();
+        file.set_len(length).unwrap();
+    }
+
+    /// Moves the drive's directory out of the root and leaves a symbolic
+    /// link to it.
+    fn link_directory(&self) {
+        fs::rename(self.directory(), self.outside("moved")).unwrap();
+        symlink(self.outside("moved"), self.directory()).unwrap();
+    }
+
+    /// Moves the drive's file out of the root and leaves a symbolic link
+    /// to it.
+    fn link_file(&self) {
+        fs::rename(self.file(), self.outside("moved.img")).unwrap();
+        symlink(self.outside("moved.img"), self.file()).unwrap();
+    }
+
+    /// Makes the root a symbolic link to the real root.
+    fn link_root(&mut self) {
+        let link = self.temp.path().join("link");
+        symlink(&self.root, &link).unwrap();
+        self.root = link;
+    }
+
+    fn put_directory_at_file(&self) {
+        fs::remove_file(self.file()).unwrap();
+        fs::create_dir(self.file()).unwrap();
+    }
+
+    fn put_fifo_at_file(&self) {
+        fs::remove_file(self.file()).unwrap();
+        nix::unistd::mkfifo(self.file().as_path(), Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+    }
+
+    /// A socket's name, with nothing that listens: every open of it fails.
+    fn put_socket_at_file(&self) {
+        fs::remove_file(self.file()).unwrap();
+        // The name stays when the listener is gone.
+        drop(UnixListener::bind(self.file()).unwrap());
+    }
+
+    fn put_file_at_directory(&self) {
+        fs::remove_file(self.file()).unwrap();
+        fs::remove_dir(self.directory()).unwrap();
+        fs::write(self.directory(), b"not a directory").unwrap();
+    }
+
+    /// Every name under the temporary directory, with what could change.
+    fn listing(&self) -> Vec<Entry> {
+        let mut entries = Vec::new();
+        let mut pending = vec![self.temp.path().to_path_buf()];
+        while let Some(path) = pending.pop() {
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            let content = if metadata.is_dir() {
+                pending.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+                Content::Directory
+            } else if metadata.is_symlink() {
+                Content::Link(fs::read_link(&path).unwrap())
+            } else if metadata.is_file() {
+                Content::File {
+                    bytes: fs::read(&path).unwrap(),
+                    blocks: metadata.blocks(),
+                }
+            } else {
+                Content::Other
+            };
+            entries.push(Entry {
+                path,
+                mode: metadata.mode(),
+                names: metadata.nlink(),
+                changed: (metadata.ctime(), metadata.ctime_nsec()),
+                content,
+            });
+        }
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        entries
+    }
+}
+
+/// `prepare` on a drive with one thing wrong: the answer, and that nothing
+/// is pinned and nothing on the host changed.
+fn assert_prepare_refuses(
+    case: &str,
+    wrong: impl FnOnce(&mut Host),
+    want: impl FnOnce(&DriveError) -> bool,
+) {
+    let mut host = Host::with_drive();
+    wrong(&mut host);
+    let before = host.listing();
+    let mut drive = host.drive();
+    let error = drive.prepare().unwrap_err();
+    assert!(want(&error), "{case}: {error:?}");
+    assert!(
+        matches!(drive.pinned(), Err(DriveError::NotPrepared)),
+        "{case}: a refused prepare must pin nothing"
+    );
+    assert_eq!(host.listing(), before, "{case}: the host changed");
+}
+
+/// `create` on a host with one thing wrong: the answer, and that nothing on
+/// the host changed.
+fn assert_create_refuses(
+    case: &str,
+    mut host: Host,
+    wrong: impl FnOnce(&mut Host),
+    want: impl FnOnce(&DriveError) -> bool,
+) {
+    wrong(&mut host);
+    let before = host.listing();
+    let error = host.drive().create(size()).unwrap_err();
+    assert!(want(&error), "{case}: {error:?}");
+    assert_eq!(host.listing(), before, "{case}: the host changed");
+}
+
+fn is_unsafe(error: &DriveError) -> bool {
+    matches!(error, DriveError::Unsafe)
+}
+
+fn is_missing(error: &DriveError) -> bool {
+    matches!(error, DriveError::Missing)
+}
+
+/// The file that was first at the path, read by a descriptor of the test's
+/// own.
+struct FileEndpoint {
+    host: Host,
+    first: File,
+    read_only: bool,
+}
+
+impl FileEndpoint {
+    fn new(read_only: bool) -> Self {
+        let host = Host::with_drive();
+        let first = File::open(host.file()).unwrap();
+        Self {
+            host,
+            first,
+            read_only,
+        }
+    }
+}
+
+impl Endpoint for FileEndpoint {
+    /// Bytes, mode, and the time of the last write.
+    type Data = (Vec<u8>, u32, (i64, i64));
+
+    fn open(&self) -> Box<dyn DriveBackend> {
+        Box::new(FileDrive::new(&self.host.root, DIRECTORY, self.read_only).unwrap())
+    }
+
+    fn data(&self) -> Self::Data {
+        let metadata = self.first.metadata().unwrap();
+        let mut bytes = vec![0; usize::try_from(metadata.len()).unwrap()];
+        self.first.read_exact_at(&mut bytes, 0).unwrap();
+        (
+            bytes,
+            metadata.mode(),
+            (metadata.mtime(), metadata.mtime_nsec()),
+        )
+    }
+
+    fn swap(&self) {
+        let other = self.host.outside("other.img");
+        File::create(&other).unwrap().set_len(SIZE_BYTES).unwrap();
+        fs::rename(other, self.host.file()).unwrap();
+    }
+
+    fn remove(&self) {
+        fs::remove_file(self.host.file()).unwrap();
+    }
+}
+
+#[test]
+fn contract_holds_for_a_plain_file() {
+    let endpoint = FileEndpoint::new(false);
+    let (bytes, ..) = endpoint.data();
+    let at = usize::try_from(DATA_AT).unwrap();
+    assert_eq!(u64::try_from(bytes.len()).unwrap(), SIZE_BYTES);
+    assert_eq!(&bytes[at..at + DATA.len()], DATA);
+    assert_drive_backend_contract(&endpoint);
+}
+
+#[test]
+fn contract_holds_for_a_read_only_plain_file() {
+    let endpoint = FileEndpoint::new(true);
+    assert_drive_backend_contract(&endpoint);
+}
+
+#[test]
+fn every_call_sequence_up_to_five_matches_the_model_for_a_plain_file() {
+    for read_only in [false, true] {
+        assert_eq!(
+            check_drive_backend_model(&FileEndpoint::new(read_only)),
+            Ok(3906),
+            "read_only {read_only}"
+        );
+    }
+}
+
+#[test]
+fn create_makes_a_private_directory_and_a_sparse_file_of_the_size() {
+    let host = Host::empty();
+    host.drive().create(size()).unwrap();
+    let directory = fs::symlink_metadata(host.directory()).unwrap();
+    assert!(directory.is_dir());
+    // A new directory inherits the set-group-id bit of its parent, so only
+    // the access bits are the drive's to promise.
+    assert_eq!(directory.mode() & 0o777, 0o700);
+    let file = fs::symlink_metadata(host.file()).unwrap();
+    assert!(file.is_file());
+    assert_eq!(file.mode() & 0o7777, 0o600);
+    assert_eq!(
+        (file.len(), file.blocks(), file.nlink()),
+        (SIZE_BYTES, 0, 1)
+    );
+    assert_eq!(
+        fs::read_dir(host.directory()).unwrap().count(),
+        1,
+        "create must leave no other name in the directory"
+    );
+}
+
+#[test]
+fn prepare_reports_the_file_as_it_is() {
+    let host = Host::with_drive();
+    let attachment = host.drive().prepare().unwrap();
+    assert_eq!(attachment.host_path(), host.file());
+    assert_eq!(attachment.size(), size());
+    assert!(!attachment.read_only());
+    assert_eq!(attachment.growth_bytes(), SIZE_BYTES);
+
+    let mut read_only = FileDrive::new(&host.root, DIRECTORY, true).unwrap();
+    let attachment = read_only.prepare().unwrap();
+    assert!(attachment.read_only());
+    assert_eq!(attachment.growth_bytes(), 0);
+    assert_eq!(attachment.size(), size());
+}
+
+/// The size is the file's length, not what a `create` was asked for.
+#[test]
+fn create_keeps_a_file_that_is_there_whatever_its_length() {
+    let host = Host::with_drive();
+    let before = host.listing();
+    host.drive().create(size()).unwrap();
+    assert_eq!(
+        host.listing(),
+        before,
+        "create must not change a file that is there"
+    );
+
+    let larger = DiskSize::b(SIZE_BYTES * 2).unwrap();
+    host.drive().create(larger).unwrap();
+    assert_eq!(host.listing(), before, "create must not resize a file");
+    assert_eq!(host.drive().prepare().unwrap().size(), size());
+}
+
+#[test]
+fn create_finishes_a_file_of_length_zero() {
+    let host = Host::with_unfinished_drive();
+    host.drive().create(size()).unwrap();
+    let file = fs::symlink_metadata(host.file()).unwrap();
+    assert_eq!((file.len(), file.blocks()), (SIZE_BYTES, 0));
+    assert_eq!(host.drive().prepare().unwrap().size(), size());
+}
+
+/// Two calls that both found a file of length zero must not both give it a
+/// size: the later one would cut off what a guest wrote after the first.
+#[test]
+fn create_waits_for_another_in_the_directory_and_keeps_the_file_it_made() {
+    let host = Host::with_unfinished_drive();
+    let larger = SIZE_BYTES * 2;
+    let (done, wait) = mpsc::channel();
+    std::thread::scope(|scope| {
+        // What a `create` holds while it works. It is let go when this
+        // block ends, also by a failed assertion, so the thread ends.
+        let other = File::open(host.directory()).unwrap();
+        other.lock().unwrap();
+        scope.spawn(|| done.send(host.drive().create(size())).unwrap());
+        // A `create` that does not wait is here long before this.
+        let early = wait.recv_timeout(Duration::from_millis(300));
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "create did not wait: {early:?}"
+        );
+        assert_eq!(fs::symlink_metadata(host.file()).unwrap().len(), 0);
+
+        // The other call gives the file a larger size, and a guest writes
+        // beyond the size that the waiting call asks for.
+        host.set_len(larger);
+        let file = OpenOptions::new().write(true).open(host.file()).unwrap();
+        file.write_all_at(DATA, SIZE_BYTES + DATA_AT).unwrap();
+        drop(other);
+        wait.recv().unwrap().unwrap();
+    });
+    assert_eq!(fs::symlink_metadata(host.file()).unwrap().len(), larger);
+    let mut data = vec![0; DATA.len()];
+    File::open(host.file())
+        .unwrap()
+        .read_exact_at(&mut data, SIZE_BYTES + DATA_AT)
+        .unwrap();
+    assert_eq!(data, DATA, "the waiting create cut the file");
+}
+
+/// Two calls with different sizes that are in `create` at the same time:
+/// the one that gets the directory second must leave the file as the first
+/// made it.
+#[test]
+fn creates_with_different_sizes_at_the_same_time_keep_the_file_of_the_first() {
+    let host = Host::with_unfinished_drive();
+    let (done, wait) = mpsc::channel();
+    std::thread::scope(|scope| {
+        // Held until both calls are in `create`, so that neither is over
+        // before the other starts. It is let go when this block ends, also
+        // by a failed assertion, so the threads end.
+        let other = File::open(host.directory()).unwrap();
+        other.lock().unwrap();
+        for bytes in [SIZE_BYTES, SIZE_BYTES * 2] {
+            let (host, done) = (&host, done.clone());
+            scope.spawn(move || {
+                host.drive().create(DiskSize::b(bytes).unwrap()).unwrap();
+                // What a caller does next: it takes the size that it finds
+                // and writes near the end of it.
+                let found = fs::symlink_metadata(host.file()).unwrap().len();
+                let file = OpenOptions::new().write(true).open(host.file()).unwrap();
+                file.write_all_at(DATA, found - DATA_AT).unwrap();
+                done.send(found).unwrap();
+            });
+        }
+        // A `create` that does not wait is here long before this.
+        let early = wait.recv_timeout(Duration::from_millis(300));
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "a create did not wait: {early:?}"
+        );
+    });
+    let found: Vec<u64> = wait.try_iter().collect();
+    let length = fs::symlink_metadata(host.file()).unwrap().len();
+    assert!(
+        [SIZE_BYTES, SIZE_BYTES * 2].contains(&length),
+        "the file has the size of neither call: {length}"
+    );
+    assert_eq!(
+        found,
+        [length, length],
+        "a create gave a new size to a file that another had made"
+    );
+    let mut data = vec![0; DATA.len()];
+    File::open(host.file())
+        .unwrap()
+        .read_exact_at(&mut data, length - DATA_AT)
+        .unwrap();
+    assert_eq!(data, DATA, "a create cut the other caller's data");
+}
+
+#[test]
+fn creates_at_the_same_time_leave_one_good_file() {
+    let host = Host::empty();
+    std::thread::scope(|scope| {
+        let creates: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| host.drive().create(size())))
+            .collect();
+        for create in creates {
+            create.join().unwrap().unwrap();
+        }
+    });
+    let file = fs::symlink_metadata(host.file()).unwrap();
+    assert_eq!((file.len(), file.nlink()), (SIZE_BYTES, 1));
+    assert_eq!(fs::read_dir(host.directory()).unwrap().count(), 1);
+}
+
+#[test]
+fn create_refuses_a_size_that_is_not_a_multiple_of_512_bytes() {
+    for bytes in [1, 511, 513, SIZE_BYTES + 1] {
+        let host = Host::empty();
+        let before = host.listing();
+        let error = host
+            .drive()
+            .create(DiskSize::b(bytes).unwrap())
+            .unwrap_err();
+        assert!(matches!(error, DriveError::InvalidSize(found) if found == bytes));
+        assert_eq!(host.listing(), before, "{bytes}: the host changed");
+    }
+}
+
+#[test]
+fn create_does_not_make_the_root() {
+    assert_create_refuses(
+        "no root",
+        Host::empty(),
+        |host| host.root = host.temp.path().join("absent"),
+        is_missing,
+    );
+}
+
+/// A link must not send the new directory or the new file out of the root.
+#[test]
+fn create_refuses_a_symbolic_link_on_the_way() {
+    assert_create_refuses("root", Host::empty(), Host::link_root, is_unsafe);
+    assert_create_refuses(
+        "directory, to an empty directory",
+        Host::empty(),
+        |host| {
+            fs::create_dir(host.outside("empty")).unwrap();
+            symlink(host.outside("empty"), host.directory()).unwrap();
+        },
+        is_unsafe,
+    );
+    assert_create_refuses(
+        "directory, to nothing",
+        Host::empty(),
+        |host| symlink(host.outside("absent"), host.directory()).unwrap(),
+        is_unsafe,
+    );
+    assert_create_refuses(
+        "file, to a file of length zero",
+        Host::with_unfinished_drive(),
+        |host| host.link_file(),
+        is_unsafe,
+    );
+    assert_create_refuses(
+        "file, to nothing",
+        Host::with_unfinished_drive(),
+        |host| {
+            fs::remove_file(host.file()).unwrap();
+            symlink(host.outside("absent.img"), host.file()).unwrap();
+        },
+        is_unsafe,
+    );
+}
+
+/// The second name can be outside the root: setting the size would write
+/// to a file that is not the drive's.
+#[test]
+fn create_refuses_a_file_with_a_second_name() {
+    assert_create_refuses(
+        "second name",
+        Host::with_unfinished_drive(),
+        |host| fs::hard_link(host.file(), host.outside("second.img")).unwrap(),
+        is_unsafe,
+    );
+}
+
+#[test]
+fn create_refuses_what_is_not_a_regular_file_in_a_directory() {
+    assert_create_refuses(
+        "directory at the file",
+        Host::with_unfinished_drive(),
+        |host| host.put_directory_at_file(),
+        is_unsafe,
+    );
+    assert_create_refuses(
+        "fifo at the file",
+        Host::with_unfinished_drive(),
+        |host| host.put_fifo_at_file(),
+        is_unsafe,
+    );
+    assert_create_refuses(
+        "socket at the file",
+        Host::with_unfinished_drive(),
+        |host| host.put_socket_at_file(),
+        is_unsafe,
+    );
+    assert_create_refuses(
+        "file at the directory",
+        Host::with_unfinished_drive(),
+        |host| host.put_file_at_directory(),
+        is_unsafe,
+    );
+}
+
+#[test]
+fn new_refuses_a_directory_that_is_not_one_name() {
+    let host = Host::empty();
+    let longest = "n".repeat(255);
+    // 127 two-byte letters and one more byte: 255 bytes.
+    let longest_in_letters = format!("{}n", "\u{e9}".repeat(127));
+    for good in [
+        "a",
+        "...",
+        ".hidden",
+        longest.as_str(),
+        longest_in_letters.as_str(),
+    ] {
+        assert!(
+            FileDrive::new(&host.root, good, false).is_ok(),
+            "{good:?} must be taken"
+        );
+    }
+    let too_long = "n".repeat(256);
+    let too_long_in_letters = "\u{e9}".repeat(128);
+    for bad in [
+        "",
+        ".",
+        "..",
+        "/",
+        "a/b",
+        "/a",
+        "a/",
+        "a\0b",
+        too_long.as_str(),
+        too_long_in_letters.as_str(),
+    ] {
+        let error = FileDrive::new(&host.root, bad, false).unwrap_err();
+        assert!(is_unsafe(&error), "{bad:?}: {error:?}");
+    }
+    let error = FileDrive::new(Path::new("root"), DIRECTORY, false).unwrap_err();
+    assert!(is_unsafe(&error), "a root that is not absolute: {error:?}");
+}
+
+#[test]
+fn prepare_makes_nothing_where_the_file_or_its_directory_is_absent() {
+    assert_prepare_refuses(
+        "no file",
+        |host| fs::remove_file(host.file()).unwrap(),
+        is_missing,
+    );
+    assert_prepare_refuses(
+        "no directory",
+        |host| {
+            fs::remove_file(host.file()).unwrap();
+            fs::remove_dir(host.directory()).unwrap();
+        },
+        is_missing,
+    );
+    assert_prepare_refuses(
+        "no root",
+        |host| host.root = host.temp.path().join("absent"),
+        is_missing,
+    );
+}
+
+/// Each link leads to the very file `create` made, so only the link is
+/// wrong.
+#[test]
+fn prepare_refuses_a_symbolic_link_on_the_way() {
+    assert_prepare_refuses("file", |host| host.link_file(), is_unsafe);
+    assert_prepare_refuses("directory", |host| host.link_directory(), is_unsafe);
+    assert_prepare_refuses("root", Host::link_root, is_unsafe);
+}
+
+#[test]
+fn prepare_refuses_a_file_with_a_second_name() {
+    assert_prepare_refuses(
+        "second name outside the root",
+        |host| fs::hard_link(host.file(), host.outside("second.img")).unwrap(),
+        is_unsafe,
+    );
+    assert_prepare_refuses(
+        "second name beside the file",
+        |host| fs::hard_link(host.file(), host.directory().join("second.img")).unwrap(),
+        is_unsafe,
+    );
+}
+
+/// The fifo has no writer: an open that waits for one would hang here.
+#[test]
+fn prepare_refuses_what_is_not_a_regular_file_in_a_directory() {
+    assert_prepare_refuses(
+        "directory at the file",
+        |host| host.put_directory_at_file(),
+        is_unsafe,
+    );
+    assert_prepare_refuses(
+        "fifo at the file",
+        |host| host.put_fifo_at_file(),
+        is_unsafe,
+    );
+    assert_prepare_refuses(
+        "socket at the file",
+        |host| host.put_socket_at_file(),
+        is_unsafe,
+    );
+    assert_prepare_refuses(
+        "file at the directory",
+        |host| host.put_file_at_directory(),
+        is_unsafe,
+    );
+}
+
+#[test]
+fn prepare_refuses_a_length_that_is_not_a_nonzero_multiple_of_512_bytes() {
+    for length in [0, 1, 511, 513, SIZE_BYTES - 1, SIZE_BYTES + 1] {
+        assert_prepare_refuses(
+            &format!("length {length}"),
+            |host| host.set_len(length),
+            |error| matches!(error, DriveError::InvalidSize(found) if *found == length),
+        );
+    }
+}
+
+#[test]
+fn prepare_takes_the_length_the_file_has() {
+    let host = Host::with_drive();
+    host.set_len(SIZE_BYTES + 512);
+    let attachment = host.drive().prepare().unwrap();
+    assert_eq!(attachment.size().as_bytes(), SIZE_BYTES + 512);
+    assert_eq!(attachment.growth_bytes(), SIZE_BYTES + 512);
+}
+
+/// What the path leads to changes; the pin must not.
+fn assert_check_fails(
+    case: &str,
+    change: impl FnOnce(&Host),
+    undo: impl FnOnce(&Host),
+    want: impl Fn(&DriveError) -> bool,
+) {
+    let host = Host::with_drive();
+    let mut drive = host.drive();
+    let attachment = drive.prepare().unwrap();
+    let pinned = pinned_inode(&drive);
+    drive.check().unwrap();
+
+    change(&host);
+    let error = drive.check().unwrap_err();
+    assert!(want(&error), "{case}: {error:?}");
+    assert_eq!(pinned_inode(&drive), pinned, "{case}: the pin moved");
+    assert_eq!(drive.prepare().unwrap(), attachment, "{case}");
+    let error = drive.check().unwrap_err();
+    assert!(want(&error), "{case}, checked again: {error:?}");
+
+    undo(&host);
+    drive.check().unwrap();
+}
+
+fn pinned_inode(drive: &FileDrive) -> u64 {
+    let pin = drive.pinned().unwrap().try_clone_to_owned().unwrap();
+    File::from(pin).metadata().unwrap().ino()
+}
+
+#[test]
+fn check_sees_a_file_that_changed_in_size() {
+    let unavailable = |error: &DriveError| matches!(error, DriveError::Unavailable);
+    for length in [0, SIZE_BYTES - 512, SIZE_BYTES + 512] {
+        assert_check_fails(
+            &format!("length {length}"),
+            |host| host.set_len(length),
+            |host| host.set_len(SIZE_BYTES),
+            unavailable,
+        );
+    }
+}
+
+#[test]
+fn check_sees_a_second_name_of_the_file() {
+    assert_check_fails(
+        "second name",
+        |host| fs::hard_link(host.file(), host.outside("second.img")).unwrap(),
+        |host| fs::remove_file(host.outside("second.img")).unwrap(),
+        is_unsafe,
+    );
+}
+
+#[test]
+fn check_sees_a_symbolic_link_on_the_way_to_the_same_file() {
+    assert_check_fails(
+        "file",
+        |host| host.link_file(),
+        |host| fs::rename(host.outside("moved.img"), host.file()).unwrap(),
+        is_unsafe,
+    );
+    assert_check_fails(
+        "directory",
+        |host| host.link_directory(),
+        |host| {
+            fs::remove_file(host.directory()).unwrap();
+            fs::rename(host.outside("moved"), host.directory()).unwrap();
+        },
+        is_unsafe,
+    );
+}
+
+#[test]
+fn check_sees_a_socket_at_the_name_of_the_file() {
+    assert_check_fails(
+        "socket",
+        |host| {
+            fs::rename(host.file(), host.outside("moved.img")).unwrap();
+            File::create(host.file()).unwrap();
+            host.put_socket_at_file();
+        },
+        |host| fs::rename(host.outside("moved.img"), host.file()).unwrap(),
+        is_unsafe,
+    );
+}
+
+#[test]
+fn check_sees_a_directory_that_was_moved_away() {
+    assert_check_fails(
+        "directory moved",
+        |host| fs::rename(host.directory(), host.outside("moved")).unwrap(),
+        |host| fs::rename(host.outside("moved"), host.directory()).unwrap(),
+        is_missing,
+    );
+}
+
+/// A suspend flushes the drive it attached, even when the path has since
+/// been emptied.
+#[test]
+fn flush_needs_the_pin_and_not_the_path() {
+    let host = Host::with_drive();
+    let mut drive = host.drive();
+    drive.prepare().unwrap();
+    fs::remove_file(host.file()).unwrap();
+    fs::remove_dir(host.directory()).unwrap();
+    drive.flush().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::os::fd::AsRawFd as _;
+
+    use super::*;
+
+    /// How many descriptors of this process are open on the file.
+    fn descriptors_on(file: &fs::Metadata) -> usize {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| fs::metadata(entry.ok()?.path()).ok())
+            .filter(|open| (open.dev(), open.ino()) == (file.dev(), file.ino()))
+            .count()
+    }
+
+    /// A caller binds the pin by its number. What it binds must be the file
+    /// that was checked, also after another file took the path.
+    #[test]
+    fn the_pinned_descriptor_leads_to_the_checked_file_after_a_swap() {
+        let endpoint = FileEndpoint::new(false);
+        let mut drive = endpoint.host.drive();
+        drive.prepare().unwrap();
+        endpoint.swap();
+
+        let bound = format!("/proc/self/fd/{}", drive.pinned().unwrap().as_raw_fd());
+        let hypervisor = OpenOptions::new().write(true).open(bound).unwrap();
+        hypervisor.write_all_at(b"after the swap", 0).unwrap();
+
+        let (first, ..) = endpoint.data();
+        assert_eq!(&first[..14], b"after the swap");
+        let swapped_in = fs::read(endpoint.host.file()).unwrap();
+        assert_eq!(swapped_in, vec![0; first.len()]);
+    }
+
+    #[test]
+    fn release_drop_and_a_refused_prepare_close_the_descriptor() {
+        let host = Host::with_drive();
+        let file = fs::metadata(host.file()).unwrap();
+        let mut drive = host.drive();
+        assert_eq!(descriptors_on(&file), 0);
+        drive.prepare().unwrap();
+        drive.prepare().unwrap();
+        assert_eq!(descriptors_on(&file), 1, "one pin, however often prepared");
+        drive.check().unwrap();
+        drive.flush().unwrap();
+        assert_eq!(
+            descriptors_on(&file),
+            1,
+            "check and flush keep no descriptor"
+        );
+        drive.release().unwrap();
+        assert_eq!(descriptors_on(&file), 0, "after release");
+
+        drive.prepare().unwrap();
+        drop(drive);
+        assert_eq!(descriptors_on(&file), 0, "after drop");
+
+        host.drive().create(size()).unwrap();
+        assert_eq!(descriptors_on(&file), 0, "after create");
+
+        fs::hard_link(host.file(), host.outside("second.img")).unwrap();
+        let mut refused = host.drive();
+        assert!(is_unsafe(&refused.prepare().unwrap_err()));
+        assert_eq!(descriptors_on(&file), 0, "after a refused prepare");
+    }
+}

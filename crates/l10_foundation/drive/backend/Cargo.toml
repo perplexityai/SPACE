@@ -11,5 +11,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+nix = { workspace = true, features = ["fs"] }
 pplx-space-byte-size = { workspace = true }
+pplx-space-nofollow-fs = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
