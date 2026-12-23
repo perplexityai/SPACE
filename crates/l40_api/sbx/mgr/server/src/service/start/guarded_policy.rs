@@ -32,6 +32,9 @@ impl SandboxManagerService {
     ) -> Result<Option<String>, Status> {
         let Some(reference) = &ctx.expected_policy_ref else {
             if ctx.refuses_unguarded_forward_rules {
+                if self.requires_guarded_cluster_policy_writes {
+                    self.refuse_unguarded_cluster_start(sandbox).await?;
+                }
                 self.refuse_unguarded_start_forward_rules(ACCEPTS_EGRESS_FORWARD_RULES, sandbox)
                     .await?;
             }
@@ -45,6 +48,33 @@ impl SandboxManagerService {
         let held = self.effective_network_policy(sandbox).await?;
         require_start_policy_ref(sandbox, &held, reference)
             .map(|accepted| Some(accepted.to_string()))
+    }
+
+    /// Refuses a Start without an expected reference of a sandbox whose
+    /// persisted policy, its override or else its template's default, is a
+    /// cluster policy. A pool member holds no policy until adoption. A
+    /// failed read of the default is returned as is; the check changes nothing.
+    pub(in crate::service) async fn refuse_unguarded_cluster_start(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+    ) -> Result<(), Status> {
+        if Self::sandbox_is_pool_member(sandbox) {
+            return Ok(());
+        }
+        let authority = match &sandbox.network_policy_override {
+            Some(_) => sandbox.network_policy_authority,
+            None => {
+                self.inherited_network_policy(sandbox, None)
+                    .await?
+                    .authority
+            }
+        };
+        if authority == crate::db::PolicyAuthority::Cluster {
+            return Err(crate::service::guarded_writes::guarded_write_required(
+                "starting a sandbox whose network policy is under cluster authority",
+            ));
+        }
+        Ok(())
     }
 
     /// Refuses a Start without an expected reference of a sandbox whose

@@ -448,6 +448,48 @@ pub struct TemplateManagerService {
     /// depends on, in any partition of the digest, since the set doesn't
     /// name one. A field so a test can answer without sandbox-manager.
     dependent_sandboxes: crate::eviction::FetchActiveFn,
+    /// Whether a cluster network policy write without an expected policy
+    /// reference is refused
+    /// ([`pplx_space_sbx_mgr_client::REQUIRE_GUARDED_CLUSTER_POLICY_WRITES_ENV`],
+    /// off by default), read once at construction.
+    requires_guarded_cluster_policy_writes: bool,
+}
+
+/// [`pplx_space_sbx_mgr_client::REQUIRE_GUARDED_CLUSTER_POLICY_WRITES_ENV`],
+/// logged with its raw value. An unrecognized value reads as off, with a
+/// warning naming it.
+fn guarded_writes_required_from_env() -> bool {
+    let setting = pplx_space_sbx_mgr_client::REQUIRE_GUARDED_CLUSTER_POLICY_WRITES_ENV;
+    let raw = std::env::var(setting).ok();
+    let required = pplx_space_env_vars::env_flag(raw.as_deref(), false);
+    if let Some(raw) = raw
+        .as_deref()
+        .filter(|raw| pplx_space_env_vars::parse_env_flag(raw).is_none())
+    {
+        tracing::warn!(
+            setting,
+            raw,
+            "unrecognized value for an on/off setting; reading it as off"
+        );
+    }
+    tracing::info!(
+        setting,
+        raw = raw.as_deref().unwrap_or("<unset>"),
+        required,
+        "guarded cluster policy writes"
+    );
+    required
+}
+
+/// The refusal of a cluster network policy write without an expected
+/// reference while the setting is on.
+fn guarded_write_required(write: &str) -> Status {
+    pplx_space_sbx_mgr_client::guarded_policy_write_required_status(Status::failed_precondition(
+        format!(
+            "{write} needs an expected policy reference while {} is on",
+            pplx_space_sbx_mgr_client::REQUIRE_GUARDED_CLUSTER_POLICY_WRITES_ENV
+        ),
+    ))
 }
 
 // ── Path helpers ──────────────────────────────────────────────────────────────
@@ -1837,6 +1879,7 @@ impl TemplateManagerService {
             snapshot_repairs: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             snapshot_repair_cursor: Arc::new(Mutex::new(None)),
             dependent_sandboxes: Arc::new(|| Box::pin(fetch_build_referencing_sandbox_keys())),
+            requires_guarded_cluster_policy_writes: guarded_writes_required_from_env(),
         })
     }
 

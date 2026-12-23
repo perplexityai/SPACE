@@ -346,6 +346,11 @@ pub struct SandboxManagerService {
     /// ([`crate::gateway_capabilities::REPLACEMENT_ENABLED_ENV`], off by
     /// default), read once at startup.
     forward_rules_gateway_replacement: bool,
+    /// Whether a cluster network policy write without an expected policy
+    /// reference is refused
+    /// ([`pplx_space_sbx_mgr_client::REQUIRE_GUARDED_CLUSTER_POLICY_WRITES_ENV`],
+    /// off by default), read once at startup.
+    requires_guarded_cluster_policy_writes: bool,
     /// Whether runtime upgrade attempts are final
     /// ([`runtime_upgrade::ATTEMPT_FINALITY_ENABLED_ENV`], off by default).
     runtime_upgrade_attempt_finality: bool,
@@ -1870,6 +1875,7 @@ impl SandboxManagerService {
                 crate::gateway_capabilities::REPLACEMENT_ENABLED_ENV,
                 false,
             ),
+            requires_guarded_cluster_policy_writes: guarded_writes::required_from_env(),
             runtime_upgrade_attempt_finality: pplx_space_env_vars::env_flag_var(
                 runtime_upgrade::ATTEMPT_FINALITY_ENABLED_ENV,
                 false,
@@ -2140,6 +2146,7 @@ mod grpc_pool_wait_clone;
 mod grpc_spaced_files;
 mod grpc_spaced_process_snapshots;
 mod grpc_state_snapshot;
+mod guarded_writes;
 mod host_control;
 mod network_runtime;
 pub(crate) use network_runtime::{

@@ -27,7 +27,8 @@ pub(crate) enum GuardedClusterPolicyWrites {
 }
 
 impl GuardedClusterPolicyWrites {
-    /// Read once at startup; an unrecognized value reads as off.
+    /// Read once at startup; an unrecognized value reads as off, with a
+    /// warning naming it.
     pub(crate) fn from_env() -> Self {
         let raw = std::env::var(EMIT_GUARDED_CLUSTER_POLICY_WRITES_ENV).ok();
         let writes = if pplx_space_env_vars::env_flag(raw.as_deref(), false) {
@@ -35,6 +36,16 @@ impl GuardedClusterPolicyWrites {
         } else {
             Self::Off
         };
+        if let Some(raw) = raw
+            .as_deref()
+            .filter(|raw| pplx_space_env_vars::parse_env_flag(raw).is_none())
+        {
+            tracing::warn!(
+                setting = EMIT_GUARDED_CLUSTER_POLICY_WRITES_ENV,
+                raw,
+                "unrecognized value for an on/off setting; reading it as off"
+            );
+        }
         tracing::info!(
             setting = EMIT_GUARDED_CLUSTER_POLICY_WRITES_ENV,
             raw = raw.as_deref().unwrap_or("<unset>"),

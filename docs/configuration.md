@@ -165,6 +165,7 @@ because disabling it by mistake would leave every create queued forever.
 | `SPACE_INTERNAL_API_VISIBILITY_CACHE_TTL_SECS`, `SPACE_INTERNAL_API_VISIBILITY_CACHE_STALE_CEILING_SECS` | built-in | Template visibility cache freshness and stale ceiling. |
 | `SPACE_INTERNAL_API_RUNTIME_DESIRED_STATE_ENABLED` | off | Whether `GetNodeRuntimeDesiredState` serves the cluster execution environment policy. Off, it returns no policy, so nodes have no cluster restrictions to apply on top of `SPACE_ALLOWED_EXECUTION_ENVIRONMENTS` and `SPACE_DEFAULT_EXECUTION_ENVIRONMENT`. Read per replica at startup, which logs the value it read and its decision; an unrecognized value reads as off. See "Cluster desired policy" in [execution-environments.md](execution-environments.md). |
 | `SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES` | off | Cluster API: whether `GetNodeNetworkPolicyState` sends each sandbox's policy with the reference its gateway is expected to install, which node-ctl passes to Sandbox Manager as `expected_policy_ref` and compares with the reference Sandbox Manager reports installed. Off, no rule-free policy carries one, and node-ctl compares policies as before; a policy with egress forward rules carries one either way, and is refused to a node-ctl that doesn't read guarded. A policy without a template policy to inherit, or at generation 0, carries none. On, a node's published applied generation for a cluster-owned policy that carries a reference is recorded as observed when that reference is the one the cluster expects, or when it names the reported generation and that generation or the reported source (template or override) differs from the expected one, so the status shows it stale. Any other report with a reference, such as other content at the expected generation or a reference naming another generation than the report, isn't recorded, and the node's earlier observation of that sandbox is removed. A report without a reference is recorded as before. Read per replica at startup, which logs the value it read and its decision; an unrecognized value reads as off. |
+| `SPACE_REQUIRE_GUARDED_CLUSTER_POLICY_WRITES` | off | Sandbox Manager and Template Manager: whether a cluster network policy write without an expected policy reference is refused. Off, nothing changes. See [Requiring guarded cluster policy writes](#requiring-guarded-cluster-policy-writes) before turning it on. Read per process at startup, which logs the value it read and its decision; an unrecognized value reads as off and logs a warning naming it. |
 | `SPACE_INTERNAL_API_RUNTIME_PROVISIONING_RECIPE_ENABLED` | off | Whether `GetNodeRuntimeDesiredState` serves a provisioning recipe, separately from the execution policy. Off, no node gets one, so nodes install nothing on the cluster's behalf. On, workers and builders in the cohort set by the next two settings are asked to install the environments in `runtime_environments` that aren't retired and that the node's build reports it knows, or every unretired one for a node that hasn't reported a known set. Read per replica at startup, which logs the setting and cohort it read; an unrecognized value reads as off. See "Node runtime provisioning" in [execution-environments.md](execution-environments.md). |
 | `SPACE_INTERNAL_API_RUNTIME_PROVISIONING_CANARY_NODES` | (empty) | Comma-separated nodes admitted to the recipe cohort whatever the percentage, each by the name the node reports (its Kubernetes node name on Kubernetes) or its node ID. Read only while the recipe setting is on. |
 | `SPACE_INTERNAL_API_RUNTIME_PROVISIONING_PERCENT` | 0 | Whole percentage, 0 to 100, of nodes admitted to the recipe cohort by a stable hash of their node ID. Raising it keeps every node it already admitted. Read only while the recipe setting is on; any other value fails cluster API startup. |
@@ -197,6 +198,142 @@ publish them. Rolling sandbox manager back past the release that adds
 `20261114020000` needs this image's down migrations run first: every release
 before it predates image-only SQLite rollbacks and refuses a database whose
 applied migrations it doesn't bundle.
+
+### Requiring guarded cluster policy writes
+
+`SPACE_REQUIRE_GUARDED_CLUSTER_POLICY_WRITES` is the receiving half of
+`SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES`: emit makes senders attach the
+reference of the policy they expect, and require makes Sandbox Manager and
+Template Manager refuse a cluster write that doesn't carry one. It is off by
+default, and off it changes nothing. On, each refusal it adds is
+`FAILED_PRECONDITION` with a message naming the setting and the
+`x-space-guarded-policy-write-required` marker, which a caller tells apart from
+a policy reference mismatch. The marker doesn't say the sandbox isn't running.
+Before a refusal nothing launches, no policy is written and no donor is
+claimed, so the same write with a reference can follow. A `Start` on a node
+without the sandbox's row may first restore the row and its disk; they stay for
+a retry with a reference or a delete.
+
+With the setting on, Sandbox Manager refuses, without an expected reference:
+
+- A `Create` under cluster authority: one that inherits its template's
+  default, or carries a policy under cluster authority. A policy's authority is
+  decoded first, so one with an unset or unknown authority is still
+  `INVALID_ARGUMENT`, without the marker. A `Create` with a policy under local
+  authority passes, such as Build Manager's. Template Manager's own `Create` of
+  a pool seed or snapshot builder passes: sent by Template Manager, for
+  Template Manager's own owner, with no policy and no template default. The
+  same `Create` from another caller, with a template default or for another
+  owner is refused. With a policy it only loses that exemption and the rules
+  above apply, so a policy under local authority still passes.
+- A pool adoption without the expected policy's digest (an adoption carries a
+  digest, not a reference), unless it carries a policy under local authority.
+- A `CloneFromDonor` from any caller other than Template Manager, before the
+  donor is locked. A clone carries no reference, so this includes a clone of a
+  donor whose policy is local.
+- A `SetNetworkPolicy` other than an explicit policy under local authority: a
+  cluster override, or a clear. A clear returns the sandbox to cluster
+  authority and its template's default, whatever authority it names, so a
+  clear of a local override is refused too, except for node-ctl's clear of
+  an orphaned sandbox's override, described after this list.
+- A `Start` of a sandbox whose policy, its override or else its template's
+  default, is under cluster authority, including a `Start` that only places a
+  stopped sandbox and leaves it stopped. A pool member holds no policy and
+  passes. A `Start` that restores an artifact as a new sandbox is refused
+  before anything launches. On a node without its row, the row and disk it
+  restored first stay, so it can be sent again with a reference or deleted.
+
+node-ctl's clear of an orphaned sandbox's override
+(`SPACE_NODECTL_CLEAR_ORPHANED_SANDBOX_OVERRIDES`) is exempt from this
+setting's reference check. The exemption covers only a clear sent under
+cluster authority with `only_if_orphaned`, for a sandbox that is orphaned. The
+same clear of a sandbox that isn't orphaned, or one under local authority, is
+refused. Otherwise the clear behaves as with the setting off:
+
+- An orphan inherits deny-all whatever its template, so once the clear
+  applies, the sandbox follows deny-all.
+- As for any cluster clear, a local override, or one at a newer generation,
+  stays, and the clear answers OK.
+- If the override has egress forward rules, the clear is refused with
+  `FAILED_PRECONDITION` and the `x-space-unguarded-forward-rules` marker.
+- Sandbox Manager writes the clear only if the sandbox is still orphaned when
+  the write takes the database lock. A sandbox that stopped being orphaned
+  keeps its override, and the clear is `ABORTED`.
+- If a sandbox whose clear applied is later restored under its owner and
+  template, it inherits that template's default. A `Start` sent to Sandbox
+  Manager then needs a reference, and a wake doesn't, as listed under "Not
+  covered".
+
+Template Manager refuses an `UpdateTemplateSettings` that sets a network
+policy under cluster authority without a reference, and any `RegisterTemplate`
+that carries a network policy, since it has no reference to carry. An
+`UpdateTemplateSettings` without a network policy is unchanged.
+
+Not covered: Template Manager's own `Start` of its sandboxes, wake from
+suspend, autostart and runtime upgrades start a sandbox with no new policy
+write and are unchanged. Template Manager can still seed its own fixed
+deny-all default at generation 0. A template's cluster record always has a
+network policy generation of 1 or more, and node-ctl isn't sent a template the
+cluster has no record of, so every template default node-ctl applies can carry
+a reference.
+
+While the setting is on, these hand-sent writes are refused, with no way
+around them short of turning the setting off:
+
+- `space-sbxmgr start` of a sandbox under a cluster policy.
+- `space-sbxmgr network-policy <sandbox> --clear`, which sends no reference.
+  `space-sbxmgr network-policy <sandbox> --set` still sets a local policy.
+- `space-tmplmgr register --network-policy`. A `register` without a network
+  policy is unchanged.
+- A `CloneFromDonor` sent by hand. A `Create` sent by hand needs a policy under
+  local authority or a reference.
+
+Turn it on only when all of these hold:
+
+1. Every sender emits references: the cluster API with
+   `SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES` on; node-ctl passing them on both
+   `SetNetworkPolicy` to Sandbox Manager and `UpdateTemplateSettings` to
+   Template Manager; the shim sending the Pod's reference on `Create` and
+   `Start`, the `stopped-materialization` Pod the restore sweep creates
+   included; and the Kubernetes warm pool sending one on the `SetNetworkPolicy`
+   of a claimed pod.
+2. The direct substrate sends none yet: not on a cold `Create`, a pool
+   adoption, a restore `Start`, resident activation's `Start` or the `Start`
+   after `Create`. Keep the setting off on direct workers until it does.
+3. Writes queued or replayed without a reference, and pending Pods created
+   before senders emitted, are drained or rebuilt.
+4. Every serving Sandbox Manager and Template Manager, canaries and new
+   capacity included, runs a release that knows the setting. An older one
+   ignores it.
+5. Emit is on everywhere before require is on anywhere.
+
+Turned on early, the refused senders stop working on that node:
+
+- A node-ctl that sends no references, or any node-ctl while the cluster API's
+  emit setting is off: overrides and clears, other than an orphan's clear, are
+  refused, and template defaults are refused with their inheritors held. With a
+  node-ctl from this release, each refusal is an error for that item only, and
+  the cluster retries it, so policy stops converging on that node. An older
+  node-ctl ends its sandbox pass at the first refusal.
+- A shim that sends no reference: Kubernetes `Create` and `Start` fail, so
+  pods on that node don't start. Evacuating a stopped sandbox to that node
+  (`SPACE_NODE_DRAIN_REPLACE_STOPPED_EVACUATIONS`) isn't acknowledged until the
+  `Start` carries a reference; the restored disk and row stay for the retry.
+- A Kubernetes warm-pool claim without a reference: its `SetNetworkPolicy` is
+  refused and the claim is rolled back.
+- Direct substrate: a refused `Create` marks the worker degraded for a while
+  and tries the next one; a refused pool adoption doesn't try the next worker
+  and fails with an internal error; a refused restore can leave a restored row
+  and disk on each worker it tries; a refused `Start` after `Create` deletes
+  the new sandbox; resident activation's `Start` is refused.
+
+Rollback: restart the Managers with the setting off. The setting stores
+nothing. Writes their senders retry, such as node-ctl's items, go through on
+their next send. A node-ctl item the cluster claimed is dead-lettered after 16
+failed attempts, so after a long time with the setting on it waits for a later
+full pass or a requeue. A write nobody resends, such as a client's failed
+`Create`, has to be sent again. A sandbox deleted after a refused `Start`, or
+an extra restored copy on another worker, isn't undone.
 
 ## API, admission and limits
 

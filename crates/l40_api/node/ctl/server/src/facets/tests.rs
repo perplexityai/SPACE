@@ -2841,6 +2841,65 @@ async fn an_unguarded_forward_rules_refusal_is_an_item_error() {
     );
 }
 
+/// Sandbox Manager's refusal of a write that needs an expected reference is
+/// an item error for that sandbox, not a failure of the node's pass: the
+/// next sandbox is still applied.
+#[tokio::test]
+async fn a_guarded_write_required_refusal_is_an_item_error() {
+    use network_policy::ForwardRuleReaders;
+    let sandbox = || SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Override as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: "base".to_owned(),
+        expected_policy_ref: String::new(),
+    };
+    let refused = sandbox();
+    let after = sandbox();
+    let mut managers = FakeManagers::default();
+    managers.sandbox_refusals.insert(
+        refused.sandbox_id.clone(),
+        pplx_space_sbx_mgr_client::guarded_policy_write_required_status(
+            tonic::Status::failed_precondition(
+                "a SetNetworkPolicy needs an expected policy reference",
+            ),
+        ),
+    );
+    let mut stats = ReconcileStats::default();
+    let mut element_errors = BTreeMap::new();
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: Vec::new(),
+            sandboxes: vec![refused.clone(), after.clone()],
+        },
+        &mut stats,
+        "node-1",
+        &mut managers,
+        &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+        &mut network_policy::PassRecord::default(),
+        &mut element_errors,
+    )
+    .await
+    .expect("the refusal doesn't fail the pass");
+
+    assert_eq!(
+        managers
+            .expected_policy_refs
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>(),
+        [refused.sandbox_id.clone(), after.sandbox_id]
+    );
+    assert_eq!(stats.sandboxes_applied, 1, "the next sandbox applies");
+    let key = format!("sandbox:{}", refused.sandbox_id);
+    assert_eq!(element_errors.keys().collect::<Vec<_>>(), [&key]);
+    assert!(
+        element_errors[&key].contains("requires an expected reference"),
+        "{element_errors:?}"
+    );
+}
+
 /// An inheritor without a template identity has no default to be checked
 /// against, so it is never sent: it keeps its override and is an item error,
 /// and the rest of the batch still goes.

@@ -356,6 +356,17 @@ impl SandboxManagerService {
         // once it is resolved. Each check runs before any donor is claimed.
         let expected_policy_sha256 =
             super::network_policy::expected_policy_sha256(&req.expected_policy_sha256)?;
+        if self.requires_guarded_cluster_policy_writes
+            && expected_policy_sha256.is_none()
+            && !super::guarded_writes::is_local_write(
+                network_policy_override.is_some(),
+                req.network_policy_authority,
+            )
+        {
+            return Err(super::guarded_writes::guarded_write_required(
+                "a pool adoption under cluster authority",
+            ));
+        }
         if let Some(expected) = &expected_policy_sha256 {
             match (&network_policy_override, &template_network_policy) {
                 (Some(policy), _) => {
@@ -966,6 +977,13 @@ impl SandboxManagerService {
     ) -> Result<Response<CloneFromDonorResponse>, Status> {
         let peer =
             self.authorize_peer(&request, "CloneFromDonor", ALLOW_SANDBOX_ADMIN_OR_TMPLMGR)?;
+        // A clone takes the donor's policy with no reference to check, so
+        // only Template Manager's clones, which stay Template Manager's, pass.
+        if self.requires_guarded_cluster_policy_writes && !Self::is_template_manager_peer(&peer) {
+            return Err(super::guarded_writes::guarded_write_required(
+                "a CloneFromDonor from a caller other than Template Manager",
+            ));
+        }
         let req = request.get_ref();
         let donor_id = &req.donor_sandbox_id;
         let template = &req.template;
