@@ -30,16 +30,25 @@
 //!   its own user only.
 //! - Hold the drive's lock for each `create`, raise of the counter,
 //!   `retire` and `discard`. They take none of their own.
+//! - Leave the root and the drive's kept directory in their places while
+//!   a lock is held: put neither aside and replace neither. Each of the
+//!   four calls refuses a lock whose directory is not at its path when the
+//!   call starts. A swap after that look is the host's own act, and is not
+//!   seen.
+//! - Use no directory inside a root as a root of its own: the names of
+//!   the two would then meet.
 //! - Make the name [`ATTACHED_ONCE_FILE_NAME`] in the drive's directory,
 //!   durably and with the drive's lock held, before the first guest runs
 //!   on the drive, and `discard` no drive that a snapshot holds. A drive
 //!   made again after a `discard` starts its counter at zero.
 //! - Let no guest run on the file while it retires the drive, and attach
 //!   the file to one guest at a time. Nothing here knows of a guest.
-//! - Use a directory name for one drive only, ever. A retired name is
-//!   refused. A name whose directory was taken away in another way is not:
-//!   a drive made again under it starts its counter at zero, and a snapshot
-//!   of the old drive could then seem to fit the new file.
+//! - Use a directory name for one drive that a guest ran on, ever. A
+//!   retired name is refused. A name is free again after a `discard`,
+//!   which is for a drive that no guest ran on. A name whose directory was
+//!   taken away in another way is not refused either: a drive made again
+//!   under it starts its counter at zero, and a snapshot of the old drive
+//!   could then seem to fit the new file.
 
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, Metadata};
@@ -163,6 +172,13 @@ impl FileDrive {
     /// with it. Fails with [`DriveError::Io`] of the kind `ResourceBusy`,
     /// and makes nothing, when a `discard` moved the drive away and did
     /// not remove it: a `discard` or a `retire` finishes that first.
+    ///
+    /// After its last step in the drive's directory it looks at the
+    /// drive's path once more. Fails with [`DriveError::Missing`] when no
+    /// directory is there then, and with [`DriveError::Replaced`] when the
+    /// directory there is not the one it worked in: the host moved that
+    /// one, and what `create` made is not at the drive's path. A move
+    /// after that look is not seen.
     pub fn create(&self, lock: &mut DriveLock, size: DiskSize) -> Result<(), DriveError> {
         self.refuse_read_only()?;
         if !size.as_bytes().is_multiple_of(SECTOR_BYTES) {
@@ -188,6 +204,17 @@ impl FileDrive {
         }
         file.sync_all().map_err(DriveError::Io)?;
         sync_directory(&directory).map_err(DriveError::Io)?;
+        #[cfg(test)]
+        {
+            if let Some(step) = BEFORE_CREATE_LOOKS_AGAIN.take() {
+                step();
+            }
+        }
+        // The host can have moved the directory since it was opened. An
+        // `Ok` would then say that the drive is at its path.
+        if !self.is_at(&directory, &self.directory)? {
+            return Err(DriveError::Replaced);
+        }
         // Each time, not only when this call made the directory: a call
         // that made it and stopped before this sync has no later call that
         // knows of it.
@@ -339,6 +366,16 @@ impl FileDrive {
             return Err(DriveError::Unsafe);
         }
         Ok(directory)
+    }
+
+    /// Whether the directory at `path` now is `held`: the same device and
+    /// inode. `held` is open, which keeps its inode number from being used
+    /// again.
+    fn is_at(&self, held: &File, path: &Path) -> Result<bool, DriveError> {
+        let found = self.open_directory_at(path)?;
+        let found = found.metadata().map_err(DriveError::Io)?;
+        let held = held.metadata().map_err(DriveError::Io)?;
+        Ok((found.dev(), found.ino()) == (held.dev(), held.ino()))
     }
 
     /// Opens the directory at `path`, which is one name under the root,
@@ -533,6 +570,16 @@ fn remove_name(directory: &File, name: &str) -> Result<(), DriveError> {
         Ok(()) | Err(Errno::ENOENT) => Ok(()),
         Err(errno) => Err(DriveError::Io(errno.into())),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test: what the next `create` on this thread runs, once,
+    /// after its last step in the drive's directory and before it looks
+    /// at the drive's path again. A test moves the directory there, at
+    /// the point where only that look can tell.
+    static BEFORE_CREATE_LOOKS_AGAIN: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 fn walk_error(error: ContainedCopyError) -> DriveError {

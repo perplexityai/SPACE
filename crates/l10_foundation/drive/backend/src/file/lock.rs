@@ -25,6 +25,16 @@ pub const LOCK_FILE_NAME: &str = "lock";
 ///
 /// While it is held, every other [`FileDrive::lock`] of the same drive
 /// waits, in this process and in every other on the host.
+///
+/// It is a lock in the directory it was taken in. When the root or the
+/// kept directory is put aside or replaced after that, it is no lock of
+/// what is at the kept path then, and [`FileDrive::create`],
+/// [`FileDrive::raise_save_counter`], [`FileDrive::retire`] and
+/// [`FileDrive::discard`] fail before their first step on the host:
+/// with [`DriveError::Missing`] when the root is absent, with
+/// [`DriveError::Unsafe`] when a symbolic link is on the way to the kept
+/// path or what is on the way is not a directory, and else as they do
+/// for the lock of another drive.
 #[derive(Debug)]
 pub struct DriveLock {
     kept: File,
@@ -92,12 +102,30 @@ impl FileDrive {
     }
 
     /// Refuses a lock that is not this drive's: one of a drive with another
-    /// root or another directory name.
+    /// root or another directory name, and one whose kept directory is not
+    /// the directory at the drive's kept path now. The path of a lock only
+    /// says where it was taken: after the root or the kept directory was
+    /// put aside or replaced, the lock holds nothing at that path.
     pub(super) fn require_lock(&self, lock: &DriveLock) -> Result<(), DriveError> {
         if lock.kept_path != self.kept_path()? {
             return Err(DriveError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "the lock is the lock of another drive",
+            )));
+        }
+        let is_in_its_place = match self.is_at(&lock.kept, &lock.kept_path) {
+            // The root has no kept directory for the drive. With no root
+            // the answer is `Missing`, as that of every call is.
+            Err(DriveError::Missing) => {
+                std::fs::symlink_metadata(&self.root).map_err(super::io_error)?;
+                false
+            }
+            found => found?,
+        };
+        if !is_in_its_place {
+            return Err(DriveError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the lock was taken in a directory that is not at its path now",
             )));
         }
         Ok(())
