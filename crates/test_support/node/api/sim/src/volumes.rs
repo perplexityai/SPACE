@@ -300,23 +300,22 @@ impl SimState {
     }
 
     pub async fn volume_steps(&self) -> SimVolumeSteps {
-        self.volumes.lock().await.steps
+        self.volumes().steps
     }
 
     pub async fn fail_next_volume_step(&self, fault: SimVolumeFault) {
-        self.volumes.lock().await.faults.push(fault);
+        self.volumes().faults.push(fault);
     }
 
     /// From now on the volume's disk can only be attached with READ access.
     pub async fn set_volume_read_only(&self, volume_id: &str) {
-        let mut volumes = self.volumes.lock().await;
-        volumes.read_only.insert(volume_id.to_owned());
+        self.volumes().read_only.insert(volume_id.to_owned());
     }
 
     /// The number of drive slots every sandbox of this worker has. It is 0
     /// until a test sets it.
     pub async fn set_volume_slots_per_sandbox(&self, slots: u32) {
-        self.volumes.lock().await.slots_per_sandbox = slots;
+        self.volumes().slots_per_sandbox = slots;
     }
 }
 

@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use pplx_space_node_api_client::AttachFailureReason;
 use pplx_space_node_api_client::connected::{RuntimeClient, node_api_endpoint};
 use pplx_space_node_api_client::proto::worker_api_server::WorkerApi;
@@ -573,6 +574,91 @@ async fn a_sandbox_that_stops_behind_a_state_read_holds_no_volume() {
     start(&svc, "sbx-a").await;
 
     the_ended_execution_left_no_slot(&svc, &state, first).await;
+}
+
+/// The calls that end the execution of `sbx-a`.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    SetStatus,
+    Transition,
+    Remove,
+    StateRead,
+}
+
+/// Polls `end` once and drops it if it did not finish, as a handler is
+/// dropped when its client goes away. Says whether the call finished.
+///
+/// tokio lets a task pass a fixed number of waits in one turn; after that
+/// every wait gives the turn back, also a wait for a lock that is free. So
+/// the call starts when `waits` of the turn are used, and each number of
+/// `waits` drops it at another of its waits.
+async fn end_or_drop(state: &SimState, end: End, waits: usize) -> bool {
+    tokio::task::yield_now().await;
+    let free = tokio::sync::Mutex::new(());
+    for _ in 0..waits {
+        drop(free.lock().now_or_never());
+    }
+    let ids = ["sbx-a".to_owned()];
+    match end {
+        End::SetStatus => state
+            .set_status("sbx-a", status::STOPPED)
+            .now_or_never()
+            .is_some(),
+        End::Transition => state
+            .transition("sbx-a", &[status::RUNNING], status::STOPPED)
+            .now_or_never()
+            .is_some(),
+        End::Remove => state.remove("sbx-a").now_or_never().is_some(),
+        End::StateRead => state.state_of(&ids).now_or_never().is_some(),
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_call_ends_the_execution_and_its_slots_or_neither() {
+    for end in [End::SetStatus, End::Transition, End::Remove, End::StateRead] {
+        let (mut dropped, mut finished) = (0, 0);
+        for waits in 0..200 {
+            let (_dir, svc, state, _first) = worker_with_a_held_volume().await;
+            if matches!(end, End::StateRead) {
+                state
+                    .transition_after_next_state_read("sbx-a".into(), status::STOPPED)
+                    .await;
+            }
+            if end_or_drop(&state, end, waits).await {
+                finished += 1;
+            } else {
+                dropped += 1;
+            }
+            tokio::task::yield_now().await;
+
+            let record = state.get("sbx-a").await.ok();
+            let runs = record.is_some_and(|record| record.status == status::RUNNING);
+            let held = state.volume_slots("sbx-a").await.len();
+            assert_eq!(held, usize::from(runs), "{end:?} after {waits} waits");
+            // The disk is free for another sandbox exactly when the
+            // execution that held it ended.
+            let elsewhere = AttachVolumeRequest {
+                sandbox_id: "sbx-b".into(),
+                ..attach_request("op-2", VOLUME_1, 0)
+            };
+            let expected = if runs {
+                A::VolumeAlreadyAttached
+            } else {
+                A::Attached
+            };
+            assert_eq!(
+                attach(&svc, elsewhere).await.outcome(),
+                expected,
+                "{end:?} after {waits} waits"
+            );
+        }
+        // Some calls were dropped at a wait and some finished, so the
+        // numbers above reached each wait of the call.
+        assert!(
+            dropped > 0 && finished > 0,
+            "{end:?}: {dropped} dropped, {finished} finished"
+        );
+    }
 }
 
 #[tokio::test]
