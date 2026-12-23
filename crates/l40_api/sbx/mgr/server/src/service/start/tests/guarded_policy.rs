@@ -391,6 +391,78 @@ async fn a_guarded_start_answers_the_reference_it_accepted() {
     }
 }
 
+/// A stopped-target Start whose reference names a policy the sandbox no
+/// longer holds is refused with the materialized row left as it was; the
+/// retry with the current reference confirms the disk without staging again
+/// and is answered with that reference.
+#[tokio::test]
+async fn a_refused_stopped_target_is_confirmed_with_the_current_reference() {
+    let stored = policy("api.example.test");
+    let hash = network_policy_hash(&stored);
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_suspended_test_sandbox(&conn, &id);
+    crate::db::set_pool_template(&conn, &id, None).unwrap();
+    crate::db::set_network_policy_fields(&conn, &id, Some(&stored), 5, PolicyAuthority::Cluster)
+        .unwrap();
+    let pin = pplx_space_snapshot_model::LocalArtifactId::new();
+    stop_pinning_disk_artifact(&conn, &id, pin);
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        crate::service::SandboxManagerServiceOptions {
+            sandbox_runtime_live: std::sync::Arc::new(|_| false),
+            sandbox_rootfs_present: std::sync::Arc::new(|_| Ok(true)),
+            ..crate::service::SandboxManagerServiceOptions::for_test()
+        },
+    );
+    let confirm = |reference: String| {
+        let mut request = materialize_stopped_request_for(&id);
+        request.expected_local_artifact_id = Some(pin.to_string());
+        request.expected_policy_ref = reference;
+        request
+    };
+    let before = service.lookup_sandbox(&id).unwrap();
+
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        service.start_sandbox(
+            confirm(cluster(
+                EffectiveNetworkPolicyRefScope::Template,
+                TEMPLATE,
+                4,
+                &network_policy_hash(&policy("default.example.test")),
+            )),
+            false,
+        ),
+    )
+    .await
+    .expect("a stopped target must not wait on a launch")
+    .expect_err("the template default is no longer the sandbox's policy");
+
+    assert!(
+        pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&refused),
+        "{refused:?}"
+    );
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(row.state, before.state);
+    assert_eq!(
+        row.current_local_artifact_id,
+        before.current_local_artifact_id
+    );
+    let current = cluster(EffectiveNetworkPolicyRefScope::Sandbox, &id, 5, &hash);
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        service.start_sandbox(confirm(current.clone()), false),
+    )
+    .await
+    .expect("a stopped target must not wait on a launch")
+    .expect("the materialized disk is confirmed")
+    .into_inner();
+    assert_eq!(response.sandbox_id, id);
+    assert_eq!(response.accepted_policy_ref, current);
+    assert_eq!(service.lookup_sandbox(&id).unwrap().state, before.state);
+}
+
 /// A suspend-checkpoint Start that finds the sandbox already started with a
 /// live runtime reattaches only when the reference passes, and then answers
 /// the persisted one; a mismatch is refused instead of reattached.
