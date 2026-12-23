@@ -13,8 +13,10 @@ use crate::db::PolicyAuthority;
 use crate::proto::StartRequest;
 use crate::service::SandboxManagerService;
 use crate::service::network_policy::EffectiveNetworkPolicy;
+use crate::service::policy_refresh::test_support::Recorder;
 use crate::service::recovery::tests::insert_suspended_test_sandbox;
 use crate::state::SandboxState;
+use tokio_util::task::TaskTracker;
 
 const TEMPLATE: &str = "seed";
 
@@ -262,12 +264,26 @@ async fn a_guarded_start_passes_only_the_persisted_policy_or_an_earlier_generati
             "user",
             stored_override.map(|(generation, authority)| (&stored, generation, authority)),
         );
-        let service = SandboxManagerService::for_test(conn);
+        let refresh = Recorder::answering(Some(Ok(())));
+        let service = SandboxManagerService {
+            policy_refresh: refresh.refresh(TaskTracker::new()),
+            ..SandboxManagerService::for_test(conn)
+        };
         seed_template_default(&service, &default, 4).await;
         let reference = reference(&id, &hash, &other_hash, &other_id, &default_hash);
 
         let error = start_expecting(&service, &id, &reference).await;
 
+        // A mismatch asks node-ctl to refresh the sandbox's policy, unless
+        // the row is stored under local authority.
+        let local =
+            stored_override.is_some_and(|(_, authority)| authority == PolicyAuthority::Local);
+        let refreshed = if passes || local {
+            Vec::new()
+        } else {
+            vec![id.parse::<SandboxId>().unwrap()]
+        };
+        assert_eq!(refresh.sent(), refreshed, "{case}");
         if passes {
             assert!(passed_the_checks(&error), "{case}: {error:?}");
         } else {
@@ -278,6 +294,148 @@ async fn a_guarded_start_passes_only_the_persisted_policy_or_an_earlier_generati
             assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{case}");
         }
     }
+}
+
+/// A mismatch on a sandbox that inherits a template default under local
+/// authority sends a refresh when the row is stored under cluster
+/// authority, since a cluster override can still land on it. It sends none
+/// when the row is stored under local authority, which a cluster write
+/// doesn't change, or when the sandbox is orphaned.
+#[tokio::test(start_paused = true)]
+async fn a_mismatch_under_a_local_template_default_follows_the_stored_authority() {
+    let default = policy("default.example.test");
+    let wanted = policy("wanted.example.test");
+    let cases: [(&str, PolicyAuthority, bool, bool); 3] = [
+        ("stored cluster", PolicyAuthority::Cluster, false, true),
+        ("stored local", PolicyAuthority::Local, false, false),
+        ("orphaned", PolicyAuthority::Cluster, true, false),
+    ];
+    for (case, stored_authority, orphaned, refreshes) in cases {
+        let conn = crate::db::test_conn();
+        let id = insert_failed_sandbox(&conn, "user", None);
+        crate::db::set_network_policy_fields(&conn, &id, None, 0, stored_authority).unwrap();
+        if orphaned {
+            conn.execute(
+                "UPDATE sandboxes SET template = ?1 WHERE id = ?2",
+                [pplx_space_template_model::ORPHANED_SANDBOX_TEMPLATE, &id],
+            )
+            .unwrap();
+        }
+        // The recorder goes in through the service options, as production
+        // startup's sender does.
+        let refresh = Recorder::answering(Some(Ok(())));
+        let service = SandboxManagerService::new_with_options(
+            conn,
+            crate::service::SandboxManagerServiceOptions {
+                policy_refresh_sender: Some(refresh.sender()),
+                ..crate::service::SandboxManagerServiceOptions::for_test()
+            },
+        );
+        let local_default =
+            EffectiveNetworkPolicy::new(default.clone(), 0, PolicyAuthority::Local, true);
+        service
+            .template_network_policies
+            .get_or_fetch_with(TEMPLATE, move |_| async move { Ok(local_default) })
+            .await
+            .unwrap();
+        let reference = cluster(
+            EffectiveNetworkPolicyRefScope::Sandbox,
+            &id,
+            3,
+            &network_policy_hash(&wanted),
+        );
+
+        let error = start_expecting(&service, &id, &reference).await;
+
+        assert!(
+            pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+            "{case}: {error:?}"
+        );
+        let expected = if refreshes {
+            vec![id.parse::<SandboxId>().unwrap()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(refresh.sent(), expected, "{case}");
+    }
+}
+
+/// While a sandbox's refresh is in flight, another mismatch sends none.
+/// Once it times out, the next mismatch sends one again. A refresh that's
+/// late or refused leaves the answer the mismatch.
+#[tokio::test(start_paused = true)]
+async fn a_mismatch_sends_one_refresh_at_a_time_and_keeps_its_answer() {
+    let stored = policy("api.example.test");
+    for answer in [None, Some(Err(tonic::Code::Unavailable))] {
+        let conn = crate::db::test_conn();
+        let id = insert_failed_sandbox(&conn, "user", Some((&stored, 5, PolicyAuthority::Cluster)));
+        let later = cluster(
+            EffectiveNetworkPolicyRefScope::Sandbox,
+            &id,
+            6,
+            &network_policy_hash(&stored),
+        );
+        let refresh = Recorder::answering(answer);
+        let tracker = TaskTracker::new();
+        let service = SandboxManagerService {
+            policy_refresh: refresh.refresh(tracker.clone()),
+            ..SandboxManagerService::for_test(conn)
+        };
+
+        for _ in 0..2 {
+            let error = start_expecting(&service, &id, &later).await;
+            assert!(
+                pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+                "{answer:?}: {error:?}"
+            );
+            // Lets the request run, short of its timeout.
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let sent_while_waiting = refresh.sent().len();
+        tracker.close();
+        tracker.wait().await;
+        let error = start_expecting(&service, &id, &later).await;
+        assert!(
+            pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+            "{answer:?}: {error:?}"
+        );
+
+        let id = id.parse::<SandboxId>().unwrap();
+        match answer {
+            // In flight until it times out.
+            None => {
+                assert_eq!(sent_while_waiting, 1);
+                assert_eq!(refresh.sent(), vec![id, id]);
+            }
+            // Answered at once, so nothing is in flight at the next mismatch.
+            Some(_) => assert_eq!(refresh.sent(), vec![id, id, id]),
+        }
+    }
+}
+
+/// A Start without a reference sends no refresh.
+#[tokio::test(start_paused = true)]
+async fn an_unguarded_start_sends_no_refresh() {
+    let stored = policy("api.example.test");
+    let conn = crate::db::test_conn();
+    let id = insert_failed_sandbox(&conn, "user", Some((&stored, 5, PolicyAuthority::Cluster)));
+    let refresh = Recorder::answering(Some(Ok(())));
+    let service = SandboxManagerService {
+        policy_refresh: refresh.refresh(TaskTracker::new()),
+        ..SandboxManagerService::for_test(conn)
+    };
+
+    let _ = service
+        .start_sandbox(
+            StartRequest {
+                sandbox_id: id,
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+
+    assert!(refresh.sent().is_empty());
 }
 
 /// A seed of one template's default doesn't pass for a reference to
