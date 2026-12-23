@@ -23,6 +23,7 @@ async fn only_explicit_finish_completes_a_worker_upload() {
                     execution_id: uuid::Uuid::now_v7().to_string(),
                     path: path.display().to_string(),
                     append: true,
+                    ..Default::default()
                 })),
             }),
             Ok(WriteFrame {
@@ -187,6 +188,7 @@ async fn write_frames(
             execution_id: uuid::Uuid::now_v7().to_string(),
             path: path.display().to_string(),
             append,
+            ..Default::default()
         })),
     })];
     frames.extend(data.iter().map(|data| {

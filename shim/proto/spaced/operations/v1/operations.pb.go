@@ -832,8 +832,11 @@ type WriteOpen struct {
 	// `instance-mismatch` reason, unless this is the guest agent's instance ID.
 	// Older guests ignore it: check GUEST_OPERATION_INSTANCE_FENCING.
 	ExpectedInstanceId *string `protobuf:"bytes,5,opt,name=expected_instance_id,json=expectedInstanceId,proto3,oneof" json:"expected_instance_id,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// POSIX permission bits (0 to 0777) for the written file, applied before it
+	// is published. Absent keeps today's behavior. Refused with `append`.
+	Mode          *uint32 `protobuf:"varint,6,opt,name=mode,proto3,oneof" json:"mode,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *WriteOpen) Reset() {
@@ -901,6 +904,13 @@ func (x *WriteOpen) GetExpectedInstanceId() string {
 	return ""
 }
 
+func (x *WriteOpen) GetMode() uint32 {
+	if x != nil && x.Mode != nil {
+		return *x.Mode
+	}
+	return 0
+}
+
 type WriteResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	BytesWritten  uint64                 `protobuf:"varint,1,opt,name=bytes_written,json=bytesWritten,proto3" json:"bytes_written,omitempty"`
@@ -946,10 +956,12 @@ func (x *WriteResponse) GetBytesWritten() uint64 {
 }
 
 type WriteBatchEntry struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
-	Data          []byte                 `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
-	Append        bool                   `protobuf:"varint,3,opt,name=append,proto3" json:"append,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Path   string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	Data   []byte                 `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
+	Append bool                   `protobuf:"varint,3,opt,name=append,proto3" json:"append,omitempty"`
+	// As WriteOpen.mode.
+	Mode          *uint32 `protobuf:"varint,4,opt,name=mode,proto3,oneof" json:"mode,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1003,6 +1015,13 @@ func (x *WriteBatchEntry) GetAppend() bool {
 		return x.Append
 	}
 	return false
+}
+
+func (x *WriteBatchEntry) GetMode() uint32 {
+	if x != nil && x.Mode != nil {
+		return *x.Mode
+	}
+	return 0
 }
 
 type WriteBatchRequest struct {
@@ -4826,22 +4845,26 @@ const file_spaced_operations_v1_operations_proto_rawDesc = "" +
 	"\fWriteRequest\x12;\n" +
 	"\x04open\x18\x01 \x01(\v2%.space.spaced.operations.v1.WriteOpenH\x00R\x04open\x12\x14\n" +
 	"\x04data\x18\x02 \x01(\fH\x00R\x04dataB\t\n" +
-	"\amessage\"\xeb\x01\n" +
+	"\amessage\"\x8d\x02\n" +
 	"\tWriteOpen\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x16\n" +
 	"\x06append\x18\x02 \x01(\bR\x06append\x12,\n" +
 	"\x0fidempotency_key\x18\x03 \x01(\tH\x00R\x0eidempotencyKey\x88\x01\x01\x12\x17\n" +
 	"\x04user\x18\x04 \x01(\tH\x01R\x04user\x88\x01\x01\x125\n" +
-	"\x14expected_instance_id\x18\x05 \x01(\tH\x02R\x12expectedInstanceId\x88\x01\x01B\x12\n" +
+	"\x14expected_instance_id\x18\x05 \x01(\tH\x02R\x12expectedInstanceId\x88\x01\x01\x12\x17\n" +
+	"\x04mode\x18\x06 \x01(\rH\x03R\x04mode\x88\x01\x01B\x12\n" +
 	"\x10_idempotency_keyB\a\n" +
 	"\x05_userB\x17\n" +
-	"\x15_expected_instance_id\"4\n" +
+	"\x15_expected_instance_idB\a\n" +
+	"\x05_mode\"4\n" +
 	"\rWriteResponse\x12#\n" +
-	"\rbytes_written\x18\x01 \x01(\x04R\fbytesWritten\"Q\n" +
+	"\rbytes_written\x18\x01 \x01(\x04R\fbytesWritten\"s\n" +
 	"\x0fWriteBatchEntry\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
 	"\x04data\x18\x02 \x01(\fR\x04data\x12\x16\n" +
-	"\x06append\x18\x03 \x01(\bR\x06append\"\x8e\x02\n" +
+	"\x06append\x18\x03 \x01(\bR\x06append\x12\x17\n" +
+	"\x04mode\x18\x04 \x01(\rH\x00R\x04mode\x88\x01\x01B\a\n" +
+	"\x05_mode\"\x8e\x02\n" +
 	"\x11WriteBatchRequest\x12E\n" +
 	"\aentries\x18\x01 \x03(\v2+.space.spaced.operations.v1.WriteBatchEntryR\aentries\x12,\n" +
 	"\x0fidempotency_key\x18\x02 \x01(\tH\x00R\x0eidempotencyKey\x88\x01\x01\x12\x17\n" +
@@ -5369,6 +5392,7 @@ func file_spaced_operations_v1_operations_proto_init() {
 		(*WriteRequest_Data)(nil),
 	}
 	file_spaced_operations_v1_operations_proto_msgTypes[7].OneofWrappers = []any{}
+	file_spaced_operations_v1_operations_proto_msgTypes[9].OneofWrappers = []any{}
 	file_spaced_operations_v1_operations_proto_msgTypes[10].OneofWrappers = []any{}
 	file_spaced_operations_v1_operations_proto_msgTypes[12].OneofWrappers = []any{}
 	file_spaced_operations_v1_operations_proto_msgTypes[14].OneofWrappers = []any{}

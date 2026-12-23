@@ -8,6 +8,11 @@
 //! the temporary file. Anything else, and every append, is written in place as
 //! before.
 //!
+//! A write that asks for a mode never shows its content under another one: the
+//! mode is in force before a replacement is published, and before the first
+//! byte is written in place. A reader that already has the file open keeps its
+//! access to an in-place write.
+//!
 //! The temporary file's writes complete before the rename, which publishes
 //! it atomically. Neither the file nor the rename is synced; see
 //! [`Replacement::commit`].
@@ -40,6 +45,8 @@ pub(super) struct Replacement {
     /// copies the uploaded inode. Another user who may write the directory
     /// can replace the temporary name, but not this descriptor.
     upload: std::fs::File,
+    /// The mode the write asked for, which the in-place fallback applies too.
+    mode: Option<u32>,
     /// Committed or discarded, so there is nothing left to remove.
     settled: bool,
     tasks: tokio_util::task::TaskTracker,
@@ -79,6 +86,7 @@ impl Replacement {
     }
 
     pub(super) async fn commit(mut self) -> Result<(), Status> {
+        use std::os::unix::fs::PermissionsExt;
         let temporary = self.temporary.clone();
         let destination = self.destination.clone();
         let existing = self
@@ -88,7 +96,13 @@ impl Replacement {
             .transpose()
             .map_err(map_io_error)?;
         let upload = self.upload.try_clone().map_err(map_io_error)?;
+        let mode = self.mode;
         let replaced = tokio::task::spawn_blocking(move || {
+            // Only now that the upload is complete: a wider mode would let
+            // others write to it while it is still arriving.
+            if let Some(mode) = mode {
+                upload.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            }
             match std::fs::rename(&temporary, &destination) {
                 // Neither the temporary file nor the rename is synced: the
                 // rename publishes the complete file atomically, and the
@@ -108,7 +122,7 @@ impl Replacement {
                 // it in place, as the write would have done.
                 Err(error) if matches!(error.raw_os_error(), Some(libc::EBUSY | libc::EXDEV)) => {
                     match existing {
-                        Some(existing) => copy_upload_in_place(&upload, existing, &temporary),
+                        Some(existing) => copy_upload_in_place(&upload, existing, &temporary, mode),
                         None => Err(error),
                     }
                 }
@@ -131,6 +145,7 @@ fn copy_upload_in_place(
     upload: &std::fs::File,
     mut target: std::fs::File,
     temporary: &Path,
+    mode: Option<u32>,
 ) -> io::Result<()> {
     use std::io::Seek;
     use std::os::unix::fs::MetadataExt;
@@ -140,7 +155,7 @@ fn copy_upload_in_place(
     super::upload::set_direct_io(upload, false)?;
     let mut source = upload;
     source.rewind()?;
-    target.set_len(0)?;
+    empty_with_mode(&target, mode)?;
     target.rewind()?;
     // Between files this copies in the kernel (copy_file_range), with no
     // buffer to allocate after the destination is already truncated.
@@ -161,18 +176,54 @@ fn copy_upload_in_place(
     }
 }
 
+/// Empties `file` and gives it `mode`, if any. Its old content is never shown
+/// under a wider mode, and a mode the user may not set leaves the content alone.
+fn empty_with_mode(file: &std::fs::File, mode: Option<u32>) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(mode) = mode else {
+        return file.set_len(0);
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a mode can be set only on a regular file",
+        ));
+    }
+    let set_mode = |mode| file.set_permissions(std::fs::Permissions::from_mode(mode));
+    set_mode(metadata.permissions().mode() & mode)?;
+    file.set_len(0)?;
+    set_mode(mode)
+}
+
+/// Opens an existing or new destination to write in place with `mode`.
+fn open_in_place_with_mode(destination: &Path, mode: u32) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        // A FIFO without a reader must fail here instead of blocking.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(destination)?;
+    empty_with_mode(&file, Some(mode))?;
+    Ok(file)
+}
+
 /// Open the destination of a write: a temporary file to replace it with on
 /// completion where that is allowed, otherwise the destination itself.
 pub(super) async fn open_write_target(
     destination: PathBuf,
     append: bool,
+    mode: Option<u32>,
     owner_uid: u32,
     tasks: tokio_util::task::TaskTracker,
 ) -> Result<WriteTarget, Status> {
     if !append {
         let target = destination.clone();
         let replacement =
-            tokio::task::spawn_blocking(move || open_replacement(target, owner_uid, tasks))
+            tokio::task::spawn_blocking(move || open_replacement(target, mode, owner_uid, tasks))
                 .await
                 .map_err(|error| Status::internal(format!("file open task failed: {error}")))?
                 .map_err(map_io_error)?;
@@ -180,6 +231,17 @@ pub(super) async fn open_write_target(
             return Ok(WriteTarget {
                 file: tokio::fs::File::from_std(file),
                 replacement: Some(replacement),
+            });
+        }
+        if let Some(mode) = mode {
+            let file =
+                tokio::task::spawn_blocking(move || open_in_place_with_mode(&destination, mode))
+                    .await
+                    .map_err(|error| Status::internal(format!("file open task failed: {error}")))?
+                    .map_err(map_io_error)?;
+            return Ok(WriteTarget {
+                file: tokio::fs::File::from_std(file),
+                replacement: None,
             });
         }
     }
@@ -205,6 +267,7 @@ pub(super) async fn open_write_target(
 /// exists to prevent.
 fn open_replacement(
     destination: PathBuf,
+    mode: Option<u32>,
     owner_uid: u32,
     tasks: tokio_util::task::TaskTracker,
 ) -> io::Result<Option<(std::fs::File, Replacement)>> {
@@ -254,7 +317,12 @@ fn open_replacement(
     // A replacement for an existing one starts owner-only, so nobody gains
     // access the destination denies before it takes the destination's group
     // and mode: a descriptor opened meanwhile would outlive any later chmod.
-    let creation_mode = if metadata.is_some() { 0o600 } else { 0o666 };
+    // One with a requested mode stays owner-only until it is complete.
+    let creation_mode = if metadata.is_some() || mode.is_some() {
+        0o600
+    } else {
+        0o666
+    };
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -274,6 +342,7 @@ fn open_replacement(
         destination,
         existing,
         upload: file,
+        mode,
         settled: false,
         _ownership: tasks.token(),
         tasks,
@@ -292,6 +361,9 @@ fn open_replacement(
             // none, or it is written in place). With the destination's mode
             // applied, its named entries would take effect.
             remove_access_acl(&file)?;
+            if mode.is_some() {
+                return Ok(());
+            }
             file.set_permissions(std::fs::Permissions::from_mode(metadata.mode() & 0o7777))
         })();
         match keeps_metadata {

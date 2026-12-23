@@ -211,6 +211,74 @@ async fn close_allows_an_admitted_upload_to_finish() {
     service.drain().await.expect("complete drain");
 }
 
+// Both calls must hand the mode to the write, and refuse one they cannot apply
+// before the file exists.
+#[tokio::test]
+async fn a_write_sets_the_mode_or_is_refused() {
+    use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
+        WriteBatchEntry, WriteBatchRequest, WriteOpen, WriteRequest, filesystem_server::Filesystem,
+        write_request::Message,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let user = nix::unistd::User::from_uid(nix::unistd::Uid::current())
+        .unwrap()
+        .unwrap();
+    let service = ExecutionService::with_config(
+        CancellationToken::new(),
+        ExecutionServiceConfig {
+            filesystem_execution: FilesystemExecutionMode::Direct,
+            identity_policy: IdentityPolicy::Guest,
+            default_operation_user: GuestUserName::parse(user.name).unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    for (name, mode, append, applied) in [
+        ("private", 0o600, false, true),
+        ("special-bits", 0o1000, false, false),
+        ("append", 0o600, true, false),
+    ] {
+        let streamed = directory.path().join(format!("{name}-streamed"));
+        let batched = directory.path().join(format!("{name}-batched"));
+        let open = WriteOpen {
+            path: streamed.display().to_string(),
+            append,
+            mode: Some(mode),
+            ..Default::default()
+        };
+        let entry = WriteBatchEntry {
+            path: batched.display().to_string(),
+            append,
+            mode: Some(mode),
+            ..Default::default()
+        };
+        let messages = [Ok(WriteRequest {
+            message: Some(Message::Open(open)),
+        })];
+        let input = Request::new(futures_util::stream::iter(messages));
+        let batch = Request::new(WriteBatchRequest {
+            entries: vec![entry],
+            ..Default::default()
+        });
+        let files = service.filesystem_service();
+        for (path, result) in [
+            (streamed, service.write_file(input).await.map(drop)),
+            (batched, files.write_batch(batch).await.map(drop)),
+        ] {
+            let written = std::fs::metadata(&path)
+                .ok()
+                .map(|file| file.permissions().mode() & 0o7777);
+            assert_eq!(written, applied.then_some(mode), "{path:?}: {result:?}");
+            assert_eq!(
+                result.err().map(|error| error.code()),
+                (!applied).then_some(tonic::Code::InvalidArgument),
+                "{path:?}"
+            );
+        }
+    }
+}
+
 // A FIFO makes the physical syscall outlive cancellation without depending on
 // slow disks. Drain must retain the syscall and observe completion after release.
 #[tokio::test]
@@ -252,11 +320,13 @@ async fn drain_retains_cancelled_direct_io_and_temporary_file_cleanup() {
                 path: marker.display().to_string(),
                 data: b"first effect".to_vec(),
                 append: false,
+                ..Default::default()
             },
             WriteBatchEntry {
                 path: fifo.display().to_string(),
                 data: vec![b'x'; 1024 * 1024],
                 append: true,
+                ..Default::default()
             },
         ],
         idempotency_key: Some("drain-blocked-io".into()),

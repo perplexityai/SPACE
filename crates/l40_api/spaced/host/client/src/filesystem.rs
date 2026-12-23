@@ -188,6 +188,7 @@ impl SpacedHostClient {
                             idempotency_key: proto_idempotency_key(idempotency_key),
                             user: user.map(|user| user.as_str().to_string()),
                             expected_instance_id: None,
+                            mode: None,
                         })),
                     };
                     // Retries share the supplied payload; only the next frame
@@ -217,11 +218,7 @@ impl SpacedHostClient {
     /// than ended and the guest doesn't commit the bytes it already received.
     pub async fn write_stream_with_idempotency<S>(
         &self,
-        path: String,
-        append: bool,
-        idempotency_key: Option<String>,
-        user: Option<GuestUserName>,
-        expected_instance_id: Option<String>,
+        mut open: proto::WriteOpen,
         data: S,
     ) -> Result<proto::WriteResponse, tonic::Status>
     where
@@ -229,16 +226,18 @@ impl SpacedHostClient {
     {
         use futures_util::StreamExt;
 
-        let path = GuestPath::parse(path).map_err(invalid_argument_status)?;
-        let idempotency_key = idempotency_key_or_generated(idempotency_key, append)?;
+        GuestPath::parse(&open.path).map_err(invalid_argument_status)?;
+        open.user
+            .as_ref()
+            .map(GuestUserName::parse)
+            .transpose()
+            .map_err(invalid_argument_status)?;
+        open.idempotency_key = proto_idempotency_key(idempotency_key_or_generated(
+            open.idempotency_key,
+            open.append,
+        )?);
         let open = WriteRequest {
-            message: Some(proto::write_request::Message::Open(proto::WriteOpen {
-                path: path.expose().to_string(),
-                append,
-                idempotency_key: proto_idempotency_key(idempotency_key),
-                user: user.map(|user| user.as_str().to_string()),
-                expected_instance_id,
-            })),
+            message: Some(proto::write_request::Message::Open(open)),
         };
         let (input_failed, input_failure) = tokio::sync::oneshot::channel();
         let data = futures_util::stream::unfold(
@@ -370,8 +369,8 @@ impl SpacedHostClient {
         let entries = entries
             .into_iter()
             .map(|entry| {
-                let path = GuestPath::parse(entry.path).map_err(invalid_argument_status)?;
-                Ok((path, entry.data, entry.append))
+                GuestPath::parse(&entry.path).map_err(invalid_argument_status)?;
+                Ok(entry)
             })
             .collect::<Result<Vec<_>, tonic::Status>>()?;
         let idempotency_key = idempotency_key_or_generated(idempotency_key, true)?;
@@ -383,14 +382,7 @@ impl SpacedHostClient {
             async move {
                 client
                     .write_batch(WriteBatchRequest {
-                        entries: entries
-                            .into_iter()
-                            .map(|(path, data, append)| WriteBatchEntry {
-                                path: path.expose().to_string(),
-                                data,
-                                append,
-                            })
-                            .collect(),
+                        entries,
                         idempotency_key: proto_idempotency_key(idempotency_key),
                         user: user.map(|user| user.as_str().to_string()),
                         expected_instance_id,

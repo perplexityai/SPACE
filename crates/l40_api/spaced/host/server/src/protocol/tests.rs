@@ -10,7 +10,8 @@ fn batch_entry_budget_is_enforced_before_forwarding() {
                 WriteBatchEntry {
                     path: "/tmp/file".into(),
                     data: Vec::new(),
-                    append: false
+                    append: false,
+                    ..Default::default()
                 };
                 count
             ],

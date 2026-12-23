@@ -107,8 +107,14 @@ pub(super) async fn write(
         .map_err(|_| Status::invalid_argument("invalid execution id"))?;
     let path = guest_path::normalize_for_account(&open.path, account)?;
     let owner_uid = owner.map_or_else(effective_uid, |(uid, _)| uid);
-    let WriteTarget { file, replacement } =
-        open_write_target(path.expose().into(), open.append, owner_uid, tasks.clone()).await?;
+    let WriteTarget { file, replacement } = open_write_target(
+        path.expose().into(),
+        open.append,
+        open.mode,
+        owner_uid,
+        tasks.clone(),
+    )
+    .await?;
     let mut file = UploadWriter::new(file, open.append, buffers)
         .await
         .map_err(map_io_error)?;
@@ -175,6 +181,7 @@ pub(super) async fn write_batch(
         } = open_write_target(
             path.expose().into(),
             entry.append,
+            entry.mode,
             effective_uid(),
             tasks.clone(),
         )

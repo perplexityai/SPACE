@@ -74,6 +74,9 @@ message WriteOpen {
   // `instance-mismatch` reason, unless this is the guest agent's instance ID.
   // Older guests ignore it: check GUEST_OPERATION_INSTANCE_FENCING.
   optional string expected_instance_id = 5;
+  // POSIX permission bits (0 to 0777) for the written file, applied before it
+  // is published. Absent keeps today's behavior. Refused with `append`.
+  optional uint32 mode = 6;
 }
 message WriteResponse { uint64 bytes_written = 1; }
 
@@ -81,6 +84,8 @@ message WriteBatchEntry {
   string path = 1;
   bytes data = 2;
   bool append = 3;
+  // As WriteOpen.mode.
+  optional uint32 mode = 4;
 }
 message WriteBatchRequest {
   repeated WriteBatchEntry entries = 1;

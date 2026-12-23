@@ -31,6 +31,20 @@ pub fn validate_optional_duration(
         .transpose()
 }
 
+/// Checks the mode a write asks for. An append keeps its file, mode included.
+pub fn validate_file_mode(mode: Option<u32>, append: bool) -> Result<(), Status> {
+    match mode {
+        None => Ok(()),
+        Some(_) if append => Err(Status::invalid_argument(
+            "mode cannot be set on an append write",
+        )),
+        Some(0..=0o777) => Ok(()),
+        Some(_) => Err(Status::invalid_argument(
+            "mode must be permission bits, 0 to 0777",
+        )),
+    }
+}
+
 /// How long a guest keeps a process's output after it exits. A retried start
 /// replays that output, so a request shorter than the default keeps the default.
 pub fn output_retention(

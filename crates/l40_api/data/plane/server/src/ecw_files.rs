@@ -1060,6 +1060,7 @@ where
                             idempotency_key: None,
                             user: state.user.clone().map(|user| user.as_str().to_string()),
                             expected_instance_id: None,
+                            mode: None,
                         })),
                     }),
                 };
@@ -1139,6 +1140,7 @@ impl ReplayableSpacedWrite {
                     idempotency_key: None,
                     user: user.as_ref().map(|user| user.as_str().to_string()),
                     expected_instance_id: None,
+                    mode: None,
                 })
             } else {
                 let start = (index - 1) * E2B_FILE_WRITE_CHUNK_BYTES;

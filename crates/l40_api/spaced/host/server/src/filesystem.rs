@@ -282,23 +282,30 @@ impl Filesystem for SpacedHostService {
         // The open message says which features the write uses, and it arrives
         // with the body. The connection is already negotiated, so asking now
         // sends nothing.
-        let can_fence = lease
-            .client()
-            .authorize(Requirement::Features(
-                GuestOperation::Files,
-                [Some(GuestOperation::InstanceFencing), None],
-            ))
-            .await;
+        let supports = async |feature| {
+            lease
+                .client()
+                .authorize(Requirement::Features(
+                    GuestOperation::Files,
+                    [Some(feature), None],
+                ))
+                .await
+        };
+        let can_fence = supports(GuestOperation::InstanceFencing).await;
+        let can_set_mode = supports(GuestOperation::FileMode).await;
         let client_generation = lease.generation();
         let mut client = lease.into_client().client;
 
         let body_started_at = Instant::now();
         let input = futures_util::StreamExt::map(input, move |message| {
             let message = message?;
-            if let Some(proto::write_request::Message::Open(open)) = &message.message
-                && open.expected_instance_id.is_some()
-            {
-                can_fence.clone()?;
+            if let Some(proto::write_request::Message::Open(open)) = &message.message {
+                if open.expected_instance_id.is_some() {
+                    can_fence.clone()?;
+                }
+                if open.mode.is_some() {
+                    can_set_mode.clone()?;
+                }
             }
             map_write_request(message)
         });
@@ -359,7 +366,14 @@ impl Filesystem for SpacedHostService {
                 "bridge_guest_write_batch_connect",
                 Requirement::Features(
                     GuestOperation::Files,
-                    [fencing(request.expected_instance_id.as_ref()), None],
+                    [
+                        fencing(request.expected_instance_id.as_ref()),
+                        request
+                            .entries
+                            .iter()
+                            .any(|entry| entry.mode.is_some())
+                            .then_some(GuestOperation::FileMode),
+                    ],
                 ),
             )
             .await?;

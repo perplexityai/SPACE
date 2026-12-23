@@ -52,6 +52,7 @@ impl GuestPlatform {
                 GuestOperation::InstanceFencing,
                 GuestOperation::OutputRetention,
                 GuestOperation::FileDiscovery,
+                GuestOperation::FileMode,
             ]
             .map(|op| op as i32)
             .to_vec(),

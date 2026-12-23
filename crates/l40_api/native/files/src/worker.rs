@@ -90,6 +90,7 @@ pub fn spaced_write_requests(
                 idempotency_key: Some(idempotency_key.as_str().to_string()),
                 user: user.map(|user| user.as_str().to_string()),
                 expected_instance_id: None,
+                mode: None,
             })),
         }),
     });

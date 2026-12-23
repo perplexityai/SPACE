@@ -150,6 +150,7 @@ pub fn decode_write_batch_entries(
             path,
             data,
             append: entry.append,
+            mode: None,
         });
     }
     Ok(decoded)

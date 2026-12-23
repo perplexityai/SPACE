@@ -695,11 +695,13 @@ async fn bridge_guest_write_batch_creates_files() {
                         path: first.display().to_string(),
                         data: b"a".to_vec(),
                         append: false,
+                        ..Default::default()
                     },
                     pplx_space_spaced_guest_protocol::proto::bridge_guest::WriteBatchEntry {
                         path: second.display().to_string(),
                         data: b"b".to_vec(),
                         append: false,
+                        ..Default::default()
                     },
                 ],
                 idempotency_key: Some("batch-1".into()),
@@ -731,11 +733,13 @@ async fn bridge_guest_write_batch_failure_replays_error_without_rewrite() {
                 path: first.display().to_string(),
                 data: b"a".to_vec(),
                 append: false,
+                ..Default::default()
             },
             pplx_space_spaced_guest_protocol::proto::bridge_guest::WriteBatchEntry {
                 path: missing_parent.display().to_string(),
                 data: b"b".to_vec(),
                 append: false,
+                ..Default::default()
             },
         ],
         idempotency_key: Some("batch-partial".into()),

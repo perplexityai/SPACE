@@ -372,7 +372,7 @@ async fn operation_connection_does_not_inherit_readiness_capabilities() {
 // those that do not.
 #[tokio::test]
 async fn requests_using_a_feature_the_guest_lacks_are_refused() {
-    use pplx_space_spaced_guest_protocol::proto::operations::WriteBatchEntry;
+    use pplx_space_spaced_guest_protocol::proto::operations::{WriteBatchEntry, WriteOpen};
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("bridge.sock");
     let task =
@@ -394,11 +394,11 @@ async fn requests_using_a_feature_the_guest_lacks_are_refused() {
             .map(drop);
         let write = client
             .write_stream_with_idempotency(
-                "/tmp/test-file".into(),
-                false,
-                None,
-                None,
-                expected.clone(),
+                WriteOpen {
+                    path: "/tmp/test-file".into(),
+                    expected_instance_id: expected.clone(),
+                    ..Default::default()
+                },
                 futures_util::stream::iter([Ok(b"hello".to_vec())]),
             )
             .await
@@ -412,6 +412,31 @@ async fn requests_using_a_feature_the_guest_lacks_are_refused() {
                 None,
                 None,
                 expected.clone(),
+            )
+            .await
+            .map(drop);
+        let mode = expected.as_ref().map(|_| 0o600);
+        let write_mode = client
+            .write_stream_with_idempotency(
+                WriteOpen {
+                    path: "/tmp/test-file".into(),
+                    mode,
+                    ..Default::default()
+                },
+                futures_util::stream::iter([Ok(b"hello".to_vec())]),
+            )
+            .await
+            .map(drop);
+        let batch_mode = client
+            .write_batch_as_user(
+                vec![WriteBatchEntry {
+                    path: "/tmp/test-file".into(),
+                    mode,
+                    ..Default::default()
+                }],
+                None,
+                None,
+                None,
             )
             .await
             .map(drop);
@@ -440,6 +465,8 @@ async fn requests_using_a_feature_the_guest_lacks_are_refused() {
             ("output_retention", retention),
             ("write", write),
             ("write_batch", batch),
+            ("write mode", write_mode),
+            ("write_batch mode", batch_mode),
             ("rename", rename),
         ] {
             let refused = result

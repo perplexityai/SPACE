@@ -192,6 +192,7 @@ pub(super) async fn run() {
             path: path.display().to_string(),
             data: b"once".to_vec(),
             append: true,
+            ..Default::default()
         }],
         idempotency_key: Some("embedding-write".into()),
         ..Default::default()

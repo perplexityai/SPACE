@@ -563,6 +563,9 @@ impl filesystem_server::Filesystem for Filesystem {
         };
         self.admission
             .require_instance(open.expected_instance_id.take().as_deref())?;
+        if open.mode.is_some() {
+            return Err(super::unsupported("Windows files have no POSIX mode"));
+        }
         let p = self.path(&open.path, open.user.as_deref())?;
         if open.append && open.idempotency_key.is_none() {
             return Err(Status::failed_precondition(
@@ -603,6 +606,9 @@ impl filesystem_server::Filesystem for Filesystem {
             || r.entries.iter().map(|e| e.data.len()).sum::<usize>() > MAX_BYTES
         {
             return Err(Status::resource_exhausted("write batch exceeds bound"));
+        }
+        if r.entries.iter().any(|entry| entry.mode.is_some()) {
+            return Err(super::unsupported("Windows files have no POSIX mode"));
         }
         let hash = fingerprint("batch", &r);
         let mut entries = Vec::new();

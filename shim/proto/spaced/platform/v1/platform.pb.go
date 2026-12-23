@@ -93,6 +93,8 @@ const (
 	GuestOperation_GUEST_OPERATION_OUTPUT_RETENTION GuestOperation = 12
 	// Canonicalize and Walk.
 	GuestOperation_GUEST_OPERATION_FILE_DISCOVERY GuestOperation = 13
+	// WriteOpen.mode and WriteBatchEntry.mode.
+	GuestOperation_GUEST_OPERATION_FILE_MODE GuestOperation = 14
 )
 
 // Enum value maps for GuestOperation.
@@ -112,6 +114,7 @@ var (
 		11: "GUEST_OPERATION_INSTANCE_FENCING",
 		12: "GUEST_OPERATION_OUTPUT_RETENTION",
 		13: "GUEST_OPERATION_FILE_DISCOVERY",
+		14: "GUEST_OPERATION_FILE_MODE",
 	}
 	GuestOperation_value = map[string]int32{
 		"GUEST_OPERATION_UNSPECIFIED":                 0,
@@ -128,6 +131,7 @@ var (
 		"GUEST_OPERATION_INSTANCE_FENCING":            11,
 		"GUEST_OPERATION_OUTPUT_RETENTION":            12,
 		"GUEST_OPERATION_FILE_DISCOVERY":              13,
+		"GUEST_OPERATION_FILE_MODE":                   14,
 	}
 )
 
@@ -284,7 +288,7 @@ const file_spaced_platform_v1_platform_proto_rawDesc = "" +
 	"\aGuestOs\x12\x18\n" +
 	"\x14GUEST_OS_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eGUEST_OS_LINUX\x10\x01\x12\x14\n" +
-	"\x10GUEST_OS_WINDOWS\x10\x02*\xf4\x03\n" +
+	"\x10GUEST_OS_WINDOWS\x10\x02*\x93\x04\n" +
 	"\x0eGuestOperation\x12\x1f\n" +
 	"\x1bGUEST_OPERATION_UNSPECIFIED\x10\x00\x12\x1b\n" +
 	"\x17GUEST_OPERATION_PROCESS\x10\x01\x12'\n" +
@@ -300,7 +304,8 @@ const file_spaced_platform_v1_platform_proto_rawDesc = "" +
 	"\x12$\n" +
 	" GUEST_OPERATION_INSTANCE_FENCING\x10\v\x12$\n" +
 	" GUEST_OPERATION_OUTPUT_RETENTION\x10\f\x12\"\n" +
-	"\x1eGUEST_OPERATION_FILE_DISCOVERY\x10\r*T\n" +
+	"\x1eGUEST_OPERATION_FILE_DISCOVERY\x10\r\x12\x1d\n" +
+	"\x19GUEST_OPERATION_FILE_MODE\x10\x0e*T\n" +
 	"\fGuestSetting\x12\x1d\n" +
 	"\x19GUEST_SETTING_UNSPECIFIED\x10\x00\x12%\n" +
 	"!GUEST_SETTING_PRIVILEGE_ELEVATION\x10\x01b\x06proto3"

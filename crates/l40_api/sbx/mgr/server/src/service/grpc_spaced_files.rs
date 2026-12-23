@@ -744,15 +744,8 @@ impl SandboxManagerService {
         // Parse the wire-shaped user into the typed wrapper at the proto
         // boundary, mirroring how `path` and `idempotency_key` are validated
         // before crossing into the host client (and the bridge below it).
-        let user = parse_operation_user(open.user)?;
-        let write = client.write_stream_with_idempotency(
-            open.path,
-            open.append,
-            open.idempotency_key,
-            user,
-            open.expected_instance_id,
-            data,
-        );
+        parse_operation_user(open.user.clone())?;
+        let write = client.write_stream_with_idempotency(open, data);
         // Dropping the write on an identity change cancels it, so the guest
         // doesn't commit what it received.
         let response = tokio::select! {

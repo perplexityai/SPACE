@@ -132,6 +132,7 @@ async fn run() {
                     path: path.display().to_string(),
                     data: vec![42; limit],
                     append: keyed,
+                    ..Default::default()
                 }],
                 idempotency_key: keyed.then(|| "k".to_owned()),
                 user: None,
@@ -193,11 +194,13 @@ async fn run() {
                     path: path.display().to_string(),
                     data: b"once".to_vec(),
                     append: true,
+                    ..Default::default()
                 },
                 WriteBatchEntry {
                     path: "/dev/full".into(),
                     data: b"fails".to_vec(),
                     append: true,
+                    ..Default::default()
                 },
             ],
             idempotency_key: Some("partial-enospc".into()),
@@ -333,11 +336,13 @@ async fn run() {
                     path: batch_path.display().to_string(),
                     data: b"once".to_vec(),
                     append: true,
+                    ..Default::default()
                 },
                 WriteBatchEntry {
                     path: fifo.display().to_string(),
                     data: b"blocked".to_vec(),
                     append: true,
+                    ..Default::default()
                 },
             ],
             idempotency_key: Some(format!("partial-batch-{kill_worker}")),

@@ -310,11 +310,10 @@ async fn failed_input_mid_stream_commits_nothing_in_the_guest() {
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             client.write_stream_with_idempotency(
-                target.display().to_string(),
-                false,
-                None,
-                None,
-                None,
+                pplx_space_spaced_guest_protocol::proto::operations::WriteOpen {
+                    path: target.display().to_string(),
+                    ..Default::default()
+                },
                 data,
             ),
         )

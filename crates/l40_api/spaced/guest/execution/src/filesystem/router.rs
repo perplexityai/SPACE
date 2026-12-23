@@ -420,6 +420,7 @@ impl FilesystemHandle {
             open.expected_instance_id.as_deref(),
             &self.instance_id,
         )?;
+        pplx_space_spaced_guest_protocol::validate_file_mode(open.mode, open.append)?;
         let direct_owner = open
             .user
             .clone()
@@ -453,6 +454,7 @@ impl FilesystemHandle {
                 execution_id: uuid::Uuid::now_v7().to_string(),
                 path: open.path,
                 append: open.append,
+                mode: open.mode,
             })),
         })
         .map_err(|_| Status::internal("new worker stream unavailable"))?;
@@ -1226,6 +1228,9 @@ impl Filesystem for FilesystemHandle {
         )?;
         if request.entries.len() > pplx_space_guest_process::MAX_WRITE_BATCH_ENTRIES {
             return Err(Status::invalid_argument("too many write_batch entries"));
+        }
+        for entry in &request.entries {
+            pplx_space_spaced_guest_protocol::validate_file_mode(entry.mode, entry.append)?;
         }
         let user = self.effective_user(request.user)?;
         let key = if request.entries.iter().any(|entry| entry.append) {

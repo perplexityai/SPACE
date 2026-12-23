@@ -216,6 +216,7 @@ async fn worker_admission_rejection_allows_same_key_retry_after_capacity_recover
                             path: path.display().to_string(),
                             data: b"after".to_vec(),
                             append: true,
+                            ..Default::default()
                         }],
                         idempotency_key: Some(format!("retry-{kind:?}")),
                         user: None,
@@ -296,6 +297,7 @@ async fn large_duplicate_batches_share_native_and_transport_budget_and_recover()
                         path: "/must-not-execute-duplicate".into(),
                         data: vec![42; filesystem_limits::MAX_MESSAGE_BYTES - 1024],
                         append: true,
+                        ..Default::default()
                     }],
                     idempotency_key: Some(key),
                     user: None,
@@ -376,11 +378,13 @@ async fn cancelled_batch_keeps_payload_admission_until_blocking_io_settles() {
                     path: marker.display().to_string(),
                     data: b"started".to_vec(),
                     append: false,
+                    ..Default::default()
                 },
                 WriteBatchEntry {
                     path: fifo.display().to_string(),
                     data: b"blocked".to_vec(),
                     append: true,
+                    ..Default::default()
                 },
             ],
             idempotency_key: Some("cancelled-batch".into()),
@@ -503,6 +507,7 @@ async fn native_messages_allow_exactly_the_size_limit() {
             path: path.display().to_string(),
             data: vec![42; filesystem_limits::MAX_MESSAGE_BYTES],
             append: false,
+            ..Default::default()
         }],
         ..Default::default()
     };

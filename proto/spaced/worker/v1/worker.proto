@@ -48,6 +48,7 @@ message WriteStart {
   string execution_id = 1;
   string path = 2;
   bool append = 3;
+  optional uint32 mode = 4;
 }
 message Finish {}
 message Abort {}
