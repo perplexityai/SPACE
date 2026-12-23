@@ -10149,7 +10149,9 @@ pub(crate) mod service_tests {
         .unwrap()
     }
 
-    fn direct_route_identity_proto(generation: i64) -> crate::proto::SpaceApiRouteIdentity {
+    pub(crate) fn direct_route_identity_proto(
+        generation: i64,
+    ) -> crate::proto::SpaceApiRouteIdentity {
         crate::proto::SpaceApiRouteIdentity {
             route_generation: u64::try_from(generation).ok(),
             current_node_id: Some("019f8000-0000-7000-8000-0000000000fe".to_string()),
@@ -10174,7 +10176,7 @@ pub(crate) mod service_tests {
 
     /// `StartRequest` for the checkpoint/base-snapshot restore path, with
     /// every other field at its wire default.
-    fn checkpoint_start_request(
+    pub(crate) fn checkpoint_start_request(
         sandbox_id: impl Into<String>,
         checkpoint: &str,
         route_identity: Option<crate::proto::SpaceApiRouteIdentity>,

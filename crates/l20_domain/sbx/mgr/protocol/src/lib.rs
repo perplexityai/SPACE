@@ -284,10 +284,10 @@ pub const EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE: &str =
 /// Serving while Create, Start and pool adoption check the expected policy
 /// reference (or digest) a caller sends and answer the reference they
 /// accepted in `accepted_policy_ref`, independently of whether forward rules
-/// are accepted. The answer names the policy the check read: a concurrent
-/// network policy update may already have replaced it, and the gateway then
-/// enforces the newer one. A caller that finds the service missing or not
-/// serving treats the node as unguarded.
+/// are accepted. Start's answer names the policy its check read: a
+/// concurrent network policy update may already have replaced it, and the
+/// gateway enforces the newer one once it is delivered. A caller that finds
+/// the service missing or not serving treats the node as unguarded.
 pub const GUARDED_POLICY_DELIVERY_HEALTH_SERVICE: &str =
     "space.sandbox-manager.capability.guarded-policy-delivery.v1";
 

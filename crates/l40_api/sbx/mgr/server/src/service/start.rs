@@ -2108,7 +2108,8 @@ impl SandboxManagerService {
         // Every path below may launch, so the expected policy reference is
         // checked against the persisted policy first. The answer names the
         // policy read here; a network policy update that lands before the
-        // launch replaces it, and the gateway then enforces the newer one.
+        // launch replaces it, and the gateway enforces the newer one once it
+        // is delivered.
         *accepted_policy_ref = self
             .boxed_check_start_policy_ref(&sandbox, &start_ctx)
             .await?;

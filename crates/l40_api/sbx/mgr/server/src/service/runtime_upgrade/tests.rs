@@ -2176,8 +2176,14 @@ fn requests_are_parsed_strictly() {
         (
             "expected policy reference",
             Box::new(|r| {
-                r.start.as_mut().unwrap().expected_policy_ref =
-                    "cluster:sandbox:owner:1:hash".into();
+                let reference = pplx_space_net_common::EffectiveNetworkPolicyRef::cluster(
+                    pplx_space_net_common::EffectiveNetworkPolicyRefScope::Sandbox,
+                    r.sandbox_id.clone(),
+                    1,
+                    "ab".repeat(32),
+                )
+                .unwrap();
+                r.start.as_mut().unwrap().expected_policy_ref = reference.to_string();
             }),
         ),
         (

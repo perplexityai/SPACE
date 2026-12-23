@@ -3564,10 +3564,10 @@ type StartResponse struct {
 	// On a Start with expected_policy_ref, the reference of the persisted
 	// policy the Start checked, which can be newer than the expected one. A
 	// SetNetworkPolicy that lands while the Start runs may already have
-	// replaced that policy, and the gateway then enforces the newer one, so
-	// this names what the Start checked, not what is enforced. Empty
-	// otherwise, and from a Sandbox Manager that predates the field, which a
-	// guarded caller treats as not guarded.
+	// replaced that policy, and the gateway enforces the newer one once it is
+	// delivered, so this names what the Start checked, not what is enforced.
+	// Empty otherwise, and from a Sandbox Manager that predates the field,
+	// which a guarded caller treats as not guarded.
 	AcceptedPolicyRef string `protobuf:"bytes,10,opt,name=accepted_policy_ref,json=acceptedPolicyRef,proto3" json:"accepted_policy_ref,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache

@@ -895,7 +895,17 @@ async fn an_upgrade_start_with_an_expected_policy_ref_is_refused_before_anything
             operation_id,
             WakeTargetState::Started,
         );
-        request.start.as_mut().unwrap().expected_policy_ref = "cluster:sandbox:owner:1:hash".into();
+        // A well-formed reference to this sandbox, so only the upgrade's
+        // refusal of any reference can turn it away.
+        request.start.as_mut().unwrap().expected_policy_ref =
+            pplx_space_net_common::EffectiveNetworkPolicyRef::cluster(
+                pplx_space_net_common::EffectiveNetworkPolicyRefScope::Sandbox,
+                f.sandbox_id.to_string(),
+                1,
+                "ab".repeat(32),
+            )
+            .unwrap()
+            .to_string();
         let before = (f.row(), report(&f.service, &f.sandbox_id, operation_id));
 
         let error = upgrade(&service, request).await.unwrap_err();

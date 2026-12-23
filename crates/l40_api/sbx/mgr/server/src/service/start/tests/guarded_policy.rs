@@ -464,11 +464,16 @@ async fn a_guarded_checkpoint_reattach_answers_the_persisted_reference() {
 
 /// A guarded retry of an interrupted restore whose persisted policy is older
 /// than the reference is refused and leaves the row as it was. A network
-/// policy update still lands on the restoring row, and the same reference
-/// then passes, so the retry goes on to settle the restore.
-#[tokio::test(start_paused = true)]
-async fn a_refused_restoring_retry_converges_once_the_policy_is_updated() {
-    use crate::service::tests::service_tests::insert_remote_restoring_sandbox;
+/// policy update still lands on the restoring row, and the same retry then
+/// passes the check and goes on to restore staging, which keeps the row
+/// restoring when it can't reach the snapshot.
+#[tokio::test]
+async fn a_refused_restoring_retry_reaches_restore_staging_once_the_policy_is_updated() {
+    use crate::restore_operation::{RestoreOrigin, RestorePhase};
+    use crate::service::tests::service_tests::{
+        checkpoint_start_request, direct_route_identity_proto, insert_remote_restoring_sandbox,
+        service_with_runtime_probe,
+    };
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
     insert_remote_restoring_sandbox(
@@ -479,7 +484,7 @@ async fn a_refused_restoring_retry_converges_once_the_policy_is_updated() {
     let saved = policy("saved.example.test");
     crate::db::set_network_policy_fields(&conn, &id, Some(&saved), 2, PolicyAuthority::Cluster)
         .unwrap();
-    let service = SandboxManagerService::for_test(conn);
+    let service = service_with_runtime_probe(conn, false);
     let current = policy("current.example.test");
     let reference = cluster(
         EffectiveNetworkPolicyRefScope::Sandbox,
@@ -488,10 +493,12 @@ async fn a_refused_restoring_retry_converges_once_the_policy_is_updated() {
         &network_policy_hash(&current),
     );
     let retry = || StartRequest {
-        sandbox_id: id.clone(),
-        checkpoint: Some(crate::service::create_support::SUSPEND_CHECKPOINT.to_owned()),
         expected_policy_ref: reference.clone(),
-        ..Default::default()
+        ..checkpoint_start_request(
+            id.clone(),
+            crate::service::create_support::SUSPEND_CHECKPOINT,
+            Some(direct_route_identity_proto(1)),
+        )
     };
     let before = service.lookup_sandbox(&id).unwrap();
 
@@ -528,19 +535,24 @@ async fn a_refused_restoring_retry_converges_once_the_policy_is_updated() {
         before.state,
         "the update leaves the restore where it was"
     );
-    // The retry goes on past the check; whatever it meets next in this
-    // harness, it isn't a mismatch.
-    if let Ok(Err(error)) = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        service.start_sandbox(retry(), false),
-    )
-    .await
-    {
-        assert!(
-            !pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
-            "the updated policy passes: {error:?}"
-        );
-    }
+
+    let error = service
+        .start_sandbox(retry(), false)
+        .await
+        .expect_err("the test has no reachable snapshot to stage");
+
+    assert_eq!(error.code(), tonic::Code::Unavailable, "{error:?}");
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(
+        row.state,
+        crate::state::SandboxStatus::from(SandboxState::Restoring)
+    );
+    let operation = row
+        .restore_operation
+        .as_ref()
+        .expect("the restore stays persisted");
+    assert_eq!(operation.origin(), RestoreOrigin::Remote);
+    assert_eq!(operation.phase(), RestorePhase::ArtifactStaging);
 }
 
 /// The Start RPC without a reference is refused, marked for this sandbox,
