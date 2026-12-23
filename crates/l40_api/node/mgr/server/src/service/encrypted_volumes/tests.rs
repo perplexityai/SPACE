@@ -24,6 +24,7 @@ async fn dek_fetch_bounds_connection_and_retries_only_not_found() {
 
     for (code, expected_calls) in [
         (tonic::Code::NotFound, DEK_PLACEMENT_MAX_ATTEMPTS),
+        (tonic::Code::Unavailable, 1),
         (tonic::Code::PermissionDenied, 1),
         (tonic::Code::FailedPrecondition, 1),
     ] {
@@ -63,6 +64,34 @@ async fn dek_fetch_bounds_connection_and_retries_only_not_found() {
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert_eq!(started.elapsed(), DEK_FETCH_BUDGET);
     }
+
+    calls.set(0);
+    let started = tokio::time::Instant::now();
+    let fetch = fetch_dek_with_placement_retry(
+        async {
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            Ok(())
+        },
+        |()| {
+            let attempt = calls.get() + 1;
+            calls.set(attempt);
+            async move {
+                if attempt == 1 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    Err(Status::not_found("sandbox not found"))
+                } else {
+                    std::future::pending::<Result<(), Status>>().await
+                }
+            }
+        },
+    );
+    let error = tokio::time::timeout(DEK_FETCH_BUDGET + Duration::from_secs(1), fetch)
+        .await
+        .expect("connection and all attempts must share one deadline")
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    assert_eq!(calls.get(), 2);
+    assert_eq!(started.elapsed(), DEK_FETCH_BUDGET);
 }
 
 /// Root reads the copy across the uploader's actual DAC boundary, as uid 65534

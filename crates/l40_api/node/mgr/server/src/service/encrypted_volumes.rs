@@ -633,15 +633,18 @@ async fn fetch_sandbox_volume_key(
 
     byok::dek_fetch_attempted();
     let started = std::time::Instant::now();
+    let mut connected = false;
     let connect = async {
-        pplx_space_credmgr_client::connect_from_env()
+        let client = pplx_space_credmgr_client::connect_from_env()
             .await
             .map_err(|e| {
                 // Never reached credmgr at all: the node-local socket is missing or
                 // its peer is down. Distinct from a refusal, and distinct from an
                 // authority-side error, because the remedy is on this node.
                 Status::unavailable(format!("credmgr connect: {e}"))
-            })
+            })?;
+        connected = true;
+        Ok(client)
     };
     let request = pplx_space_credmgr_client::proto::GetOrIssueSandboxVolumeDekRequest {
         sandbox_id: sandbox_id.to_string(),
@@ -658,7 +661,12 @@ async fn fetch_sandbox_volume_key(
     })
     .await
     .map_err(|status| {
-        byok::dek_fetch_failed(dek_failure_reason(status.code()));
+        let reason = if connected {
+            dek_failure_reason(status.code())
+        } else {
+            byok::DEK_UNREACHABLE
+        };
+        byok::dek_fetch_failed(reason);
         credmgr_status_with_context(status)
     })?;
     byok::dek_fetch_duration(started);
@@ -711,7 +719,8 @@ fn credmgr_status_with_context(status: Status) -> Status {
     Status::with_details_and_metadata(status.code(), message, details, metadata)
 }
 
-/// Bucket a credmgr DEK-fetch status into the metric `reason` vocabulary.
+/// Bucket a credmgr DEK-fetch status after connecting into the metric `reason`
+/// vocabulary. Connection failures are counted separately.
 ///
 /// The split that matters operationally is "credmgr decided no" versus
 /// "credmgr could not answer": a refusal means an org is unenrolled, or its
@@ -725,7 +734,6 @@ fn dek_failure_reason(code: tonic::Code) -> &'static str {
         | tonic::Code::Unauthenticated
         | tonic::Code::NotFound
         | tonic::Code::InvalidArgument => byok::DEK_REFUSED,
-        tonic::Code::Unavailable => byok::DEK_UNREACHABLE,
         _ => byok::DEK_ERROR,
     }
 }
