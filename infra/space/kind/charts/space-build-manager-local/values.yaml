@@ -91,6 +91,10 @@ egress:
 sandboxSsh:
   secretName: space-sandbox-ssh
 
+# How template builds run steps in the build VM (SPACE_BUILDER_TRANSPORT,
+# docs/configuration.md). Empty uses build-manager's default.
+transport: ""
+
 # Secret whose `ca.pub` is the CA for the operators' break-glass login
 # (docs/operator-ssh.md). Empty adds no login; a parent template's stays.
 operatorSsh:

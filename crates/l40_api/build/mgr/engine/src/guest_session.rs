@@ -1,9 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use pplx_space_guest_process::{EnvMap, GuestUserName, ProcessCommand, ProcessId};
+use pplx_space_guest_process::{
+    EnvKey, EnvMap, EnvValue, GuestPath, GuestUserName, ProcessCommand, ProcessId,
+};
 use pplx_space_host_layout::paths::spaced_host_socket;
 use pplx_space_spaced_host_client::{
     SpacedHostClient, SpacedHostClientConfig, StartProcessOptions, proto,
@@ -21,6 +23,9 @@ pub(crate) const BUILDER_TRANSPORT_ENV: &str = "SPACE_BUILDER_TRANSPORT";
 const STDIN_CHUNK_SIZE: usize = 64 * 1024;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(90);
 const COPY_TIMEOUT: Duration = Duration::from_secs(600);
+/// Bounds the read only: comments and repeated names count here, but not against
+/// the environment limit, which `EnvMap` applies.
+const LOGIN_FILES_LIMIT: usize = 1024 * 1024;
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
 const CLEANUP_CLOSE_STDIN_TIMEOUT: Duration = Duration::from_secs(2);
 const CLEANUP_KILL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -130,15 +135,16 @@ impl SpacedSession {
     ) -> Result<(), SshError> {
         let client = self.connect().await?;
         let process_command =
-            ProcessCommand::new(vec!["/bin/bash".into(), "-c".into(), command.to_string()])
+            ProcessCommand::new(vec!["/bin/bash".into(), "-c".into(), step_script(command)])
                 .map_err(|error| SshError::SpacedRpc(format!("invalid guest command: {error}")))?;
         let guest_user = GuestUserName::parse(user).map_err(|error| {
             SshError::SpacedRpc(format!("invalid guest user '{user}': {error}"))
         })?;
-        let env_map = step_env_to_env_map(env)?;
+        let env_map = self.login_environment(env).await?;
 
         let mut options = StartProcessOptions::new(process_command);
         options.user = Some(guest_user);
+        options.cwd = Some(GuestPath::parse("/").expect("a valid path"));
         options.env = env_map;
         options.stdin = false;
 
@@ -179,6 +185,21 @@ impl SpacedSession {
         ))
     }
 
+    /// A step's variables over the ones a login shell would have. Steps append to
+    /// `/etc/environment`, so it is read again for each.
+    async fn login_environment(&self, env: &StepEnvironment<'_>) -> Result<EnvMap, SshError> {
+        let files = self
+            .exchange(
+                "set -e; for f in /etc/environment /etc/default/locale; do [ ! -f $f ] || { cat $f; echo; }; done",
+                &[],
+                LOGIN_FILES_LIMIT,
+            )
+            .await?;
+        merge_environment(&String::from_utf8_lossy(&files), env).map_err(|error| {
+            SshError::SpacedRpc(format!("invalid step env, with /etc/environment: {error}"))
+        })
+    }
+
     pub(crate) async fn exchange(
         &self,
         command: &str,
@@ -196,6 +217,7 @@ impl SpacedSession {
         let mut options = StartProcessOptions::new(process_command);
         options.process_id = Some(assigned_process_id);
         options.user = Some(guest_user);
+        options.cwd = Some(GuestPath::parse("/").expect("a valid path"));
         options.stdin = !input.is_empty();
         options.timeout = Some(EXCHANGE_TIMEOUT);
 
@@ -619,12 +641,46 @@ impl GuestSession {
     }
 }
 
-fn step_env_to_env_map(env: &StepEnvironment<'_>) -> Result<EnvMap, SshError> {
-    if env.is_empty() {
-        return Ok(EnvMap::default());
+/// Starts a step in its user's home, or `/` if that is missing, as `sshd` does.
+/// The home is the account's, even when the step sets `HOME`.
+fn step_script(command: &str) -> String {
+    format!("cd \"$(unset HOME; echo ~)\" 2>/dev/null; {command}")
+}
+
+/// Checks only the values the step would see: dropping one that does not fit
+/// would run the step without it, or with an older assignment.
+fn merge_environment(files: &str, env: &StepEnvironment<'_>) -> Result<EnvMap, String> {
+    let mut vars = env
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<BTreeMap<_, _>>();
+    for (key, value) in parse_environment_files(files) {
+        if let Entry::Vacant(entry) = vars.entry(key) {
+            let value = EnvValue::try_from(value.to_owned())
+                .map_err(|error| format!("{}: {error}", entry.key()))?;
+            entry.insert(value);
+        }
     }
-    let map: BTreeMap<_, _> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    EnvMap::new(map).map_err(|error| SshError::SpacedRpc(format!("invalid step env: {error}")))
+    EnvMap::new(vars).map_err(|error| error.to_string())
+}
+
+/// `pam_env`'s reading of one `KEY=VAL` per line, which is what an SSH login applies.
+fn parse_environment_files(files: &str) -> BTreeMap<EnvKey, &str> {
+    files
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start().split('#').next()?;
+            let (key, value) = line
+                .strip_prefix("export ")
+                .unwrap_or(line)
+                .split_once('=')?;
+            let value = match value.strip_prefix(['"', '\'']) {
+                Some(quoted) => quoted.strip_suffix(['"', '\'']).unwrap_or(quoted),
+                None => value,
+            };
+            Some((EnvKey::parse(key).ok()?, value))
+        })
+        .collect()
 }
 
 fn handle_exchange_event(
