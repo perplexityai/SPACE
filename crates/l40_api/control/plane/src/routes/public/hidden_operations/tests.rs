@@ -191,8 +191,8 @@ async fn shared_hidden_path_only_dispatches_and_advertises_enabled_methods() -> 
         })
     };
 
-    // No hidden DELETE exists yet. Use two independent hidden IDs to gate a
-    // synthetic GET/DELETE pair and compare to mounting only visible methods.
+    // Use independent hidden IDs so this dispatch check doesn't depend on
+    // the handlers or the resource's current state.
     let read = axum::routing::get(|| async { "read" });
     let remove = axum::routing::delete(|| async { "removed" });
     let gated = gated_methods(vec![
@@ -276,6 +276,88 @@ async fn shared_hidden_path_only_dispatches_and_advertises_enabled_methods() -> 
                 axum::body::to_bytes(want.into_body(), 65536).await?,
                 "body for {method} with {case}"
             );
+        }
+    }
+    Ok(())
+}
+
+/// The read and the delete of a volume share one path and are hidden apart.
+/// For each set of enabled operations, every method on the item answers as
+/// a router that mounts only the enabled ones: same status, same `Allow`,
+/// same body.
+#[tokio::test]
+async fn volume_methods_match_mounting_only_the_enabled_operations() -> TestDbResult<()> {
+    use super::super::{mount, native_router, volumes};
+    use pplx_space_public_api::PublicVolumeId;
+
+    let db = pg_test_db().await?;
+    let mut state = volumes::tests::volume_test_state(&db, KEY).await?;
+    let id = PublicVolumeId::new();
+    let only = |op: NativeOperation| {
+        FeatureFlagClient::from_provider(Targeted {
+            subject: OrgId::from_uuid(SEED_ORG_ID).to_string(),
+            operation_id: op.operation_id(),
+        })
+    };
+    let get = mount(native::GET_VOLUME, volumes::get_volume);
+    let delete = mount(native::DELETE_VOLUME, volumes::delete_volume);
+    for (case, flags, enabled) in [
+        ("none", FeatureFlagClient::disabled(), vec![]),
+        ("GET", only(native::GET_VOLUME), vec![get.clone()]),
+        ("DELETE", only(native::DELETE_VOLUME), vec![delete.clone()]),
+        (
+            "both",
+            FeatureFlagClient::fixed_bools([(SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG.key(), true)]),
+            vec![get, delete],
+        ),
+    ] {
+        state.native_hidden_operations = HiddenOperationsGate::listing(EnabledOrgs::None);
+        state.feature_flags = flags;
+        let actual = app(state.clone());
+        // An empty reference mount takes the ordinary unknown-path fallback.
+        state.native_hidden_operations = HiddenOperationsGate::all_orgs();
+        let reference = native_router(state.clone(), enabled);
+        let expected = ROOTS
+            .into_iter()
+            .fold(Router::new(), |router, root| {
+                router.nest(root, reference.clone())
+            })
+            .with_state::<()>(state.clone());
+        for root in ROOTS {
+            let uri = format!("{root}/volumes/{id}");
+            for method in [
+                Method::GET,
+                Method::HEAD,
+                Method::DELETE,
+                Method::POST,
+                Method::PATCH,
+                Method::OPTIONS,
+            ] {
+                let request = || {
+                    Request::builder()
+                        .uri(&uri)
+                        .method(method.clone())
+                        .header("authorization", format!("Bearer {KEY}"))
+                        .header("x-request-id", "req-hidden")
+                        .body(Body::empty())
+                };
+                let got = actual.clone().oneshot(request()?).await?;
+                let want = expected.clone().oneshot(request()?).await?;
+                assert_eq!(got.status(), want.status(), "{root} {method} with {case}");
+                assert_eq!(got.headers()["x-request-id"], "req-hidden");
+                for header in ["allow", "content-type", "x-request-id"] {
+                    assert_eq!(
+                        got.headers().get(header),
+                        want.headers().get(header),
+                        "{header} for {root} {method} with {case}"
+                    );
+                }
+                assert_eq!(
+                    axum::body::to_bytes(got.into_body(), 65536).await?,
+                    axum::body::to_bytes(want.into_body(), 65536).await?,
+                    "body for {root} {method} with {case}"
+                );
+            }
         }
     }
     Ok(())
