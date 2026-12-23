@@ -1263,6 +1263,7 @@ FIREWALL_RULES_ENV_KEYS: Mapping[str, Callable[[str], bool]] = {
     "controller:SPACE_FIREWALL_RULES_CONTROLLER_TICK_SECS": lambda v: bool(_FIREWALL_RULES_TIMING.fullmatch(v)),
     "controller:SPACE_FIREWALL_RULES_CONTROLLER_FIRST_CHECK_IN_SECS": lambda v: bool(_FIREWALL_RULES_TIMING.fullmatch(v)),
     "controller:SPACE_FIREWALL_RULES_CONTROLLER_REVISIT_IN_SECS": lambda v: bool(_FIREWALL_RULES_TIMING.fullmatch(v)),
+    "controller:SPACE_FIREWALL_RULES_CONTROLLER_ATTEMPT_DEADLINE_SECS": lambda v: bool(_FIREWALL_RULES_TIMING.fullmatch(v)),
     f"api:{FIREWALL_RULES_ENROLLMENT_ENV}": _FIREWALL_RULES_FLAG.__contains__,
     f"admin-api:{FIREWALL_RULES_ENROLLMENT_ENV}": _FIREWALL_RULES_FLAG.__contains__,
 }

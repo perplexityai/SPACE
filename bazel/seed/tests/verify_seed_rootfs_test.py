@@ -310,6 +310,7 @@ class VerifySeedRootfsTest(unittest.TestCase):
             "/usr/lib/systemd/systemd",
             "/etc/passwd",
             "/etc/group",
+            "/etc/environment",
             "/etc/nsswitch.conf",
             "/etc/os-release",
             "/etc/machine-id",

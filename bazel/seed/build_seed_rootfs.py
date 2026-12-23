@@ -82,6 +82,9 @@ _STATIC_ROOTFS_FILES: tuple[tuple[str, int, int, int], ...] = (
     ("etc/group", 0o644, 0, 0),
     ("etc/shadow", 0o640, 0, 42),
     ("etc/gshadow", 0o640, 0, 42),
+    # Ubuntu creates /etc/environment outside any package, and the systemd
+    # package's environment.d/99-environment.conf symlinks to it.
+    ("etc/environment", 0o644, 0, 0),
     ("etc/nsswitch.conf", 0o644, 0, 0),
     ("etc/shells", 0o644, 0, 0),
     ("etc/machine-id", 0o444, 0, 0),
