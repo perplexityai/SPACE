@@ -97,10 +97,10 @@ fn first_answer<Q: PartialEq, R: Clone>(
 }
 
 impl SimVolumes {
-    /// Drops the slots of every sandbox that `alive` does not keep: a sandbox
-    /// that is neither running nor paused has no drives.
-    pub(crate) fn keep_sandboxes(&mut self, alive: impl Fn(&str) -> bool) {
-        self.slots.retain(|sandbox_id, _| alive(sandbox_id));
+    /// Drops the slots of a sandbox whose VM is gone. The answers that its
+    /// operations got stay.
+    pub(crate) fn drop_sandbox(&mut self, sandbox_id: &str) {
+        self.slots.remove(sandbox_id);
     }
 
     fn take(&mut self, fault: SimVolumeFault) -> bool {

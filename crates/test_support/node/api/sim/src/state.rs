@@ -462,26 +462,36 @@ impl SimState {
                 && let Some(record) = map.get_mut(id)
             {
                 record.status = target;
+                self.end_volume_slots(id, Some(&record.status)).await;
             }
         }
         (found, missing)
     }
 
     /// Runs `call` on the volume slots while no sandbox can change its
-    /// status. `call` is told whether `sandbox_id` is running. Slots of a
-    /// sandbox that is neither running nor paused are dropped first: its
-    /// drives went away with its VM.
+    /// status. `call` is told whether `sandbox_id` is running.
     pub(crate) async fn with_volumes<T>(
         &self,
         sandbox_id: &str,
         call: impl FnOnce(&mut crate::volumes::SimVolumes, bool) -> T,
     ) -> T {
         let sandboxes = self.inner.lock().await;
-        let status_of = |id: &str| sandboxes.get(id).map(|record| record.status.as_str());
+        let running = sandboxes
+            .get(sandbox_id)
+            .is_some_and(|record| record.status == status::RUNNING);
         let mut volumes = self.volumes.lock().await;
-        volumes
-            .keep_sandboxes(|id| matches!(status_of(id), Some(status::RUNNING | status::PAUSED)));
-        call(&mut volumes, status_of(sandbox_id) == Some(status::RUNNING))
+        call(&mut volumes, running)
+    }
+
+    /// Drops the volume slots of a sandbox that got `status`, or that was
+    /// removed (`None`), unless it is running or paused: its drives went away
+    /// with its VM. The caller holds the sandbox map, as
+    /// [`Self::with_volumes`] does, so no volume call meets the slots of an
+    /// execution that ended, whether or not a call came while it was down.
+    async fn end_volume_slots(&self, sandbox_id: &str, status: Option<&str>) {
+        if !matches!(status, Some(status::RUNNING | status::PAUSED)) {
+            self.volumes.lock().await.drop_sandbox(sandbox_id);
+        }
     }
 
     pub async fn set_status(
@@ -494,6 +504,7 @@ impl SimState {
             .get_mut(sandbox_id)
             .ok_or_else(|| SimStateError::NotFound(sandbox_id.to_string()))?;
         rec.status = new_status.to_string();
+        self.end_volume_slots(sandbox_id, Some(new_status)).await;
         Ok(rec.clone())
     }
 
@@ -518,6 +529,7 @@ impl SimState {
             });
         }
         rec.status = to.to_string();
+        self.end_volume_slots(sandbox_id, Some(to)).await;
         Ok(rec.clone())
     }
 
@@ -574,11 +586,12 @@ impl SimState {
     }
 
     pub async fn remove(&self, sandbox_id: &str) -> Result<SandboxRecord, SimStateError> {
-        self.inner
-            .lock()
-            .await
+        let mut map = self.inner.lock().await;
+        let removed = map
             .remove(sandbox_id)
-            .ok_or_else(|| SimStateError::NotFound(sandbox_id.to_string()))
+            .ok_or_else(|| SimStateError::NotFound(sandbox_id.to_string()))?;
+        self.end_volume_slots(sandbox_id, None).await;
+        Ok(removed)
     }
 
     pub async fn adopt_pool_sandbox(

@@ -3,6 +3,7 @@ use std::time::Duration;
 use pplx_space_node_api_client::AttachFailureReason;
 use pplx_space_node_api_client::connected::{RuntimeClient, node_api_endpoint};
 use pplx_space_node_api_client::proto::worker_api_server::WorkerApi;
+use pplx_space_sbx_mgr_client::proto as sbx;
 use tonic::{Code, Request};
 
 use super::*;
@@ -470,9 +471,115 @@ async fn a_sandbox_that_stops_gives_up_its_slots() {
     assert_eq!(state.volume_slots("sbx-b").await.len(), 1);
 }
 
+/// A worker whose `sbx-a` holds VOLUME_1 in slot 0, and the request that
+/// put it there.
+async fn worker_with_a_held_volume() -> (
+    tempfile::TempDir,
+    SimWorkerApiService,
+    SimState,
+    AttachVolumeRequest,
+) {
+    let (dir, svc, state) = worker().await;
+    let first = attach_request("op-1", VOLUME_1, 0);
+    assert_eq!(attach(&svc, first.clone()).await.outcome(), A::Attached);
+    (dir, svc, state, first)
+}
+
+async fn start(svc: &SimWorkerApiService, sandbox_id: &str) {
+    let request = sbx::StartRequest {
+        sandbox_id: sandbox_id.into(),
+        blocking: true,
+        ..Default::default()
+    };
+    svc.start_sandbox(Request::new(request)).await.unwrap();
+}
+
+/// What must hold when the execution of `sbx-a` ended and the sandbox runs
+/// again, with no look at its slots while it was down: the disk of `first`
+/// is free for another sandbox, slot 0 is free for another volume, and
+/// `first` reads its first answer with no new step.
+async fn the_ended_execution_left_no_slot(
+    svc: &SimWorkerApiService,
+    state: &SimState,
+    first: AttachVolumeRequest,
+) {
+    let elsewhere = AttachVolumeRequest {
+        sandbox_id: "sbx-b".into(),
+        ..attach_request("op-2", VOLUME_1, 0)
+    };
+    assert_eq!(attach(svc, elsewhere).await.outcome(), A::Attached);
+    let other = attach_request("op-3", VOLUME_2, 0);
+    assert_eq!(attach(svc, other).await.outcome(), A::Attached);
+    let held = state.volume_slots("sbx-a").await;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].attach_operation_id, "op-3");
+
+    assert_eq!(attach(svc, first).await.outcome(), A::Attached);
+    assert_eq!(state.volume_steps().await, steps(3, 3, 0, 0));
+}
+
+#[tokio::test]
+async fn a_sandbox_that_stops_and_starts_again_holds_no_volume() {
+    let (_dir, svc, state, first) = worker_with_a_held_volume().await;
+
+    let stop = sbx::StopRequest {
+        sandbox_id: "sbx-a".into(),
+        template_filter: None,
+        blocking: true,
+        immediate_kill: false,
+    };
+    svc.stop_sandbox(Request::new(stop)).await.unwrap();
+    start(&svc, "sbx-a").await;
+
+    the_ended_execution_left_no_slot(&svc, &state, first).await;
+}
+
+#[tokio::test]
+async fn a_sandbox_that_is_deleted_and_made_again_holds_no_volume() {
+    let (_dir, svc, state, first) = worker_with_a_held_volume().await;
+
+    let delete = sbx::DeleteRequest {
+        sandbox_id: "sbx-a".into(),
+        ..Default::default()
+    };
+    svc.delete_sandbox(Request::new(delete)).await.unwrap();
+    add_running(&state, "sbx-a").await;
+
+    the_ended_execution_left_no_slot(&svc, &state, first).await;
+}
+
+#[tokio::test]
+async fn a_sandbox_that_is_suspended_and_restored_holds_no_volume() {
+    let (_dir, svc, state, first) = worker_with_a_held_volume().await;
+
+    state.suspend_to_shared_dir("sbx-a").await.unwrap();
+    state.restore_from_shared_dir("sbx-a").await.unwrap();
+
+    the_ended_execution_left_no_slot(&svc, &state, first).await;
+}
+
+#[tokio::test]
+async fn a_sandbox_that_stops_behind_a_state_read_holds_no_volume() {
+    let (_dir, svc, state, first) = worker_with_a_held_volume().await;
+
+    // The status changes when the read has its answer, with no call of its own.
+    state
+        .transition_after_next_state_read("sbx-a".into(), status::STOPPED)
+        .await;
+    let read = sbx::StateRequest {
+        sandbox_ids: vec!["sbx-a".into()],
+    };
+    svc.sandbox_state(Request::new(read)).await.unwrap();
+    start(&svc, "sbx-a").await;
+
+    the_ended_execution_left_no_slot(&svc, &state, first).await;
+}
+
 #[tokio::test]
 async fn a_lost_reply_is_unknown_until_the_same_request_reads_the_record() {
-    if !crate::enter_sim_worker_process() {
+    // The token paths name files of this test: with none, the client reads
+    // the token files of the host when it has them.
+    if !crate::enter_sim_worker_process_with_owned_token_files() {
         return;
     }
     let server = crate::SimWorkerHarness::builder("node-a")
