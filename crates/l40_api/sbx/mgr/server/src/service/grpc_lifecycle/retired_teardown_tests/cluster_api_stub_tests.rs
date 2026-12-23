@@ -423,7 +423,8 @@ pub(crate) async fn with_cluster_api_suspending_as<S>(
         ("SPACE_FLAGD_ENABLED", None),
     ]);
     if child {
-        test().await;
+        // Lifecycle futures are large; keep them off the harness's stack.
+        Box::pin(test()).await;
     }
     stop.cancel();
     server.await.unwrap().unwrap();
