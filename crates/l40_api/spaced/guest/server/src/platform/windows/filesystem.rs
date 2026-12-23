@@ -77,6 +77,16 @@ impl Filesystem {
                 home_directory: home.to_owned(),
                 default_working_directory: home.to_owned(),
                 shells: shells(),
+                default_output_retention: Some(
+                    super::process::PROCESS_RETENTION.try_into().map_err(|_| {
+                        Status::internal("process retention is not a wire duration")
+                    })?,
+                ),
+                max_output_retention: Some(
+                    super::process::PROCESS_RETENTION.try_into().map_err(|_| {
+                        Status::internal("process retention is not a wire duration")
+                    })?,
+                ),
                 platform: None,
             })
         })

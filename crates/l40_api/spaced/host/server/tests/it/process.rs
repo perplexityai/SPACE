@@ -367,11 +367,11 @@ async fn operation_connection_does_not_inherit_readiness_capabilities() {
     task.abort();
 }
 
-// An older guest ignores `expected_instance_id` and would run the request, so
-// the host refuses every request that carries it, and still runs those that
-// do not.
+// An older guest ignores the fields of features it lacks and would run the
+// request, so the host refuses every request that uses one, and still runs
+// those that do not.
 #[tokio::test]
-async fn fenced_requests_are_refused_for_a_guest_that_cannot_check_them() {
+async fn requests_using_a_feature_the_guest_lacks_are_refused() {
     use pplx_space_spaced_guest_protocol::proto::operations::WriteBatchEntry;
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("bridge.sock");
@@ -425,8 +425,19 @@ async fn fenced_requests_are_refused_for_a_guest_that_cannot_check_them() {
             )
             .await
             .map(drop);
+        let retention = client
+            .start_process_stream_with_options(pplx_space_spaced_host_client::StartProcessOptions {
+                output_retention: expected
+                    .as_ref()
+                    .map(|_| std::time::Duration::from_secs(120)),
+                idempotency_key: Some("start-key".parse().expect("key")),
+                ..pplx_space_spaced_host_client::StartProcessOptions::new(command())
+            })
+            .await
+            .map(drop);
         for (name, result) in [
             ("start", start),
+            ("output_retention", retention),
             ("write", write),
             ("write_batch", batch),
             ("rename", rename),

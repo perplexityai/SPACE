@@ -175,6 +175,14 @@ impl ExecutionService {
                     default_working_dir.as_deref().unwrap_or(account.home()),
                 )?,
                 shells: shells(&utf8(account.shell())?),
+                default_output_retention: Some(
+                    pplx_space_spaced_guest_protocol::duration_to_proto(
+                        crate::process::COMPLETED_PROCESS_OUTPUT_RETENTION,
+                    )?,
+                ),
+                max_output_retention: Some(pplx_space_spaced_guest_protocol::duration_to_proto(
+                    crate::process::COMPLETED_PROCESS_RETENTION,
+                )?),
                 platform: None,
             })
         })

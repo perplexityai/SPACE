@@ -2468,8 +2468,12 @@ type StartRequest struct {
 	// `instance-mismatch` reason, unless this is the guest agent's instance ID.
 	// Older guests ignore it: check GUEST_OPERATION_INSTANCE_FENCING.
 	ExpectedInstanceId *string `protobuf:"bytes,13,opt,name=expected_instance_id,json=expectedInstanceId,proto3,oneof" json:"expected_instance_id,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// How long the guest keeps this process's output after it exits, up to
+	// DiscoverResponse.max_output_retention. Absent keeps the default. The
+	// guest's memory bound still applies, so output can be released earlier.
+	OutputRetention *durationpb.Duration `protobuf:"bytes,14,opt,name=output_retention,json=outputRetention,proto3,oneof" json:"output_retention,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *StartRequest) Reset() {
@@ -2591,6 +2595,13 @@ func (x *StartRequest) GetExpectedInstanceId() string {
 		return *x.ExpectedInstanceId
 	}
 	return ""
+}
+
+func (x *StartRequest) GetOutputRetention() *durationpb.Duration {
+	if x != nil {
+		return x.OutputRetention
+	}
+	return nil
 }
 
 type PtySize struct {
@@ -3995,12 +4006,14 @@ type DiscoverResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// New each time the guest agent starts. It survives a memory snapshot and
 	// restore, because the agent does.
-	InstanceId              string    `protobuf:"bytes,1,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
-	Architecture            string    `protobuf:"bytes,2,opt,name=architecture,proto3" json:"architecture,omitempty"`
-	PathStyle               PathStyle `protobuf:"varint,3,opt,name=path_style,json=pathStyle,proto3,enum=space.spaced.operations.v1.PathStyle" json:"path_style,omitempty"`
-	HomeDirectory           string    `protobuf:"bytes,4,opt,name=home_directory,json=homeDirectory,proto3" json:"home_directory,omitempty"`
-	DefaultWorkingDirectory string    `protobuf:"bytes,5,opt,name=default_working_directory,json=defaultWorkingDirectory,proto3" json:"default_working_directory,omitempty"`
-	Shells                  []*Shell  `protobuf:"bytes,6,rep,name=shells,proto3" json:"shells,omitempty"`
+	InstanceId              string               `protobuf:"bytes,1,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
+	Architecture            string               `protobuf:"bytes,2,opt,name=architecture,proto3" json:"architecture,omitempty"`
+	PathStyle               PathStyle            `protobuf:"varint,3,opt,name=path_style,json=pathStyle,proto3,enum=space.spaced.operations.v1.PathStyle" json:"path_style,omitempty"`
+	HomeDirectory           string               `protobuf:"bytes,4,opt,name=home_directory,json=homeDirectory,proto3" json:"home_directory,omitempty"`
+	DefaultWorkingDirectory string               `protobuf:"bytes,5,opt,name=default_working_directory,json=defaultWorkingDirectory,proto3" json:"default_working_directory,omitempty"`
+	Shells                  []*Shell             `protobuf:"bytes,6,rep,name=shells,proto3" json:"shells,omitempty"`
+	DefaultOutputRetention  *durationpb.Duration `protobuf:"bytes,7,opt,name=default_output_retention,json=defaultOutputRetention,proto3" json:"default_output_retention,omitempty"`
+	MaxOutputRetention      *durationpb.Duration `protobuf:"bytes,8,opt,name=max_output_retention,json=maxOutputRetention,proto3" json:"max_output_retention,omitempty"`
 	// The OS and supported operations are in this descriptor.
 	Platform      *v1.GuestPlatformDescriptor `protobuf:"bytes,9,opt,name=platform,proto3" json:"platform,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -4075,6 +4088,20 @@ func (x *DiscoverResponse) GetDefaultWorkingDirectory() string {
 func (x *DiscoverResponse) GetShells() []*Shell {
 	if x != nil {
 		return x.Shells
+	}
+	return nil
+}
+
+func (x *DiscoverResponse) GetDefaultOutputRetention() *durationpb.Duration {
+	if x != nil {
+		return x.DefaultOutputRetention
+	}
+	return nil
+}
+
+func (x *DiscoverResponse) GetMaxOutputRetention() *durationpb.Duration {
+	if x != nil {
+		return x.MaxOutputRetention
 	}
 	return nil
 }
@@ -4570,7 +4597,7 @@ const file_spaced_operations_v1_operations_proto_rawDesc = "" +
 	"overflowedB\x11\n" +
 	"\x0f_observed_sinceB\x11\n" +
 	"\x0f_retained_sinceB\t\n" +
-	"\a_cursor\"\xa9\x05\n" +
+	"\a_cursor\"\x89\x06\n" +
 	"\fStartRequest\x12\x18\n" +
 	"\acommand\x18\x01 \x03(\tR\acommand\x12\x15\n" +
 	"\x03cwd\x18\x02 \x01(\tH\x00R\x03cwd\x88\x01\x01\x12C\n" +
@@ -4588,7 +4615,8 @@ const file_spaced_operations_v1_operations_proto_rawDesc = "" +
 	"\tclean_env\x18\v \x01(\bR\bcleanEnv\x12\"\n" +
 	"\n" +
 	"process_id\x18\f \x01(\tH\x06R\tprocessId\x88\x01\x01\x125\n" +
-	"\x14expected_instance_id\x18\r \x01(\tH\aR\x12expectedInstanceId\x88\x01\x01\x1a6\n" +
+	"\x14expected_instance_id\x18\r \x01(\tH\aR\x12expectedInstanceId\x88\x01\x01\x12I\n" +
+	"\x10output_retention\x18\x0e \x01(\v2\x19.google.protobuf.DurationH\bR\x0foutputRetention\x88\x01\x01\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x06\n" +
@@ -4600,7 +4628,8 @@ const file_spaced_operations_v1_operations_proto_rawDesc = "" +
 	"\x04_tagB\x06\n" +
 	"\x04_ptyB\r\n" +
 	"\v_process_idB\x17\n" +
-	"\x15_expected_instance_id\"1\n" +
+	"\x15_expected_instance_idB\x13\n" +
+	"\x11_output_retention\"1\n" +
 	"\aPtySize\x12\x12\n" +
 	"\x04rows\x18\x01 \x01(\rR\x04rows\x12\x12\n" +
 	"\x04cols\x18\x02 \x01(\rR\x04cols\"D\n" +
@@ -4702,7 +4731,7 @@ const file_spaced_operations_v1_operations_proto_rawDesc = "" +
 	"\x0eProcessUnknown\"3\n" +
 	"\x0fDiscoverRequest\x12\x17\n" +
 	"\x04user\x18\x01 \x01(\tH\x00R\x04user\x88\x01\x01B\a\n" +
-	"\x05_user\"\x8a\x03\n" +
+	"\x05_user\"\xac\x04\n" +
 	"\x10DiscoverResponse\x12\x1f\n" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
 	"instanceId\x12\"\n" +
@@ -4711,7 +4740,9 @@ const file_spaced_operations_v1_operations_proto_rawDesc = "" +
 	"path_style\x18\x03 \x01(\x0e2%.space.spaced.operations.v1.PathStyleR\tpathStyle\x12%\n" +
 	"\x0ehome_directory\x18\x04 \x01(\tR\rhomeDirectory\x12:\n" +
 	"\x19default_working_directory\x18\x05 \x01(\tR\x17defaultWorkingDirectory\x129\n" +
-	"\x06shells\x18\x06 \x03(\v2!.space.spaced.operations.v1.ShellR\x06shells\x12M\n" +
+	"\x06shells\x18\x06 \x03(\v2!.space.spaced.operations.v1.ShellR\x06shells\x12S\n" +
+	"\x18default_output_retention\x18\a \x01(\v2\x19.google.protobuf.DurationR\x16defaultOutputRetention\x12K\n" +
+	"\x14max_output_retention\x18\b \x01(\v2\x19.google.protobuf.DurationR\x12maxOutputRetention\x12M\n" +
 	"\bplatform\x18\t \x01(\v21.space.spaced.platform.v1.GuestPlatformDescriptorR\bplatform\":\n" +
 	"\x05Shell\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x1d\n" +
@@ -4883,32 +4914,35 @@ var file_spaced_operations_v1_operations_proto_depIdxs = []int32{
 	74, // 17: space.spaced.operations.v1.StartRequest.env:type_name -> space.spaced.operations.v1.StartRequest.EnvEntry
 	77, // 18: space.spaced.operations.v1.StartRequest.timeout:type_name -> google.protobuf.Duration
 	43, // 19: space.spaced.operations.v1.StartRequest.pty:type_name -> space.spaced.operations.v1.PtyConfig
-	42, // 20: space.spaced.operations.v1.PtyConfig.size:type_name -> space.spaced.operations.v1.PtySize
-	77, // 21: space.spaced.operations.v1.ConnectProcessRequest.timeout:type_name -> google.protobuf.Duration
-	75, // 22: space.spaced.operations.v1.ProcessInfo.env:type_name -> space.spaced.operations.v1.ProcessInfo.EnvEntry
-	61, // 23: space.spaced.operations.v1.ProcessInfo.exit:type_name -> space.spaced.operations.v1.ProcessExit
-	76, // 24: space.spaced.operations.v1.ProcessInfo.ended_at:type_name -> google.protobuf.Timestamp
-	42, // 25: space.spaced.operations.v1.ResizePtyRequest.size:type_name -> space.spaced.operations.v1.PtySize
-	58, // 26: space.spaced.operations.v1.ProcessEvent.started:type_name -> space.spaced.operations.v1.ProcessStarted
-	59, // 27: space.spaced.operations.v1.ProcessEvent.connected:type_name -> space.spaced.operations.v1.ProcessConnected
-	60, // 28: space.spaced.operations.v1.ProcessEvent.stdout:type_name -> space.spaced.operations.v1.ProcessOutput
-	60, // 29: space.spaced.operations.v1.ProcessEvent.stderr:type_name -> space.spaced.operations.v1.ProcessOutput
-	61, // 30: space.spaced.operations.v1.ProcessEvent.exit:type_name -> space.spaced.operations.v1.ProcessExit
-	76, // 31: space.spaced.operations.v1.ProcessStarted.start_time:type_name -> google.protobuf.Timestamp
-	62, // 32: space.spaced.operations.v1.ProcessExit.exited:type_name -> space.spaced.operations.v1.ProcessExited
-	63, // 33: space.spaced.operations.v1.ProcessExit.signaled:type_name -> space.spaced.operations.v1.ProcessSignaled
-	64, // 34: space.spaced.operations.v1.ProcessExit.timed_out:type_name -> space.spaced.operations.v1.ProcessTimedOut
-	65, // 35: space.spaced.operations.v1.ProcessExit.unknown:type_name -> space.spaced.operations.v1.ProcessUnknown
-	2,  // 36: space.spaced.operations.v1.DiscoverResponse.path_style:type_name -> space.spaced.operations.v1.PathStyle
-	68, // 37: space.spaced.operations.v1.DiscoverResponse.shells:type_name -> space.spaced.operations.v1.Shell
-	78, // 38: space.spaced.operations.v1.DiscoverResponse.platform:type_name -> space.spaced.platform.v1.GuestPlatformDescriptor
-	77, // 39: space.spaced.operations.v1.OpenLoopbackBridgeRequest.wait_timeout:type_name -> google.protobuf.Duration
-	3,  // 40: space.spaced.operations.v1.OpenLoopbackBridgeResponse.status:type_name -> space.spaced.operations.v1.LoopbackBridgeStatus
-	41, // [41:41] is the sub-list for method output_type
-	41, // [41:41] is the sub-list for method input_type
-	41, // [41:41] is the sub-list for extension type_name
-	41, // [41:41] is the sub-list for extension extendee
-	0,  // [0:41] is the sub-list for field type_name
+	77, // 20: space.spaced.operations.v1.StartRequest.output_retention:type_name -> google.protobuf.Duration
+	42, // 21: space.spaced.operations.v1.PtyConfig.size:type_name -> space.spaced.operations.v1.PtySize
+	77, // 22: space.spaced.operations.v1.ConnectProcessRequest.timeout:type_name -> google.protobuf.Duration
+	75, // 23: space.spaced.operations.v1.ProcessInfo.env:type_name -> space.spaced.operations.v1.ProcessInfo.EnvEntry
+	61, // 24: space.spaced.operations.v1.ProcessInfo.exit:type_name -> space.spaced.operations.v1.ProcessExit
+	76, // 25: space.spaced.operations.v1.ProcessInfo.ended_at:type_name -> google.protobuf.Timestamp
+	42, // 26: space.spaced.operations.v1.ResizePtyRequest.size:type_name -> space.spaced.operations.v1.PtySize
+	58, // 27: space.spaced.operations.v1.ProcessEvent.started:type_name -> space.spaced.operations.v1.ProcessStarted
+	59, // 28: space.spaced.operations.v1.ProcessEvent.connected:type_name -> space.spaced.operations.v1.ProcessConnected
+	60, // 29: space.spaced.operations.v1.ProcessEvent.stdout:type_name -> space.spaced.operations.v1.ProcessOutput
+	60, // 30: space.spaced.operations.v1.ProcessEvent.stderr:type_name -> space.spaced.operations.v1.ProcessOutput
+	61, // 31: space.spaced.operations.v1.ProcessEvent.exit:type_name -> space.spaced.operations.v1.ProcessExit
+	76, // 32: space.spaced.operations.v1.ProcessStarted.start_time:type_name -> google.protobuf.Timestamp
+	62, // 33: space.spaced.operations.v1.ProcessExit.exited:type_name -> space.spaced.operations.v1.ProcessExited
+	63, // 34: space.spaced.operations.v1.ProcessExit.signaled:type_name -> space.spaced.operations.v1.ProcessSignaled
+	64, // 35: space.spaced.operations.v1.ProcessExit.timed_out:type_name -> space.spaced.operations.v1.ProcessTimedOut
+	65, // 36: space.spaced.operations.v1.ProcessExit.unknown:type_name -> space.spaced.operations.v1.ProcessUnknown
+	2,  // 37: space.spaced.operations.v1.DiscoverResponse.path_style:type_name -> space.spaced.operations.v1.PathStyle
+	68, // 38: space.spaced.operations.v1.DiscoverResponse.shells:type_name -> space.spaced.operations.v1.Shell
+	77, // 39: space.spaced.operations.v1.DiscoverResponse.default_output_retention:type_name -> google.protobuf.Duration
+	77, // 40: space.spaced.operations.v1.DiscoverResponse.max_output_retention:type_name -> google.protobuf.Duration
+	78, // 41: space.spaced.operations.v1.DiscoverResponse.platform:type_name -> space.spaced.platform.v1.GuestPlatformDescriptor
+	77, // 42: space.spaced.operations.v1.OpenLoopbackBridgeRequest.wait_timeout:type_name -> google.protobuf.Duration
+	3,  // 43: space.spaced.operations.v1.OpenLoopbackBridgeResponse.status:type_name -> space.spaced.operations.v1.LoopbackBridgeStatus
+	44, // [44:44] is the sub-list for method output_type
+	44, // [44:44] is the sub-list for method input_type
+	44, // [44:44] is the sub-list for extension type_name
+	44, // [44:44] is the sub-list for extension extendee
+	0,  // [0:44] is the sub-list for field type_name
 }
 
 func init() { file_spaced_operations_v1_operations_proto_init() }

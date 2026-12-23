@@ -35,6 +35,7 @@ pub(crate) fn process_start_request(
                 clean_env: false,
                 process_id,
                 expected_instance_id: None,
+                output_retention: None,
             })
         }
         SessionKind::Process => {
@@ -57,6 +58,7 @@ pub(crate) fn process_start_request(
                 clean_env: false,
                 process_id,
                 expected_instance_id: None,
+                output_retention: None,
             })
         }
         SessionKind::FileWatch | SessionKind::Port | SessionKind::Protocol => {

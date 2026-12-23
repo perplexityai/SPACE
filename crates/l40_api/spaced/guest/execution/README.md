@@ -189,7 +189,9 @@ and error evolution, requires a separate crate-level policy before stabilization
   does not count. Starts beyond the 128-record limit evict the oldest completed
   records first, which can end it early. The record keeps its output only for
   the start idempotency window (60 seconds), then just its command and exit,
-  dropping its environment with the output. It closes its stdin and terminal
+  dropping its environment with the output. A start can keep its output, but not
+  its environment, for up to the whole window with `output_retention`; past 60 seconds, the oldest extended output is
+  released when a running process needs the shared output budget. It closes its stdin and terminal
   descriptors when the process exits; a write still in flight then closes them
   when it returns. A caller-assigned process id stays in use for the whole
   window, even when its record is evicted early: a start that reuses it is

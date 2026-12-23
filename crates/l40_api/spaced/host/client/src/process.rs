@@ -43,6 +43,10 @@ impl SpacedHostClient {
         let clean_env = options.clean_env;
         let assigned_process_id = options.process_id;
         let expected_instance_id = options.expected_instance_id;
+        let output_retention = options
+            .output_retention
+            .map(pplx_space_spaced_guest_protocol::duration_to_proto)
+            .transpose()?;
         let idempotency_key = Some(match options.idempotency_key {
             Some(key) => key,
             None => IdempotencyKey::parse(uuid::Uuid::now_v7().to_string())
@@ -80,6 +84,7 @@ impl SpacedHostClient {
                             clean_env,
                             process_id,
                             expected_instance_id,
+                            output_retention,
                         })
                         .await
                         .map(Response::into_inner)

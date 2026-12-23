@@ -1719,6 +1719,10 @@ fn start_process_options(
             .transpose()
             .map_err(|error| invalid(format_args!("{error}")))?,
         expected_instance_id: operation.expected_instance_id.clone(),
+        output_retention: pplx_space_spaced_guest_protocol::validate_optional_duration(
+            "output_retention",
+            operation.output_retention,
+        )?,
     })
 }
 

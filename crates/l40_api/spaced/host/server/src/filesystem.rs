@@ -273,7 +273,7 @@ impl Filesystem for SpacedHostService {
             .client()
             .authorize(Requirement::Features(
                 GuestOperation::Files,
-                [Some(GuestOperation::InstanceFencing)],
+                [Some(GuestOperation::InstanceFencing), None],
             ))
             .await;
         let client_generation = lease.generation();
@@ -346,7 +346,7 @@ impl Filesystem for SpacedHostService {
                 "bridge_guest_write_batch_connect",
                 Requirement::Features(
                     GuestOperation::Files,
-                    [fencing(request.expected_instance_id.as_ref())],
+                    [fencing(request.expected_instance_id.as_ref()), None],
                 ),
             )
             .await?;

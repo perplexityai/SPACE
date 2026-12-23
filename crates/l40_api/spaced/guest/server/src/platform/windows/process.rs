@@ -17,7 +17,9 @@ const PROCESS_RECORD_LIMIT: usize = 512;
 // the oldest are forgotten.
 const EVICTED_START_LIMIT: usize = 4_096;
 const OUTPUT_CHUNK_BYTES: usize = 8 * 1024;
-const PROCESS_RETENTION: Duration = Duration::from_secs(900);
+// A record keeps its output for as long as it exists, so this is both the
+// default and the longest output retention.
+pub(super) const PROCESS_RETENTION: Duration = Duration::from_secs(900);
 
 type Stream =
     std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessEvent, Status>> + Send>>;
@@ -482,6 +484,13 @@ impl process_server::Process for Processes {
         let environment = self.admission.environment(r.env.clone())?;
         let cwd = LocalPath::parse(r.cwd.as_deref().unwrap_or("."), &self.identity.home)?;
         let timeout = validate_optional_duration("timeout", r.timeout)?;
+        pplx_space_spaced_guest_protocol::output_retention(
+            r.output_retention,
+            PROCESS_RETENTION,
+            PROCESS_RETENTION,
+        )?;
+        // It changes nothing here, so a retry may differ in it.
+        r.output_retention = None;
         let id = r
             .process_id
             .as_ref()

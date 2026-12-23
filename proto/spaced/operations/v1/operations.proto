@@ -249,6 +249,10 @@ message StartRequest {
   // `instance-mismatch` reason, unless this is the guest agent's instance ID.
   // Older guests ignore it: check GUEST_OPERATION_INSTANCE_FENCING.
   optional string expected_instance_id = 13;
+  // How long the guest keeps this process's output after it exits, up to
+  // DiscoverResponse.max_output_retention. Absent keeps the default. The
+  // guest's memory bound still applies, so output can be released earlier.
+  optional google.protobuf.Duration output_retention = 14;
 }
 message PtySize {
   uint32 rows = 1;
@@ -377,6 +381,8 @@ message DiscoverResponse {
   string home_directory = 4;
   string default_working_directory = 5;
   repeated Shell shells = 6;
+  google.protobuf.Duration default_output_retention = 7;
+  google.protobuf.Duration max_output_retention = 8;
   // The OS and supported operations are in this descriptor.
   space.spaced.platform.v1.GuestPlatformDescriptor platform = 9;
 }

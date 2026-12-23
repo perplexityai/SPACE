@@ -31,6 +31,25 @@ pub fn validate_optional_duration(
         .transpose()
 }
 
+/// How long a guest keeps a process's output after it exits. A retried start
+/// replays that output, so a request shorter than the default keeps the default.
+pub fn output_retention(
+    requested: Option<prost_types::Duration>,
+    default: Duration,
+    max: Duration,
+) -> Result<Duration, Status> {
+    let Some(requested) = validate_optional_duration("output_retention", requested)? else {
+        return Ok(default);
+    };
+    if requested > max {
+        return Err(Status::invalid_argument(format!(
+            "output_retention must be at most {} seconds",
+            max.as_secs()
+        )));
+    }
+    Ok(requested.max(default))
+}
+
 /// Validates a required positive proto duration for a named field.
 /// Rejects missing, negative, malformed, and zero values.
 pub fn validate_duration(

@@ -92,6 +92,7 @@ pub fn allowed_guest_operations(
             InteractiveProcessControl,
             GuestConfig,
             InstanceFencing,
+            OutputRetention,
         ],
         QualifiedGuestAgent::WindowsV1 => &[
             Process,
@@ -100,6 +101,7 @@ pub fn allowed_guest_operations(
             Resume,
             InteractiveProcessControl,
             InstanceFencing,
+            OutputRetention,
         ],
     }
 }

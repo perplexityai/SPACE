@@ -89,6 +89,8 @@ const (
 	GuestOperation_GUEST_OPERATION_VOLUME_MOUNT GuestOperation = 10
 	// Meta.Discover, and `expected_instance_id` on every request that has it.
 	GuestOperation_GUEST_OPERATION_INSTANCE_FENCING GuestOperation = 11
+	// StartRequest.output_retention.
+	GuestOperation_GUEST_OPERATION_OUTPUT_RETENTION GuestOperation = 12
 )
 
 // Enum value maps for GuestOperation.
@@ -106,6 +108,7 @@ var (
 		9:  "GUEST_OPERATION_GUEST_CONFIG",
 		10: "GUEST_OPERATION_VOLUME_MOUNT",
 		11: "GUEST_OPERATION_INSTANCE_FENCING",
+		12: "GUEST_OPERATION_OUTPUT_RETENTION",
 	}
 	GuestOperation_value = map[string]int32{
 		"GUEST_OPERATION_UNSPECIFIED":                 0,
@@ -120,6 +123,7 @@ var (
 		"GUEST_OPERATION_GUEST_CONFIG":                9,
 		"GUEST_OPERATION_VOLUME_MOUNT":                10,
 		"GUEST_OPERATION_INSTANCE_FENCING":            11,
+		"GUEST_OPERATION_OUTPUT_RETENTION":            12,
 	}
 )
 
@@ -276,7 +280,7 @@ const file_spaced_platform_v1_platform_proto_rawDesc = "" +
 	"\aGuestOs\x12\x18\n" +
 	"\x14GUEST_OS_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eGUEST_OS_LINUX\x10\x01\x12\x14\n" +
-	"\x10GUEST_OS_WINDOWS\x10\x02*\xaa\x03\n" +
+	"\x10GUEST_OS_WINDOWS\x10\x02*\xd0\x03\n" +
 	"\x0eGuestOperation\x12\x1f\n" +
 	"\x1bGUEST_OPERATION_UNSPECIFIED\x10\x00\x12\x1b\n" +
 	"\x17GUEST_OPERATION_PROCESS\x10\x01\x12'\n" +
@@ -290,7 +294,8 @@ const file_spaced_platform_v1_platform_proto_rawDesc = "" +
 	"\x1cGUEST_OPERATION_GUEST_CONFIG\x10\t\x12 \n" +
 	"\x1cGUEST_OPERATION_VOLUME_MOUNT\x10\n" +
 	"\x12$\n" +
-	" GUEST_OPERATION_INSTANCE_FENCING\x10\v*T\n" +
+	" GUEST_OPERATION_INSTANCE_FENCING\x10\v\x12$\n" +
+	" GUEST_OPERATION_OUTPUT_RETENTION\x10\f*T\n" +
 	"\fGuestSetting\x12\x1d\n" +
 	"\x19GUEST_SETTING_UNSPECIFIED\x10\x00\x12%\n" +
 	"!GUEST_SETTING_PRIVILEGE_ELEVATION\x10\x01b\x06proto3"

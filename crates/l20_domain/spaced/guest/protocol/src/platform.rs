@@ -50,6 +50,7 @@ impl GuestPlatform {
                 GuestOperation::LoopbackForward,
                 GuestOperation::GuestConfig,
                 GuestOperation::InstanceFencing,
+                GuestOperation::OutputRetention,
             ]
             .map(|op| op as i32)
             .to_vec(),

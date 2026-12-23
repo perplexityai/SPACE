@@ -22,6 +22,10 @@ fn populated_request() -> spaced_ops::StartRequest {
         clean_env: true,
         process_id: Some("assigned-proc".into()),
         expected_instance_id: Some("instance-1".into()),
+        output_retention: Some(prost_types::Duration {
+            seconds: 120,
+            nanos: 0,
+        }),
     }
 }
 
@@ -67,6 +71,10 @@ fn start_process_options_carries_every_request_field() {
         request.process_id
     );
     assert_eq!(options.expected_instance_id, request.expected_instance_id);
+    assert_eq!(
+        options.output_retention,
+        Some(std::time::Duration::from_secs(120))
+    );
 }
 
 #[test]

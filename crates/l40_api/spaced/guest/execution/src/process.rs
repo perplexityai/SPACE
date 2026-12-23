@@ -49,11 +49,12 @@ const EVICTED_PROCESS_ID_LIMIT: usize = 4_096;
 // output is released `COMPLETED_PROCESS_OUTPUT_RETENTION` after the exit, so
 // finished processes do not hold the shared output budget. The record limit
 // above still bounds what is retained.
-const COMPLETED_PROCESS_RETENTION: Duration = Duration::from_secs(15 * 60);
-// How long a completed record keeps its output. A retried start replays it,
+pub(super) const COMPLETED_PROCESS_RETENTION: Duration = Duration::from_secs(15 * 60);
+// How long a completed record keeps its output unless its start asked for
+// longer, up to `COMPLETED_PROCESS_RETENTION`. A retried start replays it,
 // so this is at least the start's idempotency window. A reconnect that resumes
 // from an output cursor also replays it; after this it reads the lagged error.
-const COMPLETED_PROCESS_OUTPUT_RETENTION: Duration = IDEMPOTENCY_RECORD_TTL;
+pub(super) const COMPLETED_PROCESS_OUTPUT_RETENTION: Duration = IDEMPOTENCY_RECORD_TTL;
 // One process retains at most a quarter of the smallest total.
 const PROCESS_OUTPUT_RETENTION_BYTES: usize = PROCESS_OUTPUT_RETENTION_MIN_BYTES / 4;
 
@@ -249,6 +250,9 @@ impl ProcessSupervision {
         // pidfd stays: a signal racing this exit uses it safely, as a reaped
         // pidfd only reports ESRCH, and the record limit bounds it.
         record.journal.complete(exit);
+        if record.journal.output_retention > COMPLETED_PROCESS_OUTPUT_RETENTION {
+            registry.extended_output.insert(&record.journal);
+        }
         record.input.release();
         // Release supervisor ownership. Eviction can free this record's
         // permit once any in-flight stdin/control handlers also release it.
@@ -656,6 +660,7 @@ pub(super) struct ProcessRegistry {
     evicted_ids: Arc<std::sync::Mutex<EvictedProcessIds>>,
     record_slots: Arc<Semaphore>,
     shared_output_slots: Arc<Semaphore>,
+    extended_output: ExtendedOutput,
     /// Whether the retention reaper is running. It runs only while a
     /// completed record is retained, so an idle daemon has no timer.
     reaper_running: Arc<std::sync::atomic::AtomicBool>,
@@ -663,6 +668,45 @@ pub(super) struct ProcessRegistry {
     /// output can be due before the deadline it is sleeping until.
     reaper_wake: Arc<Notify>,
     output_budget: ProcessOutputBudget,
+}
+
+/// Completed processes whose start asked for longer output retention. Past the
+/// default retention, a process that needs shared output budget takes theirs,
+/// so asking for longer never costs another process output.
+#[derive(Clone, Default)]
+struct ExtendedOutput(Arc<std::sync::Mutex<Vec<Weak<ProcessEventJournal>>>>);
+
+impl ExtendedOutput {
+    fn insert(&self, journal: &Arc<ProcessEventJournal>) {
+        let mut journals = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        journals.retain(|journal| journal.strong_count() > 0);
+        journals.push(Arc::downgrade(journal));
+    }
+
+    /// Releases the oldest output that is past the default retention and holds
+    /// shared budget, and says whether there was any. The caller may hold its
+    /// own journal's lock: a completed journal appends nothing, so it never
+    /// waits here for another's.
+    fn reclaim(&self) -> bool {
+        let journals = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        journals
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|journal| {
+                journal.completed_longer_ago_than(COMPLETED_PROCESS_OUTPUT_RETENTION)
+                    && journal.holds_shared_output()
+            })
+            .min_by_key(|journal| journal.completed_at())
+            // Whichever caller released it, its budget is free now.
+            .map(|journal| journal.release_output())
+            .is_some()
+    }
 }
 
 /// A process id in use: by an admitted start that has not published its
@@ -759,7 +803,8 @@ struct ProcessRecord {
     /// What `list` reports, without `env`.
     info: ProcessInfo,
     /// Up to 64 KiB, kept apart from `info` so a finished record can drop it
-    /// with its output: no caller reads an exited process's environment.
+    /// after [`COMPLETED_PROCESS_OUTPUT_RETENTION`]: no caller reads an exited
+    /// process's environment.
     env: std::sync::Mutex<HashMap<String, String>>,
     input: ProcessInput,
     signal_handle: ProcessSignalHandle,
@@ -784,7 +829,9 @@ impl ProcessRecord {
             signal_handle,
             journal: Arc::new(ProcessEventJournal::with_budget(
                 reservation.shared_output_slots,
+                reservation.extended_output,
                 reservation.output_budget,
+                reservation.output_retention,
             )),
         }
     }
@@ -811,6 +858,25 @@ impl ProcessRecord {
                 .clone(),
             ..self.info.clone()
         }
+    }
+
+    /// When the reaper next has work for this record. An environment that is
+    /// still held is due first, even when its deadline has passed.
+    fn next_deadline(&self) -> Option<tokio::time::Instant> {
+        let deadline = self.journal.next_deadline()?;
+        let env_held = !self
+            .env
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        let env_due = self.journal.completed_at()?
+            + COMPLETED_PROCESS_OUTPUT_RETENTION
+            + Duration::from_millis(1);
+        Some(if env_held {
+            deadline.min(env_due)
+        } else {
+            deadline
+        })
     }
 
     fn release_env(&self) {
@@ -841,6 +907,7 @@ impl ProcessRegistry {
             evicted_ids: Arc::default(),
             record_slots: Arc::new(Semaphore::new(PROCESS_RECORD_LIMIT)),
             shared_output_slots: Arc::new(Semaphore::new(output_budget.shared)),
+            extended_output: ExtendedOutput::default(),
             reaper_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             reaper_wake: Arc::new(Notify::new()),
             output_budget,
@@ -851,7 +918,9 @@ impl ProcessRegistry {
 struct ProcessRecordReservation {
     record_slot: OwnedSemaphorePermit,
     shared_output_slots: Arc<Semaphore>,
+    extended_output: ExtendedOutput,
     output_budget: ProcessOutputBudget,
+    output_retention: Duration,
 }
 
 enum ProcessInput {
@@ -1230,7 +1299,9 @@ struct ProcessEventJournal {
     state: std::sync::Mutex<ProcessJournalState>,
     changed: watch::Sender<ProcessJournalChange>,
     shared_output_slots: Arc<Semaphore>,
+    extended_output: ExtendedOutput,
     budget: ProcessOutputBudget,
+    output_retention: Duration,
     consumed: watch::Sender<()>,
 }
 
@@ -1239,17 +1310,26 @@ impl ProcessEventJournal {
     fn new(shared_output_slots: Arc<Semaphore>) -> Self {
         Self::with_budget(
             shared_output_slots,
+            ExtendedOutput::default(),
             ProcessOutputBudget::for_guest_memory(None),
+            COMPLETED_PROCESS_OUTPUT_RETENTION,
         )
     }
 
-    fn with_budget(shared_output_slots: Arc<Semaphore>, budget: ProcessOutputBudget) -> Self {
+    fn with_budget(
+        shared_output_slots: Arc<Semaphore>,
+        extended_output: ExtendedOutput,
+        budget: ProcessOutputBudget,
+        output_retention: Duration,
+    ) -> Self {
         let (changed, _) = watch::channel(ProcessJournalChange::OutputChanged);
         Self {
             state: std::sync::Mutex::new(ProcessJournalState::default()),
             changed,
             shared_output_slots,
+            extended_output,
             budget,
+            output_retention,
             consumed: watch::channel(()).0,
         }
     }
@@ -1283,28 +1363,45 @@ impl ProcessEventJournal {
     }
 
     fn is_expired(&self) -> bool {
+        self.completed_longer_ago_than(COMPLETED_PROCESS_RETENTION)
+    }
+
+    fn completed_longer_ago_than(&self, age: Duration) -> bool {
+        self.completed_at()
+            .is_some_and(|completed_at| completed_at.elapsed() > age)
+    }
+
+    /// Releases the output of a process that completed more than its output
+    /// retention ago, and says whether its output is released.
+    fn release_output_if_due(&self) -> bool {
+        if self.completed_longer_ago_than(self.output_retention) {
+            self.release_output();
+        }
         self.state
             .lock()
             .expect("process output journal lock poisoned")
-            .completed_at
-            .is_some_and(|completed_at| completed_at.elapsed() > COMPLETED_PROCESS_RETENTION)
+            .output_released
     }
 
-    /// Drops the retained output of a process that completed more than
-    /// `COMPLETED_PROCESS_OUTPUT_RETENTION` ago, keeping its exit, and says
-    /// whether this call released it. A reconnect without a cursor needs just
+    /// Whether releasing the output would return shared budget.
+    fn holds_shared_output(&self) -> bool {
+        let state = self
+            .state
+            .lock()
+            .expect("process output journal lock poisoned");
+        state.retained_bytes > state.guaranteed_bytes
+    }
+
+    /// Drops the retained output of a completed process, keeping its exit, and
+    /// says whether this call released it. A reconnect without a cursor needs just
     /// the start and the exit; one that resumes from a cursor reads the lagged
     /// error from then on.
-    fn release_output_if_due(&self) -> bool {
+    fn release_output(&self) -> bool {
         let mut state = self
             .state
             .lock()
             .expect("process output journal lock poisoned");
-        if state.output_released
-            || !state.completed_at.is_some_and(|completed_at| {
-                completed_at.elapsed() > COMPLETED_PROCESS_OUTPUT_RETENTION
-            })
-        {
+        if state.output_released {
             return false;
         }
         state.output.clear();
@@ -1315,21 +1412,20 @@ impl ProcessEventJournal {
         true
     }
 
-    /// When the reaper next has work for this record: releasing its output,
+    /// When the reaper next has work for this journal: releasing its output,
     /// then ending its retention (just after each, as both are strictly past).
     fn next_deadline(&self) -> Option<tokio::time::Instant> {
         let state = self
             .state
             .lock()
             .expect("process output journal lock poisoned");
+        let completed_at = state.completed_at?;
         let retained_for = if state.output_released {
             COMPLETED_PROCESS_RETENTION
         } else {
-            COMPLETED_PROCESS_OUTPUT_RETENTION
+            self.output_retention
         };
-        state
-            .completed_at
-            .map(|completed_at| completed_at + retained_for + Duration::from_millis(1))
+        Some(completed_at + retained_for + Duration::from_millis(1))
     }
 
     /// The exit and its wall-clock time, once the process has completed.
@@ -1491,6 +1587,9 @@ impl ProcessEventJournal {
                         .try_acquire_many_owned(shared_bytes as u32)
                     {
                         Ok(slot) => Some(slot),
+                        Err(TryAcquireError::NoPermits) if self.extended_output.reclaim() => {
+                            continue;
+                        }
                         Err(TryAcquireError::NoPermits | TryAcquireError::Closed)
                             if !state.output.is_empty() =>
                         {
@@ -1721,7 +1820,9 @@ impl ProcessRegistry {
                     return Ok(ProcessRecordReservation {
                         record_slot,
                         shared_output_slots: Arc::clone(&self.shared_output_slots),
+                        extended_output: self.extended_output.clone(),
                         output_budget: self.output_budget,
+                        output_retention: COMPLETED_PROCESS_OUTPUT_RETENTION,
                     });
                 }
                 Err(TryAcquireError::Closed) => {
@@ -1855,9 +1956,15 @@ impl ProcessRegistry {
             let Some(record) = entry.record() else {
                 return true;
             };
-            if record.journal.release_output_if_due() {
+            // The environment may hold credentials, so longer output retention
+            // does not extend it.
+            if record
+                .journal
+                .completed_longer_ago_than(COMPLETED_PROCESS_OUTPUT_RETENTION)
+            {
                 record.release_env();
             }
+            record.journal.release_output_if_due();
             !record.journal.is_expired()
         });
     }
@@ -1867,7 +1974,7 @@ impl ProcessRegistry {
     fn next_expiry(&self) -> Option<tokio::time::Instant> {
         self.records
             .iter()
-            .filter_map(|entry| entry.record()?.journal.next_deadline())
+            .filter_map(|entry| entry.record()?.next_deadline())
             .min()
     }
 
@@ -2462,6 +2569,11 @@ impl Process for ExecutionService {
             .transpose()?;
         let listed_cwd = cwd.as_ref().map(|cwd| cwd.expose().to_string());
         let timeout = validate_optional_timeout(request.timeout)?;
+        let output_retention = pplx_space_spaced_guest_protocol::output_retention(
+            request.output_retention,
+            COMPLETED_PROCESS_OUTPUT_RETENTION,
+            COMPLETED_PROCESS_RETENTION,
+        )?;
         let background = request.background;
         let stdin_enabled = request.stdin;
         let pty_config = request.pty;
@@ -2587,7 +2699,10 @@ impl Process for ExecutionService {
         if self.inner.processes.evicted_ids().contains(&process_id) {
             return Err(process_replay_expired());
         }
-        let process_reservation = self.inner.processes.reserve()?;
+        let process_reservation = ProcessRecordReservation {
+            output_retention,
+            ..self.inner.processes.reserve()?
+        };
         // Before the start begins: a refused thread ends this start with its
         // key released, so a retry with the same key can succeed.
         let spawn_thread = SpawnThread::start().map_err(|error| {

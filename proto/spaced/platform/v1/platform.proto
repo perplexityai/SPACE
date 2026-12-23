@@ -33,6 +33,8 @@ enum GuestOperation {
   GUEST_OPERATION_VOLUME_MOUNT = 10;
   // Meta.Discover, and `expected_instance_id` on every request that has it.
   GUEST_OPERATION_INSTANCE_FENCING = 11;
+  // StartRequest.output_retention.
+  GUEST_OPERATION_OUTPUT_RETENTION = 12;
 }
 
 // Individual guest OS settings that a guest agent can apply via ConfigureGuest.

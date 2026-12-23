@@ -12,7 +12,7 @@ pub(super) enum Requirement {
     Operations(&'static [GuestOperation]),
     /// An operation and the optional features this request uses. An older
     /// guest ignores a feature's field, so the host must refuse instead.
-    Features(GuestOperation, [Option<GuestOperation>; 1]),
+    Features(GuestOperation, [Option<GuestOperation>; 2]),
     GuestConfig(&'static [pplx_space_spaced_guest_protocol::proto::platform::GuestSetting]),
     InteractiveProcessControl(&'static str),
 }

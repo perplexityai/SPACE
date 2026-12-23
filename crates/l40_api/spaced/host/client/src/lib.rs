@@ -98,6 +98,9 @@ pub struct StartProcessOptions {
     pub process_id: Option<ProcessId>,
     /// Refuse the start unless this is the guest agent's instance.
     pub expected_instance_id: Option<String>,
+    /// How long the guest keeps the output after the exit. `None` keeps its
+    /// default.
+    pub output_retention: Option<std::time::Duration>,
 }
 
 impl StartProcessOptions {
@@ -113,6 +116,7 @@ impl StartProcessOptions {
             idempotency_key: None,
             process_id: None,
             expected_instance_id: None,
+            output_retention: None,
             tag: None,
             stdin: false,
             pty: None,

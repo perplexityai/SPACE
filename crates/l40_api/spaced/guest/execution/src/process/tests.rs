@@ -935,6 +935,134 @@ fn process_journal_releases_shared_burst_capacity_on_drop() {
     assert_eq!(shared_output_slots.available_permits(), 1);
 }
 
+// Asking for longer retention must never cost another process its output.
+#[tokio::test(start_paused = true)]
+async fn extended_output_yields_shared_budget_past_the_default_retention() {
+    let shared_output_slots = Arc::new(Semaphore::new(2));
+    let extended_output = ExtendedOutput::default();
+    let journal = |retention| {
+        Arc::new(ProcessEventJournal::with_budget(
+            Arc::clone(&shared_output_slots),
+            extended_output.clone(),
+            ProcessOutputBudget::for_guest_memory(None),
+            retention,
+        ))
+    };
+    let process_id = ProcessId::new();
+    // One byte past the guaranteed share, so it needs a shared slot.
+    let output = || {
+        process_stdout_event(
+            &process_id,
+            Some(1),
+            vec![
+                0;
+                PROCESS_OUTPUT_GUARANTEED_BYTES + 1
+                    - std::mem::size_of::<SequencedProcessEvent>()
+                    - process_id.as_str().len()
+            ],
+        )
+    };
+    let complete = |event| {
+        let journal = journal(COMPLETED_PROCESS_RETENTION);
+        journal.append_output(event);
+        journal.complete(process_exit_event(
+            &process_id,
+            Some(1),
+            ProcessExitOutcome::Exited(0),
+        ));
+        journal
+    };
+    // Its output fits the guaranteed share, so releasing it would free nothing.
+    let guaranteed = complete(process_stdout_event(&process_id, Some(1), vec![0]));
+    let extended = complete(output());
+
+    tokio::time::advance(COMPLETED_PROCESS_OUTPUT_RETENTION / 2).await;
+    let newer = complete(output());
+    // Supervisors can register out of completion order.
+    for journal in [&newer, &guaranteed, &extended] {
+        extended_output.insert(journal);
+    }
+    let early = journal(COMPLETED_PROCESS_OUTPUT_RETENTION);
+    early.append_output(output());
+    assert!(matches!(early.read(0), ProcessJournalRead::Lagged { .. }));
+    assert!(matches!(extended.read(0), ProcessJournalRead::Event(_)));
+
+    tokio::time::advance(COMPLETED_PROCESS_OUTPUT_RETENTION * 2).await;
+    assert!(!extended.release_output_if_due());
+    let late = journal(COMPLETED_PROCESS_OUTPUT_RETENTION);
+    late.append_output(output());
+    assert!(matches!(late.read(0), ProcessJournalRead::Event(_)));
+    assert!(matches!(
+        extended.read(0),
+        ProcessJournalRead::Lagged { .. }
+    ));
+    assert!(matches!(newer.read(0), ProcessJournalRead::Event(_)));
+    assert!(matches!(guaranteed.read(0), ProcessJournalRead::Event(_)));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_start_chooses_how_long_its_output_is_kept() {
+    let service = cancellation_service();
+    let start = async |id: &str, retention: Option<Duration>| {
+        let response = Process::start(
+            &service,
+            Request::new(StartRequest {
+                command: vec!["/bin/echo".into(), "kept".into()],
+                process_id: Some(id.into()),
+                idempotency_key: Some(id.into()),
+                env: [("KEY".into(), "value".into())].into(),
+                output_retention: retention.map(|retention| retention.try_into().unwrap()),
+                ..Default::default()
+            }),
+        )
+        .await?;
+        response.into_inner().collect::<Vec<_>>().await;
+        Ok::<_, Status>(())
+    };
+    let default = COMPLETED_PROCESS_OUTPUT_RETENTION;
+    let cases = [
+        ("default", None, default),
+        // A retried start replays the output, so it is never kept for less.
+        ("shorter", Some(default / 2), default),
+        ("longer", Some(default * 5), default * 5),
+        (
+            "longest",
+            Some(COMPLETED_PROCESS_RETENTION),
+            COMPLETED_PROCESS_RETENTION,
+        ),
+    ];
+    for (id, requested, kept) in cases {
+        start(id, requested).await.expect(id);
+        let id = ProcessId::parse(id).unwrap();
+        let record = service.inner.processes.get_record(&id).unwrap();
+        record
+            .journal
+            .backdate_completion(kept - Duration::from_secs(1));
+        assert!(!record.journal.release_output_if_due(), "{id} kept");
+        assert_eq!(
+            record.next_deadline().unwrap() < tokio::time::Instant::now(),
+            kept > default,
+            "{id}: a held environment stays due"
+        );
+        service.inner.processes.remove_expired();
+        assert_eq!(
+            record.listed_info().env.is_empty(),
+            kept > default,
+            "{id}: longer output retention does not keep the environment"
+        );
+        record.journal.backdate_completion(Duration::from_secs(2));
+        assert!(record.journal.release_output_if_due(), "{id} released");
+    }
+    let error = start(
+        "too-long",
+        Some(COMPLETED_PROCESS_RETENTION + Duration::from_secs(1)),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+}
+
 #[tokio::test]
 async fn completed_cursor_keeps_terminal_event_without_retaining_journal() {
     let journal = Arc::new(ProcessEventJournal::new(output_slots()));
@@ -2279,7 +2407,7 @@ async fn a_completed_process_releases_its_output_after_the_idempotency_window() 
     );
     assert!(
         listed_env().is_empty(),
-        "the environment goes with the output"
+        "the environment goes after the default retention"
     );
     // The reaper's next work for it is the end of its retention.
     assert!(

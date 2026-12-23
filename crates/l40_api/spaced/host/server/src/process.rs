@@ -61,7 +61,12 @@ impl Process for SpacedHostService {
             .map_err(pplx_space_rpc_status_protocol::mark_guest_process_error)?;
         let requirement = Requirement::Features(
             GuestOperation::Process,
-            [fencing(request.expected_instance_id.as_ref())],
+            [
+                fencing(request.expected_instance_id.as_ref()),
+                request
+                    .output_retention
+                    .map(|_| GuestOperation::OutputRetention),
+            ],
         );
         let guest_stream = self
             .call_bridge_guest_process(
