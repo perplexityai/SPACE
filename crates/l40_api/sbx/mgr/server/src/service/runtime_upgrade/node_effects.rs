@@ -619,23 +619,6 @@ type EnvDef = EnvironmentDefinition;
 type NmClient = NodeManagerGrpcClient;
 const SUPERSESSION_NODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub(in crate::service) fn unlink_pinned_snapshot_file(
-    cache_root: &Path,
-    id: &str,
-    name: &str,
-) -> std::io::Result<()> {
-    use nix::{errno::Errno, unistd::*};
-    let Some(fd) = open_pinned_dir(cache_root, &[id, "snapshot"], Some(true))
-        .map_err(|e| std::io::Error::other(e.status("snapshot dir").message()))?
-    else {
-        return Ok(());
-    };
-    match unlinkat(&fd, name, UnlinkatFlags::NoRemoveDir) {
-        Ok(()) | Err(Errno::ENOENT) => Ok(()),
-        Err(e) => Err(std::io::Error::from_raw_os_error(e as i32)),
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::service) struct CheckpointSidecarOptions {
     pub(in crate::service) remote_staged: bool,
@@ -1124,7 +1107,7 @@ fn read_ckpt_with_opts(
         SnapshotJson::Memory(m) => m.local_artifact_id,
         _ => None,
     };
-    let rt: Option<SnapExec> = if !rem && let Some(b) = read_sidecar_at(&fd, "runtime.json")? {
+    let rt: Option<SnapExec> = if let Some(b) = read_sidecar_at(&fd, "runtime.json")? {
         Some(serde_json::from_slice(&b).map_err(|e| E::Invalid(format!("runtime.json: {e}")))?)
     } else {
         None
@@ -1134,6 +1117,7 @@ fn read_ckpt_with_opts(
         resolve_snap_exec(&m, arch).map_err(E::Invalid)
     };
     let resolved = match (rt, snap) {
+        (Some(rt), SnapshotJson::Memory(_)) if rem => rt,
         (Some(rt), SnapshotJson::Memory(m)) => {
             if opts.prefer_runtime_on_unbound && rt.execution().environment().is_none() {
                 rt
@@ -1311,6 +1295,10 @@ pub(in crate::service) async fn refuse_superseded_execution_with_client(
         }
         None => None,
     };
+    // Contract: against a bound saved environment, unbound producers and the
+    // node-selected consumer must stay at or above the saved ordering key
+    // (`fc_key_ge`). Bound lower-key or revoked producers are admitted for
+    // forward restore when the node selects a compatible consumer >= `saved`.
     if let Some(sel) = prod_sel {
         if !sel_ok(sel, producer) || !fc_key_ge(&sel.execution, saved) {
             return Err(err());
@@ -1390,32 +1378,53 @@ pub(in crate::service) async fn refuse_superseded_checkpoint_with_node(
     (root, segs): (&Path, &[&str]),
     opts: CheckpointSidecarOptions,
     enforce: bool,
-) -> Result<Option<LocalArtifactId>, Status> {
+) -> Result<
+    (
+        Option<LocalArtifactId>,
+        Option<CheckpointSupersessionAdmission>,
+    ),
+    Status,
+> {
     let rem = opts.remote_staged;
     let (se, snap_pin) =
         read_checkpoint_snapshot_execution(&sbx.id, root, segs, opts, true).await?;
     let p = se.into_execution();
     check_sandbox_runtime_and_guest(sbx, &p)?;
-    if enforce
-        && !rem
-        && (!check_local_supersession(sbx, &p)?
-            || (p.environment().is_none()
-                && sbx
-                    .execution_metadata
-                    .as_ref()
-                    .is_some_and(|s| s.environment().is_some())))
-    {
-        let id = &sbx.id;
-        tokio::time::timeout(SUPERSESSION_NODE_TIMEOUT, async {
-            let mut c = connect_node(nm)
-                .await
-                .map_err(|e| Status::unavailable(format!("verify checkpoint for {id}: {e}")))?;
-            refuse_superseded_execution_with_client(&mut c, sbx, &p, None).await
-        })
-        .await
-        .map_err(|_| Status::deadline_exceeded(format!("checkpoint check timed out for {id}")))??;
+    let mut admission = None;
+    if enforce && !rem && sbx.execution_metadata.is_some() {
+        let local_ok = check_local_supersession(sbx, &p)?;
+        let saved_bound = sbx
+            .execution_metadata
+            .as_ref()
+            .is_some_and(|s| s.environment().is_some());
+        if !local_ok || p.environment().is_some() || saved_bound {
+            let id = &sbx.id;
+            let prior = tokio::time::timeout(SUPERSESSION_NODE_TIMEOUT, async {
+                let mut c = connect_node(nm)
+                    .await
+                    .map_err(|e| Status::unavailable(format!("verify checkpoint for {id}: {e}")))?;
+                let prior = if p.environment().is_some() {
+                    Some(select_restore_with_client(&mut c, &p).await?)
+                } else {
+                    None
+                };
+                refuse_superseded_execution_with_client(
+                    &mut c,
+                    sbx,
+                    &p,
+                    prior.as_ref().map(Option::as_ref),
+                )
+                .await?;
+                Ok::<_, Status>(prior)
+            })
+            .await
+            .map_err(|_| {
+                Status::deadline_exceeded(format!("checkpoint check timed out for {id}"))
+            })??;
+            admission = Some(CheckpointSupersessionAdmission::new(sbx, p, prior));
+        }
     }
-    Ok(snap_pin)
+    Ok((snap_pin, admission))
 }
 
 pub(in crate::service) async fn check_rollback_destination_snapshot_dir_for_sandbox(
@@ -1447,25 +1456,41 @@ pub(in crate::service) async fn check_rollback_destination_snapshot_dir_for_sand
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::service) struct RollbackSupersessionAdmission {
+pub(in crate::service) struct CheckpointSupersessionAdmission {
+    sandbox_id: String,
+    uuid8: pplx_space_sandbox_model::SandboxRuntimeLabel,
+    node_execution_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     producer: Exec,
     saved: Option<Exec>,
-    selection: Option<Option<(EnvDef, Exec)>>,
+    requested_execution: Exec,
 }
 
-impl RollbackSupersessionAdmission {
-    pub(in crate::service) fn admits(
+impl CheckpointSupersessionAdmission {
+    fn new(sbx: &SandboxRow, producer: Exec, prior: Option<Option<SelectedEnvironment>>) -> Self {
+        let requested_execution = prior
+            .flatten()
+            .map_or_else(|| producer.clone(), |s| s.execution);
+        Self {
+            sandbox_id: sbx.id.clone(),
+            uuid8: sbx.uuid8.clone(),
+            node_execution_id: sbx.node_execution_id,
+            producer,
+            saved: sbx.execution_metadata.clone(),
+            requested_execution,
+        }
+    }
+
+    pub(in crate::service) fn admitted_execution(
         &self,
+        sbx: &SandboxRow,
         prod: &Exec,
-        saved: Option<&Exec>,
-        sel: Option<Option<&SelectedEnvironment>>,
-    ) -> bool {
-        let sel_same = match (&self.selection, sel) {
-            (Some(Some((ad, ae))), Some(Some(b))) => ad == &b.definition && ae == &b.execution,
-            (Some(None), Some(None)) | (None, None) => true,
-            _ => false,
-        };
-        &self.producer == prod && self.saved.as_ref() == saved && sel_same
+    ) -> Option<Exec> {
+        let same = self.sandbox_id == sbx.id
+            && self.uuid8 == sbx.uuid8
+            && self.node_execution_id == sbx.node_execution_id
+            && &self.producer == prod
+            && self.saved.as_ref() == sbx.execution_metadata.as_ref();
+        same.then(|| self.requested_execution.clone())
     }
 }
 
@@ -1473,7 +1498,7 @@ pub(in crate::service) async fn check_rollback_full_snapshot_restore_with_client
     client: &mut NmClient,
     sbx: &SandboxRow,
     (root, segs): (&Path, &[&str]),
-) -> Result<RollbackSupersessionAdmission, Status> {
+) -> Result<CheckpointSupersessionAdmission, Status> {
     use crate::service::start_support::{START_NODE_METADATA_TIMEOUT as T, start_stage_timeout};
     let opts = CheckpointSidecarOptions::for_suspend_sandbox(sbx, false);
     let (se, _) = read_checkpoint_snapshot_execution(&sbx.id, root, segs, opts, true).await?;
@@ -1490,11 +1515,7 @@ pub(in crate::service) async fn check_rollback_full_snapshot_restore_with_client
         let f = refuse_superseded_execution_with_client(client, sbx, &prod, p);
         start_stage_timeout("rollback.check_checkpoint_supersession", T, &sbx.id, f).await?;
     }
-    Ok(RollbackSupersessionAdmission {
-        producer: prod,
-        saved: sbx.execution_metadata.clone(),
-        selection: prior.map(|o| o.map(|s| (s.definition, s.execution))),
-    })
+    Ok(CheckpointSupersessionAdmission::new(sbx, prod, prior))
 }
 
 #[cfg(test)]

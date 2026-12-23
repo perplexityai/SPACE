@@ -824,47 +824,51 @@ impl SandboxManagerService {
             ne::check_sandbox_runtime_and_guest(sandbox, &prod)?;
         }
         let t = START_NODE_METADATA_TIMEOUT;
-        let restore_selection = if prod.environment().is_some() {
-            let f =
-                super::environment_selection::select_restore_with_client(&mut node_client, &prod);
-            Some(start_stage_timeout("restore.select_consumer", t, id, f).await?)
-        } else {
-            None
-        };
-        let mut requested_execution = restore_selection
-            .as_ref()
-            .and_then(|s| s.as_ref())
-            .map_or_else(|| prod.clone(), |s| s.execution.clone());
-        let preflight_admitted = restored_snapshot
-            .rollback_admission
-            .as_ref()
-            .is_some_and(|a| {
-                a.admits(
-                    &prod,
-                    sandbox.execution_metadata.as_ref(),
-                    restore_selection.as_ref().map(Option::as_ref),
-                )
-            });
-        if !sandbox.volume_encryption && sandbox.execution_metadata.is_some() && !remote_staged {
-            if !preflight_admitted {
-                let prior = restore_selection.as_ref().map(Option::as_ref);
-                let f = ne::refuse_superseded_execution_with_client(
-                    &mut node_client,
-                    sandbox,
-                    &prod,
-                    prior,
-                );
-                start_stage_timeout("restore.check_checkpoint_supersession", t, id, f).await?;
-            }
-            if prod.environment().is_none()
-                && requested_execution.environment().is_none()
-                && let Some(saved) = sandbox
-                    .execution_metadata
+        let admitted = (!sandbox.volume_encryption && !remote_staged)
+            .then(|| {
+                restored_snapshot
+                    .supersession_admission
                     .as_ref()
-                    .filter(|s| s.environment().is_some())
-            {
-                requested_execution = saved.clone();
+                    .and_then(|a| a.admitted_execution(sandbox, &prod))
+            })
+            .flatten();
+        let mut requested_execution = match admitted {
+            Some(exec) => exec,
+            None => {
+                let sel = if prod.environment().is_some() {
+                    let f = super::environment_selection::select_restore_with_client(
+                        &mut node_client,
+                        &prod,
+                    );
+                    Some(start_stage_timeout("restore.select_consumer", t, id, f).await?)
+                } else {
+                    None
+                };
+                if !sandbox.volume_encryption
+                    && sandbox.execution_metadata.is_some()
+                    && !remote_staged
+                {
+                    let f = ne::refuse_superseded_execution_with_client(
+                        &mut node_client,
+                        sandbox,
+                        &prod,
+                        sel.as_ref().map(Option::as_ref),
+                    );
+                    start_stage_timeout("restore.check_checkpoint_supersession", t, id, f).await?;
+                }
+                sel.flatten().map_or_else(|| prod.clone(), |s| s.execution)
             }
+        };
+        if !sandbox.volume_encryption
+            && !remote_staged
+            && prod.environment().is_none()
+            && requested_execution.environment().is_none()
+            && let Some(saved) = sandbox
+                .execution_metadata
+                .as_ref()
+                .filter(|s| s.environment().is_some())
+        {
+            requested_execution = saved.clone();
         }
         let snapshot_memory_mib = ensure_snapshot_memory_allowed(
             restored_guest_memory_mib(captured_memory, snapshot_memory_file_mib(&snapshot_dir)?)?,

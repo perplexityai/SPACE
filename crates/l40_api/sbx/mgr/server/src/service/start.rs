@@ -1640,15 +1640,16 @@ impl SandboxManagerService {
                         let rem = restored_snapshot.remote_snapshot_staged;
                         let opts = ne::CheckpointSidecarOptions::for_suspend_sandbox(&sandbox, rem);
                         let p = (self.cache_root(), &[sandbox.id.as_str(), "snapshot"][..]);
-                        match ne::refuse_superseded_checkpoint_with_node(
+                        let (snap_pin, adm) = ne::refuse_superseded_checkpoint_with_node(
                             &self.node_manager,
                             &sandbox,
                             p,
                             opts,
                             !rem,
                         )
-                        .await?
-                        {
+                        .await?;
+                        restored_snapshot.supersession_admission = adm;
+                        match snap_pin {
                             Some(a) => match self.local_artifacts.get(a).map_err(|e| {
                                 Status::internal(format!("db artifact lookup failed: {e}"))
                             })? {
@@ -1797,7 +1798,7 @@ impl SandboxManagerService {
         // Staging writes the checkpoint directory and moves the row before the
         // restore's activation claim, so a runtime upgrade that still owes its
         // retirement is checked first, under the lock its fence is inserted under.
-        let artifact_guard = start_stage(
+        let _artifact_guard = start_stage(
             "warm.artifact_lock_wait",
             &sandbox.id,
             wait_for_activation_admission(
@@ -1940,20 +1941,27 @@ impl SandboxManagerService {
             )
             .map_err(|e| Status::internal(format!("reflink snapshot.base: {e}")))?;
         }
+        let mut supersession_admission = None;
         if !sandbox.volume_encryption {
             use super::runtime_upgrade::node_effects as ne;
             let opts = ne::CheckpointSidecarOptions::for_suspend_sandbox(sandbox, false);
             let p = (self.cache_root(), &[sandbox.id.as_str(), "snapshot"][..]);
             let enf = sandbox.execution_metadata.is_some();
-            ne::refuse_superseded_checkpoint_with_node(&self.node_manager, sandbox, p, opts, enf)
-                .await?;
+            supersession_admission = ne::refuse_superseded_checkpoint_with_node(
+                &self.node_manager,
+                sandbox,
+                p,
+                opts,
+                enf,
+            )
+            .await?
+            .1;
         }
 
         if !sandbox.state.is_unowned(SandboxState::Suspended) {
             let db = self.db_conn()?;
             write_warm_start_restaged(&db, &sandbox.id)?;
         }
-        drop(artifact_guard);
 
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         self.resolve_start_context_route_identity(&sandbox, ctx)?;
@@ -1973,6 +1981,7 @@ impl SandboxManagerService {
                 open_activation_claim_eligible: ctx.open_activation_claim_eligible,
                 restored_snapshot: RestoredSnapshotProvenance {
                     storage_uri: ctx.suspend_restore_storage_uri.clone(),
+                    supersession_admission,
                     ..Default::default()
                 },
                 expected_node_execution: ctx.expected_node_execution,

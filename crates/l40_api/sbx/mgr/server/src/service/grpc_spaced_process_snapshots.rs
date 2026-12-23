@@ -1660,7 +1660,7 @@ impl SandboxManagerService {
                         crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::Unfenced,
                     open_activation_claim_eligible: false,
                     restored_snapshot: RestoredSnapshotProvenance {
-                        rollback_admission,
+                        supersession_admission: rollback_admission,
                         ..Default::default()
                     },
                     expected_node_execution: None,

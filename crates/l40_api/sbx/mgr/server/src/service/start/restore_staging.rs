@@ -116,38 +116,6 @@ pub(in crate::service) async fn prepare_suspend_restore_dir(
             "restore execution changed before staging",
         )));
     }
-    if !sandbox.volume_encryption
-        && let Err(e) = crate::service::runtime_upgrade::node_effects::unlink_pinned_snapshot_file(
-            service.cache_root(),
-            &sandbox_id,
-            "runtime.json",
-        )
-    {
-        if existing_scope.is_none() {
-            let unwind = service.db_conn().and_then(|c| {
-                crate::db::consume_prepared_checkpoint(&c, sandbox, &scope)
-                    .map_err(|u| Status::internal(u.to_string()))
-            });
-            match unwind {
-                Ok(true) => {}
-                Ok(false) => {
-                    tracing::warn!(sandbox_id = %sandbox_id, "restore scope lost ownership unwinding stale runtime.json failure");
-                    return Err(RestoreError::AdmissionRejected(Status::aborted(
-                        "restore execution changed while unwinding stale runtime.json failure",
-                    )));
-                }
-                Err(u) => {
-                    tracing::warn!(sandbox_id = %sandbox_id, error = %u, "failed to unwind restore scope after stale runtime.json failure");
-                    return Err(RestoreError::Other(format!(
-                        "remove stale runtime.json: {e}; unwind scope failed: {u}"
-                    )));
-                }
-            }
-        }
-        return Err(RestoreError::Other(format!(
-            "remove stale runtime.json: {e}"
-        )));
-    }
     let owner = &sandbox.user;
     let prepared = match storage_uri.as_deref() {
         Some(storage_uri) => {
