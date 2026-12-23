@@ -10,8 +10,11 @@ mod sandboxes;
 mod templates;
 
 use admin_client::{AdminClient, CliError, WarmPoolConfigRequest};
-use cli::{Cli, Commands, EnvConfig, WarmPoolCommands, WarmPoolConfigArgs, WarmPoolUpdateArgs};
-use pplx_space_admin_protocol::DrainRequest;
+use cli::{
+    Cli, Commands, DrainEngineArg, EnvConfig, WarmPoolCommands, WarmPoolConfigArgs,
+    WarmPoolUpdateArgs,
+};
+use pplx_space_admin_protocol::{DrainRequest, NodeDrainEngine};
 use pplx_space_node_model::NodeDrainMode;
 use pplx_space_template_model::{TemplateName, TemplateReference};
 use std::str::FromStr;
@@ -54,28 +57,11 @@ async fn main() {
             node,
             no_replace_after_terminate,
             forced,
+            engine,
+            hold_seconds,
         } => {
-            let request = DrainRequest {
-                // `Some(false)` only when the operator asked; otherwise no
-                // opinion, so an escalation leaves the in-flight drain's
-                // intent alone rather than resetting it to the default.
-                replace_after_terminate: no_replace_after_terminate.then_some(false),
-                mode: if forced {
-                    NodeDrainMode::Forced
-                } else {
-                    NodeDrainMode::Gentle
-                },
-                // This command is how an operator escalates a drain in place,
-                // so it never asks for the start-only precondition.
-                require_undrained: false,
-                // The engine stays the server's choice: one in flight keeps
-                // its own, and a new drain runs on v1 while the server's
-                // SPACE_DRAIN_V2_ENABLED is off; with it on, a new drain that
-                // names no engine is refused.
-                engine: None,
-                // A hold is a v2 drain's, which this command doesn't start.
-                hold_seconds: None,
-            };
+            let request =
+                build_drain_request(engine, hold_seconds, forced, no_replace_after_terminate);
             client.post_drain(&node, &request).await
         }
         Commands::Terminate { node } => client.post_node_action(&node, "terminate").await,
@@ -124,6 +110,30 @@ async fn main() {
             eprintln!("{err}");
             std::process::exit(1);
         }
+    }
+}
+
+pub(crate) fn build_drain_request(
+    engine: Option<DrainEngineArg>,
+    hold_seconds: Option<u64>,
+    forced: bool,
+    no_replace_after_terminate: bool,
+) -> DrainRequest {
+    let is_v2 = matches!(engine, Some(DrainEngineArg::V2));
+    DrainRequest {
+        // `Some(false)` only when the operator asked; otherwise no opinion, so
+        // an escalation leaves the in-flight drain's intent alone.
+        replace_after_terminate: no_replace_after_terminate.then_some(false),
+        mode: if forced {
+            NodeDrainMode::Forced
+        } else {
+            NodeDrainMode::Gentle
+        },
+        // Explicit v2 drains from this CLI are start-only; legacy v1 drains
+        // still escalate an in-flight drain in place.
+        require_undrained: is_v2,
+        engine: is_v2.then_some(NodeDrainEngine::V2),
+        hold_seconds,
     }
 }
 
