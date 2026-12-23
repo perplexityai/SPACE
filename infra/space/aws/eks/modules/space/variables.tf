@@ -1288,7 +1288,7 @@ variable "mitm_root_ca_external_secret_enabled" {
 }
 
 variable "credmgr_authority_s3_access_enabled" {
-  description = "Grant the credmgr authority the S3 access it vends to forwarding node-local credmgr agents (template artifact pull and publish, snapshot transfers) and create its S3 vend role. Disable only on a cluster whose node-local credmgr doesn't forward to the authority; if a forwarding cluster disables it, the credentials the authority vends carry no S3 access and template and snapshot operations fail."
+  description = "Grant the credmgr authority the S3 access it vends to forwarding node-local credmgr agents (template artifact pull and publish, snapshot transfers) and create its S3 vend role. Disable only on a cluster that issues no storage credentials through credmgr. The node-local credmgr's own role carries no S3 access, so with this off the credentials the authority vends carry no S3 access and template and snapshot operations that go through credmgr fail."
   type        = bool
   default     = true
   nullable    = false
