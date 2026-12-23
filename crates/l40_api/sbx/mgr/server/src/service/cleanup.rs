@@ -494,9 +494,27 @@ struct CleanupAdmissionSpec {
     expected_execution: Option<ExpectedExecution>,
 }
 
+/// Why [`ExpectedExecution::compare`] didn't match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ExecutionMismatch {
+    /// The row records no execution: no route columns of its own and no open
+    /// claim.
+    NoRecord(String),
+    /// A record holds another execution.
+    Another(String),
+}
+
+impl ExecutionMismatch {
+    pub(super) fn into_message(self) -> String {
+        match self {
+            Self::NoRecord(message) | Self::Another(message) => message,
+        }
+    }
+}
+
 /// The execution a `StopExecution` or `DeleteExecution` names. Each field
 /// the request set must be held by every record of the sandbox's execution
-/// ([`Self::admit`]); a record that doesn't hold a field the request set
+/// ([`Self::compare`]); a record that doesn't hold a field the request set
 /// holds another execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ExpectedExecution {
@@ -539,39 +557,32 @@ impl ExpectedExecution {
     }
 
     /// Compares the request with each record of the sandbox's execution: the
-    /// row's route columns, when they name an execution, and the open
-    /// activation claim, when there is one. Every record present must hold
-    /// each field the request set, and at least one must be present. The
-    /// error names the record that differs. Route columns that a Stop or
-    /// suspend kept are not a record while an activation that began from
-    /// `stopped` or `suspended` holds the row and no runtime has been
-    /// recorded since: they name the execution before it.
-    fn admit(
+    /// execution the row's route columns name ([`crate::db::read::row_execution`],
+    /// which leaves out columns kept from a finished execution), and the
+    /// open activation claim, when there is one. Every record present must
+    /// hold each field the request set, and at least one must be present.
+    /// The error names the record that differs.
+    pub(super) fn compare(
         &self,
         sandbox_id: &str,
-        columns: &pplx_space_sandbox_model::SpaceApiRouteIdentity,
-        columns_kept_from_a_finished_execution: bool,
+        route: Option<&crate::db::read::RouteExecution>,
         claim: Option<&crate::db::read::OpenActivationExecution>,
-    ) -> Result<(), String> {
-        let columns_present = !columns_kept_from_a_finished_execution
-            && (columns.pod_uid.is_some()
-                || columns.execution_generation.is_some()
-                || columns.activation_attempt_id.is_some());
-        if !columns_present && claim.is_none() {
-            return Err(format!(
+    ) -> Result<(), ExecutionMismatch> {
+        if route.is_none() && claim.is_none() {
+            return Err(ExecutionMismatch::NoRecord(format!(
                 "sandbox {sandbox_id} records no execution to compare with expected_execution"
-            ));
+            )));
         }
-        if columns_present
+        if let Some(route) = route
             && let Some(field) = self.mismatch(
-                columns.pod_uid.as_ref(),
-                columns.execution_generation,
-                columns.activation_attempt_id,
+                route.pod_uid.as_ref(),
+                route.execution_generation,
+                route.activation_attempt_id,
             )
         {
-            return Err(format!(
+            return Err(ExecutionMismatch::Another(format!(
                 "sandbox {sandbox_id} holds another execution: the route's {field} differs from expected_execution"
-            ));
+            )));
         }
         if let Some(claim) = claim
             && let Some(field) = self.mismatch(
@@ -580,9 +591,9 @@ impl ExpectedExecution {
                 Some(claim.activation_attempt_id),
             )
         {
-            return Err(format!(
+            return Err(ExecutionMismatch::Another(format!(
                 "sandbox {sandbox_id} holds another execution: the open activation's {field} differs from expected_execution"
-            ));
+            )));
         }
         Ok(())
     }
@@ -1577,8 +1588,8 @@ impl SandboxManagerService {
         // newer execution either committed before this read or waits for the
         // claim below.
         if let Some(expected) = &expected_execution {
-            let current =
-                crate::db::read::sandbox(&transaction, &sandbox_id_string).map_err(|error| {
+            let current = crate::db::read::row_execution(&transaction, &sandbox_id_string)
+                .map_err(|error| {
                     Status::internal(format!(
                         "inspect execution during cleanup admission failed: {error}"
                     ))
@@ -1596,23 +1607,9 @@ impl SandboxManagerService {
                             "inspect open activation during cleanup admission failed: {error}"
                         ))
                     })?;
-            let columns_kept = crate::db::read::route_kept_from_a_finished_execution(
-                &transaction,
-                &sandbox_id_string,
-            )
-            .map_err(|error| {
-                Status::internal(format!(
-                    "inspect route ownership during cleanup admission failed: {error}"
-                ))
-            })?;
             expected
-                .admit(
-                    &sandbox_id_string,
-                    &current.space_api_route_identity,
-                    columns_kept,
-                    claim.as_ref(),
-                )
-                .map_err(Status::failed_precondition)?;
+                .compare(&sandbox_id_string, current.route.as_ref(), claim.as_ref())
+                .map_err(|mismatch| Status::failed_precondition(mismatch.into_message()))?;
         }
         if target_state == SandboxState::Deleting && completion.deletes_row() {
             let erase_safety = crate::db::read::sandbox(&transaction, &sandbox_id_string)

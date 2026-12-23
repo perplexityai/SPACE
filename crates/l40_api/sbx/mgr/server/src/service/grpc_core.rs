@@ -1010,15 +1010,21 @@ impl SandboxManagerService {
         let blocking = req.blocking;
         let immediate_kill = req.immediate_kill;
 
-        let to_stop = self
-            .resolve_lifecycle_target(
-                requested_id,
-                template_filter,
-                Self::is_template_manager_peer(&peer),
-                true,
-            )
-            .await
-            .map_err(not_admitted)?;
+        let to_stop = match &expected_execution {
+            Some(expected) => self
+                .resolve_execution_stop_target(requested_id, expected)
+                .await
+                .map_err(not_admitted)?,
+            None => self
+                .resolve_lifecycle_target(
+                    requested_id,
+                    template_filter,
+                    Self::is_template_manager_peer(&peer),
+                    true,
+                )
+                .await
+                .map_err(not_admitted)?,
+        };
 
         let mut stopped_ids: Vec<String> = Vec::new();
         if let Some((id, runtime_label)) = &to_stop {

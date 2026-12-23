@@ -1342,13 +1342,25 @@ impl ExecutionRpc {
         sandbox_id: &str,
         expected_execution: Option<crate::proto::SpaceApiRouteIdentity>,
     ) -> Result<Vec<String>, Status> {
+        self.call_blocking(service, peer, sandbox_id, expected_execution, false)
+            .await
+    }
+
+    async fn call_blocking(
+        self,
+        service: &SandboxManagerService,
+        peer: PeerIdentity,
+        sandbox_id: &str,
+        expected_execution: Option<crate::proto::SpaceApiRouteIdentity>,
+        blocking: bool,
+    ) -> Result<Vec<String>, Status> {
         let call = async {
             match self {
                 Self::Stop => service
                     .stop_execution(peer_request(
                         StopExecutionRequest {
                             sandbox_id: sandbox_id.to_owned(),
-                            blocking: false,
+                            blocking,
                             immediate_kill: false,
                             expected_execution,
                         },
@@ -1360,7 +1372,7 @@ impl ExecutionRpc {
                     .delete_execution(peer_request(
                         DeleteExecutionRequest {
                             sandbox_id: sandbox_id.to_owned(),
-                            blocking: false,
+                            blocking,
                             expected_execution,
                         },
                         Some(peer),
@@ -1807,8 +1819,8 @@ async fn plain_cleanup_ignores_the_recorded_execution() {
     }
 }
 
-/// With no row and nothing left on disk, both answer OK with no IDs, as Stop
-/// and Delete do.
+/// With no row and no sandbox cache directory, both answer OK with no IDs,
+/// as Stop and Delete do.
 #[tokio::test]
 async fn execution_cleanup_of_a_missing_sandbox_answers_no_ids() {
     if !enter_isolated_test_process() {
@@ -2166,6 +2178,13 @@ async fn assert_named_execution_answers_as_plain_cleanup(
 /// records the recovered execution generation, and the kept pod UID, without
 /// a provenance, and its episode entered from `quarantined`.
 fn quarantine_recovery_row(recovered: &NamedExecution) -> (CleanupFixture, String) {
+    let (fixture, id) = quarantine_recovery_row_with_no_runtime(recovered);
+    fixture.mark_running(&id);
+    (fixture, id)
+}
+
+/// [`quarantine_recovery_row`] before the recovered runtime is seen.
+fn quarantine_recovery_row_with_no_runtime(recovered: &NamedExecution) -> (CleanupFixture, String) {
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &id, SandboxState::Stopped);
@@ -2201,10 +2220,14 @@ fn quarantine_recovery_row(recovered: &NamedExecution) -> (CleanupFixture, Strin
         ),
     )
     .unwrap();
-    assert!(!crate::db::read::route_kept_from_a_finished_execution(&conn, &id).unwrap());
-    let fixture = CleanupFixture::new(conn, 0);
-    fixture.mark_running(&id);
-    (fixture, id)
+    assert!(
+        crate::db::read::row_execution(&conn, &id)
+            .unwrap()
+            .expect("the row is there")
+            .route
+            .is_some()
+    );
+    (CleanupFixture::new(conn, 0), id)
 }
 
 /// The columns quarantine recovery records name the execution it recovered,
@@ -2249,11 +2272,11 @@ fn runtime_recorded_without_provenance(
         )
         .unwrap();
     assert!(
-        !crate::db::read::route_kept_from_a_finished_execution(
-            &fixture.service.db_conn().unwrap(),
-            &id
-        )
-        .unwrap()
+        crate::db::read::row_execution(&fixture.service.db_conn().unwrap(), &id)
+            .unwrap()
+            .expect("the row is there")
+            .route
+            .is_some()
     );
     (fixture, id)
 }
@@ -2276,9 +2299,8 @@ async fn execution_cleanup_compares_a_runtime_recorded_without_provenance() {
 }
 
 /// A row an activation has claimed and not yet launched has no running
-/// runtime. `StopExecution`, as `Stop`, selects only a sandbox with a
-/// running runtime, so it answers OK with no IDs, compares nothing and
-/// admits nothing; `DeleteExecution` compares with the claim.
+/// runtime, and the claim holds the row, so `StopExecution` compares with
+/// the claim as `DeleteExecution` does; neither admits anything.
 #[tokio::test]
 async fn execution_cleanup_of_a_claimed_row_with_no_runtime() {
     if !enter_isolated_test_process() {
@@ -2306,17 +2328,18 @@ async fn execution_cleanup_of_a_claimed_row_with_no_runtime() {
         let result = rpc
             .call(&fixture.service, root_peer(), &id, Some(other.wire()))
             .await;
-        match rpc {
-            ExecutionRpc::Stop => assert_eq!(result.unwrap(), Vec::<String>::new(), "{context}"),
-            ExecutionRpc::Delete => {
-                let error = result.expect_err(&context);
-                assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{context}");
-                assert!(
-                    error.message().contains("open activation's pod_uid"),
-                    "{context}: {error}"
-                );
-            }
-        }
+        // StopExecution finds no runtime, but the claim holds the row, so it
+        // compares as DeleteExecution does.
+        let error = result.expect_err(&context);
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{context}");
+        assert!(
+            error.message().contains("open activation's pod_uid"),
+            "{context}: {error}"
+        );
+        assert!(
+            pplx_space_sbx_mgr_client::is_stop_not_admitted(&error),
+            "{context}: {error}"
+        );
         assert_eq!(
             fixture.state(&id),
             Some(SandboxState::Starting.into()),
@@ -2411,6 +2434,470 @@ async fn execution_cleanup_that_fails_after_its_commit_is_not_marked() {
             Some(rpc.admitted_state().into()),
             "{context}"
         );
+        fixture.shutdown().await;
+    }
+}
+
+/// A stopped row a cold Start for `starting` has claimed and not launched:
+/// an armed activation episode, an open claim naming `starting`, and no
+/// runtime.
+fn row_a_start_has_claimed(
+    starting: &NamedExecution,
+    dispatch_permits: usize,
+) -> (CleanupFixture, String, crate::db::CleanupEpisode) {
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+    let episode = crate::db::test_fixtures::begin_activation(
+        &conn,
+        &id,
+        SandboxState::Stopped,
+        crate::db::ActivationKind::ColdStart,
+        Some(pplx_space_sandbox_model::ExecutionGeneration::new(starting.generation).unwrap()),
+        Some(starting.attempt),
+    )
+    .unwrap()
+    .expect("the Start claims the row");
+    starting.write_claim(&conn, &id);
+    (CleanupFixture::new(conn, dispatch_permits), id, episode)
+}
+
+/// The runtime `starting`'s Start launched, recorded as it does before it
+/// releases the cleanup fence, and seen by the liveness probe.
+fn record_started_runtime(
+    fixture: &CleanupFixture,
+    id: &str,
+    episode: pplx_space_sandbox_model::SandboxCleanupEpisodeId,
+    starting: &NamedExecution,
+) {
+    let mut fields = crate::service::tests::service_tests::runtime_fields(
+        pplx_space_sandbox_model::ExecutionGeneration::new(starting.generation).unwrap(),
+        1,
+    );
+    fields.space_api_route_identity.pod_uid =
+        Some(pplx_space_k8s_ids::PodUid::parse(starting.pod_uid).unwrap());
+    fields.space_api_route_identity.activation_attempt_id = Some(starting.attempt);
+    fields.space_api_route_identity.substrate_kind =
+        Some(pplx_space_node_model::NodeManagedBy::Kubernetes);
+    crate::db::update_runtime_fields_for_activation(
+        &fixture.service.db_conn().unwrap(),
+        id.parse().unwrap(),
+        episode,
+        fields,
+    )
+    .unwrap();
+    fixture.mark_running(id);
+}
+
+/// `StopExecution` naming the execution a Start is launching waits on the
+/// cleanup fence the Start holds, then finds the runtime it recorded and
+/// stops it.
+#[tokio::test]
+async fn stop_execution_waits_for_the_start_it_names() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let starting = NamedExecution::new(4, "pod-uid-starting");
+    for blocking in [false, true] {
+        let context = format!("blocking {blocking}");
+        let (fixture, id, episode) = row_a_start_has_claimed(&starting, usize::from(blocking));
+        let result = {
+            let fence = fixture.service.cleanup_lock(&id).lock_owned().await;
+            let call = ExecutionRpc::Stop.call_blocking(
+                &fixture.service,
+                root_peer(),
+                &id,
+                Some(starting.wire()),
+                blocking,
+            );
+            tokio::pin!(call);
+            // Shows only that the call isn't answered while the fence is
+            // held.
+            tokio::select! {
+                biased;
+                result = &mut call => panic!("{context}: answered under a held fence: {result:?}"),
+                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            record_started_runtime(&fixture, &id, episode.id, &starting);
+            drop(fence);
+            call.await
+        };
+        assert_eq!(result.unwrap(), vec![id.clone()], "{context}");
+        let state = fixture.state(&id);
+        if blocking {
+            assert_eq!(state, Some(SandboxState::Stopped.into()), "{context}");
+        } else {
+            assert_eq!(state, Some(SandboxState::Stopping.into()), "{context}");
+        }
+        fixture.shutdown().await;
+    }
+}
+
+/// After a Start fails, its rollback holds the row until it completes:
+/// `StopExecution` naming the Start's execution answers `Unavailable` and
+/// admits nothing, then answers OK with no IDs once the rollback is done.
+#[tokio::test]
+async fn stop_execution_after_a_failed_start() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let starting = NamedExecution::new(4, "pod-uid-starting");
+    let (fixture, id, episode) = row_a_start_has_claimed(&starting, 0);
+    fixture.service.schedule_activation_cleanup(
+        crate::service::cleanup::AsyncCleanupRequest {
+            sandbox_id: id.parse().unwrap(),
+            uuid8: SandboxRuntimeLabel::from_sandbox_id(id.parse().unwrap()),
+            keep_filesystem: !episode.completion.deletes_row(),
+            context: "cleanup after interrupted cold activation",
+            completion: episode.completion,
+            immediate_kill: SandboxManagerService::cleanup_immediate_kill(episode.completion),
+            guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
+            persist_intent: false,
+            cleanup_id: Some(episode.id),
+        },
+        episode.id,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::ColdActivationInterrupted,
+        "cold activation did not complete".to_owned(),
+        None,
+    );
+    let job = fixture.active_cleanup_job(&id).expect("the rollback's job");
+    let state = fixture.state(&id).expect("the row stays");
+    let result = ExecutionRpc::Stop
+        .call(&fixture.service, root_peer(), &id, Some(starting.wire()))
+        .await;
+    let error = result.expect_err("refused while the rollback holds the row");
+    assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
+    assert!(error.message().contains("holds its row"), "{error}");
+    assert!(
+        pplx_space_sbx_mgr_client::is_stop_not_admitted(&error),
+        "{error}"
+    );
+    assert_eq!(fixture.state(&id), Some(state));
+    assert_eq!(fixture.active_cleanup_job(&id), Some(job));
+
+    fixture.dispatch_permits.add_permits(1);
+    within_cleanup_wait("rollback", fixture.service.wait_cleanup_job(job))
+        .await
+        .unwrap();
+    let rolled_back = fixture.state(&id);
+    let db = fixture.service.db_conn().unwrap();
+    assert!(crate::db::cleanup_episode(&db, &id).unwrap().is_none());
+    // The rollback keeps the claim so the same attempt can be retried.
+    assert!(
+        crate::db::read::open_activation_execution(&db, &id)
+            .unwrap()
+            .is_some()
+    );
+    drop(db);
+    let result = ExecutionRpc::Stop
+        .call(&fixture.service, root_peer(), &id, Some(starting.wire()))
+        .await;
+    assert_eq!(result.unwrap(), Vec::<String>::new());
+    assert_eq!(fixture.state(&id), rolled_back);
+    assert!(fixture.active_cleanup_job(&id).is_none());
+    fixture.shutdown().await;
+}
+
+/// Points the sandbox's `fc.pid` at a directory holding a `stat`
+/// directory, so reading the process's state fails.
+fn make_liveness_unreadable(fixture: &CleanupFixture, id: &str) {
+    let sandbox_dir = fixture.run_dir.path().join(id);
+    std::fs::create_dir(&sandbox_dir).unwrap();
+    let process = fixture.run_dir.path().join("unreadable-process");
+    std::fs::create_dir_all(process.join("stat")).unwrap();
+    std::os::unix::fs::symlink(&process, sandbox_dir.join("fc.pid")).unwrap();
+}
+
+/// A row in `state` with no runtime and nothing else.
+fn row_with_no_runtime(state: SandboxState) -> (CleanupFixture, String) {
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, state);
+    (CleanupFixture::new(conn, 0), id)
+}
+
+/// `StopExecution` of a row with no running runtime. With nothing that
+/// could launch one it answers OK with no IDs; with a claim, an activation
+/// or a recovery holding the row it compares and answers `Unavailable` or
+/// `FailedPrecondition`; with liveness it can't read, `Unavailable`. It
+/// admits nothing either way. Plain `Stop` answers every row as before: OK
+/// with no IDs.
+#[tokio::test]
+async fn stop_execution_of_a_row_with_no_running_runtime() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let named = NamedExecution::new(4, "pod-uid-named");
+    let other = NamedExecution::new(5, "pod-uid-other");
+    type Build<'a> = Box<dyn Fn() -> (CleanupFixture, String) + 'a>;
+    let claim_of = &named;
+    let claimed = |state: SandboxState| -> Build<'_> {
+        Box::new(move || {
+            let (fixture, id) = row_with_no_runtime(state);
+            claim_of.write_claim(&fixture.service.db_conn().unwrap(), &id);
+            (fixture, id)
+        })
+    };
+    type Answer = Option<(tonic::Code, &'static str)>;
+    let cases: Vec<(&str, Build<'_>, crate::proto::SpaceApiRouteIdentity, Answer)> = vec![
+        (
+            "stopped",
+            Box::new(|| row_with_no_runtime(SandboxState::Stopped)),
+            named.wire(),
+            None,
+        ),
+        (
+            "suspended",
+            Box::new(|| row_with_no_runtime(SandboxState::Suspended)),
+            named.wire(),
+            None,
+        ),
+        (
+            "failed",
+            Box::new(|| row_with_no_runtime(SandboxState::Failed)),
+            named.wire(),
+            None,
+        ),
+        (
+            "quarantined, nothing holding it",
+            Box::new(|| row_with_no_runtime(SandboxState::Quarantined)),
+            named.wire(),
+            None,
+        ),
+        (
+            "quarantined, holding a prepared pool clone's disposal",
+            Box::new(|| {
+                let (fixture, id) = row_with_no_runtime(SandboxState::Quarantined);
+                fixture
+                    .service
+                    .db_conn()
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO sandbox_cleanup_episodes (
+                             sandbox_id, cleanup_id, completion, keep_filesystem, phase,
+                             activation_state, requested_at, created_at
+                         ) VALUES (?1, ?2, 'delete_pool_clone', FALSE, 'requested',
+                                   'creating', 1, 1)",
+                        (
+                            &id,
+                            pplx_space_sandbox_model::SandboxCleanupEpisodeId::new().to_string(),
+                        ),
+                    )
+                    .unwrap();
+                (fixture, id)
+            }),
+            named.wire(),
+            None,
+        ),
+        (
+            "stopping, its own cleanup in progress",
+            Box::new(|| {
+                let (fixture, id) = row_with_no_runtime(SandboxState::Stopped);
+                fixture
+                    .service
+                    .db_conn()
+                    .unwrap()
+                    .execute(
+                        "UPDATE sandboxes
+                            SET state = 'stopping',
+                                cleanup_state = 'required',
+                                cleanup_completion = 'mark_stopped',
+                                cleanup_keep_filesystem = TRUE
+                          WHERE id = ?1",
+                        [&id],
+                    )
+                    .unwrap();
+                (fixture, id)
+            }),
+            named.wire(),
+            None,
+        ),
+        (
+            "created, claimed by its Create",
+            claimed(SandboxState::Created),
+            named.wire(),
+            Some((tonic::Code::Unavailable, "holds its row")),
+        ),
+        (
+            "claimed by a Start",
+            Box::new(|| {
+                let (fixture, id, _) = row_a_start_has_claimed(&named, 0);
+                (fixture, id)
+            }),
+            named.wire(),
+            Some((tonic::Code::Unavailable, "holds its row")),
+        ),
+        (
+            "claimed by a Start of another execution",
+            Box::new(|| {
+                let (fixture, id, _) = row_a_start_has_claimed(&other, 0);
+                (fixture, id)
+            }),
+            named.wire(),
+            Some((tonic::Code::FailedPrecondition, "open activation's pod_uid")),
+        ),
+        (
+            "held by a quarantine recovery",
+            Box::new(|| quarantine_recovery_row_with_no_runtime(&named)),
+            {
+                let mut wire = named.wire();
+                wire.activation_attempt_id = None;
+                wire
+            },
+            Some((tonic::Code::Unavailable, "holds its row")),
+        ),
+        (
+            "started, liveness unreadable",
+            Box::new(|| {
+                let (fixture, id) = row_with_no_runtime(SandboxState::Started);
+                named.write_columns(&fixture.service.db_conn().unwrap(), &id);
+                make_liveness_unreadable(&fixture, &id);
+                (fixture, id)
+            }),
+            named.wire(),
+            Some((tonic::Code::Unavailable, "liveness can't be read")),
+        ),
+    ];
+    for (shape, build, wire, expected) in cases {
+        let (fixture, id) = build();
+        let state = fixture.state(&id).expect("the row is there");
+        let episode = crate::db::cleanup_episode(&fixture.service.db_conn().unwrap(), &id)
+            .unwrap()
+            .map(|episode| episode.id);
+        let result = ExecutionRpc::Stop
+            .call(&fixture.service, root_peer(), &id, Some(wire))
+            .await;
+        match expected {
+            None => assert_eq!(result.unwrap(), Vec::<String>::new(), "{shape}"),
+            Some((code, message)) => {
+                let error = result.expect_err(shape);
+                assert_eq!(error.code(), code, "{shape}: {error}");
+                assert!(error.message().contains(message), "{shape}: {error}");
+                assert!(
+                    pplx_space_sbx_mgr_client::is_stop_not_admitted(&error),
+                    "{shape}: {error}"
+                );
+            }
+        }
+        assert_eq!(fixture.state(&id), Some(state), "{shape}");
+        assert_eq!(
+            crate::db::cleanup_episode(&fixture.service.db_conn().unwrap(), &id)
+                .unwrap()
+                .map(|episode| episode.id),
+            episode,
+            "{shape}"
+        );
+        assert!(fixture.active_cleanup_job(&id).is_none(), "{shape}");
+        assert!(fixture.dirty_ids().is_empty(), "{shape}");
+        fixture.shutdown().await;
+
+        let (plain_fixture, plain_id) = build();
+        let plain = CleanupRpc::Stop
+            .call(
+                &plain_fixture.service,
+                Some(root_peer()),
+                &plain_id,
+                None,
+                false,
+            )
+            .await;
+        assert_eq!(
+            plain.unwrap(),
+            Vec::<String>::new(),
+            "plain Stop of {shape}"
+        );
+        assert_eq!(
+            plain_fixture.state(&plain_id),
+            Some(state),
+            "plain Stop of {shape}"
+        );
+        plain_fixture.shutdown().await;
+    }
+}
+
+/// The comparison reads only the columns it compares: a column outside
+/// them that doesn't decode leaves `StopExecution` answering as `Stop`
+/// does, and a compared column that doesn't decode refuses the call.
+/// `DeleteExecution`, as `Delete`, reads the whole row before it erases it,
+/// so that comparison isn't made here.
+#[tokio::test]
+async fn execution_cleanup_reads_only_the_compared_columns() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let running = NamedExecution::new(3, "pod-uid-running");
+    let with = |column: &'static str, value: &'static str| {
+        let (fixture, id) = started_execution_fixture();
+        let db = fixture.service.db_conn().unwrap();
+        running.write_columns(&db, &id);
+        db.execute(
+            &format!("UPDATE sandboxes SET {column} = ?1 WHERE id = ?2"),
+            (value, &id),
+        )
+        .unwrap();
+        drop(db);
+        (fixture, id)
+    };
+    // The fixture's state reader decodes the whole row; read the column.
+    let state = |fixture: &CleanupFixture, id: &str| -> String {
+        fixture
+            .service
+            .db_conn()
+            .unwrap()
+            .query_row("SELECT state FROM sandboxes WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+
+    let (execution_fixture, execution_id) = with("spaced_endpoint_proof_json", "{bad");
+    let execution = answer_without_id(
+        &execution_id,
+        ExecutionRpc::Stop
+            .call(
+                &execution_fixture.service,
+                root_peer(),
+                &execution_id,
+                Some(running.wire()),
+            )
+            .await,
+    );
+    let (plain_fixture, plain_id) = with("spaced_endpoint_proof_json", "{bad");
+    let plain = answer_without_id(
+        &plain_id,
+        CleanupRpc::Stop
+            .call(
+                &plain_fixture.service,
+                Some(root_peer()),
+                &plain_id,
+                None,
+                false,
+            )
+            .await,
+    );
+    assert_eq!(execution, Ok(vec!["<id>".to_owned()]));
+    assert_eq!(execution, plain);
+    assert_eq!(
+        state(&execution_fixture, &execution_id),
+        state(&plain_fixture, &plain_id)
+    );
+    execution_fixture.shutdown().await;
+    plain_fixture.shutdown().await;
+
+    for rpc in ExecutionRpc::ALL {
+        let context = format!("{rpc:?}");
+        let (fixture, id) = with("space_api_route_activation_attempt_id", "not-an-attempt");
+        let error = rpc
+            .call(&fixture.service, root_peer(), &id, Some(running.wire()))
+            .await
+            .expect_err(&context);
+        assert_eq!(error.code(), tonic::Code::Internal, "{context}: {error}");
+        assert!(
+            pplx_space_sbx_mgr_client::is_stop_not_admitted(&error),
+            "{context}: {error}"
+        );
+        assert_eq!(state(&fixture, &id), "started", "{context}");
+        assert!(fixture.active_cleanup_job(&id).is_none(), "{context}");
         fixture.shutdown().await;
     }
 }
