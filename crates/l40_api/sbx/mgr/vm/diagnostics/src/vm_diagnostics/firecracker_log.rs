@@ -23,7 +23,7 @@
 //! poll: a FIFO or device there cannot hold up the other VMs' logs.
 
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -46,17 +46,23 @@ const PANIC_PREFIX: &str = "Firecracker panicked at ";
 
 /// Bytes one poll read from a log, not yet accepted.
 pub(super) struct LogRead {
+    file: FileId,
     start: u64,
-    /// The file was shorter than what was read of it, so the read restarted at 0.
+    /// The file was replaced, or was shorter than what was read of it, so the
+    /// read restarted at 0.
     restarted: bool,
     chunk: Vec<u8>,
 }
 
+/// Device and inode.
+type FileId = (u64, u64);
+
 pub(super) struct LogTail {
     path: PathBuf,
     readers_started_at: SystemTime,
-    /// Where the next read starts; `None` until the file is first seen.
-    offset: Option<u64>,
+    /// The file last read and where its next read starts; `None` until a file
+    /// is first seen.
+    position: Option<(FileId, u64)>,
     partial: Vec<u8>,
     /// The rest of the current line is dropped: it passed [`MAX_LINE_BYTES`].
     skipping_line: bool,
@@ -116,7 +122,7 @@ impl LogTail {
         Self {
             path,
             readers_started_at,
-            offset: None,
+            position: None,
             partial: Vec::new(),
             skipping_line: false,
             after_balloon_read: false,
@@ -137,9 +143,10 @@ impl LogTail {
             return None;
         }
         let len = metadata.len();
-        let (start, restarted) = match self.offset {
-            Some(offset) if offset <= len => (offset, false),
-            // Shorter than what was read: a new file in a rebuilt jail.
+        let file_id = (metadata.dev(), metadata.ino());
+        let (start, restarted) = match self.position {
+            Some((last, offset)) if last == file_id && offset <= len => (offset, false),
+            // Another file, or shorter than what was read: a rebuilt jail's.
             Some(_) => (0, true),
             None if created_since(&metadata, self.readers_started_at) => (0, false),
             // A log from before this process: its lines were already handled.
@@ -157,6 +164,7 @@ impl LogTail {
             }
         }
         Some(LogRead {
+            file: file_id,
             start,
             restarted,
             chunk,
@@ -179,7 +187,7 @@ impl LogTail {
             self.after_balloon_read = false;
             self.panic = None;
         }
-        self.offset = Some(read.start + read.chunk.len() as u64);
+        self.position = Some((read.file, read.start + read.chunk.len() as u64));
 
         let mut bytes = read.chunk.as_slice();
         while let Some(newline) = bytes.iter().position(|byte| *byte == b'\n') {
@@ -296,12 +304,25 @@ fn forward_error(sandbox_id: &str, message: &str, budget: &mut LogBudget) -> boo
 fn level_and_message(line: &str) -> Option<(&str, &str)> {
     let (timestamp, header_and_message) = line.split_once(" [")?;
     let (header, message) = header_and_message.split_once("] ")?;
-    let (_, level) = header.rsplit_once(':')?;
-    let is_timestamp = timestamp.starts_with(|c: char| c.is_ascii_digit())
-        && timestamp.contains('T')
-        && !timestamp.contains(char::is_whitespace);
-    (is_timestamp && matches!(level, "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE"))
-        .then(|| (level, message.trim_end()))
+    let (origin, level) = header.rsplit_once(':')?;
+    (is_timestamp(timestamp)
+        && origin.contains(':')
+        && matches!(level, "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE"))
+    .then(|| (level, message.trim_end()))
+}
+
+/// Whether `text` is `<date>T<time>`, with any fraction of a second.
+fn is_timestamp(text: &str) -> bool {
+    const SHAPE: &[u8] = b"0000-00-00T00:00:00";
+    let Some((seconds, fraction)) = text.as_bytes().split_at_checked(SHAPE.len()) else {
+        return false;
+    };
+    seconds.iter().zip(SHAPE).all(|(byte, shape)| match shape {
+        b'0' => byte.is_ascii_digit(),
+        _ => byte == shape,
+    }) && fraction
+        .iter()
+        .all(|byte| *byte == b'.' || byte.is_ascii_digit())
 }
 
 #[cfg(test)]

@@ -31,6 +31,7 @@ impl Tail {
 
     fn accept(&mut self, text: &str, restarted: bool) -> Vec<String> {
         let read = LogRead {
+            file: (0, 0),
             start: 0,
             restarted,
             chunk: text.as_bytes().to_vec(),
@@ -66,6 +67,10 @@ fn a_panic_is_joined_with_its_message() {
         (
             "expected [INFO] or [a:b:ERROR] here\n",
             " expected [INFO] or [a:b:ERROR] here",
+        ),
+        (
+            "1TB [disk:INFO] unavailable\nmore\n",
+            " 1TB [disk:INFO] unavailable more",
         ),
         ("bell\u{7}\n", " bell\u{fffd}"),
         (&format!("{long}\nmore\n"), &format!(" {kept}")),
@@ -148,4 +153,31 @@ fn a_restarted_log_does_not_continue_a_panic() {
     let mut tail = Tail::new();
     assert_eq!(tail.poll(&panic_line()), [PANIC]);
     assert!(tail.accept("no header\n", true).is_empty());
+}
+
+/// A log replaced by another file is read from its start, even when it is
+/// already longer than what was read of the old one.
+#[test]
+fn a_replaced_log_is_read_from_its_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let mut tail = Tail::new();
+    tail.tail = LogTail::new(log.clone(), SystemTime::UNIX_EPOCH);
+    let read = |tail: &mut Tail| {
+        let read = tail.tail.read().unwrap();
+        let mut messages = Vec::new();
+        tail.tail.accept(read, "sbx", &mut |message| {
+            messages.push(message.to_string());
+            true
+        });
+        messages
+    };
+    std::fs::write(&log, panic_line()).unwrap();
+    assert_eq!(read(&mut tail), [PANIC]);
+
+    let new = dir.path().join("new");
+    let message = "x".repeat(2 * panic_line().len());
+    std::fs::write(&new, line("ERROR", &message)).unwrap();
+    std::fs::rename(&new, &log).unwrap();
+    assert_eq!(read(&mut tail), [message]);
 }

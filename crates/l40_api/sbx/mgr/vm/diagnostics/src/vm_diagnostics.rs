@@ -350,10 +350,13 @@ fn truncated(text: &str, max: usize) -> &str {
 /// boundary, with control characters replaced. Firecracker's lines can carry
 /// guest-written values, and the guest's strings are the guest's.
 fn sanitized(text: &str, max: usize) -> String {
-    truncated(text, max)
+    let mut clean: String = truncated(text, max)
         .chars()
         .map(|c| if c.is_control() { '\u{fffd}' } else { c })
-        .collect()
+        .collect();
+    // A replacement can be longer than what it replaces.
+    clean.truncate(truncated(&clean, max).len());
+    clean
 }
 
 #[cfg(test)]
