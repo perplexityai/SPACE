@@ -688,7 +688,7 @@ fn bundled_recipes_declare_every_host_env_var_their_steps_interpolate() {
 /// environment, and so depend on that step's `env_refs`.
 ///
 /// `Run` commands are expanded by the guest shell from the environment
-/// `ssh.exec` is given. `PipInstall` extra arguments are expanded by the builder
+/// the guest is given. `PipInstall` extra arguments are expanded by the builder
 /// through `resolve_env_var_in_string`. `Env` values are copied literally and
 /// the remaining variants carry no interpolated field, so neither is included.
 fn interpolating_fields(step: &TomlStep) -> Vec<&str> {

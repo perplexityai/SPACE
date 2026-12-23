@@ -196,25 +196,16 @@ command = 'test -n "$PACKAGE_TOKEN"'
 ```
 
 Only designate values that every authorized recipe author may read or persist
-in the resulting template. Exported values travel over SSH stdin, outside host
-process arguments, and are not added to the persisted recipe. Guest commands
+in the resulting template. Exported values travel to the guest over vsock,
+outside host process arguments, and are not added to the persisted recipe. Guest commands
 can still print them or pass them to guest processes; avoid shell tracing and
-secret-bearing command output. The builder disables ambient OpenSSH configuration
-(`-F none`), so host `SendEnv` policies cannot bypass export authorization.
-Seed guests retain `AcceptEnv *` for the interactive SSH CLI's explicit
-`SetEnv` workflow. Builders need no seed rebuild for this isolation.
+secret-bearing command output.
 
-Steps without environment values use the selected account's login shell as
-before. Populated environments start `env NAME=... bash -c ...` through SSH
-stdin, preserving Bash startup variables, aliases and shell options; the step
-command receives empty stdin. Literal recipe `env` values remain recipe data,
-including any client-side TOML interpolation; use `env_refs` for daemon exports.
-
-On a disposable Linux host with OpenSSH server installed, run
-`sudo scripts/tests/smoke-build-environment-ssh.sh /path/to/pplx_space_build_mgr-<hash>`
-after `cargo test -p pplx-space-build-mgr --all-features --no-run`. The runner
-uses private mount, PID and network namespaces, synthetic keys and values, and
-checks real SSH transport, host argv, ambient `SendEnv`, and explicit `SetEnv`.
+Each step runs as `/bin/bash -c ...` with empty stdin and umask `0022`, and
+does not read `~/.bashrc`. It sees the variables in
+`/etc/environment` and `/etc/default/locale`, then the step's own values.
+Literal recipe `env` values remain recipe data, including any client-side TOML
+interpolation; use `env_refs` for daemon exports.
 
 The maintained `seed`, `code-runtime`, and `oci-python-smoke` recipes need no
 exports. Custom recipes that previously relied on bare daemon variables must
@@ -376,7 +367,7 @@ seed and its derived templates to remove the old built-in password.
 ## Direct builder development
 
 Recipes are TOML files in `recipes/` that define steps to run inside a booted VM.
-`space-buildmgr` submits the recipe to build-manager, which boots the base template in Firecracker, SSHs in, and executes each step.
+`space-buildmgr` submits the recipe to build-manager, which boots the base template in Firecracker and executes each step through `spaced`.
 
 ```bash
 # Code-runtime template (Python, Node.js, dev tools) — builds on seed

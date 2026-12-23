@@ -11,7 +11,7 @@ async fn drive_stdin_and_receive_accepts_close_stdin_not_found_when_guest_exits_
     };
     let receive = async {
         tokio::task::yield_now().await;
-        Ok::<_, SshError>(b"ok".to_vec())
+        Ok::<_, GuestError>(b"ok".to_vec())
     };
 
     let (result, send_failed) = drive_stdin_and_receive(
@@ -34,7 +34,7 @@ async fn drive_stdin_and_receive_rejects_close_stdin_not_found_when_guest_exits_
     };
     let receive = async {
         tokio::task::yield_now().await;
-        Err::<(), _>(SshError::SpacedCommandExit { exit_code: 2 })
+        Err::<(), _>(GuestError::SpacedCommandExit { exit_code: 2 })
     };
 
     let (result, send_failed) = drive_stdin_and_receive(
@@ -47,7 +47,7 @@ async fn drive_stdin_and_receive_rejects_close_stdin_not_found_when_guest_exits_
     assert!(!send_failed);
     assert!(matches!(
         result,
-        Err(SshError::SpacedCommandExit { exit_code: 2 })
+        Err(GuestError::SpacedCommandExit { exit_code: 2 })
     ));
 }
 
@@ -58,7 +58,7 @@ async fn drive_stdin_and_receive_rejects_close_stdin_not_found_when_exit_times_o
             tonic::Status::not_found("process already exited"),
         ))
     };
-    let receive = std::future::pending::<Result<(), SshError>>();
+    let receive = std::future::pending::<Result<(), GuestError>>();
 
     let (result, send_failed) = drive_stdin_and_receive(
         send,
@@ -77,8 +77,12 @@ async fn drive_stdin_and_receive_rejects_close_stdin_not_found_when_exit_times_o
 
 #[tokio::test]
 async fn drive_stdin_and_receive_keeps_chunk_send_failure_fatal() {
-    let send = async { Err(SshError::SpacedRpc("copy send_input failed: broken".into())) };
-    let receive = std::future::pending::<Result<(), SshError>>();
+    let send = async {
+        Err(GuestError::SpacedRpc(
+            "copy send_input failed: broken".into(),
+        ))
+    };
+    let receive = std::future::pending::<Result<(), GuestError>>();
 
     let (result, send_failed) = drive_stdin_and_receive(
         send,
@@ -99,9 +103,11 @@ async fn drive_stdin_and_receive_keeps_chunk_send_failure_fatal() {
 async fn drive_stdin_and_receive_propagates_send_error_when_guest_exits_zero_early() {
     let send = async {
         tokio::task::yield_now().await;
-        Err(SshError::SpacedRpc("send_input failed: broken pipe".into()))
+        Err(GuestError::SpacedRpc(
+            "send_input failed: broken pipe".into(),
+        ))
     };
-    let receive = async { Ok::<_, SshError>(b"done".to_vec()) };
+    let receive = async { Ok::<_, GuestError>(b"done".to_vec()) };
 
     let (result, send_failed) = drive_stdin_and_receive(
         send,
@@ -127,7 +133,7 @@ async fn drive_stdin_and_receive_accepts_early_zero_exit_when_pending_close_stdi
             tonic::Status::not_found("process already exited"),
         ))
     };
-    let receive = async { Ok::<_, SshError>(()) };
+    let receive = async { Ok::<_, GuestError>(()) };
 
     let (result, send_failed) = drive_stdin_and_receive(
         send,
@@ -142,8 +148,8 @@ async fn drive_stdin_and_receive_accepts_early_zero_exit_when_pending_close_stdi
 
 #[tokio::test]
 async fn drive_stdin_and_receive_fails_when_send_stalls_after_zero_exit() {
-    let send = std::future::pending::<Result<StdinSendOutcome, SshError>>();
-    let receive = async { Ok::<_, SshError>(()) };
+    let send = std::future::pending::<Result<StdinSendOutcome, GuestError>>();
+    let receive = async { Ok::<_, GuestError>(()) };
 
     let (result, send_failed) = drive_stdin_and_receive(
         send,
@@ -175,11 +181,11 @@ async fn run_with_deadline_releases_copy_receiver_and_unblocks_packer_on_expiry(
     let deadline = tokio::time::Instant::now() + Duration::from_millis(25);
     let operation = async move {
         let _keep_rx_until_cancelled = &mut rx;
-        std::future::pending::<Result<(), SshError>>().await
+        std::future::pending::<Result<(), GuestError>>().await
     };
 
-    let result = run_with_deadline(deadline, operation, || SshError::SpacedCommandTimedOut).await;
-    assert!(matches!(result, Err(SshError::SpacedCommandTimedOut)));
+    let result = run_with_deadline(deadline, operation, || GuestError::SpacedCommandTimedOut).await;
+    assert!(matches!(result, Err(GuestError::SpacedCommandTimedOut)));
 
     let pack_err = tokio::time::timeout(Duration::from_secs(2), packer)
         .await
@@ -299,6 +305,31 @@ fn an_oversized_login_value_fails_only_the_step_that_would_see_it() {
             (merged, _) => panic!("expected {expected:?}, merged: {}", merged.is_ok()),
         }
     }
+}
+#[test]
+fn exchange_refuses_failed_commands_and_output_over_its_limit() {
+    use proto::process_event::Event;
+    use proto::process_exit::Outcome;
+
+    let mut stdout = Vec::new();
+    let output = Event::Stdout(proto::ProcessOutput {
+        data: b"four".to_vec(),
+    });
+    assert!(matches!(
+        handle_exchange_event(Some(output.clone()), &mut stdout, 4),
+        Ok(None)
+    ));
+    assert!(matches!(
+        handle_exchange_event(Some(output), &mut stdout, 4),
+        Err(GuestError::BoundedOperation)
+    ));
+    let exit = Event::Exit(proto::ProcessExit {
+        outcome: Some(Outcome::Exited(proto::ProcessExited { exit_code: 42 })),
+    });
+    assert!(matches!(
+        handle_exchange_event(Some(exit), &mut stdout, 4),
+        Ok(Some(Err(GuestError::SpacedCommandExit { exit_code: 42 })))
+    ));
 }
 
 #[test]

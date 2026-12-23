@@ -1,9 +1,9 @@
 //! Build-owned systemd compilation. All guest file I/O uses the active guest session.
 use crate::{
     BuildError,
+    guest_error::GuestError,
     guest_session::GuestSession,
     recipe::{Origin, Recipe, Step},
-    ssh::SshError,
 };
 use pplx_space_template_runtime::TemplateRuntime;
 
@@ -72,7 +72,7 @@ impl RuntimeBuild {
         }
         render::read_archive(&bytes).map_err(runtime_io)
     }
-    pub async fn apply_step(&self, session: &GuestSession, step: &Step) -> Result<(), SshError> {
+    pub async fn apply_step(&self, session: &GuestSession, step: &Step) -> Result<(), GuestError> {
         match step {
             Step::SetRuntime(_) => {
                 session.exchange(INSTALL, &self.archive, 0).await?;

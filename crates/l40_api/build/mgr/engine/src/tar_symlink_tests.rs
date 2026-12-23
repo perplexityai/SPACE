@@ -99,6 +99,6 @@ fn extract_tar_payload_reports_refusals_as_copy_payload_errors() {
     let error = extract_tar_payload(archive.path(), staging.path(), None).unwrap_err();
 
     let reason = "tar payload symlink target is absolute: tree/link -> /etc/passwd";
-    assert!(matches!(&error, SshError::CopyPayload(message) if message == reason));
+    assert!(matches!(&error, GuestError::CopyPayload(message) if message == reason));
     assert_eq!(error.to_string(), format!("copy payload error: {reason}"));
 }
