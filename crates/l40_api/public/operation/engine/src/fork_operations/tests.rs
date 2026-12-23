@@ -138,8 +138,8 @@ fn federated_subject_is_part_of_the_idempotency_fingerprint() -> TestResult {
     let second = UpstreamSubjectId::parse("subject-two")?;
 
     assert_ne!(
-        fork_request_fingerprint(source, &request, Some(&first), &Default::default())?,
-        fork_request_fingerprint(source, &request, Some(&second), &Default::default())?
+        fork_request_fingerprint(source, &request, Some(&first), &Default::default(), None)?,
+        fork_request_fingerprint(source, &request, Some(&second), &Default::default(), None)?
     );
     Ok(())
 }
@@ -153,11 +153,12 @@ fn egress_profile_additions_are_part_of_the_idempotency_fingerprint() -> TestRes
         r#"{"sensor":{"allow":[{"domain":"sensor.example.test"}]}}"#,
     )?;
     let additions = profiles.parse_fork_additions(Some("+sensor"))?;
-    let without = fork_request_fingerprint(source, &request, Some(&subject), &Default::default())?;
+    let without =
+        fork_request_fingerprint(source, &request, Some(&subject), &Default::default(), None)?;
 
     assert_ne!(
         without,
-        fork_request_fingerprint(source, &request, Some(&subject), &additions)?
+        fork_request_fingerprint(source, &request, Some(&subject), &additions, None)?
     );
     // A fork without additions must keep the fingerprint it had before
     // additions existed, so retries spanning an upgrade still replay.
@@ -203,7 +204,7 @@ fn egress_profile_selection_json_and_fork_fingerprint_are_stable() -> TestResult
         serde_json::to_string(&source)?
     );
     assert_eq!(
-        fork_request_fingerprint(source, &request, Some(&subject), &selection)?.to_string(),
+        fork_request_fingerprint(source, &request, Some(&subject), &selection, None)?.to_string(),
         hex::encode(Sha256::digest(bytes))
     );
     Ok(())
@@ -997,8 +998,19 @@ fn a_fork_payload_carries_its_activating_client() -> TestResult {
         .ok_or("fork payload is missing its body")?
         .remove("client_id");
     assert_eq!(
-        decode_fork_payload(old)?.activating_client(),
+        decode_fork_payload(old.clone())?.activating_client(),
         ActivationClient::Inherit
+    );
+
+    let mut native = old;
+    native
+        .pointer_mut("/payload")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or("fork payload is missing its body")?
+        .remove("ecw_host_domain");
+    assert_eq!(
+        decode_fork_payload(native)?.activating_client(),
+        ActivationClient::Native
     );
     Ok(())
 }
@@ -1011,8 +1023,8 @@ fn requested_network_policy_changes_fingerprint_and_round_trips_payload() -> Tes
     let with_policy = plain.clone().with_network_policy(Some(deny_all.clone()));
 
     assert_ne!(
-        fork_request_fingerprint(source, &plain, None, &Default::default())?,
-        fork_request_fingerprint(source, &with_policy, None, &Default::default())?,
+        fork_request_fingerprint(source, &plain, None, &Default::default(), None)?,
+        fork_request_fingerprint(source, &with_policy, None, &Default::default(), None)?,
     );
 
     let plain_payload = ForkSandboxPayloadV1::new(source, plain, "e2b.example.test".into());

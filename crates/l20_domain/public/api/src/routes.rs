@@ -244,6 +244,7 @@ native_operations! {
     CHECKPOINT_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:checkpoint", SANDBOX_ACTION_RUNTIME_PATH, Post, "checkpointSandbox", IncubatingHidden);
     DISABLE_SANDBOX_SNAPSHOTS = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:disable_snapshots", SANDBOX_ACTION_RUNTIME_PATH, Post, "disableSandboxSnapshots", Incubating);
     ENABLE_SANDBOX_SNAPSHOTS = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:enable_snapshots", SANDBOX_ACTION_RUNTIME_PATH, Post, "enableSandboxSnapshots", IncubatingHidden);
+    FORK_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:fork", SANDBOX_ACTION_RUNTIME_PATH, Post, "forkSandbox", Incubating);
     KILL_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:kill", SANDBOX_ACTION_RUNTIME_PATH, Post, "killSandbox", Incubating);
     PAUSE_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:pause", SANDBOX_ACTION_RUNTIME_PATH, Post, "pauseSandbox", Stable);
     RESTORE_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:restore", SANDBOX_ACTION_RUNTIME_PATH, Post, "restoreSandbox", Incubating);

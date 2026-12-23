@@ -136,6 +136,43 @@ pub(super) fn insert_sandbox_operation_paths(
 ) {
     insert_public_route(
         paths,
+        pplx_space_public_api::routes::FORK_SANDBOX,
+        json!({
+            "summary": "Fork a sandbox",
+            "description": "Creates a new sandbox branched from the source sandbox's filesystem and state. Returns a `202` operation handle whose `sandbox_id` is the preallocated child sandbox id; poll `GET /operations/{operation_id}` for completion. Omit `network_policy` to inherit the source sandbox's network policy, or supply a replacement `NetworkPolicyV1` for the fork. Retry with the same `Idempotency-Key` to receive the original operation without creating another fork.",
+            "parameters": [idempotency_key_parameter.clone()],
+            "requestBody": {
+                "required": false,
+                "content": {
+                    "application/json": {
+                        "schema": { "$ref": "#/components/schemas/ForkSandboxRequest" }
+                    }
+                }
+            },
+            "responses": {
+                "202": {
+                    "description": "Sandbox fork operation accepted",
+                    "content": {
+                        "application/json": {
+                            "schema": { "$ref": "#/components/schemas/SandboxOperationResponse" }
+                        }
+                    }
+                },
+                "400": { "description": "Invalid sandbox id, idempotency key, timeout, delete_after, egress profile, or network policy" },
+                "401": { "description": "Authentication required" },
+                "403": { "description": "Invalid federated service grant or forbidden access" },
+                "404": { "description": "Source sandbox not found in your organization" },
+                "409": { "description": "Idempotency conflict" },
+                "413": { "description": "Request body is too large" },
+                "415": { "description": "Content-Type must be application/json" },
+                "422": { "description": "JSON body does not match ForkSandboxRequest" },
+                "500": { "description": "Fork operation could not be persisted" },
+                "503": { "description": "Sandbox fork is unavailable or temporarily contended; retry" }
+            }
+        }),
+    );
+    insert_public_route(
+        paths,
         pplx_space_public_api::routes::SET_SANDBOX_TIMEOUT,
         json!({
             "summary": "Set the sandbox idle timeout",

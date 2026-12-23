@@ -15,6 +15,7 @@ mod credential_references;
 pub(in crate::routes) mod cursors;
 pub mod error;
 mod files;
+mod fork;
 pub(crate) mod hidden_operations;
 pub(crate) use files::access::{
     FileAccessAuthorization, FileAccessCall, FileAccessDecision, FileAccessGrant, FileAccessStep,
@@ -118,6 +119,7 @@ fn mounted_operations() -> Vec<(NativeOperation, MethodRouter<AppState>)> {
             sandboxes::apply_custom_sandbox_action,
         ),
         mount(native::WAKE_SANDBOX, sandboxes::apply_custom_sandbox_action),
+        mount(native::FORK_SANDBOX, sandboxes::apply_custom_sandbox_action),
         mount(
             native::SET_SANDBOX_TIMEOUT,
             sandboxes::apply_custom_sandbox_action,

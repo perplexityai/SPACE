@@ -30,6 +30,7 @@ fn data_plane_operations_fail_over_and_lifecycle_ones_do_not() {
         native::PAUSE_SANDBOX,
         native::RESUME_SANDBOX,
         native::WAKE_SANDBOX,
+        native::FORK_SANDBOX,
         native::SET_SANDBOX_TIMEOUT,
         native::GET_SANDBOX_NETWORK_POLICY,
         native::CHECKPOINT_SANDBOX,

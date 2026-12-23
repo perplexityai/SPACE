@@ -897,7 +897,11 @@ impl ForkSandboxOperationExecutor {
                 payload.restore_snapshot_id(),
                 &results,
             );
-            return successful_fork_result_after_retirement(results, retirement);
+            return successful_fork_result_after_retirement(
+                payload.ecw_host_domain().is_none(),
+                results,
+                retirement,
+            );
         }
         let (snapshot_id, artifact) = if let Some((source_snapshot_id, source_location_id)) =
             payload.borrowed_source_artifact()
@@ -1016,7 +1020,7 @@ impl ForkSandboxOperationExecutor {
             let federated = FederatedSandboxCreateContext::new(
                 federated_owner,
                 federated_service_grant,
-                pplx_space_tenant::Tenant::Unset,
+                pplx_space_tenant::Tenant::from_stored(payload.tenant_id()),
             )
             .with_egress_profiles(Some(&config.egress_profiles));
             let request = create_request(
@@ -1033,7 +1037,11 @@ impl ForkSandboxOperationExecutor {
                         self.store.db(),
                         &actor,
                         &request,
-                        SandboxApiMetricIdentity::ecw("fork"),
+                        if payload.ecw_host_domain().is_none() {
+                            SandboxApiMetricIdentity::native("fork")
+                        } else {
+                            SandboxApiMetricIdentity::ecw("fork")
+                        },
                         RestoreForkDiskAsNewContext {
                             activating_client: payload.activating_client(),
                             volume_encryption: config.volume_encryption,
@@ -1141,7 +1149,11 @@ impl ForkSandboxOperationExecutor {
             .await?;
         let retirement = self.retire_successful_copied_artifact(payload).await;
         let outcome = fork_outcome(&results);
-        let result = successful_fork_result_after_retirement(results, retirement)?;
+        let result = successful_fork_result_after_retirement(
+            payload.ecw_host_domain().is_none(),
+            results,
+            retirement,
+        )?;
         emit_terminal_fork_observability(
             payload.source_sandbox_id(),
             operation.id,
@@ -1748,6 +1760,7 @@ fn emit_terminal_fork_observability(
 }
 
 fn successful_fork_result_after_retirement(
+    is_native: bool,
     results: Vec<ForkTargetOutcome>,
     retirement: Result<(), ForkExecutionError>,
 ) -> Result<PublicOperationExecutionResult, ForkExecutionError> {
@@ -1757,7 +1770,139 @@ fn successful_fork_result_after_retirement(
             "copied fork artifact retirement failed; orphan reconciliation is required"
         );
     }
+    if is_native
+        && let Some(ForkTargetOutcome::Failed { code, message }) = results
+            .iter()
+            .find(|result| matches!(result, ForkTargetOutcome::Failed { .. }))
+    {
+        let public_code = public_error_code_for_fork_target_status(*code);
+        let public_message = if matches!(public_code, PublicErrorCode::Internal) {
+            "sandbox fork failed".to_string()
+        } else {
+            message.clone()
+        };
+        return Ok(failed(public_code, public_message));
+    }
     successful_fork_result(results)
+}
+
+fn public_error_code_for_fork_target_status(status_code: i32) -> PublicErrorCode {
+    match status_code {
+        400 => PublicErrorCode::InvalidRequest,
+        401 => PublicErrorCode::Unauthorized,
+        403 => PublicErrorCode::Forbidden,
+        404 => PublicErrorCode::NotFound,
+        409 => PublicErrorCode::Conflict,
+        412 => PublicErrorCode::FailedPrecondition,
+        503 | 504 => PublicErrorCode::ServiceUnavailable,
+        _ => PublicErrorCode::Internal,
+    }
+}
+
+fn legacy_failed_fork_error(
+    fork_result: &pplx_space_public_api::PublicForkOperationResult,
+) -> Option<(PublicErrorCode, String)> {
+    let (code, message) = fork_result.results.iter().find_map(|entry| {
+        match serde_json::from_value::<ForkTargetOutcome>(entry.clone()).ok()? {
+            ForkTargetOutcome::Failed { code, message } => Some((code, message)),
+            ForkTargetOutcome::Succeeded { .. } => None,
+        }
+    })?;
+    let public_code = public_error_code_for_fork_target_status(code);
+    let public_message = if matches!(public_code, PublicErrorCode::Internal) {
+        "sandbox fork failed".to_string()
+    } else {
+        message
+    };
+    Some((public_code, public_message))
+}
+
+/// Returns true when `operation` is a `ForkSandbox` operation recorded as
+/// `Succeeded` whose batch result contains a `ForkTargetOutcome::Failed` entry.
+pub(crate) fn has_legacy_failed_fork_child(
+    operation: &pplx_space_public_api::PublicOperationRecord,
+) -> bool {
+    if operation.kind != pplx_space_public_api::OperationKind::ForkSandbox
+        || operation.state != OperationState::Succeeded
+    {
+        return false;
+    }
+    let Some(PublicOperationResult::Fork(fork_result)) = operation.result.as_ref() else {
+        return false;
+    };
+    legacy_failed_fork_error(fork_result).is_some()
+}
+
+/// Normalize a legacy batch-level `Succeeded` Native fork operation record that
+/// holds a failed child target outcome (written by an older
+/// `space-cluster-controller` during a mixed-version rollout or rollback) into
+/// a terminal Native `Failed` operation record.
+pub(crate) fn normalize_legacy_native_fork_operation(
+    operation: &mut pplx_space_public_api::PublicOperationRecord,
+) {
+    if operation.kind != pplx_space_public_api::OperationKind::ForkSandbox
+        || operation.state != OperationState::Succeeded
+    {
+        return;
+    }
+    let Some(PublicOperationResult::Fork(fork_result)) = operation.result.as_ref() else {
+        return;
+    };
+    let Some((public_code, public_message)) = legacy_failed_fork_error(fork_result) else {
+        return;
+    };
+    operation.state = OperationState::Failed;
+    operation.progress_message = public_message.clone();
+    operation.terminal_error_code = Some(public_code);
+    operation.terminal_error = Some(serde_json::json!({ "message": public_message }));
+    operation.result = None;
+}
+
+/// Returns true when `event` is a `Completed` event whose result payload is a
+/// legacy fork batch result containing a `ForkTargetOutcome::Failed` entry.
+pub(crate) fn has_legacy_failed_fork_event(
+    event: &pplx_space_public_api::PublicOperationEvent,
+) -> bool {
+    if event.event_type != pplx_space_public_api::PublicOperationEventType::Completed {
+        return false;
+    }
+    let Some(result) = event.event.get("result") else {
+        return false;
+    };
+    let Ok(fork_result) =
+        serde_json::from_value::<pplx_space_public_api::PublicForkOperationResult>(result.clone())
+    else {
+        return false;
+    };
+    legacy_failed_fork_error(&fork_result).is_some()
+}
+
+/// Normalize a legacy `Completed` Native fork event whose batch result holds a
+/// failed child outcome into a terminal `Failed` event matching
+/// [`normalize_legacy_native_fork_operation`].
+pub(crate) fn normalize_legacy_native_fork_event(
+    event: &mut pplx_space_public_api::PublicOperationEvent,
+) {
+    if event.event_type != pplx_space_public_api::PublicOperationEventType::Completed {
+        return;
+    }
+    let Some(result) = event.event.get("result") else {
+        return;
+    };
+    let Ok(fork_result) =
+        serde_json::from_value::<pplx_space_public_api::PublicForkOperationResult>(result.clone())
+    else {
+        return;
+    };
+    let Some((public_code, public_message)) = legacy_failed_fork_error(&fork_result) else {
+        return;
+    };
+    event.event_type = pplx_space_public_api::PublicOperationEventType::Failed;
+    event.event = serde_json::json!({
+        "state": OperationState::Failed.as_str(),
+        "code": public_code.as_str(),
+        "error": { "message": public_message },
+    });
 }
 
 #[cfg(test)]

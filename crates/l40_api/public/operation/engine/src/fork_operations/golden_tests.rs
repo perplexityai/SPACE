@@ -44,6 +44,7 @@ fn base_payload() -> TestResult<ForkSandboxPayloadV1> {
         target_sandbox_id: TARGET,
         workflow: ForkWorkflowState::AwaitingSource,
         client_id: Some(ClientId::parse("example-client")?),
+        tenant_id: None,
     })
 }
 
@@ -401,7 +402,7 @@ fn fork_request_fingerprints_keep_their_digests() -> TestResult {
     for (request, subject, additions, preimage, digest) in cases {
         assert_eq!(hex::encode(Sha256::digest(preimage)), digest, "{preimage}");
         assert_eq!(
-            fork_request_fingerprint(SOURCE, &request, subject, additions)?,
+            fork_request_fingerprint(SOURCE, &request, subject, additions, None)?,
             RequestFingerprint::parse(digest)?,
             "{preimage}"
         );
