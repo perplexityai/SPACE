@@ -280,10 +280,11 @@ pub enum IndexError {
     #[error("lower index tag {tag} is not below the count of {layers} read-only layers")]
     LowerTagNotBelowLayers { tag: u8, layers: u8 },
     /// The list given to [`ReadOnlyIndex::new`] is not one that `lookup` can search.
-    /// [`MutableIndex::insert`] gives it too, with position 0, for a mapping that
-    /// ends past `u64::MAX`.
     #[error("mapping {position} is empty, starts before the previous ends, or ends past u64::MAX")]
     InvalidMappingList { position: usize },
+    /// [`MutableIndex::insert`] got a mapping that ends past `u64::MAX`.
+    #[error("mapping of {length} sectors at offset {offset} ends past u64::MAX")]
+    MappingEndPastMax { offset: u64, length: u32 },
 }
 
 pub trait LogIndex: Send + Sync {
@@ -441,11 +442,13 @@ impl MutableIndex {
     /// Not in the ported source: refuses a mapping that fails
     /// [`SegmentMapping::check_physical_range`], a data mapping (not zeroed) whose
     /// physical offset is the marker, and a mapping that ends past `u64::MAX`
-    /// ([`IndexError::InvalidMappingList`] with position 0, since the overlap scan
-    /// needs that end). After these it refuses, with
-    /// [`IndexError::RecordFieldOverflow`], a mapping that does not fit its record: an
-    /// offset that needs more than 50 bits or a length that needs more than 14. The
-    /// check is `DiskSegmentMapping::check_fields`, the one that
+    /// ([`IndexError::MappingEndPastMax`]; the overlap scan needs that end). After
+    /// these it refuses, with [`IndexError::RecordFieldOverflow`], a mapping that does
+    /// not fit its record: an offset that needs more than 50 bits or a length that
+    /// needs more than 14, also when the length is 0. A physical offset that needs
+    /// more than 55 does not come this far: the first check refuses it, with
+    /// [`IndexError::PhysicalRangePastMarker`]. The check is
+    /// `DiskSegmentMapping::check_fields`, the one that
     /// [`DiskSegmentMapping::from_memory`] makes, so the two cannot differ; the source
     /// takes such a mapping and cuts it when it writes the record. A refused mapping
     /// leaves the index as it was.
@@ -458,7 +461,10 @@ impl MutableIndex {
     pub fn insert(&mut self, m: SegmentMapping) -> Result<(), IndexError> {
         m.check_backing()?;
         if m.offset().checked_add(u64::from(m.length())).is_none() {
-            return Err(IndexError::InvalidMappingList { position: 0 });
+            return Err(IndexError::MappingEndPastMax {
+                offset: m.offset(),
+                length: m.length(),
+            });
         }
         DiskSegmentMapping::check_fields(&m)?;
         self.insert_checked(m);

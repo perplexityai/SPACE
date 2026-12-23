@@ -12,6 +12,13 @@ fn bad(position: usize) -> IndexError {
     IndexError::InvalidMappingList { position }
 }
 
+fn ends_past_max(m: SegmentMapping) -> IndexError {
+    IndexError::MappingEndPastMax {
+        offset: m.offset(),
+        length: m.length(),
+    }
+}
+
 /// `new` does not sort: it refuses a list that is out of order.
 #[test]
 fn read_only_index_new_refuses_a_list_out_of_order() {
@@ -315,7 +322,7 @@ fn an_end_of_exactly_u64_max_is_taken_and_one_past_it_is_refused() {
     assert_eq!(ReadOnlyIndex::new(vec![past]).unwrap_err(), bad(0));
     let mut idx = MutableIndex::new();
     assert_eq!(idx.insert(at), Err(does_not_fit(at)));
-    assert_eq!(idx.insert(past), Err(bad(0)));
+    assert_eq!(idx.insert(past), Err(ends_past_max(past)));
     assert!(idx.is_empty());
 }
 
@@ -330,7 +337,7 @@ fn mutable_insert_refuses_an_end_past_u64_max_and_keeps_the_index() {
     let before = idx.dump();
     for (length, zeroed) in [(2, false), (2, true), (u32::MAX, false)] {
         let past = SegmentMapping::new(u64::MAX - 1, length, 0, zeroed, 0);
-        assert_eq!(idx.insert(past), Err(bad(0)));
+        assert_eq!(idx.insert(past), Err(ends_past_max(past)));
         assert_eq!(idx.dump(), before);
     }
     assert_eq!(before, [sm(0, 4, 0)]);
@@ -364,6 +371,29 @@ fn mutable_insert_refuses_a_mapping_that_does_not_fit_its_record() {
     }
 }
 
+/// A physical offset that needs more than 55 bits does not fit a record either, and
+/// `insert` refuses it, but with the error of its first check, the one of the physical
+/// range, which comes before the check of the record fields. `from_memory` makes the
+/// two checks in the other order and gives the error of the record fields.
+#[test]
+fn mutable_insert_refuses_a_physical_offset_past_55_bits_by_its_first_check() {
+    let mut idx = MutableIndex::new();
+    idx.insert(sm(0, 4, 100)).unwrap();
+    for (moffset, length, zeroed) in [
+        (1 << 55, 1, false),
+        (1 << 55, 1, true),
+        (1 << 55, 0, false),
+        (u64::MAX, 1, false),
+    ] {
+        let m = SegmentMapping::new(8, length, moffset, zeroed, 0);
+        let refused = IndexError::PhysicalRangePastMarker { moffset, length };
+        assert_eq!(idx.insert(m), Err(refused), "{m:?}");
+        let record = DiskSegmentMapping::from_memory(&m);
+        assert_eq!(record.err(), Some(does_not_fit(m)), "{m:?}");
+        assert_eq!(idx.dump(), [sm(0, 4, 100)]);
+    }
+}
+
 /// The largest offset and the largest length that fit a record are taken, each alone
 /// and both in one mapping, and each mapping taken is one that a record holds.
 #[test]
@@ -391,7 +421,8 @@ fn mutable_insert_takes_the_largest_mapping_that_fits_its_record() {
 #[test]
 fn combo_insert_refuses_an_end_past_u64_max_and_a_data_mapping_at_the_marker() {
     let mut ci = ComboIndex::new(upper_of(&[(0, 0)]), None, 0).unwrap();
-    assert_eq!(ci.insert(sm(u64::MAX - 1, 2, 0)), Err(bad(0)));
+    let past = sm(u64::MAX - 1, 2, 0);
+    assert_eq!(ci.insert(past), Err(ends_past_max(past)));
     let refused = IndexError::PhysicalRangePastMarker {
         moffset: NO_PHYSICAL_OFFSET,
         length: 2,
