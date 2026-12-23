@@ -131,8 +131,14 @@ async fn restore_persists_consumer_before_prepare_and_reselects_from_checkpoint(
     let patched_e0 = EnvironmentDefinition::new(EnvironmentDescriptor::try_from(spec).unwrap());
     restore_selects_its_consumer_from_the_checkpoint(
         initial.definition().execution_requirements().unwrap(),
-        patched_e0,
+        patched_e0.clone(),
         10001,
+    )
+    .await;
+    restore_selects_its_consumer_from_the_checkpoint(
+        initial.definition().execution_requirements().unwrap(),
+        patched_e0,
+        1,
     )
     .await;
     restore_selects_its_consumer_from_the_checkpoint(
@@ -141,27 +147,6 @@ async fn restore_persists_consumer_before_prepare_and_reselects_from_checkpoint(
         10001,
     )
     .await;
-}
-
-#[tokio::test]
-async fn restore_rejects_sandbox_uid_below_10000_releases_and_rolls_back() {
-    use pplx_space_cpu_arch::Arch;
-    use pplx_space_execution_common::environment::EnvironmentDefinition;
-    use pplx_space_execution_spec::{EnvironmentDescriptor, RuntimeBinding};
-    if !crate::service::tests::enter_route_test_process(&[("SPACE_FLAGD_ENABLED", None)]) {
-        return;
-    }
-    let catalog =
-        pplx_space_node_runtime_core::catalog::CompiledEnvironment::for_architecture(Arch::X86_64)
-            .unwrap();
-    let initial = catalog[0].definition();
-    let producer = initial.execution_requirements().unwrap();
-    let mut spec = initial.descriptor().spec().clone();
-    let RuntimeBinding::ManagedRelease(release) = &mut spec.runtime;
-    release.runtime.version = "1.15.2".parse().unwrap();
-    let patched_e0 = EnvironmentDefinition::new(EnvironmentDescriptor::try_from(spec).unwrap());
-    assert_ne!(producer, patched_e0.execution_requirements().unwrap());
-    restore_selects_its_consumer_from_the_checkpoint(producer, patched_e0, 1).await;
 }
 
 async fn restore_selects_its_consumer_from_the_checkpoint(

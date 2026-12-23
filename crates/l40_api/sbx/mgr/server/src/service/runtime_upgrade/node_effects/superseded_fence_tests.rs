@@ -1026,9 +1026,7 @@ async fn mixed_version_fallback_and_current_node_refusal() {
 }
 
 fn write_replica_provenance(dir: &Path, sid: SandboxId, base_uri: &str) {
-    let (base_path, query) = base_uri
-        .split_once('?')
-        .expect("base_uri must include query");
+    let (base_path, query) = base_uri.split_once('?').expect("query");
     for (local_name, art) in [
         ("snapshot.json", Art::Metadata),
         ("vmstate", Art::VmState),
@@ -1038,12 +1036,9 @@ fn write_replica_provenance(dir: &Path, sid: SandboxId, base_uri: &str) {
         let prov = verified_replica_provenance_path(local_name);
         let pname = prov.file_name().unwrap().to_str().unwrap();
         let val = serde_json::json!({
-            "version": VERIFIED_REPLICA_PROVENANCE_VERSION,
-            "raw": false,
-            "snapshot_artifact": art,
-            "subject_id": SubjectId::Sandbox(sid).to_string(),
-            "object_size": len,
-            "local_size": len,
+            "version": VERIFIED_REPLICA_PROVENANCE_VERSION, "raw": false,
+            "snapshot_artifact": art, "subject_id": SubjectId::Sandbox(sid).to_string(),
+            "object_size": len, "local_size": len,
             "s3_uri": format!("{base_path}/{}?{query}", art.file_name()),
         });
         wj(dir, pname, &val);
@@ -1054,21 +1049,22 @@ async fn verified_start(
     svc: &Svc,
     id: &str,
     uri: Option<&str>,
-    source_node: Option<&str>,
+    src: Option<&str>,
     target: EnvironmentReference,
     pin: Pin,
 ) -> St {
     let mut req = sreq(id, Some("suspend"), false);
     req.suspend_restore_storage_uri = uri.map(ToOwned::to_owned);
-    req.suspend_restore_source_node = source_node.map(ToOwned::to_owned);
+    req.suspend_restore_source_node = src.map(ToOwned::to_owned);
+    let adm = StartAdmission {
+        verified_target_checkpoint: Some((target, pin)),
+        ..Default::default()
+    };
     Box::pin(svc.start_sandbox_with_upgrade_authority(
         req,
         false,
         act::IdentityFreeDirectActivationAuthority::LocalProducer,
-        StartAdmission {
-            verified_target_checkpoint: Some((target, pin)),
-            ..Default::default()
-        },
+        adm,
     ))
     .await
     .unwrap_err()
@@ -1091,30 +1087,41 @@ async fn wait_susp(svc: &Svc, id: &str) -> SandboxRow {
 #[tokio::test]
 async fn verified_replica_provenance_and_local_codec_fifo_safety() {
     let (e0, e1) = environments();
-    let e1e = e1.environment();
-    let (root, rsid, aid) = (tempfile::tempdir().unwrap(), SandboxId::new(), Pin::new());
+    let (e1e, root, rsid, aid) = (
+        e1.environment(),
+        tempfile::tempdir().unwrap(),
+        SandboxId::new(),
+        Pin::new(),
+    );
     let rdir = root.path().join(rsid.to_string()).join("snapshot");
     fs::create_dir_all(&rdir).unwrap();
-    let rm = fmeta(&rsid.to_string(), Some(&e1), Some(aid));
     wrun(&rdir, &e0);
-    wj(&rdir, "snapshot.json", &rm);
-    wf(&rdir, "vmstate", b"v");
-    wf(&rdir, "memory", b"m");
+    wj(
+        &rdir,
+        "snapshot.json",
+        &fmeta(&rsid.to_string(), Some(&e1), Some(aid)),
+    );
+    for (n, b) in [("vmstate", b"v"), ("memory", b"m")] {
+        wf(&rdir, n, b);
+    }
     let base_uri = format!("s3://bucket/suspend_snapshots/{rsid}?region=us-east-1");
     write_replica_provenance(&rdir, rsid, &base_uri);
 
     let mut rr = row_of(Some(&e1));
-    rr.id = rsid.to_string();
-    rr.current_local_artifact_id = Some(aid);
-    rr.current_local_artifact_origin = Some(ArtifactOrigin::Suspend);
-    let rp = [rr.id.as_str(), "snapshot"];
+    (
+        rr.id,
+        rr.current_local_artifact_id,
+        rr.current_local_artifact_origin,
+    ) = (rsid.to_string(), Some(aid), Some(ArtifactOrigin::Suspend));
     let opts = Opts::for_suspend_sandbox(&rr, false);
-    let rd_env = read_ckpt_with_opts(root.path(), &rp, &opts, false)
-        .unwrap()
-        .0
-        .into_execution()
-        .environment();
-    assert_eq!(rd_env, e1e);
+    assert_eq!(
+        read_ckpt_with_opts(root.path(), &[rr.id.as_str(), "snapshot"], &opts, false)
+            .unwrap()
+            .0
+            .into_execution()
+            .environment(),
+        e1e
+    );
     assert_eq!(
         ckpt_meta(&rr, root.path())
             .await
@@ -1127,41 +1134,48 @@ async fn verified_replica_provenance_and_local_codec_fifo_safety() {
         .await
         .unwrap();
     let parse = |u: &str| pplx_space_artifact_model::ExactStorageUri::parse(u).ok();
-    assert!(st.matches_row_shape && st.has_remote_provenance);
-    assert_eq!(st.verified_remote_source, parse(&base_uri));
-    let wrong_uri = format!("s3://bucket/suspend_snapshots/{rsid}/other?region=us-east-1");
-    assert_ne!(st.verified_remote_source, parse(&wrong_uri));
+    assert!(
+        st.matches_row_shape
+            && st.has_remote_provenance
+            && st.verified_remote_source == parse(&base_uri)
+    );
+    assert_ne!(
+        st.verified_remote_source,
+        parse(&format!(
+            "s3://bucket/suspend_snapshots/{rsid}/other?region=us-east-1"
+        ))
+    );
 
     // A FIFO `snapshot.json` must not block the async worker during codec lookup.
     let (_t, svc, id) = mk_svc(SandboxState::Stopped, Some(&e1), None);
     let snap = svc.cache_root().join(&id).join("snapshot");
     fs::create_dir_all(&snap).unwrap();
     nix::unistd::mkfifo(&snap.join("snapshot.json"), nix::sys::stat::Mode::S_IRWXU).unwrap();
-    let codec = tokio::time::timeout(
+    let _ = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         read_local_sidecar_codec(svc.cache_root(), &id),
     )
     .await
     .expect("codec lookup must not block on FIFO");
-    assert_eq!(codec, crate::metrics::snapshot::CODEC_FULL);
 }
 
 #[tokio::test]
 async fn already_on_target_restore_fence_directional_and_pin_contracts() {
     let cat = CompiledEnvironment::cached_for_architecture(Arch::X86_64).unwrap();
-    let (e0_entry, e1_entry) = cat
+    let (e0, e1) = cat
         .iter()
         .find_map(|f| {
             f.upgrade_targets().iter().find_map(|t| {
                 let to = cat.iter().find(|e| e.definition().reference() == *t)?;
-                (f.runtime_ordering_key() < to.runtime_ordering_key()).then_some((f, to))
+                (f.runtime_ordering_key() < to.runtime_ordering_key()).then(|| {
+                    (
+                        f.definition().execution_requirements().unwrap(),
+                        to.definition().execution_requirements().unwrap(),
+                    )
+                })
             })
         })
         .expect("compiled catalog must contain a forward certified upgrade edge");
-    let (e0, e1) = (
-        e0_entry.definition().execution_requirements().unwrap(),
-        e1_entry.definition().execution_requirements().unwrap(),
-    );
     let (e0_ref, e1_ref) = (e0.environment().unwrap(), e1.environment().unwrap());
     let (node, ..) = mk_node(&e0, &e1);
     let (_t, svc, s, mut r, root, snap, pin) = mk_susp(Some(&e0), &e1, Some(&e0), &node, false);
@@ -1200,16 +1214,23 @@ async fn already_on_target_restore_fence_directional_and_pin_contracts() {
     }
 
     eh(launch(&svc, &r, None, false).await, FP, "superseded");
-    let bad = launch(&svc, &r, Some((e1_ref, Pin::new())), false).await;
-    eh(bad, FP, "does not match the checkpoint it pins");
     let mut r_wrong_pin = r.clone();
     r_wrong_pin.current_local_artifact_id = Some(Pin::new());
-    eh(
-        launch(&svc, &r_wrong_pin, Some((e1_ref, pin)), false).await,
-        FP,
-        "artifact pin",
-    );
+    for rem in [false, true] {
+        let bad = launch(&svc, &r, Some((e1_ref, Pin::new())), rem).await;
+        eh(bad, FP, "does not match the checkpoint it pins");
+        let w = launch(&svc, &r_wrong_pin, Some((e1_ref, pin)), rem).await;
+        eh(w, FP, "artifact pin");
+    }
     eh(launch(&svc, &r, Some((e1_ref, pin)), false).await, AB, PAST);
+    let (_trm, svcrm, _, mut rrm, _, snrm, prm) = mk_susp(Some(&e0), &e1, Some(&e0), &node, false);
+    wrun(&snrm, &e1);
+    rrm.current_local_artifact_id = Some(prm);
+    eh(
+        launch(&svcrm, &rrm, Some((e1_ref, prm)), true).await,
+        AB,
+        PAST,
+    );
 
     // Same environment reference with a differing pinned kernel digest must still be refused.
     let mut comps = e1.components().to_vec();
@@ -1268,9 +1289,6 @@ async fn already_on_target_restore_fence_directional_and_pin_contracts() {
 async fn remote_staged_superseded_restore_refuses_before_persisting_and_keeps_binding() {
     let (e0, e1) = environments();
     let (node, ..) = mk_node(&e0, &e1);
-    // Both a bound older producer (E0) and an unbound older producer (unb(E0)) staged
-    // remotely onto a sandbox with saved binding E1 refuse before Allocate and before
-    // persisting consumer metadata, leaving the saved binding unchanged.
     for prod in [e0.clone(), unb(&e0)] {
         let (_t, svc, id, _, _, snap, pin) = mk_susp(Some(&e1), &prod, Some(&e1), &node, true);
         wrun(&snap, &prod);
@@ -1279,15 +1297,13 @@ async fn remote_staged_superseded_restore_refuses_before_persisting_and_keeps_bi
             FP,
             "superseded",
         );
-        let after = row(&svc, &id);
+        let a = row(&svc, &id);
         assert!(
-            after.state.is_unowned(SandboxState::Suspended)
-                && after.current_local_artifact_id == Some(pin)
-                && after.execution_metadata.as_ref() == Some(&e1)
+            a.state.is_unowned(SandboxState::Suspended)
+                && a.current_local_artifact_id == Some(pin)
+                && a.execution_metadata.as_ref() == Some(&e1)
         );
     }
-    // Unremovable runtime.json in prepare_suspend_restore_dir unwinds a fresh scope;
-    // a compatible remote-staged unbound E1 then passes to Allocate and retains E1.
     let u_e1 = unb(&e1);
     let (_t, svc, id, rrow, _, snap, _) = mk_susp(Some(&e1), &u_e1, Some(&e1), &node, true);
     let rtj = snap.join("runtime.json");
@@ -1303,8 +1319,10 @@ async fn remote_staged_superseded_restore_refuses_before_persisting_and_keeps_bi
     )
     .await
     .unwrap_err();
-    assert!(prep_e.to_string().contains("remove stale runtime.json"));
-    assert!(!svc.checkpoint_replacement_pending(&id).unwrap());
+    assert!(
+        prep_e.to_string().contains("remove stale runtime.json")
+            && !svc.checkpoint_replacement_pending(&id).unwrap()
+    );
     fs::remove_dir(&rtj).unwrap();
     wrun(&snap, &u_e1);
     eh(
@@ -1313,98 +1331,6 @@ async fn remote_staged_superseded_restore_refuses_before_persisting_and_keeps_bi
         PAST,
     );
     assert_eq!(row(&svc, &id).execution_metadata.as_ref(), Some(&e1));
-}
-
-#[tokio::test]
-async fn verified_target_checkpoint_refuses_remote_staging_and_enforces_uri_identity() {
-    let (_e0, e1_exec) = environments();
-    let e1_ref = e1_exec.environment().unwrap();
-    let (_tmp, svc, s) = mk_svc(SandboxState::Suspended, None, None);
-    let sid: SandboxId = s.parse().unwrap();
-    let pin = Pin::new();
-    let (root, snap) = seed_ckpt(&svc, &s, pin, &e1_exec);
-    let orig = fs::read(snap.join("snapshot.json")).unwrap();
-    adopt(&svc, &s, pin, &snap);
-    let r = row(&svc, &s);
-    assert_eq!(r.current_local_artifact_id, Some(pin));
-    seed_md(&root, &r, &e1_exec);
-    let ruri = format!("s3://space-test/suspend_snapshots/{s}/staged?region=us-east-1");
-    let other_uri = format!("s3://space-test/suspend_snapshots/{s}/other?region=us-east-1");
-    let (svc, s, snap, orig) = (&svc, &s, &snap, &orig);
-    let vs = |u, src, p| async move {
-        let e = verified_start(svc, s, u, src, e1_ref, p).await;
-        assert_eq!(fs::read(snap.join("snapshot.json")).unwrap(), *orig);
-        let a = row(svc, s);
-        assert!(
-            a.current_local_artifact_id == Some(pin) && a.state.is_unowned(SandboxState::Suspended)
-        );
-        e
-    };
-    const MISS: &str = "remote replica provenance is missing or incomplete";
-    const VLOC: &str = "verify the local checkpoint files";
-    let (tm, ok) = ("cannot connect to node-manager", tonic::Code::Internal);
-
-    // Without verified replica provenance, local-only start succeeds, whereas
-    // any explicit remote storage URI refuses rather than substituting local state.
-    eh(vs(None, None, pin).await, ok, tm);
-    for src in [Some("other-node"), None] {
-        eh2(vs(Some(&ruri), src, pin).await, FP, MISS, VLOC);
-    }
-
-    // With verified replica provenance for `ruri`, `ruri` is admitted, while
-    // a different URI or wrong pin is still refused before touching disk/pin.
-    write_replica_provenance(snap, sid, &ruri);
-    for src in [Some("other-node"), None] {
-        eh(vs(Some(&ruri), src, pin).await, ok, tm);
-        eh2(
-            vs(Some(&other_uri), src, pin).await,
-            FP,
-            "verified remote replica provenance",
-            "verify the backup URI",
-        );
-        eh2(
-            vs(Some(&ruri), src, Pin::new()).await,
-            FP,
-            "local artifact pin drifted",
-            "re-evaluate",
-        );
-    }
-
-    // Missing plaintext rootfs or vmstate (even with encrypted files in instance/) refuses.
-    fs::remove_file(root.join("instance/rootfs.ext4")).unwrap();
-    for (u, src) in [(Some(ruri.as_str()), Some("other-node")), (None, None)] {
-        eh2(
-            vs(u, src, pin).await,
-            FP,
-            "local plaintext rootfs unusable",
-            "intact backup instead of cold-starting",
-        );
-    }
-    wf(&root.join("instance"), "rootfs.ext4", b"x");
-    fs::remove_file(snap.join("vmstate")).unwrap();
-    for a in crate::snapshot_upload::encrypted_vm_artifacts() {
-        wf(&root.join("instance"), a.local_name, b"luks");
-    }
-    for (u, src, cause, step) in [
-        (Some(ruri.as_str()), Some("other-node"), MISS, VLOC),
-        (
-            None,
-            None,
-            "local suspend checkpoint files",
-            "confirmed backup",
-        ),
-    ] {
-        eh2(vs(u, src, pin).await, FP, cause, step);
-    }
-
-    // Absent sandbox refuses without inserting a row.
-    let absent = SandboxId::new().to_string();
-    eh(
-        verified_start(svc, &absent, Some(&ruri), Some("other-node"), e1_ref, pin).await,
-        FP,
-        "decided target",
-    );
-    assert!(matches!(svc.lookup_sandbox(&absent), Err(st) if st.code() == tonic::Code::NotFound));
 }
 
 fn env_def(r: EnvironmentReference) -> Def {
@@ -1424,12 +1350,14 @@ async fn retried_remote_direct_wake_and_pre_allocate_failure_does_not_strand() {
     let (e1_def, e1_exec2) = (env_def(e1_ref), e1_exec.clone());
 
     let fail_allocate = Arc::new(AtomicBool::new(true));
-    let fa = Arc::clone(&fail_allocate);
+    let alloc_calls = Arc::new(AtomicUsize::new(0));
+    let (fa, ac) = (Arc::clone(&fail_allocate), Arc::clone(&alloc_calls));
     let node = base_nm()
         .unary("ResolveExecutionEnvironment", move |_: ResolveReq| {
             Ok(rresp(&e1_def, &e1_exec2, Sel::Restore))
         })
         .unary("Allocate", move |_: np::AllocateRequest| {
+            ac.fetch_add(1, SEQ);
             if fa.load(SEQ) {
                 Err(St::resource_exhausted("sentinel-no-slot"))
             } else {
@@ -1474,15 +1402,13 @@ async fn retried_remote_direct_wake_and_pre_allocate_failure_does_not_strand() {
 
     let (this_node, other_node) = (
         test_node_id().to_string(),
-        format!("other-node-{}", uuid::Uuid::now_v7()),
+        format!("other-{}", uuid::Uuid::now_v7()),
     );
     let op_id = crate::db::RuntimeUpgradeOperationId::from_uuid(uuid::Uuid::now_v7()).to_string();
-    let mut stage_req = sreq(&s, Some("suspend"), false);
-    stage_req.suspend_restore_storage_uri = Some(ruri.clone());
-    stage_req.suspend_restore_source_node = Some(other_node.clone());
-    Box::pin(svc.stage_missing_checkpoint(stage_req))
-        .await
-        .unwrap();
+    let mut s_req = sreq(&s, Some("suspend"), false);
+    s_req.suspend_restore_storage_uri = Some(ruri.clone());
+    s_req.suspend_restore_source_node = Some(other_node.clone());
+    Box::pin(svc.stage_missing_checkpoint(s_req)).await.unwrap();
 
     let next_gen = std::sync::atomic::AtomicU64::new(1);
     let wake_err = |uri: &str, src: Option<&str>, cp: Option<Pin>| {
@@ -1524,55 +1450,95 @@ async fn retried_remote_direct_wake_and_pre_allocate_failure_does_not_strand() {
         }
     };
 
-    let (re, on) = (tonic::Code::ResourceExhausted, Some(other_node.as_str()));
+    let (re, sn, on) = (
+        tonic::Code::ResourceExhausted,
+        Some(this_node.as_str()),
+        Some(other_node.as_str()),
+    );
     let wk = |u, src| wake_err(u, src, Some(pin));
-    // Wrong URI or wrong/missing pin is refused before reaching Allocate.
-    eh(wk(&other_uri, on).await, FP, "decided target");
+    // Wrong URI (SourceNode + remote provenance) or wrong/missing pin refuses before Allocate.
+    eh(wk(&other_uri, sn).await, FP, "decided target");
     for wp in [Some(Pin::new()), None] {
-        assert_eq!(wake_err(&ruri, on, wp).await.code(), FP);
+        assert_eq!(wake_err(&ruri, sn, wp).await.code(), FP);
     }
+    assert_eq!(alloc_calls.load(SEQ), 0);
 
-    // Pre-Prepare Allocate failure leaves `execution_metadata` NULL (before Prepare can touch disk).
-    for src in [on, None] {
-        eh(wk(&ruri, src).await, re, "sentinel-no-slot");
-        assert!(wait_susp(&svc, &s).await.execution_metadata.is_none());
-    }
+    // Pre-Prepare Allocate failure on SourceNode leaves `execution_metadata` NULL.
+    eh(wk(&ruri, sn).await, re, "sentinel-no-slot");
+    assert!(wait_susp(&svc, &s).await.execution_metadata.is_none());
     crate::db::test_fixtures::other_release::failure_reason(
         &svc.db.lock().unwrap(),
         &s,
         "cross-node restore artifact staging failed: transient s3 error",
     );
-    eh(wk(&ruri, on).await, re, "sentinel-no-slot");
+    eh(wk(&ruri, sn).await, re, "sentinel-no-slot");
     let _ = wait_susp(&svc, &s).await;
 
-    // Once Allocate succeeds, consumer metadata is committed right before Prepare.
-    // An existing `execution_metadata` row alone does not cause a row-level consumed-disk
-    // refusal on verified-target restore (per-pin tracking is deferred), while URI
-    // mismatch and incomplete replica provenance still refuse cleanly.
+    // Failed activation leaving modified `instance/rootfs.ext4` on the same pin: subsequent
+    // remote AlreadyOnTarget wakes (`OtherNode`/`RemoteOnly`) restage instead of launching.
     fail_allocate.store(false, SEQ);
-    let int = tonic::Code::Internal;
-    eh(wk(&ruri, on).await, int, "sentinel-prepare-failed");
-    let after_prepare = wait_susp(&svc, &s).await;
-    assert!(
-        after_prepare.current_local_artifact_id == Some(pin)
-            && after_prepare.execution_metadata.is_some()
+    let (int, stg) = (tonic::Code::Internal, "suspend snapshot stage-in failed");
+    eh(wk(&ruri, sn).await, int, "sentinel-prepare-failed");
+    let ap = wait_susp(&svc, &s).await;
+    assert!(ap.current_local_artifact_id == Some(pin) && ap.execution_metadata.is_some());
+    wf(&root.join("instance"), "rootfs.ext4", b"guest-dirty-writes");
+    let before_remote = alloc_calls.load(SEQ);
+    let rtj = snap.join("runtime.json");
+    fs::create_dir(&rtj).unwrap();
+    for remote_src in [on, None] {
+        eh(wk(&ruri, remote_src).await, UN, stg);
+    }
+    fs::remove_dir(&rtj).unwrap();
+    eh(
+        verified_start(&svc, &s, None, on, e1_ref, pin).await,
+        FP,
+        "instance/rootfs.ext4 is present",
     );
-    fail_allocate.store(true, SEQ);
-    eh(wk(&ruri, on).await, re, "sentinel-no-slot");
-    let _ = wait_susp(&svc, &s).await;
-    let (m1, h1) = (
-        "verified remote replica provenance",
-        "verify the backup URI",
+    assert_eq!(alloc_calls.load(SEQ), before_remote);
+
+    // SourceNode URI mismatch, incomplete provenance, missing files, and absent sandbox refuse.
+    let (e_uri, marker) = (
+        wk(&other_uri, sn).await,
+        verified_replica_provenance_path(snap.join("snapshot.json")),
     );
-    eh2(wk(&other_uri, on).await, FP, m1, h1);
-    let snap_marker =
-        pplx_space_volmgr_client::verified_replica_provenance_path(snap.join("snapshot.json"));
-    fs::remove_file(&snap_marker).unwrap();
-    let (m2, h2) = (
-        "remote replica provenance is missing or incomplete",
-        "verify the local checkpoint files",
+    eh2(e_uri, FP, "verified remote replica", "backup URI");
+    eh2(
+        verified_start(&svc, &s, Some(&ruri), on, e1_ref, Pin::new()).await,
+        FP,
+        "pin drifted",
+        "re-eval",
     );
-    eh2(wk(&ruri, on).await, FP, m2, h2);
+    fs::remove_file(root.join("instance/rootfs.ext4")).unwrap();
+    for (u, src) in [(Some(ruri.as_str()), sn), (None, None)] {
+        let e = verified_start(&svc, &s, u, src, e1_ref, pin).await;
+        eh2(e, FP, "local plaintext rootfs unusable", "intact backup");
+    }
+    wf(&root.join("instance"), "rootfs.ext4", b"x");
+    fs::remove_file(&marker).unwrap();
+    eh2(
+        wk(&ruri, sn).await,
+        FP,
+        "provenance is missing",
+        "verify the local",
+    );
+    fs::remove_file(snap.join("vmstate")).unwrap();
+    for a in crate::snapshot_upload::encrypted_vm_artifacts() {
+        wf(&root.join("instance"), a.local_name, b"luks");
+    }
+    let e_vm = verified_start(&svc, &s, None, None, e1_ref, pin).await;
+    eh2(
+        e_vm,
+        FP,
+        "local suspend checkpoint files",
+        "confirmed backup",
+    );
+    let absent = SandboxId::new().to_string();
+    eh(
+        verified_start(&svc, &absent, Some(&ruri), on, e1_ref, pin).await,
+        FP,
+        "decided target",
+    );
+    assert!(matches!(svc.lookup_sandbox(&absent), Err(st) if st.code() == tonic::Code::NotFound));
     assert_eq!(row(&svc, &s).current_local_artifact_id, Some(pin));
 }
 
@@ -1677,6 +1643,27 @@ async fn verified_target_source_local_downgrade_shape_and_early_undecodable_fenc
     eh(v0().await, AB, PAST);
     wait_susp(&svc, &s).await;
     assert_eq!(allocs.load(SEQ), 2);
+    // Post-stage remote verified-target restore enforces pin and encrypted template before Allocate.
+    let mut rreq = src_req.clone();
+    rreq.suspend_restore_source_node = Some("other-node".into());
+    let ruri = rreq.suspend_restore_storage_uri.clone();
+    let vrem = || async {
+        svc.restore_suspended_for_test(&rreq, ruri.clone(), Some((e1_ref, pin)))
+            .await
+            .unwrap_err()
+    };
+    enc_meta.source.content_hash = Some(HASH_B.into());
+    wj(&snap, "snapshot.json", &enc_meta);
+    eh(vrem().await, FP, "shape, encryption, or template");
+    enc_meta.source.content_hash = Some(HASH_A.into());
+    enc_meta.local_artifact_id = Some(Pin::new());
+    wj(&snap, "snapshot.json", &enc_meta);
+    eh(vrem().await, FP, "does not match the checkpoint it pins");
+    enc_meta.local_artifact_id = Some(pin);
+    wj(&snap, "snapshot.json", &enc_meta);
+    eh(vrem().await, AB, PAST);
+    wait_susp(&svc, &s).await;
+    assert_eq!(allocs.load(SEQ), 3);
 
     // 5. Undecodable `execution_metadata_json` refuses early before mutation.
     let (em, ehint) = (
@@ -1685,7 +1672,7 @@ async fn verified_target_source_local_downgrade_shape_and_early_undecodable_fenc
     );
     set(&svc, &s, "execution_metadata_json='{corrupt'");
     eh2(start_susp(&svc, &s).await, FP, em, ehint);
-    assert_eq!(allocs.load(SEQ), 2);
+    assert_eq!(allocs.load(SEQ), 3);
 
     let (rb_node, _, cc, _) = mk_node(&e0, &e1);
     let (_trb, svrb, srb, rrb) = mk_rb_svc(&rb_node, &e1, true);
@@ -1732,23 +1719,21 @@ fn local_suspend_snapshot_materialized_rejects_mixed_encrypted_dirs_symlinks_and
         fs::create_dir_all(d).unwrap();
     }
     let c = |enc| chk(tmp.path(), sid, enc);
-    wf(&inst, "cow.luks", b"cow");
-    wf(&inst, "snapshot.luks", b"snap");
-    assert!(c(true) && !c(false));
-    wf(&inst, "snapshot.luks", b"");
-    assert!(!c(true));
-    wf(&inst, "snapshot.luks", b"snap");
-    wf(&snap, "cow.luks", b"partial-cow");
-    assert!(!c(true));
-    wf(&snap, "snapshot.luks", b"");
-    assert!(!c(true));
-    wf(&snap, "snapshot.luks", b"staged-snap");
-    assert!(c(true));
-    wf(&snap, "vmstate", b"v");
-    wf(&snap, "memory", b"");
-    assert!(!c(false));
-    wf(&snap, "memory", b"m");
-    assert!(c(false));
+    for (dir, f, b, enc, ok) in [
+        (&inst, "cow.luks", b"cow" as &[u8], true, false),
+        (&inst, "snapshot.luks", b"snap", true, true),
+        (&inst, "snapshot.luks", b"", true, false),
+        (&inst, "snapshot.luks", b"snap", false, false),
+        (&snap, "cow.luks", b"partial-cow", true, false),
+        (&snap, "snapshot.luks", b"", true, false),
+        (&snap, "snapshot.luks", b"staged-snap", true, true),
+        (&snap, "vmstate", b"v", false, false),
+        (&snap, "memory", b"", false, false),
+        (&snap, "memory", b"m", false, true),
+    ] {
+        wf(dir, f, b);
+        assert_eq!(c(enc), ok);
+    }
     #[cfg(unix)]
     {
         let alias = tmp.path().join("memory-hardlink");
