@@ -14,7 +14,7 @@ use crate::{
     active_quarantines, debug_reads, deleted_rows, k8s_executions, k8s_node_attribution,
     port_exposures, row_reads,
 };
-use pplx_space_sandbox_model::SandboxActivationAttemptId;
+use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxLifecycle};
 
 async fn insert_port_exposure(
     pool: &PgPool,
@@ -452,25 +452,42 @@ async fn attributed_k8s_nodes_take_only_the_latest_execution_and_need_a_uid() ->
     .bind(id)
     .execute(pool)
     .await?;
-    for (lifecycle, allowed) in [
-        ("created", true),
-        ("stopped", true),
-        ("failed", false),
-        ("suspended", false),
-    ] {
+    for &lifecycle in SandboxLifecycle::all() {
+        let (execution_allowed, placement_allowed) = match lifecycle {
+            SandboxLifecycle::Creating
+            | SandboxLifecycle::Starting
+            | SandboxLifecycle::Started
+            | SandboxLifecycle::Restoring
+            | SandboxLifecycle::Pausing
+            | SandboxLifecycle::Paused
+            | SandboxLifecycle::Resuming
+            | SandboxLifecycle::Suspending
+            | SandboxLifecycle::Stopping
+            | SandboxLifecycle::Checkpointing => (true, true),
+            SandboxLifecycle::Created | SandboxLifecycle::Stopped => (true, false),
+            SandboxLifecycle::Suspended
+            | SandboxLifecycle::Deleting
+            | SandboxLifecycle::Quarantined
+            | SandboxLifecycle::Failed => (false, false),
+        };
         sqlx::query(sql!(
             "UPDATE sandboxes SET lifecycle = $2, target_node_id = $3 WHERE id = $1"
         ))
         .bind(id)
-        .bind(lifecycle)
+        .bind(lifecycle.as_str())
         .bind(older)
         .execute(pool)
         .await?;
         assert_eq!(
             volume_key_allowed(pool, id, newer, "uid-newer").await?,
-            allowed
+            execution_allowed,
+            "live execution in {lifecycle}"
         );
-        assert!(!volume_key_allowed(pool, id, older, "uid-older").await?);
+        assert_eq!(
+            volume_key_allowed(pool, id, older, "uid-older").await?,
+            placement_allowed,
+            "saved target in {lifecycle}"
+        );
     }
     sqlx::query(sql!(
         "UPDATE sandboxes SET lifecycle = 'started', target_node_id = NULL WHERE id = $1"

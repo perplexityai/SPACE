@@ -54,6 +54,7 @@ pub(super) const ROOTFS_COW_FILE: &str = "cow.luks";
 
 const DEK_PLACEMENT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const DEK_PLACEMENT_MAX_ATTEMPTS: usize = 10;
+const DEK_FETCH_BUDGET: Duration = Duration::from_secs(45);
 
 /// Upper bound on `volume_name`. The name lands in a dm mapper name
 /// (`sbxvol-<uuid>-<name>`, kernel limit 127 chars) and in derived paths, so
@@ -601,7 +602,9 @@ fn stage_ciphertext(root: &Path, src: &Path, dst: &Path, reader_gid: u32) -> Res
 /// Connect failures surface as `Unavailable` (retryable by the orchestrator).
 /// A `NotFound` is retried with at most nine 100-ms delays: kubelet can start
 /// the shim before the control plane has recorded its scheduled node. Other
-/// statuses, and the final `NotFound`, pass through unchanged.
+/// statuses, and the final `NotFound`, pass through unchanged. Connection and
+/// all attempts share a 45-second budget so a stalled authority cannot retain
+/// the device-operation lock and lifecycle permit indefinitely.
 ///
 /// `expected_org` makes credmgr verify the sandbox's resolved owner before
 /// issuing or unwrapping anything — callers that assert ownership (the
@@ -630,21 +633,21 @@ async fn fetch_sandbox_volume_key(
 
     byok::dek_fetch_attempted();
     let started = std::time::Instant::now();
-    let client = pplx_space_credmgr_client::connect_from_env()
-        .await
-        .map_err(|e| {
-            // Never reached credmgr at all: the node-local socket is missing or
-            // its peer is down. Distinct from a refusal, and distinct from an
-            // authority-side error, because the remedy is on this node.
-            byok::dek_fetch_failed(byok::DEK_UNREACHABLE);
-            Status::unavailable(format!("credmgr connect: {e}"))
-        })?;
+    let connect = async {
+        pplx_space_credmgr_client::connect_from_env()
+            .await
+            .map_err(|e| {
+                // Never reached credmgr at all: the node-local socket is missing or
+                // its peer is down. Distinct from a refusal, and distinct from an
+                // authority-side error, because the remedy is on this node.
+                Status::unavailable(format!("credmgr connect: {e}"))
+            })
+    };
     let request = pplx_space_credmgr_client::proto::GetOrIssueSandboxVolumeDekRequest {
         sandbox_id: sandbox_id.to_string(),
         expected_org_id: expected_org.map(|org| org.to_string()).unwrap_or_default(),
     };
-    let mut resp = retry_dek_fetch_on_placement_race(|| {
-        let mut client = client.clone();
+    let mut resp = fetch_dek_with_placement_retry(connect, |mut client| {
         let request = request.clone();
         async move {
             client
@@ -671,24 +674,34 @@ async fn fetch_sandbox_volume_key(
     })
 }
 
-async fn retry_dek_fetch_on_placement_race<T, F, Fut>(mut fetch: F) -> Result<T, Status>
+async fn fetch_dek_with_placement_retry<C, T, Connect, F, Fut>(
+    connect: Connect,
+    mut fetch: F,
+) -> Result<T, Status>
 where
-    F: FnMut() -> Fut,
+    C: Clone,
+    Connect: std::future::Future<Output = Result<C, Status>>,
+    F: FnMut(C) -> Fut,
     Fut: std::future::Future<Output = Result<T, Status>>,
 {
-    let mut attempt = 1;
-    loop {
-        match fetch().await {
-            Err(status)
-                if status.code() == tonic::Code::NotFound
-                    && attempt < DEK_PLACEMENT_MAX_ATTEMPTS =>
-            {
-                attempt += 1;
-                tokio::time::sleep(DEK_PLACEMENT_RETRY_DELAY).await;
+    tokio::time::timeout(DEK_FETCH_BUDGET, async {
+        let client = connect.await?;
+        let mut attempt = 1;
+        loop {
+            match fetch(client.clone()).await {
+                Err(status)
+                    if status.code() == tonic::Code::NotFound
+                        && attempt < DEK_PLACEMENT_MAX_ATTEMPTS =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(DEK_PLACEMENT_RETRY_DELAY).await;
+                }
+                result => return result,
             }
-            result => return result,
         }
-    }
+    })
+    .await
+    .map_err(|_| Status::unavailable("credmgr volume-key fetch timed out"))?
 }
 
 fn credmgr_status_with_context(status: Status) -> Status {

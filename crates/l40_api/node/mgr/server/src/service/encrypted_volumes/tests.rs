@@ -2,10 +2,10 @@ use super::*;
 use uuid::Uuid;
 
 #[tokio::test(start_paused = true)]
-async fn dek_placement_retry_waits_only_for_not_found() {
+async fn dek_fetch_bounds_connection_and_retries_only_not_found() {
     let calls = std::cell::Cell::new(0);
     let started = tokio::time::Instant::now();
-    let value = retry_dek_fetch_on_placement_race(|| {
+    let value = fetch_dek_with_placement_retry(std::future::ready(Ok(())), |()| {
         let attempt = calls.get() + 1;
         calls.set(attempt);
         async move {
@@ -28,7 +28,7 @@ async fn dek_placement_retry_waits_only_for_not_found() {
         (tonic::Code::FailedPrecondition, 1),
     ] {
         calls.set(0);
-        let error = retry_dek_fetch_on_placement_race(|| {
+        let error = fetch_dek_with_placement_retry(std::future::ready(Ok(())), |()| {
             calls.set(calls.get() + 1);
             async move {
                 Err::<(), _>(Status::with_details(
@@ -43,6 +43,25 @@ async fn dek_placement_retry_waits_only_for_not_found() {
         assert_eq!(calls.get(), expected_calls);
         assert_eq!(error.code(), code);
         assert_eq!(error.details(), b"final-detail");
+    }
+
+    for stall_connect in [true, false] {
+        let started = tokio::time::Instant::now();
+        let fetch = fetch_dek_with_placement_retry(
+            async move {
+                if stall_connect {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            },
+            |()| std::future::pending::<Result<(), Status>>(),
+        );
+        let error = tokio::time::timeout(DEK_FETCH_BUDGET + Duration::from_secs(1), fetch)
+            .await
+            .expect("the key fetch must release a stalled connection or RPC")
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert_eq!(started.elapsed(), DEK_FETCH_BUDGET);
     }
 }
 
