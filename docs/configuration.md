@@ -435,7 +435,7 @@ Prefetch requires the catalog to confirm generic-only release resolution from th
 | `SPACE_BUILD_EXPORT_<NAME>` | unset = not exported | Opt a value into recipe `env_refs` as guest variable `NAME`; see [build environment exports](../templates/firecracker/seed/README.md#build-environment-exports). |
 | `SPACE_BUILDER_ECR_REPOSITORIES` | unset | JSON. |
 | `SPACE_BUILDER_OPERATOR_SSH_CA_FILE` | unset = as the parent template has it | build-manager: file of OpenSSH Ed25519 CA public keys, one per line. Each build from a template or image installs the operators' break-glass login, which accepts certificates from these keys. A file that is missing or holds anything else fails the build. |
-| `SPACE_BUILDER_TRANSPORT` | `ssh` | build-manager: how template builds run steps in the build VM. `spaced` uses the guest daemon and needs neither an SSH key nor guest networking. |
+| `SPACE_BUILDER_TRANSPORT` | `spaced` | build-manager: how template builds run steps in the build VM. `spaced` uses the guest daemon; its steps run in bash with umask `0022` and do not read `~/.bashrc`, and copying files or installing a runtime, a CA certificate or the operators' login needs a parent template with guest 0.1.2 or later. `ssh` uses the key in `/root/.ssh/sandbox_ed25519`, which the base template must trust. |
 | `SPACE_UBUNTU_APT_MIRROR` | preserve base sources when building from an image or template; `https://archive.ubuntu.com/ubuntu` when creating a seed | An explicit value rewrites Ubuntu archive/security sources during the build. Without it, inherited sources keep their transport and trust requirements, including in builds derived from older or custom templates. |
 
 Direct/systemd deployments can publish API-submitted template builds without
