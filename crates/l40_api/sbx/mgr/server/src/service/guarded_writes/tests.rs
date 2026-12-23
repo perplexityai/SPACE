@@ -547,3 +547,137 @@ async fn an_unguarded_clear_of_a_local_override_is_refused() {
     assert!(row.network_policy_override.is_none());
     assert_eq!(row.network_policy_authority, PolicyAuthority::Cluster);
 }
+
+/// A sandbox of `seed` whose owner is orphaned, holding an allow-all cluster
+/// override at generation 2.
+fn orphan_with_cluster_override(conn: &crate::db::Connection) -> String {
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(conn, &id, SandboxState::Stopped);
+    crate::db::update_user(conn, &id, &pplx_space_accounts::ORPHANED_SANDBOX_OWNER).unwrap();
+    crate::db::set_network_policy_fields(
+        conn,
+        &id,
+        Some(&NetworkPolicyV1::allow_all()),
+        2,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
+    id
+}
+
+/// A cluster clear without a reference that is written only while the
+/// sandbox is orphaned.
+fn orphan_only_clear(id: &str, authority: i32) -> SetNetworkPolicyRequest {
+    SetNetworkPolicyRequest {
+        only_if_orphaned: true,
+        ..set_policy(id, authority, true)
+    }
+}
+
+/// An orphan's override is cleared without a reference when the clear is
+/// written only while the sandbox is orphaned. The sandbox then has
+/// deny-all, though the template its row still names serves allow-all.
+#[tokio::test(start_paused = true)]
+async fn an_orphan_only_cluster_clear_passes_without_a_reference() {
+    let conn = crate::db::test_conn();
+    let id = orphan_with_cluster_override(&conn);
+    let service = requiring(serving_seed_default(conn));
+
+    let response = service
+        .set_network_policy(internal_request(orphan_only_clear(&id, cluster())))
+        .await
+        .expect("an orphan's clear")
+        .into_inner();
+
+    assert_eq!(response.effective_policy, wire_policy());
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert!(row.network_policy_override.is_none());
+    assert_eq!(row.template, "seed");
+    let effective = service.effective_network_policy(&row).await.unwrap();
+    assert_eq!(effective.policy, NetworkPolicyV1::deny_all());
+}
+
+/// The same clear of a sandbox that isn't orphaned, an orphan's clear
+/// without `only_if_orphaned`, and one under local authority are still
+/// refused for want of a reference, and the override stays.
+#[tokio::test(start_paused = true)]
+async fn other_unguarded_clears_are_still_refused() {
+    let conn = crate::db::test_conn();
+    let owned = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &owned, SandboxState::Stopped);
+    crate::db::set_network_policy_fields(
+        &conn,
+        &owned,
+        Some(&NetworkPolicyV1::allow_all()),
+        2,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
+    let orphan = orphan_with_cluster_override(&conn);
+    let service = requiring(serving_seed_default(conn));
+
+    for (case, id, req) in [
+        ("not orphaned", &owned, orphan_only_clear(&owned, cluster())),
+        (
+            "without the flag",
+            &orphan,
+            set_policy(&orphan, cluster(), true),
+        ),
+        (
+            "local authority",
+            &orphan,
+            orphan_only_clear(&orphan, local()),
+        ),
+    ] {
+        let error = service
+            .set_network_policy(internal_request(req))
+            .await
+            .expect_err(case);
+        assert!(is_required(&error), "{case}: {error:?}");
+        let row = service.lookup_sandbox(id).unwrap();
+        assert_eq!(
+            row.network_policy_override,
+            Some(NetworkPolicyV1::allow_all()),
+            "{case}"
+        );
+        assert_eq!(row.network_policy_generation, 2, "{case}");
+    }
+}
+
+/// An orphan's clear read an orphan, then waited for the wake lock while the
+/// sandbox was given a real owner. The orphan check under the write's lock
+/// refuses it as aborted with the dependency marker, and the override stays.
+#[tokio::test(start_paused = true)]
+async fn an_orphan_given_an_owner_while_its_clear_waited_keeps_its_override() {
+    use std::time::Duration;
+    let conn = crate::db::test_conn();
+    let id = orphan_with_cluster_override(&conn);
+    let service = requiring(serving_seed_default(conn));
+    let wake_lock = service.auto_lifecycle.wake_lock(&id);
+    let wake = wake_lock.lock().await;
+    let clear = service.set_network_policy(internal_request(orphan_only_clear(&id, cluster())));
+    tokio::pin!(clear);
+    tokio::select! {
+        biased;
+        result = &mut clear => panic!("the wake still holds the lock: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+    }
+    crate::db::update_user(&service.db_conn().unwrap(), &id, &DEPLOY_SANDBOX_OWNER).unwrap();
+    drop(wake);
+
+    let error = clear
+        .await
+        .expect_err("the sandbox was given an owner while the clear waited");
+
+    assert_eq!(error.code(), tonic::Code::Aborted, "{error}");
+    assert!(
+        pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+        "{error}"
+    );
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(
+        row.network_policy_override,
+        Some(NetworkPolicyV1::allow_all())
+    );
+    assert_eq!(row.network_policy_generation, 2);
+}

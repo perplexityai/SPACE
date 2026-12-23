@@ -91,6 +91,24 @@ fn update_checks_template_default(
         && !crate::service::auth_lookup::sandbox_is_orphaned(sandbox)
 }
 
+/// Whether an update is a cluster clear of an orphan's override that is
+/// written only while the sandbox is still orphaned. An orphan inherits
+/// deny-all whatever its template, so there is no template default for an
+/// expected reference to name, and the clear needs none. `sandbox` is the
+/// row the update first read; the write checks again under the connection
+/// lock it takes, and refuses the clear if the sandbox is no longer orphaned.
+fn is_orphan_only_cluster_clear(
+    sandbox: &crate::db::SandboxRow,
+    req: &SetNetworkPolicyRequest,
+    authority: crate::db::PolicyAuthority,
+) -> bool {
+    authority == crate::db::PolicyAuthority::Cluster
+        && req.inherit_template
+        && req.policy.is_none()
+        && req.only_if_orphaned
+        && crate::service::auth_lookup::sandbox_is_orphaned(sandbox)
+}
+
 /// Reject a synchronous refresh for a pool member before any DB mutation or
 /// template lookup. Pool members (pre-adoption) intentionally run with no
 /// network identity — the reconciler installs no_identity and the async
@@ -283,13 +301,16 @@ impl SandboxManagerService {
             crate::service::network_policy::expected_policy_ref(&req.expected_policy_ref)?;
         // Only an explicit local override is a local write. A clear returns
         // the sandbox to cluster authority and its template's default,
-        // whatever authority it names, so it is a cluster write too.
+        // whatever authority it names, so it is a cluster write too. An
+        // orphan's clear under cluster authority with `only_if_orphaned` is
+        // the exception: it leaves the sandbox with deny-all.
         if self.requires_guarded_cluster_policy_writes
             && expected_policy_ref.is_none()
             && !crate::service::guarded_writes::is_local_write(
                 policy_override.is_some(),
                 req.authority,
             )
+            && !is_orphan_only_cluster_clear(&sandbox, req, requested_authority)
         {
             return Err(crate::service::guarded_writes::guarded_write_required(
                 "a SetNetworkPolicy other than a local override",

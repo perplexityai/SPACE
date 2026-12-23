@@ -234,7 +234,15 @@ With the setting on, Sandbox Manager refuses, without an expected reference:
 - A `SetNetworkPolicy` other than an explicit policy under local authority: a
   cluster override, or a clear. A clear returns the sandbox to cluster
   authority and its template's default, whatever authority it names, so a
-  clear of a local override is refused too.
+  clear of a local override is refused too. One clear passes: node-ctl's clear
+  of an orphaned sandbox's override, sent under cluster authority with
+  `only_if_orphaned` (`SPACE_NODECTL_CLEAR_ORPHANED_SANDBOX_OVERRIDES`). An
+  orphan inherits deny-all whatever its template, so the clear leaves it with
+  deny-all, and Sandbox Manager writes it only if the sandbox is still orphaned
+  when the write takes the database lock. A sandbox that stopped being
+  orphaned keeps its override and the clear is `ABORTED`, as without this
+  setting. The same clear of a sandbox that isn't orphaned, or one under local
+  authority, is refused.
 - A `Start` of a sandbox whose policy, its override or else its template's
   default, is under cluster authority, including a `Start` that only places a
   stopped sandbox and leaves it stopped. A pool member holds no policy and
@@ -250,7 +258,10 @@ that carries a network policy, since it has no reference to carry. An
 Not covered: Template Manager's own `Start` of its sandboxes, wake from
 suspend, autostart and runtime upgrades start a sandbox with no new policy
 write and are unchanged. Template Manager can still seed its own fixed
-deny-all default at generation 0.
+deny-all default at generation 0. A template's cluster record always has a
+network policy generation of 1 or more, and node-ctl isn't sent a template the
+cluster has no record of, so every template default node-ctl applies can carry
+a reference.
 
 While the setting is on, these hand-sent writes are refused, with no way
 around them short of turning the setting off:
@@ -281,24 +292,15 @@ Turn it on only when all of these hold:
    capacity included, runs a release that knows the setting. An older one
    ignores it.
 5. Emit is on everywhere before require is on anywhere.
-6. node-ctl's clear of an orphaned sandbox's override
-   (`SPACE_NODECTL_CLEAR_ORPHANED_SANDBOX_OVERRIDES`) is off on every node
-   where this setting is on, or this setting stays off on nodes that need that
-   clear. The clear carries no reference, and emitting references doesn't
-   change that: it is sent only for a sandbox whose cluster record names no
-   template, so there is no template default for the reference to name. Sandbox
-   Manager refuses the clear and writes nothing, so the override stays in force
-   until the cluster replaces it or the clear is retried with this setting off.
-   This holds until the clear has a form this setting accepts.
 
 Turned on early, the refused senders stop working on that node:
 
 - A node-ctl that sends no references, or any node-ctl while the cluster API's
-  emit setting is off: overrides and clears are refused, and template defaults
-  are refused with their inheritors held. With a node-ctl from this release,
-  each refusal is an error for that item only, and the cluster retries it, so
-  policy stops converging on that node. An older node-ctl ends its sandbox pass
-  at the first refusal.
+  emit setting is off: overrides and clears, other than an orphan's clear, are
+  refused, and template defaults are refused with their inheritors held. With a
+  node-ctl from this release, each refusal is an error for that item only, and
+  the cluster retries it, so policy stops converging on that node. An older
+  node-ctl ends its sandbox pass at the first refusal.
 - A shim that sends no reference: Kubernetes `Create` and `Start` fail, so
   pods on that node don't start. Evacuating a stopped sandbox to that node
   (`SPACE_NODE_DRAIN_REPLACE_STOPPED_EVACUATIONS`) isn't acknowledged until the
@@ -312,9 +314,7 @@ Turned on early, the refused senders stop working on that node:
   the new sandbox; resident activation's `Start` is refused.
 
 Rollback: restart the Managers with the setting off. The setting stores
-nothing. If `SPACE_NODECTL_CLEAR_ORPHANED_SANDBOX_OVERRIDES` was turned off for
-this setting, turn it back on and restart node-ctl afterwards to resume those
-clears. Writes their senders retry, such as node-ctl's items, go through on
+nothing. Writes their senders retry, such as node-ctl's items, go through on
 their next send. A node-ctl item the cluster claimed is dead-lettered after 16
 failed attempts, so after a long time with the setting on it waits for a later
 full pass or a requeue. A write nobody resends, such as a client's failed
