@@ -182,6 +182,8 @@ from space_smoke.orphaned_restore_pod_gc import (
     GC_LOG_NEEDLE,
     PLANTED_ORPHAN_LABEL,
     build_planted_orphan,
+    build_pod_delete_refusal,
+    pod_delete_refusal_name,
     validate_gc_keys,
     validate_gc_overrides,
 )
@@ -1455,6 +1457,52 @@ SELECT generation, state, active, pod_name
   FROM sandbox_k8s_executions
  WHERE sandbox_id = '{sandbox_id}'
  ORDER BY generation ASC;
+"""
+# The writes of the suspend finalization (`finalize_with_committed_artifact`
+# and the claimed pool slot's delete), except that the current artifact is
+# cleared rather than kept.
+RETIRE_REFUSED_SUSPEND_SQL = """\
+WITH ready AS MATERIALIZED (
+    SELECT s.id
+      FROM sandboxes s
+      JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
+     WHERE s.id = '{sandbox_id}'
+       AND s.lifecycle = 'suspending'
+       AND e.generation = {generation}
+       AND e.pod_uid = '{pod_uid}'
+       AND e.active
+       AND e.state = 'suspended'
+       AND EXISTS (
+           SELECT 1
+             FROM snapshots sn
+             JOIN snapshot_storage_locations l ON l.snapshot_id = sn.id
+            WHERE sn.sandbox_id = s.id
+              AND sn.type = 'full'
+              AND sn.state = 'ready'
+              AND sn.local_artifact_id = s.current_local_artifact_id
+              AND l.orphaned_at IS NULL)
+       FOR UPDATE OF s, e
+), execution AS (
+    UPDATE sandbox_k8s_executions e
+       SET active = FALSE, pod_ip = NULL, terminated_at = NOW(), updated_at = NOW()
+      FROM ready
+     WHERE e.sandbox_id = ready.id AND e.active
+), slot AS (
+    DELETE FROM kubernetes_pool_slots p
+     USING ready
+     WHERE p.reserved_sandbox_id = ready.id AND p.state IN ('bound', 'claimed')
+)
+UPDATE sandboxes s
+   SET lifecycle = 'suspended',
+       placement = 'unplaced',
+       active_node_id = NULL,
+       command_ready_pending = FALSE,
+       current_local_artifact_id = NULL,
+       current_local_artifact_kind = NULL,
+       current_local_artifact_origin = NULL
+  FROM ready
+ WHERE s.id = ready.id
+RETURNING 'target=' || COALESCE(s.target_node_id::text, '');
 """
 EXECUTION_GENERATION_ANNOTATION = "space.pplx.net/execution-generation"
 # template-manager's on-node cache layout and unix identities, as the node
@@ -10454,6 +10502,54 @@ console.log(JSON.stringify({
             ),
             f"remove planted orphan pods {token}",
         )
+
+    def refuse_sandbox_pod_delete(self, pod_name: str, *, token: str) -> None:
+        self._require_isolated_kind("refusing a sandbox pod's deletion")
+        policies = build_pod_delete_refusal(
+            _kube_pod_name(pod_name), namespace=KIND_SANDBOX_NAMESPACE, token=token
+        )
+        _require_ok(
+            self.kubectl("create", "-f", "-", input_text=json.dumps(policies), timeout=30),
+            f"refuse the deletion of pod {pod_name}",
+        )
+
+    def allow_sandbox_pod_delete(self, *, token: str) -> None:
+        name = pod_delete_refusal_name(token)
+        _require_ok(
+            self.kubectl(
+                "delete",
+                f"validatingadmissionpolicybinding/{name}",
+                f"validatingadmissionpolicy/{name}",
+                "--ignore-not-found", timeout=30,
+            ),
+            f"remove the pod delete refusal {name}",
+        )
+
+    def sandbox_pod_delete_refused(self, pod_name: str, *, token: str) -> bool:
+        name = pod_delete_refusal_name(token)
+        pod = _kube_pod_name(pod_name)
+        result = self.kubectl(
+            "delete", "pod", pod, "--dry-run=server", "--wait=false", timeout=15,
+            namespace=KIND_SANDBOX_NAMESPACE,
+        )
+        if result.returncode != 0 and name in result.detail():
+            return True
+        _require_ok(result, f"dry-run the deletion of pod {pod}")
+        return False
+
+    def retire_refused_suspend(self, sandbox_id: str, *, generation: int, pod_uid: str) -> str | None:
+        self._require_isolated_kind("retiring a suspend whose pod delete was refused")
+        target = self._returned_value(
+            self._psql(
+                RETIRE_REFUSED_SUSPEND_SQL.format(
+                    sandbox_id=_sql_uuid(sandbox_id),
+                    generation=int(generation),
+                    pod_uid=_sql_uuid(pod_uid),
+                ),
+                action="retire a suspend whose pod delete was refused",
+            )
+        )
+        return target.removeprefix("target=") if target else None
 
     # --- node-ctl's unanswered-template wait ---------------------------------
     #

@@ -26,6 +26,7 @@ from space_smoke.capabilities import ExecutionRow, SandboxPodView
 from space_smoke.fixtures import KindEcw
 from space_smoke.orphaned_restore_pod_gc import (
     GC_ENABLED_ENV,
+    GC_SUSPENDED_WARM_PODS_ENV,
     GC_THRESHOLD_ENV,
     PLANTED_ORPHAN_LABEL,
     UNSCHEDULABLE_SELECTOR_KEY,
@@ -34,7 +35,9 @@ from space_smoke.orphaned_restore_pod_gc import (
     OrphanedRestorePodGcAssertions,
     PlantedOrphan,
     build_planted_orphan,
+    build_pod_delete_refusal,
     planted_pod_name,
+    pod_delete_refusal_name,
 )
 from space_smoke.runtime import (
     CommandResult,
@@ -361,6 +364,12 @@ class _Control:
         self.env: dict[str, str | None] = {GC_ENABLED_ENV: "false", GC_THRESHOLD_ENV: None}
         self.restored = False
         self.executions = [ExecutionRow(4, "running", True, "space-sbx-a-g4")]
+        self.lifecycle = "started"
+        self.pods = [SandboxPodView("space-sbx-a-g4", "Running", "w", "4", "suspend", "w", "", False)]
+        self.pool_role: str | None = None
+        self.refused = False
+        self.fail_refuse = False
+        self.retire_results: list[str | None] = []
         # When the fake GC deletes a pod, on the test's clock.
         self.deleted_at: dict[str, float] = {}
         self.clock: _Clock | None = None
@@ -395,7 +404,25 @@ class _Control:
         deleted_at = self.deleted_at.get(pod_name)
         if pod_name not in self.present or (deleted_at is not None and self.clock.now >= deleted_at):
             return None
-        return {"metadata": {"name": pod_name, "uid": f"uid-{pod_name}"}, "spec": {}}
+        labels = {"space.pplx.net/pool-role": self.pool_role} if self.pool_role else {}
+        return {"metadata": {"name": pod_name, "uid": f"uid-{pod_name}", "labels": labels}, "spec": {}}
+
+    def refuse_sandbox_pod_delete(self, pod_name: str, *, token: str) -> None:
+        self.calls.append(f"refuse:{pod_name}")
+        self.refused = True
+        if self.fail_refuse:
+            raise RuntimeError("create timed out")
+
+    def allow_sandbox_pod_delete(self, *, token: str) -> None:
+        self.calls.append("allow")
+        self.refused = False
+
+    def sandbox_pod_delete_refused(self, pod_name: str, *, token: str) -> bool:
+        return self.refused
+
+    def retire_refused_suspend(self, sandbox_id: str, *, generation: int, pod_uid: str) -> str | None:
+        self.calls.append(f"retire:{generation}:{pod_uid}")
+        return self.retire_results.pop(0) if self.retire_results else None
 
     def plant_orphaned_restore_pod(self, template, *, name, sandbox_id, generation, token) -> str:
         self.calls.append(f"plant:{token}")
@@ -411,15 +438,13 @@ class _Control:
         return list(self.executions)
 
     def sandbox_pods(self, sandbox_id: str) -> list[SandboxPodView]:
-        return [
-            SandboxPodView("space-sbx-a-g4", "Running", "w", "4", "suspend", "w", "", False)
-        ]
+        return list(self.pods)
 
     def sandbox_residency(self, sandbox_id: str):
-        return SimpleNamespace(lifecycle="started", active_node_id=None)
+        return SimpleNamespace(lifecycle=self.lifecycle, active_node_id=None)
 
 
-class AssertionsContract(unittest.TestCase):
+class _AssertionsCase(unittest.TestCase):
     def setUp(self) -> None:
         self.clock = _Clock()
         patcher = mock.patch.object(gc_module, "time", self.clock)
@@ -453,6 +478,8 @@ class AssertionsContract(unittest.TestCase):
             self.control.deleted_at[orphan.name] = self.clock.now + deleted_after
         return orphan
 
+
+class AssertionsContract(_AssertionsCase):
     def test_a_failed_override_still_puts_the_standing_env_back_then_releases(self) -> None:
         self.control.fail_set = True
         with self.assertRaises(RuntimeError):
@@ -564,6 +591,113 @@ class AssertionsContract(unittest.TestCase):
         self.control.present.add(live.name)
         with self.assertRaisesRegex(InvariantViolation, "disturbed"):
             self.assertions.expect_undisturbed(live)
+
+
+class LeftoverWarmPod(_AssertionsCase):
+    WARM = "space-sbx-a-g1"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.control.pods = [SandboxPodView(self.WARM, "Running", "w", "1", "", "w", "", False)]
+        self.control.present.add(self.WARM)
+        self.control.pool_role = "warm"
+        self.control.executions = [ExecutionRow(1, "suspended", False, self.WARM)]
+        self.control.lifecycle = "suspended"
+        self.pause = mock.Mock(side_effect=RuntimeError("pod delete refused"))
+        cast(Any, self.assertions._fixture).sandbox.pause = self.pause
+
+    def _warm(self) -> LivePod:
+        return LivePod(self.WARM, f"uid-{self.WARM}", 1)
+
+    def test_the_row_is_retired_only_after_the_refused_suspend_then_the_refusal_goes(self) -> None:
+        self.pause.side_effect = lambda: self.control.calls.append("pause") or (_ for _ in ()).throw(
+            RuntimeError("pod delete refused")
+        )
+        self.control.retire_results = [None, "node-a"]
+        self.assertEqual(self.assertions.suspend_leaving_warm_pod(), self._warm())
+        retire = f"retire:1:uid-{self.WARM}"
+        self.assertEqual(self.control.calls, [f"refuse:{self.WARM}", "pause", retire, retire, "allow"])
+        self.scope.close()
+        self.assertEqual(self.control.calls.count("allow"), 1)
+
+    def test_a_refusal_that_half_applied_is_still_removed(self) -> None:
+        self.control.fail_refuse = True
+        with self.assertRaises(RuntimeError):
+            self.assertions.suspend_leaving_warm_pod()
+        self.scope.close()
+        self.assertEqual(self.control.calls, [f"refuse:{self.WARM}", "allow"])
+        self.pause.assert_not_called()
+
+    def test_setup_refuses_a_cold_pod_an_unready_backup_and_a_lost_home_node(self) -> None:
+        self.control.pool_role = None
+        with self.assertRaisesRegex(InvariantViolation, "not a claimed warm-pool pod"):
+            self.assertions.suspend_leaving_warm_pod()
+        self.control.pool_role = "warm"
+        with self.assertRaisesRegex(InvariantViolation, "did not commit a ready backup"):
+            self.assertions.suspend_leaving_warm_pod()
+        self.control.retire_results = [""]
+        with self.assertRaisesRegex(InvariantViolation, "home node"):
+            self.assertions.suspend_leaving_warm_pod()
+
+    def test_removal_verdict_needs_the_pod_gone_and_the_row_still_suspended(self) -> None:
+        self._live()
+        with self.assertRaisesRegex(InvariantViolation, "not removed within the budget"):
+            self.assertions.expect_leftover_removed(self._warm())
+        self.control.deleted_at[self.WARM] = self.clock.now
+        self.assertions.expect_leftover_removed(self._warm())
+        self.control.lifecycle = "started"
+        with self.assertRaisesRegex(InvariantViolation, "changed its sandbox's rows"):
+            self.assertions.expect_leftover_removed(self._warm())
+
+    def test_a_pod_removed_with_the_switch_off_fails(self) -> None:
+        self._live()
+        self.control.deleted_at[self.WARM] = self.clock.now + 5
+        with self.assertRaisesRegex(InvariantViolation, "switch off"):
+            self.assertions.expect_leftover_kept(self._warm())
+
+    def test_a_held_lease_is_not_taken_again_and_the_switch_is_put_back(self) -> None:
+        self.control.env[GC_SUSPENDED_WARM_PODS_ENV] = None
+        with self.assertions.scoped_live_gc():
+            self.assertions.go_live(threshold_seconds=20, interval_seconds=5, lease_held=True)
+            self.assertIsNone(self.control.env[GC_SUSPENDED_WARM_PODS_ENV])
+            self.assertions.enable_suspended_warm_pods()
+            self.assertEqual(self.control.env[GC_SUSPENDED_WARM_PODS_ENV], "true")
+        self.assertIsNone(self.control.env[GC_SUSPENDED_WARM_PODS_ENV])
+        self.assertFalse({"acquire", "release"} & set(self.control.calls))
+
+
+class PodDeleteRefusal(unittest.TestCase):
+    TOKEN = "0a1b2c3d"
+
+    def test_the_policy_denies_only_a_delete_of_the_named_pod(self) -> None:
+        policy, binding = build_pod_delete_refusal("space-sbx-a-g1", namespace="space", token=self.TOKEN)["items"]
+        (rule,) = policy["spec"]["matchConstraints"]["resourceRules"]
+        self.assertEqual(
+            (rule["operations"], rule["resources"], rule["resourceNames"]),
+            (["DELETE"], ["pods"], ["space-sbx-a-g1"]),
+        )
+        self.assertEqual(
+            policy["spec"]["matchConditions"][0]["expression"],
+            "request.namespace == 'space' && request.name == 'space-sbx-a-g1'",
+        )
+        self.assertEqual(binding["spec"]["policyName"], policy["metadata"]["name"])
+        self.assertEqual(binding["spec"]["validationActions"], ["Deny"])
+
+    def test_only_this_policys_denial_counts_as_refused(self) -> None:
+        name = pod_delete_refusal_name(self.TOKEN)
+        kubectl = _ScriptedKubectl(
+            [
+                CommandResult(ARGV, 1, "", f"denied by ValidatingAdmissionPolicy '{name}'"),
+                _ok("pod deleted (server dry run)"),
+                CommandResult(ARGV, 1, "", "connection refused"),
+            ]
+        )
+        harness = KindHarness(kubectl, KindConfig())
+        self.assertTrue(harness.sandbox_pod_delete_refused("space-sbx-a-g1", token=self.TOKEN))
+        self.assertFalse(harness.sandbox_pod_delete_refused("space-sbx-a-g1", token=self.TOKEN))
+        with self.assertRaises(Exception):
+            harness.sandbox_pod_delete_refused("space-sbx-a-g1", token=self.TOKEN)
+        self.assertTrue(all("--dry-run=server" in call for call in kubectl.calls))
 
 
 class PrivilegedNames(unittest.TestCase):

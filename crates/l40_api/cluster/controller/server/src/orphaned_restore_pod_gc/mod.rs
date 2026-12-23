@@ -2,7 +2,10 @@
 //! `SPACE_ORPHANED_RESTORE_POD_GC_TERMINAL_PODS` is on, for terminal sandbox
 //! pods nothing owns (see "Terminal pods" below), and when
 //! `SPACE_ORPHANED_RESTORE_POD_GC_RUNNING_PODS` is on, for running sandbox pods
-//! whose row is gone (see "Running pods" below).
+//! whose row is gone (see "Running pods" below), and when
+//! `SPACE_ORPHANED_RESTORE_POD_GC_SUSPENDED_WARM_PODS` is on, for running
+//! warm-pool pods whose suspended sandbox is backed up (see "Suspended warm
+//! pods" below).
 //!
 //! ## The orphan this closes
 //!
@@ -188,6 +191,36 @@
 //! age floor. Off by default, and with it on a tick snapshots every sandbox
 //! pod in the cache.
 //!
+//! ## Suspended warm pods
+//!
+//! A sandbox that claimed a warm pod keeps running in it, under the pod's
+//! `pool-role=warm` label. If its suspend completes but the pod's delete
+//! doesn't happen, the pod stays `Running` with a paused VM that nothing will
+//! resume: a restore makes a new pod at a higher generation. The warm-pool
+//! orphan sweep leaves a pod whose sandbox has a row, and a node drain counts
+//! the pod as work still on the node, so it can wait on one indefinitely.
+//!
+//! With `suspended_warm_pods` on, the scan also takes running warm pods at
+//! generation 1 whose teardown takes no capture, and
+//! [`classify::classify_suspended_warm_pod`] picks the ones whose row is
+//! `suspended`, with the pod's execution retired and none newer. Deleting such
+//! a pod destroys its VM, and unlike every other reap nothing about the row
+//! shows the VM is superseded, so the pod is an orphan only when the store also
+//! proves the backup the next wake loads is complete and no older than that
+//! suspend (`pplx_space_sandbox_store::retired_pod_backup`). The proof runs on
+//! every tick of the observation threshold, and again as the last read before
+//! the delete. An unclaimed warm pod has no row and is always left alone.
+//!
+//! A wake can still start between that last read and the DELETE. It makes a
+//! new pod at generation 2, and only after the older pod is gone, so the
+//! delete, held to the old pod's UID, can only remove the pod the wake is
+//! itself waiting to see gone.
+//!
+//! The proof reads catalog rows. It doesn't show that the stored objects still
+//! exist and are intact, nor that the VM is really paused: a VM that kept
+//! running after its capture loses what it wrote since, as it would on the
+//! sandbox's next restore.
+//!
 //! ## The orphans this loop deliberately does NOT handle
 //!
 //! A pod whose execution was retired as something other than `replaced`, with
@@ -295,7 +328,8 @@ pub(crate) use backend::{BackendError, DeleteOutcome, PodBackend, SandboxStore};
 #[cfg(test)]
 pub(crate) use classify::{
     Disposition, OrphanReason, RestorePodSnapshot, RowLifecycle, SandboxRestoreState, ScanScope,
-    SkipClass, classify_disposition, classify_pod, classify_running_pod, classify_terminal_pod,
+    SkipClass, classify_disposition, classify_pod, classify_running_pod,
+    classify_suspended_warm_pod, classify_terminal_pod,
 };
 #[cfg(test)]
 pub(crate) use reconciler::{Clock, Reconciler};

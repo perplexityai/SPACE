@@ -51,10 +51,15 @@ pub struct RestorePodSnapshot {
     /// The pod's phase is `Succeeded` or `Failed`: every container has exited,
     /// so no VM runs in it. Re-checked on the fresh read.
     pub terminal: bool,
-    /// The pod carries the warm pool's `pool-role=warm` label. Such a pod
-    /// belongs to the warm-pool orphan sweep, so it's never scanned as a
-    /// terminal or running pod here.
+    /// The pod's phase is `Running`.
+    pub running: bool,
+    /// The pod carries the warm pool's `pool-role=warm` label, which it keeps
+    /// after a sandbox claims it. The warm-pool orphan sweep owns such pods, so
+    /// one is scanned here only by [`Self::is_suspended_warm_scanned`].
     pub warm_pool: bool,
+    /// The pod's teardown suspends its VM and registers the capture, which
+    /// would become the sandbox's newest snapshot.
+    pub captures_on_teardown: bool,
     /// `metadata.creationTimestamp`. A running pod is scanned only once it is
     /// older than [`ScanScope::running_pods_created_before`]; a pod without one
     /// never is.
@@ -67,6 +72,9 @@ pub struct RestorePodSnapshot {
 pub struct ScanScope {
     /// Terminal pods outside the warm pool (`terminal_pods`).
     pub terminal_pods: bool,
+    /// Running warm-pool pods at their first generation
+    /// (`suspended_warm_pods`).
+    pub suspended_warm_pods: bool,
     /// With `running_pods` on, running and pending pods outside the warm pool
     /// created before this instant: `running_pod_min_age` before the tick.
     pub running_pods_created_before: Option<Timestamp>,
@@ -102,18 +110,35 @@ impl RestorePodSnapshot {
             terminating: pod.is_deleting(),
             is_restore: pod.has_restore_annotation(),
             terminal: pod.is_terminal(),
+            running: pod.phase() == Some("Running"),
             warm_pool: pod.label(SandboxPodKey::PoolRole) == Some(SANDBOX_POOL_ROLE_WARM),
+            captures_on_teardown: pod.annotation(SandboxPodKey::TeardownProtocol).is_some(),
             created_at: pod.creation_timestamp(),
         }
     }
 
     /// Whether this loop classifies the pod at all: a restore pod always, a
-    /// terminal pod outside the warm pool when `terminal_pods` is on, and an
-    /// old enough running pod as [`Self::is_running_scanned`] says.
+    /// terminal pod outside the warm pool when `terminal_pods` is on, an old
+    /// enough running pod as [`Self::is_running_scanned`] says, and a running
+    /// warm pod as [`Self::is_suspended_warm_scanned`] says.
     pub(crate) fn is_scanned(&self, scope: ScanScope) -> bool {
         self.is_restore
             || (scope.terminal_pods && self.is_terminal_scanned())
             || self.is_running_scanned(scope)
+            || self.is_suspended_warm_scanned(scope)
+    }
+
+    /// A running warm-pool pod, claimed or not, which
+    /// [`classify_suspended_warm_pod`] may reap when `suspended_warm_pods` is
+    /// on. Only a pod at generation 1 whose teardown takes no capture: deleting
+    /// any other could register one as the sandbox's newest snapshot.
+    pub(crate) fn is_suspended_warm_scanned(&self, scope: ScanScope) -> bool {
+        scope.suspended_warm_pods
+            && self.warm_pool
+            && self.running
+            && !self.is_restore
+            && !self.captures_on_teardown
+            && self.generation == Some(1)
     }
 
     /// A terminal pod outside the warm pool, which [`classify_terminal_pod`]
@@ -218,6 +243,11 @@ pub enum OrphanReason {
     /// or timeout suspend leaves this shape, as the node suspends without
     /// deleting the pod.
     SuspendedTerminalPod,
+    /// A running warm-pool pod whose row is `suspended` with its execution
+    /// retired and none newer: the suspend completed but left the pod, and its
+    /// VM, behind. Holds only with the backup proven (see
+    /// [`Self::needs_backup_proof`]).
+    SuspendedWarmPod,
 }
 
 impl OrphanReason {
@@ -226,6 +256,17 @@ impl OrphanReason {
             Self::RowReverted => "row_reverted",
             Self::SandboxMissing => "sandbox_missing",
             Self::SuspendedTerminalPod => "suspended_terminal_pod",
+            Self::SuspendedWarmPod => "suspended_warm_pod",
+        }
+    }
+
+    /// Whether the verdict stands only once the store proves the sandbox's
+    /// backup covers what the pod holds: the delete destroys a VM that no
+    /// other rule shows to be superseded.
+    pub(crate) fn needs_backup_proof(self) -> bool {
+        match self {
+            Self::SuspendedWarmPod => true,
+            Self::RowReverted | Self::SandboxMissing | Self::SuspendedTerminalPod => false,
         }
     }
 }
@@ -298,6 +339,15 @@ pub enum SkipClass {
     /// exists. The row owns its pod, whatever its lifecycle; only a pod whose
     /// row is gone is reaped this way.
     RunningPodOwned,
+    /// A running warm-pool pod with no sandbox row: unclaimed, running under
+    /// a reserved ID. The warm pool owns it.
+    WarmPodUnclaimed,
+    /// A running warm-pool pod whose row isn't `suspended` with its execution
+    /// retired and none newer. The row owns it.
+    WarmPodOwned,
+    /// A running warm-pool pod left by a completed suspend, whose sandbox isn't
+    /// proven to have a complete backup. Its VM may hold the only copy.
+    BackupUnproven,
 }
 
 impl SkipClass {
@@ -313,6 +363,9 @@ impl SkipClass {
             Self::CaptureAdmitted => "capture_admitted",
             Self::TerminalPodOwned => "terminal_pod_owned",
             Self::RunningPodOwned => "running_pod_owned",
+            Self::WarmPodUnclaimed => "warm_pod_unclaimed",
+            Self::WarmPodOwned => "warm_pod_owned",
+            Self::BackupUnproven => "backup_unproven",
         }
     }
 }
@@ -480,12 +533,39 @@ pub fn classify_running_pod(state: Option<&SandboxRestoreState>) -> Disposition 
     }
 }
 
+/// Decide a running warm-pool pod's disposition from its owning row: a
+/// candidate only when the row is `suspended` and the pod's execution is its
+/// newest, with none active. The caller must still have the store prove the
+/// backup before treating it as an orphan.
+///
+/// A missing row means the opposite of what it does elsewhere: an unclaimed
+/// warm pod runs under a reserved sandbox ID that has no row yet.
+pub fn classify_suspended_warm_pod(
+    state: Option<&SandboxRestoreState>,
+    pod_generation: i64,
+) -> Disposition {
+    let Some(state) = state else {
+        return Disposition::Skip(SkipClass::WarmPodUnclaimed);
+    };
+    let newest = state.executions.iter().map(|e| e.generation).max();
+    match state.lifecycle {
+        RowLifecycle::Known(SandboxLifecycle::Suspended)
+            if state.active_generation().is_none() && newest == Some(pod_generation) =>
+        {
+            Disposition::Orphaned(OrphanReason::SuspendedWarmPod)
+        }
+        RowLifecycle::Known(_) => Disposition::Skip(SkipClass::WarmPodOwned),
+        RowLifecycle::Unrecognized => Disposition::Skip(SkipClass::UnrecognizedRow),
+    }
+}
+
 /// Decide a scanned pod's disposition: a restore pod by
 /// [`classify_disposition`], and, when `terminal_pods` is on, a terminal pod
 /// outside the warm pool by [`classify_terminal_pod`] as well. A pod either
 /// reaps is an orphan; otherwise the restore verdict's skip class stands when
 /// there is one. A running pod in scope is never a restore pod, so
-/// [`classify_running_pod`] alone decides it.
+/// [`classify_running_pod`] alone decides it, and likewise a running warm pod
+/// by [`classify_suspended_warm_pod`].
 pub fn classify_pod(
     state: Option<&SandboxRestoreState>,
     pod: &RestorePodSnapshot,
@@ -494,6 +574,9 @@ pub fn classify_pod(
 ) -> Disposition {
     if pod.is_running_scanned(scope) {
         return classify_running_pod(state);
+    }
+    if pod.is_suspended_warm_scanned(scope) {
+        return classify_suspended_warm_pod(state, pod_generation);
     }
     let restore = pod
         .is_restore

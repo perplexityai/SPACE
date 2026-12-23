@@ -44,7 +44,12 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from space_smoke.capabilities import ExecutionRow, OrphanedRestorePodGcControl
-from space_smoke.runtime import Compensation, ResourceScope
+from space_smoke.runtime import (
+    Compensation,
+    ResourceScope,
+    ScenarioTimedOut,
+    SmokeConfigurationError,
+)
 
 if TYPE_CHECKING:
     from space_smoke.fixtures import KindEcw
@@ -55,6 +60,7 @@ GC_INTERVAL_ENV = "SPACE_ORPHANED_RESTORE_POD_GC_INTERVAL_SECS"
 GC_THRESHOLD_ENV = "SPACE_ORPHANED_RESTORE_POD_GC_THRESHOLD_SECS"
 GC_TICK_BUDGET_ENV = "SPACE_ORPHANED_RESTORE_POD_GC_TICK_BUDGET_SECS"
 GC_TERMINAL_PODS_ENV = "SPACE_ORPHANED_RESTORE_POD_GC_TERMINAL_PODS"
+GC_SUSPENDED_WARM_PODS_ENV = "SPACE_ORPHANED_RESTORE_POD_GC_SUSPENDED_WARM_PODS"
 
 # The only controller env this scenario may touch (`ReconcilerConfig::from_env`
 # reads exactly these), and the closed vocabulary its overrides come from.
@@ -68,8 +74,11 @@ GC_ENV_KEYS: tuple[str, ...] = (
     "SPACE_ORPHANED_RESTORE_POD_GC_BATCH_SIZE",
     "SPACE_ORPHANED_RESTORE_POD_GC_TEARDOWN_STUCK_AFTER_SECS",
     GC_TERMINAL_PODS_ENV,
+    GC_SUSPENDED_WARM_PODS_ENV,
 )
-_BOOLEAN_KEYS = frozenset({GC_ENABLED_ENV, GC_DRY_RUN_ENV, GC_TERMINAL_PODS_ENV})
+_BOOLEAN_KEYS = frozenset(
+    {GC_ENABLED_ENV, GC_DRY_RUN_ENV, GC_TERMINAL_PODS_ENV, GC_SUSPENDED_WARM_PODS_ENV}
+)
 _BOOLEAN_VALUES = frozenset({"true", "false"})
 _COUNT_VALUE = re.compile(r"[1-9][0-9]{0,5}")
 
@@ -82,6 +91,7 @@ GC_LOG_NEEDLE = "orphaned_restore_pod"
 SANDBOX_ID_KEY = "space.pplx.net/sandbox-id"
 EXECUTION_GENERATION_KEY = "space.pplx.net/execution-generation"
 MANAGED_BY_KEY = "space.pplx.net/managed-by"
+POOL_ROLE_KEY = "space.pplx.net/pool-role"
 # `RESTORE_ANNOTATIONS` in the reaper's classify.rs: any one makes a pod a candidate.
 RESTORE_ANNOTATION_KEYS: tuple[str, ...] = (
     "space.pplx.net/checkpoint",
@@ -191,6 +201,60 @@ def build_planted_orphan(
     }
 
 
+def pod_delete_refusal_name(token: str) -> str:
+    if _PLANT_TOKEN.fullmatch(token) is None:
+        raise ValueError(f"refusing plant token {token!r}")
+    return f"space-smoke-refuse-pod-delete-{token}"
+
+
+def build_pod_delete_refusal(pod_name: str, *, namespace: str, token: str) -> dict[str, Any]:
+    """An admission policy and binding that deny a DELETE of one named pod, and nothing else."""
+
+    name = pod_delete_refusal_name(token)
+    api_version = "admissionregistration.k8s.io/v1"
+    return {
+        "apiVersion": "v1",
+        "kind": "List",
+        "items": [
+            {
+                "apiVersion": api_version,
+                "kind": "ValidatingAdmissionPolicy",
+                "metadata": {"name": name},
+                "spec": {
+                    "failurePolicy": "Fail",
+                    "matchConstraints": {
+                        "resourceRules": [
+                            {
+                                "apiGroups": [""],
+                                "apiVersions": ["v1"],
+                                "operations": ["DELETE"],
+                                "resources": ["pods"],
+                                "resourceNames": [pod_name],
+                                "scope": "Namespaced",
+                            }
+                        ]
+                    },
+                    "matchConditions": [
+                        {
+                            "name": "this-pod",
+                            "expression": f"request.namespace == '{namespace}' && request.name == '{pod_name}'",
+                        }
+                    ],
+                    "validations": [
+                        {"expression": "false", "message": "a smoke scenario is holding this pod"}
+                    ],
+                },
+            },
+            {
+                "apiVersion": api_version,
+                "kind": "ValidatingAdmissionPolicyBinding",
+                "metadata": {"name": name},
+                "spec": {"policyName": name, "validationActions": ["Deny"]},
+            },
+        ],
+    }
+
+
 def records_touching(records: Iterable[Mapping[str, Any]], pod_name: str) -> list[Mapping[str, Any]]:
     """Every GC outcome or GC cleanup event naming `pod_name`, for failure evidence."""
 
@@ -262,6 +326,13 @@ class LivePod:
     generation: int
 
 
+# Each apiserver replica loads an admission policy on its own, and `kubectl`
+# reaches whichever answers, so a change counts once this many probes in a row
+# agree.
+_ADMISSION_AGREEING_PROBES = 8
+_ADMISSION_PROBE_SECONDS = 0.5
+
+
 class OrphanedRestorePodGcAssertions:
     """Scope a live GC to the scenario, plant orphans, and judge what it deletes."""
 
@@ -307,13 +378,18 @@ class OrphanedRestorePodGcAssertions:
             raise
         self.restore_standing()
 
-    def go_live(self, *, threshold_seconds: int, interval_seconds: int) -> GcSettings:
+    def go_live(
+        self, *, threshold_seconds: int, interval_seconds: int, lease_held: bool = False
+    ) -> GcSettings:
+        """Roll the GC live. `lease_held`: a warm-pool fixture holds the Lease for the whole run."""
+
         if not (5 <= threshold_seconds <= 120 and 1 <= interval_seconds <= threshold_seconds):
             raise ValueError("refusing a GC threshold outside 5..120 s or an interval above it")
-        release = self._control.acquire_controller_mutation()
-        self._release_lease = self._scope.defer(
-            "release the controller mutation lease", release, critical=True
-        )
+        if not lease_held:
+            release = self._control.acquire_controller_mutation()
+            self._release_lease = self._scope.defer(
+                "release the controller mutation lease", release, critical=True
+            )
         standing = self._control.orphaned_restore_pod_gc_env()
         self._standing = standing
         self._fixture.record("gc_env_before", dict(standing))
@@ -340,6 +416,21 @@ class OrphanedRestorePodGcAssertions:
         settings = GcSettings(threshold_seconds=threshold_seconds, interval_seconds=interval_seconds)
         self._settings = settings
         return settings
+
+    def enable_suspended_warm_pods(self) -> None:
+        """Turn on the live GC's suspended-warm-pod scope; `restore_standing` puts it back."""
+
+        self._require_settings()
+        overrides = {GC_SUSPENDED_WARM_PODS_ENV: "true"}
+        expected = {**self._control.orphaned_restore_pod_gc_env(), **overrides}
+        self._control.set_orphaned_restore_pod_gc_env(overrides)
+        live = self._control.orphaned_restore_pod_gc_env()
+        self._fixture.verify(
+            live == expected,
+            "the rolled cluster-controller does not carry the suspended-warm-pod switch",
+            expected=expected,
+            live=live,
+        )
 
     def restore_standing(self) -> None:
         """Put the captured env back now and check it took; then release the Lease.
@@ -442,6 +533,126 @@ class OrphanedRestorePodGcAssertions:
             {"pod": name, "sandbox_id": target},
         )
         return orphan
+
+    # --- the leftover warm pod ----------------------------------------------------
+
+    def suspend_leaving_warm_pod(self, *, timeout: float = 240) -> LivePod:
+        """Suspend the claimed warm pod's sandbox for real, but keep the pod Running.
+
+        No API leaves this state. An admission policy refuses the pod's
+        DELETE, so the suspend commits its capture and then can't retire the
+        pod; the row is finalized for it once the backup is ready, and the
+        policy is removed. The pod, its uid, its VM and the backup are the
+        ones the product made.
+        """
+
+        sandbox_id = self._fixture.sandbox.sandbox_id
+        pods = self._control.sandbox_pods(sandbox_id)
+        self._fixture.verify(
+            len(pods) == 1 and pods[0].phase == "Running" and not pods[0].deleting,
+            "the claimed sandbox does not have exactly one Running pod",
+            pods=[(p.pod_name, p.phase, p.deleting) for p in pods],
+        )
+        document = self._control.restore_pod_document(pods[0].pod_name) or {}
+        metadata = document.get("metadata") or {}
+        self._fixture.verify(
+            (metadata.get("labels") or {}).get(POOL_ROLE_KEY) == "warm",
+            "the sandbox's pod is not a claimed warm-pool pod",
+            pod=pods[0].pod_name,
+        )
+        warm = LivePod(
+            name=pods[0].pod_name,
+            uid=str(metadata.get("uid", "")),
+            generation=int(pods[0].execution_generation),
+        )
+        token = new_plant_token()
+        refusal = self._scope.defer(
+            f"allow the deletion of {warm.name} again",
+            lambda: self._control.allow_sandbox_pod_delete(token=token),
+            critical=True,
+        )
+        self._control.refuse_sandbox_pod_delete(warm.name, token=token)
+        self._await_delete_refused(warm, token, refused=True)
+
+        try:
+            self._fixture.sandbox.pause()
+        except (ScenarioTimedOut, SmokeConfigurationError):
+            raise
+        except Exception as error:  # noqa: BLE001 - expected: the pod can't be retired
+            self._fixture.record("refused_suspend", repr(error)[:500])
+
+        deadline = time.monotonic() + timeout
+        while True:
+            target_node = self._control.retire_refused_suspend(
+                sandbox_id, generation=warm.generation, pod_uid=warm.uid
+            )
+            if target_node is not None:
+                break
+            self._fixture.verify(
+                time.monotonic() < deadline,
+                "the suspend with a refused pod delete did not commit a ready backup",
+                lifecycle=self._control.sandbox_residency(sandbox_id).lifecycle,
+                executions=_rows(self._control.sandbox_executions(sandbox_id)),
+            )
+            self._fixture.wait(2)
+        self._fixture.verify(
+            bool(target_node), "the suspended row lost the home node a wake prefers", pod=warm.name
+        )
+
+        refusal.release()
+        self._await_delete_refused(warm, token, refused=False)
+        self._fixture.record("leftover_warm_pod", {"name": warm.name, "generation": warm.generation})
+        return warm
+
+    def _await_delete_refused(self, pod: LivePod, token: str, *, refused: bool) -> None:
+        deadline = time.monotonic() + 60
+        agreeing = 0
+        while agreeing < _ADMISSION_AGREEING_PROBES:
+            seen = self._control.sandbox_pod_delete_refused(pod.name, token=token)
+            agreeing = agreeing + 1 if seen == refused else 0
+            self._fixture.verify(
+                time.monotonic() < deadline,
+                "the apiserver did not settle on the pod delete refusal",
+                pod=pod.name,
+                wanted_refused=refused,
+            )
+            self._fixture.wait(_ADMISSION_PROBE_SECONDS)
+
+    def expect_leftover_kept(self, warm: LivePod) -> None:
+        """Through the survival window the live GC leaves the leftover pod alone."""
+
+        self._hold_through_window(
+            warm.name,
+            warm.uid,
+            "the GC touched a suspended sandbox's warm pod with that switch off",
+            record_key="leftover_kept_seconds",
+        )
+
+    def expect_leftover_removed(self, warm: LivePod) -> None:
+        """The GC deletes the pod within its budget, and the row stays suspended."""
+
+        settings = self._require_settings()
+        started = time.monotonic()
+        deadline = started + settings.reap_budget_seconds
+        while self._control.restore_pod_document(warm.name) is not None:
+            self._fixture.verify(
+                time.monotonic() < deadline,
+                "the suspended sandbox's leftover warm pod was not removed within the budget",
+                pod=warm.name,
+                reap_budget_seconds=settings.reap_budget_seconds,
+                failure_evidence=lambda: self._gc_evidence(warm.name),
+            )
+            self._fixture.wait(settings.poll_seconds)
+        self._fixture.record("leftover_removed_after_seconds", round(time.monotonic() - started, 1))
+        sandbox_id = self._fixture.sandbox.sandbox_id
+        lifecycle = self._control.sandbox_residency(sandbox_id).lifecycle
+        rows = self._control.sandbox_executions(sandbox_id)
+        self._fixture.verify(
+            lifecycle == "suspended" and _rows(rows) == [(warm.generation, "suspended", False)],
+            "removing the leftover pod changed its sandbox's rows",
+            lifecycle=lifecycle,
+            executions=_rows(rows),
+        )
 
     # --- verdicts ---------------------------------------------------------------
 

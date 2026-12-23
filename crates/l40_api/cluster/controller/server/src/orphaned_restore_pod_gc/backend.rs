@@ -13,10 +13,13 @@ use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DeleteParams, Preconditions};
-use pplx_space_control_plane::controllers::substrate::kubernetes::KubernetesSubstrate;
+use pplx_space_control_plane::controllers::substrate::kubernetes::{
+    KubernetesSubstrate, SandboxPodKey,
+};
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_postgres_pool::DbError;
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_pod::SANDBOX_POOL_ROLE_WARM;
 
 use super::classify::{RestorePodSnapshot, SandboxRestoreState};
 
@@ -52,7 +55,8 @@ pub trait PodBackend: Send + Sync {
 
     /// Snapshot every *restore* pod and every *terminal* (`Succeeded` or
     /// `Failed`) pod currently in the reflector cache, and with
-    /// `running_pods` on, every other pod too. Otherwise a running or pending
+    /// `running_pods` on, every other pod too; with `suspended_warm_pods` on,
+    /// every running warm-pool pod. Otherwise a running or pending
     /// fresh-create pod carries no restore annotation and is excluded; the
     /// reconciler decides which of the listed pods it classifies (see
     /// [`RestorePodSnapshot::is_scanned`]).
@@ -93,6 +97,18 @@ pub trait SandboxStore: Send + Sync {
         &self,
         floors: &[(SandboxId, i64)],
     ) -> impl std::future::Future<Output = Result<HashMap<SandboxId, SandboxRestoreState>, DbError>> + Send;
+
+    /// Whether the sandbox's backup covers everything the pod `pod_uid`, which
+    /// ran its execution at `generation`, suspended with. `false` whenever the
+    /// catalog doesn't prove it (see
+    /// [`pplx_space_sandbox_store::retired_pod_backup`]). A point read, not a
+    /// fence.
+    fn retired_pod_is_backed_up(
+        &self,
+        sandbox_id: SandboxId,
+        generation: i64,
+        pod_uid: &PodUid,
+    ) -> impl std::future::Future<Output = Result<bool, DbError>> + Send;
 }
 
 pub struct KubernetesPodBackend {
@@ -100,13 +116,16 @@ pub struct KubernetesPodBackend {
     /// List every sandbox pod, not just restore and terminal ones
     /// (`running_pods`).
     list_running: bool,
+    /// List running warm-pool pods too (`suspended_warm_pods`).
+    list_warm: bool,
 }
 
 impl KubernetesPodBackend {
-    pub fn new(substrate: Arc<KubernetesSubstrate>, list_running: bool) -> Self {
+    pub fn new(substrate: Arc<KubernetesSubstrate>, list_running: bool, list_warm: bool) -> Self {
         Self {
             substrate,
             list_running,
+            list_warm,
         }
     }
 }
@@ -128,7 +147,13 @@ impl PodBackend for KubernetesPodBackend {
             // completes, so the sandbox-row disposition, not this filter,
             // decides orphanhood. With `running_pods` on every pod is listed,
             // and the reconciler's age and warm-pool checks narrow it.
-            .filter(|pod| self.list_running || pod.has_restore_annotation() || pod.is_terminal())
+            .filter(|pod| {
+                self.list_running
+                    || pod.has_restore_annotation()
+                    || pod.is_terminal()
+                    || (self.list_warm
+                        && pod.label(SandboxPodKey::PoolRole) == Some(SANDBOX_POOL_ROLE_WARM))
+            })
             .map(|pod| RestorePodSnapshot::from_pod(pod))
             .collect()
     }

@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::backend::{DeleteOutcome, KubernetesPodBackend, PodBackend, SandboxStore};
 use super::classify::{
-    Disposition, RestorePodSnapshot, SandboxRestoreState, SkipClass, classify_pod,
+    Disposition, RestorePodSnapshot, SandboxRestoreState, ScanScope, SkipClass, classify_pod,
 };
 use super::config::ReconcilerConfig;
 use super::events::{CleanupOutcome, emit_cleanup_event};
@@ -101,7 +101,8 @@ struct PendingTeardown {
 pub struct TickReport {
     /// Pods present in the reflector cache this tick that this loop
     /// classifies: restore pods, terminal pods when `terminal_pods` is on,
-    /// and old enough running pods when `running_pods` is on.
+    /// old enough running pods when `running_pods` is on, and running warm
+    /// pods when `suspended_warm_pods` is on.
     pub scanned: u32,
     /// Orphans past the observation threshold (the actionable candidate set).
     pub orphans_detected: u32,
@@ -171,6 +172,10 @@ pub struct Reconciler<P: PodBackend, S: SandboxStore> {
     /// candidates committed to each tick, so a budget-sized prefix of
     /// always-failing candidates can't starve the ones behind it.
     scan_offset: usize,
+    /// Rotating start offset into the pods awaiting a first backup proof,
+    /// advanced by the number checked each tick, so unproven pods can't starve
+    /// the ones behind them.
+    proof_offset: usize,
     /// When each pod (keyed by UID) was *first observed as an orphan* on the monotonic clock. A pod
     /// is a candidate only once it has classified as an orphan continuously for `threshold`; the
     /// entry is dropped the moment the pod classifies as anything else (the active runtime, an
@@ -200,6 +205,7 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
             store,
             delete_history: VecDeque::new(),
             scan_offset: 0,
+            proof_offset: 0,
             first_seen_orphan: HashMap::new(),
             dry_run_previewed: HashSet::new(),
             pending_teardown: HashMap::new(),
@@ -347,6 +353,73 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
             states.extend(self.store.classify_sandboxes(window).await?);
         }
         Ok(states)
+    }
+
+    /// The pods whose verdict needs a backup proof and got one this tick.
+    ///
+    /// Each proof is a point read, so at most `max_deletes_per_minute` run per
+    /// tick, in at most half its budget. Pods already on the observation clock
+    /// go first, as a missed proof restarts their clock. A pod that isn't
+    /// reached, or whose read fails, is left unproven.
+    async fn prove_backups(
+        &mut self,
+        eligible: &[EligiblePod],
+        states: &HashMap<SandboxId, SandboxRestoreState>,
+        scope: ScanScope,
+        deadline: tokio::time::Instant,
+    ) -> HashSet<PodUid> {
+        let mut pending: Vec<&EligiblePod> = eligible
+            .iter()
+            .filter(|e| {
+                matches!(
+                    classify_pod(states.get(&e.sandbox_id), &e.pod, e.generation, scope),
+                    Disposition::Orphaned(reason) if reason.needs_backup_proof()
+                )
+            })
+            .collect();
+        // The cache lists pods in hash order; the cursor needs a stable one.
+        pending.sort_unstable_by(|a, b| a.uid.as_str().cmp(b.uid.as_str()));
+        let (observed, mut fresh): (Vec<_>, Vec<_>) = pending
+            .into_iter()
+            .partition(|e| self.first_seen_orphan.contains_key(&e.uid));
+        if !fresh.is_empty() {
+            let start = self.proof_offset % fresh.len();
+            fresh.rotate_left(start);
+        }
+
+        let deadline = deadline.min(tokio::time::Instant::now() + self.config.tick_budget / 2);
+        let cap = usize::try_from(self.config.max_deletes_per_minute).unwrap_or(usize::MAX);
+        let observed_count = observed.len();
+        let mut proven = HashSet::new();
+        for (position, pod) in observed.into_iter().chain(fresh).take(cap).enumerate() {
+            let read = tokio::time::timeout_at(
+                deadline,
+                self.store
+                    .retired_pod_is_backed_up(pod.sandbox_id, pod.generation, &pod.uid),
+            )
+            .await;
+            if position >= observed_count {
+                self.proof_offset = self.proof_offset.wrapping_add(1);
+            }
+            match read {
+                Ok(Ok(true)) => {
+                    proven.insert(pod.uid.clone());
+                }
+                Ok(Ok(false)) => {}
+                Ok(Err(err)) => tracing::warn!(
+                    error = %err,
+                    pod_name = pod.pod.pod_name,
+                    "orphaned_restore_pod_gc: backup proof failed; leaving the pod"
+                ),
+                Err(_elapsed) => {
+                    tracing::warn!(
+                        "orphaned_restore_pod_gc: backup proofs ran out of time; leaving the rest"
+                    );
+                    break;
+                }
+            }
+        }
+        proven
     }
 
     /// Record a restore pod in teardown. Returns true when it has stayed
@@ -561,7 +634,15 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
             .list_restore_pods()
             .await
             .into_iter()
-            .filter(|pod| pod.is_scanned(scope))
+            // A pod being torn down is tracked until it leaves the cache, even
+            // once its phase takes it out of scope.
+            .filter(|pod| {
+                pod.is_scanned(scope)
+                    || pod
+                        .pod_uid
+                        .as_ref()
+                        .is_some_and(|uid| self.pending_teardown.contains_key(uid))
+            })
             .collect();
         report.scanned = u32::try_from(pods.len()).unwrap_or(u32::MAX);
 
@@ -643,17 +724,29 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
             }
         };
 
+        let backed_up = self
+            .prove_backups(&eligible, &states, scope, deadline)
+            .await;
+
         // Disposition + observation-clock management.
         let threshold = self.config.threshold.get();
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut still_orphan: HashSet<PodUid> = HashSet::new();
         for eligible in eligible {
-            match classify_pod(
+            let disposition = match classify_pod(
                 states.get(&eligible.sandbox_id),
                 &eligible.pod,
                 eligible.generation,
                 scope,
             ) {
+                Disposition::Orphaned(reason)
+                    if reason.needs_backup_proof() && !backed_up.contains(&eligible.uid) =>
+                {
+                    Disposition::Skip(SkipClass::BackupUnproven)
+                }
+                disposition => disposition,
+            };
+            match disposition {
                 Disposition::Orphaned(_reason) => {
                     still_orphan.insert(eligible.uid.clone());
                     let first_seen = *self
@@ -872,19 +965,37 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
         // that a concurrent operation moved back to `restoring` (a
         // same-generation re-drive) or that became this pod's active runtime
         // between the cached scan and now.
-        let recheck = match tokio::time::timeout_at(
-            deadline,
-            self.store
-                .classify_sandboxes(&[(candidate.sandbox_id, candidate.generation)]),
-        )
-        .await
-        {
-            Ok(Ok(states)) => classify_pod(
+        let recheck = match tokio::time::timeout_at(deadline, async {
+            let states = self
+                .store
+                .classify_sandboxes(&[(candidate.sandbox_id, candidate.generation)])
+                .await?;
+            let disposition = classify_pod(
                 states.get(&candidate.sandbox_id),
                 &fresh,
                 candidate.generation,
                 scope,
-            ),
+            );
+            // The proof comes last, so it's the freshest read before the
+            // delete. It re-reads the row as well as the backup.
+            if let Disposition::Orphaned(reason) = disposition
+                && reason.needs_backup_proof()
+                && !self
+                    .store
+                    .retired_pod_is_backed_up(
+                        candidate.sandbox_id,
+                        candidate.generation,
+                        &candidate.uid,
+                    )
+                    .await?
+            {
+                return Ok::<_, DbError>(Disposition::Skip(SkipClass::BackupUnproven));
+            }
+            Ok(disposition)
+        })
+        .await
+        {
+            Ok(Ok(disposition)) => disposition,
             Ok(Err(err)) => {
                 // An unverifiable recheck must not count as continuous-orphan
                 // time (the same rule as a failed scan), or the pod could be
@@ -933,7 +1044,8 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
         // Live delete. No lock is held across it: the recheck confirmed the pod
         // is *provably superseded* — a strictly-older execution generation, a
         // `suspended`/`failed` row with no active execution whose generation
-        // the backup fence supersedes, or a deleted row — and generations are
+        // the backup fence supersedes, a deleted row, or a completed suspend's
+        // warm pod whose state is backed up — and generations are
         // monotonic, so no current or future restore can adopt this pod. A
         // restore racing in, or a DELETE cancelled by the deadline yet still
         // applied by the apiserver, can only remove this unadoptable pod, never
@@ -1079,12 +1191,14 @@ pub async fn run(
         teardown_stuck_after_secs = config.teardown_stuck_after.get().as_secs(),
         terminal_pods = config.terminal_pods,
         running_pods = config.running_pods,
+        suspended_warm_pods = config.suspended_warm_pods,
         running_pod_min_age_secs = config.running_pod_min_age.get().as_secs(),
         dry_run = config.dry_run,
         "starting orphaned_restore_pod_gc"
     );
 
-    let pod_backend = KubernetesPodBackend::new(kube, config.running_pods);
+    let pod_backend =
+        KubernetesPodBackend::new(kube, config.running_pods, config.suspended_warm_pods);
     let store = SandboxDbStore::new(pool);
     let mut reconciler = Reconciler::new(config.clone(), pod_backend, store)
         .with_shutdown(shutdown_token.child_token());
@@ -1120,6 +1234,11 @@ pub async fn run(
                         capture_admitted = report
                             .skipped
                             .get(&SkipClass::CaptureAdmitted)
+                            .copied()
+                            .unwrap_or(0),
+                        backup_unproven = report
+                            .skipped
+                            .get(&SkipClass::BackupUnproven)
                             .copied()
                             .unwrap_or(0),
                         terminating = report.terminating,

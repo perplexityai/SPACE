@@ -83,6 +83,8 @@ _DURATION_SECONDS = {
         "local.node_group_boundary_schedules": 138,
         "local.node_selector_extras_render_and_enforce": 63,
         "local.orphaned_restore_pod_gc_reaps_only_superseded": 81,
+        # An estimate until CI runs it.
+        "local.orphaned_restore_pod_gc_removes_suspended_warm_pod": 180,
         "local.pending_backup_census_reports_blocked_upload": 15,
         "local.private_template_build_isolation": 43,
         "local.rate_limiters_enforce_and_fail_open": 94,
