@@ -306,7 +306,8 @@ impl MountError {
     /// the start of the call or after it. It is a flag that the call sets
     /// before its first bind and never clears, not a reading of the mount
     /// table after the undo. `undo_complete` says that the guest holds no
-    /// mount of the device now.
+    /// mount of the device now. After an undo it also says that nothing in
+    /// the guest holds the device open, as a done unmount does.
     pub fn aftermath(&self) -> VolumeMountAftermath {
         self.aftermath
     }
@@ -501,11 +502,15 @@ impl<S: VolumeSystem> Volumes<S> {
     /// The paths of a volume are made by one call: when a path outside the
     /// base shows the device already, a request with a path that does not
     /// show it is refused. So a mount that stopped before its first bind is
-    /// finished by its repeat, and one that stopped after it is not. A
+    /// finished by its repeat, and one that stopped after it is not. The
+    /// device of the slot is the disk that the bus gives for the slot now:
+    /// when the mount table shows it at the base of another slot, it is the
+    /// disk of that slot's volume, and the call is refused. A
     /// refusal changes nothing in the guest. A failure after the device was
-    /// mounted takes every mount of the device off again;
-    /// [`MountError::aftermath`] says whether that worked and whether a path
-    /// showed the device.
+    /// mounted takes every mount of the device off again and asks whether
+    /// something in the guest still holds the device open, as an unmount
+    /// does; [`MountError::aftermath`] says whether both ended well and
+    /// whether a path showed the device.
     ///
     /// The call removes a directory only inside the volume, only one it made
     /// itself, only when it is empty and only before its first bind. A
@@ -570,6 +575,12 @@ impl<S: VolumeSystem> Volumes<S> {
             .test_targets(request.places(), &mounts, ours, slot)
             .map_err(as_found)?;
         let (mut facts, disk) = volume.map_err(as_found)?;
+        if at_base_of_another_slot(&mounts, disk.number, slot) {
+            return Err(as_found(VolumeError::new(
+                VolumeFailure::MountFailed,
+                OF_ANOTHER_SLOT,
+            )));
+        }
         if targets.iter().all(|target| matches!(target, Target::Bound)) {
             return Ok(());
         }
@@ -599,11 +610,19 @@ impl<S: VolumeSystem> Volumes<S> {
         let Err(error) = self.bind_all(&disk, &base, &held, &mut facts, slot) else {
             return Ok(());
         };
+        let undone = self.release(&disk, slot, true);
+        if let Err(left) = &undone {
+            tracing::warn!(
+                slot,
+                reason = left.message,
+                "the undo of a failed mount is not complete"
+            );
+        }
         Err(MountError {
             error,
             aftermath: VolumeMountAftermath {
                 path_bound: Some(facts.path_bound),
-                undo_complete: Some(self.unmount_device(disk.number, slot).is_ok()),
+                undo_complete: Some(undone.is_ok()),
             },
         })
     }
@@ -805,13 +824,37 @@ impl<S: VolumeSystem> Volumes<S> {
     /// mount of the device. A mount under a mount of another device, a busy
     /// mount and a mount that cannot be unmounted stay, and the others are
     /// still taken off.
-    fn unmount_device(&self, device: DeviceNumber, slot: u32) -> Result<(), VolumeError> {
+    ///
+    /// Nothing is taken off when the table shows that the device is not the
+    /// disk of the slot's volume: the device is at the base of another slot,
+    /// or the base of this slot holds a mount and none of the device. The
+    /// undo of a mount takes off what its own call mounted, so it does not
+    /// ask what the base shows.
+    fn unmount_device(
+        &self,
+        device: DeviceNumber,
+        slot: u32,
+        undo: bool,
+    ) -> Result<(), VolumeError> {
         let unread = |error: io::Error| {
             let message = "the mount table could not be read";
             tracing::warn!(slot, %error, "{message}; the mounts of the volume stay");
             VolumeError::new(VolumeFailure::UnmountFailed, message)
         };
         let mounts = self.system.mounts().map_err(unread)?;
+        let base = base_path(slot);
+        let mut at_base = mounts.iter().filter(|mount| mount.path == base).peekable();
+        let another_at_base =
+            !undo && at_base.peek().is_some() && at_base.all(|mount| mount.device != device);
+        let refusal = if at_base_of_another_slot(&mounts, device, slot) {
+            Some(OF_ANOTHER_SLOT)
+        } else {
+            another_at_base.then_some("the base of the slot shows another device")
+        };
+        if let Some(message) = refusal {
+            tracing::warn!(slot, "{message}; no mount is taken off");
+            return Err(VolumeError::new(VolumeFailure::UnmountFailed, message));
+        }
         let mut in_use = false;
         for (index, mount) in mounts.iter().enumerate().rev() {
             if mount.device != device {
@@ -861,11 +904,21 @@ impl<S: VolumeSystem> Volumes<S> {
     /// Takes the volume of the slot out of the guest: every mount of the
     /// slot's device, each path before the base.
     ///
-    /// It succeeds only when the mount table shows no mount of the device and
-    /// an exclusive open of the device passes, so a repeat succeeds and
-    /// changes nothing. A mount that is in use stays; the other mounts of the
-    /// device are still taken off, and the volume stays in the guest. A mount
-    /// of another device is never touched.
+    /// The call has two ends. "All off": the mount table shows no mount of
+    /// the device and an exclusive open of the device passes. Only then the
+    /// call succeeds, so a repeat succeeds and changes nothing, and so does
+    /// each call after it. "Held" is each other end: the call fails, and a
+    /// mount that is in use or something that holds the device open may be
+    /// left. The other mounts of the device are still taken off, the volume
+    /// stays in the guest, and a repeat takes off what is left. A mount of
+    /// another device is never touched.
+    ///
+    /// The device of the slot is the disk that the bus gives for the slot
+    /// now; the host does not name it. So the call reads the mount table
+    /// before its first unmount. When the table shows that device at the
+    /// base of another slot, or shows a mount at the base of this slot and
+    /// none of that device there, the bus gives this slot a disk that is not
+    /// the disk of its volume: the call is refused and changes nothing.
     ///
     /// Before all of that the call asks `host` what the slot holds, as a
     /// mount does. A call that is not taken leaves every mount as it is. An
@@ -878,10 +931,18 @@ impl<S: VolumeSystem> Volumes<S> {
         taken(slot, request.claim(), host)?;
         let _serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
         let disk = self.disk(slot, VolumeFailure::UnmountFailed)?;
-        self.unmount_device(disk.number, slot)?;
+        self.release(&disk, slot, false)
+    }
+
+    /// Takes every mount of the device off and asks whether the guest still
+    /// holds the device. An unmount and the undo of a failed mount are done
+    /// only when both are so: a device that something holds open with no
+    /// mount of it is still a way to the disk.
+    fn release(&self, disk: &VirtioDisk, slot: u32, undo: bool) -> Result<(), VolumeError> {
+        self.unmount_device(disk.number, slot, undo)?;
         // No mount is left. The exclusive open says whether the kernel still
         // has a mount or an exclusive holder of the device.
-        match self.system.device_free(&disk) {
+        match self.system.device_free(disk) {
             Ok(true) => Ok(()),
             Ok(false) => Err(VolumeError::new(
                 VolumeFailure::UnmountBusy,
@@ -932,6 +993,19 @@ impl<S: VolumeSystem> Volumes<S> {
         }
         Ok(disk)
     }
+}
+
+/// The refusal of a call whose device is the disk of another slot's volume.
+const OF_ANOTHER_SLOT: &str = "the device of the slot is mounted for another slot";
+
+/// Whether the mount table shows the device at the base of a slot that is
+/// not `slot`.
+fn at_base_of_another_slot(mounts: &[MountEntry], device: DeviceNumber, slot: u32) -> bool {
+    let own = base_path(slot);
+    let bases = Some(Path::new(BASES_FOLDER));
+    mounts
+        .iter()
+        .any(|mount| mount.device == device && mount.path.parent() == bases && mount.path != own)
 }
 
 /// A later mount at a path covers an earlier one, so the last row counts.

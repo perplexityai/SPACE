@@ -2122,6 +2122,29 @@ fn a_mount_that_fails_after_its_first_bind_call_says_a_path_was_bound_and_the_un
     }
 }
 
+/// The undo takes every mount of the device off, and something in the guest
+/// still holds the device or the guest cannot ask. The undo is then not
+/// complete, as an unmount of that device is not done.
+#[test]
+fn a_mount_that_fails_after_a_bind_while_the_device_is_held_says_the_undo_is_not_complete() {
+    for fault in [Fault::DeviceHeld, Fault::DeviceOpen] {
+        let (volumes, fake) = guest();
+        fake.fault(Fault::Bind(PathBuf::from(CACHE)));
+        fake.fault(fault.clone());
+
+        let error = volumes.mount(&three_places()).unwrap_err();
+
+        assert_eq!(error.failure(), VolumeFailure::MountFailed, "{fault:?}");
+        assert_eq!(
+            error.message(),
+            "a path could not be bound to the volume",
+            "{fault:?}"
+        );
+        assert_eq!(error.aftermath(), aftermath(true, false), "{fault:?}");
+        assert_eq!(fake.mount_table(), NO_MOUNT, "{fault:?}");
+    }
+}
+
 /// Each row keeps one mount of the device in the guest after a failed bind.
 /// The answer is the failure of the mount, never a reason of an unmount, and
 /// it says that the undo is not complete. The other mounts are taken off.
@@ -2716,6 +2739,325 @@ fn a_repeat_after_an_unmount_that_failed_takes_off_what_is_left() {
 
     assert_eq!(unmounts_since(&fake, before), [unmount_change(MODELS)]);
     assert_eq!(fake.mount_table(), others);
+}
+
+/// A third call is as the second. The guest keeps no note of an unmount, so
+/// each call after the one that took the last mount off reads the mount
+/// table, finds no mount of the device and changes nothing. It is so after an
+/// unmount that went well and after one that first met a mount in use.
+#[test]
+fn a_third_unmount_changes_nothing_as_the_repeat_before_it() {
+    let (volumes, fake, others) = two_volumes();
+    assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()));
+    for call in ["the repeat", "the third call"] {
+        let before = fake.changes().len();
+        assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()), "{call}");
+        assert_eq!(unmounts_since(&fake, before), NO_CHANGE, "{call}");
+        assert_eq!(fake.mount_table(), others, "{call}");
+    }
+
+    let (volumes, fake, others) = two_volumes();
+    fake.fault(Fault::Busy(PathBuf::from(MODELS)));
+    let error = volumes.unmount(&unmount_request(0)).unwrap_err();
+    assert_eq!(error.failure(), VolumeFailure::UnmountBusy);
+    fake.state().faults.clear();
+    let before = fake.changes().len();
+    assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()));
+    assert_eq!(unmounts_since(&fake, before), [unmount_change(MODELS)]);
+    let before = fake.changes().len();
+    assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()));
+    assert_eq!(unmounts_since(&fake, before), NO_CHANGE);
+    assert_eq!(fake.mount_table(), others);
+}
+
+/// What the bus of the guest does right after an answer of the host.
+#[derive(Clone, Copy, Debug)]
+enum Bus {
+    Stays,
+    /// The disks of slot 0 and slot 1 change places.
+    ChangesPlaces,
+    /// The disk of slot 0 leaves, so the disk of slot 1 is the first after
+    /// the root.
+    LosesTheFirstDisk,
+}
+
+/// The disks of slot 0 and slot 1 change places on the bus.
+fn change_places(fake: &Fake) {
+    let mut state = fake.state();
+    let first = state.disks[1].bus_device.clone();
+    state.disks[1].bus_device = state.disks[2].bus_device.clone();
+    state.disks[2].bus_device = first;
+}
+
+/// A host that says what the fake says. The guest reads which disk a slot
+/// has only after the answer, and by then the bus has changed.
+struct HostBeforeTheBusChanges<'a> {
+    fake: &'a Fake,
+    bus: Bus,
+}
+
+impl SlotHost for HostBeforeTheBusChanges<'_> {
+    fn slot(&self, slot: u32) -> HostSays {
+        let answer = self.fake.slot(slot);
+        match self.bus {
+            Bus::Stays => {}
+            Bus::ChangesPlaces => change_places(self.fake),
+            Bus::LosesTheFirstDisk => self.fake.state().disks.retain(|disk| disk.name != "vdb"),
+        }
+        answer
+    }
+}
+
+/// The host confirms slot 0, and then the bus gives slot 0 the disk of the
+/// volume of slot 1. The mount table shows that disk at the base of slot 1,
+/// so the unmount is refused: it makes no unmount call, and each mount of
+/// each volume stays. With the bus as it was, the same call takes off the
+/// volume of slot 0 alone.
+#[test]
+fn an_unmount_of_a_slot_whose_disk_moved_after_the_answer_leaves_the_other_volume() {
+    for bus in [Bus::ChangesPlaces, Bus::LosesTheFirstDisk] {
+        let (volumes, fake, _) = two_volumes();
+        let before = fake.changes().len();
+        let mounts = fake.mount_table();
+        let host = HostBeforeTheBusChanges { fake: &fake, bus };
+
+        let answer = volumes.volumes.unmount(&unmount_request(0), &host);
+
+        assert_eq!(fake.mount_table(), mounts, "{bus:?}: each mount stays");
+        assert_eq!(unmounts_since(&fake, before), NO_CHANGE, "{bus:?}");
+        let error = answer.expect_err("the unmount is refused");
+        assert_eq!(error.failure(), VolumeFailure::UnmountFailed, "{bus:?}");
+        assert_eq!(
+            error.message(),
+            "the device of the slot is mounted for another slot",
+            "{bus:?}"
+        );
+    }
+
+    // The volume of slot 0 is not mounted, as for a repeat of its unmount.
+    for bus in [Bus::ChangesPlaces, Bus::LosesTheFirstDisk] {
+        let (volumes, fake) = guest();
+        let second = mount_of(1, SECOND, vec![root_at("/mnt/two")]);
+        assert_eq!(volumes.mount(&second), Ok(()));
+        let mounts = fake.mount_table();
+        let host = HostBeforeTheBusChanges { fake: &fake, bus };
+
+        let answer = volumes.volumes.unmount(&unmount_request(0), &host);
+
+        assert_eq!(
+            fake.mount_table(),
+            mounts,
+            "{bus:?}: each mount of the other volume stays"
+        );
+        assert_eq!(
+            answer.map_err(|error| error.failure()),
+            Err(VolumeFailure::UnmountFailed),
+            "{bus:?}"
+        );
+    }
+
+    let (volumes, fake, others) = two_volumes();
+    let host = HostBeforeTheBusChanges {
+        fake: &fake,
+        bus: Bus::ChangesPlaces,
+    };
+    let error = volumes.volumes.unmount(&unmount_request(0), &host);
+    assert_eq!(
+        error.map_err(|error| error.failure()),
+        Err(VolumeFailure::UnmountFailed)
+    );
+    change_places(&fake);
+    assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()));
+    assert_eq!(fake.mount_table(), others);
+}
+
+/// The control of the test before: the same host and the same call, and the
+/// bus stays as it was.
+#[test]
+fn an_unmount_of_a_slot_whose_disk_stayed_after_the_answer_takes_off_its_own_volume() {
+    let (volumes, fake, others) = two_volumes();
+    let host = HostBeforeTheBusChanges {
+        fake: &fake,
+        bus: Bus::Stays,
+    };
+
+    assert_eq!(volumes.volumes.unmount(&unmount_request(0), &host), Ok(()));
+
+    assert_eq!(fake.mount_table(), others);
+}
+
+/// A guest whose bus gives slot 0 the disk of the volume of slot 1. That
+/// volume is mounted at the path, or only its mount at the base of slot 1 is
+/// left. The disk can carry the file system that a request for slot 0 names.
+fn guest_with_the_disk_of_slot_one_at_slot_zero(
+    path: Option<&str>,
+    same_filesystem: bool,
+) -> (Asked, Fake) {
+    let (volumes, fake) = guest();
+    match path {
+        Some(path) => {
+            let second = mount_of(1, SECOND, vec![root_at(path)]);
+            assert_eq!(volumes.mount(&second), Ok(()));
+        }
+        None => fake.mounted("/run/space-volumes/1", "vdc", "/", false),
+    }
+    change_places(&fake);
+    if same_filesystem {
+        let first = FIRST.parse().unwrap();
+        fake.state().filesystems.insert("vdc".to_owned(), first);
+    }
+    (volumes, fake)
+}
+
+/// The bus gives slot 0 the disk of the volume of slot 1, and that disk
+/// carries another file system than the request names. The mount is refused
+/// for the file system before it makes a directory, a mount or a bind, and
+/// its answer counts the base of slot 1 as a path that shows the device.
+#[test]
+fn a_mount_of_a_slot_whose_disk_is_at_the_base_of_another_slot_is_refused_and_changes_nothing() {
+    let rows = [
+        ("the other volume is mounted at a path", Some("/mnt/two")),
+        ("only the mount at the base of the other slot is left", None),
+    ];
+
+    for (name, path) in rows {
+        let (volumes, fake) = guest_with_the_disk_of_slot_one_at_slot_zero(path, false);
+        let before = fake.changes().len();
+        let mounts = fake.mount_table();
+        let folders = fake.folders();
+
+        let error = volumes.mount(&write_first()).unwrap_err();
+
+        assert_eq!(error.failure(), VolumeFailure::FilesystemMismatch, "{name}");
+        assert_eq!(error.aftermath(), aftermath(true, false), "{name}");
+        assert_eq!(unmounts_since(&fake, before), NO_CHANGE, "{name}");
+        assert_eq!(fake.mount_table(), mounts, "{name}");
+        assert_eq!(fake.folders(), folders, "{name}");
+    }
+}
+
+/// A call acts only on the disk of its own slot. The bus gives slot 0 the
+/// disk of the volume of slot 1, the mount table shows that disk at the base
+/// of slot 1, and the disk carries the file system that the request names.
+/// The mount is refused and changes nothing, also when each path of the
+/// request shows that disk already.
+#[test]
+fn a_mount_for_a_slot_is_refused_when_its_disk_is_at_the_base_of_another_slot() {
+    let rows = [
+        ("each path of the request shows the disk", Some(PATH)),
+        (
+            "the other volume is mounted at another path",
+            Some("/mnt/two"),
+        ),
+        ("only the mount at the base of the other slot is left", None),
+    ];
+
+    for (name, path) in rows {
+        let (volumes, fake) = guest_with_the_disk_of_slot_one_at_slot_zero(path, true);
+        let before = fake.changes().len();
+        let mounts = fake.mount_table();
+        let folders = fake.folders();
+
+        let answer = volumes.mount(&write_first());
+
+        assert_eq!(
+            answer
+                .as_ref()
+                .map_err(|error| (error.failure(), error.message())),
+            Err((
+                VolumeFailure::MountFailed,
+                "the device of the slot is mounted for another slot"
+            )),
+            "{name}: the mount is refused"
+        );
+        assert_eq!(
+            answer.map_err(|error| error.aftermath()),
+            Err(aftermath(true, false)),
+            "{name}"
+        );
+        assert_eq!(unmounts_since(&fake, before), NO_CHANGE, "{name}");
+        assert_eq!(fake.mount_table(), mounts, "{name}");
+        assert_eq!(fake.folders(), folders, "{name}");
+    }
+}
+
+/// A call acts only on the disk of its own slot. The volume of slot 0 is
+/// mounted, and the base of slot 0 holds no mount of the disk that the bus
+/// gives for slot 0. The unmount is refused: it makes no unmount call, and
+/// each mount stays. With the bus as it was, the same call takes off the
+/// volume of slot 0 alone.
+#[test]
+fn an_unmount_for_a_slot_is_refused_when_its_base_shows_another_device() {
+    let rows = [
+        ("one bind of the other disk is left", Some("/mnt/two")),
+        ("the other disk was never mounted", None),
+    ];
+
+    for (name, bind_of_the_other_disk) in rows {
+        let (volumes, fake) = guest();
+        assert_eq!(volumes.mount(&three_places()), Ok(()), "{name}");
+        if let Some(path) = bind_of_the_other_disk {
+            fake.mounted(path, "vdc", "/", false);
+        }
+        change_places(&fake);
+        let before = fake.changes().len();
+        let mounts = fake.mount_table();
+
+        let answer = volumes.unmount(&unmount_request(0));
+
+        assert_eq!(fake.mount_table(), mounts, "{name}: each mount stays");
+        assert_eq!(unmounts_since(&fake, before), NO_CHANGE, "{name}");
+        assert_eq!(
+            answer.map_err(|error| (error.failure(), error.message())),
+            Err((
+                VolumeFailure::UnmountFailed,
+                "the base of the slot shows another device"
+            )),
+            "{name}: the unmount is refused"
+        );
+
+        change_places(&fake);
+        assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()), "{name}");
+        let first = entry_of(BASE, 16, "/", false).device;
+        let left: Vec<_> = mounts
+            .into_iter()
+            .filter(|mount| mount.device != first)
+            .collect();
+        assert_eq!(fake.mount_table(), left, "{name}");
+    }
+}
+
+/// Outside those cases an unmount acts on what the table shows. The disk of
+/// slot 0 is at the base of slot 0, so it is the disk of the slot, and a
+/// mount of another device lies over the base. Each path of the volume goes
+/// off; the mount at the base stays under the other mount, which is not
+/// touched; the answer is "busy".
+#[test]
+fn an_unmount_of_a_slot_whose_base_is_under_a_mount_of_another_device_takes_off_each_path() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&three_places()), Ok(()));
+    fake.mounted(BASE, "a device that is no disk", "/", false);
+    let over_the_base = fake.mount_table().pop().unwrap();
+    let before = fake.changes().len();
+
+    let answer = volumes.unmount(&unmount_request(0));
+
+    assert_eq!(
+        answer.map_err(|error| (error.failure(), error.message())),
+        Err((
+            VolumeFailure::UnmountBusy,
+            "a mount of the volume is in use or under another mount"
+        ))
+    );
+    assert_eq!(
+        unmounts_since(&fake, before),
+        [
+            unmount_change(CACHE),
+            unmount_change(MODELS),
+            unmount_change(PATH),
+        ]
+    );
+    assert_eq!(fake.mount_table(), [entry(BASE, "/"), over_the_base]);
 }
 
 fn root() -> DeviceNumber {

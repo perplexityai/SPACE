@@ -1,9 +1,14 @@
 use std::io::Cursor;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::sync::{Mutex, PoisonError};
 
+use pplx_space_spaced_guest_protocol::proto::volumes::UnmountVolumeRequest;
+use pplx_space_spaced_guest_protocol::validate_unmount_volume;
 use tempfile::TempDir;
 
 use super::*;
+use crate::{NoAnswer, SlotContent, SlotHost, SlotState, Volumes};
 
 const UUID: &str = "0191d8c2-7b5a-7c11-9d3e-5a4b3c2d1e0f";
 /// A user and a group that no test runs as.
@@ -274,7 +279,7 @@ fn a_device_node_that_is_not_the_disk_is_not_read_or_mounted() {
 
 #[test]
 fn the_mount_table_is_read_with_device_shown_directory_path_and_access() {
-    let table = "\
+    let table = b"\
 22 1 254:0 / / rw,relatime shared:1 - ext4 /dev/root rw
 23 22 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:2 - proc proc rw
 31 22 254:16 / /mnt/data rw,nosuid,nodev,relatime shared:9 - ext4 /dev/vdb rw
@@ -282,7 +287,11 @@ fn the_mount_table_is_read_with_device_shown_directory_path_and_access() {
 33 22 254:48 / /mnt/remounted rw,relatime shared:3 master:4 - ext4 /dev/vdd ro,errors=remount-ro
 34 22 254:64 /sub /mnt/with\\040space\\011tab\\134slash rw - ext4 /dev/vde rw
 35 22 254:16 /models/v\\0401 /mnt/models rw,nosuid,nodev,relatime shared:9 - ext4 /dev/vdb rw
+36 22 0:45 / /mnt/caf\xff\\040au\\040lait rw,relatime - tmpfs tmpfs rw
+37 22 0:46 / /mnt/over rw,relatime - overlay overlay ro,lowerdir=/lo\xffwer
+38 22 254:80 / /mnt/sealed rw,relatime - ext4 /dev/vdf ro
 ";
+    let not_text = |path: &[u8]| PathBuf::from(OsString::from_vec(path.to_vec()));
     let entry = |path: &str, major, minor, root: &str, read_only| MountEntry {
         path: PathBuf::from(path),
         device: DeviceNumber { major, minor },
@@ -290,9 +299,12 @@ fn the_mount_table_is_read_with_device_shown_directory_path_and_access() {
         read_only,
     };
 
+    let (_directory, base) = real_tempdir();
+    fs::write(base.join("mountinfo"), table).unwrap();
+
     assert_eq!(
-        parse_mount_table(table).unwrap(),
-        [
+        system(&base).mounts().map_err(|error| error.kind()),
+        Ok(vec![
             entry("/", 254, 0, "/", false),
             entry("/proc", 0, 21, "/", false),
             entry("/mnt/data", 254, 16, "/", false),
@@ -300,7 +312,13 @@ fn the_mount_table_is_read_with_device_shown_directory_path_and_access() {
             entry("/mnt/remounted", 254, 48, "/", true),
             entry("/mnt/with space\ttab\\slash", 254, 64, "/sub", false),
             entry("/mnt/models", 254, 16, "/models/v 1", false),
-        ]
+            MountEntry {
+                path: not_text(b"/mnt/caf\xff au lait"),
+                ..entry("", 0, 45, "/", false)
+            },
+            entry("/mnt/over", 0, 46, "/", true),
+            entry("/mnt/sealed", 254, 80, "/", true),
+        ])
     );
 }
 
@@ -362,6 +380,33 @@ fn the_mount_of_a_path_is_the_row_with_the_kernels_id_of_it() {
     let unreadable = "40 22 0:44 / /mnt - tmpfs tmpfs rw\n";
     let error = mount_with_id(unreadable, 40).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+}
+
+/// The table is bytes for the mount of a path too: a row before it, of
+/// another mount at a path that is not text, does not hide the row with the
+/// kernel's id.
+#[test]
+fn the_mount_of_a_path_is_found_past_a_row_with_a_path_that_is_not_text() {
+    let (_directory, base) = real_tempdir();
+    let folder = held(&system(&base), &base);
+    let id = mount_id(&fs::read_to_string(descriptor_info(&folder)).unwrap()).unwrap();
+    let mut table = format!("{} 1 0:45 / /mnt/caf", id ^ 1).into_bytes();
+    table.extend(b"\xff rw - tmpfs tmpfs rw\n");
+    table.extend(format!("{id} 1 254:16 / /mnt/data rw - ext4 /dev/vdb rw\n").bytes());
+    fs::write(base.join("mountinfo"), table).unwrap();
+
+    assert_eq!(
+        system(&base).mount_at(&base).map_err(|error| error.kind()),
+        Ok(Some(MountEntry {
+            path: PathBuf::from("/mnt/data"),
+            device: DeviceNumber {
+                major: 254,
+                minor: 16
+            },
+            root: PathBuf::from("/"),
+            read_only: false,
+        }))
+    );
 }
 
 #[test]
@@ -947,4 +992,166 @@ fn a_volume_is_mounted_for_writing_without_set_user_id_and_devices_and_never_det
     assert_eq!(BIND_FLAGS, MsFlags::MS_BIND);
     assert_eq!(UNMOUNT_FLAGS, MntFlags::UMOUNT_NOFOLLOW);
     assert_eq!(PRIVATE_MODE.bits(), 0o700);
+}
+
+/// A guest whose mount table is a file as the kernel writes it, read by the
+/// reader of a Linux guest. The kernel's part of an unmount is done on the
+/// file: the last row with the path goes. An unmount makes no other call
+/// that changes the guest, so each of those fails here.
+struct GuestWithATableFile {
+    linux: LinuxSystem,
+    unmounted: Mutex<Vec<PathBuf>>,
+}
+
+fn not_of_an_unmount<T>() -> io::Result<T> {
+    Err(io::Error::other("an unmount makes no such call"))
+}
+
+impl VolumeSystem for GuestWithATableFile {
+    type Folder = ();
+
+    fn virtio_disks(&self) -> io::Result<Vec<VirtioDisk>> {
+        let disk = |name: &str, minor, bus_device: &str| VirtioDisk {
+            name: name.to_owned(),
+            number: DeviceNumber { major: 254, minor },
+            bus_device: bus_device.to_owned(),
+        };
+        Ok(vec![
+            disk("vda", 0, "virtio-mmio.0"),
+            disk("vdb", 16, "virtio-mmio.1"),
+        ])
+    }
+
+    fn root_disk(&self) -> io::Result<DeviceNumber> {
+        Ok(DeviceNumber {
+            major: 254,
+            minor: 0,
+        })
+    }
+
+    fn filesystem(&self, _disk: &VirtioDisk) -> io::Result<Option<Uuid>> {
+        not_of_an_unmount()
+    }
+
+    fn mounts(&self) -> io::Result<Vec<MountEntry>> {
+        self.linux.mounts()
+    }
+
+    fn mount_at(&self, _path: &Path) -> io::Result<Option<MountEntry>> {
+        not_of_an_unmount()
+    }
+
+    fn find_folder(&self, _path: &Path) -> io::Result<Found<()>> {
+        not_of_an_unmount()
+    }
+
+    fn make_folder(&self, _path: &Path) -> io::Result<Found<()>> {
+        not_of_an_unmount()
+    }
+
+    fn private_folder(&self, _parent: &Path, _name: &str) -> io::Result<()> {
+        not_of_an_unmount()
+    }
+
+    fn mount(&self, _disk: &VirtioDisk, _onto: &()) -> io::Result<()> {
+        not_of_an_unmount()
+    }
+
+    fn mounted_root(&self, _disk: &VirtioDisk, _path: &Path) -> io::Result<()> {
+        not_of_an_unmount()
+    }
+
+    fn folder_below(
+        &self,
+        _root: &(),
+        _subpath: &Path,
+        _made: &mut Vec<PathBuf>,
+    ) -> io::Result<Option<()>> {
+        not_of_an_unmount()
+    }
+
+    fn remove_below(&self, _root: &(), _subpath: &Path) -> io::Result<()> {
+        not_of_an_unmount()
+    }
+
+    fn bind(&self, _source: &(), _onto: &()) -> io::Result<()> {
+        not_of_an_unmount()
+    }
+
+    fn unmount(&self, path: &Path) -> Result<(), UnmountError> {
+        let file = &self.linux.mount_table;
+        let table = fs::read(file).map_err(UnmountError::Other)?;
+        let mut rows: Vec<&[u8]> = table.split_inclusive(|byte| *byte == b'\n').collect();
+        let at_the_path = |row: &&[u8]| {
+            row.split(|byte| *byte == b' ').nth(4) == Some(path.as_os_str().as_bytes())
+        };
+        let last = rows
+            .iter()
+            .rposition(at_the_path)
+            .ok_or_else(|| UnmountError::Other(invalid("no mount is at the path")))?;
+        rows.remove(last);
+        fs::write(file, rows.concat()).map_err(UnmountError::Other)?;
+        self.unmounted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(path.to_owned());
+        Ok(())
+    }
+
+    fn device_free(&self, _disk: &VirtioDisk) -> io::Result<bool> {
+        Ok(true)
+    }
+}
+
+/// A host that says of each slot that it holds the volume of the request.
+struct HoldsTheVolume;
+
+impl SlotHost for HoldsTheVolume {
+    fn slot(&self, _slot: u32) -> Result<Option<SlotContent>, NoAnswer> {
+        Ok(Some(SlotContent {
+            volume_id: "volume-a".to_owned(),
+            counter: 1,
+            state: SlotState::Mountable,
+        }))
+    }
+}
+
+/// A mount of another device at a path that is not text is a row like each
+/// other: the unmount of a slot reads past it, takes off each mount of the
+/// slot's own disk, and leaves that row's mount.
+#[test]
+fn an_unmount_reads_past_a_path_of_another_device_that_is_not_text_and_leaves_its_mount() {
+    let (_directory, base) = real_tempdir();
+    let rows: [&[u8]; 4] = [
+        b"22 1 254:0 / / rw - ext4 /dev/root rw\n",
+        b"30 22 254:16 / /run/space-volumes/0 rw,nosuid,nodev - ext4 /dev/vdb rw\n",
+        b"40 22 0:45 / /mnt/caf\xff rw - tmpfs tmpfs rw\n",
+        b"31 22 254:16 / /mnt/data rw,nosuid,nodev - ext4 /dev/vdb rw\n",
+    ];
+    fs::write(base.join("mountinfo"), rows.concat()).unwrap();
+    let volumes = Volumes::new(GuestWithATableFile {
+        linux: system(&base),
+        unmounted: Mutex::default(),
+    });
+    let request = validate_unmount_volume(UnmountVolumeRequest {
+        slot: 0,
+        volume_id: "volume-a".to_owned(),
+        counter: 1,
+    })
+    .unwrap();
+
+    let answer = volumes.unmount(&request, &HoldsTheVolume);
+
+    assert_eq!(
+        answer.map_err(|error| (error.failure(), error.message())),
+        Ok(())
+    );
+    assert_eq!(
+        *volumes.system.unmounted.lock().unwrap(),
+        [Path::new("/mnt/data"), Path::new("/run/space-volumes/0")]
+    );
+    assert_eq!(
+        fs::read(base.join("mountinfo")).unwrap(),
+        [rows[0], rows[2]].concat()
+    );
 }

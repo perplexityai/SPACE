@@ -138,7 +138,7 @@ impl VolumeSystem for LinuxSystem {
     }
 
     fn mounts(&self) -> io::Result<Vec<MountEntry>> {
-        parse_mount_table(&fs::read_to_string(&self.mount_table)?)
+        parse_mount_table(fs::read(&self.mount_table)?)
     }
 
     fn mount_at(&self, path: &Path) -> io::Result<Option<MountEntry>> {
@@ -148,7 +148,7 @@ impl VolumeSystem for LinuxSystem {
         // The kernel names the mount of an open directory, so the answer is
         // the mount the walk ended in, whatever the table has at that path.
         let id = mount_id(&fs::read_to_string(descriptor_info(&folder))?)?;
-        mount_with_id(&fs::read_to_string(&self.mount_table)?, id)
+        mount_with_id(fs::read(&self.mount_table)?, id)
     }
 
     fn find_folder(&self, path: &Path) -> io::Result<Found<OwnedFd>> {
@@ -393,24 +393,39 @@ fn ext_filesystem_uuid(device: &mut (impl Read + Seek)) -> io::Result<Option<Uui
 }
 
 /// Reads `/proc/<pid>/mountinfo`. A row that cannot be read is an error: a
-/// table read in part would hide a mount.
-fn parse_mount_table(table: &str) -> io::Result<Vec<MountEntry>> {
-    table
-        .lines()
+/// table read in part would hide a mount. The table is bytes and not text:
+/// the kernel writes the bytes of a path as they are, and a path of any
+/// mount in the guest need not be UTF-8.
+fn parse_mount_table(table: impl AsRef<[u8]>) -> io::Result<Vec<MountEntry>> {
+    rows(table.as_ref())
         .map(|row| parse_mount_row(row).ok_or_else(|| invalid("a mount table row of unknown form")))
         .collect()
 }
 
-fn parse_mount_row(row: &str) -> Option<MountEntry> {
+/// The rows of a table: each ends with a newline, and the last one may end
+/// without it.
+fn rows(table: &[u8]) -> impl Iterator<Item = &[u8]> {
+    table
+        .split_inclusive(|byte| *byte == b'\n')
+        .map(|row| row.strip_suffix(b"\n").unwrap_or(row))
+}
+
+fn fields(row: &[u8]) -> impl Iterator<Item = &[u8]> {
+    row.split(|byte| *byte == b' ')
+}
+
+fn parse_mount_row(row: &[u8]) -> Option<MountEntry> {
     // <id> <parent> <major:minor> <root> <mount point> <options> [<tag>...] -
     // <type> <source> <file system options>
-    let (mount, filesystem) = row.split_once(" - ")?;
-    let mut mount = mount.split(' ').skip(2);
-    let device = parse_device_number(mount.next()?)?;
+    let separator = row.windows(3).position(|part| part == b" - ")?;
+    let (mount, filesystem) = row.split_at(separator);
+    let filesystem = filesystem.strip_prefix(b" - ")?;
+    let mut mount = fields(mount).skip(2);
+    let device = parse_device_number(std::str::from_utf8(mount.next()?).ok()?)?;
     let root = unescape(mount.next()?)?;
     let path = unescape(mount.next()?)?;
     let mount_read_only = has_read_only(mount.next()?);
-    let filesystem_read_only = has_read_only(filesystem.split(' ').nth(2)?);
+    let filesystem_read_only = has_read_only(fields(filesystem).nth(2)?);
     Some(MountEntry {
         path,
         device,
@@ -421,12 +436,10 @@ fn parse_mount_row(row: &str) -> Option<MountEntry> {
 
 /// The row of the mount with that id; `None` when the table has none. The
 /// row itself must be readable.
-fn mount_with_id(table: &str, id: u64) -> io::Result<Option<MountEntry>> {
-    let is_the_mount =
-        |row: &&str| row.split(' ').next().and_then(|id| id.parse().ok()) == Some(id);
-    table
-        .lines()
-        .find(is_the_mount)
+fn mount_with_id(table: impl AsRef<[u8]>, id: u64) -> io::Result<Option<MountEntry>> {
+    let id_of = |row: &[u8]| std::str::from_utf8(fields(row).next()?).ok()?.parse().ok();
+    rows(table.as_ref())
+        .find(|row| id_of(row) == Some(id))
         .map(|row| parse_mount_row(row).ok_or_else(|| invalid("a mount table row of unknown form")))
         .transpose()
 }
@@ -440,15 +453,17 @@ fn mount_id(info: &str) -> io::Result<u64> {
         .ok_or_else(|| invalid("an open file without a mount id"))
 }
 
-fn has_read_only(options: &str) -> bool {
-    options.split(',').any(|option| option == "ro")
+fn has_read_only(options: &[u8]) -> bool {
+    options
+        .split(|byte| *byte == b',')
+        .any(|option| option == b"ro")
 }
 
 /// The kernel writes a space, tab, newline and backslash of a path as a
-/// backslash and three octal digits.
-fn unescape(field: &str) -> Option<PathBuf> {
+/// backslash and three octal digits, and each other byte as it is.
+fn unescape(field: &[u8]) -> Option<PathBuf> {
     let mut bytes = Vec::with_capacity(field.len());
-    let mut rest = field.bytes();
+    let mut rest = field.iter().copied();
     while let Some(byte) = rest.next() {
         if byte != b'\\' {
             bytes.push(byte);
