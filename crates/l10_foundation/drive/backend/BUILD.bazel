@@ -4,9 +4,14 @@ space_rust_library(
     name = "lib",
     srcs = [
         "src/file.rs",
+        "src/file/counter.rs",
+        "src/file/discard.rs",
+        "src/file/lock.rs",
+        "src/file/retired.rs",
         "src/lib.rs",
     ],
     aliases = {
+        "//crates/l10_foundation/atomic/file:lib": "pplx_space_atomic_file",
         "//crates/l10_foundation/byte/size:lib": "pplx_space_byte_size",
         "//crates/l10_foundation/nofollow/fs:lib": "pplx_space_nofollow_fs",
     },
@@ -16,6 +21,7 @@ space_rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/l10_foundation/atomic/file:lib",
         "//crates/l10_foundation/byte/size:lib",
         "//crates/l10_foundation/nofollow/fs:lib",
         "@crates//:nix-0.31.3",
@@ -27,12 +33,21 @@ space_rust_test(
     name = "unit_test",
     srcs = [
         "src/file.rs",
+        "src/file/counter.rs",
+        "src/file/discard.rs",
+        "src/file/lock.rs",
+        "src/file/retired.rs",
         "src/file/tests.rs",
+        "src/file/tests/counter.rs",
+        "src/file/tests/discard.rs",
+        "src/file/tests/lock.rs",
+        "src/file/tests/retire.rs",
         "src/lib.rs",
         "src/tests.rs",
         "src/tests/model.rs",
     ],
     aliases = {
+        "//crates/l10_foundation/atomic/file:lib": "pplx_space_atomic_file",
         "//crates/l10_foundation/byte/size:lib": "pplx_space_byte_size",
         "//crates/l10_foundation/nofollow/fs:lib": "pplx_space_nofollow_fs",
     },
@@ -42,6 +57,7 @@ space_rust_test(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/l10_foundation/atomic/file:lib",
         "//crates/l10_foundation/byte/size:lib",
         "//crates/l10_foundation/nofollow/fs:lib",
         "@crates//:nix-0.31.3",

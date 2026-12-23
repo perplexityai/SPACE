@@ -6846,6 +6846,7 @@ name = "pplx-space-drive-backend"
 version = "0.8.3"
 dependencies = [
  "nix 0.31.3",
+ "pplx-space-atomic-file",
  "pplx-space-byte-size",
  "pplx-space-nofollow-fs",
  "tempfile",
