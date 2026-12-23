@@ -4,11 +4,6 @@ module(
     bazel_compatibility = [">=9.2.0"],
 )
 
-# rules_distroless 0.11.2 only requires aspect_bazel_lib 2.14.0, whose zstd
-# toolchains reference @local_config_platform (removed in Bazel 9). Raise the
-# floor non-dev so downstream modules that build //bazel/seed resolve a
-# Bazel 9-compatible release; SPACE itself already resolves 2.22.5.
-bazel_dep(name = "aspect_bazel_lib", version = "2.22.5")
 bazel_dep(name = "aws-lc", version = "5.1.0.bcr.2")
 bazel_dep(name = "bazel_lib", version = "3.7.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
@@ -70,25 +65,27 @@ single_version_override(
     patches = ["//bazel/patches:aws-lc-windows-clang-cl.patch"],
 )
 
-# Pin rules_distroless to official release v0.11.2 (not yet on BCR) so
-# `deb_import` includes bazel-contrib/rules_distroless#279
-# (`rctx.repo_metadata(reproducible = True)`), and patch `deb_filemap` with the
-# same `repo_metadata(reproducible = True)` return so all `rules_distroless++apt+*`
-# repos enter Bazel 9's `--repo_contents_cache` instead of re-downloading
-# `.deb` packages on every CI run. Drop once a BCR release includes both fixes.
-# Also export each dependency set's transitive package archives
-# (`resolved_packages.bzl`) so //bazel/seed:dpkg_database can register every
-# unpacked package, not only the requested ones `dpkg_status` records.
+# Pin rules_distroless to the perplexityai fork: v0.11.2 plus later upstream
+# fixes and commits not yet upstream. SPACE relies on these:
+# - bazel-contrib/rules_distroless#300 marks `deb_filemap` repos reproducible,
+#   so all `rules_distroless++apt+*` repos enter Bazel 9's
+#   `--repo_contents_cache` instead of re-downloading `.deb` packages on every
+#   CI run.
+# - bazel-contrib/rules_distroless#306 exports each dependency set's transitive
+#   package archives (`resolved_packages.bzl`), so //bazel/seed:dpkg_database
+#   can register every unpacked package, not only the requested ones
+#   `dpkg_status` records.
+# - A dependency on a name resolves to the package with that name before any
+#   package that only provides it, as in APT. The package sets in
+#   MODULE.bazel.lock depend on this.
+# - Its dependencies support Bazel 9, so downstream modules need no
+#   aspect_bazel_lib version floor to build //bazel/seed.
+# Return to the upstream module once a BCR release includes all of these.
 archive_override(
     module_name = "rules_distroless",
-    integrity = "sha256-QsyUvqBqhx3/6Fftqz+m38V9SR/8xO2gjqG1me9jFDA=",
-    patch_strip = 1,
-    patches = [
-        "//bazel/patches:rules-distroless-deb-filemap-reproducible.patch",
-        "//bazel/patches:rules-distroless-resolved-packages.patch",
-    ],
-    strip_prefix = "rules_distroless-0.11.2",
-    urls = ["https://github.com/bazel-contrib/rules_distroless/releases/download/v0.11.2/rules_distroless-v0.11.2.tar.gz"],
+    integrity = "sha256-5vOW+jKOps5JK05lC6E0/8+GUE/rYZXxUcg/p9tow4E=",
+    strip_prefix = "rules_distroless-1c30f381e6b2ab6f85c6047a3dfb441d63aa986c",
+    urls = ["https://github.com/perplexityai/rules_distroless/archive/1c30f381e6b2ab6f85c6047a3dfb441d63aa986c.tar.gz"],
 )
 
 single_version_override(
