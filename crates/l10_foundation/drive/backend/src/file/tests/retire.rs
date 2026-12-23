@@ -232,11 +232,11 @@ pub(super) fn write_record(host: &Host) {
 /// the root at the end. The first two syncs are of the look for what a
 /// `discard` left: the root, then the kept directory.
 fn assert_retire_syncs_the_record_first(case: &str, host: &Host) {
-    let directory = directory_id(&host.directory());
+    let directory = id_of(&host.directory());
     let mut lock = host.lock();
-    let synced = directories_synced_by(|| host.drive().retire(&mut lock, &[]).unwrap());
-    let records = directory_id(&host.root.join(RETIRED_DIRECTORY_NAME));
-    let (kept, root) = (directory_id(&host.kept()), directory_id(&host.root));
+    let synced = synced_by(|| host.drive().retire(&mut lock, &[]).unwrap());
+    let records = id_of(&host.root.join(RETIRED_DIRECTORY_NAME));
+    let (kept, root) = (id_of(&host.kept()), id_of(&host.root));
     let want = [root, kept, records, root, directory, root];
     assert_eq!(synced, want, "{case}");
 }
@@ -268,9 +268,9 @@ fn a_repeat_of_retire_syncs_the_records_and_the_root() {
     let host = Host::with_drive();
     let mut lock = host.lock();
     host.drive().retire(&mut lock, &[]).unwrap();
-    let synced = directories_synced_by(|| host.drive().retire(&mut lock, &[]).unwrap());
-    let records = directory_id(&host.root.join(RETIRED_DIRECTORY_NAME));
-    let (kept, root) = (directory_id(&host.kept()), directory_id(&host.root));
+    let synced = synced_by(|| host.drive().retire(&mut lock, &[]).unwrap());
+    let records = id_of(&host.root.join(RETIRED_DIRECTORY_NAME));
+    let (kept, root) = (id_of(&host.kept()), id_of(&host.root));
     assert_eq!(synced, [root, kept, records, root]);
 }
 

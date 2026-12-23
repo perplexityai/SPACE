@@ -82,6 +82,17 @@ pub trait DriveBackend: Send {
     /// Returns once every write the guest completed is durable on this
     /// host. The caller pauses the guest first. Does nothing on a read-only
     /// drive.
+    ///
+    /// A flush that fails is final. The writes since the last flush that
+    /// succeeded are then not known to be durable, and the caller must not
+    /// report the drive as saved. Every later `flush` fails with
+    /// [`DriveError::FlushFailed`] and syncs nothing, until `release`: an
+    /// OS can report a failed write-back once and then take the data as
+    /// written, so a second sync of the same endpoint can succeed for
+    /// writes that are lost. A `prepare` with the endpoint pinned changes
+    /// none of this. A `release` and a new `prepare` make no lost write
+    /// durable either: a `flush` after them can succeed, and it covers
+    /// only what the endpoint holds then.
     fn flush(&mut self) -> Result<(), DriveError>;
 
     /// Gives up the endpoint without flushing it. It never deletes,
@@ -166,6 +177,11 @@ pub enum DriveError {
     Unavailable,
     #[error("drive endpoint I/O failed")]
     Io(#[source] std::io::Error),
+    /// A flush of the pinned endpoint failed before, and the endpoint was
+    /// not released since. The drive is not saved; see
+    /// [`DriveBackend::flush`].
+    #[error("an earlier flush of the drive endpoint failed")]
+    FlushFailed,
 }
 
 #[cfg(test)]

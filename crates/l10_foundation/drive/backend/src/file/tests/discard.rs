@@ -108,8 +108,8 @@ fn a_create_after_a_discard_makes_a_new_drive() {
 fn discard_syncs_the_root_and_the_kept_directory_after_the_move_and_after_the_removal() {
     let host = Host::with_drive();
     let mut lock = host.lock();
-    let synced = directories_synced_by(|| host.drive().discard(&mut lock, &[]).unwrap());
-    let (kept, root) = (directory_id(&host.kept()), directory_id(&host.root));
+    let synced = synced_by(|| host.drive().discard(&mut lock, &[]).unwrap());
+    let (kept, root) = (id_of(&host.kept()), id_of(&host.root));
     assert_eq!(synced, [root, kept, root, kept, kept]);
 }
 
@@ -154,8 +154,8 @@ fn a_discard_that_finds_no_drive_syncs_the_kept_directory_and_the_root() {
     ];
     for (case, host) in cases {
         let mut lock = host.lock();
-        let synced = directories_synced_by(|| host.drive().discard(&mut lock, &[]).unwrap());
-        let (kept, root) = (directory_id(&host.kept()), directory_id(&host.root));
+        let synced = synced_by(|| host.drive().discard(&mut lock, &[]).unwrap());
+        let (kept, root) = (id_of(&host.kept()), id_of(&host.root));
         assert_eq!(synced, [root, kept, root], "{case}");
     }
 }
