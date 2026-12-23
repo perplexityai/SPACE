@@ -167,7 +167,7 @@ const FINISHED: &str = "the statement finished without waiting for the row";
 
 /// Wait until a statement of another session waits for a lock that `holder`
 /// holds. `finished` says that the other session ended without waiting.
-async fn wait_until_blocked(
+pub(super) async fn wait_until_blocked(
     holder: &mut sqlx::PgConnection,
     finished: impl Fn() -> bool,
 ) -> Result<(), String> {

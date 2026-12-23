@@ -9,6 +9,11 @@
 //! applied again runs the up file, each in one transaction as the migrator
 //! runs them.
 //!
+//! A later migration can add a table whose rows point at the sandbox that a
+//! volume is bound to. The down of that migration runs before this one's, so
+//! a test that runs this down to its end first removes such a table
+//! ([`drop_later_tables`]).
+//!
 //! No verb of the store writes a state or a mount row yet, so the tests write
 //! them with their own statements.
 
@@ -24,6 +29,7 @@ use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::in_use_tests::wait_until_blocked;
 use crate::{NewVolume, insert_volume};
 
 const UP: &str = include_str!("../../../../../db/postgres/20261222214847_volume_bind_state.up.sql");
@@ -35,6 +41,8 @@ const NOT_NULL_VIOLATION: &str = "23502";
 const FOREIGN_KEY_VIOLATION: &str = "23503";
 const UNIQUE_VIOLATION: &str = "23505";
 const OBJECT_IN_USE: &str = "55006";
+const DEPENDENT_OBJECTS_STILL_EXIST: &str = "2BP01";
+const DUPLICATE_TABLE: &str = "42P07";
 const LOCK_NOT_AVAILABLE: &str = "55P03";
 
 /// Run one migration file as the migrator does: all of it in one transaction.
@@ -44,6 +52,33 @@ async fn migrate(pool: &PgPool, file: &'static str) -> Result<(), sqlx::Error> {
         .execute(&mut *tx)
         .await?;
     tx.commit().await
+}
+
+/// Remove every table, other than `volume_mounts`, that has a foreign key to
+/// the sandbox that a volume is bound to. A migration after this one that
+/// adds such a table removes it in its own down, which runs before this
+/// one's.
+async fn drop_later_tables(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(sql!(
+        "DO $$
+         DECLARE
+             later REGCLASS;
+         BEGIN
+             FOR later IN
+                 SELECT DISTINCT conrelid::REGCLASS
+                   FROM pg_constraint
+                  WHERE contype = 'f'
+                    AND conindid = 'volumes_id_bound_sandbox_id_key'::REGCLASS
+                    AND conrelid <> 'volume_mounts'::REGCLASS
+             LOOP
+                 EXECUTE format('DROP TABLE %s', later);
+             END LOOP;
+         END;
+         $$"
+    ))
+    .execute(pool)
+    .await
+    .map(|_| ())
 }
 
 /// The SQLSTATE of a database error and the constraint that it names.
@@ -161,9 +196,10 @@ async fn volume_count(pool: &PgPool) -> TestResult<i64> {
 
 /// Every table, index and view of the public schema, every column, and every
 /// constraint, each as one line of text, so that a change to another table
-/// shows up too. A column's line leaves out its position: a column that is
-/// dropped and added again gets a new one. The tables and the constraints
-/// are in byte order, the columns of a table in their own order.
+/// shows up too. A column's line leaves out its position, and the columns of
+/// a table are in the order of their names: a column that is dropped and
+/// added again gets a new position, behind the columns that a later
+/// migration added. The tables and the constraints are in byte order.
 async fn catalog(pool: &PgPool) -> TestResult<[Vec<String>; 3]> {
     let mut relations: Vec<String> = sqlx::query_scalar(sql!(
         "SELECT (c.relname || ' ' || c.relkind::text)::text
@@ -178,7 +214,7 @@ async fn catalog(pool: &PgPool) -> TestResult<[Vec<String>; 3]> {
                  || ' ' || COALESCE(column_default, '-'))::text
            FROM information_schema.columns
           WHERE table_schema = 'public'
-          ORDER BY table_name::text COLLATE \"C\", ordinal_position"
+          ORDER BY table_name::text COLLATE \"C\", column_name::text COLLATE \"C\""
     ))
     .fetch_all(pool)
     .await?;
@@ -535,6 +571,7 @@ async fn the_mounts_of_a_volume_and_of_a_sandbox_are_read_by_index() -> TestResu
 #[tokio::test]
 async fn the_down_and_the_up_change_only_the_bind_state_and_keep_the_volumes() -> TestResult {
     let db = pg_test_db().await?;
+    drop_later_tables(&db.pool).await?;
     let kept = new_volume(&db.pool).await?;
     let with = catalog(&db.pool).await?;
 
@@ -554,18 +591,18 @@ async fn the_down_and_the_up_change_only_the_bind_state_and_keep_the_volumes() -
     assert_eq!(
         columns,
         [
-            "volume_mounts.volume_id uuid NO -",
-            "volume_mounts.org_id uuid NO -",
-            "volume_mounts.sandbox_id uuid NO -",
-            "volume_mounts.path text NO -",
-            "volume_mounts.subpath text YES -",
             "volume_mounts.access text NO -",
-            "volume_mounts.operation_id uuid NO -",
             "volume_mounts.created_at timestamp with time zone NO now()",
+            "volume_mounts.operation_id uuid NO -",
+            "volume_mounts.org_id uuid NO -",
+            "volume_mounts.path text NO -",
+            "volume_mounts.sandbox_id uuid NO -",
+            "volume_mounts.subpath text YES -",
+            "volume_mounts.volume_id uuid NO -",
             "volumes.bind_state text NO 'available'::text",
             "volumes.bound_sandbox_id uuid YES -",
-            "volumes.latest_operation_id uuid YES -",
             "volumes.failure_reason text YES -",
+            "volumes.latest_operation_id uuid YES -",
         ]
     );
     assert_eq!(
@@ -612,6 +649,7 @@ async fn the_down_and_the_up_change_only_the_bind_state_and_keep_the_volumes() -
 async fn the_down_refuses_while_a_volume_is_in_use() -> TestResult {
     const COUNT: &str = "while 1 volume(s) are not available";
     let db = pg_test_db_with_max_connections(4).await?;
+    drop_later_tables(&db.pool).await?;
     let id = new_volume(&db.pool).await?;
     let sandbox = Uuid::now_v7();
     let in_use = [
@@ -654,7 +692,10 @@ async fn the_down_refuses_while_a_volume_is_in_use() -> TestResult {
 /// A volume that is reserved while the down waits for its table lock is
 /// still refused: the down checks again under the lock. The writer here has
 /// changed the row but not committed when the down makes its first check,
-/// and commits once the down waits.
+/// and commits once the down waits for the writer's own lock. The test asks
+/// which session the writer blocks, not which table is waited for: the test
+/// databases are copies of one template, so a table has the same id in each,
+/// and a wait in the database of another test is not this down's.
 #[tokio::test]
 async fn the_down_refuses_a_volume_reserved_while_it_waited_for_its_lock() -> TestResult {
     let db = pg_test_db_with_max_connections(4).await?;
@@ -671,27 +712,13 @@ async fn the_down_refuses_a_volume_reserved_while_it_waited_for_its_lock() -> Te
 
     let pool = db.pool.clone();
     let down = tokio::spawn(async move { migrate(&pool, DOWN).await });
-    let mut waits = false;
-    for _ in 0..300 {
-        waits = sqlx::query_scalar(sql!(
-            "SELECT EXISTS (SELECT 1 FROM pg_locks
-                             WHERE relation = 'volumes'::regclass AND NOT granted)"
-        ))
-        .fetch_one(&db.pool)
-        .await?;
-        if waits {
-            break;
-        }
-        sqlx::query(sql!("SELECT pg_sleep(0.01)"))
-            .execute(&db.pool)
-            .await?;
-    }
-    assert!(waits, "the down never waited for the lock on volumes");
+    let seen = wait_until_blocked(&mut writer, || down.is_finished()).await;
+    // The writer ends before any assert, so a failure leaves no blocked task.
     writer.commit().await?;
+    let down = down.await?;
+    assert_eq!(seen, Ok(()), "the down did not wait for the writer");
 
-    let error = down
-        .await?
-        .expect_err("the down ran over a reserved volume");
+    let error = down.expect_err("the down ran over a reserved volume");
     assert_eq!(refusal(&error).0, OBJECT_IN_USE, "{error}");
     assert!(
         error
@@ -713,6 +740,7 @@ async fn the_down_refuses_a_volume_reserved_while_it_waited_for_its_lock() -> Te
 #[tokio::test]
 async fn the_down_and_the_up_give_up_on_a_lock_after_one_second() -> TestResult {
     let db = pg_test_db_with_max_connections(4).await?;
+    drop_later_tables(&db.pool).await?;
     let with = catalog(&db.pool).await?;
     for (file, name) in [(DOWN, "down"), (UP, "up")] {
         let before = catalog(&db.pool).await?;
@@ -733,5 +761,62 @@ async fn the_down_and_the_up_give_up_on_a_lock_after_one_second() -> TestResult 
         assert_ne!(catalog(&db.pool).await?, before, "{name}");
     }
     assert_eq!(catalog(&db.pool).await?, with);
+    Ok(())
+}
+
+/// A migration file is all or none: the migrator runs it in one transaction.
+/// The down that fails after it dropped `volume_mounts`, and the up that
+/// fails after it added the columns, leave the catalog and the volumes as
+/// they were.
+///
+/// The down fails here because a table, as a later migration could add it,
+/// still points at the bound sandbox; it runs once that table is gone. The
+/// up fails because a table with the name `volume_mounts` exists.
+#[tokio::test]
+async fn a_down_or_an_up_that_fails_between_two_statements_changes_nothing() -> TestResult {
+    let db = pg_test_db().await?;
+    drop_later_tables(&db.pool).await?;
+    let kept = new_volume(&db.pool).await?;
+    let with = catalog(&db.pool).await?;
+
+    sqlx::query(sql!(
+        "CREATE TABLE later_volume_rows (
+             volume_id UUID NOT NULL,
+             sandbox_id UUID NOT NULL,
+             FOREIGN KEY (volume_id, sandbox_id) REFERENCES volumes (id, bound_sandbox_id)
+         )"
+    ))
+    .execute(&db.pool)
+    .await?;
+    let with_later = catalog(&db.pool).await?;
+    let error = migrate(&db.pool, DOWN)
+        .await
+        .expect_err("the down ran under a table that points at the bound sandbox");
+    assert_eq!(refusal(&error).0, DEPENDENT_OBJECTS_STILL_EXIST, "{error}");
+    assert_eq!(catalog(&db.pool).await?, with_later);
+    assert_eq!(mount_count(&db.pool).await?, 0);
+    assert_eq!(state(&db.pool, kept).await?, available());
+
+    drop_later_tables(&db.pool).await?;
+    assert_eq!(catalog(&db.pool).await?, with);
+    migrate(&db.pool, DOWN).await?;
+
+    sqlx::query(sql!("CREATE TABLE volume_mounts (id UUID)"))
+        .execute(&db.pool)
+        .await?;
+    let without = catalog(&db.pool).await?;
+    let error = migrate(&db.pool, UP)
+        .await
+        .expect_err("the up ran over a table with the name of its own");
+    assert_eq!(refusal(&error).0, DUPLICATE_TABLE, "{error}");
+    assert_eq!(catalog(&db.pool).await?, without);
+    assert_eq!(volume_count(&db.pool).await?, 1);
+
+    sqlx::query(sql!("DROP TABLE volume_mounts"))
+        .execute(&db.pool)
+        .await?;
+    migrate(&db.pool, UP).await?;
+    assert_eq!(catalog(&db.pool).await?, with);
+    assert_eq!(state(&db.pool, kept).await?, available());
     Ok(())
 }
