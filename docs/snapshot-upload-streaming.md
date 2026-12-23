@@ -436,6 +436,10 @@ callers inspect first and pass the answers in:
 - each periodic recovery and orphan-inventory batch, for exactly the rows or
   directories that batch will validate.
 
+An inspection that a backup is waiting on has a ten-second deadline, because a
+btrfs commit can stall a healthy source for seconds. If an idle suspend's
+inspection still goes unanswered, its timer stays armed and the suspend retries.
+
 Answers are not cached across batches. Background inspections run two at a
 time, with a two-second deadline and a ten-second budget per batch. Periodic
 recovery remembers when it last tried each source and starts every batch with

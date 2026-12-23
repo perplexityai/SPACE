@@ -830,6 +830,16 @@ impl FakeVolumeManager {
                         })
                         .await
                     }
+                    "SubmitPushBtrfsSend" => {
+                        answer(request, move |_: vol::PushBtrfsSendRequest| {
+                            let job_id = JobId::new();
+                            recorded.lock().unwrap().push(job_id);
+                            Ok(vol::SubmitTransferResponse {
+                                job_id: job_id.to_string(),
+                            })
+                        })
+                        .await
+                    }
                     "GetTransferJob" => {
                         answer(request, move |request: vol::GetTransferJobRequest| {
                             probed.lock().unwrap().push(request.job_id.parse().unwrap());
@@ -1011,12 +1021,13 @@ fn due_capture_service(
     crate::node_manager_transport::fake::ServedNodeManager,
     SandboxId,
 ) {
-    use crate::node_manager_transport::fake::FakeNodeManager;
-    use crate::service::tests::service_tests::runtime_fields;
-    use pplx_space_node_mgr_client::proto as node;
-    use pplx_space_sandbox_model::ExecutionGeneration;
+    due_capture_service_on(capture_node(), scratch, volume, state)
+}
 
-    let node = FakeNodeManager::default()
+fn capture_node() -> crate::node_manager_transport::fake::FakeNodeManager {
+    use pplx_space_node_mgr_client::proto as node;
+
+    crate::node_manager_transport::fake::FakeNodeManager::default()
         .unary("PauseSandbox", |_: node::PauseSandboxRequest| {
             Ok(node::PauseSandboxResponse {})
         })
@@ -1037,7 +1048,22 @@ fn due_capture_service(
             }
             Ok(node::CaptureVmStateResponse {})
         })
-        .serve();
+}
+
+fn due_capture_service_on(
+    node: crate::node_manager_transport::fake::FakeNodeManager,
+    scratch: &std::path::Path,
+    volume: &FakeVolumeManager,
+    state: SandboxState,
+) -> (
+    SandboxManagerService,
+    crate::node_manager_transport::fake::ServedNodeManager,
+    SandboxId,
+) {
+    use crate::service::tests::service_tests::runtime_fields;
+    use pplx_space_sandbox_model::ExecutionGeneration;
+
+    let node = node.serve();
     crate::db::create_test_schema_on_disk(&scratch.join("sandbox.db"));
     let service = open_capture_service(scratch, volume, &node);
     let sandbox_id = SandboxId::new();
@@ -1388,6 +1414,156 @@ async fn idle_retries_its_failed_handoff(#[case] retry: IdleRetry) {
         assert!(row.state.is_unowned(SandboxState::Suspended));
         assert_eq!(row.auto_lifecycle_state.next_auto_event_at, None);
         assert_eq!(service.activation_seal.status().sealed_generation, None);
+        drain(&service).await;
+    })
+    .await;
+}
+
+/// A deferred capture: its rootfs stays with node-manager as a retained btrfs
+/// source, which volume-manager streams. Call from an isolated test process.
+async fn retained_capture_node() -> crate::node_manager_transport::fake::FakeNodeManager {
+    use pplx_space_node_mgr_client::proto as node;
+
+    crate::btrfs_via_nodemgr::answer_volume_manager_streams(true).await;
+    capture_node().unary(
+        "BtrfsEncodeRootfsSend",
+        |request: node::BtrfsEncodeRootfsSendRequest| {
+            assert!(request.defer_send);
+            let dir = std::path::PathBuf::from(request.dest_dir.unwrap());
+            std::fs::remove_file(dir.join("rootfs.ext4")).unwrap();
+            Ok(node::BtrfsEncodeRootfsSendResponse {
+                stream_bytes: 0,
+                source_id: Some(uuid::Uuid::now_v7().to_string()),
+                rootfs_bytes: Some(1),
+            })
+        },
+    )
+}
+
+/// A filesystem stall longer than the background deadline must not fail an
+/// idle suspend's backup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_suspend_waits_out_a_slow_source_inspection() {
+    use super::retired_teardown_tests::{drain, with_cluster_api_suspending_as};
+    use pplx_space_node_mgr_client::proto as node;
+    with_cluster_api_suspending_as("btrfs-send", BackupControlPlane::default(), async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let slow = retained_capture_node().await.unary_async(
+            "BtrfsInspectSendSource",
+            |_: node::BtrfsInspectSendSourceRequest| async {
+                tokio::time::sleep(Duration::from_millis(2_500)).await;
+                Ok(node::BtrfsInspectSendSourceResponse { rootfs_bytes: 1 })
+            },
+        );
+        let (service, node, sandbox) =
+            due_capture_service_on(slow, scratch.path(), &volume, SandboxState::Paused);
+        let id = sandbox.to_string();
+        Box::pin(service.run_due_auto_lifecycle(&id)).await.unwrap();
+        assert!(node.calls().iter().any(|c| c == "BtrfsInspectSendSource"));
+        let row = service.lookup_sandbox(&id).unwrap();
+        assert!(row.state.is_unowned(SandboxState::Suspended));
+        assert_eq!(uploads(&service, &id).len(), 1);
+        drain(&service).await;
+    })
+    .await;
+}
+
+/// An unanswered inspection leaves no upload job behind, so the idle suspend
+/// must stay armed and back the sandbox up once node-manager answers. A
+/// source node-manager calls unusable still waits for new activity.
+#[rstest::rstest]
+#[case::fresh_capture(false)]
+#[case::retained_capture(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_retries_an_unanswered_source_inspection(#[case] retain: bool) {
+    use super::retired_teardown_tests::{drain, with_cluster_api_suspending_as};
+    use crate::retained_source::{FakeInspector, RetainedSourceCheck};
+    with_cluster_api_suspending_as("btrfs-send", BackupControlPlane::default(), async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let (service, _node, sandbox) = due_capture_service_on(
+            retained_capture_node().await,
+            scratch.path(),
+            &volume,
+            SandboxState::Paused,
+        );
+        let inspector = Arc::new(FakeInspector::new(RetainedSourceCheck::Unavailable {
+            reason: "node-manager inspection timed out".to_owned(),
+        }));
+        let mut service = service.with_retained_source_inspector(inspector.clone());
+        service.drain_retain_paused_capture = retain;
+        let id = sandbox.to_string();
+
+        let now = crate::auto_lifecycle::now_secs();
+        let error = Box::pin(service.run_due_auto_lifecycle(&id))
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("cannot be backed up"), "{error:?}");
+        service
+            .handle_auto_lifecycle_error(&id, sandbox, &error)
+            .await;
+        let failed = service.lookup_sandbox(&id).unwrap();
+        let pin = failed.current_local_artifact_id.unwrap();
+        assert!(failed.state.is_unowned(SandboxState::Paused));
+        assert!(uploads(&service, &id).is_empty());
+        assert_eq!(failed.auto_lifecycle_state.auto_error_streak, 1);
+        assert!(
+            (now + 10..=crate::auto_lifecycle::now_secs() + 10)
+                .contains(&failed.auto_lifecycle_state.next_auto_event_at.unwrap())
+        );
+
+        inspector.answer(RetainedSourceCheck::Present { rootfs_bytes: 1 });
+        Box::pin(service.run_due_auto_lifecycle(&id)).await.unwrap();
+        let row = service.lookup_sandbox(&id).unwrap();
+        let payload = only_upload(&service, &id)
+            .payload_as::<crate::snapshot_upload::SnapshotUploadJobs>()
+            .unwrap();
+        if retain {
+            // The held capture itself is backed up before a fresh one.
+            assert_eq!(payload.meta.local_artifact_id, Some(pin));
+            assert_eq!(payload.execution_generation.unwrap().get(), GENERATION);
+            assert!(row.auto_lifecycle_state.next_auto_event_at.is_some());
+        } else {
+            assert_ne!(payload.meta.local_artifact_id, Some(pin));
+            assert!(row.state.is_unowned(SandboxState::Suspended));
+        }
+        drain(&service).await;
+    })
+    .await;
+}
+
+/// Node-manager's verdict against a source is final for these bytes, so a
+/// retry would only take another capture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_does_not_retry_an_unusable_source() {
+    use super::retired_teardown_tests::{drain, with_cluster_api_suspending_as};
+    use crate::retained_source::{FakeInspector, RetainedSourceCheck};
+    with_cluster_api_suspending_as("btrfs-send", BackupControlPlane::default(), async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let (service, _node, sandbox) = due_capture_service_on(
+            retained_capture_node().await,
+            scratch.path(),
+            &volume,
+            SandboxState::Paused,
+        );
+        let mut service = service.with_retained_source_inspector(Arc::new(FakeInspector::new(
+            RetainedSourceCheck::Invalid {
+                reason: "lineage changed".to_owned(),
+            },
+        )));
+        service.drain_retain_paused_capture = false;
+        let id = sandbox.to_string();
+        let error = Box::pin(service.run_due_auto_lifecycle(&id))
+            .await
+            .unwrap_err();
+        service
+            .handle_auto_lifecycle_error(&id, sandbox, &error)
+            .await;
+        let state = service.lookup_sandbox(&id).unwrap().auto_lifecycle_state;
+        assert_eq!(state.next_auto_event_at, None);
+        assert!(state.last_auto_error.unwrap().contains("lineage changed"));
         drain(&service).await;
     })
     .await;
