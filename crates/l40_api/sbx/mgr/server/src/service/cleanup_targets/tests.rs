@@ -127,6 +127,7 @@ async fn selected_cleanup_rechecks_template_and_owner_after_acquiring_admission_
                             "seed",
                             None,
                             Some(&template_manager),
+                            false,
                             &pplx_space_accounts::SandboxOwner::parse("root@local").unwrap(),
                             &std::collections::BTreeMap::new(),
                         )

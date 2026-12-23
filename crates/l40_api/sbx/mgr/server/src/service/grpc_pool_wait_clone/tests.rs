@@ -597,7 +597,7 @@ async fn pool_clone_and_adoption_keep_donor_ownership_exclusive() {
 
     // A clone already holding its donor prevents adoption from changing the row.
     let (_, clone_guard, clone_fence) = service.lock_pool_clone_donor(&peer, &id).unwrap();
-    let claim = || service.claim_pool_donor(&id, "seed", None, None, &tenant, &env);
+    let claim = || service.claim_pool_donor(&id, "seed", None, None, false, &tenant, &env);
     assert_eq!(claim().err().unwrap().code(), tonic::Code::Unavailable);
     assert_eq!(
         service.lookup_sandbox(&id).unwrap().user,
@@ -642,7 +642,7 @@ async fn pool_clone_and_adoption_keep_donor_ownership_exclusive() {
         crate::db::update_process_env(&db, &id, &env).unwrap();
     }
     let (_, guard) = service
-        .claim_pool_donor(&id, "seed", None, None, &tenant, &BTreeMap::new())
+        .claim_pool_donor(&id, "seed", None, None, false, &tenant, &BTreeMap::new())
         .unwrap();
     assert!(service.lookup_sandbox(&id).unwrap().process_env.is_empty());
     drop(guard);
