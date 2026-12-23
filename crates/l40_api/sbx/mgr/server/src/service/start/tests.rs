@@ -1344,7 +1344,6 @@ async fn suspend_restore_dir_keeps_a_previous_scope_it_cannot_cancel() {
             generation,
             attempt,
             None,
-            false,
         )
         .await
         .unwrap_err();
@@ -1362,7 +1361,6 @@ async fn suspend_restore_dir_keeps_a_previous_scope_it_cannot_cancel() {
         Some(ExecutionGeneration::new(3).unwrap()),
         Some(SandboxActivationAttemptId::new()),
         None,
-        false,
     )
     .await
     .expect_err("an uncancelled previous scope must stop the restore");

@@ -44,77 +44,14 @@ pub(in crate::service) fn local_suspend_snapshot_materialized(
     plaintext_snapshot || same_node_encrypted_snapshot || cross_node_encrypted_snapshot
 }
 
-struct PreflightDirGuard(Option<std::path::PathBuf>);
-impl Drop for PreflightDirGuard {
-    fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-}
-
-async fn preflight_remote_supersession(
-    service: &SandboxManagerService,
-    sandbox: &crate::db::SandboxRow,
-    storage_uri: Option<&str>,
-    execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
-    activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
-) -> Result<String, crate::snapshot_restore::RestoreError> {
-    use crate::snapshot_restore::{self as sr, RestoreError};
-    use pplx_space_host_layout::paths::sandbox_restore_staging_dir_in;
-    let scope_id = pplx_space_snapshot_model::TransferScopeId::new();
-    let scope_str = scope_id.to_string();
-    let staging_dir = sr::remote_restore_metadata_staging_dir(&sandbox.id, scope_id)
-        .to_string_lossy()
-        .into_owned();
-    let dir = sandbox_restore_staging_dir_in(service.cache_root(), &sandbox.id, &scope_str);
-    let mut guard = PreflightDirGuard(Some(dir));
-    let pulled = match storage_uri {
-        Some(uri) => sr::restore_pull_metadata_from_uri_scoped(&sandbox.id, uri, scope_id).await,
-        None => sr::restore_pull_metadata_scoped(&sandbox.id, scope_id).await,
-    };
-    let staged = match pulled {
-        Ok(staged) => {
-            drop(guard);
-            staged
-        }
-        Err(stage_error) => {
-            guard.0 = None;
-            let scope = crate::db::RestoreTransferScopeRow {
-                transfer_scope_id: scope_id,
-                execution_generation,
-                activation_attempt_id,
-                staging_dir,
-            };
-            service
-                .cancel_restore_transfer_scope_and_remove_staging(&sandbox.id, &scope)
-                .await
-                .map_err(|e| {
-                    RestoreError::Other(format!("{stage_error}; cancel preflight {scope_id}: {e}"))
-                })?;
-            return Err(stage_error);
-        }
-    };
-    crate::service::runtime_upgrade::node_effects::refuse_superseded_snapshot_meta_with_node(
-        &service.node_manager,
-        sandbox,
-        &staged.meta,
-    )
-    .await
-    .map_err(RestoreError::AdmissionRejected)?;
-    Ok(staged.storage_uri)
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(in crate::service) async fn prepare_suspend_restore_dir(
     service: &SandboxManagerService,
     sandbox: &crate::db::SandboxRow,
     sandbox_id: String,
-    mut storage_uri: Option<String>,
+    storage_uri: Option<String>,
     execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
     activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     claim: Option<&crate::db::route_activation_claims::OpenRouteActivationClaim>,
-    enforce_supersession: bool,
 ) -> Result<RestoredSnapshotProvenance, crate::snapshot_restore::RestoreError> {
     use crate::snapshot_restore::RestoreError;
     let existing_scope = {
@@ -166,33 +103,49 @@ pub(in crate::service) async fn prepare_suspend_restore_dir(
                 "restore execution identity is missing".into(),
             )
         })?;
-    if sandbox.node_execution_id != Some(execution_fence.current()) {
+    if sandbox.node_execution_id != Some(execution_fence.current())
+        || !crate::db::begin_in_place_restore(
+            &*service.db_conn().map_err(RestoreError::AdmissionRejected)?,
+            sandbox,
+            existing_scope.as_ref(),
+            &scope,
+        )
+        .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
+    {
         return Err(RestoreError::AdmissionRejected(Status::aborted(
             "restore execution changed before staging",
         )));
     }
-    if enforce_supersession {
-        storage_uri = Some(
-            preflight_remote_supersession(
-                service,
-                sandbox,
-                storage_uri.as_deref(),
-                execution_generation,
-                activation_attempt_id,
-            )
-            .await?,
-        );
-    }
-    if !crate::db::begin_in_place_restore(
-        &*service.db_conn().map_err(RestoreError::AdmissionRejected)?,
-        sandbox,
-        existing_scope.as_ref(),
-        &scope,
-    )
-    .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
+    if !sandbox.volume_encryption
+        && let Err(e) = crate::service::runtime_upgrade::node_effects::unlink_pinned_snapshot_file(
+            service.cache_root(),
+            &sandbox_id,
+            "runtime.json",
+        )
     {
-        return Err(RestoreError::AdmissionRejected(Status::aborted(
-            "restore execution changed before staging",
+        if existing_scope.is_none() {
+            let unwind = service.db_conn().and_then(|c| {
+                crate::db::consume_prepared_checkpoint(&c, sandbox, &scope)
+                    .map_err(|u| Status::internal(u.to_string()))
+            });
+            match unwind {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(sandbox_id = %sandbox_id, "restore scope lost ownership unwinding stale runtime.json failure");
+                    return Err(RestoreError::AdmissionRejected(Status::aborted(
+                        "restore execution changed while unwinding stale runtime.json failure",
+                    )));
+                }
+                Err(u) => {
+                    tracing::warn!(sandbox_id = %sandbox_id, error = %u, "failed to unwind restore scope after stale runtime.json failure");
+                    return Err(RestoreError::Other(format!(
+                        "remove stale runtime.json: {e}; unwind scope failed: {u}"
+                    )));
+                }
+            }
+        }
+        return Err(RestoreError::Other(format!(
+            "remove stale runtime.json: {e}"
         )));
     }
     let owner = &sandbox.user;
@@ -285,15 +238,19 @@ pub(in crate::service) async fn finish_in_place_restore(
         // A full, ordinary restage (including after disabling reuse) must
         // replace the old pin too. As for local adoption, legacy captures
         // without a producer id get a fresh local identity, not the old one.
-        let db = service.db_conn().map_err(RestoreError::AdmissionRejected)?;
-        let scope = crate::db::read::sandbox_view(&db, sandbox_id)
-            .restore_scope()
-            .scope()
-            .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
-            .filter(|scope| scope.transfer_scope_id == transfer_scope_id)
-            .ok_or_else(|| {
-                RestoreError::AdmissionRejected(Status::aborted("in-place restore scope changed"))
-            })?;
+        let scope = {
+            let db = service.db_conn().map_err(RestoreError::AdmissionRejected)?;
+            crate::db::read::sandbox_view(&db, sandbox_id)
+                .restore_scope()
+                .scope()
+                .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
+                .filter(|scope| scope.transfer_scope_id == transfer_scope_id)
+                .ok_or_else(|| {
+                    RestoreError::AdmissionRejected(Status::aborted(
+                        "in-place restore scope changed",
+                    ))
+                })?
+        };
         if prepared.local_artifact_id.is_some()
             && prepared.artifact_kind != Some(pplx_space_snapshot_model::ArtifactKind::Full)
         {
@@ -301,6 +258,7 @@ pub(in crate::service) async fn finish_in_place_restore(
                 "checkpoint restore requires a full artifact".into(),
             ));
         }
+        let db = service.db_conn().map_err(RestoreError::AdmissionRejected)?;
         if !crate::db::repin_received_checkpoint(
             &db,
             sandbox,

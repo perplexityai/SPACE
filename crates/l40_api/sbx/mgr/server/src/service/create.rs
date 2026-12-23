@@ -795,16 +795,19 @@ impl SandboxManagerService {
             .join("snapshot")
             .to_string_lossy()
             .into_owned();
+        let remote_staged = restored_snapshot.remote_snapshot_staged;
         let se = if sandbox.volume_encryption {
             checkpoint_execution_metadata(&snapshot_dir)
-                .map_err(|error| Status::failed_precondition(error.to_string()))?
+                .map_err(|e| Status::failed_precondition(e.to_string()))?
         } else {
-            let opts = ne::CheckpointSidecarOptions::for_suspend_sandbox(
-                sandbox,
-                restored_snapshot.remote_snapshot_staged,
-            );
+            let mut opts =
+                ne::CheckpointSidecarOptions::for_suspend_sandbox(sandbox, remote_staged);
+            if let Some(prep) = &restored_snapshot.preparation {
+                opts.expected_pin = Some(prep.artifact);
+            }
             ne::read_checkpoint_snapshot_execution(id, cache_root, &[id, "snapshot"], opts, false)
                 .await?
+                .0
         };
         let (captured_vcpu, captured_memory) = (se.cpu_budget(), se.guest_memory());
         let cpu_budget = restore_cpu_budget(vcpu, captured_vcpu)?;
@@ -820,44 +823,27 @@ impl SandboxManagerService {
         } else {
             ne::check_sandbox_runtime_and_guest(sandbox, &prod)?;
         }
+        let t = START_NODE_METADATA_TIMEOUT;
         let restore_selection = if prod.environment().is_some() {
-            let fut =
+            let f =
                 super::environment_selection::select_restore_with_client(&mut node_client, &prod);
-            start_stage_timeout(
-                "restore.select_consumer",
-                START_NODE_METADATA_TIMEOUT,
-                id,
-                fut,
-            )
-            .await?
+            Some(start_stage_timeout("restore.select_consumer", t, id, f).await?)
         } else {
             None
         };
         let requested_execution = restore_selection
             .as_ref()
+            .and_then(|s| s.as_ref())
             .map_or_else(|| prod.clone(), |s| s.execution.clone());
-        if !sandbox.volume_encryption
-            && sandbox.execution_metadata.is_some()
-            && !restored_snapshot.remote_replaces_residual_binding
-        {
-            let prior = match restore_selection.as_ref() {
-                Some(s) => ne::PriorRestoreSelection::Selected(s),
-                None if prod.environment().is_some() => ne::PriorRestoreSelection::Unsupported,
-                None => ne::PriorRestoreSelection::Unchecked,
-            };
-            let fut = ne::refuse_superseded_execution_with_client(
+        if !sandbox.volume_encryption && sandbox.execution_metadata.is_some() && !remote_staged {
+            let prior = restore_selection.as_ref().map(Option::as_ref);
+            let f = ne::refuse_superseded_execution_with_client(
                 &mut node_client,
                 sandbox,
                 &prod,
                 prior,
             );
-            start_stage_timeout(
-                "restore.check_checkpoint_supersession",
-                START_NODE_METADATA_TIMEOUT,
-                id,
-                fut,
-            )
-            .await?;
+            start_stage_timeout("restore.check_checkpoint_supersession", t, id, f).await?;
         }
         let snapshot_memory_mib = ensure_snapshot_memory_allowed(
             restored_guest_memory_mib(captured_memory, snapshot_memory_file_mib(&snapshot_dir)?)?,

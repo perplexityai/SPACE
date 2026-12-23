@@ -1592,46 +1592,37 @@ impl SandboxManagerService {
                         let _writer = writer;
                         let _snapshot_lease = snapshot_lease;
                         match std::fs::symlink_metadata(&snapshot_dir) {
-                            Ok(meta) if !meta.file_type().is_dir() => {
+                            Ok(m) if !m.file_type().is_dir() => {
                                 return Err(Status::failed_precondition(format!(
                                     "rollback destination {snapshot_dir} is not a real directory"
                                 )));
                             }
                             Ok(_) => {}
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(error) => {
-                                return Err(Status::internal(format!(
-                                    "inspect snapshot dir: {error}"
-                                )));
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                return Err(Status::internal(format!("inspect snapshot dir: {e}")));
                             }
                         }
                         std::fs::create_dir_all(&snapshot_dir)
                             .map_err(|e| Status::internal(format!("create snapshot dir: {e}")))?;
+                        let snap_dst = std::path::Path::new(&snapshot_dir);
 
                         // Reflink vmstate
-                        let vmstate_src = format!("{snap_dir}/vmstate");
-                        let vmstate_dst = format!("{snapshot_dir}/vmstate");
-                        unlink_existing_snapshot_file(
-                            std::path::Path::new(&vmstate_dst),
-                            "snapshot vmstate",
-                        )?;
+                        let vmstate_dst = snap_dst.join("vmstate");
+                        unlink_existing_snapshot_file(&vmstate_dst, "snapshot vmstate")?;
                         pplx_space_node_runtime_core::reflink_copy(
-                            std::path::Path::new(&vmstate_src),
-                            std::path::Path::new(&vmstate_dst),
+                            std::path::Path::new(&format!("{snap_dir}/vmstate")),
+                            &vmstate_dst,
                         )
                         .map_err(|e| Status::internal(format!("reflink vmstate: {e}")))?;
 
                         // Reflink full memory. Memory diffs are not a supported
                         // checkpoint format.
-                        let memory_src = format!("{snap_dir}/memory");
-                        let memory_dst = format!("{snapshot_dir}/memory");
-                        unlink_existing_snapshot_file(
-                            std::path::Path::new(&memory_dst),
-                            "snapshot memory",
-                        )?;
+                        let memory_dst = snap_dst.join("memory");
+                        unlink_existing_snapshot_file(&memory_dst, "snapshot memory")?;
                         pplx_space_node_runtime_core::reflink_copy(
-                            std::path::Path::new(&memory_src),
-                            std::path::Path::new(&memory_dst),
+                            std::path::Path::new(&format!("{snap_dir}/memory")),
+                            &memory_dst,
                         )
                         .map_err(|e| Status::internal(format!("reflink memory: {e}")))?;
                         replace_optional_snapshot_sidecar(

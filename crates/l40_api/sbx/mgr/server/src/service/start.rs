@@ -1321,6 +1321,22 @@ impl SandboxManagerService {
         })
     }
 
+    #[cfg(test)]
+    pub(super) async fn restore_suspended_for_test(
+        &self,
+        req: &StartRequest,
+        storage_uri: Option<String>,
+    ) -> Result<Response<StartResponse>, Status> {
+        let mut ctx = StartSandboxContext::from_request(req)?;
+        ctx.restore_placement = SuspendRestorePlacement::SourceNode;
+        let sbx = self.lookup_sandbox(&req.sandbox_id)?;
+        let rs = RestoredSnapshotProvenance {
+            storage_uri,
+            ..Default::default()
+        };
+        Box::pin(self.restore_suspended_checkpoint_start(req, sbx, &mut ctx, rs, None)).await
+    }
+
     async fn restore_suspended_checkpoint_start(
         &self,
         req: &StartRequest,
@@ -1354,7 +1370,18 @@ impl SandboxManagerService {
         // activation claim, and a retiring upgrade's checkpoint may be stale; a
         // runtime upgrade inserts its fence under this lock.
         self.refuse_unretired_runtime_upgrade(&sandbox.id)?;
+        let observed_pin = sandbox.current_local_artifact_id;
         let mut sandbox = self.lookup_sandbox(&sandbox.id)?;
+        let cur = sandbox.current_local_artifact_id.map(|id| id.to_string());
+        let stale = sandbox.current_local_artifact_id != observed_pin
+            || restored_snapshot
+                .local_artifact_id
+                .as_deref()
+                .is_some_and(|a| cur.as_deref() != Some(a));
+        if restored_snapshot.preparation.is_none() && stale {
+            restored_snapshot.storage_uri = None;
+            restored_snapshot.local_artifact_id = None;
+        }
         let mut remote_stage_completed = false;
 
         if sandbox.state.is_unowned(SandboxState::Restoring) {
@@ -1565,12 +1592,6 @@ impl SandboxManagerService {
                 None
             };
             if restored_snapshot.preparation.is_none() {
-                let enforce_remote_supersession = !sandbox.volume_encryption
-                    && sandbox.execution_metadata.is_some()
-                    && !matches!(
-                        ctx.restore_placement,
-                        SuspendRestorePlacement::OtherNode | SuspendRestorePlacement::RemoteOnly
-                    );
                 start_stage(
                     "restore.remote_suspend_stage",
                     &sandbox.id,
@@ -1589,7 +1610,6 @@ impl SandboxManagerService {
                                 ctx.execution_generation,
                                 ctx.space_api_route_identity.activation_attempt_id,
                                 claim,
-                                enforce_remote_supersession,
                             )
                         },
                     ),
@@ -1603,79 +1623,93 @@ impl SandboxManagerService {
         }
 
         restored_snapshot.remote_snapshot_staged = restored_snapshot.storage_uri.is_some();
-        restored_snapshot.remote_replaces_residual_binding = restored_snapshot
-            .remote_snapshot_staged
-            && matches!(
-                ctx.restore_placement,
-                SuspendRestorePlacement::OtherNode | SuspendRestorePlacement::RemoteOnly
-            );
 
         // Do not check out a stale pin on a source-local or legacy start.
         // A prepared start instead owns the scope until it consumes it.
+        let mut lease_pin = None;
         if restored_snapshot.preparation.is_none() {
-            // Refresh before adoption so an ordinary in-place remote restage
-            // that already repinned the row skips a redundant adopt transaction.
             if restored_snapshot.storage_uri.is_some() {
                 sandbox = self.lookup_sandbox(&sandbox.id)?;
             }
             if sandbox.current_local_artifact_id.is_none() {
                 let snap_dir = canonical_suspend_snapshot_dir(&self.cache_root().join(&sandbox.id));
                 if snap_dir.join("vmstate").exists() {
-                    if !sandbox.volume_encryption {
+                    let path = snap_dir.to_string_lossy();
+                    let adopt_id = if !sandbox.volume_encryption {
                         use super::runtime_upgrade::node_effects as ne;
-                        let (rem, rep) = (
-                            restored_snapshot.remote_snapshot_staged,
-                            restored_snapshot.remote_replaces_residual_binding,
-                        );
+                        let rem = restored_snapshot.remote_snapshot_staged;
                         let opts = ne::CheckpointSidecarOptions::for_suspend_sandbox(&sandbox, rem);
                         let p = (self.cache_root(), &[sandbox.id.as_str(), "snapshot"][..]);
-                        ne::refuse_superseded_checkpoint_with_node(
+                        match ne::refuse_superseded_checkpoint_with_node(
                             &self.node_manager,
                             &sandbox,
                             p,
                             opts,
-                            !rep,
+                            !rem,
                         )
-                        .await?;
+                        .await?
+                        {
+                            Some(a) => match self.local_artifacts.get(a).map_err(|e| {
+                                Status::internal(format!("db artifact lookup failed: {e}"))
+                            })? {
+                                None => Some(a),
+                                Some(row)
+                                    if row.sandbox_id == sandbox.id && row.local_path == path =>
+                                {
+                                    lease_pin = Some(a);
+                                    None
+                                }
+                                Some(_) => {
+                                    return Err(Status::failed_precondition(format!(
+                                        "snapshot.json pins artifact {a} owned by another entry"
+                                    )));
+                                }
+                            },
+                            None => Some(LocalArtifactId::new()),
+                        }
+                    } else {
+                        Some(LocalArtifactId::new())
+                    };
+                    if let Some(id) = adopt_id {
+                        self.local_artifacts
+                            .adopt_suspended(&sandbox.id, id, &path)
+                            .map_err(|e| {
+                                Status::internal(format!("db artifact adoption failed: {e}"))
+                            })?;
+                        sandbox = self.lookup_sandbox(&sandbox.id)?;
                     }
-                    let path = snap_dir.to_string_lossy().into_owned();
-                    self.local_artifacts
-                        .adopt_suspended(&sandbox.id, LocalArtifactId::new(), &path)
-                        .map_err(|err| {
-                            Status::internal(format!("db artifact adoption failed: {err}"))
-                        })?;
-                    sandbox = self.lookup_sandbox(&sandbox.id)?;
                 }
             }
             self.require_published_checkpoint(&sandbox.id)?;
         }
-        let restore_lease = if let Some(local_artifact_id) = sandbox.current_local_artifact_id {
-            let span = tracing::info_span!(
-                "sbxmgr.start.stage",
-                sandbox_id = %sandbox.id,
-                stage = "restore.local_artifact_checkout",
-                otel.name = "restore.local_artifact_checkout",
-                local_artifact_id = %local_artifact_id,
-            );
-            let _entered = span.enter();
-            match self
-                .local_artifacts
-                .check_out_for_restore(local_artifact_id)
-            {
-                Ok(lease) => Some(lease),
-                Err(error) => {
-                    tracing::warn!(
-                        sandbox_id = %sandbox.id,
-                        local_artifact_id = %local_artifact_id,
-                        %error,
-                        "failed to check out local_artifact for restore; reaper may race",
-                    );
-                    None
+        let restore_lease =
+            if let Some(local_artifact_id) = sandbox.current_local_artifact_id.or(lease_pin) {
+                let span = tracing::info_span!(
+                    "sbxmgr.start.stage",
+                    sandbox_id = %sandbox.id,
+                    stage = "restore.local_artifact_checkout",
+                    otel.name = "restore.local_artifact_checkout",
+                    local_artifact_id = %local_artifact_id,
+                );
+                let _entered = span.enter();
+                match self
+                    .local_artifacts
+                    .check_out_for_restore(local_artifact_id)
+                {
+                    Ok(lease) => Some(lease),
+                    Err(error) => {
+                        tracing::warn!(
+                            sandbox_id = %sandbox.id,
+                            local_artifact_id = %local_artifact_id,
+                            %error,
+                            "failed to check out local_artifact for restore; reaper may race",
+                        );
+                        None
+                    }
                 }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         let restore_started_at = std::time::Instant::now();
         let codec = codec_from_local_sidecar(&sandbox);
         crate::metrics::snapshot::restore_started("in_place", codec, sandbox.volume_encryption);
@@ -1794,6 +1828,16 @@ impl SandboxManagerService {
         let vmstate_path = snapshot_dir.join("vmstate");
 
         if !vmstate_path.exists() {
+            if !sandbox.volume_encryption
+                && ((sandbox.current_local_artifact_id.is_some()
+                    && sandbox.current_local_artifact_origin
+                        == Some(pplx_space_snapshot_model::ArtifactOrigin::Suspend))
+                    || self.checkpoint_replacement_pending(&sandbox.id)?)
+            {
+                return Err(Status::failed_precondition(
+                    "refusing warm base staging over a pinned suspend checkpoint or pending replacement",
+                ));
+            }
             // Prefer the base snapshot of the sandbox's own environment's
             // build; see `sandbox_template_preference`.
             let resolved_template = resolve_template_paths_for_start(
@@ -1856,27 +1900,20 @@ impl SandboxManagerService {
             }
 
             // Validate `<id>/snapshot` with `O_NOFOLLOW` before any mutation.
-            super::runtime_upgrade::node_effects::check_rollback_destination_snapshot_dir_for_sandbox(
-                self.cache_root(),
-                &sandbox.id,
-            )
-            .await?;
+            use super::runtime_upgrade::node_effects as ne;
+            ne::check_rollback_destination_snapshot_dir_for_sandbox(self.cache_root(), &sandbox.id)
+                .await?;
             std::fs::create_dir_all(&snapshot_dir)
                 .map_err(|e| Status::internal(format!("create snapshot dir: {e}")))?;
 
-            let unlink_if_exists = |path: &std::path::Path| -> Result<(), Status> {
-                match std::fs::remove_file(path) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(e) => Err(Status::internal(format!(
-                        "remove stale {}: {e}",
-                        path.display()
-                    ))),
-                }
+            let unlink = |name: &str| match std::fs::remove_file(snapshot_dir.join(name)) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(Status::internal(format!("remove stale {name}: {e}"))),
             };
             // A plaintext template base snapshot has no per-sandbox `snapshot.json`.
             if !sandbox.volume_encryption {
-                unlink_if_exists(&snapshot_dir.join("snapshot.json"))?;
+                unlink("snapshot.json")?;
             }
 
             // Publish metadata before vmstate: an interrupted copy must not make
@@ -1887,8 +1924,8 @@ impl SandboxManagerService {
                 resolved_template.snapshot_vcpu,
             )?;
 
-            unlink_if_exists(&vmstate_path)?;
-            unlink_if_exists(&snapshot_dir.join("memory"))?;
+            unlink("vmstate")?;
+            unlink("memory")?;
 
             pplx_space_node_runtime_core::reflink_copy(
                 std::path::Path::new(&base_vmstate),
@@ -1904,20 +1941,12 @@ impl SandboxManagerService {
             .map_err(|e| Status::internal(format!("reflink snapshot.base: {e}")))?;
         }
         if !sandbox.volume_encryption {
-            // Fence both retained and freshly staged warm checkpoints under the
-            // artifact lock before `write_warm_start_restaged` mutates the row
-            // to `Suspended` and clears its disk pin.
             use super::runtime_upgrade::node_effects as ne;
             let opts = ne::CheckpointSidecarOptions::for_suspend_sandbox(sandbox, false);
             let p = (self.cache_root(), &[sandbox.id.as_str(), "snapshot"][..]);
-            ne::refuse_superseded_checkpoint_with_node(
-                &self.node_manager,
-                sandbox,
-                p,
-                opts,
-                sandbox.execution_metadata.is_some(),
-            )
-            .await?;
+            let enf = sandbox.execution_metadata.is_some();
+            ne::refuse_superseded_checkpoint_with_node(&self.node_manager, sandbox, p, opts, enf)
+                .await?;
         }
 
         if !sandbox.state.is_unowned(SandboxState::Suspended) {
@@ -1927,7 +1956,6 @@ impl SandboxManagerService {
         drop(artifact_guard);
 
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
-
         self.resolve_start_context_route_identity(&sandbox, ctx)?;
         let space_api_route_identity = ctx.space_api_route_identity.clone();
         let response = self

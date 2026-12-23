@@ -81,7 +81,7 @@ mod guest_update;
 pub(crate) mod network_policy;
 mod restart_admission;
 mod restore_preparation;
-mod runtime_upgrade;
+pub(crate) mod runtime_upgrade;
 mod suspend_snapshot_publication;
 mod template_apps;
 

@@ -74,7 +74,7 @@ use crate::db::{
 use crate::proto::{StartRequest, StartResponse};
 use crate::state::{SandboxState, SandboxStatus};
 
-pub(in crate::service) mod node_effects;
+pub(crate) mod node_effects;
 pub(in crate::service) mod retention;
 mod rpc;
 mod staged_disk;
