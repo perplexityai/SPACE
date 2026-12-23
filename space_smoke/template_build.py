@@ -109,9 +109,7 @@ def oci_recipe(image: str = OCI_IMAGE) -> TemplateRecipe:
     dockerfile = (
         f"FROM {image}\n"
         f"ENV {OCI_DOCKERFILE_ENV_NAME}={OCI_DOCKERFILE_ENV_VALUE}\n"
-        # The Debian fixtures install the SSH client and run a later build
-        # step over SSH, which is how the builder drives RUN after the base
-        # image is assembled.
+        # A package install, then a later step in the assembled image.
         "RUN apt-get update && DEBIAN_FRONTEND=noninteractive "
         "apt-get install -y --no-install-recommends openssh-client </dev/null\n"
         "RUN true\n"

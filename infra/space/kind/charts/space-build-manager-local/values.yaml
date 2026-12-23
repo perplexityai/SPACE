@@ -87,13 +87,9 @@ egress:
 
 # Per-devbox sandbox SSH keypair Secret, created by bootstrap from
 # ~/.space-devbox/kind/ssh (the local stand-in for the node image's
-# Packer-generated key). build-manager SSHes into each build VM as root.
+# Packer-generated key). Seed builds install its public half in the image.
 sandboxSsh:
   secretName: space-sandbox-ssh
-
-# How template builds run steps in the build VM (SPACE_BUILDER_TRANSPORT,
-# docs/configuration.md). Empty uses build-manager's default.
-transport: ""
 
 # Secret whose `ca.pub` is the CA for the operators' break-glass login
 # (docs/operator-ssh.md). Empty adds no login; a parent template's stays.

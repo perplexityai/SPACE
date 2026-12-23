@@ -102,6 +102,9 @@ until it appears to be a timeout. Missing connectivity remains bounded by the
 readiness deadline. Restore failures retain the existing activation cleanup and
 snapshot retry paths.
 
+This range is for running sandboxes. A template that you build from needs guest
+0.8.0 or later; rebuild an older one first.
+
 Existing RPC fallbacks remain necessary at the 0.1.0 minimum. Features introduced
 later may require a newer guest and return an explicit unsupported-feature
 response; existing operations must continue working. Raising the minimum to

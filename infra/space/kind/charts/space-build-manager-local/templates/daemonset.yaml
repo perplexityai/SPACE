@@ -64,9 +64,8 @@ spec:
       # create TokenReviews (RBAC above).
       automountServiceAccountToken: true
       # Pod network: build-manager needs nothing from the node's network
-      # namespace. SSH into build VMs runs inside `nsenter --net` on the VM's
-      # namespace handle (crates/l40_api/build/mgr/engine/src/ssh.rs); its other peers
-      # are Unix sockets, ClusterApi, the object store and registries. Its
+      # namespace. It reaches build VMs and local peers through Unix
+      # sockets; the rest is ClusterApi, the object store and registries. Its
       # one ClusterApi read that internal-api scopes by source address
       # (FindTemplateReleaseByHash, publish.rs) only checks for an existing
       # upload, and an org-private base is resolved by template-manager, not
@@ -111,9 +110,8 @@ spec:
           # Privileged root: build-manager loop-mounts the seed and target
           # images and bind-mounts containerd snapshots to assemble OCI
           # rootfs (crates/l40_api/build/mgr/engine/src/oci/assembly.rs and
-          # crates/l40_api/oci/image/mount/src/lib.rs),
-          # drives the node's containerd, and enters build VMs' network
-          # namespaces to SSH in (crates/l40_api/build/mgr/engine/src/ssh.rs).
+          # crates/l40_api/oci/image/mount/src/lib.rs)
+          # and drives the node's containerd.
           securityContext:
             privileged: true
           env:
@@ -178,10 +176,6 @@ spec:
               value: {{ join "," .Values.egress.denyCidrs | quote }}
             - name: SPACE_BUILDER_EGRESS_ALLOW_CIDRS
               value: {{ join "," .Values.egress.allowCidrs | quote }}
-            {{- with .Values.transport }}
-            - name: SPACE_BUILDER_TRANSPORT
-              value: {{ . | quote }}
-            {{- end }}
             {{- if .Values.operatorSsh.caSecretName }}
             - name: SPACE_BUILDER_OPERATOR_SSH_CA_FILE
               value: /etc/space-operator-ssh/ca.pub
@@ -223,14 +217,6 @@ spec:
             # included, and node-manager's unmount can't reach the copy, so
             # the volume's dm-crypt close stays busy for the pod's lifetime.
             {{- include "space-node-service.mount.cache" (dict) | nindent 12 }}
-            # HostToContainer: each build VM's network-namespace handle is a
-            # bind mount node-manager makes on the node after build-manager
-            # started (crates/l10_foundation/netns/src/linux.rs); without
-            # propagation the pod would see only the empty placeholder file and
-            # `nsenter --net` into the VM would fail (build/mgr/src/ssh.rs).
-            - name: netns
-              mountPath: /var/run/netns
-              mountPropagation: HostToContainer
             # The node's containerd: image pulls and snapshot views for OCI
             # builds (crates/l40_api/oci/image/mount/src/lib.rs), and the
             # scratch-build container (crates/l40_api/build/mgr/engine/scripts/build-seed.sh).
@@ -259,10 +245,6 @@ spec:
         {{- if eq .Values.storageCredentials "exchange" }}
         {{- include "space-node-service.volume.credmgrToken" . | nindent 8 }}
         {{- end }}
-        - name: netns
-          hostPath:
-            path: /var/run/netns
-            type: DirectoryOrCreate
         - name: containerd-run
           hostPath:
             path: /run/containerd
@@ -274,7 +256,9 @@ spec:
         - name: sandbox-ssh
           secret:
             secretName: {{ .Values.sandboxSsh.secretName }}
-            defaultMode: 0400
+            items:
+              - key: sandbox_ed25519.pub
+                path: sandbox_ed25519.pub
         {{- if .Values.operatorSsh.caSecretName }}
         - name: operator-ssh-ca
           secret:

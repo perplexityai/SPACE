@@ -20,9 +20,9 @@
 #
 # The sandbox SSH public key is baked into the seed like the Packer AMI build
 # does. On a devbox there is no Packer, so we generate a per-devbox keypair
-# once under ~/.space-devbox/kind/ssh/ — the Tiltfile ships the key pair to
-# build-manager (Secret mounted at /root/.ssh), which SSHes into build VMs as
-# a builder does with its node image's key.
+# once under ~/.space-devbox/kind/ssh/ — the Tiltfile ships its public half to
+# build-manager (Secret mounted at /root/.ssh), which bakes it into the seeds it
+# builds.
 #
 # Idempotent: skips the (slow, privileged) rootfs build when the inputs
 # (guest binaries, builder script, seed recipe source, pubkey) are unchanged.

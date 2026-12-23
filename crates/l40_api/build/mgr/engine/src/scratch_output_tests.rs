@@ -208,48 +208,6 @@ fn prebuilt_seed_config_immutable_is_fail_closed() {
 }
 
 #[test]
-fn parse_builder_transport_defaults_to_spaced_and_fails_closed() {
-    use crate::guest_session::{
-        BUILDER_TRANSPORT_ENV, BuilderTransport, parse_builder_transport_with,
-    };
-
-    assert_eq!(
-        parse_builder_transport_with(|_| None).unwrap(),
-        BuilderTransport::Spaced
-    );
-    assert_eq!(
-        parse_builder_transport_with(|name| {
-            (name == BUILDER_TRANSPORT_ENV).then(|| "   ".to_string())
-        })
-        .unwrap(),
-        BuilderTransport::Spaced
-    );
-    assert_eq!(
-        parse_builder_transport_with(|name| {
-            (name == BUILDER_TRANSPORT_ENV).then(|| "SSH".to_string())
-        })
-        .unwrap(),
-        BuilderTransport::Ssh
-    );
-    assert_eq!(
-        parse_builder_transport_with(|name| {
-            (name == BUILDER_TRANSPORT_ENV).then(|| " spaced ".to_string())
-        })
-        .unwrap(),
-        BuilderTransport::Spaced
-    );
-
-    let err = parse_builder_transport_with(|name| {
-        (name == BUILDER_TRANSPORT_ENV).then(|| "grpc".to_string())
-    })
-    .unwrap_err();
-    assert!(
-        err.to_string().contains(BUILDER_TRANSPORT_ENV),
-        "unexpected error: {err}"
-    );
-}
-
-#[test]
 fn should_inject_mitm_ca_requires_explicit_opt_in() {
     assert!(!should_inject_mitm_ca_with(|_| None).unwrap());
     assert!(
