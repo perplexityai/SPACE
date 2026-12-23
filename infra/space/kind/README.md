@@ -272,9 +272,10 @@ Each node service runs under its own DaemonSet's ServiceAccount and projects its
 own ClusterApi token, and only build-manager's builder account
 (`space-builder-build-manager`) carries operator and tenant publisher authority
 (`clusterApiAuth` in the internal-api chart). The build path before publication
-is reviewed the same way: the builder node-api admits `BuildTemplate` only from
-the api's account, which holds both system and tenant build authority, and
-build-manager admits only the builder node-api's account. Neither listener
+is reviewed the same way: the builder node-api admits `BuildTemplate`,
+`GetBuildTemplateStatus` and `UploadBuildBlob` only from the api's account,
+which holds both system and tenant build authority, and build-manager admits
+only the builder node-api's account. Neither listener
 accepts the shared static token, so a worker cannot submit a build through
 either (see [Service identities](#service-identities)).
 
@@ -2293,7 +2294,7 @@ and the target node-api's export request to the source:
 | worker WorkerApiInternal | `space-api`, `space-cluster-controller` |
 | worker lifecycle-probe `SpacedWaitReady`, caller-supplied policy, template deletion | `space-api`, `space-cluster-controller` |
 | builder BuilderApi, NodeInfo | `space-api`, `space-cluster-controller`, both node-api accounts |
-| builder `BuildTemplate` (system and tenant), template deletion | `space-api` |
+| builder `BuildTemplate`, `GetBuildTemplateStatus`, `UploadBuildBlob` (system and tenant), template deletion | `space-api` |
 | peer template transfers (`PullTemplate`, `NodeExportTemplate`), both roles | `space-api` (starts a pull), both node-api accounts (the target asks the source for the export) |
 | build-manager (system and tenant builds) | `space-builder-node-api` |
 

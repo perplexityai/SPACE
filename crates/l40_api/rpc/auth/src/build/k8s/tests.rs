@@ -1,6 +1,6 @@
 use super::super::{
-    BuildAuthenticator, authorize_template_build, system_publication_requires_grant,
-    tenant_publication_requires_grant,
+    BuildAuthenticator, authorize_template_build, require_template_build_authority,
+    system_publication_requires_grant, tenant_publication_requires_grant,
 };
 use super::*;
 use crate::test_support::{
@@ -16,6 +16,8 @@ use std::time::UNIX_EPOCH;
 use tonic::Code;
 
 const NODE_BUILD: &str = "/space.node.api.v1.BuilderApi/BuildTemplate";
+const NODE_BUILD_STATUS: &str = "/space.node.api.v1.BuilderApi/GetBuildTemplateStatus";
+const NODE_UPLOAD_BLOB: &str = "/space.node.api.v1.BuilderApi/UploadBuildBlob";
 const MANAGER_BUILD: &str = "/build.manager.v1.BuildManager/StartBuild";
 const TOKEN: &str = "header.untrusted-claims.signature";
 const BUILDER: &str = "system:serviceaccount:space:space-builder";
@@ -240,6 +242,89 @@ async fn build_owner_authority_comes_from_reviewed_identity() {
                 "{path}: {username}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn node_api_build_rpcs_require_reviewed_build_authority() {
+    for path in [NODE_BUILD, NODE_BUILD_STATUS, NODE_UPLOAD_BLOB] {
+        for (username, expected) in [
+            ("system:serviceaccount:space:space-api", None),
+            (
+                "system:serviceaccount:space:workers",
+                Some(Code::PermissionDenied),
+            ),
+            (
+                "system:serviceaccount:other:space-api",
+                Some(Code::PermissionDenied),
+            ),
+        ] {
+            let (reviewer, _) = reviewer(
+                service_account_status("space-node-api", username),
+                "space-node-api",
+            );
+            let auth = authenticator(reviewer, true);
+
+            let result = auth
+                .authenticate(path, Some(&format!("Bearer {TOKEN}")))
+                .await
+                .and_then(|caller| {
+                    let mut request = tonic::Request::new(());
+                    request.extensions_mut().insert(caller.unwrap());
+                    require_template_build_authority(&request)
+                });
+
+            assert_eq!(
+                result.err().map(|error| error.code()),
+                expected,
+                "{path}: {username}"
+            );
+        }
+    }
+
+    // Missing extension is always denied.
+    assert_eq!(
+        require_template_build_authority(&tonic::Request::new(()))
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+
+    // A caller allowed on the surface with neither tenant nor system authority
+    // is denied, while tenant-only and system-only callers pass.
+    for (account, expected) in [
+        ("surface-only", Some(Code::PermissionDenied)),
+        ("tenant-only", None),
+        ("system-only", None),
+    ] {
+        let username = format!("system:serviceaccount:space:{account}");
+        let (mut reviewer, _) = reviewer(
+            service_account_status("space-node-api", &username),
+            "space-node-api",
+        );
+        reviewer.policy = BuildPolicy::new(
+            BuildSurface::NodeApi,
+            "space-node-api".to_string(),
+            accounts(&["surface-only", "tenant-only", "system-only"]),
+            accounts(&["system-only"]),
+            accounts(&["tenant-only"]),
+        );
+        let auth = authenticator(reviewer, true);
+
+        let caller = auth
+            .authenticate(NODE_BUILD_STATUS, Some(&format!("Bearer {TOKEN}")))
+            .await
+            .unwrap()
+            .expect("surface-allowed caller should attach extension");
+        let mut request = tonic::Request::new(());
+        request.extensions_mut().insert(caller);
+        assert_eq!(
+            require_template_build_authority(&request)
+                .err()
+                .map(|error| error.code()),
+            expected,
+            "{account}"
+        );
     }
 }
 
