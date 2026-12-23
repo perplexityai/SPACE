@@ -1,8 +1,8 @@
 //! Persistence of open Kubernetes route activation claims
 //! (`sandbox_open_route_activations`).
 
+use crate::db::Connection;
 use crate::db::db_private_outside_tests;
-use crate::db::{Connection, OptionalExtension};
 use pplx_space_accounts::NodeId;
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_node_model::NodeManagedBy;
@@ -182,55 +182,6 @@ pub fn close_claim(conn: &Connection, sandbox_id: &str) -> crate::db::Result<boo
         "DELETE FROM sandbox_open_route_activations WHERE sandbox_id = ?1",
         [sandbox_id],
     )? == 1)
-}
-
-/// The open activation claim of `sandbox_id`, if it has one.
-pub fn open_claim(
-    conn: &Connection,
-    sandbox_id: &str,
-) -> crate::db::Result<Option<OpenRouteActivationClaim>> {
-    fn parsed<T>(index: usize, value: String) -> rusqlite::Result<T>
-    where
-        T: std::str::FromStr,
-        T::Err: std::error::Error + Send + Sync + 'static,
-    {
-        value.parse().map_err(|error: T::Err| {
-            rusqlite::Error::FromSqlConversionFailure(
-                index,
-                rusqlite::types::Type::Text,
-                Box::new(error),
-            )
-        })
-    }
-    fn invalid(
-        index: usize,
-        kind: rusqlite::types::Type,
-        error: impl std::error::Error + Send + Sync + 'static,
-    ) -> rusqlite::Error {
-        rusqlite::Error::FromSqlConversionFailure(index, kind, Box::new(error))
-    }
-    let claim = conn
-        .query_row(
-            "SELECT route_generation, node_id, execution_generation, pod_uid,
-                    activation_attempt_id
-               FROM sandbox_open_route_activations
-              WHERE sandbox_id = ?1",
-            [sandbox_id],
-            |row| {
-                let SqliteU64(route_generation) = row.get(0)?;
-                Ok(OpenRouteActivationClaim {
-                    route_generation: RouteGeneration::new(route_generation)
-                        .map_err(|error| invalid(0, rusqlite::types::Type::Integer, error))?,
-                    node_id: parsed(1, row.get(1)?)?,
-                    execution_generation: ExecutionGeneration::new(row.get(2)?)
-                        .map_err(|error| invalid(2, rusqlite::types::Type::Integer, error))?,
-                    pod_uid: parsed(3, row.get(3)?)?,
-                    activation_attempt_id: parsed(4, row.get(4)?)?,
-                })
-            },
-        )
-        .optional()?;
-    Ok(claim)
 }
 
 #[cfg(any(test, feature = "test-support"))]

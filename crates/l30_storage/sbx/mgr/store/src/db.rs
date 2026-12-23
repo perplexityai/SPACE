@@ -134,9 +134,10 @@ pub use teardown_suspend::*;
 pub use pplx_space_sandbox_model::QuarantineRecoveryNoProgressReason;
 
 /// Typed reads: one sandbox's whole row, the narrow views that keep working
-/// without one, a State RPC batch, one local artifact, one cleanup job and
-/// the node-wide counts. Each keeps the decoder, missing-row rule and
-/// tolerance of the reader it consolidates.
+/// without one, a State RPC batch, one local artifact, one cleanup job, the
+/// execution an open activation claim names and the node-wide counts. Each
+/// keeps the decoder, missing-row rule and tolerance of the reader it
+/// consolidates.
 pub mod read {
     mod suspend_attempt;
     pub use suspend_attempt::*;
@@ -147,6 +148,7 @@ pub mod read {
     mod counts;
     mod eviction;
     mod local_artifact;
+    mod open_activation;
     mod runtime_upgrade;
     mod sandbox;
     mod sandbox_view;
@@ -156,6 +158,7 @@ pub mod read {
     pub use counts::*;
     pub use eviction::*;
     pub use local_artifact::*;
+    pub use open_activation::*;
     pub use runtime_upgrade::*;
     pub use sandbox::*;
     pub use sandbox_view::*;

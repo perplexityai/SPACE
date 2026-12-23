@@ -994,6 +994,7 @@ impl SandboxManagerService {
         // Mark every refusal before admission: `Unavailable` alone can't tell
         // one from a connection that dropped after admission.
         use pplx_space_sbx_mgr_client::stop_not_admitted_status as not_admitted;
+        let names_execution = expected_execution.is_some();
         let peer = self
             .authorize_peer(&request, "Stop", ALLOW_SANDBOX_OPERATOR_OR_TMPLMGR)
             .map_err(not_admitted)?;
@@ -1051,7 +1052,15 @@ impl SandboxManagerService {
                     expected_execution,
                 )
                 .await
-                .map_err(|error| not_admitted(error.into_status()))?;
+                .map_err(|error| {
+                    // A `StopExecution` whose admission may have committed
+                    // returns its error unmarked; a plain `Stop` marks it.
+                    if names_execution && error.outcome_unknown() {
+                        error.into_status()
+                    } else {
+                        not_admitted(error.into_status())
+                    }
+                })?;
 
             // Stop sidecar monitoring and snapshot scheduling
             self.watchdog.remove_sandbox(id).await;
@@ -1379,7 +1388,14 @@ impl SandboxManagerService {
                     .await
                 }
             }
-            .map_err(|error| pre(error.into_status()))?;
+            .map_err(|error| {
+                // Admission that may have committed is not a refusal.
+                if error.outcome_unknown() {
+                    error.into_status()
+                } else {
+                    pre(error.into_status())
+                }
+            })?;
             if let Some(reason) = &discard {
                 emit_sandbox_event(
                     id,

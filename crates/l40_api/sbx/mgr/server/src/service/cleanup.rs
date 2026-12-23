@@ -123,9 +123,18 @@ pub(super) enum CleanupAdmissionError {
         reason: &'static str,
     },
     Status(Status),
+    /// Admission failed during or after its commit, so its cleanup job may
+    /// be durable: a failed `COMMIT`, or the admission task ending without
+    /// a result.
+    OutcomeUnknown(Status),
 }
 
 impl CleanupAdmissionError {
+    /// Whether admission may have persisted its cleanup job before failing.
+    pub(super) fn outcome_unknown(&self) -> bool {
+        matches!(self, Self::OutcomeUnknown(_))
+    }
+
     fn retained_row(sandbox_id: SandboxId, reason: Option<&str>) -> Self {
         let detail = pplx_space_sbx_mgr_client::is_restore_upgrade_retained_backup_reason(reason)
             .then(|| format!("sandbox {sandbox_id} is marked with a restore-upgrade retention hold; inspect or recover its filesystem, or use an operator discard delete to erase the sandbox and its filesystem"));
@@ -193,7 +202,7 @@ impl CleanupAdmissionError {
                      delete waits until it can't race it"
                 ))
             }
-            Self::Status(status) => status,
+            Self::Status(status) | Self::OutcomeUnknown(status) => status,
         }
     }
 }
@@ -499,12 +508,22 @@ pub(super) struct ExpectedExecution {
 impl ExpectedExecution {
     /// Reads `expected_execution` from the wire. It must set the pod UID or
     /// the execution generation, and a set `sandbox_id` must name
-    /// `sandbox_id`.
+    /// `sandbox_id`. A pod UID that is present but blank is refused, as a
+    /// blank `sandbox_id` or `activation_attempt_id` is, rather than read as
+    /// unset.
     pub(super) fn from_wire(
         method: &str,
         sandbox_id: &str,
         wire: Option<&crate::proto::SpaceApiRouteIdentity>,
     ) -> Result<Self, Status> {
+        if wire
+            .and_then(|wire| wire.pod_uid.as_deref())
+            .is_some_and(|pod_uid| pod_uid.trim().is_empty())
+        {
+            return Err(Status::invalid_argument(format!(
+                "{method} expected_execution sets a blank pod_uid"
+            )));
+        }
         let identity = super::activation_support::space_api_route_identity_from_wire(wire)?;
         super::activation_support::validate_route_identity_sandbox(&identity, sandbox_id)?;
         if identity.pod_uid.is_none() && identity.execution_generation.is_none() {
@@ -523,16 +542,20 @@ impl ExpectedExecution {
     /// row's route columns, when they name an execution, and the open
     /// activation claim, when there is one. Every record present must hold
     /// each field the request set, and at least one must be present. The
-    /// error names the record that differs.
+    /// error names the record that differs. Route columns that a Stop or
+    /// suspend kept are not a record once an activation holds the row and
+    /// until it records its runtime: they name the execution before it.
     fn admit(
         &self,
         sandbox_id: &str,
         columns: &pplx_space_sandbox_model::SpaceApiRouteIdentity,
-        claim: Option<&crate::db::route_activation_claims::OpenRouteActivationClaim>,
+        columns_kept_from_a_finished_execution: bool,
+        claim: Option<&crate::db::read::OpenActivationExecution>,
     ) -> Result<(), String> {
-        let columns_present = columns.pod_uid.is_some()
-            || columns.execution_generation.is_some()
-            || columns.activation_attempt_id.is_some();
+        let columns_present = !columns_kept_from_a_finished_execution
+            && (columns.pod_uid.is_some()
+                || columns.execution_generation.is_some()
+                || columns.activation_attempt_id.is_some());
         if !columns_present && claim.is_none() {
             return Err(format!(
                 "sandbox {sandbox_id} records no execution to compare with expected_execution"
@@ -551,9 +574,9 @@ impl ExpectedExecution {
         }
         if let Some(claim) = claim
             && let Some(field) = self.mismatch(
-                Some(claim.pod_uid()),
-                Some(claim.execution_generation()),
-                Some(claim.activation_attempt_id()),
+                claim.pod_uid.as_ref(),
+                Some(claim.execution_generation),
+                Some(claim.activation_attempt_id),
             )
         {
             return Err(format!(
@@ -1383,11 +1406,23 @@ impl SandboxManagerService {
             let _writer = service.state_writer_lease("CleanupAdmission")?;
             // Ownership travels with the transaction if its caller disappears.
             let result = service.admit_lifecycle_cleanup_fenced(sandbox_id, spec, fence);
+            #[cfg(test)]
+            if service
+                .cleanup_executor
+                .panic_after_admission
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                panic!("cleanup admission task stopped after admission");
+            }
             service.ensure_cleanup_executor();
             result
         })
         .await
-        .map_err(|error| Status::internal(format!("cleanup admission task: {error}")))?;
+        .map_err(|error| {
+            CleanupAdmissionError::OutcomeUnknown(Status::internal(format!(
+                "cleanup admission task: {error}"
+            )))
+        })?;
         #[cfg(test)]
         {
             let barrier = self
@@ -1554,16 +1589,26 @@ impl SandboxManagerService {
                 .into());
             };
             let claim =
-                crate::db::route_activation_claims::open_claim(&transaction, &sandbox_id_string)
+                crate::db::read::open_activation_execution(&transaction, &sandbox_id_string)
                     .map_err(|error| {
                         Status::internal(format!(
                             "inspect open activation during cleanup admission failed: {error}"
                         ))
                     })?;
+            let columns_kept = crate::db::read::route_kept_from_a_finished_execution(
+                &transaction,
+                &sandbox_id_string,
+            )
+            .map_err(|error| {
+                Status::internal(format!(
+                    "inspect route ownership during cleanup admission failed: {error}"
+                ))
+            })?;
             expected
                 .admit(
                     &sandbox_id_string,
                     &current.space_api_route_identity,
+                    columns_kept,
                     claim.as_ref(),
                 )
                 .map_err(Status::failed_precondition)?;
@@ -1982,10 +2027,9 @@ impl SandboxManagerService {
         }
         if let Err(error) = transaction.commit() {
             if require_atomic_admission {
-                return Err(Status::unavailable(format!(
-                    "commit atomic cleanup admission failed: {error}"
-                ))
-                .into());
+                return Err(CleanupAdmissionError::OutcomeUnknown(Status::unavailable(
+                    format!("commit atomic cleanup admission failed: {error}"),
+                )));
             }
             return Ok(CleanupAdmission::unpersisted(
                 sandbox_id,

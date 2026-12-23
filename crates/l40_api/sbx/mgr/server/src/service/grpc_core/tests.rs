@@ -1689,7 +1689,45 @@ async fn execution_cleanup_marks_refusals_before_admission() {
         sandbox_id: Some(SandboxId::new().to_string()),
         ..named.wire()
     };
+    let blank = |pod_uid: Option<&str>, attempt: Option<&str>, sandbox_id: Option<&str>| {
+        crate::proto::SpaceApiRouteIdentity {
+            pod_uid: pod_uid.map(str::to_owned).or(named.wire().pod_uid),
+            activation_attempt_id: attempt
+                .map(str::to_owned)
+                .or(named.wire().activation_attempt_id),
+            sandbox_id: sandbox_id.map(str::to_owned),
+            ..named.wire()
+        }
+    };
     let cases = [
+        (
+            "expected_execution sets a blank pod_uid",
+            root_peer(),
+            Some(blank(Some(" "), None, None)),
+            tonic::Code::InvalidArgument,
+            "blank pod_uid",
+        ),
+        (
+            "expected_execution sets an empty pod_uid",
+            root_peer(),
+            Some(blank(Some(""), None, None)),
+            tonic::Code::InvalidArgument,
+            "blank pod_uid",
+        ),
+        (
+            "expected_execution sets a blank activation_attempt_id",
+            root_peer(),
+            Some(blank(None, Some(""), None)),
+            tonic::Code::InvalidArgument,
+            "",
+        ),
+        (
+            "expected_execution sets a blank sandbox_id",
+            root_peer(),
+            Some(blank(None, None, Some(""))),
+            tonic::Code::InvalidArgument,
+            "sandbox_id",
+        ),
         (
             "no expected_execution",
             root_peer(),
@@ -1893,6 +1931,217 @@ async fn execution_cleanup_repeated_during_an_attempt_waits_for_it() {
                 assert_eq!(fixture.state(&id), first.completed_state(), "{context}");
             }
         }
+        fixture.shutdown().await;
+    }
+}
+
+/// A stopped sandbox whose route columns still name `stopped`'s pod UID and
+/// execution generation, as a Stop's completion leaves them, taken by a cold
+/// Start that names no route identity. The Start's claim opens no activation
+/// claim and leaves the columns as they were until it records its runtime.
+fn stopped_row_taken_by_an_identity_free_start(
+    stopped: &NamedExecution,
+) -> (
+    CleanupFixture,
+    String,
+    pplx_space_sandbox_model::SandboxCleanupEpisodeId,
+) {
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+    conn.execute(
+        "UPDATE sandboxes SET space_api_route_execution_generation = ?1,
+                space_api_route_pod_uid = ?2
+          WHERE id = ?3",
+        (stopped.generation, stopped.pod_uid, &id),
+    )
+    .unwrap();
+    let episode = crate::db::test_fixtures::begin_activation(
+        &conn,
+        &id,
+        SandboxState::Stopped,
+        crate::db::ActivationKind::ColdStart,
+        None,
+        None,
+    )
+    .unwrap()
+    .expect("the Start claims the row");
+    assert!(
+        crate::db::read::open_activation_execution(&conn, &id)
+            .unwrap()
+            .is_none()
+    );
+    let fixture = CleanupFixture::new(conn, 0);
+    fixture.mark_running(&id);
+    (fixture, id, episode.id)
+}
+
+/// Record the runtime the identity-free Start launched, as it does before it
+/// releases the cleanup fence: a newer execution generation, no pod UID.
+fn record_identity_free_runtime(
+    fixture: &CleanupFixture,
+    id: &str,
+    episode: pplx_space_sandbox_model::SandboxCleanupEpisodeId,
+) {
+    crate::db::update_runtime_fields_for_activation(
+        &fixture.service.db_conn().unwrap(),
+        id.parse().unwrap(),
+        episode,
+        crate::service::tests::service_tests::runtime_fields(
+            pplx_space_sandbox_model::ExecutionGeneration::new(4).unwrap(),
+            1,
+        ),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn execution_cleanup_of_a_stopped_execution_refuses_an_identity_free_start() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let stopped = NamedExecution::new(3, "pod-uid-stopped");
+    // StopExecution names all three fields; the attempt is cleared when the
+    // Stop completes, so the Pod's teardown names its pod UID and generation.
+    let mut named = stopped.wire();
+    named.activation_attempt_id = None;
+    for rpc in ExecutionRpc::ALL {
+        for phase in [
+            "in flight",
+            "started",
+            "failed before recording its runtime",
+        ] {
+            let context = format!("{rpc:?} while the Start is {phase}");
+            let (fixture, id, episode) = stopped_row_taken_by_an_identity_free_start(&stopped);
+            let result = match phase {
+                "in flight" => {
+                    let fence = fixture.service.cleanup_lock(&id).lock_owned().await;
+                    let call = rpc.call(&fixture.service, root_peer(), &id, Some(named.clone()));
+                    tokio::pin!(call);
+                    tokio::select! {
+                        biased;
+                        result = &mut call => panic!("{context}: answered under a held fence: {result:?}"),
+                        () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                    }
+                    record_identity_free_runtime(&fixture, &id, episode);
+                    drop(fence);
+                    call.await
+                }
+                "started" => {
+                    record_identity_free_runtime(&fixture, &id, episode);
+                    rpc.call(&fixture.service, root_peer(), &id, Some(named.clone()))
+                        .await
+                }
+                _ => {
+                    rpc.call(&fixture.service, root_peer(), &id, Some(named.clone()))
+                        .await
+                }
+            };
+            let error = result.expect_err(&context);
+            assert_eq!(
+                error.code(),
+                tonic::Code::FailedPrecondition,
+                "{context}: {error}"
+            );
+            assert!(
+                pplx_space_sbx_mgr_client::is_stop_not_admitted(&error),
+                "{context}: {error}"
+            );
+            assert_eq!(
+                fixture.state(&id),
+                Some(SandboxState::Starting.into()),
+                "{context}"
+            );
+            assert_eq!(
+                crate::db::cleanup_episode(&fixture.service.db_conn().unwrap(), &id)
+                    .unwrap()
+                    .map(|episode| episode.id),
+                Some(episode),
+                "{context}"
+            );
+            assert!(fixture.active_cleanup_job(&id).is_none(), "{context}");
+            fixture.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn execution_cleanup_compares_a_claim_without_a_pod_uid() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let named = NamedExecution::new(2, "pod-uid-named");
+    for rpc in ExecutionRpc::ALL {
+        let context = format!("{rpc:?}");
+        // The row records no route; its open claim, on another substrate,
+        // names no pod UID.
+        let (fixture, id) = started_execution_fixture();
+        fixture
+            .service
+            .db_conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO sandbox_open_route_activations (
+                     sandbox_id, route_generation, node_id, execution_generation,
+                     pod_uid, substrate_kind, activation_attempt_id, identity_provenance
+                 ) VALUES (?1, 2, ?2, 2, NULL, 'space', ?3, 'unfenced')",
+                (
+                    &id,
+                    pplx_space_accounts::NodeId::new().to_string(),
+                    named.attempt.to_string(),
+                ),
+            )
+            .unwrap();
+        let result = rpc
+            .call(&fixture.service, root_peer(), &id, Some(named.wire()))
+            .await;
+        assert_not_admitted(
+            &fixture,
+            result,
+            &id,
+            SandboxState::Started,
+            tonic::Code::FailedPrecondition,
+            "open activation's pod_uid",
+            &context,
+        );
+        fixture.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn execution_cleanup_that_fails_after_its_commit_is_not_marked() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let named = NamedExecution::new(2, "pod-uid-named");
+    for rpc in ExecutionRpc::ALL {
+        let context = format!("{rpc:?}");
+        let (fixture, id) = started_execution_fixture();
+        named.write_columns(&fixture.service.db_conn().unwrap(), &id);
+        fixture
+            .service
+            .cleanup_executor
+            .panic_after_admission
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let status = rpc
+            .call(&fixture.service, root_peer(), &id, Some(named.wire()))
+            .await
+            .expect_err(&context);
+        assert_eq!(
+            status.code(),
+            tonic::Code::Internal,
+            "{context}: {status:?}"
+        );
+        assert!(
+            !pplx_space_sbx_mgr_client::is_stop_not_admitted(&status),
+            "{context}: {status:?}"
+        );
+        assert!(fixture.active_cleanup_job(&id).is_some(), "{context}");
+        assert_eq!(
+            fixture.state(&id),
+            Some(rpc.admitted_state().into()),
+            "{context}"
+        );
         fixture.shutdown().await;
     }
 }
