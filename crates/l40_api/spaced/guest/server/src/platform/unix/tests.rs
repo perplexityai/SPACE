@@ -160,13 +160,11 @@ async fn bridge_host_retries_preserve_generation_and_do_not_retry_overload() {
         .bridge_retry_policy
         .max_retry_count = 0;
     let make_client = || async {
-        Ok::<_, Status>(BridgeHostClient::new(
-            tonic::transport::Endpoint::from_static("http://[::]:50051").connect_lazy(),
-        ))
+        Ok::<_, Status>(tonic::transport::Endpoint::from_static("http://[::]:50051").connect_lazy())
     };
     let first = service
         .inner
-        .bridge_host_client
+        .bridge_host_channel
         .get_or_connect_with_generation(make_client)
         .await
         .unwrap();
@@ -191,12 +189,12 @@ async fn bridge_host_retries_preserve_generation_and_do_not_retry_overload() {
     entered.notified().await;
     service
         .inner
-        .bridge_host_client
+        .bridge_host_channel
         .clear_if_generation(first.generation())
         .await;
     let replacement = service
         .inner
-        .bridge_host_client
+        .bridge_host_channel
         .get_or_connect_with_generation(make_client)
         .await
         .unwrap();
@@ -207,7 +205,7 @@ async fn bridge_host_retries_preserve_generation_and_do_not_retry_overload() {
         .expect_err("stale host generation fails");
     let current = service
         .inner
-        .bridge_host_client
+        .bridge_host_channel
         .get_or_connect_with_generation(make_client)
         .await
         .unwrap();

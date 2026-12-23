@@ -1,0 +1,2516 @@
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, MutexGuard};
+use std::time::{Duration, Instant};
+
+use pplx_space_spaced_guest_protocol::proto::volumes::{
+    CheckVolumeMountRequest, MountVolumeRequest, UnmountVolumeRequest, VolumeAccess as WireAccess,
+    VolumeMountEntry,
+};
+use pplx_space_spaced_guest_protocol::{
+    validate_check_volume_mount, validate_mount_volume, validate_unmount_volume,
+};
+
+use super::*;
+
+const PATH: &str = "/mnt/data";
+const MODELS: &str = "/mnt/models";
+const CACHE: &str = "/mnt/cache";
+const BASE: &str = "/run/space-volumes/0";
+const FIRST: &str = "0191d8c2-7b5a-7c11-9d3e-5a4b3c2d1e0f";
+const SECOND: &str = "0191d8c2-7b5a-7c11-9d3e-5a4b3c2d1e10";
+const VOLUME_ID: &str = "volume-a";
+const NO_CHANGE: [Change; 0] = [];
+const NO_MOUNT: [MountEntry; 0] = [];
+const OTHER_DEVICE: DeviceNumber = DeviceNumber { major: 7, minor: 0 };
+
+/// A call that changes the guest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Change {
+    MakeFolder(PathBuf),
+    PrivateFolder(PathBuf),
+    Mount {
+        disk: String,
+        onto: PathBuf,
+    },
+    /// A directory made inside the volume of the disk.
+    MakeBelow {
+        disk: String,
+        subpath: PathBuf,
+    },
+    RemoveBelow {
+        disk: String,
+        subpath: PathBuf,
+    },
+    Bind {
+        disk: String,
+        /// The directory of the volume, as the mount table names it.
+        shows: PathBuf,
+        onto: PathBuf,
+    },
+    Unmount(PathBuf),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Fault {
+    Disks,
+    Root,
+    Filesystem,
+    /// That read of the mount table fails, counted from 1.
+    MountsRead(usize),
+    FindFolder,
+    MakeFolder,
+    /// Another fills the directory while the guest makes it.
+    MadeFolderIsUsed,
+    PrivateFolder,
+    Mount,
+    MountLandsReadOnly,
+    MountLandsNowhere,
+    AnotherDeviceLands,
+    MountedRoot,
+    FolderBelow,
+    /// The call makes the missing directories and then fails.
+    FolderBelowAfterMaking,
+    RemoveBelow,
+    /// The bind onto that path fails.
+    Bind(PathBuf),
+    BindLandsNowhere,
+    /// The mount at that path is in use.
+    Busy(PathBuf),
+    Unmount,
+    /// Something in the guest holds the disk with no mount of it.
+    DeviceHeld,
+    /// The disk cannot be opened to ask whether it is free.
+    DeviceOpen,
+}
+
+/// What is at a path of the guest outside a volume. A path the fake does not
+/// know is absent, and its parents are there.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum At {
+    File,
+    Empty,
+    Used,
+}
+
+/// What is at a subpath of a volume.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Inside {
+    Folder,
+    File,
+}
+
+/// An answer of the host for one slot.
+type HostSays = Result<Option<SlotContent>, NoAnswer>;
+
+#[derive(Default)]
+struct State {
+    disks: Vec<VirtioDisk>,
+    root: Option<DeviceNumber>,
+    filesystems: HashMap<String, Uuid>,
+    mounts: Vec<MountEntry>,
+    paths: HashMap<PathBuf, At>,
+    /// The directories and files of each volume, by the name of its disk.
+    inside: HashMap<(String, PathBuf), Inside>,
+    faults: Vec<Fault>,
+    /// The agent dies right after that change, counted from 1.
+    dies_after: Option<usize>,
+    reads: usize,
+    table_reads: usize,
+    changes: Vec<Change>,
+    /// What the host says a slot holds, for each slot a test names. Of every
+    /// other slot it says [`VOLUME_ID`] at counter 1, which is what the
+    /// requests of these tests name.
+    host_says: HashMap<u32, HostSays>,
+    /// The slots the host was asked about, in order.
+    asks: Vec<u32>,
+}
+
+impl State {
+    fn has(&self, fault: &Fault) -> bool {
+        self.faults.contains(fault)
+    }
+
+    fn device(&self, disk: &str) -> DeviceNumber {
+        self.disks
+            .iter()
+            .find(|candidate| candidate.name == disk)
+            .map_or(OTHER_DEVICE, |disk| disk.number)
+    }
+}
+
+/// A directory the guest holds open.
+#[derive(Debug)]
+enum Folder {
+    Guest(PathBuf),
+    /// A directory of a volume. While one is held, no mount of a volume can
+    /// be unmounted.
+    Volume {
+        disk: String,
+        subpath: PathBuf,
+        _hold: Hold,
+    },
+}
+
+#[derive(Debug)]
+struct Hold(Arc<AtomicUsize>);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A guest in memory that counts each call and fails the steps it is told to.
+#[derive(Clone, Default)]
+struct Fake {
+    state: Arc<Mutex<State>>,
+    held: Arc<AtomicUsize>,
+    mounting: Arc<AtomicBool>,
+    overlaps: Arc<AtomicUsize>,
+}
+
+impl Fake {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    fn fault(&self, fault: Fault) {
+        self.state().faults.push(fault);
+    }
+
+    fn path(&self, path: &str, at: At) {
+        self.state().paths.insert(PathBuf::from(path), at);
+    }
+
+    fn inside(&self, disk: &str, subpath: &str, inside: Inside) {
+        self.state()
+            .inside
+            .insert((disk.to_owned(), PathBuf::from(subpath)), inside);
+    }
+
+    /// Puts a mount of the named disk, or of a device that is no disk of the
+    /// guest, at the path. It shows that directory of the device.
+    fn mounted(&self, path: &str, disk: &str, shows: &str, read_only: bool) {
+        let mut state = self.state();
+        let device = state.device(disk);
+        state.mounts.push(MountEntry {
+            path: PathBuf::from(path),
+            device,
+            root: PathBuf::from(shows),
+            read_only,
+        });
+    }
+
+    fn changes(&self) -> Vec<Change> {
+        self.state().changes.clone()
+    }
+
+    fn reads(&self) -> usize {
+        self.state().reads
+    }
+
+    fn mount_table(&self) -> Vec<MountEntry> {
+        self.state().mounts.clone()
+    }
+
+    /// The paths outside a volume that are a directory now.
+    fn folders(&self) -> Vec<PathBuf> {
+        let state = self.state();
+        let mut folders: Vec<PathBuf> = state
+            .paths
+            .iter()
+            .filter(|(_, at)| **at != At::File)
+            .map(|(path, _)| path.clone())
+            .collect();
+        folders.sort();
+        folders
+    }
+
+    /// The directories of the volume on the disk.
+    fn folders_inside(&self, disk: &str) -> Vec<PathBuf> {
+        let state = self.state();
+        let mut folders: Vec<PathBuf> = state
+            .inside
+            .iter()
+            .filter(|((of, _), inside)| of == disk && **inside == Inside::Folder)
+            .map(|((_, subpath), _)| subpath.clone())
+            .collect();
+        folders.sort();
+        folders
+    }
+
+    fn read(&self, fault: Fault) -> io::Result<MutexGuard<'_, State>> {
+        let mut state = self.state();
+        state.reads += 1;
+        if state.has(&fault) {
+            return Err(io::Error::other("injected"));
+        }
+        Ok(state)
+    }
+
+    /// Notes a call that changes the guest.
+    fn change(&self, change: Change) -> MutexGuard<'_, State> {
+        let mut state = self.state();
+        state.changes.push(change);
+        state
+    }
+
+    /// Ends a call that changed the guest: the agent dies here if a test
+    /// says so, with the change made.
+    fn changed(&self, state: MutexGuard<'_, State>) {
+        let dies = state.dies_after == Some(state.changes.len());
+        drop(state);
+        assert!(!dies, "the agent dies");
+    }
+
+    fn hold(&self, disk: &str, subpath: &Path) -> Folder {
+        self.held.fetch_add(1, Ordering::SeqCst);
+        Folder::Volume {
+            disk: disk.to_owned(),
+            subpath: subpath.to_owned(),
+            _hold: Hold(Arc::clone(&self.held)),
+        }
+    }
+}
+
+impl SlotHost for Fake {
+    fn slot(&self, slot: u32) -> HostSays {
+        let mut state = self.state();
+        state.asks.push(slot);
+        state
+            .host_says
+            .get(&slot)
+            .cloned()
+            .unwrap_or_else(|| Ok(Some(holds(VOLUME_ID, 1))))
+    }
+}
+
+fn holds(volume_id: &str, counter: u64) -> SlotContent {
+    SlotContent {
+        volume_id: volume_id.to_owned(),
+        counter,
+    }
+}
+
+/// The volumes of a guest whose host is the fake, so each mount and each
+/// unmount of these tests asks the fake what the slot holds.
+struct Asked {
+    volumes: Volumes<Fake>,
+    host: Fake,
+}
+
+impl Asked {
+    fn new(fake: Fake) -> Self {
+        Self {
+            volumes: Volumes::new(fake.clone()),
+            host: fake,
+        }
+    }
+
+    fn check(&self, request: &VolumeMountCheck) -> Result<(), VolumeError> {
+        self.volumes.check(request)
+    }
+
+    fn mount(&self, request: &VolumeMount) -> Result<(), MountError> {
+        self.volumes.mount(request, &self.host)
+    }
+
+    fn unmount(&self, request: &VolumeUnmount) -> Result<(), VolumeError> {
+        self.volumes.unmount(request, &self.host)
+    }
+}
+
+fn guest_path(folder: &Folder) -> io::Result<&Path> {
+    match folder {
+        Folder::Guest(path) => Ok(path),
+        Folder::Volume { .. } => Err(io::Error::other("a directory of a volume")),
+    }
+}
+
+fn volume_folder(folder: &Folder) -> io::Result<(&str, &Path)> {
+    match folder {
+        Folder::Volume { disk, subpath, .. } => Ok((disk, subpath)),
+        Folder::Guest(_) => Err(io::Error::other("not a directory of a volume")),
+    }
+}
+
+impl VolumeSystem for Fake {
+    type Folder = Folder;
+
+    fn virtio_disks(&self) -> io::Result<Vec<VirtioDisk>> {
+        Ok(self.read(Fault::Disks)?.disks.clone())
+    }
+
+    fn root_disk(&self) -> io::Result<DeviceNumber> {
+        self.read(Fault::Root)?
+            .root
+            .ok_or_else(|| io::Error::other("no root"))
+    }
+
+    fn filesystem(&self, disk: &VirtioDisk) -> io::Result<Option<Uuid>> {
+        Ok(self
+            .read(Fault::Filesystem)?
+            .filesystems
+            .get(&disk.name)
+            .copied())
+    }
+
+    fn mounts(&self) -> io::Result<Vec<MountEntry>> {
+        let mut state = self.state();
+        state.reads += 1;
+        state.table_reads += 1;
+        if state.has(&Fault::MountsRead(state.table_reads)) {
+            return Err(io::Error::other("injected"));
+        }
+        Ok(state.mounts.clone())
+    }
+
+    fn find_folder(&self, path: &Path) -> io::Result<Found<Folder>> {
+        let state = self.read(Fault::FindFolder)?;
+        Ok(match state.paths.get(path) {
+            None => Found::Absent,
+            Some(At::File) => Found::NotFolder,
+            Some(At::Used) => Found::Used,
+            Some(At::Empty) => Found::Empty(Folder::Guest(path.to_owned())),
+        })
+    }
+
+    fn make_folder(&self, path: &Path) -> io::Result<Found<Folder>> {
+        let mut state = self.change(Change::MakeFolder(path.to_owned()));
+        if state.has(&Fault::MakeFolder) {
+            return Err(io::Error::other("injected"));
+        }
+        let used = state.has(&Fault::MadeFolderIsUsed);
+        let at = if used { At::Used } else { At::Empty };
+        state.paths.insert(path.to_owned(), at);
+        self.changed(state);
+        Ok(if used {
+            Found::Used
+        } else {
+            Found::Empty(Folder::Guest(path.to_owned()))
+        })
+    }
+
+    fn private_folder(&self, parent: &Path, name: &str) -> io::Result<Folder> {
+        let path = parent.join(name);
+        let state = self.change(Change::PrivateFolder(path.clone()));
+        if state.has(&Fault::PrivateFolder) {
+            return Err(io::Error::other("injected"));
+        }
+        self.changed(state);
+        Ok(Folder::Guest(path))
+    }
+
+    fn mount(&self, disk: &VirtioDisk, onto: &Folder) -> io::Result<()> {
+        // A second mount call that starts while this one sleeps is counted.
+        if self.mounting.swap(true, Ordering::SeqCst) {
+            self.overlaps.fetch_add(1, Ordering::SeqCst);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        self.mounting.store(false, Ordering::SeqCst);
+
+        let onto = guest_path(onto)?;
+        let mut state = self.change(Change::Mount {
+            disk: disk.name.clone(),
+            onto: onto.to_owned(),
+        });
+        if state.has(&Fault::Mount) {
+            return Err(io::Error::other("injected"));
+        }
+        if !state.has(&Fault::MountLandsNowhere) {
+            let device = if state.has(&Fault::AnotherDeviceLands) {
+                OTHER_DEVICE
+            } else {
+                disk.number
+            };
+            let read_only = state.has(&Fault::MountLandsReadOnly);
+            state.mounts.push(MountEntry {
+                path: onto.to_owned(),
+                device,
+                root: PathBuf::from("/"),
+                read_only,
+            });
+        }
+        self.changed(state);
+        Ok(())
+    }
+
+    fn mounted_root(&self, disk: &VirtioDisk, path: &Path) -> io::Result<Folder> {
+        let state = self.read(Fault::MountedRoot)?;
+        let top = state.mounts.iter().rfind(|mount| mount.path == path);
+        if !top.is_some_and(|mount| mount.device == disk.number) {
+            return Err(io::Error::other("the disk is not mounted at the path"));
+        }
+        drop(state);
+        Ok(self.hold(&disk.name, Path::new("")))
+    }
+
+    fn folder_below(
+        &self,
+        root: &Folder,
+        subpath: &Path,
+        made: &mut Vec<PathBuf>,
+    ) -> io::Result<Option<Folder>> {
+        let (disk, _) = volume_folder(root)?;
+        drop(self.read(Fault::FolderBelow)?);
+        let mut walked = PathBuf::new();
+        for name in subpath {
+            walked.push(name);
+            let key = (disk.to_owned(), walked.clone());
+            let found = self.state().inside.get(&key).copied();
+            match found {
+                Some(Inside::Folder) => {}
+                Some(Inside::File) => return Ok(None),
+                None => {
+                    let mut state = self.change(Change::MakeBelow {
+                        disk: disk.to_owned(),
+                        subpath: walked.clone(),
+                    });
+                    state.inside.insert(key, Inside::Folder);
+                    made.push(walked.clone());
+                    self.changed(state);
+                }
+            }
+        }
+        if self.state().has(&Fault::FolderBelowAfterMaking) {
+            return Err(io::Error::other("injected"));
+        }
+        Ok(Some(self.hold(disk, subpath)))
+    }
+
+    fn remove_below(&self, root: &Folder, subpath: &Path) -> io::Result<()> {
+        let (disk, _) = volume_folder(root)?;
+        let mut state = self.change(Change::RemoveBelow {
+            disk: disk.to_owned(),
+            subpath: subpath.to_owned(),
+        });
+        if state.has(&Fault::RemoveBelow) {
+            return Err(io::Error::other("injected"));
+        }
+        let used = state
+            .inside
+            .keys()
+            .any(|(of, inner)| of == disk && inner != subpath && inner.starts_with(subpath));
+        if used {
+            return Err(io::Error::other("not empty"));
+        }
+        state.inside.remove(&(disk.to_owned(), subpath.to_owned()));
+        self.changed(state);
+        Ok(())
+    }
+
+    fn bind(&self, source: &Folder, onto: &Folder) -> io::Result<()> {
+        let (disk, subpath) = volume_folder(source)?;
+        let onto = guest_path(onto)?;
+        let shows = Path::new("/").join(subpath);
+        let mut state = self.change(Change::Bind {
+            disk: disk.to_owned(),
+            shows: shows.clone(),
+            onto: onto.to_owned(),
+        });
+        if state.has(&Fault::Bind(onto.to_owned())) {
+            return Err(io::Error::other("injected"));
+        }
+        if !state.has(&Fault::BindLandsNowhere) {
+            let device = state.device(disk);
+            state.mounts.push(MountEntry {
+                path: onto.to_owned(),
+                device,
+                root: shows,
+                read_only: false,
+            });
+        }
+        self.changed(state);
+        Ok(())
+    }
+
+    fn unmount(&self, path: &Path) -> Result<(), UnmountError> {
+        let mut state = self.change(Change::Unmount(path.to_owned()));
+        if state.has(&Fault::Busy(path.to_owned())) || self.held.load(Ordering::SeqCst) > 0 {
+            return Err(UnmountError::Busy);
+        }
+        if state.has(&Fault::Unmount) {
+            return Err(UnmountError::Other(io::Error::other("injected")));
+        }
+        let top = state
+            .mounts
+            .iter()
+            .rposition(|mount| mount.path == path)
+            .ok_or_else(|| UnmountError::Other(io::Error::other("not mounted")))?;
+        state.mounts.remove(top);
+        self.changed(state);
+        Ok(())
+    }
+
+    /// As the kernel does it: a mount of the disk holds the disk.
+    fn device_free(&self, disk: &VirtioDisk) -> io::Result<bool> {
+        let state = self.read(Fault::DeviceOpen)?;
+        let mounted = state.mounts.iter().any(|mount| mount.device == disk.number);
+        Ok(!mounted && !state.has(&Fault::DeviceHeld))
+    }
+}
+
+fn disk(name: &str, minor: u32, bus_device: &str) -> VirtioDisk {
+    VirtioDisk {
+        name: name.to_owned(),
+        number: DeviceNumber { major: 254, minor },
+        bus_device: bus_device.to_owned(),
+    }
+}
+
+/// A guest whose root is `vda`, with the volume `FIRST` in slot 0 (`vdb`),
+/// the volume `SECOND` in slot 1 (`vdc`), nothing at any mount path and
+/// nothing in a volume.
+fn guest() -> (Asked, Fake) {
+    let fake = Fake::default();
+    {
+        let mut state = fake.state();
+        state.disks = vec![
+            disk("vda", 0, "virtio-mmio.0"),
+            disk("vdb", 16, "virtio-mmio.1"),
+            disk("vdc", 32, "virtio-mmio.2"),
+        ];
+        state.root = Some(DeviceNumber {
+            major: 254,
+            minor: 0,
+        });
+        state
+            .filesystems
+            .insert("vdb".to_owned(), FIRST.parse().unwrap());
+        state
+            .filesystems
+            .insert("vdc".to_owned(), SECOND.parse().unwrap());
+    }
+    (Asked::new(fake.clone()), fake)
+}
+
+/// The root of the volume at the path, for writing.
+fn root_at(path: &str) -> VolumeMountEntry {
+    VolumeMountEntry {
+        path: path.to_owned(),
+        subpath: None,
+        access: WireAccess::Write.into(),
+    }
+}
+
+/// A directory of the volume at the path, for writing.
+fn directory_at(path: &str, subpath: &str) -> VolumeMountEntry {
+    VolumeMountEntry {
+        subpath: Some(subpath.to_owned()),
+        ..root_at(path)
+    }
+}
+
+fn mount_of(slot: u32, uuid: &str, entries: Vec<VolumeMountEntry>) -> VolumeMount {
+    validate_mount_volume(MountVolumeRequest {
+        slot,
+        filesystem_uuid: uuid.to_owned(),
+        volume_id: VOLUME_ID.to_owned(),
+        counter: 1,
+        entries,
+    })
+    .unwrap()
+}
+
+/// The root of the first volume at one path.
+fn write_first() -> VolumeMount {
+    mount_of(0, FIRST, vec![root_at(PATH)])
+}
+
+/// The first volume at three paths: its root and two of its directories.
+fn three_places() -> VolumeMount {
+    mount_of(
+        0,
+        FIRST,
+        vec![
+            root_at(PATH),
+            directory_at(MODELS, "models/v1"),
+            directory_at(CACHE, "cache"),
+        ],
+    )
+}
+
+/// What this guest cannot mount, each a request the wire takes.
+fn unsupported_entries() -> [(&'static str, Vec<VolumeMountEntry>); 2] {
+    let read = |entry: VolumeMountEntry| VolumeMountEntry {
+        access: WireAccess::Read.into(),
+        ..entry
+    };
+    [
+        ("a read entry", vec![read(root_at(PATH))]),
+        (
+            "a read entry after a write entry",
+            vec![root_at(PATH), read(directory_at(MODELS, "models"))],
+        ),
+    ]
+}
+
+fn unmount_request(slot: u32) -> VolumeUnmount {
+    validate_unmount_volume(UnmountVolumeRequest {
+        slot,
+        volume_id: VOLUME_ID.to_owned(),
+        counter: 1,
+    })
+    .unwrap()
+}
+
+fn make(path: &str) -> Change {
+    Change::MakeFolder(PathBuf::from(path))
+}
+
+fn mount_change(disk: &str, onto: &str) -> Change {
+    Change::Mount {
+        disk: disk.to_owned(),
+        onto: PathBuf::from(onto),
+    }
+}
+
+fn make_below(subpath: &str) -> Change {
+    Change::MakeBelow {
+        disk: "vdb".to_owned(),
+        subpath: PathBuf::from(subpath),
+    }
+}
+
+fn remove_below(subpath: &str) -> Change {
+    Change::RemoveBelow {
+        disk: "vdb".to_owned(),
+        subpath: PathBuf::from(subpath),
+    }
+}
+
+fn bind(shows: &str, onto: &str) -> Change {
+    Change::Bind {
+        disk: "vdb".to_owned(),
+        shows: PathBuf::from(shows),
+        onto: PathBuf::from(onto),
+    }
+}
+
+fn unmount_change(path: &str) -> Change {
+    Change::Unmount(PathBuf::from(path))
+}
+
+/// A mount of the first volume's disk that shows that directory of it.
+fn entry(path: &str, shows: &str) -> MountEntry {
+    entry_of(path, 16, shows, false)
+}
+
+fn entry_of(path: &str, minor: u32, shows: &str, read_only: bool) -> MountEntry {
+    MountEntry {
+        path: PathBuf::from(path),
+        device: DeviceNumber { major: 254, minor },
+        root: PathBuf::from(shows),
+        read_only,
+    }
+}
+
+/// The changes of [`three_places`] in a guest with nothing at its paths, up
+/// to the mount of the device at the base.
+fn three_places_to_the_base() -> Vec<Change> {
+    vec![
+        make(PATH),
+        make(MODELS),
+        make(CACHE),
+        Change::PrivateFolder(PathBuf::from(BASE)),
+        mount_change("vdb", BASE),
+    ]
+}
+
+/// All changes of [`three_places`] in a guest with nothing at its paths.
+fn three_places_changes() -> Vec<Change> {
+    let mut changes = three_places_to_the_base();
+    changes.extend([
+        make_below("models"),
+        make_below("models/v1"),
+        make_below("cache"),
+        bind("/", PATH),
+        bind("/models/v1", MODELS),
+        bind("/cache", CACHE),
+    ]);
+    changes
+}
+
+fn three_places_table() -> [MountEntry; 4] {
+    [
+        entry(BASE, "/"),
+        entry(PATH, "/"),
+        entry(MODELS, "/models/v1"),
+        entry(CACHE, "/cache"),
+    ]
+}
+
+fn aftermath(path_bound: bool, undo_complete: bool) -> VolumeMountAftermath {
+    VolumeMountAftermath {
+        path_bound: Some(path_bound),
+        undo_complete: Some(undo_complete),
+    }
+}
+
+const NOT_KNOWN: VolumeMountAftermath = VolumeMountAftermath {
+    path_bound: None,
+    undo_complete: None,
+};
+
+fn mounts_of_the_first_volume(fake: &Fake) -> Vec<MountEntry> {
+    let mut mounts = fake.mount_table();
+    mounts.retain(|mount| mount.device.minor == 16);
+    mounts
+}
+
+/// The order of a mount: each path is tested and made, then the device is
+/// mounted once at the base that only the agent can reach, then each
+/// directory of the volume is made, then each bind, in the order of the
+/// request.
+#[test]
+fn a_mount_makes_each_path_mounts_the_device_once_at_the_base_and_binds_in_request_order() {
+    let (volumes, fake) = guest();
+
+    assert_eq!(volumes.mount(&three_places()), Ok(()));
+
+    assert_eq!(
+        fake.changes(),
+        [
+            make("/mnt/data"),
+            make("/mnt/models"),
+            make("/mnt/cache"),
+            Change::PrivateFolder(PathBuf::from("/run/space-volumes/0")),
+            mount_change("vdb", "/run/space-volumes/0"),
+            make_below("models"),
+            make_below("models/v1"),
+            make_below("cache"),
+            bind("/", "/mnt/data"),
+            bind("/models/v1", "/mnt/models"),
+            bind("/cache", "/mnt/cache"),
+        ]
+    );
+    assert_eq!(fake.mount_table(), three_places_table());
+}
+
+#[test]
+fn the_base_of_a_slot_is_named_by_the_slot_inside_the_agents_own_directory() {
+    assert_eq!(BASES_FOLDER, "/run/space-volumes");
+    assert_eq!(base_path(0), Path::new("/run/space-volumes/0"));
+    assert_eq!(base_path(15), Path::new("/run/space-volumes/15"));
+
+    let (volumes, fake) = guest();
+    let second = mount_of(1, SECOND, vec![root_at(PATH)]);
+    assert_eq!(volumes.mount(&second), Ok(()));
+    assert_eq!(
+        fake.mount_table(),
+        [
+            entry_of("/run/space-volumes/1", 32, "/", false),
+            entry_of(PATH, 32, "/", false)
+        ]
+    );
+}
+
+#[test]
+fn an_empty_directory_at_a_path_and_a_directory_of_the_volume_are_used_as_they_are() {
+    let (volumes, fake) = guest();
+    fake.path(MODELS, At::Empty);
+    fake.inside("vdb", "models", Inside::Folder);
+    fake.inside("vdb", "models/v1", Inside::Folder);
+
+    let request = mount_of(0, FIRST, vec![directory_at(MODELS, "models/v1")]);
+    assert_eq!(volumes.mount(&request), Ok(()));
+
+    assert_eq!(
+        fake.changes(),
+        [
+            Change::PrivateFolder(PathBuf::from(BASE)),
+            mount_change("vdb", BASE),
+            bind("/models/v1", MODELS),
+        ]
+    );
+}
+
+/// One directory at two paths, and the root beside one of its directories.
+#[test]
+fn one_directory_of_a_volume_shows_at_two_paths() {
+    let (volumes, fake) = guest();
+    let request = mount_of(
+        0,
+        FIRST,
+        vec![
+            directory_at(MODELS, "models"),
+            directory_at(CACHE, "models"),
+            root_at(PATH),
+        ],
+    );
+
+    assert_eq!(volumes.mount(&request), Ok(()));
+
+    assert_eq!(
+        fake.changes().get(5..),
+        Some(
+            [
+                make_below("models"),
+                bind("/models", MODELS),
+                bind("/models", CACHE),
+                bind("/", PATH),
+            ]
+            .as_slice()
+        )
+    );
+}
+
+#[test]
+fn the_same_mount_again_succeeds_and_changes_nothing() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&three_places()), Ok(()));
+    let changes = fake.changes();
+
+    assert_eq!(volumes.mount(&three_places()), Ok(()));
+
+    assert_eq!(fake.changes(), changes);
+    assert_eq!(fake.mount_table(), three_places_table());
+}
+
+/// Each row changes one thing of the guest or of the request. The mount is
+/// refused, or fails, before anything in the guest changes. Each failure has
+/// its own words, and none of them holds a path.
+#[test]
+fn a_mount_that_is_refused_changes_nothing() {
+    type Arrange = fn(&Fake);
+    let none_mounted = aftermath(false, true);
+    let rows: [(
+        &str,
+        Arrange,
+        VolumeMount,
+        VolumeFailure,
+        &str,
+        VolumeMountAftermath,
+    ); 21] = [
+        (
+            "a file at the path",
+            |fake| fake.path(PATH, At::File),
+            write_first(),
+            VolumeFailure::PathNotDirectory,
+            "the mount path, or a part of it, is not a directory",
+            none_mounted,
+        ),
+        (
+            "entries in the directory",
+            |fake| fake.path(PATH, At::Used),
+            write_first(),
+            VolumeFailure::PathNotEmpty,
+            "the mount path is a directory that is not empty",
+            none_mounted,
+        ),
+        (
+            "entries in the directory of the last of three paths",
+            |fake| fake.path(CACHE, At::Used),
+            three_places(),
+            VolumeFailure::PathNotEmpty,
+            "the mount path is a directory that is not empty",
+            none_mounted,
+        ),
+        (
+            "something else mounted at the path",
+            |fake| fake.mounted(PATH, "tmpfs", "/", false),
+            write_first(),
+            VolumeFailure::PathIsMountPoint,
+            "another mount is at the mount path",
+            none_mounted,
+        ),
+        (
+            "the other volume mounted at the path",
+            |fake| fake.mounted(PATH, "vdc", "/", false),
+            write_first(),
+            VolumeFailure::PathIsMountPoint,
+            "another mount is at the mount path",
+            none_mounted,
+        ),
+        (
+            "the volume mounted at the path and not for writing",
+            |fake| fake.mounted(PATH, "vdb", "/", true),
+            write_first(),
+            VolumeFailure::PathIsMountPoint,
+            "another mount is at the mount path",
+            aftermath(true, false),
+        ),
+        (
+            "another directory of the volume at the path",
+            |fake| fake.mounted(PATH, "vdb", "/models", false),
+            write_first(),
+            VolumeFailure::PathIsMountPoint,
+            "another mount is at the mount path",
+            aftermath(true, false),
+        ),
+        (
+            "the root of the volume at the path of a directory",
+            |fake| fake.mounted(MODELS, "vdb", "/", false),
+            three_places(),
+            VolumeFailure::PathIsMountPoint,
+            "another mount is at the mount path",
+            aftermath(true, false),
+        ),
+        (
+            "a slot past the last disk",
+            |_| {},
+            mount_of(2, FIRST, vec![root_at(PATH)]),
+            VolumeFailure::DeviceNotFound,
+            "the slot has no block device in this guest",
+            NOT_KNOWN,
+        ),
+        (
+            "a root that is no virtio disk",
+            |fake| fake.state().root = Some(OTHER_DEVICE),
+            write_first(),
+            VolumeFailure::DeviceNotFound,
+            "the slot has no block device in this guest",
+            NOT_KNOWN,
+        ),
+        (
+            "a path that is refused and a slot past the last disk",
+            |fake| fake.path(PATH, At::Used),
+            mount_of(2, FIRST, vec![root_at(PATH)]),
+            VolumeFailure::PathNotEmpty,
+            "the mount path is a directory that is not empty",
+            NOT_KNOWN,
+        ),
+        (
+            "another file system on the slot's disk",
+            |_| {},
+            mount_of(0, SECOND, vec![root_at(PATH)]),
+            VolumeFailure::FilesystemMismatch,
+            "the slot's device does not carry the expected file system",
+            none_mounted,
+        ),
+        (
+            "no file system on the slot's disk",
+            |fake| {
+                fake.state().filesystems.remove("vdb");
+            },
+            write_first(),
+            VolumeFailure::FilesystemMismatch,
+            "the slot's device does not carry the expected file system",
+            none_mounted,
+        ),
+        (
+            "the volume at the path and another file system named",
+            |fake| fake.mounted(PATH, "vdb", "/", false),
+            mount_of(0, SECOND, vec![root_at(PATH)]),
+            VolumeFailure::PathIsMountPoint,
+            "another mount is at the mount path",
+            aftermath(true, false),
+        ),
+        (
+            "a disk that cannot be read",
+            |fake| fake.fault(Fault::Filesystem),
+            write_first(),
+            VolumeFailure::MountFailed,
+            "the slot's device could not be read",
+            none_mounted,
+        ),
+        (
+            "block devices that cannot be listed",
+            |fake| fake.fault(Fault::Disks),
+            write_first(),
+            VolumeFailure::MountFailed,
+            "the block devices could not be read",
+            NOT_KNOWN,
+        ),
+        (
+            "a root that cannot be found",
+            |fake| fake.fault(Fault::Root),
+            write_first(),
+            VolumeFailure::MountFailed,
+            "the block devices could not be read",
+            NOT_KNOWN,
+        ),
+        (
+            "a mount table that cannot be read",
+            |fake| fake.fault(Fault::MountsRead(1)),
+            write_first(),
+            VolumeFailure::MountFailed,
+            "the mount table could not be read",
+            NOT_KNOWN,
+        ),
+        (
+            "a path that cannot be read",
+            |fake| fake.fault(Fault::FindFolder),
+            write_first(),
+            VolumeFailure::MountFailed,
+            "the mount path could not be read",
+            none_mounted,
+        ),
+        (
+            "something else mounted at the base of the slot",
+            |fake| fake.mounted(BASE, "tmpfs", "/", false),
+            write_first(),
+            VolumeFailure::MountFailed,
+            "another mount is at the base of the slot",
+            none_mounted,
+        ),
+        (
+            "the volume mounted at the base and not for writing",
+            |fake| fake.mounted(BASE, "vdb", "/", true),
+            write_first(),
+            VolumeFailure::MountFailed,
+            "another mount is at the base of the slot",
+            aftermath(false, false),
+        ),
+    ];
+
+    for (name, arrange, request, failure, message, facts) in rows {
+        let (volumes, fake) = guest();
+        arrange(&fake);
+        let (mounts, folders) = (fake.mount_table(), fake.folders());
+
+        let error = volumes.mount(&request).unwrap_err();
+
+        assert_eq!(error.failure(), failure, "{name}");
+        assert_eq!(error.message(), message, "{name}");
+        assert_eq!(error.aftermath(), facts, "{name}");
+        assert_eq!(fake.changes(), NO_CHANGE, "{name}");
+        assert_eq!(fake.mount_table(), mounts, "{name}");
+        assert_eq!(fake.folders(), folders, "{name}");
+        assert!(!error.message().contains("/mnt"), "{name}");
+    }
+}
+
+#[test]
+fn a_mount_with_an_entry_that_is_not_for_writing_is_refused_before_any_system_call() {
+    for (name, entries) in unsupported_entries() {
+        let (volumes, fake) = guest();
+
+        let error = volumes.mount(&mount_of(0, FIRST, entries)).unwrap_err();
+
+        assert_eq!(error.failure(), VolumeFailure::EntriesUnsupported, "{name}");
+        assert_eq!(
+            error.message(),
+            "this guest mounts a volume only for writing",
+            "{name}"
+        );
+        assert_eq!(error.aftermath(), NOT_KNOWN, "{name}");
+        assert_eq!(fake.reads(), 0, "{name}");
+        assert_eq!(fake.changes(), NO_CHANGE, "{name}");
+    }
+}
+
+fn check_request(entries: Vec<VolumeMountEntry>) -> VolumeMountCheck {
+    validate_check_volume_mount(CheckVolumeMountRequest { entries }).unwrap()
+}
+
+/// Each row changes one thing of the guest. The check answers for the paths
+/// what a mount of a disk that is there answers, and changes nothing.
+#[test]
+fn a_check_answers_for_each_path_as_a_mount_does_and_changes_nothing() {
+    type Arrange = fn(&Fake);
+    let rows: [(&str, Arrange, Result<(), VolumeFailure>); 9] = [
+        ("nothing at the paths", |_| {}, Ok(())),
+        (
+            "an empty directory",
+            |fake| fake.path(PATH, At::Empty),
+            Ok(()),
+        ),
+        (
+            "a file at the path",
+            |fake| fake.path(PATH, At::File),
+            Err(VolumeFailure::PathNotDirectory),
+        ),
+        (
+            "entries in the directory",
+            |fake| fake.path(PATH, At::Used),
+            Err(VolumeFailure::PathNotEmpty),
+        ),
+        (
+            "entries in the directory of the last path",
+            |fake| fake.path(CACHE, At::Used),
+            Err(VolumeFailure::PathNotEmpty),
+        ),
+        (
+            "something else mounted at the path",
+            |fake| fake.mounted(PATH, "tmpfs", "/", false),
+            Err(VolumeFailure::PathIsMountPoint),
+        ),
+        (
+            "another volume mounted at the last path",
+            |fake| fake.mounted(CACHE, "vdc", "/", false),
+            Err(VolumeFailure::PathIsMountPoint),
+        ),
+        (
+            "a mount table that cannot be read",
+            |fake| fake.fault(Fault::MountsRead(1)),
+            Err(VolumeFailure::MountFailed),
+        ),
+        (
+            "a path that cannot be read",
+            |fake| fake.fault(Fault::FindFolder),
+            Err(VolumeFailure::MountFailed),
+        ),
+    ];
+
+    for (name, arrange, expected) in rows {
+        let (volumes, fake) = guest();
+        arrange(&fake);
+        let (mounts, folders) = (fake.mount_table(), fake.folders());
+        let entries = vec![
+            root_at(PATH),
+            directory_at(MODELS, "models/v1"),
+            directory_at(CACHE, "cache"),
+        ];
+
+        let answer = volumes.check(&check_request(entries));
+
+        if let Err(error) = &answer {
+            assert!(!error.message().contains("/mnt"), "{name}");
+        }
+        assert_eq!(answer.map_err(|error| error.failure()), expected, "{name}");
+        assert_eq!(fake.changes(), NO_CHANGE, "{name}");
+        assert_eq!(fake.mount_table(), mounts, "{name}");
+        assert_eq!(fake.folders(), folders, "{name}");
+
+        fake.state().table_reads = 0;
+        let mount = volumes.mount(&three_places());
+        assert_eq!(mount.map_err(|error| error.failure()), expected, "{name}");
+    }
+}
+
+/// The check names no slot, so it cannot know the mount at the path as the
+/// caller's own: a mount of the same volume again succeeds, a check does not.
+#[test]
+fn a_check_refuses_a_path_that_holds_a_mount_of_any_disk() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+    let changes = fake.changes();
+
+    let error = volumes
+        .check(&check_request(vec![root_at(PATH)]))
+        .unwrap_err();
+
+    assert_eq!(error.failure(), VolumeFailure::PathIsMountPoint);
+    assert_eq!(fake.changes(), changes);
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+}
+
+#[test]
+fn a_check_needs_no_disk_in_the_guest() {
+    let (volumes, fake) = guest();
+    {
+        let mut state = fake.state();
+        state.disks.clear();
+        state.root = None;
+        state.filesystems.clear();
+    }
+    for fault in [Fault::Disks, Fault::Root, Fault::Filesystem] {
+        fake.fault(fault);
+    }
+
+    assert_eq!(volumes.check(&check_request(vec![root_at(PATH)])), Ok(()));
+
+    // The mount table and the path, and no read of a disk.
+    assert_eq!(fake.reads(), 2);
+    assert_eq!(fake.changes(), NO_CHANGE);
+}
+
+#[test]
+fn a_check_with_an_entry_that_is_not_for_writing_is_refused_before_any_system_call() {
+    for (name, entries) in unsupported_entries() {
+        let (volumes, fake) = guest();
+
+        let error = volumes.check(&check_request(entries)).unwrap_err();
+
+        assert_eq!(error.failure(), VolumeFailure::EntriesUnsupported, "{name}");
+        assert_eq!(fake.reads(), 0, "{name}");
+        assert_eq!(fake.changes(), NO_CHANGE, "{name}");
+    }
+}
+
+/// Waits until the mount of another thread is inside its mount call, where
+/// it holds the lock of the guest, or has mounted.
+fn wait_for_the_mount_call(
+    fake: &Fake,
+    mount: &std::thread::ScopedJoinHandle<'_, Result<(), MountError>>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fake.mounting.load(Ordering::SeqCst) && fake.mount_table().is_empty() {
+        assert!(
+            !mount.is_finished(),
+            "the mount ended and mounted nothing, so nothing waited for a mount"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the mount did not reach its mount call in ten seconds"
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// A mount makes its directory before it binds. A check that ran between
+/// the two would pass a path that is taken.
+#[test]
+fn a_check_waits_for_a_mount_in_progress() {
+    let (volumes, fake) = guest();
+
+    std::thread::scope(|scope| {
+        let mount = scope.spawn(|| volumes.mount(&write_first()));
+        wait_for_the_mount_call(&fake, &mount);
+
+        let checked = volumes
+            .check(&check_request(vec![root_at(PATH)]))
+            .map_err(|error| error.failure());
+
+        assert_eq!(checked, Err(VolumeFailure::PathIsMountPoint));
+        assert_eq!(mount.join().ok(), Some(Ok(())), "the mount in progress");
+    });
+}
+
+/// An unmount that ran inside a mount would find no mount to take off, and
+/// the mount would then stay.
+#[test]
+fn an_unmount_waits_for_a_mount_in_progress() {
+    let (volumes, fake) = guest();
+
+    std::thread::scope(|scope| {
+        let mount = scope.spawn(|| volumes.mount(&three_places()));
+        wait_for_the_mount_call(&fake, &mount);
+
+        assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()));
+        assert_eq!(mount.join().ok(), Some(Ok(())), "the mount in progress");
+    });
+
+    assert_eq!(fake.mount_table(), NO_MOUNT);
+}
+
+/// What the host can say of slot 0 that takes no call for [`VOLUME_ID`] at
+/// counter 1, and the reason of each. A host at counter 2 is the case of an
+/// older call that comes after a newer one.
+fn answers_that_take_no_call() -> [(&'static str, HostSays, VolumeFailure); 5] {
+    [
+        ("no answer", Err(NoAnswer), VolumeFailure::SlotUnconfirmed),
+        ("an empty slot", Ok(None), VolumeFailure::SlotMismatch),
+        (
+            "another volume",
+            Ok(Some(holds("volume-b", 1))),
+            VolumeFailure::SlotMismatch,
+        ),
+        (
+            "a newer counter",
+            Ok(Some(holds(VOLUME_ID, 2))),
+            VolumeFailure::SlotMismatch,
+        ),
+        (
+            "a counter the call is ahead of",
+            Ok(Some(holds(VOLUME_ID, 0))),
+            VolumeFailure::SlotMismatch,
+        ),
+    ]
+}
+
+#[test]
+fn a_mount_the_host_does_not_take_reads_nothing_and_changes_nothing() {
+    for (row, says, failure) in answers_that_take_no_call() {
+        let (volumes, fake) = guest();
+        fake.state().host_says.insert(0, says);
+
+        let refused = volumes.mount(&three_places()).unwrap_err();
+
+        assert_eq!(refused.failure(), failure, "{row}");
+        assert_eq!(
+            refused.aftermath(),
+            VolumeMountAftermath {
+                path_bound: None,
+                undo_complete: None,
+            },
+            "{row}"
+        );
+        assert_eq!(fake.state().asks, [0], "{row}");
+        assert_eq!(fake.reads(), 0, "{row}");
+        assert_eq!(fake.changes(), NO_CHANGE, "{row}");
+        assert_eq!(fake.folders(), Vec::<PathBuf>::new(), "{row}");
+    }
+}
+
+#[test]
+fn an_unmount_the_host_does_not_take_reads_nothing_and_leaves_every_mount() {
+    for (row, says, failure) in answers_that_take_no_call() {
+        let (volumes, fake) = guest();
+        assert_eq!(volumes.mount(&three_places()), Ok(()), "{row}");
+        let (mounted, changes, reads) = (fake.mount_table(), fake.changes(), fake.reads());
+        fake.state().host_says.insert(0, says);
+
+        let refused = volumes.unmount(&unmount_request(0)).unwrap_err();
+
+        assert_eq!(refused.failure(), failure, "{row}");
+        assert_eq!(fake.state().asks, [0, 0], "{row}");
+        assert_eq!(fake.mount_table(), mounted, "{row}");
+        assert_eq!(mounted.len(), 4, "{row}");
+        assert_eq!(fake.changes(), changes, "{row}");
+        assert_eq!(fake.reads(), reads, "{row}");
+    }
+}
+
+/// The guest keeps no record of a slot. A call that was taken a moment ago
+/// is refused when the host holds something else by now, and taken again
+/// when the host holds the volume of the call again.
+#[test]
+fn each_call_asks_the_host_and_no_call_keeps_the_answer_of_another() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+    assert_eq!(volumes.mount(&write_first()), Ok(()), "the repeat");
+    assert_eq!(fake.state().asks, [0, 0]);
+    let mounted = fake.mount_table();
+
+    fake.state()
+        .host_says
+        .insert(0, Ok(Some(holds(VOLUME_ID, 2))));
+    let mount = volumes.mount(&write_first()).unwrap_err();
+    let unmount = volumes.unmount(&unmount_request(0)).unwrap_err();
+    assert_eq!(mount.failure(), VolumeFailure::SlotMismatch);
+    assert_eq!(unmount.failure(), VolumeFailure::SlotMismatch);
+    assert_eq!(fake.mount_table(), mounted);
+
+    fake.state().host_says.remove(&0);
+    assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()));
+    assert_eq!(fake.state().asks, [0, 0, 0, 0, 0]);
+    assert_eq!(fake.mount_table(), NO_MOUNT);
+}
+
+/// The host is asked for the slot of the call, and its answer for one slot
+/// takes no call of another.
+#[test]
+fn a_call_is_taken_by_the_answer_for_its_own_slot() {
+    let (volumes, fake) = guest();
+    fake.state().host_says.insert(0, Ok(None));
+
+    let second = mount_of(1, SECOND, vec![root_at(MODELS)]);
+    assert_eq!(volumes.mount(&second), Ok(()));
+    assert_eq!(
+        volumes.mount(&write_first()).unwrap_err().failure(),
+        VolumeFailure::SlotMismatch
+    );
+    assert_eq!(volumes.unmount(&unmount_request(1)), Ok(()));
+    assert_eq!(fake.state().asks, [1, 0, 1]);
+}
+
+/// A request this guest cannot mount is refused as it stands, so the host is
+/// not asked for it.
+#[test]
+fn a_request_the_guest_cannot_mount_asks_the_host_nothing() {
+    for (row, entries) in unsupported_entries() {
+        let (volumes, fake) = guest();
+
+        let refused = volumes.mount(&mount_of(0, FIRST, entries)).unwrap_err();
+
+        assert_eq!(
+            refused.failure(),
+            VolumeFailure::EntriesUnsupported,
+            "{row}"
+        );
+        assert_eq!(fake.state().asks, Vec::<u32>::new(), "{row}");
+    }
+}
+
+/// A host that says what the fake says, and of one slot only after the test
+/// lets it.
+struct SlowHost<'a> {
+    fake: &'a Fake,
+    slow_slot: u32,
+    asked: AtomicBool,
+    let_go: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl<'a> SlowHost<'a> {
+    fn new(fake: &'a Fake, slow_slot: u32) -> Self {
+        Self {
+            fake,
+            slow_slot,
+            asked: AtomicBool::new(false),
+            let_go: Mutex::new(false),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn answer(&self) {
+        *self.let_go.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.changed.notify_all();
+    }
+}
+
+impl SlotHost for SlowHost<'_> {
+    fn slot(&self, slot: u32) -> Result<Option<SlotContent>, NoAnswer> {
+        if slot == self.slow_slot {
+            self.asked.store(true, Ordering::SeqCst);
+            let mut let_go = self.let_go.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*let_go {
+                let_go = self
+                    .changed
+                    .wait(let_go)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+        self.fake.slot(slot)
+    }
+}
+
+/// Whether that came true in the time. It never panics, so a test can let
+/// its threads go before it fails.
+fn came_true(within: Duration, what: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + within;
+    while !what() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+    true
+}
+
+/// A newer call of a slot asks the host only after the call in progress of
+/// that slot is done. Here an unmount comes while a mount waits for its
+/// answer: it asks after the mount, so it takes off what the mount made.
+#[test]
+fn a_call_of_a_slot_asks_the_host_only_after_the_call_in_progress_of_that_slot() {
+    let (volumes, fake) = guest();
+    let slow = SlowHost::new(&fake, 0);
+
+    std::thread::scope(|scope| {
+        let mount = scope.spawn(|| volumes.volumes.mount(&three_places(), &slow));
+        let mount_asked = came_true(Duration::from_secs(10), || {
+            slow.asked.load(Ordering::SeqCst)
+        });
+        let unmount = scope.spawn(|| volumes.unmount(&unmount_request(0)));
+        // The fake is asked for slot 0 by the unmount, or by the slow host
+        // when it answers. Before the answer it can only be the unmount.
+        let asked_early = came_true(Duration::from_millis(300), || !fake.state().asks.is_empty());
+        slow.answer();
+        let woken = came_true(Duration::from_secs(10), || unmount.is_finished());
+        if !woken {
+            // Lets the thread go, so the test ends and can say what failed.
+            volumes.volumes.slots.freed.notify_all();
+        }
+
+        assert!(mount_asked, "the mount did not ask the host in ten seconds");
+        assert!(
+            !asked_early,
+            "the unmount asked while the mount was in progress"
+        );
+        assert!(woken, "the end of the mount did not wake the unmount");
+        assert_eq!(mount.join().ok(), Some(Ok(())), "the mount in progress");
+        assert_eq!(unmount.join().ok(), Some(Ok(())), "the unmount after it");
+    });
+
+    assert_eq!(fake.state().asks, [0, 0]);
+    assert_eq!(fake.mount_table(), NO_MOUNT);
+}
+
+/// The host may be slow to answer for one slot. A call of another slot does
+/// not wait for it, whether the call that waits is a mount or an unmount.
+#[test]
+fn a_call_of_another_slot_does_not_wait_for_an_answer_of_the_host() {
+    for (row, first_is_a_mount, mounts_at_the_end) in
+        [("a mount", true, 4), ("an unmount", false, 2)]
+    {
+        let (volumes, fake) = guest();
+        let slow = SlowHost::new(&fake, 0);
+        let second = mount_of(1, SECOND, vec![root_at(MODELS)]);
+
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                if first_is_a_mount {
+                    volumes
+                        .volumes
+                        .mount(&write_first(), &slow)
+                        .map_err(|error| error.failure())
+                } else {
+                    volumes
+                        .volumes
+                        .unmount(&unmount_request(0), &slow)
+                        .map_err(|error| error.failure())
+                }
+            });
+            let first_asked = came_true(Duration::from_secs(10), || {
+                slow.asked.load(Ordering::SeqCst)
+            });
+            let other = scope.spawn(|| volumes.mount(&second));
+            let other_done = came_true(Duration::from_secs(10), || other.is_finished());
+            let mounted_meanwhile = fake.mount_table().len();
+            slow.answer();
+
+            assert!(
+                first_asked,
+                "{row} of slot 0 did not ask the host in ten seconds"
+            );
+            assert!(
+                other_done,
+                "a call of slot 1 waited for the answer to {row} of slot 0"
+            );
+            assert_eq!(mounted_meanwhile, 2, "the mounts of slot 1 alone, {row}");
+            assert_eq!(
+                other.join().ok(),
+                Some(Ok(())),
+                "the mount of slot 1, {row}"
+            );
+            assert_eq!(first.join().ok(), Some(Ok(())), "{row} of slot 0");
+        });
+
+        assert_eq!(fake.mount_table().len(), mounts_at_the_end, "{row}");
+    }
+}
+
+/// A slot keeps its lock only while a call of it runs, also when the call
+/// dies, so a caller cannot grow the guest by naming many slots and a dead
+/// call does not shut its slot.
+#[test]
+fn a_slot_with_no_call_in_progress_holds_no_lock() {
+    let (volumes, fake) = guest();
+    let held = || volumes.volumes.slots.held.lock().unwrap().clone();
+
+    // Each check comes before the next call of the same slot: a slot that
+    // kept its lock would stop that call for good.
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+    assert_eq!(held(), BTreeSet::new(), "after a call that was done");
+    let no_disk = volumes.unmount(&unmount_request(7)).unwrap_err();
+    assert_eq!(no_disk.failure(), VolumeFailure::DeviceNotFound);
+    fake.state().host_says.insert(1, Err(NoAnswer));
+    let unconfirmed = volumes.unmount(&unmount_request(1)).unwrap_err();
+    assert_eq!(unconfirmed.failure(), VolumeFailure::SlotUnconfirmed);
+    assert_eq!(held(), BTreeSet::new(), "after calls that were refused");
+
+    assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()));
+    fake.state().dies_after = Some(fake.changes().len() + 1);
+    catch_unwind(AssertUnwindSafe(|| volumes.mount(&three_places()))).unwrap_err();
+    fake.state().dies_after = None;
+    assert_eq!(held(), BTreeSet::new(), "after a call that died");
+    assert_eq!(volumes.mount(&three_places()), Ok(()), "the slot is open");
+}
+
+/// Each row is a failure after every test passed and before the device is
+/// mounted. Nothing is mounted, no unmount is called, and each directory the
+/// call made for a path of the request stays.
+#[test]
+fn a_mount_that_fails_before_the_device_is_mounted_unmounts_nothing_and_keeps_the_paths_it_made() {
+    let to_the_base = three_places_to_the_base();
+    let rows = [
+        (
+            "the second path cannot be made",
+            Fault::MakeFolder,
+            1,
+            "the mount path could not be made",
+        ),
+        (
+            "another fills the path while the guest makes it",
+            Fault::MadeFolderIsUsed,
+            1,
+            "the mount path changed while the guest made it",
+        ),
+        (
+            "the base cannot be made",
+            Fault::PrivateFolder,
+            3,
+            "the base of the slot could not be made",
+        ),
+        (
+            "the mount call fails",
+            Fault::Mount,
+            4,
+            "the volume could not be mounted",
+        ),
+    ];
+    for (name, fault, changes, message) in rows {
+        let (volumes, fake) = guest();
+        // The first path is there, so the first directory to make is the
+        // second path.
+        fake.path(PATH, At::Empty);
+        fake.fault(fault);
+
+        let error = volumes.mount(&three_places()).unwrap_err();
+
+        assert_eq!(error.failure(), VolumeFailure::MountFailed, "{name}");
+        assert_eq!(error.message(), message, "{name}");
+        assert_eq!(error.aftermath(), aftermath(false, true), "{name}");
+        assert_eq!(
+            Some(fake.changes().as_slice()),
+            to_the_base.get(1..=changes),
+            "{name}"
+        );
+        assert_eq!(fake.mount_table(), NO_MOUNT, "{name}");
+    }
+
+    let (volumes, fake) = guest();
+    fake.fault(Fault::Mount);
+    volumes.mount(&three_places()).unwrap_err();
+    assert_eq!(
+        fake.folders(),
+        [CACHE, PATH, MODELS].map(PathBuf::from),
+        "a directory made for a path stays"
+    );
+}
+
+/// Each row is a failure after the device is mounted and before the first
+/// bind. The guest is as before: no mount of the device, and no directory
+/// in the volume that the call made. SPACE gave the workload no way to the
+/// disk, and the answer says so.
+#[test]
+fn a_mount_that_fails_before_its_first_bind_leaves_the_guest_as_before() {
+    type Arrange = fn(&Fake);
+    let unmount_base = [unmount_change(BASE)];
+    let rows: [(&str, Arrange, VolumeFailure, &str, &[Change]); 7] = [
+        (
+            "the mount is not in the mount table",
+            |fake| fake.fault(Fault::MountLandsNowhere),
+            VolumeFailure::MountFailed,
+            "the volume mount could not be confirmed",
+            &[],
+        ),
+        (
+            "another device is at the base after the mount",
+            |fake| fake.fault(Fault::AnotherDeviceLands),
+            VolumeFailure::MountFailed,
+            "the volume mount could not be confirmed",
+            &[],
+        ),
+        (
+            "the device is mounted and not for writing",
+            |fake| fake.fault(Fault::MountLandsReadOnly),
+            VolumeFailure::MountFailed,
+            "the volume mount could not be confirmed",
+            &unmount_base,
+        ),
+        (
+            "the mount table cannot be read after the mount",
+            |fake| fake.fault(Fault::MountsRead(2)),
+            VolumeFailure::MountFailed,
+            "the mount table could not be read after the mount",
+            &unmount_base,
+        ),
+        (
+            "the mounted volume cannot be opened",
+            |fake| fake.fault(Fault::MountedRoot),
+            VolumeFailure::MountFailed,
+            "the mounted volume could not be opened",
+            &unmount_base,
+        ),
+        (
+            "a directory of the volume cannot be read",
+            |fake| fake.fault(Fault::FolderBelow),
+            VolumeFailure::MountFailed,
+            "the subpath could not be read or made",
+            &unmount_base,
+        ),
+        (
+            "a subpath is a file of the volume",
+            |fake| fake.inside("vdb", "models", Inside::File),
+            VolumeFailure::SubpathNotDirectory,
+            "the subpath, or a part of it, is not a directory of the volume",
+            &unmount_base,
+        ),
+    ];
+    for (name, arrange, failure, message, undo) in rows {
+        let (volumes, fake) = guest();
+        arrange(&fake);
+
+        let error = volumes.mount(&three_places()).unwrap_err();
+
+        assert_eq!(error.failure(), failure, "{name}");
+        assert_eq!(error.message(), message, "{name}");
+        assert_eq!(error.aftermath(), aftermath(false, true), "{name}");
+        let mut expected = three_places_to_the_base();
+        expected.extend_from_slice(undo);
+        assert_eq!(fake.changes(), expected, "{name}");
+        assert_eq!(mounts_of_the_first_volume(&fake), NO_MOUNT, "{name}");
+        assert_eq!(fake.folders_inside("vdb"), Vec::<PathBuf>::new(), "{name}");
+    }
+}
+
+/// The guest removes a directory only inside the volume, only one this call
+/// made, only when it is empty, the innermost first, and before the volume
+/// is unmounted.
+#[test]
+fn a_mount_that_fails_before_its_first_bind_removes_the_directories_it_made_in_the_volume() {
+    let (volumes, fake) = guest();
+    fake.inside("vdb", "models", Inside::Folder);
+    fake.inside("vdb", "cache", Inside::File);
+    let request = mount_of(
+        0,
+        FIRST,
+        vec![
+            directory_at(MODELS, "models/v1/weights"),
+            directory_at(CACHE, "cache"),
+        ],
+    );
+
+    let error = volumes.mount(&request).unwrap_err();
+
+    assert_eq!(error.failure(), VolumeFailure::SubpathNotDirectory);
+    assert_eq!(error.aftermath(), aftermath(false, true));
+    assert_eq!(
+        fake.changes().get(4..),
+        Some(
+            [
+                make_below("models/v1"),
+                make_below("models/v1/weights"),
+                remove_below("models/v1/weights"),
+                remove_below("models/v1"),
+                unmount_change(BASE),
+            ]
+            .as_slice()
+        )
+    );
+    assert_eq!(fake.folders_inside("vdb"), [PathBuf::from("models")]);
+}
+
+/// The call that makes the directories fails after it made them.
+#[test]
+fn a_directory_made_in_the_volume_by_a_call_that_then_fails_is_removed() {
+    let (volumes, fake) = guest();
+    fake.fault(Fault::FolderBelowAfterMaking);
+
+    let error = volumes.mount(&three_places()).unwrap_err();
+
+    assert_eq!(error.message(), "the subpath could not be read or made");
+    let mut expected = three_places_to_the_base();
+    expected.extend([
+        make_below("models"),
+        make_below("models/v1"),
+        remove_below("models/v1"),
+        remove_below("models"),
+        unmount_change(BASE),
+    ]);
+    assert_eq!(fake.changes(), expected);
+}
+
+/// A directory that cannot be removed, or that is not empty by then, stays
+/// in the volume. The answer is still the failure of the mount, and the undo
+/// is complete: no mount of the device is left.
+#[test]
+fn a_directory_in_the_volume_that_cannot_be_removed_stays_and_the_mount_failure_is_the_answer() {
+    let (volumes, fake) = guest();
+    fake.inside("vdb", "cache", Inside::File);
+    fake.fault(Fault::RemoveBelow);
+
+    let error = volumes.mount(&three_places()).unwrap_err();
+
+    assert_eq!(error.failure(), VolumeFailure::SubpathNotDirectory);
+    assert_eq!(error.aftermath(), aftermath(false, true));
+    assert_eq!(
+        fake.folders_inside("vdb"),
+        ["models", "models/v1"].map(PathBuf::from)
+    );
+    assert_eq!(mounts_of_the_first_volume(&fake), NO_MOUNT);
+}
+
+/// Each row is a failure at or after the first bind call. Every mount of the
+/// device is taken off, the last made first. The answer says that a path was
+/// bound though the undo is complete, and no directory is removed.
+#[test]
+fn a_mount_that_fails_after_its_first_bind_call_says_a_path_was_bound_and_the_undo_complete() {
+    type Arrange = fn(&Fake);
+    let rows: [(&str, Arrange, &str, usize, &[&str]); 5] = [
+        (
+            "the first bind fails",
+            |fake| fake.fault(Fault::Bind(PathBuf::from(PATH))),
+            "a path could not be bound to the volume",
+            1,
+            &[BASE],
+        ),
+        (
+            "the second bind of three fails",
+            |fake| fake.fault(Fault::Bind(PathBuf::from(MODELS))),
+            "a path could not be bound to the volume",
+            2,
+            &[PATH, BASE],
+        ),
+        (
+            "the last bind fails",
+            |fake| fake.fault(Fault::Bind(PathBuf::from(CACHE))),
+            "a path could not be bound to the volume",
+            3,
+            &[MODELS, PATH, BASE],
+        ),
+        (
+            "the binds are not in the mount table",
+            |fake| fake.fault(Fault::BindLandsNowhere),
+            "the volume mount could not be confirmed",
+            3,
+            &[BASE],
+        ),
+        (
+            "the mount table cannot be read after the binds",
+            |fake| fake.fault(Fault::MountsRead(3)),
+            "the mount table could not be read after the binds",
+            3,
+            &[CACHE, MODELS, PATH, BASE],
+        ),
+    ];
+    for (name, arrange, message, binds, unmounts) in rows {
+        let (volumes, fake) = guest();
+        arrange(&fake);
+
+        let error = volumes.mount(&three_places()).unwrap_err();
+
+        assert_eq!(error.failure(), VolumeFailure::MountFailed, "{name}");
+        assert_eq!(error.message(), message, "{name}");
+        assert_eq!(error.aftermath(), aftermath(true, true), "{name}");
+        let mut expected = three_places_changes();
+        expected.truncate(8 + binds);
+        expected.extend(unmounts.iter().map(|path| unmount_change(path)));
+        assert_eq!(fake.changes(), expected, "{name}");
+        assert_eq!(fake.mount_table(), NO_MOUNT, "{name}");
+        assert_eq!(
+            fake.folders_inside("vdb"),
+            ["cache", "models", "models/v1"].map(PathBuf::from),
+            "{name}"
+        );
+    }
+}
+
+/// Each row keeps one mount of the device in the guest after a failed bind.
+/// The answer is the failure of the mount, never a reason of an unmount, and
+/// it says that the undo is not complete. The other mounts are taken off.
+#[test]
+fn a_mount_of_the_device_that_cannot_be_taken_off_stays_and_the_undo_is_not_complete() {
+    type Arrange = fn(&Fake);
+    let rows: [(&str, Arrange, &[&str], &[MountEntry]); 4] = [
+        (
+            "a path that is in use",
+            |fake| fake.fault(Fault::Busy(PathBuf::from(PATH))),
+            &[MODELS, PATH, BASE],
+            &[entry(PATH, "/")],
+        ),
+        (
+            "an unmount that fails",
+            |fake| fake.fault(Fault::Unmount),
+            &[MODELS, PATH, BASE],
+            &[
+                entry(BASE, "/"),
+                entry(PATH, "/"),
+                entry(MODELS, "/models/v1"),
+            ],
+        ),
+        (
+            "a mount table that cannot be read for the undo",
+            |fake| fake.fault(Fault::MountsRead(3)),
+            &[],
+            &[
+                entry(BASE, "/"),
+                entry(PATH, "/"),
+                entry(MODELS, "/models/v1"),
+            ],
+        ),
+        (
+            "a mount table that cannot be read after the undo",
+            |fake| fake.fault(Fault::MountsRead(4)),
+            &[MODELS, PATH, BASE],
+            &[],
+        ),
+    ];
+    for (name, arrange, unmounts, left) in rows {
+        let (volumes, fake) = guest();
+        fake.fault(Fault::Bind(PathBuf::from(CACHE)));
+        arrange(&fake);
+
+        let error = volumes.mount(&three_places()).unwrap_err();
+
+        assert_eq!(error.failure(), VolumeFailure::MountFailed, "{name}");
+        assert_eq!(
+            error.message(),
+            "a path could not be bound to the volume",
+            "{name}"
+        );
+        assert_eq!(error.aftermath(), aftermath(true, false), "{name}");
+        let mut expected = three_places_changes();
+        expected.extend(unmounts.iter().map(|path| unmount_change(path)));
+        assert_eq!(fake.changes(), expected, "{name}");
+        assert_eq!(fake.mount_table(), left, "{name}");
+    }
+}
+
+/// One call makes the paths of a volume. Each row has a mount of the first
+/// volume's device beside the base, and a request with a path that does not
+/// show the volume. The mount is refused. Nothing is made, mounted or taken
+/// off, and the answer says that a path shows the device and that the guest
+/// holds a mount of it.
+#[test]
+fn a_mount_with_a_path_the_mounted_volume_does_not_show_is_refused_and_changes_nothing() {
+    type Arrange = fn(&Asked, &Fake);
+    let mounted_at_one_path: Arrange = |volumes, _| {
+        assert_eq!(volumes.mount(&write_first()), Ok(()));
+    };
+    let rows: [(&str, Arrange, VolumeMount); 5] = [
+        (
+            "one path more than an earlier call mounted",
+            mounted_at_one_path,
+            three_places(),
+        ),
+        (
+            "another path than an earlier call mounted",
+            mounted_at_one_path,
+            mount_of(0, FIRST, vec![directory_at(MODELS, "models")]),
+        ),
+        (
+            "an empty directory at the path that is new",
+            |volumes, fake| {
+                assert_eq!(volumes.mount(&write_first()), Ok(()));
+                fake.path(MODELS, At::Empty);
+            },
+            mount_of(0, FIRST, vec![directory_at(MODELS, "models")]),
+        ),
+        (
+            "a bind of the volume that the guest finds and no mount at the base",
+            |_, fake| fake.mounted(PATH, "vdb", "/", false),
+            three_places(),
+        ),
+        (
+            "a mount of the volume under a mount of another device",
+            |_, fake| {
+                fake.mounted("/mnt/old", "vdb", "/", false);
+                fake.mounted("/mnt/old", "tmpfs", "/", false);
+            },
+            write_first(),
+        ),
+    ];
+
+    for (name, arrange, request) in rows {
+        let (volumes, fake) = guest();
+        arrange(&volumes, &fake);
+        let (changes, mounts) = (fake.changes(), fake.mount_table());
+        let (folders, inside) = (fake.folders(), fake.folders_inside("vdb"));
+
+        let error = volumes.mount(&request).unwrap_err();
+
+        assert_eq!(error.failure(), VolumeFailure::PathsMismatch, "{name}");
+        assert_eq!(
+            error.message(),
+            "the volume is mounted already, and a path of the request does not show it",
+            "{name}"
+        );
+        assert_eq!(error.aftermath(), aftermath(true, false), "{name}");
+        assert_eq!(fake.changes(), changes, "{name}");
+        assert_eq!(fake.mount_table(), mounts, "{name}");
+        assert_eq!(fake.folders(), folders, "{name}");
+        assert_eq!(fake.folders_inside("vdb"), inside, "{name}");
+    }
+}
+
+/// Each row names only paths that show the volume already: the paths of the
+/// first call in another order, and fewer paths than are mounted. The answer
+/// is a success, and nothing is mounted or taken off.
+#[test]
+fn a_mount_that_names_only_paths_that_show_the_volume_succeeds_and_changes_nothing() {
+    let rows = [
+        (
+            "the same paths in another order",
+            vec![
+                directory_at(CACHE, "cache"),
+                root_at(PATH),
+                directory_at(MODELS, "models/v1"),
+            ],
+        ),
+        (
+            "fewer paths than are mounted",
+            vec![directory_at(MODELS, "models/v1")],
+        ),
+    ];
+    for (name, entries) in rows {
+        let (volumes, fake) = guest();
+        assert_eq!(volumes.mount(&three_places()), Ok(()), "{name}");
+        let (changes, folders) = (fake.changes(), fake.folders());
+
+        assert_eq!(
+            volumes.mount(&mount_of(0, FIRST, entries)),
+            Ok(()),
+            "{name}"
+        );
+
+        assert_eq!(fake.changes(), changes, "{name}");
+        assert_eq!(fake.mount_table(), three_places_table(), "{name}");
+        assert_eq!(fake.folders(), folders, "{name}");
+    }
+}
+
+/// The agent dies right after that change of [`three_places`] in a new
+/// guest; what it mounted stays. The answer is the guest as a new agent
+/// finds it.
+fn guest_after_the_agent_died(after: usize) -> (Asked, Fake) {
+    let (volumes, fake) = guest();
+    fake.state().dies_after = Some(after);
+    catch_unwind(AssertUnwindSafe(|| volumes.mount(&three_places()))).unwrap_err();
+    fake.state().dies_after = None;
+    assert_eq!(fake.changes().len(), after);
+    (Asked::new(fake.clone()), fake)
+}
+
+/// The count of changes of [`three_places`] up to the mount at the base.
+const TO_THE_BASE: usize = 5;
+
+/// A call that stopped with no path bound, or with every path bound, is
+/// finished by its repeat.
+#[test]
+fn a_mount_that_stopped_outside_its_binds_is_finished_by_its_repeat_and_mounts_nothing_twice() {
+    let rows = [
+        ("after the mount at the base", TO_THE_BASE),
+        ("after the last bind", 11),
+    ];
+    for (name, after) in rows {
+        let (volumes, fake) = guest_after_the_agent_died(after);
+
+        assert_eq!(volumes.mount(&three_places()), Ok(()), "{name}");
+
+        assert_eq!(fake.mount_table(), three_places_table(), "{name}");
+        assert_eq!(fake.changes(), three_places_changes(), "{name}");
+    }
+}
+
+/// A call that stopped with some paths bound and not all is not finished by
+/// its repeat. The repeat is refused, and every mount stays as the agent left
+/// it.
+#[test]
+fn a_mount_that_stopped_between_its_binds_is_refused_at_its_repeat_and_keeps_every_mount() {
+    let rows = [
+        ("after the first bind", 9, 2),
+        ("after the second bind", 10, 3),
+    ];
+    for (name, after, mounted) in rows {
+        let (volumes, fake) = guest_after_the_agent_died(after);
+        let (mounts, folders) = (fake.mount_table(), fake.folders());
+
+        let error = volumes.mount(&three_places()).unwrap_err();
+
+        assert_eq!(error.failure(), VolumeFailure::PathsMismatch, "{name}");
+        assert_eq!(error.aftermath(), aftermath(true, false), "{name}");
+        assert_eq!(fake.changes().len(), after, "{name}");
+        assert_eq!(fake.mount_table(), mounts, "{name}");
+        assert_eq!(mounts.len(), mounted, "{name}");
+        assert_eq!(fake.folders(), folders, "{name}");
+    }
+}
+
+/// The repeat after the restart fails at its last bind. The undo goes by the
+/// device, so it also takes off the mount at the base that the agent made
+/// before it died.
+#[test]
+fn a_repeat_that_fails_after_a_restart_leaves_no_mount_of_the_device() {
+    let (volumes, fake) = guest_after_the_agent_died(TO_THE_BASE);
+    fake.fault(Fault::Bind(PathBuf::from(CACHE)));
+
+    let error = volumes.mount(&three_places()).unwrap_err();
+
+    assert_eq!(error.failure(), VolumeFailure::MountFailed);
+    assert_eq!(error.aftermath(), aftermath(true, true));
+    assert_eq!(fake.mount_table(), NO_MOUNT);
+    assert_eq!(
+        fake.changes().get(11..),
+        Some([MODELS, PATH, BASE].map(unmount_change).as_slice())
+    );
+}
+
+/// A call that ended in a panic holds nothing back from the next call.
+#[test]
+fn a_call_after_a_call_that_died_still_runs() {
+    let (volumes, fake) = guest();
+    fake.state().dies_after = Some(5);
+    catch_unwind(AssertUnwindSafe(|| volumes.mount(&three_places()))).unwrap_err();
+    fake.state().dies_after = None;
+
+    assert_eq!(volumes.mount(&three_places()), Ok(()));
+    assert_eq!(
+        volumes
+            .check(&check_request(vec![root_at("/mnt/free")]))
+            .map_err(|error| error.failure()),
+        Ok(())
+    );
+    assert_eq!(fake.mount_table(), three_places_table());
+}
+
+#[test]
+fn mounts_run_one_at_a_time() {
+    let (volumes, fake) = guest();
+    let first = mount_of(0, FIRST, vec![root_at("/mnt/one")]);
+    let second = mount_of(1, SECOND, vec![root_at("/mnt/two")]);
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| assert_eq!(volumes.mount(&first), Ok(())));
+        scope.spawn(|| assert_eq!(volumes.mount(&second), Ok(())));
+    });
+
+    assert_eq!(fake.mount_table().len(), 4);
+    assert_eq!(fake.overlaps.load(Ordering::SeqCst), 0);
+}
+
+/// The second volume at one path, beside the first volume at three.
+fn two_volumes() -> (Asked, Fake, [MountEntry; 2]) {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&three_places()), Ok(()));
+    let second = mount_of(1, SECOND, vec![root_at("/mnt/two")]);
+    assert_eq!(volumes.mount(&second), Ok(()));
+    let others = [
+        entry_of("/run/space-volumes/1", 32, "/", false),
+        entry_of("/mnt/two", 32, "/", false),
+    ];
+    (volumes, fake, others)
+}
+
+/// The unmount calls since the guest had that many changes.
+fn unmounts_since(fake: &Fake, before: usize) -> Vec<Change> {
+    fake.changes().split_off(before)
+}
+
+#[test]
+fn unmount_takes_every_mount_of_the_slots_device_off_each_path_before_the_base() {
+    let (volumes, fake, others) = two_volumes();
+    let before = fake.changes().len();
+
+    assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()));
+
+    assert_eq!(
+        unmounts_since(&fake, before),
+        [
+            unmount_change(CACHE),
+            unmount_change(MODELS),
+            unmount_change(PATH),
+            unmount_change(BASE),
+        ]
+    );
+    assert_eq!(fake.mount_table(), others);
+}
+
+#[test]
+fn a_repeat_of_an_unmount_succeeds_and_changes_nothing() {
+    let (volumes, fake, others) = two_volumes();
+    assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()));
+    let before = fake.changes().len();
+
+    assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()));
+
+    assert_eq!(unmounts_since(&fake, before), NO_CHANGE);
+    assert_eq!(fake.mount_table(), others);
+
+    let (never_mounted, fake) = guest();
+    assert_eq!(never_mounted.unmount(&unmount_request(0)), Ok(()));
+    assert_eq!(fake.changes(), NO_CHANGE);
+}
+
+/// Each row changes one thing of the guest or of the request, and no unmount
+/// call is made.
+#[test]
+fn an_unmount_that_is_refused_unmounts_nothing() {
+    let rows = [
+        (
+            "a slot past the last disk",
+            None,
+            2,
+            VolumeFailure::DeviceNotFound,
+            "the slot has no block device in this guest",
+        ),
+        (
+            "a mount table that cannot be read",
+            Some(Fault::MountsRead(1)),
+            0,
+            VolumeFailure::UnmountFailed,
+            "the mount table could not be read",
+        ),
+        (
+            "block devices that cannot be listed",
+            Some(Fault::Disks),
+            0,
+            VolumeFailure::UnmountFailed,
+            "the block devices could not be read",
+        ),
+        (
+            "a root disk that cannot be found",
+            Some(Fault::Root),
+            0,
+            VolumeFailure::UnmountFailed,
+            "the block devices could not be read",
+        ),
+    ];
+
+    for (name, fault, slot, failure, message) in rows {
+        let (volumes, fake, _) = two_volumes();
+        let before = fake.changes().len();
+        let mounts = fake.mount_table();
+        if let Some(fault) = fault {
+            let fault = match fault {
+                Fault::MountsRead(read) => Fault::MountsRead(fake.state().table_reads + read),
+                other => other,
+            };
+            fake.fault(fault);
+        }
+
+        let error = volumes.unmount(&unmount_request(slot)).unwrap_err();
+
+        assert_eq!(error.failure(), failure, "{name}");
+        assert_eq!(unmounts_since(&fake, before), NO_CHANGE, "{name}");
+        assert_eq!(fake.mount_table(), mounts, "{name}");
+        assert_eq!(error.message(), message, "{name}");
+    }
+}
+
+/// A change of the guest, the paths of the unmount calls it leads to, the
+/// mounts of the volume that stay, and the answer.
+type Kept<'a> = (
+    &'a str,
+    fn(&Fake),
+    &'a [&'a str],
+    &'a [MountEntry],
+    VolumeFailure,
+);
+
+/// Each row keeps one mount of the volume in the guest. The unmount goes on
+/// to the other mounts of the volume, fails, and leaves the other volume.
+#[test]
+fn an_unmount_that_cannot_take_a_mount_off_fails_and_keeps_that_mount() {
+    let all = [CACHE, MODELS, PATH, BASE];
+    let rows: [Kept; 4] = [
+        (
+            "a path in use",
+            |fake| fake.fault(Fault::Busy(PathBuf::from(MODELS))),
+            &all,
+            &[entry(MODELS, "/models/v1")],
+            VolumeFailure::UnmountBusy,
+        ),
+        (
+            "the base in use",
+            |fake| fake.fault(Fault::Busy(PathBuf::from(BASE))),
+            &all,
+            &[entry(BASE, "/")],
+            VolumeFailure::UnmountBusy,
+        ),
+        (
+            "a path under a mount of another device",
+            |fake| fake.mounted(MODELS, "tmpfs", "/", false),
+            &[CACHE, PATH, BASE],
+            &[
+                entry(MODELS, "/models/v1"),
+                MountEntry {
+                    device: OTHER_DEVICE,
+                    ..entry(MODELS, "/")
+                },
+            ],
+            VolumeFailure::UnmountBusy,
+        ),
+        (
+            "unmount calls that fail",
+            |fake| fake.fault(Fault::Unmount),
+            &all,
+            &three_places_table(),
+            VolumeFailure::UnmountFailed,
+        ),
+    ];
+
+    for (name, arrange, calls, left, failure) in rows {
+        let (volumes, fake, others) = two_volumes();
+        arrange(&fake);
+        let before = fake.changes().len();
+
+        let error = volumes.unmount(&unmount_request(0)).unwrap_err();
+
+        assert_eq!(error.failure(), failure, "{name}");
+        let calls: Vec<Change> = calls.iter().map(|path| unmount_change(path)).collect();
+        assert_eq!(unmounts_since(&fake, before), calls, "{name}");
+        let mut table = fake.mount_table();
+        table.retain(|mount| !others.contains(mount));
+        assert_eq!(table, left, "{name}");
+        assert_eq!(fake.mount_table().len(), left.len() + 2, "{name}");
+        assert!(!error.message().contains("/mnt"), "{name}");
+    }
+}
+
+/// The unmount calls answer "done", and the table is what counts.
+#[test]
+fn an_unmount_fails_when_the_mount_table_cannot_be_read_after_the_unmounts() {
+    let (volumes, fake, others) = two_volumes();
+    let second_read = fake.state().table_reads + 2;
+    fake.fault(Fault::MountsRead(second_read));
+
+    let error = volumes.unmount(&unmount_request(0)).unwrap_err();
+
+    assert_eq!(error.failure(), VolumeFailure::UnmountFailed);
+    assert_eq!(error.message(), "the mount table could not be read");
+    assert_eq!(fake.mount_table(), others);
+}
+
+/// No mount of the device is left in either row, and the disk must stay.
+#[test]
+fn an_unmount_fails_while_the_device_is_not_free() {
+    let rows = [
+        (
+            Fault::DeviceHeld,
+            VolumeFailure::UnmountBusy,
+            "the device of the slot is still in use",
+        ),
+        (
+            Fault::DeviceOpen,
+            VolumeFailure::UnmountFailed,
+            "the device of the slot could not be opened",
+        ),
+    ];
+    for (fault, failure, message) in rows {
+        let (volumes, fake, others) = two_volumes();
+        fake.fault(fault.clone());
+
+        let error = volumes.unmount(&unmount_request(0)).unwrap_err();
+
+        assert_eq!(error.failure(), failure);
+        assert_eq!(error.message(), message);
+        assert_eq!(fake.mount_table(), others);
+
+        let (never_mounted, fake) = guest();
+        fake.fault(fault);
+        let error = never_mounted.unmount(&unmount_request(0)).unwrap_err();
+        assert_eq!(error.failure(), failure);
+        assert_eq!(fake.changes(), NO_CHANGE);
+    }
+}
+
+#[test]
+fn a_repeat_after_an_unmount_that_failed_takes_off_what_is_left() {
+    let (volumes, fake, others) = two_volumes();
+    fake.fault(Fault::Busy(PathBuf::from(MODELS)));
+    let error = volumes.unmount(&unmount_request(0)).unwrap_err();
+    assert_eq!(error.failure(), VolumeFailure::UnmountBusy);
+    fake.state().faults.clear();
+    let before = fake.changes().len();
+
+    assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()));
+
+    assert_eq!(unmounts_since(&fake, before), [unmount_change(MODELS)]);
+    assert_eq!(fake.mount_table(), others);
+}
+
+fn root() -> DeviceNumber {
+    DeviceNumber {
+        major: 254,
+        minor: 0,
+    }
+}
+
+fn names(disks: &[VirtioDisk], slots: u32) -> Vec<Option<&str>> {
+    (0..slots)
+        .map(|slot| slot_disk(disks, root(), slot).map(|disk| disk.name.as_str()))
+        .collect()
+}
+
+/// The names say the opposite of the bus, and the bus wins.
+#[test]
+fn a_slot_is_a_place_on_the_bus_after_the_root_and_not_a_disk_name() {
+    for (root_bus, first_bus, second_bus) in [
+        ("virtio-mmio.0", "virtio-mmio.1", "virtio-mmio.10"),
+        (
+            "d0000000.virtio_mmio",
+            "d0001000.virtio_mmio",
+            "d000a000.virtio_mmio",
+        ),
+        ("LNRO0005:00", "LNRO0005:01", "LNRO0005:0a"),
+        ("0000:00:03.0", "0000:00:04.0", "0000:00:10.0"),
+    ] {
+        let disks = [
+            disk("vdb", 16, second_bus),
+            disk("vdc", 32, first_bus),
+            disk("vda", 0, root_bus),
+        ];
+        assert_eq!(
+            names(&disks, 3),
+            [Some("vdc"), Some("vdb"), None],
+            "{root_bus}"
+        );
+    }
+}
+
+#[test]
+fn a_disk_before_the_root_on_the_bus_is_no_slot() {
+    let disks = [
+        disk("vda", 0, "virtio-mmio.1"),
+        disk("vdb", 16, "virtio-mmio.0"),
+        disk("vdc", 32, "virtio-mmio.2"),
+    ];
+    assert_eq!(names(&disks, 2), [Some("vdc"), None]);
+}
+
+/// Each row changes the bus device of the slot's disk, or the root, to one
+/// that gives no order.
+#[test]
+fn a_bus_that_gives_no_order_gives_no_disk() {
+    for second_bus in [
+        "virtio-mmio.1",
+        "virtio-mmio.+2",
+        "virtio-mmio.",
+        "virtio-mmio.x",
+        "0000:00:04.0",
+        "0000:00:04",
+        "g0000000.virtio_mmio",
+        "LNRO0005:zz",
+        "usb1",
+        "",
+    ] {
+        let disks = [
+            disk("vda", 0, "virtio-mmio.0"),
+            disk("vdb", 16, "virtio-mmio.1"),
+            disk("vdc", 32, second_bus),
+        ];
+        assert_eq!(names(&disks, 2), [None, None], "{second_bus:?}");
+    }
+
+    let disks = [
+        disk("vdb", 16, "virtio-mmio.1"),
+        disk("vdc", 32, "virtio-mmio.2"),
+    ];
+    assert_eq!(names(&disks, 1), [None], "no root among the disks");
+}
+
+fn pci_names(first_bus: &str, second_bus: &str) -> Vec<Option<&'static str>> {
+    let disks = [
+        disk("vdb", 16, second_bus),
+        disk("vdc", 32, first_bus),
+        disk("vda", 0, "0000:00:00.0"),
+    ];
+    (0..2)
+        .map(|slot| {
+            slot_disk(&disks, root(), slot).map(|disk| match disk.name.as_str() {
+                "vdb" => "second",
+                _ => "first",
+            })
+        })
+        .collect()
+}
+
+/// Each row is two PCI addresses, the lower first. Only one part differs by
+/// one step, and the part to its right is at its highest in the lower
+/// address, so each part must count for more than all parts to its right.
+#[test]
+fn pci_disks_are_ordered_by_domain_then_bus_then_device_then_function() {
+    for (lower, higher) in [
+        ("0000:00:01.0", "0000:00:01.1"),
+        ("0000:00:01.7", "0000:00:02.0"),
+        ("0000:00:1f.7", "0000:01:00.0"),
+        ("0000:ff:1f.7", "0001:00:00.0"),
+        ("0000:00:00.1", "ffff:ff:1f.7"),
+    ] {
+        assert_eq!(
+            pci_names(lower, higher),
+            [Some("first"), Some("second")],
+            "{lower} {higher}"
+        );
+        assert_eq!(
+            pci_names(higher, lower),
+            [Some("second"), Some("first")],
+            "{higher} {lower}"
+        );
+    }
+}
+
+/// Each part of a PCI address is taken at its highest value and refused one
+/// above it.
+#[test]
+fn a_pci_address_past_the_highest_value_of_a_part_gives_no_disk() {
+    for (highest, above) in [
+        ("ffff:00:01.0", "10000:00:01.0"),
+        ("0000:ff:01.0", "0000:100:01.0"),
+        ("0000:00:1f.0", "0000:00:20.0"),
+        ("0000:00:01.7", "0000:00:01.8"),
+    ] {
+        assert_eq!(
+            pci_names("0000:00:00.1", highest),
+            [Some("first"), Some("second")],
+            "{highest}"
+        );
+        assert_eq!(pci_names("0000:00:00.1", above), [None, None], "{above}");
+    }
+}

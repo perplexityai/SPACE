@@ -51,6 +51,7 @@ members = [
     "crates/l40_api/spaced/guest/server",
     "crates/l40_api/spaced/guest/port/forward",
     "crates/l40_api/spaced/guest/update",
+    "crates/l40_api/spaced/guest/volume/mount",
     "crates/l40_api/spaced/host/client",
     "crates/l40_api/spaced/host/server",
     "crates/test_support/test/env",
@@ -755,6 +756,7 @@ pplx-space-spaced-guest-rpc-status = { path = "crates/l40_api/spaced/guest/rpc/s
 pplx-space-spaced-protocol = { path = "crates/l20_domain/spaced/protocol" }
 pplx-space-spaced-update = { path = "crates/l20_domain/spaced/update" }
 pplx-space-spaced-guest-update = { path = "crates/l40_api/spaced/guest/update" }
+pplx-space-spaced-guest-volume-mount = { path = "crates/l40_api/spaced/guest/volume/mount" }
 pplx-space-spaced-client = { path = "crates/l40_api/spaced/client" }
 pplx-space-spaced-guest-client = { path = "crates/l40_api/spaced/guest/client" }
 pplx-space-spaced-guest-server = { path = "crates/l40_api/spaced/guest/server" }

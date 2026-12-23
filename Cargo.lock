@@ -10340,6 +10340,7 @@ dependencies = [
  "pplx-space-spaced-guest-port-forward",
  "pplx-space-spaced-guest-protocol",
  "pplx-space-spaced-guest-update",
+ "pplx-space-spaced-guest-volume-mount",
  "pplx-space-spaced-protocol",
  "pplx-space-spaced-update",
  "pplx-space-test-env",
@@ -10396,6 +10397,17 @@ dependencies = [
  "thiserror 2.0.20",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "pplx-space-spaced-guest-volume-mount"
+version = "0.8.3"
+dependencies = [
+ "nix 0.31.3",
+ "pplx-space-spaced-guest-protocol",
+ "tempfile",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

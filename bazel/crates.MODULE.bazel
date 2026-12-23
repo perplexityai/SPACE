@@ -1617,6 +1617,11 @@ crate.annotation(
     repositories = ["space_crates"],
 )
 crate.annotation(
+    crate = "pplx-space-spaced-guest-volume-mount",
+    crate_features = [],
+    repositories = ["space_crates"],
+)
+crate.annotation(
     crate = "pplx-space-spaced-host-client",
     crate_features = [],
     repositories = ["space_crates"],

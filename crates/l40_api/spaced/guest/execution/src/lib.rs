@@ -47,7 +47,10 @@ mod placement;
 mod process;
 mod worker_executable;
 pub use attached::{AttachedCommand, AttachedProgram};
-pub use execution::{CreateExecutionServiceError, ExecutionService, ExecutionServiceConfig};
+pub use execution::{
+    CreateExecutionServiceError, DefaultOperationOwnerError, ExecutionService,
+    ExecutionServiceConfig,
+};
 use idempotency::IdempotencyStore;
 pub use identity_policy::IdentityPolicy;
 pub use placement::ExecutionCgroups;

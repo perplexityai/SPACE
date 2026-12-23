@@ -80,6 +80,8 @@ service Filesystem {
 // Requires GUEST_OPERATION_VOLUME_MOUNT; a guest that does not advertise it
 // has no such service.
 service Volumes {
+  // Changes nothing in the guest.
+  rpc CheckMount(space.spaced.volumes.v1.CheckVolumeMountRequest) returns (space.spaced.volumes.v1.CheckVolumeMountResponse);
   rpc Mount(space.spaced.volumes.v1.MountVolumeRequest) returns (space.spaced.volumes.v1.MountVolumeResponse);
   rpc Unmount(space.spaced.volumes.v1.UnmountVolumeRequest) returns (space.spaced.volumes.v1.UnmountVolumeResponse);
 }

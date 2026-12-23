@@ -149,12 +149,23 @@ fn volume_failures_keep_their_wire_reason_and_code() {
     use VolumeFailure::*;
     let expected = [
         (
+            EntriesInvalid,
+            "volume-entries-invalid",
+            Code::InvalidArgument,
+        ),
+        (
+            EntriesUnsupported,
+            "volume-entries-unsupported",
+            Code::InvalidArgument,
+        ),
+        (
             AccessInvalid,
             "volume-access-invalid",
             Code::InvalidArgument,
         ),
         (PathInvalid, "volume-path-invalid", Code::InvalidArgument),
         (PathReserved, "volume-path-reserved", Code::InvalidArgument),
+        (PathsOverlap, "volume-paths-overlap", Code::InvalidArgument),
         (
             SubpathInvalid,
             "volume-subpath-invalid",
@@ -164,6 +175,18 @@ fn volume_failures_keep_their_wire_reason_and_code() {
             FilesystemUuidInvalid,
             "volume-filesystem-uuid-invalid",
             Code::InvalidArgument,
+        ),
+        (VolumeIdInvalid, "volume-id-invalid", Code::InvalidArgument),
+        (
+            CounterInvalid,
+            "volume-counter-invalid",
+            Code::InvalidArgument,
+        ),
+        (SlotUnconfirmed, "volume-slot-unconfirmed", Code::Aborted),
+        (
+            SlotMismatch,
+            "volume-slot-mismatch",
+            Code::FailedPrecondition,
         ),
         (
             PathNotDirectory,
@@ -181,6 +204,21 @@ fn volume_failures_keep_their_wire_reason_and_code() {
             Code::FailedPrecondition,
         ),
         (
+            PathsMismatch,
+            "volume-paths-mismatch",
+            Code::FailedPrecondition,
+        ),
+        (
+            SubpathNotDirectory,
+            "volume-subpath-not-directory",
+            Code::FailedPrecondition,
+        ),
+        (
+            DefaultUserNotFound,
+            "volume-default-user-not-found",
+            Code::FailedPrecondition,
+        ),
+        (
             DeviceNotFound,
             "volume-device-not-found",
             Code::FailedPrecondition,
@@ -191,7 +229,6 @@ fn volume_failures_keep_their_wire_reason_and_code() {
             Code::FailedPrecondition,
         ),
         (MountFailed, "volume-mount-failed", Code::Internal),
-        (NotMounted, "volume-not-mounted", Code::FailedPrecondition),
         (UnmountBusy, "volume-unmount-busy", Code::FailedPrecondition),
         (UnmountFailed, "volume-unmount-failed", Code::Internal),
     ];
@@ -240,32 +277,288 @@ fn volume_calls_keep_their_wire_form() {
 
     use crate::proto::{
         bridge_guest::volumes_server,
-        volumes::{MountVolumeRequest, UnmountVolumeRequest, VolumeAccess},
+        volumes::{MountVolumeRequest, UnmountVolumeRequest, VolumeAccess, VolumeMountEntry},
     };
 
     // A guest in a dormant snapshot decodes what a newer host sends, so the
     // field numbers and the service name cannot move.
     let mount = MountVolumeRequest {
         slot: 1,
-        path: "/d".to_string(),
-        access: VolumeAccess::Write as i32,
-        subpath: Some("s".to_string()),
         filesystem_uuid: "u".to_string(),
+        volume_id: "v".to_string(),
+        counter: 3,
+        entries: vec![
+            VolumeMountEntry {
+                path: "/d".to_string(),
+                subpath: Some("s".to_string()),
+                access: VolumeAccess::Write as i32,
+            },
+            VolumeMountEntry {
+                path: "/e".to_string(),
+                subpath: None,
+                access: VolumeAccess::Read as i32,
+            },
+        ],
     };
     assert_eq!(
         mount.encode_to_vec(),
         [
-            0x08, 1, 0x12, 2, b'/', b'd', 0x18, 2, 0x22, 1, b's', 0x2a, 1, b'u'
+            0x08, 1, 0x2a, 1, b'u', 0x32, 1, b'v', 0x38, 3, // slot, uuid, id, counter
+            0x42, 9, 0x0a, 2, b'/', b'd', 0x12, 1, b's', 0x18,
+            2, // entry: path, subpath, access
+            0x42, 6, 0x0a, 2, b'/', b'e', 0x18, 1, // entry: path, access
         ]
     );
     let unmount = UnmountVolumeRequest {
         slot: 1,
-        path: "/d".to_string(),
+        volume_id: "v".to_string(),
+        counter: 3,
     };
-    assert_eq!(unmount.encode_to_vec(), [0x08, 1, 0x12, 2, b'/', b'd']);
+    assert_eq!(unmount.encode_to_vec(), [0x08, 1, 0x1a, 1, b'v', 0x20, 3]);
+    // A caller of the older form still sends a path. The guest does not read
+    // it and does not refuse the call.
+    let with_a_path = [0x08, 1, 0x12, 2, b'/', b'd', 0x1a, 1, b'v', 0x20, 3];
+    assert_eq!(UnmountVolumeRequest::decode(&with_a_path[..]), Ok(unmount));
     assert_eq!(VolumeAccess::Read as i32, 1);
     assert_eq!(
         volumes_server::SERVICE_NAME,
         "space.spaced.bridge.guest.v1.Volumes"
     );
+}
+
+/// A guest in a dormant snapshot asks a newer host and reads its answer, so
+/// the field numbers of the question and of the answer cannot move.
+#[test]
+fn the_question_of_a_slot_keeps_its_wire_form() {
+    use prost::Message;
+
+    use crate::proto::volumes::{GetVolumeSlotRequest, GetVolumeSlotResponse, VolumeSlotContent};
+
+    assert_eq!(GetVolumeSlotRequest { slot: 1 }.encode_to_vec(), [0x08, 1]);
+    let holds = GetVolumeSlotResponse {
+        content: Some(VolumeSlotContent {
+            volume_id: "v".to_string(),
+            counter: 3,
+        }),
+    };
+    // content: volume id, counter
+    assert_eq!(holds.encode_to_vec(), [0x0a, 5, 0x0a, 1, b'v', 0x10, 3]);
+    // A slot that holds nothing is the answer with no content.
+    assert_eq!(
+        GetVolumeSlotResponse::decode(&[][..]),
+        Ok(GetVolumeSlotResponse { content: None })
+    );
+}
+
+#[test]
+fn the_mount_check_keeps_its_wire_form() {
+    use prost::Message;
+
+    use crate::proto::volumes::{CheckVolumeMountRequest, VolumeAccess, VolumeMountEntry};
+
+    let check = CheckVolumeMountRequest {
+        entries: vec![VolumeMountEntry {
+            path: "/d".to_string(),
+            subpath: Some("s".to_string()),
+            access: VolumeAccess::Write as i32,
+        }],
+    };
+    assert_eq!(
+        check.encode_to_vec(),
+        [0x1a, 9, 0x0a, 2, b'/', b'd', 0x12, 1, b's', 0x18, 2]
+    );
+}
+
+/// The single path, access and subpath of the first form of the two requests
+/// are gone, and their numbers carry nothing: a request in that form reads as
+/// one with no entry, and the slot, the file system, the volume and the
+/// counter read as before.
+#[test]
+fn a_request_in_the_single_path_form_reads_as_one_with_no_entry() {
+    use prost::Message;
+
+    use crate::proto::volumes::{CheckVolumeMountRequest, MountVolumeRequest};
+
+    let mount = MountVolumeRequest::decode(
+        [
+            0x08, 1, 0x12, 2, b'/', b'd', 0x18, 2, 0x22, 1, b's', 0x2a, 1, b'u', 0x32, 1, b'v',
+            0x38, 3,
+        ]
+        .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(
+        mount,
+        MountVolumeRequest {
+            slot: 1,
+            filesystem_uuid: "u".to_string(),
+            volume_id: "v".to_string(),
+            counter: 3,
+            entries: Vec::new(),
+        }
+    );
+
+    let check =
+        CheckVolumeMountRequest::decode([0x0a, 2, b'/', b'd', 0x12, 1, b's'].as_slice()).unwrap();
+    assert_eq!(check, CheckVolumeMountRequest::default());
+}
+
+/// A caller that sets a field of the older form beside an entry is not
+/// refused: the old field is dropped and the entry is read.
+#[test]
+fn a_field_of_the_single_path_form_beside_an_entry_is_dropped() {
+    use prost::Message;
+
+    use crate::proto::volumes::{
+        CheckVolumeMountRequest, MountVolumeRequest, VolumeAccess, VolumeMountEntry,
+    };
+
+    let entry = VolumeMountEntry {
+        path: "/e".to_string(),
+        subpath: None,
+        access: VolumeAccess::Write as i32,
+    };
+    let mount = MountVolumeRequest::decode(
+        [
+            0x08, 1, 0x12, 2, b'/', b'd', 0x18, 2, 0x22, 1, b's', // slot and the old three
+            0x42, 6, 0x0a, 2, b'/', b'e', 0x18, 2, // entry: path, access
+        ]
+        .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(
+        mount,
+        MountVolumeRequest {
+            slot: 1,
+            entries: vec![entry.clone()],
+            ..MountVolumeRequest::default()
+        }
+    );
+
+    let check = CheckVolumeMountRequest::decode(
+        [
+            0x0a, 2, b'/', b'd', 0x12, 1, b's', // the old two
+            0x1a, 6, 0x0a, 2, b'/', b'e', 0x18, 2, // entry: path, access
+        ]
+        .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(
+        check,
+        CheckVolumeMountRequest {
+            entries: vec![entry]
+        }
+    );
+}
+
+/// Each fact is written as one word under its own key, and read back.
+#[test]
+fn a_mount_aftermath_is_written_under_two_keys_and_read_back() {
+    for (path_bound, undo_complete) in [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let aftermath = VolumeMountAftermath {
+            path_bound: Some(path_bound),
+            undo_complete: Some(undo_complete),
+        };
+        let mut status = VolumeFailure::MountFailed.status("detail for people");
+        aftermath.write_to(&mut status);
+
+        let word = |key| {
+            status
+                .metadata()
+                .get(key)
+                .and_then(|value| value.to_str().ok())
+        };
+        assert_eq!(
+            word("space-volume-path-bound"),
+            Some(if path_bound { "true" } else { "false" })
+        );
+        assert_eq!(
+            word("space-volume-undo-complete"),
+            Some(if undo_complete { "true" } else { "false" })
+        );
+        assert_eq!(VolumeMountAftermath::from_status(&status), aftermath);
+        // The reason stays beside the two facts.
+        assert_eq!(
+            VolumeFailure::from_status(&status),
+            Some(VolumeFailure::MountFailed)
+        );
+    }
+}
+
+/// A status without a key, or with another word under it, says "not known"
+/// for that fact and never "false". The other fact is read on its own.
+#[test]
+fn a_mount_aftermath_that_is_not_on_the_status_is_not_known() {
+    let unknown = VolumeMountAftermath {
+        path_bound: None,
+        undo_complete: None,
+    };
+    let silent = VolumeFailure::MountFailed.status("detail for people");
+    assert_eq!(VolumeMountAftermath::from_status(&silent), unknown);
+
+    // A fact that is not known writes no key.
+    let mut unwritten = VolumeFailure::MountFailed.status("detail for people");
+    unknown.write_to(&mut unwritten);
+    for key in ["space-volume-path-bound", "space-volume-undo-complete"] {
+        assert!(unwritten.metadata().get(key).is_none(), "{key}");
+    }
+
+    for word in ["", "TRUE", "False", "1", "0", "yes", "true "] {
+        let mut status = VolumeFailure::MountFailed.status("detail for people");
+        status.metadata_mut().insert(
+            "space-volume-path-bound",
+            MetadataValue::try_from(word).unwrap(),
+        );
+        status.metadata_mut().insert(
+            "space-volume-undo-complete",
+            MetadataValue::from_static("true"),
+        );
+        assert_eq!(
+            VolumeMountAftermath::from_status(&status),
+            VolumeMountAftermath {
+                path_bound: None,
+                undo_complete: Some(true),
+            },
+            "{word:?}"
+        );
+
+        let mut status = VolumeFailure::MountFailed.status("detail for people");
+        status.metadata_mut().insert(
+            "space-volume-path-bound",
+            MetadataValue::from_static("false"),
+        );
+        status.metadata_mut().insert(
+            "space-volume-undo-complete",
+            MetadataValue::try_from(word).unwrap(),
+        );
+        assert_eq!(
+            VolumeMountAftermath::from_status(&status),
+            VolumeMountAftermath {
+                path_bound: Some(false),
+                undo_complete: None,
+            },
+            "{word:?}"
+        );
+    }
+}
+
+/// An owner of all zeroes is root and is on the wire; an answer without an
+/// owner is empty. A reader can tell the two apart.
+#[test]
+fn the_mount_check_answer_keeps_its_wire_form() {
+    use prost::Message;
+
+    use crate::proto::volumes::{CheckVolumeMountResponse, VolumeOwner};
+
+    let answer = |owner| CheckVolumeMountResponse { owner }.encode_to_vec();
+    assert_eq!(
+        answer(Some(VolumeOwner {
+            uid: 1000,
+            gid: 100
+        })),
+        [0x0a, 5, 0x08, 0xe8, 0x07, 0x10, 100]
+    );
+    assert_eq!(answer(Some(VolumeOwner { uid: 0, gid: 0 })), [0x0a, 0]);
+    assert_eq!(answer(None), [0u8; 0]);
 }

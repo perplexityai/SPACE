@@ -2,10 +2,18 @@ syntax = "proto3";
 package space.spaced.bridge.host.v1;
 
 import "spaced/activity/v1/activity.proto";
+import "spaced/volumes/v1/volumes.proto";
 
 // Guest→host bridge hosted by spaced-host-svc.
 service Meta {
   rpc SetActivityState(space.spaced.activity.v1.SetActivityStateRequest) returns (space.spaced.activity.v1.SetActivityStateResponse);
   rpc RequestActiveFor(space.spaced.activity.v1.RequestActiveForRequest) returns (space.spaced.activity.v1.RequestActiveForResponse);
   rpc RequestShutdown(space.spaced.activity.v1.RequestShutdownRequest) returns (space.spaced.activity.v1.RequestShutdownResponse);
+}
+
+// What the host holds in the disk slots of this sandbox. A guest takes a
+// mount or an unmount only when the answer is the volume and counter the call
+// names. No answer takes nothing.
+service VolumeSlots {
+  rpc Get(space.spaced.volumes.v1.GetVolumeSlotRequest) returns (space.spaced.volumes.v1.GetVolumeSlotResponse);
 }
