@@ -1380,7 +1380,14 @@ impl NodeCtlService {
             .map_err(Status::invalid_argument)?;
         // The ref is recorded as waiting only once a queue slot is held, and
         // queued in the same step, so no request is answered as already
-        // waiting for an item that a cancelled request never queued.
+        // waiting for an item that a cancelled request never queued. A ref
+        // that is waiting has its item in the queue, not yet taken, so a
+        // pass that reads after this request is already due and the request
+        // is answered without waiting for a slot. The claim after the slot
+        // covers two requests that waited for slots together.
+        if self.pending_refreshes.is_waiting(&reference) {
+            return Ok(Response::new(RefreshFacetStateResponse {}));
+        }
         let permit = self
             .tx
             .reserve()

@@ -1499,6 +1499,45 @@ async fn a_sandbox_refresh_during_its_run_queues_one_more() {
     task.await.expect("worker task");
 }
 
+/// With the queue full and the ref already queued, a repeat request is
+/// answered at once rather than waiting for a slot, and queues nothing.
+#[tokio::test]
+async fn a_repeat_of_a_waiting_refresh_is_answered_while_the_queue_is_full() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (service, mut rx) = refresh_test_service(dir.path()).await;
+    let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
+    refresh_as(
+        &service,
+        sandbox_manager_peer(),
+        vec![sandbox_policy_ref(&sandbox_id)],
+    )
+    .await
+    .expect("queued");
+    let mut fillers = 0;
+    while service.tx.try_send(WorkItem::SyncDirty).is_ok() {
+        fillers += 1;
+    }
+
+    tokio::time::timeout(
+        Duration::from_millis(50),
+        refresh_as(
+            &service,
+            sandbox_manager_peer(),
+            vec![sandbox_policy_ref(&sandbox_id)],
+        ),
+    )
+    .await
+    .expect("answered without a slot")
+    .expect("answered");
+
+    let queued = queued_refreshes(&mut rx);
+    assert_eq!(queued.len(), 1 + fillers);
+    assert!(matches!(
+        queued.first(),
+        Some(WorkItem::ManualRefresh { .. })
+    ));
+}
+
 /// A refresh sent after the worker stopped leaves nothing recorded, so the
 /// next request tries again rather than being answered as already waiting.
 #[tokio::test]

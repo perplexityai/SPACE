@@ -159,24 +159,24 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn refresh(&self, tracker: TaskTracker) -> PolicyRefresh {
+            PolicyRefresh::with_sender(tracker, self.sender())
+        }
+
+        /// A sender that records each request and answers `answer`.
+        pub(crate) fn sender(&self) -> SendRefresh {
             let recorder = self.clone();
-            PolicyRefresh::with_sender(
-                tracker,
-                Arc::new(move |sandbox_id| {
-                    recorder
-                        .sent
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(sandbox_id);
-                    match recorder.answer {
-                        Some(Ok(())) => Box::pin(async { Ok(()) }),
-                        Some(Err(code)) => {
-                            Box::pin(async move { Err(Status::new(code, "refused")) })
-                        }
-                        None => Box::pin(std::future::pending()),
-                    }
-                }),
-            )
+            Arc::new(move |sandbox_id| {
+                recorder
+                    .sent
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(sandbox_id);
+                match recorder.answer {
+                    Some(Ok(())) => Box::pin(async { Ok(()) }),
+                    Some(Err(code)) => Box::pin(async move { Err(Status::new(code, "refused")) }),
+                    None => Box::pin(std::future::pending()),
+                }
+            })
         }
 
         pub(crate) fn sent(&self) -> Vec<SandboxId> {

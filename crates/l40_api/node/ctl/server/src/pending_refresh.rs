@@ -35,6 +35,14 @@ impl PendingRefreshes {
             })
     }
 
+    /// Whether `reference` is waiting in the work queue.
+    pub(crate) fn is_waiting(&self, reference: &FacetRef) -> bool {
+        self.refs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(reference)
+    }
+
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.refs

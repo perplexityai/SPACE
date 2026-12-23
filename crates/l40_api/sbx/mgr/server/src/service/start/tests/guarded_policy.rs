@@ -321,11 +321,16 @@ async fn a_mismatch_under_a_local_template_default_follows_the_stored_authority(
             )
             .unwrap();
         }
+        // The recorder goes in through the service options, as production
+        // startup's sender does.
         let refresh = Recorder::answering(Some(Ok(())));
-        let service = SandboxManagerService {
-            policy_refresh: refresh.refresh(TaskTracker::new()),
-            ..SandboxManagerService::for_test(conn)
-        };
+        let service = SandboxManagerService::new_with_options(
+            conn,
+            crate::service::SandboxManagerServiceOptions {
+                policy_refresh_sender: Some(refresh.sender()),
+                ..crate::service::SandboxManagerServiceOptions::for_test()
+            },
+        );
         let local_default =
             EffectiveNetworkPolicy::new(default.clone(), 0, PolicyAuthority::Local, true);
         service
