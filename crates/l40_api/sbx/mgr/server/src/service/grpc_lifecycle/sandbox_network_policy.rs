@@ -191,14 +191,18 @@ impl SandboxManagerService {
     /// A default older than the expected one, or a fetch a change
     /// notification ended, gets one more check in what is left of the same
     /// five seconds. Refusals carry the
-    /// template-policy dependency marker; a malformed hint is invalid. Returns
-    /// the served default the hint was checked against, with the change
+    /// template-policy dependency marker; a malformed hint is invalid. An
+    /// update with an expected reference also needs the served default to
+    /// have the expected content, or to be deny-all: a newer or local default
+    /// with other content is refused and the row is unchanged. Returns the
+    /// served default the hint was checked against, with the change
     /// notifications since the check that passed asked for it, or `None`
     /// without a hint.
     async fn require_expected_template_default(
         &self,
         template: &str,
         req: &SetNetworkPolicyRequest,
+        guarded: bool,
     ) -> Result<
         Option<(
             crate::service::network_policy::EffectiveNetworkPolicy,
@@ -224,7 +228,14 @@ impl SandboxManagerService {
             }
             checked => checked,
         }
-        .map(Some)
+        .and_then(|(served, changes)| {
+            if guarded {
+                crate::service::network_policy::require_expected_default_content(
+                    &served, &expected,
+                )?;
+            }
+            Ok(Some((served, changes)))
+        })
     }
 
     pub(in crate::service) async fn get_network_policy(
@@ -303,7 +314,11 @@ impl SandboxManagerService {
         let template_default_check =
             if update_checks_template_default(&sandbox, req, requested_authority) {
                 let checked = self
-                    .require_expected_template_default(&sandbox.template, req)
+                    .require_expected_template_default(
+                        &sandbox.template,
+                        req,
+                        expected_policy_ref.is_some(),
+                    )
                     .await?;
                 Some((sandbox.template.clone(), checked))
             } else {

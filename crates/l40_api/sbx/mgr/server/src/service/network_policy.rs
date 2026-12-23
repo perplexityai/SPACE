@@ -1030,6 +1030,30 @@ impl TemplateNetworkPolicyCacheState {
     }
 }
 
+/// The content check an update with an expected reference adds to
+/// [`require_template_policy_hint`]: the served default it inherits has the
+/// expected content under any authority or generation, or is exactly
+/// deny-all. Any other content is refused with the template-policy
+/// dependency marker, as a conflict at the expected generation is.
+/// node-controller then holds the template's inheritors: for a newer
+/// cluster default, until the cluster sends that default; for a local one,
+/// until it is removed or has the expected content.
+pub(crate) fn require_expected_default_content(
+    served: &EffectiveNetworkPolicy,
+    expected: &EffectiveNetworkPolicy,
+) -> Result<(), Status> {
+    if served.policy_hash == expected.policy_hash
+        || served.policy_hash == network_policy_hash(&NetworkPolicy::deny_all())
+    {
+        return Ok(());
+    }
+    Err(
+        pplx_space_sbx_mgr_client::template_policy_dependency_status(Status::failed_precondition(
+            "template-manager serves a template policy with other content than the hint; retry with the served policy",
+        )),
+    )
+}
+
 /// Whether two answers for a template name the same default.
 fn same_default(a: &EffectiveNetworkPolicy, b: &EffectiveNetworkPolicy) -> bool {
     a.authority == b.authority && a.generation == b.generation && a.policy_hash == b.policy_hash
