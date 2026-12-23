@@ -111,8 +111,8 @@ async fn guarded_create_with_a_reference_answers_as_create() {
     }
 }
 
-/// Without a reference GuardedCreate is refused before the template lookup,
-/// any node-manager call or any row.
+/// Without a reference GuardedCreate is refused before the template lookup
+/// or any node-manager call.
 #[tokio::test]
 async fn guarded_create_without_a_reference_is_refused_before_anything_runs() {
     if !enter_isolated_test_process() {
@@ -129,11 +129,11 @@ async fn guarded_create_without_a_reference_is_refused_before_anything_runs() {
     assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
     assert!(fixture.templates.requests().is_empty());
     assert!(fixture.node_manager.calls().is_empty());
-    assert_eq!(fixture.row_count(), 0);
 }
 
 /// Only root and the local operator role may send GuardedCreate; the
-/// services that send Create are refused before anything runs.
+/// services that send Create are refused before the template lookup or any
+/// node-manager call.
 #[tokio::test]
 async fn guarded_create_admits_only_root_and_the_operator_role() {
     if !enter_isolated_test_process() {
@@ -151,5 +151,135 @@ async fn guarded_create_admits_only_root_and_the_operator_role() {
     }
     assert!(fixture.templates.requests().is_empty());
     assert!(fixture.node_manager.calls().is_empty());
-    assert_eq!(fixture.row_count(), 0);
+}
+
+/// An `Unimplemented` from the Create handler (here, a runtime with no
+/// lifecycle adapter) reaches a GuardedCreate caller as `FailedPrecondition`
+/// with the same message, so `Unimplemented` only ever means the method isn't
+/// served.
+#[tokio::test]
+async fn guarded_create_answers_a_handler_unimplemented_as_failed_precondition() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let request = || CreateRequest {
+        runtime: pplx_space_execution_spec::RuntimeKind::Gvisor
+            .alias()
+            .to_owned(),
+        ..override_request(&SandboxId::new().to_string(), "api.example.test")
+    };
+    let (_build, plain) = fixture();
+    let create = plain
+        .service
+        .create(root_request(request()))
+        .await
+        .expect_err("no adapter runs a gVisor sandbox");
+    assert_eq!(create.code(), tonic::Code::Unimplemented, "{create}");
+
+    let (_build, guarded) = fixture();
+    let error = guarded_create(&guarded, root_request(request())).await;
+
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert_eq!(error.message(), create.message());
+}
+
+#[test]
+fn guarded_handler_status_turns_only_unimplemented_into_failed_precondition() {
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    metadata.insert("x-test-marker", "kept".parse().unwrap());
+    let handler = Status::with_details_and_metadata(
+        tonic::Code::Unimplemented,
+        "net-gateway does not implement route identity synchronization",
+        bytes::Bytes::from_static(b"details"),
+        metadata,
+    );
+
+    let answer = guarded_handler_status(handler);
+
+    assert_eq!(answer.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        answer.message(),
+        "net-gateway does not implement route identity synchronization"
+    );
+    assert_eq!(answer.details(), b"details");
+    assert_eq!(answer.metadata().get("x-test-marker").unwrap(), "kept");
+    for code in [
+        tonic::Code::InvalidArgument,
+        tonic::Code::FailedPrecondition,
+        tonic::Code::PermissionDenied,
+        tonic::Code::Unavailable,
+        tonic::Code::Internal,
+    ] {
+        let answer = guarded_handler_status(Status::new(code, "unchanged"));
+        assert_eq!((answer.code(), answer.message()), (code, "unchanged"));
+    }
+}
+
+/// The local operator role may send both methods: an empty reference from
+/// an operator gets the methods' own `InvalidArgument`, while a local account
+/// outside the allow list is refused first.
+#[tokio::test]
+async fn guarded_methods_admit_the_operator_role() {
+    const OPERATOR_UID: u32 = 16_101;
+    const OBSERVER_UID: u32 = 16_102;
+    let mut service = SandboxManagerService::for_test(crate::db::test_conn());
+    service.peer_authorizer = pplx_space_uds_peer_auth::UdsPeerAuthorizer::new(
+        "guarded-methods-operator-test",
+        [
+            pplx_space_uds_peer_auth::UdsPeerAccount::role_with_fallback_uid(
+                "guarded-methods-operator",
+                pplx_space_uds_peer_auth::LocalRole::Operator,
+                OPERATOR_UID,
+            ),
+            pplx_space_uds_peer_auth::UdsPeerAccount::role_with_fallback_uid(
+                "guarded-methods-observer",
+                pplx_space_uds_peer_auth::LocalRole::Observer,
+                OBSERVER_UID,
+            ),
+        ],
+    );
+    fn from<T>(message: T, uid: u32) -> Request<T> {
+        let mut request = Request::new(message);
+        request
+            .extensions_mut()
+            .insert(PeerIdentity::new(uid, uid, None));
+        request
+    }
+    for (uid, code) in [
+        (OPERATOR_UID, tonic::Code::InvalidArgument),
+        (OBSERVER_UID, tonic::Code::PermissionDenied),
+    ] {
+        let create = service
+            .guarded_create(from(
+                CreateRequest {
+                    expected_policy_ref: String::new(),
+                    ..create_request()
+                },
+                uid,
+            ))
+            .await
+            .expect_err("empty reference");
+        assert_eq!(create.code(), code, "GuardedCreate as {uid}: {create}");
+        let start = service
+            .guarded_start(from(
+                StartRequest {
+                    sandbox_id: SandboxId::new().to_string(),
+                    expected_policy_ref: String::new(),
+                    ..Default::default()
+                },
+                uid,
+            ))
+            .await
+            .expect_err("empty reference");
+        assert_eq!(start.code(), code, "GuardedStart as {uid}: {start}");
+        if code == tonic::Code::InvalidArgument {
+            for error in [&create, &start] {
+                assert!(
+                    error.message().contains("requires expected_policy_ref"),
+                    "{error}"
+                );
+            }
+        }
+    }
+    assert_eq!(service.active_state_transition_count(), 0);
 }

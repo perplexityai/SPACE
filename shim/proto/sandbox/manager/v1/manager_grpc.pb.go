@@ -132,9 +132,13 @@ type SandboxManagerClient interface {
 	Start(ctx context.Context, in *StartRequest, opts ...grpc.CallOption) (*StartResponse, error)
 	// Create or Start that requires CreateRequest/StartRequest.expected_policy_ref.
 	// An empty reference is refused with InvalidArgument before anything runs;
-	// otherwise each runs exactly as Create or Start with that reference. A
-	// sandbox-manager that doesn't serve them runs nothing for them, so a caller
-	// that must deliver a reference calls these rather than Create or Start.
+	// otherwise each runs as Create or Start with that reference. The answer
+	// differs in one case: an Unimplemented the Create or Start handler returns
+	// is answered as FailedPrecondition, with the same message, details and
+	// metadata, so Unimplemented from these methods only means the method isn't
+	// served. A sandbox-manager that doesn't serve them runs nothing for them,
+	// so a caller that must deliver a reference calls these rather than Create
+	// or Start.
 	GuardedCreate(ctx context.Context, in *CreateRequest, opts ...grpc.CallOption) (*CreateResponse, error)
 	GuardedStart(ctx context.Context, in *StartRequest, opts ...grpc.CallOption) (*StartResponse, error)
 	// Stop sandboxes (SIGTERM + grace period + SIGKILL, then cleanup).
@@ -1319,9 +1323,13 @@ type SandboxManagerServer interface {
 	Start(context.Context, *StartRequest) (*StartResponse, error)
 	// Create or Start that requires CreateRequest/StartRequest.expected_policy_ref.
 	// An empty reference is refused with InvalidArgument before anything runs;
-	// otherwise each runs exactly as Create or Start with that reference. A
-	// sandbox-manager that doesn't serve them runs nothing for them, so a caller
-	// that must deliver a reference calls these rather than Create or Start.
+	// otherwise each runs as Create or Start with that reference. The answer
+	// differs in one case: an Unimplemented the Create or Start handler returns
+	// is answered as FailedPrecondition, with the same message, details and
+	// metadata, so Unimplemented from these methods only means the method isn't
+	// served. A sandbox-manager that doesn't serve them runs nothing for them,
+	// so a caller that must deliver a reference calls these rather than Create
+	// or Start.
 	GuardedCreate(context.Context, *CreateRequest) (*CreateResponse, error)
 	GuardedStart(context.Context, *StartRequest) (*StartResponse, error)
 	// Stop sandboxes (SIGTERM + grace period + SIGKILL, then cleanup).

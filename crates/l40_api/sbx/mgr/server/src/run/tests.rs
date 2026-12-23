@@ -789,8 +789,20 @@ async fn grpc_writer_during_pre_handoff_drain_returns_retry_on_successor() {
     let mut client = crate::proto::sandbox_manager_client::SandboxManagerClient::new(channel);
     service.begin_draining_for_restart();
 
-    let result = client
+    let update = client
         .update(crate::proto::UpdateRequest {
+            sandbox_id: "sandbox".to_string(),
+            ..Default::default()
+        })
+        .await;
+    let guarded_create = client
+        .guarded_create(crate::proto::CreateRequest {
+            template: "seed".to_string(),
+            ..Default::default()
+        })
+        .await;
+    let guarded_start = client
+        .guarded_start(crate::proto::StartRequest {
             sandbox_id: "sandbox".to_string(),
             ..Default::default()
         })
@@ -798,11 +810,22 @@ async fn grpc_writer_during_pre_handoff_drain_returns_retry_on_successor() {
     shutdown_token.cancel();
     server.await.unwrap().unwrap();
 
-    let status = result.expect_err("a new writer must retry on the successor during drain");
-    assert_eq!(status.code(), tonic::Code::Unavailable);
-    assert!(pplx_space_sbx_mgr_client::is_restart_retry_on_successor(
-        &status
-    ));
+    for (method, result) in [
+        ("Update", update.map(|_| ())),
+        ("GuardedCreate", guarded_create.map(|_| ())),
+        ("GuardedStart", guarded_start.map(|_| ())),
+    ] {
+        let status = result.expect_err("a new writer must retry on the successor during drain");
+        assert_eq!(
+            status.code(),
+            tonic::Code::Unavailable,
+            "{method}: {status:?}"
+        );
+        assert!(
+            pplx_space_sbx_mgr_client::is_restart_retry_on_successor(&status),
+            "{method}: {status:?}"
+        );
+    }
 }
 
 /// Requests here come from root, as the UDS peer layer would record them.
