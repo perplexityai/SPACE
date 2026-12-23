@@ -2720,8 +2720,9 @@ type CreateRequest struct {
 	// names the template default in template_network_policy, which is required
 	// and must also meet the default Template Manager serves. A pool adoption
 	// made for this create checks the reference's digest. A mismatch is refused
-	// before anything is written. A reused requested sandbox writes no policy
-	// and isn't checked; its response names its current reference. Empty means
+	// before anything is written. A reused requested sandbox writes no policy;
+	// the reference is compared with the policy it holds, as a Start's is, and
+	// a mismatch is refused before the reuse writes anything. Empty means
 	// unguarded: such a create is refused when its policy or template default
 	// has forward rules.
 	ExpectedPolicyRef string `protobuf:"bytes,34,opt,name=expected_policy_ref,json=expectedPolicyRef,proto3" json:"expected_policy_ref,omitempty"`
@@ -3170,7 +3171,13 @@ type CreateResponse struct {
 	// create left the sandbox holding: its override, or the template default
 	// the create checked or a newer one it took, which a later default
 	// replaces as it does for any inheriting sandbox. On reuse, the existing
-	// sandbox's current reference.
+	// sandbox's current reference, read again after expected_policy_ref met
+	// the policy it held. A policy written after that check, an override
+	// included, can make it differ from the one compared, so the caller
+	// compares the answer. A change during the template lookup isn't refused
+	// as such: the row read after the lookup is the one compared. A change to
+	// the override, generation or authority while the reuse waits to update
+	// the sandbox's lifecycle is refused with the mismatch marker.
 	// Empty otherwise, and from a Sandbox Manager that predates the field,
 	// which a guarded caller treats as not guarded.
 	AcceptedPolicyRef string `protobuf:"bytes,12,opt,name=accepted_policy_ref,json=acceptedPolicyRef,proto3" json:"accepted_policy_ref,omitempty"`

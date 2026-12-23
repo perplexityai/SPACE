@@ -6,8 +6,8 @@ use tonic::Status;
 use super::StartSandboxContext;
 use crate::service::SandboxManagerService;
 use crate::service::network_policy::{
-    ACCEPTS_EGRESS_FORWARD_RULES, EffectiveNetworkPolicy, refuse_unguarded_start,
-    require_start_policy_ref,
+    ACCEPTS_EGRESS_FORWARD_RULES, EffectiveNetworkPolicy, refuse_reference_on_pool_member,
+    refuse_unguarded_start, require_start_policy_ref,
 };
 
 impl SandboxManagerService {
@@ -40,11 +40,7 @@ impl SandboxManagerService {
             }
             return Ok(None);
         };
-        if Self::sandbox_is_pool_member(sandbox) {
-            return Err(Status::invalid_argument(
-                "expected_policy_ref on a Start of a pool member, which holds no network policy until adoption",
-            ));
-        }
+        refuse_reference_on_pool_member(sandbox, "Start")?;
         let held = self.effective_network_policy(sandbox).await?;
         require_start_policy_ref(sandbox, &held, reference)
             .map(|accepted| Some(accepted.to_string()))
