@@ -308,9 +308,12 @@ impl ReadOnlyIndex {
     /// and end at or below `u64::MAX`. The list is not sorted here.
     ///
     /// `new` takes a mapping that `DiskSegmentMapping::from_memory` later refuses, one
-    /// whose offset or length is too large for a record. No code of this crate builds
-    /// such a list: a record that `to_memory` decodes fits, and `merge` and
-    /// `stack_onto` only move and cut the mappings of the indexes they are given.
+    /// whose offset or length is too large for a record. This crate can build such a
+    /// mapping too: a cut in `merge`, `stack_onto` or `MutableIndex::insert` can leave a
+    /// part whose offset no longer fits a record. Example: a mapping at offset
+    /// `(1 << 50) - 1` with length 2 fits; a newer one at that offset with length 1
+    /// leaves a part at offset `1 << 50`, and `from_memory` refuses that part with an
+    /// error.
     pub fn new(mut mappings: Vec<SegmentMapping>) -> Result<Self, IndexError> {
         // Lower layers never lend physical space to a writable upper. Legacy
         // zero offsets are arbitrary placeholders; normalize before lookup or
