@@ -285,3 +285,66 @@ fn legacy_failed_child_fork_operation_is_normalized_to_failed_on_native_read() {
     );
     assert!(record.result.is_none());
 }
+
+#[test]
+fn legacy_failed_child_fork_event_is_normalized_to_failed_on_native_read() {
+    let mut event = pplx_space_public_api::PublicOperationEvent {
+        operation_id: OperationId::new(),
+        sequence: 2,
+        event_type: pplx_space_public_api::PublicOperationEventType::Completed,
+        event: serde_json::json!({
+            "state": "succeeded",
+            "result": {
+                "results": [
+                    serde_json::to_value(crate::fork_operations::ForkTargetOutcome::Failed {
+                        code: 504,
+                        message: "fork target restore reached its deadline".to_string(),
+                    })
+                    .unwrap()
+                ]
+            }
+        }),
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+    };
+
+    assert!(crate::fork_operation_executor::has_legacy_failed_fork_event(&event));
+    crate::fork_operation_executor::normalize_legacy_native_fork_event(&mut event);
+    assert_eq!(
+        event.event_type,
+        pplx_space_public_api::PublicOperationEventType::Failed
+    );
+    assert_eq!(event.event["state"], "failed");
+    assert_eq!(event.event["code"], "service_unavailable");
+    assert_eq!(
+        event.event["error"]["message"],
+        "fork target restore reached its deadline"
+    );
+
+    let mut succeeded_event = pplx_space_public_api::PublicOperationEvent {
+        operation_id: OperationId::new(),
+        sequence: 2,
+        event_type: pplx_space_public_api::PublicOperationEventType::Completed,
+        event: serde_json::json!({
+            "state": "succeeded",
+            "result": {
+                "results": [
+                    serde_json::to_value(crate::fork_operations::ForkTargetOutcome::Succeeded {
+                        sandbox_id: SandboxId::new(),
+                        template_id: "seed:latest".to_string(),
+                        ecw_host_domain: None,
+                        credential_epoch: pplx_space_sandbox_model::EcwCredentialEpoch::new(1)
+                            .expect("valid credential epoch"),
+                    })
+                    .unwrap()
+                ]
+            }
+        }),
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+    };
+    assert!(!crate::fork_operation_executor::has_legacy_failed_fork_event(&succeeded_event));
+    crate::fork_operation_executor::normalize_legacy_native_fork_event(&mut succeeded_event);
+    assert_eq!(
+        succeeded_event.event_type,
+        pplx_space_public_api::PublicOperationEventType::Completed
+    );
+}

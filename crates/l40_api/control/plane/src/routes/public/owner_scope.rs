@@ -69,6 +69,27 @@ pub(super) async fn authorized_sandbox(
     Ok(sandbox)
 }
 
+/// Require an [`AuthorizedSandbox`] row admitted by [`authorize`] for
+/// `sandbox_id` and `org_id` without falling back to an org-only lookup.
+///
+/// Used by handlers that [`authorize`] can also pass through solely for
+/// idempotent replay (where no `AuthorizedSandbox` is attached) so a replay
+/// pass-through whose idempotency record expired before locked admission cannot
+/// fall through to creating a new operation against an out-of-scope sandbox.
+pub(super) fn require_authorized_sandbox(
+    authorized: Option<axum::Extension<AuthorizedSandbox>>,
+    org_id: OrgId,
+    sandbox_id: PublicSandboxId,
+) -> Result<Sandbox, PublicApiError> {
+    let Some(axum::Extension(AuthorizedSandbox(sandbox))) = authorized else {
+        return Err(PublicApiError::not_found("sandbox not found"));
+    };
+    if PublicSandboxId::from(sandbox.id) != sandbox_id || sandbox.org_id != org_id {
+        return Err(PublicApiError::not_found("sandbox not found"));
+    }
+    Ok(sandbox)
+}
+
 pub(super) async fn authorize(
     State(state): State<AppState>,
     request: Request,

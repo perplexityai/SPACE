@@ -212,14 +212,15 @@ async fn explain_count(
     fixture: &Fixture,
     plan_cache_mode: &str,
 ) -> TestResult<PlanNode> {
-    let prepare = format!("PREPARE held(uuid, uuid, text, text, text) AS {SANDBOXES_HELD}");
+    let prepare = format!("PREPARE held(uuid, uuid, text, text, text, text) AS {SANDBOXES_HELD}");
     let execute = format!(
-        "EXECUTE held('{}', '{}', '{}', '{}', '{}')",
+        "EXECUTE held('{}', '{}', '{}', '{}', '{}', '{}')",
         fixture.org_id,
         fixture.user_id,
         super::ApiProduct::Native.as_str(),
         pplx_space_public_api::OperationKind::CreateSandbox.as_str(),
         pplx_space_public_api::PUBLIC_SANDBOX_ID_PREFIX,
+        pplx_space_public_api::OperationKind::ForkSandbox.as_str(),
     );
     explain_prepared(pool, &prepare, &execute, plan_cache_mode).await
 }

@@ -73,7 +73,7 @@ pub async fn list_operation_events(
         let Some(operation) = store.fetch_operation(org.id, operation_id).await? else {
             return Err(PublicApiError::not_found("operation not found"));
         };
-        let initial_events = store
+        let mut initial_events = store
             .fetch_operation_events(
                 org.id,
                 operation_id,
@@ -82,6 +82,7 @@ pub async fn list_operation_events(
             )
             .await?
             .unwrap_or_default();
+        normalize_legacy_native_fork_events(&store, org.id, &mut initial_events).await?;
         let stream = operation_event_stream(
             store,
             org.id,
@@ -102,6 +103,7 @@ pub async fn list_operation_events(
     else {
         return Err(PublicApiError::not_found("operation not found"));
     };
+    normalize_legacy_native_fork_events(&store, org.id, &mut events).await?;
 
     Ok(Json(operation_event_page(std::mem::take(&mut events), limit)?).into_response())
 }
@@ -123,7 +125,7 @@ pub async fn stream_sandbox_lifecycle_events(
     }
 
     let store = PublicOperationStore::new(state.pool.clone());
-    let initial_events = store
+    let mut initial_events = store
         .fetch_sandbox_operation_events(
             org.id,
             sandbox_id.into(),
@@ -131,11 +133,29 @@ pub async fn stream_sandbox_lifecycle_events(
             OPERATION_EVENT_STREAM_BATCH_LIMIT,
         )
         .await?;
+    normalize_legacy_native_fork_events(&store, org.id, &mut initial_events).await?;
     let stream = sandbox_lifecycle_event_stream(store, org.id, sandbox_id.into(), initial_events);
 
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response())
+}
+
+async fn normalize_legacy_native_fork_events(
+    store: &PublicOperationStore,
+    org_id: OrgId,
+    events: &mut [PublicOperationEvent],
+) -> Result<(), PublicOperationStoreError> {
+    for event in events {
+        if crate::fork_operation_executor::has_legacy_failed_fork_event(event)
+            && store
+                .fetch_fork_is_native(org_id, event.operation_id)
+                .await?
+        {
+            crate::fork_operation_executor::normalize_legacy_native_fork_event(event);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -268,7 +288,25 @@ fn operation_event_stream(
                 )
                 .await
             {
-                Ok(Some(events)) => {
+                Ok(Some(mut events)) => {
+                    if let Err(error) =
+                        normalize_legacy_native_fork_events(&state.store, state.org_id, &mut events)
+                            .await
+                    {
+                        tracing::error!(
+                            error = %error,
+                            "failed to normalize public operation events while streaming"
+                        );
+                        state.terminal = true;
+                        return Some((
+                            Ok(operation_error_sse(
+                                PublicErrorCode::ServiceUnavailable,
+                                "operation event stream failed",
+                                true,
+                            )),
+                            state,
+                        ));
+                    }
                     if events.is_empty() {
                         match operation_has_terminal_state(
                             &state.store,
@@ -387,7 +425,24 @@ fn sandbox_lifecycle_event_stream(
                 )
                 .await
             {
-                Ok(events) => {
+                Ok(mut events) => {
+                    if let Err(error) =
+                        normalize_legacy_native_fork_events(&state.store, state.org_id, &mut events)
+                            .await
+                    {
+                        tracing::error!(
+                            error = %error,
+                            "failed to normalize sandbox lifecycle events while streaming"
+                        );
+                        return Some((
+                            Ok(operation_error_sse(
+                                PublicErrorCode::ServiceUnavailable,
+                                "lifecycle event stream failed",
+                                true,
+                            )),
+                            state,
+                        ));
+                    }
                     state.sleep_before_fetch =
                         events.len() < OPERATION_EVENT_STREAM_BATCH_LIMIT as usize;
                     state.pending = VecDeque::from(events);

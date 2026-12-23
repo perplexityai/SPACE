@@ -1,6 +1,6 @@
 use axum::{
     Extension, Json,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
 };
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_events::{
@@ -10,12 +10,13 @@ use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{
     ForkSandboxRequest, OperationId, PublicSandboxId, RequestFingerprint, SandboxOperationResponse,
 };
-use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_model::{SandboxId, is_tombstone};
+use pplx_space_tenant::Tenant;
 
 use super::{
     error::PublicApiError,
-    owner_scope::{AuthorizedSandbox, authorized_sandbox, required_grant},
-    sandboxes::parse_public_sandbox_id,
+    owner_scope::{AuthorizedSandbox, require_authorized_sandbox, required_grant},
+    sandboxes::{admit_within_sandbox_quota, parse_public_sandbox_id},
 };
 use crate::{
     controllers::sandbox::lifecycle::user_admission::{UserLifecycleRequest, admit_user_lifecycle},
@@ -88,6 +89,7 @@ pub(super) async fn fork_sandbox(
     actor_user_id: UserId,
     federated_owner: Option<&AuthFederatedOwner>,
     authorized: Option<Extension<AuthorizedSandbox>>,
+    tenant: Tenant,
     sandbox_id: &str,
     headers: &HeaderMap,
     body: &[u8],
@@ -95,7 +97,7 @@ pub(super) async fn fork_sandbox(
     let source_public_id = parse_public_sandbox_id(sandbox_id)?;
     let source_sandbox_id = SandboxId::from(source_public_id);
     let idempotency_key = crate::routes::mirror::idempotency_key(headers)?;
-    let wire_request = parse_fork_body(body)?;
+    let wire_request = parse_fork_body(headers, body)?;
     let idle_timeout_secs = wire_request
         .idle_timeout_secs()
         .map_err(|error| PublicApiError::bad_request(error.to_string()))?;
@@ -116,9 +118,10 @@ pub(super) async fn fork_sandbox(
         .sandbox_controller
         .parse_fork_egress_profile_additions(headers, federated_owner.is_some())
         .map_err(|error| PublicApiError::bad_request(error.to_string()))?;
+    let tenant_id = tenant.stored();
 
     let store = PublicOperationStore::new(state.pool.clone());
-    let admission = begin_native_fork_operation_admission(
+    let mut admission = begin_native_fork_operation_admission(
         &store,
         org_id,
         source_sandbox_id,
@@ -126,6 +129,7 @@ pub(super) async fn fork_sandbox(
         federated_owner.map(|owner| &owner.subject_id),
         &idempotency_key,
         &egress_profile_additions,
+        tenant_id,
     )
     .await
     .map_err(|error| fork_admission_error("begin native fork admission", error))?;
@@ -145,6 +149,15 @@ pub(super) async fn fork_sandbox(
         ObservePublicOperationIdempotency::Missing => {}
     }
 
+    // Require the sandbox row admitted by `owner_scope::authorize` for every new
+    // fork. Requests passed through solely for replay carry no
+    // `AuthorizedSandbox`; if the idempotency record expired before the locked
+    // read above, refuse with 404 rather than falling back to an org-only read.
+    let source = require_authorized_sandbox(authorized, org_id, source_public_id)?;
+    if is_tombstone(&source.lifecycle) {
+        return Err(PublicApiError::not_found("sandbox not found"));
+    }
+
     // Checked after the replay probe so an exact retry still returns its
     // recorded operation after an operator removes a profile.
     state
@@ -157,13 +170,19 @@ pub(super) async fn fork_sandbox(
         PublicApiError::service_unavailable("sandbox fork is unavailable")
     })?;
 
-    let source = authorized_sandbox(authorized, &state.pool, org_id, source_public_id).await?;
     validate_native_delete_after(
         request.delete_after_seconds(),
         request.timeout().get(),
         crate::e2b::lifecycle_config_from_policy(&source.auto_lifecycle)
             .is_some_and(|config| config.auto_pause),
     )?;
+
+    if let Some(quota) = state
+        .native_sandbox_limits
+        .for_create(org_id, federated_owner.is_some().then_some(actor_user_id))
+    {
+        admit_within_sandbox_quota(&mut admission, quota).await?;
+    }
 
     admit_user_lifecycle(source_sandbox_id, UserLifecycleRequest::Fork);
     let (result, target_sandbox_id) = admit_locked_native_fork_operation(
@@ -178,6 +197,7 @@ pub(super) async fn fork_sandbox(
             federated_service_grant: federated_service_grant.as_ref(),
             idempotency_key: &idempotency_key,
             egress_profile_additions: &egress_profile_additions,
+            tenant_id,
         },
     )
     .await
@@ -215,13 +235,33 @@ pub(super) async fn fork_sandbox(
     Ok((StatusCode::ACCEPTED, Json(response)))
 }
 
-fn parse_fork_body(body: &[u8]) -> Result<ForkSandboxRequest, PublicApiError> {
+fn parse_fork_body(headers: &HeaderMap, body: &[u8]) -> Result<ForkSandboxRequest, PublicApiError> {
     if body.is_empty() {
         return Ok(ForkSandboxRequest::default());
+    }
+    if !has_json_content_type(headers) {
+        return Err(PublicApiError::unsupported_media_type(
+            "Content-Type must be application/json",
+        ));
     }
     axum::Json::<ForkSandboxRequest>::from_bytes(body)
         .map(|Json(request)| request)
         .map_err(PublicApiError::from)
+}
+
+fn has_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let media_type = raw.split(';').next().unwrap_or_default().trim();
+    let Some((ty, subtype)) = media_type.split_once('/') else {
+        return false;
+    };
+    ty.eq_ignore_ascii_case("application")
+        && (subtype.eq_ignore_ascii_case("json") || subtype.to_ascii_lowercase().ends_with("+json"))
 }
 
 fn validate_native_delete_after(

@@ -646,7 +646,7 @@ async fn create_unclaimed_operation(
 /// which then holds the quota locks until it commits; a replay or key
 /// conflict passes. Record the create through `admission` next; an error
 /// drops it, rolling the transaction back.
-async fn admit_within_sandbox_quota(
+pub(super) async fn admit_within_sandbox_quota(
     admission: &mut PublicOperationAdmission,
     quota: SandboxQuota,
 ) -> Result<(), PublicApiError> {
@@ -1004,11 +1004,12 @@ type SandboxActionAuth = (
     Extension<AuthUser>,
     Option<Extension<crate::middleware::auth::AuthFederatedOwner>>,
     Option<Extension<super::owner_scope::AuthorizedSandbox>>,
+    Extension<Tenant>,
 );
 
 pub async fn apply_custom_sandbox_action(
     State(state): State<AppState>,
-    (Extension(AuthOrg(org)), Extension(AuthUser(actor)), federated, authorized): SandboxActionAuth,
+    (Extension(AuthOrg(org)), Extension(AuthUser(actor)), federated, authorized, Extension(tenant)): SandboxActionAuth,
     headers: HeaderMap,
     Path(sandbox_id_and_action): Path<String>,
     body: Bytes,
@@ -1025,6 +1026,7 @@ pub async fn apply_custom_sandbox_action(
             actor.id,
             federated.as_ref().map(|Extension(owner)| owner),
             authorized,
+            tenant,
             sandbox_id,
             &headers,
             &body,

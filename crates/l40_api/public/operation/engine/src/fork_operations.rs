@@ -307,6 +307,10 @@ pub struct ForkSandboxPayloadV1 {
     /// activation to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_id: Option<ClientId>,
+    /// Optional caller-asserted tenant (`x-tenant-id`) carried from Native fork
+    /// admission to the child sandbox row. Omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tenant_id: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -671,6 +675,7 @@ impl ForkSandboxPayloadV1 {
             target_sandbox_id: SandboxId::new(),
             workflow: ForkWorkflowState::AwaitingSource,
             client_id: None,
+            tenant_id: None,
         }
     }
 
@@ -754,6 +759,10 @@ impl ForkSandboxPayloadV1 {
 
     pub const fn target_sandbox_id(&self) -> SandboxId {
         self.target_sandbox_id
+    }
+
+    pub const fn tenant_id(&self) -> Option<uuid::Uuid> {
+        self.tenant_id
     }
 
     fn frozen_source(&self) -> Option<&ForkFrozenSource> {
@@ -1094,6 +1103,8 @@ pub struct AdmitNativeForkOperation<'a> {
     pub idempotency_key: &'a IdempotencyKey,
     /// Federated forks only: profiles added to the source's selection.
     pub egress_profile_additions: &'a crate::egress_profiles::EgressProfileSelection,
+    /// Optional caller-asserted tenant (`x-tenant-id`).
+    pub tenant_id: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1137,6 +1148,7 @@ pub async fn admit_locked_fork_operation(
         input.federated_owner,
         input.federated_service_grant,
         input.egress_profile_additions,
+        None,
     )?;
     admit_locked_prepared_fork_operation(
         admission,
@@ -1163,6 +1175,7 @@ pub async fn admit_locked_native_fork_operation(
         input.federated_owner,
         input.federated_service_grant,
         input.egress_profile_additions,
+        input.tenant_id,
     )?;
     let target_sandbox_id = prepared.target_sandbox_id;
     let result = admit_locked_prepared_fork_operation(
@@ -1233,6 +1246,7 @@ fn prepare_fork_operation(
         input.federated_owner,
         input.federated_service_grant,
         input.egress_profile_additions,
+        None,
     )
 }
 
@@ -1249,6 +1263,7 @@ fn prepare_fork_operation_inner(
     federated_owner: Option<&pplx_space_federated_identity_resolver::FederatedOwner>,
     federated_service_grant: Option<&pplx_space_federated_identity_resolver::FederatedServiceGrant>,
     egress_profile_additions: &crate::egress_profiles::EgressProfileSelection,
+    tenant_id: Option<uuid::Uuid>,
 ) -> Result<PreparedForkOperation, AdmitForkOperationError> {
     let mut payload = ForkSandboxPayloadV1::new_with_optional_host_and_deadline(
         source_sandbox_id,
@@ -1258,6 +1273,7 @@ fn prepare_fork_operation_inner(
     );
     let target_sandbox_id = payload.target_sandbox_id;
     payload.client_id = client_id.cloned();
+    payload.tenant_id = tenant_id;
     match (federated_owner, federated_service_grant) {
         (Some(owner), Some(service_grant)) => {
             payload.set_federated_create(owner, service_grant, egress_profile_additions);
@@ -1270,6 +1286,7 @@ fn prepare_fork_operation_inner(
         request,
         federated_owner.map(|owner| &owner.subject_id),
         egress_profile_additions,
+        tenant_id,
     )?;
     let source_id = fork_operation_target_id(
         source_sandbox_id,
@@ -1341,10 +1358,15 @@ pub async fn begin_fork_operation_admission(
         FORK_PATH_TEMPLATE,
         idempotency_key,
         egress_profile_additions,
+        None,
     )
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "native fork admission inputs forwarded from the route handler"
+)]
 pub async fn begin_native_fork_operation_admission(
     store: &PublicOperationStore,
     org_id: OrgId,
@@ -1353,6 +1375,7 @@ pub async fn begin_native_fork_operation_admission(
     federated_subject_id: Option<&UpstreamSubjectId>,
     idempotency_key: &IdempotencyKey,
     egress_profile_additions: &crate::egress_profiles::EgressProfileSelection,
+    tenant_id: Option<uuid::Uuid>,
 ) -> Result<PublicOperationAdmission, AdmitForkOperationError> {
     begin_fork_operation_admission_for_path(
         store,
@@ -1363,6 +1386,7 @@ pub async fn begin_native_fork_operation_admission(
         NATIVE_FORK_PATH_TEMPLATE,
         idempotency_key,
         egress_profile_additions,
+        tenant_id,
     )
     .await
 }
@@ -1380,12 +1404,14 @@ async fn begin_fork_operation_admission_for_path(
     path_template: OperationPathTemplate,
     idempotency_key: &IdempotencyKey,
     egress_profile_additions: &crate::egress_profiles::EgressProfileSelection,
+    tenant_id: Option<uuid::Uuid>,
 ) -> Result<PublicOperationAdmission, AdmitForkOperationError> {
     let fingerprint = fork_request_fingerprint(
         source_sandbox_id,
         request,
         federated_subject_id,
         egress_profile_additions,
+        tenant_id,
     )?;
     store
         .begin_operation_admission(
@@ -1416,6 +1442,7 @@ pub async fn observe_fork_operation_idempotency(
         request,
         federated_subject_id,
         egress_profile_additions,
+        None,
     )?;
     store
         .observe_operation_idempotency(
@@ -1446,6 +1473,9 @@ struct ForkRequestFingerprint<'a> {
     // Omitted when empty so forks without additions keep their fingerprints.
     #[serde(skip_serializing_if = "crate::egress_profiles::EgressProfileSelection::is_empty")]
     egress_profile_additions: crate::egress_profiles::EgressProfileSelection,
+    // Omitted when unset so untagged forks keep their fingerprints.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tenant_id: Option<uuid::Uuid>,
 }
 
 fn fork_request_fingerprint(
@@ -1453,6 +1483,7 @@ fn fork_request_fingerprint(
     request: &ForkRequest,
     federated_subject_id: Option<&UpstreamSubjectId>,
     egress_profile_additions: &crate::egress_profiles::EgressProfileSelection,
+    tenant_id: Option<uuid::Uuid>,
 ) -> Result<RequestFingerprint, AdmitForkOperationError> {
     let bytes = serde_json::to_vec(&ForkRequestFingerprint {
         source_sandbox_id,
@@ -1462,6 +1493,7 @@ fn fork_request_fingerprint(
         requested_network_policy: request.network_policy(),
         federated_subject_id: federated_subject_id.cloned(),
         egress_profile_additions: egress_profile_additions.clone(),
+        tenant_id,
     })?;
     RequestFingerprint::parse(hex::encode(Sha256::digest(bytes))).map_err(Into::into)
 }
