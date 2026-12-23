@@ -545,7 +545,7 @@ class OrphanedRestorePodGcAssertions:
         )
 
     def expect_leftover_removed(self, warm: LivePod) -> None:
-        """The GC deletes the pod within its budget, and the row stays suspended."""
+        """The GC deletes the pod within its budget, for this scope's reason, and the row stays suspended."""
 
         settings = self._require_settings()
         started = time.monotonic()
@@ -560,6 +560,19 @@ class OrphanedRestorePodGcAssertions:
             )
             self._fixture.wait(settings.poll_seconds)
         self._fixture.record("leftover_removed_after_seconds", round(time.monotonic() - started, 1))
+        while not any(
+            r.get("outcome") == "requested_orphaned_restore_pod_delete"
+            and r.get("detail") == "suspended_warm_pod"
+            for r in records_touching(
+                self._control.controller_log_records(since_time=self._require_since()), warm.name
+            )
+        ):
+            self._fixture.verify(
+                time.monotonic() < deadline + 15,
+                "the leftover warm pod went away, but not by this GC's delete",
+                failure_evidence=lambda: self._gc_evidence(warm.name),
+            )
+            self._fixture.wait(settings.poll_seconds)
         sandbox_id = self._fixture.sandbox.sandbox_id
         lifecycle = self._control.sandbox_residency(sandbox_id).lifecycle
         rows = self._control.sandbox_executions(sandbox_id)

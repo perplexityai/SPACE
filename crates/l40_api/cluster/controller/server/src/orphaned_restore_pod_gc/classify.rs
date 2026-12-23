@@ -61,7 +61,8 @@ pub struct RestorePodSnapshot {
     /// would become the sandbox's newest snapshot.
     pub captures_on_teardown: bool,
     /// Whether a restore waits for this pod to go before it makes its own: that
-    /// sweep finds a pod only by its identity annotations, not by its labels.
+    /// sweep finds a pod only by its identity annotations, not by its labels,
+    /// and only with the sandbox ID written in its canonical form.
     pub swept_before_restore: bool,
     /// `metadata.creationTimestamp`. A running pod is scanned only once it is
     /// older than [`ScanScope::running_pods_created_before`]; a pod without one
@@ -116,8 +117,11 @@ impl RestorePodSnapshot {
             running: pod.phase() == Some("Running"),
             warm_pool: pod.label(SandboxPodKey::PoolRole) == Some(SANDBOX_POOL_ROLE_WARM),
             captures_on_teardown: pod.annotation(SandboxPodKey::TeardownProtocol).is_some(),
-            swept_before_restore: pod.annotation(SandboxPodKey::SandboxId).is_some()
-                && pod.annotation(SandboxPodKey::ExecutionGeneration).is_some(),
+            swept_before_restore: sandbox_id.is_some_and(|id| {
+                pod.annotation(SandboxPodKey::SandboxId) == Some(id.to_string().as_str())
+            }) && pod
+                .annotation(SandboxPodKey::ExecutionGeneration)
+                .is_some(),
             created_at: pod.creation_timestamp(),
         }
     }

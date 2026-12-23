@@ -3081,6 +3081,9 @@ fn a_warm_pod_snapshot_reads_the_phase_teardown_protocol_and_identity() {
         "space.pplx.net/sandbox-id": sandbox_id().to_string(),
         "space.pplx.net/execution-generation": "1",
     });
+    let mut unhyphenated = identity.clone();
+    unhyphenated["space.pplx.net/sandbox-id"] = sandbox_id().to_string().replace('-', "").into();
+    assert_eq!(read("Running", unhyphenated), (true, false, false));
     assert_eq!(read("Running", identity.clone()), (true, false, true));
     assert_eq!(read("Pending", identity), (false, false, true));
     assert_eq!(
@@ -3203,6 +3206,31 @@ async fn a_suspended_warm_pod_waits_for_the_threshold_and_dry_run_only_reports_i
     }
 }
 
+/// A failed read says nothing new, so it doesn't get the pod reported again.
+#[tokio::test]
+async fn a_failed_backup_read_keeps_a_dry_run_report() {
+    let sid = sandbox_id();
+    let base = Instant::now();
+    let mut r = reconciler(
+        suspended_warm_config(true),
+        FakePods::new(vec![warm_pod("sbx-a-g1", "uid-a", sid)]),
+        FakeStore::default().with(sid, suspended_row()).with_backup(
+            sid,
+            BackupRead::Proven,
+            BackupRead::Proven,
+        ),
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-a", base - Duration::from_secs(301));
+    assert_eq!(r.tick().await.reaped, 1);
+
+    for read in [BackupRead::Error, BackupRead::Proven] {
+        r.store.backups.insert(sid, [read, read]);
+        let report = r.tick().await;
+        assert_eq!((report.already_previewed, report.reaped), (1, 0));
+    }
+}
+
 /// Proofs are capped per tick: a pod already being observed keeps its place,
 /// and the rest take turns.
 #[tokio::test]
@@ -3246,7 +3274,7 @@ async fn backup_proofs_are_capped_and_take_turns() {
 #[tokio::test]
 async fn an_acted_on_pod_does_not_hold_a_proof_slot() {
     for dry_run in [true, false] {
-        let ids = [sandbox_id(), sandbox_id()];
+        let ids = [sandbox_id(), sandbox_id(), sandbox_id()];
         let mut store = FakeStore::default();
         for id in ids {
             store = store.with(id, suspended_row()).with_backup(
@@ -3258,6 +3286,7 @@ async fn an_acted_on_pod_does_not_hold_a_proof_slot() {
         let mut pods = FakePods::new(vec![
             warm_pod("sbx-0-g1", "uid-0", ids[0]),
             warm_pod("sbx-1-g1", "uid-1", ids[1]),
+            warm_pod("sbx-2-g1", "uid-2", ids[2]),
         ]);
         pods.delete_fails = true;
         let base = Instant::now();
@@ -3280,7 +3309,7 @@ async fn an_acted_on_pod_does_not_hold_a_proof_slot() {
         }
 
         if dry_run {
-            assert_eq!(reaped, 2, "each pod is reported once");
+            assert_eq!(reaped, 3, "each pod is reported once");
         } else {
             let tried: HashSet<String> = r
                 .pod_backend
@@ -3288,7 +3317,7 @@ async fn an_acted_on_pod_does_not_hold_a_proof_slot() {
                 .into_iter()
                 .map(|d| d.pod_name)
                 .collect();
-            assert_eq!(tried.len(), 2, "{tried:?}");
+            assert_eq!(tried.len(), 3, "{tried:?}");
         }
     }
 }

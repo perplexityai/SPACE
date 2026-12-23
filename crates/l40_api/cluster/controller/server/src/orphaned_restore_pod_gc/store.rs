@@ -43,8 +43,8 @@ impl SandboxStore for SandboxDbStore {
     /// One lookup over the owning `sandboxes` rows, with their
     /// active execution (the adoption fence) and the execution rows the
     /// backup fence reads for each pod's generation. Read-only: the
-    /// reaper's only mutation is the pod delete, and it only ever deletes
-    /// provably-superseded pods, so no lock is needed here.
+    /// reaper's only mutation is the pod delete, and it only ever deletes a pod
+    /// no restore can adopt, so no lock is needed here.
     ///
     /// Every row but a tombstone is returned — a non-Kubernetes or
     /// unrecognized-lifecycle row as [`RowLifecycle::Unrecognized`], so it is

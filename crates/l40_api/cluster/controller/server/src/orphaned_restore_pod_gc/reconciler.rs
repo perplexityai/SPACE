@@ -56,7 +56,7 @@ struct EligiblePod {
 /// A tick's backup reads, for the pods whose verdict needs one.
 struct BackupProofs {
     proven: HashSet<PodUid>,
-    /// Not reached within the tick's cap or budget.
+    /// Not reached within the tick's cap or budget, or the read failed.
     unread: HashSet<PodUid>,
 }
 
@@ -179,10 +179,9 @@ pub struct Reconciler<P: PodBackend, S: SandboxStore> {
     /// candidates committed to each tick, so a budget-sized prefix of
     /// always-failing candidates can't starve the ones behind it.
     scan_offset: usize,
-    /// Rotating start offset into the pods awaiting a first backup proof,
-    /// advanced by the number checked each tick, so unproven pods can't starve
-    /// the ones behind them.
-    proof_offset: usize,
+    /// The last pod whose first backup proof was read. The next tick starts
+    /// after it in UID order, so every pod gets a turn as others come and go.
+    proof_cursor: Option<PodUid>,
     /// When each pod (keyed by UID) was *first observed as an orphan* on the monotonic clock. A pod
     /// is a candidate only once it has classified as an orphan continuously for `threshold`; the
     /// entry is dropped the moment the pod classifies as anything else (the active runtime, an
@@ -216,7 +215,7 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
             store,
             delete_history: VecDeque::new(),
             scan_offset: 0,
-            proof_offset: 0,
+            proof_cursor: None,
             first_seen_orphan: HashMap::new(),
             dry_run_previewed: HashSet::new(),
             acted_on: HashSet::new(),
@@ -398,8 +397,8 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
         let (aging, mut fresh): (Vec<_>, Vec<_>) = pending
             .into_iter()
             .partition(|e| self.first_seen_orphan.contains_key(&e.uid));
-        if !fresh.is_empty() {
-            let start = self.proof_offset % fresh.len();
+        if let Some(cursor) = &self.proof_cursor {
+            let start = fresh.partition_point(|e| e.uid.as_str() <= cursor.as_str());
             fresh.rotate_left(start);
         }
 
@@ -415,9 +414,11 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
                     .retired_pod_is_backed_up(pod.sandbox_id, pod.generation, &pod.uid),
             )
             .await;
-            unread.remove(&pod.uid);
             if fresh_positions.contains(&position) {
-                self.proof_offset = self.proof_offset.wrapping_add(1);
+                self.proof_cursor = Some(pod.uid.clone());
+            }
+            if matches!(read, Ok(Ok(_))) {
+                unread.remove(&pod.uid);
             }
             match read {
                 Ok(Ok(true)) => {
@@ -760,7 +761,7 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
                 Disposition::Orphaned(reason)
                     if reason.needs_backup_proof() && !backups.proven.contains(&eligible.uid) =>
                 {
-                    // Reported once already, and its turn didn't come: keep it
+                    // Reported once already, and nothing new was read: keep it
                     // from being reported again.
                     if self.config.dry_run
                         && self.dry_run_previewed.contains(&eligible.uid)
@@ -1074,13 +1075,13 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
         // Live delete. No lock is held across it: the recheck confirmed the pod
         // is *provably superseded* — a strictly-older execution generation, a
         // `suspended`/`failed` row with no active execution whose generation
-        // the backup fence supersedes, a deleted row, or a completed suspend's
-        // warm pod whose state is backed up — and generations are
-        // monotonic, so no current or future restore can adopt this pod. A
+        // the backup fence supersedes, or a deleted row — or is a completed
+        // suspend's warm pod whose state is backed up. Generations are
+        // monotonic, so no current or future restore can adopt either. A
         // restore racing in, or a DELETE cancelled by the deadline yet still
-        // applied by the apiserver, can only remove this unadoptable pod, never
-        // a live runtime. The fence verdict can still change before the
-        // teardown capture registers (see the module docs). `cleanup_requested`
+        // applied by the apiserver, can only remove this unadoptable pod. For a
+        // superseded one the fence verdict can still change before the teardown
+        // capture registers (see the module docs). `cleanup_requested`
         // precedes the DELETE (evidence of the attempt even on a mid-delete
         // crash); the UID + resourceVersion precondition makes a same-name newer
         // pod or a status change a benign conflict rather than a collateral
