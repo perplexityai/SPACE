@@ -1586,6 +1586,11 @@ crate.annotation(
     repositories = ["space_crates"],
 )
 crate.annotation(
+    crate = "pplx-space-spaced-guest-file-discovery",
+    crate_features = [],
+    repositories = ["space_crates"],
+)
+crate.annotation(
     crate = "pplx-space-spaced-guest-file-watch",
     crate_features = [],
     repositories = ["space_crates"],

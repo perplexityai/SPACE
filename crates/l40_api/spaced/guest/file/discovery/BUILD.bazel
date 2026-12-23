@@ -1,0 +1,34 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "pplx_space_spaced_guest_file_discovery",
+    srcs = ["src/lib.rs"],
+    crate_name = "pplx_space_spaced_guest_file_discovery",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l20_domain/spaced/guest/protocol:lib",
+        "@crates//:globset-0.4.20",
+        "@crates//:tonic-0.14.6",
+    ],
+)
+
+space_rust_test(
+    name = "pplx_space_spaced_guest_file_discovery_test",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    crate_name = "pplx_space_spaced_guest_file_discovery",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l20_domain/spaced/guest/protocol:lib",
+        "//crates/test_support/test/env:lib",
+        "@crates//:globset-0.4.20",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:tonic-0.14.6",
+    ],
+)

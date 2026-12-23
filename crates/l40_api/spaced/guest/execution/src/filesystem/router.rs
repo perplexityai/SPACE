@@ -10,13 +10,14 @@ use pplx_space_guest_process::GuestUserName;
 use pplx_space_spaced_guest_protocol::invalid_argument_status;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::filesystem_server::Filesystem;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
-    CreateWatcherRequest, CreateWatcherResponse, DisableFileChangesRequest,
-    DisableFileChangesResponse, EnableFileChangesRequest, EnableFileChangesResponse,
-    GetModifiedFilesRequest, GetModifiedFilesResponse, GetWatcherEventsRequest,
-    GetWatcherEventsResponse, ListRequest, MkdirRequest, MkdirResponse, NormalizeWatchRootRequest,
-    NormalizeWatchRootResponse, ReadRequest, RemoveRequest, RemoveResponse, RemoveWatcherRequest,
-    RemoveWatcherResponse, RenameRequest, RenameResponse, StatRequest, StatResponse, WatchRequest,
-    WriteBatchRequest, WriteBatchResponse, WriteRequest, WriteResponse,
+    CanonicalizeRequest, CanonicalizeResponse, CreateWatcherRequest, CreateWatcherResponse,
+    DisableFileChangesRequest, DisableFileChangesResponse, EnableFileChangesRequest,
+    EnableFileChangesResponse, GetModifiedFilesRequest, GetModifiedFilesResponse,
+    GetWatcherEventsRequest, GetWatcherEventsResponse, ListRequest, MkdirRequest, MkdirResponse,
+    NormalizeWatchRootRequest, NormalizeWatchRootResponse, ReadRequest, RemoveRequest,
+    RemoveResponse, RemoveWatcherRequest, RemoveWatcherResponse, RenameRequest, RenameResponse,
+    StatRequest, StatResponse, WalkRequest, WatchRequest, WriteBatchRequest, WriteBatchResponse,
+    WriteRequest, WriteResponse,
 };
 #[cfg(target_os = "linux")]
 use tokio::sync::Mutex;
@@ -1324,6 +1325,57 @@ impl Filesystem for FilesystemHandle {
         )? {
             mutation_result::Outcome::Rename(response) => Ok(Response::new(response)),
             _ => Err(operations::unknown_outcome()),
+        }
+    }
+
+    type WalkStream = crate::GuestWalkStream;
+
+    async fn canonicalize(
+        &self,
+        request: Request<CanonicalizeRequest>,
+    ) -> Result<Response<CanonicalizeResponse>, Status> {
+        let _operation = self.lifecycle.admit()?;
+        crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
+        match &self.backend {
+            Backend::Direct(service) => {
+                service
+                    .owned(move |service| async move { service.canonicalize(request).await })
+                    .await
+            }
+            #[cfg(target_os = "linux")]
+            Backend::Workers(_) => {
+                let mut request = request.into_inner();
+                let worker = self.worker(request.user.take()).await?;
+                let mut client = worker.client.clone();
+                self.observe_worker_result(&worker, client.canonicalize(request).await)
+                    .await
+            }
+        }
+    }
+
+    async fn walk(
+        &self,
+        request: Request<WalkRequest>,
+    ) -> Result<Response<Self::WalkStream>, Status> {
+        let _operation = self.lifecycle.admit()?;
+        crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
+        match &self.backend {
+            Backend::Direct(service) => {
+                service
+                    .owned(move |service| async move { service.walk(request).await })
+                    .await
+            }
+            #[cfg(target_os = "linux")]
+            Backend::Workers(_) => {
+                let mut request = request.into_inner();
+                self.stream(
+                    request.user.take(),
+                    request,
+                    self.shutdown.clone(),
+                    FilesystemClient::walk,
+                )
+                .await
+            }
         }
     }
 

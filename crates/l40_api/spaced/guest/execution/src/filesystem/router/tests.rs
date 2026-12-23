@@ -140,6 +140,88 @@ async fn stop_worker(
     let _ = tokio::join!(proxy, server);
 }
 
+// Both backends resolve and walk as the requested user and end a completed
+// walk with its summary.
+#[tokio::test]
+async fn a_walk_and_a_resolved_path_cross_the_worker_unchanged() {
+    use pplx_space_spaced_guest_protocol::proto::bridge_guest::{FileType, walk_event::Event};
+    let router = identity_router();
+    let (_channel, proxy, server, _relayed) = connected_counted_worker(&router).await;
+    let directory = tempfile::tempdir().expect("directory");
+    let root = std::fs::canonicalize(directory.path()).expect("root");
+    let path = |name: &str| root.join(name).display().to_string();
+    std::fs::create_dir(path("inside")).expect("inside");
+    std::fs::write(path("inside/file"), b"content").expect("file");
+    std::os::unix::fs::symlink("/", path("escape")).expect("escape");
+
+    let events = router
+        .walk(Request::new(WalkRequest {
+            root: path(""),
+            user: Some(current_user().as_str().to_owned()),
+            ..Default::default()
+        }))
+        .await
+        .expect("walk")
+        .into_inner()
+        .map(|event| event.expect("walk event").event.expect("event"))
+        .collect::<Vec<_>>()
+        .await;
+    let (last, entries) = events.split_last().expect("summary");
+    let Event::Summary(summary) = last else {
+        panic!("a walk ends with its summary: {last:?}");
+    };
+    assert_eq!((summary.scanned, summary.truncated), (3, false));
+    let mut found = entries
+        .iter()
+        .map(|event| match event {
+            Event::Entry(entry) => (entry.path.clone(), entry.symlink_target.clone()),
+            Event::Summary(_) => panic!("a walk has one summary"),
+        })
+        .collect::<Vec<_>>();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            (path("escape"), Some("/".to_owned())),
+            (path("inside"), None),
+            (path("inside/file"), None),
+        ]
+    );
+
+    for (requested, resolved, file_type, contained) in [
+        (
+            path("inside/../inside/file"),
+            path("inside/file"),
+            FileType::File,
+            true,
+        ),
+        (path("escape"), "/".to_owned(), FileType::Directory, false),
+    ] {
+        let response = router
+            .canonicalize(Request::new(CanonicalizeRequest {
+                path: requested,
+                within: Some(path("")),
+                user: None,
+            }))
+            .await
+            .expect("canonicalize")
+            .into_inner();
+        assert_eq!(response.path, resolved);
+        assert_eq!(response.file_type(), file_type);
+        assert_eq!(response.contained, Some(contained));
+    }
+    let missing = router
+        .walk(Request::new(WalkRequest {
+            root: path("missing"),
+            ..Default::default()
+        }))
+        .await
+        .err()
+        .expect("a missing root is refused");
+    assert_eq!(missing.code(), tonic::Code::NotFound);
+    stop_worker(proxy, server).await;
+}
+
 // A read goes through a descriptor the worker opened as its user and the
 // router duplicated: the file's bytes never cross the worker's connection,
 // as relaying every chunk through the worker would make them.

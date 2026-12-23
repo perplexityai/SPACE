@@ -93,6 +93,7 @@ pub fn allowed_guest_operations(
             GuestConfig,
             InstanceFencing,
             OutputRetention,
+            FileDiscovery,
         ],
         QualifiedGuestAgent::WindowsV1 => &[
             Process,
@@ -102,6 +103,7 @@ pub fn allowed_guest_operations(
             InteractiveProcessControl,
             InstanceFencing,
             OutputRetention,
+            FileDiscovery,
         ],
     }
 }

@@ -79,7 +79,17 @@ pub(super) async fn file_info_from_path(path: &Path) -> Result<FileInfo, Status>
     let metadata = tokio::fs::symlink_metadata(path)
         .await
         .map_err(map_io_error)?;
-    let (owner_uid, owner_gid) = file_owner(&metadata);
+    let symlink_target = symlink_target(path, &metadata).await?;
+    file_info(path, &metadata, symlink_target)
+}
+
+/// Describes a named entry from its own metadata, not a symlink target's.
+pub(super) fn file_info(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    symlink_target: Option<String>,
+) -> Result<FileInfo, Status> {
+    let (owner_uid, owner_gid) = file_owner(metadata);
     let name = path
         .file_name()
         .map(|name| {
@@ -89,20 +99,19 @@ pub(super) async fn file_info_from_path(path: &Path) -> Result<FileInfo, Status>
         })
         .transpose()?
         .ok_or_else(|| Status::invalid_argument("entry has no file name"))?;
-    let symlink_target = symlink_target(path, &metadata).await?;
     Ok(FileInfo {
         windows_metadata: None,
         name: Some(name),
         path: path_to_string(path)?,
         file_type: classify_file_type(metadata.file_type()).into(),
         size_bytes: metadata.len(),
-        mode: file_mode(&metadata),
+        mode: file_mode(metadata),
         modified_at: metadata.modified().ok().and_then(system_time_to_timestamp),
         owner_uid,
         owner_gid,
         symlink_target,
-        // From the `symlink_metadata` above, so no extra stat.
-        link_count: file_link_count(&metadata),
+        // From the metadata already read, so no extra stat.
+        link_count: file_link_count(metadata),
     })
 }
 

@@ -71,22 +71,22 @@ use proto::ssh_server::Ssh;
 #[cfg(target_os = "linux")]
 use proto::ssh_server::SshServer;
 use proto::{
-    CloseStdinRequest, CloseStdinResponse, ConfigureGuestRequest, ConfigureGuestResponse,
-    ConfigureProcessEnvRequest, ConfigureProcessEnvResponse, ConnectProcessRequest,
-    CreateWatcherRequest, CreateWatcherResponse, DisableFileChangesRequest,
-    DisableFileChangesResponse, DiscoverRequest, DiscoverResponse, EnableFileChangesRequest,
-    EnableFileChangesResponse, FileChunk, FileEvent, FileInfo, FlushGuestFilesystemsRequest,
-    FlushGuestFilesystemsResponse, GetModifiedFilesRequest, GetModifiedFilesResponse,
-    GetStatusRequest, GetStatusResponse, GetWatcherEventsRequest, GetWatcherEventsResponse,
-    IsConnectedRequest, IsConnectedResponse, KillRequest, KillResponse, ListProcessesRequest,
-    ListRequest, MkdirRequest, MkdirResponse, NormalizeWatchRootRequest,
+    CanonicalizeRequest, CanonicalizeResponse, CloseStdinRequest, CloseStdinResponse,
+    ConfigureGuestRequest, ConfigureGuestResponse, ConfigureProcessEnvRequest,
+    ConfigureProcessEnvResponse, ConnectProcessRequest, CreateWatcherRequest,
+    CreateWatcherResponse, DisableFileChangesRequest, DisableFileChangesResponse, DiscoverRequest,
+    DiscoverResponse, EnableFileChangesRequest, EnableFileChangesResponse, FileChunk, FileEvent,
+    FileInfo, FlushGuestFilesystemsRequest, FlushGuestFilesystemsResponse, GetModifiedFilesRequest,
+    GetModifiedFilesResponse, GetStatusRequest, GetStatusResponse, GetWatcherEventsRequest,
+    GetWatcherEventsResponse, IsConnectedRequest, IsConnectedResponse, KillRequest, KillResponse,
+    ListProcessesRequest, ListRequest, MkdirRequest, MkdirResponse, NormalizeWatchRootRequest,
     NormalizeWatchRootResponse, NotifyResumeRequest, NotifyResumeResponse, PingGuestRequest,
     PingGuestResponse, PingRequest, PingResponse, PrepareSuspendRequest, PrepareSuspendResponse,
     ProcessEvent, ProcessInfo, ReadRequest, RemoveRequest, RemoveResponse, RemoveWatcherRequest,
     RemoveWatcherResponse, RenameRequest, RenameResponse, ResizePtyRequest, ResizePtyResponse,
     SendInputRequest, SendInputResponse, SendSignalRequest, SendSignalResponse, StartRequest,
-    StatRequest, StatResponse, WaitReadyRequest, WaitReadyResponse, WatchRequest,
-    WriteBatchRequest, WriteBatchResponse, WriteRequest, WriteResponse,
+    StatRequest, StatResponse, WaitReadyRequest, WaitReadyResponse, WalkEvent, WalkRequest,
+    WatchRequest, WriteBatchRequest, WriteBatchResponse, WriteRequest, WriteResponse,
 };
 use tokio_util::sync::CancellationToken;
 use tonic::metadata::MetadataValue;

@@ -112,6 +112,7 @@ tracing-subscriber = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(windows)'.dependencies]
+pplx-space-spaced-guest-file-discovery = { workspace = true }
 pplx-space-spaced-guest-update = { workspace = true }
 pplx-space-spaced-update = { workspace = true }
 jiff = { workspace = true }

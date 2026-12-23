@@ -40,6 +40,7 @@ impl Meta {
                 GuestOperation::InteractiveProcessControl as i32,
                 GuestOperation::InstanceFencing as i32,
                 GuestOperation::OutputRetention as i32,
+                GuestOperation::FileDiscovery as i32,
             ]);
         }
         platform

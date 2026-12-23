@@ -103,6 +103,12 @@ impl Filesystem {
         let admission = self.admission.admit()?;
         self.work_admitted(admission, work).await
     }
+    fn slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit, Status> {
+        self.slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("Windows filesystem busy"))
+    }
     // An accepted stream keeps its admission while moving into a worker. A
     // concurrent idle probe may close the gate, but cannot revoke this work.
     async fn work_admitted<T: Send + 'static>(
@@ -110,11 +116,7 @@ impl Filesystem {
         admission: tokio_util::task::task_tracker::TaskTrackerToken,
         work: impl FnOnce(&Identity) -> Result<T, Status> + Send + 'static,
     ) -> Result<T, Status> {
-        let permit = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("Windows filesystem busy"))?;
+        let permit = self.slot()?;
         let identity = self.identity.clone();
         self.tasks
             .spawn_blocking(move || {
@@ -316,6 +318,57 @@ fn info_from_metadata(
             attributes: m.file_attributes(),
         }),
     })
+}
+struct Entries {
+    events: tokio::sync::mpsc::Sender<Result<WalkEvent, Status>>,
+    shutdown: tokio_util::sync::CancellationToken,
+}
+impl Entries {
+    /// Waits for the reader, but not past shutdown.
+    fn send(&self, event: Result<WalkEvent, Status>) -> Result<(), Status> {
+        tokio::runtime::Handle::current().block_on(async {
+            tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => Err(Status::unavailable("file walk cancelled")),
+                sent = self.events.send(event) => {
+                    sent.map_err(|_| Status::cancelled("file walk reader is gone"))
+                }
+            }
+        })
+    }
+}
+impl pplx_space_spaced_guest_file_discovery::Visitor for Entries {
+    fn describe(&self, path: &Path, metadata: &std::fs::Metadata) -> Result<FileInfo, Status> {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned);
+        info_from_metadata(path, name, metadata.clone()).map_err(io_status)
+    }
+    fn io_status(&self, error: io::Error) -> Status {
+        io_status(error)
+    }
+    fn cancelled(&self) -> bool {
+        self.shutdown.is_cancelled() || self.events.is_closed()
+    }
+    fn deliver(&mut self, entry: FileInfo) -> Result<(), Status> {
+        self.send(Ok(WalkEvent {
+            event: Some(walk_event::Event::Entry(entry)),
+        }))
+    }
+}
+/// Windows resolves to a `\\?\` path, which requests do not accept.
+fn local_path(path: &Path) -> io::Result<String> {
+    path.to_str()
+        .and_then(|path| path.strip_prefix(r"\\?\"))
+        .filter(|path| !path.starts_with(r"UNC\"))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path does not resolve to a local drive",
+            )
+        })
 }
 fn write_file(path: &Path, data: &[u8], append: bool) -> io::Result<()> {
     if append {
@@ -642,6 +695,68 @@ impl filesystem_server::Filesystem for Filesystem {
         )
         .await?;
         Ok(Response::new(RenameResponse {}))
+    }
+    async fn canonicalize(
+        &self,
+        r: Request<CanonicalizeRequest>,
+    ) -> Result<Response<CanonicalizeResponse>, Status> {
+        let r = r.into_inner();
+        let path = self.path(&r.path, r.user.as_deref())?;
+        let within = r
+            .within
+            .map(|within| self.path(&within, r.user.as_deref()))
+            .transpose()?;
+        self.work(move |i| {
+            i.run(|| {
+                let resolved = pplx_space_spaced_guest_file_discovery::canonicalize(
+                    path.as_path(),
+                    within.as_ref().map(LocalPath::as_path),
+                )?;
+                Ok(CanonicalizeResponse {
+                    path: local_path(&resolved.path)?,
+                    file_type: info_from_metadata(&resolved.path, None, resolved.metadata)?
+                        .file_type,
+                    contained: resolved.contained,
+                })
+            })
+            .map_err(io_status)
+        })
+        .await
+        .map(Response::new)
+    }
+    type WalkStream = Stream<WalkEvent>;
+    async fn walk(&self, r: Request<WalkRequest>) -> Result<Response<Self::WalkStream>, Status> {
+        let admission = self.admission.admit()?;
+        let r = r.into_inner();
+        let root = self.path(&r.root, r.user.as_deref())?;
+        let walk = pplx_space_spaced_guest_file_discovery::Walk::new(&r)?;
+        let permit = self.slot()?;
+        let identity = self.identity.clone();
+        let (events, receiver) = tokio::sync::mpsc::channel(32);
+        let mut entries = Entries {
+            events,
+            shutdown: self.admission.shutdown(),
+        };
+        // The stream starts before the walk ends, so a long walk is not held
+        // to the host's deadline for the call. The worker keeps the slot until
+        // it stops, and the admission is held until the response closes too.
+        let worker_admission = admission.clone();
+        self.tasks.spawn_blocking(move || {
+            let _permit = permit;
+            let _admission = worker_admission;
+            let last = identity
+                .run(|| Ok(walk.run(root.as_path(), &mut entries)))
+                .map_err(io_status)
+                .and_then(|summary| summary)
+                .map(|summary| WalkEvent {
+                    event: Some(walk_event::Event::Summary(summary)),
+                });
+            let _ = entries.send(last);
+        });
+        Ok(Response::new(super::execution::retain_stream(
+            Box::pin(tokio_stream::wrappers::ReceiverStream::new(receiver)),
+            admission,
+        )))
     }
     async fn normalize_watch_root(
         &self,

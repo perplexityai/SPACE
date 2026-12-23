@@ -68,6 +68,8 @@ service Filesystem {
   rpc Mkdir(space.spaced.operations.v1.MkdirRequest) returns (space.spaced.operations.v1.MkdirResponse);
   rpc Remove(space.spaced.operations.v1.RemoveRequest) returns (space.spaced.operations.v1.RemoveResponse);
   rpc Rename(space.spaced.operations.v1.RenameRequest) returns (space.spaced.operations.v1.RenameResponse);
+  rpc Canonicalize(space.spaced.operations.v1.CanonicalizeRequest) returns (space.spaced.operations.v1.CanonicalizeResponse);
+  rpc Walk(space.spaced.operations.v1.WalkRequest) returns (stream space.spaced.operations.v1.WalkEvent);
   rpc NormalizeWatchRoot(space.spaced.operations.v1.NormalizeWatchRootRequest) returns (space.spaced.operations.v1.NormalizeWatchRootResponse);
   rpc Watch(space.spaced.operations.v1.WatchRequest) returns (stream space.spaced.operations.v1.FileEvent);
   rpc CreateWatcher(space.spaced.operations.v1.CreateWatcherRequest) returns (space.spaced.operations.v1.CreateWatcherResponse);

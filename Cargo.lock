@@ -10190,6 +10190,7 @@ dependencies = [
  "pplx-space-pty",
  "pplx-space-rpc-contracts",
  "pplx-space-service-host",
+ "pplx-space-spaced-guest-file-discovery",
  "pplx-space-spaced-guest-file-watch",
  "pplx-space-spaced-guest-protocol",
  "pplx-space-spaced-guest-rpc-status",
@@ -10207,6 +10208,17 @@ dependencies = [
  "tower",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "pplx-space-spaced-guest-file-discovery"
+version = "0.8.3"
+dependencies = [
+ "globset",
+ "pplx-space-spaced-guest-protocol",
+ "pplx-space-test-env",
+ "tempfile",
+ "tonic",
 ]
 
 [[package]]
@@ -10303,6 +10315,7 @@ dependencies = [
  "pplx-space-spaced-client",
  "pplx-space-spaced-guest-client",
  "pplx-space-spaced-guest-execution",
+ "pplx-space-spaced-guest-file-discovery",
  "pplx-space-spaced-guest-port-forward",
  "pplx-space-spaced-guest-protocol",
  "pplx-space-spaced-guest-update",

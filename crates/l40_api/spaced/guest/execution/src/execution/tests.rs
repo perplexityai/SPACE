@@ -121,6 +121,8 @@ async fn closed_services_refuse_every_operation_through_existing_handles() {
                 ..Default::default()
             })),
             files.rename(Request::new(protocol::RenameRequest::default())),
+            files.canonicalize(Request::new(protocol::CanonicalizeRequest::default())),
+            files.walk(Request::new(protocol::WalkRequest::default())),
             files
                 .normalize_watch_root(Request::new(protocol::NormalizeWatchRootRequest::default())),
             files.watch(Request::new(protocol::WatchRequest::default())),

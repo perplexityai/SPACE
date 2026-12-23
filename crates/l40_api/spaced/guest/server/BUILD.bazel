@@ -136,6 +136,7 @@ space_rust_library(
         "@platforms//os:windows": [
             "//crates/l10_foundation/guest/capability:lib",
             "//crates/l10_foundation/windows/vsock:lib",
+            "//crates/l40_api/spaced/guest/file/discovery:pplx_space_spaced_guest_file_discovery",
             "@crates//:blake3-1.8.7",
             "@crates//:jiff-0.2.37",
             "@crates//:prost-0.14.4",
@@ -324,6 +325,7 @@ space_rust_test(
         "@platforms//os:windows": [
             "//crates/l10_foundation/guest/capability:lib",
             "//crates/l10_foundation/windows/vsock:lib",
+            "//crates/l40_api/spaced/guest/file/discovery:pplx_space_spaced_guest_file_discovery",
             "@crates//:blake3-1.8.7",
             "@crates//:jiff-0.2.37",
             "@crates//:serde-1.0.229",
@@ -455,6 +457,7 @@ space_rust_test(
         "@platforms//os:windows": [
             "//crates/l10_foundation/guest/capability:lib",
             "//crates/l10_foundation/windows/vsock:lib",
+            "//crates/l40_api/spaced/guest/file/discovery:pplx_space_spaced_guest_file_discovery",
             "@crates//:blake3-1.8.7",
             "@crates//:jiff-0.2.37",
             "@crates//:serde-1.0.229",
@@ -575,6 +578,7 @@ space_rust_test(
         "@platforms//os:windows": [
             "//crates/l10_foundation/guest/capability:lib",
             "//crates/l10_foundation/windows/vsock:lib",
+            "//crates/l40_api/spaced/guest/file/discovery:pplx_space_spaced_guest_file_discovery",
             "@crates//:blake3-1.8.7",
             "@crates//:jiff-0.2.37",
             "@crates//:serde-1.0.229",
@@ -700,6 +704,7 @@ space_rust_test(
         "@platforms//os:windows": [
             "//crates/l10_foundation/guest/capability:lib",
             "//crates/l10_foundation/windows/vsock:lib",
+            "//crates/l40_api/spaced/guest/file/discovery:pplx_space_spaced_guest_file_discovery",
             "@crates//:blake3-1.8.7",
             "@crates//:jiff-0.2.37",
             "@crates//:serde-1.0.229",

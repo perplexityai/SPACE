@@ -33,6 +33,7 @@ use tonic::{Request, Response, Status};
 
 #[derive(Clone)]
 pub(crate) struct MockBridgeGuest {
+    pub(crate) walk_events: Vec<pplx_space_spaced_guest_protocol::proto::bridge_guest::WalkEvent>,
     pub(crate) platform:
         Option<pplx_space_spaced_guest_protocol::proto::platform::GuestPlatformDescriptor>,
     pub(crate) platform_withdrawn: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -67,6 +68,7 @@ impl Default for MockBridgeGuest {
             flush_calls: Arc::default(),
             lost_reply_calls: None,
             env_reply_failure: None,
+            walk_events: Vec::new(),
         }
     }
 }
@@ -326,6 +328,49 @@ impl Filesystem for MockBridgeGuest {
             watcher_id: "watcher-1".into(),
             root: request.root,
         }))
+    }
+
+    async fn canonicalize(
+        &self,
+        request: Request<
+            pplx_space_spaced_guest_protocol::proto::bridge_guest::CanonicalizeRequest,
+        >,
+    ) -> Result<
+        Response<pplx_space_spaced_guest_protocol::proto::bridge_guest::CanonicalizeResponse>,
+        Status,
+    > {
+        let request = request.into_inner();
+        Ok(Response::new(
+            pplx_space_spaced_guest_protocol::proto::bridge_guest::CanonicalizeResponse {
+                contained: request
+                    .within
+                    .map(|within| request.path.starts_with(&within)),
+                path: request.path,
+                file_type: pplx_space_spaced_guest_protocol::proto::bridge_guest::FileType::File
+                    .into(),
+            },
+        ))
+    }
+
+    type WalkStream = std::pin::Pin<
+        Box<
+            dyn futures_util::Stream<
+                    Item = Result<
+                        pplx_space_spaced_guest_protocol::proto::bridge_guest::WalkEvent,
+                        Status,
+                    >,
+                > + Send,
+        >,
+    >;
+
+    async fn walk(
+        &self,
+        _request: Request<pplx_space_spaced_guest_protocol::proto::bridge_guest::WalkRequest>,
+    ) -> Result<Response<Self::WalkStream>, Status> {
+        let events = self.walk_events.clone();
+        Ok(Response::new(Box::pin(tokio_stream::iter(
+            events.into_iter().map(Ok),
+        ))))
     }
 
     async fn normalize_watch_root(

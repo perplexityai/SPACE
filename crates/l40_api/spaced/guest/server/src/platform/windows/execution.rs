@@ -55,6 +55,9 @@ impl Admission {
     pub(super) fn require_instance(&self, expected: Option<&str>) -> Result<(), Status> {
         pplx_space_spaced_guest_protocol::require_instance(expected, self.instance_id())
     }
+    pub(super) fn shutdown(&self) -> CancellationToken {
+        self.0.shutdown.clone()
+    }
     pub(super) fn admit(&self) -> Result<TaskTrackerToken, Status> {
         let owner = self
             .0

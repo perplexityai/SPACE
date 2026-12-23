@@ -165,6 +165,32 @@ pub(super) fn bridge_create_watcher_request(
     Ok(request)
 }
 
+pub(super) fn bridge_canonicalize_request(
+    mut request: CanonicalizeRequest,
+) -> Result<CanonicalizeRequest, Status> {
+    request.path = validate_guest_path_input(request.path)?;
+    request.within = request.within.map(validate_guest_path_input).transpose()?;
+    request
+        .user
+        .as_ref()
+        .map(GuestUserName::parse)
+        .transpose()
+        .map_err(invalid_argument_status)?;
+    Ok(request)
+}
+
+pub(super) fn bridge_walk_request(mut request: WalkRequest) -> Result<WalkRequest, Status> {
+    request.root = validate_guest_path_input(request.root)?;
+    request.patterns = proto_globs(&parse_globs(request.patterns)?);
+    request
+        .user
+        .as_ref()
+        .map(GuestUserName::parse)
+        .transpose()
+        .map_err(invalid_argument_status)?;
+    Ok(request)
+}
+
 pub(super) fn bridge_normalize_watch_root_request(
     mut request: NormalizeWatchRootRequest,
 ) -> Result<NormalizeWatchRootRequest, Status> {

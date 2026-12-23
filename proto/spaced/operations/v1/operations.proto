@@ -121,6 +121,50 @@ message RenameRequest {
 }
 message RenameResponse {}
 
+message CanonicalizeRequest {
+  string path = 1;
+  optional string user = 2;
+  // Also report whether the resolved path is this directory or inside it.
+  optional string within = 3;
+}
+message CanonicalizeResponse {
+  // Absolute, with every symlink resolved.
+  string path = 1;
+  FileType file_type = 2;
+  // Set when the request set `within`. A later change to the tree can make it
+  // stale, so it is not an authorization.
+  optional bool contained = 3;
+}
+
+// Walks a tree without following symlinks, within explicit bounds.
+message WalkRequest {
+  string root = 1;
+  optional string user = 2;
+  // Levels below root; 1 is root's own entries. Absent is unlimited.
+  optional uint32 depth = 3;
+  // Globs relative to root. Empty matches every entry.
+  repeated string patterns = 4;
+  // Entry names not returned and not descended into.
+  repeated string exclude_names = 5;
+  // Absent or above the guest's bound uses the guest's bound.
+  optional uint32 max_results = 6;
+  optional uint32 max_scanned = 7;
+}
+message WalkEvent {
+  oneof event {
+    FileInfo entry = 1;
+    // Always the last message of a completed walk.
+    WalkSummary summary = 2;
+  }
+}
+message WalkSummary {
+  // A bound ended the walk before it had seen every entry.
+  bool truncated = 1;
+  uint64 scanned = 2;
+  // Directories left out because the user cannot read them.
+  uint64 unreadable = 3;
+}
+
 message NormalizeWatchRootRequest {
   string path = 1;
   optional string user = 2;

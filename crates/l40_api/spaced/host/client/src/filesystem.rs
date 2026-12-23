@@ -78,6 +78,43 @@ impl SpacedHostClient {
         .await
     }
 
+    /// Resolves every symlink in `path`. With `within`, also says whether the
+    /// result is that directory or inside it.
+    pub async fn canonicalize_as_user(
+        &self,
+        path: String,
+        within: Option<String>,
+        user: Option<GuestUserName>,
+    ) -> Result<proto::CanonicalizeResponse, tonic::Status> {
+        let path = GuestPath::parse(path).map_err(invalid_argument_status)?;
+        let within = within
+            .map(GuestPath::parse)
+            .transpose()
+            .map_err(invalid_argument_status)?;
+        self.call_filesystem("canonicalize", |mut client| {
+            let request = proto::CanonicalizeRequest {
+                path: path.expose().to_string(),
+                within: within.as_ref().map(|within| within.expose().to_string()),
+                user: user.as_ref().map(|user| user.as_str().to_string()),
+            };
+            async move { client.canonicalize(request).await }
+        })
+        .await
+    }
+
+    /// Streams the entries `request` selects. The summary comes last; a stream
+    /// that ends without one is incomplete.
+    pub async fn walk_stream(
+        &self,
+        request: proto::WalkRequest,
+    ) -> Result<tonic::Streaming<proto::WalkEvent>, tonic::Status> {
+        self.call_filesystem("walk", |mut client| {
+            let request = request.clone();
+            async move { client.walk(request).await }
+        })
+        .await
+    }
+
     pub async fn read_stream_as_user(
         &self,
         path: String,

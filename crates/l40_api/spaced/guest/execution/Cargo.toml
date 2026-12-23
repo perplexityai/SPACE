@@ -39,6 +39,7 @@ pplx-space-guest-process = { workspace = true }
 pplx-space-observability = { workspace = true, optional = true }
 pplx-space-pii = { workspace = true }
 pplx-space-pty = { workspace = true }
+pplx-space-spaced-guest-file-discovery = { workspace = true }
 pplx-space-spaced-guest-file-watch = { workspace = true }
 pplx-space-spaced-guest-protocol = { workspace = true }
 pplx-space-spaced-guest-rpc-status = { workspace = true }

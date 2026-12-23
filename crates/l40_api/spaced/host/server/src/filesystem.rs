@@ -129,6 +129,33 @@ fn file_info_metadata_bytes(info: &FileInfo) -> Option<usize> {
         )
 }
 
+/// Bounds what one guest listing or walk makes the host relay.
+#[derive(Default)]
+struct FileInfoBound {
+    entries: usize,
+    metadata_bytes: usize,
+}
+
+impl FileInfoBound {
+    fn admit(&mut self, info: FileInfo) -> Result<FileInfo, Status> {
+        if self.entries == MAX_GUEST_FILE_LIST_ENTRIES {
+            return Err(Status::resource_exhausted(
+                "guest file list returned too many entries",
+            ));
+        }
+        let info_bytes = file_info_metadata_bytes(&info).ok_or_else(|| {
+            Status::resource_exhausted("guest file list metadata size overflowed")
+        })?;
+        self.metadata_bytes = self
+            .metadata_bytes
+            .checked_add(info_bytes)
+            .filter(|size| *size <= MAX_GUEST_FILE_LIST_METADATA_BYTES)
+            .ok_or_else(|| Status::resource_exhausted("guest file list metadata is too large"))?;
+        self.entries += 1;
+        validate_file_info(info)
+    }
+}
+
 fn host_modified_file(
     file: pplx_space_spaced_guest_protocol::proto::bridge_guest::ModifiedFile,
 ) -> Result<proto::ModifiedFile, Status> {
@@ -152,6 +179,8 @@ fn host_modified_file(
 impl Filesystem for SpacedHostService {
     type ListStream = HostFileInfoStream;
     type ReadStream = HostFileChunkStream;
+    type WalkStream =
+        std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<WalkEvent, Status>> + Send>>;
     type WatchStream =
         std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<FileEvent, Status>> + Send>>;
 
@@ -180,25 +209,9 @@ impl Filesystem for SpacedHostService {
             .map_err(|status| {
                 host_relay_status(status, "bridge_guest_list", "bridge_guest_filesystem")
             })?;
-        let mut entries = 0usize;
-        let mut metadata_bytes = 0usize;
+        let mut bound = FileInfoBound::default();
         Ok(Response::new(relay_stream(guest_stream, move |info| {
-            if entries == MAX_GUEST_FILE_LIST_ENTRIES {
-                return Err(Status::resource_exhausted(
-                    "guest file list returned too many entries",
-                ));
-            }
-            let info_bytes = file_info_metadata_bytes(&info).ok_or_else(|| {
-                Status::resource_exhausted("guest file list metadata size overflowed")
-            })?;
-            metadata_bytes = metadata_bytes
-                .checked_add(info_bytes)
-                .filter(|size| *size <= MAX_GUEST_FILE_LIST_METADATA_BYTES)
-                .ok_or_else(|| {
-                    Status::resource_exhausted("guest file list metadata is too large")
-                })?;
-            entries += 1;
-            validate_file_info(info)
+            bound.admit(info)
         })))
     }
 
@@ -421,6 +434,90 @@ impl Filesystem for SpacedHostService {
             watcher_id: response.watcher_id,
             root: response.root,
         }))
+    }
+
+    async fn canonicalize(
+        &self,
+        request: Request<CanonicalizeRequest>,
+    ) -> Result<Response<CanonicalizeResponse>, Status> {
+        let request = bridge_canonicalize_request(request.into_inner())?;
+        let response = self
+            .call_bridge_guest_filesystem(
+                "bridge_guest_canonicalize",
+                Requirement::Operations(&[GuestOperation::FileDiscovery]),
+                BridgeGuestOperationBudget::FilesystemMetadata,
+                move |mut client| {
+                    let request = request.clone();
+                    async move { client.canonicalize(request).await }
+                },
+            )
+            .await?;
+        bridge_file_type_to_host(response.file_type)?;
+        pplx_space_guest_process::GuestPath::parse(&response.path)
+            .map_err(invalid_argument_status)?;
+        Ok(Response::new(response))
+    }
+
+    async fn walk(
+        &self,
+        request: Request<WalkRequest>,
+    ) -> Result<Response<Self::WalkStream>, Status> {
+        use proto::walk_event::Event;
+        let request = bridge_walk_request(request.into_inner())?;
+        let max_results = request.max_results.map(|max| max as usize);
+        let guest_stream = self
+            .call_bridge_guest_filesystem(
+                "bridge_guest_walk",
+                Requirement::Operations(&[GuestOperation::FileDiscovery]),
+                BridgeGuestOperationBudget::FilesystemMetadata,
+                move |mut client| {
+                    let request = request.clone();
+                    async move { client.walk(request).await }
+                },
+            )
+            .await
+            .map_err(|status| {
+                host_relay_status(status, "bridge_guest_walk", "bridge_guest_filesystem")
+            })?;
+        let mut bound = FileInfoBound::default();
+        let mut ended = false;
+        // A walk that ends without its summary is incomplete, so the relay
+        // looks at the end of the stream too.
+        let guest_stream = futures_util::StreamExt::chain(
+            futures_util::StreamExt::map(guest_stream, |event| event.map(Some)),
+            futures_util::stream::iter([Ok(None)]),
+        );
+        let relayed = relay_stream(guest_stream, move |event: Option<WalkEvent>| {
+            let Some(event) = event else {
+                return if ended {
+                    Ok(None)
+                } else {
+                    Err(Status::data_loss("guest walk ended without its summary"))
+                };
+            };
+            if ended {
+                return Err(Status::data_loss("guest walk continued past its summary"));
+            }
+            let event = match event.event {
+                Some(Event::Entry(_)) if max_results.is_some_and(|max| bound.entries >= max) => {
+                    return Err(Status::resource_exhausted(
+                        "guest walk returned more entries than requested",
+                    ));
+                }
+                Some(Event::Entry(entry)) => Event::Entry(bound.admit(entry)?),
+                Some(Event::Summary(summary)) => {
+                    ended = true;
+                    Event::Summary(summary)
+                }
+                None => return Err(Status::data_loss("guest walk event is empty")),
+            };
+            Ok(Some(WalkEvent { event: Some(event) }))
+        });
+        Ok(Response::new(Box::pin(
+            futures_util::StreamExt::filter_map(relayed, |event| {
+                std::future::ready(event.transpose())
+            }),
+        )))
     }
 
     async fn normalize_watch_root(

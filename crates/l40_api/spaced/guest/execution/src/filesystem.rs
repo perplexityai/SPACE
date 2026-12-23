@@ -1,4 +1,5 @@
 mod compat;
+mod discovery;
 mod list;
 mod metadata;
 mod ownership;
@@ -19,13 +20,13 @@ use metadata::{
 use pplx_space_guest_process::{GuestPath, GuestUserName};
 pub(super) use pplx_space_spaced_guest_file_watch as watch;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
-    CreateWatcherRequest, CreateWatcherResponse, DisableFileChangesRequest,
-    DisableFileChangesResponse, EnableFileChangesRequest, EnableFileChangesResponse, FileInfo,
-    GetModifiedFilesRequest, GetModifiedFilesResponse, GetWatcherEventsRequest,
-    GetWatcherEventsResponse, ListRequest, MkdirRequest, MkdirResponse, NormalizeWatchRootRequest,
-    NormalizeWatchRootResponse, ReadRequest, RemoveRequest, RemoveResponse, RemoveWatcherRequest,
-    RemoveWatcherResponse, RenameResponse, StatRequest, StatResponse, WatchRequest,
-    WriteBatchRequest,
+    CanonicalizeRequest, CanonicalizeResponse, CreateWatcherRequest, CreateWatcherResponse,
+    DisableFileChangesRequest, DisableFileChangesResponse, EnableFileChangesRequest,
+    EnableFileChangesResponse, FileInfo, GetModifiedFilesRequest, GetModifiedFilesResponse,
+    GetWatcherEventsRequest, GetWatcherEventsResponse, ListRequest, MkdirRequest, MkdirResponse,
+    NormalizeWatchRootRequest, NormalizeWatchRootResponse, ReadRequest, RemoveRequest,
+    RemoveResponse, RemoveWatcherRequest, RemoveWatcherResponse, RenameResponse, StatRequest,
+    StatResponse, WalkRequest, WatchRequest, WriteBatchRequest,
 };
 use pplx_space_spaced_guest_protocol::proto::worker::worker_filesystem_server::WorkerFilesystem;
 use pplx_space_spaced_guest_protocol::proto::worker::{
@@ -62,7 +63,7 @@ pub(super) struct FilesystemWorkerService {
 }
 
 const MAX_CONCURRENT_FILE_OPERATIONS: usize = 8;
-pub(super) const WORKER_PROTOCOL_VERSION: u32 = 4;
+pub(super) const WORKER_PROTOCOL_VERSION: u32 = 5;
 
 impl FilesystemWorkerService {
     pub(super) fn new(default_user: GuestUserName, shutdown: CancellationToken) -> Self {
@@ -424,6 +425,36 @@ impl WorkerFilesystem for FilesystemWorkerService {
             Ok(mutation_result::Outcome::Rename(RenameResponse {}))
         })
         .await
+    }
+
+    type WalkStream = crate::GuestWalkStream;
+
+    async fn canonicalize(
+        &self,
+        request: Request<CanonicalizeRequest>,
+    ) -> Result<Response<CanonicalizeResponse>, Status> {
+        let request = request.into_inner();
+        let (account, slot) = self.account(request.user, None).await?;
+        let path = guest_path::normalize_for_account(&request.path, &account)?;
+        let within = request
+            .within
+            .map(|within| guest_path::normalize_for_account(&within, &account))
+            .transpose()?;
+        discovery::canonicalize(path, within, slot, &self.tasks)
+            .await
+            .map(Response::new)
+    }
+
+    async fn walk(
+        &self,
+        request: Request<WalkRequest>,
+    ) -> Result<Response<Self::WalkStream>, Status> {
+        let mut request = request.into_inner();
+        let (account, slot) = self.account(request.user.take(), None).await?;
+        let root = guest_path::normalize_for_account(&request.root, &account)?;
+        discovery::walk(root, &request, slot, &self.tasks, self.shutdown.clone())
+            .await
+            .map(Response::new)
     }
 
     async fn normalize_watch_root(

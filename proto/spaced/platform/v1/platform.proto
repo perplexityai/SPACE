@@ -35,6 +35,8 @@ enum GuestOperation {
   GUEST_OPERATION_INSTANCE_FENCING = 11;
   // StartRequest.output_retention.
   GUEST_OPERATION_OUTPUT_RETENTION = 12;
+  // Canonicalize and Walk.
+  GUEST_OPERATION_FILE_DISCOVERY = 13;
 }
 
 // Individual guest OS settings that a guest agent can apply via ConfigureGuest.
