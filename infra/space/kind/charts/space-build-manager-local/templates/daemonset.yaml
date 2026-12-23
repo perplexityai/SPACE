@@ -178,6 +178,10 @@ spec:
               value: {{ join "," .Values.egress.denyCidrs | quote }}
             - name: SPACE_BUILDER_EGRESS_ALLOW_CIDRS
               value: {{ join "," .Values.egress.allowCidrs | quote }}
+            {{- with .Values.transport }}
+            - name: SPACE_BUILDER_TRANSPORT
+              value: {{ . | quote }}
+            {{- end }}
             {{- if .Values.operatorSsh.caSecretName }}
             - name: SPACE_BUILDER_OPERATOR_SSH_CA_FILE
               value: /etc/space-operator-ssh/ca.pub

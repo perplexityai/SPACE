@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::*;
 
 #[tokio::test]
@@ -244,4 +246,69 @@ async fn start_or_recover_process_stream_propagates_recovery_error() {
             .contains("stream recovery failed after AlreadyExists"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn environment_files_parse_as_pam_env_does() {
+    // The expected values are what `pam_env` gave for this file in a guest.
+    let vars = parse_environment_files(concat!(
+        "A1=plain\nA2=a b\nA3=\"q r\"\nA4=x#y\nexport A5=e\n  A6=lead\nA7='s'\n#A8=c\n",
+        "A9=\nA10=\"half\nA11=a=b\nA12 = sp\nA-13=x\nA1=second\n",
+    ));
+    let vars: Vec<_> = vars
+        .iter()
+        .map(|(key, value)| (key.as_str(), *value))
+        .collect();
+    assert_eq!(
+        vars,
+        [
+            ("A1", "second"),
+            ("A10", "half"),
+            ("A11", "a=b"),
+            ("A2", "a b"),
+            ("A3", "q r"),
+            ("A4", "x"),
+            ("A5", "e"),
+            ("A6", "lead"),
+            ("A7", "s"),
+            ("A9", ""),
+        ]
+    );
+}
+
+#[test]
+fn an_oversized_login_value_fails_only_the_step_that_would_see_it() {
+    let big = "x".repeat(8193);
+    let step = EnvMap::try_from(HashMap::from([("SET".to_owned(), "step".to_owned())])).unwrap();
+    let step = StepEnvironment::from_env(&step);
+    for (files, expected) in [
+        (format!("TOKEN={big}\n"), None),
+        (format!("TOKEN=old\nTOKEN={big}\n"), None),
+        (format!("TOKEN={big}\nTOKEN=new\n"), Some("new")),
+        (format!("SET={big}\nTOKEN=new\n"), Some("new")),
+    ] {
+        match (merge_environment(&files, &step), expected) {
+            (Ok(env), Some(token)) => {
+                let env = StepEnvironment::from_env(&env);
+                assert_eq!(env.get("TOKEN").unwrap().expose(), token);
+                assert_eq!(env.get("SET").unwrap().expose(), "step");
+            }
+            (Err(error), None) => {
+                assert!(error.contains("TOKEN") && !error.contains("xx"), "{error}");
+            }
+            (merged, _) => panic!("expected {expected:?}, merged: {}", merged.is_ok()),
+        }
+    }
+}
+
+#[test]
+fn steps_start_in_the_accounts_home() {
+    let check = r#"h=$(eval echo "~$(id -un)"); [ ! -d "$h" ] || [ . -ef "$h" ]"#;
+    let status = std::process::Command::new("bash")
+        .args(["-c", &step_script(check)])
+        .current_dir("/")
+        .env("HOME", "/tmp")
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
