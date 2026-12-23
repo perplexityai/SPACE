@@ -38,9 +38,10 @@ async fn suspended_with_backup(pool: &PgPool) -> TestResult<SandboxId> {
                FROM sandbox
          ), snapshot AS (
              INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, local_artifact_id,
-                                    artifact_kind, artifact_origin, org_id)
+                                    artifact_kind, artifact_origin, size_bytes, source_node_id,
+                                    org_id)
              SELECT $7, id, 'full', 'ready', NOW() - INTERVAL '40 minutes', $8,
-                    'full', 'suspend', $3
+                    'full', 'suspend', 1048576, $5, $3
                FROM sandbox
              RETURNING id
          )
@@ -103,6 +104,19 @@ async fn a_retired_pod_is_backed_up_only_by_the_capture_its_wake_loads() -> Test
     let execution =
         |set: &str| format!("UPDATE sandbox_k8s_executions SET {set} WHERE sandbox_id = $1");
     let snapshot = |set: &str| format!("UPDATE snapshots SET {set} WHERE sandbox_id = $1");
+    let operation = |target: &str, state: &str| {
+        format!(
+            "INSERT INTO public_operations (operation_id, org_id, kind, target_type, target_id, state)
+             SELECT gen_random_uuid(), org_id, 'wake_sandbox', 'sandbox', {target}, '{state}'
+               FROM sandboxes WHERE id = $1"
+        )
+    };
+    let queued_backup = |node: &str, artifact: &str| {
+        format!(
+            "INSERT INTO node_local_backup_pending (node_id, sandbox_id, artifact_id, artifact_kind)
+             SELECT {node}, id, {artifact}, 'full' FROM sandboxes WHERE id = $1"
+        )
+    };
     let cases = [
         // The current artifact, when recorded, must be the capture.
         (
@@ -147,6 +161,15 @@ async fn a_retired_pod_is_backed_up_only_by_the_capture_its_wake_loads() -> Test
             ),
             false,
         ),
+        // An operation that hasn't changed the row yet.
+        ("wake running", operation("'sbx_' || id", "running"), false),
+        ("wake queued", operation("id::TEXT", "queued"), false),
+        ("wake done", operation("'sbx_' || id", "succeeded"), true),
+        (
+            "another sandbox's wake",
+            operation("'sbx_' || gen_random_uuid()", "running"),
+            true,
+        ),
         // The execution didn't end in this suspend.
         ("active execution", execution("active = TRUE"), false),
         ("replaced execution", execution("state = 'replaced'"), false),
@@ -183,6 +206,37 @@ async fn a_retired_pod_is_backed_up_only_by_the_capture_its_wake_loads() -> Test
             "UPDATE snapshot_storage_locations SET orphaned_at = NOW()
               WHERE snapshot_id IN (SELECT id FROM snapshots WHERE sandbox_id = $1)"
                 .to_owned(),
+            false,
+        ),
+        ("no size", snapshot("size_bytes = NULL"), false),
+        ("empty", snapshot("size_bytes = 0"), false),
+        // The node reports a local artifact that isn't backed up.
+        (
+            "another artifact queued on the wake target",
+            queued_backup("target_node_id", "gen_random_uuid()"),
+            false,
+        ),
+        (
+            "another artifact queued on the capture's node",
+            format!(
+                "WITH moved AS (UPDATE sandboxes SET target_node_id = NULL WHERE id = $1)
+                 {}",
+                queued_backup("target_node_id", "gen_random_uuid()")
+            ),
+            false,
+        ),
+        (
+            "the capture itself still queued",
+            queued_backup("target_node_id", captured),
+            true,
+        ),
+        (
+            "no recorded node",
+            format!(
+                "WITH source AS (UPDATE snapshots SET source_node_id = NULL WHERE sandbox_id = $1)
+                 {}",
+                sandbox("target_node_id = NULL")
+            ),
             false,
         ),
         // The capture predates state the pod may hold.
@@ -293,6 +347,14 @@ async fn the_evidence_query_reads_only_its_own_sandbox() -> TestResult {
                     'full', 'suspend', $2
                FROM others
              RETURNING id
+         ), operations AS (
+             INSERT INTO public_operations (operation_id, org_id, kind, target_type, target_id, state)
+             SELECT gen_random_uuid(), $2, 'wake_sandbox', 'sandbox', 'sbx_' || id, 'running'
+               FROM others
+         ), queued AS (
+             INSERT INTO node_local_backup_pending (node_id, sandbox_id, artifact_id, artifact_kind)
+             SELECT target_node_id, others.id, gen_random_uuid(), 'full'
+               FROM others, sandboxes WHERE sandboxes.id = $5
          )
          INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
          SELECT id, 's3://test-bucket/' || id || '?region=us-east-1', $2 FROM backups"
@@ -301,10 +363,12 @@ async fn the_evidence_query_reads_only_its_own_sandbox() -> TestResult {
     .bind(SEED_ORG_ID)
     .bind(SubstrateKind::Kubernetes)
     .bind(OTHERS)
+    .bind(id)
     .execute(pool)
     .await?;
     sqlx::query(sql!(
-        "VACUUM (ANALYZE) sandboxes, sandbox_k8s_executions, snapshots, snapshot_storage_locations"
+        "VACUUM (ANALYZE) sandboxes, sandbox_k8s_executions, snapshots, snapshot_storage_locations,
+                           public_operations, node_local_backup_pending"
     ))
     .execute(pool)
     .await?;

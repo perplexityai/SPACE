@@ -21,17 +21,22 @@ use crate::restore_source::{DurableCapture, durable_restore_capture};
 /// * a Kubernetes row that is `suspended`, on no node, with no restore lease
 ///   and no evacuation restore pending. A `target_node_id` is allowed: on a
 ///   suspended row it only names the node a wake prefers;
+/// * no queued or running operation on the sandbox, so not a wake that hasn't
+///   changed the row yet;
 /// * the execution at `generation` retired as `suspended` with exactly this
 ///   pod UID, and no active or newer execution;
 /// * [`crate::durably_restorable`], with the capture it settles on being a
-///   `ready` full suspend capture with a live storage location. It matches
+///   `ready` full suspend capture with a size and a live storage location. It matches
 ///   the row's current artifact when there is one, no backup of it records
 ///   another generation, and it registered after the execution was created and
 ///   no earlier than the sandbox's last command or access. The catalog doesn't
 ///   say which suspend took a capture with no recorded generation; being the
 ///   newest since the execution began is what ties it to this one;
 /// * no other full snapshot still uploading, and none of another artifact
-///   uploaded at or after it, not even a retry of an older one.
+///   uploaded at or after it, not even a retry of an older one;
+/// * no other artifact of the sandbox reported as not backed up by the node
+///   the capture came from or the one a wake prefers. One of them must be
+///   recorded.
 ///
 /// It reads catalog rows only, so it doesn't show that the stored objects
 /// exist, nor that the VM wrote nothing after the capture. It takes no lock:
@@ -85,6 +90,12 @@ pub(super) fn evidence_query() -> &'static str {
                     AND s.active_node_id IS NULL
                     AND s.restore_lease_token IS NULL
                     AND s.evacuation_restore_target IS NULL
+                    AND NOT EXISTS (
+                        SELECT 1 FROM public_operations op
+                         WHERE op.org_id = s.org_id
+                           AND op.target_type = 'sandbox'
+                           AND op.target_id IN (s.id::TEXT, 'sbx_' || s.id::TEXT)
+                           AND op.state IN ('queued', 'running'))
                     AND NOT e.active
                     AND e.state = 'suspended'
                     AND e.pod_uid = $3
@@ -97,6 +108,7 @@ pub(super) fn evidence_query() -> &'static str {
                     AND sn.local_artifact_id = $5
                     AND sn.artifact_kind = $7
                     AND sn.artifact_origin = $8
+                    AND sn.size_bytes > 0
                     AND (sn.generation IS NULL OR sn.generation = e.generation)
                     AND (s.current_local_artifact_id IS NULL
                          OR (s.current_local_artifact_id = sn.local_artifact_id
@@ -104,6 +116,13 @@ pub(super) fn evidence_query() -> &'static str {
                     AND EXISTS (
                         SELECT 1 FROM snapshot_storage_locations ssl
                          WHERE ssl.snapshot_id = sn.id AND ssl.orphaned_at IS NULL)
+                    AND COALESCE(sn.source_node_id, s.target_node_id) IS NOT NULL
+                    AND NOT EXISTS (
+                        SELECT 1 FROM node_local_backup_pending queued
+                         WHERE queued.node_id IN (sn.source_node_id, s.target_node_id)
+                           AND queued.sandbox_id = s.id
+                           AND (queued.artifact_id, queued.artifact_kind)
+                               IS DISTINCT FROM (sn.local_artifact_id, sn.artifact_kind))
                     AND captured.at > e.created_at
                     AND (s.last_command_at IS NULL OR captured.at >= s.last_command_at)
                     AND (s.last_access_at IS NULL OR captured.at >= s.last_access_at)

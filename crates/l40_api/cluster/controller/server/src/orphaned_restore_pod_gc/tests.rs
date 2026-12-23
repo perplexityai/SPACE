@@ -3163,6 +3163,37 @@ async fn a_suspended_warm_pod_is_reaped_only_with_its_backup_proven_twice() {
     }
 }
 
+/// A restore pod needs no backup to be reaped, so a warm pod that reads as one
+/// right before the delete isn't the pod the scan judged.
+#[tokio::test]
+async fn a_warm_pod_that_turns_into_a_restore_pod_is_left_alone() {
+    let sid = sandbox_id();
+    let pod = warm_pod("sbx-a-g1", "uid-a", sid);
+    let restore = RestorePodSnapshot {
+        is_restore: true,
+        ..pod.clone()
+    };
+    let base = Instant::now();
+    let mut r = reconciler(
+        suspended_warm_config(false),
+        FakePods::new(vec![pod]).with_fresh("sbx-a-g1", FreshRead::Replace(Box::new(restore))),
+        FakeStore::default()
+            .with(sid, suspended_row())
+            .with_recheck(
+                sid,
+                with_executions(SandboxLifecycle::Suspended, vec![execution(2, true)]),
+            )
+            .with_backup(sid, BackupRead::Proven, BackupRead::Unproven),
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-a", base - Duration::from_secs(301));
+
+    r.tick().await;
+
+    assert!(r.pod_backend.deletes().is_empty());
+    assert_eq!(r.observed_count(), 0);
+}
+
 /// An unclaimed warm pod has no row, and is never deleted or even asked about,
 /// with every switch on.
 #[tokio::test]
@@ -3359,6 +3390,60 @@ async fn an_acted_on_pod_does_not_hold_a_proof_slot() {
             assert_eq!(tried.len(), 3, "{tried:?}");
         }
     }
+}
+
+/// Reported pods take turns too, so one that loses its backup stops counting.
+#[tokio::test]
+async fn reported_pods_take_turns_at_a_backup_proof() {
+    let ids = [sandbox_id(), sandbox_id()];
+    let mut store = FakeStore::default();
+    for id in ids {
+        store =
+            store
+                .with(id, suspended_row())
+                .with_backup(id, BackupRead::Proven, BackupRead::Proven);
+    }
+    let base = Instant::now();
+    let elapsed = Arc::new(Mutex::new(Duration::ZERO));
+    let clock = Arc::clone(&elapsed);
+    let mut r = reconciler(
+        ReconcilerConfig {
+            max_deletes_per_minute: 1,
+            ..suspended_warm_config(true)
+        },
+        FakePods::new(vec![
+            warm_pod("sbx-0-g1", "uid-0", ids[0]),
+            warm_pod("sbx-1-g1", "uid-1", ids[1]),
+        ]),
+        store,
+        Arc::new(move || base + *clock.lock().expect("clock")),
+    );
+    let mut tick = 0;
+    let mut advance = || {
+        tick += 1;
+        *elapsed.lock().expect("clock") = Duration::from_secs(301 * tick);
+    };
+    let mut reaped = 0;
+    for _ in 0..4 {
+        advance();
+        reaped += r.tick().await.reaped;
+    }
+    assert_eq!(reaped, 2, "both are reported");
+
+    r.store
+        .backups
+        .insert(ids[1], [BackupRead::Unproven, BackupRead::Unproven]);
+    let mut unproven = 0;
+    for _ in 0..2 {
+        advance();
+        let report = r.tick().await;
+        unproven += report
+            .skipped
+            .get(&SkipClass::BackupUnproven)
+            .copied()
+            .unwrap_or_default();
+    }
+    assert_eq!(unproven, 1);
 }
 
 /// A deleted pod whose phase turns terminal while it shuts down is out of

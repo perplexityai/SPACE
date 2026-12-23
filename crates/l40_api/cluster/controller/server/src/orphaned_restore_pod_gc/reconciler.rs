@@ -182,6 +182,8 @@ pub struct Reconciler<P: PodBackend, S: SandboxStore> {
     /// The last pod whose first backup proof was read. The next tick starts
     /// after it in UID order, so every pod gets a turn as others come and go.
     proof_cursor: Option<PodUid>,
+    /// The same, for the proofs of the pods in [`Self::acted_on`].
+    acted_on_cursor: Option<PodUid>,
     /// When each pod (keyed by UID) was *first observed as an orphan* on the monotonic clock. A pod
     /// is a candidate only once it has classified as an orphan continuously for `threshold`; the
     /// entry is dropped the moment the pod classifies as anything else (the active runtime, an
@@ -216,6 +218,7 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
             delete_history: VecDeque::new(),
             scan_offset: 0,
             proof_cursor: None,
+            acted_on_cursor: None,
             first_seen_orphan: HashMap::new(),
             dry_run_previewed: HashSet::new(),
             acted_on: HashSet::new(),
@@ -391,20 +394,24 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
         // The cache lists pods in hash order; the cursor needs a stable one.
         pending.sort_unstable_by(|a, b| a.uid.as_str().cmp(b.uid.as_str()));
         let mut unread: HashSet<PodUid> = pending.iter().map(|e| e.uid.clone()).collect();
-        let (acted_on, pending): (Vec<_>, Vec<_>) = pending
+        let (mut acted_on, pending): (Vec<_>, Vec<_>) = pending
             .into_iter()
             .partition(|e| self.acted_on.contains(&e.uid));
         let (aging, mut fresh): (Vec<_>, Vec<_>) = pending
             .into_iter()
             .partition(|e| self.first_seen_orphan.contains_key(&e.uid));
-        if let Some(cursor) = &self.proof_cursor {
-            let start = fresh.partition_point(|e| e.uid.as_str() <= cursor.as_str());
-            fresh.rotate_left(start);
+        for (group, cursor) in [
+            (&mut fresh, &self.proof_cursor),
+            (&mut acted_on, &self.acted_on_cursor),
+        ] {
+            if let Some(cursor) = cursor {
+                let start = group.partition_point(|e| e.uid.as_str() <= cursor.as_str());
+                group.rotate_left(start);
+            }
         }
 
         let deadline = deadline.min(tokio::time::Instant::now() + self.config.tick_budget / 2);
         let cap = usize::try_from(self.config.max_deletes_per_minute).unwrap_or(usize::MAX);
-        let fresh_positions = aging.len()..aging.len() + fresh.len();
         let mut proven = HashSet::new();
         let ordered = aging.into_iter().chain(fresh).chain(acted_on);
         for (position, pod) in ordered.take(cap).enumerate() {
@@ -416,8 +423,12 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
             .await;
             // A read cut short by the ones before it this tick goes first in the
             // next, with the whole budget. One that used it all up is passed.
-            if fresh_positions.contains(&position) && (read.is_ok() || position == 0) {
-                self.proof_cursor = Some(pod.uid.clone());
+            if read.is_ok() || position == 0 {
+                if self.acted_on.contains(&pod.uid) {
+                    self.acted_on_cursor = Some(pod.uid.clone());
+                } else if !self.first_seen_orphan.contains_key(&pod.uid) {
+                    self.proof_cursor = Some(pod.uid.clone());
+                }
             }
             if matches!(read, Ok(Ok(_))) {
                 unread.remove(&pod.uid);
@@ -979,13 +990,17 @@ impl<P: PodBackend, S: SandboxStore> Reconciler<P, S> {
         if !fresh.is_scanned(scope)
             || fresh.sandbox_id != Some(candidate.sandbox_id)
             || fresh.generation != Some(candidate.generation)
+            || fresh.is_suspended_warm_scanned(scope)
+                != candidate.pod.is_suspended_warm_scanned(scope)
         {
             // Same UID, but the identity the scan classified (a pod this loop
             // scans, owning sandbox, execution generation) no longer holds, so
             // the cached verdict says nothing about this object. Drop its
             // clock so it re-ages under whatever it now is. The recheck below
             // classifies the fresh snapshot, so a restore marker or phase that
-            // changed since the scan decides from what the pod is now.
+            // changed since the scan decides from what the pod is now, except
+            // that a leftover warm pod may not come under another kind's rules,
+            // which ask for no backup.
             self.first_seen_orphan.remove(&candidate.uid);
             self.emit_outcome(O::StaleIdentity, candidate, &fresh);
             return CandidateFlow::Processed;
