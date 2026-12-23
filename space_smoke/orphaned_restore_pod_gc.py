@@ -44,12 +44,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from space_smoke.capabilities import ExecutionRow, OrphanedRestorePodGcControl
-from space_smoke.runtime import (
-    Compensation,
-    ResourceScope,
-    ScenarioTimedOut,
-    SmokeConfigurationError,
-)
+from space_smoke.runtime import Compensation, ResourceScope
 
 if TYPE_CHECKING:
     from space_smoke.fixtures import KindEcw
@@ -129,6 +124,9 @@ def smoke_gc_env(*, threshold_seconds: int, interval_seconds: int) -> dict[str, 
     return {
         GC_ENABLED_ENV: "true",
         GC_DRY_RUN_ENV: "false",
+        # Off whatever the stack's standing value: only `enable_suspended_warm_pods`
+        # turns it on.
+        GC_SUSPENDED_WARM_PODS_ENV: "false",
         GC_INTERVAL_ENV: str(interval_seconds),
         GC_THRESHOLD_ENV: str(threshold_seconds),
         # Below the interval where it can be (the config doc's rule), but never
@@ -201,60 +199,6 @@ def build_planted_orphan(
     }
 
 
-def pod_delete_refusal_name(token: str) -> str:
-    if _PLANT_TOKEN.fullmatch(token) is None:
-        raise ValueError(f"refusing plant token {token!r}")
-    return f"space-smoke-refuse-pod-delete-{token}"
-
-
-def build_pod_delete_refusal(pod_name: str, *, namespace: str, token: str) -> dict[str, Any]:
-    """An admission policy and binding that deny a DELETE of one named pod, and nothing else."""
-
-    name = pod_delete_refusal_name(token)
-    api_version = "admissionregistration.k8s.io/v1"
-    return {
-        "apiVersion": "v1",
-        "kind": "List",
-        "items": [
-            {
-                "apiVersion": api_version,
-                "kind": "ValidatingAdmissionPolicy",
-                "metadata": {"name": name},
-                "spec": {
-                    "failurePolicy": "Fail",
-                    "matchConstraints": {
-                        "resourceRules": [
-                            {
-                                "apiGroups": [""],
-                                "apiVersions": ["v1"],
-                                "operations": ["DELETE"],
-                                "resources": ["pods"],
-                                "resourceNames": [pod_name],
-                                "scope": "Namespaced",
-                            }
-                        ]
-                    },
-                    "matchConditions": [
-                        {
-                            "name": "this-pod",
-                            "expression": f"request.namespace == '{namespace}' && request.name == '{pod_name}'",
-                        }
-                    ],
-                    "validations": [
-                        {"expression": "false", "message": "a smoke scenario is holding this pod"}
-                    ],
-                },
-            },
-            {
-                "apiVersion": api_version,
-                "kind": "ValidatingAdmissionPolicyBinding",
-                "metadata": {"name": name},
-                "spec": {"policyName": name, "validationActions": ["Deny"]},
-            },
-        ],
-    }
-
-
 def records_touching(records: Iterable[Mapping[str, Any]], pod_name: str) -> list[Mapping[str, Any]]:
     """Every GC outcome or GC cleanup event naming `pod_name`, for failure evidence."""
 
@@ -324,13 +268,6 @@ class LivePod:
     name: str
     uid: str
     generation: int
-
-
-# Each apiserver replica loads an admission policy on its own, and `kubectl`
-# reaches whichever answers, so a change counts once this many probes in a row
-# agree.
-_ADMISSION_AGREEING_PROBES = 8
-_ADMISSION_PROBE_SECONDS = 0.5
 
 
 class OrphanedRestorePodGcAssertions:
@@ -537,95 +474,74 @@ class OrphanedRestorePodGcAssertions:
     # --- the leftover warm pod ----------------------------------------------------
 
     def suspend_leaving_warm_pod(self, *, timeout: float = 240) -> LivePod:
-        """Suspend the claimed warm pod's sandbox for real, but keep the pod Running.
+        """Suspend the claimed warm pod's sandbox, leaving the pod Running and its VM paused.
 
-        No API leaves this state. An admission policy refuses the pod's
-        DELETE, so the suspend commits its capture and then can't retire the
-        pod; the row is finalized for it once the backup is ready, and the
-        policy is removed. The pod, its uid, its VM and the backup are the
-        ones the product made.
+        No API leaves this state. The suspend loses the acknowledgement of the
+        backup it already submitted, so the worker keeps the VM, paused, and no
+        pod delete is asked for. Once that backup is ready the row is finalized
+        as a completed suspend's. The pod, its VM and the backup are the ones
+        the product made.
         """
 
+        node = self._fixture.suspend_handoff
         sandbox_id = self._fixture.sandbox.sandbox_id
-        pods = self._control.sandbox_pods(sandbox_id)
+        pod = node.sandbox_pod_placement(sandbox_id)
+        self._fixture.verify(pod is not None, "the claimed sandbox does not have exactly one bound pod")
+        assert pod is not None
+        document = self._control.restore_pod_document(pod.pod_name) or {}
+        labels = (document.get("metadata") or {}).get("labels") or {}
         self._fixture.verify(
-            len(pods) == 1 and pods[0].phase == "Running" and not pods[0].deleting,
-            "the claimed sandbox does not have exactly one Running pod",
-            pods=[(p.pod_name, p.phase, p.deleting) for p in pods],
-        )
-        document = self._control.restore_pod_document(pods[0].pod_name) or {}
-        metadata = document.get("metadata") or {}
-        self._fixture.verify(
-            (metadata.get("labels") or {}).get(POOL_ROLE_KEY) == "warm",
+            labels.get(POOL_ROLE_KEY) == "warm",
             "the sandbox's pod is not a claimed warm-pool pod",
-            pod=pods[0].pod_name,
+            pod=pod.pod_name,
         )
-        warm = LivePod(
-            name=pods[0].pod_name,
-            uid=str(metadata.get("uid", "")),
-            generation=int(pods[0].execution_generation),
-        )
-        token = new_plant_token()
-        refusal = self._scope.defer(
-            f"allow the deletion of {warm.name} again",
-            lambda: self._control.allow_sandbox_pod_delete(token=token),
-            critical=True,
-        )
-        self._control.refuse_sandbox_pod_delete(warm.name, token=token)
-        self._await_delete_refused(warm, token, refused=True)
-
-        try:
-            self._fixture.sandbox.pause()
-        except (ScenarioTimedOut, SmokeConfigurationError):
-            raise
-        except Exception as error:  # noqa: BLE001 - expected: the pod can't be retired
-            self._fixture.record("refused_suspend", repr(error)[:500])
+        warm = LivePod(name=pod.pod_name, uid=pod.pod_uid, generation=int(pod.execution_generation))
 
         deadline = time.monotonic() + timeout
-        while True:
-            target_node = self._control.retire_refused_suspend(
-                sandbox_id, generation=warm.generation, pod_uid=warm.uid
-            )
-            if target_node is not None:
-                break
-            self._fixture.verify(
-                time.monotonic() < deadline,
-                "the suspend with a refused pod delete did not commit a ready backup",
-                lifecycle=self._control.sandbox_residency(sandbox_id).lifecycle,
-                executions=_rows(self._control.sandbox_executions(sandbox_id)),
-            )
-            self._fixture.wait(2)
+        with self._fixture.fail_idle_handoff(pod, "after"):
+            self._fixture.sandbox.set_timeout(5)
+            while node.sandbox_manager_lifecycle(pod.node_name, sandbox_id) != "paused":
+                self._fixture.verify(time.monotonic() < deadline, "the worker did not keep the VM paused")
+                self._fixture.wait(1)
+            # Still faulted, so the worker can't retry and finish the suspend first.
+            while True:
+                target_node = self._control.retire_paused_suspend(
+                    sandbox_id, generation=warm.generation, pod_uid=warm.uid
+                )
+                if target_node is not None:
+                    break
+                self._fixture.verify(
+                    time.monotonic() < deadline,
+                    "the paused sandbox's suspend backup did not become ready",
+                    lifecycle=self._control.sandbox_residency(sandbox_id).lifecycle,
+                    executions=_rows(self._control.sandbox_executions(sandbox_id)),
+                    snapshots=node.snapshot_states(sandbox_id),
+                )
+                self._fixture.wait(2)
         self._fixture.verify(
-            bool(target_node), "the suspended row lost the home node a wake prefers", pod=warm.name
+            bool(target_node), "the suspended row does not name the node a wake prefers", pod=warm.name
         )
-
-        refusal.release()
-        self._await_delete_refused(warm, token, refused=False)
         self._fixture.record("leftover_warm_pod", {"name": warm.name, "generation": warm.generation})
         return warm
 
-    def _await_delete_refused(self, pod: LivePod, token: str, *, refused: bool) -> None:
-        deadline = time.monotonic() + 60
-        agreeing = 0
-        while agreeing < _ADMISSION_AGREEING_PROBES:
-            seen = self._control.sandbox_pod_delete_refused(pod.name, token=token)
-            agreeing = agreeing + 1 if seen == refused else 0
-            self._fixture.verify(
-                time.monotonic() < deadline,
-                "the apiserver did not settle on the pod delete refusal",
-                pod=pod.name,
-                wanted_refused=refused,
-            )
-            self._fixture.wait(_ADMISSION_PROBE_SECONDS)
-
     def expect_leftover_kept(self, warm: LivePod) -> None:
-        """Through the survival window the live GC leaves the leftover pod alone."""
+        """Through the survival window the live GC leaves the pod Running and its VM paused."""
+
+        node = self._fixture.suspend_handoff
+        sandbox_id = self._fixture.sandbox.sandbox_id
+
+        def running_and_paused() -> tuple[bool, dict[str, object]]:
+            pods = self._control.sandbox_pods(sandbox_id)
+            phases = [p.phase for p in pods]
+            vm = node.sandbox_manager_lifecycle(pods[0].node_name, sandbox_id) if pods else ""
+            return phases == ["Running"] and vm == "paused", {"phases": phases, "vm": vm}
 
         self._hold_through_window(
             warm.name,
             warm.uid,
-            "the GC touched a suspended sandbox's warm pod with that switch off",
+            "with that switch off, a suspended sandbox's warm pod did not stay Running with its VM paused",
             record_key="leftover_kept_seconds",
+            also=running_and_paused,
         )
 
     def expect_leftover_removed(self, warm: LivePod) -> None:

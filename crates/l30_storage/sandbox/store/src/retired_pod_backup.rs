@@ -25,11 +25,13 @@ use crate::restore_source::{DurableCapture, durable_restore_capture};
 ///   pod UID, and no active or newer execution;
 /// * [`crate::durably_restorable`], with the capture it settles on being a
 ///   `ready` full suspend capture with a live storage location. It matches
-///   the row's current artifact when there is one and the execution's
-///   generation when it was recorded, and registered after the execution was
-///   created and no earlier than the sandbox's last command or access;
+///   the row's current artifact when there is one, no backup of it records
+///   another generation, and it registered after the execution was created and
+///   no earlier than the sandbox's last command or access. The catalog doesn't
+///   say which suspend took a capture with no recorded generation; being the
+///   newest since the execution began is what ties it to this one;
 /// * no other full snapshot still uploading, and none of another artifact
-///   registered at or after it.
+///   uploaded at or after it, not even a retry of an older one.
 ///
 /// It reads catalog rows only, so it doesn't show that the stored objects
 /// exist, nor that the VM wrote nothing after the capture. It takes no lock:
@@ -63,10 +65,11 @@ where
         .await?)
 }
 
+/// `OFFSET 0` keeps the capture's date a subquery of its own, read once rather
+/// than for every other snapshot of the sandbox.
 pub(super) fn evidence_query() -> &'static str {
     static QUERY: LazyLock<String> = LazyLock::new(|| {
         let captured = capture_registered_at("sn");
-        let other_captured = capture_registered_at("other");
         sql!(format!(
             "SELECT EXISTS (
                  SELECT 1
@@ -74,6 +77,7 @@ pub(super) fn evidence_query() -> &'static str {
                    JOIN sandbox_k8s_executions e
                      ON e.sandbox_id = s.id AND e.generation = $2
                    JOIN snapshots sn ON sn.id = $4 AND sn.sandbox_id = s.id
+                  CROSS JOIN LATERAL (SELECT {captured} AS at OFFSET 0) captured
                   WHERE s.id = $1
                     AND s.managed_by = $6
                     AND s.lifecycle = 'suspended'
@@ -100,18 +104,19 @@ pub(super) fn evidence_query() -> &'static str {
                     AND EXISTS (
                         SELECT 1 FROM snapshot_storage_locations ssl
                          WHERE ssl.snapshot_id = sn.id AND ssl.orphaned_at IS NULL)
-                    AND {captured} > e.created_at
-                    AND (s.last_command_at IS NULL OR {captured} >= s.last_command_at)
-                    AND (s.last_access_at IS NULL OR {captured} >= s.last_access_at)
+                    AND captured.at > e.created_at
+                    AND (s.last_command_at IS NULL OR captured.at >= s.last_command_at)
+                    AND (s.last_access_at IS NULL OR captured.at >= s.last_access_at)
                     AND NOT EXISTS (
                         SELECT 1 FROM snapshots other
                          WHERE other.sandbox_id = s.id
                            AND other.type = 'full'
                            AND other.id <> sn.id
                            AND (other.state = 'creating'
-                                OR ((other.local_artifact_id, other.artifact_kind)
-                                        IS DISTINCT FROM (sn.local_artifact_id, sn.artifact_kind)
-                                    AND {other_captured} >= {captured}))))"
+                                OR CASE WHEN (other.local_artifact_id, other.artifact_kind)
+                                             IS NOT DISTINCT FROM (sn.local_artifact_id, sn.artifact_kind)
+                                        THEN other.generation <> e.generation
+                                        ELSE other.timestamp >= captured.at END)))"
         ))
     });
     &QUERY

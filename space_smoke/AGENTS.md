@@ -72,9 +72,9 @@ Postgres rows:
 - `snapshots.state` moved from `ready` to `deleting`
   (`mark_snapshot_deleting`): the claim a pruner leaves when it dies before
   the reap. No API stops a prune between its two writes.
-- A suspend whose pod delete was refused, finalized in `sandboxes`,
+- A sandbox whose suspend left its VM paused, finalized in `sandboxes`,
   `sandbox_k8s_executions` and `kubernetes_pool_slots` with the current
-  artifact unset (`retire_refused_suspend`): the row of a suspended sandbox
+  artifact unset (`retire_paused_suspend`): the row of a suspended sandbox
   whose warm pod outlived it. No API retires an execution and leaves its pod.
 - A suspended sandbox's `sandboxes.current_local_artifact_id`, `_kind` and
   `_origin` pointed at its oldest ready snapshot (`pin_current_artifact`):
@@ -134,9 +134,6 @@ Kubernetes objects:
 - Pods cloned from a real restore pod, with a nodeSelector no node carries
   (`plant_orphaned_restore_pod`): the orphan a superseded restore leaves
   before it binds.
-- An admission policy and binding that refuse the DELETE of one scenario-owned
-  sandbox pod (`refuse_sandbox_pod_delete`, undone by
-  `allow_sandbox_pod_delete`): keeps the pod through a real suspend.
 - A pause pod in the sandbox namespace that no allow rule selects
   (`start_unselected_pod`): the namespace's default-deny network policy is
   what the scenario tests.

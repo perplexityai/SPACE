@@ -126,8 +126,9 @@ pub const SANDBOX_USER_ANNOTATION: &str = "space.pplx.net/sandbox-user";
 /// that dropped it would trip the node's immutable-identity check on the
 /// existing sandbox row.
 pub const SANDBOX_VOLUME_ENCRYPTION_ANNOTATION: &str = "space.pplx.net/volume-encryption";
-/// Set by the shim on a pod whose teardown suspends its VM and registers the
-/// capture, instead of releasing the VM.
+/// Set on a pod whose teardown should suspend its VM and register the capture
+/// instead of releasing the VM. The shim reads it when it creates the task, and
+/// tears a pod above generation 1 down that way with or without it.
 pub const SANDBOX_TEARDOWN_PROTOCOL_ANNOTATION: &str = "space.pplx.net/teardown-protocol";
 pub const SANDBOX_OWNER_ID_LABEL: &str = "space.pplx.net/user-id";
 pub const SANDBOX_ORG_ID_LABEL: &str = "space.pplx.net/org-id";

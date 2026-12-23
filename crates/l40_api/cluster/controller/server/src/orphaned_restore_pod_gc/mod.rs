@@ -195,7 +195,7 @@
 //!
 //! A sandbox that claimed a warm pod keeps running in it, under the pod's
 //! `pool-role=warm` label. If its suspend completes but the pod's delete
-//! doesn't happen, the pod stays `Running` with a paused VM that nothing will
+//! doesn't happen, the pod can stay `Running` with a paused VM that nothing will
 //! resume: a restore makes a new pod at a higher generation. The warm-pool
 //! orphan sweep leaves a pod whose sandbox has a row, and a node drain counts
 //! the pod as work still on the node, so it can wait on one indefinitely.
@@ -212,9 +212,10 @@
 //! the delete. An unclaimed warm pod has no row and is always left alone.
 //!
 //! A wake can still start between that last read and the DELETE. It makes a
-//! new pod at generation 2, and only after the older pod is gone, so the
-//! delete, held to the old pod's UID, can only remove the pod the wake is
-//! itself waiting to see gone.
+//! new pod at generation 2, and only once the older pod its informer cache
+//! shows is gone, so the delete, held to the old pod's UID, removes the pod the
+//! wake is itself waiting to see gone. That sweep finds pods by their identity
+//! annotations, so the scan takes only pods that carry them.
 //!
 //! The proof reads catalog rows. It doesn't show that the stored objects still
 //! exist and are intact, nor that the VM is really paused: a VM that kept

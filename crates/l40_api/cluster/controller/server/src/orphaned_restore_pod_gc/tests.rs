@@ -2,8 +2,8 @@
 //! the reconciler's verify-then-delete flow, driven by in-memory fakes so no
 //! kube cluster or Postgres is needed.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pplx_space_durations::PositiveDuration;
@@ -64,6 +64,7 @@ struct FakePods {
     listed: Mutex<Vec<RestorePodSnapshot>>,
     fresh: Mutex<HashMap<String, FreshRead>>,
     delete_outcome: DeleteOutcome,
+    delete_fails: bool,
     deletes: Mutex<Vec<DeleteCall>>,
 }
 
@@ -74,6 +75,7 @@ impl FakePods {
             listed: Mutex::new(listed),
             fresh: Mutex::new(HashMap::new()),
             delete_outcome: DeleteOutcome::Deleted,
+            delete_fails: false,
             deletes: Mutex::new(Vec::new()),
         }
     }
@@ -152,6 +154,9 @@ impl PodBackend for FakePods {
             pod_uid: pod_uid.clone(),
             resource_version: resource_version.map(str::to_string),
         });
+        if self.delete_fails {
+            return Err(BackendError::Kube(fake_kube_error()));
+        }
         Ok(self.delete_outcome)
     }
 }
@@ -319,6 +324,7 @@ fn restore_pod(
         running: false,
         warm_pool: false,
         captures_on_teardown: false,
+        swept_before_restore: true,
         created_at: None,
     }
 }
@@ -3036,6 +3042,13 @@ fn the_suspended_warm_scope_is_separate_from_the_running_scope() {
             "captures on teardown",
             RestorePodSnapshot {
                 captures_on_teardown: true,
+                ..warm.clone()
+            },
+        ),
+        (
+            "no identity annotations",
+            RestorePodSnapshot {
+                swept_before_restore: false,
                 ..warm
             },
         ),
@@ -3045,7 +3058,7 @@ fn the_suspended_warm_scope_is_separate_from_the_running_scope() {
 }
 
 #[test]
-fn a_warm_pod_snapshot_reads_the_phase_and_teardown_protocol() {
+fn a_warm_pod_snapshot_reads_the_phase_teardown_protocol_and_identity() {
     let read = |phase: &str, annotations: serde_json::Value| {
         let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
             "metadata": {
@@ -3057,16 +3070,25 @@ fn a_warm_pod_snapshot_reads_the_phase_and_teardown_protocol() {
         }))
         .expect("pod");
         let pod = RestorePodSnapshot::from_pod(&SandboxPodView::from(pod));
-        (pod.warm_pool, pod.running, pod.captures_on_teardown)
+        assert!(pod.warm_pool);
+        (
+            pod.running,
+            pod.captures_on_teardown,
+            pod.swept_before_restore,
+        )
     };
-    assert_eq!(read("Running", serde_json::json!({})), (true, true, false));
-    assert_eq!(read("Pending", serde_json::json!({})), (true, false, false));
+    let identity = serde_json::json!({
+        "space.pplx.net/sandbox-id": sandbox_id().to_string(),
+        "space.pplx.net/execution-generation": "1",
+    });
+    assert_eq!(read("Running", identity.clone()), (true, false, true));
+    assert_eq!(read("Pending", identity), (false, false, true));
     assert_eq!(
         read(
             "Running",
             serde_json::json!({ "space.pplx.net/teardown-protocol": "generation-suspend-v1" })
         ),
-        (true, true, true)
+        (true, true, false)
     );
 }
 
@@ -3217,6 +3239,58 @@ async fn backup_proofs_are_capped_and_take_turns() {
         [ids[3], ids[0], ids[3], ids[1], ids[3], ids[2]]
     );
     assert_eq!(r.observed_count(), 1);
+}
+
+/// With more proven pods than proof slots, one that was reported, or whose
+/// delete keeps failing, gives its slot up to the next.
+#[tokio::test]
+async fn an_acted_on_pod_does_not_hold_a_proof_slot() {
+    for dry_run in [true, false] {
+        let ids = [sandbox_id(), sandbox_id()];
+        let mut store = FakeStore::default();
+        for id in ids {
+            store = store.with(id, suspended_row()).with_backup(
+                id,
+                BackupRead::Proven,
+                BackupRead::Proven,
+            );
+        }
+        let mut pods = FakePods::new(vec![
+            warm_pod("sbx-0-g1", "uid-0", ids[0]),
+            warm_pod("sbx-1-g1", "uid-1", ids[1]),
+        ]);
+        pods.delete_fails = true;
+        let base = Instant::now();
+        let elapsed = Arc::new(Mutex::new(Duration::ZERO));
+        let clock = Arc::clone(&elapsed);
+        let mut r = reconciler(
+            ReconcilerConfig {
+                max_deletes_per_minute: 1,
+                ..suspended_warm_config(dry_run)
+            },
+            pods,
+            store,
+            Arc::new(move || base + *clock.lock().expect("clock")),
+        );
+
+        let mut reaped = 0;
+        for minute in 0..30 {
+            *elapsed.lock().expect("clock") = Duration::from_secs(61 * minute);
+            reaped += r.tick().await.reaped;
+        }
+
+        if dry_run {
+            assert_eq!(reaped, 2, "each pod is reported once");
+        } else {
+            let tried: HashSet<String> = r
+                .pod_backend
+                .deletes()
+                .into_iter()
+                .map(|d| d.pod_name)
+                .collect();
+            assert_eq!(tried.len(), 2, "{tried:?}");
+        }
+    }
 }
 
 /// A deleted pod whose phase turns terminal while it shuts down is out of

@@ -60,6 +60,9 @@ pub struct RestorePodSnapshot {
     /// The pod's teardown suspends its VM and registers the capture, which
     /// would become the sandbox's newest snapshot.
     pub captures_on_teardown: bool,
+    /// Whether a restore waits for this pod to go before it makes its own: that
+    /// sweep finds a pod only by its identity annotations, not by its labels.
+    pub swept_before_restore: bool,
     /// `metadata.creationTimestamp`. A running pod is scanned only once it is
     /// older than [`ScanScope::running_pods_created_before`]; a pod without one
     /// never is.
@@ -113,6 +116,8 @@ impl RestorePodSnapshot {
             running: pod.phase() == Some("Running"),
             warm_pool: pod.label(SandboxPodKey::PoolRole) == Some(SANDBOX_POOL_ROLE_WARM),
             captures_on_teardown: pod.annotation(SandboxPodKey::TeardownProtocol).is_some(),
+            swept_before_restore: pod.annotation(SandboxPodKey::SandboxId).is_some()
+                && pod.annotation(SandboxPodKey::ExecutionGeneration).is_some(),
             created_at: pod.creation_timestamp(),
         }
     }
@@ -130,14 +135,16 @@ impl RestorePodSnapshot {
 
     /// A running warm-pool pod, claimed or not, which
     /// [`classify_suspended_warm_pod`] may reap when `suspended_warm_pods` is
-    /// on. Only a pod at generation 1 whose teardown takes no capture: deleting
-    /// any other could register one as the sandbox's newest snapshot.
+    /// on. Only a pod at generation 1 whose teardown takes no capture, as
+    /// deleting any other could register one as the sandbox's newest snapshot,
+    /// and only one a concurrent restore would wait for.
     pub(crate) fn is_suspended_warm_scanned(&self, scope: ScanScope) -> bool {
         scope.suspended_warm_pods
             && self.warm_pool
             && self.running
             && !self.is_restore
             && !self.captures_on_teardown
+            && self.swept_before_restore
             && self.generation == Some(1)
     }
 

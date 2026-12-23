@@ -225,6 +225,22 @@ async fn a_retired_pod_is_backed_up_only_by_the_capture_its_wake_loads() -> Test
             false,
         ),
         (
+            "newer capture with no artifact identity",
+            add("'failed', NOW(), NULL, NULL, NULL, NULL"),
+            false,
+        ),
+        (
+            "another backup of the capture records another generation",
+            format!(
+                "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, local_artifact_id,
+                                        artifact_kind, artifact_origin, generation, org_id)
+                 SELECT gen_random_uuid(), id, 'full', 'failed', NOW(), {captured},
+                        'full', 'suspend', 2, org_id
+                   FROM sandboxes WHERE id = $1"
+            ),
+            false,
+        ),
+        (
             "older capture",
             add(
                 "'ready', NOW() - INTERVAL '65 minutes', gen_random_uuid(), 'full', 'suspend', NULL",

@@ -1216,25 +1216,13 @@ class OrphanedRestorePodGcControl(Protocol):
         """Delete the pods carrying this plant token's label; absent is success."""
         ...
 
-    def refuse_sandbox_pod_delete(self, pod_name: str, *, token: str) -> None:
-        """Create an admission policy, named by `token`, that denies every DELETE of this one pod."""
-        ...
+    def retire_paused_suspend(self, sandbox_id: str, *, generation: int, pod_uid: str) -> str | None:
+        """Finalize the row of a sandbox whose suspend left its VM paused, leaving the pod behind.
 
-    def allow_sandbox_pod_delete(self, *, token: str) -> None:
-        """Remove that policy and its binding; absent is success."""
-        ...
-
-    def sandbox_pod_delete_refused(self, pod_name: str, *, token: str) -> bool:
-        """Whether a server-side dry-run DELETE of the pod is denied by that policy now."""
-        ...
-
-    def retire_refused_suspend(self, sandbox_id: str, *, generation: int, pod_uid: str) -> str | None:
-        """Finalize a suspend whose pod delete was refused, leaving the pod behind.
-
-        Writes what the product's suspend finalization writes, except that the
-        current artifact ends up unset. It does nothing until the committed
-        artifact has a ready full snapshot with a stored copy. Returns the
-        row's `target_node_id` (`""` if unset), or None when nothing changed.
+        Makes the main writes of the product's suspend finalization, except
+        that the current artifact ends up unset. It does nothing until a full
+        suspend snapshot is ready with a stored copy. Returns the row's
+        `target_node_id` (`""` if unset), or None when nothing changed.
         """
         ...
 
