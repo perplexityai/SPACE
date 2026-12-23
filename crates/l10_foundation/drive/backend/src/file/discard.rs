@@ -57,7 +57,9 @@ impl FileDrive {
     /// in the drive's directory, as for [`FileDrive::retire`]. A `discard`
     /// that finishes another gets the names the other got.
     ///
-    /// It takes the drive, so this handle holds no file when it runs.
+    /// It takes the drive, so no call on this handle comes after it. A
+    /// handle that `prepare` pinned keeps the file open until `discard`
+    /// returns.
     ///
     /// Fails, with the drive as it was:
     ///

@@ -4,6 +4,8 @@
 //! gives, and one file in it, [`DISK_FILE_NAME`]. [`FileDrive::create`]
 //! makes the directory and the file; [`DriveBackend::prepare`] never does.
 //! Beside the file is the drive's save counter, [`SAVE_COUNTER_FILE_NAME`].
+//! A write of the counter makes the new one at
+//! [`SAVE_COUNTER_TEMPORARY_NAME`] first.
 //! [`FileDrive::retire`] takes all three away, and first writes a record
 //! under [`RETIRED_DIRECTORY_NAME`] that stays: the drive's name is then
 //! used up on this host. [`FileDrive::discard`] takes away a drive that
@@ -17,6 +19,10 @@
 //! The caller's duties, besides those of [`DriveBackend`]:
 //!
 //! - Make the root, and keep it out of the reach of a guest.
+//! - Keep nothing of its own at [`DISK_FILE_NAME`], at
+//!   [`SAVE_COUNTER_FILE_NAME`] or at [`SAVE_COUNTER_TEMPORARY_NAME`] in
+//!   the drive's directory: the three names are the backend's. Each write
+//!   of the counter removes a file that is at the last one.
 //! - Compare [`Attachment::size`] with the size it expects. The size of a
 //!   drive is the length of its file, as the size of a block device is the
 //!   device's.
@@ -58,8 +64,8 @@ mod discard;
 mod lock;
 mod retired;
 
-pub use counter::SAVE_COUNTER_FILE_NAME;
-use counter::{SAVE_COUNTER_TEMPORARY_NAME, write_counter};
+use counter::write_counter;
+pub use counter::{SAVE_COUNTER_FILE_NAME, SAVE_COUNTER_TEMPORARY_NAME};
 pub use discard::{ATTACHED_ONCE_FILE_NAME, DISCARDED_DIRECTORY_NAME};
 use discard::{refuse_discarded, remove_discarded};
 pub use lock::{DriveLock, KEPT_DIRECTORY_NAME, LOCK_FILE_NAME};
@@ -134,8 +140,9 @@ impl FileDrive {
     ///
     /// Before a file gets its size, a save counter of zero is made where
     /// there is none, so a file with a size has a counter. A counter that
-    /// is there is kept, and a file with a size that has lost its counter
-    /// gets none.
+    /// is there is kept, and its name is made durable before the size: a
+    /// `create` that failed can have left it not yet so. A file with a size
+    /// that has lost its counter gets none.
     ///
     /// It does not tell whether it made the file. A caller that must put a
     /// file system on a new drive looks at the drive's content: a crash
@@ -169,7 +176,11 @@ impl FileDrive {
         let metadata = self.checked_metadata(&file)?;
         if metadata.len() == 0 {
             match self.read_counter(&directory) {
-                Ok(_) => {}
+                // A `create` that failed in the write of the counter can
+                // have left the counter's name not yet durable. With the
+                // size set first, a crash could keep the size and lose the
+                // name: a drive that lost its counter.
+                Ok(_) => sync_directory(&directory).map_err(DriveError::Io)?,
                 Err(DriveError::Missing) => write_counter(&directory, 0)?,
                 Err(error) => return Err(error),
             }
@@ -212,9 +223,11 @@ impl FileDrive {
     /// directory. Each is one name, as for [`FileDrive::new`]. They are
     /// there for as long as the file is.
     ///
-    /// It takes the drive, so this handle holds no file when it runs. It
-    /// does not know whether a guest runs on the file: the caller decides
-    /// when a drive goes.
+    /// It takes the drive, so no call on this handle comes after it. A
+    /// handle that `prepare` pinned keeps the file open until `retire`
+    /// returns, and the host frees the file's space no sooner. It does not
+    /// know whether a guest runs on the file: the caller decides when a
+    /// drive goes.
     ///
     /// Fails with [`DriveError::Missing`] when the root is absent, with
     /// [`DriveError::Unsafe`] when a symbolic link is on the way to the
@@ -549,9 +562,14 @@ thread_local! {
 
 /// Syncs a directory. Every sync of a directory that the file drive makes
 /// itself goes through here, so that a test can tell which directories a
-/// call synced. The counter is written by `write_at_with`, which syncs the
-/// directory for itself.
+/// call synced, and can make one sync fail, which no directory on a
+/// healthy disk does. The counter is written by `write_at_with`, which
+/// syncs the directory for itself.
 fn sync_directory(directory: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_DIRECTORY_SYNC.take() {
+        return Err(io::Error::other("a test failed this sync"));
+    }
     directory.sync_all()?;
     #[cfg(test)]
     {
@@ -559,6 +577,13 @@ fn sync_directory(directory: &File) -> io::Result<()> {
         SYNCED_DIRECTORIES.with_borrow_mut(|synced| synced.push((metadata.dev(), metadata.ino())));
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test: the next [`sync_directory`] on this thread fails,
+    /// once, and syncs nothing.
+    static FAIL_NEXT_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]

@@ -25,8 +25,10 @@ use crate::DriveError;
 /// The name of a drive's save counter in the drive's directory.
 pub const SAVE_COUNTER_FILE_NAME: &str = "save-counter";
 
-/// The name a new counter has until it takes the counter's name.
-pub(super) const SAVE_COUNTER_TEMPORARY_NAME: &str = "save-counter.new";
+/// The name a new counter has until it takes the counter's name. It is
+/// the backend's, as the counter's name is: each write of the counter
+/// first removes a file that is at it.
+pub const SAVE_COUNTER_TEMPORARY_NAME: &str = "save-counter.new";
 
 /// The longest counter: twenty digits and the end of the line.
 const COUNTER_MAX_BYTES: u64 = 21;

@@ -267,16 +267,20 @@ fn assert_prepare_refuses(
 }
 
 /// `create` on a host with one thing wrong: the answer, and that nothing on
-/// the host changed.
+/// the host changed. The lock is taken before the thing is made wrong, so
+/// that the answer is the one of `create`: with no root, or with a link at
+/// it, a lock that is taken after that fails first.
 fn assert_create_refuses(
     case: &str,
-    mut host: Host,
-    wrong: impl FnOnce(&mut Host),
+    host: Host,
+    wrong: impl FnOnce(&Host),
     want: impl FnOnce(&DriveError) -> bool,
 ) {
-    wrong(&mut host);
+    let drive = host.drive();
+    let mut lock = drive.lock().unwrap();
+    wrong(&host);
     let before = host.listing();
-    let error = host.create(size()).unwrap_err();
+    let error = drive.create(&mut lock, size()).unwrap_err();
     assert!(want(&error), "{case}: {error:?}");
     assert_eq!(host.listing(), before, "{case}: the host changed");
 }
@@ -623,6 +627,48 @@ fn creates_at_the_same_time_leave_one_good_file() {
     assert_eq!(host.drive().save_counter().unwrap(), 0);
 }
 
+/// What a `create` leaves that failed at the last step of the write of the
+/// counter: a file of length zero, and a counter whose name is there and is
+/// not yet durable.
+fn with_a_counter_and_no_size() -> Host {
+    let host = Host::with_unfinished_drive();
+    fs::write(host.counter(), "0\n").unwrap();
+    host
+}
+
+/// The counter's name is in the drive's directory, so that directory is
+/// the one to sync for it, before the two syncs that every `create` makes.
+#[test]
+fn create_syncs_the_directory_of_a_counter_that_it_finds_with_no_size() {
+    let host = with_a_counter_and_no_size();
+    let directory = directory_id(&host.directory());
+    assert_eq!(
+        directories_synced_by_create(&host),
+        [directory, directory, directory_id(&host.root)]
+    );
+}
+
+/// The sync of a found counter's name comes before the size. With the size
+/// first, a crash before the sync keeps the size and can lose the name,
+/// and the next `create` gives a file with a size no counter.
+#[test]
+fn create_gives_no_size_before_the_name_of_a_found_counter_is_synced() {
+    let host = with_a_counter_and_no_size();
+    let drive = host.drive();
+    // The lock first: taking it syncs directories too.
+    let mut lock = drive.lock().unwrap();
+    super::FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    let error = drive.create(&mut lock, size()).unwrap_err();
+    assert!(matches!(error, DriveError::Io(_)), "{error:?}");
+    assert_eq!(fs::metadata(host.file()).unwrap().len(), 0);
+
+    // What a crash leaves then: the name that was not synced is gone.
+    fs::remove_file(host.counter()).unwrap();
+    drive.create(&mut lock, size()).unwrap();
+    assert_eq!(fs::metadata(host.file()).unwrap().len(), SIZE_BYTES);
+    assert_eq!(drive.save_counter().unwrap(), 0);
+}
+
 /// Another call can make the directory between the look that finds none
 /// and the making. The making then takes the directory that is there.
 #[test]
@@ -689,7 +735,7 @@ fn create_does_not_make_the_root() {
     assert_create_refuses(
         "no root",
         Host::empty(),
-        |host| host.root = host.temp.path().join("absent"),
+        |host| fs::rename(&host.root, host.outside("moved-root")).unwrap(),
         is_missing,
     );
 }
@@ -697,7 +743,15 @@ fn create_does_not_make_the_root() {
 /// A link must not send the new directory or the new file out of the root.
 #[test]
 fn create_refuses_a_symbolic_link_on_the_way() {
-    assert_create_refuses("root", Host::empty(), Host::link_root, is_unsafe);
+    assert_create_refuses(
+        "root",
+        Host::empty(),
+        |host| {
+            fs::rename(&host.root, host.outside("moved-root")).unwrap();
+            symlink(host.outside("moved-root"), &host.root).unwrap();
+        },
+        is_unsafe,
+    );
     assert_create_refuses(
         "directory, to an empty directory",
         Host::empty(),
