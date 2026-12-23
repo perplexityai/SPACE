@@ -332,21 +332,16 @@ class DirectNodeRecoveryFixture:
         self.context.record("sandbox_id", observation.sandbox_id)
         return observation
 
-    def guest(self, command: str) -> str:
-        return self.command(
-            ["space-ssh", "--user", "root", self.owned_selector(), command], timeout=45
-        )
-
     def write_marker(self) -> str:
-        self.guest(f"printf '%s' {self.marker} > /root/recovery-marker; sync")
-        return self.guest("cat /proc/sys/kernel/random/boot_id")
+        self.agent_command(f"echo {self.marker} > /root/recovery-marker; sync")
+        return self.agent_command("cat /proc/sys/kernel/random/boot_id")
 
     def verify_marker(self) -> str:
         self.context.verify(
-            self.guest("cat /root/recovery-marker") == self.marker,
+            self.agent_command("cat /root/recovery-marker") == self.marker,
             "guest disk marker changed across recovery",
         )
-        return self.guest("cat /proc/sys/kernel/random/boot_id")
+        return self.agent_command("cat /proc/sys/kernel/random/boot_id")
 
     def verify_windows_recovery(self) -> None:
         """Inject a hung trial only in this fixture's owned, disposable VM."""

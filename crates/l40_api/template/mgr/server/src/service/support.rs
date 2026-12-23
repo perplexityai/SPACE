@@ -308,6 +308,14 @@ pub(super) async fn build_get_template_response(
             .map(|settings| settings.default_auto_lifecycle_authority)
             .unwrap_or(crate::db::PolicyAuthority::Cluster);
         drop(conn);
+        let network_policy_ref = crate::db::template_network_policy_ref(
+            &name,
+            &default_network_policy,
+            default_network_policy_generation,
+            default_network_policy_authority,
+        )
+        .map(|reference| reference.to_string())
+        .unwrap_or_default();
         let environment = build.environment();
 
         crate::rootfs_cache::verify_rootfs_from_metadata(&template_dir_path).map_err(|error| {
@@ -345,6 +353,7 @@ pub(super) async fn build_get_template_response(
             auto_lifecycle_authority: default_auto_lifecycle_authority.as_proto_i32(),
             // Set by the `cached_only` lookup once its checks pass.
             cached_only: false,
+            network_policy_ref,
         })
     })
     .await

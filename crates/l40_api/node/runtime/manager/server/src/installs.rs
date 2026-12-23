@@ -55,9 +55,10 @@ pub use release_source::{
 pub(crate) use s3::S3KernelSource;
 pub(crate) use source::host_arch;
 pub use source::{
-    BoxError, ByteChunks, ContentMd5, ContentMd5ParseError, FIRECRACKER_CI_KERNEL_SOURCE,
-    KernelLocation, KernelLocationError, KernelSource, KernelVersion, KernelVersionParseError,
-    ReleaseLine, ReleaseLineParseError, RuntimeLine, SourceError, SourceKernel, VerifiableKernel,
+    BoxError, ByteChunks, CLOUD_HYPERVISOR_KERNEL_SOURCE, ContentMd5, ContentMd5ParseError,
+    FIRECRACKER_CI_KERNEL_SOURCE, KernelLocation, KernelLocationError, KernelSource, KernelVersion,
+    KernelVersionParseError, ReleaseLine, ReleaseLineParseError, RuntimeLine, SourceError,
+    SourceKernel, VerifiableKernel,
 };
 pub use staging::{PrepareStagingError, StagingError};
 pub(crate) use store::JobOutcome;

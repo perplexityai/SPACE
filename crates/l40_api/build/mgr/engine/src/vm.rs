@@ -5,13 +5,10 @@
 
 pub(crate) const TEMPLATE_DIR: &str = pplx_space_host_layout::paths::TEMPLATE_DIR;
 
-/// Fixed guest IP — same for every sandbox, isolation via namespace NAT.
-pub(crate) const GUEST_IP: std::net::Ipv4Addr = pplx_space_net_common::guest_link::GUEST;
-
 /// Linux build guests need the exit event their VMM implements. Firecracker
 /// exits on reset; Cloud Hypervisor handles reset by rebooting the guest and
 /// requires power-off to exit. Resolve this before creating the build sandbox.
-/// Flush first; the detached delay lets SSH acknowledge the request, and
+/// Flush first; the detached delay lets the guest acknowledge the request, and
 /// confirmed Stop remains the barrier before copying the rootfs.
 pub(crate) fn guest_exit_command(
     runtime: pplx_space_execution_spec::RuntimeKind,

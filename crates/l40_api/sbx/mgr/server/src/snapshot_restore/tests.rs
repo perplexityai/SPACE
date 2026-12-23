@@ -5,6 +5,108 @@ use crate::snapshot_upload::build_storage_uri_for_tests;
 use pplx_space_bearer_token::BearerTokenError;
 use pplx_space_node_api_client::cluster::ConnectClusterApiError;
 
+// A completed download in scratch storage. Only the two transfer calls and
+// the fixed host cache path are substituted; recovery publishes the root.
+tokio::task_local! {
+    pub(crate) static SCOPED_RECEIVE: ScopedReceive;
+    // The staging root in which volume-manager's streamed receive succeeds.
+    pub(super) static STREAMED_RECEIVE: PathBuf;
+}
+
+/// Restore the rootfs of `source` under `root` through the streamed receive,
+/// substituting only the call to volume-manager. The caller has staged the
+/// metadata and runtime state.
+pub(crate) async fn stage_streamed_rootfs(
+    root: &Path,
+    sandbox_id: SandboxId,
+    source: &ExactStorageUri,
+    scope: pplx_space_snapshot_model::TransferScopeId,
+) {
+    let snapshot_dir = root.join("snapshot");
+    let sandbox_id = sandbox_id.to_string();
+    let templates = crate::template_resolver::fake::FakeTemplateResolver::new(|| {
+        template_dir_answer("/synthetic/cached-base".to_owned())
+    });
+    STREAMED_RECEIVE
+        .scope(
+            root.to_owned(),
+            stage_btrfs_send_restore(
+                RestoreTransferIdentity {
+                    sandbox_id: &sandbox_id,
+                    credential_subject_id: &sandbox_id,
+                },
+                &"root@local".parse().unwrap(),
+                &SnapshotUploadConfig::from_uri(source.as_wire()).unwrap(),
+                &snapshot_dir.join("snapshot.json"),
+                &snapshot_dir,
+                ArtifactKind::Disk,
+                Some(scope),
+                pplx_space_node_mgr_client::execution_fence::InstanceTarget::RestoreScope(scope),
+                &crate::node_manager_transport::NodeManagerConnector::host(),
+                &templates,
+            ),
+        )
+        .await
+        .unwrap();
+}
+
+pub(crate) fn recovers_as_published(
+    root: &Path,
+    sandbox_id: SandboxId,
+    source: &ExactStorageUri,
+) -> bool {
+    matches!(
+        recover_published_remote_restore_at(root, sandbox_id, source, None),
+        Ok(Some(_))
+    )
+}
+
+pub(crate) struct ScopedReceive {
+    pub(crate) canonical: PathBuf,
+    pub(crate) download: PathBuf,
+    /// Every scope a restore pulled metadata into, in order.
+    pub(crate) scopes:
+        std::sync::Arc<std::sync::Mutex<Vec<pplx_space_snapshot_model::TransferScopeId>>>,
+}
+
+pub(crate) fn canonical_or(path: PathBuf) -> PathBuf {
+    SCOPED_RECEIVE
+        .try_with(|receive| receive.canonical.clone())
+        .unwrap_or(path)
+}
+
+impl ScopedReceive {
+    pub(super) fn metadata(
+        &self,
+        id: &str,
+        uri: &str,
+        scope: pplx_space_snapshot_model::TransferScopeId,
+    ) -> RestoreMetadataStaged {
+        self.scopes.lock().unwrap().push(scope);
+        let meta = serde_json::from_slice(
+            &std::fs::read(self.download.join("snapshot/snapshot.json")).unwrap(),
+        )
+        .unwrap();
+        let root = paths::sandbox_restore_staging_dir_in(
+            self.canonical.parent().unwrap(),
+            id,
+            &scope.to_string(),
+        );
+        RestoreMetadataStaged {
+            snapshot_dir: root.join("snapshot"),
+            instance_dir: root.join("instance"),
+            sandbox_dir: root,
+            config: SnapshotUploadConfig::from_uri(uri).unwrap(),
+            storage_uri: uri.into(),
+            codec: codec_from_meta(&meta).unwrap(),
+            meta,
+            transfer_scope_id: Some(scope),
+            credential_subject_id: id.into(),
+            filesystem_scope_id: Some(scope),
+        }
+    }
+}
+
 #[test]
 fn disk_restore_stages_only_the_rootfs() {
     assert_eq!(
@@ -1338,6 +1440,7 @@ async fn btrfs_staging_receives_as_soon_as_its_inputs_are_ready() {
         });
         run_btrfs_staging(
             transfer(template_ms),
+            None,
             vec![transfer(rootfs_ms)],
             memory_ms.into_iter().map(transfer).collect(),
             |()| Box::pin(async { Ok(()) }),
@@ -1383,6 +1486,7 @@ async fn btrfs_staging_joins_failures_before_cleanup_and_preserves_error_order()
         };
         let result = run_btrfs_staging(
             stage(1, "template", 10),
+            None,
             vec![stage(2, "rootfs", 20)],
             vec![stage(4, "runtime", 100)],
             |()| stage(16, "ensure_parent", 15),
@@ -1408,6 +1512,162 @@ async fn btrfs_staging_joins_failures_before_cleanup_and_preserves_error_order()
             }
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn btrfs_staging_streamed_path_skips_staged_pull_and_preserves_fallback_and_precedence() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Streamed success overlaps with runtime pulls (max(10 + 20, 50) == 50ms,
+    // not 80ms) and skips rootfs pull, ensure_parent, and file-staged receive.
+    let started = tokio::time::Instant::now();
+    let staged_ran = AtomicBool::new(false);
+    let runtime_done = AtomicBool::new(false);
+    run_btrfs_staging(
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok(())
+        }),
+        Some(Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(StreamReceiveOutcome::Completed)
+        })),
+        vec![Box::pin(async {
+            staged_ran.store(true, Ordering::Relaxed);
+            Ok(())
+        })],
+        vec![Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            runtime_done.store(true, Ordering::Relaxed);
+            Ok(())
+        })],
+        |()| {
+            Box::pin(async {
+                staged_ran.store(true, Ordering::Relaxed);
+                Ok(())
+            })
+        },
+        Box::pin(async {
+            staged_ran.store(true, Ordering::Relaxed);
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!staged_ran.load(Ordering::Relaxed));
+    assert!(runtime_done.load(Ordering::Relaxed));
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_millis(50),
+        "streamed receive must overlap with runtime pulls"
+    );
+
+    // Streamed fallback with succeeding runtime must execute rootfs ->
+    // ensure_parent -> receive in strict order and propagate receive errors.
+    let order = Mutex::new(Vec::<&'static str>::new());
+    let err = run_btrfs_staging(
+        Box::pin(async { Ok(()) }),
+        Some(Box::pin(async { Ok(StreamReceiveOutcome::Fallback) })),
+        vec![Box::pin(async {
+            order.lock().unwrap().push("rootfs");
+            Ok(())
+        })],
+        vec![Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(())
+        })],
+        |()| {
+            Box::pin(async {
+                order.lock().unwrap().push("ensure_parent");
+                Ok(())
+            })
+        },
+        Box::pin(async {
+            order.lock().unwrap().push("receive");
+            Err(staging_err("receive"))
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["rootfs", "ensure_parent", "receive"],
+        "fallback must run rootfs pull, ensure_parent, and staged receive in order"
+    );
+    assert!(err.to_string().contains("receive"));
+
+    // Streamed fallback with failing runtime joins runtime_pulls before
+    // returning with runtime error precedence over staged receive.
+    let fallback_steps = AtomicBool::new(false);
+    let runtime_finished = AtomicBool::new(false);
+    let err = run_btrfs_staging(
+        Box::pin(async { Ok(()) }),
+        Some(Box::pin(async { Ok(StreamReceiveOutcome::Fallback) })),
+        vec![Box::pin(async {
+            fallback_steps.store(true, Ordering::Relaxed);
+            Ok(())
+        })],
+        vec![Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            runtime_finished.store(true, Ordering::Relaxed);
+            Err(staging_err("runtime"))
+        })],
+        |()| Box::pin(async { Ok(()) }),
+        Box::pin(async { Err(staging_err("receive")) }),
+    )
+    .await
+    .unwrap_err();
+    assert!(fallback_steps.load(Ordering::Relaxed));
+    assert!(runtime_finished.load(Ordering::Relaxed));
+    assert!(err.to_string().contains("runtime"));
+
+    // Non-fallback stream failure still waits for runtime_pulls before cleanup.
+    let runtime_after_stream_err = AtomicBool::new(false);
+    let err = run_btrfs_staging(
+        Box::pin(async { Ok(()) }),
+        Some(Box::pin(async { Err(staging_err("stream-fatal")) })),
+        vec![],
+        vec![Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            runtime_after_stream_err.store(true, Ordering::Relaxed);
+            Ok(())
+        })],
+        |()| Box::pin(async { Ok(()) }),
+        Box::pin(async { Ok(()) }),
+    )
+    .await
+    .unwrap_err();
+    assert!(runtime_after_stream_err.load(Ordering::Relaxed));
+    assert!(err.to_string().contains("stream-fatal"));
+}
+
+#[test]
+fn should_fallback_to_staged_includes_deadline_exceeded_and_excludes_cancelled() {
+    assert!(should_fallback_to_staged(&tonic::Status::unimplemented(
+        "old server"
+    )));
+    assert!(should_fallback_to_staged(
+        &tonic::Status::failed_precondition("missing parent")
+    ));
+    assert!(should_fallback_to_staged(&tonic::Status::invalid_argument(
+        "bad stream"
+    )));
+    assert!(should_fallback_to_staged(&tonic::Status::unavailable(
+        "transient"
+    )));
+    assert!(should_fallback_to_staged(
+        &tonic::Status::deadline_exceeded("attempt budget")
+    ));
+    assert!(!should_fallback_to_staged(&tonic::Status::cancelled(
+        "scope cancelled"
+    )));
+    assert!(!should_fallback_to_staged(&tonic::Status::aborted(
+        "teardown unconfirmed"
+    )));
+    assert!(!should_fallback_to_staged(
+        &tonic::Status::permission_denied("denied")
+    ));
 }
 
 #[tokio::test]
@@ -1876,14 +2136,15 @@ fn other_environment() -> pplx_space_execution_spec::EnvironmentReference {
 }
 
 /// Write a minimal `btrfs-send` v1 stream file that
-/// `pplx_space_btrfs::send_stream::incremental_parent_uuid` parses:
+/// `pplx_space_btrfs::send_stream::received_stream_parent_uuid` parses:
 /// `None` writes a full `SUBVOL` stream, `Some(uuid)` writes an incremental
-/// `SNAPSHOT` stream carrying `CLONE_UUID = uuid`.
+/// `SNAPSHOT` stream carrying `CLONE_UUID = uuid`; both end with `END`.
 fn write_btrfs_send_stream(parent_uuid: Option<uuid::Uuid>) -> tempfile::NamedTempFile {
     const MAGIC: &[u8] = b"btrfs-stream\0";
     const SUBVOL_COMMAND: u16 = 1;
     const SNAPSHOT_COMMAND: u16 = 2;
     const CLONE_UUID_ATTR: u16 = 20;
+    const END_COMMAND: u16 = 21;
 
     let (cmd, payload) = match parent_uuid {
         None => (SUBVOL_COMMAND, Vec::new()),
@@ -1897,13 +2158,119 @@ fn write_btrfs_send_stream(parent_uuid: Option<uuid::Uuid>) -> tempfile::NamedTe
     };
     let mut bytes = MAGIC.to_vec();
     bytes.extend_from_slice(&1u32.to_le_bytes());
-    bytes.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
-    bytes.extend_from_slice(&cmd.to_le_bytes());
-    bytes.extend_from_slice(&0u32.to_le_bytes());
-    bytes.extend_from_slice(&payload);
+    for (cmd, payload) in [(cmd, payload.as_slice()), (END_COMMAND, &[][..])] {
+        let mut header = [0u8; 10];
+        header[..4].copy_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        header[4..6].copy_from_slice(&cmd.to_le_bytes());
+        let crc = btrfs_send_crc(&header, payload);
+        header[6..].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(payload);
+    }
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), bytes).unwrap();
     file
+}
+
+/// CRC-32C over a command header (CRC field zero) and payload, as `btrfs
+/// send` computes it: Castagnoli polynomial, reflected, seed and final XOR 0.
+fn btrfs_send_crc(header: &[u8], payload: &[u8]) -> u32 {
+    header.iter().chain(payload).fold(0u32, |crc, &byte| {
+        (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+            (crc >> 1) ^ (0x82f6_3b78 & 0u32.wrapping_sub(crc & 1))
+        })
+    })
+}
+
+/// A stopped lookup, such as a cancelled restore's, does no open or read on
+/// either an intact first command or a restarted stream.
+#[test]
+fn a_stopped_parent_lookup_searches_no_further() {
+    let parent = uuid::Uuid::from_bytes([7; 16]);
+    let intact = write_btrfs_send_stream(Some(parent));
+    assert_eq!(
+        btrfs_staging::stream_parent_within(intact.path(), &|| false).unwrap(),
+        Some(parent)
+    );
+    let intact_err = btrfs_staging::stream_parent_within(intact.path(), &|| true).unwrap_err();
+    assert_eq!(intact_err.kind(), std::io::ErrorKind::Interrupted);
+
+    let bytes = std::fs::read(intact.path()).unwrap();
+    let restarted = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(restarted.path(), [&bytes[..20], &bytes[..]].concat()).unwrap();
+    assert_eq!(
+        btrfs_staging::stream_parent_within(restarted.path(), &|| false).unwrap(),
+        Some(parent)
+    );
+    let restarted_err =
+        btrfs_staging::stream_parent_within(restarted.path(), &|| true).unwrap_err();
+    assert_eq!(restarted_err.kind(), std::io::ErrorKind::Interrupted);
+
+    // Stopped before opening: even a missing path yields Interrupted rather
+    // than NotFound.
+    let missing = restarted.path().with_extension("missing");
+    let missing_err = btrfs_staging::stream_parent_within(&missing, &|| true).unwrap_err();
+    assert_eq!(missing_err.kind(), std::io::ErrorKind::Interrupted);
+}
+
+#[tokio::test]
+async fn read_stream_parent_uuid_within_bounds_await_on_budget_expiry() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let parent = uuid::Uuid::from_bytes([7; 16]);
+    let intact = write_btrfs_send_stream(Some(parent));
+    // A zero budget expires immediately before the blocking worker completes.
+    let result = btrfs_staging::read_stream_parent_uuid_within(
+        "sbx-timeout",
+        intact.path(),
+        std::time::Duration::ZERO,
+    )
+    .await;
+    assert_eq!(result, None);
+
+    // With a positive budget and a synchronized blocked worker, the await
+    // returns None when the budget expires before the worker is released.
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let worker_finished = Arc::new(AtomicBool::new(false));
+    let worker_finished_clone = Arc::clone(&worker_finished);
+    let stopped_observed = Arc::new(AtomicBool::new(false));
+    let stopped_observed_clone = Arc::clone(&stopped_observed);
+
+    let result = btrfs_staging::read_stream_parent_uuid_with_worker(
+        "sbx-blocked-timeout",
+        intact.path(),
+        std::time::Duration::from_millis(50),
+        move |_path, stopped| {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+            stopped_observed_clone.store(stopped(), Ordering::Release);
+            worker_finished_clone.store(true, Ordering::Release);
+            Ok(Some(parent))
+        },
+    )
+    .await;
+
+    // Confirm the worker actually started and was still blocked when the await
+    // returned on budget expiry.
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("worker started");
+    assert_eq!(result, None);
+    assert!(
+        !worker_finished.load(Ordering::Acquire),
+        "await must return before the blocked worker is released"
+    );
+
+    // Release the worker and verify it sees the stop signal after timeout.
+    let _ = release_tx.send(());
+    let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !worker_finished.load(Ordering::Acquire) && std::time::Instant::now() < wait_until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(worker_finished.load(Ordering::Acquire));
+    assert!(stopped_observed.load(Ordering::Acquire));
 }
 
 fn build_dir_for(partition: pplx_space_template_model::TemplateCachePartition) -> String {

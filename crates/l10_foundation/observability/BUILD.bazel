@@ -48,9 +48,7 @@ space_rust_library(
     edition = "2024",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l10_foundation/observability",
-        "CARGO_PKG_VERSION": "0.8.2",
     },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "@crates//:datadog-opentelemetry-0.5.2",
@@ -103,6 +101,17 @@ space_rust_test(
         "src/traces_tests.rs",
         "src/warning_tap.rs",
     ],
+    # Two sqlx_otel cases pin `off,[grpc.server]=warn` keeping an INFO span.
+    # EnvFilter keeps it only while every live tracing dispatcher in the
+    # process answers "always" for that callsite; a subscriber another case
+    # holds at the same moment turns the cached answer into "sometimes", and
+    # `EnvFilter::enabled` then refuses the span. One case at a time, no two
+    # subscribers overlap.
+    #
+    # This also relies on case order: the test_capture cases leave two inert
+    # dispatchers alive for the rest of the process, which has the same
+    # effect, and libtest runs them after sqlx_otel because it sorts by name.
+    args = ["--test-threads=1"],
     crate_features = [
         "datadog",
         "datadog-otel",
@@ -114,15 +123,16 @@ space_rust_test(
     ],
     crate_name = "pplx_space_observability",
     crate_root = "src/lib.rs",
+    # otlp_names_stay_unique_across_the_catalog reads every crate's metric
+    # names from the sources under crates/.
+    data = ["//:workspace_crate_sources"],
     edition = "2024",
     env = {
         "CARGO_MANIFEST_DIR": "crates/l10_foundation/observability",
     },
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l10_foundation/observability",
-        "CARGO_PKG_VERSION": "0.8.2",
     },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "@crates//:datadog-opentelemetry-0.5.2",
@@ -163,9 +173,7 @@ space_rust_test(
     },
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l10_foundation/observability",
-        "CARGO_PKG_VERSION": "0.8.2",
     },
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         ":lib",

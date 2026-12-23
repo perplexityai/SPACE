@@ -31,7 +31,9 @@ pub(crate) enum Commands {
     /// Start draining a node (POST /admin/api/v1/nodes/{node}:drain)
     #[command(name = "drain-node")]
     Drain {
-        /// Node UUID
+        /// Node UUID (must be a single full UUID when `--engine v2` is set;
+        /// legacy v1 drains also accept a unique short prefix or exact node
+        /// name).
         node: String,
         /// Tell the cluster controller NOT to ask the ASG to auto-replace
         /// this instance on termination. Sets `replace_after_terminate=false`
@@ -88,6 +90,25 @@ pub(crate) enum Commands {
         /// the rows rather than proof something will be lost.
         #[arg(long)]
         forced: bool,
+        /// Start a new drain on the v2 engine. Requires `--hold-seconds` and a
+        /// single full node UUID, sets `require_undrained=true` automatically
+        /// (start-only: refuses to modify a node that is already draining),
+        /// and conflicts with `--forced`. Omit `--engine` for legacy v1 drains
+        /// and in-flight escalation.
+        #[arg(long, value_enum, requires = "hold_seconds", conflicts_with = "forced")]
+        engine: Option<DrainEngineArg>,
+        /// Seconds from the v2 drain's start to keep running sandboxes alive
+        /// before evacuating them (`0` evacuates them immediately; max
+        /// `31536000`, one year). Requires `--engine v2` and conflicts with
+        /// `--forced`.
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            value_parser = clap::value_parser!(u64).range(..=MAX_V2_HOLD_SECONDS),
+            requires = "engine",
+            conflicts_with = "forced"
+        )]
+        hold_seconds: Option<u64>,
     },
     /// Terminate a drained node (POST /admin/api/v1/nodes/{node}:terminate)
     #[command(name = "terminate-node")]
@@ -968,6 +989,17 @@ pub(crate) struct WarmPoolUpdateArgs {
     /// Emit the raw JSON response instead of a formatted view.
     #[arg(long)]
     pub(crate) json: bool,
+}
+
+/// Maximum v2 drain hold accepted by the admin API (`365 * 24 * 60 * 60`, one
+/// year; matches `routes::admin::nodes::drain_v2::MAX_HOLD_SECONDS`).
+pub(crate) const MAX_V2_HOLD_SECONDS: u64 = 365 * 24 * 60 * 60;
+
+/// Drain engine accepted by `drain-node --engine`. Only `v2` is exposed so
+/// legacy v1 drains and in-flight escalation stay on the omitted-engine path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum DrainEngineArg {
+    V2,
 }
 
 /// Mirrors the values accepted by the admin API's `drain_phase` query

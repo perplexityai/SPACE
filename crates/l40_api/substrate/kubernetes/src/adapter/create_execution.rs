@@ -187,16 +187,17 @@ impl KubernetesSubstrate {
                     )
                     .await?;
                 let execution = fence.execution;
+                let target = PodProxyWaitTarget {
+                    pod_name: &execution.pod_name,
+                    pod_uid: execution.pod_uid.as_ref().map(PodUid::as_str),
+                    generation: execution.generation,
+                };
                 let (_, phase_deadline) = self.budgets.ready_wait_bounds(self.budgets.create_ready);
                 let (pod_ip, binding) = self
                     .wait_for_pod_proxy_reachable(
                         request.metric_identity,
                         sandbox_id,
-                        PodProxyWaitTarget {
-                            pod_name: &execution.pod_name,
-                            pod_uid: execution.pod_uid.as_ref().map(PodUid::as_str),
-                            generation: execution.generation,
-                        },
+                        target,
                         "create_join",
                         phase_deadline,
                     )
@@ -206,7 +207,7 @@ impl KubernetesSubstrate {
                 // started, not command-ready, as a create that owns its pod
                 // does. An error here would make the caller delete its sandbox
                 // row, and with it the execution the owner is still starting.
-                let binding = if request.wait_until_ready {
+                let (binding, effective_shape) = if request.wait_until_ready {
                     match self
                         .poll_until_command_ready(
                             sandbox_id,
@@ -216,17 +217,17 @@ impl KubernetesSubstrate {
                                 request.command_ready_wait,
                             )
                             .min(remaining_ready_window(phase_deadline)),
-                            CommandReadyPod::PreResolved(pod_ip),
+                            CommandReadyPod::PreResolved(pod_ip, Some(target)),
                             Some(request.template_ref.template.as_str()),
                         )
                         .await
                     {
-                        Ok(binding) => Some(binding),
-                        Err(SubstrateError::Timeout { .. }) => None,
+                        Ok((binding, shape)) => (Some(binding), shape),
+                        Err(SubstrateError::Timeout { .. }) => (None, None),
                         Err(error) => return Err(error),
                     }
                 } else {
-                    Some(binding)
+                    (Some(binding), None)
                 };
                 let joined_pod = match self.lookup_sandbox_pod(&execution.pod_name) {
                     Some(pod) => Some(pod),
@@ -261,6 +262,7 @@ impl KubernetesSubstrate {
                     initial_lifecycle: "started",
                     initial_placement: "on_node",
                     active_node_id: Some(active_node_id),
+                    effective_shape,
                 });
             }
             Err(error) => return Err(error),
@@ -500,6 +502,11 @@ impl KubernetesSubstrate {
         );
 
         let pod_uid = pod.uid().map(str::to_owned);
+        let target = PodProxyWaitTarget {
+            pod_name: &pod_name,
+            pod_uid: pod_uid.as_deref(),
+            generation: execution.generation,
+        };
         let pod_ip = assigned_pod_ip(&pod)?;
         let phase = normalize_pod_phase(pod.phase().map(str::to_owned), "pending");
 
@@ -546,7 +553,11 @@ impl KubernetesSubstrate {
             self.budgets.ready_wait_bounds(self.budgets.create_ready);
         let create_deadline = Instant::now() + create_budget;
         enum OwnedCreateSelectOutcome {
-            Ready(Box<ExecutionBinding>, Option<NodeId>),
+            Ready(
+                Box<ExecutionBinding>,
+                Option<NodeId>,
+                Option<pplx_space_substrate::AppliedSandboxResources>,
+            ),
             KueueCleanupFinished(SubstrateError),
         }
         let mut unconfirmed_kueue_delete = false;
@@ -576,11 +587,7 @@ impl KubernetesSubstrate {
                     self.wait_for_owned_create_pod_proxy_reachable(
                         request.metric_identity,
                         sandbox_id,
-                        PodProxyWaitTarget {
-                            pod_name: &pod_name,
-                            pod_uid: pod_uid.as_deref(),
-                            generation: execution.generation,
-                        },
+                        target,
                         "create",
                         data_plane_deadline,
                         (!kueue_cleanup_exhausted).then(|| {
@@ -764,7 +771,7 @@ impl KubernetesSubstrate {
                 Err(err) => Err(err),
                 Ok(Err(err)) => Ok(OwnedCreateSelectOutcome::KueueCleanupFinished(err)),
                 Ok(Ok((pod_ip, binding))) => match tokio::time::timeout_at(create_deadline, async {
-                    let binding = if wait_until_ready {
+                    let (binding, shape) = if wait_until_ready {
                         // Command-ready keeps its own (shorter) bound inside the
                         // outer ALB budget — intentionally distinct from it. The
                         // pod proxy is already reachable here, so the guest agent
@@ -786,12 +793,12 @@ impl KubernetesSubstrate {
                                 request.command_ready_wait,
                             )
                             .min(remaining_ready_window(phase_deadline)),
-                            CommandReadyPod::PreResolved(pod_ip),
+                            CommandReadyPod::PreResolved(pod_ip, Some(target)),
                             Some(request.template_ref.template.as_str()),
                         )
                         .await?
                     } else {
-                        binding
+                        (binding, None)
                     };
                     // Verify and persist the created pod's UID-matched node placement inside
                     // `create_deadline` before deciding between readiness success and cleanup:
@@ -839,7 +846,11 @@ impl KubernetesSubstrate {
                         }
                         None => return Err(fail(format!("unconfirmed node for {pod_name}"))),
                     };
-                    Ok(OwnedCreateSelectOutcome::Ready(Box::new(binding), nid))
+                    Ok(OwnedCreateSelectOutcome::Ready(
+                        Box::new(binding),
+                        nid,
+                        shape,
+                    ))
                 })
                 .await
                 {
@@ -849,12 +860,12 @@ impl KubernetesSubstrate {
                 },
             }
         };
-        let binding = match select_outcome {
-            Ok(OwnedCreateSelectOutcome::Ready(binding, placed_nid)) => {
+        let (binding, effective_shape) = match select_outcome {
+            Ok(OwnedCreateSelectOutcome::Ready(binding, placed_nid, shape)) => {
                 if let Some(nid) = placed_nid {
                     active_node_id = Some(nid);
                 }
-                *binding
+                (*binding, shape)
             }
             Ok(OwnedCreateSelectOutcome::KueueCleanupFinished(err)) => {
                 cancel_guard.defuse();
@@ -1010,6 +1021,7 @@ impl KubernetesSubstrate {
                         initial_lifecycle: "started",
                         initial_placement: "on_node",
                         active_node_id: Some(node_id),
+                        effective_shape: None,
                         command_ready: false,
                     });
                 }
@@ -1217,6 +1229,7 @@ impl KubernetesSubstrate {
             initial_lifecycle,
             initial_placement,
             active_node_id,
+            effective_shape,
             command_ready: true,
         })
     }

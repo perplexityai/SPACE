@@ -31,29 +31,41 @@ build --modify_execution_info=^(Rustc|Clippy|Rustfmt)$=-no-remote-exec
 build --@rules_rust//rust/settings:pipelined_compilation=True
 build --@rules_rust//rust/settings:extra_exec_rustc_flags=-Copt-level=0,-Ccodegen-units=256,-Cdebug-assertions=off,-Cstrip=symbols,-Cembed-bitcode=no
 
-# Default shadow CI test filter: exclude tests requiring a host btrfs
-# filesystem, ext4 loop mounts, gateway-traffic netns/nftables, KVM/Kind, Docker guest-
-# kernel builds, or external host tools, while keeping every target visible to
-# `bazel build //...` without `manual` tags. Postgres/Redis tests run hermetically
-# via `rules_itest` (`//bazel/itest`), and non-btrfs privileged Rust tests
-# (`privileged-rbe`) run on BuildBuddy Firecracker RBE microVMs directly in
-# `bazel test --config=ci //...`. Strip DWARF debuginfo in CI so OCI image
-# layers and container_structure_test tarballs stay compact while local `-c dbg`
-# builds preserve full debuginfo.
+# `bazel test //...` must work on a plain Linux host with no flags, so by
+# default leave out tests that need root or loop mounts (`privileged-*`),
+# netns/nftables (`gateway-traffic`), KVM and Docker (`kind-*`), a guest kernel
+# compile (`guest-kernel`), or host tools and live services
+# (`functional_test`). `privileged-rbe` tests and their `unprivileged-rust`
+# companions expect the root microVMs `--config=ci` runs them in, and
+# `main-only` benchmarks run only on main. `test` still builds the tests it
+# filters out, so the expensive Kind and guest-kernel targets need the build
+# filter too.
+#
+# These filters also drop targets named on the command line. The configs below
+# replace them; without a config, pass `--test_tag_filters=` (and
+# `--build_tag_filters=` when building).
+build --build_tag_filters=-kind-direct,-kind-smoke,-kind-firewall-rules,-guest-kernel
+test --test_tag_filters=-privileged-btrfs,-privileged-ext4,-gateway-traffic,-kind-direct,-guest-kernel,-kind-smoke,-kind-firewall-rules,-main-only,-functional_test,-privileged-rbe,-unprivileged-rust
+
+# CI lanes choose their own targets, so clear the default build filter. The
+# test filter leaves host-only tests to their own lanes, but keeps
+# `privileged-rbe` tests, which run on BuildBuddy Firecracker RBE microVMs.
+# Postgres/Redis tests run hermetically via `rules_itest` (`//bazel/itest`).
+# Strip DWARF debuginfo in CI so OCI image layers and container_structure_test
+# tarballs stay compact while local `-c dbg` builds preserve full debuginfo.
+build:ci --build_tag_filters=
 build:ci --nobuild_runfile_links
 build:ci --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=debuginfo
 test:ci --test_tag_filters=-external,-privileged-btrfs,-privileged-ext4,-gateway-traffic,-kind-direct,-guest-kernel,-kind-smoke,-kind-firewall-rules,-main-only
 
 # Report tests whose timeout is far above their measured run time, so the
-# budgets in `bazel/rust.bzl` (`_TEST_TIMEOUTS`) and on shell and Python tests
-# stay close to what the tests need.
+# `timeout` budgets in BUILD files stay close to what the tests need.
 test:ci --test_verbose_timeout_warnings
 
-# Rerun a failed test once, as the retired Cargo Rust tests job did with
-# nextest's `--retries 1`. A test that passes on the rerun is reported FLAKY, not PASSED.
-# The Kind lanes do not use `ci` and get no rerun. Targets known to need the
-# rerun are listed in `bazel/rust.bzl` (`_FLAKY_TESTS`).
-test:ci --flaky_test_attempts=2
+# A failed test fails the run. Only a target that says `flaky = True` in its
+# BUILD file is rerun (Bazel's default: up to 3 attempts), and a pass on a
+# rerun is reported FLAKY, not PASSED. Mark a target flaky only with a comment
+# saying why, and remove the mark once the cause is fixed.
 
 # Run Clippy and rustfmt automatically on every Rust target built or tested.
 # rules_rust passes .rlib dependencies rather than .rmeta, which exposes extra
@@ -104,11 +116,13 @@ build:kind-release --output_groups=-clippy_checks,-rustfmt_checks
 # Dispatch-only release smoke: use opt defaults and ThinLTO instead of
 # kind-release's reduced optimization and parallel codegen settings.
 build:kind-release-thinlto --nostamp
+build:kind-release-thinlto --build_tag_filters=
 build:kind-release-thinlto --//bazel/core:release_features=true
 build:kind-release-thinlto --compilation_mode=opt
 build:kind-release-thinlto --@rules_rust//rust/settings:lto=thin
 build:kind-release-thinlto --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
 build:kind-release-thinlto --output_groups=-clippy_checks,-rustfmt_checks
+test:kind-release-thinlto --test_tag_filters=
 test:kind-release-thinlto --strategy=TestRunner=local
 
 # Bazel-native Kind systemtest lanes: build optimized OCI service images and
@@ -124,7 +138,9 @@ test:kind-release-thinlto --strategy=TestRunner=local
 # (bazel/systemtest/README.md, "Result caching"). `--nostamp` is explicit so
 # an earlier `--config=release` on the command line does not stamp them.
 build:kind --nostamp
+build:kind --build_tag_filters=
 build:kind --config=kind-release
+test:kind --test_tag_filters=
 test:kind --strategy=TestRunner=local
 build:kind-direct --config=kind
 
@@ -138,6 +154,7 @@ build:kind-test-hooks --//bazel/core:kind_test_hooks=true
 
 # Local (non-sandboxed) privileged Rust test suites matching
 # `.config/nextest.toml` (`bazel-host-tests-ci.yml` runs the btrfs ones).
+test:local --test_tag_filters=
 test:local --strategy=TestRunner=local
 test:local --test_arg=--include-ignored
 

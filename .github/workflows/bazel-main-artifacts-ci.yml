@@ -33,7 +33,7 @@ env:
 
 jobs:
   main-artifacts:
-    name: Bazel shadow Main CI artifacts
+    name: Verify Main CI artifacts
     # The probe consumes these images. An unknown probe decision also needs the lane.
     if: github.event_name != 'pull_request' || !inputs.skip_artifacts || !inputs.skip_probe
     runs-on: ubuntu-24.04-16core
@@ -65,7 +65,7 @@ jobs:
             --experimental_profile_additional_tasks=remote_cache_check
           )
           # Weakened Safeguards Are Justified: Rust Clippy and rustfmt lints are
-          # enforced in bazel-rust-static-ci.yml (and Bazel Shadow CI); disable
+          # enforced in bazel-rust-static-ci.yml; disable
           # them here so stamped OCI image builds do not configure redundant
           # aspect applications across every Rust binary.
           bazel test "${PROFILE_FLAGS[@]}" --config=ci "${RELEASE_FLAGS[@]}" \
@@ -74,8 +74,7 @@ jobs:
             --build_tests_only=false --test_output=errors --noskip_incompatible_explicit_targets \
             //bazel:main_ci_artifacts \
             //bazel:main_ci_artifact_tests \
-            //bazel:release_features_test \
-            //bazel:main_ci_artifact_parity_test
+            //bazel:release_features_test
       - name: Execute packaged Rust binaries in their runtime filesystems
         if: github.event_name != 'pull_request' || !inputs.skip_probe
         shell: bash

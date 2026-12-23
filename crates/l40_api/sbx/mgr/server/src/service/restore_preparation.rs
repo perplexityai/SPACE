@@ -4,7 +4,6 @@
 //! The SQLite scope outlives publication; activation consumes it before any
 //! guest can write the instance. No receipt is authoritative by itself.
 
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use pplx_space_artifact_model::{ExactStorageUri, SnapshotArtifact};
@@ -21,7 +20,8 @@ use super::SandboxManagerService;
 use super::recovery_cross_node::CrossNodeRestoreTarget;
 use crate::db::{self, RestoreTransferScopeRow, route_activation_claims::OpenRouteActivationClaim};
 use crate::snapshot_restore::{
-    RestoreError, remote_restore_metadata_staging_dir, restore_source_from_artifact_location,
+    RestoreError, hash_file_identity, remote_restore_metadata_staging_dir,
+    restore_source_from_artifact_location, streamed_rootfs_verified,
 };
 use crate::snapshot_upload::{
     ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1, SNAPSHOT_METADATA_VERSION, SnapshotMeta,
@@ -59,18 +59,29 @@ pub(super) fn reusable_checkpoint(
     Ok(meta.local_artifact_id)
 }
 
+/// A missing row first becomes eligible when its metadata arrives. A retry
+/// already checked the binding before touching the previous transfer.
+pub(super) enum CheckpointClaim<'a> {
+    Initial(&'a OpenRouteActivationClaim),
+    Bound(&'a OpenRouteActivationClaim),
+}
+
 pub(super) async fn admit_checkpoint<'a>(
-    claim: Option<&'a OpenRouteActivationClaim>,
+    claim: Option<CheckpointClaim<'a>>,
     meta: &SnapshotMeta,
 ) -> Result<Option<(&'a OpenRouteActivationClaim, LocalArtifactId)>, RestoreError> {
     let Some(claim) = claim else { return Ok(None) };
     let Some(artifact) = reusable_checkpoint(meta)? else {
         return Ok(None);
     };
-    require_current(&meta.sandbox_id, claim)
-        .await
-        .map_err(RestoreError::AdmissionRejected)?;
-    Ok(Some((claim, artifact)))
+    let claim = match claim {
+        CheckpointClaim::Initial(claim) => current_claim(&meta.sandbox_id, claim).await,
+        CheckpointClaim::Bound(claim) => require_current(&meta.sandbox_id, claim)
+            .await
+            .map(|()| Some(claim)),
+    }
+    .map_err(RestoreError::AdmissionRejected)?;
+    Ok(claim.map(|claim| (claim, artifact)))
 }
 
 /// Unlike ordinary first starts, a prepared activation must have affirmative
@@ -79,6 +90,22 @@ pub(super) async fn require_current(
     id: &str,
     claim: &OpenRouteActivationClaim,
 ) -> Result<(), Status> {
+    current_claim(id, claim)
+        .await?
+        .map(|_| ())
+        .ok_or_else(missing_binding)
+}
+
+fn missing_binding() -> Status {
+    Status::unavailable("no confirmed execution binding for prepared restore")
+}
+
+/// A legacy pod publishes its first route only after Wake acknowledges the
+/// activation. It can restore normally, but cannot authorize a handoff.
+async fn current_claim<'a>(
+    id: &str,
+    claim: &'a OpenRouteActivationClaim,
+) -> Result<Option<&'a OpenRouteActivationClaim>, Status> {
     let reply = crate::route_activation_claims::execution_binding_on_cluster(
         id,
         claim.execution_generation(),
@@ -89,25 +116,22 @@ pub(super) async fn require_current(
             "prepared restore execution was retired",
         )),
         ExecutionCurrency::Current
-            if reply.pod_uid.is_some() && reply.route_activation_id.is_some() =>
+            if reply.pod_uid.as_deref() == Some(claim.pod_uid().as_str()) =>
         {
-            if reply.pod_uid.as_deref() == Some(claim.pod_uid().as_str())
-                && reply
-                    .route_activation_id
-                    .as_deref()
-                    .and_then(|v| v.parse().ok())
-                    == Some(claim.activation_attempt_id())
-            {
-                Ok(())
-            } else {
-                Err(Status::failed_precondition(
+            match reply.route_activation_id {
+                None => Ok(None),
+                Some(route) if route.parse().ok() == Some(claim.activation_attempt_id()) => {
+                    Ok(Some(claim))
+                }
+                Some(_) => Err(Status::failed_precondition(
                     "prepared restore activation was replaced",
-                ))
+                )),
             }
         }
-        ExecutionCurrency::Unspecified | ExecutionCurrency::Current => Err(Status::unavailable(
-            "no confirmed execution binding for prepared restore",
+        ExecutionCurrency::Current if reply.pod_uid.is_some() => Err(Status::failed_precondition(
+            "prepared restore activation was replaced",
         )),
+        ExecutionCurrency::Unspecified | ExecutionCurrency::Current => Err(missing_binding()),
     }
 }
 
@@ -310,9 +334,15 @@ impl Preparation {
         root: &Path,
         publish: impl FnOnce() -> Result<(), Status>,
     ) -> Result<(), Status> {
+        // A streamed receive leaves no file to verify, only its own record.
         if !self.verified(
             &root.join("snapshot/rootfs.btrfs-send"),
             SnapshotArtifact::RootfsBtrfsSend,
+        ) && !streamed_rootfs_verified(
+            root,
+            self.id,
+            &self.source,
+            Some(self.scope.transfer_scope_id),
         ) {
             return Err(Status::failed_precondition("unverified restore stream"));
         }
@@ -325,22 +355,53 @@ impl Preparation {
     }
 }
 
-// A changed or replaced file invalidates completion. The scope and execution
-// fences, not file attributes, exclude writers and prevent post-boot reuse.
-fn hash_file_identity(hash: &mut Sha256, path: &Path) -> Option<()> {
-    let stat = path.symlink_metadata().ok()?;
-    if !stat.is_file() || stat.len() == 0 {
-        return None;
-    }
-    hash.update(stat.dev().to_le_bytes());
-    hash.update(stat.ino().to_le_bytes());
-    hash.update(stat.len().to_le_bytes());
-    hash.update(stat.ctime().to_le_bytes());
-    hash.update(stat.ctime_nsec().to_le_bytes());
-    Some(())
-}
-
 impl SandboxManagerService {
+    /// Under the staging lock, a scope alone can be an interrupted ordinary
+    /// transfer. A receipt on either side of the rename, even an unreadable
+    /// one, must never be mistaken for an ordinary checkpoint on binding loss.
+    pub(super) async fn retry_preparation_claim<'a>(
+        &self,
+        row: &db::SandboxRow,
+        claim: &'a OpenRouteActivationClaim,
+    ) -> Result<Option<&'a OpenRouteActivationClaim>, Status> {
+        if let Some(bound) = current_claim(&row.id, claim).await? {
+            return Ok(Some(bound));
+        }
+        let scope = db::read::sandbox_view(&*self.db_conn()?, &row.id)
+            .restore_scope()
+            .scope()
+            .map_err(|e| Status::internal(format!("read preparation scope: {e}")))?;
+        if let Some(scope) = &scope
+            && !scope.admits_attempt(
+                Some(claim.execution_generation()),
+                Some(claim.activation_attempt_id()),
+            )
+        {
+            return Err(Status::aborted(
+                "restore transfer belongs to another activation",
+            ));
+        }
+        if scope.is_some() || row.is_retryable_interrupted_restore() {
+            let id: SandboxId = row
+                .id
+                .parse()
+                .map_err(|_| Status::internal("invalid restore sandbox"))?;
+            self.blocking_artifact_io(move |service| {
+                let canonical = service.cache_root().join(id.to_string());
+                let staged = scope.map(|s| service.restore_staging_root(id, s.transfer_scope_id));
+                for root in std::iter::once(canonical).chain(staged) {
+                    match root.join(RECEIPT).symlink_metadata() {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        _ => return Err(missing_binding()),
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(None)
+    }
+
     pub(super) fn checkpoint_replacement_pending(&self, id: &str) -> Result<bool, Status> {
         Ok(db::read::sandbox_view(&*self.db_conn()?, id)
             .restore_scope()

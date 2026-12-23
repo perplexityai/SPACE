@@ -20,8 +20,6 @@ use crate::snapshot_upload::{ROOTFS_BTRFS_SEND_FILENAME, SnapshotMeta};
 /// Node-manager's bundle directory. Named in errors only; never opened here.
 pub(crate) const BUNDLE_DIRECTORY: &str = "rootfs.btrfs-source";
 
-/// Per-call deadline for one inspection.
-const INSPECTION_DEADLINE: Duration = Duration::from_secs(2);
 /// Background inspections in flight per node.
 const BACKGROUND_INSPECTIONS: usize = 2;
 /// Inspection time a background pass may spend before deferring the rest.
@@ -154,11 +152,32 @@ fn code_tag(code: tonic::Code) -> &'static str {
     }
 }
 
+/// Who waits for an inspection, which bounds how long it may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InspectionLane {
+    /// A pass over many sources that asks again on its next batch.
+    Background,
+    /// A backup that can't start without the answer. A btrfs commit can stall
+    /// a healthy source for seconds, and giving up discards the suspend.
+    Foreground,
+}
+
+impl InspectionLane {
+    /// Per-call deadline for one inspection. A foreground caller may inspect
+    /// twice, which has to fit in its handoff timeout.
+    const fn deadline(self) -> Duration {
+        match self {
+            Self::Background => Duration::from_secs(2),
+            Self::Foreground => Duration::from_secs(10),
+        }
+    }
+}
+
 /// Asks node-manager about retained sources. Injected so tests can substitute
 /// verdicts without a btrfs node-manager.
 #[async_trait::async_trait]
 pub(crate) trait RetainedSourceInspector: Send + Sync {
-    async fn inspect(&self, source: &RetainedSource) -> RetainedSourceCheck;
+    async fn inspect(&self, source: &RetainedSource, lane: InspectionLane) -> RetainedSourceCheck;
 }
 
 /// One node-manager call with a bounded deadline.
@@ -168,14 +187,15 @@ pub(crate) struct NodeManagerSourceInspector(
 
 #[async_trait::async_trait]
 impl RetainedSourceInspector for NodeManagerSourceInspector {
-    async fn inspect(&self, source: &RetainedSource) -> RetainedSourceCheck {
+    async fn inspect(&self, source: &RetainedSource, lane: InspectionLane) -> RetainedSourceCheck {
+        let deadline = lane.deadline();
         let call = crate::btrfs_via_nodemgr::inspect_send_source(
             &source.sandbox_id,
             &source.artifact_dir,
             source.source_id,
             &self.0,
         );
-        let (check, code) = match tokio::time::timeout(INSPECTION_DEADLINE, call).await {
+        let (check, code) = match tokio::time::timeout(deadline, call).await {
             Ok(Ok(rootfs_bytes)) => (RetainedSourceCheck::Present { rootfs_bytes }, None),
             Ok(Err(error)) => {
                 let status = error.into_status();
@@ -186,10 +206,7 @@ impl RetainedSourceInspector for NodeManagerSourceInspector {
             }
             Err(_) => (
                 RetainedSourceCheck::Unavailable {
-                    reason: format!(
-                        "node-manager inspection exceeded {}s",
-                        INSPECTION_DEADLINE.as_secs()
-                    ),
+                    reason: format!("node-manager inspection exceeded {}s", deadline.as_secs()),
                 },
                 Some(tonic::Code::DeadlineExceeded),
             ),
@@ -237,7 +254,7 @@ pub(crate) async fn btrfs_send_rootfs_presence(
             };
         }
     };
-    match inspector.inspect(&source).await {
+    match inspector.inspect(&source, InspectionLane::Foreground).await {
         RetainedSourceCheck::Present { .. } => BtrfsSendRootfsPresence::Present,
         RetainedSourceCheck::Absent => BtrfsSendRootfsPresence::Missing {
             path: artifact_dir.join(BUNDLE_DIRECTORY),
@@ -356,7 +373,7 @@ pub(crate) async fn inspect_in_background(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push(source.clone());
-                let check = inspector.inspect(&source).await;
+                let check = inspector.inspect(&source, InspectionLane::Background).await;
                 (source, check)
             }
         })
@@ -451,7 +468,7 @@ impl FakeInspector {
 #[cfg(test)]
 #[async_trait::async_trait]
 impl RetainedSourceInspector for FakeInspector {
-    async fn inspect(&self, source: &RetainedSource) -> RetainedSourceCheck {
+    async fn inspect(&self, source: &RetainedSource, _: InspectionLane) -> RetainedSourceCheck {
         self.calls
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

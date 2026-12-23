@@ -21,7 +21,7 @@ detached in its own session, and returns once the stack is ready, printing its
 endpoints; [docs/installation.md](../../../docs/installation.md) walks through
 it on a fresh host. Have Bazelisk installed as `bazel` on PATH (the checkout
 pins Bazel in `.bazelversion`) and `debugfs` and `e2fsck` from e2fsprogs on
-PATH for local seed key injection. Docker still hosts the Kind nodes.
+PATH to add the operators' login to the seed. Docker still hosts the Kind nodes.
 
 ```bash
 bash infra/space/kind/scripts/install-prereqs.sh    # kind, kubectl, helm, grpcurl, tilt, go
@@ -71,7 +71,7 @@ By default, Tilt builds each SPACE image, including the UI, with Bazel and
 streams the `oci_load` tarball directly into containerd on the selected nodes.
 `--config=kind-test-hooks` is the default; `SPACE_KIND_RUST_BUILD=release`
 selects `--config=kind` without hooks. Tilt stages the Bazel seed rootfs
-with the local SSH key on the infra node; the publisher reads that mount.
+on the infra node; the publisher reads that mount.
 Set `SPACE_KIND_SKIP_UI=1` to omit the UI. The systemtest's prebuilt images
 take precedence and never start another Bazel build.
 
@@ -817,15 +817,16 @@ does on its own. Each scenario that did not pass prints a `rerun:` command.
 
 Bazel Kind Matrix CI runs firewall scenarios nightly, on affected pull
 requests and on dispatch with `run_kind_firewall_rules=true`. To run just
-firewall, disable `run_kind_smoke`. Pull CI defers affected drafts unless
-labelled `kind-smoke`. The PR gate matches source-only `kind_firewall_inputs`
-filegroups rather than shared service images. Add one when introducing a
-new firewall package; globs in existing packages cannot see across that
-boundary. Nightly runs do not depend on that selection. The four scenarios:
+firewall, disable `run_kind_smoke`. Pull CI skips the lane on drafts unless
+labelled `kind-smoke`. The PR gate matches the Bazel targets
+`//bazel/systemtest:kind_firewall_rules_*_test`, so changes to shared service
+images can select this lane too. Nightly runs do not depend on that selection.
+The five scenarios:
 
 - `local.firewall_rules_rollout_proves_and_adopts`
 - `local.firewall_rules_refused_install_stops_rollout`
 - `local.firewall_rules_controller_and_wakeup_faults_are_safe`
+- `local.firewall_rules_held_wakeup_fails_at_max_attempts`
 - `local.firewall_rules_node_manager_crashes_are_safe`
 
 They stay manual-tier, so the shards never select them. Each one rolls the
@@ -834,8 +835,9 @@ and the public APIs to turn the firewall rules path on and back, and none can
 run beside another on one bench.
 
 Each scenario gets its own fresh bench, test hooks and a 240-minute job.
-The workflow uploads diagnostic logs and Bazel profiles. Selected firewall
-runs block Pull CI. The lane's owner is
+The workflow uploads diagnostic logs and Bazel profiles. On a pull request
+the lane is advisory: a failure shows on the pull request but the required
+`space-pull-ci` check does not wait for it. The lane's owner is
 [gilalon-pplx](https://github.com/gilalon-pplx); nightly failures are not yet
 routed to the owner, as GitHub emails a failed scheduled run only to whoever
 last edited the cron line.
@@ -1748,9 +1750,9 @@ the vsock-listening `spaced-svc` and boots under real Firecracker:
 - `infra/space/kind/scripts/build-seed.sh` runs the builder (privileged
   docker run; downloads the Ubuntu minimal cloud squashfs on first run),
   injects the `spaced`/`spaced-svc` binaries from the worker Rust build
-  image, bakes the per-host sandbox SSH public key, and authors the
+  image, adds the operators' login, and authors the
   `manifest.json` next to the artifacts. Idempotent — it skips the build
-  when the inputs (guest binaries, builder script, recipe, pubkey) are
+  when the inputs (guest binaries, builder script, recipe, operator CA) are
   unchanged. Tilt's `seed-artifacts` resource runs it as soon as the Rust
   artifact image is ready. The `space-seed-publish` image build runs it
   again, waiting on the script's lock in `SPACE_SEED_OUTPUT_DIR` while
@@ -2050,7 +2052,7 @@ reflector use) and `app.kubernetes.io/part-of=space-node`.
 | sandbox-manager | space-sbxmgr + SPACE_SANDBOX_MANAGER_GROUPS | non-root, no capabilities, read-only rootfs, hostPID, hostNetwork; `/space/cache` HostToContainer, `/space/etc` and `/space/bin` read-only, the node's `/sys/fs/cgroup/space` read-only at `/space/cgroup` | runs the node's gateway binary with `--print-capabilities` to learn what it enforces (`gateway_capabilities.rs`); gateway callers are authorized by their host pid, and Firecracker pids go to the node's shim (`service/gateway_identity.rs`, `network_runtime.rs`); host network for its node-bound ClusterApi RPCs; a health transition's evidence samples the VM's jailer cgroup, which its private cgroup namespace hides from its own `/sys/fs/cgroup` (`watchdog/diagnostics.rs`) |
 | node-ctl | space-nodectl + SPACE_NODECTL_GROUPS | non-root, no capabilities, read-only rootfs, hostNetwork; its own ServiceAccount with Node RBAC, fenced by `node-fence.yaml` | the Kubernetes node-local controller; host network for its node-bound ClusterApi RPCs |
 | node-api | space-nodeapi + worker/builder groups | non-root, no capabilities, read-only rootfs, hostNetwork, port `grpc` 9800; its ServiceAccount's API credentials (TokenReview only) and projected node-api and, on builders, build-manager tokens | reviews callers' tokens; the API dials `host_ip:9800` and reads the `grpc` port; on builders it reaches build-manager through the node-local `space-builder-build-manager` Service and sleeps 5 s in preStop (below) |
-| build-manager | root | privileged, hostPID, pod network behind the node-local `space-builder-build-manager` Service (`internalTrafficPolicy: Local`); `/var/run/netns` and `/space/cache` HostToContainer, the node's containerd; its ServiceAccount's API credentials (TokenReview only) | reviews the builder node-api's token; loop and bind mounts for OCI assembly, `nsenter --net` into build VMs through netns handles node-manager mounts after it starts, `ctr` against the node's containerd (`crates/l40_api/build/mgr/engine/src`); host PID to watch the build VM's host Firecracker pid exit (`vm.rs`); no host network: SSH into build VMs runs inside `nsenter --net` |
+| build-manager | root | privileged, hostPID, pod network behind the node-local `space-builder-build-manager` Service (`internalTrafficPolicy: Local`); `/space/cache` HostToContainer, the node's containerd; its ServiceAccount's API credentials (TokenReview only) | reviews the builder node-api's token; loop and bind mounts for OCI assembly, `ctr` against the node's containerd (`crates/l40_api/build/mgr/engine/src`); host PID to watch the build VM's host Firecracker pid exit (`vm.rs`); no host network: it reaches build VMs through their vsock sockets |
 | space-node-debug (Kind only) | root | privileged; `/space/run`, `/space/cache` HostToContainer, `/space/bin`, `/space/vendor`, `/run/containerd`, `/var/run/netns` HostToContainer read-only | the operator shell; see below |
 
 internal-api binds every node-bound ClusterApi RPC — `PublishNodeState`, the
@@ -2477,7 +2479,9 @@ node layer (`infra/space/packer`): the packages, scripts and enabled systemd
 units that give it a btrfs `/space/cache`, a cgroup subtree, loop-device
 headroom, device permissions, SPACE accounts and the `/space` skeleton before
 any SPACE pod starts. Kind does the same with the **SPACE Kind node image**,
-[`node/Dockerfile`](node/Dockerfile): `kindest/node:v1.34.0` (the default of
+which Bazel builds
+([`//bazel/kind_node:image`](../../../bazel/kind_node/BUILD.bazel)):
+`kindest/node:v1.34.0` (the default of
 the pinned kind v0.30.0, pinned by digest) plus `btrfs-progs`,
 [`node/space-kind-node.sh`](node/space-kind-node.sh) with its libraries, and
 these units, enabled in the image:
@@ -2519,7 +2523,7 @@ The drop-in is written in the version 2 format of kind's own containerd config,
 which imports it, so containerd migrates both into the CRI v1 runtime plugin
 where a deployed node has the handler, and kind's runc settings (the systemd
 cgroup driver, which kubelet adopts from containerd) still apply; the image
-build fails otherwise. Check them with
+test (`//bazel/kind_node:image_test`) checks the resulting files. Check a node with
 `kubectl get --raw /api/v1/nodes/<node>/proxy/configz` and `docker exec <node>
 containerd config dump`.
 
@@ -2545,16 +2549,27 @@ The production init container still stages the guest kernel into the cache.
 Recreate existing Kind clusters to pick up this node-image change.
 
 **Distribution.** [`kind-node-image.sh`](scripts/kind-node-image.sh) computes
-the tag from the first 16 hex digits of a SHA-256 over the Docker context,
-Bazel node recipes, module pins and publication format. The Docker context
-holds only the Dockerfile and the files it copies. The `inputs` command lists
-all files in the key. `ensure` uses a local image with that tag, else pulls it from
-`ghcr.io/perplexityai/space-kind-node`, else builds it (about ten seconds on a
-warm Docker cache). The bring-up runs it before `kind create`, and the
-renderer writes the tag into the cluster config. Main CI publishes each new tag
-once; Bazel Kind CI instead loads its own manifest-tagged images. Local Docker builds take the
-`kindest/node` base from the third-party image mirror (`ci/mirrored-images.txt`)
-when `SPACE_CI_IMAGE_MIRROR` is set, and from the source otherwise.
+the tag from the first 16 hex digits of a SHA-256 over the node layer's
+sources, Bazel node recipes, module pins and publication format. The `inputs`
+command lists all files in the key. The script also pins the `kindest/node`
+base by its multi-platform index; `MODULE.bazel` pins the linux/amd64 manifest
+the image is built on. `ensure` uses a local image with that tag, else pulls it from
+`ghcr.io/perplexityai/space-kind-node`. The bring-up runs it before
+`kind create`, and the renderer writes the tag into the cluster config. Main CI
+publishes each new tag once; Bazel Kind CI instead loads its own
+manifest-tagged images.
+
+When the tag is neither local nor pullable, no Docker build stands in for it:
+- A bring-up that creates a cluster (`up.sh`, the typed `space_smoke` suites)
+  on Linux x86_64 with `bazel` on `PATH` builds and loads the same
+  manifest-tagged pair as Kind CI, whichever builder the service images use,
+  and renders the config with those references.
+- Any other miss stops, names its reason, and says to pull the image or load
+  it under that reference: another host, a hand-run
+  `render-cluster-config.sh`, `scripts/tests/smoke-kind-parallel.sh` (it needs
+  the published image locally or registry access), GitHub Actions, a node
+  image, base or repository override, or a bring-up given prebuilt service
+  images.
 
 With `SPACE_CI_IMAGE_MIRROR` set, `ensure` also pulls that base for the
 control-plane and infra nodes from the mirror. The mirror holds the index's
@@ -2572,7 +2587,8 @@ instead of pulling the index from Docker Hub.
 
 Elsewhere the config names the index and kind pulls it. A package
 administrator has to make the `space-kind-node` package public for bring-ups
-outside CI to pull it; until then they build it, with the same result.
+outside CI to pull it without credentials; until then a pull needs a registry
+login that can read the package.
 
 Firecracker, its jails and the per-sandbox sidecars run on the node under
 `space-runtime-supervisor.service`, so the jails live in the node's mount

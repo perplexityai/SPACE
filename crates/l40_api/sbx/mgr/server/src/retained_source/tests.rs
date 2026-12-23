@@ -145,7 +145,7 @@ struct SlowInspector;
 
 #[async_trait::async_trait]
 impl RetainedSourceInspector for SlowInspector {
-    async fn inspect(&self, _source: &RetainedSource) -> RetainedSourceCheck {
+    async fn inspect(&self, _source: &RetainedSource, _: InspectionLane) -> RetainedSourceCheck {
         tokio::time::sleep(Duration::from_secs(1)).await;
         RetainedSourceCheck::Present { rootfs_bytes: 1 }
     }
@@ -211,9 +211,9 @@ struct SlowPrefixInspector {
 
 #[async_trait::async_trait]
 impl RetainedSourceInspector for SlowPrefixInspector {
-    async fn inspect(&self, source: &RetainedSource) -> RetainedSourceCheck {
+    async fn inspect(&self, source: &RetainedSource, _: InspectionLane) -> RetainedSourceCheck {
         if self.slow.contains(source) {
-            tokio::time::sleep(INSPECTION_DEADLINE).await;
+            tokio::time::sleep(InspectionLane::Background.deadline()).await;
             RetainedSourceCheck::Unavailable {
                 reason: "inspection deadline".to_owned(),
             }

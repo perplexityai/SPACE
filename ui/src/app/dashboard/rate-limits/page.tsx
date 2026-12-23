@@ -100,6 +100,7 @@ export default function RateLimitsPage() {
   function accept(body: StoredLimits) {
     const next = loadLimits(body);
     setLoaded(next);
+    if (body.routes) setCatalog(body.routes);
     if (next.saved) setDraft(next.saved);
     else setReplacement(body.limits ?? '');
     setError(null);
@@ -108,19 +109,27 @@ export default function RateLimitsPage() {
   function load() {
     const current = generations.current.start();
     setLoading(true);
-    setCatalog(null);
-    fetch('/api/openapi.json', { cache: 'no-store', signal: AbortSignal.timeout(15000) })
-      .then(response => {
-        if (!response.ok) throw new Error();
-        return response.json();
-      })
-      .then(publicRoutes)
-      .then(routes => { if (current()) setCatalog(routes); })
-      .catch(() => { if (current()) setCatalog([]); });
     adminApi.get<StoredLimits>(endpoint)
-      .then(body => { if (current()) accept(body); })
+      .then(body => {
+        if (!current()) return;
+        accept(body);
+        if (body.routes) return;
+        // An older API may serve this GET during a rolling upgrade. A newer
+        // PUT response takes precedence over any fallback still in flight.
+        setCatalog(null);
+        fetch('/api/openapi.json', { cache: 'no-store', signal: AbortSignal.timeout(15000) })
+          .then(response => {
+            if (!response.ok) throw new Error();
+            return response.json();
+          })
+          .then(publicRoutes)
+          .catch(() => [])
+          .then(routes => { if (current()) setCatalog(previous => previous ?? routes); });
+      })
       .catch((err: unknown) => {
         if (!current()) return;
+        // This reload superseded any in-flight legacy OpenAPI request.
+        setCatalog(previous => previous ?? []);
         const reason = err instanceof Error ? err.message : 'Failed to load rate limits';
         setError(loaded ? `${reason}. Showing previously loaded limits and any unsaved edits.` : reason);
       })
@@ -562,7 +571,7 @@ export default function RateLimitsPage() {
           setDialog(null);
         }}>
         <Flex vertical gap={12}>
-          <Text>Use the exact method and route template for a route not in the public API list.</Text>
+          <Text>Use the exact method and route template for a route not in the list.</Text>
           <Input aria-label="Route key" placeholder="POST /v2/sandboxes/{sandboxID}/connect"
             value={custom} onChange={e => setCustom(e.target.value)} />
           {customKey && (!customValid || draft.has(customKey)) && <Text type="danger">

@@ -8,6 +8,7 @@ exports_files(
 space_rust_library(
     name = "lib",
     srcs = [
+        "src/attached.rs",
         "src/execution.rs",
         "src/filesystem.rs",
         "src/filesystem/compat.rs",
@@ -107,7 +108,10 @@ space_rust_library(
 
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
+        "src/attached.rs",
+        "src/attached/tests.rs",
         "src/execution.rs",
         "src/execution/tests.rs",
         "src/filesystem.rs",

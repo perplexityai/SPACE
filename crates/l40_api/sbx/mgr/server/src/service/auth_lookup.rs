@@ -607,11 +607,22 @@ impl SandboxManagerService {
         &self,
         sandbox_id: &str,
         until: tokio::time::Instant,
-    ) -> Result<crate::db::SandboxRow, Status> {
+    ) -> Result<
+        (
+            crate::db::SandboxRow,
+            Option<super::write_gate::ArtifactReadGuard>,
+        ),
+        Status,
+    > {
         loop {
             // Created before the read, so a start that commits after it
             // still ends the wait.
             let committed = super::activation_support::start_succeeded_notify().notified();
+            // Fence the existing row read and the caller's sample together.
+            // An activation in progress must never delay a readiness probe.
+            let guard = self
+                .write_gate
+                .try_lock_for_read(sandbox_id, super::write_gate::Reader::ActivationReceipt);
             let sandbox = self.lookup_sandbox(sandbox_id)?;
             let remaining = until.saturating_duration_since(tokio::time::Instant::now());
             if !matches!(
@@ -619,8 +630,12 @@ impl SandboxManagerService {
                 Some(SandboxState::Creating | SandboxState::Starting)
             ) || remaining.is_zero()
             {
-                return require_started(sandbox);
+                // A prefix can resolve successfully but does not lock the
+                // canonical ID used by activation writers.
+                let guard = guard.filter(|_| sandbox.id == sandbox_id);
+                return Ok((require_started(sandbox)?, guard));
             }
+            drop(guard);
             tokio::select! {
                 () = tokio::time::sleep(remaining.min(STARTED_WAIT_POLL_INTERVAL)) => {}
                 () = committed => {}
@@ -903,6 +918,11 @@ impl SandboxManagerService {
             AdmissionPermitOutcome::Failed
         });
         if let Err(e) = resumed {
+            if e.code() == tonic::Code::Unavailable
+                && pplx_space_common_grpc::is_refused_before_start(&e)
+            {
+                return Err(resident_resume_refused_error(&self.db, &sandbox.id, e));
+            }
             let reason = format!("resume failed: {e}");
             let (vm_state, probe_error) = observe_after_failed_resident_mutation(
                 sandbox_id_typed,
@@ -1382,6 +1402,36 @@ fn resident_resume_connect_error(
     // connection retryable instead of stranding the sandbox in Resuming.
     match restore_resident_resume_prior_state(db, sandbox_id) {
         Ok(()) => Status::unavailable(format!("cannot connect to node-manager: {error}")),
+        Err(status) => status,
+    }
+}
+
+fn resident_resume_refused_error(
+    db: &crate::db::SharedConnection,
+    sandbox_id: &str,
+    refusal: Status,
+) -> Status {
+    // Node-manager refused the resume before any of its work started, and
+    // marks that only when nothing else that holds the sandbox could have
+    // changed the VM during node-manager's wait. The refusal is relayed
+    // unchanged, with its mark and retry hint, so a caller that keeps the
+    // mark can answer it as retryable.
+    // "Refused before start" describes node-manager's work: this side made an
+    // idempotent compare-and-set to resuming and undoes it here, as the
+    // connect-error path does. The rollback restores the lifecycle state
+    // only: an activation policy that resume-begin installed with it stays,
+    // as on the connect-error path.
+    // Paused is inferred from the refusal, not read. A VM that died during
+    // the wait returns to paused too, and the next resume's observation of
+    // the runtime settles it.
+    match restore_resident_resume_prior_state(db, sandbox_id) {
+        Ok(()) => {
+            tracing::info!(
+                sandbox_id,
+                "resident resume refused before start behind artifact work; sandbox returned to paused"
+            );
+            refusal
+        }
         Err(status) => status,
     }
 }

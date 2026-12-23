@@ -1539,9 +1539,6 @@ impl SandboxManagerService {
             sandbox = self.lookup_sandbox(&sandbox.id)?;
         }
 
-        let claim = ctx
-            .preparation_claim(self)
-            .filter(|_| !sandbox.volume_encryption);
         if !remote_stage_completed && restored_snapshot.preparation.is_none() {
             let staging_lock = self.auto_lifecycle.staging_lock(&sandbox.id);
             let staging_guard = start_stage(
@@ -1550,13 +1547,14 @@ impl SandboxManagerService {
                 wait_for_activation_admission(&sandbox.id, staging_lock.lock()),
             )
             .await?;
-            let binding = claim
+            let candidate = ctx
+                .preparation_claim(self)
+                .filter(|_| !sandbox.volume_encryption && restored_snapshot.storage_uri.is_none());
+            let claim = if let Some((claim, uri)) = candidate
                 .as_ref()
-                .zip(ctx.suspend_restore_storage_uri.as_deref());
-            if let Some((claim, uri)) = binding
-                && restored_snapshot.storage_uri.is_none()
+                .zip(ctx.suspend_restore_storage_uri.as_deref())
             {
-                super::restore_preparation::require_current(&sandbox.id, claim).await?;
+                let bound = self.retry_preparation_claim(&sandbox, claim).await?;
                 let source = pplx_space_artifact_model::ExactStorageUri::parse(uri)
                     .map_err(|e| Status::invalid_argument(e.to_string()))?;
                 if (self.sandbox_runtime_live)(&sandbox.id) || sandbox.has_runtime_fields() {
@@ -1564,15 +1562,19 @@ impl SandboxManagerService {
                         "refusing to stage over a live instance",
                     ));
                 }
-                if let Some(prepared) = self
-                    .prepared_restore(&sandbox, claim, &source, ctx.restore_target)
-                    .await?
+                if let Some(claim) = bound
+                    && let Some(prepared) = self
+                        .prepared_restore(&sandbox, claim, &source, ctx.restore_target)
+                        .await?
                 {
                     restored_snapshot.storage_uri = Some(uri.to_owned());
                     restored_snapshot.local_artifact_id = Some(prepared.artifact.to_string());
                     restored_snapshot.preparation = Some(prepared);
                 }
-            }
+                bound
+            } else {
+                None
+            };
             if restored_snapshot.preparation.is_none() {
                 start_stage(
                     "restore.remote_suspend_stage",
@@ -1591,7 +1593,7 @@ impl SandboxManagerService {
                                 storage_uri,
                                 ctx.execution_generation,
                                 ctx.space_api_route_identity.activation_attempt_id,
-                                claim.as_ref(),
+                                claim,
                             )
                         },
                     ),
@@ -2994,6 +2996,14 @@ impl SandboxManagerService {
                 },
             )?;
         }
+        let effective_shape = super::tail_support::live_shape(
+            id,
+            Some(vcpu),
+            Some(pplx_space_node_runtime_core::cgroup::MemoryAllocation {
+                guest_mib: mem_mib,
+                cgroup_mib: memory_policy.cgroup_memory_mib,
+            }),
+        );
         drop(activation_fence);
         drop(activation_lock_owner);
         emit_runtime_activated_event(RuntimeActivatedEvent {
@@ -3010,8 +3020,7 @@ impl SandboxManagerService {
             namespace: &alloc.namespace,
             vcpu: Some(vcpu),
             memory_mib: u32::try_from(memory_policy.cgroup_memory_mib).unwrap_or(u32::MAX),
-            guest_vcpu: Some(vcpu),
-            guest_memory_mib: Some(mem_mib),
+            shape: effective_shape,
             has_netns_path: has_netns,
             execution: &resolved_execution_metadata,
             execution_generation: start_ctx.execution_generation.map(|value| value.get()),
@@ -3090,7 +3099,7 @@ impl SandboxManagerService {
             log_path,
             vsock_uds_path,
             route_identity: response_route_identity,
-            effective_shape: super::tail_support::effective_shape(Some(vcpu), Some(mem_mib)),
+            effective_shape,
         }))
     }
 }

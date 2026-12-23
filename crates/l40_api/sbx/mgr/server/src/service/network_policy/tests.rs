@@ -1718,3 +1718,265 @@ async fn a_default_its_caller_gave_up_on_expires_like_any_other() {
     cache.task_tracker.close();
     cache.task_tracker.wait().await;
 }
+
+/// The reference Template Manager names `policy` with as `template`'s
+/// default.
+fn template_default_reference(template: &str, policy: &EffectiveNetworkPolicy) -> String {
+    use pplx_space_net_common::{EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope};
+    let scope = EffectiveNetworkPolicyRefScope::Template;
+    match policy.authority {
+        crate::db::PolicyAuthority::Cluster => EffectiveNetworkPolicyRef::cluster(
+            scope,
+            template,
+            policy.generation,
+            policy.policy_hash.as_str(),
+        ),
+        crate::db::PolicyAuthority::Local => {
+            EffectiveNetworkPolicyRef::local(scope, template, policy.policy_hash.as_str())
+        }
+    }
+    .unwrap()
+    .to_string()
+}
+
+/// A Template Manager that serves `policy` as the template's default, named
+/// by `reference`.
+fn template_manager_serving_with_reference(
+    policy: &EffectiveNetworkPolicy,
+    reference: String,
+) -> FakeTemplateResolver {
+    let served = pplx_space_template_mgr_client::proto::GetTemplateResponse {
+        network_policy: Some(network_policy_to_proto(&policy.policy)),
+        network_policy_generation: policy.generation,
+        network_policy_authority: policy.authority.as_proto_i32(),
+        network_policy_ref: reference,
+        ..Default::default()
+    };
+    FakeTemplateResolver::new(move || Ok(tonic::Response::new(served.clone())))
+}
+
+/// A default Template Manager serves with a reference naming another default
+/// is refused, from the settings read and from GetTemplate alike, with the
+/// dependency and mismatch markers, and isn't cached: the next lookup asks
+/// Template Manager again.
+#[tokio::test(start_paused = true)]
+async fn a_served_default_that_doesnt_match_its_reference_is_refused_and_not_cached() {
+    use crate::db::PolicyAuthority::Cluster;
+    let served = EffectiveNetworkPolicy::new(NetworkPolicyV1::deny_all(), 5, Cluster, true);
+    let named = EffectiveNetworkPolicy::new(NetworkPolicyV1::allow_all(), 5, Cluster, true);
+    for (path, templates) in [
+        (
+            "settings read",
+            template_manager_serving_with_reference(
+                &served,
+                template_default_reference("seed", &named),
+            ),
+        ),
+        (
+            "GetTemplate",
+            template_manager_serving_with_reference(
+                &served,
+                template_default_reference("seed", &named),
+            )
+            .refusing_policy_reads(Status::unimplemented("predates the settings read")),
+        ),
+    ] {
+        let (cache, templates) = cache_with(templates);
+
+        let error = cache.get_or_fetch("seed").await.expect_err(path);
+        assert_eq!(
+            error.code(),
+            tonic::Code::FailedPrecondition,
+            "{path}: {error}"
+        );
+        assert!(
+            pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+            "{path}: {error}"
+        );
+        assert!(
+            pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+            "{path}: {error}"
+        );
+        let asked = templates.lookups().len();
+        cache.get_or_fetch("seed").await.expect_err(path);
+        assert!(
+            templates.lookups().len() > asked,
+            "{path}: the refused default was cached"
+        );
+        cache.task_tracker.close();
+        cache.task_tracker.wait().await;
+    }
+}
+
+/// A default served with its own reference is used, from the settings read
+/// and from GetTemplate, whatever its authority. So is one served with none,
+/// as a Template Manager that predates references serves any default, and as
+/// any Template Manager serves a cluster default at generation 0.
+#[tokio::test(start_paused = true)]
+async fn a_served_default_matching_its_reference_or_without_one_is_used() {
+    use crate::db::PolicyAuthority::{Cluster, Local};
+    for served in [
+        EffectiveNetworkPolicy::new(NetworkPolicyV1::allow_all(), 5, Cluster, true),
+        EffectiveNetworkPolicy::new(NetworkPolicyV1::allow_all(), 0, Local, true),
+        EffectiveNetworkPolicy::new(NetworkPolicyV1::deny_all(), 0, Cluster, true),
+    ] {
+        // Template Manager names no cluster default at generation 0.
+        let references = if served.authority == Cluster && served.generation == 0 {
+            vec![String::new()]
+        } else {
+            vec![template_default_reference("seed", &served), String::new()]
+        };
+        for reference in references {
+            for refuse_reads in [false, true] {
+                let mut templates =
+                    template_manager_serving_with_reference(&served, reference.clone());
+                if refuse_reads {
+                    templates = templates
+                        .refusing_policy_reads(Status::unimplemented("predates the settings read"));
+                }
+                let (cache, _templates) = cache_with(templates);
+
+                let policy = cache
+                    .get_or_fetch("seed")
+                    .await
+                    .unwrap_or_else(|error| panic!("{reference:?} {refuse_reads}: {error}"));
+
+                assert_eq!(policy.policy_hash, served.policy_hash);
+                assert_eq!(policy.authority, served.authority);
+                cache.task_tracker.close();
+                cache.task_tracker.wait().await;
+            }
+        }
+    }
+}
+
+/// A default with forward rules needs Template Manager's reference: without
+/// one it is refused, so a Template Manager that predates references can't
+/// hand one over unchecked. A default without rules needs none.
+#[test]
+fn a_template_default_with_forward_rules_needs_its_reference() {
+    use crate::db::PolicyAuthority::Cluster;
+    let rules = EffectiveNetworkPolicy::new(policy_with_egress_forward_rule(), 3, Cluster, true);
+    let error = check_template_default_reference("seed", &rules, "")
+        .expect_err("a default with forward rules has no reference");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+
+    check_template_default_reference("seed", &rules, &template_default_reference("seed", &rules))
+        .expect("the reference matches");
+    check_template_default_reference(
+        "seed",
+        &EffectiveNetworkPolicy::new(NetworkPolicyV1::deny_all(), 3, Cluster, true),
+        "",
+    )
+    .expect("a default without rules needs no reference");
+    check_template_default_reference("seed", &rules, "not-a-reference")
+        .expect_err("an unreadable reference names nothing");
+}
+
+/// A policy read that doesn't match Template Manager's reference answers
+/// that mismatch: GetTemplate, which answers when the read can't, isn't
+/// asked, so its own failure can't replace the mismatch.
+#[tokio::test]
+async fn a_mismatched_policy_read_answers_its_mismatch_without_get_template() {
+    use crate::db::PolicyAuthority::Cluster;
+    let named = EffectiveNetworkPolicy::new(NetworkPolicyV1::allow_all(), 5, Cluster, true);
+    let answered = std::sync::atomic::AtomicUsize::new(0);
+    let templates = FakeTemplateResolver::new(move || {
+        if answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+            return Err(crate::template_resolver::TemplateLookupError::Rpc(
+                Status::not_found("no build"),
+            ));
+        }
+        Ok(tonic::Response::new(
+            pplx_space_template_mgr_client::proto::GetTemplateResponse {
+                network_policy: Some(network_policy_to_proto(&NetworkPolicyV1::deny_all())),
+                network_policy_generation: 5,
+                network_policy_authority: Cluster.as_proto_i32(),
+                network_policy_ref: template_default_reference("seed", &named),
+                ..Default::default()
+            },
+        ))
+    });
+    let (cache, templates) = cache_with(templates);
+
+    let error = cache.get_or_fetch("seed").await.unwrap_err();
+
+    assert!(
+        pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+        "{error:?}"
+    );
+    assert_eq!(templates.lookups().len(), 1);
+}
+
+/// Nothing vouches that an unguarded Create's forward rules reached Sandbox
+/// Manager whole, so it is refused when its override or template hint has
+/// any. Decoding refuses them first while Sandbox Manager doesn't accept them.
+#[test]
+fn an_unguarded_request_with_forward_rules_is_refused() {
+    let with_rules: NetworkPolicyV1 = serde_json::from_value(serde_json::json!({
+        "version": "v1",
+        "tls_interception": "on",
+        "egress": {
+            "default_action": "deny",
+            "allow": [{"domain": "api.example.test"}],
+            "forward_rules": [{
+                "rule_id": "r1",
+                "destination": {"exact_host": "api.example.test"},
+                "target": {"host": "proxy.example.net"}
+            }]
+        }
+    }))
+    .unwrap();
+    let without_rules = NetworkPolicyV1::deny_all();
+    let (with_rules_proto, without_rules_proto) = (
+        network_policy_to_proto(&with_rules),
+        network_policy_to_proto(&without_rules),
+    );
+    let hint = |policy: &NetworkPolicyV1| {
+        EffectiveNetworkPolicy::new(policy.clone(), 3, crate::db::PolicyAuthority::Cluster, true)
+    };
+    // (case, guarded, override, hint, refused)
+    let cases = [
+        ("override", false, Some(&with_rules_proto), None, true),
+        ("hint", false, None, Some(hint(&with_rules)), true),
+        (
+            "guarded override",
+            true,
+            Some(&with_rules_proto),
+            None,
+            false,
+        ),
+        ("guarded hint", true, None, Some(hint(&with_rules)), false),
+        (
+            "no rules",
+            false,
+            Some(&without_rules_proto),
+            Some(hint(&without_rules)),
+            false,
+        ),
+        // A rule-free override doesn't mask a hint that has rules.
+        (
+            "override and hint",
+            false,
+            Some(&without_rules_proto),
+            Some(hint(&with_rules)),
+            true,
+        ),
+        ("nothing", false, None, None, false),
+    ];
+    for (case, guarded, policy_override, hint, refused) in cases {
+        let result = refuse_unguarded_forward_rules(guarded, policy_override, hint.as_ref());
+
+        match result {
+            Err(error) => {
+                assert!(refused, "{case}: {error}");
+                assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{case}");
+                assert!(
+                    pplx_space_sbx_mgr_client::is_unguarded_forward_rules_refusal(&error),
+                    "{case}: {error}"
+                );
+            }
+            Ok(()) => assert!(!refused, "{case}"),
+        }
+    }
+}

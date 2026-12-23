@@ -496,11 +496,8 @@ impl SubstrateAdapter for KubernetesSubstrate {
                     return Err(error);
                 }
             };
-            let emit_wake_completed = |readiness_fallback: bool| {
-                let mut details = SandboxEventDetails::default().operation("start");
-                if readiness_fallback {
-                    details = details.reason("resident_route_unchanged_readiness_fallback");
-                }
+            let emit_wake_completed = |readiness| {
+                let details = SandboxEventDetails::default().operation("start");
                 SandboxEvent::new(
                     sandbox_id,
                     SandboxEventType::WakeCompleted,
@@ -509,13 +506,13 @@ impl SubstrateAdapter for KubernetesSubstrate {
                 .emit_with(sandbox_template_event_details(
                     &sandbox,
                     restore_storage_uri,
-                    wake_outcome.effective_shape.record(details),
+                    wake_outcome.record(details, readiness),
                 ));
             };
             if wake_outcome.dispatch.was_dispatched() && wake_outcome.landed {
-                emit_wake_completed(false);
+                emit_wake_completed(None);
             }
-            let binding = self
+            let (binding, ready_shape) = self
                 .poll_until_command_ready(
                     sandbox_id,
                     metric_identity,
@@ -534,10 +531,14 @@ impl SubstrateAdapter for KubernetesSubstrate {
                 .await?;
 
             if wake_outcome.dispatch.was_dispatched() && !wake_outcome.landed {
-                emit_wake_completed(true);
+                emit_wake_completed(ready_shape);
             }
 
-            Ok((binding, owned_attempt))
+            Ok((
+                binding,
+                owned_attempt,
+                ready_shape.or(wake_outcome.applied_shape()),
+            ))
         };
         let result = match tokio::time::timeout(wait_budget, wait).await {
             Ok(inner) => inner,
@@ -550,7 +551,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
                 phase: None,
             }),
         };
-        if let Ok((_, Some((activation_attempt_id, generation)))) = &result {
+        if let Ok((_, Some((activation_attempt_id, generation)), _)) = &result {
             self.store
                 .release_activation_attempt_best_effort(
                     sandbox_id,
@@ -559,8 +560,8 @@ impl SubstrateAdapter for KubernetesSubstrate {
                 )
                 .await;
         }
-        result.map(|(binding, owned_attempt)| {
-            let mut activation = ExecutionActivation::owned(binding);
+        result.map(|(binding, owned_attempt, shape)| {
+            let mut activation = ExecutionActivation::owned(binding).with_effective_shape(shape);
             activation.lease_completion = owned_attempt.map(|(attempt_id, generation)| {
                 pplx_space_substrate::ActivationLeaseCompletion {
                     generation,
@@ -586,7 +587,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
         sandbox_id: SandboxId,
         options: ActivationOptions,
         charge: pplx_space_substrate::RecoveryCharge,
-    ) -> Result<ActivationCompletion, SubstrateError> {
+    ) -> Result<pplx_space_substrate::RestoreExecutionOutcome, SubstrateError> {
         // User-API restore is always to `Started` — the HTTP wake/restore
         // contract returns a running sandbox. Only the drain pipeline's
         // `restore_evacuated_execution` opts into `Paused`.
@@ -818,7 +819,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
                         sandbox_id,
                         metric_identity,
                         timeout,
-                        CommandReadyPod::PreResolved(pod_ip),
+                        CommandReadyPod::PreResolved(pod_ip, None),
                         None,
                     )
                     .await
@@ -1029,7 +1030,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
         policy: &AutoLifecyclePolicy,
         wait_until_ready: bool,
         timeout: Duration,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<Option<pplx_space_substrate::AppliedSandboxResources>, ControllerError> {
         self.execute_prepare_pooled_execution(
             metric_identity,
             request,

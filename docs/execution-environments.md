@@ -845,8 +845,11 @@ SPACE_DEFAULT_EXECUTION_ENVIRONMENT=e0
 ```
 
 On x86_64, absent settings mean `e0,legacy` and default `e0`. Compiled names
-include `e0`, `fc-1.17.0-linux-6.1.155`, `fc-1.17.0-linux-6.18.44`, and
-`ch-54.0-linux-7.2.8`.
+include `e0`, `fc-1.17.0-linux-6.1.155`, `fc-1.17.0-linux-6.18.44`,
+`ch-54.0-linux-7.2.8` (original 2026-10-09 kernel build, retained for
+compatibility with existing on-disk installs and persisted references), and
+`ch-54.0-linux-7.2.8-20261125` (verified 2026-11-25 kernel rebuild for fresh
+installs).
 `legacy` is a separate permission for unbound historical contracts, not an
 environment reference or a selectable default on x86_64. The default must be
 allowed. Surrounding whitespace is ignored. Empty, duplicate or unknown names
@@ -855,7 +858,8 @@ pairs. On aarch64, where the initial Firecracker contract has no compiled
 environment descriptor, absent settings mean `legacy` for both settings: builders
 and activations retain the existing unbound initial contract. That default report
 has no compiled references or default and has `legacy_unbound_allowed=true`.
-The compiled `ch-54.0-linux-7.2.8` name can be explicitly allowed on x86-64.
+The compiled `ch-54.0-linux-7.2.8` and `ch-54.0-linux-7.2.8-20261125` names can
+be explicitly allowed on x86-64.
 ARM64 release and kernel pins remain installable for qualification tooling, but
 no ARM64 CH environment is admitted until its execution qualification passes.
 Installing artifacts alone does not add an environment to the effective policy.
@@ -3256,6 +3260,18 @@ unsupported and installs the rest. Its runtime-provisioning facet then reports a
 error on every tick until the build certifies the environment or it's retired,
 so expect that on such nodes before alerting on the facet.
 
+A build can also know an environment its built-in sources no longer offer,
+because upstream replaced one of its artifacts. `CompiledEnvironment::is_provisionable`
+is false for those. The node still reports them as known, and the cluster API
+still lists them, but node-ctl leaves them out of its install plan: it doesn't
+request their artifacts or report them as missing or unsupported, so they never
+hold up convergence. Artifacts they share with another listed environment still
+install. Nothing else reads the flag, so a node that already holds the artifacts
+keeps using them. The decision belongs to the node because each build carries
+its own sources. A node-ctl that predates the flag keeps requesting such an
+environment's missing artifacts, and backing off after each failure, until it's
+upgraded or the environment is retired.
+
 A recipe lists at most 32 environments (`MAX_RECIPE_ENVIRONMENTS` in the node API
 client). The limit counts every listed environment, including ones the node
 can't run, such as another architecture's, so it applies to the whole unretired
@@ -3940,10 +3956,22 @@ implementation. Socket construction belongs to the standalone Linux adapters;
 node-manager owns those host-capable control endpoints. Guest communication is a
 separate channel.
 
-Installing a release does not approve it for execution. The compiled
-`ch-54.0-linux-7.2.8` environment pairs the x86-64 static Cloud Hypervisor 54.0
-executable with its upstream 7.2.8+ ELF kernel with a PVH entry. SHA-256 and
-fs-verity measurements are pinned independently. The binding includes the `cloud-hypervisor-snapshot` state format, version
+Installing a release does not approve it for execution. The compiled catalog
+retains both distinct x86-64 Cloud Hypervisor 54.0 Linux bindings:
+
+- `ch-54.0-linux-7.2.8` (environment reference
+  `sha256:853fb39900b9a5c43217acb836c1af91a1842833d8dc5282d90812429eff8eac`)
+  pairs Cloud Hypervisor 54.0 with the original 2026-10-09 `7.2.8+` ELF kernel.
+  Retaining it preserves startup allowlist compatibility, persisted snapshot and
+  template reference resolution, and on-node removal protection for existing
+  `7.2.8+` installs.
+- `ch-54.0-linux-7.2.8-20261125` (environment reference
+  `sha256:20bbc6ebef3c888b24cd04e3a5bf11cd9aa44be89e3d437d90d05e3ea0635f24`)
+  pairs Cloud Hypervisor 54.0 with the verified 2026-11-25 `7.2.8+-20261125`
+  ELF kernel with a PVH entry for fresh installs.
+
+SHA-256 and fs-verity measurements are pinned independently for each kernel.
+Both bindings include the `cloud-hypervisor-snapshot` state format, version
 `54.0.1`; cross-release replacement remains unqualified. Existing ARM64 unbound Firecracker defaults stay
 unchanged; CH requires explicit policy permission and an exact environment.
 
@@ -3960,30 +3988,37 @@ peer authentication and reaps it on exit. An interrupted boot is cleaned through
 the existing fenced sandbox teardown path; boot mutations are never replayed.
 
 Local CH execution supports cold creation, start, stop, delete and resident
-pause/resume, memory capture and restore through `ch-54.0-linux-7.2.8`.
-The former development-only cold binding has been removed. The canonical name
-now resolves to the existing snapshot-capable definition; remove the former
-`-state-v1` name from allowlists (deduplicate if both names were listed). Recreate
-cold-only development templates against the canonical definition rather than
-relabeling their recorded provenance.
+pause/resume, memory capture and restore through `ch-54.0-linux-7.2.8-20261125`
+(and through `ch-54.0-linux-7.2.8` on nodes that already hold the original
+2026-10-09 `7.2.8+` kernel).
 
-Before replacing the catalog, stop and retire sandboxes and template builds
-recorded against the removed cold-only CH Linux binding and the previous
-`ch-54.0-windows-uefi` definition. Stop Windows guests while the previous
-services still recognize their binding and can request ACPI shutdown. Rebuild
-and register Windows images with the current agent and definition.
-The snapshot-capable CH Linux binding
-keeps its reference when renamed; update its allowlist name with the binary
-rollout. Old references are not migrated or aliased. Before rolling back, restore
-or retire snapshots created against bindings absent from the older catalog and
-disable their automatic dormancy policies. Reverting binaries alone does not
-translate a recorded execution contract. On CH Linux rollback, restore the
-`ch-54.0-linux-7.2.8-state-v1` name in the allowlist and configured default
-alongside the binaries: the old canonical name selects the cold-only binding.
-Disable pool refill intent before a rolling upgrade. Upgrade node-manager,
-sandbox-manager, and spaced-host before template-manager, then re-enable pools
-once all participants and Windows images are current. Upgrading template-manager
-first can send CH/Linux clones through the older stale-memory clone path.
+Because `ch-54.0-linux-7.2.8` and `ch-54.0-linux-7.2.8-20261125` have distinct
+environment references, old references are not migrated or aliased. Upgrade
+`runtime-supervisor`, `node-manager`, `runtime-manager`, `node-ctl`, and
+control-plane services (`sandbox-manager`, `template-manager`, `cluster-api`)
+before allowing or targeting `ch-54.0-linux-7.2.8-20261125`. Nodes running the
+older binary set continue to recognize `ch-54.0-linux-7.2.8` while upgraded
+nodes recognize both. Node-ctl never requests the overwritten upstream `7.2.8+`
+asset, because the build marks `ch-54.0-linux-7.2.8` as not provisionable (see
+[Node runtime provisioning](#node-runtime-provisioning)), so no catalog row
+needs retiring for that. A node-ctl that predates the mark, including after a
+rollback, does request it when its recipe lists the environment and the node
+doesn't already hold the kernel.
+
+Before rolling back to binaries that predate `ch-54.0-linux-7.2.8-20261125`,
+drain, retire, or recreate all sandboxes, in-flight builds, snapshots, and
+templates recorded against `ch-54.0-linux-7.2.8-20261125` (including stopped
+sandboxes whose retained rootfs still carries that binding), disable any
+automatic dormancy policies for them, revert any cluster execution-policy
+default or allowlist and runtime provisioning recipe referencing
+`ch-54.0-linux-7.2.8-20261125`, remove `ch-54.0-linux-7.2.8-20261125` from
+`SPACE_ALLOWED_EXECUTION_ENVIRONMENTS` and `SPACE_DEFAULT_EXECUTION_ENVIRONMENT`,
+and remove any `--cloud-hypervisor-kernel-source` flag from `space-rtmgr-svc`
+before downgrading binaries (older binaries fail startup on unknown environment
+names or CLI flags and cannot translate newer references).
+Disable pool refill intent before a rolling upgrade that changes CH bindings,
+and upgrade `node-manager`, `sandbox-manager`, and `spaced-host` before
+`template-manager`.
 
 The environment stores a bounded, versioned machine-state document and a
 RAM artifact alongside the rootfs through the existing snapshot pipeline. Restore
@@ -4087,8 +4122,8 @@ supervisors refuse unsealed sources before spawning. Verify the host can boot th
 CH PCI device model before using it for workloads. Nested KVM availability alone does not prove working
 virtio block, network or vsock interrupts.
 
-Add `ch-54.0-linux-7.2.8` to the node-manager startup allowlist. The
-configuration `SPACE_ALLOWED_EXECUTION_ENVIRONMENTS=e0,legacy,ch-54.0-linux-7.2.8`
+Add `ch-54.0-linux-7.2.8-20261125` to the node-manager startup allowlist. The
+configuration `SPACE_ALLOWED_EXECUTION_ENVIRONMENTS=e0,legacy,ch-54.0-linux-7.2.8-20261125`
 keeps the existing E0 default. Leave `SPACE_DEFAULT_EXECUTION_ENVIRONMENT`
 unset. Restart node-manager through the normal deployment mechanism. Installing
 artifacts does not change either setting.
@@ -4100,7 +4135,7 @@ On that node, install and resolve the exact sources:
 
 ```sh
 space-rtmgr runtimes install cloud-hypervisor-54.0
-space-rtmgr kernels install '7.2.8+' --runtime cloud-hypervisor-54.0
+space-rtmgr kernels install '7.2.8+-20261125' --runtime cloud-hypervisor-54.0
 # Set CH_ENV to the x86-64 reference from this build's compiled environment catalog.
 : "${CH_ENV:?set the installed environment reference}"
 space-nodemgr environment --reference "$CH_ENV"

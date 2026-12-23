@@ -6,7 +6,10 @@ use axum::{
 };
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_public_api::limits::MAX_VOLUME_MIB;
-use pplx_space_public_api::{IdempotencyKey, PublicVolumeId, RequestFingerprint, routes as native};
+use pplx_space_public_api::{
+    IdempotencyKey, OperationId, PublicSandboxId, PublicVolumeId, RequestFingerprint,
+    routes as native,
+};
 use pplx_space_public_api_http::PublicJson;
 use pplx_space_tenant_http::Tenant;
 use serde::{Deserialize, Serialize, de};
@@ -56,15 +59,50 @@ impl<'de> Deserialize<'de> for CreateVolumeRequest {
                 #[serde(deny_unknown_fields)]
                 struct Fields {
                     limit_mib: u64,
+                    #[serde(default)]
+                    lifetime: SandboxLifetime,
                 }
 
-                let Fields { limit_mib } =
-                    Fields::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                // The lifetime is read and dropped: it is the one every volume
+                // has, so a request that names it is the same request as one
+                // that leaves it out, with the same fingerprint.
+                let Fields {
+                    limit_mib,
+                    lifetime: SandboxLifetime,
+                } = Fields::deserialize(de::value::MapAccessDeserializer::new(map))?;
                 Ok(CreateVolumeRequest { limit_mib })
             }
         }
 
         deserializer.deserialize_map(Object)
+    }
+}
+
+/// The one lifetime a create may name, and the one it gets when it names none.
+#[derive(Default)]
+struct SandboxLifetime;
+
+impl<'de> Deserialize<'de> for SandboxLifetime {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Name;
+
+        impl de::Visitor<'_> for Name {
+            type Value = SandboxLifetime;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("the string `sandbox`")
+            }
+
+            fn visit_str<E: de::Error>(self, name: &str) -> Result<Self::Value, E> {
+                match name {
+                    "sandbox" => Ok(SandboxLifetime),
+                    _ => Err(E::unknown_variant(name, &["sandbox"])),
+                }
+            }
+        }
+
+        // Not an `Option`, which would read `null` as the field left out.
+        deserializer.deserialize_str(Name)
     }
 }
 
@@ -86,21 +124,120 @@ pub struct VolumeRecord {
     pub created_at: OffsetDateTime,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeAccess {
+    Write,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VolumeAttachment {
+    pub sandbox_id: PublicSandboxId,
+    pub path: String,
+    pub subpath: Option<String>,
+    pub access: VolumeAccess,
+    pub operation_id: OperationId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeFailureReason {
+    DeviceAttachFailed,
+    MountFailed,
+    AttachOutcomeUnknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VolumeState {
+    Available {
+        latest_operation_id: Option<OperationId>,
+    },
+    Attaching {
+        latest_operation_id: OperationId,
+        attachments: Vec<VolumeAttachment>,
+    },
+    Attached {
+        latest_operation_id: OperationId,
+        attachments: Vec<VolumeAttachment>,
+    },
+    FailedBound {
+        latest_operation_id: OperationId,
+        attachments: Vec<VolumeAttachment>,
+        failure_reason: VolumeFailureReason,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredVolume {
+    pub record: VolumeRecord,
+    /// The user of the volume. A read with an asserted owner needs it to be
+    /// the caller; the API never returns it.
+    pub owner_user_id: UserId,
+    pub state: VolumeState,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum VolumeStatus {
+    Available,
+    Attaching,
+    Attached,
+    FailedBound,
+}
+
+#[derive(Debug, Serialize)]
 struct VolumeResponse {
     id: PublicVolumeId,
     created_by: Option<String>,
     limit_mib: u64,
     lifetime: &'static str,
-    state: &'static str,
-    failure_reason: Option<String>,
-    latest_operation_id: Option<String>,
+    state: VolumeStatus,
+    failure_reason: Option<VolumeFailureReason>,
+    latest_operation_id: Option<OperationId>,
     created_at: String,
-    attachments: Vec<serde_json::Value>,
+    attachments: Vec<VolumeAttachment>,
 }
 
 impl VolumeResponse {
-    fn from_record(record: VolumeRecord) -> Result<Self, PublicApiError> {
+    fn from_record(record: VolumeRecord, state: VolumeState) -> Result<Self, PublicApiError> {
+        let (state, latest_operation_id, failure_reason, attachments) = match state {
+            VolumeState::Available {
+                latest_operation_id,
+            } => (
+                VolumeStatus::Available,
+                latest_operation_id,
+                None,
+                Vec::new(),
+            ),
+            VolumeState::Attaching {
+                latest_operation_id,
+                attachments,
+            } => (
+                VolumeStatus::Attaching,
+                Some(latest_operation_id),
+                None,
+                attachments,
+            ),
+            VolumeState::Attached {
+                latest_operation_id,
+                attachments,
+            } => (
+                VolumeStatus::Attached,
+                Some(latest_operation_id),
+                None,
+                attachments,
+            ),
+            VolumeState::FailedBound {
+                latest_operation_id,
+                attachments,
+                failure_reason,
+            } => (
+                VolumeStatus::FailedBound,
+                Some(latest_operation_id),
+                Some(failure_reason),
+                attachments,
+            ),
+        };
         let created_at = record
             .created_at
             .format(&Rfc3339)
@@ -110,11 +247,11 @@ impl VolumeResponse {
             created_by: record.created_by,
             limit_mib: record.limit_mib,
             lifetime: "sandbox",
-            state: "available",
-            failure_reason: None,
-            latest_operation_id: None,
+            state,
+            failure_reason,
+            latest_operation_id,
             created_at,
-            attachments: Vec::new(),
+            attachments,
         })
     }
 }
@@ -141,8 +278,12 @@ pub enum VolumeStoreError {
     ServiceUnavailable,
 }
 
-pub type VolumeStoreFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<VolumeRecord, VolumeStoreError>> + Send + 'a>>;
+#[derive(Debug, thiserror::Error)]
+#[error("volume service temporarily unavailable")]
+pub struct VolumeUnavailable;
+
+pub type VolumeStoreFuture<'a, T = VolumeRecord, E = VolumeStoreError> =
+    Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
 pub trait VolumeStore: Send + Sync {
     /// Create the volume and record the request under the effective
@@ -166,6 +307,78 @@ pub trait VolumeStore: Send + Sync {
     /// constants in `VolumeResponse::from_record`, so a change of one of them
     /// changes the body of a replay.
     fn create_volume(&self, input: CreateVolumeStoreInput) -> VolumeStoreFuture<'_>;
+
+    /// The volume `volume_id` of `org_id`, or `None`. Expiry is the store's
+    /// rule alone: a store returns no expired volume, and the handler shows
+    /// what it returns without a clock of its own.
+    fn get_volume(
+        &self,
+        org_id: OrgId,
+        volume_id: PublicVolumeId,
+    ) -> VolumeStoreFuture<'_, Option<StoredVolume>, VolumeUnavailable>;
+}
+
+fn volume_store(state: &AppState) -> Result<&dyn VolumeStore, PublicApiError> {
+    state
+        .volume_store
+        .as_deref()
+        .ok_or_else(|| PublicApiError::not_found("route not found"))
+}
+
+fn volume_not_found() -> PublicApiError {
+    PublicApiError::not_found("Resource not found.")
+}
+
+fn parse_volume_id(raw: &str) -> Result<PublicVolumeId, PublicApiError> {
+    raw.parse()
+        .map_err(|_| PublicApiError::bad_request("invalid volume id"))
+}
+
+#[derive(Clone)]
+pub(super) struct AuthorizedVolume(StoredVolume);
+
+pub(super) async fn authorize_volume(
+    state: &AppState,
+    org_id: OrgId,
+    owner: Option<(&FederatedOwner, UserId)>,
+    raw: &str,
+) -> Result<AuthorizedVolume, PublicApiError> {
+    let id = parse_volume_id(raw)?;
+    volume_store(state)?
+        .get_volume(org_id, id)
+        .await
+        .map_err(|_| PublicApiError::service_unavailable("Storage temporarily unavailable."))?
+        .filter(|volume| {
+            volume.record.org_id == org_id
+                && volume.record.id == id
+                && match (&volume.record.owner, owner) {
+                    (VolumeOwner::Local, None) => true,
+                    (VolumeOwner::FederatedIdentity(stored), Some((owner, user_id))) => {
+                        // Two users in two organizations can have one issuer
+                        // and one subject, so the three fields alone do not
+                        // tell that the volume's user is the caller.
+                        volume.owner_user_id == user_id
+                            && crate::controllers::sandbox::matches_federated_owner(
+                                owner,
+                                Some(stored.issuer.as_str()),
+                                Some(stored.org_id.as_str()),
+                                Some(stored.subject_id.as_str()),
+                            )
+                    }
+                    _ => false,
+                }
+        })
+        .map(AuthorizedVolume)
+        .ok_or_else(volume_not_found)
+}
+
+pub(super) async fn get_volume(
+    Extension(AuthorizedVolume(volume)): Extension<AuthorizedVolume>,
+) -> Result<impl IntoResponse, PublicApiError> {
+    Ok(Json(VolumeResponse::from_record(
+        volume.record,
+        volume.state,
+    )?))
 }
 
 pub(super) async fn create_volume(
@@ -187,9 +400,7 @@ pub(super) async fn create_volume(
     }
 
     let idempotency_key = mirror::idempotency_key(&headers)?;
-    let Some(store) = state.volume_store.as_ref() else {
-        return Err(PublicApiError::not_found("route not found"));
-    };
+    let store = volume_store(&state)?;
 
     let (owner, created_by) = match federated_owner {
         Some(Extension(AuthFederatedOwner(owner))) => {
@@ -215,7 +426,12 @@ pub(super) async fn create_volume(
     match store.create_volume(input).await {
         Ok(record) => Ok((
             StatusCode::CREATED,
-            Json(VolumeResponse::from_record(record)?),
+            Json(VolumeResponse::from_record(
+                record,
+                VolumeState::Available {
+                    latest_operation_id: None,
+                },
+            )?),
         )),
         Err(VolumeStoreError::IdempotencyConflict) => Err(PublicApiError::idempotency_conflict(
             "Idempotency-Key was already used with a different request payload",

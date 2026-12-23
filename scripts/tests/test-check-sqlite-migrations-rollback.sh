@@ -8,7 +8,7 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OB
   GIT_COMMON_DIR GIT_NAMESPACE GIT_PREFIX GIT_CEILING_DIRECTORIES
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_COUNT=0
 unset GIT_ASKPASS SSH_ASKPASS GIT_SSH GIT_SSH_COMMAND GIT_CONFIG_PARAMETERS
-unset MIGRATION_SQLITE_ROLLBACK_BASE_REF MIGRATION_VERSION_GUARD_BASE_REF
+unset SPACE_MIGRATION_GUARD_BASE
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 tmp_dir="$(mktemp -d)"
@@ -79,8 +79,8 @@ commit_case() {
 run_guard() {
   local name="$1"
   shift
-  (cd "${repo}" && env -u BUILDKITE_BUILD_ID -u BUILDKITE_BRANCH \
-    MIGRATION_SQLITE_ROLLBACK_BASE_REF="${MIGRATION_SQLITE_ROLLBACK_BASE_REF:-origin/main}" "$@" \
+  (cd "${repo}" && env \
+    SPACE_MIGRATION_GUARD_BASE="${SPACE_MIGRATION_GUARD_BASE:-refs/remotes/origin/main}" "$@" \
     bash scripts/check-sqlite-migrations-rollback.sh) >"${tmp_dir}/${name}.out" 2>&1
 }
 
@@ -194,7 +194,7 @@ denied_base="$(git -C "${repo}" rev-parse HEAD)"
 printf 'CREATE TABLE later (id TEXT);\n' >"${repo}/${file}"
 git -C "${repo}" add -A
 git -C "${repo}" commit -q -m later
-MIGRATION_SQLITE_ROLLBACK_BASE_REF="${denied_base}" expect_fail base-vacuum \
+SPACE_MIGRATION_GUARD_BASE="${denied_base}" expect_fail base-vacuum \
   "20261001000001_vacuum.up.sql: failed to apply on the base schema: the guard doesn't allow ATTACH, DETACH or VACUUM"
 for created in attached vacuumed base-vacuumed; do
   [[ ! -e "${tmp_dir}/${created}.db" ]] || fail "${created}.db was created"
@@ -295,31 +295,20 @@ group_base="$(git -C "${repo}" rev-parse HEAD)"
 printf 'ALTER TABLE sandboxes DROP COLUMN legacy;\n' >"${repo}/db/${store}/20261102000000_entry.up.sql"
 git -C "${repo}" add -A
 git -C "${repo}" commit -q -m "this entry"
-resolved="$(cd "${repo}" && bash ci/scripts/resolve-migration-base.sh "${group_base}" "")"
+resolved="$(cd "${repo}" && bash ci/scripts/resolve-migration-base.sh merge_group "${group_base}")"
 [[ "${resolved}" == "${group_base}" ]] || fail "merge group: resolved ${resolved}"
-MIGRATION_SQLITE_ROLLBACK_BASE_REF="${resolved}" expect_fail merge-group \
+SPACE_MIGRATION_GUARD_BASE="${resolved}" expect_fail merge-group \
   "ERROR: db/${store}/20261102000000_entry.up.sql:1: ${store}: sandboxes.legacy: schema: " "1 SQLite rollback finding(s)"
-
-# The guard's own pin wins over the version guard's, and an empty one falls
-# back to it. HEAD as the base leaves nothing to check.
-run_guard pin-fallback MIGRATION_SQLITE_ROLLBACK_BASE_REF= MIGRATION_VERSION_GUARD_BASE_REF=HEAD \
-  || { cat "${tmp_dir}/pin-fallback.out" >&2; fail "pin-fallback: expected pass"; }
-grep -qF 'No changed SQLite migrations' "${tmp_dir}/pin-fallback.out" || fail "pin-fallback: checked against origin/main"
-# The guard's own pin (HEAD: nothing to check) must beat the version guard's
-# (the merge-group base, which has a finding), and neither may be ignored in
-# favour of the origin/main default, which has findings too.
-run_guard pin-own MIGRATION_SQLITE_ROLLBACK_BASE_REF=HEAD MIGRATION_VERSION_GUARD_BASE_REF="${resolved}" \
-  || { cat "${tmp_dir}/pin-own.out" >&2; fail "pin-own: expected pass"; }
-grep -qF 'No changed SQLite migrations' "${tmp_dir}/pin-own.out" || fail "pin-own: didn't use its own pin"
 
 # A local branch named origin/main, here at the change itself, would leave
 # nothing to check. The default base and an origin/main pin both compare with
-# refs/remotes/origin/main, the ref the refresh writes, rather than letting
+# refs/remotes/origin/main, the remote-tracking ref, rather than letting
 # that branch shadow it.
 commit_case shadowed-base "${file}" "DROP TABLE scratch;"
 git -C "${repo}" update-ref refs/heads/origin/main HEAD
 for pin in origin/main ""; do
-  if run_guard shadowed-base MIGRATION_SQLITE_ROLLBACK_BASE_REF="${pin}"; then
+  resolved="$(cd "${repo}" && bash ci/scripts/resolve-migration-base.sh local "${pin}")"
+  if run_guard shadowed-base SPACE_MIGRATION_GUARD_BASE="${resolved}"; then
     cat "${tmp_dir}/shadowed-base.out" >&2
     fail "shadowed-base, pin '${pin}': expected failure"
   fi
@@ -340,8 +329,7 @@ git -C "${repo}" add -A
 git -C "${repo}" commit -q -m "drop staged"
 expect_fail batch-whole "stale ${marker} marker: no schema finding on staged"
 per_commit() {
-  (cd "${repo}" && env -u BUILDKITE_BRANCH BUILDKITE_BUILD_ID=test \
-    bash ci/scripts/check-sqlite-migrations-rollback-per-commit.sh "${base}") >"${tmp_dir}/$1.out" 2>&1
+  (cd "${repo}" && bash ci/scripts/check-sqlite-migrations-rollback-per-commit.sh "${base}") >"${tmp_dir}/$1.out" 2>&1
 }
 per_commit batch || { cat "${tmp_dir}/batch.out" >&2; fail "batch: expected per-commit pass"; }
 grep -qF "The SQLite rollback guard passed for each of 2 commit(s)" "${tmp_dir}/batch.out" || fail "batch: wrong output"
@@ -351,20 +339,17 @@ if per_commit walk-failure; then cat "${tmp_dir}/walk-failure.out" >&2; fail "wa
 grep -qF "passed" "${tmp_dir}/walk-failure.out" && fail "walk-failure: reported a pass"
 mv "${tmp_dir}/hidden-object" "${repo}/.git/objects/${first:0:2}/${first:2}"
 # A commit whose tree can't be read is an error, not a commit from before the guard.
-tree="$(git -C "${repo}" rev-parse HEAD^{tree})"
+tree="$(git -C "${repo}" rev-parse 'HEAD^{tree}')"
 mv "${repo}/.git/objects/${tree:0:2}/${tree:2}" "${tmp_dir}/hidden-tree"
 if per_commit tree-failure; then cat "${tmp_dir}/tree-failure.out" >&2; fail "tree-failure: expected failure"; fi
 grep -qF "can't read the tree of" "${tmp_dir}/tree-failure.out" || { cat "${tmp_dir}/tree-failure.out" >&2; fail "tree-failure: wrong error"; }
 mv "${tmp_dir}/hidden-tree" "${repo}/.git/objects/${tree:0:2}/${tree:2}"
 
-# In CI, a base that doesn't resolve fails closed, in the merge queue too.
+# An unavailable comparison fails closed regardless of the branch.
 git -C "${repo}" checkout -q case-drop-table
-for branch in feature trunk-merge/pr-1/test; do
-  if MIGRATION_SQLITE_ROLLBACK_BASE_REF=refs/heads/no-such-base run_guard no-base \
-    BUILDKITE_BUILD_ID=github-actions BUILDKITE_BRANCH="${branch}"; then
-    fail "no base on ${branch}: expected failure"
-  fi
-  grep -qF 'no base ref to compare SQLite migrations against' "${tmp_dir}/no-base.out" || fail "no base on ${branch}: wrong error"
-done
+if SPACE_MIGRATION_GUARD_BASE=refs/heads/no-such-base run_guard no-base; then
+  fail "no base: expected failure"
+fi
+grep -qF 'cannot establish a migration comparison' "${tmp_dir}/no-base.out" || fail "no base: wrong error"
 
 echo "SQLite rollback guard scenarios passed."

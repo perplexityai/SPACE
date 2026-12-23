@@ -196,6 +196,7 @@ space_rust_library(
         "//crates/l40_api/sandbox/metrics:lib",
         "//crates/l40_api/sbx/mgr/client:lib",
         "//crates/l40_api/template/mgr/client:lib",
+        "@crates//:base64-0.23.1",
         "@crates//:k8s-openapi-0.28.0",
         "@crates//:kube-4.2.1",
         "@crates//:prost-types-0.14.4",
@@ -215,17 +216,9 @@ space_rust_library(
     ],
 )
 
-# Source-only Kind firewall PR gate; do not pull in service dependencies.
-filegroup(
-    name = "kind_firewall_inputs",
-    srcs = glob([
-        "**/*firewall*.rs",
-        "**/*firewall*/**/*.rs",
-    ]),
-)
-
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
         "src/adapter.rs",
         "src/auto_lifecycle_delete_completions.rs",
@@ -503,6 +496,7 @@ space_rust_test(
         "//crates/test_support/db/test/fixtures:lib",
         "//crates/test_support/node/api/sim:lib",
         "//crates/test_support/test/env:lib",
+        "@crates//:base64-0.23.1",
         "@crates//:futures-util-0.3.34",
         "@crates//:hex-0.4.3",
         "@crates//:insta-1.48.0",
@@ -714,6 +708,7 @@ space_rust_test(
         "//crates/test_support/db/test/fixtures:lib",
         "//crates/test_support/node/api/sim:lib",
         "//crates/test_support/test/env:lib",
+        "@crates//:base64-0.23.1",
         "@crates//:futures-util-0.3.34",
         "@crates//:hex-0.4.3",
         "@crates//:insta-1.48.0",

@@ -618,6 +618,8 @@ impl Meta for MockBridgeGuest {
             pplx_space_spaced_guest_protocol::proto::bridge_guest::ConfigureGuestResponse {
                 applied_generation: request.into_inner().generation,
                 service_generation: "mock-gen".to_string(),
+                ssh_host_key_public: String::new(),
+                ssh_host_key_fingerprint: String::new(),
             },
         ))
     }

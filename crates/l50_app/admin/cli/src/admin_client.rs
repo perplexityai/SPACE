@@ -1,6 +1,6 @@
 use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 use pplx_space_admin_protocol::{
-    AdminNodeNetworkSlots, AdminNodeResponse, AdminNodeSort, DrainRequest,
+    AdminNodeNetworkSlots, AdminNodeResponse, AdminNodeSort, DrainRequest, NodeDrainEngine,
 };
 use pplx_space_node_model::NodeAddress;
 use pplx_space_template_model::TemplateReference;
@@ -10,7 +10,7 @@ use std::{fmt, str::FromStr};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::cli::{DrainPhaseFilter, ListNodesArgs, RoleFilter};
+use crate::cli::{DrainPhaseFilter, ListNodesArgs, MAX_V2_HOLD_SECONDS, RoleFilter};
 
 /// Path prefix for the admin API. The EKS admin surface mounts these routes at
 /// both `/v1` (dedicated-host) and `/admin/api/v1` (shared-host); the local
@@ -91,17 +91,49 @@ impl AdminClient {
     /// action verbs (`terminate`, `undrain`, `cordon`, `uncordon`) stays
     /// untouched — the API ignores bodies on those actions, but sending one
     /// would be a needless protocol surprise.
+    ///
+    /// Explicit v2 requests require a single full node UUID (validated before
+    /// any HTTP call, never resolved via `GET /admin/api/v1/nodes`) and omit
+    /// the unused `mode` field on the wire without changing shared
+    /// [`DrainRequest`] serialization. Legacy v1 requests (`engine: None`)
+    /// preserve prefix/name resolution and exact existing wire serialization.
     pub(crate) async fn post_drain(
         &self,
         node_ref: &str,
         request: &DrainRequest,
     ) -> Result<String, CliError> {
-        let node = self.resolve_node_ref(node_ref).await?;
-        let url = action_url(&self.base_url, &node, "drain");
-        let response = self
-            .http
-            .post(&url)
-            .json(request)
+        let builder = match request.engine {
+            None => {
+                let node = self.resolve_node_ref(node_ref).await?;
+                let url = action_url(&self.base_url, &node, "drain");
+                self.http.post(&url).json(request)
+            }
+            Some(NodeDrainEngine::V2) => {
+                let node = parse_node_uuid(node_ref)?.to_string();
+                let hold_seconds = request
+                    .hold_seconds
+                    .filter(|&h| h <= MAX_V2_HOLD_SECONDS)
+                    .ok_or_else(|| {
+                        CliError::Argument(format!(
+                            "v2 drain requires hold_seconds in 0..={MAX_V2_HOLD_SECONDS}"
+                        ))
+                    })?;
+                let wire = V2DrainWireBody {
+                    replace_after_terminate: request.replace_after_terminate,
+                    require_undrained: request.require_undrained,
+                    engine: NodeDrainEngine::V2,
+                    hold_seconds,
+                };
+                let url = action_url(&self.base_url, &node, "drain");
+                self.http.post(&url).json(&wire)
+            }
+            Some(other) => {
+                return Err(CliError::Argument(format!(
+                    "unsupported drain engine {other:?}"
+                )));
+            }
+        };
+        let response = builder
             .send()
             .await
             .map_err(|err| CliError::Transport(err.to_string()))?;
@@ -1216,6 +1248,30 @@ pub(crate) fn resolve_warm_pool_ref<'a>(
             )))
         }
     }
+}
+
+/// Parse `node_ref` as a single full node UUID so explicit v2 drains never
+/// query `GET /admin/api/v1/nodes` or target a prefix/name/IP.
+pub(crate) fn parse_node_uuid(node_ref: &str) -> Result<Uuid, CliError> {
+    let trimmed = node_ref.trim();
+    Uuid::parse_str(trimmed).map_err(|_| {
+        CliError::Argument(format!(
+            "{trimmed:?} is not a full node UUID; explicit v2 drains require a \
+             single full node UUID (find it with `list-nodes --json` or `get-node <ref> --json`)"
+        ))
+    })
+}
+
+/// Wire body for an explicit v2 start-only `:drain` request, projected from
+/// [`DrainRequest`] so `mode` is omitted on the wire without changing shared
+/// [`DrainRequest`] serialization.
+#[derive(Serialize)]
+struct V2DrainWireBody {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replace_after_terminate: Option<bool>,
+    require_undrained: bool,
+    engine: NodeDrainEngine,
+    hold_seconds: u64,
 }
 
 /// Parse `pool_ref` as the full UUID of one config. Prefixes and template

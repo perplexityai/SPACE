@@ -67,7 +67,7 @@ fn compiled_environments_have_complete_distinct_bindings_and_operation_support()
         .map(|entry| entry.definition().reference())
         .collect();
     assert_eq!(references.len(), environments.len());
-    assert_eq!(environments.len(), 5);
+    assert_eq!(environments.len(), 6);
     for (environment, (runtime, kernel, state, memory_state)) in environments.iter().zip([
         ("1.15.1", "6.1.155", "9.0.0", true),
         ("1.17.0", "6.18.44", "12.0.0", true),
@@ -98,9 +98,13 @@ fn compiled_environments_have_complete_distinct_bindings_and_operation_support()
     );
     let arm = CompiledEnvironment::for_architecture(Arch::Aarch64).unwrap();
     assert!(arm.is_empty(), "unqualified ARM64 must not be admitted");
-    let ch =
-        CompiledEnvironment::cloud_hypervisor(&RuntimeCatalog::compiled().unwrap(), Arch::Aarch64)
-            .unwrap();
+    let ch = CompiledEnvironment::cloud_hypervisor(
+        &RuntimeCatalog::compiled().unwrap(),
+        Arch::Aarch64,
+        "7.2.8+-20261125",
+        "ch-54.0-linux-7.2.8-20261125",
+    )
+    .unwrap();
     assert!(ch.supports_memory_state());
     let execution = ch.definition().execution_requirements().unwrap();
     assert!(execution.state_format().is_some());
@@ -108,20 +112,89 @@ fn compiled_environments_have_complete_distinct_bindings_and_operation_support()
         execution.components()[0].digest,
         Some(ch.kernel().unwrap().sha256)
     );
-    let x86_ch = &environments[3];
+    let x86_ch_orig = &environments[3];
+    assert_eq!(x86_ch_orig.name(), "ch-54.0-linux-7.2.8");
     assert_eq!(
-        x86_ch.definition().reference().to_string(),
+        x86_ch_orig.definition().reference().to_string(),
         "sha256:853fb39900b9a5c43217acb836c1af91a1842833d8dc5282d90812429eff8eac"
     );
-    assert_eq!(x86_ch.release().release.kind, RuntimeKind::CloudHypervisor);
-    assert!(x86_ch.supports_memory_state());
-    let x86_execution = x86_ch.definition().execution_requirements().unwrap();
-    assert_eq!(x86_execution.guest().architecture, Arch::X86_64);
+    let x86_ch = &environments[4];
+    assert_eq!(x86_ch.name(), "ch-54.0-linux-7.2.8-20261125");
     assert_eq!(
-        x86_execution.state_format().unwrap().version.as_str(),
-        "54.0.1"
+        x86_ch.definition().reference().to_string(),
+        "sha256:20bbc6ebef3c888b24cd04e3a5bf11cd9aa44be89e3d437d90d05e3ea0635f24"
     );
+    assert_ne!(
+        x86_ch.definition().reference(),
+        x86_ch_orig.definition().reference(),
+        "rebuilt kernel must carry a distinct environment reference from ch-54.0-linux-7.2.8"
+    );
+    // The original resolves below like any other; it just isn't requested.
+    assert!(!x86_ch_orig.is_provisionable());
+    assert!(x86_ch.is_provisionable());
+    for entry in [x86_ch_orig, x86_ch] {
+        assert_eq!(entry.release().release.kind, RuntimeKind::CloudHypervisor);
+        assert!(entry.supports_memory_state());
+        let x86_execution = entry.definition().execution_requirements().unwrap();
+        assert_eq!(x86_execution.guest().architecture, Arch::X86_64);
+        assert_eq!(
+            x86_execution.state_format().unwrap().version.as_str(),
+            "54.0.1"
+        );
+        assert_eq!(
+            CompiledEnvironment::of_execution(&environments, &x86_execution)
+                .unwrap()
+                .definition()
+                .reference(),
+            entry.definition().reference()
+        );
+    }
     assert_ne!(x86_ch.definition().reference(), ch.definition().reference());
+}
+
+#[test]
+fn historical_cloud_hypervisor_kernel_identities_and_verity_pins_are_preserved() {
+    let catalog = RuntimeCatalog::compiled().unwrap();
+    for (arch, orig_sha, orig_verity, rebuilt_sha, rebuilt_verity) in [
+        (
+            Arch::X86_64,
+            "sha256:edfeb8a8a6c04ff2979e9f1c700feaa29b8f564f952261834ef0b7d2e673a853",
+            "sha256:3396d3f75a7bb5cd27df06ffd8e09397376d22023151a6251be32f0718e24d79",
+            "sha256:d18d6c3ba91d24e9d7776d2d69afc475674b3a2149bd610304acf9cd2ad4b315",
+            "sha256:5d242151b40391dc51b150971e2b018755e5177c5a662dc4c0f9b4c9525288ba",
+        ),
+        (
+            Arch::Aarch64,
+            "sha256:8f8f3d5a983809f87a4e1e9a13053a3361fda47ef04e09c771a41c5e037cb6c2",
+            "sha256:26a86972db2461c90fea9945b577e24734f4ec7fcb9e4060c2dba401e5832176",
+            "sha256:04ecc5b92bb62049053cf5815078bb00eaf9b79dc6593c225caf91051681f75c",
+            "sha256:46470d292910d1e8cd5bd1c545b14b545ce40cf5bc70e00dbc443014d2893dca",
+        ),
+    ] {
+        let orig = catalog
+            .kernel(&"7.2.8+".parse().unwrap(), arch)
+            .expect("original 7.2.8+ pin must remain in catalog");
+        let rebuilt = catalog
+            .kernel(&"7.2.8+-20261125".parse().unwrap(), arch)
+            .expect("rebuilt 7.2.8+-20261125 pin must be present in catalog");
+        assert_eq!(orig.sha256.to_string(), orig_sha);
+        assert_eq!(rebuilt.sha256.to_string(), rebuilt_sha);
+        assert_ne!(orig.sha256, rebuilt.sha256);
+        assert_eq!(
+            crate::catalog::compiled_verity_digest(orig.sha256)
+                .unwrap()
+                .unwrap()
+                .to_string(),
+            orig_verity
+        );
+        assert_eq!(
+            crate::catalog::compiled_verity_digest(rebuilt.sha256)
+                .unwrap()
+                .unwrap()
+                .to_string(),
+            rebuilt_verity
+        );
+    }
 }
 
 #[test]

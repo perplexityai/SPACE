@@ -199,6 +199,7 @@ native_operations! {
     LIST_SANDBOXES = NativeOperation::new("/v1/sandboxes", Get, "listSandboxes", Stable);
     CREATE_SANDBOX = NativeOperation::new("/v1/sandboxes", Post, "createSandbox", Stable);
     CREATE_VOLUME = NativeOperation::new("/v1/volumes", Post, "createVolume", IncubatingHidden);
+    GET_VOLUME = NativeOperation::new("/v1/volumes/{volume_id}", Get, "getVolume", IncubatingHidden);
     DELETE_SANDBOX = NativeOperation::new("/v1/sandboxes/{sandbox_id}", Delete, "deleteSandbox", Stable);
     GET_SANDBOX = NativeOperation::new("/v1/sandboxes/{sandbox_id}", Get, "getSandbox", Stable);
     UPDATE_SANDBOX = NativeOperation::new("/v1/sandboxes/{sandbox_id}", Patch, "updateSandbox", Incubating);
@@ -219,6 +220,9 @@ native_operations! {
     STREAM_SANDBOX_METRICS = NativeOperation::new("/v1/sandboxes/{sandbox_id}/metrics-stream", Get, "streamSandboxMetrics", IncubatingHidden);
     GET_SANDBOX_GUEST_CONFIG = NativeOperation::new("/v1/sandboxes/{sandbox_id}/guest-config", Get, "getSandboxGuestConfig", Incubating);
     SET_SANDBOX_PRIVILEGE_ELEVATION = NativeOperation::new("/v1/sandboxes/{sandbox_id}/guest-config/privilege-elevation", Put, "setSandboxPrivilegeElevation", Incubating);
+    SET_SANDBOX_SSH_ACCESS = NativeOperation::new("/v1/sandboxes/{sandbox_id}/guest-config/ssh", Put, "setSandboxSshAccess", Incubating);
+    CREATE_SANDBOX_SSH_SESSION = NativeOperation::new("/v1/sandboxes/{sandbox_id}/ssh-sessions", Post, "createSandboxSshSession", Incubating);
+    RELAY_SANDBOX_SSH = NativeOperation::new("/v1/sandboxes/{sandbox_id}/ssh/relay", Get, "relaySandboxSsh", Incubating);
     GET_SANDBOX_NETWORK_POLICY = NativeOperation::new("/v1/sandboxes/{sandbox_id}/network-policy", Get, "getSandboxNetworkPolicy", Incubating);
     CREATE_PORT_SESSION = NativeOperation::new("/v1/sandboxes/{sandbox_id}/port-sessions", Post, "createPortSession", Incubating);
     LIST_PORTS = NativeOperation::new("/v1/sandboxes/{sandbox_id}/ports", Get, "listPorts", Incubating);

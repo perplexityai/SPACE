@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use deadpool::managed;
@@ -76,14 +76,17 @@ enum Backend {
     Cluster(managed::Pool<ClusterManager>),
 }
 
-struct ClusterManager(ClusterClient);
+struct ClusterManager {
+    client: ClusterClient,
+    background_setup: Arc<tokio::sync::Mutex<()>>,
+}
 
 impl managed::Manager for ClusterManager {
     type Type = ClusterConnection;
     type Error = redis::RedisError;
 
     async fn create(&self) -> redis::RedisResult<ClusterConnection> {
-        self.0.get_async_connection().await
+        self.client.get_async_connection().await
     }
 
     // A cluster PING would wait for every primary, not just the key's shard.
@@ -96,19 +99,26 @@ impl managed::Manager for ClusterManager {
     }
 }
 
-/// Shard discovery can take longer than a single take. Let the first cold
-/// checkout finish under its own deadline so the next take can reuse it.
-/// Only checkout runs in the task, never a token charge.
+/// Every new connection needs shard discovery, not just the first one.
+/// Let one checkout per pool outlive its caller so repeated short deadlines
+/// cannot keep cancelling growth. Never detach a token charge.
 async fn cluster_checkout(
     pool: &managed::Pool<ClusterManager>,
 ) -> Result<managed::Object<ClusterManager>, BucketError> {
     let status = pool.status();
-    if status.size != 0 || status.waiting != 0 {
+    if status.available != 0 || status.size >= status.max_size {
         return Ok(pool.get().await?);
     }
+    // Status is only a hint. Bound detached work across clones even if many
+    // callers see the same snapshot. Don't serialize normal pool checkouts.
+    let Ok(guard) = pool.manager().background_setup.clone().try_lock_owned() else {
+        return Ok(pool.get().await?);
+    };
     let pool = pool.clone();
-    let setup =
-        tokio::spawn(async move { tokio::time::timeout(CLUSTER_SETUP_TIMEOUT, pool.get()).await });
+    let setup = tokio::spawn(async move {
+        let _guard = guard;
+        tokio::time::timeout(CLUSTER_SETUP_TIMEOUT, pool.get()).await
+    });
     let checkout = setup
         .await?
         .map_err(|_| BucketError::Timeout(CLUSTER_SETUP_TIMEOUT))?;
@@ -151,10 +161,13 @@ impl RedisTokenBucket {
     fn from_cluster_config(url: &str, pool_config: PoolConfig) -> Result<Self, BucketError> {
         let endpoint = RedisEndpoint::from_url(url).map_err(BucketError::Endpoint)?;
         let client = ClusterClient::new([url]).map_err(BucketError::Endpoint)?;
-        let pool = managed::Pool::builder(ClusterManager(client))
-            .config(pool_config)
-            .runtime(Runtime::Tokio1)
-            .build()?;
+        let pool = managed::Pool::builder(ClusterManager {
+            client,
+            background_setup: Arc::default(),
+        })
+        .config(pool_config)
+        .runtime(Runtime::Tokio1)
+        .build()?;
         Ok(Self {
             backend: Backend::Cluster(pool),
             endpoint,

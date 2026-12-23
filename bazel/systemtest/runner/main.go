@@ -35,11 +35,14 @@ type portsSchema struct {
 }
 
 type kindClusterOutput struct {
-	ClusterName  string `json:"cluster_name"`
-	Substrate    string `json:"substrate"`
-	Kubeconfig   string `json:"kubeconfig"`
-	APIURL       string `json:"api_url"`
-	DataPlaneURL string `json:"data_plane_url"`
+	ClusterName        string `json:"cluster_name"`
+	Substrate          string `json:"substrate"`
+	RustBuild          string `json:"rust_build"`
+	StorageCredentials string `json:"storage_credentials"`
+	TelemetryMode      string `json:"telemetry_mode"`
+	Kubeconfig         string `json:"kubeconfig"`
+	APIURL             string `json:"api_url"`
+	DataPlaneURL       string `json:"data_plane_url"`
 }
 
 var nonAlnum = regexp.MustCompile(`[^A-Za-z0-9]+`)
@@ -86,6 +89,15 @@ func envFromLease(lease *runner.Lease) (map[string]string, error) {
 			}
 			if parsed.Substrate != "" {
 				env["SPACE_KIND_SUBSTRATE"] = parsed.Substrate
+			}
+			if parsed.RustBuild != "" {
+				env["SPACE_KIND_RUST_BUILD"] = parsed.RustBuild
+			}
+			if parsed.StorageCredentials != "" {
+				env["SPACE_KIND_STORAGE_CREDENTIALS"] = parsed.StorageCredentials
+			}
+			if parsed.TelemetryMode != "" {
+				env["SPACE_KIND_TELEMETRY_MODE"] = parsed.TelemetryMode
 			}
 			if parsed.APIURL != "" {
 				env["SPACE_API_URL"] = parsed.APIURL

@@ -6,7 +6,7 @@
 //! volume/SSD policy grants without adding per-policy columns or sweepers).
 
 use pplx_space_accounts::NodeId;
-use pplx_space_guest_config::GuestConfigV1;
+use pplx_space_guest_config::{GuestConfigV1, StoredGuestConfigV1};
 use pplx_space_postgres_pool::{Db, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
@@ -39,7 +39,7 @@ pub struct RevokedPolicyEscalation {
 struct DuePolicyEscalationRow {
     sandbox_id: SandboxId,
     active_node_id: Option<NodeId>,
-    guest_config_override: Option<Json<GuestConfigV1>>,
+    guest_config_override: Option<Json<StoredGuestConfigV1>>,
 }
 
 /// Claim and revoke up to `limit` sandboxes whose
@@ -96,7 +96,7 @@ where
 
     let mut revoked = Vec::with_capacity(due_rows.len());
     for row in due_rows {
-        let mut guest_config_override = row.guest_config_override.map(|j| j.0);
+        let mut guest_config_override = row.guest_config_override.map(|j| j.0.0);
         let guest_config_revoked = guest_config_override
             .as_mut()
             .is_some_and(|cfg| cfg.revoke_expired_escalations(now));

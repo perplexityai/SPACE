@@ -31,6 +31,9 @@ disk_size_mb = 4096
 #
 # iproute2 provides ss/ip/tc for readiness checks even when the base seed
 # predates their inclusion.
+#
+# xz-utils provides the xz that `tar -xJ` runs to unpack the Node.js archive;
+# the seed ships only liblzma5.
 
 [[steps]]
 name = "Install system packages"
@@ -39,7 +42,7 @@ command = """
 set -eu
 APT_SNAPSHOT="20261020T200000Z"
 PACKAGES="python3 python3-venv python-is-python3 python3-dev
-  python3-setuptools curl ca-certificates sudo git git-lfs procps jq wget lsof
+  python3-setuptools curl ca-certificates sudo git git-lfs procps jq wget xz-utils lsof
   sqlite3 iputils-ping libcap2-bin iproute2"
 set -- -o Acquire::Retries=5
 pinned=false

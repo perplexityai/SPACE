@@ -14,7 +14,7 @@
 # CRI plugins do not read: containerd would report the cgroupfs driver, and
 # kubelet would adopt it. Written as version 2, this table is migrated with
 # kind's into io.containerd.cri.v1.runtime, where a deployed node's containerd
-# has it. node/Dockerfile fails the build unless both survive.
+# has it. //bazel/kind_node:image_test checks the files for both.
 version = 2
 
 [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.space]

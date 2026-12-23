@@ -25,7 +25,7 @@ on:
         type: boolean
         default: false
       run_kind_firewall_rules:
-        description: Run the 4-scenario Kind firewall rules smoke matrix
+        description: Run the Kind firewall rules scenario matrix
         type: boolean
         default: false
 
@@ -111,6 +111,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # One job per kind_smoke_shard_<n>_test; the count is
+        # KIND_SMOKE_SHARD_COUNT in bazel/systemtest/kind_matrix.bzl, and
+        # //bazel/systemtest:kind_matrix_workflows_test keeps them equal.
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     steps:
       - &kind-checkout
@@ -157,15 +160,25 @@ jobs:
             fi
           done
 
-          # Install Kind/Tilt/kubectl/helm prerequisites via SPACE's existing scripts.
+          # The fixture supplies its own clients. Keep only host prerequisites.
           sudo install -d -m 0755 -o "${USER}" -g "$(id -gn)" /home/dev
-          install -d -m 0755 "${HOME}/.local/bin"
-          INSTALL_DIR="${HOME}/.local/bin" bash infra/space/kind/scripts/install-prereqs.sh
-          echo "${HOME}/.local/bin" >>"${GITHUB_PATH}"
+          if ! command -v lsof >/dev/null || ! command -v unzip >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends lsof unzip
+          fi
+          export SPACE_AWS_CLI_BIN_DIR="${HOME}/.local/bin"
+          export SPACE_AWS_CLI_INSTALL_DIR="${HOME}/.local/aws-cli"
+          source scripts/lib/space-smoke-prereqs.sh
+          if ! space_smoke_aws_cli_at_pin "$(command -v aws || true)"; then
+            install -d -m 0755 "$SPACE_AWS_CLI_BIN_DIR"
+            # Install under HOME with an empty privilege prefix, never sudo.
+            # shellcheck disable=SC2119
+            space_smoke_install_aws_cli
+            echo "$SPACE_AWS_CLI_BIN_DIR" >>"${GITHUB_PATH}"
+          fi
           sudo bash infra/space/kind/scripts/host-udev-mask.sh
 
           # Load host device-mapper targets for BYOK snapshot smoke scenarios.
-          source scripts/lib/space-smoke-prereqs.sh
           space_smoke_prepare_encrypted_targets
 
       - &kind-setup-buildbuddy
@@ -191,27 +204,24 @@ jobs:
 
           # Load first so cluster creation can overlap service builds.
           source bazel/systemtest/load-kind-nodes.sh --config="$KIND_BAZEL_CONFIG"
+          bazel run --config="$KIND_BAZEL_CONFIG" --remote_download_outputs=toplevel \
+            --script_path="$RUNNER_TEMP/precreate" //bazel/systemtest:precreate
           bash ci/scripts/background-step.sh start kind-precreate bash -c '
             set -euo pipefail
             precreate_done="$1"
             exec >bazel-kind-diagnostics/precreate-cluster.log 2>&1
             trap '\''rc=$?; printf "%s\n" "${rc}" >"${precreate_done}.tmp" && mv -f "${precreate_done}.tmp" "${precreate_done}"'\'' EXIT
             t0=$SECONDS
-            bash infra/space/kind/scripts/prepare-cluster.sh --observability
-            echo "=== [$(date -u +%FT%TZ)] precreate: prepare-cluster.sh finished ($((SECONDS - t0))s) ==="
+            "$RUNNER_TEMP/precreate"
+            echo "[kind-stage] precreate seconds=$((SECONDS - t0))"
           ' _ "${precreate_done}"
 
       - name: Run Bazel-native Kind smoke shard (${{ format('{0}/14', matrix.shard) }})
         env:
-          SPACE_REPO_ROOT: ${{ github.workspace }}
+
           SPACE_KIND_SKIP_TEARDOWN: "1"
-          SPACE_KIND_CLUSTER: space-local
-          SPACE_KIND_SUBSTRATE: kubernetes
-          SPACE_KIND_STORAGE_CREDENTIALS: exchange
-          SPACE_KIND_OBSERVABILITY_LAYOUT: ci
-          SPACE_KIND_TELEMETRY_MODE: otel
-          SPACE_CI_IMAGE_MIRROR: ghcr
-          SPACE_SDK_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
+          # Only the target's env_inherit names reach the test; fixture
+          # settings live on the kind_cluster target in bazel/systemtest.
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles bazel-kind-diagnostics
@@ -244,21 +254,22 @@ jobs:
         continue-on-error: true
         run: |
           mkdir -p bazel-kind-diagnostics
-          # Copy only provisioning/Tilt logs (never SSH private keys or seed disk images).
-          for f in "${HOME}/.space-devbox/kind"/plugin-provision-*.log "${HOME}/.space-devbox/kind"/tilt-*.log; do
+          # Copy only provisioning logs (never SSH private keys or seed disk images).
+          for f in "${HOME}/.space-devbox/kind"/plugin-provision-*.log; do
             if [[ -f "$f" ]]; then
               cp -a "$f" bazel-kind-diagnostics/ || true
             fi
           done
           if [[ "${{ job.status }}" == "failure" ]]; then
-            for f in bazel-kind-diagnostics/precreate-cluster.log bazel-kind-diagnostics/plugin-provision-*.log bazel-kind-diagnostics/tilt-*.log; do
+            for f in bazel-kind-diagnostics/precreate-cluster.log bazel-kind-diagnostics/plugin-provision-*.log; do
               if [[ -f "$f" ]]; then
                 echo "=== tail -n 120 $f ==="
                 tail -n 120 "$f" || true
               fi
             done
-            if command -v kubectl >/dev/null 2>&1; then
-              kubectl --context kind-space-local get pods -A -o wide >bazel-kind-diagnostics/pods.txt 2>&1 || true
+            kubectl=bazel-bin/bazel/system_tools/kubectl/bin/kubectl
+            if [[ -x "$kubectl" ]]; then
+              "$kubectl" --context kind-space-local get pods -A -o wide >bazel-kind-diagnostics/pods.txt 2>&1 || true
             fi
           fi
 
@@ -288,10 +299,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # KIND_FIREWALL_RULES_SCENARIOS in bazel/systemtest/kind_matrix.bzl,
+        # checked by //bazel/systemtest:kind_matrix_workflows_test.
         scenario:
           - rollout_proves_and_adopts
           - refused_install_stops_rollout
           - controller_and_wakeup_faults_are_safe
+          - held_wakeup_fails_at_max_attempts
           - node_manager_crashes_are_safe
     steps:
       - *kind-checkout
@@ -314,28 +328,24 @@ jobs:
 
           # Load first so cluster creation can overlap service builds.
           source bazel/systemtest/load-kind-nodes.sh --config="$KIND_BAZEL_CONFIG"
+          bazel run --config="$KIND_BAZEL_CONFIG" --remote_download_outputs=toplevel \
+            --script_path="$RUNNER_TEMP/precreate" //bazel/systemtest:precreate
           bash ci/scripts/background-step.sh start kind-precreate bash -c '
             set -euo pipefail
             precreate_done="$1"
             exec >bazel-kind-diagnostics/precreate-cluster.log 2>&1
             trap '\''rc=$?; printf "%s\n" "${rc}" >"${precreate_done}.tmp" && mv -f "${precreate_done}.tmp" "${precreate_done}"'\'' EXIT
             t0=$SECONDS
-            bash infra/space/kind/scripts/prepare-cluster.sh
-            echo "=== [$(date -u +%FT%TZ)] precreate: prepare-cluster.sh finished ($((SECONDS - t0))s) ==="
+            "$RUNNER_TEMP/precreate"
+            echo "[kind-stage] precreate seconds=$((SECONDS - t0))"
           ' _ "${precreate_done}"
 
       - name: Run Bazel-native Kind firewall rules scenario (${{ matrix.scenario }})
         env:
-          SPACE_REPO_ROOT: ${{ github.workspace }}
+
           SPACE_KIND_SKIP_TEARDOWN: "1"
-          SPACE_KIND_CLUSTER: space-local
-          SPACE_KIND_SUBSTRATE: kubernetes
-          SPACE_KIND_RUST_BUILD: test-hooks
-          SPACE_KIND_STORAGE_CREDENTIALS: exchange
-          SPACE_KIND_OBSERVABILITY_LAYOUT: ci
-          SPACE_KIND_TELEMETRY_MODE: off
-          SPACE_CI_IMAGE_MIRROR: ghcr
-          SPACE_SDK_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
+          # Only the target's env_inherit names reach the test; fixture
+          # settings live on the kind_cluster target in bazel/systemtest.
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles bazel-kind-diagnostics

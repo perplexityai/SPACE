@@ -194,6 +194,18 @@ async fn compiled_environment_removal_is_refused_even_without_inventory() {
     } else {
         result.unwrap();
     }
+    let catalog = RuntimeCatalog::compiled().unwrap();
+    for version in ["7.2.8+", "7.2.8+-20261125"] {
+        let pin = catalog
+            .kernel(&version.parse().unwrap(), host_arch().unwrap())
+            .unwrap();
+        let ch_result = Artifact::Kernel(pin.version.clone(), pin.sha256).check_removal(&initial);
+        if host_arch().unwrap() == Arch::X86_64 {
+            ch_result.unwrap_err();
+        } else {
+            ch_result.unwrap();
+        }
+    }
 }
 
 #[test]

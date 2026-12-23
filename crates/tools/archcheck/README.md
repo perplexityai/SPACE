@@ -1073,16 +1073,16 @@ so a new table is declared by its owner before its migration lands (see
 
 ## Test features
 
-`test_features` keeps test-only features out of release binaries. Most
-release image builds run `cargo build --release` from the workspace root
-without `-p`, which selects every member, and Cargo unifies a package's
+`test_features` keeps test-only features out of release binaries. Running
+`cargo build --release` from the workspace root without `-p` selects
+every member, and Cargo unifies a package's
 features across the members a build selects, so a `test-support` that one
 member enables on a normal dependency of another workspace crate is in every
 binary those builds link with that crate. One enabled on a build dependency
 is in the copy of that crate that build scripts use: Cargo keeps
 build-dependency features apart from normal ones.
-`ci/scripts/check-release-build-features.sh` fails a release build selection
-in `docker/Dockerfile.rust-build-common` that resolves `test-hooks` or
+`//bazel:lint_release_features_test` and `//bazel:release_features_test` fail
+when the bundle image graph enables `test-hooks` or
 `test-support` on any package, or another `test-*` feature on a crate built
 from this checkout; this rule reports the dependency edge that enables one,
 in any member, on its manifest line.
@@ -1126,11 +1126,9 @@ the member's line. Allowed:
 Not checked: a workspace crate whose `default` feature enables a test-only
 feature, which every edge with default features then turns on, and a
 non-test feature of a member that forwards to one (`k8s =
-["b/test-support"]`). Neither happens today. For the release builds in
-`docker/Dockerfile.rust-build-common`,
-`ci/scripts/check-release-build-features.sh` fails either case whenever a
-build selection turns the feature on, since it reads the features each
-selection resolves. A test-only feature whose name does not start with
+["b/test-support"]`). Neither happens today. The Bazel release graph tests
+check the resolved features of the crates in the images rather than the
+manifest edges. A test-only feature whose name does not start with
 `test-` is not checked either. `conformance` in
 `pplx-space-credential-provider-proto`, a suite for broker implementations
 to run, is not a test-only feature of SPACE's own tests.

@@ -123,6 +123,7 @@ py_library(
         "scenarios/local_encrypted_resuspend_preserves_cow.py",
         "scenarios/local_environment_placement_gate_on_places_bound_pods.py",
         "scenarios/local_firewall_rules_controller_and_wakeup_faults_are_safe.py",
+        "scenarios/local_firewall_rules_held_wakeup_fails_at_max_attempts.py",
         "scenarios/local_firewall_rules_node_manager_crashes_are_safe.py",
         "scenarios/local_firewall_rules_refused_install_stops_rollout.py",
         "scenarios/local_firewall_rules_rollout_proves_and_adopts.py",
@@ -132,8 +133,10 @@ py_library(
         "scenarios/local_garbage_collectors_reclaim_independent_resources.py",
         "scenarios/local_gentle_drain_leaves_sandbox_resident.py",
         "scenarios/local_idle_orphan_is_given_up_as_lost.py",
+        "scenarios/local_interrupted_streamed_restore_retries_with_new_scope.py",
         "scenarios/local_interrupted_suspend_keeps_only_copy_until_discard.py",
         "scenarios/local_leader_election_brownout_keeps_one_leader.py",
+        "scenarios/local_legacy_restore_publishes_route.py",
         "scenarios/local_no_free_slot_refuses_cold_create.py",
         "scenarios/local_node_ctl_fence_refuses_and_reconciles.py",
         "scenarios/local_node_group_boundary_schedules.py",
@@ -184,6 +187,7 @@ py_library(
         "scenarios/native_forced_drain_re_drains_restarted_re_placed_stopped_sandbox.py",
         "scenarios/native_generated_sdk_conformance.py",
         "scenarios/native_guest_config_live_update.py",
+        "scenarios/native_guest_ssh_access.py",
         "scenarios/native_network_policy_live_update.py",
         "scenarios/native_recovery_attached_stream_drains_through_data_plane_restart.py",
         "scenarios/native_recovery_command_survives_data_plane_restart.py",
@@ -294,13 +298,4 @@ py_binary(
     main = "quarantine_backlog.py",
     visibility = ["//visibility:public"],
     deps = [":space_smoke"],
-)
-
-# Source-only Kind firewall PR gate; do not pull in service dependencies.
-filegroup(
-    name = "kind_firewall_inputs",
-    srcs = glob([
-        "firewall_rules*.py",
-        "scenarios/local_firewall_rules_*.py",
-    ]),
 )

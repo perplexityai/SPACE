@@ -243,3 +243,76 @@ fn an_unguarded_change_to_or_from_a_template_default_with_forward_rules_is_refus
     );
     assert_eq!(stored(&conn), (Some(NetworkPolicyV1::deny_all()), 5));
 }
+
+/// A pool adoption writes the adopted sandbox's policy in its own
+/// transaction. Without an expected digest it can't replace a donor's stored
+/// override that has forward rules, or store one; it answers whether it wrote.
+#[test]
+fn an_unguarded_adoption_write_leaves_a_donor_override_with_forward_rules() {
+    let deny_all = NetworkPolicyV1::deny_all();
+    let unguarded = ForwardRulesWrite::Unguarded {
+        template_default_has_rules: false,
+    };
+    // (case, donor override, requested override, forward_rules, writes)
+    let cases = [
+        (
+            "donor rules",
+            Some(with_forward_rule()),
+            Some(&deny_all),
+            unguarded,
+            false,
+        ),
+        (
+            "donor rules, inheriting",
+            Some(with_forward_rule()),
+            None,
+            unguarded,
+            false,
+        ),
+        (
+            "requested rules",
+            Some(deny_all.clone()),
+            Some(&with_forward_rule()),
+            unguarded,
+            false,
+        ),
+        (
+            "inherited rules",
+            Some(deny_all.clone()),
+            None,
+            ForwardRulesWrite::Unguarded {
+                template_default_has_rules: true,
+            },
+            false,
+        ),
+        (
+            "guarded",
+            Some(with_forward_rule()),
+            None,
+            ForwardRulesWrite::Guarded,
+            true,
+        ),
+        ("no rules", Some(deny_all.clone()), None, unguarded, true),
+    ];
+    for (case, donor, requested, forward_rules, writes) in cases {
+        let conn = sandbox_with_override(donor.clone().unwrap(), PolicyAuthority::Cluster);
+
+        let wrote = adopt_network_policy_fields(
+            &conn,
+            "sandbox",
+            requested,
+            7,
+            PolicyAuthority::Cluster,
+            forward_rules,
+        )
+        .unwrap();
+
+        assert_eq!(wrote, writes, "{case}");
+        let expected = if writes {
+            (requested.cloned(), 7)
+        } else {
+            (donor, 5)
+        };
+        assert_eq!(stored(&conn), expected, "{case}");
+    }
+}

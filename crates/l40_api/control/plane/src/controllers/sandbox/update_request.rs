@@ -157,7 +157,7 @@ impl SandboxController {
         sandbox_id: SandboxId,
         patch: pplx_space_guest_config::GuestConfigPatch,
     ) -> Result<(), ControllerError> {
-        use pplx_space_guest_config::{ObservedGuestCapabilities, admit_privilege_elevation};
+        use pplx_space_guest_config::ObservedGuestCapabilities;
 
         let mut tx = db
             .begin()
@@ -180,19 +180,15 @@ impl SandboxController {
             )?
             .ok_or_else(|| ControllerError::not_found("sandbox not found"))?;
 
-        let mut next_override = existing.sandbox_override.clone().unwrap_or_default();
-        next_override.apply_patch_at(patch, time::OffsetDateTime::now_utc());
-
         let capabilities = existing
             .guest_capabilities
             .clone()
             .unwrap_or_else(ObservedGuestCapabilities::default_hardware_vm_linux);
-        let env = capabilities.as_environment();
-        if let Some(requested) = next_override.privilege_elevation() {
-            admit_privilege_elevation(requested, env).map_err(|err| {
-                ControllerError::bad_request(format!("guest_config rejected: {err}"))
-            })?;
-        }
+        pplx_space_guest_config::admit_guest_config_patch(&patch, capabilities.as_environment())
+            .map_err(|err| ControllerError::bad_request(format!("guest_config rejected: {err}")))?;
+
+        let mut next_override = existing.sandbox_override.clone().unwrap_or_default();
+        next_override.apply_patch_at(patch, time::OffsetDateTime::now_utc());
 
         let persisted = (!next_override.is_empty()).then_some(&next_override);
         pplx_space_sandbox_store::guest_config::set_override(&mut tx, sandbox_id, persisted)

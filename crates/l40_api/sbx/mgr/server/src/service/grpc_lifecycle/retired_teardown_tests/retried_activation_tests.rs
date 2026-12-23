@@ -29,9 +29,14 @@ impl CurrencyClusterApi {
         }
     }
 
-    fn bound() -> Self {
+    fn unpublished() -> Self {
         let mut api = Self::new(ExecutionCurrency::Current);
         api.response.pod_uid = Some("restore-pod".into());
+        api
+    }
+
+    fn bound() -> Self {
+        let mut api = Self::unpublished();
         api.response.route_activation_id =
             Some(crate::service::recovery_cross_node::tests::RESTORE_ROUTE.into());
         api
@@ -229,6 +234,8 @@ async fn prepared_restore_requires_the_current_binding_after_receive() {
     other_pod.pod_uid = Some("successor".into());
     let mut other_route = api.response.clone();
     other_route.route_activation_id = Some(SandboxActivationAttemptId::new().to_string());
+    let mut malformed = api.response.clone();
+    malformed.route_activation_id = Some(String::new());
     let cases = [
         (
             CurrencyClusterApi::new(ExecutionCurrency::Retired).response,
@@ -242,8 +249,10 @@ async fn prepared_restore_requires_the_current_binding_after_receive() {
             CurrencyClusterApi::new(ExecutionCurrency::Current).response,
             Unavailable,
         ),
+        (CurrencyClusterApi::unpublished().response, Unavailable),
         (other_pod, FailedPrecondition),
         (other_route, FailedPrecondition),
+        (malformed, FailedPrecondition),
     ];
     api.replies
         .lock()
@@ -269,6 +278,77 @@ async fn prepared_restore_requires_the_current_binding_after_receive() {
             assert!(row.is_retryable_interrupted_restore());
             assert_eq!(row.node_execution_id, Some(prepared.node_execution));
         }
+    })
+    .await;
+}
+
+/// A streamed receive leaves no `rootfs.btrfs-send`, so its record alone must
+/// let the restore be sealed, and recovered once published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streamed_receive_seals_and_recovers_only_what_it_reconstructed() {
+    use crate::snapshot_restore::tests::{recovers_as_published, stage_streamed_rootfs};
+    with_cluster_api(CurrencyClusterApi::bound(), async || {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conn = crate::db::test_conn();
+        let (id, prepared) =
+            crate::service::recovery_cross_node::tests::reconstructed_checkpoint(&conn, root);
+        let service = SandboxManagerService::for_test(conn);
+        let id: SandboxId = id.parse().unwrap();
+        let stream = root.join("snapshot/rootfs.btrfs-send");
+        let rootfs = root.join("instance/rootfs.ext4");
+        let record = root.join("snapshot/.streamed-rootfs.json");
+        for file in [
+            &pplx_space_volmgr_client::verified_replica_provenance_path(&stream),
+            &stream,
+            &rootfs,
+        ] {
+            std::fs::remove_file(file).unwrap();
+        }
+        let accepted = async || {
+            (
+                service
+                    .seal_preparation(&prepared, root, None)
+                    .await
+                    .is_ok(),
+                recovers_as_published(root, id, &prepared.source),
+            )
+        };
+
+        let scope = prepared.scope.transfer_scope_id;
+        stage_streamed_rootfs(root, id, &prepared.source, scope).await;
+        assert_eq!(accepted().await, (true, true));
+        assert!(prepared.matches(root));
+
+        let recorded = std::fs::read(&record).unwrap();
+        // A published root outlives its transfer scope, so only sealing binds it.
+        for (field, value, recovers) in [
+            ("version", serde_json::json!(2), false),
+            ("sandbox_id", SandboxId::new().to_string().into(), false),
+            (
+                "subject_id",
+                format!("sandbox:{}", SandboxId::new()).into(),
+                false,
+            ),
+            (
+                "s3_uri",
+                "s3://bucket/other/rootfs.btrfs-send".into(),
+                false,
+            ),
+            ("transfer_scope_id", "another-scope".into(), true),
+        ] {
+            let mut other: serde_json::Value = serde_json::from_slice(&recorded).unwrap();
+            other[field] = value;
+            std::fs::write(&record, serde_json::to_vec(&other).unwrap()).unwrap();
+            assert_eq!(accepted().await, (false, recovers), "{field}");
+        }
+        std::fs::remove_file(&record).unwrap();
+        assert_eq!(accepted().await, (false, false), "no record");
+
+        std::fs::write(&record, &recorded).unwrap();
+        assert_eq!(accepted().await, (true, true), "the original record");
+        std::fs::write(&rootfs, b"written later").unwrap();
+        assert_eq!(accepted().await, (false, false), "a changed rootfs");
     })
     .await;
 }
@@ -373,11 +453,12 @@ async fn prepared_restore_replaces_the_previous_suspend_pin() {
 async fn prepared_restore_withholds_an_unpublished_in_place_replacement() {
     let api = CurrencyClusterApi::bound();
     api.replies.lock().unwrap().extend([
-        api.response.clone(), // before receive
-        Default::default(),   // refuse admission
-        api.response.clone(), // admit, but verification fails
-        api.response.clone(), // admit the verified replacement
-        Default::default(),   // refuse activation after repinning
+        api.response.clone(),                       // before receive
+        CurrencyClusterApi::unpublished().response, // binding lost during receive
+        api.response.clone(),                       // admit, but verification fails
+        api.response.clone(),                       // admit the verified replacement
+        CurrencyClusterApi::unpublished().response, // binding lost after repinning
+        CurrencyClusterApi::unpublished().response, // still missing on retry
     ]);
     with_cluster_api(api, async || Box::pin(check_in_place_replacement()).await).await;
 }
@@ -585,9 +666,7 @@ async fn check_in_place_replacement() {
 
     // Retry from B's durable row and receipt, not the pre-receive row for A.
     service.reuse_restore_preparation = true;
-    let response = with_completed_restore_scope(
-        &service,
-        scope,
+    let retry = || {
         Box::pin(service.start_sandbox(
             StartRequest {
                 sandbox_id: id.clone(),
@@ -599,8 +678,13 @@ async fn check_in_place_replacement() {
                 ..Default::default()
             },
             false,
-        )),
-    )
+        ))
+    };
+    let response = with_completed_restore_scope(&service, scope, async {
+        assert_eq!(retry().await.unwrap_err().code(), tonic::Code::Unavailable);
+        refuse_local(&service, b).await;
+        retry().await
+    })
     .await
     .unwrap();
     assert_eq!(response.into_inner().pid, 4242);
@@ -618,21 +702,32 @@ async fn with_completed_restore_scope<T>(
     scope: pplx_space_snapshot_model::TransferScopeId,
     operation: impl std::future::Future<Output = T>,
 ) -> T {
+    with_completed_restore_scopes(service, move || scope, operation).await
+}
+
+/// Confirm each cancellation, which must name the scope `expected` returns when
+/// it arrives.
+async fn with_completed_restore_scopes<T>(
+    service: &SandboxManagerService,
+    expected: impl Fn() -> pplx_space_snapshot_model::TransferScopeId + Clone + Send + Sync + 'static,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
     use pplx_space_volmgr_client::proto as vol;
     let listener = tokio::net::UnixListener::bind(&service.volume_manager_socket_path).unwrap();
-    let rpc = tower::service_fn(
-        move |request: http::Request<tonic::body::Body>| async move {
+    let rpc = tower::service_fn(move |request: http::Request<tonic::body::Body>| {
+        let expected = expected.clone();
+        async move {
             assert!(request.uri().path().ends_with("/CancelTransfer"));
             let response = answer(request, move |req: vol::CancelTransferRequest| {
                 let expected =
-                    vol::cancel_transfer_request::Selector::TransferScopeId(scope.to_string());
+                    vol::cancel_transfer_request::Selector::TransferScopeId(expected().to_string());
                 assert_eq!(req.selector, Some(expected));
                 Ok(vol::CancelTransferResponse::default())
             })
             .await;
             Ok::<_, std::convert::Infallible>(response)
-        },
-    );
+        }
+    });
     let server = tonic::transport::Server::builder().serve_with_incoming(
         rpc,
         tokio_stream::wrappers::UnixListenerStream::new(listener),
@@ -792,7 +887,7 @@ async fn prepared_restore_upgrade_stage_retires_the_scope_before_cold_boot() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn prepared_restore_keeps_legacy_execution_on_the_ordinary_path() {
+async fn prepared_restore_keeps_legacy_checkpoints_on_the_ordinary_path() {
     use crate::service::{restore_preparation, start, tail_support};
     with_cluster_api(CurrencyClusterApi::bound(), async || {
         for shape in [Checkpoint::VersionOne, Checkpoint::WithoutArtifactId] {
@@ -814,10 +909,13 @@ async fn prepared_restore_keeps_legacy_execution_on_the_ordinary_path() {
                 )
             );
             assert!(
-                restore_preparation::admit_checkpoint(Some(claim), &staged.meta)
-                    .await
-                    .unwrap()
-                    .is_none()
+                restore_preparation::admit_checkpoint(
+                    Some(restore_preparation::CheckpointClaim::Bound(claim)),
+                    &staged.meta
+                )
+                .await
+                .unwrap()
+                .is_none()
             );
             // Recover the complete canonical root without a receipt or
             // another pull. No transfer or node service is listening.
@@ -860,6 +958,209 @@ async fn prepared_restore_keeps_legacy_execution_on_the_ordinary_path() {
                     .exists()
             );
         }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpublished_route_does_not_require_a_prepared_checkpoint() {
+    use crate::service::restore_preparation::{CheckpointClaim, admit_checkpoint};
+    let api = CurrencyClusterApi::bound();
+    let mut wrong_pod = CurrencyClusterApi::unpublished().response;
+    wrong_pod.pod_uid = Some("other-pod".into());
+    api.replies.lock().unwrap().extend([
+        wrong_pod,
+        CurrencyClusterApi::new(ExecutionCurrency::Current).response,
+        CurrencyClusterApi::unpublished().response,
+    ]);
+    with_cluster_api(api, async || {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, received, staged, _) = received_suspend(dir.path(), Checkpoint::Current);
+        let admit = || {
+            admit_checkpoint(
+                Some(CheckpointClaim::Initial(&received.claim)),
+                &staged.meta,
+            )
+        };
+        for expected in [tonic::Code::FailedPrecondition, tonic::Code::Unavailable] {
+            let Err(crate::snapshot_restore::RestoreError::AdmissionRejected(error)) =
+                admit().await
+            else {
+                panic!("invalid binding must refuse a first restore");
+            };
+            assert_eq!(error.code(), expected);
+        }
+        assert!(admit().await.unwrap().is_none());
+        assert_eq!(
+            admit().await.unwrap(),
+            Some((&received.claim, received.artifact))
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpublished_route_can_finish_an_interrupted_ordinary_restore() {
+    use crate::service::{recovery_cross_node::tests::write_received, restore_preparation, start};
+    let api = CurrencyClusterApi::bound();
+    api.replies.lock().unwrap().extend([
+        CurrencyClusterApi::unpublished().response,
+        CurrencyClusterApi::unpublished().response,
+    ]);
+    with_cluster_api(api, async || {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, received, staged, request) =
+            received_suspend(dir.path(), Checkpoint::Current);
+        let id = &staged.meta.sandbox_id;
+        let root = service.cache_root().join(id);
+        // The root rename landed, but the writer died before publishing
+        // the ordinary checkpoint. A checkpoint without a producer pin
+        // cannot be a reusable preparation.
+        let mut unpinned = staged.meta.clone();
+        unpinned.local_artifact_id = None;
+        write_received(&root, &received.source, &unpinned);
+        service.stage_missing_checkpoint(request).await.unwrap();
+        let row = service.lookup_sandbox(id).unwrap();
+        assert!(row.state.is_unowned(SandboxState::Suspended));
+        assert_eq!(row.current_local_artifact_id, None);
+        service.require_published_checkpoint(id).unwrap();
+        // The in-place stage keeps its ordinary admission. A new lookup
+        // would return a bound route, but cannot promote this receive.
+        let scope = service
+            .create_restore_transfer_scope(
+                id,
+                received.scope.execution_generation,
+                received.scope.activation_attempt_id,
+            )
+            .unwrap();
+        let claim = service
+            .retry_preparation_claim(&row, &received.claim)
+            .await
+            .unwrap();
+        write_received(&root, &received.source, &staged.meta);
+        let ordinary = start::finish_in_place_restore(&service, &row, scope, claim, staged.clone())
+            .await
+            .unwrap();
+        assert!(ordinary.preparation.is_none());
+        service.require_published_checkpoint(id).unwrap();
+        assert_eq!(
+            service
+                .lookup_sandbox(id)
+                .unwrap()
+                .current_local_artifact_id,
+            Some(received.artifact)
+        );
+        assert!(!root.join(restore_preparation::RECEIPT).exists());
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpublished_route_restages_a_pinned_root_without_a_receipt() {
+    use crate::service::recovery_cross_node::{
+        CrossNodeRestoreRequest, CrossNodeRestoreStagingAdmission, CrossNodeRestoreTarget,
+        tests::write_received,
+    };
+    use crate::snapshot_restore::tests::{SCOPED_RECEIVE, ScopedReceive};
+    use pplx_space_node_mgr_client::{execution_fence::InstanceTarget, proto as node};
+    with_cluster_api(CurrencyClusterApi::unpublished(), async || {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut service, received, staged, request) =
+            received_suspend(dir.path(), Checkpoint::Current);
+        let id = &request.sandbox_id;
+        let root = service.cache_root().join(id);
+        let scope = received.scope.transfer_scope_id;
+        let displaced = service.restore_staging_root(id.parse().unwrap(), scope);
+        let download = dir.path().join("replacement");
+        write_received(&download, &received.source, &staged.meta);
+        std::fs::write(root.join("old-root"), b"old").unwrap();
+        let (db, cache_root, sandbox) = (
+            service.db.clone(),
+            service.cache_root().to_owned(),
+            id.clone(),
+        );
+        let replacement = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let deleted_remnant = replacement.clone();
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let node = crate::node_manager_transport::fake::FakeNodeManager::default()
+            .unary(
+                "BtrfsDeleteSandboxInstance",
+                move |req: node::BtrfsDeleteSandboxInstanceRequest| {
+                    let recorded = crate::db::restore_transfer_scope(&db.lock().unwrap(), &sandbox)
+                        .unwrap()
+                        .unwrap()
+                        .transfer_scope_id;
+                    assert_eq!(
+                        req.target,
+                        Some(InstanceTarget::RestoreScope(recorded).into())
+                    );
+                    // Cancel the interrupted transfer first. The restage uses a
+                    // new scope, which the exchange fills with the old
+                    // canonical root.
+                    let first = first.swap(false, std::sync::atomic::Ordering::SeqCst);
+                    assert_eq!(recorded == scope, first);
+                    let remnant = pplx_space_host_layout::paths::sandbox_restore_staging_dir_in(
+                        &cache_root,
+                        &sandbox,
+                        &recorded.to_string(),
+                    )
+                    .join("old-root");
+                    assert_eq!(remnant.is_file(), !first);
+                    if !first {
+                        *deleted_remnant.lock().unwrap() = Some(remnant);
+                    }
+                    Ok(node::BtrfsDeleteSandboxInstanceResponse {})
+                },
+            )
+            .serve();
+        service.node_manager = node.connector();
+        let restore = service.run_cross_node_restore(CrossNodeRestoreRequest {
+            preparation_claim: Some(received.claim.clone()),
+            sandbox_id: id,
+            storage_uri: Some(received.source.as_wire()),
+            execution_generation: received.scope.execution_generation,
+            activation_attempt_id: received.scope.activation_attempt_id,
+            first_materialization: None,
+            recovery: None,
+            restore_artifact_as_new: None,
+            target: CrossNodeRestoreTarget::SuspendedCheckpoint,
+            staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
+        });
+        let transfer = ScopedReceive {
+            canonical: root.clone(),
+            download,
+            scopes: Default::default(),
+        };
+        let (db, sandbox) = (service.db.clone(), id.clone());
+        let recorded = move || {
+            crate::db::restore_transfer_scope(&db.lock().unwrap(), &sandbox)
+                .unwrap()
+                .unwrap()
+                .transfer_scope_id
+        };
+        let result = with_completed_restore_scopes(
+            &service,
+            recorded,
+            SCOPED_RECEIVE.scope(transfer, Box::pin(restore)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.preparation.is_none());
+        assert_eq!(node.calls(), ["BtrfsDeleteSandboxInstance"; 2]);
+        assert!(!displaced.exists() && !root.join("old-root").exists());
+        let remnant = replacement.lock().unwrap().take().unwrap();
+        assert!(!remnant.parent().unwrap().exists());
+        assert!(
+            !root
+                .join(crate::service::restore_preparation::RECEIPT)
+                .exists()
+        );
+        let row = service.lookup_sandbox(id).unwrap();
+        assert!(row.state.is_unowned(SandboxState::Suspended));
+        assert_eq!(row.current_local_artifact_id, Some(received.artifact));
+        service.require_published_checkpoint(id).unwrap();
     })
     .await;
 }

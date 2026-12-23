@@ -1222,6 +1222,7 @@ fn ready_backup_returns_before_the_retained_source_is_inspected() {
         async fn inspect(
             &self,
             _source: &crate::retained_source::RetainedSource,
+            _lane: crate::retained_source::InspectionLane,
         ) -> crate::retained_source::RetainedSourceCheck {
             self.gate.notified().await;
             crate::retained_source::RetainedSourceCheck::Present { rootfs_bytes: 5000 }

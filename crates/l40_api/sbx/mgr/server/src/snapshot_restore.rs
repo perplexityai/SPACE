@@ -24,6 +24,7 @@
 use pplx_space_accounts::JobId;
 use pplx_space_snapshot_model::SnapshotId;
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -40,6 +41,7 @@ use pplx_space_volmgr_client::{
     ensure_file_replica_with_config, proto::PullFileRequest, read_verified_replica_provenance,
     snapshot_artifact_to_proto, verified_replica_provenance_path,
 };
+use sha2::{Digest, Sha256};
 use tracing::Instrument;
 
 use crate::snapshot_upload::{SnapshotUploadConfig, build_artifact_uri};
@@ -670,6 +672,8 @@ pub(crate) fn publish_remote_restore_metadata(
     sandbox_id: SandboxId,
 ) -> Result<(), RestoreError> {
     let canonical_sandbox_dir = PathBuf::from(paths::sandbox_cache_dir(&sandbox_id.to_string()));
+    #[cfg(test)]
+    let canonical_sandbox_dir = tests::canonical_or(canonical_sandbox_dir);
     publish_remote_restore_metadata_to(stage, sandbox_id, canonical_sandbox_dir)
 }
 
@@ -683,6 +687,8 @@ pub(crate) fn exchange_remote_restore_metadata(
     sandbox_id: SandboxId,
 ) -> Result<(), RestoreError> {
     let canonical_sandbox_dir = PathBuf::from(paths::sandbox_cache_dir(&sandbox_id.to_string()));
+    #[cfg(test)]
+    let canonical_sandbox_dir = tests::canonical_or(canonical_sandbox_dir);
     exchange_remote_restore_metadata_to(stage, sandbox_id, canonical_sandbox_dir)
 }
 
@@ -931,6 +937,8 @@ pub(crate) async fn reclaimable_published_remote_restore_source(
     sandbox_id: SandboxId,
 ) -> Result<Option<ExactStorageUri>, RestoreError> {
     let canonical_sandbox_dir = PathBuf::from(paths::sandbox_cache_dir(&sandbox_id.to_string()));
+    #[cfg(test)]
+    let canonical_sandbox_dir = tests::canonical_or(canonical_sandbox_dir);
     tokio::task::spawn_blocking(move || {
         reclaimable_published_remote_restore_source_at(&canonical_sandbox_dir, sandbox_id)
     })
@@ -1080,6 +1088,21 @@ pub(crate) fn reclaimable_published_remote_restore_source_at(
     Ok(Some(source))
 }
 
+// A changed or replaced file invalidates completion. The scope and execution
+// fences, not file attributes, exclude writers and prevent post-boot reuse.
+pub(crate) fn hash_file_identity(hash: &mut Sha256, path: &Path) -> Option<()> {
+    let stat = path.symlink_metadata().ok()?;
+    if !stat.is_file() || stat.len() == 0 {
+        return None;
+    }
+    hash.update(stat.dev().to_le_bytes());
+    hash.update(stat.ino().to_le_bytes());
+    hash.update(stat.len().to_le_bytes());
+    hash.update(stat.ctime().to_le_bytes());
+    hash.update(stat.ctime_nsec().to_le_bytes());
+    Some(())
+}
+
 fn published_remote_restore_artifacts_complete(
     canonical_sandbox_dir: &Path,
     sandbox_id: SandboxId,
@@ -1105,12 +1128,21 @@ fn published_remote_restore_artifacts_complete(
     };
     let snapshot_complete = artifacts.into_iter().all(|artifact| {
         let path = snapshot_dir.join(artifact.local_name);
-        path.is_file()
+        let verified = path.is_file()
             && read_verified_replica_provenance(&path).is_ok_and(|provenance| {
                 provenance.subject_id == expected_subject
                     && provenance.storage_uri.as_wire()
                         == restore_artifact_uri(&config, artifact.kind.file_name())
-            })
+            });
+        // A streamed receive leaves no file to verify, only its own record.
+        verified
+            || (artifact.kind == SnapshotArtifact::RootfsBtrfsSend
+                && streamed_rootfs_verified(
+                    canonical_sandbox_dir,
+                    sandbox_id,
+                    expected_storage_uri,
+                    None,
+                ))
     });
     snapshot_complete
         && (meta.encrypted || canonical_sandbox_dir.join("instance/rootfs.ext4").is_file())
@@ -1750,6 +1782,12 @@ pub async fn restore_pull_metadata_from_uri_scoped(
     storage_uri: &str,
     transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
 ) -> Result<RestoreMetadataStaged, RestoreError> {
+    #[cfg(test)]
+    if let Ok(stage) = tests::SCOPED_RECEIVE
+        .try_with(|receive| receive.metadata(sandbox_id, storage_uri, transfer_scope_id))
+    {
+        return Ok(stage);
+    }
     let config = SnapshotUploadConfig::from_uri(storage_uri)
         .map_err(|e| RestoreError::Other(format!("parse storage_uri: {e}")))?;
     restore_pull_metadata_from_source(
@@ -2073,6 +2111,15 @@ pub async fn restore_pull_rootfs(
     instance: InstanceRequirement,
 ) -> Result<(), RestoreError> {
     use pplx_space_node_mgr_client::execution_fence::InstanceTarget;
+    #[cfg(test)]
+    if let Ok(download) = tests::SCOPED_RECEIVE.try_with(|receive| receive.download.clone()) {
+        node_manager
+            .connect()
+            .await
+            .map_err(|error| RestoreError::Other(format!("connect node-manager: {error}")))?;
+        std::fs::rename(download, &stage.sandbox_dir).unwrap();
+        return Ok(());
+    }
     let target = stage.filesystem_scope_id.map_or(
         InstanceTarget::Execution(execution_fence),
         InstanceTarget::RestoreScope,
@@ -2750,9 +2797,11 @@ async fn stage_encrypted_restore(
 mod btrfs_staging;
 
 use self::btrfs_staging::stage_btrfs_send_restore;
+pub(crate) use self::btrfs_staging::streamed_rootfs_verified;
 #[cfg(test)]
 use self::btrfs_staging::{
-    btrfs_restore_artifacts, ensure_local_template, run_btrfs_staging, template_pull_error,
+    StreamReceiveOutcome, btrfs_restore_artifacts, ensure_local_template, run_btrfs_staging,
+    should_fallback_to_staged, template_pull_error,
 };
 
 #[cfg(test)]

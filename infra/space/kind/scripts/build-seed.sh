@@ -18,14 +18,8 @@
 # services were built against (spaced compatibility gating keys off the
 # workspace version).
 #
-# The sandbox SSH public key is baked into the seed like the Packer AMI build
-# does. On a devbox there is no Packer, so we generate a per-devbox keypair
-# once under ~/.space-devbox/kind/ssh/ — the Tiltfile ships the key pair to
-# build-manager (Secret mounted at /root/.ssh), which SSHes into build VMs as
-# a builder does with its node image's key.
-#
 # Idempotent: skips the (slow, privileged) rootfs build when the inputs
-# (guest binaries, builder script, seed recipe source, pubkey) are unchanged.
+# (guest binaries, builder script, seed recipe source) are unchanged.
 # Concurrent runs on one output directory are serialized by a file lock, which
 # `--read-lock` holds shared for a command that reads the directory.
 #
@@ -40,9 +34,9 @@
 #   bash infra/space/kind/scripts/build-seed.sh --cache-only   # build just the
 #       stages the cache keeps; main CI exports them (runtime-image-cache.sh publish)
 #   bash infra/space/kind/scripts/build-seed.sh --builder-only # build the seed
-#       builder image, hold the cloud image in SPACE_SEED_OUTPUT_DIR and create
-#       the sandbox SSH keypair, which need no Rust, so a later seed build finds
-#       all three; Kind CI's shards run it while the Rust producer builds
+#       builder image and hold the cloud image in SPACE_SEED_OUTPUT_DIR, which
+#       need no Rust, so a later seed build finds both; Kind CI's shards run it
+#       while the Rust producer builds
 #   bash infra/space/kind/scripts/build-seed.sh --read-lock -- <command> [args...]
 #       run <command> while no seed build can rewrite SPACE_SEED_OUTPUT_DIR
 #
@@ -58,15 +52,18 @@
 #   SPACE_KIND_PREBUILT_SEED_ROOTFS
 #                               path to a hermetic Bazel-built seed rootfs.ext4
 #                               (//bazel/seed:rootfs). Skips the Docker seed builder
-#                               and live apt-get; injects only the per-run sandbox
-#                               SSH public key via debugfs and authors metadata/manifest.
+#                               and live apt-get; removes SSH keys and adds the
+#                               operators' login via debugfs and authors metadata/manifest.
 #   SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256
 #                               optional expected hex SHA-256 digest of
 #                               SPACE_KIND_PREBUILT_SEED_ROOTFS; verified before
-#                               injecting the SSH key or publishing.
+#                               adding the login or publishing.
 #   SPACE_KIND_PREBUILT_SEED_DEBUGFS / SPACE_KIND_PREBUILT_SEED_E2FSCK
 #                               optional paths to hermetic debugfs/e2fsck binaries
 #                               (defaults to PATH lookup).
+#   SPACE_BUILDER_OPERATOR_SSH_CA_FILE
+#                               the operator CA's public keys; the seed gets their
+#                               login (docs/operator-ssh.md). Unset adds none.
 #   SPACE_SEED_REBUILD=1        force a rebuild even if inputs are unchanged
 set -euo pipefail
 
@@ -74,7 +71,6 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 SEED_DIR="$REPO_ROOT/templates/firecracker/seed"
 SEED_RECIPE="$REPO_ROOT/templates/firecracker/recipes/seed.toml"
 OUT_DIR="${SPACE_SEED_OUTPUT_DIR:-$HOME/.space-devbox/kind/seed/build}"
-SSH_DIR="$HOME/.space-devbox/kind/ssh"
 RUST_BUILD_IMAGE="${SPACE_RUST_BUILD_IMAGE:-space-rust-build-kind:local}"
 # Same defaults as templates/firecracker/seed/build.sh — the Firecracker
 # version pinned by install-fc-vendor.sh and its snapshot state format.
@@ -225,22 +221,7 @@ prepare_builder() {
   fi
 }
 
-# ── Sandbox SSH keypair (Packer-parity, generated once per devbox) ───────────
-# Tilt's sandbox-ssh-secret resource also creates it when absent, with no lock;
-# Tilt orders it before its own seed builds, and CI's --builder-only creates it
-# before Tilt starts.
-ensure_ssh_keypair() {
-  if [[ ! -f "$SSH_DIR/sandbox_ed25519" ]]; then
-    log "generating sandbox SSH keypair → $SSH_DIR/sandbox_ed25519"
-    install -d -m 0755 "$SSH_DIR"
-    ssh-keygen -q -t ed25519 -N '' -C 'space-sandbox-local' -f "$SSH_DIR/sandbox_ed25519"
-  fi
-  [[ -r "$SSH_DIR/sandbox_ed25519.pub" && -s "$SSH_DIR/sandbox_ed25519.pub" ]] \
-    || die "sandbox SSH public key is missing, unreadable, or empty: $SSH_DIR/sandbox_ed25519.pub"
-}
-
 if (( builder_only )); then
-  ensure_ssh_keypair
   if [[ -n "${SPACE_KIND_PREBUILT_SEED_ROOTFS:-}" ]]; then
     log "SPACE_KIND_PREBUILT_SEED_ROOTFS set; skipping Docker seed builder warmup"
     exit 0
@@ -266,25 +247,19 @@ SEED_KERNEL_SHA256="$(sha256sum "$kernel_path" | awk '{print $1}')"
 SEED_KERNEL_VERSION="legacy-${SEED_KERNEL_SHA256:0:12}"
 SEED_KERNEL_DIGEST="sha256:$SEED_KERNEL_SHA256"
 
-ensure_ssh_keypair
+OPERATOR_SSH_FILES=()
+OPERATOR_SSH_MOUNTS=()
+if [[ -n "${SPACE_BUILDER_OPERATOR_SSH_CA_FILE:-}" ]]; then
+  # A copy, so the CA that is hashed is the one installed.
+  install -m 0600 "$SPACE_BUILDER_OPERATOR_SSH_CA_FILE" "$OUT_DIR/.operator_ca.pub"
+  OPERATOR_SSH_FILES=("$REPO_ROOT/crates/l40_api/build/mgr/engine/src/operator_ssh/install.sh" "$OUT_DIR/.operator_ca.pub")
+  OPERATOR_SSH_MOUNTS=(-v "${OPERATOR_SSH_FILES[0]}:/operator-ssh/install.sh:ro" -v "${OPERATOR_SSH_FILES[1]}:/operator-ssh/ca.pub:ro")
+fi
 
 # ── Fast hermetic path: Bazel-built seed rootfs (no Docker, no live apt-get) ─
 if [[ -n "${SPACE_KIND_PREBUILT_SEED_ROOTFS:-}" ]]; then
   PREBUILT_ROOTFS="$SPACE_KIND_PREBUILT_SEED_ROOTFS"
   [[ -f "$PREBUILT_ROOTFS" ]] || die "SPACE_KIND_PREBUILT_SEED_ROOTFS not found: $PREBUILT_ROOTFS"
-
-  DEBUGFS_BIN="${SPACE_KIND_PREBUILT_SEED_DEBUGFS:-$(command -v debugfs || true)}"
-  E2FSCK_BIN="${SPACE_KIND_PREBUILT_SEED_E2FSCK:-$(command -v e2fsck || true)}"
-  [[ -n "$DEBUGFS_BIN" && -x "$DEBUGFS_BIN" ]] \
-    || die "debugfs is required for SPACE_KIND_PREBUILT_SEED_ROOTFS (set SPACE_KIND_PREBUILT_SEED_DEBUGFS or install e2fsprogs)"
-  [[ -n "$E2FSCK_BIN" && -x "$E2FSCK_BIN" ]] \
-    || die "e2fsck is required for SPACE_KIND_PREBUILT_SEED_ROOTFS (set SPACE_KIND_PREBUILT_SEED_E2FSCK or install e2fsprogs)"
-
-  [[ -r "$SSH_DIR/sandbox_ed25519.pub" && -s "$SSH_DIR/sandbox_ed25519.pub" ]] \
-    || die "sandbox SSH public key is missing, unreadable, or empty: $SSH_DIR/sandbox_ed25519.pub"
-  expected_pubkey="$(<"$SSH_DIR/sandbox_ed25519.pub")"
-  [[ -n "${expected_pubkey//[[:space:]]/}" ]] \
-    || die "sandbox SSH public key is blank: $SSH_DIR/sandbox_ed25519.pub"
 
   prebuilt_sha="$(sha256sum "$PREBUILT_ROOTFS" | awk '{print $1}')"
   if [[ -n "${SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256:-}" ]]; then
@@ -295,7 +270,7 @@ if [[ -n "${SPACE_KIND_PREBUILT_SEED_ROOTFS:-}" ]]; then
 
   inputs_hash=$( (
     printf '%s\n' "$prebuilt_sha"
-    cat "$SSH_DIR/sandbox_ed25519.pub" "$REPO_ROOT/Cargo.toml"
+    cat "$REPO_ROOT/Cargo.toml" "${OPERATOR_SSH_FILES[@]}"
     echo "$SEED_RUNTIME_VERSION $SEED_STATE_FORMAT_VERSION $SEED_KERNEL_VERSION $SEED_KERNEL_DIGEST"
   ) | sha256sum | awk '{print $1}')
   stamp="$OUT_DIR/.inputs-sha256"
@@ -307,10 +282,8 @@ if [[ -n "${SPACE_KIND_PREBUILT_SEED_ROOTFS:-}" ]]; then
   fi
 
   log "using prebuilt hermetic seed rootfs: $PREBUILT_ROOTFS"
-  rm -f "$stamp" "$OUT_DIR/rootfs.ext4" "$OUT_DIR/metadata.json" "$OUT_DIR/manifest.json"
   tmp_rootfs="$(mktemp "$OUT_DIR/.rootfs.ext4.XXXXXX")"
-  tmp_cmds="$(mktemp "$OUT_DIR/.debugfs.XXXXXX")"
-  trap 'rm -f "$tmp_rootfs" "$tmp_cmds"' EXIT
+  trap 'rm -f "$tmp_rootfs"' EXIT
   cp "$PREBUILT_ROOTFS" "$tmp_rootfs"
   chmod 0644 "$tmp_rootfs"
 
@@ -320,28 +293,16 @@ if [[ -n "${SPACE_KIND_PREBUILT_SEED_ROOTFS:-}" ]]; then
       || die "SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256 mismatch after copy to $tmp_rootfs: got $copied_sha, want $SPACE_KIND_PREBUILT_SEED_ROOTFS_SHA256"
   fi
 
-  cat > "$tmp_cmds" <<EOF
-rm /home/user/.ssh/authorized_keys
-write "$SSH_DIR/sandbox_ed25519.pub" /home/user/.ssh/authorized_keys
-sif /home/user/.ssh/authorized_keys uid 2000
-sif /home/user/.ssh/authorized_keys gid 2000
-sif /home/user/.ssh/authorized_keys mode 0100600
-rm /root/.ssh/authorized_keys
-write "$SSH_DIR/sandbox_ed25519.pub" /root/.ssh/authorized_keys
-sif /root/.ssh/authorized_keys uid 0
-sif /root/.ssh/authorized_keys gid 0
-sif /root/.ssh/authorized_keys mode 0100600
-EOF
-  "$DEBUGFS_BIN" -w -f "$tmp_cmds" "$tmp_rootfs" >/dev/null
-  for auth_path in /root/.ssh/authorized_keys /home/user/.ssh/authorized_keys; do
-    injected_pubkey="$("$DEBUGFS_BIN" -R "cat $auth_path" "$tmp_rootfs" 2>/dev/null)" \
-      || die "failed to read back $auth_path from $tmp_rootfs via debugfs"
-    [[ "$injected_pubkey" == "$expected_pubkey" ]] \
-      || die "SSH public key verification failed for $auth_path in $tmp_rootfs"
+  # A supplied image can still trust an older build's SSH key.
+  for home in /root /home/user; do
+    "${SPACE_KIND_PREBUILT_SEED_DEBUGFS:-debugfs}" -w -R "rm $home/.ssh/authorized_keys" "$tmp_rootfs" >/dev/null
   done
-  "$E2FSCK_BIN" -fn "$tmp_rootfs" >/dev/null
+  if (( ${#OPERATOR_SSH_FILES[@]} )); then
+    install_operator_login "$tmp_rootfs" "${OPERATOR_SSH_FILES[@]}" "${SPACE_KIND_PREBUILT_SEED_DEBUGFS:-debugfs}"
+  fi
+  "${SPACE_KIND_PREBUILT_SEED_E2FSCK:-e2fsck}" -fn "$tmp_rootfs" >/dev/null
+  rm -f "$stamp" "$OUT_DIR/rootfs.ext4" "$OUT_DIR/metadata.json" "$OUT_DIR/manifest.json"
   mv -f "$tmp_rootfs" "$OUT_DIR/rootfs.ext4"
-  rm -f "$tmp_cmds"
   trap - EXIT
 
   python3 - "$REPO_ROOT/Cargo.toml" "$OUT_DIR/metadata.json" "$(uname -m)" \
@@ -440,7 +401,7 @@ fi
 inputs_hash=$( (
   cat "$GUEST_BIN_DIR/spaced" "$GUEST_BIN_DIR/spaced-svc" \
       "$SEED_DIR/rootfs-builder.sh" "$SEED_DIR/Dockerfile" \
-      "$SEED_RECIPE" "$SSH_DIR/sandbox_ed25519.pub"
+      "$SEED_RECIPE" "${OPERATOR_SSH_FILES[@]}"
   echo "$SEED_RUNTIME_VERSION $SEED_STATE_FORMAT_VERSION $SEED_KERNEL_VERSION $SEED_KERNEL_DIGEST"
 ) | sha256sum | awk '{print $1}')
 stamp="$OUT_DIR/.inputs-sha256"
@@ -453,16 +414,16 @@ fi
 
 # ── Build the seed with the production seed builder ──────────────────────────
 prepare_builder
-rm -f "$OUT_DIR/rootfs.ext4" "$OUT_DIR/metadata.json" "$OUT_DIR/manifest.json"
+rm -f "$stamp" "$OUT_DIR/rootfs.ext4" "$OUT_DIR/metadata.json" "$OUT_DIR/manifest.json"
 
 log "running rootfs-builder.sh (privileged; downloads the Ubuntu minimal squashfs on first run)"
 docker run --rm --privileged \
   -v "$OUT_DIR:/output" \
   -v "$OUT_DIR/.cache:/cache" \
   -v "$REPO_ROOT/Cargo.toml:/space/Cargo.toml:ro" \
-  -v "$SSH_DIR/sandbox_ed25519.pub:/space/etc/ssh/sandbox_ed25519.pub:ro" \
   -v "$GUEST_BIN_DIR/spaced:/guest-bin/spaced:ro" \
   -v "$GUEST_BIN_DIR/spaced-svc:/guest-bin/spaced-svc:ro" \
+  "${OPERATOR_SSH_MOUNTS[@]}" \
   -e "SPACE_SEED_SOURCE_TYPE=$SEED_SOURCE_TYPE" \
   -e "SPACE_SEED_UBUNTU_RELEASE=$SEED_UBUNTU_RELEASE" \
   -e "SPACE_SEED_UBUNTU_VERSION=$SEED_UBUNTU_VERSION" \

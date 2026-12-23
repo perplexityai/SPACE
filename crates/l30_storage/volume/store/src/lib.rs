@@ -9,16 +9,18 @@
 //! expired. The table has no state column, so the age of a row, by the
 //! database clock, is all that says so. One SQL predicate in this crate
 //! defines the rule, and every verb that asks whether a row is expired
-//! ([`prune_expired_volumes`], [`count_expired_volumes`],
-//! [`user_volume_rows`], [`org_volume_rows`]) is built from it.
+//! ([`volume_by_id`], [`delete_volume`], [`prune_expired_volumes`],
+//! [`count_expired_volumes`], [`user_volume_rows`], [`org_volume_rows`]) is
+//! built from it.
 
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_accounts::{OrgId, SandboxOwnerSource, UserId};
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_public_api::limits::MAX_VOLUME_MIB;
 use pplx_space_sql_locator::sql;
+use sqlx::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -110,6 +112,136 @@ pub const VOLUME_LIFETIME: Duration = Duration::from_hours(720);
 fn expired_sql() -> String {
     let lifetime_secs = VOLUME_LIFETIME.as_secs();
     format!("v.created_at <= now() - INTERVAL '{lifetime_secs} seconds'")
+}
+
+/// A volume that is not expired, as [`volume_by_id`] reads it: the `volumes`
+/// row and the identity of its owner.
+///
+/// `owner_source`, `upstream_issuer` and `upstream_subject_id` are those of
+/// the `users` row of `user_id`, which is a user of `org_id`: the read
+/// returns `None` when the row's user is not a user of the row's
+/// organization. `upstream_org_id` is that of the `organizations` row of
+/// `org_id`. A [`SandboxOwnerSource::Local`] user has no issuer and no
+/// subject, also in an organization that has an upstream id. A
+/// [`SandboxOwnerSource::FederatedIdentity`] user has both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveVolume {
+    pub id: Uuid,
+    pub org_id: OrgId,
+    pub user_id: UserId,
+    pub tenant_id: Option<Uuid>,
+    pub created_by: Option<String>,
+    pub limit_mib: i64,
+    pub created_at: OffsetDateTime,
+    pub owner_source: SandboxOwnerSource,
+    pub upstream_issuer: Option<String>,
+    pub upstream_subject_id: Option<String>,
+    pub upstream_org_id: Option<String>,
+}
+
+/// Read the volume `id` of the organization `org_id`, with the identity of
+/// its owner.
+///
+/// `None` when no row has that id, when the row is of another organization,
+/// when the row's user is not a user of the row's organization, and when the
+/// row is expired. An expired volume is absent from this read from the
+/// instant it expires, before [`prune_expired_volumes`] deletes it.
+///
+/// An error of kind `Decode` when the `owner_source` of the row's user is not
+/// one that [`SandboxOwnerSource`] has. The schema refuses such a row.
+pub async fn volume_by_id(
+    executor: impl Executor<'_>,
+    org_id: OrgId,
+    id: Uuid,
+) -> Result<Option<LiveVolume>, DbError> {
+    static QUERY: LazyLock<String> = LazyLock::new(|| {
+        let expired = expired_sql();
+        sql!(format!(
+            "SELECT v.id, v.org_id, v.user_id, v.tenant_id, v.created_by, v.limit_mib,
+                    v.created_at, u.owner_source, u.upstream_issuer,
+                    u.upstream_subject_id, o.upstream_org_id
+               FROM volumes v
+               JOIN users u ON u.id = v.user_id AND u.org_id = v.org_id
+               JOIN organizations o ON o.id = v.org_id
+              WHERE v.id = $1
+                AND v.org_id = $2
+                AND NOT ({expired})"
+        ))
+    });
+    let row = sqlx::query(sqlx::AssertSqlSafe(QUERY.as_str()))
+        .bind(id)
+        .bind(org_id)
+        .fetch_optional(executor.into_sqlx())
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(LiveVolume {
+        id: row.try_get("id")?,
+        org_id: row.try_get("org_id")?,
+        user_id: row.try_get("user_id")?,
+        tenant_id: row.try_get("tenant_id")?,
+        created_by: row.try_get("created_by")?,
+        limit_mib: row.try_get("limit_mib")?,
+        created_at: row.try_get("created_at")?,
+        owner_source: row.try_get("owner_source")?,
+        upstream_issuer: row.try_get("upstream_issuer")?,
+        upstream_subject_id: row.try_get("upstream_subject_id")?,
+        upstream_org_id: row.try_get("upstream_org_id")?,
+    }))
+}
+
+/// Delete the volume `id` of the organization `org_id`, and return whether
+/// it deleted a row.
+///
+/// `false` when no row has that id, when the row is of another organization,
+/// and when the row is expired. [`volume_by_id`] reads `None` in each of
+/// these cases. An expired row stays until [`prune_expired_volumes`]
+/// deletes it.
+///
+/// One statement applies the three conditions to the row it deletes. It
+/// takes no row lock first and reads no other table.
+///
+/// The statement does not look at `user_id`. A caller that lets only the
+/// owner delete reads the row with [`volume_by_id`] first and checks the
+/// owner there. That check still holds at the delete because of two facts.
+///
+/// The first: no statement changes the `user_id` or the `org_id` of a row
+/// after its insert. This crate, which owns the table, has no `UPDATE` of
+/// it. A verb that changes either must lock the row first, and this delete
+/// must then check the owner under that lock.
+///
+/// The second: an id is not used a second time, so a row that this delete
+/// finds is the row that the caller read. The primary key of the table is
+/// `id`, and [`insert_volume`] takes the id from its caller. The one
+/// production caller, the control plane's route that creates a volume,
+/// makes a new id for each row, a version 7 UUID. The table does not keep
+/// the id of a deleted row, so nothing in the database stops a second use.
+/// With an id that is used again after a delete, this delete could remove a
+/// row of another owner in the same organization. This fact ends when a
+/// caller of [`insert_volume`] takes the id from outside the service, as
+/// from a request. A caller of this delete must then not rely on its
+/// earlier read, and this delete must check the owner in its own statement.
+pub async fn delete_volume(
+    executor: impl Executor<'_>,
+    org_id: OrgId,
+    id: Uuid,
+) -> Result<bool, DbError> {
+    static QUERY: LazyLock<String> = LazyLock::new(|| {
+        let expired = expired_sql();
+        sql!(format!(
+            "DELETE FROM volumes v
+              WHERE v.id = $1
+                AND v.org_id = $2
+                AND NOT ({expired})"
+        ))
+    });
+    let result = sqlx::query(sqlx::AssertSqlSafe(QUERY.as_str()))
+        .bind(id)
+        .bind(org_id)
+        .execute(executor.into_sqlx())
+        .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// Delete up to `max_records` expired volumes, oldest first by `created_at`

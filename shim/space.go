@@ -874,8 +874,8 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 			nodeAPIProxyTargetPort(),
 		)
 	}
-	logShim("Create: sandbox %s active (template=%s vcpu=%v memory_mib=%v env_count=%d pid=%d, ns=%s, reused_existing=%t)",
-		sbxID, sandboxTemplate, optionalResource(sandboxVCPU), optionalResource(sandboxMemoryMiB), len(createReq.Env), t.pid, sandboxState.GetNamespace(), reusedExisting)
+	logShim("Create: sandbox %s active (template=%s vcpu=%v memory_mib=%v disk_mib=%v env_count=%d pid=%d, ns=%s, reused_existing=%t)",
+		sbxID, sandboxTemplate, optionalResource(sandboxVCPU), optionalResource(sandboxMemoryMiB), optionalResource(rootfsSizeMb), len(createReq.Env), t.pid, sandboxState.GetNamespace(), reusedExisting)
 
 	s.tasks[r.ID] = t
 	createSucceeded = true

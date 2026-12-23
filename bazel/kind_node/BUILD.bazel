@@ -78,8 +78,8 @@ pkg_tar(
     target_compatible_with = _LINUX_AMD64_ONLY,
 )
 
-# Hash the Docker context first, then the Bazel recipes and pins in the
-# same order as kind-node-image.sh inputs. Only the former is staged by Docker.
+# Hash the node layer's sources first, then the Bazel recipes and pins, in
+# the same order as kind-node-image.sh inputs.
 _KEY_ONLY_INPUTS = [
     "//:MODULE.bazel",
     "//bazel/kind_node:BUILD.bazel",
@@ -97,7 +97,6 @@ filegroup(
 )
 
 _PUBLISHED_INPUTS = [
-    _NODE + "Dockerfile",
     _NODE + "space-kind-node.sh",
     _NODE + "containerd/space-runtime.toml",
     _NODE + "kubelet/50-space.conf",

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Provide the Kind node image for SPACE sandbox workers and builders
-# (infra/space/kind/node/Dockerfile) without rebuilding it on every bring-up.
+# (//bazel/kind_node:image) without rebuilding it on every bring-up.
 #
 # The immutable publication tag is a checkout key, not a manifest digest.
-# Hash the Docker context and Bazel build inputs (paths and contents), then
+# Hash the node layer's sources and Bazel build inputs (paths and contents), then
 # the format salt. Local Bazel tarballs use separate manifest-derived tags.
 #
 #   ref      print the image reference for the current tree
-#   base     print the pinned kindest/node base (the Dockerfile's FROM)
+#   base     print the pinned kindest/node base (BASE_IMAGE below)
 #   cluster-base
 #            print the kindest/node the cluster config names for the nodes
 #            that do not run the SPACE image: the base, or, when
@@ -16,41 +16,42 @@
 #            pulls (see cluster_base_ref)
 #   inputs   print the files the tag covers, one per line
 #   ensure   make the reference available locally: use a local image with that
-#            tag, else pull it from GHCR, else build it. Main CI publishes each
-#            new tag, so a registry miss (a tag main has not published yet, or
-#            no access) costs a local build, never a failed bring-up. When
+#            tag, else pull it from GHCR. Main CI publishes each new tag. Bazel
+#            is the only builder, and its images carry other tags, so a
+#            registry miss (a tag main has not published yet, or no access)
+#            fails here with the remedy. SPACE_KIND_NODE_IMAGE, when set,
+#            is the reference made available instead, and is never built. When
 #            SPACE_CI_IMAGE_MIRROR is set, also take cluster-base from the
 #            mirror, or else from its source, so `kind create` does not pull it
 #            from Docker Hub; if both fail, `kind create` pulls it as before.
 #   ensure --bootstrap
-#            local Linux amd64 bring-up with the Bazel builder can use the pair:
-#            on a miss print "bazel <node-ref> <node-id> <base-ref> <base-id>"
+#            a local Linux amd64 bring-up builds and loads the Bazel pair on a
+#            miss, and prints "bazel <node-ref> <node-id> <base-ref> <base-id>"
 #   bazel-images  verify that pair without loading or retagging either image
-#   build    build the reference locally, whatever is present
 #   publish  push the reference to GHCR unless it is already there (main CI)
 #
 # For pulls, GHCR_TOKEN logs in to the registry when set. The login and manifest
 # reads end after SPACE_REGISTRY_READ_TIMEOUT_SECONDS (default 60), the pull
 # after SPACE_DOCKER_PULL_TIMEOUT_SECONDS (default 300), so a stalled registry
-# costs a local build rather than the job.
-# SPACE_KIND_NODE_IMAGE_REPOSITORY overrides the repository. Builds take the
-# base from the repository's third-party image mirror when SPACE_CI_IMAGE_MIRROR
-# is set and the mirror has it (ci/mirrored-images.txt);
-# otherwise from the Dockerfile's own FROM.
+# ends as a miss rather than holding the job.
+# SPACE_KIND_NODE_IMAGE_REPOSITORY overrides the repository.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 MIRROR_IMAGES="${REPO_ROOT}/ci/scripts/mirror-images.sh"
 REPOSITORY="${SPACE_KIND_NODE_IMAGE_REPOSITORY:-ghcr.io/perplexityai/space-kind-node}"
-SOURCE_URL="https://github.com/perplexityai/SPACE"
-DOCKERFILE=infra/space/kind/node/Dockerfile
-# Everything the Dockerfile copies, and the Dockerfile itself. A new COPY has to
-# be listed here, or the tag would not change when that file does; the build
-# context is staged from this list, so an unlisted file fails the build instead
-# of silently reaching the image.
+# The node image kind v0.30.0 (install-prereqs.sh) defaults to, pinned by its
+# multi-platform index. The control-plane and infra nodes run it unchanged, so
+# every node runs one Kubernetes version. //bazel/kind_node:image builds on its
+# linux/amd64 manifest, which MODULE.bazel pins and ci/mirrored-images.txt
+# pairs with this index; scripts/tests/test-kind-node-image.sh holds the three
+# together.
+BASE_IMAGE=kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a
+# The node layer's sources. //bazel/kind_node hashes this list in the same
+# order, and its published_inputs_test fails when the image gains a source the
+# key lacks.
 INPUTS=(
-  "${DOCKERFILE}"
   infra/space/kind/node/space-kind-node.sh
   infra/space/kind/node/containerd/space-runtime.toml
   infra/space/kind/node/kubelet/50-space.conf
@@ -63,7 +64,7 @@ INPUTS=(
   infra/space/identity/node-identities.sh
   scripts/lib/space-loop-devices.sh
 )
-# These affect the Bazel image but must not enter the Docker build context.
+# The Bazel recipes and pins that build the image.
 # Keep this order in sync with bazel/kind_node/BUILD.bazel.
 KEY_ONLY_INPUTS=(
   MODULE.bazel
@@ -101,11 +102,11 @@ image_ref() {
 }
 
 base_ref() {
-  awk 'toupper($1) == "FROM" { print $2; exit }' "${REPO_ROOT}/${DOCKERFILE}"
+  printf '%s\n' "${BASE_IMAGE}"
 }
 
 # `kind create` pulls a node image only when the reference the config gives it
-# does not resolve locally. The Dockerfile pins the multi-platform index, and
+# does not resolve locally. BASE_IMAGE pins the multi-platform index, and
 # the mirror holds that index's linux/amd64 manifest, so the copy `ensure`
 # pulls from the mirror resolves under the manifest's digest and not the
 # index's. The config names that digest only while the mirror's record of the
@@ -161,36 +162,8 @@ registry_login() {
       --password-stdin >/dev/null
 }
 
-# Stage the Dockerfile and its COPY sources only, at their repository paths.
-stage_context() {
-  local dir="$1" input
-  for input in "${INPUTS[@]}"; do
-    install -D -m 0644 "${REPO_ROOT}/${input}" "${dir}/${input}"
-  done
-}
-
-# The --build-context options that take the Dockerfile's base from the mirror.
-mirrored_base() {
-  bash "${MIRROR_IMAGES}" build-contexts "${REPO_ROOT}/${DOCKERFILE}"
-}
-
-build_local() {
-  local ref context status=0
-  ref="$(image_ref)"
-  context="$(mktemp -d)"
-  stage_context "${context}"
-  log "building ${ref}"
-  # shellcheck disable=SC2046 # one option per line, none containing spaces
-  docker build --provenance=false --sbom=false --file "${context}/${DOCKERFILE}" --tag "${ref}" \
-    --build-arg "SPACE_KIND_NODE_IMAGE_TAG=${ref##*:}" \
-    --label "org.opencontainers.image.source=${SOURCE_URL}" \
-    $(mirrored_base) "${context}" >&2 || status=$?
-  rm -rf "${context}"
-  return "${status}"
-}
-
 # Keep the published tag and the two Bazel manifest-derived tags separate.
-# In particular, do not tag a Bazel build as a hit for the Dockerfile inputs.
+# In particular, do not tag a local Bazel build as a hit for the published tag.
 bazel_images() (
   cd "$REPO_ROOT"
   unset GHCR_TOKEN
@@ -244,7 +217,9 @@ PY
 ensure() {
   local ref error status=0
   ensure_cluster_base
-  ref="$(image_ref)"
+  # SPACE_KIND_NODE_IMAGE replaces the publication in the rendered config, so
+  # it is the reference to make present. Nothing here builds it.
+  ref="${SPACE_KIND_NODE_IMAGE:-$(image_ref)}"
   if docker image inspect "${ref}" >/dev/null 2>&1; then
     log "using the local ${ref}"
   else
@@ -260,19 +235,44 @@ ensure() {
       [[ "${status}" -ne 124 && "${status}" -ne 137 ]] \
         || error="no answer within ${SPACE_DOCKER_PULL_TIMEOUT_SECONDS:-300} s"
       log "${ref} is not published or not reachable: ${error%%$'\n'*}"
-      # Only bootstrap can re-render both references. Honor the builder
-      # selected by up.sh before requiring Bazel on a cold checkout.
-      if [[ "${1:-}" == --bootstrap && -z "${GITHUB_ACTIONS:-}" &&
-            -z "${SPACE_KIND_NODE_IMAGE:-}${SPACE_KIND_BASE_NODE_IMAGE:-}" &&
-            -z "${SPACE_KIND_NODE_IMAGE_REPOSITORY:-}" && "$(uname -sm)" == "Linux x86_64" ]]; then
-        local builder
+      # Bazel is the only builder, whichever one the service images use.
+      # `blocker` is the one reason this call cannot run it: only the
+      # bring-up of a new cluster can re-render both references, an override
+      # left in place names an image that build would not produce, and a
+      # systemtest supplies finished images and never runs a nested Bazel.
+      local blocker="" builder
+      if [[ "${1:-}" != --bootstrap ]]; then
+        blocker="only the bring-up of a new cluster builds the node images"
+      elif [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+        blocker="a GitHub Actions job is handed its node images and does not build them here"
+      elif [[ -n "${SPACE_KIND_NODE_IMAGE:-}" ]]; then
+        blocker="SPACE_KIND_NODE_IMAGE names it, and a supplied image is never built"
+      elif [[ -n "${SPACE_KIND_NODE_IMAGE_REPOSITORY:-}" ]]; then
+        blocker="SPACE_KIND_NODE_IMAGE_REPOSITORY is set, and a build does not fill another repository"
+      elif [[ -n "${SPACE_KIND_BASE_NODE_IMAGE:-}" ]]; then
+        blocker="SPACE_KIND_BASE_NODE_IMAGE is set, and a build replaces both node images"
+      else
         builder="$(bash "$SCRIPT_DIR/../lib/rust-build.sh" --image-builder)" || return 1
-        if [[ "$builder" == bazel ]]; then
-          bazel_images load
-          return
+        if [[ "$builder" == prebuilt ]]; then
+          blocker="SPACE_KIND_PREBUILT_SERVICE_IMAGES=1 supplies finished images"
+        elif [[ "$(uname -sm)" != "Linux x86_64" ]]; then
+          blocker="Bazel builds the node images on Linux x86_64 only"
+        elif ! command -v bazel >/dev/null 2>&1; then
+          blocker="Bazelisk is not installed as bazel"
         fi
       fi
-      build_local
+      if [[ -z "$blocker" ]]; then
+        bazel_images load
+        return
+      fi
+      log "ERROR: ${ref} is not available and nothing here can build it: ${blocker}."
+      if [[ -n "${SPACE_KIND_NODE_IMAGE:-}" ]]; then
+        log "  Load or pull that image, or unset SPACE_KIND_NODE_IMAGE to take the reference this checkout computes."
+      else
+        log "  Pull it: log in to ${REPOSITORY%%/*} (or set GHCR_TOKEN) with an account that can read the package."
+        log "  Or load an image under that reference into Docker yourself."
+      fi
+      return 1
     fi
   fi
   printf '%s\n' "${ref}"
@@ -310,10 +310,9 @@ case "${1:-}" in
   inputs) printf '%s\n' "${INPUTS[@]}" "${KEY_ONLY_INPUTS[@]}" ;;
   ensure) ensure "${2:-}" ;;
   bazel-images) bazel_images ;;
-  build) build_local && image_ref ;;
   publish) shift; publish "$@" ;;
   *)
-    echo "usage: $0 ref|base|cluster-base|inputs|ensure [--bootstrap]|bazel-images|build|publish" >&2
+    echo "usage: $0 ref|base|cluster-base|inputs|ensure [--bootstrap]|bazel-images|publish" >&2
     exit 2
     ;;
 esac

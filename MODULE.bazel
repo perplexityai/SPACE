@@ -1,17 +1,20 @@
 module(
     name = "space",
-    version = "0.8.2",
+    version = "0.8.3",
     bazel_compatibility = [">=9.2.0"],
 )
 
 bazel_dep(name = "aws-lc", version = "5.1.0.bcr.2")
 bazel_dep(name = "bazel_lib", version = "3.7.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
+bazel_dep(name = "e2fsprogs", version = "1.47.4.bcr.1")
 bazel_dep(name = "gazelle", version = "0.53.0")
 bazel_dep(name = "jemalloc", version = "5.3.0-bcr.4")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.26")
+bazel_dep(name = "rules_distroless", version = "0.11.2")
 bazel_dep(name = "rules_go", version = "0.63.0")
+bazel_dep(name = "rules_python", version = "2.5.2")
 bazel_dep(name = "rules_rs", version = "0.1.0")
 bazel_dep(name = "with_cfg.bzl", version = "0.14.6")
 bazel_dep(name = "zstd", version = "1.5.7.bcr.1")
@@ -20,7 +23,6 @@ bazel_dep(name = "aspect_rules_js", version = "3.6.1", dev_dependency = True)
 bazel_dep(name = "aspect_rules_ts", version = "3.10.1", dev_dependency = True)
 bazel_dep(name = "buildifier_prebuilt", version = "8.2.1", dev_dependency = True)
 bazel_dep(name = "container_structure_test", version = "1.22.1", dev_dependency = True)
-bazel_dep(name = "e2fsprogs", version = "1.47.4.bcr.1", dev_dependency = True)
 bazel_dep(name = "gazelle_py", version = "0.8.16", dev_dependency = True)
 archive_override(
     module_name = "gazelle_py",
@@ -40,14 +42,12 @@ bazel_dep(name = "zlib", version = "1.4", dev_dependency = True)
 bazel_dep(name = "protobuf", version = "37.0")
 
 bazel_dep(name = "redis", version = "7.2.4.bcr.2", dev_dependency = True)
-bazel_dep(name = "rules_distroless", version = "0.11.2", dev_dependency = True)
 bazel_dep(name = "rules_helm", version = "0.39.0", dev_dependency = True)
 bazel_dep(name = "rules_itest", version = "0.0.61", dev_dependency = True)
 bazel_dep(name = "rules_java", version = "9.3.0", dev_dependency = True)
 bazel_dep(name = "rules_nodejs", version = "6.7.7", dev_dependency = True)
 bazel_dep(name = "rules_oci", version = "2.3.5", dev_dependency = True)
 bazel_dep(name = "rules_pkg", version = "1.2.0", dev_dependency = True)
-bazel_dep(name = "rules_python", version = "2.5.2", dev_dependency = True)
 bazel_dep(name = "rules_shell", version = "0.8.0", dev_dependency = True)
 
 archive_override(
@@ -65,19 +65,27 @@ single_version_override(
     patches = ["//bazel/patches:aws-lc-windows-clang-cl.patch"],
 )
 
-# Pin rules_distroless to official release v0.11.2 (not yet on BCR) so
-# `deb_import` includes bazel-contrib/rules_distroless#279
-# (`rctx.repo_metadata(reproducible = True)`), and patch `deb_filemap` with the
-# same `repo_metadata(reproducible = True)` return so all `rules_distroless++apt+*`
-# repos enter Bazel 9's `--repo_contents_cache` instead of re-downloading
-# `.deb` packages on every CI run. Drop once a BCR release includes both fixes.
+# Pin rules_distroless to the perplexityai fork: v0.11.2 plus later upstream
+# fixes and commits not yet upstream. SPACE relies on these:
+# - bazel-contrib/rules_distroless#300 marks `deb_filemap` repos reproducible,
+#   so all `rules_distroless++apt+*` repos enter Bazel 9's
+#   `--repo_contents_cache` instead of re-downloading `.deb` packages on every
+#   CI run.
+# - bazel-contrib/rules_distroless#306 exports each dependency set's transitive
+#   package archives (`resolved_packages.bzl`), so //bazel/seed:dpkg_database
+#   can register every unpacked package, not only the requested ones
+#   `dpkg_status` records.
+# - A dependency on a name resolves to the package with that name before any
+#   package that only provides it, as in APT. The package sets in
+#   MODULE.bazel.lock depend on this.
+# - Its dependencies support Bazel 9, so downstream modules need no
+#   aspect_bazel_lib version floor to build //bazel/seed.
+# Return to the upstream module once a BCR release includes all of these.
 archive_override(
     module_name = "rules_distroless",
-    integrity = "sha256-QsyUvqBqhx3/6Fftqz+m38V9SR/8xO2gjqG1me9jFDA=",
-    patch_strip = 1,
-    patches = ["//bazel/patches:rules-distroless-deb-filemap-reproducible.patch"],
-    strip_prefix = "rules_distroless-0.11.2",
-    urls = ["https://github.com/bazel-contrib/rules_distroless/releases/download/v0.11.2/rules_distroless-v0.11.2.tar.gz"],
+    integrity = "sha256-5vOW+jKOps5JK05lC6E0/8+GUE/rYZXxUcg/p9tow4E=",
+    strip_prefix = "rules_distroless-1c30f381e6b2ab6f85c6047a3dfb441d63aa986c",
+    urls = ["https://github.com/perplexityai/rules_distroless/archive/1c30f381e6b2ab6f85c6047a3dfb441d63aa986c.tar.gz"],
 )
 
 single_version_override(
@@ -414,6 +422,73 @@ http_file(
     urls = ["https://github.com/DataDog/helm-charts/releases/download/datadog-3.233.0/datadog-3.233.0.tgz"],
 )
 
+# Pinned Kind CLI v0.30.0 (matches KIND_DEFAULT_VERSION and digests in
+# infra/space/kind/scripts/install-prereqs.sh; guarded by
+# //bazel/system_tools:test_prereq_pins).
+http_file(
+    name = "kind_linux_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "kind",
+    executable = True,
+    sha256 = "517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889",
+    urls = ["https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64"],
+)
+
+http_file(
+    name = "kind_linux_aarch64",
+    dev_dependency = True,
+    downloaded_file_path = "kind",
+    executable = True,
+    sha256 = "7ea2de9d2d190022ed4a8a4e3ac0636c8a455e460b9a13ccf19f15d07f4f00eb",
+    urls = ["https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-arm64"],
+)
+
+http_file(
+    name = "kind_darwin_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "kind",
+    executable = True,
+    sha256 = "4f0b6e3b88bdc66d922c08469f05ef507d4903dd236e6319199bb9c868eed274",
+    urls = ["https://kind.sigs.k8s.io/dl/v0.30.0/kind-darwin-amd64"],
+)
+
+http_file(
+    name = "kind_darwin_arm64",
+    dev_dependency = True,
+    downloaded_file_path = "kind",
+    executable = True,
+    sha256 = "ceaf40df1d1551c481fb50e3deb5c3deecad5fd599df5469626b70ddf52a1518",
+    urls = ["https://kind.sigs.k8s.io/dl/v0.30.0/kind-darwin-arm64"],
+)
+
+# Match kubectl_linux_x86_64 above. Kind runs Kubernetes 1.34.0.
+http_file(
+    name = "kubectl_linux_aarch64",
+    dev_dependency = True,
+    downloaded_file_path = "kubectl",
+    executable = True,
+    sha256 = "58f82f9fe796c375c5c4b8439850b0f3f4d401a52434052f2df46035a8789e25",
+    urls = ["https://dl.k8s.io/release/v1.35.0/bin/linux/arm64/kubectl"],
+)
+
+http_file(
+    name = "kubectl_darwin_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "kubectl",
+    executable = True,
+    sha256 = "2447cb78911b10a667202b078eeb30541ec78d1280c3682921dc81607e148d96",
+    urls = ["https://dl.k8s.io/release/v1.35.0/bin/darwin/amd64/kubectl"],
+)
+
+http_file(
+    name = "kubectl_darwin_arm64",
+    dev_dependency = True,
+    downloaded_file_path = "kubectl",
+    executable = True,
+    sha256 = "cf699c56340dc775230fde4ef84237d27563ea6ef52164c7d078072b586c3918",
+    urls = ["https://dl.k8s.io/release/v1.35.0/bin/darwin/arm64/kubectl"],
+)
+
 # OpenAPI Generator v7.25.0, the release scripts/check-sdk-generation.sh
 # takes as a container image. The digest matches Maven Central's published
 # SHA-1 for the same file (56a9bb79e3bb565f477eddca2c6daa288a9c6f35).
@@ -585,6 +660,15 @@ exports_files(["mdbook"])
 node = use_extension("@rules_nodejs//nodejs:extensions.bzl", "node", dev_dependency = True)
 node.toolchain(node_version = "22.23.3")
 use_repo(node, "nodejs_toolchains")
+
+# Match chromium-headless-shell in playwright-core 1.64.1 browsers.json.
+http_file(
+    name = "chromium_headless_shell_1248_linux_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "chrome-headless-shell-linux64.zip",
+    sha256 = "c3e50596aef52c58f8fda3c6b3411c33d34c88b177b3ed1c2243359fd3b8ba20",
+    urls = ["https://cdn.playwright.dev/builds/cft/156.0.8078.4/linux64/chrome-headless-shell-linux64.zip"],
+)
 
 pnpm = use_extension("@aspect_rules_js//npm:extensions.bzl", "pnpm", dev_dependency = True)
 use_repo(pnpm, "pnpm")
@@ -881,7 +965,10 @@ use_repo(apt, "worker_noble_apt")
 # rules_distroless. Matches templates/firecracker/recipes/seed.toml: the
 # snapshot timestamp tracks the recipe's minimal cloud image date
 # (release-20260908), so both seed paths resolve the same archive state.
-apt.sources_list(
+# Non-dev so downstream modules can build @space//bazel/seed:rootfs; the other
+# apt dependency sets stay on the dev-only proxy above.
+seed_apt = use_extension("@rules_distroless//apt:extensions.bzl", "apt")
+seed_apt.sources_list(
     allow_unsigned = True,
     architectures = [
         "amd64",
@@ -899,7 +986,7 @@ apt.sources_list(
     types = ["deb"],
     uris = ["https://snapshot.ubuntu.com/ubuntu/20260908T000000Z"],
 )
-apt.install(
+seed_apt.install(
     dependency_set = "seed_resolute_apt",
     packages = [
         "apt",
@@ -949,7 +1036,7 @@ apt.install(
         "resolute-security",
     ],
 )
-use_repo(apt, "seed_resolute_apt")
+use_repo(seed_apt, "seed_resolute_apt")
 
 http_archive(
     name = "aws_cli_linux_x86_64",
@@ -1125,3 +1212,28 @@ apt.install(
     ],
 )
 use_repo(apt, "guest_kernel_qemu_apt", "guest_kernel_toolchain_apt")
+
+# Standalone UI test runtime using the Jammy amd64 snapshot above.
+apt.install(
+    dependency_set = "ui_chromium_apt",
+    packages = [
+        "fonts-liberation",
+        # Pin ALSA itself, not liboss4-salsa-asound2's virtual Provides.
+        "libasound2 (= 1.2.6.1-1ubuntu1.1)",
+        "libatk-bridge2.0-0",
+        "libgbm1",
+        "libnss3",
+        "libudev1",
+        "libxcomposite1",
+        "libxdamage1",
+        "libxfixes3",
+        "libxkbcommon0",
+        "libxrandr2",
+    ],
+    suites = [
+        "jammy",
+        "jammy-updates",
+        "jammy-security",
+    ],
+)
+use_repo(apt, "ui_chromium_apt")

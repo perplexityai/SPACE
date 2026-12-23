@@ -194,12 +194,12 @@ output "vpc_cni_service_account_role_arn" {
 }
 
 output "credential_manager_role_arn" {
-  description = "IAM role ARN backing the credmgr ServiceAccount via IRSA. Wire this into deploy/{env}/space-worker.values.yaml under credentialManager.serviceAccount.annotations."
+  description = "ARN of the node-local credential manager's IAM role. The role has no AWS permissions and the module keeps it free of managed policies; it is exported so a calling root can verify that."
   value       = module.credential_manager_iam.role_arn
 }
 
 output "credential_manager_service_account_annotations" {
-  description = "Annotation map to apply to the credmgr Kubernetes ServiceAccount. Cloud-specific (EKS emits eks.amazonaws.com/role-arn); the chart consumes this opaquely."
+  description = "Annotation map that binds the node-local credential manager's ServiceAccount to its IAM role. The role has no AWS permissions, so the node agent works without this annotation; it authenticates to the credential authority with a Kubernetes projected token."
   value       = module.credential_manager_iam.service_account_annotations
 }
 

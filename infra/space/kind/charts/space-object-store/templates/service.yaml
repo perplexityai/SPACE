@@ -7,6 +7,9 @@ metadata:
     app.kubernetes.io/name: space-object-store
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
+  {{- if .Values.service.nodePort }}
+  type: NodePort
+  {{- end }}
   selector:
     app.kubernetes.io/name: space-object-store
     app.kubernetes.io/instance: {{ .Release.Name }}
@@ -14,6 +17,9 @@ spec:
     - name: s3
       port: {{ .Values.service.s3Port }}
       targetPort: s3
+      {{- with .Values.service.nodePort }}
+      nodePort: {{ . }}
+      {{- end }}
       protocol: TCP
 ---
 # versitygw's IAM service (templates/iam.yaml): the IAM and STS API over TLS

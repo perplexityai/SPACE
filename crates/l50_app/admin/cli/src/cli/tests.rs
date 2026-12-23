@@ -351,3 +351,120 @@ fn update_args_for(template: &str) -> WarmPoolUpdateArgs {
         json: false,
     }
 }
+
+fn parse_drain(args: &[&str]) -> Result<Cli, clap::Error> {
+    let argv = ["space-admin-cli", "drain-node"]
+        .into_iter()
+        .chain(args.iter().copied());
+    Cli::try_parse_from(argv)
+}
+
+#[test]
+fn drain_node_parses_legacy_v1_and_explicit_v2_requests() {
+    use pplx_space_admin_protocol::{DrainRequest, NodeDrainEngine};
+    use pplx_space_node_model::NodeDrainMode;
+
+    let uuid = "11111111-2222-3333-4444-555555555555";
+    let max_hold = MAX_V2_HOLD_SECONDS.to_string();
+
+    for (args, expected) in [
+        (&["11111111"][..], DrainRequest::default()),
+        (
+            &[uuid, "--forced", "--no-replace-after-terminate"],
+            DrainRequest {
+                replace_after_terminate: Some(false),
+                mode: NodeDrainMode::Forced,
+                ..DrainRequest::default()
+            },
+        ),
+        (
+            &[
+                uuid,
+                "--engine",
+                "v2",
+                "--hold-seconds",
+                "0",
+                "--no-replace-after-terminate",
+            ],
+            DrainRequest {
+                replace_after_terminate: Some(false),
+                require_undrained: true,
+                engine: Some(NodeDrainEngine::V2),
+                hold_seconds: Some(0),
+                ..DrainRequest::default()
+            },
+        ),
+        (
+            &[uuid, "--engine", "v2", "--hold-seconds", &max_hold],
+            DrainRequest {
+                require_undrained: true,
+                engine: Some(NodeDrainEngine::V2),
+                hold_seconds: Some(MAX_V2_HOLD_SECONDS),
+                ..DrainRequest::default()
+            },
+        ),
+    ] {
+        let Commands::Drain {
+            no_replace_after_terminate,
+            forced,
+            engine,
+            hold_seconds,
+            ..
+        } = parse_drain(args)
+            .unwrap_or_else(|e| panic!("{args:?}: {e}"))
+            .command
+        else {
+            panic!("expected drain-node");
+        };
+        let actual =
+            crate::build_drain_request(engine, hold_seconds, forced, no_replace_after_terminate);
+        assert_eq!(actual.engine, expected.engine, "{args:?}");
+        assert_eq!(actual.hold_seconds, expected.hold_seconds, "{args:?}");
+        assert_eq!(actual.mode, expected.mode, "{args:?}");
+        assert_eq!(
+            actual.require_undrained, expected.require_undrained,
+            "{args:?}"
+        );
+        assert_eq!(
+            actual.replace_after_terminate, expected.replace_after_terminate,
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn drain_node_rejects_invalid_v2_flag_combinations_and_holds() {
+    let uuid = "11111111-2222-3333-4444-555555555555";
+    let over_max = (MAX_V2_HOLD_SECONDS + 1).to_string();
+
+    for args in [
+        &[uuid, "--engine", "v2"][..],
+        &[uuid, "--hold-seconds", "0"],
+        &[uuid, "--engine", "v2", "--hold-seconds", "0", "--forced"],
+        &[uuid, "--engine", "v2", "--forced"],
+        &[uuid, "--hold-seconds", "0", "--forced"],
+        &[uuid, "--engine", "v1"],
+        &[uuid, "--engine", "v1", "--hold-seconds", "0"],
+        &[uuid, "--engine", "V2", "--hold-seconds", "0"],
+        &[uuid, "--engine", "v2", "--hold-seconds", "-1"],
+        &[uuid, "--engine", "v2", "--hold-seconds", "abc"],
+        &[uuid, "--engine", "v2", "--hold-seconds", &over_max],
+        &[
+            uuid,
+            "--engine",
+            "v2",
+            "--hold-seconds",
+            "18446744073709551616",
+        ],
+        &[
+            uuid,
+            "22222222-3333-4444-5555-666666666666",
+            "--engine",
+            "v2",
+            "--hold-seconds",
+            "0",
+        ],
+    ] {
+        assert!(parse_drain(args).is_err(), "args must fail parse: {args:?}");
+    }
+}

@@ -102,6 +102,13 @@ until it appears to be a timeout. Missing connectivity remains bounded by the
 readiness deadline. Restore failures retain the existing activation cleanup and
 snapshot retry paths.
 
+This range is for running sandboxes. A template that you build from needs guest
+0.8.0 or later; rebuild an older one first.
+
+Seeds trust no SSH key and have no SSH listener on the network. A builder from
+before `spaced` became the default transport can build from them only with
+`SPACE_BUILDER_TRANSPORT=spaced`, so set that when you roll one back.
+
 Existing RPC fallbacks remain necessary at the 0.1.0 minimum. Features introduced
 later may require a newer guest and return an explicit unsupported-feature
 response; existing operations must continue working. Raising the minimum to
@@ -137,11 +144,17 @@ the baseline in the workspace; it does not create a release tag or implement
 serialized publication. Release owners must coordinate subsequent version
 allocations against main and advance both workspace version and guest marker
 for every guest-relevant change before publishing it to existing guests.
-When advancing the workspace version in `Cargo.toml`, also update `version` in
-`MODULE.bazel`, `_WORKSPACE_VERSION` in `bazel/rust.bzl`, and any explicit
-`version` or `CARGO_PKG_VERSION` values in `crates/**/BUILD.bazel` (and refresh
-generated files via `bazel run //bazel/gazelle:gazelle`) so Bazel-built binaries report the
-same version.
+`WORKSPACE_VERSION` in `bazel/core/version.bzl` is the single source of the
+workspace version. Bazel targets load it: the Rust macros default `version`
+(and so `CARGO_PKG_VERSION`) to it, and it supplies the seed rootfs
+`/etc/spaced/version` and the guest-update catalog. To advance it, run
+`bazel run //bazel/version:sync_workspace_version -- --set X.Y.Z`, which also
+regenerates the literals in `Cargo.toml`, `MODULE.bazel`, `Cargo.lock` and
+`fuzz/Cargo.lock`. `//bazel/version:sync_workspace_version_test` fails if any of
+them drift. Do not set `version` or `CARGO_PKG_VERSION` in `BUILD.bazel` files.
+Run the command when nothing else is writing those files in the checkout, and
+review the resulting diff. If it is interrupted, rerun it with the same
+`--set X.Y.Z` to finish.
 Within the same recovery contract and architecture, never install a target
 catalog offering existing guests bytes different from an earlier target with
 the same workspace version. Different platform/architecture entries may share

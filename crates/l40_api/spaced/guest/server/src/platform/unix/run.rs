@@ -45,6 +45,8 @@ pub enum RunSpacedGuestError {
     },
     #[error(transparent)]
     FilesystemWorker(#[from] RunFilesystemWorkerError),
+    #[error("SFTP worker failed: {0}")]
+    SftpWorker(#[source] std::io::Error),
     #[error("failed to build the spaced guest Tokio runtime: {0}")]
     Runtime(#[source] std::io::Error),
     #[error(transparent)]
@@ -70,6 +72,9 @@ const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// start only after switching process credentials. The daemon's runtime,
 /// [`SERVICE_NAME`] telemetry and signal-driven shutdown remain separate.
 pub fn run(config: SpacedGuestRunConfig) -> Result<(), RunSpacedGuestError> {
+    if crate::platform::unix::sftp_worker_requested() {
+        return crate::platform::unix::run_sftp_worker().map_err(RunSpacedGuestError::SftpWorker);
+    }
     if filesystem_worker_requested() {
         run_filesystem_worker_from_environment()?;
         return Ok(());

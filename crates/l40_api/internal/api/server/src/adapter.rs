@@ -1655,6 +1655,7 @@ impl ClusterApi for ClusterApiService {
 
         let mut parsed = Vec::with_capacity(request.states.len());
         let mut seen_sandbox_ids = std::collections::HashSet::with_capacity(request.states.len());
+        let mut rejected_errors = Vec::new();
         for item in request.states {
             let sandbox_id =
                 SandboxId::from_uuid(parse_uuid_field(&item.sandbox_id, "sandbox_id")?);
@@ -1705,6 +1706,19 @@ impl ClusterApi for ClusterApiService {
                         })
                 })
                 .transpose()?;
+            if let Some(caps) = &guest_capabilities {
+                // The store pins the fingerprint, so the key it stands for must
+                // be the one clients are given. One bad report must not fail
+                // the other sandboxes in the batch.
+                if !ssh_host_key_matches_fingerprint(caps) {
+                    tracing::warn!(%sandbox_id, "rejecting inconsistent sandbox ssh host key report");
+                    rejected_errors.push(SandboxGuestConfigApplyStateError {
+                        sandbox_id: sandbox_id.to_string(),
+                        error: "ssh host key does not match its fingerprint".to_string(),
+                    });
+                    continue;
+                }
+            }
             parsed.push((
                 sandbox_id,
                 attempted_generation,
@@ -1748,14 +1762,16 @@ impl ClusterApi for ClusterApiService {
         .map_err(|err| Status::internal(format!("update sandbox guest config states: {err}")))?;
 
         let accepted = usize_to_u64(parsed.len().saturating_sub(missed.len()));
-        let errors = missed
-            .into_iter()
-            .map(|sandbox_id| SandboxGuestConfigApplyStateError {
-                sandbox_id: sandbox_id.to_string(),
-                error: "sandbox not found, not assigned to this node, or stale generation"
-                    .to_string(),
-            })
-            .collect();
+        let mut errors = rejected_errors;
+        errors.extend(
+            missed
+                .into_iter()
+                .map(|sandbox_id| SandboxGuestConfigApplyStateError {
+                    sandbox_id: sandbox_id.to_string(),
+                    error: "sandbox not found, not assigned to this node, stale generation, or changed ssh host key"
+                        .to_string(),
+                }),
+        );
 
         Ok(Response::new(PublishSandboxGuestConfigStatesResponse {
             accepted,
@@ -1861,4 +1877,32 @@ fn release_cache_partition(environment: Option<&str>) -> Option<&str> {
 fn cached_build_hash(hash: String) -> String {
     hash.parse::<pplx_space_content_digest::ContentHash>()
         .map_or(hash, |parsed| parsed.to_string())
+}
+
+/// Whether a reported SSH host key and fingerprint describe the same Ed25519
+/// key. Both may be absent, but not one without the other. The first one stored
+/// stays, so a key no client could use must not get there.
+fn ssh_host_key_matches_fingerprint(
+    caps: &pplx_space_guest_config::ObservedGuestCapabilities,
+) -> bool {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+    use sha2::Digest as _;
+
+    /// RFC 8709: the key type and the length of the 32 bytes that follow.
+    const ED25519_PREFIX: &[u8] = b"\0\0\0\x0bssh-ed25519\0\0\0\x20";
+
+    match (&caps.ssh_host_key_public, &caps.ssh_host_key_fingerprint) {
+        (None, None) => true,
+        (Some(public), Some(fingerprint)) => public
+            .strip_prefix("ssh-ed25519 ")
+            .and_then(|blob| STANDARD.decode(blob).ok())
+            .filter(|blob| blob.len() == ED25519_PREFIX.len() + 32)
+            .filter(|blob| blob.starts_with(ED25519_PREFIX))
+            .is_some_and(|blob| {
+                let digest = STANDARD_NO_PAD.encode(sha2::Sha256::digest(blob));
+                fingerprint.strip_prefix("SHA256:") == Some(digest.as_str())
+            }),
+        _ => false,
+    }
 }

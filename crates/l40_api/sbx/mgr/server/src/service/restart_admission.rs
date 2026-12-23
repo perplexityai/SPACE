@@ -282,6 +282,7 @@ restart_rpcs! {
     SandboxResolveSandboxMemory => ("/space.sandbox.manager.v1.SandboxManager/ResolveSandboxMemory", ReadOnly),
     SandboxServicePortIngress => ("/space.sandbox.manager.v1.SandboxManager/ServicePortIngress", ReadOnlyWithNarrowStateWrites),
     HostSetActivityState => ("/space.spaced.host.control.v1.HostControl/SetActivityState", StateWriter),
+    HostReportSshPresence => ("/space.spaced.host.control.v1.HostControl/ReportSshPresence", StateWriter),
     HostRequestActiveFor => ("/space.spaced.host.control.v1.HostControl/RequestActiveFor", StateWriter),
     HostRequestShutdown => ("/space.spaced.host.control.v1.HostControl/RequestShutdown", ReadOnly),
     HostGetNetworkPolicy => ("/space.spaced.host.control.v1.HostControl/GetNetworkPolicy", ReadOnlyWithNarrowStateWrites),

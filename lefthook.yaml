@@ -7,17 +7,30 @@
 # Hooks run automatically on `git commit` and `git push`. To run manually:
 #   lefthook run pre-commit
 #   lefthook run pre-push
+#   lefthook run pre-push --all-files   # check the whole tree, not just the push
+#
+# Hooks need only `bazel` on PATH: Rust, Go and Buildifier come from the
+# versions pinned in MODULE.bazel, so a hook and its CI job agree. `pre-commit`
+# fixes staged files in place; `pre-push` only checks.
 
 pre-commit:
   parallel: true
   commands:
     rust-fmt:
       glob: "*.rs"
-      run: rustfmt --edition 2024 {staged_files}
+      # rules_rust's `bazel run` wrapper for rustfmt crashes Bazel 9.4, so run
+      # the toolchain's binary directly.
+      run: |
+        set -eu
+        rustfmt=@rules_rust//rust/toolchain:current_rustfmt_toolchain
+        bazel build --ui_event_filters=-info --noshow_progress "$rustfmt"
+        exec_root="$(bazel info execution_root)"
+        rustfmt="$(bazel cquery --ui_event_filters=-info --noshow_progress --output=files "$rustfmt")"
+        "$exec_root/$rustfmt" --edition 2024 {staged_files}
       stage_fixed: true
       fail_text: |
         Rust formatting failed.
-        Run `cargo fmt --all` to inspect formatting issues.
+        rustfmt could not parse or format the staged files; fix the errors above.
 
     buildifier:
       glob: "{*.bazel,*.bzl,BUILD,**/BUILD,WORKSPACE,**/WORKSPACE}"
@@ -44,58 +57,64 @@ pre-commit:
 pre-push:
   parallel: false
   commands:
+    # Builds the rustfmt and Clippy targets from bazel-rust-static-ci.yml
+    # (without that workflow's --config=ci or its separate test steps).
     rust-fmt:
       glob: "*.rs"
-      run: cargo fmt --all -- --check
+      run: bazel build --config=rustfmt --build_tag_filters=-itest-wrapper //crates/... //fuzz/... //scripts:env_contract_generator
       fail_text: |
         Rust formatting check failed.
-        Run `cargo fmt --all` to fix formatting issues.
-
-    rust-check:
-      glob: "*.rs"
-      run: cargo check --workspace --locked
-      fail_text: |
-        Rust compilation check failed.
-        Fix the compilation errors above before pushing.
+        Run `lefthook run pre-commit --command rust-fmt --file <file>` to fix formatting.
 
     rust-clippy:
-      glob: "*.rs"
-      run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+      glob: "{*.rs,*.bzl,*BUILD.bazel,*Cargo.toml,Cargo.lock,MODULE.bazel,clippy.toml}"
+      run: |
+        bazel build --config=clippy --build_tag_filters=-itest-wrapper \
+          //crates/... //fuzz/... //scripts:env_contract_generator \
+          //bazel:isolated_feature_clippy //bazel:windows_guest_clippy
       fail_text: |
-        Clippy found warnings (treated as errors).
-        Fix the clippy warnings above before pushing.
+        Rust failed to compile, or Clippy found warnings (treated as errors).
+        Fix the errors above before pushing.
 
     shim-fmt:
-      root: "shim/"
-      glob: "*.go"
-      run: test -z "$(gofmt -l .)"
+      glob: "shim/*.go"
+      run: |
+        set -eu
+        goroot="$(bazel run --ui_event_filters=-info --noshow_progress @rules_go//go -- env GOROOT)"
+        unformatted="$("$goroot/bin/gofmt" -l {push_files})"
+        [ -z "$unformatted" ] || { printf '%s\n' "$unformatted"; exit 1; }
       fail_text: |
         Go formatting check failed.
-        Run `gofmt -w .` in the shim/ directory to fix formatting.
+        Run `"$(bazel run @rules_go//go -- env GOROOT)/bin/gofmt" -w shim` to fix formatting.
 
+    # Building the shim runs the vet analyzers through nogo (MODULE.bazel).
     shim-vet:
-      root: "shim/"
-      glob: "*.go"
-      run: go vet ./...
+      glob: "shim/*"
+      run: bazel build //shim/...
       fail_text: |
-        Go vet found issues in the shim.
-        Fix the vet warnings above before pushing.
+        The shim failed to compile, or Go vet (nogo) found issues.
+        Fix the errors above before pushing.
 
+    buildifier-check:
+      glob: "{*.bazel,*.bzl,BUILD,**/BUILD,WORKSPACE,**/WORKSPACE}"
+      run: |
+        set --
+        for f in {push_files}; do set -- "$@" "$PWD/$f"; done
+        bazel run --ui_event_filters=-info --noshow_progress @buildifier_prebuilt//:buildifier -- -mode=check -lint=warn "$@"
+      fail_text: |
+        Buildifier format/lint check failed.
+        Run `bazel run @buildifier_prebuilt//:buildifier -- -mode=fix -lint=fix <abs-paths>`.
+
+    # The checks below read the whole tree. A plain pre-push skips them when
+    # the push has no existing changed file (for example, a deletion-only
+    # push); `--all-files` always runs them.
     gazelle-diff:
-      only:
-        - run: |
-            base="$(git rev-parse --verify '@{push}' 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || true)"
-            [ -z "$base" ] || git diff --name-only "$base"..HEAD | grep -Eq '(^|/)(Cargo\.toml|Cargo\.lock|go\.mod|go\.sum|BUILD|WORKSPACE)$|\.(rs|go|py|bazel|bzl)$'
       run: bazel run //bazel/gazelle:gazelle -- -mode=diff
       fail_text: |
         Gazelle detected BUILD.bazel drift.
         Run `bazel run //bazel/gazelle:gazelle` to update generated BUILD files.
 
     repo-structure-test:
-      only:
-        - run: |
-            base="$(git rev-parse --verify '@{push}' 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || true)"
-            [ -z "$base" ] || git diff --name-only "$base"..HEAD | grep -Eq '(^|/)(ARCHITECTURE\.toml|architecture-baseline\.toml|Cargo\.toml|Cargo\.lock)$|\.rs$|^db/'
       run: bazel test //bazel:repo_structure_test
       fail_text: |
         Repository structure check failed.
@@ -105,32 +124,15 @@ pre-push:
       run: bash bazel/archcheck_base.sh
 
     migration-guards:
-      only:
-        - run: |
-            if [ -n "${SPACE_MIGRATION_GUARD_BASE:-}" ]; then
-              exit 0
-            fi
-            base="$(git rev-parse --verify '@{push}' 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || true)"
-            [ -z "$base" ] || git diff --name-only "$base"..HEAD | grep -Eq '^db/'
       run: |
         set -eu
-        if [ -n "${SPACE_MIGRATION_GUARD_BASE:-}" ]; then
-          migration_base="${SPACE_MIGRATION_GUARD_BASE}"
-        elif git rev-parse --verify origin/main >/dev/null 2>&1; then
-          migration_base="origin/main"
-        else
-          migration_base=""
-        fi
-        if [ -n "${migration_base}" ]; then
-          export MIGRATION_VERSION_GUARD_BASE_REF="${migration_base}"
-          export MIGRATION_ISOLATION_BASE_REF="${migration_base}"
-          export MIGRATION_SQUAWK_BASE_REF="${migration_base}"
-          export MIGRATION_SQLITE_ROLLBACK_BASE_REF="${migration_base}"
-        fi
+        # Resolve the event (or local tracking branch) before running any guard.
+        SPACE_MIGRATION_GUARD_BASE="$(bash ci/scripts/resolve-migration-base.sh "${SPACE_MIGRATION_EVENT:-local}" "${SPACE_MIGRATION_GUARD_BASE:-}")"
+        export SPACE_MIGRATION_GUARD_BASE
         bash scripts/check-migration-versions.sh
         if [ "${SPACE_PER_COMMIT_MIGRATION_ISOLATION:-false}" = "true" ]; then
-          bash ci/scripts/check-sqlite-migrations-rollback-per-commit.sh "${migration_base}"
-          bash ci/scripts/check-migration-isolation-per-commit.sh "${migration_base}"
+          bash ci/scripts/check-sqlite-migrations-rollback-per-commit.sh "${SPACE_MIGRATION_GUARD_BASE}"
+          bash ci/scripts/check-migration-isolation-per-commit.sh "${SPACE_MIGRATION_GUARD_BASE}"
         else
           bash scripts/check-sqlite-migrations-rollback.sh
           bash scripts/check-postgres-migrations-isolated.sh

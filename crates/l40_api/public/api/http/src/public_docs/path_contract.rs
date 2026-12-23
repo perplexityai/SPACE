@@ -2,7 +2,8 @@ use serde_json::{Map, Value, json};
 
 use super::OPENAPI_HTTP_METHODS;
 use pplx_space_public_api::{
-    OperationId, PublicSandboxId, PublicSnapshotId, SandboxLifecycleAction, SessionKind,
+    OperationId, PublicSandboxId, PublicSnapshotId, PublicVolumeId, SandboxLifecycleAction,
+    SessionKind,
     routes::{
         CHECKPOINT_SANDBOX, CREATE_COMMAND, CREATE_SANDBOX, DELETE_SANDBOX,
         DISABLE_SANDBOX_SNAPSHOTS, ENABLE_SANDBOX_SNAPSHOTS, GET_OPERATION, GET_PROCESS,
@@ -505,6 +506,7 @@ fn path_parameter_schema(name: &str) -> Value {
         }
         "operation_id" => prefixed_uuid_schema(OperationId::PREFIX),
         "snapshot_id" => prefixed_uuid_schema(PublicSnapshotId::PREFIX),
+        "volume_id" => prefixed_uuid_schema(PublicVolumeId::PREFIX),
         "session_id" => {
             let prefixes = SessionKind::ALL
                 .iter()

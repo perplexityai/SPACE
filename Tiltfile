@@ -472,7 +472,7 @@ space_image(
 # (templates/firecracker/seed builder — vsock spaced, FC-bootable) plus the
 # publisher that uploads it to the object store and registers the release through
 # the real ClusterApi RPCs. build-seed.sh skips the privileged rootfs build
-# when its inputs (guest binaries, builder script, recipe, pubkey) are
+# when its inputs (guest binaries, builder script, recipe, operator CA) are
 # unchanged, so watch-mode rebuilds are cheap unless spaced changed. One
 # directory for both steps, resolved once: build-seed.sh writes
 # SPACE_SEED_OUTPUT_DIR (default below), and the image is built from what it
@@ -484,6 +484,7 @@ space_image(
 # reads it.
 SEED_BUILD = " && ".join([
     'seed_dir="${SPACE_SEED_OUTPUT_DIR:-$HOME/.space-devbox/kind/seed/build}"',
+    'SPACE_BUILDER_OPERATOR_SSH_CA_FILE="$HOME/.space-devbox/kind/ssh/operator_ca.pub" ' +
     'SPACE_SEED_OUTPUT_DIR="$seed_dir" SPACE_RUST_BUILD_IMAGE={} bash infra/space/kind/scripts/build-seed.sh'.format(
         RUST_ARTIFACT_IMAGE),
 ])
@@ -497,6 +498,7 @@ SEED_DEPS = RUST_ARTIFACT_DEPS + [
     "templates/firecracker/seed",
     "templates/firecracker/recipes/seed.toml",
     "infra/space/kind/scripts/build-seed.sh",
+    "crates/l40_api/build/mgr/engine/src/operator_ssh/install.sh",
 ]
 SEED_IMAGE_DEPS = SEED_DEPS + [
     "docker/Dockerfile.seed-publish",
@@ -711,13 +713,9 @@ kubectl --context kind-{cluster} label nodes -l 'space.pplx.net/node-pool=infra'
     labels = ["bootstrap"],
 )
 
-# Sandbox SSH keypair Secret — the local stand-in for the AMI's
-# Packer-generated key. build-seed.sh generates the keypair (and bakes the
-# public half into the seed); the private half is mounted into build-manager,
-# which SSHes into build VMs. ssh-keygen here is idempotent and
-# uses the same path build-seed.sh does.
+# The CAs that sign SSH certificates: sandbox owners' and operators'.
 local_resource(
-    "sandbox-ssh-secret",
+    "ssh-ca-secrets",
     cmd = """
 set -eu
 dir="$HOME/.space-devbox/kind/ssh"
@@ -725,10 +723,21 @@ mkdir -p "$dir"
 # k8s_yaml resources and local_resources reconcile concurrently on a cold
 # cluster. Apply the same idempotent Namespace manifest before the Secret.
 kubectl --context kind-{cluster} apply -f infra/space/kind/manifests/namespace.yaml >/dev/null
-[ -f "$dir/sandbox_ed25519" ] || ssh-keygen -q -t ed25519 -N '' -C space-sandbox-local -f "$dir/sandbox_ed25519"
-kubectl --context kind-{cluster} -n {ns} create secret generic space-sandbox-ssh \\
-  --from-file=sandbox_ed25519="$dir/sandbox_ed25519" \\
-  --from-file=sandbox_ed25519.pub="$dir/sandbox_ed25519.pub" \\
+# The key the API signs sandbox SSH certificates with. Its public half is a
+# Secret of its own: a node can read every key of a Secret its pods use.
+[ -f "$dir/user_ca" ] || ssh-keygen -q -t ed25519 -N '' -C space-ssh-user-ca-local -f "$dir/user_ca"
+kubectl --context kind-{cluster} -n {ns} create secret generic space-ssh-user-ca \\
+  --from-file=user_ca="$dir/user_ca" \\
+  --dry-run=client -o yaml | kubectl --context kind-{cluster} apply -f -
+kubectl --context kind-{cluster} -n {ns} create secret generic space-ssh-user-ca-public \\
+  --from-file=user_ca.pub="$dir/user_ca.pub" \\
+  --dry-run=client -o yaml | kubectl --context kind-{cluster} apply -f -
+# Signs the operators' break-glass certificates. The private half is here for the
+# smoke tests; a real cluster keeps it out of the cluster.
+[ -f "$dir/operator_ca" ] || ssh-keygen -q -t ed25519 -N '' -C space-operator-ssh-ca-local -f "$dir/operator_ca"
+kubectl --context kind-{cluster} -n {ns} create secret generic space-operator-ssh-ca \\
+  --from-file=ca="$dir/operator_ca" \\
+  --from-file=ca.pub="$dir/operator_ca.pub" \\
   --dry-run=client -o yaml | kubectl --context kind-{cluster} apply -f -
 """.format(cluster = KIND_CLUSTER, ns = NAMESPACE),
     labels = ["bootstrap"],
@@ -804,7 +813,7 @@ local_resource(
 # runs for minutes. It waits for the serial bootstrap resources because Tilt
 # holds those while anything else is building; install-space-shim runs in
 # parallel, so it is not one of them.
-RUST_ARTIFACTS_AFTER = ["label-kind-workers", "label-kind-infra", "sandbox-ssh-secret",
+RUST_ARTIFACTS_AFTER = ["label-kind-workers", "label-kind-infra", "ssh-ca-secrets",
                         "internal-rpc-tls", "check-kind-node-image"]
 if not LOCAL_BAZEL:
     local_resource(
@@ -850,7 +859,7 @@ local_resource(
     deps = SEED_IMAGE_DEPS + (BAZEL_DEPS if LOCAL_BAZEL else []),
     allow_parallel = True,
     resource_deps = (
-        ["label-kind-infra", "sandbox-ssh-secret"]
+        ["label-kind-infra", "ssh-ca-secrets"]
         if LOCAL_BAZEL else
         ["rust-artifacts", "label-kind-infra"]
         if SEED_PUBLISH_PREBUILT else
@@ -1159,7 +1168,7 @@ for line in NODE_RELEASES:
         "{}-{}".format(release, service),
         labels = ["node-" + role],
         resource_deps = ["check-kind-node-image", "label-kind-workers", "label-kind-infra",
-                         "sandbox-ssh-secret", "internal-rpc-tls"] + (["seed-direct-node-ids"] if DIRECT else []),
+                         "ssh-ca-secrets", "internal-rpc-tls"] + (["seed-direct-node-ids"] if DIRECT else []),
     )
 
 # The Direct substrate lane's node registration (register-direct-nodes.sh):

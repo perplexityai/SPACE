@@ -2,14 +2,14 @@
 #
 # This module establishes the *workload identity* — the IAM role that the
 # credmgr pod assumes via IRSA — and nothing else. No `aws_iam_role_policy`
-# is attached here. The owning stack attaches only the scoped storage
-# permissions that node services obtain through ExchangeToken; organization
-# key access remains at the external branching-key broker.
+# is attached here, and the owning stack attaches none either: the node-local
+# credential manager forwards ExchangeToken to the credential authority, which
+# issues the scoped storage credentials. Organization key access remains at
+# the external branching-key broker.
 #
-# Deploying this module alone is a strict no-op for the credmgr's runtime
-# behavior: the role exists and the SA can assume it, but the role is not
-# granted any AWS action. That keeps identity construction separate from the
-# reviewed, purpose-specific policies attached by the owning stack.
+# Deploying this module is a strict no-op for the credmgr's runtime behavior:
+# the role exists and the SA can assume it, but the role is not granted any
+# AWS action.
 #
 # Cross-cloud note: this is the AWS/EKS implementation. To run credmgr on
 # GKE or AKS, the parallel module would live at

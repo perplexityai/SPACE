@@ -47,41 +47,59 @@ async fn gateway_identity_mapping_preserves_exact_pid_and_lifecycle_authority() 
         .expect("stopped gateway denied");
 }
 
+/// A resume that never reached the VM, because node-manager was unreachable
+/// or refused it before start, returns only its own `resuming` row to
+/// `paused`; a Stop or Delete admitted meanwhile keeps its row.
 #[test]
-fn connection_failure_rolls_back_only_the_admitted_resume() {
+fn unstarted_resume_rolls_back_only_the_admitted_resume() {
+    let refusal = || {
+        pplx_space_common_grpc::refused_before_start(
+            Status::unavailable("synthetic refusal"),
+            std::time::Duration::from_secs(1),
+        )
+    };
     for state in [
         SandboxState::Resuming,
         SandboxState::Deleting,
         SandboxState::Stopping,
     ] {
-        let conn = crate::db::test_conn();
-        let id = SandboxId::new().to_string();
-        crate::db::fixture::insert_test_sandbox(&conn, &id, state);
-        let db = crate::db::SharedConnection::new(conn);
-        let error = resident_resume_connect_error(
-            &db,
-            &id,
-            super::super::tail_support::NodeManagerConnectError::Client(
-                "injected disconnect".into(),
-            ),
-        );
-        let conn = db.lock().unwrap();
-        let expected = if state == SandboxState::Resuming {
-            SandboxState::Paused
-        } else {
-            state
-        };
-        assert_eq!(
-            crate::db::get_sandbox(&conn, &id).unwrap().unwrap().state,
-            SandboxStatus::from(expected)
-        );
-        assert_eq!(
-            error.code(),
-            if state == SandboxState::Resuming {
-                tonic::Code::Unavailable
+        for refused in [false, true] {
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            crate::db::fixture::insert_test_sandbox(&conn, &id, state);
+            let db = crate::db::SharedConnection::new(conn);
+            let error = if refused {
+                resident_resume_refused_error(&db, &id, refusal())
             } else {
-                tonic::Code::Aborted
-            }
-        );
+                resident_resume_connect_error(
+                    &db,
+                    &id,
+                    super::super::tail_support::NodeManagerConnectError::Client(
+                        "injected disconnect".into(),
+                    ),
+                )
+            };
+            let context = format!("{state:?}, refused: {refused}");
+            let conn = db.lock().unwrap();
+            let expected = if state == SandboxState::Resuming {
+                SandboxState::Paused
+            } else {
+                state
+            };
+            assert_eq!(
+                crate::db::get_sandbox(&conn, &id).unwrap().unwrap().state,
+                SandboxStatus::from(expected),
+                "{context}"
+            );
+            assert_eq!(
+                error.code(),
+                if state == SandboxState::Resuming {
+                    tonic::Code::Unavailable
+                } else {
+                    tonic::Code::Aborted
+                },
+                "{context}"
+            );
+        }
     }
 }

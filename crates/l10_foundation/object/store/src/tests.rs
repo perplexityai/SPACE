@@ -988,3 +988,173 @@ async fn ranged_download_does_not_retry_a_changed_object() {
     );
     assert_eq!(download.faulty_requests, 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_streamed_to_writer_reorders_ranged_and_single_get_into_sink() {
+    use crate::test_support::{Recorder, credentials, serve, store};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SharedSink {
+        buf: Arc<std::sync::Mutex<Vec<u8>>>,
+        finished: Arc<AtomicBool>,
+    }
+    impl std::io::Write for SharedSink {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf
+                .lock()
+                .map_err(|_| std::io::Error::other("poisoned"))?
+                .extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl FinishingWrite for SharedSink {
+        fn finish(self: Box<Self>) -> std::io::Result<bool> {
+            self.finished.store(true, Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+    struct NoopAdmission;
+    #[async_trait::async_trait]
+    impl DecodeAdmission for NoopAdmission {
+        async fn admit(
+            &self,
+            _object_size: u64,
+        ) -> Result<Option<DecodeGuard>, DecodeAdmissionError> {
+            Ok(None)
+        }
+    }
+
+    use axum::http::{HeaderMap, Method, StatusCode, header};
+    use axum::response::IntoResponse;
+
+    const CHUNK: usize = 256 * 1024;
+    for (total_len, expect_ranged) in [(4 * CHUNK, true), (1024, false)] {
+        let object: Bytes = (0..total_len).map(|i| (i % 251) as u8).collect();
+        let observed_ranges = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let single_gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let later_range_seen = Arc::new(tokio::sync::Notify::new());
+        let first_delayed = Arc::new(AtomicBool::new(false));
+        let router = axum::Router::new().fallback({
+            let object = object.clone();
+            let observed_ranges = observed_ranges.clone();
+            let single_gets = single_gets.clone();
+            let later_range_seen = later_range_seen.clone();
+            let first_delayed = first_delayed.clone();
+            move |method: Method, headers: HeaderMap| {
+                let object = object.clone();
+                let observed_ranges = observed_ranges.clone();
+                let single_gets = single_gets.clone();
+                let later_range_seen = later_range_seen.clone();
+                let first_delayed = first_delayed.clone();
+                async move {
+                    let etag = [
+                        (header::ETAG, CHUNK_TEST_ETAG.to_string()),
+                        (header::CONTENT_LENGTH, object.len().to_string()),
+                    ];
+                    if method == Method::HEAD {
+                        return (StatusCode::OK, etag).into_response();
+                    }
+                    let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+                    else {
+                        single_gets.fetch_add(1, Ordering::SeqCst);
+                        return (StatusCode::OK, etag, object).into_response();
+                    };
+                    observed_ranges.lock().unwrap().push(range.to_string());
+                    let (start, end) = range
+                        .strip_prefix("bytes=")
+                        .and_then(|span| span.split_once('-'))
+                        .map(|(s, e)| (s.parse::<usize>().unwrap(), e.parse::<usize>().unwrap()))
+                        .expect("range header");
+                    // Delay the first chunk until a later chunk has arrived so
+                    // the streamed sink must reorder out-of-order range completions.
+                    // A later chunk can arrive before chunk 0 starts waiting, so it
+                    // signals with `notify_one`, which keeps a permit for a waiter
+                    // that has not registered yet; `notify_waiters` would drop it.
+                    if start == 0 {
+                        let notified = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            later_range_seen.notified(),
+                        )
+                        .await;
+                        assert!(
+                            notified.is_ok(),
+                            "later range must arrive concurrently while chunk 0 is held"
+                        );
+                        first_delayed.store(true, Ordering::SeqCst);
+                    } else {
+                        later_range_seen.notify_one();
+                    }
+                    let chunk = object.slice(start..=end);
+                    let head = [
+                        (header::ETAG, CHUNK_TEST_ETAG.to_string()),
+                        (header::CONTENT_LENGTH, chunk.len().to_string()),
+                        (
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{}", object.len()),
+                        ),
+                    ];
+                    (StatusCode::PARTIAL_CONTENT, head, chunk).into_response()
+                }
+            }
+        });
+        let endpoint = serve(router).await;
+        let recorder = Arc::new(Recorder::default());
+        let mut client = store(
+            S3Timeouts::resolve(|_| None),
+            Duration::from_secs(1),
+            &recorder,
+        );
+        client.download_chunk_size = CHUNK;
+        client.download_reader_concurrency = client.download_reader_concurrency.max(2);
+
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let finished = Arc::new(AtomicBool::new(false));
+        let seen_size = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let sink_buf = buf.clone();
+        let sink_finished = finished.clone();
+        let sink_size = seen_size.clone();
+        let (wire_bytes, decoded) = client
+            .get_streamed_to_writer(
+                &credentials(),
+                crate::test_support::target(&endpoint),
+                &NoopAdmission,
+                Box::new(move |size| {
+                    sink_size.store(size, Ordering::SeqCst);
+                    Ok(Box::new(SharedSink {
+                        buf: sink_buf,
+                        finished: sink_finished,
+                    }))
+                }),
+            )
+            .await
+            .expect("streamed download into sink should succeed");
+
+        let ranges = observed_ranges.lock().unwrap();
+        if expect_ranged {
+            assert!(
+                ranges.len() >= 2,
+                "expected multiple ranged GETs for 1 MiB object, got {:?}",
+                *ranges
+            );
+            assert!(
+                first_delayed.load(Ordering::SeqCst),
+                "chunk 0 must have completed after a later chunk to exercise reordering"
+            );
+        } else {
+            assert!(
+                ranges.is_empty(),
+                "expected zero ranged GETs for 1024-byte object, got {:?}",
+                *ranges
+            );
+            assert_eq!(single_gets.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(wire_bytes, total_len as u64);
+        assert_eq!(seen_size.load(Ordering::SeqCst), total_len as u64);
+        assert!(decoded);
+        assert!(finished.load(Ordering::SeqCst));
+        assert_eq!(buf.lock().unwrap().as_slice(), object.as_ref());
+    }
+}

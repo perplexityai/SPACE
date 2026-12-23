@@ -628,7 +628,7 @@ def _run_all(
         # caller's environment says; its scenarios rely on that. The only
         # exception is SPACE_SMOKE_FIXTURE_VERIFIED=1 with SKIP_BOOTSTRAP=1,
         # set by the Bazel rules_systemtest Kind wrapper immediately after
-        # up.sh verified a freshly provisioned cluster and its image provenance.
+        # the fixture verified a fresh cluster and its live image provenance.
         suite_environment = dict(os.environ)
         suite_environment.pop(SUITE_BOOTSTRAPPED_ENV, None)
         suite_environment.pop(SUITE_ECW_API_KEY_ENV, None)
@@ -846,6 +846,20 @@ def _apply_telemetry_mode(
     declared = tuple(scenario for scenario in scenarios if scenario.telemetry_mode is not None)
     if not declared:
         return scenarios, None
+    receipt = os.getenv("SPACE_KIND_BACKENDS_STATUS")
+    if receipt:
+        # Only this selection queries OTel. The fixture holds the exclusive
+        # lock until Helm and all three port-forwards are ready, or failed.
+        import fcntl
+
+        try:
+            with Path(receipt).open(encoding="utf-8") as status:
+                fcntl.flock(status, fcntl.LOCK_SH)
+                result = status.read().strip()
+        except OSError as error:
+            return scenarios, f"cannot read Kind observability status: {error}"
+        if result != "ready":
+            return scenarios, f"Kind observability not ready: {result or 'installer stopped'}"
     # Read from the bench, not this runner's environment, so a SKIP_BOOTSTRAP
     # run is classified by what the bench actually runs. Only a known mode
     # skips: a bench the probe cannot classify keeps these scenarios, whose own

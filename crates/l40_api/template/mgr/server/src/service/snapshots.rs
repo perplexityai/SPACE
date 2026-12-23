@@ -73,6 +73,7 @@ pub(super) fn base_snapshot_create_request(
         ),
     };
     pplx_space_sbx_mgr_client::proto::CreateRequest {
+        expected_policy_ref: String::new(),
         environment,
         template,
         owner: TEMPLATE_MANAGER_SANDBOX_OWNER.to_string(),

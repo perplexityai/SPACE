@@ -6,6 +6,7 @@ import "google/protobuf/timestamp.proto";
 import "spaced/operations/v1/operations.proto";
 import "spaced/platform/v1/platform.proto";
 import "spaced/update/v1/update.proto";
+import "spaced/volumes/v1/volumes.proto";
 // SPACED_COMPAT_REMOVE_WHEN_MIN_GUEST_0_1_4: also requires MIN_HOST 0.1.4.
 import public "spaced/bridge/guest/v1/legacy.proto";
 
@@ -28,6 +29,11 @@ service Meta {
   rpc ConfigureGuest(ConfigureGuestRequest) returns (ConfigureGuestResponse);
   rpc NotifyResume(NotifyResumeRequest) returns (NotifyResumeResponse);
   rpc FlushFilesystems(FlushFilesystemsRequest) returns (FlushFilesystemsResponse);
+}
+
+// Embedded russh protocol relay over vsock (no guest TCP port 22).
+service Ssh {
+  rpc Relay(stream SshRelayFrame) returns (stream SshRelayFrame);
 }
 
 service Process {
@@ -69,6 +75,13 @@ service Filesystem {
   rpc EnableFileChanges(space.spaced.operations.v1.EnableFileChangesRequest) returns (space.spaced.operations.v1.EnableFileChangesResponse);
   rpc DisableFileChanges(space.spaced.operations.v1.DisableFileChangesRequest) returns (space.spaced.operations.v1.DisableFileChangesResponse);
   rpc GetModifiedFiles(space.spaced.operations.v1.GetModifiedFilesRequest) returns (space.spaced.operations.v1.GetModifiedFilesResponse);
+}
+
+// Requires GUEST_OPERATION_VOLUME_MOUNT; a guest that does not advertise it
+// has no such service.
+service Volumes {
+  rpc Mount(space.spaced.volumes.v1.MountVolumeRequest) returns (space.spaced.volumes.v1.MountVolumeResponse);
+  rpc Unmount(space.spaced.volumes.v1.UnmountVolumeRequest) returns (space.spaced.volumes.v1.UnmountVolumeResponse);
 }
 
 message PingRequest {
@@ -134,8 +147,24 @@ enum PrivilegeElevation {
   PRIVILEGE_ELEVATION_ENABLED = 2;
 }
 
+enum SshAccessState {
+  SSH_ACCESS_STATE_UNSPECIFIED = 0;
+  SSH_ACCESS_STATE_DISABLED = 1;
+  SSH_ACCESS_STATE_ENABLED = 2;
+}
+
+message SshAccessConfig {
+  SshAccessState state = 1;
+  bool allow_root = 2;
+  // OpenSSH CA public key (`ssh-ed25519 AAAA...`) trusted to sign short-lived user certs.
+  string user_ca_public_key = 3;
+  // Canonical sandbox ID enforced against certificate critical options / extensions.
+  string sandbox_id = 4;
+}
+
 message GuestAccessConfig {
   PrivilegeElevation privilege_elevation = 1;
+  SshAccessConfig ssh = 2;
 }
 
 message GuestConfig {
@@ -150,6 +179,12 @@ message ConfigureGuestRequest {
 message ConfigureGuestResponse {
   uint64 applied_generation = 1;
   string service_generation = 2;
+  string ssh_host_key_public = 3;
+  string ssh_host_key_fingerprint = 4;
+}
+
+message SshRelayFrame {
+  bytes data = 1;
 }
 
 

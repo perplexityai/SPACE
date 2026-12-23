@@ -85,7 +85,7 @@ const GUEST_CONSOLE_LOG_FILE: &str = "guest-console.log";
 /// own cgroup namespace, so its `/sys/fs/cgroup` is only the container's
 /// cgroup; the sandbox-manager chart mounts the parent here read-only. A
 /// sandbox-manager on the host reads the parent where it is.
-const SANDBOX_CGROUP_PARENT: &str = "/space/cgroup";
+pub(crate) const SANDBOX_CGROUP_PARENT: &str = "/space/cgroup";
 const MIB: u64 = 1024 * 1024;
 
 /// Correlates a transition line with its evidence line.

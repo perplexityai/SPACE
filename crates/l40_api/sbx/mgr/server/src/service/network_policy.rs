@@ -119,6 +119,14 @@ pub(crate) fn effective_network_policy_ref(
     } else {
         sandbox.id.as_str()
     };
+    network_policy_ref(scope, owner, policy)
+}
+
+fn network_policy_ref(
+    scope: EffectiveNetworkPolicyRefScope,
+    owner: &str,
+    policy: &EffectiveNetworkPolicy,
+) -> Result<EffectiveNetworkPolicyRef, Status> {
     let policy_hash = policy.policy_hash.as_str();
     match policy.authority {
         crate::db::PolicyAuthority::Cluster => {
@@ -133,6 +141,203 @@ pub(crate) fn effective_network_policy_ref(
             "effective network policy ref construction failed: {error}"
         ))
     })
+}
+
+/// The refusal of a write involving forward rules from a request without an
+/// expected policy reference.
+pub(crate) const UNGUARDED_FORWARD_RULES: &str =
+    "a network policy change involving forward rules needs an expected policy reference";
+
+/// Refuses an unguarded Create or pool adoption whose override or template
+/// hint has forward rules, each checked on its own: nothing vouches that they
+/// reached Sandbox Manager whole. Decoding refuses them first while
+/// [`ACCEPTS_EGRESS_FORWARD_RULES`] is false. The override is read undecoded,
+/// since a requested-ID reuse never applies it.
+pub(crate) fn refuse_unguarded_forward_rules(
+    guarded: bool,
+    policy_override: Option<&NetworkPolicyProto>,
+    hint: Option<&EffectiveNetworkPolicy>,
+) -> Result<(), Status> {
+    let has_rules = policy_override.is_some_and(|policy| !policy.egress_forward_rules.is_empty())
+        || hint.is_some_and(|hint| hint.policy.has_egress_forward_rules());
+    if !guarded && has_rules {
+        return Err(
+            pplx_space_sbx_mgr_client::unguarded_forward_rules_refusal_status(
+                Status::failed_precondition(UNGUARDED_FORWARD_RULES),
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// The policy reference a request expects, or `None` for an unguarded
+/// request.
+pub(crate) fn expected_policy_ref(
+    value: &str,
+) -> Result<Option<EffectiveNetworkPolicyRef>, Status> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    value
+        .parse()
+        .map(Some)
+        .map_err(|error| Status::invalid_argument(format!("expected_policy_ref: {error}")))
+}
+
+/// An inheriting request's expected reference names the template default it
+/// was sent as its hint, which the default Sandbox Manager serves is checked
+/// against separately. A reference to another default, as when the template
+/// changed between the caller's reads of the cluster, is a template-policy
+/// dependency status the caller retries.
+pub(crate) fn require_reference_to_hint(
+    template: &str,
+    hint: Option<&EffectiveNetworkPolicy>,
+    reference: &EffectiveNetworkPolicyRef,
+) -> Result<(), Status> {
+    let Some(hint) = hint else {
+        return Err(Status::invalid_argument(
+            "expected_policy_ref on an inheriting request needs the expected template default",
+        ));
+    };
+    if network_policy_ref(EffectiveNetworkPolicyRefScope::Template, template, hint)? != *reference {
+        return Err(
+            pplx_space_sbx_mgr_client::template_policy_dependency_status(Status::unavailable(
+                "expected_policy_ref doesn't name the expected template default; retry",
+            )),
+        );
+    }
+    Ok(())
+}
+
+/// The policy digest an adoption expects, in lowercase hex, or `None` for an
+/// unguarded adoption.
+pub(crate) fn expected_policy_sha256(value: &str) -> Result<Option<String>, Status> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(Some(value.to_ascii_lowercase()));
+    }
+    Err(Status::invalid_argument(
+        "expected_policy_sha256 is not a hex SHA-256 digest",
+    ))
+}
+
+/// Refuses a guarded adoption whose network policy isn't the one its
+/// expected digest names.
+pub(crate) fn require_policy_digest(expected: &str, policy: &NetworkPolicy) -> Result<(), Status> {
+    if network_policy_hash(policy) != expected {
+        return Err(pplx_space_sbx_mgr_client::policy_ref_mismatch_status(
+            Status::failed_precondition(
+                "expected_policy_sha256 doesn't match the adoption's network policy",
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// A guarded Create's reference names the policy the request carries: its
+/// override as the row will store it, owned by the requested sandbox, or the
+/// template default it was sent as its hint.
+pub(super) fn require_create_policy_ref(
+    req: &pplx_space_sbx_mgr_client::proto::CreateRequest,
+    requested_id: Option<uuid::Uuid>,
+    hint: Option<&EffectiveNetworkPolicy>,
+    reference: &EffectiveNetworkPolicyRef,
+) -> Result<(), Status> {
+    let Some(policy) = optional_network_policy_from_proto(req.network_policy.as_ref())? else {
+        return require_reference_to_hint(&req.template, hint, reference);
+    };
+    let authority = crate::db::PolicyAuthority::try_from(req.network_policy_authority)
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+    let generation = super::network_runtime::create_network_policy_generation(
+        Some(&policy),
+        req.network_policy_generation,
+        authority,
+    );
+    // The store keeps a cluster generation as an `i64`, and a reference must
+    // name the generation it stores.
+    if authority == crate::db::PolicyAuthority::Cluster && i64::try_from(generation).is_err() {
+        return Err(Status::invalid_argument(
+            "network_policy_generation is beyond the largest generation Sandbox Manager stores",
+        ));
+    }
+    let Some(id) = requested_id else {
+        return Err(Status::invalid_argument(
+            "expected_policy_ref on a create with a network policy needs sandbox_id",
+        ));
+    };
+    let policy = EffectiveNetworkPolicy::new(policy, generation, authority, false);
+    // A cluster override at generation 0 seeds the template's effective
+    // policy below the sandbox's lineage. A reference to that template's
+    // default is compared by digest: the seed doesn't carry the default's
+    // generation or authority.
+    let expected = if authority == crate::db::PolicyAuthority::Cluster
+        && generation == 0
+        && reference.scope() == Some(EffectiveNetworkPolicyRefScope::Template)
+    {
+        let template = EffectiveNetworkPolicyRefScope::Template;
+        match reference.generation() {
+            Some(generation) => EffectiveNetworkPolicyRef::cluster(
+                template,
+                &req.template,
+                generation,
+                &policy.policy_hash,
+            ),
+            None => EffectiveNetworkPolicyRef::local(template, &req.template, &policy.policy_hash),
+        }
+        .map_err(|error| Status::invalid_argument(format!("template: {error}")))?
+    } else {
+        network_policy_ref(
+            EffectiveNetworkPolicyRefScope::Sandbox,
+            &id.to_string(),
+            &policy,
+        )?
+    };
+    if expected != *reference {
+        return Err(pplx_space_sbx_mgr_client::policy_ref_mismatch_status(
+            Status::failed_precondition(
+                "expected_policy_ref doesn't name the create's network policy",
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks `default`, which Template Manager gave as `template`'s default,
+/// against the reference it gave with it. A Template Manager that predates
+/// references gives none, as does one naming a cluster default at generation
+/// 0: a default without forward rules is then used as before, and one with
+/// them is refused.
+pub(crate) fn check_template_default_reference(
+    template: &str,
+    default: &EffectiveNetworkPolicy,
+    reference: &str,
+) -> Result<(), Status> {
+    if reference.is_empty() {
+        if default.policy.has_egress_forward_rules() {
+            return Err(Status::failed_precondition(format!(
+                "template-manager's default for {template} has forward rules and no policy reference"
+            )));
+        }
+        return Ok(());
+    }
+    let reference = reference
+        .parse::<EffectiveNetworkPolicyRef>()
+        .map_err(|error| {
+            Status::failed_precondition(format!(
+                "template-manager's policy reference for {template} doesn't parse: {error}"
+            ))
+        })?;
+    if network_policy_ref(EffectiveNetworkPolicyRefScope::Template, template, default)? != reference
+    {
+        return Err(pplx_space_sbx_mgr_client::policy_ref_mismatch_status(
+            Status::failed_precondition(format!(
+                "template-manager's default for {template} doesn't match its policy reference"
+            )),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn network_policy_override_from_set_request(
@@ -191,12 +396,10 @@ pub(crate) async fn fetch_template_default_network_policy(
     let policy = network_policy_from_proto(policy_proto)?;
     let authority = crate::db::PolicyAuthority::try_from(response.network_policy_authority)
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
-    Ok(EffectiveNetworkPolicy::new(
-        policy,
-        response.network_policy_generation,
-        authority,
-        true,
-    ))
+    let default =
+        EffectiveNetworkPolicy::new(policy, response.network_policy_generation, authority, true);
+    check_template_default_reference(template, &default, &response.network_policy_ref)?;
+    Ok(default)
 }
 
 /// Template Manager's current default for `template`, read from its
@@ -229,7 +432,7 @@ pub(crate) async fn read_template_default_network_policy(
             )));
         }
     };
-    template_network_policy_from_proto(
+    let default = template_network_policy_from_proto(
         response.network_policy.as_ref(),
         response.network_policy_generation,
         response.network_policy_authority,
@@ -238,8 +441,9 @@ pub(crate) async fn read_template_default_network_policy(
         Status::internal(format!(
             "template-manager GetTemplateNetworkPolicy({template}) returned no network policy"
         ))
-    })
-    .map(Some)
+    })?;
+    check_template_default_reference(template, &default, &response.network_policy_ref)?;
+    Ok(Some(default))
 }
 
 #[derive(Clone)]
@@ -317,11 +521,15 @@ impl TemplateNetworkPolicyCache {
             template,
             |template| async move {
                 // The read needs no build. GetTemplate, which resolves one,
-                // answers when the read can't.
+                // answers when the read can't, but not in place of a default
+                // that answered and doesn't match its reference.
                 match read_template_default_network_policy(templates.as_ref(), &template).await {
                     Ok(Some(policy)) => Ok(policy),
                     Ok(None) => {
                         fetch_template_default_network_policy(templates.as_ref(), &template).await
+                    }
+                    Err(error) if pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error) => {
+                        Err(error)
                     }
                     Err(error) => {
                         tracing::debug!(%error, template, "template policy read failed; asking GetTemplate");
@@ -467,14 +675,21 @@ impl TemplateNetworkPolicyCache {
         template: &str,
         checked: &EffectiveNetworkPolicy,
     ) -> bool {
+        self.cached(template)
+            .await
+            .is_some_and(|cached| same_default(&cached, checked))
+    }
+
+    /// The unexpired default the cache holds for `template`, without waiting
+    /// on Template Manager.
+    pub(crate) async fn cached(&self, template: &str) -> Option<EffectiveNetworkPolicy> {
         self.inner
             .lock()
             .await
             .cached
             .get(template)
             .filter(|cached| tokio::time::Instant::now() < cached.refresh_after)
-            .and_then(|cached| cached.policy.as_ref())
-            .is_some_and(|cached| same_default(cached, checked))
+            .and_then(|cached| cached.policy.clone())
     }
 
     /// Change notifications from now on, so an update can tell whether the

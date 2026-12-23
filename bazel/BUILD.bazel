@@ -15,11 +15,7 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//bazel:cargo_vet.bzl", "cargo_deny_test", "cargo_vet_test")
 load("//bazel:feature_flags.bzl", "feature_flags_graph_test")
 load("//bazel:go_proto.bzl", "executable_file")
-load(
-    "//bazel:main_ci_artifacts.bzl",
-    "MAIN_CI_BUNDLE_IMAGES",
-    "MAIN_CI_NON_BAZEL_FEATURES",
-)
+load("//bazel:main_ci_artifacts.bzl", "MAIN_CI_BUNDLE_IMAGES")
 load("//bazel:pytest.bzl", "space_py_test")
 load("//bazel:rust.bzl", "archcheck_workspace_test", "kind_test_hooks_filegroup")
 load("//bazel:rust_graph.bzl", "release_features_filegroup", "rust_graph_test", "rust_image_graph", "rust_shipped_graph")
@@ -102,6 +98,7 @@ py_binary(
 py_binary(
     name = "verify_oci_image",
     srcs = ["verify_oci_image.py"],
+    data = ["@zstd//:zstd_cli"],
     main = "verify_oci_image.py",
     visibility = ["//visibility:public"],
     deps = [
@@ -117,6 +114,7 @@ space_py_test(
         "verify_oci_image.py",
         "verify_oci_image_test.py",
     ],
+    data = ["@zstd//:zstd_cli"],
     deps = [
         "@pip//pyyaml",
         "@rules_python//python/runfiles",
@@ -136,8 +134,8 @@ space_py_test(
     ],
     env = {
         "SPACE_BAZEL_FILES_MANIFEST": "$(rlocationpath @space_bazel_files//:manifest.txt)",
-        "SPACE_DOWNSTREAM_EXCLUDE_PREFIXES": "shim/tests",
-        "SPACE_DOWNSTREAM_SEED_PREFIXES": "crates/,shim",
+        "SPACE_DOWNSTREAM_EXCLUDE_PREFIXES": "bazel/seed/image,bazel/seed/tests,shim/tests",
+        "SPACE_DOWNSTREAM_SEED_PREFIXES": "bazel/seed,crates/,shim",
     },
     deps = ["@rules_python//python/runfiles"],
 )
@@ -388,20 +386,14 @@ alias(
     visibility = ["//visibility:public"],
 )
 
-config_setting(
+alias(
     name = "linux_x86_64",
-    constraint_values = [
-        "@platforms//os:linux",
-        "@platforms//cpu:x86_64",
-    ],
+    actual = "//bazel/core:linux_x86_64",
 )
 
-config_setting(
+alias(
     name = "linux_aarch64",
-    constraint_values = [
-        "@platforms//os:linux",
-        "@platforms//cpu:aarch64",
-    ],
+    actual = "//bazel/core:linux_aarch64",
 )
 
 config_setting(
@@ -640,21 +632,6 @@ sh_binary(
     deps = ["@rules_shell//shell/runfiles"],
 )
 
-sh_binary(
-    name = "cargo_env_runner",
-    srcs = ["cargo_env_runner.sh"],
-    args = [
-        "$(rlocationpath @rules_rust//rust/toolchain:current_cargo_files)",
-        "$(rlocationpath @rules_rust//rust/toolchain:current_rustc_files)",
-    ],
-    data = [
-        "@rules_rust//rust/toolchain:current_cargo_files",
-        "@rules_rust//rust/toolchain:current_rustc_files",
-    ],
-    visibility = ["//visibility:public"],
-    deps = ["@rules_shell//shell/runfiles"],
-)
-
 _SBX_GRAPHS = [
     "//crates/l50_app/sbx/mgr/svc:service_graph",
     "//crates/l50_app/sbx/mgr/svc:migration_graph",
@@ -809,13 +786,12 @@ service_test(
 )
 
 # ---------------------------------------------------------------------------
-# Main CI artifacts parity (`main-ci.yml` / `artifact-ci.yml` coverage)
+# Main CI artifacts and runtime verification
 # ---------------------------------------------------------------------------
-
 filegroup(
     name = "main_ci_artifacts",
     srcs = [
-        "//bazel/seed:seed_rootfs_image",
+        "//bazel/seed/image:seed_rootfs_image",
         "//docker:bundle_images",
         "//shim:containerd-shim-space-v2",
         "//shim:containerd-shim-space-v2_sha256",
@@ -872,37 +848,11 @@ test_suite(
     ] + [
         ":data_plane_discovery_test",
         ":non_data_plane_discovery_test",
-        "//bazel/guest:guest_graph_test",
-        "//bazel/seed:seed_rootfs_image_test",
+        "//bazel/guest/graph:guest_graph_test",
+        "//bazel/seed/tests:seed_rootfs_image_test",
         "//crates/l10_foundation/feature/flags:image_provider_test",
         "//docker:worker_runtime_base_test",
         "//shim/tests:shim_elf_test",
-    ],
-)
-
-py_test(
-    name = "main_ci_artifact_parity_test",
-    size = "small",
-    srcs = ["verify_main_ci_artifacts.py"],
-    args = [
-        "--artifact-ci-yml",
-        "$(rlocationpath //:.github/workflows/artifact-ci.yml)",
-    ] + [
-        arg
-        for feat in sorted(MAIN_CI_BUNDLE_IMAGES.keys())
-        for arg in ("--bazel-feature", feat)
-    ] + [
-        arg
-        for feat in sorted(MAIN_CI_NON_BAZEL_FEATURES)
-        for arg in ("--non-bazel-feature", feat)
-    ],
-    data = [
-        "//:.github/workflows/artifact-ci.yml",
-    ],
-    main = "verify_main_ci_artifacts.py",
-    deps = [
-        "@pip//pyyaml",
-        "@rules_python//python/runfiles",
     ],
 )
 
@@ -952,6 +902,7 @@ py_test(
         "//bazel/seed:debugfs",
         "//bazel/seed:rootfs",
         "//docker:image_exec.yaml",
+        "@zstd//:zstd_cli",
     ] + [
         "//docker:" + image
         for image in sorted(MAIN_CI_BUNDLE_IMAGES.values())
@@ -960,6 +911,7 @@ py_test(
     precompile = "disabled",
     tags = [
         "external",
+        "functional_test",
         "local",
         "no-cache",
         "no-remote",

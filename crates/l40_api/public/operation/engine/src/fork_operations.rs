@@ -343,8 +343,17 @@ struct ForkSuspendedArtifact {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ForkRestoringTarget {
     source: ForkFrozenSource,
+    /// Per-fork copy artifact identity (live capture or legacy suspended copy).
+    /// When borrowing a suspended source snapshot directly, this carries the
+    /// operation's deterministic copy IDs rather than the source sandbox's
+    /// suspend snapshot IDs so a mixed-version merge-base executor can never
+    /// retire the source sandbox's suspend checkpoint.
     fork_snapshot_id: SnapshotId,
     fork_snapshot_storage_location_id: Uuid,
+    /// When present, restore disk-only directly from this frozen published
+    /// suspend snapshot owned by the source sandbox without copying it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    borrowed_source_artifact: Option<ForkSuspendedArtifact>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -826,6 +835,33 @@ impl ForkSandboxPayloadV1 {
             .map(|state| state.fork_snapshot_storage_location_id)
     }
 
+    /// Source sandbox suspend snapshot and live location borrowed directly for
+    /// disk-only restore, when this operation skips the per-fork S3 copy.
+    pub fn borrowed_source_artifact(&self) -> Option<(SnapshotId, Uuid)> {
+        self.restore_state()
+            .and_then(|state| state.borrowed_source_artifact.as_ref())
+            .map(|artifact| {
+                (
+                    artifact.source_snapshot_id,
+                    artifact.source_snapshot_storage_location_id,
+                )
+            })
+    }
+
+    /// True when this operation restores disk-only directly from the source
+    /// sandbox's published suspend snapshot rather than a per-fork copy.
+    pub fn uses_borrowed_source_artifact(&self) -> bool {
+        self.borrowed_source_artifact().is_some()
+    }
+
+    /// Snapshot ID actually restored for target creation: the borrowed source
+    /// suspend snapshot when skipping copy, or the per-fork copy snapshot.
+    pub fn restore_snapshot_id(&self) -> Option<SnapshotId> {
+        self.borrowed_source_artifact()
+            .map(|(snapshot_id, _)| snapshot_id)
+            .or_else(|| self.fork_snapshot_id())
+    }
+
     pub fn capture_operation_id(&self) -> Option<OperationId> {
         self.live_capture()
             .and_then(|progress| progress.capture_operation_id)
@@ -946,14 +982,41 @@ impl ForkSandboxPayloadV1 {
     }
 
     pub fn resolve_fork_snapshot(&mut self, snapshot_id: SnapshotId, storage_location_id: Uuid) {
+        self.resolve_artifact_snapshot(snapshot_id, storage_location_id, None);
+    }
+
+    pub fn resolve_borrowed_source_snapshot(
+        &mut self,
+        copied_snapshot_id: SnapshotId,
+        copied_storage_location_id: Uuid,
+        source_snapshot_id: SnapshotId,
+        source_storage_location_id: Uuid,
+    ) {
+        self.resolve_artifact_snapshot(
+            copied_snapshot_id,
+            copied_storage_location_id,
+            Some(ForkSuspendedArtifact {
+                source_snapshot_id,
+                source_snapshot_storage_location_id: source_storage_location_id,
+            }),
+        );
+    }
+
+    fn resolve_artifact_snapshot(
+        &mut self,
+        fork_snapshot_id: SnapshotId,
+        fork_snapshot_storage_location_id: Uuid,
+        borrowed_source_artifact: Option<ForkSuspendedArtifact>,
+    ) {
         let source = match self.workflow.clone() {
             ForkWorkflowState::MaterializingArtifact(materializing) => materializing.source,
             _ => unreachable!("durable artifact resolution follows materialization"),
         };
         self.workflow = ForkWorkflowState::RestoringTarget(ForkRestoringTarget {
             source,
-            fork_snapshot_id: snapshot_id,
-            fork_snapshot_storage_location_id: storage_location_id,
+            fork_snapshot_id,
+            fork_snapshot_storage_location_id,
+            borrowed_source_artifact,
         });
     }
 }

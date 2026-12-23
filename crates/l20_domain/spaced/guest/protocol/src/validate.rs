@@ -1,9 +1,13 @@
 use std::time::Duration;
 
-use pplx_space_guest_process::ReadyTimeout;
+use pplx_space_guest_process::{
+    GuestPath, ReadyTimeout, RelativeGuestPath, VolumeMountPathError,
+    normalize_volume_mount_subpath, validate_volume_mount_paths,
+};
 use tonic::Status;
 
-use crate::invalid_argument_status;
+use crate::proto::volumes::{self, MountVolumeRequest, UnmountVolumeRequest};
+use crate::{VolumeFailure, invalid_argument_status};
 
 /// Validates an optional human-readable `reason` string: rejects empty strings,
 /// passes through `None` or non-empty values unchanged.
@@ -82,6 +86,127 @@ fn validate_duration_value(
         )));
     }
     Ok(duration)
+}
+
+/// Guest paths a volume is never mounted at, inside, or over: the system
+/// trees and the kernel and runtime file systems. The root is always refused.
+pub const PROTECTED_VOLUME_MOUNT_PATHS: &[&str] = &[
+    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/run", "/sbin", "/sys", "/usr",
+];
+
+/// How the guest mounts a volume. `Read` is a read-only mount.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VolumeAccess {
+    Read,
+    Write,
+}
+
+/// A mount request that passed every check that needs no guest state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VolumeMount {
+    slot: u32,
+    path: GuestPath,
+    access: VolumeAccess,
+    subpath: Option<RelativeGuestPath>,
+    filesystem: uuid::Uuid,
+}
+
+impl VolumeMount {
+    pub fn slot(&self) -> u32 {
+        self.slot
+    }
+
+    /// Canonical absolute path outside every protected path.
+    pub fn path(&self) -> &GuestPath {
+        &self.path
+    }
+
+    pub fn access(&self) -> VolumeAccess {
+        self.access
+    }
+
+    /// Canonical directory inside the volume; `None` is the volume's root.
+    pub fn subpath(&self) -> Option<&RelativeGuestPath> {
+        self.subpath.as_ref()
+    }
+
+    /// The file system the slot's device must carry.
+    pub fn filesystem(&self) -> uuid::Uuid {
+        self.filesystem
+    }
+}
+
+/// An unmount request that passed every check that needs no guest state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VolumeUnmount {
+    slot: u32,
+    path: GuestPath,
+}
+
+impl VolumeUnmount {
+    pub fn slot(&self) -> u32 {
+        self.slot
+    }
+
+    pub fn path(&self) -> &GuestPath {
+        &self.path
+    }
+}
+
+/// Checks a mount request without touching the guest. A refusal is a
+/// [`VolumeFailure`] status.
+pub fn validate_mount_volume(request: MountVolumeRequest) -> Result<VolumeMount, Status> {
+    let access = match volumes::VolumeAccess::try_from(request.access) {
+        Ok(volumes::VolumeAccess::Read) => VolumeAccess::Read,
+        Ok(volumes::VolumeAccess::Write) => VolumeAccess::Write,
+        Ok(volumes::VolumeAccess::Unspecified) | Err(_) => {
+            return Err(VolumeFailure::AccessInvalid.status("volume access must be read or write"));
+        }
+    };
+    let path = validate_volume_mount_path(&request.path)?;
+    let subpath = request
+        .subpath
+        .as_deref()
+        .map(normalize_volume_mount_subpath)
+        .transpose()
+        .map_err(|error| VolumeFailure::SubpathInvalid.status(error.to_string()))?;
+    // The nil UUID names no file system, so it can never be the expected one.
+    let filesystem = uuid::Uuid::try_parse(&request.filesystem_uuid)
+        .ok()
+        .filter(|uuid| !uuid.is_nil())
+        .ok_or_else(|| {
+            VolumeFailure::FilesystemUuidInvalid
+                .status("volume file system UUID must be a UUID other than nil")
+        })?;
+    Ok(VolumeMount {
+        slot: request.slot,
+        path,
+        access,
+        subpath,
+        filesystem,
+    })
+}
+
+/// Checks an unmount request without touching the guest. A refusal is a
+/// [`VolumeFailure`] status.
+pub fn validate_unmount_volume(request: UnmountVolumeRequest) -> Result<VolumeUnmount, Status> {
+    Ok(VolumeUnmount {
+        slot: request.slot,
+        path: validate_volume_mount_path(&request.path)?,
+    })
+}
+
+fn validate_volume_mount_path(path: &str) -> Result<GuestPath, Status> {
+    match validate_volume_mount_paths(&[path], PROTECTED_VOLUME_MOUNT_PATHS).as_deref() {
+        Ok([path]) => Ok(path.clone()),
+        Err(VolumeMountPathError::Invalid(_)) => Err(VolumeFailure::PathInvalid.status(
+            "volume mount path must be absolute, bounded, control-free, and traversal-free",
+        )),
+        // One path cannot overlap another, so what is left is the root, a
+        // protected path, or a protected list that does not parse: all refuse.
+        Ok(_) | Err(_) => Err(VolumeFailure::PathReserved
+            .status("volume mount path is the root or is inside a protected path")),
+    }
 }
 
 #[cfg(test)]

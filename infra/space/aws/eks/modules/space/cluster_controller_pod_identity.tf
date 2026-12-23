@@ -204,6 +204,15 @@ resource "aws_iam_role_policy" "cluster_controller_eks_nodegroup_manage" {
   name   = "${local.name}-cluster-controller-eks-nodegroup-manage"
   role   = aws_iam_role.db_client_pod_identity["cluster-controller"].name
   policy = data.aws_iam_policy_document.cluster_controller_eks_nodegroup_manage.json
+
+  # Root-declared worker ASGs don't bring their node-group ARNs, so this
+  # list can be empty while the ASG policy's below isn't.
+  lifecycle {
+    precondition {
+      condition     = length(local.cluster_controller_worker_nodegroup_arns) > 0
+      error_message = "The cluster-controller worker node group scope is empty. Keep workers-1 (workers_1_retired = false) or set additional_worker_node_group_arns."
+    }
+  }
 }
 
 # No `count` gate: every supported environment has at least one worker
@@ -211,13 +220,21 @@ resource "aws_iam_role_policy" "cluster_controller_eks_nodegroup_manage" {
 # legacy `aws_eks_node_group.rollout_managed["workers-cgnat"]` is alive
 # and its ASG name flows through `cluster_controller_all_node_groups`;
 # when `true`, `module.workers_1` is alive and its ASG name flows in
-# via `module.workers_1[*].asg_names`. The two are mutually exclusive
-# in this PR's gating but the union is always non-empty, so the policy
-# statement always has at least one resource.
+# via `module.workers_1[*].asg_names`. Once `workers_1_retired` removes
+# workers-1 too, the remaining cohorts, capacity groups and root-declared
+# worker ASGs have to keep the statement non-empty; the precondition says
+# so instead of letting IAM reject an empty `Resource`.
 resource "aws_iam_role_policy" "cluster_controller_asg_terminate" {
   name   = "${local.name}-cluster-controller-asg-terminate"
   role   = aws_iam_role.db_client_pod_identity["cluster-controller"].name
   policy = data.aws_iam_policy_document.cluster_controller_asg_terminate.json
+
+  lifecycle {
+    precondition {
+      condition     = length(local.cluster_controller_worker_asg_arns) > 0
+      error_message = "The cluster-controller worker ASG scope is empty. Keep workers-1 (workers_1_retired = false) until another worker MNG exists."
+    }
+  }
 }
 
 // Read-only EC2 access for the `orphaned_nodes` reconciler, which calls

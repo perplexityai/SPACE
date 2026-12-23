@@ -3,7 +3,7 @@ experimental = ["setup-scripts"]
 # Each test's time, for local runs. nextest writes it under its store, in the
 # workspace's target/ whatever CARGO_TARGET_DIR says:
 # target/nextest/default/junit.xml. CI holds Rust tests to per-target Bazel
-# timeouts instead (bazel/rust.bzl).
+# timeouts instead (bazel/rust.bzl and `timeout` in BUILD files).
 [store]
 dir = "target/nextest"
 
@@ -239,8 +239,10 @@ or (package(pplx-space-credmgr) and test(=run::volume_socket::tests::preflight_c
 or binary_id(pplx-space-spaced-guest-server::worker_subprocess)
 or (package(pplx-space-spaced-guest-update) and test(streaming_stage_enforces_two_slots_and_does_not_unlink_an_open_previous_release))
 or (package(pplx-space-spaced-guest-server) and test(=platform::unix::update::tests::transfer_error_after_complete_payload_does_not_publish_staged_authority))
+or (package(pplx-space-spaced-guest-server) and test(=platform::unix::ssh::tests::turning_root_login_off_disconnects_root))
 or binary_id(pplx-space-spaced-guest-worker::embedding)
 or binary_id(pplx-space-spaced-guest-server::worker_telemetry)
+or (package(pplx-space-spaced-guest-execution) and test(=attached::tests::attached_worker_executes_the_pinned_file_without_root_credentials))
 or (package(pplx-space-spaced-guest-execution) and test(=filesystem::router::tests::a_read_streams_from_the_workers_descriptor_without_relaying_through_it))
 or (package(pplx-space-spaced-guest-execution) and test(=filesystem::router::tests::a_read_through_a_workers_descriptor_ends_with_the_worker))
 or (package(pplx-space-build-mgr) and test(=oci::assembly::tests::real_oci_image_assembles_with_the_space_guest_bundle))

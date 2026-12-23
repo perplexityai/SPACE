@@ -109,14 +109,6 @@ jobs:
     permissions:
       contents: read
 
-  artifacts:
-    if: github.repository == 'perplexityai/SPACE'
-    uses: ./.github/workflows/artifact-ci.yml
-    # Refresh the layer cache without publishing images.
-    permissions:
-      contents: read
-      packages: write
-
   main-artifacts:
     if: github.repository == 'perplexityai/SPACE'
     uses: ./.github/workflows/bazel-main-artifacts-ci.yml
@@ -232,35 +224,6 @@ jobs:
     secrets:
       BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
-  # Prune superseded Cargo registry entries after the static checks save them.
-  rust_cache_cleanup:
-    if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' }}
-    name: Delete superseded package caches
-    # After the Cargo registry's only writer, so it prunes what that saved.
-    needs:
-      - bazel_rust_static
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      actions: write
-      contents: read
-    steps:
-      - name: Check out SPACE
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # It keeps the copies for main's newest inputs, not this run's: main runs
-      # of several commits overlap and save out of order, and an older
-      # commit's run must not delete what the newest commit restores.
-      - name: Delete superseded package caches
-        if: ${{ !cancelled() }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: >-
-          python3 ci/scripts/package-cache.py prune --repository "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF}"
-          --remote origin --branch main
-
   space-ci:
     if: always() && github.repository == 'perplexityai/SPACE'
     name: space-ci
@@ -271,7 +234,6 @@ jobs:
       - bazel_host_tests
       - bazel_dependency_vetting
       - bazel_gateway_traffic
-      - artifacts
       - main-artifacts
       - publish-images
       - bazel_guest_kernel
@@ -285,7 +247,6 @@ jobs:
           BAZEL_HOST_TESTS_RESULT: ${{ needs.bazel_host_tests.result }}
           BAZEL_DEPENDENCY_VETTING_RESULT: ${{ needs.bazel_dependency_vetting.result }}
           BAZEL_GATEWAY_TRAFFIC_RESULT: ${{ needs.bazel_gateway_traffic.result }}
-          ARTIFACTS_RESULT: ${{ needs.artifacts.result }}
           VERIFIED_RESULT: ${{ needs.main-artifacts.result }}
           PUBLISH_RESULT: ${{ needs.publish-images.result }}
           PUBLISH_ENABLED: ${{ vars.SPACE_ECR_PUSH_ROLE_ARN != '' }}
@@ -300,7 +261,6 @@ jobs:
             "${BAZEL_HOST_TESTS_RESULT}" \
             "${BAZEL_DEPENDENCY_VETTING_RESULT}" \
             "${BAZEL_GATEWAY_TRAFFIC_RESULT}" \
-            "${ARTIFACTS_RESULT}" \
             "${VERIFIED_RESULT}" \
             "${BAZEL_GUEST_KERNEL_RESULT}" \
             "${KIND_DIRECT_RESULT}" \

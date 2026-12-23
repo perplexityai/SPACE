@@ -141,6 +141,9 @@ const SNAPSHOT_VERSION: u32 = 1;
 /// directory used to simulate suspend/restore across sim nodes.
 #[derive(Clone)]
 pub struct SimState {
+    /// Optional receipt for Start, Resume and SpacedWaitReady. Unset models an older node.
+    pub activation_shape:
+        Arc<std::sync::OnceLock<pplx_space_sbx_mgr_client::proto::SandboxEffectiveShape>>,
     inner: Arc<Mutex<HashMap<String, SandboxRecord>>>,
     transition_after_state_read: Arc<Mutex<HashMap<String, String>>>,
     failing_wakes: Arc<Mutex<HashSet<String>>>,
@@ -157,6 +160,9 @@ pub struct SimState {
     last_wait_ready_route_token: Arc<Mutex<Option<String>>>,
     processes: crate::processes::SimProcessTable,
     sandbox_pod: bool,
+    /// Not an async lock: no call waits for it, so a call that is dropped
+    /// cannot stop between a new status and the end of the slots.
+    volumes: Arc<std::sync::Mutex<crate::volumes::SimVolumes>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -193,6 +199,7 @@ impl SimState {
     pub fn new(snapshot_dir: PathBuf, sandbox_fs_dir: PathBuf, node_id: String) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
+            activation_shape: Default::default(),
             transition_after_state_read: Default::default(),
             failing_wakes: Default::default(),
             wakes: Default::default(),
@@ -207,6 +214,7 @@ impl SimState {
             last_wait_ready_route_token: Arc::new(Mutex::new(None)),
             processes: crate::processes::SimProcessTable::default(),
             sandbox_pod: false,
+            volumes: Default::default(),
         }
     }
 
@@ -456,9 +464,47 @@ impl SimState {
                 && let Some(record) = map.get_mut(id)
             {
                 record.status = target;
+                self.end_volume_slots(id, Some(&record.status));
             }
         }
         (found, missing)
+    }
+
+    /// Runs `call` on the volume slots while no sandbox can change its
+    /// status. `call` is told whether `sandbox_id` is running.
+    pub(crate) async fn with_volumes<T>(
+        &self,
+        sandbox_id: &str,
+        call: impl FnOnce(&mut crate::volumes::SimVolumes, bool) -> T,
+    ) -> T {
+        let sandboxes = self.inner.lock().await;
+        let running = sandboxes
+            .get(sandbox_id)
+            .is_some_and(|record| record.status == status::RUNNING);
+        call(&mut self.volumes(), running)
+    }
+
+    /// The volume slots. The lock is held for a few lines with no wait in
+    /// them; a test that failed while it held the lock does not hide the
+    /// slots from the tests after it.
+    pub(crate) fn volumes(&self) -> std::sync::MutexGuard<'_, crate::volumes::SimVolumes> {
+        self.volumes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Drops the volume slots of a sandbox that got `status`, or that was
+    /// removed (`None`), unless it is running or paused: its drives went away
+    /// with its VM. The caller holds the sandbox map, as
+    /// [`Self::with_volumes`] does, so no volume call meets the slots of an
+    /// execution that ended, whether or not a call came while it was down.
+    /// It does not wait: a call that is dropped, as a handler is when its
+    /// client goes away, has changed the status and ended the slots, or
+    /// neither.
+    fn end_volume_slots(&self, sandbox_id: &str, status: Option<&str>) {
+        if !matches!(status, Some(status::RUNNING | status::PAUSED)) {
+            self.volumes().drop_sandbox(sandbox_id);
+        }
     }
 
     pub async fn set_status(
@@ -471,6 +517,7 @@ impl SimState {
             .get_mut(sandbox_id)
             .ok_or_else(|| SimStateError::NotFound(sandbox_id.to_string()))?;
         rec.status = new_status.to_string();
+        self.end_volume_slots(sandbox_id, Some(new_status));
         Ok(rec.clone())
     }
 
@@ -495,6 +542,7 @@ impl SimState {
             });
         }
         rec.status = to.to_string();
+        self.end_volume_slots(sandbox_id, Some(to));
         Ok(rec.clone())
     }
 
@@ -551,11 +599,12 @@ impl SimState {
     }
 
     pub async fn remove(&self, sandbox_id: &str) -> Result<SandboxRecord, SimStateError> {
-        self.inner
-            .lock()
-            .await
+        let mut map = self.inner.lock().await;
+        let removed = map
             .remove(sandbox_id)
-            .ok_or_else(|| SimStateError::NotFound(sandbox_id.to_string()))
+            .ok_or_else(|| SimStateError::NotFound(sandbox_id.to_string()))?;
+        self.end_volume_slots(sandbox_id, None);
+        Ok(removed)
     }
 
     pub async fn adopt_pool_sandbox(

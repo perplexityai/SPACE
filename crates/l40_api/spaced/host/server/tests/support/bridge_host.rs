@@ -43,6 +43,10 @@ struct MockHostControl {
 
 #[tonic::async_trait]
 impl HostControl for MockHostControl {
+    async fn report_ssh_presence(&self, _: Request<()>) -> Result<Response<()>, Status> {
+        Ok(Response::new(()))
+    }
+
     async fn issue_gateway_intermediate_certificate(
         &self,
         _: Request<IssueGatewayIntermediateCertificateRequest>,

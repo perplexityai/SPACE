@@ -17,6 +17,7 @@ space_rust_library(
         "src/process.rs",
         "src/protocol.rs",
         "src/run.rs",
+        "src/ssh_grant.rs",
         "src/update.rs",
     ],
     aliases = {
@@ -79,6 +80,7 @@ space_rust_library(
         "@crates//:tonic-0.14.6",
         "@crates//:tower-0.5.3",
         "@crates//:tracing-0.1.44",
+        "@crates//:uuid-1.26.1",
     ],
 )
 
@@ -108,6 +110,7 @@ space_rust_test(
         "src/protocol/tests.rs",
         "src/run.rs",
         "src/run/tests.rs",
+        "src/ssh_grant.rs",
         "src/update.rs",
         "src/update/tests.rs",
     ],

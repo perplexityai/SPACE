@@ -44,6 +44,7 @@ service WorkerApi {
   rpc SetSandboxAutoLifecyclePolicy(space.sandbox.manager.v1.SetAutoLifecyclePolicyRequest) returns (space.sandbox.manager.v1.SetAutoLifecyclePolicyResponse);
   rpc TouchSandboxAutoLifecycle(space.sandbox.manager.v1.TouchAutoLifecycleRequest) returns (space.sandbox.manager.v1.TouchAutoLifecycleResponse);
   rpc SetSandboxNetworkPolicy(space.sandbox.manager.v1.SetNetworkPolicyRequest) returns (space.sandbox.manager.v1.SetNetworkPolicyResponse);
+  rpc RelaySsh(stream space.sandbox.manager.v1.SshRelayChunk) returns (stream space.sandbox.manager.v1.SshRelayChunk);
 
   // ── Spaced guest operations (via sandbox-manager) ─────────────────────────
 
@@ -109,9 +110,117 @@ service WorkerApi {
   // List templates on this node with content hashes.
   rpc ListNodeTemplates(ListNodeTemplatesRequest) returns (ListNodeTemplatesResponse);
 
+  // ── Volumes ────────────────────────────────────────────────────────────────
+
+  // Puts a volume's disk into one drive slot of a running sandbox and mounts
+  // it at one guest path. A worker answers each operation_id once: the same
+  // request sent again gets the first answer and repeats no effect, and other
+  // input under the same operation_id is refused. After a lost reply send the
+  // same request to the same worker again; do not try another worker.
+  rpc AttachVolume(AttachVolumeRequest) returns (AttachVolumeResponse);
+  // Unmounts the volume in the guest, then takes its disk out of the slot.
+  // Answers each operation_id once, as AttachVolume does.
+  rpc DetachVolume(DetachVolumeRequest) returns (DetachVolumeResponse);
+
   // ── Node-level orchestration ───────────────────────────────────────────────
 
   rpc TriggerStateReconciliation(TriggerStateReconciliationRequest) returns (TriggerStateReconciliationResponse);
+}
+
+message AttachVolumeRequest {
+  string operation_id = 1;
+  string sandbox_id = 2;
+  // The bare UUID of the volume, not its public ID.
+  string volume_id = 3;
+  // The drive slot of the sandbox that takes the disk, counted from 0. The
+  // caller picks it.
+  uint32 slot = 4;
+  // Absolute guest path of the mount, in canonical form.
+  string path = 5;
+  VolumeAccess access = 6;
+  // Canonical relative path inside the volume. Absent: the whole volume.
+  optional string subpath = 7;
+  // UUID of the file system the volume holds, in lower case with hyphens.
+  // The guest mounts the device of the slot only when it carries this UUID.
+  // No worker makes a file system in this call.
+  string filesystem_uuid = 8;
+}
+
+enum VolumeAccess {
+  VOLUME_ACCESS_UNSPECIFIED = 0;
+  // The disk is opened read-only and the guest cannot write to it.
+  VOLUME_ACCESS_READ = 1;
+  VOLUME_ACCESS_WRITE = 2;
+}
+
+message AttachVolumeResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    OUTCOME_ATTACHED = 1;
+    // The disk did not reach the slot.
+    OUTCOME_DEVICE_ATTACH_FAILED = 2;
+    // The disk reached the slot and the guest mount failed.
+    OUTCOME_MOUNT_FAILED = 3;
+    // The worker cannot say whether the disk is in the slot.
+    OUTCOME_ATTACH_OUTCOME_UNKNOWN = 4;
+    // The sandbox cannot take a disk while it runs: it started without a
+    // drive slot, or the worker predates this call.
+    OUTCOME_LIVE_ATTACH_UNSUPPORTED = 5;
+    // The outcomes below refuse the request before any step is taken.
+    //
+    // The sandbox is not running on this worker.
+    OUTCOME_SANDBOX_NOT_RUNNING = 6;
+    // The sandbox has no slot with this number.
+    OUTCOME_SLOT_OUT_OF_RANGE = 7;
+    // Another volume is in the slot.
+    OUTCOME_SLOT_TAKEN = 8;
+    // The volume is already in a slot on this worker.
+    OUTCOME_VOLUME_ALREADY_ATTACHED = 9;
+    // WRITE was asked for and the disk or the slot is read-only.
+    OUTCOME_READ_ONLY = 10;
+    // The guest path held entries, so the disk was not put into the slot.
+    OUTCOME_PATH_NOT_EMPTY = 11;
+  }
+  Outcome outcome = 1;
+  VolumeCleanupEvidence cleanup = 2;
+}
+
+message DetachVolumeRequest {
+  string operation_id = 1;
+  string sandbox_id = 2;
+  string volume_id = 3;
+  // The operation_id of the AttachVolume call that put the volume into its
+  // slot. A detach that names an earlier attachment changes nothing.
+  string attach_operation_id = 4;
+}
+
+message DetachVolumeResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    OUTCOME_DETACHED = 1;
+    // The guest did not unmount; the disk is still in the slot.
+    OUTCOME_UNMOUNT_FAILED = 2;
+    // The guest unmounted; the disk is still in the slot.
+    OUTCOME_DEVICE_DETACH_FAILED = 3;
+    // The worker cannot say whether the disk is still in the slot.
+    OUTCOME_DETACH_OUTCOME_UNKNOWN = 4;
+    OUTCOME_LIVE_ATTACH_UNSUPPORTED = 5;
+    OUTCOME_SANDBOX_NOT_RUNNING = 6;
+    // No slot of the sandbox holds this volume under attach_operation_id.
+    OUTCOME_ATTACHMENT_NOT_FOUND = 7;
+  }
+  Outcome outcome = 1;
+  VolumeCleanupEvidence cleanup = 2;
+}
+
+// What the worker can prove about the disk of the request's volume. A field
+// that is false, and a message that is absent, prove nothing.
+message VolumeCleanupEvidence {
+  // The disk is in no slot of the sandbox.
+  bool disconnected = 1;
+  // The sandbox's workload could at no time reach the disk through the
+  // attachment the request names.
+  bool never_exposed_to_workload = 2;
 }
 
 // WorkerApiInternal is the worker's control-plane surface, served on the same

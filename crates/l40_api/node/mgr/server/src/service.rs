@@ -75,6 +75,9 @@ const FIRECRACKER_VSOCK_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a call refused while cleanup or reset holds its sandbox is told to
 /// wait before it asks again.
 const SANDBOX_WORK_REFUSED_RETRY_AFTER: Duration = Duration::from_secs(1);
+const SANDBOX_WORK_WAIT_TIMED_OUT: &str = "timed out waiting for sandbox cleanup or reset; retry";
+const RESUME_WAIT_TIMED_OUT_BEHIND_ARTIFACT_WORK: &str =
+    "timed out waiting for sandbox artifact work; retry";
 const RUN_DIR: &str = pplx_space_host_layout::paths::SANDBOX_RUN_DIR;
 const CACHE_DIR: &str = pplx_space_host_layout::paths::SANDBOX_CACHE_DIR;
 const TEMPLATE_DIR: &str = pplx_space_host_layout::paths::TEMPLATE_DIR;
@@ -150,6 +153,24 @@ fn ensure_sandbox_instance_traversal(path: impl AsRef<Path>) -> Result<(), Statu
 fn ensure_sidecar_run_dir_permissions(path: &str) -> Result<(), Status> {
     cleanup_helpers::chgrp_path_blocking(path, gids::SPACE_SIDECARCLIENTS)?;
     cleanup_helpers::chmod_path_blocking(path, 0o2770)
+}
+
+/// Node-api connects here without being able to enter the control directory.
+/// Only root creates names in the parent, so one sandbox cannot take another's.
+fn prepare_ssh_relay_dir(sandbox_id: &str, sandbox_uid: u32) -> Result<(), Status> {
+    use pplx_space_host_layout::paths;
+    let directory = paths::ssh_relay_run_dir(sandbox_id);
+    for (path, uid, mode) in [
+        (paths::SSH_RELAY_RUN_DIR, 0, 0o755),
+        (directory.as_str(), sandbox_uid, 0o711),
+    ] {
+        validate_sandbox_artifact_dir_shape(Path::new(path))?;
+        std::fs::create_dir_all(path)
+            .map_err(|error| Status::internal(format!("create SSH relay directory: {error}")))?;
+        cleanup_helpers::chown_path_blocking(path, uid, uid)?;
+        cleanup_helpers::chmod_path_blocking(path, mode)?;
+    }
+    Ok(())
 }
 
 fn validate_sandbox_artifact_dir_shape(path: &Path) -> Result<(), Status> {
@@ -683,8 +704,19 @@ impl NodeManagerService {
         &self,
         sandbox_id: &str,
     ) -> Result<std::sync::Arc<crate::slot_pool::SandboxMutationClaim>, Status> {
+        self.claim_sandbox_exclusive(
+            sandbox_id,
+            crate::slot_pool::ExclusiveClaimKind::MayChangeVm,
+        )
+    }
+
+    fn claim_sandbox_exclusive(
+        &self,
+        sandbox_id: &str,
+        kind: crate::slot_pool::ExclusiveClaimKind,
+    ) -> Result<std::sync::Arc<crate::slot_pool::SandboxMutationClaim>, Status> {
         self.pool
-            .try_claim_sandbox_mutation(sandbox_id)
+            .try_claim_exclusive(sandbox_id, kind)
             .ok_or_else(|| {
                 Status::unavailable(format!(
                     "sandbox host mutation or reset {}",
@@ -737,7 +769,38 @@ impl NodeManagerService {
         cleanup_inspect::wait_for_cleanup_phase(
             &self.pool.shutdown_token,
             self.pool.claim_sandbox_work(sandbox_id),
-            "timed out waiting for sandbox cleanup or reset; retry",
+            SANDBOX_WORK_WAIT_TIMED_OUT,
+        )
+        .await
+    }
+
+    /// [`Self::wait_for_sandbox_work`] for a resume. A wait that runs out while
+    /// only artifact work, which never changes the VM or its slot, held the
+    /// sandbox is refused before start
+    /// ([`pplx_space_common_grpc::refused_before_start`]): the resume did
+    /// nothing, and no other holder changed the VM, so its caller may keep
+    /// the state it had before asking. Any other holder, exclusive or shared,
+    /// or a shutdown, leaves the plain refusal.
+    async fn wait_for_resume_work(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<std::sync::Arc<crate::slot_pool::SandboxMutationClaim>, Status> {
+        let watch = self.pool.watch_sandbox_claims(sandbox_id);
+        cleanup_inspect::wait_for_cleanup_phase_or(
+            &self.pool.shutdown_token,
+            self.pool.claim_sandbox_work(sandbox_id),
+            || {
+                if watch.no_holder_but_artifact_work() {
+                    // The hint does not pace retries: each retry waits the
+                    // whole claim-wait limit again before it is refused.
+                    pplx_space_common_grpc::refused_before_start(
+                        Status::unavailable(RESUME_WAIT_TIMED_OUT_BEHIND_ARTIFACT_WORK),
+                        SANDBOX_WORK_REFUSED_RETRY_AFTER,
+                    )
+                } else {
+                    Status::unavailable(SANDBOX_WORK_WAIT_TIMED_OUT)
+                }
+            },
         )
         .await
     }
@@ -787,19 +850,30 @@ impl NodeManagerService {
         Ok(())
     }
 
-    fn authorize_peer<T>(
+    fn authorize_peer_identity<T>(
         &self,
         request: &Request<T>,
         operation: &'static str,
         allowed: &[UdsPeerPrincipal],
-    ) -> Result<(), Status> {
-        self.peer_authorizer
+    ) -> Result<pplx_space_uds_peer_auth::AuthorizedUdsPeer, Status> {
+        let peer = self
+            .peer_authorizer
             .authorize_request(request, operation, allowed)?;
         if self.pool.shutdown_token.is_cancelled() {
             return Err(Status::unavailable(
                 pplx_space_node_mgr_client::SHUTTING_DOWN_MESSAGE,
             ));
         }
+        Ok(peer)
+    }
+
+    fn authorize_peer<T>(
+        &self,
+        request: &Request<T>,
+        operation: &'static str,
+        allowed: &[UdsPeerPrincipal],
+    ) -> Result<(), Status> {
+        self.authorize_peer_identity(request, operation, allowed)?;
         Ok(())
     }
 }
@@ -810,6 +884,7 @@ pub(crate) mod artifact_fs;
 mod attempt_disk_gate;
 pub mod btrfs_balance;
 mod btrfs_delegation;
+pub(crate) use btrfs_delegation::BTRFS_RECEIVE_STREAM_BUDGET;
 mod btrfs_send_source;
 use pplx_space_btrfs::send_stream as btrfs_send_stream;
 mod attempt_discard;

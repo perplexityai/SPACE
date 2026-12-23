@@ -610,6 +610,13 @@ impl NodeManager for NodeManagerService {
         .await
     }
 
+    async fn btrfs_receive_stream(
+        &self,
+        request: Request<tonic::Streaming<crate::proto::BtrfsReceiveStreamRequest>>,
+    ) -> Result<Response<BtrfsReceiveInstanceResponse>, Status> {
+        NodeManagerService::btrfs_receive_stream(self, request).await
+    }
+
     async fn prepare_snapshot_rootfs(
         &self,
         request: Request<PrepareSnapshotRootfsRequest>,

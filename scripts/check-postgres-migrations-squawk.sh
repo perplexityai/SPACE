@@ -6,91 +6,10 @@ cd "${repo_root}"
 
 # shellcheck source=lib/migration-base.sh
 source "${repo_root}/scripts/lib/migration-base.sh"
-# Its own pin first, then the version guard's. A Buildkite PR build names its
-# target branch, which may be a stacked PR's parent rather than main. Exempt in
-# the merge queue; see require_base_ref_in_ci.
-migration_base_configure \
-  "${MIGRATION_SQUAWK_BASE_REF:-${MIGRATION_VERSION_GUARD_BASE_REF:-}}" \
-  "${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-main}" exempt
-
-# Fail closed in CI when no base ref could be established. Without one the diff
-# narrows to HEAD's own commit, so migrations added in an earlier commit are never linted.
-# A guard that cannot compare must not report success. Scoped to CI: offline
-# local runs still degrade to migration_base_ensure's WARNs and stay usable.
-#
-# Trunk merge-queue builds are exempt, as check-postgres-migrations-isolated.sh
-# is: BUILDKITE_PULL_REQUEST is false there so the host-side pre-command hook
-# never fetches a base, and the batched PRs were each guarded already.
-#
-# Called from the main shell on purpose — the consumer below runs inside a
-# process substitution, where a non-zero return could not stop the script.
-require_base_ref_in_ci() {
-  is_git_worktree || return 0
-  migration_base_fails_closed || return 0
-
-  local ref name
-  ref="$(migration_base_ref)"
-  name="$(migration_base_name)"
-  git rev-parse --verify --quiet "${ref}^{commit}" >/dev/null && return 0
-
-  echo "ERROR: no base ref to compare against; wanted ${name}." >&2
-  echo "  Refusing to report success in CI with no base: the diff would narrow" >&2
-  echo "  to HEAD alone and miss anything added in an earlier commit." >&2
-  echo "  If a WARN above names a fetch failure, that is the cause; otherwise no" >&2
-  echo "  remote is configured in this checkout." >&2
-  echo "  To pin a base explicitly, set MIGRATION_SQUAWK_BASE_REF to a ref" >&2
-  echo "  that resolves in this checkout." >&2
-  exit 1
-}
-
-is_git_worktree() {
-  git rev-parse --is-inside-work-tree >/dev/null 2>&1
-}
-
-sapling_changed_postgres_migration_files() {
-  if ! command -v sl >/dev/null 2>&1 || ! sl root >/dev/null 2>&1; then
-    echo "WARN: not in a Git worktree and Sapling is unavailable; cannot discover changed Postgres migrations." >&2
-    return 0
-  fi
-
-  sl status \
-    | while read -r status file; do
-        if [[ "${file}" != db/postgres/*.up.sql && "${file}" != db/postgres/*.down.sql ]]; then
-          continue
-        fi
-        if [[ "${status}" == "?" || "${status}" == "A" || "${status}" == "M" ]]; then
-          printf '%s\n' "${file}"
-        fi
-      done
-}
+comparison_base_commit="$(migration_fork_point)"
 
 changed_postgres_migration_files() {
-  if ! is_git_worktree; then
-    sapling_changed_postgres_migration_files
-    return 0
-  fi
-
-  local ref name
-  ref="$(migration_base_ref)"
-  name="$(migration_base_name)"
-
-  if git rev-parse --verify --quiet "${ref}^{commit}" >/dev/null; then
-    if git merge-base "${ref}" HEAD >/dev/null 2>&1; then
-      git diff --name-only --diff-filter=ACMRT "${ref}...HEAD" -- 'db/postgres/*.up.sql' 'db/postgres/*.down.sql'
-    else
-      echo "WARN: no merge-base with ${name}; using a direct tree diff for changed Postgres migrations." >&2
-      echo "      That diff reports every difference between the two trees, not" >&2
-      echo "      what this branch added, so it can name files inherited from the" >&2
-      echo "      base. A shallow checkout whose fork point is deeper than the" >&2
-      echo "      fetch reached is the usual cause." >&2
-      git diff --name-only --diff-filter=ACMRT "${ref}" HEAD -- 'db/postgres/*.up.sql' 'db/postgres/*.down.sql'
-    fi
-  elif git rev-parse --verify --quiet HEAD^ >/dev/null; then
-    git diff --name-only --diff-filter=ACMRT HEAD^..HEAD -- 'db/postgres/*.up.sql' 'db/postgres/*.down.sql'
-  else
-    echo "WARN: could not establish a committed diff base for changed Postgres migrations." >&2
-  fi
-
+  git diff --name-only --diff-filter=ACMRT "${comparison_base_commit}" HEAD -- 'db/postgres/*.up.sql' 'db/postgres/*.down.sql' || return 1
   git status --porcelain -- 'db/postgres/*.up.sql' 'db/postgres/*.down.sql' \
     | while read -r status file; do
         if [[ "${status}" == "??" || "${status:0:1}" == "A" || "${status:0:1}" == "M" || "${status:1:1}" == "M" ]]; then
@@ -162,17 +81,6 @@ check_uuid_v4_policy() {
   return "${failed}"
 }
 
-# Freshen before the gate below reads the result. Both must happen in the main
-# shell: the consumer runs inside a process substitution, so a fetch from there
-# would land after the gate had already decided the base was unrecoverable.
-if is_git_worktree; then
-  if ! migration_base_ensure; then
-    exit 1
-  fi
-fi
-
-require_base_ref_in_ci
-
 # The initial public schema preserves inherited indexes and constraints. Pin the
 # reviewed SQL: subsequent edits must pass the ordinary migration safety rules.
 is_public_baseline() {
@@ -191,8 +99,7 @@ is_public_baseline() {
 # Existing DDL is not being deployed again when only comments change. Use the
 # PostgreSQL lexer so comment markers inside string literals remain executable.
 is_comment_only_migration() {
-  local file="$1" base uv_bin
-  base="$(git merge-base "$(migration_base_ref)" HEAD 2>/dev/null)" || return 1
+  local file="$1" uv_bin base="${comparison_base_commit}"
   git cat-file -e "${base}:${file}" 2>/dev/null || return 1
   uv_bin="$(bash "${repo_root}/ci/scripts/ensure-uv.sh")" || return 1
   source "${repo_root}/ci/scripts/lib/uv-run.sh"
@@ -204,6 +111,7 @@ export UV_CACHE_DIR="${UV_CACHE_DIR:-${TMPDIR:-/tmp}/space-uv-cache}"
 export UV_TOOL_DIR="${UV_TOOL_DIR:-${TMPDIR:-/tmp}/space-uv-tools}"
 changed_files=()
 up_files=()
+changes="$(changed_postgres_migration_files | sort -u)"
 while IFS= read -r file; do
   [[ -n "${file}" ]] || continue
   [[ -f "${file}" ]] || continue
@@ -219,7 +127,7 @@ while IFS= read -r file; do
   if [[ "${file}" == *.up.sql ]]; then
     up_files+=("${file}")
   fi
-done < <(changed_postgres_migration_files | sort -u)
+done <<<"${changes}"
 
 if ((${#changed_files[@]} == 0)); then
   echo "No changed Postgres migrations to check."

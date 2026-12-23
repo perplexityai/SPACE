@@ -436,7 +436,114 @@ macro_rules! define_bridge_call {
     };
 }
 
+/// Ends a relay's own guest connection with the relay, even if the guest does
+/// not read what was sent to it.
+struct CloseGuestConnection(Option<pplx_space_spaced_client::PinnedConnection>);
+
+impl Drop for CloseGuestConnection {
+    fn drop(&mut self) {
+        if let Some(connection) = &self.0 {
+            connection.close();
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl Ssh for SpacedHostService {
+    type RelayStream = std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = Result<proto::SshRelayFrame, tonic::Status>> + Send>,
+    >;
+
+    async fn relay(
+        &self,
+        request: tonic::Request<tonic::Streaming<proto::SshRelayFrame>>,
+    ) -> Result<tonic::Response<Self::RelayStream>, tonic::Status> {
+        let grant = self.inner.ssh_grant.admit()?;
+        if !request
+            .metadata()
+            .get("space-ssh-sandbox")
+            .and_then(|id| id.to_str().ok())
+            .is_some_and(|id| grant.matches(id))
+        {
+            return Err(Status::permission_denied("SSH grant has changed"));
+        }
+        // Both directions are polled by the transport and end with the call, so
+        // neither can outlive it.
+        let shutdown = self.inner.shutdown.clone();
+        let inbound_grant = grant.clone();
+        let inbound_shutdown = shutdown.clone();
+        let to_guest = futures_util::StreamExt::map(
+            futures_util::StreamExt::take_until(
+                tokio_stream::StreamExt::map_while(request.into_inner(), Result::ok),
+                async move {
+                    tokio::select! {
+                        () = inbound_shutdown.cancelled() => {},
+                        () = inbound_grant.cancelled() => {},
+                    }
+                },
+            ),
+            |frame: proto::SshRelayFrame| {
+                pplx_space_spaced_guest_protocol::proto::bridge_guest::SshRelayFrame {
+                    data: frame.data,
+                }
+            },
+        );
+        // The guest may accept the connection and then never answer.
+        let (from_guest, connection) = grant
+            .while_open(
+                &shutdown,
+                BridgeGuestOperationBudget::ProcessStreamOpen.timeout(),
+                async {
+                    let (channel, connection) =
+                        self.connect_bridge_guest_channel().await.map_err(|error| {
+                            Status::unavailable(format!("guest SSH bridge unavailable: {error}"))
+                        })?;
+                    let connection = CloseGuestConnection(connection);
+                    let response = BridgeGuestSshClient::new(channel)
+                        .relay(tonic::Request::new(to_guest))
+                        .await?;
+                    Ok((response.into_inner(), connection))
+                },
+            )
+            .await?;
+        let presence = self.clone();
+        let to_caller = futures_util::StreamExt::map(
+            futures_util::StreamExt::take_until(from_guest, async move {
+                tokio::select! {
+                    () = shutdown.cancelled() => {},
+                    () = grant.cancelled() => {},
+                    () = presence.ssh_presence() => {},
+                }
+            }),
+            move |frame| {
+                let _ = &connection;
+                frame.map(|frame| proto::SshRelayFrame { data: frame.data })
+            },
+        );
+        Ok(tonic::Response::new(Box::pin(to_caller)))
+    }
+}
+
 impl SpacedHostService {
+    /// Presence is polled with the response, never awaited before forwarding
+    /// a frame. An unavailable manager cannot interrupt the connection.
+    async fn ssh_presence(&self) {
+        let mut ticks = tokio::time::interval(Duration::from_secs(60));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let start = tokio::time::Instant::now();
+        while ticks.tick().await.duration_since(start) < Duration::from_secs(7200) {
+            if let Err(error) = self
+                .call_host_control("ssh_presence", |mut client| async move {
+                    client.report_ssh_presence(()).await
+                })
+                .await
+            {
+                tracing::debug!(%error, "could not report SSH activity");
+            }
+        }
+        std::future::pending().await
+    }
+
     pub(super) fn check_guest_signal_rate(&self, operation: &'static str) -> Result<(), Status> {
         let now = Instant::now();
         let mut state = self.inner.guest_signal_rate.lock().map_err(|error| {
@@ -798,6 +905,9 @@ impl SpacedHostService {
         };
         Self {
             inner: Arc::new(SpacedHostServiceInner {
+                ssh_grant: Default::default(),
+                ssh_host_instance: uuid::Uuid::now_v7(),
+                ssh_listening: Default::default(),
                 update: crate::update::HostUpdate::new(),
                 shutdown,
                 guest_agent: config.guest_agent,
@@ -858,16 +968,110 @@ impl SpacedHostService {
             host_control_socket_path = %self.inner.host_control_socket_path.display(),
             "spaced host service started"
         );
-        serve_until_shutdown(
+        let servers = serve_until_shutdown(
             self.inner.shutdown.clone(),
             self.clone().run_host_server(),
             self.clone().run_bridge_host_server(),
-        )
-        .await?;
+        );
+        #[cfg(target_os = "linux")]
+        tokio::try_join!(servers, self.clone().run_ssh_server())?;
+        #[cfg(not(target_os = "linux"))]
+        servers.await?;
 
         self.inner.update.drain().await;
         tracing::info!("spaced host service stopped");
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn run_ssh_server(self) -> Result<(), RunSpacedHostServerError> {
+        use std::os::unix::fs::PermissionsExt;
+        struct BoundSocket(std::path::PathBuf);
+        impl Drop for BoundSocket {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        // Node-manager names the control directory after the sandbox and
+        // creates the matching relay directory before launching this process.
+        let sandbox_id = self
+            .inner
+            .socket_path
+            .parent()
+            .and_then(|directory| directory.file_name())
+            .and_then(|name| name.to_str())
+            .map(str::to_owned);
+        // Never remove an existing path before binding. Only the peer UID
+        // below admits a connection, not possession of the socket name.
+        let bind = || -> std::io::Result<_> {
+            let sandbox_id =
+                sandbox_id.ok_or_else(|| std::io::Error::other("no sandbox control directory"))?;
+            let path = pplx_space_host_layout::paths::ssh_relay_socket(
+                &sandbox_id,
+                &self.inner.ssh_host_instance.to_string(),
+            );
+            let listener = tokio::net::UnixListener::bind(&path)?;
+            let bound = BoundSocket(path);
+            std::fs::set_permissions(&bound.0, std::fs::Permissions::from_mode(0o622))?;
+            Ok((listener, bound))
+        };
+        let (listener, _bound) = match bind() {
+            Ok(pair) => pair,
+            Err(error) => {
+                tracing::warn!(%error, "SSH relay unavailable");
+                return Ok(());
+            }
+        };
+        self.inner
+            .ssh_listening
+            .store(true, std::sync::atomic::Ordering::Release);
+        let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+        let incoming = tokio_stream::StreamExt::filter(incoming, |item| {
+            item.as_ref().is_err()
+                || item.as_ref().is_ok_and(|socket| {
+                    socket
+                        .peer_cred()
+                        .is_ok_and(|peer| peer.uid() == users::SPACE_NODEAPI.uid)
+                })
+        });
+        self.serve_ssh(incoming).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn serve_ssh(
+        self,
+        incoming: impl futures_util::Stream<Item = std::io::Result<tokio::net::UnixStream>>
+        + Send
+        + Unpin
+        + 'static,
+    ) -> Result<(), RunSpacedHostServerError> {
+        let inner = Arc::clone(&self.inner);
+        let incoming = tokio_stream::StreamExt::map(incoming, move |io| {
+            io.map(|io| {
+                let end =
+                    crate::ssh_grant::connection_end(&inner.ssh_grant, inner.shutdown.clone());
+                pplx_space_spaced_client::PinnedIo::ending_with(io, end)
+            })
+        });
+        let admission = admit_connections(
+            incoming,
+            self.inner.shutdown.clone(),
+            // Each relay holds one of the guest's 64 bridge connections. The rest
+            // stay free for control calls.
+            ConnectionAdmissionConfig::new("spaced-ssh", 32),
+            observe_connection_admission,
+        );
+        let result = admission
+            .supervise(move |incoming| {
+                pplx_space_common_grpc::grpc_server_builder()
+                    .max_concurrent_streams(1)
+                    .add_service(SshServer::new(self.clone()))
+                    .serve_with_incoming_shutdown(incoming, async move {
+                        self.inner.shutdown.cancelled().await
+                    })
+            })
+            .await?;
+        result.map_err(RunSpacedHostServerError::Serve)
     }
 
     pub(super) async fn run_host_server(self) -> Result<(), RunSpacedHostServerError> {

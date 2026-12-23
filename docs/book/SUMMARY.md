@@ -4,6 +4,7 @@
 
 - [Using the API](using-api.md)
   - [Your first sandbox](first-sandbox.md)
+  - [SSH and VS Code](sandbox-ssh.md)
   - [Native template startup](native-template-runtime.md)
   - [E2B Compatibility Wrapper](ecw.md)
   - [Full network policies through ECW](ecw-network-policy.md)
@@ -14,6 +15,7 @@
   - [Observability](observability.md)
   - [Troubleshooting](troubleshooting.md)
   - [Upgrading spaced](spaced-upgrades.md)
+  - [Operator break-glass SSH](operator-ssh.md)
   - [Warm pools](warm-pools.md)
   - [Base snapshots](base-snapshots.md)
   - [Internal RPC TLS](internal-rpc-tls.md)

@@ -281,6 +281,8 @@ impl DrainCompatible {
 /// it. Every reader is admitted; the reason names the site.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Reader {
+    /// Bind a best-effort cgroup observation to the runtime being acknowledged.
+    ActivationReceipt,
     /// A drain's confirmation that a sandbox is evacuated
     /// (`SandboxManagerService::confirm_finished_rows`).
     DrainConfirm,

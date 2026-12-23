@@ -29,8 +29,12 @@
 load("@aspect_rules_js//js:defs.bzl", "js_library")
 load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
 load("@npm//:defs.bzl", "npm_link_all_packages")
+load("//bazel/helm:helm_chart.bzl", "space_helm_packaged_chart")
+load("//bazel/systemtest:charts.bzl", "kind_charts")
 
 npm_link_all_packages(name = "node_modules")
+
+kind_charts(name = "kind_packaged_charts")
 
 js_library(
     name = "package_json",
@@ -44,7 +48,6 @@ exports_files(
         ".cargo/config.toml",
         ".config/nextest.toml",
         ".dockerignore",
-        ".github/workflows/artifact-ci.yml",
         ".github/workflows/main-ci.yml",
         ".github/workflows/pull-ci.yml",
         "ARCHITECTURE.toml",
@@ -428,6 +431,20 @@ copy_file(
     visibility = ["//scripts/tests:__pkg__"],
 )
 
+space_helm_packaged_chart(
+    name = "kind_datadog_agent_local_packaged",
+    srcs = glob(
+        ["infra/space/kind/charts/datadog-agent-local/**"],
+        exclude = [
+            "infra/space/kind/charts/datadog-agent-local/charts/**",
+        ],
+    ),
+    out = "datadog-agent-local.tgz",
+    chart_yaml = "infra/space/kind/charts/datadog-agent-local/Chart.yaml",
+    visibility = ["//visibility:public"],
+    deps = ["@datadog_helm_chart//file"],
+)
+
 filegroup(
     name = "cluster_chart",
     srcs = glob(
@@ -486,12 +503,8 @@ filegroup(
     visibility = ["//scripts/tests:__pkg__"],
 )
 
-# Checkout files the Kind lanes read from the host through `SPACE_REPO_ROOT`
-# (Tilt, Helm charts, bring-up scripts) instead of from runfiles. Declaring them
-# as `data` of the Kind tests makes the test deps the single source of truth for
-# what a Kind run depends on, so `bazel-diff` can gate the lanes and the test
-# action key covers them. The list is measured, not guessed: see "Declared host
-# inputs" in bazel/systemtest/README.md.
+# Shared Kind runfiles. Keep developer-only launchers out of the fixture
+# and its bazel-diff selection; see "Declared host inputs" in the guide.
 filegroup(
     name = "kind_host_inputs",
     srcs = glob(
@@ -504,20 +517,27 @@ filegroup(
             # secrets that bring-up writes into the checkout.
             "infra/space/kind/charts/datadog-agent-local/charts/**",
             "infra/space/kind/private.env",
+            "infra/space/kind/scripts/install-prereqs.sh",
+            "infra/space/kind/scripts/prepare-cluster.sh",
+            "infra/space/kind/scripts/teardown.sh",
+            "infra/space/kind/scripts/up.sh",
             "**/__pycache__/**",
         ],
     ) + [
-        "Tiltfile",
+        "Cargo.toml",
         "examples/first_sandbox.py",
         "//bazel/kind_node:key_only_inputs",
         "//ci:kind-direct-known-failures.txt",
         "//ci:mirrored-images.txt",
         "//ci/scripts:kind_host_inputs",
+        "//crates/l40_api/build/mgr/engine:src/operator_ssh/install.sh",
         "//infra/space/identity:node-identities.sh",
         "//infra/space/observability/charts",
         "//scripts:kind_host_inputs",
         "//scripts/tests:kind_host_inputs",
+        "//templates/firecracker/recipes:seed.toml",
         "//templates/firecracker/seed:Dockerfile",
+        "//templates/firecracker/seed:rootfs-builder.sh",
     ],
     visibility = ["//bazel/systemtest:__pkg__"],
 )

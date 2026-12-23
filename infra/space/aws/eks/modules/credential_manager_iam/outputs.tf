@@ -1,11 +1,11 @@
 output "role_arn" {
   value       = aws_iam_role.this.arn
-  description = "ARN of the credmgr workload identity role. Pass this into the Helm chart as part of `service_account_annotations`, or reference it from the follow-up KMS policy module."
+  description = "ARN of the credmgr workload identity role."
 }
 
 output "role_name" {
   value       = aws_iam_role.this.name
-  description = "Name of the IAM role. Useful for `aws_iam_role_policy` resources in the follow-up KMS PR that need to attach a policy to this role by name."
+  description = "Name of the IAM role. The owning stack uses it to keep the role free of managed policies."
 }
 
 output "service_account_annotations" {

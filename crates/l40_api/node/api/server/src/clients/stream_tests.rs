@@ -17,6 +17,40 @@ use std::{
 use tonic::{Request, Status};
 use tower::Service;
 
+#[tokio::test]
+async fn volume_calls_answer_unsupported_and_prove_nothing() {
+    let worker = WorkerApiService::new(clients());
+    let named = crate::proto::AttachVolumeRequest {
+        operation_id: "op-1".into(),
+        sandbox_id: "sbx-1".into(),
+        volume_id: "00000000-0000-4000-8000-000000000001".into(),
+        slot: 0,
+        path: "/data".into(),
+        access: crate::proto::VolumeAccess::Write.into(),
+        subpath: None,
+        filesystem_uuid: "11111111-2222-4333-8444-555555555555".into(),
+    };
+    for request in [Default::default(), named] {
+        let attach = worker.attach_volume(Request::new(request)).await;
+        let attach = attach.unwrap().into_inner();
+        assert_eq!(
+            attach.outcome(),
+            crate::proto::attach_volume_response::Outcome::LiveAttachUnsupported
+        );
+        assert_eq!(attach.cleanup, None);
+        assert_eq!(attach.failure_reason(), None);
+        assert!(!attach.safe_to_reuse());
+    }
+    let detach = worker.detach_volume(Request::new(Default::default())).await;
+    let detach = detach.unwrap().into_inner();
+    assert_eq!(
+        detach.outcome(),
+        crate::proto::detach_volume_response::Outcome::LiveAttachUnsupported
+    );
+    assert_eq!(detach.cleanup, None);
+    assert!(!detach.disconnected());
+}
+
 struct SilentBody {
     dropped: Arc<AtomicBool>,
     polled: Arc<AtomicBool>,

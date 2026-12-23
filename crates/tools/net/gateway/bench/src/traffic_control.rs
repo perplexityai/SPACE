@@ -305,6 +305,10 @@ impl FixtureCa {
 
 #[tonic::async_trait]
 impl host_control::host_control_server::HostControl for HostControl {
+    async fn report_ssh_presence(&self, _: Request<()>) -> Result<Response<()>, Status> {
+        Err(Status::unimplemented("SSH"))
+    }
+
     async fn issue_gateway_intermediate_certificate(
         &self,
         request: Request<host_control::IssueGatewayIntermediateCertificateRequest>,

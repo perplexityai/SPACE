@@ -1082,8 +1082,7 @@ The runtime image Dockerfiles consume those artifacts, and the incremental
 Kind builder reads its feature list from `Dockerfile.rust-build-kind`. The
 common builder's CLI-only `build-builder` stage has no telemetry features, so
 those binaries export nothing. Go shim builds include both native adapters and
-use no build tags (`ci/scripts/run-shim-build.sh` and
-`.github/workflows/artifact-ci.yml`).
+use no build tags (`//shim:containerd-shim-space-v2`).
 
 Every shipped telemetry-enabled artifact therefore resolves `auto` to native
 Datadog traces and DogStatsD metrics.

@@ -14,20 +14,25 @@
 //! read `volumes`: it returns the record of the first request, and it is
 //! the same when the volume row no longer exists.
 //!
+//! A read is one statement: the volume row of the id in the caller's
+//! organization, with the identity of its owner from the `users` row and the
+//! `organizations` row. A row that is expired by the database clock is
+//! absent. No attachment is stored yet, so every volume reads as available.
+//!
 //! Nothing outside tests constructs this store yet.
 
-use pplx_space_accounts::OrgId;
+use pplx_space_accounts::{OrgId, SandboxOwnerSource};
 use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_public_api::PublicVolumeId;
 use pplx_space_public_operation_store::idempotency::{self, IdempotencyKeyRef};
-use pplx_space_volume_store::{InsertVolumeError, NewVolume};
+use pplx_space_volume_store::{InsertVolumeError, LiveVolume, NewVolume};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{
-    CreateVolumeStoreInput, VolumeOwner, VolumeRecord, VolumeStore, VolumeStoreError,
-    VolumeStoreFuture,
+    CreateVolumeStoreInput, StoredVolume, VolumeOwner, VolumeRecord, VolumeState, VolumeStore,
+    VolumeStoreError, VolumeStoreFuture, VolumeUnavailable,
 };
 use crate::federated_identity::FederatedOwner;
 
@@ -135,6 +140,39 @@ impl From<InsertVolumeError> for CreateError {
     }
 }
 
+/// The record of a volume row, or why the row cannot be read. The owner is
+/// the user's: a federated user with the upstream id of its organization, or
+/// a local user, also in a federated organization.
+fn record_of(row: LiveVolume) -> Result<VolumeRecord, String> {
+    let upstream = (
+        row.upstream_issuer,
+        row.upstream_org_id,
+        row.upstream_subject_id,
+    );
+    let owner = match (row.owner_source, upstream) {
+        (SandboxOwnerSource::Local, _) => VolumeOwner::Local,
+        (SandboxOwnerSource::FederatedIdentity, (Some(issuer), Some(org_id), Some(subject_id))) => {
+            VolumeOwner::FederatedIdentity(FederatedOwner {
+                issuer: issuer.parse().map_err(|_| "invalid issuer")?,
+                org_id: org_id.parse().map_err(|_| "invalid upstream org")?,
+                subject_id: subject_id.parse().map_err(|_| "invalid subject")?,
+            })
+        }
+        (source @ SandboxOwnerSource::FederatedIdentity, _) => {
+            return Err(format!("owner source {source} lacks an upstream identity"));
+        }
+    };
+    Ok(VolumeRecord {
+        id: PublicVolumeId::from_uuid(row.id),
+        org_id: row.org_id,
+        owner,
+        tenant_id: row.tenant_id,
+        created_by: row.created_by,
+        limit_mib: u64::try_from(row.limit_mib).map_err(|error| error.to_string())?,
+        created_at: row.created_at,
+    })
+}
+
 pub struct PostgresVolumeStore {
     db: Db,
 }
@@ -222,6 +260,36 @@ impl VolumeStore for PostgresVolumeStore {
                     VolumeStoreError::ServiceUnavailable
                 }
             })
+        })
+    }
+    fn get_volume(
+        &self,
+        org_id: OrgId,
+        volume_id: PublicVolumeId,
+    ) -> VolumeStoreFuture<'_, Option<StoredVolume>, VolumeUnavailable> {
+        Box::pin(async move {
+            let id = volume_id.as_uuid();
+            let row = pplx_space_volume_store::volume_by_id(&self.db, org_id, id)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(error = %error, "volume read failed in the database");
+                    VolumeUnavailable
+                })?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let owner_user_id = row.user_id;
+            let record = record_of(row).map_err(|reason| {
+                tracing::error!(reason, "volume read refused a stored row");
+                VolumeUnavailable
+            })?;
+            Ok(Some(StoredVolume {
+                record,
+                owner_user_id,
+                state: VolumeState::Available {
+                    latest_operation_id: None,
+                },
+            }))
         })
     }
 }

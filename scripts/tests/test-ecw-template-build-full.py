@@ -229,19 +229,10 @@ def make_template_builder(context_dir: Path) -> Template:
         Template(file_context_path=context_dir)
         # Step 1 (alias remap) is implicitly exercised by every from_template.
         .from_template("code-interpreter-v1")
-        # Bring testuser + testgroup into existence, and mirror root's
-        # SSH key so the daemon can SSH-as-testuser for the sticky
-        # set_user step. SPACE build VMs only have root SSH configured;
-        # this is the minimum recipe-author boilerplate needed for any
-        # non-root run_cmd.
+        # Bring testuser + testgroup into existence for the sticky set_user step.
         .run_cmd(
             f"id -u {TEST_USER} >/dev/null 2>&1 || useradd -m {TEST_USER}; "
-            f"getent group {TEST_GROUP} >/dev/null 2>&1 || groupadd {TEST_GROUP}; "
-            f"mkdir -p /home/{TEST_USER}/.ssh && "
-            f"cp /root/.ssh/authorized_keys /home/{TEST_USER}/.ssh/authorized_keys && "
-            f"chown -R {TEST_USER}:{TEST_USER} /home/{TEST_USER}/.ssh && "
-            f"chmod 700 /home/{TEST_USER}/.ssh && "
-            f"chmod 600 /home/{TEST_USER}/.ssh/authorized_keys",
+            f"getent group {TEST_GROUP} >/dev/null 2>&1 || groupadd {TEST_GROUP}",
             user="root",
         )
         # Step 7: env baked into /etc/environment.

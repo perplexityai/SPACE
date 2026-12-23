@@ -5,7 +5,7 @@ use super::super::*;
 
 #[derive(Clone, Copy)]
 pub(crate) enum CommandReadyPod<'a> {
-    PreResolved(PodIp),
+    PreResolved(PodIp, Option<super::PodProxyWaitTarget<'a>>),
     /// Preserve the pre-route legacy behavior: resolve the active execution on
     /// each retry without claiming that guest readiness proves route identity.
     ResolveLegacy,
@@ -18,7 +18,7 @@ pub(crate) enum CommandReadyPod<'a> {
 /// How [`KubernetesSubstrate::probe_connected_client_until_command_ready`]
 /// ended.
 pub(crate) enum ConnectedCommandReadiness {
-    Ready,
+    Ready(Option<pplx_space_substrate::AppliedSandboxResources>),
     /// The readiness deadline passed first.
     TimedOut(SwallowedCommandProbes),
 }
@@ -52,7 +52,13 @@ impl KubernetesSubstrate {
         // template tag when the create deadline fires. Ignored for non-create
         // operations.
         template: Option<&str>,
-    ) -> Result<ExecutionBinding, SubstrateError> {
+    ) -> Result<
+        (
+            ExecutionBinding,
+            Option<pplx_space_substrate::AppliedSandboxResources>,
+        ),
+        SubstrateError,
+    > {
         let started_at = Instant::now();
         let deadline = started_at + ready_timeout;
         let mut poll_backoff = CommandReadyPollBackoff::new(started_at, deadline);
@@ -77,7 +83,7 @@ impl KubernetesSubstrate {
             pre_resolved_pod_ip,
             resolve_legacy,
         ) = match pod {
-            CommandReadyPod::PreResolved(pod_ip) => (None, None, Some(pod_ip), false),
+            CommandReadyPod::PreResolved(pod_ip, _) => (None, None, Some(pod_ip), false),
             CommandReadyPod::ResolveLegacy => (None, None, None, true),
             CommandReadyPod::SelectedRoute {
                 route_identity,
@@ -208,7 +214,10 @@ impl KubernetesSubstrate {
                         },
                     ));
                     match timeout(probe_timeout, probe).await {
-                        Ok(Ok(_)) => {
+                        Ok(Ok(response)) => {
+                            let shape = pplx_space_substrate::AppliedSandboxResources::from_proto(
+                                response.into_inner().effective_shape,
+                            );
                             record_api_wait_ready_latency(
                                 sandbox_id,
                                 metric_identity,
@@ -244,7 +253,8 @@ impl KubernetesSubstrate {
                                         route_identity,
                                         selected_pod_ip,
                                     )
-                                    .await;
+                                    .await
+                                    .map(|binding| (binding, shape));
                             }
                             let execution = self
                                 .store
@@ -253,16 +263,26 @@ impl KubernetesSubstrate {
                                 .ok_or_else(|| SubstrateError::Unavailable {
                                 message: "sandbox has no active Kubernetes execution".to_string(),
                             })?;
-                            return Ok(ExecutionBinding {
-                                execution_object_id: execution.pod_name,
-                                runtime_endpoint: Self::endpoint_for_pod_ip(
-                                    pod_ip,
-                                    self.k8s.sandbox_proxy_port,
-                                )?,
-                                execution_generation: execution_generation_to_u64(
-                                    execution.generation,
-                                )?,
-                            });
+                            // The active row can change while probing a resolved IP.
+                            // Legacy probes have no target to compare against.
+                            let verified = matches!(pod, CommandReadyPod::PreResolved(_, Some(target))
+                                if target.generation == execution.generation
+                                    && target.pod_name == execution.pod_name
+                                    && target.pod_uid.is_some()
+                                    && target.pod_uid == execution.pod_uid.as_ref().map(PodUid::as_str));
+                            return Ok((
+                                ExecutionBinding {
+                                    execution_object_id: execution.pod_name,
+                                    runtime_endpoint: Self::endpoint_for_pod_ip(
+                                        pod_ip,
+                                        self.k8s.sandbox_proxy_port,
+                                    )?,
+                                    execution_generation: execution_generation_to_u64(
+                                        execution.generation,
+                                    )?,
+                                },
+                                shape.filter(|_| verified),
+                            ));
                         }
                         Ok(Err(err))
                             if err.code() == Code::FailedPrecondition
@@ -358,7 +378,13 @@ impl KubernetesSubstrate {
         ready_timeout: Duration,
         binding: ExecutionBinding,
         template: Option<&str>,
-    ) -> Result<ExecutionBinding, SubstrateError> {
+    ) -> Result<
+        (
+            ExecutionBinding,
+            Option<pplx_space_substrate::AppliedSandboxResources>,
+        ),
+        SubstrateError,
+    > {
         let probes = match Self::probe_connected_client_until_command_ready(
             client,
             sandbox_id,
@@ -367,7 +393,7 @@ impl KubernetesSubstrate {
         )
         .await?
         {
-            ConnectedCommandReadiness::Ready => return Ok(binding),
+            ConnectedCommandReadiness::Ready(shape) => return Ok((binding, shape)),
             ConnectedCommandReadiness::TimedOut(probes) => probes,
         };
         if metric_identity.op == "create" {
@@ -443,7 +469,7 @@ impl KubernetesSubstrate {
                 probe_timeout,
             );
             match timeout(probe_timeout, probe).await {
-                Ok(Ok(_)) => {
+                Ok(Ok(response)) => {
                     record_api_wait_ready_latency(
                         sandbox_id,
                         metric_identity,
@@ -468,7 +494,11 @@ impl KubernetesSubstrate {
                         node_api_connected_at,
                         Some("placement"),
                     );
-                    return Ok(ConnectedCommandReadiness::Ready);
+                    return Ok(ConnectedCommandReadiness::Ready(
+                        pplx_space_substrate::AppliedSandboxResources::from_proto(
+                            response.into_inner().effective_shape,
+                        ),
+                    ));
                 }
                 Ok(Err(err))
                     if err.code() == Code::FailedPrecondition

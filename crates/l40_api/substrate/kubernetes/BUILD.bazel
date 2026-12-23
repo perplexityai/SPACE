@@ -210,6 +210,7 @@ space_rust_library(
 
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
         "src/adapter.rs",
         "src/adapter/create_execution.rs",
@@ -450,6 +451,10 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/substrate/kubernetes",
     },
+    # Runtime-upgrade cases read a sandbox row while the cleanup that reverts
+    # it was still running, and a wait_ready case ran out a 2 s wait while the
+    # shard's Postgres stalled.
+    flaky = True,
     rustc_env = {
         "INSTA_WORKSPACE_ROOT": ".",
     },

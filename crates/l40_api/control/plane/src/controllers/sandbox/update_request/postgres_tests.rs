@@ -343,3 +343,92 @@ async fn update_rejects_egress_forward_rules_before_any_write() -> TestResult {
     );
     Ok(())
 }
+
+/// A create can store an SSH grant before the guest reports that it supports
+/// no settings. That grant must not stop the owner from turning sudo off.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unsupported_stored_grant_does_not_block_another_revocation() -> TestResult {
+    use pplx_space_guest_config::{
+        ApplyState, EscalationTimeout, GuestAccessConfigPatch, GuestConfigPatch,
+        ObservedGuestCapabilities, PrivilegeElevation, SettingPatch, SshAccessPolicy,
+    };
+    use pplx_space_sandbox_store::guest_config;
+
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let actor = insert_actor(pool).await?;
+    let node_id = pplx_space_accounts::NodeId::new();
+    pplx_space_db_test_fixtures::insert_ready_worker_node(pool, node_id).await?;
+    let sandbox_id = seed_started(pool, &actor, Some(node_id), (2, 512)).await?;
+    let controller = direct_sandbox_controller(pool);
+    let handle = Db::from(pool.clone());
+    let ssh = GuestConfigPatch {
+        access: Some(GuestAccessConfigPatch {
+            privilege_elevation: None,
+            ssh: Some(SettingPatch::Set {
+                value: SshAccessPolicy::enabled(false),
+                timeout: Some(EscalationTimeout::None),
+            }),
+        }),
+    };
+
+    controller
+        .set_guest_config(&handle, sandbox_id, ssh.clone())
+        .await?;
+    let generation = guest_config::get(pool, sandbox_id)
+        .await?
+        .expect("present")
+        .generation;
+    let nothing_supported = ObservedGuestCapabilities {
+        supported_settings: Vec::new(),
+        ..ObservedGuestCapabilities::default_hardware_vm_linux()
+    };
+    let refused = guest_config::record_apply_states(
+        pool,
+        node_id,
+        &[guest_config::GuestConfigApplyReport {
+            sandbox_id,
+            attempted_generation: generation,
+            applied_generation: generation,
+            apply_state: ApplyState::NotApplicable,
+            error: None,
+            service_generation: None,
+            guest_capabilities: Some(&nothing_supported),
+        }],
+    )
+    .await?;
+    assert!(refused.is_empty(), "the node's report is recorded");
+
+    controller
+        .set_guest_config(
+            &handle,
+            sandbox_id,
+            GuestConfigPatch {
+                access: Some(GuestAccessConfigPatch {
+                    privilege_elevation: Some(SettingPatch::Set {
+                        value: PrivilegeElevation::Disabled,
+                        timeout: None,
+                    }),
+                    ssh: None,
+                }),
+            },
+        )
+        .await?;
+    let stored = guest_config::get(pool, sandbox_id)
+        .await?
+        .expect("present")
+        .sandbox_override
+        .expect("override");
+    assert_eq!(
+        stored.privilege_elevation(),
+        Some(PrivilegeElevation::Disabled)
+    );
+    assert!(
+        controller
+            .set_guest_config(&handle, sandbox_id, ssh)
+            .await
+            .is_err(),
+        "enabling an unsupported setting is still refused"
+    );
+    Ok(())
+}

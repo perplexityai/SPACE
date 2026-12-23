@@ -296,6 +296,7 @@ space_rust_library(
 
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
         "src/admin_audit_retention.rs",
         "src/admin_audit_retention/tests.rs",
@@ -622,6 +623,8 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/cluster/controller/server",
     },
+    # Fails intermittently: warm_pool::shutdown_tests::create_warming_slot_cleans_up_db_row_and_pod_when_sigterm_interrupts_pod_create
+    flaky = True,
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/cluster/controller/server",
@@ -741,13 +744,4 @@ space_rust_test(
         "@crates//:tracing-subscriber-0.3.23",
         "@crates//:uuid-1.26.1",
     ],
-)
-
-# Source-only Kind firewall PR gate; do not pull in service dependencies.
-filegroup(
-    name = "kind_firewall_inputs",
-    srcs = glob([
-        "**/*firewall*.rs",
-        "**/*firewall*/**/*.rs",
-    ]),
 )

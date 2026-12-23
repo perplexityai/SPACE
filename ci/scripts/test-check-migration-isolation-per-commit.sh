@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-unset MIGRATION_ISOLATION_BASE_REF MIGRATION_VERSION_GUARD_BASE_REF BUILDKITE_BRANCH
+unset SPACE_MIGRATION_GUARD_BASE
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 checker="${repo_root}/ci/scripts/check-migration-isolation-per-commit.sh"
@@ -39,7 +39,7 @@ run_checker() {
     local name="$1"
     local base="$2"
 
-    (cd "${fixture}" && BUILDKITE_BUILD_ID=test bash "${checker}" "${base}") \
+    (cd "${fixture}" && bash "${checker}" "${base}") \
         >"${tmp_dir}/${name}.stdout" 2>"${tmp_dir}/${name}.stderr"
 }
 
@@ -85,7 +85,7 @@ commit_change "runtime only" "${runtime_file}"
 commit_change "migration only" db/postgres/20260925000001_split.up.sql
 expect_pass split-batch "${batch_base}"
 
-if (cd "${fixture}" && BUILDKITE_BUILD_ID=test MIGRATION_ISOLATION_BASE_REF="${batch_base}" \
+if (cd "${fixture}" && SPACE_MIGRATION_GUARD_BASE="${batch_base}" \
     bash scripts/check-postgres-migrations-isolated.sh) \
     >"${tmp_dir}/whole-range.stdout" 2>"${tmp_dir}/whole-range.stderr" \
     || ! grep -Fq "split Postgres migrations from runtime app changes" \

@@ -693,26 +693,15 @@ fn prepare_native_create_request(
     if let Some(policy) = &request.network_policy {
         crate::controllers::ensure_no_egress_forward_rules(policy, PublicApiError::bad_request)?;
     }
-    if let Some(guest_config) = &request.guest_config
-        && let Some(requested) = guest_config.privilege_elevation()
-    {
-        let supported: &[pplx_space_guest_config::GuestSettingKey] = match request
+    if let Some(guest_config) = &request.guest_config {
+        let runtime = request
             .runtime
-            .unwrap_or(pplx_space_execution_spec::RuntimeKind::Firecracker)
-        {
-            pplx_space_execution_spec::RuntimeKind::Firecracker
-            | pplx_space_execution_spec::RuntimeKind::CloudHypervisor => {
-                &[pplx_space_guest_config::GuestSettingKey::PrivilegeElevation]
-            }
-            pplx_space_execution_spec::RuntimeKind::Gvisor => &[],
-        };
-        let env = pplx_space_guest_config::GuestConfigEnvironment {
-            isolation: pplx_space_execution_spec::IsolationClass::HardwareVm,
-            guest_os: Some(pplx_space_execution_spec::GuestOperatingSystem::Linux),
-            supported_settings: supported,
-        };
-        pplx_space_guest_config::admit_privilege_elevation(requested, env)
-            .map_err(|err| PublicApiError::bad_request(format!("guest_config rejected: {err}")))?;
+            .unwrap_or(pplx_space_execution_spec::RuntimeKind::Firecracker);
+        pplx_space_guest_config::admit_guest_config(
+            guest_config,
+            pplx_space_guest_config::create_environment(runtime),
+        )
+        .map_err(|err| PublicApiError::bad_request(format!("guest_config rejected: {err}")))?;
     }
     // Hash the parsed client request before applying server defaults. This keeps
     // idempotent retries stable across rolling deploys where older API replicas

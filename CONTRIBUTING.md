@@ -72,6 +72,22 @@ because diff scans can miss edits inside existing multiline keys.
 
 ## Run the tests
 
+`bazel test //...` runs the tests a plain Linux host can run. It leaves out those
+that need root, KVM, Docker, host tools or remote execution; the defaults in
+`.bazelrc` list their tags. To run one, use its lane's config or pass
+`--test_tag_filters=`, because the defaults also drop targets you name.
+
+CI builds and tests through Bazel, not Cargo. `bazel test --config=ci //...`
+runs every test target except those whose tags `test:ci` in `.bazelrc` leaves
+to another lane, and each `.github/workflows/bazel-*-ci.yml` workflow shows the
+command for its lane. "Common commands" in `bazel/AGENTS.md` lists the local
+equivalents, and "Running locally" in `bazel/systemtest/README.md` covers the
+Kind smoke. `lefthook install` adds the formatting, lint and Gazelle drift hooks
+in `lefthook.yaml`. It replaces the installed pre-commit hook, so run
+`pre-commit install --install-hooks` again afterwards: pre-commit then runs the
+lefthook hook as well, and the Gitleaks scan stays on. The Cargo commands below
+suit quick local iteration.
+
 Tests that need Postgres or Redis start them in Docker, so run them with a
 reachable Docker daemon. `cargo nextest run` starts one shared Postgres and
 Redis per run through the setup scripts in [.config/nextest.toml](.config/nextest.toml);
@@ -137,6 +153,8 @@ push while it stays ready; converting it back to a draft defers it again. To
 run it on a draft, or on a pull request whose changes do not select it, someone
 with triage access adds the `kind-smoke` label, and it runs from the next push.
 The label forces the smoke and allows other affected Kind lanes on drafts.
+The firewall scenarios are advisory: they run when affected on a ready pull
+request, or on a labelled draft, and `space-pull-ci` does not wait for them.
 A run that starts with the label requires the smoke to pass.
 A rerun keeps the labels its run started with: after removing the label, push again.
 

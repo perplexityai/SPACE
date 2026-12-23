@@ -44,7 +44,7 @@ Use the node-local CLIs for routine development:
 ```bash
 space-sbxmgr create --template seed
 space-sbxmgr list
-space-ssh <id-prefix>
+sudo spaced-host --sandbox <sandbox-id> run -- <command>
 ```
 
 Sandbox deletion remains a destructive operation and requires the approval

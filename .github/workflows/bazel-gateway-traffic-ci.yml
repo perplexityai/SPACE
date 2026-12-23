@@ -18,34 +18,9 @@ env:
   BB_READ_ONLY: "1"
 
 jobs:
-  # Pull requests run the suites only when the change reaches the gateway
-  # binaries or the traffic harness. The merge queue and main always run them.
-  diff-gate:
-    name: Bazel diff gate
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    outputs:
-      should_run: ${{ steps.gate.outputs.should_run }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - id: gate
-        uses: ./.github/actions/bazel-diff-gate
-        with:
-          mode: gate
-          groups: |
-            should_run=//bazel:gateway_traffic_bins,//bazel:gateway_traffic_test,//bazel/gateway:*_test
-
+  # Pull CI selects this workflow centrally. Other callers always run it.
   gateway-traffic:
     name: Gateway traffic (Bazel)
-    needs: [diff-gate]
-    # A gate that did not succeed, or did not run, runs the suites.
-    if: >-
-      always() && !cancelled() &&
-      (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.should_run != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

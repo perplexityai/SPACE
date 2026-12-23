@@ -4,27 +4,15 @@ load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_executable_info.bzl", "PyExecutableInfo")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("@with_cfg.bzl", "with_cfg")
+load("//bazel/core:version.bzl", "WORKSPACE_VERSION")
 
-def _rust_context_impl(_settings, attr):
-    return {"//bazel/core:rust_context": attr.context}
-
-_rust_context = transition(
-    implementation = _rust_context_impl,
-    inputs = [],
-    outputs = ["//bazel/core:rust_context"],
-)
-
-def _image_rust_input_impl(ctx):
-    return [DefaultInfo(files = depset(ctx.files.deps))]
-
-# Like a filegroup, but apply the image's feature context only to these
-# inputs. Use deps so the normal Rust graph guard follows the transitioned edge.
-image_rust_input = rule(
-    implementation = _image_rust_input_impl,
-    attrs = {
-        "context": attr.string(mandatory = True),
-        "deps": attr.label_list(cfg = _rust_context, mandatory = True),
-    },
+# Build image inputs with the guest feature context without changing the rest of
+# the build. rust_graph.bzl follows this filegroup to check the guest crates.
+# buildifier: disable=unused-variable
+guest_rust_filegroup, _guest_rust_filegroup_internal = (
+    with_cfg(native.filegroup)
+        .set(Label("//bazel/core:rust_context"), "guest")
+        .build()
 )
 
 # Build py_binary targets with rules_python's shell bootstrap so launchers
@@ -91,7 +79,7 @@ guest_update_catalog_dir = rule(
         "required_since": attr.label(allow_single_file = True, mandatory = True),
         "spaced": attr.label(allow_single_file = True, mandatory = True),
         "spaced_svc": attr.label(allow_single_file = True, mandatory = True),
-        "version": attr.string(mandatory = True),
+        "version": attr.string(default = WORKSPACE_VERSION),
         "_tool": attr.label(
             cfg = "exec",
             default = Label("//bazel:guest_update_catalog"),
@@ -153,6 +141,7 @@ def space_oci_image_test(
         data = [
             image,
             ":" + configs_group,
+            "@zstd//:zstd_cli",
         ],
         main = "//bazel:verify_oci_image.py",
         deps = [

@@ -269,6 +269,8 @@ namespace before installing anything. With the example values those are:
 | `space-internal` | `SPACE_INTERNAL_TOKEN`, `SPACE_INTERNAL_CONTROL_TOKEN`, `SPACE_PUBLIC_CURSOR_SECRET`, `ecw-credential-key` |
 | `space-route-signing` | `signing-key.pem`, `SPACE_API_ROUTE_ED25519_SIGNING_KEY_ID`, `SPACE_API_ROUTE_ED25519_ISSUER` |
 | `space-route-verification` | `verification-bundle.json` |
+| `space-ssh-user-ca` (optional) | `user_ca`: the private half of an `ssh-keygen -t ed25519` pair that signs sandbox SSH certificates, read by the API only. Without it sandbox SSH sessions answer 503 |
+| `space-ssh-user-ca-public` (optional) | `user_ca.pub`: the public half, read by sandbox-manager. A separate Secret, because a node can read every key of a Secret its pods use. Without it guests accept no SSH login |
 | `space-postgres` | `POSTGRES_CONNECTION_STRING`, read by the migrate Job and the services; the Job's bootstrap-roles step creates the managed logins, so its login must be able to create roles |
 | `space-db-roles` | `SPACE_DB_BOOTSTRAP_{SUPERADMIN,USER,RO,MIGRATOR,CREDS}_PASSWORD` |
 | `space-internal-rpc-ca` | `ca.crt` |
@@ -277,7 +279,7 @@ namespace before installing anything. With the example values those are:
 | `space-credmgr-authority-trust` | `ca.crt` |
 | `space-key-broker-token`, `space-key-broker-ca` | `token`; `ca.crt` |
 | `space-object-store` | `SPACE_OBJECT_STORE_STATIC_ACCESS_KEY_ID`, `SPACE_OBJECT_STORE_STATIC_SECRET_ACCESS_KEY` |
-| `space-sandbox-ssh` | `sandbox_ed25519`, `sandbox_ed25519.pub` |
+| any name (optional) | `ca.pub`: the CA for the [operators' break-glass login](../../../docs/operator-ssh.md). Name it in `space-build-manager-local.operatorSsh.caSecretName`; without that, builds do not add the login |
 
 `kind/scripts/internal-rpc-tls.sh` issues the TLS Secrets only for a Kind
 context. On another cluster, issue the same names, keys and DNS SANs yourself.

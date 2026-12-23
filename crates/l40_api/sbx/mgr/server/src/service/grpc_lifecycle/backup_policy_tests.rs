@@ -1067,6 +1067,41 @@ fn set_policy_request(
     })
 }
 
+/// An update without an expected reference that would replace a stored
+/// override with forward rules is refused, marked so node-controller holds
+/// back only this sandbox, and the override stays.
+#[tokio::test(start_paused = true)]
+async fn an_unguarded_update_over_stored_forward_rules_is_refused_for_this_sandbox_only() {
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+    let stored = crate::service::host_control::tests::forward_rule_policy();
+    crate::db::set_network_policy_fields(&conn, &id, Some(&stored), 2, PolicyAuthority::Cluster)
+        .unwrap();
+    let service = service_with_template_policy(conn, Egress::Deny, 3).await;
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+
+    let error = service
+        .set_network_policy(set_policy_request(
+            &id,
+            Some(Egress::Allow),
+            false,
+            3,
+            cluster,
+        ))
+        .await
+        .expect_err("an unguarded update can't replace stored forward rules");
+
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert!(
+        pplx_space_sbx_mgr_client::is_unguarded_forward_rules_refusal(&error),
+        "{error}"
+    );
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(row.network_policy_override, Some(stored));
+    drain_service_tasks(&service).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn set_network_policy_reports_the_committed_decision_and_effective_policy() {
     use pplx_space_net_common::proto::NetworkPolicyApplyDecision::{Apply, Skip};
@@ -1343,6 +1378,7 @@ async fn get_network_policy_reports_each_sandbox_policy_source() {
                 detail.authority,
                 detail.applied_generation,
                 detail.applied_source,
+                detail.orphaned,
             )
         })
         .collect::<Vec<_>>();
@@ -1358,6 +1394,7 @@ async fn get_network_policy_reports_each_sandbox_policy_source() {
                 policy_proto::PolicyAuthority::Local as i32,
                 0,
                 NetworkPolicySource::Unspecified as i32,
+                false,
             ),
             (
                 inherited.as_str(),
@@ -1368,6 +1405,7 @@ async fn get_network_policy_reports_each_sandbox_policy_source() {
                 policy_proto::PolicyAuthority::Cluster as i32,
                 2,
                 NetworkPolicySource::Template as i32,
+                false,
             ),
             // An orphaned sandbox has no template owner to inherit from.
             (
@@ -1379,6 +1417,7 @@ async fn get_network_policy_reports_each_sandbox_policy_source() {
                 policy_proto::PolicyAuthority::Local as i32,
                 0,
                 NetworkPolicySource::Unspecified as i32,
+                true,
             ),
         ]
     );
@@ -2057,6 +2096,7 @@ async fn a_change_notification_while_an_update_waits_for_the_wake_lock(
                 policy: Some(wire_policy(Egress::Deny)),
                 authority: wire_authority(PolicyAuthority::Cluster),
                 generation: 6,
+                policy_ref: String::new(),
             },
         ))
         .await
@@ -2248,6 +2288,7 @@ async fn a_change_notification_the_check_read_past_doesnt_refuse_the_update() {
                 policy: Some(wire_policy(Egress::Allow)),
                 authority: wire_authority(PolicyAuthority::Cluster),
                 generation: 5,
+                policy_ref: String::new(),
             },
         ))
         .await
@@ -2780,6 +2821,140 @@ async fn an_orphaned_inheritor_clears_its_override_without_a_template_lookup() {
     drain_service_tasks(&service).await;
 }
 
+/// An orphan's clear carries no template default to check, so with
+/// `only_if_orphaned` Sandbox Manager writes it only while the sandbox is
+/// still orphaned. One that stopped being orphaned, as recovery's adoption
+/// does, keeps its override, and the update is refused for this sandbox.
+#[tokio::test]
+async fn an_orphan_only_clear_keeps_the_override_of_a_sandbox_no_longer_orphaned() {
+    let conn = crate::db::test_conn();
+    let [adopted, orphan] = std::array::from_fn::<_, 2, _>(|_| SandboxId::new().to_string());
+    insert_test_sandbox(&conn, &adopted, SandboxState::Stopped);
+    crate::service::reconcile::tests::insert_created_test_sandbox(
+        &conn,
+        &orphan,
+        SandboxState::Stopped,
+        &crate::service::reconcile::tests::TestCreate {
+            template: Some(pplx_space_template_model::ORPHANED_SANDBOX_TEMPLATE),
+            ..Default::default()
+        },
+    );
+    for id in [&adopted, &orphan] {
+        crate::db::set_network_policy_fields(
+            &conn,
+            id,
+            Some(&stored_policy(Egress::Allow)),
+            2,
+            PolicyAuthority::Cluster,
+        )
+        .unwrap();
+    }
+    let service = service_with_template_policy(conn, Egress::Deny, 3).await;
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+    let orphan_only = |id: &str| {
+        let mut request = set_policy_request(id, None, true, 3, cluster);
+        request.get_mut().only_if_orphaned = true;
+        request
+    };
+
+    let error = service
+        .set_network_policy(orphan_only(&adopted))
+        .await
+        .expect_err("a sandbox that isn't orphaned keeps its override");
+    assert_eq!(error.code(), tonic::Code::Aborted, "{error}");
+    assert!(
+        pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+        "{error}"
+    );
+    assert_eq!(
+        service
+            .lookup_sandbox(&adopted)
+            .unwrap()
+            .network_policy_override,
+        Some(stored_policy(Egress::Allow))
+    );
+
+    service
+        .set_network_policy(orphan_only(&orphan))
+        .await
+        .expect("an orphan's override is cleared");
+    assert!(
+        service
+            .lookup_sandbox(&orphan)
+            .unwrap()
+            .network_policy_override
+            .is_none()
+    );
+    drain_service_tasks(&service).await;
+}
+
+/// An orphan-only clear read an orphan, then waited for the wake lock while
+/// the sandbox was adopted. The orphan check runs under the lock, so the
+/// clear is refused as aborted with the dependency marker and the adopted
+/// sandbox keeps its override.
+#[tokio::test(start_paused = true)]
+async fn an_orphan_adopted_while_its_clear_waited_keeps_its_override() {
+    use std::time::Duration;
+    let conn = crate::db::test_conn();
+    let orphan = SandboxId::new().to_string();
+    crate::service::reconcile::tests::insert_created_test_sandbox(
+        &conn,
+        &orphan,
+        SandboxState::Stopped,
+        &crate::service::reconcile::tests::TestCreate {
+            template: Some(pplx_space_template_model::ORPHANED_SANDBOX_TEMPLATE),
+            ..Default::default()
+        },
+    );
+    crate::db::set_network_policy_fields(
+        &conn,
+        &orphan,
+        Some(&stored_policy(Egress::Allow)),
+        2,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
+    let service = service_with_template_policy(conn, Egress::Deny, 3).await;
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+    let mut request = set_policy_request(&orphan, None, true, 3, cluster);
+    request.get_mut().only_if_orphaned = true;
+    let wake_lock = service.auto_lifecycle.wake_lock(&orphan);
+    let wake = wake_lock.lock().await;
+    let clear = service.set_network_policy(request);
+    tokio::pin!(clear);
+    tokio::select! {
+        biased;
+        result = &mut clear => panic!("the wake still holds the lock: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+    }
+    service
+        .db_conn()
+        .unwrap()
+        .execute_batch(&format!(
+            "UPDATE sandboxes SET template = 'seed' WHERE id = '{orphan}'"
+        ))
+        .unwrap();
+    drop(wake);
+
+    let error = clear
+        .await
+        .expect_err("the sandbox was adopted while the clear waited");
+
+    assert_eq!(error.code(), tonic::Code::Aborted, "{error}");
+    assert!(
+        pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+        "{error}"
+    );
+    assert_eq!(
+        service
+            .lookup_sandbox(&orphan)
+            .unwrap()
+            .network_policy_override,
+        Some(stored_policy(Egress::Allow))
+    );
+    drain_service_tasks(&service).await;
+}
+
 /// `request`, carrying `reference` as its expected policy reference.
 fn guarded(
     mut request: tonic::Request<crate::proto::SetNetworkPolicyRequest>,
@@ -3112,8 +3287,9 @@ async fn inheriting_with_cached_default(
 /// Once Sandbox Manager accepts forward rules, an update without an expected
 /// reference reads the template default when the sandbox inherits it before
 /// or after the update, unless the update leaves the policy in place,
-/// including a cluster update at or below the row's cluster generation, and an
-/// unknown default refuses it.
+/// including a cluster update at or below the row's cluster generation. It
+/// reads the default only from the cache, never waiting on Template Manager
+/// under the wake lock, so a default the cache doesn't hold refuses it.
 #[tokio::test]
 async fn an_unguarded_update_reads_the_template_default_only_when_it_counts() {
     use crate::db::ForwardRulesWrite::Unguarded;
@@ -3197,18 +3373,88 @@ async fn an_unguarded_update_reads_the_template_default_only_when_it_counts() {
         .unguarded_forward_rules(true, &sandbox, Cluster, 5, true, None)
         .await
         .unwrap_err();
+    // Only this sandbox is held back, until its next send.
+    assert_eq!(error.code(), tonic::Code::Aborted, "{error}");
     assert!(
         pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
         "{error}"
     );
-    // The refused read, then the refused GetTemplate.
-    use crate::template_resolver::fake::LookupChannel::{PolicyRead, Shared};
-    let channels = template_manager
-        .lookups()
-        .iter()
-        .map(|lookup| lookup.channel)
-        .collect::<Vec<_>>();
-    assert_eq!(channels, [PolicyRead, Shared]);
+    assert!(template_manager.lookups().is_empty());
+    drain_service_tasks(&service).await;
+}
+
+/// Before the wake lock, an update without an expected reference fetches the
+/// template default it reads under the lock, and only when it reads one.
+#[tokio::test]
+async fn an_unguarded_update_fetches_the_template_default_before_the_lock_only_when_it_counts() {
+    use crate::db::ForwardRulesWrite::Unguarded;
+    use PolicyAuthority::Cluster;
+    let template_manager = template_manager_serving(Egress::Allow, 5);
+    let conn = crate::db::test_conn();
+    let inheriting = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &inheriting, SandboxState::Stopped);
+    let cluster_owned = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &cluster_owned, SandboxState::Stopped);
+    crate::db::set_network_policy_fields(
+        &conn,
+        &cluster_owned,
+        Some(&NetworkPolicyV1::deny_all()),
+        3,
+        Cluster,
+    )
+    .unwrap();
+    let orphan = SandboxId::new().to_string();
+    crate::service::reconcile::tests::insert_created_test_sandbox(
+        &conn,
+        &orphan,
+        SandboxState::Stopped,
+        &crate::service::reconcile::tests::TestCreate {
+            template: Some(pplx_space_template_model::ORPHANED_SANDBOX_TEMPLATE),
+            ..Default::default()
+        },
+    );
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions {
+            template_resolver: template_manager.clone(),
+            ..SandboxManagerServiceOptions::for_test()
+        },
+    );
+    let inheriting = service.lookup_sandbox(&inheriting).unwrap();
+    let cluster_owned = service.lookup_sandbox(&cluster_owned).unwrap();
+    let orphan = service.lookup_sandbox(&orphan).unwrap();
+
+    // Nothing is fetched while Sandbox Manager refuses forward rules, for an
+    // update that leaves the policy in place, or for an orphan.
+    for (accepts, sandbox, generation) in [
+        (false, &inheriting, 5),
+        (true, &cluster_owned, 3),
+        (true, &orphan, 5),
+    ] {
+        service
+            .prefetch_unguarded_template_default(accepts, sandbox, Cluster, generation, false)
+            .await
+            .unwrap();
+    }
+    assert!(template_manager.lookups().is_empty());
+
+    service
+        .prefetch_unguarded_template_default(true, &inheriting, Cluster, 5, false)
+        .await
+        .unwrap();
+    let fetched = template_manager.lookups().len();
+    assert!(fetched > 0);
+    // The locked section reads it from the cache.
+    assert_eq!(
+        service
+            .unguarded_forward_rules(true, &inheriting, Cluster, 5, false, None)
+            .await
+            .unwrap(),
+        Unguarded {
+            template_default_has_rules: false
+        }
+    );
+    assert_eq!(template_manager.lookups().len(), fetched);
     drain_service_tasks(&service).await;
 }
 

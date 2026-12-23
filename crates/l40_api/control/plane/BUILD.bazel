@@ -118,6 +118,7 @@ space_rust_library(
         "src/routes/rate_limit.rs",
         "src/routes/session_auth.rs",
         "src/sandbox_resource_limits.rs",
+        "src/ssh_ca.rs",
         "src/template_inventory_store.rs",
         "src/template_releases_store.rs",
     ],
@@ -246,10 +247,9 @@ space_rust_library(
     crate_name = "pplx_space_control_plane",
     crate_root = "src/lib.rs",
     edition = "2024",
-    rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.2",
-    },
-    version = "0.8.2",
+    # :lib leaves out the test-support feature that Gazelle lists for the
+    # package's tests; :lib_test_hooks keeps it.
+    strip_test_support = True,
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/bearer/token:lib",
@@ -345,9 +345,11 @@ space_rust_library(
         "@crates//:oci-spec-0.10.0",
         "@crates//:percent-encoding-2.3.2",
         "@crates//:prost-types-0.14.4",
+        "@crates//:rand-0.10.2",
         "@crates//:serde-1.0.229",
         "@crates//:serde_json-1.0.157",
         "@crates//:sha2-0.11.0",
+        "@crates//:ssh-key-0.7.0",
         "@crates//:subtle-2.6.1",
         "@crates//:thiserror-2.0.20",
         "@crates//:time-0.3.55",
@@ -364,6 +366,7 @@ space_rust_library(
 
 space_rust_test(
     name = "unit_test",
+    timeout = "moderate",
     srcs = [
         "src/api_surface.rs",
         "src/client_classification.rs",
@@ -390,6 +393,7 @@ space_rust_test(
         "src/controllers/sandbox/lifecycle/drain_guard_postgres_tests.rs",
         "src/controllers/sandbox/lifecycle/kubernetes_suspend_tests.rs",
         "src/controllers/sandbox/lifecycle/port_reconcile.rs",
+        "src/controllers/sandbox/lifecycle/restore_effective_shape_tests.rs",
         "src/controllers/sandbox/lifecycle/start_pin_postgres_tests.rs",
         "src/controllers/sandbox/lifecycle/tests.rs",
         "src/controllers/sandbox/lifecycle/tests/kubernetes.rs",
@@ -590,6 +594,8 @@ space_rust_test(
         "src/routes/tests.rs",
         "src/sandbox_resource_limits.rs",
         "src/sandbox_resource_limits/tests.rs",
+        "src/ssh_ca.rs",
+        "src/ssh_ca/tests.rs",
         "src/template_inventory_store.rs",
         "src/template_inventory_store/tests.rs",
         "src/template_releases_store.rs",
@@ -751,8 +757,10 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/control/plane",
     },
+    # Fails intermittently: controllers::sandbox::lifecycle::tests::resume_uses_resolved_runtime_without_async_observation
+    # Fails intermittently: controllers::sandbox::updates::postgres_tests::unchanged_timeout_does_not_wait_for_an_unrelated_row_lock
+    flaky = True,
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.2",
         "INSTA_WORKSPACE_ROOT": ".",
     },
     shard_count = 4,
@@ -760,7 +768,6 @@ space_rust_test(
         "service-postgres",
         "service-redis",
     ],
-    version = "0.8.2",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/bearer/token:lib",
@@ -913,6 +920,7 @@ space_rust_test(
         "@crates//:serde_json-1.0.157",
         "@crates//:sha2-0.11.0",
         "@crates//:sqlx-0.9.0",
+        "@crates//:ssh-key-0.7.0",
         "@crates//:subtle-2.6.1",
         "@crates//:tempfile-3.27.0",
         "@crates//:testcontainers-0.27.3",

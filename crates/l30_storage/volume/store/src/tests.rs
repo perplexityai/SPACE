@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_accounts::{OrgId, SandboxOwnerSource, UserId};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db};
 use pplx_space_postgres_pool::{DbError, DbErrorKind, Executor};
 use pplx_space_public_api::limits::MAX_VOLUME_MIB;
@@ -10,8 +10,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{
-    InsertVolumeError, NewVolume, VolumeRows, count_expired_volumes, insert_volume,
-    org_volume_rows, prune_expired_volumes, user_volume_rows,
+    InsertVolumeError, LiveVolume, NewVolume, VolumeRows, count_expired_volumes, delete_volume,
+    insert_volume, org_volume_rows, prune_expired_volumes, user_volume_rows, volume_by_id,
 };
 
 type StoredVolume = (
@@ -381,6 +381,12 @@ async fn every_verb_expires_a_volume_at_exactly_720_hours() -> TestResult {
         let by_user = user_volume_rows(&mut *tx, UserId::from_uuid(user)).await?;
         let by_org = org_volume_rows(&mut *tx, OrgId::from_uuid(org)).await?;
         assert_eq!((by_user, by_org), (before, before), "volume {volume}");
+        let by_id = volume_by_id(&mut *tx, OrgId::from_uuid(org), volume).await?;
+        assert_eq!(
+            by_id.is_some(),
+            before == VolumeRows::Live,
+            "volume {volume}"
+        );
         if by_user == VolumeRows::ExpiredOnly {
             expired_by_the_reads.push(volume);
         }
@@ -631,4 +637,535 @@ async fn prune_expired_volumes_keeps_a_volume_that_stopped_being_expired_while_i
     assert_eq!(volume_ids(&db.pool).await?, [id(1)]);
     assert_eq!(count_expired_volumes(&db.pool).await?, 0);
     Ok(())
+}
+
+/// The issuer of every federated user of these tests.
+const ISSUER: &str = "test-issuer";
+
+/// The issuer of every federated organization of these tests. It is not
+/// [`ISSUER`], so a read that takes the owner's issuer from the organization
+/// row shows. No constraint of the schema makes the two columns equal.
+const ORG_ISSUER: &str = "test-org-issuer";
+
+/// Insert the organization of the upstream organization `upstream_org`, with
+/// the issuer [`ORG_ISSUER`], and in it the user of the upstream subject
+/// `subject`, with the issuer [`ISSUER`].
+async fn insert_federated_org_with_user(
+    pool: &sqlx::PgPool,
+    (org_id, upstream_org): (Uuid, &str),
+    (user_id, subject): (Uuid, &str),
+) -> TestResult {
+    sqlx::query(sql!(
+        "INSERT INTO organizations (id, name, slug, owner_source, upstream_issuer, upstream_org_id)
+         VALUES ($1, 'federated test', $2, 'federated_identity', $3, $4)"
+    ))
+    .bind(org_id)
+    .bind(format!("federated-test-{org_id}"))
+    .bind(ORG_ISSUER)
+    .bind(upstream_org)
+    .execute(pool)
+    .await?;
+    insert_federated_user(pool, org_id, (user_id, subject)).await
+}
+
+/// Insert the user of the upstream subject `subject` of [`ISSUER`] in `org_id`.
+async fn insert_federated_user(
+    pool: &sqlx::PgPool,
+    org_id: Uuid,
+    (user_id, subject): (Uuid, &str),
+) -> TestResult {
+    sqlx::query(sql!(
+        "INSERT INTO users (id, email, password_hash, display_name, org_id, role,
+                            owner_source, upstream_issuer, upstream_subject_id)
+         VALUES ($1, $2, 'unused', 'federated test', $3, 'member',
+                 'federated_identity', $4, $5)"
+    ))
+    .bind(user_id)
+    .bind(format!("federated-test-{user_id}@example.com"))
+    .bind(org_id)
+    .bind(ISSUER)
+    .bind(subject)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// What [`volume_by_id`] reads of the owner of a live volume: the source, the
+/// issuer, the subject and the upstream organization.
+async fn owner_of(
+    pool: &sqlx::PgPool,
+    org_id: Uuid,
+    volume: Uuid,
+) -> TestResult<(SandboxOwnerSource, [Option<String>; 3])> {
+    let read = volume_by_id(pool, OrgId::from_uuid(org_id), volume).await?;
+    let read = read.expect("a live volume");
+    let upstream = [
+        read.upstream_issuer,
+        read.upstream_subject_id,
+        read.upstream_org_id,
+    ];
+    Ok((read.owner_source, upstream))
+}
+
+fn some(text: &str) -> Option<String> {
+    Some(text.to_owned())
+}
+
+/// The identity of a federated owner is of two rows: the issuer and the
+/// subject are the user's, and the upstream organization is the
+/// organization's. Two owners share one organization and a third is in
+/// another, so a volume that read another user's subject, or another
+/// organization's id, shows. Each organization has an issuer that its users
+/// do not have, so a volume that read the organization's issuer shows too.
+/// The first volume has every field set.
+#[tokio::test]
+async fn volume_by_id_joins_a_federated_owner_from_its_user_and_its_organization() -> TestResult {
+    let db = pg_test_db().await?;
+    let (org, other_org) = (id(100), id(110));
+    insert_federated_org_with_user(&db.pool, (org, "upstream-a"), (id(201), "subject-1")).await?;
+    insert_federated_user(&db.pool, org, (id(202), "subject-2")).await?;
+    insert_federated_org_with_user(&db.pool, (other_org, "upstream-b"), (id(211), "subject-3"))
+        .await?;
+    let tenant = Uuid::now_v7();
+    let tagged = NewVolume {
+        id: id(1),
+        org_id: OrgId::from_uuid(org),
+        user_id: UserId::from_uuid(id(201)),
+        tenant_id: Some(tenant),
+        created_by: Some("subject-1"),
+        limit_mib: 51_200,
+    };
+    let created_at = insert_volume(&db.pool, &tagged).await?;
+    insert_for(&db.pool, id(2), org, id(202)).await?;
+    insert_for(&db.pool, id(3), other_org, id(211)).await?;
+
+    assert_eq!(
+        volume_by_id(&db.pool, tagged.org_id, tagged.id).await?,
+        Some(LiveVolume {
+            id: tagged.id,
+            org_id: tagged.org_id,
+            user_id: tagged.user_id,
+            tenant_id: Some(tenant),
+            created_by: some("subject-1"),
+            limit_mib: 51_200,
+            created_at,
+            owner_source: SandboxOwnerSource::FederatedIdentity,
+            upstream_issuer: some(ISSUER),
+            upstream_subject_id: some("subject-1"),
+            upstream_org_id: some("upstream-a"),
+        })
+    );
+    let federated = |subject, upstream_org| {
+        let upstream = [some(ISSUER), some(subject), some(upstream_org)];
+        (SandboxOwnerSource::FederatedIdentity, upstream)
+    };
+    assert_eq!(
+        owner_of(&db.pool, org, id(2)).await?,
+        federated("subject-2", "upstream-a")
+    );
+    assert_eq!(
+        owner_of(&db.pool, other_org, id(3)).await?,
+        federated("subject-3", "upstream-b")
+    );
+    Ok(())
+}
+
+/// A local owner has no issuer and no subject. That holds in a federated
+/// organization too, where only the upstream organization is set: the source
+/// is the user's and not the organization's. The federated user of the same
+/// organization is the control, so only the owner differs.
+#[tokio::test]
+async fn volume_by_id_reads_a_local_owner_without_an_issuer_or_a_subject() -> TestResult {
+    let db = pg_test_db().await?;
+    insert(&db.pool, id(1)).await?;
+    assert_eq!(
+        owner_of(&db.pool, SEED_ORG_ID, id(1)).await?,
+        (SandboxOwnerSource::Local, [None, None, None])
+    );
+
+    let org = id(100);
+    insert_federated_org_with_user(&db.pool, (org, "upstream-a"), (id(201), "subject-1")).await?;
+    insert_user(&db.pool, org, id(202)).await?;
+    insert_for(&db.pool, id(2), org, id(202)).await?;
+    insert_for(&db.pool, id(3), org, id(201)).await?;
+    assert_eq!(
+        owner_of(&db.pool, org, id(2)).await?,
+        (SandboxOwnerSource::Local, [None, None, some("upstream-a")])
+    );
+    assert_eq!(
+        owner_of(&db.pool, org, id(3)).await?,
+        (
+            SandboxOwnerSource::FederatedIdentity,
+            [some(ISSUER), some("subject-1"), some("upstream-a")]
+        )
+    );
+    Ok(())
+}
+
+/// A volume is read with its own organization only. Each of two
+/// organizations has one volume: each reads its own and not the other's, so
+/// neither the id alone nor the organization alone finds a row. An id that no
+/// row has reads nothing.
+#[tokio::test]
+async fn volume_by_id_is_none_for_another_organization_and_for_an_unknown_id() -> TestResult {
+    let db = pg_test_db().await?;
+    let other_org = id(100);
+    insert_org_with_user(&db.pool, other_org, id(201)).await?;
+    insert(&db.pool, id(1)).await?;
+    insert_for(&db.pool, id(2), other_org, id(201)).await?;
+
+    for (org, volume, found) in [
+        (SEED_ORG_ID, id(1), true),
+        (other_org, id(2), true),
+        (SEED_ORG_ID, id(2), false),
+        (other_org, id(1), false),
+        (SEED_ORG_ID, id(9), false),
+    ] {
+        let read = volume_by_id(&db.pool, OrgId::from_uuid(org), volume).await?;
+        let read = read.map(|read| (read.org_id.as_uuid(), read.id));
+        assert_eq!(read, found.then_some((org, volume)), "{org} {volume}");
+    }
+    Ok(())
+}
+
+/// A volume whose user is not a user of the volume's organization reads as
+/// `None`. The table has two separate foreign keys and does not make the two
+/// agree, so such a row can exist. Each of two organizations has a user of
+/// one issuer and one subject, and `org` has two volumes: the first of its
+/// own user, the second of the user of `other_org`. The first reads in `org`
+/// with its user's subject and the upstream id of `org`. The second reads as
+/// `None` in `org` and in `other_org`.
+#[tokio::test]
+async fn volume_by_id_is_none_when_the_user_of_the_row_is_of_another_organization() -> TestResult {
+    let db = pg_test_db().await?;
+    let (org, other_org) = (id(100), id(110));
+    insert_federated_org_with_user(&db.pool, (org, "upstream-a"), (id(201), "subject-1")).await?;
+    insert_federated_org_with_user(&db.pool, (other_org, "upstream-b"), (id(211), "subject-1"))
+        .await?;
+    insert_for(&db.pool, id(1), org, id(201)).await?;
+    insert_for(&db.pool, id(2), org, id(211)).await?;
+
+    let upstream = [some(ISSUER), some("subject-1"), some("upstream-a")];
+    assert_eq!(
+        owner_of(&db.pool, org, id(1)).await?,
+        (SandboxOwnerSource::FederatedIdentity, upstream)
+    );
+    for reader in [org, other_org] {
+        let read = volume_by_id(&db.pool, OrgId::from_uuid(reader), id(2)).await?;
+        assert_eq!(read, None, "{reader}");
+    }
+    Ok(())
+}
+
+/// A `users` row whose `owner_source` is not one of the two that the enum has
+/// is not read as a volume: the read is an error of kind `Decode`. The schema
+/// refuses such a row, so the test drops the two `CHECK`s of `users` that
+/// name the column, in its own database. The volume of the seed user is the
+/// control: it still reads.
+#[tokio::test]
+async fn volume_by_id_is_a_decode_error_when_the_owner_source_is_not_one_the_enum_has() -> TestResult
+{
+    let db = pg_test_db().await?;
+    sqlx::query(sql!(
+        "ALTER TABLE users
+           DROP CONSTRAINT users_owner_source_check,
+           DROP CONSTRAINT users_owner_identity_shape_check"
+    ))
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO users (id, email, password_hash, display_name, org_id, role, owner_source)
+         VALUES ($1, 'other-source@example.com', 'unused', 'other source', $2, 'member', 'other')"
+    ))
+    .bind(id(201))
+    .bind(SEED_ORG_ID)
+    .execute(&db.pool)
+    .await?;
+    insert(&db.pool, id(1)).await?;
+    insert_for(&db.pool, id(2), SEED_ORG_ID, id(201)).await?;
+
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    assert!(volume_by_id(&db.pool, org, id(1)).await?.is_some());
+    let error = volume_by_id(&db.pool, org, id(2))
+        .await
+        .expect_err("a volume of a user with an owner source the enum does not have was read");
+    assert_eq!(error.kind(), DbErrorKind::Decode, "{error}");
+    Ok(())
+}
+
+/// A volume id that no organization or user has: a delete with its values mixed up fails.
+fn vol(n: u128) -> Uuid {
+    id(1000 + n)
+}
+
+/// A delete removes the row that has the id and the organization, and
+/// reports that it did.
+#[tokio::test]
+async fn delete_volume_removes_the_row_and_reports_it() -> TestResult {
+    let db = pg_test_db().await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    insert(&db.pool, vol(1)).await?;
+    assert!(volume_by_id(&db.pool, org, vol(1)).await?.is_some());
+
+    assert!(delete_volume(&db.pool, org, vol(1)).await?);
+    assert!(volume_ids(&db.pool).await?.is_empty());
+    assert_eq!(volume_by_id(&db.pool, org, vol(1)).await?, None);
+    Ok(())
+}
+
+/// A second delete of the same volume reports that it removed nothing, as
+/// does the delete of an id that no row has. Neither removes another row.
+#[tokio::test]
+async fn delete_volume_reports_nothing_removed_on_a_second_call() -> TestResult {
+    let db = pg_test_db().await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    insert(&db.pool, vol(1)).await?;
+    insert(&db.pool, vol(2)).await?;
+
+    assert!(delete_volume(&db.pool, org, vol(1)).await?);
+    assert!(!delete_volume(&db.pool, org, vol(1)).await?);
+    assert!(!delete_volume(&db.pool, org, vol(9)).await?);
+    assert_eq!(volume_ids(&db.pool).await?, [vol(2)]);
+    Ok(())
+}
+
+/// A delete needs the id and the organization of the row. Each of two
+/// organizations has one volume. Neither removes the other's, and both rows
+/// are still there afterwards. Then each removes its own.
+#[tokio::test]
+async fn delete_volume_leaves_the_row_of_another_organization() -> TestResult {
+    let db = pg_test_db().await?;
+    let other_org = id(100);
+    insert_org_with_user(&db.pool, other_org, id(201)).await?;
+    insert(&db.pool, vol(1)).await?;
+    insert_for(&db.pool, vol(2), other_org, id(201)).await?;
+
+    for (org, volume) in [(SEED_ORG_ID, vol(2)), (other_org, vol(1))] {
+        let deleted = delete_volume(&db.pool, OrgId::from_uuid(org), volume).await?;
+        assert!(!deleted, "{org} {volume}");
+    }
+    assert_eq!(volume_ids(&db.pool).await?, [vol(1), vol(2)]);
+
+    for (org, volume) in [(SEED_ORG_ID, vol(1)), (other_org, vol(2))] {
+        let deleted = delete_volume(&db.pool, OrgId::from_uuid(org), volume).await?;
+        assert!(deleted, "{org} {volume}");
+    }
+    assert!(volume_ids(&db.pool).await?.is_empty());
+    Ok(())
+}
+
+/// Give `volume` a `created_at` that is `past_expiry_micros` microseconds
+/// before the instant that is 720 hours before the database's `now()`. A
+/// microsecond is the resolution of the column.
+async fn backdate_micros(
+    executor: impl Executor<'_>,
+    volume: Uuid,
+    past_expiry_micros: i64,
+) -> TestResult {
+    sqlx::query(sql!(
+        "UPDATE volumes
+            SET created_at = now() - INTERVAL '720 hours'
+                             - ($2::BIGINT * INTERVAL '1 microsecond')
+          WHERE id = $1"
+    ))
+    .bind(volume)
+    .bind(past_expiry_micros)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(())
+}
+
+/// A delete does not remove an expired volume, and it draws the line where
+/// [`volume_by_id`] draws it, to the microsecond. It removes a volume that
+/// is one microsecond short of 720 hours. It leaves one that is exactly 720
+/// hours old and one that is a microsecond older, and the pass deletes those
+/// two.
+///
+/// One transaction seeds the rows and calls the verbs, so they all judge by
+/// one `now()`. The test does not sleep and does not read the wall clock.
+#[tokio::test]
+async fn delete_volume_leaves_a_volume_that_is_exactly_720_hours_old() -> TestResult {
+    let db = pg_test_db().await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    // (volume, microseconds past 720 hours, whether it is live).
+    let cases = [(vol(1), -1, true), (vol(2), 0, false), (vol(3), 1, false)];
+
+    let mut tx = db.pool.begin().await?;
+    for (volume, past_expiry_micros, _) in cases {
+        insert(&mut *tx, volume).await?;
+        backdate_micros(&mut *tx, volume, past_expiry_micros).await?;
+    }
+    for (volume, _, live) in cases {
+        let read = volume_by_id(&mut *tx, org, volume).await?;
+        assert_eq!(read.is_some(), live, "volume {volume}");
+        let deleted = delete_volume(&mut *tx, org, volume).await?;
+        assert_eq!(deleted, live, "volume {volume}");
+    }
+    assert_eq!(volume_ids(&mut *tx).await?, [vol(2), vol(3)]);
+    assert_eq!(count_expired_volumes(&mut *tx).await?, 2);
+    assert_eq!(prune_expired_volumes(&mut *tx, 10).await?, 2);
+    assert!(volume_ids(&mut *tx).await?.is_empty());
+    tx.rollback().await?;
+    Ok(())
+}
+
+/// A delete removes one row. The organization has three volumes, two of one
+/// user and one of another. The delete of one leaves the other two: the
+/// table goes from three rows to two, and every column of the two is as it
+/// was.
+#[tokio::test]
+async fn delete_volume_leaves_the_other_volumes_of_the_organization() -> TestResult {
+    let db = pg_test_db().await?;
+    insert_user(&db.pool, SEED_ORG_ID, id(201)).await?;
+    insert(&db.pool, vol(1)).await?;
+    insert(&db.pool, vol(2)).await?;
+    insert_for(&db.pool, vol(3), SEED_ORG_ID, id(201)).await?;
+    let before = [
+        stored(&db.pool, vol(1)).await?,
+        stored(&db.pool, vol(3)).await?,
+    ];
+    assert_eq!(volume_ids(&db.pool).await?.len(), 3);
+
+    assert!(delete_volume(&db.pool, OrgId::from_uuid(SEED_ORG_ID), vol(2)).await?);
+    assert_eq!(volume_ids(&db.pool).await?, [vol(1), vol(3)]);
+    let after = [
+        stored(&db.pool, vol(1)).await?,
+        stored(&db.pool, vol(3)).await?,
+    ];
+    assert_eq!(after, before);
+    Ok(())
+}
+
+/// The words of `source` in lowercase, with one space between them. A line
+/// that starts with `//` is left out.
+fn code_words(source: &str) -> String {
+    let words: Vec<&str> = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(str::split_whitespace)
+        .collect();
+    words.join(" ").to_ascii_lowercase()
+}
+
+/// Whether `rest`, the text after `update` and a space, starts with the
+/// table `volumes`: `only` and a space or not, and then a word, up to the
+/// next space, that has `volumes` as a whole name in it. A name is a run of
+/// ASCII letters, digits and `_`. Every other character ends a name.
+fn names_volumes(rest: &str) -> bool {
+    let rest = rest.strip_prefix("only ").unwrap_or(rest);
+    let table = rest.split(' ').next().unwrap_or_default();
+    table
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|name| name == "volumes")
+}
+
+/// How many times `code`, the output of [`code_words`], has an `UPDATE` of
+/// the table `volumes`.
+fn updates_of_volumes(code: &str) -> usize {
+    code.split("update ")
+        .skip(1)
+        .filter(|rest| names_volumes(rest))
+        .count()
+}
+
+/// [`delete_volume`] does not check the owner of the row it deletes. That
+/// rests on two facts, and this test guards the first one: no statement of
+/// this crate, which owns the table, changes a row after its insert, so a
+/// row keeps the owner that a caller read. The second fact, that an id is
+/// not used a second time, is in the doc of [`delete_volume`]. This test
+/// does not guard it. This test fails when the production file gains an
+/// `UPDATE` of `volumes`, or an upsert. A verb that changes `user_id` or
+/// `org_id` must then lock the row, and the delete must check the owner
+/// under that lock.
+///
+/// The test reads one file as text: it is a guard, not a proof. What it
+/// does, and what it does not see:
+/// - It reads `lib.rs` of this crate, as the file is at the build. It does
+///   not see a statement in another crate, in a migration or in a second
+///   production file of this crate. It does not see a verb or a table name
+///   that is not in the text of the file, as one that a variable holds.
+/// - It reads the text of the file and not the value of a string. An escape
+///   in a string, such as `\n`, is a `\` and a letter for the test, and it
+///   is not white space. A name that the file writes in parts or with an
+///   escape in it, as `vol\u{75}mes`, is not seen.
+/// - [`code_words`] leaves out a line that starts with `//`. A comment
+///   after code on the same line stays, and so does a `/* */` comment: an
+///   `UPDATE` of the table that is only named there fails the test.
+/// - The count of `delete from volumes` must be 2, the table's two deletes.
+///   That shows that the scan sees the statements. A third one fails the
+///   test until the count changes. A delete in another spelling, as with a
+///   schema, is not counted. A delete from a table whose name starts with
+///   `volumes` is counted.
+/// - [`updates_of_volumes`] finds `update` and white space, then `only` and
+///   white space or not, and takes the next word, up to the next white
+///   space. It counts the word when `volumes` is a whole name in it. A name
+///   is a run of ASCII letters, digits and `_`. Every other character ends
+///   a name, also `$` and a letter that is not ASCII. So the name is alone
+///   or after a schema and a `.`, in quotes or in parentheses or not, in
+///   upper or lower case, on one line or on more. The text after the name
+///   can start with no white space: with `;`, with `,`, with a comment or
+///   with an escape, as in `volumes;`, `volumes/*` and `volumes\n`.
+/// - It also counts a word with the name in it when the table of the
+///   update is another one, as in `volumes.old`, `old,volumes` and
+///   `volumes$old`. It does not count a longer name, as `volumes_copy` and
+///   `my_volumes`.
+/// - It does not find the table when `update` has no white space after it,
+///   as in `UPDATE"volumes"` and `UPDATE\nvolumes`. It does not find it
+///   when the name is not in the next word, as after a comment with white
+///   space in it or after it, after `(` and a space, with a space beside
+///   the `.`, after a `\` at the end of a line of a string, or in a second
+///   string, as in `"UPDATE ", "volumes"`. It does not find it when an
+///   escape that ends in a letter or a digit, as `\n`, `\t` or `\r`, is
+///   right before the name, as in `ONLY\nvolumes`: the name there is
+///   `nvolumes`. It does not find a `MERGE`.
+/// - The count of `do update` must be 0: an upsert, of any table. It does
+///   not see an upsert where the text between `do` and `update` is more
+///   than white space: an escape, a comment, or a `\` at the end of a line
+///   of a string.
+#[test]
+fn the_store_changes_no_volume_after_its_insert() {
+    let code = code_words(include_str!("lib.rs"));
+    assert_eq!(code.matches("delete from volumes").count(), 2);
+    assert_eq!(updates_of_volumes(&code), 0);
+    assert_eq!(code.matches("do update").count(), 0);
+
+    // The scan itself: it finds one update of the table in each of the
+    // first six statements, and none in the other four.
+    for (statement, updates) in [
+        ("UPDATE volumes SET user_id = $1", 1),
+        ("UPDATE public.volumes SET user_id = $1", 1),
+        ("UPDATE ONLY volumes SET user_id = $1", 1),
+        ("update only\n  public.volumes v\n set org_id = $1", 1),
+        ("UPDATE \"public\".\"volumes\" SET user_id = $1", 1),
+        ("UPDATE ONLY (volumes) SET user_id = $1", 1),
+        ("UPDATE users SET display_name = $1", 0),
+        ("UPDATE volumes_copy SET user_id = $1", 0),
+        ("SELECT id FROM volumes WHERE id = $1 FOR UPDATE", 0),
+        ("DELETE FROM volumes WHERE id = $1", 0),
+    ] {
+        let found = updates_of_volumes(&code_words(statement));
+        assert_eq!(found, updates, "{statement}");
+    }
+
+    // The same scan on text as a source file has it. In the raw strings an
+    // escape is a `\` and a letter, as `include_str!` gives it, and it is
+    // not white space. The name ends at the `\`, and at every other
+    // character that is not of a name: nine statements with an update of
+    // the table, and two without one.
+    for (source, updates) in [
+        (r"UPDATE volumes\nSET user_id = $1 WHERE id = $2", 1),
+        (r"UPDATE volumes\tSET user_id = $1", 1),
+        (r"UPDATE volumes\r\nSET user_id = $1", 1),
+        (r"UPDATE ONLY public.volumes\nSET user_id = $1", 1),
+        (r#"UPDATE \"public\".\"volumes\"\nSET user_id = $1"#, 1),
+        (r"UPDATE volumes--owner\nSET user_id = $1", 1),
+        ("UPDATE volumes/*owner*/SET user_id = $1", 1),
+        ("UPDATE volumes;SELECT 1", 1),
+        ("UPDATE volumes,users SET user_id = $1", 1),
+        (r"UPDATE volumes_copy\nSET user_id = $1", 0),
+        (r"UPDATE users\nSET display_name = $1", 0),
+    ] {
+        let found = updates_of_volumes(&code_words(source));
+        assert_eq!(found, updates, "{source}");
+    }
 }
