@@ -486,6 +486,35 @@ pub(super) fn validate_pool_member_create_options(
     Ok(())
 }
 
+/// The checks a requested sandbox must pass to be reused, in the order
+/// Create answers them: its create parameters, then cleanup, then its state.
+pub(super) fn check_requested_reuse(
+    existing: &crate::db::SandboxRow,
+    requested: &RequestedSandboxCreateSpec<'_>,
+) -> Result<(), Status> {
+    let mismatches = requested_sandbox_create_mismatches(existing, requested);
+    if !mismatches.is_empty() {
+        return Err(Status::already_exists(format!(
+            "requested sandbox {} exists with incompatible create parameters: {}",
+            existing.id,
+            mismatches.join(", ")
+        )));
+    }
+    if existing.state.is_cleanup_owned() {
+        return Err(Status::unavailable(format!(
+            "requested sandbox {} is still completing activation cleanup; retry",
+            existing.id
+        )));
+    }
+    if !requested_create_reuse_state(existing.state) {
+        return Err(Status::already_exists(format!(
+            "requested sandbox {} already exists in state {}",
+            existing.id, existing.state
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn requested_create_reuse_state(state: impl Into<SandboxStatus>) -> bool {
     matches!(
         state.into().unowned(),
