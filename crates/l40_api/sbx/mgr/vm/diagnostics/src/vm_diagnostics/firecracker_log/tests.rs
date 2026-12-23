@@ -3,7 +3,7 @@ use super::*;
 const PANIC: &str = "Firecracker panicked at src/vmm/src/example.rs:10:5:";
 
 fn line(level: &str, message: &str) -> String {
-    format!("2026-10-19T00:00:00 [anonymous-instance:main:{level}] {message}\n")
+    format!("2026-10-19T00:00:00.123456789 [anonymous-instance:main:{level}] {message}\n")
 }
 
 fn panic_line() -> String {
