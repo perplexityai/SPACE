@@ -9,6 +9,56 @@ use pplx_space_node_api_client::cluster::ConnectClusterApiError;
 // the fixed host cache path are substituted; recovery publishes the root.
 tokio::task_local! {
     pub(crate) static SCOPED_RECEIVE: ScopedReceive;
+    // The staging root in which volume-manager's streamed receive succeeds.
+    pub(super) static STREAMED_RECEIVE: PathBuf;
+}
+
+/// Restore the rootfs of `source` under `root` through the streamed receive,
+/// substituting only the call to volume-manager. The caller has staged the
+/// metadata and runtime state.
+pub(crate) async fn stage_streamed_rootfs(
+    root: &Path,
+    sandbox_id: SandboxId,
+    source: &ExactStorageUri,
+    scope: pplx_space_snapshot_model::TransferScopeId,
+) {
+    let snapshot_dir = root.join("snapshot");
+    let sandbox_id = sandbox_id.to_string();
+    let templates = crate::template_resolver::fake::FakeTemplateResolver::new(|| {
+        template_dir_answer("/synthetic/cached-base".to_owned())
+    });
+    STREAMED_RECEIVE
+        .scope(
+            root.to_owned(),
+            stage_btrfs_send_restore(
+                RestoreTransferIdentity {
+                    sandbox_id: &sandbox_id,
+                    credential_subject_id: &sandbox_id,
+                },
+                &"root@local".parse().unwrap(),
+                &SnapshotUploadConfig::from_uri(source.as_wire()).unwrap(),
+                &snapshot_dir.join("snapshot.json"),
+                &snapshot_dir,
+                ArtifactKind::Disk,
+                Some(scope),
+                pplx_space_node_mgr_client::execution_fence::InstanceTarget::RestoreScope(scope),
+                &crate::node_manager_transport::NodeManagerConnector::host(),
+                &templates,
+            ),
+        )
+        .await
+        .unwrap();
+}
+
+pub(crate) fn recovers_as_published(
+    root: &Path,
+    sandbox_id: SandboxId,
+    source: &ExactStorageUri,
+) -> bool {
+    matches!(
+        recover_published_remote_restore_at(root, sandbox_id, source, None),
+        Ok(Some(_))
+    )
 }
 
 pub(crate) struct ScopedReceive {
