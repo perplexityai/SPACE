@@ -9,7 +9,7 @@ use nix::sys::stat::Mode;
 use pplx_space_byte_size::DiskSize;
 use tempfile::TempDir;
 
-use super::{DISK_FILE_NAME, FileDrive};
+use super::{DISK_FILE_NAME, FileDrive, SYNCED_DIRECTORIES};
 use crate::tests::model::check_drive_backend_model;
 use crate::tests::{Endpoint, assert_drive_backend_contract};
 use crate::{DriveBackend, DriveError};
@@ -359,6 +359,48 @@ fn create_finishes_a_file_of_length_zero() {
     let file = fs::symlink_metadata(host.file()).unwrap();
     assert_eq!((file.len(), file.blocks()), (SIZE_BYTES, 0));
     assert_eq!(host.drive().prepare().unwrap().size(), size());
+}
+
+/// A directory as [`SYNCED_DIRECTORIES`] names it.
+fn directory_id(path: &Path) -> (u64, u64) {
+    let metadata = fs::metadata(path).unwrap();
+    (metadata.dev(), metadata.ino())
+}
+
+/// Runs `create` on `host` and gives the directories it synced, in order.
+fn directories_synced_by_create(host: &Host) -> Vec<(u64, u64)> {
+    SYNCED_DIRECTORIES.take();
+    host.drive().create(size()).unwrap();
+    SYNCED_DIRECTORIES.take()
+}
+
+/// The root holds the name of the drive's directory, so a new drive is
+/// durable only when the root is synced too.
+#[test]
+fn create_syncs_the_directory_and_the_root_when_it_makes_the_directory() {
+    let host = Host::empty();
+    let synced = directories_synced_by_create(&host);
+    assert_eq!(
+        synced,
+        [directory_id(&host.directory()), directory_id(&host.root)]
+    );
+}
+
+/// A `create` that made the directory and stopped before its sync of the
+/// root leaves that sync to the next one, which finds the directory.
+#[test]
+fn create_syncs_the_directory_and_the_root_when_it_finds_the_directory() {
+    let with_directory = Host::empty();
+    fs::create_dir(with_directory.directory()).unwrap();
+    let cases = [
+        ("an empty directory", with_directory),
+        ("a file of length zero", Host::with_unfinished_drive()),
+        ("a whole drive", Host::with_drive()),
+    ];
+    for (case, host) in cases {
+        let want = [directory_id(&host.directory()), directory_id(&host.root)];
+        assert_eq!(directories_synced_by_create(&host), want, "{case}");
+    }
 }
 
 /// Two calls that both found a file of length zero must not both give it a

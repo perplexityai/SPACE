@@ -153,12 +153,12 @@ impl FileDrive {
             file.set_len(size.as_bytes()).map_err(DriveError::Io)?;
         }
         file.sync_all().map_err(DriveError::Io)?;
-        directory.sync_all().map_err(DriveError::Io)?;
+        sync_directory(&directory).map_err(DriveError::Io)?;
         // Each time, not only when this call made the directory: a call
         // that made it and stopped before this sync has no later call that
         // knows of it.
         File::open(&self.root)
-            .and_then(|root| root.sync_all())
+            .and_then(|root| sync_directory(&root))
             .map_err(DriveError::Io)?;
         Ok(())
     }
@@ -277,6 +277,26 @@ fn io_error(error: io::Error) -> DriveError {
         io::ErrorKind::NotADirectory => DriveError::Unsafe,
         _ => DriveError::Io(error),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The directories that [`sync_directory`] synced on this thread, each
+    /// as its device and its inode, in order. A test takes the list.
+    static SYNCED_DIRECTORIES: std::cell::RefCell<Vec<(u64, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Syncs a directory. Every sync of a directory goes through here, so
+/// that a test can tell which directories a call synced.
+fn sync_directory(directory: &File) -> io::Result<()> {
+    directory.sync_all()?;
+    #[cfg(test)]
+    {
+        let metadata = directory.metadata()?;
+        SYNCED_DIRECTORIES.with_borrow_mut(|synced| synced.push((metadata.dev(), metadata.ino())));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
