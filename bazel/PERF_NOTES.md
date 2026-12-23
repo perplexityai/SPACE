@@ -130,13 +130,11 @@ tarball linearly once per `fileExistenceTest` entry:
   `rctx.repo_metadata(reproducible = True)` in `apt/private/deb_import.bzl`,
   causing Bazel 9 to skip `--repo_contents_cache` for all 98+
   `rules_distroless++apt+*` `.deb` repos (~8 s wall / 73 s cumulative per job).
-  Pinning `rules_distroless` to official release `v0.11.2` via
-  `archive_override` in [`MODULE.bazel`](../MODULE.bazel) picks up
-  `bazel-contrib/rules_distroless#279` for `deb_import`, and patching
-  [`bazel/patches/rules-distroless-deb-filemap-reproducible.patch`](./patches/rules-distroless-deb-filemap-reproducible.patch)
-  adds the same `repo_metadata(reproducible = True)` return to `v0.11.2`'s
-  `apt/private/deb_filemap.bzl`, dropping `rules_distroless++apt+*` cache
-  misses to 0.
+  `bazel-contrib/rules_distroless#279` (in `v0.11.2`) adds it to `deb_import`,
+  and `bazel-contrib/rules_distroless#300` adds it to
+  `apt/private/deb_filemap.bzl`. The `perplexityai/rules_distroless` commit
+  pinned via `archive_override` in [`MODULE.bazel`](../MODULE.bazel) includes
+  both, dropping `rules_distroless++apt+*` cache misses to 0.
 - **Why `--experimental_remote_repo_contents_cache` was deferred on Bazel 9.2.0.**
   The original evaluation found a gRPC
   ByteStream timeout hang (`bazelbuild/bazel#30780`, fixed in 9.3.2),

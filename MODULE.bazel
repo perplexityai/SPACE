@@ -70,25 +70,22 @@ single_version_override(
     patches = ["//bazel/patches:aws-lc-windows-clang-cl.patch"],
 )
 
-# Pin rules_distroless to official release v0.11.2 (not yet on BCR) so
-# `deb_import` includes bazel-contrib/rules_distroless#279
-# (`rctx.repo_metadata(reproducible = True)`), and patch `deb_filemap` with the
-# same `repo_metadata(reproducible = True)` return so all `rules_distroless++apt+*`
-# repos enter Bazel 9's `--repo_contents_cache` instead of re-downloading
-# `.deb` packages on every CI run. Drop once a BCR release includes both fixes.
-# Also export each dependency set's transitive package archives
-# (`resolved_packages.bzl`) so //bazel/seed:dpkg_database can register every
-# unpacked package, not only the requested ones `dpkg_status` records.
+# Pin rules_distroless to the perplexityai fork: v0.11.2 plus later upstream
+# fixes and one commit not yet upstream.
+# - bazel-contrib/rules_distroless#300 marks `deb_filemap` repos reproducible,
+#   so all `rules_distroless++apt+*` repos enter Bazel 9's
+#   `--repo_contents_cache` instead of re-downloading `.deb` packages on every
+#   CI run.
+# - bazel-contrib/rules_distroless#306 exports each dependency set's transitive
+#   package archives (`resolved_packages.bzl`), so //bazel/seed:dpkg_database
+#   can register every unpacked package, not only the requested ones
+#   `dpkg_status` records.
+# Return to the upstream module once a BCR release includes both.
 archive_override(
     module_name = "rules_distroless",
-    integrity = "sha256-QsyUvqBqhx3/6Fftqz+m38V9SR/8xO2gjqG1me9jFDA=",
-    patch_strip = 1,
-    patches = [
-        "//bazel/patches:rules-distroless-deb-filemap-reproducible.patch",
-        "//bazel/patches:rules-distroless-resolved-packages.patch",
-    ],
-    strip_prefix = "rules_distroless-0.11.2",
-    urls = ["https://github.com/bazel-contrib/rules_distroless/releases/download/v0.11.2/rules_distroless-v0.11.2.tar.gz"],
+    integrity = "sha256-GuTr3DGmC6w+3E5GephvYIwpwZsR5/uOSICrr3Wc4nc=",
+    strip_prefix = "rules_distroless-2c29e0dc2fd03d3594492ef8c468b435929ea5e7",
+    urls = ["https://github.com/perplexityai/rules_distroless/archive/2c29e0dc2fd03d3594492ef8c468b435929ea5e7.tar.gz"],
 )
 
 single_version_override(
