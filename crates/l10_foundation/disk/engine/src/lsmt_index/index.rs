@@ -2,19 +2,22 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/index.rs L526-714 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
-// Differs from the ported source in six ways. `SegmentMapping::check_physical_range` is not in
+// Differs from the ported source in eight ways. `SegmentMapping::check_physical_range` is not in
 // it, and `ReadOnlyIndex::new` and `MutableIndex::insert` refuse a mapping that fails it.
 // `ReadOnlyIndex::new` also refuses a list of mappings that `lookup` cannot search, and
 // `MutableIndex::insert` a mapping that ends past `u64::MAX`. Both refuse a data mapping whose
 // physical offset is `NO_PHYSICAL_OFFSET`, as `DiskSegmentMapping::to_memory` does. Each `lookup`
 // takes the end of its query as a saturating sum. `ReadOnlyIndex::merge` refuses more than 256
 // indexes, and `ComboIndex::new` a count of layers that takes a tag of the upper index past 255.
+// `ComboIndex::new` takes that count as a `usize` and refuses one above 255, and a lower index
+// with a tag at or above the count. `MutableIndex::insert` refuses a mapping that does not fit
+// its record, as `DiskSegmentMapping::from_memory` does.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use super::format::NO_PHYSICAL_OFFSET;
+use super::format::{DiskSegmentMapping, NO_PHYSICAL_OFFSET};
 
 /// Represents a range in the virtual file
 /// The unit of `offset` and `length` are sector/block (i.e., 512B)
@@ -249,8 +252,9 @@ pub enum IndexError {
     /// mapping (not zeroed) has the marker as its physical offset.
     #[error("physical range of {length} sectors at {moffset} is not below the no-backing marker")]
     PhysicalRangePastMarker { moffset: u64, length: u32 },
-    /// `DiskSegmentMapping::from_memory` got a value that does not fit its field of
-    /// the record: offset 50 bits, length 14, physical offset 55.
+    /// `DiskSegmentMapping::from_memory` or [`MutableIndex::insert`] got a value that
+    /// does not fit its field of the record: offset 50 bits, length 14, physical
+    /// offset 55.
     #[error("offset {offset}, length {length} or physical offset {moffset} does not fit its field")]
     RecordFieldOverflow {
         offset: u64,
@@ -267,6 +271,14 @@ pub enum IndexError {
     /// `u8::MAX`.
     #[error("upper tag {tag} plus {layers} read-only layers is past 255")]
     UpperTagFull { tag: u8, layers: u8 },
+    /// [`ComboIndex::new`]: the count of read-only layers is above 255. The count is
+    /// the tag of the upper layer, and a tag has 8 bits.
+    #[error("{count} read-only layers, and the tag of the upper layer can be at most 255")]
+    TooManyReadOnlyLayers { count: usize },
+    /// [`ComboIndex::new`]: the lower index holds a tag that is not below the count
+    /// of read-only layers, so it is not the tag of one of them.
+    #[error("lower index tag {tag} is not below the count of {layers} read-only layers")]
+    LowerTagNotBelowLayers { tag: u8, layers: u8 },
     /// The list given to [`ReadOnlyIndex::new`] is not one that `lookup` can search.
     /// [`MutableIndex::insert`] gives it too, with position 0, for a mapping that
     /// ends past `u64::MAX`.
@@ -293,6 +305,11 @@ impl ReadOnlyIndex {
     /// It also refuses a list that `lookup` cannot search: every mapping must be at
     /// least one sector long, start at or after the end of the mapping before it,
     /// and end at or below `u64::MAX`. The list is not sorted here.
+    ///
+    /// `new` takes a mapping that `DiskSegmentMapping::from_memory` later refuses, one
+    /// whose offset or length is too large for a record. No code of this crate builds
+    /// such a list: a record that `to_memory` decodes fits, and `merge` and
+    /// `stack_onto` only move and cut the mappings of the indexes they are given.
     pub fn new(mut mappings: Vec<SegmentMapping>) -> Result<Self, IndexError> {
         // Lower layers never lend physical space to a writable upper. Legacy
         // zero offsets are arbitrary placeholders; normalize before lookup or
@@ -325,12 +342,13 @@ impl ReadOnlyIndex {
         }
         let mut mi = MutableIndex::new();
 
-        for (i, idx) in indexes.iter().enumerate().rev() {
+        // At most 256 indexes, checked above, so each index gets the tag of its position.
+        for (tag, idx) in (0..=u8::MAX).zip(indexes).rev() {
             for m in &idx.mappings {
                 let mut m_new = *m;
                 // tag = 0 means the newest/top layer
                 // The smaller the tag is, the newer the data is
-                m_new.tag = i as u8;
+                m_new.tag = tag;
                 mi.insert_checked(m_new);
             }
         }
@@ -424,12 +442,25 @@ impl MutableIndex {
     /// [`SegmentMapping::check_physical_range`], a data mapping (not zeroed) whose
     /// physical offset is the marker, and a mapping that ends past `u64::MAX`
     /// ([`IndexError::InvalidMappingList`] with position 0, since the overlap scan
-    /// needs that end). A refused mapping leaves the index as it was.
+    /// needs that end). After these it refuses, with
+    /// [`IndexError::RecordFieldOverflow`], a mapping that does not fit its record: an
+    /// offset that needs more than 50 bits or a length that needs more than 14. The
+    /// check is `DiskSegmentMapping::check_fields`, the one that
+    /// [`DiskSegmentMapping::from_memory`] makes, so the two cannot differ; the source
+    /// takes such a mapping and cuts it when it writes the record. A refused mapping
+    /// leaves the index as it was.
+    ///
+    /// `insert` refuses and never cuts. A file layer that writes through this index
+    /// must keep one write at or below [`Segment::MAX_LENGTH`] sectors and check the
+    /// offset against the virtual size before the insert. The write function of the
+    /// source does not check the offset against the virtual size, and it keeps one
+    /// write that short only while the limit of `set_max_io_size` is below 8 MiB.
     pub fn insert(&mut self, m: SegmentMapping) -> Result<(), IndexError> {
         m.check_backing()?;
         if m.offset().checked_add(u64::from(m.length())).is_none() {
             return Err(IndexError::InvalidMappingList { position: 0 });
         }
+        DiskSegmentMapping::check_fields(&m)?;
         self.insert_checked(m);
         Ok(())
     }
@@ -548,24 +579,38 @@ impl ComboIndex {
     /// tag that the count takes past `u8::MAX` is refused with
     /// [`IndexError::UpperTagFull`], before the upper index is rebuilt. `upper` is
     /// taken by value and is not handed back with the error.
+    ///
+    /// Not in the ported source, which takes the count as a `u8`, so that its caller
+    /// cuts a larger count to 8 bits: the count is a `usize`, and a count above 255 is
+    /// refused with [`IndexError::TooManyReadOnlyLayers`]. The tags below the count
+    /// are those of the read-only layers, so a lower index that holds a tag at or
+    /// above the count is refused with [`IndexError::LowerTagNotBelowLayers`]: `lookup`
+    /// would give that mapping out with the tag of the upper layer or of no layer.
+    /// For this `new` reads every mapping of the lower index once.
     pub fn new(
         mut upper: MutableIndex,
         lower: Option<Arc<ReadOnlyIndex>>,
-        ro_layers_count: u8,
+        ro_layers_count: usize,
     ) -> Result<Self, IndexError> {
-        if ro_layers_count > 0 {
+        let Ok(layers) = u8::try_from(ro_layers_count) else {
+            return Err(IndexError::TooManyReadOnlyLayers {
+                count: ro_layers_count,
+            });
+        };
+        let mut lower_mappings = lower.iter().flat_map(|index| &index.mappings);
+        if let Some(m) = lower_mappings.find(|m| m.tag >= layers) {
+            return Err(IndexError::LowerTagNotBelowLayers { tag: m.tag, layers });
+        }
+        if layers > 0 {
             // FIXME: why do not alter upper directly?
             let old_mappings: Vec<_> = upper.mappings.iter().cloned().collect();
-            let room = u8::MAX - ro_layers_count;
+            let room = u8::MAX - layers;
             if let Some(m) = old_mappings.iter().find(|m| m.tag > room) {
-                return Err(IndexError::UpperTagFull {
-                    tag: m.tag,
-                    layers: ro_layers_count,
-                });
+                return Err(IndexError::UpperTagFull { tag: m.tag, layers });
             }
             upper.mappings.clear();
             for mut m in old_mappings {
-                m.tag += ro_layers_count;
+                m.tag += layers;
                 upper.mappings.insert(m);
             }
         }

@@ -97,6 +97,9 @@ impl FileWriter for DirectWrite {
 
 /// Read exactly `dst.len()` bytes from `file` starting at `offset` using the
 /// given `reader`. Loops over short reads and fails on premature EOF.
+///
+/// Not in the ported source, which trusts the count and panics in `split_at_mut`: a
+/// reader that reports more bytes than the buffer holds gives an error.
 pub async fn read_exact<R: FileReader + ?Sized>(
     reader: &R,
     file: &dyn VirtualFile,
@@ -107,6 +110,12 @@ pub async fn read_exact<R: FileReader + ?Sized>(
         let n = reader.read(file, offset, dst).await?;
         if n == 0 {
             bail!("unexpected EOF: still need {} byte(s)", dst.len());
+        }
+        if n > dst.len() {
+            bail!(
+                "reader reported {n} byte(s) for a buffer of {} byte(s)",
+                dst.len()
+            );
         }
         let (_, rest) = dst.split_at_mut(n);
         dst = rest;

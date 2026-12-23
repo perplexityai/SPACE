@@ -40,13 +40,19 @@ fn an_io_error_without_an_os_number_has_the_kind_io() {
     assert_eq!(err.kind(), FileErrorKind::Io(io::ErrorKind::UnexpectedEof));
 }
 
-/// An error number that does not come inside an `io::Error` is `Other`, not `Os`.
+/// An error number that does not come inside an `io::Error` has the kind that an
+/// `io::Error` with that number has.
 #[test]
-fn an_errno_has_the_kind_other() {
+fn an_errno_has_the_kind_os() {
     let err = fail_with(Errno::ENOSPC).unwrap_err();
-    assert_eq!(err.kind(), FileErrorKind::Other);
+    assert_eq!(err.kind(), FileErrorKind::Os(libc::ENOSPC));
+    let same = FileError::from(io::Error::from_raw_os_error(libc::ENOSPC));
+    assert_eq!(err.kind(), same.kind());
     assert_eq!(err.to_string(), Errno::ENOSPC.to_string());
     assert!(err.source().is_none());
+
+    let err = fail_with(Errno::EIO).unwrap_err();
+    assert_eq!(err.kind(), FileErrorKind::Os(libc::EIO));
 }
 
 #[derive(Debug, thiserror::Error)]

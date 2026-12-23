@@ -295,8 +295,18 @@ fn mutable_insert_refuses_a_data_mapping_at_the_marker() {
     assert_eq!(rw.dump(), [zero]);
 }
 
-/// The bound from both sides, in both indexes: a mapping whose end is exactly
-/// `u64::MAX` is taken, and the mapping one sector further is refused.
+fn does_not_fit(m: SegmentMapping) -> IndexError {
+    IndexError::RecordFieldOverflow {
+        offset: m.offset(),
+        length: m.length(),
+        moffset: m.moffset,
+    }
+}
+
+/// The bound from both sides: `ReadOnlyIndex::new` takes a mapping whose end is
+/// exactly `u64::MAX` and refuses the mapping one sector further. `MutableIndex::insert`
+/// refuses both: the second because of its end, the first because its offset does not
+/// fit a record.
 #[test]
 fn an_end_of_exactly_u64_max_is_taken_and_one_past_it_is_refused() {
     let at = sm(u64::MAX - 1, 1, 0);
@@ -304,34 +314,76 @@ fn an_end_of_exactly_u64_max_is_taken_and_one_past_it_is_refused() {
     assert_eq!(ReadOnlyIndex::new(vec![at]).unwrap().mappings(), [at]);
     assert_eq!(ReadOnlyIndex::new(vec![past]).unwrap_err(), bad(0));
     let mut idx = MutableIndex::new();
-    idx.insert(at).unwrap();
+    assert_eq!(idx.insert(at), Err(does_not_fit(at)));
     assert_eq!(idx.insert(past), Err(bad(0)));
-    assert_eq!(idx.dump(), [at]);
+    assert!(idx.is_empty());
 }
 
 /// Not in the ported source: `insert` refuses a mapping that ends past `u64::MAX`
 /// and leaves the index as it was, so its list stays one that `ReadOnlyIndex::new`
-/// takes. A mapping that ends at `u64::MAX` is taken and cuts the one under it.
+/// takes. This check comes before the one of the record fields, so such a mapping
+/// keeps this error.
 #[test]
 fn mutable_insert_refuses_an_end_past_u64_max_and_keeps_the_index() {
     let mut idx = MutableIndex::new();
-    idx.insert(sm(u64::MAX - 4, 4, 0)).unwrap();
+    idx.insert(sm(0, 4, 0)).unwrap();
     let before = idx.dump();
     for (length, zeroed) in [(2, false), (2, true), (u32::MAX, false)] {
         let past = SegmentMapping::new(u64::MAX - 1, length, 0, zeroed, 0);
         assert_eq!(idx.insert(past), Err(bad(0)));
         assert_eq!(idx.dump(), before);
     }
-    assert_eq!(before, [sm(u64::MAX - 4, 4, 0)]);
+    assert_eq!(before, [sm(0, 4, 0)]);
     ReadOnlyIndex::new(idx.dump()).unwrap();
+}
 
-    idx.insert(sm(u64::MAX - 2, 2, 100)).unwrap();
-    let cut = [sm(u64::MAX - 4, 2, 0), sm(u64::MAX - 2, 2, 100)];
-    assert_eq!(idx.dump(), cut);
-    ReadOnlyIndex::new(idx.dump()).unwrap();
-    // A mapping of length 0 is dropped as before, wherever it starts.
-    idx.insert(sm(u64::MAX, 0, 0)).unwrap();
-    assert_eq!(idx.dump(), cut);
+/// Not in the ported source, which takes the mapping and cuts it to the low bits of
+/// each field when it writes the record: `insert` refuses an offset that needs more
+/// than 50 bits and a length that needs more than 14, with the error that
+/// `DiskSegmentMapping::from_memory` gives for the same mapping, and leaves the
+/// index as it was. A mapping of length 0, which `insert` drops, is checked too.
+#[test]
+fn mutable_insert_refuses_a_mapping_that_does_not_fit_its_record() {
+    const OFFSET_PAST: u64 = 1 << 50;
+    const LENGTH_PAST: u32 = 1 << 14;
+    let mut idx = MutableIndex::new();
+    idx.insert(sm(0, 4, 100)).unwrap();
+    for m in [
+        sm(OFFSET_PAST, 1, 0),
+        sm(8, LENGTH_PAST, 0),
+        sm(OFFSET_PAST, LENGTH_PAST, 0),
+        SegmentMapping::new(OFFSET_PAST, 1, NO_PHYSICAL_OFFSET, true, 0),
+        SegmentMapping::new(8, LENGTH_PAST, NO_PHYSICAL_OFFSET, true, 0),
+        sm(OFFSET_PAST, 0, 0),
+        sm(u64::MAX, 0, 0),
+    ] {
+        assert_eq!(idx.insert(m), Err(does_not_fit(m)), "{m:?}");
+        let record = DiskSegmentMapping::from_memory(&m);
+        assert_eq!(record.err(), Some(does_not_fit(m)), "{m:?}");
+        assert_eq!(idx.dump(), [sm(0, 4, 100)]);
+    }
+}
+
+/// The largest offset and the largest length that fit a record are taken, each alone
+/// and both in one mapping, and each mapping taken is one that a record holds.
+#[test]
+fn mutable_insert_takes_the_largest_mapping_that_fits_its_record() {
+    const OFFSET_MAX: u64 = (1 << 50) - 1;
+    const LENGTH_MAX: u32 = (1 << 14) - 1;
+    let far = sm(OFFSET_MAX, 1, 7);
+    let long = sm(0, LENGTH_MAX, 9);
+    let both = sm(OFFSET_MAX, LENGTH_MAX, 11);
+    let mut idx = MutableIndex::new();
+    idx.insert(far).unwrap();
+    idx.insert(long).unwrap();
+    assert_eq!(idx.dump(), [long, far]);
+    // The third starts where the first starts and takes its place.
+    idx.insert(both).unwrap();
+    assert_eq!(idx.dump(), [long, both]);
+    for m in [far, long, both] {
+        let record = DiskSegmentMapping::from_memory(&m).unwrap();
+        assert_eq!(record.to_memory().unwrap(), m);
+    }
 }
 
 /// Not in the ported source: `insert` refuses what `MutableIndex::insert` now
@@ -345,6 +397,8 @@ fn combo_insert_refuses_an_end_past_u64_max_and_a_data_mapping_at_the_marker() {
         length: 2,
     };
     assert_eq!(ci.insert(sm(8, 2, NO_PHYSICAL_OFFSET)), Err(refused));
+    let wide = sm(1 << 50, 2, 0);
+    assert_eq!(ci.insert(wide), Err(does_not_fit(wide)));
     assert_eq!(ci.upper.dump(), [sm(0, 8, 0)]);
 }
 
@@ -386,37 +440,40 @@ fn read_only_lookup_of_a_query_past_u64_max_returns_the_sectors_below_it() {
 
 /// As the read-only index: the mutable index cuts the query at `u64::MAX`, for the
 /// mapping that starts before the query and for the ones that start inside it.
+/// `insert` refuses a mapping this far up, because its offset does not fit a record,
+/// so the test puts it in with the insert that does not check.
 #[test]
 fn mutable_lookup_of_a_query_past_u64_max_returns_the_sectors_below_it() {
     let mut idx = MutableIndex::new();
     idx.insert(sm(0, 4, 0)).unwrap();
-    idx.insert(sm(u64::MAX - 2, 2, 4)).unwrap();
+    idx.insert_checked(sm(u64::MAX - 2, 2, 4));
     assert_finds_the_top(&idx);
 }
 
 /// The combined index cuts the query at `u64::MAX` too: with no lower index, with
 /// the mapping in the lower index, and with the query's last gap filled from the
-/// lower index up to `u64::MAX`.
+/// lower index up to `u64::MAX`. The upper mappings are put in with the insert that
+/// does not check, as in the test before this one.
 #[test]
 fn combo_lookup_of_a_query_past_u64_max_returns_the_sectors_below_it() {
     let mut upper = MutableIndex::new();
-    upper.insert(sm(u64::MAX - 2, 2, 4)).unwrap();
+    upper.insert_checked(sm(u64::MAX - 2, 2, 4));
     assert_finds_the_top(&ComboIndex::new(upper, None, 0).unwrap());
 
     let lower = Arc::new(ReadOnlyIndex::new(vec![sm(u64::MAX - 2, 2, 4)]).unwrap());
-    assert_finds_the_top(&ComboIndex::new(MutableIndex::new(), Some(lower), 0).unwrap());
+    assert_finds_the_top(&ComboIndex::new(MutableIndex::new(), Some(lower), 1).unwrap());
 
     let lower = Arc::new(ReadOnlyIndex::new(vec![sm(u64::MAX - 8, 8, 100)]).unwrap());
     let mut upper = MutableIndex::new();
-    upper.insert(sm(u64::MAX - 4, 2, 4)).unwrap();
-    let ci = ComboIndex::new(upper, Some(lower), 0).unwrap();
+    upper.insert_checked(sm(u64::MAX - 4, 2, 4));
+    let ci = ComboIndex::new(upper, Some(lower), 1).unwrap();
     let mut out = Vec::new();
     assert_eq!(ci.lookup(Segment::new(u64::MAX - 6, 100), &mut out), 3);
     assert_eq!(
         out,
         [
             sm(u64::MAX - 6, 2, 102),
-            sm(u64::MAX - 4, 2, 4),
+            sm_tag(u64::MAX - 4, 2, 4, 1),
             sm(u64::MAX - 2, 2, 106)
         ]
     );
@@ -441,8 +498,97 @@ fn combo_new_takes_a_tag_sum_of_255_and_refuses_256() {
     assert_eq!(tags, [58, 255, 254]);
     for layers in [56, 100] {
         let refused = IndexError::UpperTagFull { tag: 200, layers };
-        assert_eq!(ComboIndex::new(upper(), None, layers).err(), Some(refused));
+        let count = usize::from(layers);
+        assert_eq!(ComboIndex::new(upper(), None, count).err(), Some(refused));
     }
+}
+
+/// Not in the ported source, which takes the count as a `u8`, so that its caller cuts
+/// a larger count to 8 bits: `new` takes a count of 255, which is then the tag of the
+/// upper layer, and refuses 256 and above, with and without a mapping in the upper
+/// index.
+#[test]
+fn combo_new_takes_255_read_only_layers_and_refuses_256() {
+    let ci = ComboIndex::new(upper_of(&[(0, 0)]), None, 255).unwrap();
+    assert_eq!(ci.upper.dump(), [sm_tag(0, 8, 0, 255)]);
+    for count in [256, 257, usize::MAX] {
+        let refused = Some(IndexError::TooManyReadOnlyLayers { count });
+        assert_eq!(
+            ComboIndex::new(upper_of(&[(0, 0)]), None, count).err(),
+            refused
+        );
+        assert_eq!(
+            ComboIndex::new(MutableIndex::new(), None, count).err(),
+            refused
+        );
+    }
+}
+
+fn lower_of(tags: &[u8]) -> Option<Arc<ReadOnlyIndex>> {
+    let list = (0..)
+        .step_by(8)
+        .zip(tags)
+        .map(|(offset, &tag)| sm_tag(offset, 8, offset, tag))
+        .collect();
+    Some(Arc::new(ReadOnlyIndex::new(list).unwrap()))
+}
+
+/// Not in the ported source: the tags below the count are those of the read-only
+/// layers, so `new` refuses a lower index that holds the count as a tag, or a tag above
+/// it, and names the first such tag. Tags below the count are taken, and an empty lower
+/// index is taken with a count of 0.
+#[test]
+fn combo_new_refuses_a_lower_tag_at_or_above_the_count() {
+    let ci = ComboIndex::new(upper_of(&[(8, 0)]), lower_of(&[0, 1, 0]), 2).unwrap();
+    let mut out = Vec::new();
+    assert_eq!(ci.lookup(Segment::new(0, 24), &mut out), 3);
+    assert_eq!(out, [sm(0, 8, 0), sm_tag(8, 8, 8, 2), sm(16, 8, 16)]);
+    ComboIndex::new(MutableIndex::new(), lower_of(&[]), 0).unwrap();
+
+    let cases: [(&[u8], u8, u8); 5] = [
+        (&[0, 1], 1, 1),
+        (&[0, 2], 2, 2),
+        (&[0, 7, 3], 3, 7),
+        (&[255], 255, 255),
+        (&[0], 0, 0),
+    ];
+    for (tags, layers, tag) in cases {
+        let refused = IndexError::LowerTagNotBelowLayers { tag, layers };
+        let count = usize::from(layers);
+        assert_eq!(
+            ComboIndex::new(upper_of(&[(8, 0)]), lower_of(tags), count).err(),
+            Some(refused),
+            "{tags:?}"
+        );
+    }
+}
+
+/// The whole result of the lookup of the carried test `test_combo_index_gaps`, which
+/// looks at the first offset only. An upper mapping comes out with the tag 1, the
+/// count of read-only layers. Each gap is filled from the lower index, cut to the gap.
+/// Where neither index has a mapping, at the sectors 10 to 19 and 30 to 39, the
+/// result has none.
+#[test]
+fn combo_lookup_fills_each_gap_from_the_lower_index() {
+    let lower = vec![sm(0, 10, 0), sm(20, 10, 100), sm(40, 10, 200)];
+    let lower = Arc::new(ReadOnlyIndex::new(lower).unwrap());
+    let mut upper = MutableIndex::new();
+    upper.insert(sm(5, 5, 500)).unwrap();
+    upper.insert(sm(25, 5, 600)).unwrap();
+
+    let ci = ComboIndex::new(upper, Some(lower), 1).unwrap();
+    let mut out = Vec::new();
+    assert_eq!(ci.lookup(Segment::new(0, 50), &mut out), 5);
+    assert_eq!(
+        out,
+        [
+            sm(0, 5, 0),
+            sm_tag(5, 5, 500, 1),
+            sm(20, 5, 100),
+            sm_tag(25, 5, 600, 1),
+            sm(40, 10, 200),
+        ]
+    );
 }
 
 /// Known quirk: `insert` stores the tag as given; only `new` adds the layer
@@ -473,16 +619,17 @@ fn combo_lookup_counts_only_the_mappings_it_adds() {
     let lower = Arc::new(ReadOnlyIndex::new(vec![sm(0, 32, 100)]).unwrap());
     let with_lower = vec![
         sm(2, 2, 102),
-        sm(4, 8, 4),
+        sm_tag(4, 8, 4, 1),
         sm(12, 4, 112),
-        sm(16, 8, 16),
+        sm_tag(16, 8, 16, 1),
         sm(24, 6, 124),
     ];
-    for (lower, expected) in [
-        (None, vec![sm(4, 8, 4), sm(16, 8, 16)]),
-        (Some(lower), with_lower),
+    for (lower, top, expected) in [
+        (None, 0, vec![sm(4, 8, 4), sm(16, 8, 16)]),
+        (Some(lower), 1, with_lower),
     ] {
-        let ci = ComboIndex::new(upper_of(&[(4, 0), (16, 0)]), lower, 0).unwrap();
+        let layers = usize::from(top);
+        let ci = ComboIndex::new(upper_of(&[(4, 0), (16, 0)]), lower, layers).unwrap();
         let mut out = vec![sm(999, 1, 0)];
         assert_eq!(ci.lookup(Segment::new(2, 28), &mut out), expected.len());
         assert_eq!(out[1..], expected);
@@ -490,6 +637,6 @@ fn combo_lookup_counts_only_the_mappings_it_adds() {
         // A query that ends inside an upper mapping leaves no gap at the end.
         out.clear();
         assert_eq!(ci.lookup(Segment::new(18, 4), &mut out), 1);
-        assert_eq!(out, [sm(18, 4, 18)]);
+        assert_eq!(out, [sm_tag(18, 4, 18, top)]);
     }
 }

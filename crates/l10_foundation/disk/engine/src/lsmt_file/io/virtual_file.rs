@@ -61,12 +61,18 @@ pub trait VirtualFile: Send + Sync {
         bail!("sync is not supported")
     }
 
+    /// Not in the ported source, whose default returns `Ok(None)`, the answer of a file
+    /// with no data at or after `offset`: a file that cannot search its extents returns
+    /// an error, as `truncate` and `sync` do. With `Ok(None)` a scan for data would take
+    /// such a file for an empty one.
     async fn seek_data(&self, _offset: u64) -> Result<Option<u64>> {
-        Ok(None)
+        bail!("seek_data is not supported")
     }
 
+    /// Not in the ported source, whose default returns `Ok(None)`: an error, for the
+    /// reason given at [`Self::seek_data`].
     async fn seek_hole(&self, _offset: u64) -> Result<Option<u64>> {
-        Ok(None)
+        bail!("seek_hole is not supported")
     }
 
     /// Discard a file range. Implementations may encode this as hole punching

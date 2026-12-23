@@ -118,8 +118,6 @@ async fn the_defaults_of_a_file_without_these_abilities() {
     let file: Arc<dyn VirtualFile> = Arc::new(TestFile::new(Some(4)));
     assert_eq!(file.size().await.unwrap(), 10);
     assert!(file.as_any().is_none());
-    assert_eq!(file.seek_data(0).await.unwrap(), None);
-    assert_eq!(file.seek_hole(0).await.unwrap(), None);
     assert!(!file.preallocate(0, 4096).await.unwrap());
     assert!(!file.start_writeback(0, 4096).await.unwrap());
     file.evict_range(0, 4096).await.unwrap();
@@ -135,6 +133,14 @@ async fn the_defaults_that_refuse_name_the_call() {
         "truncate is not supported",
     );
     assert_refused(&file.sync().await.unwrap_err(), "sync is not supported");
+    assert_refused(
+        &file.seek_data(0).await.unwrap_err(),
+        "seek_data is not supported",
+    );
+    assert_refused(
+        &file.seek_hole(0).await.unwrap_err(),
+        "seek_hole is not supported",
+    );
     assert_refused(
         &file.discard(0, 4096).await.unwrap_err(),
         "discard is not supported",
@@ -245,12 +251,23 @@ async fn read_exact_refuses_an_offset_above_u64() {
     assert_refused(&err, "offset overflow");
 }
 
-/// Kept as in the source: `read_exact` trusts the count that the reader returns. A count above
-/// the length of the buffer is not an error: the call panics in `split_at_mut`.
+/// Not in the ported source, which panics in `split_at_mut`: a count above the length of
+/// the buffer is an error, in the first call and in a later one. A count equal to the length
+/// is taken.
 #[tokio::test]
-#[should_panic(expected = "mid > len")]
-async fn read_exact_panics_when_the_reader_reports_more_bytes_than_the_buffer_holds() {
+async fn read_exact_refuses_a_reader_that_reports_more_bytes_than_the_buffer_holds() {
     let file = TestFile::new(Some(3));
     let mut dst = [0_u8; 4];
-    read_exact(&Reports(5), &file, 0, &mut dst).await.unwrap();
+    read_exact(&Reports(4), &file, 0, &mut dst).await.unwrap();
+
+    let err = read_exact(&Reports(5), &file, 0, &mut dst)
+        .await
+        .unwrap_err();
+    assert_refused(&err, "reader reported 5 byte(s) for a buffer of 4 byte(s)");
+
+    // The first call leaves one byte to read, and the second reports three.
+    let err = read_exact(&Reports(3), &file, 0, &mut dst)
+        .await
+        .unwrap_err();
+    assert_refused(&err, "reader reported 3 byte(s) for a buffer of 1 byte(s)");
 }
