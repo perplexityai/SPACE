@@ -123,6 +123,11 @@ pub(super) enum CleanupAdmissionError {
         reason: &'static str,
     },
     Status(Status),
+    /// Only `StopExecution`'s admission returns it, and it isn't a failure:
+    /// under the cleanup fence the sandbox had no runtime and no episode
+    /// held its row, or it had no row. Nothing was written, and the call
+    /// answers OK with no IDs.
+    NothingToStop,
     /// Admission failed during or after its commit, so its cleanup job may
     /// be durable: a failed `COMMIT`, or the admission task ending without
     /// a result.
@@ -201,6 +206,9 @@ impl CleanupAdmissionError {
                     "sandbox {sandbox_id}'s capture may still be finishing ({reason}); a discard \
                      delete waits until it can't race it"
                 ))
+            }
+            Self::NothingToStop => {
+                Status::internal("StopExecution's admission found nothing to stop")
             }
             Self::Status(status) | Self::OutcomeUnknown(status) => status,
         }
@@ -1533,6 +1541,14 @@ impl SandboxManagerService {
             }
         };
 
+        // `StopExecution` decides in this transaction, under the fence: a
+        // runtime is stopped as `Stop` stops it, and a row with none answers
+        // by what holds it ([`Self::execution_stop_look`]).
+        if let Some(expected) = &expected_execution
+            && completion == CleanupCompletion::MarkStopped
+        {
+            self.execution_stop_look(&transaction, &sandbox_id_string, expected)?;
+        }
         if require_selection_check {
             Self::check_cleanup_selection(
                 &transaction,

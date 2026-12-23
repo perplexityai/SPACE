@@ -1121,7 +1121,6 @@ fn row_execution_leaves_out_only_columns_kept_from_a_finished_execution() {
                     activation_attempt_id: None,
                 }),
                 episode: false,
-                claim_rolled_back: false,
             }),
             "{context}: without an episode"
         );
@@ -1159,53 +1158,8 @@ fn row_execution_of_a_row_without_a_route() {
         Some(RowExecution {
             route: None,
             episode: false,
-            claim_rolled_back: false,
         })
     );
-}
-
-/// An open claim is read as rolled back only while the row's transition
-/// receipt is an activation rollback for the claim's execution generation.
-#[test]
-fn row_execution_reads_whether_the_open_claim_was_rolled_back() {
-    for (receipt_kind, receipt_generation, rolled_back) in [
-        (Some("activation_rollback"), Some(4), true),
-        (Some("activation_rollback"), Some(3), false),
-        (Some("activation_completed"), Some(4), false),
-        (None, None, false),
-    ] {
-        let context = format!("receipt {receipt_kind:?} for {receipt_generation:?}");
-        let conn = test_conn();
-        let id = insert_row(&conn, SandboxState::Stopped);
-        conn.execute(
-            "INSERT INTO sandbox_open_route_activations (
-                 sandbox_id, route_generation, node_id, execution_generation,
-                 pod_uid, substrate_kind, activation_attempt_id, identity_provenance
-             ) VALUES (?1, 4, ?2, 4, 'pod-uid-claimed', 'k8s', ?3, 'cluster_fenced')",
-            params![
-                &id,
-                pplx_space_accounts::NodeId::new().to_string(),
-                SandboxActivationAttemptId::new().to_string()
-            ],
-        )
-        .unwrap();
-        // Only the two columns the read compares; the rest of the receipt
-        // is outside it.
-        conn.execute_batch("PRAGMA ignore_check_constraints = ON")
-            .unwrap();
-        conn.execute(
-            "UPDATE sandboxes
-                SET transition_receipt_kind = ?1,
-                    transition_receipt_execution_generation = ?2
-              WHERE id = ?3",
-            params![receipt_kind, receipt_generation, &id],
-        )
-        .unwrap();
-        let read = row_execution(&conn, &id)
-            .unwrap()
-            .expect("the row is there");
-        assert_eq!(read.claim_rolled_back, rolled_back, "{context}");
-    }
 }
 
 /// On a `quarantined` row only a quarantine recovery's episode holds the

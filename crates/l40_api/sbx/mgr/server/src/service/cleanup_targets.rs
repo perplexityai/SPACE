@@ -233,16 +233,6 @@ impl SandboxManagerService {
     }
 }
 
-/// What `StopExecution` finds for a sandbox with no running runtime once it
-/// has looked under the cleanup fence.
-enum ExecutionStopLook {
-    /// A runtime is there now: admit as `Stop` does.
-    Runtime,
-    /// Nothing holds the row that could launch a runtime, or there is no
-    /// row: answer OK with no IDs.
-    Nothing,
-}
-
 fn liveness_unreadable(id: &str, error: std::io::Error) -> Status {
     Status::unavailable(format!(
         "sandbox {id}'s runtime liveness can't be read: {error}"
@@ -264,97 +254,58 @@ impl SandboxManagerService {
         cache_cleanup::runtime_alive_in(&run_dir, sandbox_id)
     }
 
-    /// `StopExecution`'s target: [`Self::resolve_lifecycle_target`]'s
-    /// running-only selection, except for a row with no running runtime.
-    /// For that row it takes the cleanup fence, which an activation holds
-    /// until it records its runtime, and looks again:
-    /// - a runtime is there now: the sandbox is the target, and admission
-    ///   compares under the fence as for any other;
+    /// `StopExecution`'s decision, made in its admission transaction under
+    /// the cleanup fence, which an activation holds until it records its
+    /// runtime and a cleanup holds until it finishes:
     /// - the runtime's liveness can't be read: `Unavailable`;
-    /// - no runtime, but an open activation claim whose activation wasn't
-    ///   rolled back, or a cleanup episode (an activation, its rollback, or a
-    ///   quarantine recovery; on a quarantined row only a recovery's), holds
-    ///   the row: the request is compared with the row's records. Another
-    ///   execution is `FailedPrecondition`; the named one, or no record, is
-    ///   `Unavailable`. Nothing is admitted;
-    /// - no runtime and nothing that holds the row, or no row: no target,
-    ///   so the answer is OK with no IDs.
+    /// - a runtime is running: `Ok`, and admission compares and admits as
+    ///   for `DeleteExecution`;
+    /// - no runtime, and a cleanup episode holds the row (an activation, its
+    ///   rollback, or a quarantine recovery; on a quarantined row only a
+    ///   recovery's): the request is compared with the row's records.
+    ///   Another execution is `FailedPrecondition`; the named one, or no
+    ///   record, is `Unavailable`;
+    /// - no runtime and no episode, or no row:
+    ///   [`CleanupAdmissionError::NothingToStop`], answered as OK with no
+    ///   IDs.
     ///
-    /// Every error is a refusal before admission. The fence is released
-    /// before admission takes it again.
-    pub(super) async fn resolve_execution_stop_target(
+    /// Each error is a refusal before admission, and nothing is written.
+    pub(super) fn execution_stop_look(
         &self,
-        sandbox_id: SandboxId,
-        expected: &super::cleanup::ExpectedExecution,
-    ) -> Result<Option<(String, Option<SandboxRuntimeLabel>)>, Status> {
-        let Some(target) = self
-            .resolve_lifecycle_target(sandbox_id, None, false, false)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let id = sandbox_id.to_string();
-        if self
-            .execution_runtime_alive(&id)
-            .map_err(|error| liveness_unreadable(&id, error))?
-        {
-            return Ok(Some(target));
-        }
-        let fence = crate::service::cleanup_support::CleanupLockGuard::new(
-            Arc::clone(&self.cleanup_locks),
-            id.clone(),
-            self.cleanup_lock(&id),
-        )
-        .lock_owned()
-        .await;
-        let look = self.look_under_the_fence(&id, expected);
-        drop(fence);
-        match look? {
-            ExecutionStopLook::Runtime => Ok(Some(target)),
-            ExecutionStopLook::Nothing => Ok(None),
-        }
-    }
-
-    /// [`Self::resolve_execution_stop_target`]'s look at a row with no
-    /// running runtime, under its cleanup fence.
-    fn look_under_the_fence(
-        &self,
+        conn: &crate::db::Connection,
         id: &str,
         expected: &super::cleanup::ExpectedExecution,
-    ) -> Result<ExecutionStopLook, Status> {
+    ) -> Result<(), super::cleanup::CleanupAdmissionError> {
         if self
             .execution_runtime_alive(id)
             .map_err(|error| liveness_unreadable(id, error))?
         {
-            return Ok(ExecutionStopLook::Runtime);
+            return Ok(());
         }
         let read_error = |error: crate::db::Error| {
             Status::internal(format!(
                 "inspect execution for StopExecution failed: {error}"
             ))
         };
-        let db = self.db_conn()?;
-        let Some(row) = crate::db::read::row_execution(&db, id).map_err(read_error)? else {
-            return Ok(ExecutionStopLook::Nothing);
+        let Some(row) = crate::db::read::row_execution(conn, id).map_err(read_error)? else {
+            return Err(super::cleanup::CleanupAdmissionError::NothingToStop);
         };
-        let claim = crate::db::read::open_activation_execution(&db, id).map_err(read_error)?;
-        // A claim kept after its activation's rollback completed holds
-        // nothing: the activation is over.
-        let claim_holds = claim.is_some() && !row.claim_rolled_back;
-        if !claim_holds && !row.episode {
-            return Ok(ExecutionStopLook::Nothing);
+        if !row.episode {
+            return Err(super::cleanup::CleanupAdmissionError::NothingToStop);
         }
-        match expected.compare(id, row.route.as_ref(), claim.as_ref()) {
+        let claim = crate::db::read::open_activation_execution(conn, id).map_err(read_error)?;
+        let refusal = match expected.compare(id, row.route.as_ref(), claim.as_ref()) {
             Err(super::cleanup::ExecutionMismatch::Another(message)) => {
-                Err(Status::failed_precondition(message))
+                Status::failed_precondition(message)
             }
             Ok(()) | Err(super::cleanup::ExecutionMismatch::NoRecord(_)) => {
-                Err(Status::unavailable(format!(
-                    "sandbox {id} has no running runtime, and an activation claim, an activation, \
-                     its rollback or a recovery holds its row; nothing was admitted"
-                )))
+                Status::unavailable(format!(
+                    "sandbox {id} has no running runtime, and an activation, its rollback or a \
+                     recovery holds its row; nothing was admitted"
+                ))
             }
-        }
+        };
+        Err(refusal.into())
     }
 }
 

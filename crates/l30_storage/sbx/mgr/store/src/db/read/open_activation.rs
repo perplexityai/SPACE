@@ -2,9 +2,7 @@
 //! claim names, and the one the row's route columns name.
 
 use pplx_space_k8s_ids::PodUid;
-use pplx_space_sandbox_model::{
-    ExecutionGeneration, SandboxActivationAttemptId, SandboxTransitionReceiptKind,
-};
+use pplx_space_sandbox_model::{ExecutionGeneration, SandboxActivationAttemptId};
 
 use crate::db::{Connection, OptionalExtension, Result};
 
@@ -89,19 +87,13 @@ pub struct RowExecution {
     /// one a quarantined row can keep is a prepared pool clone's disposal,
     /// which launches nothing.
     pub episode: bool,
-    /// Whether the row's open activation claim names an activation whose
-    /// rollback has completed: the row's transition receipt is that
-    /// rollback's, for the claim's execution generation. The rollback keeps
-    /// the claim so the same attempt can be retried.
-    pub claim_rolled_back: bool,
 }
 
 /// What `sandbox_id`'s row records of its own execution, `None` without a
 /// row. Only the compared route columns (pod UID, execution generation,
-/// activation attempt), the route's provenance, the `pid`, the row's
-/// cleanup episode and its activation rollback receipt are read, so a
-/// column outside them never fails the read; one of the compared columns
-/// that doesn't decode does.
+/// activation attempt), the route's provenance, the `pid` and the row's
+/// cleanup episode are read, so a column outside them never fails the
+/// read; one of the compared columns that doesn't decode does.
 ///
 /// Route columns that were kept from a finished execution are left out. A
 /// Stop or suspend completion keeps the route's execution generation and
@@ -149,18 +141,10 @@ pub fn row_execution(conn: &Connection, sandbox_id: &str) -> Result<Option<RowEx
                          WHERE sandbox_id = ?1
                            AND (sandboxes.state != 'quarantined'
                                 OR recovery_local_artifact_id IS NOT NULL)
-                    ),
-                    EXISTS (
-                        SELECT 1 FROM sandbox_open_route_activations
-                         WHERE sandbox_id = ?1
-                           AND execution_generation = sandboxes.transition_receipt_execution_generation
-                    ) AND transition_receipt_kind = ?2
+                    )
                FROM sandboxes
               WHERE id = ?1",
-            rusqlite::params![
-                sandbox_id,
-                SandboxTransitionReceiptKind::ActivationRollback.as_str()
-            ],
+            rusqlite::params![sandbox_id],
             |row| {
                 let route = RouteExecution {
                     pod_uid: parsed(0, row.get(0)?)?,
@@ -185,7 +169,6 @@ pub fn row_execution(conn: &Connection, sandbox_id: &str) -> Result<Option<RowEx
                 Ok(RowExecution {
                     route: (named && !kept).then_some(route),
                     episode: row.get(4)?,
-                    claim_rolled_back: row.get::<_, Option<bool>>(5)?.unwrap_or(false),
                 })
             },
         )

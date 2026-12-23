@@ -1010,9 +1010,11 @@ impl SandboxManagerService {
         let blocking = req.blocking;
         let immediate_kill = req.immediate_kill;
 
+        // `StopExecution` selects any row; its admission then decides, under
+        // the cleanup fence, from the runtime and the row as they are there.
         let to_stop = match &expected_execution {
-            Some(expected) => self
-                .resolve_execution_stop_target(requested_id, expected)
+            Some(_) => self
+                .resolve_lifecycle_target(requested_id, None, false, false)
                 .await
                 .map_err(not_admitted)?,
             None => self
@@ -1028,16 +1030,23 @@ impl SandboxManagerService {
 
         let mut stopped_ids: Vec<String> = Vec::new();
         if let Some((id, runtime_label)) = &to_stop {
-            let mut details = SandboxEventDetails::default();
-            if let Some(trigger) = sandbox_event_trigger(&request) {
-                details = details.trigger(trigger);
+            let emit_stop_requested = || {
+                let mut details = SandboxEventDetails::default();
+                if let Some(trigger) = sandbox_event_trigger(&request) {
+                    details = details.trigger(trigger);
+                }
+                emit_sandbox_event(
+                    id,
+                    SandboxEventType::StopRequested,
+                    SandboxEventSource::SbxManager,
+                    details,
+                );
+            };
+            // `StopExecution` reports a request only once its admission
+            // finds something to stop.
+            if !names_execution {
+                emit_stop_requested();
             }
-            emit_sandbox_event(
-                id,
-                SandboxEventType::StopRequested,
-                SandboxEventSource::SbxManager,
-                details,
-            );
             let (sandbox_id, uuid8) =
                 Self::cleanup_identity(id, runtime_label.as_ref()).map_err(not_admitted)?;
             let completion = CleanupCompletion::MarkStopped;
@@ -1047,7 +1056,7 @@ impl SandboxManagerService {
             } else {
                 crate::db::cleanup_jobs::GuestFlush::BeforeTermination
             };
-            let admission = self
+            let admission = match self
                 .admit_selected_cleanup_of_execution(
                     sandbox_id,
                     completion,
@@ -1058,15 +1067,25 @@ impl SandboxManagerService {
                     expected_execution,
                 )
                 .await
-                .map_err(|error| {
-                    // A `StopExecution` whose admission may have committed
-                    // returns its error unmarked; a plain `Stop` marks it.
-                    if names_execution && error.outcome_unknown() {
-                        error.into_status()
-                    } else {
-                        not_admitted(error.into_status())
-                    }
-                })?;
+            {
+                Ok(admission) => admission,
+                // No runtime and nothing holding the row: nothing was
+                // written, and nothing is stopped.
+                Err(super::cleanup::CleanupAdmissionError::NothingToStop) => {
+                    return Ok(Response::new(StopResponse {
+                        stopped_ids: Vec::new(),
+                    }));
+                }
+                // A `StopExecution` whose admission may have committed
+                // returns its error unmarked; a plain `Stop` marks it.
+                Err(error) if names_execution && error.outcome_unknown() => {
+                    return Err(error.into_status());
+                }
+                Err(error) => return Err(not_admitted(error.into_status())),
+            };
+            if names_execution {
+                emit_stop_requested();
+            }
 
             // Stop sidecar monitoring and snapshot scheduling
             self.watchdog.remove_sandbox(id).await;

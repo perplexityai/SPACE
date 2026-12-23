@@ -2299,8 +2299,9 @@ async fn execution_cleanup_compares_a_runtime_recorded_without_provenance() {
 }
 
 /// A row an activation has claimed and not yet launched has no running
-/// runtime, and the claim holds the row, so `StopExecution` compares with
-/// the claim as `DeleteExecution` does; neither admits anything.
+/// runtime, and the activation's episode holds the row, so `StopExecution`
+/// compares with the claim as `DeleteExecution` does; neither admits
+/// anything.
 #[tokio::test]
 async fn execution_cleanup_of_a_claimed_row_with_no_runtime() {
     if !enter_isolated_test_process() {
@@ -2543,23 +2544,40 @@ async fn stop_execution_after_a_failed_start() {
     }
     let starting = NamedExecution::new(4, "pod-uid-starting");
     let (fixture, id, episode) = row_a_start_has_claimed(&starting, 0);
-    fixture.service.schedule_activation_cleanup(
-        crate::service::cleanup::AsyncCleanupRequest {
-            sandbox_id: id.parse().unwrap(),
-            uuid8: SandboxRuntimeLabel::from_sandbox_id(id.parse().unwrap()),
-            keep_filesystem: !episode.completion.deletes_row(),
-            context: "cleanup after interrupted cold activation",
-            completion: episode.completion,
-            immediate_kill: SandboxManagerService::cleanup_immediate_kill(episode.completion),
-            guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
-            persist_intent: false,
-            cleanup_id: Some(episode.id),
-        },
-        episode.id,
-        pplx_space_sandbox_model::SandboxQuarantineReasonCode::ColdActivationInterrupted,
-        "cold activation did not complete".to_owned(),
-        None,
+    // Request the rollback and persist its job as `schedule_activation_cleanup`
+    // does, without starting the cleanup executor: its worker would take the
+    // cleanup fence and hold it while it waits for a dispatch permit, and the
+    // call below would wait on that fence. The executor starts once the
+    // refusal has been checked.
+    assert_eq!(
+        crate::db::request_cleanup_episode(
+            &fixture.service.db_conn().unwrap(),
+            &id,
+            episode.id,
+            pplx_space_sandbox_model::SandboxQuarantineReasonCode::ColdActivationInterrupted,
+            "cold activation did not complete",
+        )
+        .unwrap(),
+        crate::db::CleanupEpisodeRequestOutcome::Requested
     );
+    fixture
+        .service
+        .persist_cleanup_request(
+            crate::service::cleanup::AsyncCleanupRequest {
+                sandbox_id: id.parse().unwrap(),
+                uuid8: SandboxRuntimeLabel::from_sandbox_id(id.parse().unwrap()),
+                keep_filesystem: !episode.completion.deletes_row(),
+                context: "cleanup after interrupted cold activation",
+                completion: episode.completion,
+                immediate_kill: SandboxManagerService::cleanup_immediate_kill(episode.completion),
+                guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
+                persist_intent: false,
+                cleanup_id: Some(episode.id),
+            },
+            None,
+        )
+        .unwrap()
+        .expect("the rollback's job is persisted");
     let job = fixture.active_cleanup_job(&id).expect("the rollback's job");
     let state = fixture.state(&id).expect("the row stays");
     let result = ExecutionRpc::Stop
@@ -2575,6 +2593,7 @@ async fn stop_execution_after_a_failed_start() {
     assert_eq!(fixture.state(&id), Some(state));
     assert_eq!(fixture.active_cleanup_job(&id), Some(job));
 
+    fixture.service.ensure_cleanup_executor();
     fixture.dispatch_permits.add_permits(1);
     within_cleanup_wait("rollback", fixture.service.wait_cleanup_job(job))
         .await
@@ -2616,28 +2635,27 @@ fn row_with_no_runtime(state: SandboxState) -> (CleanupFixture, String) {
     (CleanupFixture::new(conn, 0), id)
 }
 
-/// `StopExecution` of a row with no running runtime. With nothing that
-/// could launch one it answers OK with no IDs; with a claim, an activation
-/// or a recovery holding the row it compares and answers `Unavailable` or
-/// `FailedPrecondition`; with liveness it can't read, `Unavailable`. It
-/// admits nothing either way. Plain `Stop` answers every row as before: OK
-/// with no IDs.
+/// `StopExecution` of a row with no running runtime. With no cleanup
+/// episode holding the row it answers OK with no IDs, whatever claim the
+/// row keeps; with an activation, its rollback or a recovery holding the
+/// row it compares and answers `Unavailable` or `FailedPrecondition`; with
+/// liveness it can't read, `Unavailable`. It admits nothing either way.
+/// Plain `Stop` answers every row as before: OK with no IDs.
 #[tokio::test]
 async fn stop_execution_of_a_row_with_no_running_runtime() {
     if !enter_isolated_test_process() {
         return;
     }
-    let named = NamedExecution::new(4, "pod-uid-named");
-    let other = NamedExecution::new(5, "pod-uid-other");
     type Build<'a> = Box<dyn Fn() -> (CleanupFixture, String) + 'a>;
-    let claim_of = &named;
-    let claimed = |state: SandboxState| -> Build<'_> {
+    fn claimed(state: SandboxState, claim_of: &NamedExecution) -> Build<'_> {
         Box::new(move || {
             let (fixture, id) = row_with_no_runtime(state);
             claim_of.write_claim(&fixture.service.db_conn().unwrap(), &id);
             (fixture, id)
         })
-    };
+    }
+    let named = &NamedExecution::new(4, "pod-uid-named");
+    let other = &NamedExecution::new(5, "pod-uid-other");
     type Answer = Option<(tonic::Code, &'static str)>;
     let cases: Vec<(&str, Build<'_>, crate::proto::SpaceApiRouteIdentity, Answer)> = vec![
         (
@@ -2713,15 +2731,40 @@ async fn stop_execution_of_a_row_with_no_running_runtime() {
             None,
         ),
         (
-            "created, claimed by its Create",
-            claimed(SandboxState::Created),
+            "created, its Create's claim kept",
+            claimed(SandboxState::Created, named),
+            named.wire(),
+            None,
+        ),
+        (
+            "stopped, a claim of another execution kept",
+            claimed(SandboxState::Stopped, other),
+            named.wire(),
+            None,
+        ),
+        (
+            "held by an activation that records no execution",
+            Box::new(|| {
+                let (fixture, id) = row_with_no_runtime(SandboxState::Stopped);
+                crate::db::test_fixtures::begin_activation(
+                    &fixture.service.db_conn().unwrap(),
+                    &id,
+                    SandboxState::Stopped,
+                    crate::db::ActivationKind::ColdStart,
+                    None,
+                    None,
+                )
+                .unwrap()
+                .expect("the Start claims the row");
+                (fixture, id)
+            }),
             named.wire(),
             Some((tonic::Code::Unavailable, "holds its row")),
         ),
         (
             "claimed by a Start",
             Box::new(|| {
-                let (fixture, id, _) = row_a_start_has_claimed(&named, 0);
+                let (fixture, id, _) = row_a_start_has_claimed(named, 0);
                 (fixture, id)
             }),
             named.wire(),
@@ -2730,7 +2773,7 @@ async fn stop_execution_of_a_row_with_no_running_runtime() {
         (
             "claimed by a Start of another execution",
             Box::new(|| {
-                let (fixture, id, _) = row_a_start_has_claimed(&other, 0);
+                let (fixture, id, _) = row_a_start_has_claimed(other, 0);
                 (fixture, id)
             }),
             named.wire(),
@@ -2738,7 +2781,7 @@ async fn stop_execution_of_a_row_with_no_running_runtime() {
         ),
         (
             "held by a quarantine recovery",
-            Box::new(|| quarantine_recovery_row_with_no_runtime(&named)),
+            Box::new(|| quarantine_recovery_row_with_no_runtime(named)),
             {
                 let mut wire = named.wire();
                 wire.activation_attempt_id = None;
@@ -2813,6 +2856,172 @@ async fn stop_execution_of_a_row_with_no_running_runtime() {
         );
         plain_fixture.shutdown().await;
     }
+}
+
+/// A started row with a live runtime, recording `running`'s execution.
+fn running_execution_fixture(running: &NamedExecution) -> (CleanupFixture, String) {
+    let (fixture, id) = started_execution_fixture();
+    running.write_columns(&fixture.service.db_conn().unwrap(), &id);
+    (fixture, id)
+}
+
+/// Completes a Suspend of the row's runtime as its cleanup does: the row
+/// is suspended and pins its checkpoint, the pid and the route's provenance
+/// are cleared, the pod UID and execution generation are kept, and the
+/// runtime is gone.
+fn complete_suspend(
+    fixture: &CleanupFixture,
+    id: &str,
+) -> pplx_space_snapshot_model::LocalArtifactId {
+    let artifact = pplx_space_snapshot_model::LocalArtifactId::new();
+    fixture
+        .service
+        .db_conn()
+        .unwrap()
+        .execute(
+            "UPDATE sandboxes
+                SET state = 'suspended',
+                    pid = NULL,
+                    space_api_route_identity_provenance = NULL,
+                    current_local_artifact_id = ?1,
+                    current_local_artifact_kind = 'full',
+                    current_local_artifact_origin = 'suspend'
+              WHERE id = ?2",
+            (artifact.to_string(), id),
+        )
+        .unwrap();
+    std::fs::remove_file(fixture.run_dir.path().join(id).join("fc.pid")).unwrap();
+    artifact
+}
+
+fn current_local_artifact(fixture: &CleanupFixture, id: &str) -> Option<String> {
+    fixture
+        .service
+        .db_conn()
+        .unwrap()
+        .query_row(
+            "SELECT current_local_artifact_id FROM sandboxes WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// `StopExecution` selected while the runtime is live, then kept waiting on
+/// the cleanup fence by a Suspend that completes, decides under the fence:
+/// the runtime is gone and nothing holds the row, so it answers OK with no
+/// IDs and leaves the row suspended with its checkpoint. That holds with
+/// and without the attempt in the request, blocking or not.
+#[tokio::test]
+async fn stop_execution_waiting_on_a_suspend_that_completes() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let running = NamedExecution::new(3, "pod-uid-running");
+    for with_attempt in [true, false] {
+        for blocking in [false, true] {
+            let context = format!("attempt {with_attempt}, blocking {blocking}");
+            let mut wire = running.wire();
+            if !with_attempt {
+                wire.activation_attempt_id = None;
+            }
+            let (fixture, id) = running_execution_fixture(&running);
+            let (result, artifact) = {
+                let fence = fixture.service.cleanup_lock(&id).lock_owned().await;
+                let call = ExecutionRpc::Stop.call_blocking(
+                    &fixture.service,
+                    root_peer(),
+                    &id,
+                    Some(wire),
+                    blocking,
+                );
+                tokio::pin!(call);
+                tokio::select! {
+                    biased;
+                    result = &mut call => panic!("{context}: answered under a held fence: {result:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+                let artifact = complete_suspend(&fixture, &id);
+                drop(fence);
+                (call.await, artifact)
+            };
+            assert_eq!(result.unwrap(), Vec::<String>::new(), "{context}");
+            assert_eq!(
+                fixture.state(&id),
+                Some(SandboxState::Suspended.into()),
+                "{context}"
+            );
+            assert_eq!(
+                current_local_artifact(&fixture, &id),
+                Some(artifact.to_string()),
+                "{context}"
+            );
+            assert!(fixture.active_cleanup_job(&id).is_none(), "{context}");
+            assert!(fixture.dirty_ids().is_empty(), "{context}");
+            fixture.shutdown().await;
+        }
+    }
+
+    // Plain `Stop` is unchanged: it was selected with the runtime live and
+    // is admitted once the fence is released.
+    let (fixture, id) = running_execution_fixture(&running);
+    let result = {
+        let fence = fixture.service.cleanup_lock(&id).lock_owned().await;
+        let call = CleanupRpc::Stop.call(&fixture.service, Some(root_peer()), &id, None, false);
+        tokio::pin!(call);
+        tokio::select! {
+            biased;
+            result = &mut call => panic!("plain Stop answered under a held fence: {result:?}"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        complete_suspend(&fixture, &id);
+        drop(fence);
+        call.await
+    };
+    assert_eq!(result.unwrap(), vec![id.clone()], "plain Stop");
+    assert_eq!(
+        fixture.state(&id),
+        Some(SandboxState::Stopping.into()),
+        "plain Stop"
+    );
+    fixture.shutdown().await;
+}
+
+/// Liveness that becomes unreadable while `StopExecution` waits on the
+/// cleanup fence refuses the call with `Unavailable` once it gets the
+/// fence, and nothing is admitted.
+#[tokio::test]
+async fn stop_execution_reads_liveness_under_the_fence() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let running = NamedExecution::new(3, "pod-uid-running");
+    let (fixture, id) = running_execution_fixture(&running);
+    let result = {
+        let fence = fixture.service.cleanup_lock(&id).lock_owned().await;
+        let call =
+            ExecutionRpc::Stop.call(&fixture.service, root_peer(), &id, Some(running.wire()));
+        tokio::pin!(call);
+        tokio::select! {
+            biased;
+            result = &mut call => panic!("answered under a held fence: {result:?}"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        std::fs::remove_dir_all(fixture.run_dir.path().join(&id)).unwrap();
+        make_liveness_unreadable(&fixture, &id);
+        drop(fence);
+        call.await
+    };
+    assert_not_admitted(
+        &fixture,
+        result,
+        &id,
+        SandboxState::Started,
+        tonic::Code::Unavailable,
+        "liveness can't be read",
+        "liveness unreadable under the fence",
+    );
+    fixture.shutdown().await;
 }
 
 /// The comparison reads only the columns it compares: a column outside
