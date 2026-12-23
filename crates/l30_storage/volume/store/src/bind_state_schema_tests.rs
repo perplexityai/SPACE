@@ -49,14 +49,28 @@ pub(super) const OBJECT_IN_USE: &str = "55006";
 pub(super) const DEPENDENT_OBJECTS_STILL_EXIST: &str = "2BP01";
 pub(super) const DUPLICATE_TABLE: &str = "42P07";
 pub(super) const LOCK_NOT_AVAILABLE: &str = "55P03";
+const DIVISION_BY_ZERO: &str = "22012";
 
 /// Run one migration file as the migrator does: all of it in one transaction.
+///
+/// A file that fails is rolled back here, and its error is returned only
+/// after the server has answered the rollback. PostgreSQL sends the error of
+/// a statement before it frees the locks of the failed transaction, and a
+/// transaction that is only dropped is rolled back later, so without the
+/// answer a test could run its next file while a lock of the failed one is
+/// still held. A file that takes a lock with `NOWAIT` then fails on it.
 pub(super) async fn migrate(pool: &PgPool, file: &'static str) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(file))
+    match sqlx::raw_sql(sqlx::AssertSqlSafe(file))
         .execute(&mut *tx)
-        .await?;
-    tx.commit().await
+        .await
+    {
+        Ok(_) => tx.commit().await,
+        Err(of_the_file) => {
+            tx.rollback().await?;
+            Err(of_the_file)
+        }
+    }
 }
 
 /// Remove every `CHECK` of `volumes` that a migration after the bind state
@@ -339,6 +353,54 @@ pub(super) fn added(with: &[String], without: &[String]) -> Vec<String> {
         .filter(|line| !without.contains(line))
         .cloned()
         .collect()
+}
+
+/// A file that fails while it holds a lock on `sandboxes`, a lock on
+/// `volumes` and 5000 locks more. The more locks a failed transaction holds,
+/// the longer the server takes to free them after it has sent the error, and
+/// with these the test meets that time: with 2000 it did not. The lock table
+/// of the test server holds more than twice as many.
+const FAILS_UNDER_ITS_LOCKS: &str = "
+    LOCK TABLE sandboxes IN ACCESS EXCLUSIVE MODE;
+    LOCK TABLE volumes IN ACCESS EXCLUSIVE MODE;
+    SELECT count(pg_advisory_xact_lock(key)) FROM generate_series(1, 5000) AS key;
+    SELECT 1 / 0;
+";
+
+/// The two table locks of [`FAILS_UNDER_ITS_LOCKS`], each taken only if it
+/// is free.
+const TAKES_THE_TWO_LOCKS_AT_ONCE: &str = "
+    LOCK TABLE sandboxes IN ACCESS EXCLUSIVE MODE NOWAIT;
+    LOCK TABLE volumes IN ACCESS EXCLUSIVE MODE NOWAIT;
+";
+
+/// When [`migrate`] returns the error of a file that failed, the server
+/// holds no lock of that file: a second connection takes the file's two
+/// table locks with `NOWAIT`, in each of 200 rounds. The error is the
+/// file's own.
+#[tokio::test]
+async fn a_failed_file_holds_no_lock_when_its_error_is_returned() -> TestResult {
+    let db = pg_test_db_with_max_connections(2).await?;
+    for round in 0..200 {
+        let mut second = db.pool.begin().await?;
+        let error = migrate(&db.pool, FAILS_UNDER_ITS_LOCKS)
+            .await
+            .expect_err("a file that divides by zero ran");
+        assert_eq!(
+            refusal(&error).0,
+            DIVISION_BY_ZERO,
+            "round {round}: {error}"
+        );
+        let taken = sqlx::raw_sql(sqlx::AssertSqlSafe(TAKES_THE_TWO_LOCKS_AT_ONCE))
+            .execute(&mut *second)
+            .await;
+        second.rollback().await?;
+        assert!(
+            taken.is_ok(),
+            "round {round}: a lock of the failed file is still held: {taken:?}"
+        );
+    }
+    Ok(())
 }
 
 /// A volume that a release without the new columns inserts is available, with

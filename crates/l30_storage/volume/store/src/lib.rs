@@ -565,4 +565,6 @@ mod mount_facts_schema_tests;
 #[cfg(test)]
 mod owner_schema_tests;
 #[cfg(test)]
+mod sandbox_key_schema_tests;
+#[cfg(test)]
 mod tests;
