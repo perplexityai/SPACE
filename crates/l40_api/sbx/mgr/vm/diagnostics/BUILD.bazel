@@ -44,6 +44,7 @@ space_rust_test(
         "src/metrics/sandbox/vm.rs",
         "src/vm_diagnostics.rs",
         "src/vm_diagnostics/firecracker_log.rs",
+        "src/vm_diagnostics/firecracker_log/tests.rs",
         "src/vm_diagnostics/firecracker_metrics.rs",
         "src/vm_diagnostics/guest.rs",
         "src/vm_diagnostics/guest_tests.rs",
