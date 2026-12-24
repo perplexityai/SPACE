@@ -375,6 +375,27 @@ fn contract_holds_for_a_read_only_plain_file() {
     assert_drive_backend_contract(&endpoint);
 }
 
+/// The contract and the model compare the endpoint's data before a call
+/// and after it, and change it by `write` where a change must be seen. A
+/// `write` that changed more than its one byte would let them pass on a
+/// change that no call made.
+#[test]
+fn the_write_of_the_plain_file_endpoint_changes_one_byte_and_no_other() {
+    let endpoint = FileEndpoint::new(false);
+    let at = usize::try_from(DATA_AT).unwrap();
+    let (before, ..) = endpoint.data();
+    let value = !before[at];
+
+    endpoint.write(value);
+    let (after, ..) = endpoint.data();
+    assert_eq!(after.len(), before.len());
+    let changed: Vec<usize> = (0..after.len())
+        .filter(|&place| after[place] != before[place])
+        .collect();
+    assert_eq!(changed, [at], "the places of the bytes that changed");
+    assert_eq!(after[at], value);
+}
+
 #[test]
 fn every_call_sequence_up_to_five_matches_the_model_for_a_plain_file() {
     for read_only in [false, true] {
@@ -524,18 +545,21 @@ fn create_syncs_the_file_then_the_directory_then_the_root_when_it_finds_the_dire
 /// `create` holds one descriptor of the root. Another directory takes the
 /// root's path after the open: the drive is made in the root that was
 /// opened, and the directory now at the path gets nothing. No drive is at
-/// the drive's path then, which the last look of `create` answers.
+/// the drive's path then, which the last look of `create` answers. Before
+/// that answer it leaves its empty directory where the lock was taken, in
+/// the root that was opened, and syncs the kept directory there.
 #[test]
 fn create_makes_nothing_in_a_directory_that_took_the_roots_path_and_answers_missing() {
     let host = Host::empty();
     let drive = host.drive();
+    let lock = drive.lock().unwrap();
     let opened = drive.open_root().unwrap();
     let moved = host.outside("moved-root");
     fs::rename(&host.root, &moved).unwrap();
     fs::create_dir(&host.root).unwrap();
 
     let mut answer = None;
-    let synced = synced_by(|| answer = Some(drive.create_in(&opened, size())));
+    let synced = synced_by(|| answer = Some(drive.create_in(&opened, &lock, size())));
     let error = answer.unwrap().unwrap_err();
     assert!(is_missing(&error), "{error:?}");
     assert_eq!(
@@ -550,7 +574,9 @@ fn create_makes_nothing_in_a_directory_that_took_the_roots_path_and_answers_miss
     );
     let file = directory.join(DISK_FILE_NAME);
     assert_eq!(fs::symlink_metadata(&file).unwrap().len(), SIZE_BYTES);
-    assert_eq!(synced, [id_of(&file), id_of(&directory)]);
+    let kept = moved.join(KEPT_DIRECTORY_NAME).join(DIRECTORY);
+    assert_eq!(names_in(&kept), [DISCARDED_DIRECTORY_NAME, LOCK_FILE_NAME]);
+    assert_eq!(synced, [id_of(&file), id_of(&directory), id_of(&kept)]);
 }
 
 /// The root is opened as the shared walk opens it: a symbolic link at its
@@ -576,6 +602,17 @@ fn flush_syncs_the_file_it_pinned() {
     drive.prepare().unwrap();
     let synced = synced_by(|| drive.flush().unwrap());
     assert_eq!(synced, [id_of(&host.file())]);
+}
+
+/// A drive that was named read-only wrote nothing, so its flush has
+/// nothing to make durable: it passes and does not reach the file.
+#[test]
+fn flush_of_a_read_only_drive_syncs_nothing() {
+    let host = Host::with_drive();
+    let mut drive = FileDrive::new(&host.root, DIRECTORY, true).unwrap();
+    drive.prepare().unwrap();
+    let synced = synced_by(|| drive.flush().unwrap());
+    assert!(synced.is_empty(), "{synced:?}");
 }
 
 /// A sync that the OS itself fails, with no help from the file drive: the
@@ -893,6 +930,44 @@ fn create_with_its_lock_held_needs_the_root_and_makes_nothing() {
     let error = drive.create(&mut lock, size()).unwrap_err();
     assert!(is_missing(&error), "{error:?}");
     assert_eq!(host.listing(), before, "the host changed");
+}
+
+/// The checks of `create` look at the root by its path, so a link that is
+/// at the path before them is refused by the first of them. Here the link
+/// comes after the last check: the host puts the root aside and, at its
+/// path, a link to another directory. Only the open of the root is left to
+/// refuse it. It does, and nothing is made behind the link.
+#[test]
+fn create_does_not_open_the_root_through_a_link_that_came_after_its_checks() {
+    let host = Host::empty();
+    let drive = host.drive();
+    let mut lock = drive.lock().unwrap();
+    let (aside, other) = (host.outside("root-aside"), host.outside("other-root"));
+    fs::create_dir(&other).unwrap();
+    super::BEFORE_CREATE_OPENS_ROOT.set(Some(Box::new({
+        let (root, aside, other) = (host.root.clone(), aside.clone(), other.clone());
+        move || {
+            fs::rename(&root, aside).unwrap();
+            symlink(other, root).unwrap();
+        }
+    })));
+
+    let error = drive.create(&mut lock, size()).unwrap_err();
+    assert!(is_unsafe(&error), "{error:?}");
+    assert!(
+        fs::symlink_metadata(&host.root).unwrap().is_symlink(),
+        "the root was not swapped for a link while create ran"
+    );
+    assert_eq!(
+        names_in(&other),
+        [""; 0],
+        "create made a name behind the link"
+    );
+    assert_eq!(names_in(&aside), [KEPT_DIRECTORY_NAME]);
+    assert_eq!(
+        names_in(&aside.join(KEPT_DIRECTORY_NAME).join(DIRECTORY)),
+        [LOCK_FILE_NAME]
+    );
 }
 
 /// Sets what the next `create` on this thread meets after its last step

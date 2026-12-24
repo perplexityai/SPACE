@@ -76,7 +76,7 @@ mod retired;
 use counter::write_counter;
 pub use counter::{SAVE_COUNTER_FILE_NAME, SAVE_COUNTER_TEMPORARY_NAME};
 pub use discard::{ATTACHED_ONCE_FILE_NAME, DISCARDED_DIRECTORY_NAME};
-use discard::{refuse_discarded, remove_discarded};
+use discard::{hold_the_name, refuse_discarded, remove_discarded};
 pub use lock::{DriveLock, KEPT_DIRECTORY_NAME, LOCK_FILE_NAME};
 pub use retired::RETIRED_DIRECTORY_NAME;
 
@@ -177,7 +177,8 @@ impl FileDrive {
     /// retired, and with [`DriveError::Unsafe`] for what `prepare` refuses
     /// with it. Fails with [`DriveError::Io`] of the kind `ResourceBusy`,
     /// and makes nothing, when a `discard` moved the drive away and did
-    /// not remove it: a `discard` or a `retire` finishes that first.
+    /// not remove it, or when a `create` before this one found its
+    /// directory moved: a `discard` or a `retire` finishes that first.
     ///
     /// After its last step in the drive's directory it looks at the
     /// drive's path once more. Fails with [`DriveError::Missing`] when no
@@ -185,6 +186,17 @@ impl FileDrive {
     /// directory there is not the one it worked in: the host moved that
     /// one, and what `create` made is not at the drive's path. A move
     /// after that look is not seen.
+    ///
+    /// Before it answers that the directory is not at the drive's path,
+    /// with one of the two or with [`DriveError::Unsafe`], it makes an
+    /// empty directory at [`DISCARDED_DIRECTORY_NAME`] in the drive's kept
+    /// directory, durably. The file is then somewhere on the host, where
+    /// nothing here finds it, and a second `create` would make a second
+    /// file for the one drive. So the next `create` is refused, as after
+    /// a `discard` that was cut short, until a `discard` or a `retire`
+    /// ran: the caller decides what the drive is now. When that directory
+    /// cannot be made, the answer is the failure of that step, a
+    /// [`DriveError::Io`].
     pub fn create(&self, lock: &mut DriveLock, size: DiskSize) -> Result<(), DriveError> {
         self.refuse_read_only()?;
         if !size.as_bytes().is_multiple_of(SECTOR_BYTES) {
@@ -193,12 +205,19 @@ impl FileDrive {
         self.require_lock(lock)?;
         self.refuse_retired()?;
         refuse_discarded(lock)?;
-        self.create_in(&self.open_root()?, size)
+        #[cfg(test)]
+        {
+            if let Some(step) = BEFORE_CREATE_OPENS_ROOT.take() {
+                step();
+            }
+        }
+        self.create_in(&self.open_root()?, lock, size)
     }
 
     /// What `create` does after its checks, in `root`: the root, open.
-    /// It looks the root up by its path nowhere.
-    fn create_in(&self, root: &File, size: DiskSize) -> Result<(), DriveError> {
+    /// It looks the root up by its path nowhere. `lock` is the drive's
+    /// lock, for the kept directory that it holds open.
+    fn create_in(&self, root: &File, lock: &DriveLock, size: DiskSize) -> Result<(), DriveError> {
         let directory = open_or_make_directory_in(root, self.directory_name()?)?;
         let file = open_or_make_file(&directory)?;
         let metadata = self.checked_metadata(&file)?;
@@ -226,8 +245,23 @@ impl FileDrive {
         }
         // The host can have moved the directory since it was opened. An
         // `Ok` would then say that the drive is at its path.
-        if !self.is_at(&directory, &self.directory)? {
-            return Err(DriveError::Replaced);
+        let answer = match self.is_at(&directory, &self.directory) {
+            Ok(true) => None,
+            Ok(false) => Some(DriveError::Replaced),
+            Err(error) => Some(error),
+        };
+        if let Some(answer) = answer {
+            // These three say that the directory is not at its path. Any
+            // other error is of the look itself, which then says nothing
+            // of where the directory is.
+            if matches!(
+                answer,
+                DriveError::Missing | DriveError::Replaced | DriveError::Unsafe
+            ) {
+                // Before the answer: the caller can call again at once.
+                hold_the_name(lock)?;
+            }
+            return Err(answer);
         }
         // Each time, not only when this call made the directory: a call
         // that made it and stopped before this sync has no later call that
@@ -261,10 +295,11 @@ impl FileDrive {
     ///
     /// Before the record it removes what a `discard` moved into the kept
     /// directory and did not remove, as the next `discard` does, with the
-    /// `others`, and a repeat of it does the same. It syncs the root
-    /// before that removal, so that the move is durable first. So a
-    /// `retire` that passes leaves neither the drive's directory nor what
-    /// a `discard` moved.
+    /// `others`, and a repeat of it does the same. The empty directory
+    /// that a `create` left there, see [`FileDrive::create`], goes in the
+    /// same way. It syncs the root before that removal, so that the move
+    /// is durable first. So a `retire` that passes leaves neither the
+    /// drive's directory nor what a `discard` moved.
     ///
     /// `lock` is the drive's lock, held by the caller: see
     /// [`FileDrive::lock`].
@@ -645,6 +680,16 @@ fn remove_name(directory: &File, name: &str) -> Result<(), DriveError> {
         Ok(()) | Err(Errno::ENOENT) => Ok(()),
         Err(errno) => Err(DriveError::Io(errno.into())),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test: what the next `create` on this thread runs, once,
+    /// after its checks and before it opens the root. A test changes
+    /// there what is at the root's path, at the point where only the
+    /// open of the root can refuse it.
+    static BEFORE_CREATE_OPENS_ROOT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
