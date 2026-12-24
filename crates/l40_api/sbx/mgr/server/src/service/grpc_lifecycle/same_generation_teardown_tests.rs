@@ -269,3 +269,111 @@ async fn requests_after_another_failure_are_refused() {
         assert_eq!(latest_job(&service, &id).job_id, first, "{action:?}");
     }
 }
+
+/// Error of the job `job`, and whether it has a retry time.
+fn pacing(
+    service: &SandboxManagerService,
+    job: pplx_space_accounts::JobId,
+) -> (Option<String>, bool) {
+    service
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT error, next_attempt_at IS NOT NULL FROM jobs WHERE job_id = ?1",
+            [job],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+/// A drive that failed on a job an activation has since ended settles without
+/// touching the job a later request opened.
+#[tokio::test]
+async fn a_drive_settling_after_a_new_job_opened_leaves_it_alone() {
+    let conn = crate::db::test_conn();
+    let id = suspended_by_pod_a(&conn);
+    let service = service_with_runtime_probe(conn, true);
+    let sandbox_id: SandboxId = id.parse().unwrap();
+    let first = latest_job(&service, &id).job_id;
+    let refused = teardown_artifact_backup_status(
+        ArtifactBackupSubmissionError::Begin {
+            error: pplx_space_common_jobs::JobError::permanent("registration refused"),
+            superseded_generation: None,
+        },
+        crate::db::teardown_suspend_status(&service.db.lock().unwrap(), &id)
+            .unwrap()
+            .unwrap()
+            .artifact
+            .unwrap()
+            .local_artifact_id,
+    );
+    restore_in_pod_b(&service, &id, SandboxState::Started);
+    crate::db::begin_teardown_suspend_operation(&service.db.lock().unwrap(), &id, generation())
+        .unwrap();
+    let second = latest_job(&service, &id).job_id;
+    assert_ne!(second, first);
+
+    for (error, lookup) in [
+        (Status::unavailable("cluster unavailable"), None),
+        (
+            refused,
+            Some(&OrgSnapshotConfigResolution::ClusterRowMissing),
+        ),
+    ] {
+        service
+            .settle_teardown_suspend_driver_failure(
+                sandbox_id,
+                generation(),
+                Some(first),
+                Err(error),
+                lookup,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(pacing(&service, second), (None, false));
+        assert_eq!(
+            latest_job(&service, &id).status,
+            crate::db::TeardownSuspendOperationStatus::Running
+        );
+    }
+}
+
+/// A failed drive defers the job it worked on: the one it was admitted for,
+/// or the one active once it has the sandbox's locks.
+#[tokio::test]
+async fn a_failed_drive_defers_the_job_it_worked_on() {
+    for replaced_while_waiting in [false, true] {
+        let conn = crate::db::test_conn();
+        let id = suspended_by_pod_a(&conn);
+        let service = service_with_runtime_probe(conn, true);
+        let first = latest_job(&service, &id).job_id;
+        let wake = service.auto_lifecycle.wake_lock(&id).lock_owned().await;
+        let drive = service.drive_teardown_suspend(
+            id.parse().unwrap(),
+            generation(),
+            SandboxEventTrigger::System,
+        );
+        tokio::pin!(drive);
+        assert!(futures_util::poll!(drive.as_mut()).is_pending());
+        if replaced_while_waiting {
+            roll_back_in_pod_b(&service, &id);
+            crate::db::bind_suspended_teardown_operation(
+                &service.db.lock().unwrap(),
+                &id,
+                generation(),
+            )
+            .unwrap();
+        }
+        drop(wake);
+
+        let error = drive.await.unwrap_err();
+        let job = latest_job(&service, &id).job_id;
+        assert_eq!(job != first, replaced_while_waiting);
+        assert_eq!(
+            pacing(&service, job),
+            (Some(error.message().to_owned()), true)
+        );
+    }
+}

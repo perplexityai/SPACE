@@ -2,6 +2,7 @@
 //! remote backup fence that must hold before runtime teardown.
 
 use super::*;
+use pplx_space_accounts::JobId;
 
 mod backup_refusal;
 
@@ -743,6 +744,14 @@ impl SandboxManagerService {
     }
 
     #[cfg(test)]
+    pub(super) fn latest_teardown_job(&self, sandbox_id: SandboxId) -> Option<JobId> {
+        let db = self.db.lock().unwrap();
+        crate::db::latest_teardown_suspend_operation(&db, &sandbox_id.to_string())
+            .unwrap()
+            .map(|operation| operation.job_id)
+    }
+
+    #[cfg(test)]
     pub(super) async fn drive_teardown_suspend(
         &self,
         sandbox_id: SandboxId,
@@ -769,6 +778,7 @@ impl SandboxManagerService {
         resident: Option<&crate::db::ResidentTeardownCapture>,
     ) -> Result<(), Status> {
         let _state_writer = self.state_writer_lease("PrepareTeardownSuspendBackground")?;
+        let mut job = None;
         let result = self
             .drive_teardown_suspend_inner(
                 sandbox_id,
@@ -776,9 +786,10 @@ impl SandboxManagerService {
                 event_trigger,
                 cache_dir,
                 resident,
+                &mut job,
             )
             .await;
-        self.settle_teardown_suspend_drive(sandbox_id, execution_generation, result)
+        self.settle_teardown_suspend_drive(sandbox_id, execution_generation, job, result)
             .await
     }
 
@@ -816,11 +827,14 @@ impl SandboxManagerService {
 
     /// Settle a teardown-suspend drive's outcome: a backup refusal is checked
     /// against the cluster, which may have retired this execution, before
-    /// the failure is recorded.
+    /// the failure is recorded. `job` is the job the drive worked on, `None`
+    /// if it failed before reading one. The drive no longer holds the
+    /// sandbox's locks, so another job may be active by now.
     pub(super) async fn settle_teardown_suspend_drive(
         &self,
         sandbox_id: SandboxId,
         execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
+        job: Option<JobId>,
         result: Result<(), Status>,
     ) -> Result<(), Status> {
         let Err(error) = &result else {
@@ -873,6 +887,7 @@ impl SandboxManagerService {
         self.settle_teardown_suspend_driver_failure(
             sandbox_id,
             execution_generation,
+            job,
             result,
             backup_lookup.as_ref(),
             release,
@@ -890,6 +905,7 @@ impl SandboxManagerService {
         &self,
         sandbox_id: SandboxId,
         execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
+        job: Option<JobId>,
         result: Result<(), Status>,
         backup_lookup: Option<&OrgSnapshotConfigResolution>,
         release: Option<LocalArtifactId>,
@@ -919,6 +935,7 @@ impl SandboxManagerService {
                 if let Err(record_error) = self.record_teardown_suspend_driver_failure(
                     sandbox_id,
                     execution_generation,
+                    job,
                     error,
                     backup_lookup,
                 ) {
@@ -939,18 +956,13 @@ impl SandboxManagerService {
             }
         };
         // A completed release leaves no active job, so this paces only a drive
-        // that is still failing.
+        // that is still failing, on the job it worked on.
         if let Err(error) = &result
+            && let Some(job) = job
             && let Err(error) = self.db_conn().and_then(|db| {
-                crate::db::defer_teardown_suspend_retry(
-                    &db,
-                    &sandbox_id.to_string(),
-                    execution_generation,
-                    error.message(),
+                crate::db::defer_teardown_suspend_retry(&db, job, error.message()).map_err(
+                    |error| Status::internal(format!("persist teardown retry deadline: {error}")),
                 )
-                .map_err(|error| {
-                    Status::internal(format!("persist teardown retry deadline: {error}"))
-                })
             })
         {
             tracing::warn!(%sandbox_id, %error, "cannot persist teardown retry deadline");
@@ -962,6 +974,7 @@ impl SandboxManagerService {
         &self,
         sandbox_id: SandboxId,
         execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
+        job: Option<JobId>,
         error: &Status,
         backup_lookup: Option<&OrgSnapshotConfigResolution>,
     ) -> Result<(), Status> {
@@ -988,7 +1001,8 @@ impl SandboxManagerService {
             .map_err(|error| {
                 Status::internal(format!("persist terminal teardown suspend: {error}"))
             })?;
-        } else if let Some(failed_artifact) = teardown_failed_backup_artifact(error)
+        } else if let Some(job) = job
+            && let Some(failed_artifact) = teardown_failed_backup_artifact(error)
             && matches!(
                 backup_lookup,
                 Some(OrgSnapshotConfigResolution::ClusterRowMissing)
@@ -998,6 +1012,7 @@ impl SandboxManagerService {
                 &db,
                 &sandbox_id.to_string(),
                 execution_generation,
+                job,
                 failed_artifact,
             )
             .map_err(|error| {
@@ -1011,6 +1026,8 @@ impl SandboxManagerService {
         Ok(())
     }
 
+    /// `job` is set to the sandbox's latest job, read under the drive's locks:
+    /// the one it works on, whichever was active when it was admitted.
     async fn drive_teardown_suspend_inner(
         &self,
         sandbox_id: SandboxId,
@@ -1018,6 +1035,7 @@ impl SandboxManagerService {
         event_trigger: SandboxEventTrigger,
         cache_dir: &std::path::Path,
         resident: Option<&crate::db::ResidentTeardownCapture>,
+        job: &mut Option<JobId>,
     ) -> Result<(), Status> {
         let sandbox_id_string = sandbox_id.to_string();
         let wake_lock = self.auto_lifecycle.wake_lock(&sandbox_id_string);
@@ -1037,6 +1055,7 @@ impl SandboxManagerService {
                 .status()
                 .map_err(|error| Status::internal(format!("db error: {error}")))?
                 .ok_or_else(|| Status::not_found("sandbox record no longer exists"))?;
+            *job = status.operation.as_ref().map(|operation| operation.job_id);
             // A scan isn't authority over a replacement runtime, job or pin.
             // Leave any new owner to its own admission, without deferring it.
             if let Some(expected) = resident {

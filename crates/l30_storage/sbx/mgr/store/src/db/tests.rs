@@ -10943,7 +10943,11 @@ fn cleanup_and_eviction_keep_the_capture_attempt_until_physical_work_settles() {
     let attempt = read::suspend_attempt(&conn, &id).unwrap();
     stage_teardown_suspend_artifact(&conn, &id, generation, artifact, "/synthetic/snapshot")
         .unwrap();
-    fail_teardown_suspend_backup_operation(&conn, &id, generation, artifact).unwrap();
+    let job = latest_teardown_suspend_operation(&conn, &id)
+        .unwrap()
+        .unwrap()
+        .job_id;
+    fail_teardown_suspend_backup_operation(&conn, &id, generation, job, artifact).unwrap();
     let changed_at: String = conn
         .query_row(
             "SELECT state_changed_at FROM sandboxes WHERE id = ?1",

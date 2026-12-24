@@ -302,3 +302,62 @@ fn an_activation_is_refused_at_a_completed_teardowns_generation() {
             .is_invalid_query()
     );
 }
+
+/// Error and retry time of the job `job`.
+fn pacing(conn: &Connection, job: JobId) -> (Option<String>, Option<String>) {
+    conn.query_row(
+        "SELECT error, next_attempt_at FROM jobs WHERE job_id = ?1",
+        [job],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap()
+}
+
+/// A drive defers and fails only the job it worked on. Once an activation has
+/// ended that job, neither reaches the next job at the generation, whether the
+/// row was restored or rolled back; both leave the row on the same artifact.
+#[test]
+fn a_drive_settles_only_its_own_job() {
+    for rolled_back in [false, true] {
+        let conn = test_conn();
+        let (id, artifact) = suspended_by_pod_a(&conn);
+        let latest = || {
+            latest_teardown_suspend_operation(&conn, &id)
+                .unwrap()
+                .unwrap()
+                .job_id
+        };
+        let first = latest();
+        defer_teardown_suspend_retry(&conn, first, "first").unwrap();
+        let (error, retry_at) = pacing(&conn, first);
+        assert_eq!(error.as_deref(), Some("first"));
+        assert!(retry_at.is_some());
+        assert!(!teardown_suspend_retry_due(&conn, &id, generation()).unwrap());
+
+        if rolled_back {
+            let episode = begin_restore(&conn, &id);
+            write_runtime(&conn, &id, episode, "pod-b");
+            roll_back(&conn, &id, episode);
+        } else {
+            restore(&conn, &id, "pod-b", SandboxState::Started);
+        }
+        request(&conn, &id).unwrap();
+        let second = latest();
+        assert_ne!(second, first);
+        let status = teardown_suspend_status(&conn, &id).unwrap().unwrap();
+        assert_eq!(status.artifact.unwrap().local_artifact_id, artifact);
+
+        let ended_job = pacing(&conn, first);
+        defer_teardown_suspend_retry(&conn, first, "late").unwrap();
+        assert_eq!(pacing(&conn, first), ended_job);
+        assert_eq!(pacing(&conn, second), (None, None));
+        assert!(teardown_suspend_retry_due(&conn, &id, generation()).unwrap());
+
+        let fail = |job| {
+            fail_teardown_suspend_backup_operation(&conn, &id, generation(), job, artifact).unwrap()
+        };
+        assert!(!fail(first));
+        assert_eq!(jobs(&conn, &id), [ended(), running()]);
+        assert!(fail(second));
+    }
+}
