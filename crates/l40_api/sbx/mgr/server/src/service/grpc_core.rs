@@ -34,6 +34,14 @@ fn require_expected_policy_ref(method: &str, expected_policy_ref: &str) -> Resul
     Ok(())
 }
 
+/// Set in a request's extensions by `GuardedCreate` and `GuardedWake`: the
+/// handler they run compares the pod UID the request names with the one a
+/// STARTED or PAUSED sandbox's route names (see
+/// [`super::create_support::refuse_another_live_pod`]). `Create` and `Wake`
+/// requests don't carry it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ComparesLivePodUid;
+
 /// A guarded method's answer from the handler it runs. `Unimplemented` from
 /// a guarded method means only that the method isn't served, so a handler's
 /// own `Unimplemented` is answered as `FailedPrecondition`, with the same
@@ -259,6 +267,7 @@ impl SandboxManagerService {
         let span = tracing::info_span!("sbxmgr.create", template = %request.get_ref().template);
         let publish_node_state = !should_skip_node_publish(&request);
         let guarded = !request.get_ref().expected_policy_ref.is_empty();
+        let compares_live_pod_uid = request.extensions().get::<ComparesLivePodUid>().is_some();
         // The default the template hint was checked against, which a guarded
         // Create answers for a new inheriting sandbox without asking again.
         let mut checked_default = None;
@@ -538,6 +547,12 @@ impl SandboxManagerService {
                 if let Some(mut existing) = self.lookup_requested_sandbox(requested_id)? {
                     let identity = super::activation_support::space_api_route_identity_from_create_request(req)?;
                     super::activation_support::validate_route_identity_sandbox(&identity, &existing.id)?;
+                    // GuardedCreate: the pod UID the request names, compared
+                    // with a STARTED or PAUSED row's on every read below.
+                    let live_pod_uid = compares_live_pod_uid.then_some(identity.pod_uid.as_ref());
+                    if let Some(pod_uid) = live_pod_uid {
+                        refuse_another_live_pod("GuardedCreate", &existing, pod_uid)?;
+                    }
                     let requested = RequestedSandboxCreateSpec {
                         template,
                         template_hash: &template_hash,
@@ -591,6 +606,9 @@ impl SandboxManagerService {
                                     ))
                                 })?;
                             check_requested_reuse(&existing, &requested)?;
+                            if let Some(pod_uid) = live_pod_uid {
+                                refuse_another_live_pod("GuardedCreate", &existing, pod_uid)?;
+                            }
                             super::network_policy::refuse_reference_on_pool_member(
                                 &existing, "Create",
                             )?;
@@ -647,6 +665,9 @@ impl SandboxManagerService {
                                     existing.id, existing.state
                                 )));
                             }
+                            if let Some(pod_uid) = live_pod_uid {
+                                refuse_another_live_pod("GuardedCreate", &existing, pod_uid)?;
+                            }
                             if let Some(compared) = &compared {
                                 super::create_support::require_compared_policy(compared, &existing)?;
                             }
@@ -657,6 +678,7 @@ impl SandboxManagerService {
                                     &sandbox_id,
                                     existing.state,
                                     &auto_lifecycle,
+                                    live_pod_uid,
                                 )?;
                                 existing = crate::db::read::sandbox(&db, &sandbox_id)
                                     .map_err(|e| {
@@ -809,7 +831,65 @@ impl SandboxManagerService {
     ) -> Result<Response<CreateResponse>, Status> {
         self.authorize_peer(&request, "GuardedCreate", ALLOW_SANDBOX_GUARDED_LIFECYCLE)?;
         require_expected_policy_ref("GuardedCreate", &request.get_ref().expected_policy_ref)?;
+        let mut request = request;
+        request.extensions_mut().insert(ComparesLivePodUid);
         self.create(request).await.map_err(guarded_handler_status)
+    }
+
+    /// `GuardedWake`: [`Self::wake`] for the pod named in
+    /// `start_context.route_identity.pod_uid`. Only root may send it. A
+    /// request without that pod UID, with `target_state` STOPPED, or with
+    /// `suspend_restore_storage_uri`, `suspend_restore_source_node` or
+    /// `expected_local_artifact_id` is refused with `InvalidArgument` before
+    /// any row or node call, and a sandbox with no row with `NotFound`.
+    /// Otherwise the request runs as `Wake`. Under the wake lock it waits
+    /// while a transition moves the row, a cleanup owns it or an activation
+    /// is armed on it (a non-blocking one answers `WAKE_TRANSITION_WAIT` and
+    /// starts nothing), then refuses a STARTED or PAUSED sandbox whose route
+    /// names another pod, or none, with `FailedPrecondition` before it adopts,
+    /// resumes or starts anything, and goes on from the row it compared. The
+    /// resume write compares again in its own transaction. Route adoption
+    /// compares the pod UID again on the row it reads, also when it has
+    /// nothing to write, and inside the adoption write's own transaction. The
+    /// row the answer is built from is compared too, except for a
+    /// non-blocking `WAKE_TRANSITION_WAIT`: another pod there is answered with
+    /// `FailedPrecondition` after the Wake's own writes, which stay. The row
+    /// can still change once the answer is sent, so the caller checks the
+    /// route it gets back. A handler's `Unimplemented` is answered as
+    /// `FailedPrecondition` (see [`guarded_handler_status`]).
+    pub(super) async fn guarded_wake(
+        &self,
+        request: Request<WakeRequest>,
+    ) -> Result<Response<WakeResponse>, Status> {
+        self.authorize_peer(&request, "GuardedWake", ALLOW_SANDBOX_GUARDED_WAKE)?;
+        let start = request.get_ref().start_context.as_ref();
+        let names_pod = start
+            .and_then(|start| start.route_identity.as_ref())
+            .and_then(|identity| identity.pod_uid.as_deref())
+            .is_some_and(|pod_uid| !pod_uid.is_empty());
+        if !names_pod {
+            return Err(Status::invalid_argument(
+                "GuardedWake requires start_context.route_identity.pod_uid",
+            ));
+        }
+        if request.get_ref().target_state == crate::proto::WakeTargetState::Stopped as i32 {
+            return Err(Status::invalid_argument(
+                "GuardedWake doesn't take target_state STOPPED",
+            ));
+        }
+        if start.is_some_and(|start| {
+            start.suspend_restore_storage_uri.is_some()
+                || start.suspend_restore_source_node.is_some()
+                || start.expected_local_artifact_id.is_some()
+        }) {
+            return Err(Status::invalid_argument(
+                "GuardedWake doesn't take suspend_restore_storage_uri, \
+                 suspend_restore_source_node or expected_local_artifact_id",
+            ));
+        }
+        let mut request = request;
+        request.extensions_mut().insert(ComparesLivePodUid);
+        self.wake(request).await.map_err(guarded_handler_status)
     }
 
     /// `GuardedStart`: [`Self::start`] for a caller that always carries
@@ -1673,6 +1753,8 @@ mod create_required_environment_tests;
 mod create_template_lookup_tests;
 #[cfg(test)]
 mod guarded_create_tests;
+#[cfg(test)]
+mod guarded_live_pod_tests;
 #[cfg(test)]
 mod guarded_methods_tests;
 #[cfg(test)]

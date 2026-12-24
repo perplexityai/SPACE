@@ -45,6 +45,7 @@ const (
 	SandboxManager_Pause_FullMethodName                                  = "/space.sandbox.manager.v1.SandboxManager/Pause"
 	SandboxManager_Resume_FullMethodName                                 = "/space.sandbox.manager.v1.SandboxManager/Resume"
 	SandboxManager_Wake_FullMethodName                                   = "/space.sandbox.manager.v1.SandboxManager/Wake"
+	SandboxManager_GuardedWake_FullMethodName                            = "/space.sandbox.manager.v1.SandboxManager/GuardedWake"
 	SandboxManager_CreateSnapshot_FullMethodName                         = "/space.sandbox.manager.v1.SandboxManager/CreateSnapshot"
 	SandboxManager_WaitTemplateApps_FullMethodName                       = "/space.sandbox.manager.v1.SandboxManager/WaitTemplateApps"
 	SandboxManager_CreateTemplateBaseSnapshot_FullMethodName             = "/space.sandbox.manager.v1.SandboxManager/CreateTemplateBaseSnapshot"
@@ -140,7 +141,10 @@ type SandboxManagerClient interface {
 	// metadata, so Unimplemented from these methods only means the method isn't
 	// served. A sandbox-manager that doesn't serve them runs nothing for them,
 	// so a caller that must deliver a reference calls these rather than Create
-	// or Start.
+	// or Start. A GuardedCreate that reuses a STARTED or PAUSED sandbox also
+	// compares the pod_uid its route names with route_identity.pod_uid: another
+	// Pod, or none on either side, is refused with FailedPrecondition before the
+	// reuse writes anything. Create doesn't compare it.
 	GuardedCreate(ctx context.Context, in *CreateRequest, opts ...grpc.CallOption) (*CreateResponse, error)
 	GuardedStart(ctx context.Context, in *StartRequest, opts ...grpc.CallOption) (*StartResponse, error)
 	// Stop or Delete that applies only to the execution named in
@@ -231,6 +235,31 @@ type SandboxManagerClient interface {
 	Resume(ctx context.Context, in *ResumeRequest, opts ...grpc.CallOption) (*ResumeResponse, error)
 	// Wake a sandbox from any dormant state for guest-facing access.
 	Wake(ctx context.Context, in *WakeRequest, opts ...grpc.CallOption) (*WakeResponse, error)
+	// Wake for the Pod named in start_context.route_identity.pod_uid, which is
+	// required. Only root may call it. A request without that pod_uid, with
+	// target_state STOPPED, or with suspend_restore_storage_uri,
+	// suspend_restore_source_node or expected_local_artifact_id is refused with
+	// InvalidArgument before anything runs, and a sandbox with no row on this
+	// node with NotFound. Under the sandbox's wake lock it waits while a
+	// transition moves the sandbox, a cleanup owns it or an activation is armed
+	// on it; a non-blocking call answers WAKE_TRANSITION_WAIT then, with the
+	// route the sandbox holds, and starts nothing. Then a STARTED or PAUSED
+	// sandbox whose route names another Pod, or none, is refused with
+	// FailedPrecondition, and nothing is adopted, resumed or started; the Wake
+	// goes on from the row it compared. The resume write compares the pod_uid
+	// again in its own transaction. Route adoption compares it again on the
+	// row it reads, also when it has nothing to write, and the adoption write
+	// compares it once more in its own transaction. The row the answer is
+	// built from is compared too, except for a non-blocking
+	// WAKE_TRANSITION_WAIT: a sandbox that has come to run for another Pod by
+	// then is answered with FailedPrecondition after the Wake's own writes,
+	// which stay. The sandbox can still change once the answer is sent, so the
+	// caller checks the route it gets back. Otherwise the request runs as
+	// Wake. As for GuardedCreate
+	// and GuardedStart, an Unimplemented the Wake handler returns is answered
+	// as FailedPrecondition, so Unimplemented from this method only means it
+	// isn't served.
+	GuardedWake(ctx context.Context, in *WakeRequest, opts ...grpc.CallOption) (*WakeResponse, error)
 	// Create a snapshot of a sandbox (disk-only or full VM state).
 	// For full: pause + FC snapshot + full memory file + resume.
 	// For disk: btrfs subvolume snapshot (instant CoW).
@@ -700,6 +729,16 @@ func (c *sandboxManagerClient) Wake(ctx context.Context, in *WakeRequest, opts .
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(WakeResponse)
 	err := c.cc.Invoke(ctx, SandboxManager_Wake_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *sandboxManagerClient) GuardedWake(ctx context.Context, in *WakeRequest, opts ...grpc.CallOption) (*WakeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(WakeResponse)
+	err := c.cc.Invoke(ctx, SandboxManager_GuardedWake_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1399,7 +1438,10 @@ type SandboxManagerServer interface {
 	// metadata, so Unimplemented from these methods only means the method isn't
 	// served. A sandbox-manager that doesn't serve them runs nothing for them,
 	// so a caller that must deliver a reference calls these rather than Create
-	// or Start.
+	// or Start. A GuardedCreate that reuses a STARTED or PAUSED sandbox also
+	// compares the pod_uid its route names with route_identity.pod_uid: another
+	// Pod, or none on either side, is refused with FailedPrecondition before the
+	// reuse writes anything. Create doesn't compare it.
 	GuardedCreate(context.Context, *CreateRequest) (*CreateResponse, error)
 	GuardedStart(context.Context, *StartRequest) (*StartResponse, error)
 	// Stop or Delete that applies only to the execution named in
@@ -1490,6 +1532,31 @@ type SandboxManagerServer interface {
 	Resume(context.Context, *ResumeRequest) (*ResumeResponse, error)
 	// Wake a sandbox from any dormant state for guest-facing access.
 	Wake(context.Context, *WakeRequest) (*WakeResponse, error)
+	// Wake for the Pod named in start_context.route_identity.pod_uid, which is
+	// required. Only root may call it. A request without that pod_uid, with
+	// target_state STOPPED, or with suspend_restore_storage_uri,
+	// suspend_restore_source_node or expected_local_artifact_id is refused with
+	// InvalidArgument before anything runs, and a sandbox with no row on this
+	// node with NotFound. Under the sandbox's wake lock it waits while a
+	// transition moves the sandbox, a cleanup owns it or an activation is armed
+	// on it; a non-blocking call answers WAKE_TRANSITION_WAIT then, with the
+	// route the sandbox holds, and starts nothing. Then a STARTED or PAUSED
+	// sandbox whose route names another Pod, or none, is refused with
+	// FailedPrecondition, and nothing is adopted, resumed or started; the Wake
+	// goes on from the row it compared. The resume write compares the pod_uid
+	// again in its own transaction. Route adoption compares it again on the
+	// row it reads, also when it has nothing to write, and the adoption write
+	// compares it once more in its own transaction. The row the answer is
+	// built from is compared too, except for a non-blocking
+	// WAKE_TRANSITION_WAIT: a sandbox that has come to run for another Pod by
+	// then is answered with FailedPrecondition after the Wake's own writes,
+	// which stay. The sandbox can still change once the answer is sent, so the
+	// caller checks the route it gets back. Otherwise the request runs as
+	// Wake. As for GuardedCreate
+	// and GuardedStart, an Unimplemented the Wake handler returns is answered
+	// as FailedPrecondition, so Unimplemented from this method only means it
+	// isn't served.
+	GuardedWake(context.Context, *WakeRequest) (*WakeResponse, error)
 	// Create a snapshot of a sandbox (disk-only or full VM state).
 	// For full: pause + FC snapshot + full memory file + resume.
 	// For disk: btrfs subvolume snapshot (instant CoW).
@@ -1787,6 +1854,9 @@ func (UnimplementedSandboxManagerServer) Resume(context.Context, *ResumeRequest)
 }
 func (UnimplementedSandboxManagerServer) Wake(context.Context, *WakeRequest) (*WakeResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Wake not implemented")
+}
+func (UnimplementedSandboxManagerServer) GuardedWake(context.Context, *WakeRequest) (*WakeResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GuardedWake not implemented")
 }
 func (UnimplementedSandboxManagerServer) CreateSnapshot(context.Context, *CreateSnapshotRequest) (*CreateSnapshotResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateSnapshot not implemented")
@@ -2413,6 +2483,24 @@ func _SandboxManager_Wake_Handler(srv interface{}, ctx context.Context, dec func
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(SandboxManagerServer).Wake(ctx, req.(*WakeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SandboxManager_GuardedWake_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(WakeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SandboxManagerServer).GuardedWake(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SandboxManager_GuardedWake_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SandboxManagerServer).GuardedWake(ctx, req.(*WakeRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3556,6 +3644,10 @@ var SandboxManager_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Wake",
 			Handler:    _SandboxManager_Wake_Handler,
+		},
+		{
+			MethodName: "GuardedWake",
+			Handler:    _SandboxManager_GuardedWake_Handler,
 		},
 		{
 			MethodName: "CreateSnapshot",

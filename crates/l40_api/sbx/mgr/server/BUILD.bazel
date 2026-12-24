@@ -534,6 +534,7 @@ space_rust_test(
         "src/service/grpc_core/create_required_environment_tests.rs",
         "src/service/grpc_core/create_template_lookup_tests.rs",
         "src/service/grpc_core/guarded_create_tests.rs",
+        "src/service/grpc_core/guarded_live_pod_tests.rs",
         "src/service/grpc_core/guarded_methods_tests.rs",
         "src/service/grpc_core/tests.rs",
         "src/service/grpc_core/unpersisted_cleanup_tests.rs",

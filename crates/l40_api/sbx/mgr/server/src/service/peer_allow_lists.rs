@@ -34,6 +34,11 @@ pub(super) const ALLOW_SANDBOX_GUARDED_LIFECYCLE: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
     UdsPeerPrincipal::Role(LocalRole::Operator),
 ];
+/// GuardedWake is for the SPACE shim, which runs as root. It always carries
+/// a start context, which the operator role may not send (see
+/// `ALLOW_SANDBOX_START_CONTEXT`), so only root is admitted. Other services
+/// keep using Wake.
+pub(super) const ALLOW_SANDBOX_GUARDED_WAKE: &[UdsPeerPrincipal] = &[UdsPeerPrincipal::Root];
 /// A discard delete erases what may be a sandbox's only copy, so only root
 /// and the local operator role may send one: no service principal is
 /// admitted. Nothing in the tree sends it but the CLI.

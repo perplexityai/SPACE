@@ -664,6 +664,7 @@ async fn resident_resume_refusal_status_for_every_state() {
         .resume_after_wake_lock(
             &missing,
             Some((&activation_policy, Some(replaced_execution))),
+            None,
             false,
             1,
         )
@@ -715,6 +716,7 @@ async fn resident_resume_refusal_status_for_every_state() {
             .resume_after_wake_lock(
                 &sandbox_id.to_string(),
                 Some((&activation_policy, Some(replaced_execution))),
+                None,
                 false,
                 1,
             )

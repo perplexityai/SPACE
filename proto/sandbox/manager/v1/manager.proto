@@ -41,7 +41,10 @@ service SandboxManager {
   // metadata, so Unimplemented from these methods only means the method isn't
   // served. A sandbox-manager that doesn't serve them runs nothing for them,
   // so a caller that must deliver a reference calls these rather than Create
-  // or Start.
+  // or Start. A GuardedCreate that reuses a STARTED or PAUSED sandbox also
+  // compares the pod_uid its route names with route_identity.pod_uid: another
+  // Pod, or none on either side, is refused with FailedPrecondition before the
+  // reuse writes anything. Create doesn't compare it.
   rpc GuardedCreate(CreateRequest) returns (CreateResponse);
   rpc GuardedStart(StartRequest) returns (StartResponse);
 
@@ -146,6 +149,32 @@ service SandboxManager {
 
   // Wake a sandbox from any dormant state for guest-facing access.
   rpc Wake(WakeRequest) returns (WakeResponse);
+
+  // Wake for the Pod named in start_context.route_identity.pod_uid, which is
+  // required. Only root may call it. A request without that pod_uid, with
+  // target_state STOPPED, or with suspend_restore_storage_uri,
+  // suspend_restore_source_node or expected_local_artifact_id is refused with
+  // InvalidArgument before anything runs, and a sandbox with no row on this
+  // node with NotFound. Under the sandbox's wake lock it waits while a
+  // transition moves the sandbox, a cleanup owns it or an activation is armed
+  // on it; a non-blocking call answers WAKE_TRANSITION_WAIT then, with the
+  // route the sandbox holds, and starts nothing. Then a STARTED or PAUSED
+  // sandbox whose route names another Pod, or none, is refused with
+  // FailedPrecondition, and nothing is adopted, resumed or started; the Wake
+  // goes on from the row it compared. The resume write compares the pod_uid
+  // again in its own transaction. Route adoption compares it again on the
+  // row it reads, also when it has nothing to write, and the adoption write
+  // compares it once more in its own transaction. The row the answer is
+  // built from is compared too, except for a non-blocking
+  // WAKE_TRANSITION_WAIT: a sandbox that has come to run for another Pod by
+  // then is answered with FailedPrecondition after the Wake's own writes,
+  // which stay. The sandbox can still change once the answer is sent, so the
+  // caller checks the route it gets back. Otherwise the request runs as
+  // Wake. As for GuardedCreate
+  // and GuardedStart, an Unimplemented the Wake handler returns is answered
+  // as FailedPrecondition, so Unimplemented from this method only means it
+  // isn't served.
+  rpc GuardedWake(WakeRequest) returns (WakeResponse);
 
   // Create a snapshot of a sandbox (disk-only or full VM state).
   // For full: pause + FC snapshot + full memory file + resume.

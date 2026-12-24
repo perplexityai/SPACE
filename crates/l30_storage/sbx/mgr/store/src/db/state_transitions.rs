@@ -88,19 +88,74 @@ pub fn begin_resident_resume_with_policy(
     policy: &AutoLifecyclePolicy,
 ) -> Result<bool> {
     let tx = immediate_transaction(conn)?;
-    let Some(sandbox) = get_sandbox(&tx, id)? else {
+    if !begin_resident_resume_with_policy_in(&tx, id, generation, policy)? {
+        return Ok(false);
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+fn begin_resident_resume_with_policy_in(
+    tx: &Connection,
+    id: &str,
+    generation: Option<ExecutionGeneration>,
+    policy: &AutoLifecyclePolicy,
+) -> Result<bool> {
+    let Some(sandbox) = get_sandbox(tx, id)? else {
         return Ok(false);
     };
     if sandbox.space_api_route_identity.execution_generation != generation {
         return Ok(false);
     }
-    match update_state_from(&tx, id, &edges::RESUME_BEGIN)? {
+    match update_state_from(tx, id, &edges::RESUME_BEGIN)? {
         StateWriteOutcome::Applied { .. } => {}
         StateWriteOutcome::Refused { .. } | StateWriteOutcome::Missing => return Ok(false),
     }
-    install_activation_auto_lifecycle(&tx, id, policy)?;
-    tx.commit()?;
+    install_activation_auto_lifecycle(tx, id, policy)?;
     Ok(true)
+}
+
+/// The answer of [`begin_resident_resume_for_pod`].
+#[derive(Debug)]
+pub enum PodResumeBegin {
+    /// The row is STARTED or PAUSED and its route names another pod UID, or
+    /// none. Nothing was written.
+    OtherPod,
+    /// The answer of [`begin_resident_resume_with_policy`].
+    WithPolicy(bool),
+    /// The answer of the policy-free `paused` -> `resuming` write.
+    WithoutPolicy(StateWriteOutcome),
+}
+
+/// The write that starts a resident resume, for the Wake of one pod:
+/// [`begin_resident_resume_with_policy`] with a policy, otherwise
+/// [`edges::RESUME_BEGIN`]. In the same transaction, before it writes, a row
+/// that [`route_names_another_live_pod`] for `pod_uid` is answered
+/// [`PodResumeBegin::OtherPod`].
+pub fn begin_resident_resume_for_pod(
+    conn: &Connection,
+    id: &str,
+    policy: Option<(Option<ExecutionGeneration>, &AutoLifecyclePolicy)>,
+    pod_uid: &PodUid,
+) -> Result<PodResumeBegin> {
+    let tx = immediate_transaction(conn)?;
+    if get_sandbox(&tx, id)?.is_some_and(|row| route_names_another_live_pod(&row, Some(pod_uid))) {
+        return Ok(PodResumeBegin::OtherPod);
+    }
+    let answer = match policy {
+        Some((generation, policy)) => PodResumeBegin::WithPolicy(
+            begin_resident_resume_with_policy_in(&tx, id, generation, policy)?,
+        ),
+        None => PodResumeBegin::WithoutPolicy(update_state_from(&tx, id, &edges::RESUME_BEGIN)?),
+    };
+    if matches!(
+        answer,
+        PodResumeBegin::WithPolicy(true)
+            | PodResumeBegin::WithoutPolicy(StateWriteOutcome::Applied { .. })
+    ) {
+        tx.commit()?;
+    }
+    Ok(answer)
 }
 
 pub fn restore_resident_resume_state(
@@ -519,6 +574,20 @@ pub enum ActivationOperationError {
     InvalidTarget,
     #[error("activation cleanup is still pending")]
     CleanupPending,
+    /// The sandbox is STARTED or PAUSED and its route names another pod UID,
+    /// or none.
+    #[error("sandbox runs for another pod")]
+    OtherPod,
+}
+
+/// Whether `row` is STARTED or PAUSED, with no cleanup owning it, and its
+/// route names a pod UID other than `pod_uid`. A route without a pod UID, or
+/// a `pod_uid` of `None`, counts as another pod.
+pub fn route_names_another_live_pod(row: &SandboxRow, pod_uid: Option<&PodUid>) -> bool {
+    matches!(
+        row.state.unowned(),
+        Some(SandboxState::Started | SandboxState::Paused)
+    ) && (pod_uid.is_none() || row.space_api_route_identity.pod_uid.as_ref() != pod_uid)
 }
 
 /// Join an armed activation without changing its route-ownership fence. The
@@ -531,7 +600,74 @@ pub fn bind_activation_operation(
     operation: SandboxActivationAttemptId,
 ) -> std::result::Result<(), ActivationOperationError> {
     let tx = immediate_transaction(conn)?;
-    if let Some(episode) = cleanup_episode(&tx, id)?
+    bind_activation_operation_in(&tx, id, route, operation)?;
+    tx.commit().map_err(Into::into)
+}
+
+/// What [`compare_guarded_wake_row`] read, with the row it read.
+pub enum GuardedWakeRead {
+    /// No transition is moving the row and no activation is armed on it. A
+    /// STARTED or PAUSED row names the pod UID compared.
+    Compared(Box<SandboxRow>),
+    /// A transition is moving the row, a cleanup owns it, or an activation
+    /// is armed on it. The pod UID wasn't compared.
+    Unsettled(Box<SandboxRow>),
+}
+
+/// The read a Wake of one pod makes under the wake lock, before it binds,
+/// adopts, resumes or starts anything. It writes nothing, and answers the row
+/// it read, so the caller decides from that one read. A row a transition is
+/// moving, that a cleanup owns, or with an armed activation is answered
+/// [`GuardedWakeRead::Unsettled`]: the pod UID it names may not be the one
+/// that activation ends with, so the caller waits for it to settle and reads
+/// it again. Otherwise, in the same transaction, a row that
+/// [`route_names_another_live_pod`] for `pod_uid` is refused with
+/// [`ActivationOperationError::OtherPod`], and a missing row with
+/// [`ActivationOperationError::MissingSandbox`]. A row this answers
+/// [`GuardedWakeRead::Compared`] has no armed activation, so there is none
+/// for the Wake's operation to join.
+pub fn compare_guarded_wake_row(
+    conn: &Connection,
+    id: &str,
+    pod_uid: &PodUid,
+) -> std::result::Result<GuardedWakeRead, ActivationOperationError> {
+    let tx = immediate_transaction(conn)?;
+    let row = get_sandbox(&tx, id)?.ok_or(ActivationOperationError::MissingSandbox)?;
+    let moving = match row.state.wake_as() {
+        SandboxState::Creating
+        | SandboxState::Starting
+        | SandboxState::Pausing
+        | SandboxState::Resuming
+        | SandboxState::Checkpointing
+        | SandboxState::Suspending
+        | SandboxState::Restoring
+        | SandboxState::Stopping => true,
+        SandboxState::Created
+        | SandboxState::Started
+        | SandboxState::Paused
+        | SandboxState::Stopped
+        | SandboxState::Suspended
+        | SandboxState::Deleting
+        | SandboxState::Quarantined
+        | SandboxState::Failed => false,
+    };
+    let armed = cleanup_episode(&tx, id)?.is_some_and(|episode| episode.requested_at.is_none());
+    if moving || armed {
+        return Ok(GuardedWakeRead::Unsettled(Box::new(row)));
+    }
+    if route_names_another_live_pod(&row, Some(pod_uid)) {
+        return Err(ActivationOperationError::OtherPod);
+    }
+    Ok(GuardedWakeRead::Compared(Box::new(row)))
+}
+
+fn bind_activation_operation_in(
+    tx: &Connection,
+    id: &str,
+    route: &SpaceApiRouteIdentity,
+    operation: SandboxActivationAttemptId,
+) -> std::result::Result<(), ActivationOperationError> {
+    if let Some(episode) = cleanup_episode(tx, id)?
         && episode.requested_at.is_none()
     {
         if episode.execution_generation != route.execution_generation
@@ -551,7 +687,7 @@ pub fn bind_activation_operation(
             params![id, episode.id.to_string(), operation.to_string()],
         )?;
     }
-    tx.commit().map_err(Into::into)
+    Ok(())
 }
 
 /// A resident Wake has no cleanup episode. Persist fresh completion evidence
