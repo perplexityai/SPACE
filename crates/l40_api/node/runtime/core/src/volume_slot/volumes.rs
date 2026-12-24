@@ -145,8 +145,13 @@ pub enum VolumeAttachOutcome {
     NoSlots,
     SlotOutOfRange,
     SlotTaken,
-    /// A slot of the sandbox holds the volume.
-    VolumeAlreadyAttached,
+    /// A slot holds the volume: a slot of the sandbox, or one that only
+    /// the volume's record names. The command is refused and did nothing,
+    /// so this answer does not prove that the volume is attached. `disk` is
+    /// [`DiskAfter::InUse`] only when the hold is certain.
+    VolumeAlreadyAttached {
+        disk: DiskAfter,
+    },
     /// Write access was asked for a disk that refuses writes.
     ReadOnlyDisk,
     /// A slot cannot keep the guest from writing.
@@ -171,14 +176,16 @@ impl VolumeAttachOutcome {
     /// Where the disk is after this answer. The one place that says it.
     pub const fn disk(&self) -> DiskAfter {
         match self {
-            Self::Attached | Self::VolumeAlreadyAttached => DiskAfter::InUse,
+            Self::Attached => DiskAfter::InUse,
             Self::NoSlots
             | Self::SlotOutOfRange
             | Self::SlotTaken
             | Self::ReadOnlyDisk
             | Self::ReadAccessUnsupported
             | Self::PathNotEmpty => DiskAfter::NeverConnected,
-            Self::DeviceAttachFailed { disk } | Self::MountFailed { disk } => *disk,
+            Self::VolumeAlreadyAttached { disk }
+            | Self::DeviceAttachFailed { disk }
+            | Self::MountFailed { disk } => *disk,
             Self::Unknown => DiskAfter::Unknown,
         }
     }
@@ -326,16 +333,6 @@ fn disk_after<O: DeserializeOwned>(
     };
     let outcome = O::deserialize(outcome).map_err(|error| unreadable(&error))?;
     Ok(disk(&outcome))
-}
-
-// Whether the volume's record says that a slot holds the volume: a slot of
-// this sandbox or of another one on the node, held for certain or not. The
-// record names one hold, so a second attach would lose the first.
-fn held<S: RecordStore>(record: &OperationRecord<S>) -> Result<bool, RecordError> {
-    let Some(recorded) = record.recorded()? else {
-        return Ok(false);
-    };
-    Ok(recorded_hold(&recorded)?.is_some())
 }
 
 // Whether a disk in this place holds its slot: `None` when it does not, else
@@ -523,12 +520,33 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
         self.slots.flush_paused()
     }
 
-    // One disk must not be in two slots: two drives would write one file
-    // system.
-    fn already_attached(&self, volume_id: &str) -> bool {
-        self.attached
-            .values()
-            .any(|attached| attached.volume_id == volume_id)
+    // Where the disk of a volume is that a slot holds, and `None` when no
+    // slot holds the volume. One disk must not be in two slots: two drives
+    // would write one file system. A slot of this sandbox says it first.
+    // Else the volume's record does: it names one hold, of this sandbox or
+    // of another one on the node, so a second attach would lose the first.
+    fn hold_of<S: RecordStore>(
+        &self,
+        volume_id: &str,
+        record: &OperationRecord<S>,
+    ) -> Result<Option<DiskAfter>, RecordError> {
+        let slot = self
+            .attached
+            .iter()
+            .find(|(_, attached)| attached.volume_id == volume_id);
+        if let Some((slot, _)) = slot {
+            return Ok(Some(self.disk_in(*slot)));
+        }
+        let Some(recorded) = record.recorded()? else {
+            return Ok(None);
+        };
+        Ok(recorded_hold(&recorded)?.map(|hold| {
+            if hold.confirmed {
+                DiskAfter::InUse
+            } else {
+                DiskAfter::Unknown
+            }
+        }))
     }
 
     /// Puts the disk behind `backend` into the slot and mounts it in the
@@ -559,9 +577,9 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
         }
         // The record of a held volume says which slot holds it. A new
         // command must not take its place.
-        if self.already_attached(&request.volume_id) || held(record)? {
+        if let Some(disk) = self.hold_of(&request.volume_id, record)? {
             record.saw(request.counter)?;
-            return Ok(VolumeAttachOutcome::VolumeAlreadyAttached);
+            return Ok(VolumeAttachOutcome::VolumeAlreadyAttached { disk });
         }
         if let Some(answer) = recorded(record.begin(&command), VolumeAttachOutcome::Unknown) {
             return answer;

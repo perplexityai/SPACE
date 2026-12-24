@@ -803,8 +803,8 @@ fn a_write_that_a_crash_cut_short_does_not_stand_in_for_the_record() {
 }
 
 /// A store that keeps the bytes in memory. It can refuse a write of the
-/// operation, or fail one after the bytes are in, and it can refuse a write
-/// of the counter and of the mark.
+/// operation, of the counter and of the mark, or fail one after the value
+/// is in, and it can refuse a sync.
 #[derive(Clone, Default)]
 struct Memory {
     bytes: Arc<Mutex<Option<Vec<u8>>>>,
@@ -819,6 +819,11 @@ struct Memory {
     // The writes of the mark that were asked for.
     marks: Arc<AtomicU32>,
     mark_full: Arc<AtomicBool>,
+    counter_fails_late: Arc<AtomicBool>,
+    mark_fails_late: Arc<AtomicBool>,
+    // The syncs that were asked for.
+    syncs: Arc<AtomicU32>,
+    sync_fails: Arc<AtomicBool>,
 }
 
 impl Memory {
@@ -865,6 +870,9 @@ impl RecordStore for Memory {
                 return Err(io::Error::from(io::ErrorKind::StorageFull).into());
             }
             *self.counter_bytes() = Some(bytes.to_vec());
+            if self.counter_fails_late.load(Atomic::SeqCst) {
+                return Err(io::Error::other("the directory did not sync").into());
+            }
             return Ok(());
         }
         self.writes.fetch_add(1, Atomic::SeqCst);
@@ -888,6 +896,17 @@ impl RecordStore for Memory {
             return Err(io::Error::from(io::ErrorKind::StorageFull).into());
         }
         self.attached_once.store(true, Atomic::SeqCst);
+        if self.mark_fails_late.load(Atomic::SeqCst) {
+            return Err(io::Error::other("the directory did not sync").into());
+        }
+        Ok(())
+    }
+
+    fn sync(&self) -> Result<(), StoreError> {
+        self.syncs.fetch_add(1, Atomic::SeqCst);
+        if self.sync_fails.load(Atomic::SeqCst) {
+            return Err(io::Error::other("the directory did not sync").into());
+        }
         Ok(())
     }
 }
@@ -1377,4 +1396,160 @@ fn a_leftover_that_cannot_be_taken_away_is_the_error_of_the_write_and_stays() {
             "{kept:?}"
         );
     }
+}
+
+// The wait for the lock is on no thread. With one thread for blocking work,
+// a wait that stayed on it after its caller went away would keep the next
+// piece of such work from starting for as long as the lock is held.
+#[test]
+fn a_caller_that_goes_away_while_it_waits_keeps_no_thread() {
+    let volume = tempfile::tempdir().unwrap();
+    let first = RecordFile::lock(volume.path()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+
+    let (waited, thread_free) = runtime.block_on(async {
+        let waiting = RecordFile::lock_async(volume.path());
+        let gone = tokio::time::timeout(std::time::Duration::from_millis(200), waiting).await;
+        let work = tokio::task::spawn_blocking(|| ());
+        let done = tokio::time::timeout(std::time::Duration::from_secs(5), work).await;
+        (gone.is_err(), done.is_ok())
+    });
+    // The lock goes before the checks: a wait that is still on the thread
+    // then ends, and the runtime can stop.
+    drop(first);
+    drop(runtime);
+
+    assert!(waited, "the second opener did not wait");
+    assert!(
+        thread_free,
+        "the wait of the caller that went away keeps the thread"
+    );
+    // The one that went away holds nothing.
+    drop(RecordFile::lock(volume.path()).unwrap());
+}
+
+#[test]
+fn a_counter_whose_write_failed_late_is_made_durable_before_it_is_answered() {
+    let store = Memory::default();
+    let mut record = OperationRecord::new(store.clone());
+    store.counter_fails_late.store(true, Atomic::SeqCst);
+    assert_eq!(refusal(&record.saw(41).unwrap_err()), "write");
+    assert_eq!(store.counter().as_deref(), Some("41\n"));
+    assert_eq!(store.order(), [Kept::Counter]);
+    assert_eq!(store.syncs.load(Atomic::SeqCst), 0);
+    store.counter_fails_late.store(false, Atomic::SeqCst);
+
+    // The same counter again is not above what is to be seen. Nothing is
+    // written, and the call is not Ok while the value is not durable.
+    store.sync_fails.store(true, Atomic::SeqCst);
+    assert_eq!(refusal(&record.saw(41).unwrap_err()), "write");
+    store.sync_fails.store(false, Atomic::SeqCst);
+    record.saw(41).unwrap();
+    assert_eq!(store.order(), []);
+    assert_eq!(store.syncs.load(Atomic::SeqCst), 2);
+    assert_eq!(store.counter().as_deref(), Some("41\n"));
+
+    // So for a counter below it, and so before a command under it begins.
+    record.saw(40).unwrap();
+    assert_eq!(store.syncs.load(Atomic::SeqCst), 3);
+    let input = input();
+    store.sync_fails.store(true, Atomic::SeqCst);
+    let begin = record.begin(&command(41, "mount-1", &input));
+    assert_eq!(refusal(&begin.unwrap_err()), "write");
+    assert_eq!(*store.bytes(), None);
+    assert_eq!(store.order(), []);
+}
+
+#[test]
+fn a_mark_that_failed_late_is_made_durable_before_it_is_answered() {
+    let store = Memory::default();
+    let mut record = OperationRecord::new(store.clone());
+    store.mark_fails_late.store(true, Atomic::SeqCst);
+    assert_eq!(refusal(&record.mark_attached_once().unwrap_err()), "write");
+    assert!(record.attached_once().unwrap());
+    assert_eq!(store.syncs.load(Atomic::SeqCst), 0);
+    store.mark_fails_late.store(false, Atomic::SeqCst);
+
+    // The fact is to be seen, so it is not written again, and the call is
+    // not Ok while the fact is not durable.
+    store.sync_fails.store(true, Atomic::SeqCst);
+    assert_eq!(refusal(&record.mark_attached_once().unwrap_err()), "write");
+    store.sync_fails.store(false, Atomic::SeqCst);
+    record.mark_attached_once().unwrap();
+    assert_eq!(store.marks.load(Atomic::SeqCst), 1);
+    assert_eq!(store.syncs.load(Atomic::SeqCst), 2);
+    assert_eq!(store.order(), []);
+}
+
+#[test]
+fn an_outcome_whose_write_failed_late_is_made_durable_before_it_is_answered() {
+    let store = Memory::default();
+    let mut record = OperationRecord::new(store.clone());
+    let input = input();
+    let first = command(41, "mount-1", &input);
+    assert_eq!(record.begin(&first).unwrap(), Begin::New);
+    // A command with no outcome has nothing to make durable.
+    assert_eq!(record.check(&first).unwrap(), Begin::Unfinished);
+    assert_eq!(store.syncs.load(Atomic::SeqCst), 0);
+    let outcome = json!({"attached": true});
+    store.fails_late.store(true, Atomic::SeqCst);
+    let finish = record.finish("mount-1", ATTACH, &outcome);
+    assert_eq!(refusal(&finish.unwrap_err()), "write");
+    store.fails_late.store(false, Atomic::SeqCst);
+    let written = store.bytes().clone();
+    assert_eq!(
+        store.order(),
+        [Kept::Counter, Kept::Operation, Kept::Operation]
+    );
+
+    // The outcome is to be seen. The command again does not get it while
+    // it is not durable, from `check` or from `begin`.
+    store.sync_fails.store(true, Atomic::SeqCst);
+    assert_eq!(refusal(&record.check(&first).unwrap_err()), "write");
+    assert_eq!(refusal(&record.begin(&first).unwrap_err()), "write");
+    store.sync_fails.store(false, Atomic::SeqCst);
+    assert_eq!(
+        record.check(&first).unwrap(),
+        Begin::Finished(outcome.clone())
+    );
+    assert_eq!(record.begin(&first).unwrap(), Begin::Finished(outcome));
+    assert_eq!(store.syncs.load(Atomic::SeqCst), 4);
+    // Nothing was written for it.
+    assert_eq!(store.order(), []);
+    assert_eq!(*store.bytes(), written);
+}
+
+#[test]
+fn a_sync_of_the_files_writes_nothing_and_needs_the_directory() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("volume-1");
+    fs::create_dir(&directory).unwrap();
+    let mut record = node(&directory);
+    record.saw(41).unwrap();
+    record.mark_attached_once().unwrap();
+    let written = fs::metadata(directory.join(COUNTER_FILE)).unwrap().ino();
+
+    // Each of the two calls again only syncs.
+    record.saw(41).unwrap();
+    record.mark_attached_once().unwrap();
+    assert_eq!(names(&directory), [ATTACHED_ONCE_FILE, COUNTER_FILE]);
+    assert_eq!(counter(&directory), "41\n");
+    // The counter's file is the one from before, not a new one in its place.
+    let after = fs::metadata(directory.join(COUNTER_FILE)).unwrap().ino();
+    assert_eq!(after, written);
+
+    // A directory that is gone has nothing to make durable.
+    drop(record);
+    let file = RecordFile::lock(&directory).unwrap();
+    fs::remove_file(directory.join(COUNTER_FILE)).unwrap();
+    fs::remove_file(directory.join(ATTACHED_ONCE_FILE)).unwrap();
+    fs::remove_dir(&directory).unwrap();
+    assert!(matches!(file.sync(), Err(StoreError::NoVolume)));
+    assert!(names(root.path()).is_empty());
 }

@@ -93,6 +93,11 @@ impl RecordStore for NotedStore {
         self.marked.store(true, Ordering::SeqCst);
         Ok(())
     }
+
+    // Not among the calls: a sync writes nothing.
+    fn sync(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
 }
 
 /// What the node keeps of one volume: the operation, the counter and the
@@ -519,7 +524,9 @@ async fn each_refusal_puts_no_disk_at_a_path_and_mounts_nothing() {
                 "volume already attached",
                 2,
                 attach(2, "held", 1),
-                VolumeAttachOutcome::VolumeAlreadyAttached,
+                VolumeAttachOutcome::VolumeAlreadyAttached {
+                    disk: DiskAfter::InUse,
+                },
                 &[],
             )
         },
@@ -850,11 +857,18 @@ async fn a_failed_mount_keeps_its_slot_until_the_cleanup_is_confirmed() {
         assert_eq!(outcome, VolumeAttachOutcome::SlotTaken, "{name}");
         let again = backend(&sandbox.calls);
         let outcome = sandbox.attach(&attach(3, "data", 0), again).await;
+        // The refusal says "in use" only of a slot that is certain.
+        let disk = if state == SlotState::Attached {
+            DiskAfter::InUse
+        } else {
+            DiskAfter::Unknown
+        };
         assert_eq!(
             outcome,
-            VolumeAttachOutcome::VolumeAlreadyAttached,
+            VolumeAttachOutcome::VolumeAlreadyAttached { disk },
             "{name}"
         );
+        assert_eq!(outcome.disk(), disk, "{name}");
         assert_eq!(steps(&sandbox.calls), NO_CALLS, "{name}");
 
         // A detach finishes the cleanup and frees both.
@@ -1377,8 +1391,8 @@ async fn a_command_refused_because_the_volume_is_held_leaves_the_record_of_what_
     // another slot or another path.
     let disk = backend(&sandbox.calls);
     let outcome = sandbox.attach(&attach(2, "data", 0), disk).await;
-    assert_eq!(outcome, VolumeAttachOutcome::VolumeAlreadyAttached);
     let disk = DiskAfter::InUse;
+    assert_eq!(outcome, VolumeAttachOutcome::VolumeAlreadyAttached { disk });
     let outcome = sandbox.detach(&detach(3, "data", 2)).await;
     assert_eq!(outcome, VolumeDetachOutcome::AttachmentNotFound { disk });
     let other_slot = DetachVolume {
@@ -1473,7 +1487,6 @@ fn each_answer_is_read_back_from_its_written_form() {
         VolumeAttachOutcome::NoSlots,
         VolumeAttachOutcome::SlotOutOfRange,
         VolumeAttachOutcome::SlotTaken,
-        VolumeAttachOutcome::VolumeAlreadyAttached,
         VolumeAttachOutcome::ReadOnlyDisk,
         VolumeAttachOutcome::ReadAccessUnsupported,
         VolumeAttachOutcome::PathNotEmpty,
@@ -1486,6 +1499,7 @@ fn each_answer_is_read_back_from_its_written_form() {
         VolumeDetachOutcome::Unknown,
     ];
     for disk in disks {
+        attaches.push(VolumeAttachOutcome::VolumeAlreadyAttached { disk });
         attaches.push(VolumeAttachOutcome::DeviceAttachFailed { disk });
         attaches.push(VolumeAttachOutcome::MountFailed { disk });
         detaches.push(VolumeDetachOutcome::AttachmentNotFound { disk });
@@ -1669,11 +1683,17 @@ async fn a_node_that_started_again_holds_what_each_record_says_and_frees_no_slot
         assert_eq!(outcome, VolumeAttachOutcome::SlotTaken, "{before:?}");
         let again = backend(&sandbox.calls);
         let outcome = sandbox.attach(&attach(7, "data", 0), again).await;
+        let disk = if started == SlotState::Attached {
+            DiskAfter::InUse
+        } else {
+            DiskAfter::Unknown
+        };
         assert_eq!(
             outcome,
-            VolumeAttachOutcome::VolumeAlreadyAttached,
+            VolumeAttachOutcome::VolumeAlreadyAttached { disk },
             "{before:?}"
         );
+        assert_eq!(outcome.disk(), disk, "{before:?}");
         assert_eq!(steps(&sandbox.calls), NO_CALLS, "{before:?}");
 
         // A save of the paused sandbox reaches the disk.
@@ -1824,6 +1844,7 @@ async fn a_volume_that_a_slot_of_another_sandbox_holds_takes_no_second_attach() 
         ),
     ];
     for (name, mount, free) in rows {
+        let certain = matches!(mount, Answer::Fine);
         let mut first = volumes(2);
         answer(&first.mounts, &[mount]);
         let disk = backend(&first.calls);
@@ -1843,11 +1864,18 @@ async fn a_volume_that_a_slot_of_another_sandbox_holds_takes_no_second_attach() 
             assert_eq!(outcome, VolumeAttachOutcome::Attached, "{name}");
             continue;
         }
+        // The record says "in use" only of an attach that has its answer.
+        let disk = if certain {
+            DiskAfter::InUse
+        } else {
+            DiskAfter::Unknown
+        };
         assert_eq!(
             outcome,
-            VolumeAttachOutcome::VolumeAlreadyAttached,
+            VolumeAttachOutcome::VolumeAlreadyAttached { disk },
             "{name}"
         );
+        assert_eq!(outcome.disk(), disk, "{name}");
         assert_eq!(log(&second.calls), NO_CALLS, "{name}");
         assert_eq!(second.volumes.slot_state(0), SlotState::Empty, "{name}");
         // The record still says what the first sandbox holds.
@@ -1920,9 +1948,13 @@ async fn detach_from_another_sandbox(name: &str, mount: Answer, restart: bool) {
     // The command was seen: an older one is refused from now on.
     assert_eq!(second.record("data").highest_counter().unwrap(), 2);
 
-    let disk = backend(&second.calls);
-    let again = second.attach(&attach(3, "data", 0), disk).await;
-    assert_eq!(again, VolumeAttachOutcome::VolumeAlreadyAttached, "{name}");
+    let other = backend(&second.calls);
+    let again = second.attach(&attach(3, "data", 0), other).await;
+    assert_eq!(
+        again,
+        VolumeAttachOutcome::VolumeAlreadyAttached { disk },
+        "{name}"
+    );
     assert_eq!(steps(&second.calls), NO_CALLS, "{name}");
     assert_eq!(second.volumes.slot_state(0), SlotState::Empty, "{name}");
     assert_eq!(second.hold("data"), before, "{name}");
@@ -1985,7 +2017,8 @@ async fn a_volume_in_a_slot_of_the_sandbox_takes_no_second_attach_when_its_recor
     clear(&sandbox.calls);
     let disk = backend(&sandbox.calls);
     let outcome = sandbox.attach(&attach(2, "data", 0), disk).await;
-    assert_eq!(outcome, VolumeAttachOutcome::VolumeAlreadyAttached);
+    let disk = DiskAfter::InUse;
+    assert_eq!(outcome, VolumeAttachOutcome::VolumeAlreadyAttached { disk });
     assert_eq!(steps(&sandbox.calls), NO_CALLS);
     assert_eq!(sandbox.volumes.slot_state(0), SlotState::Empty);
     assert_eq!(sandbox.volumes.slot_state(1), SlotState::Attached);
@@ -2111,7 +2144,11 @@ async fn two_commands_at_once_for_one_volume_take_turns_and_one_slot_holds_it() 
     // The first ends, and the second then sees all of it.
     first.parked.store(false, Ordering::SeqCst);
     assert_eq!(one.await, VolumeAttachOutcome::Attached);
-    assert_eq!(two.await, VolumeAttachOutcome::VolumeAlreadyAttached);
+    let disk = DiskAfter::InUse;
+    assert_eq!(
+        two.await,
+        VolumeAttachOutcome::VolumeAlreadyAttached { disk }
+    );
 
     assert_eq!(log(&second.calls), NO_CALLS);
     assert_eq!(first.volumes.slot_state(1), SlotState::Attached);
@@ -2192,7 +2229,9 @@ fn two_sandboxes_that_race_for_one_volume_end_with_one_holder_each_time() {
         assert!(
             matches!(
                 other.answer,
-                Ok(VolumeAttachOutcome::VolumeAlreadyAttached) | Err(RecordError::Stale { .. })
+                Ok(VolumeAttachOutcome::VolumeAlreadyAttached {
+                    disk: DiskAfter::InUse
+                }) | Err(RecordError::Stale { .. })
             ),
             "trial {trial}: {:?}",
             other.answer

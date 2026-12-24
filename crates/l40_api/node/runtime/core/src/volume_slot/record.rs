@@ -48,6 +48,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -141,7 +142,17 @@ pub trait RecordStore: Send {
     /// returns `Ok`, that survives a crash. Nothing here makes it false
     /// again, and no [`write`](Self::write) changes it.
     fn mark_attached_once(&mut self) -> Result<(), StoreError>;
+
+    /// Makes durable what [`read`](Self::read) and
+    /// [`attached_once`](Self::attached_once) show now, and writes nothing.
+    /// A [`write`](Self::write) or a mark that failed late can leave a
+    /// value that a reader sees and a crash takes away. A caller that
+    /// answers from a value it did not write calls this first.
+    fn sync(&self) -> Result<(), StoreError>;
 }
+
+// How long a task sleeps before it asks for a volume's lock again.
+const LOCK_RETRY: Duration = Duration::from_millis(10);
 
 /// A [`RecordStore`] that is files in the volume's own directory. It never
 /// makes the directory: a node that has none does not hold the volume.
@@ -171,13 +182,30 @@ impl RecordFile {
         })
     }
 
-    /// As [`lock`](Self::lock), and the wait is off the task's thread. A
-    /// caller that goes away while it waits takes no lock.
+    /// As [`lock`](Self::lock), for a task. It asks for the lock again and
+    /// again and sleeps in between, so the wait holds no thread: a caller
+    /// that goes away while it waits takes no lock and leaves nothing that
+    /// waits on. The waiters are in no order; one command at a time works
+    /// on a volume, so no waiter is passed over for long.
     pub async fn lock_async(directory: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let directory = directory.into();
-        tokio::task::spawn_blocking(move || Self::lock(directory))
+        let opened = directory.clone();
+        // The open ends by itself, so it can go to a thread for such work.
+        let lock = tokio::task::spawn_blocking(move || open_directory(&opened))
             .await
-            .map_err(io::Error::other)?
+            .map_err(io::Error::other)??;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => {
+                    return Ok(Self {
+                        directory,
+                        _lock: lock,
+                    });
+                }
+                Err(fs::TryLockError::WouldBlock) => tokio::time::sleep(LOCK_RETRY).await,
+                Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
     }
 
     fn open_directory(&self) -> Result<File, StoreError> {
@@ -246,6 +274,13 @@ impl RecordStore for RecordFile {
         }
         // The new name is durable only when the directory is.
         directory.sync_all()?;
+        Ok(())
+    }
+
+    fn sync(&self) -> Result<(), StoreError> {
+        // A file is synced before it gets its name, so the names are what
+        // a failed write can have left undone.
+        self.open_directory()?.sync_all()?;
         Ok(())
     }
 }
@@ -422,10 +457,12 @@ impl<S: RecordStore> OperationRecord<S> {
 
     /// What [`begin`](Self::begin) would answer for `command`, with nothing
     /// written. For a caller that refuses some new commands and wants no
-    /// record of them.
+    /// record of them. An outcome that it answers is durable, as with
+    /// `begin`.
     pub fn check(&self, command: &Command<'_>) -> Result<Begin, RecordError> {
         let stored = self.load()?;
-        decide(self.highest(stored.as_ref())?, stored.as_ref(), command)
+        let begin = decide(self.highest(stored.as_ref())?, stored.as_ref(), command)?;
+        self.durable(begin)
     }
 
     /// The highest command counter that the node saw for the volume, and 0
@@ -436,8 +473,9 @@ impl<S: RecordStore> OperationRecord<S> {
 
     /// Call before the node answers a command that it refuses without
     /// [`begin`](Self::begin). A counter above the highest that the node
-    /// saw is then written and durable; any other writes nothing. The
-    /// record of the operation stays as it is.
+    /// saw is then written and durable; any other writes nothing, and the
+    /// highest is durable all the same. The record of the operation stays
+    /// as it is.
     pub fn saw(&mut self, counter: u64) -> Result<(), RecordError> {
         let highest = self.highest_counter()?;
         self.raise(highest, counter)
@@ -448,7 +486,8 @@ impl<S: RecordStore> OperationRecord<S> {
     /// durable. Every other answer writes nothing, and so does every error
     /// but [`RecordError::Write`]: a write that fails late can leave the
     /// command written, and the command then answers [`Begin::Unfinished`]
-    /// when it comes again.
+    /// when it comes again. An outcome is durable when [`Begin::Finished`]
+    /// answers it, also one whose [`finish`](Self::finish) failed late.
     pub fn begin(&mut self, command: &Command<'_>) -> Result<Begin, RecordError> {
         let stored = self.load()?;
         let highest = self.highest(stored.as_ref())?;
@@ -476,11 +515,13 @@ impl<S: RecordStore> OperationRecord<S> {
             );
             self.save(&stored)?;
         }
-        Ok(begin)
+        self.durable(begin)
     }
 
     /// Writes the outcome of the command that [`begin`](Self::begin)
-    /// answered [`Begin::New`] for. An outcome is written once.
+    /// answered [`Begin::New`] for. An outcome is written once. A call that
+    /// fails late can leave the outcome written; the command then gets it
+    /// when it comes again, once it is durable.
     pub fn finish(
         &mut self,
         operation_id: &str,
@@ -511,9 +552,20 @@ impl<S: RecordStore> OperationRecord<S> {
     /// for a volume that has it writes nothing.
     pub fn mark_attached_once(&mut self) -> Result<(), RecordError> {
         if self.attached_once()? {
-            return Ok(());
+            // The mark that made it can have failed after the fact was to
+            // be seen.
+            return self.store.sync().map_err(write_error);
         }
         self.store.mark_attached_once().map_err(write_error)
+    }
+
+    // An outcome that is read is durable before it is the answer: the
+    // `finish` that wrote it can have failed after it was to be seen.
+    fn durable(&self, begin: Begin) -> Result<Begin, RecordError> {
+        if matches!(begin, Begin::Finished(_)) {
+            self.store.sync().map_err(write_error)?;
+        }
+        Ok(begin)
     }
 
     fn load(&self) -> Result<Option<Stored>, RecordError> {
@@ -548,10 +600,12 @@ impl<S: RecordStore> OperationRecord<S> {
     }
 
     // Writes `counter` as the highest that the node saw, when it is above
-    // `highest`.
+    // `highest`. When it is not, nothing is written, and `highest` is made
+    // durable: the write that made it the highest can have failed after the
+    // value was to be seen, and the caller answers from it.
     fn raise(&mut self, highest: u64, counter: u64) -> Result<(), RecordError> {
         if counter <= highest {
-            return Ok(());
+            return self.store.sync().map_err(write_error);
         }
         self.store
             .write(Kept::Counter, format!("{counter}\n").as_bytes())
