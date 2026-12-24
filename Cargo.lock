@@ -8718,6 +8718,7 @@ name = "pplx-space-node-runtime-supervisor"
 version = "0.8.4"
 dependencies = [
  "dashmap",
+ "futures-util",
  "jiff",
  "libc",
  "nix 0.31.3",
@@ -8734,6 +8735,8 @@ dependencies = [
  "pplx-space-host-layout",
  "pplx-space-host-linux",
  "pplx-space-linux-ids",
+ "pplx-space-metrics-emit",
+ "pplx-space-node-api-client",
  "pplx-space-node-runtime-core",
  "pplx-space-observability",
  "pplx-space-sandbox-model",
@@ -8742,6 +8745,9 @@ dependencies = [
  "pplx-space-test-env",
  "pplx-space-uds-peer-auth",
  "pplx-space-unix-socket-bind",
+ "prost",
+ "prost-types",
+ "rand 0.10.2",
  "serde",
  "serde_json",
  "tempfile",

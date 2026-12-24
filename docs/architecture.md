@@ -226,10 +226,30 @@ after a gap or restart rather than extending a stale rate.
 With `SPACE_SANDBOX_USAGE_ACCOUNTING` on, the runtime supervisor keeps
 cumulative running time, allocated vCPU time, allocated guest memory time and
 host CPU time for each reported Firecracker VM; other runtimes are not
-metered. It is the only owner of these counters. They live in its memory and
-leave it as observations in its log, which nothing sends to billing yet. A
-log collector that reads the supervisor's journal ships them, with their
-sandbox and execution IDs, like any other record.
+metered. It is the only owner of these counters. They live in its memory.
+By default observations go only to the supervisor log, without tenant
+metadata. Accounting and remote delivery are both opt-in.
+
+Install a control-plane receiver with a nonblocking encoder through
+`run_with_usage` before setting `SPACE_USAGE_RELAY_CLUSTER_ID` on supervisors.
+The cluster ID must match the receiver. The relay uses the registered worker
+identity and existing cluster client credentials. It replaces the log sink
+with a bounded, in-memory queue. The receiver acknowledges admission to the
+encoder, not durable delivery. No queue service is required by SPACE.
+
+Workers carry a snapshot of tenant ID and sandbox metadata. Cold Kubernetes
+pods omit it by default. Only opt in to `SPACE_USAGE_OWNER_POD_ANNOTATION`
+after auditing access to pod annotations and the resulting OCI specs.
+The annotation can expose the whole snapshot to their readers. Missing or
+oversized snapshots use a cached sandbox lookup; an unresolved owner remains
+unknown. A known snapshot can have a null tenant and empty metadata.
+
+Finals have reserved capacity and go first. Retries preserve the observation
+ID and counters. Full queues, expiry, incompatible receivers and a shutdown
+past the two-second drain budget can lose observations. Monitor
+`usage.relay.dropped`, `usage.relay.backlog` and `usage.relay.acceptance_ms`.
+Disable the relay before rolling back the receiver. An older receiver returns
+`UNIMPLEMENTED`, which pauses attempts for 30 seconds, not lifecycle work.
 
 - Sandbox-manager reports a sandbox to node-manager once it is started for a
   user, and every running one again each minute. A pooled VM is not reported.

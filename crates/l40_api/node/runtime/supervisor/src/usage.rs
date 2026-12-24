@@ -10,6 +10,7 @@ mod meter;
 mod meters;
 mod observation;
 pub(crate) mod periodic;
+pub(crate) mod relay;
 
 pub(crate) use meters::{Fact, Transition, UsageMeters};
 #[cfg(test)]
