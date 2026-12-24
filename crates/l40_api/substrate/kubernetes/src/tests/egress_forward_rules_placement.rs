@@ -58,7 +58,7 @@ fn substrate_with_node_cache(
 }
 
 /// A policy with one egress forward rule.
-pub(super) fn forward_rules_policy() -> Result<pplx_space_net_common::NetworkPolicyV1, BoxError> {
+pub(crate) fn forward_rules_policy() -> Result<pplx_space_net_common::NetworkPolicyV1, BoxError> {
     let mut policy = pplx_space_net_common::NetworkPolicyV1::deny_all();
     policy.tls_interception = pplx_space_net_common::TlsInterception::On;
     policy.egress.allow = vec![pplx_space_net_common::EgressDestinationV1::Domain(

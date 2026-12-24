@@ -152,6 +152,23 @@ impl KubernetesSubstrate {
         )
     }
 
+    /// [`Self::egress_forward_rules_pod_placement`] for the Pod
+    /// [`Self::sandbox_pod_request`] builds from the same arguments, so the
+    /// check reads the constraints the sent Pod carries.
+    pub(super) fn egress_forward_rules_placement_for_build(
+        &self,
+        sandbox: &Sandbox,
+        execution: &SandboxExecutionRow,
+        inputs: SandboxPodRequestInputs<'_>,
+        pod_create_context: PodCreateContext<'_>,
+    ) -> Result<(), SubstrateError> {
+        let pod = build_sandbox_pod(
+            &sandbox_pod_config(&self.k8s),
+            self.sandbox_pod_request(sandbox, execution, inputs, pod_create_context),
+        );
+        self.egress_forward_rules_pod_placement(sandbox.id, &pod)
+    }
+
     /// Whether `sandbox_id`'s active execution has a Pod that carries
     /// `upgrade`'s operation, read as a takeover reads its kept upgrade. A
     /// pass rendering `upgrade` goes on with that Pod rather than building

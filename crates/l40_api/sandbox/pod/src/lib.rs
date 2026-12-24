@@ -32,6 +32,9 @@ pub use placement::{
     SANDBOX_NODE_GROUP_LABEL, SANDBOX_NODE_GROUP_PLACEMENT_ENV, node_group_label,
 };
 
+pub mod node_fit;
+pub use node_fit::pod_node_affinity_admits;
+
 pub mod node_selector;
 pub use node_selector::SandboxNodeSelector;
 

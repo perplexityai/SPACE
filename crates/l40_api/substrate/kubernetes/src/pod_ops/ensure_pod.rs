@@ -2120,12 +2120,31 @@ impl KubernetesSubstrate {
             .await?;
         let expected_network_policy_ref = network_policy.expected_ref(sandbox.id, build)?;
         let egress_forward_rules = network_policy.policy.has_egress_forward_rules();
+        let network_policy_generation = network_policy.generation;
+        let network_policy_json = serde_json::to_string(&network_policy.policy).map_err(|err| {
+            SubstrateError::Failed {
+                message: format!("failed to serialize network policy: {err}"),
+            }
+        })?;
+        ensure_network_policy_annotation_size(&network_policy_json)?;
+        let sandbox_owner = self.store.sandbox_owner_for_user(sandbox.user_id);
+        let pod_inputs = SandboxPodRequestInputs {
+            sandbox_owner: &sandbox_owner,
+            auto_lifecycle_json: &auto_lifecycle_json,
+            network_policy_json: &network_policy_json,
+            network_policy_generation,
+            expected_network_policy_ref,
+            egress_forward_rules,
+            node_group_placement: node_group_placement.placement(),
+            environment,
+            client_id: pod_client.as_ref(),
+        };
         if egress_forward_rules {
-            let placement = self.egress_forward_rules_placement(
-                sandbox.id,
-                pod_create_context.direct_node_name(),
-                node_group_placement.placement(),
-                environment.as_ref(),
+            let placement = self.egress_forward_rules_placement_for_build(
+                &sandbox,
+                &claim.row,
+                pod_inputs.clone(),
+                pod_create_context,
             );
             self.retire_unmaterialized_claim_on_error(
                 &sandbox,
@@ -2135,14 +2154,6 @@ impl KubernetesSubstrate {
             )
             .await?;
         }
-        let network_policy_generation = network_policy.generation;
-        let network_policy_json = serde_json::to_string(&network_policy.policy).map_err(|err| {
-            SubstrateError::Failed {
-                message: format!("failed to serialize network policy: {err}"),
-            }
-        })?;
-        ensure_network_policy_annotation_size(&network_policy_json)?;
-        let sandbox_owner = self.store.sandbox_owner_for_user(sandbox.user_id);
 
         // Sweep of lingering older-generation pods before a restore create — a
         // create prerequisite, not best-effort. An interrupted re-drive can
@@ -2219,22 +2230,7 @@ impl KubernetesSubstrate {
         witness.unsent_fresh_pod = None;
         let pod_result = create_sandbox_pod(
             &self.k8s,
-            self.sandbox_pod_request(
-                &sandbox,
-                &claim.row,
-                SandboxPodRequestInputs {
-                    sandbox_owner: &sandbox_owner,
-                    auto_lifecycle_json: &auto_lifecycle_json,
-                    network_policy_json: &network_policy_json,
-                    network_policy_generation,
-                    expected_network_policy_ref,
-                    egress_forward_rules,
-                    node_group_placement: node_group_placement.placement(),
-                    environment,
-                    client_id: pod_client.as_ref(),
-                },
-                pod_create_context,
-            ),
+            self.sandbox_pod_request(&sandbox, &claim.row, pod_inputs, pod_create_context),
         )
         .await;
         let (pod, created) = match pod_result {

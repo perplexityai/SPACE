@@ -113,6 +113,7 @@ pub(super) fn kube_error_for_substrate(operation: &str, err: KubeError) -> Subst
 /// Context describing how a sandbox pod should be built. Parsed by the
 /// substrate entry point (start vs user-restore vs cluster-controller
 /// evacuation) and consumed by [`KubernetesSubstrate::sandbox_pod_request`].
+#[derive(Clone, Copy)]
 pub(super) enum PodCreateContext<'a> {
     /// First start of a sandbox; no source-node affinity, no extra tolerations.
     OnDemand,
@@ -120,6 +121,7 @@ pub(super) enum PodCreateContext<'a> {
     Restore(RestoreContext<'a>),
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum RestoreContext<'a> {
     /// User-initiated restore. Carries restore intent to the pod even when a
     /// durable snapshot lets scheduler choose any eligible node.
@@ -152,6 +154,7 @@ pub(super) enum RestoreContext<'a> {
 /// each one has to be materialized before the (synchronous) build — two JSON
 /// encodings and a database read — and because passing them individually puts
 /// the builder over clippy's argument ceiling.
+#[derive(Clone)]
 pub(super) struct SandboxPodRequestInputs<'a> {
     pub(super) sandbox_owner: &'a SandboxOwner,
     pub(super) auto_lifecycle_json: &'a str,

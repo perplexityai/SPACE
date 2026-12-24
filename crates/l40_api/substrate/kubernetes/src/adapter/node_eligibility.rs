@@ -199,17 +199,19 @@ pub(crate) fn network_slot_headroom(
 
 impl KubernetesSubstrate {
     /// Checks that a Pod for `sandbox_id` whose policy has egress forward
-    /// rules has a node to run on, from the Node cache. Both refusals are
+    /// rules has a node to run on, from the Node cache, before the Pod's
+    /// execution is claimed or a Pod is deleted for it. Both refusals are
     /// `Unavailable`, which the caller retries. Pinned to `pinned_node` (a
     /// local-only restore or a stopped start), a cached node that doesn't
     /// publish the label refuses, with a message that names the node; a node
     /// the cache doesn't have keeps the pin, with kubelet's affinity check as
-    /// the backstop. Unpinned, it refuses when no node the Pod's affinity
-    /// admits publishes the label: a schedulable sandbox node in the node
-    /// group `node_group_placement` admits that publishes the `environment`
-    /// the Pod requires and, with the SSD-headroom-tier affinity on, isn't
-    /// `ssd-placement-blocked`. A cold Node cache passes, and the Pod's
-    /// required affinity places it.
+    /// the backstop. Unpinned, it refuses when no schedulable sandbox node
+    /// publishes the label in the node group `node_group_placement` admits,
+    /// with the `environment` the Pod requires and, with the SSD-headroom-tier
+    /// affinity on, without `ssd-placement-blocked`. Those are only some of
+    /// the Pod's constraints, so a pass here doesn't mean the Pod fits:
+    /// [`Self::egress_forward_rules_pod_placement`] decides that from the
+    /// rendered Pod before it's sent. A cold Node cache passes.
     pub(crate) fn egress_forward_rules_placement(
         &self,
         sandbox_id: SandboxId,
@@ -258,6 +260,66 @@ impl KubernetesSubstrate {
                     "sandbox {sandbox_id}'s network policy has egress forward rules, and no \
                      schedulable sandbox node it can run on publishes the {} node label",
                     pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL
+                ),
+            })
+        }
+    }
+
+    /// Checks that `pod`, rendered for `sandbox_id` whose policy has egress
+    /// forward rules, has a cached node that publishes the label and that the
+    /// Pod's `nodeSelector` and required node affinity admit. A Pod bound by
+    /// `spec.nodeName` checks that node: a cached node without the label, or
+    /// one those constraints don't admit, refuses with a message that names
+    /// it, and a node the cache doesn't have passes, with kubelet's affinity
+    /// check as the backstop. Any other Pod refuses unless a ready, uncordoned
+    /// node publishes the label and
+    /// [`pplx_space_sandbox_pod::pod_node_affinity_admits`] admits it. Taints
+    /// aren't evaluated, because the API server can add tolerations the
+    /// rendered Pod doesn't carry. Refusals are `Unavailable`, which the
+    /// caller retries. A cold Node cache passes.
+    pub(crate) fn egress_forward_rules_pod_placement(
+        &self,
+        sandbox_id: SandboxId,
+        pod: &Pod,
+    ) -> Result<(), SubstrateError> {
+        if !self.k8s.caches.nodes_ready() {
+            return Ok(());
+        }
+        let Some(spec) = pod.spec.as_ref() else {
+            return Ok(());
+        };
+        let label = pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL;
+        if let Some(node_name) = spec.node_name.as_deref() {
+            let Some(node) = self.k8s.caches.node_by_name(node_name) else {
+                return Ok(());
+            };
+            let reason = if !node_publishes_egress_forward_rules(&node) {
+                format!("which doesn't publish the {label} node label")
+            } else if !pplx_space_sandbox_pod::pod_node_affinity_admits(spec, &node) {
+                "which the Pod's node selector or required node affinity doesn't admit".to_string()
+            } else {
+                return Ok(());
+            };
+            return Err(SubstrateError::Unavailable {
+                message: format!(
+                    "sandbox {sandbox_id}'s network policy has egress forward rules, and it can \
+                     only run on node {node_name}, {reason}"
+                ),
+            });
+        }
+        let fits = self.k8s.caches.nodes.state().iter().any(|node| {
+            node_schedulable(node)
+                && node_publishes_egress_forward_rules(node)
+                && pplx_space_sandbox_pod::pod_node_affinity_admits(spec, node)
+        });
+        if fits {
+            Ok(())
+        } else {
+            Err(SubstrateError::Unavailable {
+                message: format!(
+                    "sandbox {sandbox_id}'s network policy has egress forward rules, and no \
+                     schedulable sandbox node the Pod's node affinity admits publishes the \
+                     {label} node label"
                 ),
             })
         }

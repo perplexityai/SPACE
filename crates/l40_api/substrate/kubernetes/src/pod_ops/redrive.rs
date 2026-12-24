@@ -1185,12 +1185,23 @@ impl KubernetesSubstrate {
             let environment = self
                 .resolve_pod_environment(sandbox, &cross_node_context)
                 .await?;
+            let pod_inputs = SandboxPodRequestInputs {
+                sandbox_owner: &sandbox_owner,
+                auto_lifecycle_json: &auto_lifecycle_json,
+                network_policy_json: &network_policy_json,
+                network_policy_generation: network_policy.generation,
+                expected_network_policy_ref,
+                egress_forward_rules,
+                node_group_placement: node_group_placement.placement(),
+                environment,
+                client_id,
+            };
             if egress_forward_rules {
-                self.egress_forward_rules_placement(
-                    sandbox.id,
-                    None,
-                    node_group_placement.placement(),
-                    environment.as_ref(),
+                self.egress_forward_rules_placement_for_build(
+                    sandbox,
+                    &claim.row,
+                    pod_inputs.clone(),
+                    cross_node_context,
                 )?;
             }
 
@@ -1211,22 +1222,7 @@ impl KubernetesSubstrate {
             };
             let cross_node_pod = match create_sandbox_pod(
                 &self.k8s,
-                self.sandbox_pod_request(
-                    sandbox,
-                    &claim.row,
-                    SandboxPodRequestInputs {
-                        sandbox_owner: &sandbox_owner,
-                        auto_lifecycle_json: &auto_lifecycle_json,
-                        network_policy_json: &network_policy_json,
-                        network_policy_generation: network_policy.generation,
-                        expected_network_policy_ref,
-                        egress_forward_rules,
-                        node_group_placement: node_group_placement.placement(),
-                        environment,
-                        client_id,
-                    },
-                    cross_node_context,
-                ),
+                self.sandbox_pod_request(sandbox, &claim.row, pod_inputs, cross_node_context),
             )
             .await
             {
