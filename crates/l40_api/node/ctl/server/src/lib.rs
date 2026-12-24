@@ -50,6 +50,8 @@ use tracing::Instrument as _;
 
 mod cluster_reconcile_trigger;
 mod dirty_state;
+#[cfg(feature = "kubernetes")]
+mod egress_forward_rules_label;
 mod facets;
 mod firewall_rules;
 #[cfg(feature = "kubernetes")]
@@ -815,6 +817,20 @@ pub async fn run(
             None
         }
     };
+    #[cfg(feature = "kubernetes")]
+    let mut egress_forward_rules_label = egress_forward_rules_label::LabelTask::start(
+        kubernetes_controller
+            .as_ref()
+            .map(kubernetes_controller::Controller::egress_forward_rules_node_label),
+        poll_interval(poll_interval_secs),
+        shutdown_token.child_token(),
+    );
+    #[cfg(feature = "kubernetes")]
+    let egress_forward_rules_label_ended = egress_forward_rules_label.ended();
+    #[cfg(not(feature = "kubernetes"))]
+    let egress_forward_rules_label_ended =
+        std::future::pending::<Result<(), tokio::task::JoinError>>();
+    tokio::pin!(egress_forward_rules_label_ended);
     let node_manager = pplx_space_node_mgr_client::lazy();
     let worker = NodeCtlWorker {
         db: db.clone(),
@@ -929,6 +945,15 @@ pub async fn run(
                 .take()
                 .expect("service mutex held until shutdown")
                 .hard_exit(1, "node-ctl firewall rules delivery ended unexpectedly");
+        }
+        // Only a panic ends it before shutdown: fail as delivery does.
+        ended = &mut egress_forward_rules_label_ended => {
+            shutdown_token.cancel();
+            tracing::error!(?ended, "node-ctl egress forward rules label task ended");
+            service_mutex
+                .take()
+                .expect("service mutex held until shutdown")
+                .hard_exit(1, "node-ctl egress forward rules label task ended unexpectedly");
         }
         result = &mut worker_task => {
             let shutting_down = shutdown_token.is_cancelled();

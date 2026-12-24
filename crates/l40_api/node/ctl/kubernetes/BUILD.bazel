@@ -3,6 +3,7 @@ load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 space_rust_library(
     name = "lib",
     srcs = [
+        "src/egress_forward_rules.rs",
         "src/environment_labels.rs",
         "src/host_cpu.rs",
         "src/lib.rs",
@@ -15,6 +16,7 @@ space_rust_library(
         "src/template_pull_requests.rs",
     ],
     aliases = {
+        "//crates/l10_foundation/capability/probe:lib": "pplx_space_capability_probe",
         "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
         "//crates/l10_foundation/kube/client:lib": "pplx_space_kube_client",
         "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
@@ -33,6 +35,7 @@ space_rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/l10_foundation/capability/probe:lib",
         "//crates/l10_foundation/common/grpc/transport:lib",
         "//crates/l10_foundation/kube/client:lib",
         "//crates/l10_foundation/metrics/emit:lib",
@@ -58,6 +61,8 @@ space_rust_library(
 space_rust_test(
     name = "unit_test",
     srcs = [
+        "src/egress_forward_rules.rs",
+        "src/egress_forward_rules/tests.rs",
         "src/environment_labels.rs",
         "src/environment_labels/tests.rs",
         "src/host_cpu.rs",
@@ -78,6 +83,7 @@ space_rust_test(
         "src/template_pull_requests/tests.rs",
     ],
     aliases = {
+        "//crates/l10_foundation/capability/probe:lib": "pplx_space_capability_probe",
         "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
         "//crates/l10_foundation/content/digest:lib": "pplx_space_content_digest",
         "//crates/l10_foundation/kube/client:lib": "pplx_space_kube_client",
@@ -101,6 +107,7 @@ space_rust_test(
     },
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/l10_foundation/capability/probe:lib",
         "//crates/l10_foundation/common/grpc/transport:lib",
         "//crates/l10_foundation/content/digest:lib",
         "//crates/l10_foundation/kube/client:lib",
@@ -116,6 +123,7 @@ space_rust_test(
         "@crates//:k8s-openapi-0.28.0",
         "@crates//:kube-4.2.1",
         "@crates//:serde_json-1.0.157",
+        "@crates//:tempfile-3.27.0",
         "@crates//:thiserror-2.0.20",
         "@crates//:tokio-1.53.3",
         "@crates//:tokio-util-0.7.19",
