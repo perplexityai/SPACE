@@ -164,6 +164,23 @@ fn awaiting_activation_response(
     )
 }
 
+/// Whether the sandbox's runtime or its latest teardown job is of a newer
+/// generation.
+fn newer_generation_owns_teardown(
+    db: &crate::db::Connection,
+    sandbox_id: &str,
+    execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
+) -> Result<bool, Status> {
+    let db_error = |error| Status::internal(format!("db error: {error}"));
+    let view = crate::db::read::sandbox_view(db, sandbox_id);
+    let runtime = view.runtime_execution_generation().map_err(db_error)?;
+    let job = view.teardown().latest().map_err(db_error)?;
+    Ok(runtime
+        .into_iter()
+        .chain(job.map(|job| job.execution_generation))
+        .any(|generation| generation > execution_generation))
+}
+
 fn deleted_teardown_suspend_response(
     started_at: std::time::Instant,
 ) -> Response<PrepareTeardownSuspendResponse> {
@@ -485,6 +502,18 @@ impl SandboxManagerService {
                 event_trigger,
             ) {
                 Err(error) if error.code() == tonic::Code::Aborted => {
+                    if newer_generation_owns_teardown(
+                        &*self.db_conn()?,
+                        &sandbox_id_string,
+                        execution_generation,
+                    )? {
+                        return Ok(teardown_suspend_prepare_response(
+                            TeardownSuspendOutcome::Superseded,
+                            Some("a newer local execution owns generation suspend".to_string()),
+                            crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Superseded,
+                            metric_started_at,
+                        ));
+                    }
                     return Ok(awaiting_activation_response(metric_started_at));
                 }
                 completed => completed?,
@@ -1378,7 +1407,7 @@ impl SandboxManagerService {
     }
 
     /// Bind the generation's running job to its backed-up artifact. Aborted if
-    /// an activation has ended that job.
+    /// an activation at its generation or a newer execution has ended that job.
     fn complete_teardown_suspend_operation(
         &self,
         sandbox_id: &str,
@@ -1394,13 +1423,14 @@ impl SandboxManagerService {
                 .ok_or_else(|| Status::not_found("sandbox record no longer exists"))?;
             let is_ready = status.is_ready_for(execution_generation);
             if !is_ready
-                && crate::db::read::sandbox_view(&db, sandbox_id)
-                    .teardown()
-                    .ended_by_activation(execution_generation)
-                    .map_err(|error| Status::internal(format!("db error: {error}")))?
+                && (newer_generation_owns_teardown(&db, sandbox_id, execution_generation)?
+                    || crate::db::read::sandbox_view(&db, sandbox_id)
+                        .teardown()
+                        .ended_by_activation(execution_generation)
+                        .map_err(|error| Status::internal(format!("db error: {error}")))?)
             {
                 return Err(Status::aborted(
-                    "an activation ended this generation's suspend",
+                    "an activation or a newer execution ended this generation's suspend",
                 ));
             }
             let artifact_id = status

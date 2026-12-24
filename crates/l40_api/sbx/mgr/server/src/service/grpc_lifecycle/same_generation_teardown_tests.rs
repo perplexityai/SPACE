@@ -561,20 +561,26 @@ async fn a_claim_before_the_begin_is_pending() {
     }
 }
 
+/// The backup of the artifact the sandbox is suspended on completes.
+fn back_up(service: &SandboxManagerService, id: &str) {
+    let db = service.db.lock().unwrap();
+    let artifact = crate::db::teardown_suspend_status(&db, id)
+        .unwrap()
+        .unwrap()
+        .artifact
+        .unwrap()
+        .local_artifact_id;
+    crate::db::mark_local_artifact_backup_completed(&db, &artifact.to_string()).unwrap();
+}
+
 /// An activation that ends the job and is rolled back before the request
 /// completes it leaves nothing to complete: the request waits.
 #[tokio::test]
 async fn an_activation_before_the_completion_is_pending() {
     let conn = crate::db::test_conn();
     let id = suspended_by_pod_a(&conn);
-    let artifact = crate::db::teardown_suspend_status(&conn, &id)
-        .unwrap()
-        .unwrap()
-        .artifact
-        .unwrap()
-        .local_artifact_id;
-    crate::db::mark_local_artifact_backup_completed(&conn, &artifact.to_string()).unwrap();
     let service = service_with_runtime_probe(conn, true);
+    back_up(&service, &id);
 
     assert_pending(
         begin_with_change_before(
@@ -594,38 +600,75 @@ async fn an_activation_before_the_completion_is_pending() {
     );
 }
 
-/// A newer execution's runtime still supersedes the request.
+/// A newer execution's runtime or teardown job still supersedes the request.
 #[tokio::test]
 async fn a_newer_generation_before_the_write_supersedes() {
-    for state in [SandboxState::Started, SandboxState::Suspended] {
+    type Change = fn(&SandboxManagerService, &str);
+    fn newer() -> ExecutionGeneration {
+        ExecutionGeneration::new(GENERATION + 1).unwrap()
+    }
+    let runtime: Change = |service, id| {
+        let db = service.db.lock().unwrap();
+        crate::db::update_runtime_fields(&db, id.parse().unwrap(), runtime_fields(newer(), 9))
+            .unwrap();
+        db.execute("UPDATE sandboxes SET state = 'started' WHERE id = ?1", [id])
+            .unwrap();
+    };
+    let rollback_then_runtime: Change = |service, id| {
+        roll_back_in_pod_b(service, id);
+        let db = service.db.lock().unwrap();
+        crate::db::update_runtime_fields(&db, id.parse().unwrap(), runtime_fields(newer(), 9))
+            .unwrap();
+    };
+    let job: Change = |service, id| {
+        crate::db::bind_suspended_teardown_operation(&service.db.lock().unwrap(), id, newer())
+            .unwrap();
+    };
+    let mut unexpected = Vec::new();
+    for (name, setup, write, change) in [
+        (
+            "begin",
+            (|service, id| restore_in_pod_b(service, id, SandboxState::Started)) as Change,
+            TeardownSuspendWrite::Open,
+            runtime,
+        ),
+        (
+            "bind",
+            roll_back_in_pod_b,
+            TeardownSuspendWrite::Open,
+            runtime,
+        ),
+        (
+            "completion, runtime",
+            back_up,
+            TeardownSuspendWrite::Complete,
+            runtime,
+        ),
+        (
+            "completion, rollback then runtime",
+            back_up,
+            TeardownSuspendWrite::Complete,
+            rollback_then_runtime,
+        ),
+        (
+            "completion, job",
+            back_up,
+            TeardownSuspendWrite::Complete,
+            job,
+        ),
+    ] {
         let conn = crate::db::test_conn();
         let id = suspended_by_pod_a(&conn);
         let service = service_with_runtime_probe(conn, true);
-        if state == SandboxState::Suspended {
-            roll_back_in_pod_b(&service, &id);
-        } else {
-            restore_in_pod_b(&service, &id, state);
-        }
+        setup(&service, &id);
 
-        let response =
-            begin_with_change_before(&service, &id, TeardownSuspendWrite::Open, |service, id| {
-                let newer = ExecutionGeneration::new(GENERATION + 1).unwrap();
-                let db = service.db.lock().unwrap();
-                crate::db::update_runtime_fields(
-                    &db,
-                    id.parse().unwrap(),
-                    runtime_fields(newer, 9),
-                )
-                .unwrap();
-                db.execute("UPDATE sandboxes SET state = 'started' WHERE id = ?1", [id])
-                    .unwrap();
-            })
+        let outcome = begin_with_change_before(&service, &id, write, change)
             .await
-            .unwrap();
-        assert_eq!(
-            response.outcome(),
-            crate::proto::TeardownSuspendOutcome::Superseded,
-            "{state}"
-        );
+            .map(|response| response.outcome())
+            .map_err(|error| error.to_string());
+        if outcome != Ok(crate::proto::TeardownSuspendOutcome::Superseded) {
+            unexpected.push((name, outcome));
+        }
     }
+    assert!(unexpected.is_empty(), "{unexpected:#?}");
 }
