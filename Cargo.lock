@@ -11256,6 +11256,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-template-runtime-render"
+version = "0.8.3"
+dependencies = [
+ "pplx-space-template-runtime",
+ "tar",
+]
+
+[[package]]
 name = "pplx-space-template-store"
 version = "0.8.3"
 dependencies = [
