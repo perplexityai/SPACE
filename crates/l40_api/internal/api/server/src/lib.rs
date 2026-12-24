@@ -28,12 +28,13 @@ mod runtime_desired_state;
 mod runtime_provisioning_cohort;
 mod sandbox_service_ports;
 mod trusted_storage;
+pub mod usage;
 mod visibility_observations;
 
-pub use run::run;
 pub use run::{
     DEFAULT_LISTEN_ADDR, InternalApiRunConfig, NodeIdError, RunInternalApiError, SERVICE_NAME,
 };
+pub use run::{run, run_with_usage};
 
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -297,6 +298,10 @@ fn published_node_status_db(status: PublishedNodeStatus) -> Result<PublishedNode
 
 #[derive(Clone)]
 pub struct ClusterApiService {
+    usage: Option<std::sync::Arc<usage::Receiver>>,
+    /// Pool for best-effort usage reads, sidelined like visibility_db so they
+    /// never hold a connection inventory or lifecycle calls need.
+    usage_db: Db,
     ingress_activation: Option<std::sync::Arc<dyn ingress_activation::IngressActivation>>,
     /// Set when session routes ask the lifecycle owner for started recovery
     /// (`SPACE_SESSION_ROUTE_STARTED_RECOVERY_ENABLED`); it paces their
@@ -632,6 +637,8 @@ impl ClusterApiService {
         let template_releases_store =
             template_releases_store::TemplateReleasesStore::new(db.clone());
         Self {
+            usage: None,
+            usage_db: db.clone(),
             ingress_activation: None,
             session_route_started_recovery: None,
             reserved_template_names: template_publication::ReservedTemplateNames::default(),
@@ -1472,9 +1479,17 @@ impl ClusterApiService {
         value: &str,
         role_hint: Option<SpaceNodeRole>,
     ) -> Result<OriginNode, Status> {
+        Self::resolve_origin_node_id_on(&self.db, value, role_hint).await
+    }
+
+    async fn resolve_origin_node_id_on(
+        db: &Db,
+        value: &str,
+        role_hint: Option<SpaceNodeRole>,
+    ) -> Result<OriginNode, Status> {
         let value = trimmed_required(value, "origin_node_id")?;
         if let Ok(node_id) = value.parse::<NodeId>() {
-            return registered_origin_node(&self.db, &value, node_id, role_hint).await;
+            return registered_origin_node(db, &value, node_id, role_hint).await;
         }
 
         let Some(role_hint) = role_hint else {
@@ -1482,7 +1497,7 @@ impl ClusterApiService {
                 "node role is required when origin_node_id is a Kubernetes node name",
             ));
         };
-        let row = node_lookup::live_k8s_node_by_name(&self.db, &value, role_hint)
+        let row = node_lookup::live_k8s_node_by_name(db, &value, role_hint)
             .await
             .map_err(|err| Status::internal(format!("resolve Kubernetes origin node: {err}")))?;
         let Some(row) = row else {

@@ -417,6 +417,23 @@ static BY_ID_SQL: LazyLock<String> = LazyLock::new(|| {
     ))
 });
 
+/// Read only attribution for legacy usage reports, including tombstones.
+/// Treat pathological older documents as unknown rather than caching
+/// unbounded data or silently truncating individual fields.
+pub async fn usage_owner(
+    executor: impl Executor<'_>,
+    id: SandboxId,
+) -> Result<Option<(Option<uuid::Uuid>, SandboxMetadata)>, DbError> {
+    let row = sqlx::query_as::<_, (Option<uuid::Uuid>, Json<SandboxMetadata>)>(sql!(
+        "SELECT tenant_id, metadata FROM sandboxes
+         WHERE id = $1 AND octet_length(metadata::text) <= 524288"
+    ))
+    .bind(id)
+    .fetch_optional(executor.into_sqlx())
+    .await?;
+    Ok(row.map(|(tenant, Json(labels))| (tenant, labels)))
+}
+
 /// One sandbox's response row, any lifecycle; `None` when there is no row.
 pub async fn by_id(executor: impl Executor<'_>, id: SandboxId) -> Result<Option<Sandbox>, DbError> {
     Ok(

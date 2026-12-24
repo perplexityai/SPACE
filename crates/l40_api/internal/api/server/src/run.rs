@@ -25,6 +25,7 @@ pub const SERVICE_NAME: &str = "space-cluster-api";
 /// Application name of the template-visibility sideline pool, kept distinct
 /// from [`SERVICE_NAME`] so `pg_stat_activity` attributes a blocked lookup to
 /// the sideline pool rather than to the general one.
+const USAGE_POOL_APPLICATION_NAME: &str = "space-cluster-api-usage";
 const VISIBILITY_POOL_APPLICATION_NAME: &str = "space-cluster-api-visibility";
 
 /// Application name of the runtime environment catalog sideline pool, distinct
@@ -64,6 +65,12 @@ const VISIBILITY_POOL_MAX_CONNECTIONS: std::num::NonZeroU32 =
 /// `space_user` query is affected.
 const VISIBILITY_POOL_STATEMENT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_millis(500);
+
+/// Usage reports read one node row by key, and an old sandbox's owner once per
+/// counter epoch. Below the receiver's 750 ms admission bound.
+const USAGE_POOL_MAX_CONNECTIONS: std::num::NonZeroU32 =
+    std::num::NonZeroU32::new(8).expect("8 is non-zero");
+const USAGE_POOL_STATEMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Connection ceiling for the runtime environment catalog sideline pool. The
 /// read is one primary-key scan of a table of a few rows, once per admitted
@@ -120,6 +127,8 @@ pub enum RunInternalApiError {
     Pool(#[source] pplx_space_postgres_pool::DatabaseConnectOptionsError),
     #[error("failed to initialize the cluster API template-visibility pool")]
     VisibilityPool(#[source] pplx_space_postgres_pool::DatabaseConnectOptionsError),
+    #[error("failed to initialize the cluster API usage pool")]
+    UsagePool(#[source] pplx_space_postgres_pool::DatabaseConnectOptionsError),
     #[error("failed to initialize the cluster API runtime environment catalog pool")]
     RuntimeCatalogPool(#[source] pplx_space_postgres_pool::DatabaseConnectOptionsError),
     #[error("failed to build the cluster API reflection service")]
@@ -139,6 +148,15 @@ pub enum RunInternalApiError {
 pub async fn run(
     config: InternalApiRunConfig,
     shutdown_token: CancellationToken,
+) -> Result<(), RunInternalApiError> {
+    run_with_usage(config, shutdown_token, None).await
+}
+
+/// Supply the local encoder before enabling any workers.
+pub async fn run_with_usage(
+    config: InternalApiRunConfig,
+    shutdown_token: CancellationToken,
+    usage: Option<crate::usage::Receiver>,
 ) -> Result<(), RunInternalApiError> {
     let route_ed25519_authority = Some(std::sync::Arc::new(
         pplx_space_api_route::ed25519::SpaceApiRouteEd25519Authority::load_required_from_env()
@@ -223,6 +241,19 @@ pub async fn run(
     .await
     .map_err(RunInternalApiError::ClusterApiService)?
     .with_visibility_pool(visibility_pool);
+    if let Some(usage) = usage {
+        svc.usage_db = pplx_space_postgres_pool::connect_space_user_sideline_pool_lazy(
+            &database_url,
+            USAGE_POOL_APPLICATION_NAME,
+            pplx_space_postgres_pool::SidelineOptions {
+                max_connections: USAGE_POOL_MAX_CONNECTIONS,
+                statement_timeout: Some(USAGE_POOL_STATEMENT_TIMEOUT),
+            },
+        )
+        .map_err(RunInternalApiError::UsagePool)?
+        .into();
+        svc.usage = Some(std::sync::Arc::new(usage));
+    }
     // The provisioning recipe's catalog read is best-effort too: a failed read
     // omits the recipe and still serves the policy. Sidelined so a blocked
     // `runtime_environments` read can't drain the pool the policy and node

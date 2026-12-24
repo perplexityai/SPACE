@@ -53,6 +53,7 @@ space_rust_library(
         "src/template_visibility_cache.rs",
         "src/test_support.rs",
         "src/trusted_storage.rs",
+        "src/usage.rs",
         "src/visibility_observations.rs",
     ],
     aliases = {
@@ -199,6 +200,7 @@ space_rust_library(
         "@crates//:base64-0.23.1",
         "@crates//:k8s-openapi-0.28.0",
         "@crates//:kube-4.2.1",
+        "@crates//:prost-0.14.4",
         "@crates//:prost-types-0.14.4",
         "@crates//:serde-1.0.229",
         "@crates//:serde_json-1.0.157",
@@ -314,6 +316,7 @@ space_rust_test(
         "src/tests/template_node_identity.rs",
         "src/trusted_storage.rs",
         "src/trusted_storage/tests.rs",
+        "src/usage.rs",
         "src/visibility_observations.rs",
         "src/visibility_observations_tests.rs",
         "tests/support/published_state.rs",
