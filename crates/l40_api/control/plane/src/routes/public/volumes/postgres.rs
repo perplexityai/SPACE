@@ -304,10 +304,12 @@ impl PostgresVolumeStore {
         if !row.free {
             return Ok(Deleted::InUse);
         }
-        // The store's delete removes no row in three cases: no row has the
-        // id, the row is of another organization, the row is expired. A
-        // read finds no volume in each of them, so each is `NotFound`, the
-        // answer of the read. None of them is `InUse`.
+        // The store's delete removes no row in four cases: no row has the
+        // id, the row is of another organization, the row is expired, the
+        // volume is in use. The fourth is not met here: the row is locked
+        // and the read above found the volume free. A read finds no volume
+        // in each of the other three, so each is `NotFound`, the answer of
+        // the read. None of them is `InUse`.
         let removed = pplx_space_volume_store::delete_volume(&mut tx, org_id, id).await?;
         tx.commit().await?;
         Ok(if removed {

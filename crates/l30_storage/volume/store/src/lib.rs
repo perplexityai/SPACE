@@ -165,17 +165,26 @@ macro_rules! mounted_sql {
 /// A mount row is looked for in the snapshot of the statement.
 const AVAILABLE_SQL: &str = concat!("(", unbound_sql!(), " AND NOT ", mounted_sql!("v.id"), ")");
 
-/// The rule that a volume is expired, as a SQL predicate on a `volumes` row
-/// aliased `v`: it is not in use, and its `created_at` is [`VOLUME_LIFETIME`]
-/// or more before the database's `now()`. A row that is exactly that old is
-/// expired. A volume in use is not expired at any age.
+/// The age of the expiry rule, as a SQL predicate on a `volumes` row aliased
+/// `v`: its `created_at` is [`VOLUME_LIFETIME`] or more before the database's
+/// `now()`. A row that is exactly that old is old enough. This is the only
+/// place that states the age.
 ///
-/// This is the only place that states the rule. `now()` is the start time of
-/// the caller's transaction, so all verbs called in one transaction judge by
-/// the same instant.
-fn expired_sql() -> String {
+/// `now()` is the start time of the caller's transaction, so all verbs called
+/// in one transaction judge by the same instant.
+fn old_enough_sql() -> String {
     let lifetime_secs = VOLUME_LIFETIME.as_secs();
-    format!("{AVAILABLE_SQL} AND v.created_at <= now() - INTERVAL '{lifetime_secs} seconds'")
+    format!("v.created_at <= now() - INTERVAL '{lifetime_secs} seconds'")
+}
+
+/// The rule that a volume is expired, as a SQL predicate on a `volumes` row
+/// aliased `v`: it is not in use, and it is old enough ([`old_enough_sql`]).
+/// A volume in use is not expired at any age.
+///
+/// This is the only place that states the rule.
+fn expired_sql() -> String {
+    let old_enough = old_enough_sql();
+    format!("{AVAILABLE_SQL} AND {old_enough}")
 }
 
 /// What [`judge_locked_volume`] reads of a `volumes` row.
@@ -449,13 +458,13 @@ pub async fn delete_volume(
     id: Uuid,
 ) -> Result<bool, DbError> {
     static QUERY: LazyLock<String> = LazyLock::new(|| {
-        let expired = expired_sql();
+        let old_enough = old_enough_sql();
         sql!(format!(
             "DELETE FROM volumes v
               WHERE v.id = $1
                 AND v.org_id = $2
                 AND {AVAILABLE_SQL}
-                AND NOT ({expired})"
+                AND NOT ({old_enough})"
         ))
     });
     let result = sqlx::query(sqlx::AssertSqlSafe(QUERY.as_str()))

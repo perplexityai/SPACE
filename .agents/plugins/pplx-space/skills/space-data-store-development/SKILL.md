@@ -149,6 +149,10 @@ Exemplar: `crates/l30_storage/sandbox/store` (`pplx-space-sandbox-store`, the
   warm against different releases of one digest. Build the statement once,
   bind every value, and keep the rest of the statement whole at its query
   site.
+- Another is `pplx_space_volume_store`'s single definition, inside that crate,
+  of a volume that is not in use and of one that is expired (`unbound_sql!`
+  and `mounted_sql!` joined into `AVAILABLE_SQL`, then into `expired_sql`):
+  its reads, its delete, its expiry pass and its lock have to agree.
 - Another is the column list of one row type read from one table: a shared
   constant of that table's bare column names, with no expressions, aliases, or
   joined columns, matching one `FromRow` struct field for field. Interpolate it
