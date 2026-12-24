@@ -57,6 +57,7 @@ go_library(
         "cgroup.go",
         "data_plane_proxy.go",
         "env_contract_bazel_generated.go",
+        "execution_teardown.go",
         "guarded_policy.go",
         "identity.go",
         "lifecycle.go",
