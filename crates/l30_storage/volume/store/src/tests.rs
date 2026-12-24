@@ -1103,6 +1103,12 @@ async fn lock_volume_owner_reads_the_user_of_the_row_of_the_organization() -> Te
     Ok(())
 }
 
+/// Insert the row of the sandbox that the tests of the lock bind a volume to
+/// and mount it in. A bound volume names a sandbox that has its row.
+async fn insert_the_bound_sandbox(pool: &sqlx::PgPool) -> TestResult {
+    crate::in_use_tests::insert_sandbox(pool, id(900), SEED_ORG_ID, SEED_USER_ID).await
+}
+
 /// Give `volume` the bind state `state`, with a sandbox and, for
 /// `failed_bound`, a failure reason, as the two CHECK constraints of the
 /// table ask. `available` takes the sandbox and the reason away. No verb
@@ -1131,6 +1137,7 @@ async fn set_bind_state(executor: impl Executor<'_>, volume: Uuid, state: &str) 
 #[tokio::test]
 async fn lock_volume_owner_reads_a_row_that_is_not_available_as_not_free() -> TestResult {
     let db = pg_test_db().await?;
+    insert_the_bound_sandbox(&db.pool).await?;
     let org = OrgId::from_uuid(SEED_ORG_ID);
     let user_id = UserId::from_uuid(SEED_USER_ID);
     insert(&db.pool, vol(1)).await?;
@@ -1200,6 +1207,7 @@ async fn insert_mount(executor: impl Executor<'_>, volume: Uuid, path: &str) -> 
 #[tokio::test]
 async fn lock_volume_owner_reads_free_only_when_each_of_the_three_holds() -> TestResult {
     let db = pg_test_db().await?;
+    insert_the_bound_sandbox(&db.pool).await?;
     drop_the_constraints_of_a_bound_volume(&db.pool).await?;
     let org = OrgId::from_uuid(SEED_ORG_ID);
     for n in 1..=5 {
@@ -1286,6 +1294,7 @@ async fn lock_volume_owner_makes_a_write_of_a_second_connection_wait_for_its_tra
 #[tokio::test]
 async fn lock_volume_owner_reads_the_owner_that_a_writer_committed_while_it_waited() -> TestResult {
     let db = pg_test_db().await?;
+    insert_the_bound_sandbox(&db.pool).await?;
     let org = OrgId::from_uuid(SEED_ORG_ID);
     let other = id(202);
     insert_user(&db.pool, SEED_ORG_ID, other).await?;
@@ -1332,6 +1341,7 @@ async fn lock_volume_owner_reads_the_owner_that_a_writer_committed_while_it_wait
 async fn lock_volume_owner_reads_a_mount_row_that_a_writer_committed_while_it_waited() -> TestResult
 {
     let db = pg_test_db().await?;
+    insert_the_bound_sandbox(&db.pool).await?;
     drop_the_constraints_of_a_bound_volume(&db.pool).await?;
     let org = OrgId::from_uuid(SEED_ORG_ID);
     insert(&db.pool, vol(1)).await?;

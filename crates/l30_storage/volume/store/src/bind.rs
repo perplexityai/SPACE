@@ -13,9 +13,9 @@
 //!
 //! 1. [`reserve_volume`] binds the volume, takes a slot and raises the
 //!    command counter of the volume.
-//! 2. [`mark_node_asked`] records that a node is asked, which node, and the
-//!    UUID of the file system. The caller commits it before its first
-//!    command goes to the node.
+//! 2. [`mark_node_asked`] records that a node is asked, which node, the
+//!    UUID of the file system and the user and group that own it. The
+//!    caller commits it before its first command goes to the node.
 //! 3. [`confirm_volume_formatted`] records that the node made the file
 //!    system.
 //! 4. [`confirm_volume_attached`] ends the mount.
@@ -237,6 +237,13 @@ pub enum Transition {
     Refused(Refusal),
 }
 
+/// The user and the group that own the root of the file system of a volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FilesystemOwner {
+    pub uid: u32,
+    pub gid: u32,
+}
+
 /// What the store holds for the commands of a mount to its node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NodeFacts {
@@ -246,6 +253,10 @@ pub struct NodeFacts {
     pub filesystem_uuid: Uuid,
     /// Whether a node has answered that the file system is made.
     pub formatted: bool,
+    /// The owner that the command that makes the file system carries, on
+    /// its first attempt and on each repeat. `None` only for a volume whose
+    /// file system was made while the store held no owner.
+    pub owner: Option<FilesystemOwner>,
     /// The command counter of the volume.
     pub command_counter: i64,
 }
@@ -603,38 +614,71 @@ async fn refusal_of(
     Ok(open(step, &locked).err())
 }
 
-/// Set the mark that a node is asked, and the node and the UUID of the file
-/// system where the volume has none. Returns what the row then holds.
+/// The owner of the file system as a row holds it: both columns or none,
+/// each a value of 32 bits without a sign. Anything else is a decode error.
+fn owner_of(row: &PgRow) -> Result<Option<FilesystemOwner>, DbError> {
+    let uid: Option<i64> = row.try_get("owner_uid")?;
+    let gid: Option<i64> = row.try_get("owner_gid")?;
+    match (uid, gid) {
+        (None, None) => Ok(None),
+        (Some(uid), Some(gid)) => match (u32::try_from(uid), u32::try_from(gid)) {
+            (Ok(uid), Ok(gid)) => Ok(Some(FilesystemOwner { uid, gid })),
+            _ => Err(unreadable(&format!(
+                "volume owner {uid}:{gid} is no uid and gid"
+            ))),
+        },
+        _ => Err(unreadable(
+            "a volume has one of the uid and the gid of its owner",
+        )),
+    }
+}
+
+/// Set the mark that a node is asked, and the node, the UUID of the file
+/// system and its owner where the volume has none. The owner of a file
+/// system that is made is not written, also where the volume has none. A
+/// row whose owner is half a pair, or no uid and gid, is not found, so
+/// nothing is written to it. Returns what the row then holds.
 async fn write_node_asked(
     tx: &mut Tx<'_>,
     volume_id: Uuid,
     operation_id: Uuid,
     node_id: Uuid,
     new_filesystem_uuid: Uuid,
+    owner: FilesystemOwner,
 ) -> Result<NodeFacts, DbError> {
     let row = sqlx::query(sql!(
         "UPDATE volumes
             SET node_asked_at = COALESCE(node_asked_at, now()),
                 node_id = COALESCE(node_id, $4),
-                filesystem_uuid = COALESCE(filesystem_uuid, $5)
+                filesystem_uuid = COALESCE(filesystem_uuid, $5),
+                owner_uid = CASE WHEN formatted_at IS NULL
+                                 THEN COALESCE(owner_uid, $6) ELSE owner_uid END,
+                owner_gid = CASE WHEN formatted_at IS NULL
+                                 THEN COALESCE(owner_gid, $7) ELSE owner_gid END
           WHERE id = $1
             AND bind_state = $2
             AND latest_operation_id = $3
             AND (node_id IS NULL OR node_id = $4)
+            AND (owner_uid IS NULL) = (owner_gid IS NULL)
+            AND COALESCE(owner_uid BETWEEN 0 AND 4294967295
+                         AND owner_gid BETWEEN 0 AND 4294967295, TRUE)
       RETURNING node_id, filesystem_uuid, formatted_at IS NOT NULL AS formatted,
-                command_counter"
+                owner_uid, owner_gid, command_counter"
     ))
     .bind(volume_id)
     .bind(BindState::Attaching.as_str())
     .bind(operation_id)
     .bind(node_id)
     .bind(new_filesystem_uuid)
+    .bind(i64::from(owner.uid))
+    .bind(i64::from(owner.gid))
     .fetch_one(tx.into_sqlx())
     .await?;
     Ok(NodeFacts {
         node_id: row.try_get("node_id")?,
         filesystem_uuid: row.try_get("filesystem_uuid")?,
         formatted: row.try_get("formatted")?,
+        owner: owner_of(&row)?,
         command_counter: row.try_get("command_counter")?,
     })
 }
@@ -644,12 +688,21 @@ async fn write_node_asked(
 /// and only then sends the command: from here on the node may hold the
 /// disk, so [`cancel_volume_attach`] is refused.
 ///
-/// One statement sets three facts, each only where the volume has none:
-/// the mark, the node, and the UUID of the file system
-/// (`new_filesystem_uuid`, which the caller makes for this call). The answer
+/// One statement sets four facts, each only where the volume has none:
+/// the mark, the node, the UUID of the file system (`new_filesystem_uuid`,
+/// which the caller makes for this call) and the owner of the file system
+/// (`owner`, which the caller read from the node for this call). The answer
 /// holds the facts as the store has them after the call. A volume that had a
-/// UUID keeps it, and the caller sends that one to the node; so a second
-/// call for the same operation changes nothing and answers the same.
+/// UUID or an owner keeps it, and the caller sends that one to the node; so
+/// a second call for the same operation changes nothing and answers the
+/// same, and each repeat of the command that makes the file system carries
+/// the owner of the first.
+///
+/// The owner of a file system that is made never changes: the statement
+/// does not write it then, so the answer has the owner that the file system
+/// was made for, whatever `owner` is. A volume that returns to `available`
+/// without a file system loses its owner in the statement that frees it,
+/// and its next mount stores the owner of its own call.
 ///
 /// Refused when the volume is on another node ([`Refusal::OtherNode`]),
 /// when another operation reserved the volume last and when the volume is
@@ -661,12 +714,21 @@ pub async fn mark_node_asked(
     operation_id: Uuid,
     node_id: Uuid,
     new_filesystem_uuid: Uuid,
+    owner: FilesystemOwner,
 ) -> Result<AskNode, DbError> {
     let step = Step::AskNode(node_id);
     if let Some(refusal) = refusal_of(tx, org_id, volume_id, operation_id, step).await? {
         return Ok(AskNode::Refused(refusal));
     }
-    let facts = write_node_asked(tx, volume_id, operation_id, node_id, new_filesystem_uuid).await?;
+    let facts = write_node_asked(
+        tx,
+        volume_id,
+        operation_id,
+        node_id,
+        new_filesystem_uuid,
+        owner,
+    )
+    .await?;
     Ok(AskNode::Asked(facts))
 }
 
@@ -809,8 +871,9 @@ pub async fn fail_volume_attach(
     Ok(Transition::Done)
 }
 
-/// `attaching` back to `available`, only while no node was asked. The
-/// caller has removed the mount rows and the slot.
+/// `attaching` back to `available`, only while no node was asked. A volume
+/// without a file system then has no owner of one. The caller has removed
+/// the mount rows and the slot.
 async fn write_cancelled(
     tx: &mut Tx<'_>,
     volume_id: Uuid,
@@ -819,7 +882,9 @@ async fn write_cancelled(
     sqlx::query(sql!(
         "UPDATE volumes
             SET bind_state = $4,
-                bound_sandbox_id = NULL
+                bound_sandbox_id = NULL,
+                owner_uid = CASE WHEN formatted_at IS NULL THEN NULL ELSE owner_uid END,
+                owner_gid = CASE WHEN formatted_at IS NULL THEN NULL ELSE owner_gid END
           WHERE id = $1
             AND bind_state = $2
             AND latest_operation_id = $3
@@ -990,7 +1055,8 @@ pub enum NodeFile {
 /// A bound volume in one of the states `from` back to `available`: no
 /// sandbox, no failure reason and no mark. With [`NodeFile::NoneLeft`] the
 /// volume also forgets its node and that a file system was made: both were
-/// facts of the file. The caller has removed the mount rows and the slot.
+/// facts of the file. A volume that then has no file system has no owner of
+/// one. The caller has removed the mount rows and the slot.
 async fn write_released(
     tx: &mut Tx<'_>,
     volume_id: Uuid,
@@ -1009,7 +1075,11 @@ async fn write_released(
                 failure_reason = NULL,
                 node_asked_at = NULL,
                 node_id = CASE WHEN $5 THEN NULL ELSE node_id END,
-                formatted_at = CASE WHEN $5 THEN NULL ELSE formatted_at END
+                formatted_at = CASE WHEN $5 THEN NULL ELSE formatted_at END,
+                owner_uid = CASE WHEN $5 OR formatted_at IS NULL
+                                 THEN NULL ELSE owner_uid END,
+                owner_gid = CASE WHEN $5 OR formatted_at IS NULL
+                                 THEN NULL ELSE owner_gid END
           WHERE id = $1
             AND bind_state = ANY($2::TEXT[])
             AND latest_operation_id = $3
@@ -1147,8 +1217,9 @@ fn unsuccessful_end_words() -> Vec<String> {
 
 /// An abandoned attach back to `available`, only while no node was asked
 /// and only where the latest operation ended without success. `false` when the
-/// statement found no such row; nothing is then written. The caller has
-/// removed the mount rows and the slot.
+/// statement found no such row; nothing is then written. A volume without a
+/// file system then has no owner of one. The caller has removed the mount
+/// rows and the slot.
 async fn write_abandoned_cancelled(
     tx: &mut Tx<'_>,
     volume_id: Uuid,
@@ -1157,7 +1228,9 @@ async fn write_abandoned_cancelled(
     let row = sqlx::query(sql!(
         "UPDATE volumes
             SET bind_state = $4,
-                bound_sandbox_id = NULL
+                bound_sandbox_id = NULL,
+                owner_uid = CASE WHEN formatted_at IS NULL THEN NULL ELSE owner_uid END,
+                owner_gid = CASE WHEN formatted_at IS NULL THEN NULL ELSE owner_gid END
           WHERE id = $1
             AND bind_state = $2
             AND latest_operation_id = $3
@@ -1354,6 +1427,10 @@ pub struct VolumeFile {
     pub filesystem_uuid: Option<Uuid>,
     /// Whether a node has answered that the file system is made.
     pub formatted: bool,
+    /// The owner of the file system: of one that is made, or of one that a
+    /// node is asked to make. `None` when no node was asked for one yet and
+    /// when the volume was freed without a file system.
+    pub owner: Option<FilesystemOwner>,
 }
 
 /// A volume in use: the sandbox it is bound to, its latest operation, what
@@ -1467,7 +1544,8 @@ fn mount_of(row: &PgRow) -> Result<Option<BoundMount>, DbError> {
 ///
 /// An error of kind `Decode` for a row that no verb writes: a volume in use
 /// that has no mount row, no slot or no latest operation, a slot that is
-/// not a slot number, a failure reason on a volume whose attach did not
+/// not a slot number, an owner with one of its two ids or with an id that is
+/// no uid or gid, a failure reason on a volume whose attach did not
 /// fail or none on one whose attach did, a sandbox on an available volume,
 /// and a state, a reason or an access word that the code does not know.
 /// The schema refuses some of these rows.
@@ -1483,6 +1561,7 @@ pub async fn volume_binding(
                     v.failure_reason, v.command_counter, v.node_id, v.filesystem_uuid,
                     v.node_asked_at IS NOT NULL AS node_asked,
                     v.formatted_at IS NOT NULL AS formatted,
+                    v.owner_uid, v.owner_gid,
                     s.slot, m.path, m.subpath, m.access, m.operation_id
                FROM volumes v
                LEFT JOIN volume_device_slots s ON s.volume_id = v.id
@@ -1514,6 +1593,7 @@ pub async fn volume_binding(
         node_id: row.try_get("node_id")?,
         filesystem_uuid: row.try_get("filesystem_uuid")?,
         formatted: row.try_get("formatted")?,
+        owner: owner_of(row)?,
     };
     let device_slot = row
         .try_get::<Option<i64>, _>("slot")?
@@ -1686,6 +1766,8 @@ mod outside_callers {
 mod abandoned_tests;
 #[cfg(test)]
 mod binding_tests;
+#[cfg(test)]
+mod owner_tests;
 #[cfg(test)]
 mod release_tests;
 #[cfg(test)]

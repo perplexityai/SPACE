@@ -4,7 +4,6 @@
 //! row is as it was.
 
 use pplx_space_accounts::OrgId;
-use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_postgres_pool::{DbError, DbErrorKind, Executor, Tx};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -14,7 +13,8 @@ use uuid::Uuid;
 use super::tests::{
     ASKS, Ask, DATA, Facts, ask, begin, bind, bind_of, data_mount, everything, facts_of,
     fail_writes, filesystem, id, insert_for, insert_org_with_user, let_writes_pass, mounts_of,
-    node, operation, reservation, rest_of, sandbox, seed_org, slot_of, try_ask, volume_after,
+    node, operation, owner, reservation, rest_of, sandbox, seed_org, slot_of, test_db, try_ask,
+    volume_after,
 };
 use super::{
     AskNode, BOUND, Begin, BindFailureReason, BindState, MountReservation, NodeFacts, NodeFile,
@@ -141,7 +141,7 @@ async fn release_committed(
 /// nothing changes and the counter stays.
 #[tokio::test]
 async fn each_cleanup_pass_raises_the_command_counter_and_changes_nothing_else() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_on_node(&db.pool, 1, BindState::FailedBound).await?;
     let rest = rest_of(&db.pool, id(1)).await?;
     let failed = Some(BindFailureReason::MountFailed);
@@ -193,7 +193,7 @@ async fn each_cleanup_pass_raises_the_command_counter_and_changes_nothing_else()
 #[tokio::test]
 async fn a_cleanup_pass_begins_only_on_a_failed_volume_under_the_operation_it_expects() -> TestResult
 {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     let states = [
         (1, BindState::Available),
         (2, BindState::Attaching),
@@ -231,7 +231,7 @@ async fn a_cleanup_pass_begins_only_on_a_failed_volume_under_the_operation_it_ex
 #[tokio::test]
 async fn the_removal_of_a_sandbox_takes_a_bound_volume_over_from_its_latest_operation() -> TestResult
 {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     for (n, state) in (1..).zip(BOUND) {
         let case = format!("{state:?}");
         volume_on_node(&db.pool, n, state).await?;
@@ -298,7 +298,7 @@ async fn the_removal_of_a_sandbox_takes_a_bound_volume_over_from_its_latest_oper
 #[tokio::test]
 async fn release_volume_frees_a_failed_volume_and_keeps_its_node_and_its_file_system() -> TestResult
 {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_on_node(&db.pool, 1, BindState::FailedBound).await?;
     let rest = rest_of(&db.pool, id(1)).await?;
 
@@ -332,6 +332,7 @@ async fn release_volume_frees_a_failed_volume_and_keeps_its_node_and_its_file_sy
         operation(2),
         node(2),
         filesystem(2),
+        owner(2),
     )
     .await?;
     assert_eq!(other_node, AskNode::Refused(Refusal::OtherNode(node(1))));
@@ -342,6 +343,7 @@ async fn release_volume_frees_a_failed_volume_and_keeps_its_node_and_its_file_sy
         operation(2),
         node(1),
         filesystem(2),
+        owner(2),
     )
     .await?;
     assert_eq!(
@@ -350,6 +352,7 @@ async fn release_volume_frees_a_failed_volume_and_keeps_its_node_and_its_file_sy
             node_id: node(1),
             filesystem_uuid: filesystem(1),
             formatted: true,
+            owner: Some(owner(1)),
             command_counter: 2,
         })
     );
@@ -365,7 +368,7 @@ async fn release_volume_frees_a_failed_volume_and_keeps_its_node_and_its_file_sy
 /// the file system.
 #[tokio::test]
 async fn only_the_answer_that_no_file_is_left_makes_a_volume_forget_its_node() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     let stored = Some(filesystem(1));
     // (volume, what was asked before the attach failed, the node's answer,
     //  the facts after the release)
@@ -429,6 +432,7 @@ async fn only_the_answer_that_no_file_is_left_makes_a_volume_forget_its_node() -
         operation(9),
         node(2),
         filesystem(2),
+        owner(2),
     )
     .await?;
     assert_eq!(
@@ -437,6 +441,7 @@ async fn only_the_answer_that_no_file_is_left_makes_a_volume_forget_its_node() -
             node_id: node(2),
             filesystem_uuid: filesystem(1),
             formatted: false,
+            owner: Some(owner(2)),
             command_counter: 2,
         })
     );
@@ -453,7 +458,7 @@ async fn only_the_answer_that_no_file_is_left_makes_a_volume_forget_its_node() -
 #[tokio::test]
 async fn release_volume_is_refused_for_another_operation_and_from_every_other_state() -> TestResult
 {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     let states = [
         (1, BindState::Available),
         (2, BindState::Attaching),
@@ -493,7 +498,7 @@ async fn release_volume_is_refused_for_another_operation_and_from_every_other_st
 /// operation that is not the latest of the volume.
 #[tokio::test]
 async fn release_volume_of_removed_sandbox_frees_a_volume_from_every_bound_state() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     let release = Release::OfRemovedSandbox;
     for (n, state) in (1..).zip(BOUND) {
         let case = format!("{state:?}");
@@ -542,7 +547,7 @@ async fn release_volume_of_removed_sandbox_frees_a_volume_from_every_bound_state
 /// changes the operation and the counter but not the state.
 #[tokio::test]
 async fn only_the_release_at_the_removal_of_its_sandbox_leaves_attached() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_on_node(&db.pool, 1, BindState::Attached).await?;
     let before = everything(&db.pool).await?;
     let mounted = Transition::Refused(Refusal::State(BindState::Attached));
@@ -596,7 +601,7 @@ async fn only_the_release_at_the_removal_of_its_sandbox_leaves_attached() -> Tes
 /// freed and stops. The counter is not raised.
 #[tokio::test]
 async fn a_cleanup_pass_that_waits_for_a_release_finds_the_volume_freed_and_stops() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_on_node(&db.pool, 1, BindState::FailedBound).await?;
 
     // The holder has one of the pool's two connections and the pass the
@@ -650,7 +655,7 @@ async fn a_cleanup_pass_that_waits_for_a_release_finds_the_volume_freed_and_stop
 #[tokio::test]
 async fn a_release_whose_last_write_fails_changes_nothing_and_the_transaction_goes_on() -> TestResult
 {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_on_node(&db.pool, 1, BindState::FailedBound).await?;
     volume_on_node(&db.pool, 2, BindState::Attached).await?;
     let before = everything(&db.pool).await?;
@@ -684,7 +689,7 @@ async fn a_release_whose_last_write_fails_changes_nothing_and_the_transaction_go
 /// same counter value.
 #[tokio::test]
 async fn a_cleanup_whose_session_dies_before_the_commit_changes_nothing() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_on_node(&db.pool, 1, BindState::FailedBound).await?;
     let before = everything(&db.pool).await?;
     let pass = operation_on(1, OperationKind::CleanupPass, 1, 1);
@@ -730,7 +735,7 @@ async fn a_cleanup_whose_session_dies_before_the_commit_changes_nothing() -> Tes
 #[tokio::test]
 async fn the_statements_of_a_new_operation_and_of_a_release_test_the_state_and_the_operation()
 -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     for (n, state) in (1..).zip(BOUND) {
         volume_on_node(&db.pool, n, state).await?;
     }
@@ -780,7 +785,7 @@ async fn the_statements_of_a_new_operation_and_of_a_release_test_the_state_and_t
 #[tokio::test]
 async fn a_new_operation_and_a_release_refuse_a_state_word_that_the_store_does_not_know()
 -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_on_node(&db.pool, 1, BindState::Attached).await?;
     sqlx::query(sql!(
         "UPDATE volumes SET bind_state = 'detaching' WHERE id = $1"
@@ -816,7 +821,7 @@ async fn a_new_operation_and_a_release_refuse_a_state_word_that_the_store_does_n
 /// the volume gets its answer.
 #[tokio::test]
 async fn no_operation_and_no_release_finds_a_volume_of_another_organization() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     insert_org_with_user(&db.pool, id(101), id(201)).await?;
     insert_for(&db.pool, id(1), id(101), id(201)).await?;
     let other_org = OrgId::from_uuid(id(101));

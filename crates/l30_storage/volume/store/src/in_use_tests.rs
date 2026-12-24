@@ -4,7 +4,9 @@
 //! if it had never been in use.
 //!
 //! No verb of the store writes a state or a mount row yet, so the tests write
-//! them with their own statements.
+//! them with their own statements. A volume is bound only to a sandbox that
+//! has its row ([`insert_sandbox`], [`new_sandbox`]); the other test files of
+//! the store use the two helpers too.
 
 use std::time::{Duration, Instant};
 
@@ -94,6 +96,32 @@ async fn backdate(executor: impl Executor<'_>, ids: &[Uuid], past_expiry_secs: i
     .execute(executor.into_sqlx())
     .await?;
     Ok(())
+}
+
+/// Insert the row of sandbox `id`, started, of `user_id` in `org_id`.
+pub(super) async fn insert_sandbox(
+    executor: impl Executor<'_>,
+    id: Uuid,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> TestResult {
+    sqlx::query(sql!(
+        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, network_policy_generation)
+         VALUES ($1, $2, $3, 'started', 1)"
+    ))
+    .bind(id)
+    .bind(user_id)
+    .bind(org_id)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(())
+}
+
+/// A new sandbox of the seed user in the seed organization, with its row.
+pub(super) async fn new_sandbox(executor: impl Executor<'_>) -> TestResult<Uuid> {
+    let id = Uuid::now_v7();
+    insert_sandbox(executor, id, SEED_ORG_ID, SEED_USER_ID).await?;
+    Ok(id)
 }
 
 /// Put volume `id` in the state `word`, bound to `sandbox_id`. This changes
@@ -227,7 +255,9 @@ async fn a_volume_in_use_does_not_expire() -> TestResult {
         insert_for(&mut *tx, volume, org, user).await?;
         backdate(&mut *tx, &[volume], HOUR).await?;
         if let Some(state) = state {
-            bind(&mut *tx, volume, state, Uuid::now_v7()).await?;
+            let sandbox = Uuid::now_v7();
+            insert_sandbox(&mut *tx, sandbox, org, user).await?;
+            bind(&mut *tx, volume, state, sandbox).await?;
         }
     }
     for (volume, org, user, state) in cases {
@@ -274,7 +304,7 @@ async fn delete_volume_leaves_a_volume_in_use() -> TestResult {
 
     for (n, state) in (2..).zip(IN_USE) {
         let volume = id(n);
-        let sandbox = Uuid::now_v7();
+        let sandbox = new_sandbox(&db.pool).await?;
         insert(&db.pool, volume).await?;
         bind(&db.pool, volume, state, sandbox).await?;
         mount_at_data(&db.pool, volume, sandbox).await?;
@@ -311,7 +341,8 @@ async fn a_volume_that_is_available_again_expires_by_its_first_age() -> TestResu
         let mut tx = db.pool.begin().await?;
         insert(&mut *tx, volume).await?;
         backdate(&mut *tx, &[volume], HOUR).await?;
-        bind(&mut *tx, volume, state, Uuid::now_v7()).await?;
+        let sandbox = new_sandbox(&mut *tx).await?;
+        bind(&mut *tx, volume, state, sandbox).await?;
         assert!(volume_by_id(&mut *tx, org, volume).await?.is_some());
         assert_eq!(count_expired_volumes(&mut *tx).await?, 0, "{state:?}");
 
@@ -339,8 +370,9 @@ async fn prune_expired_volumes_passes_over_a_volume_that_is_being_reserved() -> 
 
     // The holder has one of the pool's two connections and the pass the
     // other, so the polls run on the holder's.
+    let sandbox = new_sandbox(&db.pool).await?;
     let mut holder = db.pool.begin().await?;
-    bind(&mut *holder, id(1), IN_USE[0], Uuid::now_v7()).await?;
+    bind(&mut *holder, id(1), IN_USE[0], sandbox).await?;
     let pool = db.pool.clone();
     let pass = tokio::spawn(async move { prune_expired_volumes(&pool, 10).await });
     let waited = wait_until_blocked(&mut *holder, || pass.is_finished()).await;
@@ -415,8 +447,9 @@ async fn delete_volume_keeps_a_volume_that_was_reserved_while_it_waited() -> Tes
     let org = OrgId::from_uuid(SEED_ORG_ID);
     insert(&db.pool, id(1)).await?;
 
+    let sandbox = new_sandbox(&db.pool).await?;
     let mut holder = db.pool.begin().await?;
-    bind(&mut *holder, id(1), IN_USE[0], Uuid::now_v7()).await?;
+    bind(&mut *holder, id(1), IN_USE[0], sandbox).await?;
     let pool = db.pool.clone();
     let delete = tokio::spawn(async move { delete_volume(&pool, org, id(1)).await });
     let seen = wait_until_blocked(&mut *holder, || delete.is_finished()).await;

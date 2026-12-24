@@ -44,8 +44,8 @@ mod bind;
 
 pub use bind::{
     AbandonedAttach, AskNode, Begin, BindFailureReason, BindState, BoundMount, BoundMounts,
-    BoundState, BoundVolume, MountPath, MountReservation, NodeFacts, NodeFile, OperationKind,
-    Refusal, Reserve, Transition, VolumeBinding, VolumeFile, VolumeOperation,
+    BoundState, BoundVolume, FilesystemOwner, MountPath, MountReservation, NodeFacts, NodeFile,
+    OperationKind, Refusal, Reserve, Transition, VolumeBinding, VolumeFile, VolumeOperation,
     begin_volume_operation, cancel_volume_attach, confirm_volume_attached,
     confirm_volume_formatted, end_abandoned_attach, fail_volume_attach, mark_node_asked,
     release_volume, release_volume_of_removed_sandbox, reserve_volume, volume_binding,
@@ -562,5 +562,7 @@ mod bind_state_schema_tests;
 mod in_use_tests;
 #[cfg(test)]
 mod mount_facts_schema_tests;
+#[cfg(test)]
+mod owner_schema_tests;
 #[cfg(test)]
 mod tests;

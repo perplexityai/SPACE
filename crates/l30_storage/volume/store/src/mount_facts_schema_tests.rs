@@ -31,9 +31,9 @@ use uuid::Uuid;
 use crate::bind_state_schema_tests::{
     DEPENDENT_OBJECTS_STILL_EXIST, DUPLICATE_TABLE, FOREIGN_KEY_VIOLATION, LOCK_NOT_AVAILABLE,
     OBJECT_IN_USE, UNIQUE_VIOLATION, added, attached_volume, available, catalog, drop_later_checks,
-    migrate, new_volume, refusal, refused_by, set_state, state, volume_count,
+    insert_sandboxes, migrate, new_volume, refusal, refused_by, set_state, state, volume_count,
 };
-use crate::in_use_tests::wait_until_blocked;
+use crate::in_use_tests::{new_sandbox, wait_until_blocked};
 
 const UP: &str =
     include_str!("../../../../../db/postgres/20261223085327_volume_mount_facts.up.sql");
@@ -139,8 +139,8 @@ async fn a_new_volume_has_no_node_no_file_system_and_a_counter_of_zero() -> Test
 #[tokio::test]
 async fn a_slot_row_belongs_to_the_sandbox_its_volume_is_bound_to() -> TestResult {
     let db = pg_test_db().await?;
-    let sandbox = Uuid::now_v7();
-    let other_sandbox = Uuid::now_v7();
+    let sandbox = new_sandbox(&db.pool).await?;
+    let other_sandbox = new_sandbox(&db.pool).await?;
     let bound = attached_volume(&db.pool, sandbox).await?;
     let free = new_volume(&db.pool).await?;
 
@@ -210,8 +210,8 @@ async fn a_slot_row_belongs_to_the_sandbox_its_volume_is_bound_to() -> TestResul
 #[tokio::test]
 async fn a_slot_holds_one_volume_and_a_volume_has_one_slot() -> TestResult {
     let db = pg_test_db().await?;
-    let sandbox = Uuid::now_v7();
-    let other_sandbox = Uuid::now_v7();
+    let sandbox = new_sandbox(&db.pool).await?;
+    let other_sandbox = new_sandbox(&db.pool).await?;
     let first = attached_volume(&db.pool, sandbox).await?;
     let second = attached_volume(&db.pool, sandbox).await?;
     let elsewhere = attached_volume(&db.pool, other_sandbox).await?;
@@ -264,6 +264,7 @@ async fn a_slot_holds_one_volume_and_a_volume_has_one_slot() -> TestResult {
 async fn the_slot_of_a_volume_and_the_slots_of_a_sandbox_are_read_by_index() -> TestResult {
     const ROWS: i64 = 400;
     let db = pg_test_db().await?;
+    insert_sandboxes(&db.pool, ROWS).await?;
     sqlx::query(sql!(
         "INSERT INTO volumes (id, org_id, user_id, limit_mib, bind_state, bound_sandbox_id)
          SELECT ('00000000-0000-7000-8000-' || lpad(to_hex(n), 12, '0'))::uuid, $1, $2, 1,
@@ -405,8 +406,8 @@ async fn the_down_refuses_while_a_volume_has_a_node_a_file_system_an_operation_o
     let db = pg_test_db_with_max_connections(4).await?;
     drop_later_checks(&db.pool).await?;
     let id = new_volume(&db.pool).await?;
-    let sandbox = Uuid::now_v7();
-    let other = Uuid::now_v7();
+    let sandbox = new_sandbox(&db.pool).await?;
+    let other = new_sandbox(&db.pool).await?;
     let with = catalog(&db.pool).await?;
 
     let cases: [(&str, Option<Facts>); 6] = [

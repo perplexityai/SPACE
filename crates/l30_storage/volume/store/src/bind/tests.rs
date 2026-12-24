@@ -1,10 +1,11 @@
 //! The verbs that reserve a volume for a mount and take it through the
 //! mount. Each test of a refusal checks the answer and that every `volumes`
 //! row, every `volume_mounts` row and every `volume_device_slots` row is as
-//! it was.
+//! it was. Each test starts with [`test_db`], where the sandboxes of the
+//! cases have their rows.
 
 use pplx_space_accounts::{OrgId, UserId};
-use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db};
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDb, pg_test_db};
 use pplx_space_postgres_pool::{Db, DbError, DbErrorKind, Executor, Tx};
 use pplx_space_public_api::mounts::MountAccess;
 use pplx_space_sql_locator::sql;
@@ -13,10 +14,10 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    AskNode, BindFailureReason, BindState, MountPath, MountReservation, NodeFacts, Refusal,
-    Reserve, Transition, cancel_volume_attach, confirm_volume_attached, confirm_volume_formatted,
-    fail_volume_attach, mark_node_asked, reserve_volume, write_attached, write_cancelled,
-    write_failed, write_formatted, write_node_asked, write_reserved,
+    AskNode, BindFailureReason, BindState, FilesystemOwner, MountPath, MountReservation, NodeFacts,
+    Refusal, Reserve, Transition, cancel_volume_attach, confirm_volume_attached,
+    confirm_volume_formatted, fail_volume_attach, mark_node_asked, reserve_volume, write_attached,
+    write_cancelled, write_failed, write_formatted, write_node_asked, write_reserved,
 };
 use crate::in_use_tests::wait_until_blocked;
 use crate::{
@@ -49,6 +50,27 @@ pub(crate) fn sandbox(n: u128) -> Uuid {
     id(1000 + n)
 }
 
+/// The number of the last case whose sandbox has a row in [`test_db`].
+const LAST_CASE: u128 = 99;
+
+/// A database for a test of the verbs: the sandbox of each case from 1 to
+/// [`LAST_CASE`] has its row, started, of the seed user in the seed
+/// organization. A volume is bound only to a sandbox that has its row.
+pub(crate) async fn test_db() -> TestResult<TestDb> {
+    let db = pg_test_db().await?;
+    let sandboxes: Vec<Uuid> = (1..=LAST_CASE).map(sandbox).collect();
+    sqlx::query(sql!(
+        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, network_policy_generation)
+         SELECT s.id, $2, $3, 'started', 1 FROM UNNEST($1::UUID[]) AS s (id)"
+    ))
+    .bind(sandboxes)
+    .bind(SEED_USER_ID)
+    .bind(SEED_ORG_ID)
+    .execute(&db.pool)
+    .await?;
+    Ok(db)
+}
+
 /// The operation of case `n`.
 pub(crate) fn operation(n: u128) -> Uuid {
     id(2000 + n)
@@ -62,6 +84,14 @@ pub(crate) fn node(n: u128) -> Uuid {
 /// The UUID that the caller of case `n` makes for a file system.
 pub(crate) fn filesystem(n: u128) -> Uuid {
     id(4000 + n)
+}
+
+/// The owner that the caller of case `n` read from its node.
+pub(crate) const fn owner(n: u32) -> FilesystemOwner {
+    FilesystemOwner {
+        uid: 5000 + n,
+        gid: 6000 + n,
+    }
 }
 
 pub(crate) fn seed_org() -> OrgId {
@@ -157,7 +187,8 @@ pub(crate) fn reservation<'a>(
 /// What a caller asks of a volume after its reservation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ask {
-    /// Ask the node of case 1, with the file-system UUID of case 1.
+    /// Ask the node of case 1, with the file-system UUID and the owner of
+    /// case 1.
     Node,
     Formatted,
     Confirm,
@@ -183,8 +214,15 @@ pub(crate) async fn try_ask(
 ) -> Result<Transition, DbError> {
     match ask {
         Ask::Node => {
-            let asked =
-                mark_node_asked(tx, org_id, volume_id, operation_id, node(1), filesystem(1));
+            let asked = mark_node_asked(
+                tx,
+                org_id,
+                volume_id,
+                operation_id,
+                node(1),
+                filesystem(1),
+                owner(1),
+            );
             Ok(match asked.await? {
                 AskNode::Asked(_) => Transition::Done,
                 AskNode::Refused(refusal) => Transition::Refused(refusal),
@@ -283,12 +321,12 @@ pub(crate) async fn everything(executor: impl Executor<'_>) -> TestResult<Vec<St
 }
 
 /// The columns of a `volumes` row that no verb of the mount may change, as
-/// text.
+/// text. The owner of the file system is not among them.
 pub(crate) async fn rest_of(executor: impl Executor<'_>, id: Uuid) -> TestResult<String> {
     Ok(sqlx::query_scalar(sql!(
         "SELECT (to_jsonb(v) - 'bind_state' - 'bound_sandbox_id' - 'latest_operation_id'
                  - 'failure_reason' - 'node_id' - 'filesystem_uuid' - 'node_asked_at'
-                 - 'formatted_at' - 'command_counter')::TEXT
+                 - 'formatted_at' - 'command_counter' - 'owner_uid' - 'owner_gid')::TEXT
            FROM volumes v
           WHERE v.id = $1"
     ))
@@ -398,7 +436,7 @@ pub(crate) async fn slot_of(
 #[tokio::test]
 async fn reserve_volume_binds_an_available_volume_with_its_paths_a_slot_and_a_counter() -> TestResult
 {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     insert(&db.pool, id(1)).await?;
     let rest = rest_of(&db.pool, id(1)).await?;
     assert_eq!(facts_of(&db.pool, id(1)).await?, no_node(0));
@@ -451,7 +489,7 @@ async fn reserve_volume_binds_an_available_volume_with_its_paths_a_slot_and_a_co
 /// were, and the counter does not move.
 #[tokio::test]
 async fn reserve_volume_refuses_a_volume_in_use_and_says_its_state() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     let in_use = [
         (1, BindState::Attaching),
         (2, BindState::Attached),
@@ -482,7 +520,7 @@ async fn reserve_volume_refuses_a_volume_in_use_and_says_its_state() -> TestResu
 /// organization is reserved once its own organization asks.
 #[tokio::test]
 async fn reserve_volume_finds_no_volume_that_the_read_does_not_find() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     insert_org_with_user(&db.pool, id(101), id(201)).await?;
     insert_for(&db.pool, id(1), id(101), id(201)).await?;
     insert(&db.pool, id(2)).await?;
@@ -516,7 +554,7 @@ async fn reserve_volume_finds_no_volume_that_the_read_does_not_find() -> TestRes
 /// a free path, at the next slot of the sandbox.
 #[tokio::test]
 async fn reserve_volume_refuses_a_path_that_the_sandbox_already_has() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     // Volume 1 holds /data and slot 0 in sandbox 1. Volume 2 is available
     // again after an earlier operation.
     volume_in(
@@ -572,7 +610,7 @@ async fn reserve_volume_refuses_a_path_that_the_sandbox_already_has() -> TestRes
 /// same reservation with a path does.
 #[tokio::test]
 async fn reserve_volume_with_no_path_runs_no_statement() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     insert(&db.pool, id(1)).await?;
     let before = everything(&db.pool).await?;
     let mut holder = db.pool.begin().await?;
@@ -606,7 +644,7 @@ async fn reserve_volume_with_no_path_runs_no_statement() -> TestResult {
 /// that a cancel gave back is taken again before a higher one.
 #[tokio::test]
 async fn a_sandbox_holds_several_volumes_each_at_its_own_path_and_slot() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     let models = MountPath {
         path: "/models",
         ..DATA
@@ -685,7 +723,7 @@ async fn a_sandbox_holds_several_volumes_each_at_its_own_path_and_slot() -> Test
 /// slot is free. A sandbox with no slot at all takes no volume.
 #[tokio::test]
 async fn reserve_volume_refuses_a_sandbox_with_no_free_slot() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     let paths = ["/a", "/b", "/c"].map(|path| MountPath { path, ..DATA });
     for (n, path) in (1..).zip(paths) {
         insert(&db.pool, id(n)).await?;
@@ -740,7 +778,7 @@ async fn reserve_volume_refuses_a_sandbox_with_no_free_slot() -> TestResult {
 /// another column of the volume.
 #[tokio::test]
 async fn every_verb_moves_a_volume_only_from_the_states_it_starts_from() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     let mut n = 0;
     for asked in ASKS {
         for from in BindState::ALL {
@@ -818,7 +856,7 @@ async fn every_verb_moves_a_volume_only_from_the_states_it_starts_from() -> Test
 #[tokio::test]
 async fn a_mount_is_confirmed_only_after_the_node_was_asked_and_the_file_system_is_made()
 -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_after(&db.pool, 1, &[Ask::Node]).await?;
     let rest = rest_of(&db.pool, id(1)).await?;
 
@@ -875,7 +913,7 @@ async fn a_mount_is_confirmed_only_after_the_node_was_asked_and_the_file_system_
 /// the counter. From `failed_bound` no verb of the mount frees the volume.
 #[tokio::test]
 async fn after_a_node_was_asked_a_failed_attach_keeps_the_volume_bound() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     let steps: [&[Ask]; 2] = [&[Ask::Node], &[Ask::Node, Ask::Formatted]];
     for (n, asks) in (1..).zip(steps) {
         volume_after(&db.pool, n, asks).await?;
@@ -923,7 +961,7 @@ async fn after_a_node_was_asked_a_failed_attach_keeps_the_volume_bound() -> Test
 /// with the node that the volume is on, and changes nothing.
 #[tokio::test]
 async fn mark_node_asked_sets_the_node_and_the_file_system_once() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_in(
         &db.pool,
         id(1),
@@ -936,6 +974,7 @@ async fn mark_node_asked_sets_the_node_and_the_file_system_once() -> TestResult 
         node_id: node(1),
         filesystem_uuid: filesystem(1),
         formatted: false,
+        owner: Some(owner(1)),
         command_counter: 1,
     };
 
@@ -947,6 +986,7 @@ async fn mark_node_asked_sets_the_node_and_the_file_system_once() -> TestResult 
         operation(1),
         node(1),
         filesystem(1),
+        owner(1),
     )
     .await?;
     tx.commit().await?;
@@ -961,6 +1001,7 @@ async fn mark_node_asked_sets_the_node_and_the_file_system_once() -> TestResult 
         operation(1),
         node(1),
         filesystem(2),
+        owner(2),
     )
     .await?;
     assert_eq!(again, AskNode::Asked(stored));
@@ -971,6 +1012,7 @@ async fn mark_node_asked_sets_the_node_and_the_file_system_once() -> TestResult 
         operation(1),
         node(2),
         filesystem(2),
+        owner(2),
     )
     .await?;
     assert_eq!(elsewhere, AskNode::Refused(Refusal::OtherNode(node(1))));
@@ -986,6 +1028,7 @@ async fn mark_node_asked_sets_the_node_and_the_file_system_once() -> TestResult 
         operation(1),
         node(1),
         filesystem(3),
+        owner(3),
     )
     .await?;
     let formatted = NodeFacts {
@@ -1002,7 +1045,7 @@ async fn mark_node_asked_sets_the_node_and_the_file_system_once() -> TestResult 
 /// the mount.
 #[tokio::test]
 async fn only_the_operation_that_reserved_the_volume_takes_a_step_of_its_mount() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     // Operation 1 reserved the volume and cancelled; operation 2 has it now.
     volume_in(
         &db.pool,
@@ -1048,7 +1091,7 @@ async fn only_the_operation_that_reserved_the_volume_takes_a_step_of_its_mount()
 /// reservation.
 #[tokio::test]
 async fn fail_volume_attach_keeps_the_binding_and_stores_the_reason() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     for (n, reason) in (1..).zip(BindFailureReason::ALL) {
         volume_in(
             &db.pool,
@@ -1098,7 +1141,7 @@ async fn fail_volume_attach_keeps_the_binding_and_stores_the_reason() -> TestRes
 /// one `now()`.
 #[tokio::test]
 async fn cancel_volume_attach_returns_the_volume_with_its_first_expiry_time() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     let mut tx = begin(&db.pool).await?;
     insert(&mut tx, id(1)).await?;
     let reserved = reservation(id(1), sandbox(1), operation(1), &[DATA]);
@@ -1124,7 +1167,7 @@ async fn cancel_volume_attach_returns_the_volume_with_its_first_expiry_time() ->
 /// the first sandbox. The counter of the volume goes on from where it was.
 #[tokio::test]
 async fn cancel_volume_attach_frees_the_volume_its_paths_and_its_slot() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_in(
         &db.pool,
         id(1),
@@ -1173,7 +1216,7 @@ async fn cancel_volume_attach_frees_the_volume_its_paths_and_its_slot() -> TestR
 /// nothing changes. The organization of the volume gets its answer.
 #[tokio::test]
 async fn no_verb_finds_a_volume_of_another_organization() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     insert_org_with_user(&db.pool, id(101), id(201)).await?;
     insert_for(&db.pool, id(1), id(101), id(201)).await?;
     let other_org = OrgId::from_uuid(id(101));
@@ -1209,7 +1252,7 @@ async fn no_verb_finds_a_volume_of_another_organization() -> TestResult {
 /// it is refused with the state that the first wrote.
 #[tokio::test]
 async fn a_second_reservation_waits_for_the_first_and_is_then_refused() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     insert(&db.pool, id(1)).await?;
 
     // The holder has one of the pool's two connections and the second
@@ -1253,7 +1296,7 @@ async fn a_second_reservation_waits_for_the_first_and_is_then_refused() -> TestR
 /// refused by what the mark wrote.
 #[tokio::test]
 async fn a_cancel_waits_for_the_mark_that_holds_the_row_and_is_then_refused() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_in(
         &db.pool,
         id(1),
@@ -1298,7 +1341,7 @@ async fn a_cancel_waits_for_the_mark_that_holds_the_row_and_is_then_refused() ->
 /// the first commits it takes the next one.
 #[tokio::test]
 async fn two_reservations_for_one_sandbox_end_at_two_slots() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     insert(&db.pool, id(1)).await?;
     insert(&db.pool, id(2)).await?;
 
@@ -1341,7 +1384,7 @@ async fn two_reservations_for_one_sandbox_end_at_two_slots() -> TestResult {
 /// slot and its counter at 0, and its transaction commits.
 #[tokio::test]
 async fn two_reservations_for_one_path_of_a_sandbox_end_in_one_mount() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     insert(&db.pool, id(1)).await?;
     insert(&db.pool, id(2)).await?;
 
@@ -1382,7 +1425,7 @@ async fn two_reservations_for_one_path_of_a_sandbox_end_in_one_mount() -> TestRe
 /// before, also for a caller that commits after the error.
 #[tokio::test]
 async fn a_state_word_that_the_store_does_not_know_is_an_error_and_changes_nothing() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_in(
         &db.pool,
         id(1),
@@ -1466,7 +1509,7 @@ pub(crate) async fn let_writes_pass(pool: &PgPool, table: &str) -> TestResult {
 #[tokio::test]
 async fn a_verb_whose_later_write_fails_changes_nothing_and_the_transaction_goes_on() -> TestResult
 {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     insert(&db.pool, id(1)).await?;
     volume_in(
         &db.pool,
@@ -1518,7 +1561,7 @@ async fn a_verb_whose_later_write_fails_changes_nothing_and_the_transaction_goes
 /// the volume, and the mount that was marked is still not marked.
 #[tokio::test]
 async fn a_verb_whose_session_dies_before_the_commit_changes_nothing() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     insert(&db.pool, id(1)).await?;
     volume_in(
         &db.pool,
@@ -1577,7 +1620,7 @@ async fn write(tx: &mut Tx<'_>, write: Write, n: u128, operation_of: u128) -> Re
     let (volume, by) = (id(n), operation(operation_of));
     match write {
         Write::Reserved => write_reserved(tx, volume, sandbox(n), by).await.map(drop),
-        Write::NodeAsked => write_node_asked(tx, volume, by, node(n), filesystem(n))
+        Write::NodeAsked => write_node_asked(tx, volume, by, node(n), filesystem(n), owner(1))
             .await
             .map(drop),
         Write::Formatted => write_formatted(tx, volume, by).await,
@@ -1600,7 +1643,7 @@ async fn write(tx: &mut Tx<'_>, write: Write, n: u128, operation_of: u128) -> Re
 /// - volume 3 is `attached`: no statement of the mount finds it.
 #[tokio::test]
 async fn each_statement_tests_the_state_the_operation_and_the_mark_in_its_where() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     volume_after(&db.pool, 1, &[]).await?;
     volume_after(&db.pool, 2, &[Ask::Node]).await?;
     volume_after(&db.pool, 3, &[Ask::Node, Ask::Formatted, Ask::Confirm]).await?;
@@ -1704,7 +1747,7 @@ fn one_place_refuses_a_second_reservation() {
 /// code.
 #[tokio::test]
 async fn a_failed_attach_stores_its_reason_under_one_of_three_fixed_words() -> TestResult {
-    let db = pg_test_db().await?;
+    let db = test_db().await?;
     let words = [
         (
             BindFailureReason::DeviceAttachFailed,
