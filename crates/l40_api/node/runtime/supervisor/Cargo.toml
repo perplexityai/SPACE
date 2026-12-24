@@ -19,6 +19,7 @@ datadog-otel = ["otel", "datadog"]
 
 [dependencies]
 dashmap = { workspace = true }
+futures-util = { workspace = true }
 libc = { workspace = true }
 nix = { workspace = true, features = ["process", "signal", "fs", "user", "sched", "mount", "resource"] }
 pplx-space-artifact-model = { workspace = true }
@@ -46,6 +47,10 @@ pplx-space-host-linux = { workspace = true }
 pplx-space-guest-process = { workspace = true }
 pplx-space-linux-ids = { workspace = true }
 pplx-space-node-runtime-core = { workspace = true, features = ["host-runtime", "artifact-store"] }
+pplx-space-metrics-emit = { workspace = true }
+pplx-space-node-api-client = { workspace = true }
+prost = { workspace = true }
+prost-types = { workspace = true }
 pplx-space-observability = { workspace = true }
 pplx-space-service-host = { workspace = true }
 pplx-space-service-lifecycle = { workspace = true }

@@ -103,11 +103,12 @@ async fn run_service(
     })?;
     let (_, health_service) = pplx_space_grpc_server::grpc_health_service();
     let shutdown_token = pplx_space_service_lifecycle::shutdown::shutdown_token();
-    let service = RuntimeSupervisorService::new(shutdown_token.clone())
+    let mut service = RuntimeSupervisorService::new(shutdown_token.clone())
         .with_jailer_start_timeout(jailer_start_timeout);
     service
         .spawn_tracked_child_reaper()
         .map_err(RunRuntimeSupervisorError::ChildReaper)?;
+    let relay = crate::usage::relay::start(&mut service.usage);
     service.spawn_usage_observations(usage_observation_interval);
 
     tracing::info!(
@@ -126,6 +127,9 @@ async fn run_service(
         .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown)
         .await;
     service.drain().await;
+    if let Some(relay) = relay {
+        relay.shutdown().await;
+    }
     pplx_space_service_host::shutdown_telemetry(telemetry).await;
     result.map_err(RunRuntimeSupervisorError::Serve)
 }

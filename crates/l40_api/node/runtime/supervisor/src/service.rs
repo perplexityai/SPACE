@@ -155,7 +155,7 @@ pub struct RuntimeSupervisorService {
     peer_authorizer: UdsPeerAuthorizer,
     shutdown: CancellationToken,
     jailer_start_timeout: Duration,
-    usage: crate::usage::UsageMeters,
+    pub(crate) usage: crate::usage::UsageMeters,
 }
 
 impl Default for RuntimeSupervisorService {
