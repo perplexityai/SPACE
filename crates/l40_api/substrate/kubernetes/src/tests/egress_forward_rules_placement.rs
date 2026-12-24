@@ -412,6 +412,108 @@ async fn a_cold_create_with_forward_rules_needs_a_labeled_node() -> Result<(), B
     Ok(())
 }
 
+/// A cold create pinned to node pool `a`, whose only labeled node is in pool
+/// `b`, is refused by the check on its rendered Pod: no Pod is created and the
+/// sandbox keeps no active execution. With the labeled node in pool `a`, the
+/// create sends one Pod.
+#[tokio::test(flavor = "current_thread")]
+async fn a_cold_create_needs_a_labeled_node_in_its_node_pool() -> Result<(), BoxError> {
+    let actor = pplx_space_substrate::ActorRef::new(
+        pplx_space_accounts::UserId::from_uuid(pplx_space_db_test_fixtures::SEED_USER_ID),
+        pplx_space_accounts::OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+        pplx_space_accounts::Email::parse("forward-rules-pool@example.com")?,
+    );
+    let template = pplx_space_template_model::TemplateName::parse("seed")?;
+    let template_ref = pplx_space_substrate::TemplateRef {
+        template: &template,
+        content_hash: Some("sha256:seed"),
+        boot_mode: pplx_space_substrate::CreateBootMode::Cold,
+        runtime: "fc",
+    };
+    let resources = pplx_space_substrate::SandboxResources {
+        vcpu: None,
+        memory_mib: None,
+        disk_mib: None,
+    };
+    let env = BTreeMap::new();
+    let auto_lifecycle = pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled();
+    let template_network_policy = pplx_space_net_common::NetworkPolicyV1::default();
+    let forward_rules = forward_rules_policy()?;
+    let node_pool = pplx_space_node_model::NodePoolName::parse("a")?;
+    let request = |sandbox_id| CreateExecutionRequest {
+        metric_identity: SandboxApiMetricIdentity::native("create"),
+        sandbox_id,
+        actor: &actor,
+        template_ref: &template_ref,
+        resources: &resources,
+        disk_io_limits: Default::default(),
+        env: &env,
+        auto_lifecycle: &auto_lifecycle,
+        network_policy_override: Some(&forward_rules),
+        network_policy_generation: 1,
+        template_network_policy: &template_network_policy,
+        template_network_policy_generation: 1,
+        restore_from: None,
+        wait_until_ready: false,
+        command_ready_wait: None,
+        volume_encryption: false,
+        node_pool: Some(&node_pool),
+        gpu: None,
+        client_id: None,
+        memory_declared: false,
+    };
+
+    for (labeled_node_pool, pods_sent) in [("b", 0), ("a", 1)] {
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let pool = db.pool.clone();
+        let mut labeled = (*node("labeled", true, 8)).clone();
+        labeled.metadata.labels.get_or_insert_default().insert(
+            pplx_space_sandbox_pod::SANDBOX_PLACEMENT_POOL_LABEL_KEY.to_string(),
+            labeled_node_pool.to_string(),
+        );
+        let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
+        let substrate = crate::test_fixtures::substrate_with_store_client_proxy_port_pods_and_nodes(
+            pool.clone(),
+            crate::test_fixtures::mock_kubernetes_client(Arc::clone(&captured_pod_creates)),
+            pplx_space_sandbox_pod::DEFAULT_SANDBOX_PROXY_PORT,
+            Vec::new(),
+            vec![labeled],
+        );
+        let sandbox_id = SandboxId::new();
+        insert_unplaced_k8s_sandbox(&pool, sandbox_id, "creating").await?;
+
+        // A create that sends its Pod goes on to wait for it; the Pod count
+        // is all this case reads.
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            substrate.create_execution(request(sandbox_id)),
+        )
+        .await;
+        let pods = captured_pod_creates.lock().expect("capture mutex").len();
+        assert_eq!(pods, pods_sent, "labeled node in pool {labeled_node_pool}");
+        if pods_sent == 0 {
+            let refused = result
+                .map_err(|_| "a refused create returns at once")?
+                .err()
+                .ok_or("a create with no labeled node in its pool must be refused")?;
+            assert!(
+                matches!(&refused, SubstrateError::Unavailable { message }
+                    if message.contains(EGRESS_FORWARD_RULES_NODE_LABEL)),
+                "{refused:?}"
+            );
+            substrate.task_tracker.close();
+            substrate.task_tracker.wait().await;
+            let active = crate::test_fixtures::execution_rows(&pool, sandbox_id)
+                .await?
+                .into_iter()
+                .filter(|row| row.active)
+                .count();
+            assert_eq!(active, 0, "the refused create keeps no active execution");
+        }
+    }
+    Ok(())
+}
+
 /// A suspended sandbox with forward rules, a ready checkpoint at [`URI`], and
 /// a substrate whose synced Node cache holds `nodes`.
 async fn suspended_forward_rules_sandbox(

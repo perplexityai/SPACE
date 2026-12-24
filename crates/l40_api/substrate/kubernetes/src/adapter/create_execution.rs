@@ -196,20 +196,7 @@ impl KubernetesSubstrate {
                 node_group_placement.placement(),
                 environment.as_ref(),
             ) {
-                crate::metrics::sandbox::api::create_step_error(
-                    sandbox_uuid,
-                    request.metric_identity,
-                    "fc",
-                    Some(request.template_ref.template.as_str()),
-                    "execution_create",
-                    EGRESS_FORWARD_RULES_NODE_UNAVAILABLE_REASON,
-                    None,
-                );
-                tracing::warn!(
-                    sandbox_id = %sandbox_id,
-                    %error,
-                    "create_execution rejected: no node publishes the egress-forward-rules label"
-                );
+                record_egress_forward_rules_refusal(sandbox_id, &request, &error);
                 return Err(error);
             }
             Some(environment)
@@ -504,6 +491,17 @@ impl KubernetesSubstrate {
                 node_group_placement: node_group_placement.placement(),
             },
         };
+        // The check above saw the node group and environment; this one sees
+        // every node selector and required affinity term the Pod carries,
+        // the node pool included.
+        if egress_forward_rules {
+            let pod = build_sandbox_pod(&sandbox_pod_config(&self.k8s), pod_request.clone());
+            if let Err(error) = self.egress_forward_rules_pod_placement(sandbox_id, &pod) {
+                record_egress_forward_rules_refusal(sandbox_id, &request, &error);
+                cancel_guard.release_claim().await;
+                return Err(error);
+            }
+        }
         // From here until the response, the apiserver may accept a pod this
         // call never learns, so the guard keeps the claim that names it.
         cancel_guard.begin_pod_create();
@@ -1627,6 +1625,29 @@ impl KubernetesSubstrate {
             ),
         })
     }
+}
+
+/// Books a create refused because no node the Pod can run on publishes the
+/// egress forward-rules label.
+fn record_egress_forward_rules_refusal(
+    sandbox_id: SandboxId,
+    request: &CreateExecutionRequest<'_>,
+    error: &SubstrateError,
+) {
+    crate::metrics::sandbox::api::create_step_error(
+        sandbox_id,
+        request.metric_identity,
+        "fc",
+        Some(request.template_ref.template.as_str()),
+        "execution_create",
+        EGRESS_FORWARD_RULES_NODE_UNAVAILABLE_REASON,
+        None,
+    );
+    tracing::warn!(
+        sandbox_id = %sandbox_id,
+        %error,
+        "create_execution rejected: no node publishes the egress-forward-rules label"
+    );
 }
 
 /// `create_execution`'s error when its outer readiness budget expires.

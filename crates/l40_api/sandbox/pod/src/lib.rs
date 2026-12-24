@@ -658,6 +658,7 @@ pub struct SandboxPoolPodMetadata {
     pub disk_io_limits: pplx_space_execution_spec::DiskIoLimits,
 }
 
+#[derive(Clone)]
 pub struct SandboxPodCommon<'a> {
     pub pod_name: &'a str,
     pub sandbox_id: pplx_space_sandbox_model::SandboxId,
@@ -876,6 +877,7 @@ pub struct ForkDiskRestorePodContext<'a> {
     pub target_owner: &'a str,
 }
 
+#[derive(Clone)]
 pub enum SandboxPodRequest<'a> {
     OnDemand {
         common: SandboxPodCommon<'a>,

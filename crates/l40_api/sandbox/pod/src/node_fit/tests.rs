@@ -55,16 +55,26 @@ fn spec(terms: Vec<NodeSelectorTerm>) -> PodSpec {
 #[test]
 fn the_node_selector_needs_every_entry() {
     let pod = PodSpec {
-        node_selector: Some([("role".to_string(), "sandbox".to_string())].into()),
+        node_selector: Some(
+            [
+                ("role".to_string(), "sandbox".to_string()),
+                ("pool".to_string(), "a".to_string()),
+            ]
+            .into(),
+        ),
         ..PodSpec::default()
     };
     assert!(pod_node_affinity_admits(
+        &pod,
+        &node("a", &[("role", "sandbox"), ("pool", "a")])
+    ));
+    assert!(!pod_node_affinity_admits(
         &pod,
         &node("a", &[("role", "sandbox")])
     ));
     assert!(!pod_node_affinity_admits(
         &pod,
-        &node("a", &[("role", "system")])
+        &node("a", &[("role", "sandbox"), ("pool", "b")])
     ));
     assert!(!pod_node_affinity_admits(&pod, &node("a", &[])));
 }
@@ -113,6 +123,10 @@ fn does_not_exist_gt_and_lt_compare_labels() {
     assert!(!pod_node_affinity_admits(
         &pod,
         &node("a", &[("slots", "2")])
+    ));
+    assert!(!pod_node_affinity_admits(
+        &pod,
+        &node("a", &[("slots", "9")])
     ));
     assert!(!pod_node_affinity_admits(
         &pod,
