@@ -516,4 +516,7 @@ pub(crate) use self::retired_teardown_tests::with_cluster_api;
 mod tests;
 
 #[cfg(test)]
+mod same_generation_teardown_tests;
+
+#[cfg(test)]
 mod teardown_backup_tests;

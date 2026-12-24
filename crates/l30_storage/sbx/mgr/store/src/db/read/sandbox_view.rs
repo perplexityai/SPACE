@@ -428,9 +428,16 @@ impl TeardownFacet<'_> {
         crate::db::teardown_suspend_retry_due(self.0.conn, self.0.id, generation)
     }
 
-    /// Whether a recovered resident may start a fresh teardown-suspend
-    /// attempt for `generation`. Reads the `sandboxes` row and its cleanup
-    /// episode; `false` without a row.
+    /// Whether an activation ended `generation`'s newest teardown-suspend
+    /// job. `false` if it ended any other way, or a newer job exists.
+    pub fn ended_by_activation(self, generation: ExecutionGeneration) -> Result<bool> {
+        crate::db::teardown_suspend_ended_by_activation(self.0.conn, self.0.id, generation)
+    }
+
+    /// Whether a recovered resident, or a suspended sandbox whose last attempt
+    /// an activation ended, may start a fresh teardown-suspend attempt for
+    /// `generation`. Reads the `sandboxes` row and its cleanup episode;
+    /// `false` without a row.
     pub fn retry_admissible(self, generation: ExecutionGeneration) -> Result<bool> {
         crate::db::teardown_suspend_retry_admissible(self.0.conn, self.0.id, generation)
     }

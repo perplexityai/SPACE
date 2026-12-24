@@ -9,6 +9,13 @@ pub const PLANNED_TEARDOWN_SUSPEND_OPERATION: &str = "planned_teardown";
 pub(super) const TEARDOWN_SUSPEND_SUPERSEDED_REASON: &str =
     "superseded by a newer local execution lease";
 
+/// The error of a job [`advance_teardown_suspend_lease`] ends at its own
+/// generation. Unlike any other failure, it lets a later request open a new
+/// job once the activation has settled (see
+/// [`teardown_suspend_retry_admissible`]).
+pub(super) const TEARDOWN_SUSPEND_ENDED_BY_ACTIVATION_REASON: &str =
+    "ended by an activation at its generation";
+
 #[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
 struct TeardownSuspendJobPayload {
     execution_generation: ExecutionGeneration,
@@ -309,6 +316,11 @@ pub fn stage_teardown_suspend_artifact(
     Ok(())
 }
 
+/// End the active teardown suspend of the runtime an activation replaces.
+/// Called in the transaction that writes the new runtime, so the job ends only
+/// if that write lands. A job at the activation's own generation ends too,
+/// whichever pod it was opened for. That job isn't returned, since no other
+/// generation took it over.
 pub(super) fn advance_teardown_suspend_lease(
     conn: &Connection,
     sandbox_id: &str,
@@ -329,15 +341,13 @@ pub(super) fn advance_teardown_suspend_lease(
 
     let mut superseded_generation = None;
     if let Some(active) = active_teardown_suspend_operation(conn, sandbox_id)? {
-        if active.execution_generation == execution_generation {
-            return Ok(superseded_generation);
-        }
-        superseded_generation = Some(active.execution_generation);
-        super::store_job_failures::fail_job_permanent(
-            conn,
-            &active.job_id,
-            TEARDOWN_SUSPEND_SUPERSEDED_REASON,
-        )?;
+        let reason = if active.execution_generation == execution_generation {
+            TEARDOWN_SUSPEND_ENDED_BY_ACTIVATION_REASON
+        } else {
+            superseded_generation = Some(active.execution_generation);
+            TEARDOWN_SUSPEND_SUPERSEDED_REASON
+        };
+        super::store_job_failures::fail_job_permanent(conn, &active.job_id, reason)?;
     }
 
     Ok(superseded_generation)

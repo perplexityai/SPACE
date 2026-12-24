@@ -48,17 +48,21 @@ impl std::fmt::Display for TeardownSuspendFailure {
 
 db_private_outside_tests! {
     /// A recovered resident may start a fresh attempt; retained artifacts and
-    /// in-flight cleanup cannot supply that authority, even for the same generation.
+    /// in-flight cleanup cannot supply that authority, even for the same
+    /// generation. A suspended sandbox may start one only if an activation
+    /// ended the generation's last attempt.
     fn teardown_suspend_retry_admissible(
         conn: &Connection,
         id: &str,
         generation: ExecutionGeneration,
     ) -> Result<bool> {
+        let ended = teardown_suspend_ended_by_activation(conn, id, generation)?;
         conn.query_row(
             sql!(
                 "SELECT EXISTS (
                  SELECT 1 FROM sandboxes s
-                  WHERE s.id = ?1 AND s.state IN ('started', 'paused')
+                  WHERE s.id = ?1
+                    AND (s.state IN ('started', 'paused') OR (?3 AND s.state = 'suspended'))
                     AND s.space_api_route_execution_generation = ?2
                     AND s.cleanup_completion IS NULL AND s.cleanup_keep_filesystem IS NULL
                     AND NOT EXISTS (
@@ -66,7 +70,36 @@ db_private_outside_tests! {
                     )
              )"
             ),
-            params![id, generation.get()],
+            params![id, generation.get(), ended],
+            |row| row.get(0),
+        )
+    }
+}
+
+db_private_outside_tests! {
+    /// Whether the newest teardown-suspend job is `generation`'s and an
+    /// activation ended it.
+    fn teardown_suspend_ended_by_activation(
+        conn: &Connection,
+        id: &str,
+        generation: ExecutionGeneration,
+    ) -> Result<bool> {
+        let Some(latest) = super::latest_teardown_suspend_operation(conn, id)? else {
+            return Ok(false);
+        };
+        if latest.execution_generation != generation {
+            return Ok(false);
+        }
+        conn.query_row(
+            sql!(
+                "SELECT EXISTS (
+                 SELECT 1 FROM jobs WHERE job_id = ?1 AND status = 'failed' AND error = ?2
+             )"
+            ),
+            params![
+                latest.job_id,
+                super::TEARDOWN_SUSPEND_ENDED_BY_ACTIVATION_REASON
+            ],
             |row| row.get(0),
         )
     }

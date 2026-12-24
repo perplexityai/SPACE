@@ -121,6 +121,9 @@ pub(in crate::service) enum TerminalTeardownSuspend {
     /// Deleting: the job is closed and the delete's receipt will release the
     /// execution.
     AwaitingDelete,
+    /// An activation ended the job, and that activation or a cleanup still
+    /// owns the sandbox. A new job can open once it settles.
+    AwaitingActivation,
     /// The delete committed since the request's first snapshot: its receipt
     /// covers the execution and releases it.
     Deleted,
@@ -137,6 +140,15 @@ impl TerminalTeardownSuspend {
             Self::AwaitingDelete => Some(teardown_suspend_prepare_response(
                 TeardownSuspendOutcome::Pending,
                 Some("sandbox is deleting; its delete receipt releases this execution".to_string()),
+                crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
+                started_at,
+            )),
+            Self::AwaitingActivation => Some(teardown_suspend_prepare_response(
+                TeardownSuspendOutcome::Pending,
+                Some(
+                    "an activation ended this generation's suspend and the sandbox has not settled"
+                        .to_string(),
+                ),
                 crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
                 started_at,
             )),
@@ -473,7 +485,9 @@ impl SandboxManagerService {
     /// Closes this generation's suspend job when the sandbox is terminal.
     ///
     /// A quarantined sandbox, a missing row and a failed job that may not retry
-    /// are refused, so callers stop polling without release proof. A deleting
+    /// are refused, so callers stop polling without release proof. A job an
+    /// activation ended isn't refused for that: until the sandbox settles,
+    /// callers are told to keep polling and no job is opened. A deleting
     /// sandbox's job is closed too, but its delete commits a receipt that
     /// releases this execution, so callers are told to keep polling. Refusing
     /// it instead raced the shim's single exit-path release, which containerd
@@ -522,6 +536,13 @@ impl SandboxManagerService {
                 .retry_admissible(generation)
                 .map_err(|error| Status::internal(format!("db error: {error}")))? =>
             {
+                if crate::db::read::sandbox_view(&db, sandbox_id)
+                    .teardown()
+                    .ended_by_activation(generation)
+                    .map_err(|error| Status::internal(format!("db error: {error}")))?
+                {
+                    return Ok(TerminalTeardownSuspend::AwaitingActivation);
+                }
                 Some(crate::db::TeardownSuspendFailure::Failed)
             }
             _ => None,

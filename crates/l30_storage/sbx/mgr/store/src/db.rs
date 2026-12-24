@@ -82,9 +82,15 @@ pub use teardown_jobs::{
     fail_teardown_suspend_operation, reconcile_terminal_teardown_suspend_jobs,
 };
 #[cfg(not(any(test, feature = "test-support")))]
-use teardown_jobs::{teardown_suspend_retry_admissible, teardown_suspend_retry_due};
+use teardown_jobs::{
+    teardown_suspend_ended_by_activation, teardown_suspend_retry_admissible,
+    teardown_suspend_retry_due,
+};
 #[cfg(any(test, feature = "test-support"))]
-pub use teardown_jobs::{teardown_suspend_retry_admissible, teardown_suspend_retry_due};
+pub use teardown_jobs::{
+    teardown_suspend_ended_by_activation, teardown_suspend_retry_admissible,
+    teardown_suspend_retry_due,
+};
 #[cfg(any(test, feature = "test-support"))]
 mod test_schema_image_cache;
 pub use quarantine_scan::PeriodicQuarantineRecoveryScan;

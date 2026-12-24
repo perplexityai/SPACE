@@ -1,0 +1,271 @@
+use super::*;
+use crate::proto::TeardownSuspendAction;
+use crate::service::tests::service_tests::{
+    prepare_teardown_suspend_request, runtime_fields, service_with_runtime_probe,
+};
+use pplx_space_sandbox_model::{
+    ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId, SandboxCleanupEpisodeId,
+    SpaceApiRouteIdentity,
+};
+
+const GENERATION: i64 = 7;
+
+fn generation() -> ExecutionGeneration {
+    ExecutionGeneration::new(GENERATION).unwrap()
+}
+
+/// A sandbox pod A ran at [`GENERATION`] and suspended, with A's teardown
+/// bound to it and its job running.
+fn suspended_by_pod_a(conn: &crate::db::Connection) -> String {
+    use crate::db::test_fixtures::state_write_fixtures;
+    let id = state_write_fixtures::insert_row(conn, SandboxState::Paused);
+    crate::db::update_space_api_route_identity(
+        conn,
+        id.parse().unwrap(),
+        &SpaceApiRouteIdentity {
+            execution_generation: Some(generation()),
+            pod_uid: Some("pod-a".parse().unwrap()),
+            ..Default::default()
+        },
+        crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::Unfenced,
+    )
+    .unwrap();
+    assert!(crate::db::begin_suspend(conn, &id, LocalArtifactId::new()).unwrap());
+    crate::db::complete_row_intent_cleanup_for_job(
+        conn,
+        &id,
+        crate::db::CleanupCompletion::MarkSuspended,
+        Some((
+            LocalArtifactId::new(),
+            &state_write_fixtures::snapshot_path(&id),
+        )),
+        None,
+        None,
+    )
+    .unwrap();
+    crate::db::bind_suspended_teardown_operation(conn, &id, generation()).unwrap();
+    id
+}
+
+/// Pod B begins restoring the sandbox at [`GENERATION`] and writes its runtime
+/// through the service's activation writer.
+fn begin_restore_in_pod_b(service: &SandboxManagerService, id: &str) -> SandboxCleanupEpisodeId {
+    let sandbox_id: SandboxId = id.parse().unwrap();
+    let attempt = SandboxActivationAttemptId::new();
+    let route = SpaceApiRouteIdentity {
+        sandbox_id: Some(sandbox_id),
+        route_generation: Some(RouteGeneration::new(GENERATION as u64).unwrap()),
+        execution_generation: Some(generation()),
+        current_node_id: Some(crate::service::test_options::test_node_id()),
+        substrate_kind: Some(pplx_space_node_model::NodeManagedBy::Kubernetes),
+        activation_attempt_id: Some(attempt),
+        pod_uid: Some("pod-b".parse().unwrap()),
+    };
+    let provenance = crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced;
+    let episode = crate::db::begin_activation_with_route_evidence(
+        &service.db.lock().unwrap(),
+        id,
+        SandboxState::Suspended,
+        crate::db::ActivationKind::Restore,
+        Some(generation()),
+        Some(attempt),
+        crate::db::ActivationRouteAdmission {
+            evidence: crate::auto_lifecycle_delete_receipts::RouteEvidence::from_identity(
+                &route, provenance,
+            ),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .expect("the restore claims the suspended row")
+    .id;
+    let mut fields = runtime_fields(generation(), 7);
+    fields.space_api_route_identity = route;
+    fields.route_identity_provenance = provenance;
+    service
+        .update_runtime_fields_for_activation(sandbox_id, episode, fields)
+        .expect("pod B's runtime is written at pod A's generation");
+    episode
+}
+
+fn restore_in_pod_b(service: &SandboxManagerService, id: &str, target: SandboxState) {
+    let episode = begin_restore_in_pod_b(service, id);
+    let db = service.db.lock().unwrap();
+    assert!(crate::db::mark_restore_succeeded(&db, id, target, Some(episode)).unwrap());
+    let row = crate::db::get_sandbox(&db, id).unwrap().unwrap();
+    assert!(row.state.is_unowned(target));
+    assert_eq!(
+        row.space_api_route_identity.pod_uid,
+        Some("pod-b".parse().unwrap())
+    );
+}
+
+/// Pod B's restore fails after its runtime was written and is rolled back.
+fn roll_back_in_pod_b(service: &SandboxManagerService, id: &str) {
+    let episode = begin_restore_in_pod_b(service, id);
+    let db = service.db.lock().unwrap();
+    crate::db::request_cleanup_episode(
+        &db,
+        id,
+        episode,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RuntimeProbeInconsistent,
+        "activation failed",
+    )
+    .unwrap();
+    crate::db::complete_cleanup_episode(&db, id, episode)
+        .unwrap()
+        .unwrap();
+}
+
+fn latest_job(service: &SandboxManagerService, id: &str) -> crate::db::TeardownSuspendOperation {
+    crate::db::latest_teardown_suspend_operation(&service.db.lock().unwrap(), id)
+        .unwrap()
+        .unwrap()
+}
+
+async fn prepare(
+    service: &SandboxManagerService,
+    id: &str,
+    action: TeardownSuspendAction,
+) -> Result<crate::proto::PrepareTeardownSuspendResponse, Status> {
+    service
+        .prepare_teardown_suspend(crate::service::activation_support::internal_request(
+            prepare_teardown_suspend_request(id.to_owned(), GENERATION, action),
+        ))
+        .await
+        .map(Response::into_inner)
+}
+
+fn assert_pending(response: Result<crate::proto::PrepareTeardownSuspendResponse, Status>) {
+    assert_eq!(
+        response.unwrap().outcome(),
+        crate::proto::TeardownSuspendOutcome::Pending
+    );
+}
+
+const ACTIONS: [TeardownSuspendAction; 2] = [
+    TeardownSuspendAction::ObserveOnly,
+    TeardownSuspendAction::BeginOrJoin,
+];
+
+/// Observing a generation another pod restored starts no suspend of it.
+#[tokio::test]
+async fn observe_only_after_another_pods_restore_starts_no_driver() {
+    let conn = crate::db::test_conn();
+    let id = suspended_by_pod_a(&conn);
+    let service = service_with_runtime_probe(conn, true);
+    let first = latest_job(&service, &id).job_id;
+    restore_in_pod_b(&service, &id, SandboxState::Started);
+
+    assert_pending(prepare(&service, &id, TeardownSuspendAction::ObserveOnly).await);
+    assert!(
+        service.teardown_suspend_drivers.is_empty(),
+        "observe-only started a driver for pod B's runtime from pod A's job"
+    );
+    assert_eq!(latest_job(&service, &id).job_id, first);
+}
+
+/// Asking to begin after the restore, or after its rollback, opens a new job
+/// and starts its driver.
+#[tokio::test]
+async fn begin_after_an_activation_opens_a_new_job() {
+    for rolled_back in [false, true] {
+        let conn = crate::db::test_conn();
+        let id = suspended_by_pod_a(&conn);
+        let service = service_with_runtime_probe(conn, true);
+        let first = latest_job(&service, &id).job_id;
+        if rolled_back {
+            roll_back_in_pod_b(&service, &id);
+        } else {
+            restore_in_pod_b(&service, &id, SandboxState::Started);
+        }
+
+        assert_pending(prepare(&service, &id, TeardownSuspendAction::BeginOrJoin).await);
+        assert_eq!(service.teardown_suspend_drivers.len(), 1);
+        let job = latest_job(&service, &id);
+        assert_ne!(job.job_id, first, "rolled back: {rolled_back}");
+        assert_eq!(job.execution_generation, generation());
+    }
+}
+
+/// Until the activation that ended the job settles, both actions answer
+/// Pending and open nothing.
+#[tokio::test]
+async fn requests_while_the_activation_is_unsettled_are_pending() {
+    for action in ACTIONS {
+        let conn = crate::db::test_conn();
+        let id = suspended_by_pod_a(&conn);
+        let service = service_with_runtime_probe(conn, true);
+        let first = latest_job(&service, &id).job_id;
+        begin_restore_in_pod_b(&service, &id);
+
+        assert_pending(prepare(&service, &id, action).await);
+        assert!(service.teardown_suspend_drivers.is_empty());
+        assert_eq!(latest_job(&service, &id).job_id, first, "{action:?}");
+    }
+}
+
+/// The same holds while a cleanup owns the settled row.
+#[tokio::test]
+async fn requests_while_a_cleanup_is_in_flight_are_pending() {
+    for state in [
+        SandboxState::Started,
+        SandboxState::Paused,
+        SandboxState::Suspended,
+    ] {
+        for action in ACTIONS {
+            let conn = crate::db::test_conn();
+            let id = suspended_by_pod_a(&conn);
+            let service = service_with_runtime_probe(conn, true);
+            let first = latest_job(&service, &id).job_id;
+            if state == SandboxState::Suspended {
+                roll_back_in_pod_b(&service, &id);
+            } else {
+                restore_in_pod_b(&service, &id, state);
+            }
+            service
+                .db
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE sandboxes SET cleanup_completion = 'mark_suspended',
+                            cleanup_keep_filesystem = 1 WHERE id = ?1",
+                    [&id],
+                )
+                .unwrap();
+
+            assert_pending(prepare(&service, &id, action).await);
+            assert!(service.teardown_suspend_drivers.is_empty());
+            assert_eq!(
+                latest_job(&service, &id).job_id,
+                first,
+                "{state} {action:?}"
+            );
+        }
+    }
+}
+
+/// A job that failed any other way is still a final answer.
+#[tokio::test]
+async fn requests_after_another_failure_are_refused() {
+    for action in ACTIONS {
+        let conn = crate::db::test_conn();
+        let id = suspended_by_pod_a(&conn);
+        let service = service_with_runtime_probe(conn, true);
+        assert!(
+            crate::db::fail_teardown_suspend_operation(
+                &service.db.lock().unwrap(),
+                &id,
+                generation(),
+                crate::db::TeardownSuspendFailure::Failed,
+            )
+            .unwrap()
+        );
+        let first = latest_job(&service, &id).job_id;
+
+        let refused = prepare(&service, &id, action).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert!(service.teardown_suspend_drivers.is_empty());
+        assert_eq!(latest_job(&service, &id).job_id, first, "{action:?}");
+    }
+}
