@@ -1,9 +1,9 @@
 //! Tests that are added with the port. The expected values of the tests of the platform
 //! primitives and of the local file are those of Linux. The upstream tests of `release_space`
 //! are in `sys/release_space/tests.rs`, and those of the local file in
-//! `backend/local/tests.rs`. `probe` is not a test file: it has the two probes of the filesystem
-//! that the tests of direct I/O and of the page cache call, those of the source too. The
-//! upstream tests of the file helpers are in `tests/carried_file.rs`.
+//! `backend/local/tests.rs`. `probe` has the two probes of the filesystem that the tests of
+//! direct I/O and of the page cache call, those of the source too, and the tests of the
+//! probes themselves. The upstream tests of the file helpers are in `tests/carried_file.rs`.
 
 mod carried_file;
 mod port_file;

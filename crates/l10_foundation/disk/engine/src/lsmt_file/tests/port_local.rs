@@ -5,25 +5,27 @@
 //! `evict_all`.
 //!
 //! The tests of direct I/O and of the page cache take their directory from
-//! `pplx_space_test_env::disk_tempdir`, and they call a probe of `super::probe` first, for
-//! the two things that a tmpfs can lack: where the filesystem refuses the open with
-//! `O_DIRECT` (a tmpfs before Linux 6.6), or is a tmpfs, which keeps its pages, the test
-//! prints one `SKIPPED: ` line and returns before the assertions that need it. So no test
-//! fails on a tmpfs for what a tmpfs lacks. A test of holes or of `fallocate` has no probe:
-//! a tmpfs, ext4, xfs and btrfs have both, and on a filesystem that refuses one the test
-//! fails with a message that names the call.
+//! `pplx_space_test_env::disk_tempdir`, and they call a probe of `super::probe` first, for the two
+//! things that the tests ask a probe for: where the filesystem refuses the open with `O_DIRECT` (a
+//! tmpfs before Linux 6.6), or keeps its pages after the eviction call (a tmpfs; an overlayfs whose
+//! upper directory is on a tmpfs), the test prints one `SKIPPED: ` line and returns before the
+//! assertions that need it. So no test fails on such a filesystem for what the filesystem lacks.
+//! Where `SPACE_TEST_DISK_TMPDIR` is set and not empty, a probe that finds the thing missing does
+//! not skip: it fails the test. A test of holes or of `fallocate` has no probe: a tmpfs, ext4, xfs
+//! and btrfs have both, and on a filesystem that refuses one the test fails with a message that
+//! names the call.
 
 use crate::lsmt_file::backend::local::{LocalFile, LocalFileBuilder};
 use crate::lsmt_file::error::{FileError, FileErrorKind};
 use crate::lsmt_file::io::virtual_file::{BlockingRead, VirtualFile};
 use crate::lsmt_file::tests::probe::{
-    direct_io_is_refused, filesystem_type, pages_stay_in_the_page_cache,
+    direct_io_is_refused, filesystem_type, pages_stay_in_the_page_cache, resident_pages,
 };
 use bytes::Bytes;
 use nix::errno::Errno;
 use pplx_space_test_env::{disk_tempdir, enter_test_process};
 use std::error::Error;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, PipeReader, PipeWriter};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -102,37 +104,6 @@ fn pipe_file() -> (LocalFile, PipeReader, PipeWriter) {
         .open(format!("/proc/self/fd/{}", reader.as_raw_fd()))
         .unwrap();
     (file, reader, writer)
-}
-
-/// How many pages of `[offset, offset + len)` of the file are in the page cache. The mapping
-/// is never read, so the count does not change the cache.
-fn resident_pages(path: &Path, offset: u64, len: usize) -> usize {
-    let file = File::open(path).unwrap();
-    let offset = libc::off_t::try_from(offset).unwrap();
-    // SAFETY: a new shared read-only mapping of `len` bytes of `file`. The kernel picks the
-    // address, and no reference to the memory is made.
-    let addr = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            len,
-            libc::PROT_READ,
-            libc::MAP_SHARED,
-            file.as_raw_fd(),
-            offset,
-        )
-    };
-    assert_ne!(addr, libc::MAP_FAILED, "{}", io::Error::last_os_error());
-    // One byte for each page of 4096 bytes; a larger page needs fewer.
-    let mut pages = vec![0_u8; len.div_ceil(4096)];
-    // SAFETY: `addr` is the mapping of `len` bytes made above, and `pages` has at least one
-    // byte for each of its pages.
-    let result = unsafe { libc::mincore(addr, len, pages.as_mut_ptr()) };
-    let error = io::Error::last_os_error();
-    // SAFETY: unmaps the mapping made above, which nothing refers to.
-    let unmapped = unsafe { libc::munmap(addr, len) };
-    assert_eq!(result, 0, "mincore: {error}");
-    assert_eq!(unmapped, 0);
-    pages.iter().filter(|page| **page & 1 == 1).count()
 }
 
 fn os(errno: Errno) -> FileErrorKind {
@@ -811,15 +782,20 @@ async fn start_writeback_starts_it_for_a_buffered_file_and_not_for_direct_io() {
     assert!(direct.start_writeback(0, 0).await.unwrap());
 }
 
-/// `evict_range` drops the pages of its range and no other, and `evict_all` drops the rest.
-/// The pages are clean: the file is synced first. A page that `sync` did not write is dirty,
-/// and a dirty page stays; but an eviction call also starts the writeback of such a page,
-/// and it can end before a later call. So the first count is made right after `sync` and
-/// the first call, with no other call and no read before it. On a tmpfs, which keeps its
-/// pages, the test checks that the two calls return `Ok` and that the bytes read back.
+/// `evict_range` drops the pages of its range and no other, and `evict_all` drops the rest. The
+/// pages are clean: the file is synced first. A page that `sync` did not write is dirty, and a
+/// dirty page stays; but an eviction call also starts the writeback of such a page, and it can end
+/// before a later call. So the first count is made right after `sync` and the first call, with no
+/// other call and no read before it. The test calls the probe before it writes its own file, so the
+/// write, the sync and the eviction call of the probe do not stand between the `sync` of the test
+/// and its first eviction call. On a filesystem that keeps its pages after the call (a tmpfs; an
+/// overlayfs whose upper directory is on a tmpfs), or that does not keep a synced file in the page
+/// cache, the test checks that the two calls return `Ok` and that the bytes read back.
 #[tokio::test]
 async fn evict_range_and_evict_all_drop_the_pages_from_the_page_cache() {
     let dir = disk_tempdir().unwrap();
+    let test = "evict_range_and_evict_all_drop_the_pages_from_the_page_cache";
+    let pages_stay = pages_stay_in_the_page_cache(test, dir.path());
     let path = dir.path().join("cached.bin");
     // Two parts of 2 MiB: no folio of the page cache lies across their border.
     let half = 32 * CHUNK;
@@ -829,8 +805,7 @@ async fn evict_range_and_evict_all_drop_the_pages_from_the_page_cache() {
     file.write_at(0, &data).await.unwrap();
     file.sync().await.unwrap();
 
-    let test = "evict_range_and_evict_all_drop_the_pages_from_the_page_cache";
-    if pages_stay_in_the_page_cache(test, dir.path()) {
+    if pages_stay {
         file.evict_range(0, half).await.unwrap();
         file.evict_all().await.unwrap();
         assert_eq!(file.read_at(0, 2 * len).await.unwrap().as_ref(), &data[..]);
@@ -850,13 +825,17 @@ async fn evict_range_and_evict_all_drop_the_pages_from_the_page_cache() {
     assert_eq!(file.read_at(0, 2 * len).await.unwrap().as_ref(), &data[..]);
 }
 
-/// `posix_fadvise` takes a length of 0 as "to the end of the file", and `evict_range` passes
-/// the length on: it drops the pages from the offset to the end, and none before it. The
-/// count is made right after `sync` and the call, as in the test above. On a tmpfs the test
-/// checks that the call returns `Ok` and that the bytes read back.
+/// `posix_fadvise` takes a length of 0 as "to the end of the file", and `evict_range` passes the
+/// length on: it drops the pages from the offset to the end, and none before it. The count is made
+/// right after `sync` and the call, as in the test above. On a filesystem that keeps its pages
+/// after the call (a tmpfs; an overlayfs whose upper directory is on a tmpfs), or that does not
+/// keep a synced file in the page cache, the test checks that the call returns `Ok` and that the
+/// bytes read back.
 #[tokio::test]
 async fn evict_range_with_a_length_of_0_drops_the_pages_from_the_offset_to_the_end() {
     let dir = disk_tempdir().unwrap();
+    let test = "evict_range_with_a_length_of_0_drops_the_pages_from_the_offset_to_the_end";
+    let pages_stay = pages_stay_in_the_page_cache(test, dir.path());
     let path = dir.path().join("to-the-end.bin");
     // Two parts of 2 MiB: no folio of the page cache lies across their border.
     let half = 32 * CHUNK;
@@ -866,8 +845,7 @@ async fn evict_range_with_a_length_of_0_drops_the_pages_from_the_offset_to_the_e
     file.write_at(0, &data).await.unwrap();
     file.sync().await.unwrap();
 
-    let test = "evict_range_with_a_length_of_0_drops_the_pages_from_the_offset_to_the_end";
-    if pages_stay_in_the_page_cache(test, dir.path()) {
+    if pages_stay {
         file.evict_range(half, 0).await.unwrap();
         assert_eq!(file.read_at(0, 2 * len).await.unwrap().as_ref(), &data[..]);
         return;
