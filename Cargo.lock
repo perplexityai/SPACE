@@ -6817,6 +6817,7 @@ dependencies = [
  "bytes",
  "libc",
  "nix 0.31.3",
+ "pplx-space-test-env",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",

@@ -3,6 +3,7 @@
 //! One type for the errors that leave this crate, in the shape of `std::io::Error`: an opaque
 //! struct with a small kind, for a caller that must decide by it.
 
+use crate::lsmt_file::sys::SysError;
 use std::error::Error as StdError;
 use std::fmt::Display;
 
@@ -14,18 +15,20 @@ pub type Result<T, E = FileError> = std::result::Result<T, E>;
 /// What a [`FileError`] is, for a caller that must turn it into a reply code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileErrorKind {
-    /// An OS error number: that of an `io::Error` that carries one, or a `nix` `Errno`.
+    /// An OS error number: that of an `io::Error` that carries one, of a `nix` `Errno`, or of
+    /// a `SysError::Errno`.
     Os(i32),
     /// An `io::Error` without an OS error number.
     Io(std::io::ErrorKind),
-    /// An error that is neither an `io::Error` nor an `Errno`.
+    /// An error that carries no OS error number and is not an `io::Error`.
     Other,
 }
 
 /// The error of the file layer.
 ///
 /// It prints as the message or the error it holds, with `{}` and with `{:#}`. The causes of
-/// that error are not printed; `source()` gives them.
+/// that error are not printed; `source()` gives them. An error with a message in front of it
+/// (`context` on a `Result`) prints as the message, and `source()` gives the error.
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
 pub struct FileError(Repr);
@@ -38,6 +41,9 @@ enum Repr {
     /// An error taken over as it is, for example by `?`.
     #[error(transparent)]
     Wrapped(Cause),
+    /// An error with a message in front of it: `context` on a `Result`.
+    #[error("{message}")]
+    Context { message: String, source: Cause },
 }
 
 impl FileError {
@@ -46,24 +52,32 @@ impl FileError {
         Self(Repr::Message(message.into()))
     }
 
-    /// The kind of the error. Only the error itself is looked at, not its causes.
+    /// The kind of the error. Only the error itself is looked at, not its causes. A message
+    /// in front of an error (`context` on a `Result`) does not change the kind: it is the
+    /// kind of the error under the message.
     ///
-    /// A `nix` `Errno` has the kind `Os` with its number, as an `io::Error` with that
-    /// number has, so a caller gets the same reply code for both forms of an OS error.
+    /// A `nix` `Errno` and a `SysError::Errno` have the kind `Os` with their number, as an
+    /// `io::Error` with that number has, so a caller gets the same reply code for each form
+    /// of an OS error.
     pub fn kind(&self) -> FileErrorKind {
         let cause = match &self.0 {
             Repr::Message(_) => return FileErrorKind::Other,
-            Repr::Wrapped(cause) => cause,
+            Repr::Wrapped(cause) | Repr::Context { source: cause, .. } => cause,
         };
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
             return io
                 .raw_os_error()
                 .map_or(FileErrorKind::Io(io.kind()), FileErrorKind::Os);
         }
-        match cause.downcast_ref::<nix::errno::Errno>() {
-            Some(errno) => FileErrorKind::Os(*errno as i32),
-            None => FileErrorKind::Other,
+        if let Some(errno) = cause.downcast_ref::<nix::errno::Errno>() {
+            return FileErrorKind::Os(*errno as i32);
         }
+        if let Some(SysError::Errno(errno)) = cause.downcast_ref::<SysError>() {
+            return FileErrorKind::Os(*errno as i32);
+        }
+        cause
+            .downcast_ref::<Self>()
+            .map_or(FileErrorKind::Other, Self::kind)
     }
 }
 
@@ -79,15 +93,45 @@ impl From<nix::errno::Errno> for FileError {
     }
 }
 
-/// `.context(..)` on an `Option`, with the call shape of the ported lines.
+impl From<SysError> for FileError {
+    fn from(err: SysError) -> Self {
+        Self(Repr::Wrapped(Box::new(err)))
+    }
+}
+
+/// `.context(..)` and `.with_context(..)` on an `Option` and on a `Result`, with the call
+/// shape of the ported lines.
 pub(crate) trait Context<T> {
-    /// The value, or an error that holds `context` as its message.
+    /// The value, or an error that holds `context` as its message. The error of a `Result`
+    /// is kept under the message: `source()` gives it, and the kind is its kind.
     fn context<C: Display>(self, context: C) -> Result<T>;
+
+    /// As [`Context::context`]; the message is made only for an error.
+    fn with_context<C: Display, F: FnOnce() -> C>(self, context: F) -> Result<T>;
 }
 
 impl<T> Context<T> for Option<T> {
     fn context<C: Display>(self, context: C) -> Result<T> {
         self.ok_or_else(|| FileError::msg(context.to_string()))
+    }
+
+    fn with_context<C: Display, F: FnOnce() -> C>(self, context: F) -> Result<T> {
+        self.ok_or_else(|| FileError::msg(context().to_string()))
+    }
+}
+
+impl<T, E: StdError + Send + Sync + 'static> Context<T> for Result<T, E> {
+    fn context<C: Display>(self, context: C) -> Result<T> {
+        self.with_context(|| context)
+    }
+
+    fn with_context<C: Display, F: FnOnce() -> C>(self, context: F) -> Result<T> {
+        self.map_err(|source| {
+            FileError(Repr::Context {
+                message: context().to_string(),
+                source: Box::new(source),
+            })
+        })
     }
 }
 
@@ -98,6 +142,17 @@ macro_rules! bail {
     };
 }
 pub(crate) use bail;
+
+/// Returns from the function with an error that holds the formatted message, unless the
+/// condition holds.
+macro_rules! ensure {
+    ($cond:expr, $($arg:tt)*) => {
+        if !$cond {
+            $crate::lsmt_file::error::bail!($($arg)*);
+        }
+    };
+}
+pub(crate) use ensure;
 
 #[cfg(test)]
 mod tests;

@@ -1,9 +1,16 @@
 //! Tests that are added with the port. The expected values of the tests of the platform
-//! primitives are those of Linux. The upstream tests of `release_space` are in
-//! `sys/release_space/tests.rs`.
+//! primitives and of the local file are those of Linux. The upstream tests of `release_space`
+//! are in `sys/release_space/tests.rs`, and those of the local file in
+//! `backend/local/tests.rs`. `probe` is not a test file: it has the two probes of the filesystem
+//! that the tests of direct I/O and of the page cache call, those of the source too.
 
 mod port_io;
 #[cfg(target_os = "linux")]
+mod port_local;
+#[cfg(target_os = "linux")]
 mod port_release_space;
 #[cfg(target_os = "linux")]
+mod port_reserve_space;
+#[cfg(target_os = "linux")]
 mod port_sys;
+pub(crate) mod probe;
