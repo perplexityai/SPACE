@@ -832,20 +832,19 @@ async fn a_resume_whose_upgrade_pod_read_fails_keeps_its_lease() -> Result<(), B
         format!("{error:?}").contains("failed to read a kept upgrade's pod"),
         "{error:?}"
     );
-    let (lifecycle, lease_held) = read_until_settled(
-        || async {
-            let row: (String, bool) = sqlx::query_as(sql!(
-                "SELECT lifecycle, restore_lease_expires_at > NOW()
-                   FROM sandboxes
-                  WHERE id = $1"
-            ))
-            .bind(sandbox_id)
-            .fetch_one(&pool)
-            .await?;
-            Ok(row)
-        },
-        |(lifecycle, lease_held)| lifecycle != "restoring" || !lease_held,
-    )
+    // A cleanup that reverts or releases the claim runs on the substrate's
+    // task tracker; once the tracker drains, the stored state is final.
+    substrate.task_tracker.close();
+    tokio::time::timeout(Duration::from_secs(10), substrate.task_tracker.wait())
+        .await
+        .expect("the substrate's background tasks finished");
+    let (lifecycle, lease_held): (String, bool) = sqlx::query_as(sql!(
+        "SELECT lifecycle, restore_lease_expires_at > NOW()
+           FROM sandboxes
+          WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .fetch_one(&pool)
     .await?;
     assert_eq!(lifecycle, "restoring");
     assert!(lease_held, "the restore lease was given back");
