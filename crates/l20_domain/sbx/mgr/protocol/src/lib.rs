@@ -328,6 +328,13 @@ pub const GUARDED_POLICY_DELIVERY_HEALTH_SERVICE: &str =
 /// or not serving sends none of them to the node.
 pub const GUARDED_LIFECYCLE_HEALTH_SERVICE: &str =
     "space.sandbox-manager.capability.guarded-lifecycle.v1";
+/// Serving while Sandbox Manager serves everything
+/// [`GUARDED_LIFECYCLE_HEALTH_SERVICE`] names, plus GuardedWake, the pod UID
+/// compare when GuardedCreate reuses a sandbox, and the pod UID compare in
+/// PrepareTeardownSuspend that sets `pod_uid_rule_applied`. A caller that finds
+/// the service missing or not serving relies on none of these on the node.
+pub const GUARDED_LIFECYCLE_V2_HEALTH_SERVICE: &str =
+    "space.sandbox-manager.capability.guarded-lifecycle.v2";
 
 pub fn restart_retry_on_successor_status(message: impl Into<String>) -> tonic::Status {
     mark_restart_retry_on_successor(tonic::Status::unavailable(message))

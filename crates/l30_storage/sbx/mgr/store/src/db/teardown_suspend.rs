@@ -112,12 +112,139 @@ impl TeardownSuspendStatus {
     }
 }
 
+/// Why a teardown suspend claim for one pod wasn't made.
+#[derive(Debug, thiserror::Error)]
+pub enum TeardownSuspendClaimError {
+    #[error("teardown suspend database operation failed: {0}")]
+    Database(#[from] Error),
+    /// The sandbox's route names a pod UID other than the request's, and
+    /// [`other_pod_answer`] gives the answer.
+    #[error("sandbox route names another pod")]
+    OtherPod(OtherPodAnswer),
+}
+
+/// The answer to a teardown suspend request for one pod while the sandbox's
+/// route names another pod.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OtherPodAnswer {
+    /// An activation or a cleanup is in flight: the row is `restoring`, or a
+    /// cleanup other than a delete owns it. Which pod holds the sandbox isn't
+    /// settled yet.
+    Pending,
+    /// The other pod holds the sandbox.
+    Superseded,
+}
+
+/// The answer to a teardown suspend request for the pod `pod_uid` when the
+/// sandbox's route names another pod, or `None` when the request goes on as
+/// one without a pod UID:
+///
+/// - the route names `pod_uid`, names no pod UID, or the row is missing;
+/// - the row is `suspended` and no cleanup owns it: no pod runs the sandbox,
+///   so the pod UID isn't compared.
+///
+/// Otherwise the route names another pod, and the answer is
+/// [`OtherPodAnswer::Pending`] while the row is `restoring` or a cleanup
+/// other than a delete owns it, and [`OtherPodAnswer::Superseded`] in every
+/// other state.
+pub fn other_pod_answer(
+    conn: &Connection,
+    id: &str,
+    pod_uid: &PodUid,
+) -> Result<Option<OtherPodAnswer>> {
+    let Some((route_pod_uid, state, cleanup_state)) = conn
+        .query_row(
+            "SELECT space_api_route_pod_uid, state, cleanup_state FROM sandboxes WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    if route_pod_uid.is_none_or(|route_pod_uid| route_pod_uid == pod_uid.as_str()) {
+        return Ok(None);
+    }
+    Ok(
+        match SandboxStatus::from_columns(&state, cleanup_state.as_deref()) {
+            Some(SandboxStatus::Unowned(SandboxState::Suspended)) => None,
+            Some(SandboxStatus::Unowned(SandboxState::Restoring)) => Some(OtherPodAnswer::Pending),
+            Some(SandboxStatus::Owned { teardown, .. }) if teardown != Teardown::Deleting => {
+                Some(OtherPodAnswer::Pending)
+            }
+            _ => Some(OtherPodAnswer::Superseded),
+        },
+    )
+}
+
+/// Run `claim` in one IMMEDIATE transaction and announce the generation it
+/// superseded, if any.
+fn claim_teardown_suspend<E: From<Error>>(
+    conn: &Connection,
+    id: &str,
+    execution_generation: ExecutionGeneration,
+    claim: impl FnOnce(&Connection) -> std::result::Result<SupersededTeardownGeneration, E>,
+) -> std::result::Result<SupersededTeardownGeneration, E> {
+    let tx = immediate_transaction(conn)?;
+    let superseded = claim(&tx)?;
+    tx.commit()?;
+    emit_teardown_suspend_lease_claim(id, execution_generation, superseded);
+    Ok(superseded)
+}
+
+/// [`claim_teardown_suspend`] for the execution in the pod `pod_uid`. In the
+/// same transaction, before anything is written, a request that
+/// [`other_pod_answer`] answers is refused with
+/// [`TeardownSuspendClaimError::OtherPod`] carrying that answer.
+fn claim_teardown_suspend_for_pod(
+    conn: &Connection,
+    id: &str,
+    execution_generation: ExecutionGeneration,
+    pod_uid: &PodUid,
+    claim: impl FnOnce(&Connection) -> Result<SupersededTeardownGeneration>,
+) -> std::result::Result<SupersededTeardownGeneration, TeardownSuspendClaimError> {
+    claim_teardown_suspend(conn, id, execution_generation, |tx| {
+        if let Some(answer) = other_pod_answer(tx, id, pod_uid)? {
+            return Err(TeardownSuspendClaimError::OtherPod(answer));
+        }
+        Ok(claim(tx)?)
+    })
+}
+
 pub fn bind_suspended_teardown_operation(
     conn: &Connection,
     id: &str,
     execution_generation: ExecutionGeneration,
 ) -> Result<SupersededTeardownGeneration> {
-    let tx = immediate_transaction(conn)?;
+    claim_teardown_suspend(conn, id, execution_generation, |tx| {
+        bind_suspended_teardown_operation_in(tx, id, execution_generation)
+    })
+}
+
+/// [`bind_suspended_teardown_operation`] for the execution in one pod: see
+/// [`claim_teardown_suspend_for_pod`].
+pub fn bind_suspended_teardown_operation_for_pod(
+    conn: &Connection,
+    id: &str,
+    execution_generation: ExecutionGeneration,
+    pod_uid: &PodUid,
+) -> std::result::Result<SupersededTeardownGeneration, TeardownSuspendClaimError> {
+    claim_teardown_suspend_for_pod(conn, id, execution_generation, pod_uid, |tx| {
+        bind_suspended_teardown_operation_in(tx, id, execution_generation)
+    })
+}
+
+fn bind_suspended_teardown_operation_in(
+    tx: &Connection,
+    id: &str,
+    execution_generation: ExecutionGeneration,
+) -> Result<SupersededTeardownGeneration> {
     let has_suspended_artifact = tx.query_row(
         "SELECT EXISTS (
              SELECT 1
@@ -138,10 +265,8 @@ pub fn bind_suspended_teardown_operation(
     if !has_suspended_artifact {
         return Err(Error::no_rows());
     }
-    let claim = ensure_teardown_suspend_operation(&tx, id, execution_generation)?;
-    mark_teardown_suspend_operation_running(&tx, id, execution_generation)?;
-    tx.commit()?;
-    emit_teardown_suspend_lease_claim(id, execution_generation, claim);
+    let claim = ensure_teardown_suspend_operation(tx, id, execution_generation)?;
+    mark_teardown_suspend_operation_running(tx, id, execution_generation)?;
     Ok(claim)
 }
 
@@ -246,11 +371,31 @@ pub fn begin_teardown_suspend_operation(
     id: &str,
     execution_generation: ExecutionGeneration,
 ) -> Result<SupersededTeardownGeneration> {
-    let tx = immediate_transaction(conn)?;
-    let claim = ensure_teardown_suspend_operation(&tx, id, execution_generation)?;
-    mark_teardown_suspend_operation_running(&tx, id, execution_generation)?;
-    tx.commit()?;
-    emit_teardown_suspend_lease_claim(id, execution_generation, claim);
+    claim_teardown_suspend(conn, id, execution_generation, |tx| {
+        begin_teardown_suspend_operation_in(tx, id, execution_generation)
+    })
+}
+
+/// [`begin_teardown_suspend_operation`] for the execution in one pod: see
+/// [`claim_teardown_suspend_for_pod`].
+pub fn begin_teardown_suspend_operation_for_pod(
+    conn: &Connection,
+    id: &str,
+    execution_generation: ExecutionGeneration,
+    pod_uid: &PodUid,
+) -> std::result::Result<SupersededTeardownGeneration, TeardownSuspendClaimError> {
+    claim_teardown_suspend_for_pod(conn, id, execution_generation, pod_uid, |tx| {
+        begin_teardown_suspend_operation_in(tx, id, execution_generation)
+    })
+}
+
+fn begin_teardown_suspend_operation_in(
+    tx: &Connection,
+    id: &str,
+    execution_generation: ExecutionGeneration,
+) -> Result<SupersededTeardownGeneration> {
+    let claim = ensure_teardown_suspend_operation(tx, id, execution_generation)?;
+    mark_teardown_suspend_operation_running(tx, id, execution_generation)?;
     Ok(claim)
 }
 

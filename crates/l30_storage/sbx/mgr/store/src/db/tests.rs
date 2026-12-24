@@ -11015,3 +11015,149 @@ fn cleanup_and_eviction_keep_the_capture_attempt_until_physical_work_settles() {
 }
 
 mod published_suspend;
+
+#[test]
+fn teardown_suspend_claim_for_pod_compares_the_route_pod_uid_in_its_transaction() {
+    use super::test_fixtures::state_write_fixtures::{assert_unchanged, snapshot};
+    let generation = ExecutionGeneration::new(7).unwrap();
+    let own = PodUid::parse("pod-own").unwrap();
+    let route_pod = |conn: &Connection, uid: Option<&str>| {
+        conn.execute(
+            "UPDATE sandboxes SET space_api_route_pod_uid = ?1 WHERE id = 'sandbox-1'",
+            params![uid],
+        )
+        .unwrap();
+    };
+    let paused = || {
+        let conn = test_conn();
+        insert_test_sandbox(
+            &conn,
+            TestSandboxInsert::new("sandbox-1", "sandbox1", SandboxState::Paused),
+        );
+        conn
+    };
+
+    // Another pod: refused before anything is written, begin and bind alike.
+    let conn = paused();
+    route_pod(&conn, Some("pod-other"));
+    assert_eq!(
+        other_pod_answer(&conn, "sandbox-1", &own).unwrap(),
+        Some(OtherPodAnswer::Superseded)
+    );
+    let before = snapshot(&conn);
+    assert!(matches!(
+        begin_teardown_suspend_operation_for_pod(&conn, "sandbox-1", generation, &own),
+        Err(TeardownSuspendClaimError::OtherPod(
+            OtherPodAnswer::Superseded
+        ))
+    ));
+    assert_unchanged("begin for another pod", &before, &conn);
+    assert!(matches!(
+        bind_suspended_teardown_operation_for_pod(&conn, "sandbox-1", generation, &own),
+        Err(TeardownSuspendClaimError::OtherPod(
+            OtherPodAnswer::Superseded
+        ))
+    ));
+    assert_unchanged("bind for another pod", &before, &conn);
+
+    // The same pod, or a route without a pod UID, claims as before.
+    for uid in [Some("pod-own"), None] {
+        let conn = paused();
+        route_pod(&conn, uid);
+        assert_eq!(other_pod_answer(&conn, "sandbox-1", &own).unwrap(), None);
+        begin_teardown_suspend_operation_for_pod(&conn, "sandbox-1", generation, &own).unwrap();
+        assert_eq!(
+            latest_teardown_suspend_operation(&conn, "sandbox-1")
+                .unwrap()
+                .unwrap()
+                .status,
+            TeardownSuspendOperationStatus::Running,
+            "{uid:?}"
+        );
+    }
+    // A missing row names no other pod.
+    assert_eq!(
+        other_pod_answer(&test_conn(), "sandbox-1", &own).unwrap(),
+        None
+    );
+}
+
+/// While the route names another pod, a claim for one pod is answered by the
+/// row's state inside its transaction, for every row state and a cleanup
+/// over `deleting` and over `suspending`: a `suspended` row no cleanup owns is
+/// claimed as by a request without a pod UID; a `restoring` row, or one a
+/// cleanup other than a delete owns, is refused as pending; every other row
+/// is refused as superseded. A refusal writes nothing.
+#[test]
+fn teardown_suspend_claim_for_pod_answers_another_pod_by_the_row_state() {
+    use super::test_fixtures::state_write_fixtures::{assert_unchanged, insert_row, snapshot};
+    let generation = ExecutionGeneration::new(7).unwrap();
+    let own = PodUid::parse("pod-own").unwrap();
+    let cleanups = [Teardown::Deleting, Teardown::Suspending]
+        .map(|teardown| SandboxStatus::owned(teardown, CleanupState::Required));
+    for state in SandboxStatus::sweep().into_iter().chain(cleanups) {
+        let expected = match state {
+            SandboxStatus::Unowned(SandboxState::Suspended) => None,
+            SandboxStatus::Unowned(SandboxState::Restoring) => Some(OtherPodAnswer::Pending),
+            SandboxStatus::Owned { teardown, .. } if teardown != Teardown::Deleting => {
+                Some(OtherPodAnswer::Pending)
+            }
+            _ => Some(OtherPodAnswer::Superseded),
+        };
+        let conn = test_conn();
+        // An insert stores a cleanup only over `stopping`; the others are
+        // required by their cleanup's writer.
+        let id = match state {
+            SandboxStatus::Owned {
+                teardown: teardown @ (Teardown::Deleting | Teardown::Suspending),
+                ..
+            } => {
+                let (from, completion) = match teardown {
+                    Teardown::Deleting => (SandboxState::Started, CleanupCompletion::DeleteRow),
+                    _ => (SandboxState::Suspending, CleanupCompletion::MarkSuspended),
+                };
+                let id = insert_row(&conn, from);
+                mark_cleanup_required(&conn, &id, true, completion, "cleanup").unwrap();
+                id
+            }
+            _ => insert_row(&conn, state),
+        };
+        assert_eq!(get_sandbox(&conn, &id).unwrap().unwrap().state, state);
+        conn.execute(
+            "UPDATE sandboxes SET space_api_route_pod_uid = 'pod-other' WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        let label = format!("{state:?}");
+        assert_eq!(
+            other_pod_answer(&conn, &id, &own).unwrap(),
+            expected,
+            "{label}"
+        );
+        let before = snapshot(&conn);
+        for (claim, result) in [
+            (
+                "begin",
+                begin_teardown_suspend_operation_for_pod(&conn, &id, generation, &own),
+            ),
+            (
+                "bind",
+                bind_suspended_teardown_operation_for_pod(&conn, &id, generation, &own),
+            ),
+        ] {
+            match (expected, result) {
+                (Some(expected), Err(TeardownSuspendClaimError::OtherPod(answer))) => {
+                    assert_eq!(answer, expected, "{label} {claim}");
+                    assert_unchanged(&format!("{label} {claim}"), &before, &conn);
+                }
+                (None, Err(TeardownSuspendClaimError::OtherPod(answer))) => {
+                    panic!("{label} {claim}: refused as {answer:?}")
+                }
+                (Some(expected), result) => {
+                    panic!("{label} {claim}: expected {expected:?}, got {result:?}")
+                }
+                (None, _) => {}
+            }
+        }
+    }
+}

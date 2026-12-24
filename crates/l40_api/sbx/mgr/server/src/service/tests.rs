@@ -10171,6 +10171,7 @@ pub(crate) mod service_tests {
             sandbox_id: sandbox_id.into(),
             execution_generation,
             action: action as i32,
+            pod_uid: None,
         }
     }
 

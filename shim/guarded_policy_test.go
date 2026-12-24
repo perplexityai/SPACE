@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -58,6 +59,9 @@ type guardedClient struct {
 	// unserved makes the four guarded methods answer Unimplemented, as a
 	// sandbox-manager without them does.
 	unserved bool
+	// unservedWake makes GuardedWake alone answer Unimplemented, as a
+	// sandbox-manager that serves the other guarded methods but not it does.
+	unservedWake bool
 	// The guarded methods called, in order, and the expected executions
 	// StopExecution and DeleteExecution named.
 	guarded                        []string
@@ -86,6 +90,9 @@ type guardedClient struct {
 	// order; later calls succeed.
 	stopErrs     []error
 	teardownErrs []error
+	// teardownOutcome answers PrepareTeardownSuspend once teardownErrs are
+	// spent (DURABLE when unset).
+	teardownOutcome pb.TeardownSuspendOutcome
 	// notAdmitted is how many Stops are refused first with the
 	// not-admitted marker, with notAdmittedCode (Unavailable when unset).
 	notAdmitted     int
@@ -165,6 +172,19 @@ func (c *guardedClient) GuardedStart(ctx context.Context, r *pb.StartRequest, op
 		return nil, err
 	}
 	return c.Start(ctx, r, opts...)
+}
+
+func (c *guardedClient) GuardedWake(ctx context.Context, r *pb.WakeRequest, opts ...grpc.CallOption) (*pb.WakeResponse, error) {
+	if c.unservedWake {
+		c.guarded = append(c.guarded, "GuardedWake")
+		c.calls = append(c.calls, "wake")
+		return nil, status.Errorf(codes.Unimplemented, "unknown method GuardedWake")
+	}
+	if err := c.unservedGuarded("GuardedWake"); err != nil {
+		c.calls = append(c.calls, "wake")
+		return nil, err
+	}
+	return c.Wake(ctx, r, opts...)
 }
 
 func (c *guardedClient) StopExecution(ctx context.Context, r *pb.StopExecutionRequest, opts ...grpc.CallOption) (*pb.StopResponse, error) {
@@ -371,7 +391,11 @@ func (c *guardedClient) PrepareTeardownSuspend(context.Context, *pb.PrepareTeard
 		c.teardownErrs = c.teardownErrs[1:]
 		return nil, err
 	}
-	return &pb.PrepareTeardownSuspendResponse{Outcome: pb.TeardownSuspendOutcome_TEARDOWN_SUSPEND_OUTCOME_DURABLE}, nil
+	outcome := c.teardownOutcome
+	if outcome == pb.TeardownSuspendOutcome_TEARDOWN_SUSPEND_OUTCOME_UNSPECIFIED {
+		outcome = pb.TeardownSuspendOutcome_TEARDOWN_SUSPEND_OUTCOME_DURABLE
+	}
+	return &pb.PrepareTeardownSuspendResponse{Outcome: outcome}, nil
 }
 
 func (c *guardedClient) count(call string) int {
@@ -559,7 +583,8 @@ func TestPolicyRefComparison(t *testing.T) {
 }
 
 // The Create goes to GuardedCreate with no capability read first, carries
-// the annotation's reference, and Wake follows the acknowledgement.
+// the annotation's reference, and GuardedWake, naming the Pod's UID, follows
+// the acknowledgement.
 func TestGuardedColdCreate(t *testing.T) {
 	client := &guardedClient{creates: []guardedCall{{accepted: sandboxPolicyRef("2")}}}
 	svc, err := runGuardedPod(t, client, coldPod(withRef(sandboxPolicyRef("2"))))
@@ -569,8 +594,11 @@ func TestGuardedColdCreate(t *testing.T) {
 	if got := strings.Join(client.calls, ","); got != "create,wake" {
 		t.Fatalf("calls = %s, want create,wake", got)
 	}
-	if got := strings.Join(client.guarded, ","); got != "GuardedCreate" {
-		t.Fatalf("guarded calls = %s, want GuardedCreate", got)
+	if got := strings.Join(client.guarded, ","); got != "GuardedCreate,GuardedWake" {
+		t.Fatalf("guarded calls = %s, want GuardedCreate,GuardedWake", got)
+	}
+	if got := client.wakeReqs[0].GetStartContext().GetRouteIdentity().GetPodUid(); got != guardedPodUID {
+		t.Fatalf("GuardedWake pod UID = %q, want %q", got, guardedPodUID)
 	}
 	if got := client.createReqs[0].GetExpectedPolicyRef(); got != sandboxPolicyRef("2") {
 		t.Fatalf("ExpectedPolicyRef = %q", got)
@@ -605,6 +633,23 @@ func TestGuardedCreateUnserved(t *testing.T) {
 	}
 	if got := strings.Join(client.calls, ","); got != "create" {
 		t.Fatalf("calls = %s, want only the create", got)
+	}
+}
+
+// A sandbox-manager that serves GuardedCreate but not GuardedWake fails an
+// annotated Pod's Wake with FailedPrecondition, after one GuardedWake call
+// and no plain Wake, and the sandbox the Create made is deleted.
+func TestGuardedWakeUnserved(t *testing.T) {
+	client := &guardedClient{creates: []guardedCall{{accepted: sandboxPolicyRef("2")}}, unservedWake: true}
+	_, err := runGuardedPod(t, client, coldPod(withRef(sandboxPolicyRef("2"))))
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "doesn't serve GuardedWake") || !strings.Contains(err.Error(), guardedPodUID) {
+		t.Fatalf("Create: got %v, want FailedPrecondition naming GuardedWake and the pod UID", err)
+	}
+	if got := strings.Join(client.guarded, ","); got != "GuardedCreate,GuardedWake,DeleteExecution" {
+		t.Fatalf("guarded calls = %s, want GuardedCreate,GuardedWake,DeleteExecution", got)
+	}
+	if client.count("wake") != 1 {
+		t.Fatalf("calls = %v, want one wake", client.calls)
 	}
 }
 
@@ -1163,6 +1208,10 @@ func TestUnconfirmedStartReportsItsTeardown(t *testing.T) {
 	transient := status.Error(codes.Unavailable, "sbx-manager restarting")
 	stopped := "the sandbox was stopped"
 	rowGone := "sandbox-manager no longer has the sandbox"
+	// What a generation suspend reports, by sandbox-manager's answer.
+	durable := "; sandbox-manager answered that this execution was suspended durably"
+	superseded := "; sandbox-manager answered that this execution no longer holds the sandbox"
+	deleted := "; sandbox-manager answered that a delete committed for this execution or a newer one"
 	stopping := pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING
 	suspending := pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDING
 	paused := pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_PAUSED
@@ -1203,10 +1252,13 @@ func TestUnconfirmedStartReportsItsTeardown(t *testing.T) {
 		{"stopped, read degraded", &guardedClient{degraded: true, degradedWithExecution: true, rowID: guardedExecution()}, "STOPPED read degraded after its StopExecution was admitted", 1, 0, false},
 		{"stopped with no PID, runtime alive", &guardedClient{stoppedAlive: true}, "STOPPED with a live process", 1, 0, false},
 		{"already stopped with a live process", &guardedClient{lifecycles: []pb.SandboxLifecycleState{pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED}, stoppedPID: true}, "STOPPED with a live process; no StopExecution was sent", 0, 0, false},
-		{"suspend unavailable, then done", &guardedClient{teardownErrs: []error{transient}}, "this execution was torn down", 0, 2, true},
-		{"suspend deadline exceeded, then done", &guardedClient{teardownErrs: []error{status.Error(codes.DeadlineExceeded, "slow")}}, "this execution was torn down", 0, 2, true},
-		{"suspend aborted, then done", &guardedClient{teardownErrs: []error{status.Error(codes.Aborted, "conflict")}}, "this execution was torn down", 0, 2, true},
+		{"suspend unavailable, then done", &guardedClient{teardownErrs: []error{transient}}, durable, 0, 2, true},
+		{"suspend deadline exceeded, then done", &guardedClient{teardownErrs: []error{status.Error(codes.DeadlineExceeded, "slow")}}, durable, 0, 2, true},
+		{"suspend aborted, then done", &guardedClient{teardownErrs: []error{status.Error(codes.Aborted, "conflict")}}, durable, 0, 2, true},
 		{"suspend refused", &guardedClient{teardownErrs: []error{status.Error(codes.FailedPrecondition, "no")}}, "may still be running", 0, 1, true},
+		{"suspended durably", &guardedClient{}, durable, 0, 1, true},
+		{"superseded", &guardedClient{teardownOutcome: pb.TeardownSuspendOutcome_TEARDOWN_SUSPEND_OUTCOME_SUPERSEDED}, superseded, 0, 1, true},
+		{"deleted", &guardedClient{teardownOutcome: pb.TeardownSuspendOutcome_TEARDOWN_SUSPEND_OUTCOME_DELETED}, deleted, 0, 1, true},
 		{"restoring, then started", &guardedClient{lifecycles: []pb.SandboxLifecycleState{restoring, restoring, started}}, stopped, 1, 0, false},
 		{"still restoring", &guardedClient{lifecycles: []pb.SandboxLifecycleState{restoring}}, "RESTORING", 0, 0, false},
 	} {
@@ -1229,14 +1281,25 @@ func TestUnconfirmedStartReportsItsTeardown(t *testing.T) {
 			if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want FailedPrecondition with %q; calls = %v, states = %d", err, tc.want, tc.client.calls, tc.client.stateCalls)
 			}
-			if tc.want != stopped && tc.want != rowGone && tc.want != "this execution was torn down" && (strings.Contains(err.Error(), stopped) || strings.Contains(err.Error(), "torn down")) {
+			finished := []string{stopped, rowGone, durable, superseded, deleted}
+			if !slices.Contains(finished, tc.want) && (strings.Contains(err.Error(), stopped) || strings.Contains(err.Error(), "sandbox-manager answered")) {
 				t.Fatalf("err = %v reports a teardown that didn't finish", err)
+			}
+			// Only the answer that ended the suspend is reported.
+			for _, other := range []string{durable, superseded, deleted} {
+				if other != tc.want && strings.Contains(err.Error(), other) {
+					t.Fatalf("err = %v reports %q, not what ended the suspend", err, other)
+				}
 			}
 			if tc.want == rowGone && strings.Contains(err.Error(), stopped) {
 				t.Fatalf("err = %v reports the sandbox stopped when it found no row", err)
 			}
 			if tc.client.count("stop") != tc.stops || tc.client.count("teardown-suspend") != tc.suspends {
 				t.Fatalf("calls = %v, want %d stops and %d suspends", tc.client.calls, tc.stops, tc.suspends)
+			}
+			// The teardown never deletes, and a suspend's answer ends it.
+			if n := len(tc.client.calls); tc.client.count("delete") != 0 || (tc.suspends > 0 && tc.client.calls[n-1] != "teardown-suspend") {
+				t.Fatalf("calls = %v, want no delete and nothing after the last suspend", tc.client.calls)
 			}
 			// Every stop is a StopExecution that names the pod UID and
 			// execution generation, without the attempt.

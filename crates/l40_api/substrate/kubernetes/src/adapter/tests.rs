@@ -91,6 +91,7 @@ fn pending_suspend(reason: Option<&str>) -> Result<PrepareTeardownSuspendRespons
         outcome: TeardownSuspendOutcome::Pending as i32,
         reason: reason.map(str::to_owned),
         published_artifact: None,
+        pod_uid_rule_applied: false,
     })
 }
 
@@ -264,6 +265,7 @@ async fn generation_suspend_polling_preserves_success_and_terminal_failure() {
             origin: pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32,
             snapshot_name: None,
         }),
+        pod_uid_rule_applied: false,
     };
     let (result, summaries) = poll_suspend_responses(
         vec![
@@ -292,6 +294,7 @@ async fn generation_suspend_polling_preserves_success_and_terminal_failure() {
                 outcome: TeardownSuspendOutcome::Deleted as i32,
                 reason: None,
                 published_artifact: None,
+                pod_uid_rule_applied: false,
             }),
         ],
         Duration::from_secs(2),
@@ -318,6 +321,7 @@ async fn generation_suspend_polling_preserves_success_and_terminal_failure() {
                 outcome: outcome as i32,
                 reason: None,
                 published_artifact: None,
+                pod_uid_rule_applied: false,
             })
         }),
     );
@@ -505,6 +509,7 @@ fn generation_suspend_requires_the_exact_suspend_artifact() {
             outcome: pplx_space_sbx_mgr_client::proto::TeardownSuspendOutcome::Durable as i32,
             reason: None,
             published_artifact: Some(artifact),
+            pod_uid_rule_applied: false,
         },
         "http://node-api",
     )
@@ -517,6 +522,7 @@ fn generation_suspend_requires_the_exact_suspend_artifact() {
             outcome: pplx_space_sbx_mgr_client::proto::TeardownSuspendOutcome::Durable as i32,
             reason: None,
             published_artifact: None,
+            pod_uid_rule_applied: false,
         },
         "http://node-api",
     )
@@ -550,6 +556,7 @@ fn teardown_observation_maps_each_outcome() {
             outcome: outcome as i32,
             reason: None,
             published_artifact: None,
+            pod_uid_rule_applied: false,
         };
         assert_eq!(
             generation_teardown_evidence(response, "http://node-api").unwrap(),
@@ -561,6 +568,7 @@ fn teardown_observation_maps_each_outcome() {
         outcome: TeardownSuspendOutcome::Unspecified as i32,
         reason: None,
         published_artifact: None,
+        pod_uid_rule_applied: false,
     };
     assert!(
         generation_teardown_evidence(unspecified, "http://node-api").is_err(),

@@ -871,7 +871,7 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		},
 	}
 	wakeResp, err := callPastUnreadableSeal(wakeCtx, func(ctx context.Context) (*pb.WakeResponse, error) {
-		return client.Wake(ctx, wakeRequest)
+		return wakeSandbox(ctx, client, wakeRequest, execution)
 	})
 	wakeSpanSbxmgr.End(err)
 	redirect := <-redirectCh
@@ -1024,15 +1024,50 @@ func requiresGenerationTeardown(executionGeneration int64, teardownProtocol stri
 // releaseTaskAfterGenerationTeardown waits for generation-fenced proof that
 // the task is durable, superseded, or intentionally deleted.
 func releaseTaskAfterGenerationTeardown(ctx context.Context, client pb.SandboxManagerClient, identity taskTeardownIdentity) error {
+	_, err := generationTeardownRelease(ctx, client, identity)
+	return err
+}
+
+// generationRelease is the answer that released a task after a generation
+// teardown.
+type generationRelease int
+
+const (
+	// The task was already detached, so nothing was asked.
+	generationReleaseDetached generationRelease = iota + 1
+	generationReleaseDurable
+	generationReleaseSuperseded
+	generationReleaseDeleted
+)
+
+// done is what the release reports as finished.
+func (release generationRelease) done() string {
+	switch release {
+	case generationReleaseDetached:
+		return "sandbox-manager had already released this execution"
+	case generationReleaseDurable:
+		return "sandbox-manager answered that this execution was suspended durably"
+	case generationReleaseSuperseded:
+		return "sandbox-manager answered that this execution no longer holds the sandbox"
+	case generationReleaseDeleted:
+		return "sandbox-manager answered that a delete committed for this execution or a newer one"
+	}
+	return ""
+}
+
+// generationTeardownRelease is releaseTaskAfterGenerationTeardown, also
+// returning the answer that released the task when it returns nil.
+func generationTeardownRelease(ctx context.Context, client pb.SandboxManagerClient, identity taskTeardownIdentity) (generationRelease, error) {
 	if identity.sandboxDetached {
-		return nil
+		return generationReleaseDetached, nil
 	}
 	if identity.executionGeneration <= 0 {
-		return status.Error(codes.FailedPrecondition, "durable teardown requires an execution generation")
+		return 0, status.Error(codes.FailedPrecondition, "durable teardown requires an execution generation")
 	}
 	waitCtx, cancel := teardownSuspendWaitContext(ctx)
 	defer cancel()
 	pending := false
+	loggedWithoutRule := false
 	waitEnded := func(err error) error {
 		if pending {
 			return &teardownReleasePendingError{err: err}
@@ -1041,35 +1076,48 @@ func releaseTaskAfterGenerationTeardown(ctx context.Context, client pb.SandboxMa
 	}
 	for {
 		if err := waitCtx.Err(); err != nil {
-			return waitEnded(status.FromContextError(err).Err())
+			return 0, waitEnded(status.FromContextError(err).Err())
 		}
-		response, err := client.PrepareTeardownSuspend(waitCtx, &pb.PrepareTeardownSuspendRequest{
+		request := &pb.PrepareTeardownSuspendRequest{
 			SandboxId:           identity.sandboxID,
 			ExecutionGeneration: identity.executionGeneration,
 			Action:              pb.TeardownSuspendAction_TEARDOWN_SUSPEND_ACTION_BEGIN_OR_JOIN,
-		})
+		}
+		// An annotated Pod names its pod UID, so sandbox-manager answers
+		// SUPERSEDED once another Pod holds the sandbox at this generation.
+		if identity.execution != nil {
+			request.PodUid = ptr(identity.execution.podUID)
+		}
+		response, err := client.PrepareTeardownSuspend(waitCtx, request)
 		if err != nil {
 			err = annotateStatus("sbx-manager PrepareTeardownSuspend", err)
 			// Only the wait ending can leave a release pending. Any other
 			// answer is sbx-manager's own, a refusal that arrives as the
 			// deadline passes included, and stays an error.
 			if waitCtx.Err() != nil && endedByContext(err) {
-				return waitEnded(err)
+				return 0, waitEnded(err)
 			}
-			return err
+			return 0, err
+		}
+		// Logged once per release, on the first answer without the rule.
+		if request.PodUid != nil && !response.GetPodUidRuleApplied() && !loggedWithoutRule {
+			loggedWithoutRule = true
+			logShim("PrepareTeardownSuspend: sandbox-manager didn't apply the pod UID rule for sandbox %s, pod %s, generation %d; the generation alone decides its answer %s", identity.sandboxID, request.GetPodUid(), identity.executionGeneration, response.GetOutcome())
 		}
 		switch response.GetOutcome() {
-		case pb.TeardownSuspendOutcome_TEARDOWN_SUSPEND_OUTCOME_DURABLE,
-			pb.TeardownSuspendOutcome_TEARDOWN_SUSPEND_OUTCOME_SUPERSEDED,
-			pb.TeardownSuspendOutcome_TEARDOWN_SUSPEND_OUTCOME_DELETED:
-			return nil
+		case pb.TeardownSuspendOutcome_TEARDOWN_SUSPEND_OUTCOME_DURABLE:
+			return generationReleaseDurable, nil
+		case pb.TeardownSuspendOutcome_TEARDOWN_SUSPEND_OUTCOME_SUPERSEDED:
+			return generationReleaseSuperseded, nil
+		case pb.TeardownSuspendOutcome_TEARDOWN_SUSPEND_OUTCOME_DELETED:
+			return generationReleaseDeleted, nil
 		case pb.TeardownSuspendOutcome_TEARDOWN_SUSPEND_OUTCOME_PENDING:
 			pending = true
 			if err := sleepContext(waitCtx, teardownSuspendPoll); err != nil {
-				return waitEnded(status.FromContextError(err).Err())
+				return 0, waitEnded(status.FromContextError(err).Err())
 			}
 		default:
-			return status.Errorf(
+			return 0, status.Errorf(
 				codes.Internal,
 				"sbx-manager returned unknown teardown suspend outcome %d",
 				response.GetOutcome(),
