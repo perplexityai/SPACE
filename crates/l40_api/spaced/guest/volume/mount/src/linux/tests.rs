@@ -1051,24 +1051,23 @@ fn the_place_of_a_mount_is_its_held_parent_and_the_mount_its_last_name_leads_int
     symlink(base.join("outer"), base.join("outer-link")).unwrap();
     let system = LinuxSystem::new();
 
-    let (parent, id) = system
-        .mount_place(&base.join("outer/inner"))
-        .unwrap()
-        .expect("a directory in a directory");
-    assert_eq!(inode_of(&parent), inode_at(&base.join("outer")));
     let around = system.mount_at(&base).unwrap().expect("a mount holds it");
-    assert_eq!(id, around.id);
+    let place = system.mount_place(&base.join("outer/inner")).unwrap();
+    assert_eq!(
+        place.map(|(parent, id)| (inode_of(&parent), id)),
+        Some((inode_at(&base.join("outer")), around.id))
+    );
 
-    let (root, id) = system
-        .mount_place(Path::new("/proc"))
-        .unwrap()
-        .expect("the place of /proc");
-    assert_eq!(inode_of(&root), inode_at(Path::new("/")));
     let proc = system.mount_at(Path::new("/proc")).unwrap();
     let proc = proc.expect("a mount at /proc");
-    assert_eq!((id, proc.path.as_path()), (proc.id, Path::new("/proc")));
+    assert_eq!(proc.path.as_path(), Path::new("/proc"));
+    let place = system.mount_place(Path::new("/proc")).unwrap();
+    assert_eq!(
+        place.map(|(root, id)| (inode_of(&root), id)),
+        Some((inode_at(Path::new("/")), proc.id))
+    );
     let of_the_root = system.mount_at(Path::new("/")).unwrap();
-    assert_ne!(Some(id), of_the_root.map(|mount| mount.id));
+    assert_ne!(Some(proc.id), of_the_root.map(|mount| mount.id));
 
     for no_place in [
         base.join("outer/absent"),
