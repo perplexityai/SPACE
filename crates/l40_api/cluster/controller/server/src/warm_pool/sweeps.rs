@@ -13,7 +13,7 @@ use pplx_space_control_plane::controllers::substrate::SubstrateAdapter;
 use pplx_space_sandbox_store::delete::delete_with_dependents;
 use uuid::Uuid;
 
-use super::node_health::{NodeEvictionScope, UnhealthyNodeReason};
+use super::node_health::{NodeEvictionScope, UnhealthyNodeReason, UnlabeledEvictionBudget};
 use super::{
     FINALIZE_AFTER_K8S_MUTATION_TIMEOUT, ReconcileSummary, Reconciler, WarmPoolError,
     cached_warm_pods_by_name, is_conflict_error, is_not_found_error, slot_matches_config,
@@ -336,7 +336,8 @@ impl Reconciler {
     /// when `node_services_ready_affinity` is enabled or unlabeled-node eviction is
     /// allowed, and the pod reflector is ready. For a config whose policy has
     /// forward rules, also evicts slots off workers without the forward-rules
-    /// label, up to [`NodeEvictionScope::unlabeled_eviction_budget`].
+    /// label, up to [`NodeEvictionScope::take_unlabeled_eviction_budget`], and
+    /// only once the pod reflector is ready.
     pub(super) async fn evict_slots_on_unhealthy_nodes(
         &self,
         config: &PoolConfig,
@@ -362,8 +363,11 @@ impl Reconciler {
             && self.pod_cache.ready.is_ready())
         .then(|| cached_warm_pods_by_name(&self.pod_cache.store, config));
 
-        let unlabeled_budget = eviction_scope.unlabeled_eviction_budget(&self.pod_config);
-        let mut unlabeled_evictions = 0;
+        let mut unlabeled_budget = if self.pod_cache.ready.is_ready() {
+            eviction_scope.take_unlabeled_eviction_budget(&self.pod_config)
+        } else {
+            UnlabeledEvictionBudget::none()
+        };
         for slot in open_slots {
             if self.shutdown_token.is_cancelled() {
                 return Err(WarmPoolError::Shutdown);
@@ -377,16 +381,14 @@ impl Reconciler {
             };
             let reason = match eviction_scope.reason(node, &self.pod_config) {
                 Some(reason) => reason,
-                None if unlabeled_evictions < unlabeled_budget
-                    && eviction_scope.is_long_unlabeled(node) =>
-                {
+                None if unlabeled_budget.left() > 0 && eviction_scope.is_long_unlabeled(node) => {
                     UnhealthyNodeReason::ForwardRulesLabelMissing
                 }
                 None => continue,
             };
             if self.delete_slot_pod(&slot).await? {
                 if reason == UnhealthyNodeReason::ForwardRulesLabelMissing {
-                    unlabeled_evictions += 1;
+                    unlabeled_budget.spend();
                 }
                 record_unhealthy_slot_eviction(&mut summary, &slot, node, reason);
             }

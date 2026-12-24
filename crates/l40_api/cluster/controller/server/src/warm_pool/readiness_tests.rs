@@ -1949,7 +1949,11 @@ fn the_unlabeled_eviction_budget_is_the_free_room_on_labeled_workers_in_scope() 
             ..forward_rules_scope(&snapshot)
         };
         assert!(scope.is_long_unlabeled("old"), "{name}");
-        assert_eq!(scope.unlabeled_eviction_budget(cfg), expected, "{name}");
+        assert_eq!(
+            scope.take_unlabeled_eviction_budget(cfg).left(),
+            expected,
+            "{name}"
+        );
         if expected > 0 {
             let without_forward_rules = NodeEvictionScope {
                 egress_forward_rules: false,
@@ -1957,7 +1961,9 @@ fn the_unlabeled_eviction_budget_is_the_free_room_on_labeled_workers_in_scope() 
                 ..scope
             };
             assert_eq!(
-                without_forward_rules.unlabeled_eviction_budget(cfg),
+                without_forward_rules
+                    .take_unlabeled_eviction_budget(cfg)
+                    .left(),
                 0,
                 "{name}"
             );
@@ -1970,7 +1976,11 @@ fn the_unlabeled_eviction_budget_is_the_free_room_on_labeled_workers_in_scope() 
                 node_health: &recent,
                 ..scope
             };
-            assert_eq!(recent_scope.unlabeled_eviction_budget(cfg), 0, "{name}");
+            assert_eq!(
+                recent_scope.take_unlabeled_eviction_budget(cfg).left(),
+                0,
+                "{name}"
+            );
         }
     }
 }
@@ -2288,7 +2298,7 @@ fn unlabeled_eviction_is_considered_only_with_an_eligible_labeled_worker() {
         let scope = forward_rules_scope(&snapshot);
         assert_eq!(scope.has_evictable_nodes(&cfg), expected, "{name}");
         assert_eq!(
-            scope.unlabeled_eviction_budget(&cfg) > 0,
+            scope.take_unlabeled_eviction_budget(&cfg).left() > 0,
             expected,
             "{name}"
         );
@@ -2342,4 +2352,182 @@ async fn without_a_labeled_worker_a_pass_evicts_as_before() -> TestResult {
     );
     assert!(p.open_ids().await?.contains(&old.id));
     Ok(())
+}
+
+/// Two configs share one free labeled slot in a pass: the room one takes is
+/// gone for the other until it gives back what it didn't spend, and threads
+/// taking at once spend it once between them.
+#[test]
+fn configs_in_one_pass_share_the_labeled_room() {
+    let cfg = pool_pod_config();
+    let nodes = || {
+        vec![
+            wnode("old", false, true, OK),
+            forward_rules_labeled(wnode_slots("new", false, true, OK, Some("1"))),
+        ]
+    };
+    let snapshot = long_unlabeled_snapshot(nodes, &cfg);
+    let scope = forward_rules_scope(&snapshot);
+
+    let first = scope.take_unlabeled_eviction_budget(&cfg);
+    assert_eq!(first.left(), 1, "first config's budget");
+    assert_eq!(
+        scope.take_unlabeled_eviction_budget(&cfg).left(),
+        0,
+        "second config's budget while the first holds the room"
+    );
+    drop(first);
+    let mut third = scope.take_unlabeled_eviction_budget(&cfg);
+    assert_eq!(third.left(), 1, "budget after unspent room came back");
+    third.spend();
+    drop(third);
+    assert_eq!(
+        scope.take_unlabeled_eviction_budget(&cfg).left(),
+        0,
+        "budget after the room was spent"
+    );
+
+    let parallel = long_unlabeled_snapshot(nodes, &cfg);
+    let spent = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|threads| {
+        for _ in 0..8 {
+            threads.spawn(|| {
+                let mut budget =
+                    forward_rules_scope(&parallel).take_unlabeled_eviction_budget(&cfg);
+                while budget.left() > 0 {
+                    budget.spend();
+                    spent.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    assert_eq!(
+        spent.into_inner(),
+        1,
+        "evictions spent across parallel configs"
+    );
+}
+
+/// Two configs reconciling the same pass, each with an open slot on a
+/// long-unlabeled worker and one free slot on the labeled worker between
+/// them, retire exactly one slot.
+#[tokio::test]
+async fn two_configs_retire_one_slot_for_one_free_labeled_slot() -> TestResult {
+    let db = pg_test_db().await?;
+    let a = SeededPool::new(&db.pool, 0x71).await?;
+    let b = SeededPool::new(&db.pool, 0x72).await?;
+    a.ready("space-sbx-a-old", "w-old").await?;
+    b.ready("space-sbx-b-old", "w-old").await?;
+    let cfg = pool_pod_config();
+    let nodes = || {
+        vec![
+            wnode("w-old", false, true, OK),
+            forward_rules_labeled(wnode_slots("w-new", false, true, OK, Some("1"))),
+        ]
+    };
+    let snapshot = long_unlabeled_snapshot(nodes, &cfg);
+    let (kube, deleted_pods, _) = mock_kube();
+    let config_a = seeded_pool_config(&a.store, a.config_id).await;
+    let config_b = seeded_pool_config(&b.store, b.config_id).await;
+    let reconciler = Reconciler {
+        pod_cache: pod_cache_from([]),
+        pod_config: cfg,
+        ..reconcile_test_reconciler(kube, a.store.clone(), db.pool.clone())
+    };
+
+    let (sum_a, sum_b) = tokio::join!(
+        reconciler.evict_slots_on_unhealthy_nodes(&config_a, forward_rules_scope(&snapshot)),
+        reconciler.evict_slots_on_unhealthy_nodes(&config_b, forward_rules_scope(&snapshot)),
+    );
+    let retired = sum_a?.deleted_unlabeled_node_slots + sum_b?.deleted_unlabeled_node_slots;
+    assert_eq!(retired, 1, "slots retired across both configs");
+    assert_eq!(deleted_pods.lock().unwrap().len(), 1, "Pods deleted");
+    assert_eq!(
+        a.open_ids().await?.len() + b.open_ids().await?.len(),
+        1,
+        "open slots left across both configs"
+    );
+    Ok(())
+}
+
+/// Before the pod reflector is ready, a slot whose node Postgres records on
+/// a long-unlabeled worker stays, while a slot on a cordoned worker is still
+/// evicted; once the reflector is ready the first slot is retired.
+#[tokio::test]
+async fn an_unready_pod_reflector_keeps_slots_on_unlabeled_workers() -> TestResult {
+    let db = pg_test_db().await?;
+    let p = SeededPool::new(&db.pool, 0x73).await?;
+    let old = p.ready("space-sbx-old", "w-old").await?;
+    p.ready("space-sbx-cordoned", "w-cordoned").await?;
+    let cfg = pool_pod_config();
+    let nodes = || {
+        vec![
+            wnode("w-old", false, true, OK),
+            wnode("w-cordoned", true, true, OK),
+            forward_rules_labeled(wnode("w-new", false, true, OK)),
+        ]
+    };
+    let snapshot = long_unlabeled_snapshot(nodes, &cfg);
+    let (kube, _, _) = mock_kube();
+    let config = seeded_pool_config(&p.store, p.config_id).await;
+    let ready_cache = pod_cache_from([]);
+    let reconciler = Reconciler {
+        pod_cache: cold_pod_cache(&ready_cache),
+        pod_config: cfg,
+        ..reconcile_test_reconciler(kube, p.store.clone(), db.pool.clone())
+    };
+
+    let cold = reconciler
+        .evict_slots_on_unhealthy_nodes(&config, forward_rules_scope(&snapshot))
+        .await?;
+    assert_eq!(
+        (cold.deleted_unlabeled_node_slots, p.open_ids().await?),
+        (0, BTreeSet::from([old.id])),
+        "unlabeled evictions and open slots with the reflector not ready"
+    );
+
+    let reconciler = Reconciler {
+        pod_cache: ready_cache,
+        ..reconciler
+    };
+    let ready = reconciler
+        .evict_slots_on_unhealthy_nodes(&config, forward_rules_scope(&snapshot))
+        .await?;
+    assert_eq!(
+        ready.deleted_unlabeled_node_slots, 1,
+        "unlabeled evictions with the reflector ready"
+    );
+    assert!(p.open_ids().await?.is_empty());
+    Ok(())
+}
+
+/// For a forward-rules config, a NotReady labeled host is judged against the
+/// labeled workers in scope and a NotReady unlabeled host against the whole
+/// scope, as without forward rules.
+#[test]
+fn not_ready_eviction_judges_an_unlabeled_host_against_the_whole_scope() {
+    let mut cfg = pool_pod_config();
+    cfg.node_services_ready_affinity = true;
+    let snapshot = cap(
+        [
+            forward_rules_labeled(wnode("labeled-nr-1", false, true, NR)),
+            forward_rules_labeled(wnode("labeled-nr-2", false, true, NR)),
+            forward_rules_labeled(wnode("labeled-ok", false, true, OK)),
+            wnode("plain-nr", false, true, NR),
+            wnode("plain-ok-1", false, true, OK),
+            wnode("plain-ok-2", false, true, OK),
+            wnode("plain-ok-3", false, true, OK),
+        ],
+        &cfg,
+    );
+    let reason = |node: &str, forward_rules: bool| {
+        snapshot.eviction_reason(node, &cfg, true, None, None, forward_rules)
+    };
+    assert_eq!(reason("plain-nr", true), Some(NotReady), "unlabeled host");
+    assert_eq!(reason("labeled-nr-1", true), None, "labeled host");
+    assert_eq!(
+        (reason("plain-nr", false), reason("labeled-nr-1", false)),
+        (Some(NotReady), Some(NotReady)),
+        "hosts without forward rules"
+    );
 }

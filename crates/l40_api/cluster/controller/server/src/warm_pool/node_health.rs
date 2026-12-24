@@ -33,6 +33,29 @@ use pplx_space_sandbox_pod::{
     node_publishes_environment,
 };
 
+/// The network slots the pod store's live Pods request, by bound node, and
+/// those of unbound Pods that require the forward-rules label.
+fn pod_slot_usage(pod_store: &Store<SandboxPodView>) -> PodSlotUsage {
+    let mut usage = PodSlotUsage::default();
+    for pod in &pod_store.state() {
+        if pod.is_terminal() {
+            continue;
+        }
+        let slots = pod.network_slot_request().max(1);
+        match pod.node_name().filter(|n| !n.is_empty()) {
+            Some(node_name) => {
+                let used = usage.used_by_node.entry(node_name.to_string()).or_insert(0);
+                *used = used.saturating_add(slots);
+            }
+            None if !pod.is_deleting() && pod.requires_egress_forward_rules_label() => {
+                usage.unbound_labeled = usage.unbound_labeled.saturating_add(slots);
+            }
+            None => {}
+        }
+    }
+    usage
+}
+
 /// Maximum `NotReady` share (`0.5`, matching `pplx_space_control_plane`) before warm-pool
 /// readiness eviction and required `node-services-ready` affinity fail open.
 const MAX_NOT_READY_NODE_SERVICES_FRACTION: f64 = 0.5;
@@ -95,23 +118,31 @@ impl<'a> NodeEvictionScope<'a> {
                 && self.node_health.has_unlabeled_eviction_candidates())
     }
 
-    /// How many open slots this pass may evict off workers that have gone
-    /// without the forward-rules label for [`FORWARD_RULES_LABEL_ABSENCE_WAIT`]:
-    /// at most [`MAX_UNLABELED_NODE_EVICTIONS_PER_CONFIG`], and no more than
-    /// the free network slots on ready, schedulable workers in the config's
-    /// scope that publish the label, so the refill can rebuild each one.
-    pub(super) fn unlabeled_eviction_budget(&self, pod_config: &SandboxPodConfigValues) -> usize {
+    /// Takes how many open slots this config may evict this pass off workers
+    /// that have gone without the forward-rules label for
+    /// [`FORWARD_RULES_LABEL_ABSENCE_WAIT`]: at most
+    /// [`MAX_UNLABELED_NODE_EVICTIONS_PER_CONFIG`], and no more than the free
+    /// network slots on ready, schedulable workers in the config's scope that
+    /// publish the label, less what other configs took this pass, so the
+    /// refill can rebuild each one. What the budget doesn't spend goes back
+    /// when it's dropped.
+    pub(super) fn take_unlabeled_eviction_budget(
+        &self,
+        pod_config: &SandboxPodConfigValues,
+    ) -> UnlabeledEvictionBudget<'a> {
         if !self.allow_unlabeled_eviction || !self.node_health.has_unlabeled_eviction_candidates() {
-            return 0;
+            return UnlabeledEvictionBudget::none();
         }
-        let room = self.node_health.labeled_rebuild_room(
+        let left = self.node_health.take_labeled_rebuild_room(
             pod_config,
             self.placement,
             self.required_environment,
+            MAX_UNLABELED_NODE_EVICTIONS_PER_CONFIG,
         );
-        usize::try_from(room)
-            .unwrap_or(usize::MAX)
-            .min(MAX_UNLABELED_NODE_EVICTIONS_PER_CONFIG)
+        UnlabeledEvictionBudget {
+            node_health: Some(self.node_health),
+            left,
+        }
     }
 
     /// Whether `node_name` has gone without the forward-rules label for
@@ -133,6 +164,41 @@ impl<'a> NodeEvictionScope<'a> {
             self.required_environment,
             self.egress_forward_rules,
         )
+    }
+}
+
+/// The evictions one config may still make off long-unlabeled workers this
+/// pass. Dropping it gives what it didn't spend back to the pass's shared
+/// labeled-worker room.
+pub(super) struct UnlabeledEvictionBudget<'a> {
+    node_health: Option<&'a NodeHealthSnapshot>,
+    left: usize,
+}
+
+impl UnlabeledEvictionBudget<'_> {
+    /// A budget of zero that holds no room.
+    pub(super) fn none() -> Self {
+        Self {
+            node_health: None,
+            left: 0,
+        }
+    }
+
+    pub(super) fn left(&self) -> usize {
+        self.left
+    }
+
+    /// Records one eviction against the budget.
+    pub(super) fn spend(&mut self) {
+        self.left = self.left.saturating_sub(1);
+    }
+}
+
+impl Drop for UnlabeledEvictionBudget<'_> {
+    fn drop(&mut self) {
+        if let Some(node_health) = self.node_health {
+            node_health.give_back_labeled_rebuild_room(self.left);
+        }
     }
 }
 
@@ -213,6 +279,22 @@ struct WorkerSlotHeadroom {
     free_slots: u64,
 }
 
+/// Network slots each node's Pods request, and those of unbound Pods that
+/// require the forward-rules label, read from the pod store once per pass.
+#[derive(Debug, Default)]
+struct PodSlotUsage {
+    used_by_node: HashMap<String, u64>,
+    unbound_labeled: u64,
+}
+
+/// The pass's labeled-worker room for evictions off long-unlabeled workers:
+/// the pod store's usage, read on first use, and the room configs have taken.
+#[derive(Debug, Default)]
+struct LabeledRoomState {
+    usage: Option<PodSlotUsage>,
+    reserved: u64,
+}
+
 #[derive(Debug, Default)]
 struct SlotBudgetState {
     workers: Option<Vec<WorkerSlotHeadroom>>,
@@ -236,6 +318,7 @@ pub(super) struct NodeHealthSnapshot {
     /// [`Self::record_forward_rules_label_absence`].
     long_unlabeled_workers: HashSet<String>,
     pod_store: Option<Store<SandboxPodView>>,
+    labeled_room: Mutex<LabeledRoomState>,
     budget_state: Mutex<SlotBudgetState>,
     budget_incomplete: AtomicBool,
     pod_cache_cold: AtomicBool,
@@ -370,13 +453,49 @@ impl NodeHealthSnapshot {
         self.long_unlabeled_workers.contains(node_name)
     }
 
+    /// Takes up to `most` of [`Self::labeled_rebuild_room`] not yet taken
+    /// this pass, in one step under the pass's lock, so configs reconciling
+    /// in parallel can't take the same room. The taken count is one for all
+    /// labeled workers, whatever each config's scope: a config may get less
+    /// than its own scope has free, never more.
+    fn take_labeled_rebuild_room(
+        &self,
+        pod_config: &SandboxPodConfigValues,
+        placement: Option<&NodeGroupPlacement>,
+        required_environment: Option<&EnvironmentReference>,
+        most: usize,
+    ) -> usize {
+        let mut state = self.labeled_room.lock().expect("labeled room poisoned");
+        let room =
+            self.labeled_rebuild_room(&mut state, pod_config, placement, required_environment);
+        let taken = usize::try_from(room.saturating_sub(state.reserved))
+            .unwrap_or(usize::MAX)
+            .min(most);
+        state.reserved = state
+            .reserved
+            .saturating_add(u64::try_from(taken).unwrap_or(u64::MAX));
+        taken
+    }
+
+    fn give_back_labeled_rebuild_room(&self, unspent: usize) {
+        let mut state = self.labeled_room.lock().expect("labeled room poisoned");
+        state.reserved = state
+            .reserved
+            .saturating_sub(u64::try_from(unspent).unwrap_or(u64::MAX));
+    }
+
     /// Free `space.pplx.net/network-slots` on ready, schedulable workers in
     /// the given scope that publish the forward-rules label: each worker's
     /// capacity less the Pods bound to it, less the unbound Pods that require
     /// the label. `0` with no such worker; unbounded when no worker advertises
     /// network slots, as the slot budget is.
+    ///
+    /// Every unbound Pod that requires the label is subtracted, whichever
+    /// scope it belongs to, so the room is a low estimate: it can only keep a
+    /// slot that could have moved, never retire one the refill can't rebuild.
     fn labeled_rebuild_room(
         &self,
+        state: &mut LabeledRoomState,
         pod_config: &SandboxPodConfigValues,
         placement: Option<&NodeGroupPlacement>,
         required_environment: Option<&EnvironmentReference>,
@@ -400,25 +519,7 @@ impl NodeHealthSnapshot {
         }) else {
             return u64::MAX;
         };
-        let mut used_by_node: HashMap<&str, u64> = HashMap::new();
-        let mut unbound_labeled: u64 = 0;
-        let pods = pod_store.state();
-        for pod in &pods {
-            if pod.is_terminal() {
-                continue;
-            }
-            let slots = pod.network_slot_request().max(1);
-            match pod.node_name().filter(|n| !n.is_empty()) {
-                Some(node_name) => {
-                    let used = used_by_node.entry(node_name).or_insert(0);
-                    *used = used.saturating_add(slots);
-                }
-                None if !pod.is_deleting() && pod.requires_egress_forward_rules_label() => {
-                    unbound_labeled = unbound_labeled.saturating_add(slots);
-                }
-                None => {}
-            }
-        }
+        let usage = state.usage.get_or_insert_with(|| pod_slot_usage(pod_store));
         candidates
             .iter()
             .map(|node| {
@@ -426,7 +527,7 @@ impl NodeHealthSnapshot {
                     .metadata
                     .name
                     .as_deref()
-                    .and_then(|name| used_by_node.get(name))
+                    .and_then(|name| usage.used_by_node.get(name))
                     .copied()
                     .unwrap_or(0);
                 node_network_slot_capacity(node)
@@ -434,7 +535,7 @@ impl NodeHealthSnapshot {
                     .saturating_sub(used)
             })
             .fold(0, u64::saturating_add)
-            .saturating_sub(unbound_labeled)
+            .saturating_sub(usage.unbound_labeled)
     }
 
     pub(super) fn mark_budget_incomplete(&self) {
@@ -498,8 +599,17 @@ impl NodeHealthSnapshot {
         if !node_is_not_ready_for_eviction(node) {
             return None;
         }
+        // A forward-rules config's share counts only labeled workers when the
+        // host judged publishes the label; an unlabeled host is judged
+        // against the config's whole scope.
+        let labeled_population = egress_forward_rules
+            && node
+                .metadata
+                .labels
+                .as_ref()
+                .is_some_and(node_publishes_egress_forward_rules);
         let candidates =
-            self.candidate_workers(placement, required_environment, egress_forward_rules);
+            self.candidate_workers(placement, required_environment, labeled_population);
         if candidates.is_empty() {
             return None;
         }
