@@ -357,12 +357,13 @@ func deleteCreatedSandbox(client pb.SandboxManagerClient, sandboxID, stage strin
 }
 
 // checkReusedRowExecution reads a row GuardedCreate reused for an annotated
-// Pod's execution before Wake is sent. A live row (rowLive) that names
-// another pod UID, or none, fails with FailedPrecondition, and Wake isn't
-// sent. A row on this Pod's UID, a row that isn't live, or a row State no
-// longer has goes on to Wake. A row still STOPPING or SUSPENDING, or STOPPED
-// or SUSPENDED with a live process, under another pod UID is read again until
-// it settles. So is a read that fails or is degraded. The reads last as long
+// Pod's execution before Wake is sent. A row on this Pod's UID, degraded or
+// not, goes on to Wake, as do a row that isn't live and a row State no longer
+// has. Any other degraded read, or a read that fails, is read again. A live
+// row (rowLive) that names another pod UID, or none, fails with
+// FailedPrecondition, and Wake isn't sent. A row still STOPPING or
+// SUSPENDING, or STOPPED or SUSPENDED with a live process, under another pod
+// UID is read again until it settles. The reads last as long
 // as guardedPolicyRetryBudget, after which the call fails with
 // FailedPrecondition, naming the last read. When ctx itself is cancelled or
 // expires first, the call fails with ctx's own code.
@@ -379,8 +380,12 @@ func checkReusedRowExecution(ctx context.Context, client pb.SandboxManagerClient
 			last = fmt.Sprintf("unread (%v)", err)
 		default:
 			sandbox := firstSandboxState(resp)
-			if sandbox == nil {
+			if sandbox == nil || sandbox.GetPodUid() == execution.podUID {
 				return nil
+			}
+			if sandbox.GetStateDegraded() {
+				last = sandbox.GetLifecycle().String() + " read degraded"
+				break
 			}
 			lifecycle, err := observedSandboxLifecycle(sandbox)
 			if err != nil {
@@ -388,9 +393,7 @@ func checkReusedRowExecution(ctx context.Context, client pb.SandboxManagerClient
 			}
 			last = lifecycle.String()
 			switch {
-			case sandbox.GetStateDegraded():
-				last += " read degraded"
-			case sandbox.GetPodUid() == execution.podUID, !rowLive(sandbox, lifecycle):
+			case !rowLive(sandbox, lifecycle):
 				return nil
 			case rowSettling(lifecycle):
 				last += " for pod UID " + sandbox.GetPodUid()

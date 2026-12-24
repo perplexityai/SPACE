@@ -47,6 +47,25 @@ func guardedPodExecution(spec *ociSpec, podUID *string, generation *int64, attem
 	return &podExecution{podUID: *podUID, generation: *generation}, nil
 }
 
+// guardedPodUID is the pod UID a Pod with
+// space.pplx.net/expected-network-policy-ref sends in every route identity:
+// kubelet's UID (kubeletPodUID), which is new for every Pod. A Pod without
+// it fails with InvalidArgument, as does one whose space.pplx.net/pod-uid
+// names another UID. Pods without the reference keep sandboxPodUID.
+func (s *ociSpec) guardedPodUID() (*string, error) {
+	podUID, err := s.kubeletPodUID()
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "a Pod with %s: %v", sandboxExpectedNetworkPolicyRefAnnotation, err)
+	}
+	if podUID == nil {
+		return nil, status.Errorf(codes.InvalidArgument, "a Pod with %s needs %s or %s", sandboxExpectedNetworkPolicyRefAnnotation, kubernetesPodUIDAnnotation, kubernetesCriSandboxUIDAnnotation)
+	}
+	if annotated := strings.TrimSpace(s.Annotations[sandboxPodUIDAnnotation]); annotated != "" && annotated != *podUID {
+		return nil, status.Errorf(codes.InvalidArgument, "a Pod with %s has %s %q, not kubelet's pod UID %q", sandboxExpectedNetworkPolicyRefAnnotation, sandboxPodUIDAnnotation, annotated, *podUID)
+	}
+	return podUID, nil
+}
+
 // identity is what StopExecution and DeleteExecution compare: the pod UID
 // and the execution generation, the fields holds and other read. A later
 // Wake can replace the attempt on the same VM, so the attempt isn't sent.

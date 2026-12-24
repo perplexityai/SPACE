@@ -535,6 +535,10 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 			emitShimStepError("create", "parse_expected_policy_ref", "parse_expected_policy_ref", err)
 			return nil, status.Errorf(codes.InvalidArgument, "parse expected network policy reference: %v", err)
 		}
+		if sandboxPodUID, err = spec.guardedPodUID(); err != nil {
+			emitShimStepError("create", "guarded_pod_uid", "guarded_pod_uid", err)
+			return nil, err
+		}
 		if execution, err = guardedPodExecution(spec, sandboxPodUID, sandboxExecutionGeneration, sandboxActivationAttemptID); err != nil {
 			emitShimStepError("create", "guarded_pod_execution", "guarded_pod_execution", err)
 			return nil, err
@@ -1197,6 +1201,11 @@ func releaseLegacyTaskTeardown(ctx context.Context, client pb.SandboxManagerClie
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			return true, nil
+		}
+		// A task with an execution reports a context that ended between
+		// reads with the context's own code.
+		if _, isStatus := status.FromError(err); !isStatus && identity.execution != nil && ctx.Err() != nil {
+			err = status.FromContextError(ctx.Err()).Err()
 		}
 		return false, annotateStatus("sbx-manager State", err)
 	}

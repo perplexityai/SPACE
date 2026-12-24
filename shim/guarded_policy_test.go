@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -111,6 +112,8 @@ type guardedClient struct {
 	stoppedPID, stoppedAlive, degraded bool
 	// degradedWithExecution keeps rowID on a degraded read.
 	degradedWithExecution bool
+	// stateErr, when set, is every State call's answer.
+	stateErr error
 	// noRuntime makes a Stop that would succeed answer OK with no IDs and
 	// leave the row, as one that finds no running runtime does. deleteGone
 	// makes Delete answer OK with no IDs, as for a sandbox with no row.
@@ -259,6 +262,9 @@ func (c *guardedClient) State(_ context.Context, r *pb.StateRequest, _ ...grpc.C
 	degraded := c.degraded || c.stateCalls < c.degradedReads
 	read := c.stateCalls
 	c.stateCalls++
+	if c.stateErr != nil {
+		return nil, c.stateErr
+	}
 	if c.gone && read >= c.goneFromRead {
 		return nil, status.Errorf(codes.NotFound, "sandbox %s not found", r.SandboxIds[0])
 	}
@@ -422,6 +428,7 @@ func withRef(ref string) map[string]string {
 	return map[string]string{
 		sandboxExpectedNetworkPolicyRefAnnotation: ref,
 		sandboxPodUIDAnnotation:                   guardedPodUID,
+		kubernetesCriSandboxUIDAnnotation:         guardedPodUID,
 		sandboxExecutionGenerationAnnotation:      "1",
 		sandboxRouteGenerationAnnotation:          "1",
 		sandboxActivationAttemptIDAnnotation:      guardedAttemptID,
@@ -604,7 +611,7 @@ func TestGuardedCreateUnserved(t *testing.T) {
 // An annotated Pod that doesn't name its whole execution is refused before
 // any call.
 func TestGuardedPodNamesItsExecution(t *testing.T) {
-	for _, missing := range []string{sandboxPodUIDAnnotation, sandboxExecutionGenerationAnnotation, sandboxRouteGenerationAnnotation, sandboxActivationAttemptIDAnnotation} {
+	for _, missing := range []string{sandboxExecutionGenerationAnnotation, sandboxRouteGenerationAnnotation, sandboxActivationAttemptIDAnnotation} {
 		t.Run(missing, func(t *testing.T) {
 			pod := coldPod(withRef(sandboxPolicyRef("2")))
 			delete(pod, missing)
@@ -617,6 +624,68 @@ func TestGuardedPodNamesItsExecution(t *testing.T) {
 				t.Fatalf("calls = %v, want none", client.calls)
 			}
 		})
+	}
+}
+
+// An annotated Pod's pod UID is kubelet's: a Pod without it, or whose
+// space.pplx.net/pod-uid names another UID, is refused before any call, and
+// every route identity it sends, and its execution, carry kubelet's UID. An
+// unannotated Pod still sends space.pplx.net/pod-uid.
+func TestGuardedPodUIDIsKubelets(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		annotate   func(map[string]string)
+		refused    string // "" for a Pod that is created
+		wantPodUID string
+	}{
+		{"space.pplx.net/pod-uid names another UID", func(a map[string]string) { a[sandboxPodUIDAnnotation] = "pod-previous" }, "not kubelet's pod UID", ""},
+		{"no kubelet UID", func(a map[string]string) { delete(a, kubernetesCriSandboxUIDAnnotation) }, "needs " + kubernetesPodUIDAnnotation, ""},
+		{"space.pplx.net/pod-uid absent", func(a map[string]string) { delete(a, sandboxPodUIDAnnotation) }, "", guardedPodUID},
+		{"both name the same UID", func(map[string]string) {}, "", guardedPodUID},
+		{"unannotated Pod", func(a map[string]string) {
+			delete(a, sandboxExpectedNetworkPolicyRefAnnotation)
+			a[sandboxPodUIDAnnotation] = "pod-control-plane"
+		}, "", "pod-control-plane"},
+	} {
+		for _, reused := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, reused %t", tc.name, reused), func(t *testing.T) {
+				annotations := withRef(sandboxPolicyRef("2"))
+				tc.annotate(annotations)
+				call := guardedCall{reused: reused}
+				if _, ok := annotations[sandboxExpectedNetworkPolicyRefAnnotation]; ok {
+					call.accepted = sandboxPolicyRef("2")
+				}
+				client := &guardedClient{creates: []guardedCall{call}, rowID: execution(tc.wantPodUID, 1, guardedAttemptID)}
+				svc, err := runGuardedPod(t, client, coldPod(annotations))
+				if tc.refused != "" {
+					if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), tc.refused) || len(client.calls) != 0 {
+						t.Fatalf("err = %v, calls = %v; want InvalidArgument with %q and no calls", err, client.calls, tc.refused)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("Create error = %v", err)
+				}
+				sent := []*gatewaypb.SpaceApiRouteIdentity{client.createReqs[0].GetRouteIdentity()}
+				for _, r := range client.startReqs {
+					sent = append(sent, r.GetRouteIdentity())
+				}
+				for _, r := range client.wakeReqs {
+					sent = append(sent, r.GetStartContext().GetRouteIdentity())
+				}
+				if len(sent) != 2 {
+					t.Fatalf("calls = %v, want a Create and a Start or Wake", client.calls)
+				}
+				for _, id := range sent {
+					if id.GetPodUid() != tc.wantPodUID {
+						t.Fatalf("calls = %v sent pod UID %q, want %q", client.calls, id.GetPodUid(), tc.wantPodUID)
+					}
+				}
+				if execution := svc.tasks["guarded"].execution; execution != nil && execution.podUID != tc.wantPodUID {
+					t.Fatalf("execution pod UID = %q, want %q", execution.podUID, tc.wantPodUID)
+				}
+			})
+		}
 	}
 }
 
@@ -1934,6 +2003,44 @@ func TestCancelledExecutionTeardownIsCanceled(t *testing.T) {
 	}
 }
 
+// cancelledWhileWaiting is a context cancelled halfway through the wait
+// before State is read again.
+func cancelledWhileWaiting() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(sandboxStateRetryDelay/2, cancel)
+	return ctx, cancel
+}
+
+// A Kill or Delete whose context ends while it waits to read the row again
+// fails with the context's code when the task has an execution, and with
+// Unknown, as before, when it has none.
+func TestTeardownFirstReadEndsWithTheContextsCode(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		identity taskTeardownIdentity
+		ctx      func() (context.Context, context.CancelFunc)
+		want     codes.Code
+	}{
+		{"cancelled", executionIdentity(), cancelledWhileWaiting, codes.Canceled},
+		{"past its deadline", executionIdentity(), func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), sandboxStateRetryDelay/2)
+		}, codes.DeadlineExceeded},
+		{"cancelled, no execution", taskTeardownIdentity{sandboxID: guardedSandboxID}, cancelledWhileWaiting, codes.Unknown},
+	} {
+		for _, operation := range []string{"kill", "delete"} {
+			t.Run(tc.name+", "+operation, inBubble(func(t *testing.T) {
+				client := &guardedClient{stateErr: status.Error(codes.Unavailable, "sbx-manager restarting")}
+				ctx, cancel := tc.ctx()
+				defer cancel()
+				_, err := releaseLegacyTaskTeardown(ctx, client, operation, tc.identity, nil)
+				if status.Code(err) != tc.want || client.stateCalls != 1 || len(client.calls) != 0 {
+					t.Fatalf("%s error = %v after %d reads, calls = %v; want %v after the first read and no other call", operation, err, client.stateCalls, client.calls, tc.want)
+				}
+			}))
+		}
+	}
+}
+
 // A guarded Start's answer must name the Pod's pod UID and execution
 // generation. Any other answer fails the Create with FailedPrecondition, and
 // nothing is stopped, suspended or deleted, for either teardown. A stopped
@@ -1995,28 +2102,36 @@ func TestReusedRowIsReadBeforeWake(t *testing.T) {
 		lifecycles []pb.SandboxLifecycleState
 		rowIDs     []*gatewaypb.SpaceApiRouteIdentity
 		degraded   int
-		wakeAnswer *gatewaypb.SpaceApiRouteIdentity
-		wakes      int
-		want       string // "" for a Create that succeeds
+		// degradedID keeps the row's execution on a degraded read; unspecified
+		// answers UNSPECIFIED lifecycles as they are.
+		degradedID, unspecified bool
+		wakeAnswer              *gatewaypb.SpaceApiRouteIdentity
+		wakes                   int
+		reads                   int    // State reads, both sides of Wake; 0 leaves them unchecked
+		want                    string // "" for a Create that succeeds
 	}{
-		{"live row, another pod UID", []pb.SandboxLifecycleState{started}, []*gatewaypb.SpaceApiRouteIdentity{execution("pod-b", 1, "")}, 0, nil, 0, "for pod UID pod-b, not " + guardedPodUID + "; Wake wasn't sent"},
-		{"live row, no pod UID", []pb.SandboxLifecycleState{started}, []*gatewaypb.SpaceApiRouteIdentity{nil}, 0, nil, 0, "names no pod UID; Wake wasn't sent"},
-		{"STOPPED row of the previous Pod", []pb.SandboxLifecycleState{stopped, started}, []*gatewaypb.SpaceApiRouteIdentity{previous, guardedExecution()}, 0, nil, 1, ""},
-		{"live row, this pod UID", []pb.SandboxLifecycleState{started}, []*gatewaypb.SpaceApiRouteIdentity{guardedExecution()}, 0, nil, 1, ""},
-		{"STOPPING under the previous Pod, then STOPPED", []pb.SandboxLifecycleState{stopping, stopping, stopped, started}, []*gatewaypb.SpaceApiRouteIdentity{previous, previous, previous, guardedExecution()}, 0, nil, 1, ""},
-		{"SUSPENDING under the previous Pod, then SUSPENDED", []pb.SandboxLifecycleState{suspending, pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDED, started}, []*gatewaypb.SpaceApiRouteIdentity{previous, previous, guardedExecution()}, 0, nil, 1, ""},
-		{"STOPPING under the previous Pod past the budget", []pb.SandboxLifecycleState{stopping}, []*gatewaypb.SpaceApiRouteIdentity{previous}, 0, nil, 0, "for pod UID pod-previous; Wake wasn't sent"},
-		{"degraded reads, then this pod UID", []pb.SandboxLifecycleState{started}, []*gatewaypb.SpaceApiRouteIdentity{guardedExecution()}, 2, nil, 1, ""},
-		{"degraded past the budget", []pb.SandboxLifecycleState{started}, []*gatewaypb.SpaceApiRouteIdentity{guardedExecution()}, 1 << 20, nil, 0, "read degraded; Wake wasn't sent"},
-		{"row changes before Wake", []pb.SandboxLifecycleState{started}, []*gatewaypb.SpaceApiRouteIdentity{guardedExecution()}, 0, execution("pod-b", 1, ""), 1, "Wake of sandbox " + guardedSandboxID + " answered pod UID pod-b, not " + guardedPodUID + "; nothing was stopped or deleted"},
+		{"live row, another pod UID", []pb.SandboxLifecycleState{started}, []*gatewaypb.SpaceApiRouteIdentity{execution("pod-b", 1, "")}, 0, false, false, nil, 0, 0, "for pod UID pod-b, not " + guardedPodUID + "; Wake wasn't sent"},
+		{"live row, no pod UID", []pb.SandboxLifecycleState{started}, []*gatewaypb.SpaceApiRouteIdentity{nil}, 0, false, false, nil, 0, 0, "names no pod UID; Wake wasn't sent"},
+		{"STOPPED row of the previous Pod", []pb.SandboxLifecycleState{stopped, started}, []*gatewaypb.SpaceApiRouteIdentity{previous, guardedExecution()}, 0, false, false, nil, 1, 0, ""},
+		{"live row, this pod UID", []pb.SandboxLifecycleState{started}, []*gatewaypb.SpaceApiRouteIdentity{guardedExecution()}, 0, false, false, nil, 1, 0, ""},
+		{"STOPPING under the previous Pod, then STOPPED", []pb.SandboxLifecycleState{stopping, stopping, stopped, started}, []*gatewaypb.SpaceApiRouteIdentity{previous, previous, previous, guardedExecution()}, 0, false, false, nil, 1, 0, ""},
+		{"SUSPENDING under the previous Pod, then SUSPENDED", []pb.SandboxLifecycleState{suspending, pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDED, started}, []*gatewaypb.SpaceApiRouteIdentity{previous, previous, guardedExecution()}, 0, false, false, nil, 1, 0, ""},
+		{"STOPPING under the previous Pod past the budget", []pb.SandboxLifecycleState{stopping}, []*gatewaypb.SpaceApiRouteIdentity{previous}, 0, false, false, nil, 0, 0, "for pod UID pod-previous; Wake wasn't sent"},
+		{"degraded read naming this pod UID", []pb.SandboxLifecycleState{started}, []*gatewaypb.SpaceApiRouteIdentity{guardedExecution()}, 1, true, false, nil, 1, 2, ""},
+		{"degraded read with no lifecycle, then this pod UID", []pb.SandboxLifecycleState{pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_UNSPECIFIED, started}, []*gatewaypb.SpaceApiRouteIdentity{nil, guardedExecution()}, 1, false, true, nil, 1, 3, ""},
+		{"degraded reads, then this pod UID", []pb.SandboxLifecycleState{started}, []*gatewaypb.SpaceApiRouteIdentity{guardedExecution()}, 2, false, false, nil, 1, 0, ""},
+		{"degraded reads under the previous Pod past the budget", []pb.SandboxLifecycleState{started}, []*gatewaypb.SpaceApiRouteIdentity{previous}, 1 << 20, true, false, nil, 0, 0, "read degraded; Wake wasn't sent"},
+		{"row changes before Wake", []pb.SandboxLifecycleState{started}, []*gatewaypb.SpaceApiRouteIdentity{guardedExecution()}, 0, false, false, execution("pod-b", 1, ""), 1, 0, "Wake of sandbox " + guardedSandboxID + " answered pod UID pod-b, not " + guardedPodUID + "; nothing was stopped or deleted"},
 	} {
 		t.Run(tc.name, inBubble(func(t *testing.T) {
 			client := &guardedClient{
-				creates:       []guardedCall{{accepted: sandboxPolicyRef("2"), reused: true}},
-				lifecycles:    tc.lifecycles,
-				rowIDs:        tc.rowIDs,
-				degradedReads: tc.degraded,
-				wakeAnswerID:  tc.wakeAnswer,
+				creates:               []guardedCall{{accepted: sandboxPolicyRef("2"), reused: true}},
+				lifecycles:            tc.lifecycles,
+				rowIDs:                tc.rowIDs,
+				degradedReads:         tc.degraded,
+				degradedWithExecution: tc.degradedID,
+				unspecified:           tc.unspecified,
+				wakeAnswerID:          tc.wakeAnswer,
 			}
 			started := time.Now()
 			_, err := runGuardedPod(t, client, coldPod(withRef(sandboxPolicyRef("2"))))
@@ -2030,6 +2145,9 @@ func TestReusedRowIsReadBeforeWake(t *testing.T) {
 			}
 			if client.count("wake") != tc.wakes || client.count("stop") != 0 || client.count("delete") != 0 {
 				t.Fatalf("calls = %v, want %d Wake and no stop or delete", client.calls, tc.wakes)
+			}
+			if tc.reads != 0 && client.stateCalls != tc.reads {
+				t.Fatalf("State reads = %d, want %d", client.stateCalls, tc.reads)
 			}
 		}))
 	}
