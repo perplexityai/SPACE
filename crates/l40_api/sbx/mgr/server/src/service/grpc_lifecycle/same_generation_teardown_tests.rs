@@ -627,8 +627,14 @@ async fn a_newer_generation_before_the_write_supersedes() {
     let mut unexpected = Vec::new();
     for (name, setup, write, change) in [
         (
+            "terminal decision",
+            roll_back_in_pod_b as Change,
+            TeardownSuspendWrite::Close,
+            runtime,
+        ),
+        (
             "begin",
-            (|service, id| restore_in_pod_b(service, id, SandboxState::Started)) as Change,
+            |service, id| restore_in_pod_b(service, id, SandboxState::Started),
             TeardownSuspendWrite::Open,
             runtime,
         ),
