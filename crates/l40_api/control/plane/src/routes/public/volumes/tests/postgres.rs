@@ -1199,11 +1199,18 @@ async fn two_http_deletes_racing_on_one_volume_delete_it_once() -> TestDbResult<
 }
 
 /// A delete that passes the read and then waits for the row, while another
-/// session makes the row 720 hours old and commits. The delete applies the
-/// expiry rule to the row it gets: it deletes nothing and answers the 404 of
-/// an unknown id. Only the database clock and a real row lock show this.
+/// session changes the `created_at` of the row to 720 hours ago and commits.
+/// The delete applies the expiry rule to the row it gets: it deletes nothing
+/// and answers the 404 of an unknown id. Only the database clock and a real
+/// row lock show this.
+///
+/// The concurrent change of `created_at` is what expires the row here. The
+/// rule compares `created_at` with the database's `now()`, which is the
+/// start time of the delete's transaction and stays the same while the
+/// delete waits. So this test does not show a row that gets 720 hours old
+/// only by the time that passes during the wait.
 #[tokio::test]
-async fn an_http_delete_that_waits_while_the_row_expires_is_404_and_leaves_the_row()
+async fn an_http_delete_that_waits_while_a_concurrent_change_of_created_at_expires_the_row_is_404_and_leaves_the_row()
 -> TestDbResult<()> {
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
     let key = "late-key";
