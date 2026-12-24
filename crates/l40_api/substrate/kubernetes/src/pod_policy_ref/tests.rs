@@ -1,5 +1,6 @@
 use super::*;
 use GuardedClusterPolicyWrites::{Emit, Off};
+use pplx_space_net_common::EffectiveNetworkPolicyRefScope;
 use pplx_space_net_common::{
     CredentialHeaderBindingV1, EgressForwardRuleV1, EgressForwardTargetV1,
     NetworkCredentialDestinationV1, network_policy_hash,

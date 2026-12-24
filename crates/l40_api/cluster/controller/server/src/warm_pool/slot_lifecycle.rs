@@ -29,8 +29,8 @@ use uuid::Uuid;
 
 use super::node_health::{NodeEvictionScope, NodeHealthSnapshot, UnboundWarmingSlot};
 use super::probe::{
-    ClaimableSlotMetadata, claimable_slot_metadata, emit_promote_attempt, pod_ip_for_log,
-    ready_slot_matches_pod,
+    ClaimableSlotMetadata, WARM_SLOT_TEMPLATE_POLICY_TIMEOUT, claimable_slot_metadata,
+    emit_promote_attempt, pod_ip_for_log, ready_slot_matches_pod,
 };
 use super::sweeps::record_unhealthy_slot_eviction;
 use super::telemetry::{ConfigReconcileResult, emit_slot_gauges, panic_payload_message};
@@ -44,7 +44,7 @@ use super::{
 };
 use crate::env_config::EnvConfig;
 use crate::metrics::warm_pool::PromoteOutcome;
-use crate::pod::{build_pool_pod, pool_pod_name};
+use crate::pod::{build_pool_pod, pool_pod_name, slot_network_policy};
 
 const MIN_UNSCHEDULED_WARMING_SLOT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const UNSCHEDULED_WARMING_TIMEOUT_ENV: &str =
@@ -397,6 +397,29 @@ impl Reconciler {
                         }
                         return Ok(outcome);
                     }
+                    // Boxed: the update's future would otherwise be held
+                    // inline in every slot observation's future.
+                    let follows = Box::pin(
+                        self.seeded_slot_follows_template_policy(config, &slot, pod, &metadata),
+                    )
+                    .await?;
+                    if let Err(reason) = follows {
+                        emit_promote_attempt(
+                            content_hash,
+                            PromoteOutcome::TemplatePolicyNotConfirmed,
+                        );
+                        tracing::info!(
+                            config_id = %config.id,
+                            content_hash = %content_hash,
+                            slot = %slot.id,
+                            pod = %slot.pod_name,
+                            pod_ip = %metadata.pod_ip,
+                            %reason,
+                            "warm pool: slot promotion skipped because its template network policy wasn't confirmed"
+                        );
+                        return Box::pin(self.retire_unpromoted_warming_slot(slot, pod, outcome))
+                            .await;
+                    }
                     self.timed_postgres(
                         "mark-slot-ready",
                         self.store.mark_slot_ready(
@@ -430,27 +453,110 @@ impl Reconciler {
                 }
             }
 
-            let (wt, ut) = (self.warming_slot_timeout, self.unscheduled_warming_slot_timeout);
-            let unsched = pod_is_unscheduled(pod) && !pod.is_terminal();
-            let short_reap = ut.is_some() && pod_is_scheduler_unschedulable(pod);
-            let deleted = if unsched {
-                unscheduled_pod_timed_out(pod, &slot, effective_warming_slot_timeout(pod, wt, ut))
-                    && self.delete_unscheduled_warming_slot_pod(&slot, pod).await?
-            } else {
-                should_delete_unready_warming_pod(pod, &slot, wt)
-                    && self.delete_slot_pod(&slot).await?
-            };
-            if deleted {
-                outcome.summary.deleted_unready_pods += 1;
-                outcome.reaped_unscheduled |= short_reap;
-                if !unsched {
-                    outcome.retired_bound_slot = Some(slot.id);
-                }
-            }
-
-            Ok(outcome)
+            self.retire_unpromoted_warming_slot(slot, pod, outcome).await
         })
         .await
+    }
+
+    /// A warming slot that wasn't promoted this pass: its Pod is deleted
+    /// once it's terminal or the slot has waited out its warming timeout,
+    /// and the pass after that builds a replacement.
+    async fn retire_unpromoted_warming_slot(
+        &self,
+        slot: PoolSlot,
+        pod: &SandboxPodView,
+        mut outcome: ObserveSingleWarmingSlot,
+    ) -> Result<ObserveSingleWarmingSlot, WarmPoolError> {
+        let (wt, ut) = (
+            self.warming_slot_timeout,
+            self.unscheduled_warming_slot_timeout,
+        );
+        let unsched = pod_is_unscheduled(pod) && !pod.is_terminal();
+        let short_reap = ut.is_some() && pod_is_scheduler_unschedulable(pod);
+        let deleted = if unsched {
+            unscheduled_pod_timed_out(pod, &slot, effective_warming_slot_timeout(pod, wt, ut))
+                && self.delete_unscheduled_warming_slot_pod(&slot, pod).await?
+        } else {
+            should_delete_unready_warming_pod(pod, &slot, wt) && self.delete_slot_pod(&slot).await?
+        };
+        if deleted {
+            outcome.summary.deleted_unready_pods += 1;
+            outcome.reaped_unscheduled |= short_reap;
+            if !unsched {
+                outcome.retired_bound_slot = Some(slot.id);
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// For a slot whose Pod was built with its template's policy as a seed
+    /// (it carries the template reference), moves the slot onto its
+    /// template's policy before the slot is promoted, from the policy and
+    /// generation the template has now ([`super::probe::SbxManagerWarmSlotReadyProbe::follow_template_policy`]).
+    /// The update carries the template's reference whatever the emission
+    /// setting, which decides only whether a new slot is seeded. A slot built
+    /// without one inherits from its first Create and sends nothing.
+    /// `Err(reason)` leaves the slot unpromoted for this pass; only shutdown
+    /// fails the observation.
+    async fn seeded_slot_follows_template_policy(
+        &self,
+        config: &PoolConfig,
+        slot: &PoolSlot,
+        pod: &SandboxPodView,
+        metadata: &crate::pod::ReadyPodMetadata,
+    ) -> Result<Result<(), String>, WarmPoolError> {
+        if pod
+            .annotation(SandboxPodKey::ExpectedNetworkPolicyRef)
+            .is_none()
+        {
+            return Ok(Ok(()));
+        }
+        let read = timed_io_cancellable(
+            "warm-slot-template-network-policy",
+            self.io_timeouts.postgres(),
+            &self.shutdown_token,
+            pplx_space_template_store::templates::present_network_policy(
+                &self.pool,
+                config.template_name.as_str(),
+            ),
+        )
+        .await;
+        let template_policy = match read {
+            Ok(Some(present)) => present,
+            Ok(None) => return Ok(Err("the template has no present row".to_string())),
+            Err(TimedIoError::Shutdown) => return Err(WarmPoolError::Shutdown),
+            Err(error) => return Ok(Err(error.to_string())),
+        };
+        let generation = u64::try_from(template_policy.network_policy_generation).unwrap_or(0);
+        let template_default = (&template_policy.network_policy_json, generation);
+        let network_policy = match slot_network_policy(
+            pplx_space_policy_authority::GuardedClusterPolicyWrites::Emit,
+            slot.reserved_sandbox_id,
+            config.template_name.as_str(),
+            Some(template_default),
+        ) {
+            Ok(network_policy) => network_policy,
+            Err(missing) => return Ok(Err(missing.to_string())),
+        };
+        let update = timed_io_cancellable(
+            "warm-slot-template-network-policy-update",
+            WARM_SLOT_TEMPLATE_POLICY_TIMEOUT,
+            &self.shutdown_token,
+            self.ready_probe.follow_template_policy(
+                slot,
+                metadata,
+                template_default,
+                network_policy
+                    .as_ref()
+                    .map(|policy| &policy.expected_network_policy_ref),
+            ),
+        )
+        .await;
+        match update {
+            Ok(()) => Ok(Ok(())),
+            Err(TimedIoError::Shutdown) => Err(WarmPoolError::Shutdown),
+            Err(error) => Ok(Err(error.to_string())),
+        }
     }
 
     pub(super) async fn delete_unscheduled_warming_slot_pod(
@@ -978,6 +1084,41 @@ impl Reconciler {
                 }
                 Err(err) => return Err(err.into()),
             };
+            // The template's policy, read with the slot row so the Pod is
+            // built with the policy and generation the slot was inserted at.
+            let template_policy = self
+                .timed_postgres(
+                    "warming-slot-template-network-policy",
+                    pplx_space_template_store::templates::present_network_policy(
+                        &mut tx,
+                        config.template_name.as_str(),
+                    ),
+                )
+                .await?;
+            let network_policy = match slot_network_policy(
+                self.guarded_cluster_policy_writes,
+                reserved_sandbox_id,
+                config.template_name.as_str(),
+                template_policy.as_ref().map(|present| {
+                    (
+                        &present.network_policy_json,
+                        u64::try_from(present.network_policy_generation).unwrap_or(0),
+                    )
+                }),
+            ) {
+                Ok(network_policy) => network_policy,
+                Err(missing) => {
+                    // Dropping the transaction rolls the slot row back.
+                    tracing::info!(
+                        config_id = %config.id,
+                        template_release_id = %config.template_release_id,
+                        template = %config.template_name,
+                        reason = %missing,
+                        "warm pool: skipping warming slot creation because its Pod can't carry the template's network policy"
+                    );
+                    return Ok(None);
+                }
+            };
             if self.shutdown_token.is_cancelled() {
                 return Err(WarmPoolError::Shutdown);
             }
@@ -1001,7 +1142,13 @@ impl Reconciler {
                 }
             }
 
-            let pod = build_pool_pod(pod_config, &slot, node_group_placement, environment);
+            let pod = build_pool_pod(
+                pod_config,
+                &slot,
+                node_group_placement,
+                environment,
+                network_policy.as_ref(),
+            );
             let post_params = PostParams::default();
             let create_fut = timed_io_uncancelled(
                 "create-warming-slot-pod",

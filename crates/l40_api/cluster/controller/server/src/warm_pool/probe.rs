@@ -8,7 +8,8 @@ use pplx_space_api_route::wait_ready_lifecycle_request;
 use pplx_space_cluster_pool::PoolSlot;
 use pplx_space_control_plane::controllers::substrate::connect_worker;
 use pplx_space_control_plane::controllers::substrate::kubernetes::SandboxPodView;
-use pplx_space_sbx_mgr_client::proto::SpacedWaitReadyRequest;
+use pplx_space_net_common::{EffectiveNetworkPolicyRef, NetworkPolicyV1};
+use pplx_space_sbx_mgr_client::proto::{SetNetworkPolicyRequest, SpacedWaitReadyRequest};
 use tokio_util::sync::CancellationToken;
 use tonic::{Code, transport::Endpoint};
 use uuid::Uuid;
@@ -22,6 +23,9 @@ const WARM_SLOT_STARTED_CONNECT_TIMEOUT: Duration = Duration::from_millis(150);
 const WARM_SLOT_STARTED_PROBE_MAX_RETRIES: usize = 2;
 const WARM_SLOT_STARTED_PROBE_RETRY_BASE_DELAY: Duration = Duration::from_millis(40);
 const WARM_SLOT_STARTED_PROBE_RETRY_JITTER: Duration = Duration::from_millis(40);
+/// How long a slot's template policy update may take, gateway confirmation
+/// included; the budget a warm-pool adoption gives its own policy update.
+pub(super) const WARM_SLOT_TEMPLATE_POLICY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WarmSlotProbeResult {
@@ -62,6 +66,29 @@ pub(super) enum WarmSlotProbeAttemptError {
     Probe(#[from] WarmSlotProbeError),
     #[error(transparent)]
     Timeout(#[from] ReconcileIoTimeout),
+}
+
+/// Why a seeded slot's template policy update didn't confirm the policy
+/// its template names now.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum WarmSlotTemplatePolicyError {
+    #[error(transparent)]
+    InvalidEndpoint(#[from] WarmSlotRuntimeEndpointError),
+    #[error("warm slot runtime is not reachable: {0}")]
+    RuntimeNotReachable(#[source] pplx_space_control_plane::controllers::ControllerError),
+    #[error("warm slot network policy update returned status: {0}")]
+    Status(#[source] tonic::Status),
+    #[error("warm slot network policy update confirmed no inherited policy")]
+    NotInherited,
+    #[error("warm slot gateway confirmed no decodable network policy")]
+    NoConfirmedPolicy,
+    #[error(
+        "warm slot gateway installed network policy {applied:?}, not {expected} or a later generation of it"
+    )]
+    ReferenceNotConfirmed {
+        applied: String,
+        expected: EffectiveNetworkPolicyRef,
+    },
 }
 
 #[derive(Debug)]
@@ -167,6 +194,84 @@ impl SbxManagerWarmSlotReadyProbe {
                 Err(WarmSlotProbeError::WaitReadyStatus(status))
             }
         }
+    }
+}
+
+impl SbxManagerWarmSlotReadyProbe {
+    /// Moves a seeded slot from the seed its Pod was built with to its
+    /// template's policy: the SetNetworkPolicy an inheriting warm-pool
+    /// adoption sends, at generation 0 with cluster authority, the template's
+    /// policy and generation as the default it expects, and `reference`
+    /// when the template's policy names one. Sandbox Manager replaces the
+    /// seed with an inheriting row, which then follows the template's policy
+    /// updates as an unseeded slot's does. Repeating it after a restart
+    /// leaves that row as it is.
+    ///
+    /// With a reference, the gateway must report it installed, or a later
+    /// generation of the same template's policy; an empty report confirms
+    /// only a policy without forward rules (the adoption's own check). The
+    /// confirmed value isn't compared with `template_policy`: the template
+    /// may have moved since it was read, and Sandbox Manager then installs
+    /// the newer generation, which the reference check accepts.
+    pub(super) async fn follow_template_policy(
+        &self,
+        slot: &PoolSlot,
+        metadata: &crate::pod::ReadyPodMetadata,
+        template_policy: (&NetworkPolicyV1, u64),
+        reference: Option<&EffectiveNetworkPolicyRef>,
+    ) -> Result<(), WarmSlotTemplatePolicyError> {
+        let endpoint = warm_slot_runtime_endpoint(
+            &metadata.pod_ip,
+            self.sandbox_proxy_port,
+            WARM_SLOT_STARTED_CONNECT_TIMEOUT,
+        )?
+        .timeout(WARM_SLOT_TEMPLATE_POLICY_TIMEOUT);
+        let mut client = connect_worker(endpoint)
+            .await
+            .map_err(|err| WarmSlotTemplatePolicyError::RuntimeNotReachable(err.into()))?;
+        let mut request = tonic::Request::new(
+            pplx_space_control_plane::controllers::substrate::kubernetes::adopted_set_network_policy_request(
+                SetNetworkPolicyRequest {
+                    sandbox_id: slot.reserved_sandbox_id.to_string(),
+                    policy: None,
+                    inherit_template: true,
+                    policy_generation: 0,
+                    authority: pplx_space_policy_authority::PolicyAuthority::Cluster.as_proto_i32(),
+                    sync_to_gateway: true,
+                    ..Default::default()
+                },
+                reference,
+                template_policy,
+            ),
+        );
+        request.set_timeout(WARM_SLOT_TEMPLATE_POLICY_TIMEOUT);
+        let confirmed = client
+            .set_sandbox_network_policy(request)
+            .await
+            .map_err(WarmSlotTemplatePolicyError::Status)?
+            .into_inner();
+        if !confirmed.inherited {
+            return Err(WarmSlotTemplatePolicyError::NotInherited);
+        }
+        let Some(reference) = reference else {
+            return Ok(());
+        };
+        let confirmed_policy = confirmed
+            .effective_policy
+            .as_ref()
+            .and_then(|policy| NetworkPolicyV1::try_from(policy).ok())
+            .ok_or(WarmSlotTemplatePolicyError::NoConfirmedPolicy)?;
+        if !pplx_space_control_plane::controllers::substrate::kubernetes::adopted_policy_ref_confirmed(
+            reference,
+            &confirmed.applied_policy_ref,
+            &confirmed_policy,
+        ) {
+            return Err(WarmSlotTemplatePolicyError::ReferenceNotConfirmed {
+                applied: confirmed.applied_policy_ref,
+                expected: reference.clone(),
+            });
+        }
+        Ok(())
     }
 }
 

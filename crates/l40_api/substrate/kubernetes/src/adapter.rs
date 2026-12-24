@@ -64,6 +64,7 @@ pub(super) use pooled::PooledPodEnvironment;
 #[cfg(test)]
 use pooled::pooled_metadata_update_error_is_reclaimable;
 pub(super) use pooled::pooled_route_identity_adoption_request;
+pub use pooled::{adopted_policy_ref_confirmed, adopted_set_network_policy_request};
 use pooled::{pooled_wake_request, wait_for_pooled_split_receipt_capability};
 pub use suspend::{GenerationTeardownEvidence, observe_generation_teardown_with_node_api};
 #[cfg(test)]

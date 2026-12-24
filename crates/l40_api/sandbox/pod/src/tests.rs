@@ -201,6 +201,7 @@ fn build_sandbox_pod_merges_extra_node_selector_labels() {
                 disk_io_limits: Default::default(),
             },
             node_group_placement: None,
+            network_policy: None,
         },
     );
 
@@ -848,6 +849,7 @@ fn pooled_pod_requires_node_services_ready_when_affinity_enabled() {
                 common,
                 pool,
                 node_group_placement: None,
+                network_policy: None,
             },
         )
     };
@@ -872,6 +874,100 @@ fn pooled_pod_requires_node_services_ready_when_affinity_enabled() {
         Some([NODE_SERVICES_NOT_READY_VALUE.into()].as_slice())
     );
     assert!(node_services_ready_terms(&enabled).is_empty());
+}
+
+/// A warm pod built with its template's policy carries it as a seed: the
+/// body at generation 0 with cluster authority, and the template reference
+/// that names it. Without one, it carries no policy annotations.
+#[test]
+fn pooled_pod_carries_its_template_policy_as_a_seed() {
+    let env = BTreeMap::new();
+    let policy_json = test_network_policy_json();
+    let reference = pplx_space_net_common::EffectiveNetworkPolicyRef::cluster(
+        pplx_space_net_common::EffectiveNetworkPolicyRefScope::Template,
+        "seed",
+        3,
+        pplx_space_net_common::network_policy_hash(
+            &pplx_space_net_common::NetworkPolicyV1::deny_all(),
+        ),
+    )
+    .unwrap();
+    let render = |network_policy| {
+        let common = SandboxPodCommon {
+            pod_name: "space-sbx-pool-seed-g1",
+            sandbox_id: TEST_POOL_SANDBOX_ID,
+            execution_generation: 1,
+            template: "seed",
+            content_hash: Some(TEST_CONTENT_HASH),
+            env: &env,
+            traceparent: None,
+            activation_attempt_id: None,
+            environment: None,
+        };
+        let pool = SandboxPoolPodMetadata {
+            slot_id: TEST_POOL_SLOT_ID,
+            config_id: TEST_POOL_CONFIG_ID,
+            vcpu: VcpuCount::try_from_u32(2).unwrap(),
+            memory: MemorySize::mib(2048).unwrap(),
+            disk_mib: None,
+            disk_io_limits: Default::default(),
+        };
+        build_sandbox_pod(
+            &test_pod_config(),
+            SandboxPodRequest::Pooled {
+                common,
+                pool,
+                node_group_placement: None,
+                network_policy,
+            },
+        )
+    };
+    let policy_annotations = |pod: &Pod| -> BTreeMap<String, String> {
+        pod.metadata
+            .annotations
+            .iter()
+            .flatten()
+            .filter(|(key, _)| {
+                [
+                    SANDBOX_NETWORK_POLICY_ANNOTATION,
+                    SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION,
+                    SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION,
+                    SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION,
+                ]
+                .contains(&key.as_str())
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    };
+
+    let seeded = render(Some(PooledPodNetworkPolicy {
+        network_policy_json: &policy_json,
+        expected_network_policy_ref: &reference,
+    }));
+    let unseeded = render(None);
+
+    assert_eq!(
+        policy_annotations(&seeded),
+        BTreeMap::from([
+            (
+                SANDBOX_NETWORK_POLICY_ANNOTATION.to_string(),
+                policy_json.clone()
+            ),
+            (
+                SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION.to_string(),
+                "0".to_string()
+            ),
+            (
+                SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION.to_string(),
+                "cluster".to_string()
+            ),
+            (
+                SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION.to_string(),
+                reference.to_string()
+            ),
+        ])
+    );
+    assert_eq!(policy_annotations(&unseeded), BTreeMap::new());
 }
 
 #[test]
@@ -1343,6 +1439,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
                 disk_io_limits: Default::default(),
             },
             node_group_placement: None,
+            network_policy: None,
         },
     );
 
@@ -1468,6 +1565,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
                 disk_io_limits: Default::default(),
             },
             node_group_placement: Some(&shared_placement),
+            network_policy: None,
         },
     );
 
@@ -1692,6 +1790,7 @@ fn every_sandbox_pod_shape_requests_one_network_slot() {
                     disk_io_limits: Default::default(),
                 },
                 node_group_placement: None,
+                network_policy: None,
             },
         ),
     ];
@@ -1767,6 +1866,7 @@ fn sandbox_resource_requests_follow_the_shape_only_when_enabled() {
             disk_io_limits: Default::default(),
         },
         node_group_placement: None,
+        network_policy: None,
     };
     let expected = |vcpu: &str, memory_mib: &str| {
         vec![
@@ -2838,6 +2938,7 @@ fn pooled_pod_renders_node_group_placement() {
                 disk_io_limits: Default::default(),
             },
             node_group_placement: Some(&placement),
+            network_policy: None,
         },
     );
 
@@ -3182,6 +3283,7 @@ fn pooled_pod_never_renders_dedicated_toleration_or_preference() {
                 disk_io_limits: Default::default(),
             },
             node_group_placement: Some(&placement),
+            network_policy: None,
         },
     );
 

@@ -499,6 +499,10 @@ struct Reconciler {
     node_group_placement: NodeGroupPlacementResolver,
     /// The running pass's stage results, which its summary line reports.
     pass_report: Mutex<PassReport>,
+    /// Whether slot Pods carry the reference of a template policy without
+    /// forward rules (`SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES`); a policy
+    /// with forward rules carries one either way.
+    guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites,
     /// Optional upper bound overriding post-`SIGTERM` grace budgets in tests.
     shutdown_grace: Option<Duration>,
     /// Cancelled when the controller loses leadership or receives `SIGTERM`.
@@ -587,6 +591,8 @@ impl Reconciler {
             receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
             node_group_placement,
             pass_report: Mutex::new(PassReport::default()),
+            guarded_cluster_policy_writes:
+                pplx_space_policy_authority::GuardedClusterPolicyWrites::from_env(),
             shutdown_grace: None,
             shutdown_token: tuning.shutdown_token,
         }
@@ -1498,6 +1504,8 @@ fn warming_slot_timed_out(created_at: OffsetDateTime, timeout: Duration) -> bool
 
 #[cfg(test)]
 mod readiness_tests;
+#[cfg(test)]
+mod seeded_slot_tests;
 #[cfg(test)]
 mod shutdown_tests;
 #[cfg(test)]

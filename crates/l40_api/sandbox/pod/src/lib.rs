@@ -938,7 +938,21 @@ pub enum SandboxPodRequest<'a> {
         /// generic-only (pooled pods carry no org identity), so this only
         /// ever names generic groups and never a dedicated target.
         node_group_placement: Option<&'a NodeGroupPlacement>,
+        /// The template policy the warm pod is built with and the reference
+        /// that names it; see [`PooledPodNetworkPolicy`]. `None` renders no
+        /// policy annotations, and the pod inherits its template's policy.
+        network_policy: Option<PooledPodNetworkPolicy<'a>>,
     },
+}
+
+/// The template policy a warm pod is built with: its body at generation 0
+/// with cluster authority, and the template reference that names it. The
+/// shim's first Create sends this as a seed, which the reference guards,
+/// the same form a cold Pod that inherits its template's policy takes.
+#[derive(Debug, Clone, Copy)]
+pub struct PooledPodNetworkPolicy<'a> {
+    pub network_policy_json: &'a str,
+    pub expected_network_policy_ref: &'a EffectiveNetworkPolicyRef,
 }
 
 /// SPACE-internal representation of a Kubernetes pod toleration.
@@ -1075,6 +1089,10 @@ pub struct StoppedMaterialization<'a> {
 pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodRequest<'_>) -> Pod {
     let cold_create = matches!(&request, SandboxPodRequest::OnDemand { .. });
     let is_pooled = matches!(&request, SandboxPodRequest::Pooled { .. });
+    let pooled_network_policy = match &request {
+        SandboxPodRequest::Pooled { network_policy, .. } => *network_policy,
+        SandboxPodRequest::OnDemand { .. } | SandboxPodRequest::Restore { .. } => None,
+    };
     let (runtime_upgrade, cold_boot_target_environment) = match &request {
         SandboxPodRequest::Restore {
             runtime_upgrade,
@@ -1201,6 +1219,7 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
             common,
             pool,
             node_group_placement,
+            network_policy: _,
         } => (
             common,
             None,
@@ -1418,6 +1437,24 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
             SANDBOX_FORK_DISK_RESTORE_ANNOTATION.to_string(),
             serde_json::to_string(&fork_disk_restore)
                 .expect("fork disk restore pod context serializes"),
+        );
+    }
+    if let Some(pooled) = pooled_network_policy {
+        annotations.insert(
+            SANDBOX_NETWORK_POLICY_ANNOTATION.to_string(),
+            pooled.network_policy_json.to_string(),
+        );
+        annotations.insert(
+            SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION.to_string(),
+            "0".to_string(),
+        );
+        annotations.insert(
+            SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION.to_string(),
+            PolicyAuthority::Cluster.to_string(),
+        );
+        annotations.insert(
+            SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION.to_string(),
+            pooled.expected_network_policy_ref.to_string(),
         );
     }
     if let Some(runtime) = runtime {

@@ -5,6 +5,7 @@ space_rust_library(
     srcs = [
         "src/guarded_writes.rs",
         "src/lib.rs",
+        "src/pod_policy.rs",
     ],
     aliases = {
         "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
@@ -33,6 +34,7 @@ space_rust_test(
         "src/guarded_writes.rs",
         "src/guarded_writes/tests.rs",
         "src/lib.rs",
+        "src/pod_policy.rs",
     ],
     aliases = {
         "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
