@@ -18,6 +18,16 @@
 //! [`lock_volume_owner`], [`delete_volume`], [`prune_expired_volumes`],
 //! [`count_expired_volumes`], [`user_volume_rows`], [`org_volume_rows`]) is
 //! built from it.
+//!
+//! The verbs that put a volume in use, and take it through a mount, are in
+//! one module of their own: [`reserve_volume`], [`mark_node_asked`],
+//! [`confirm_volume_formatted`], [`confirm_volume_attached`],
+//! [`fail_volume_attach`] and [`cancel_volume_attach`]. With them are the
+//! verbs that free a volume that stayed bound: [`begin_volume_operation`],
+//! [`release_volume`] and [`release_volume_of_removed_sandbox`], and
+//! [`end_abandoned_attach`] for a mount whose operation ended without an
+//! end of the mount. Each takes the caller's open transaction and locks the
+//! row first.
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -29,6 +39,17 @@ use pplx_space_sql_locator::sql;
 use sqlx::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+mod bind;
+
+pub use bind::{
+    AbandonedAttach, AskNode, Begin, BindFailureReason, BindState, BoundMount, BoundMounts,
+    BoundState, BoundVolume, MountPath, MountReservation, NodeFacts, NodeFile, OperationKind,
+    Refusal, Reserve, Transition, VolumeBinding, VolumeFile, VolumeOperation,
+    begin_volume_operation, cancel_volume_attach, confirm_volume_attached,
+    confirm_volume_formatted, end_abandoned_attach, fail_volume_attach, mark_node_asked,
+    release_volume, release_volume_of_removed_sandbox, reserve_volume, volume_binding,
+};
 
 /// A volume to insert. The caller mints the id.
 ///
@@ -539,5 +560,7 @@ pub async fn org_volume_rows(
 mod bind_state_schema_tests;
 #[cfg(test)]
 mod in_use_tests;
+#[cfg(test)]
+mod mount_facts_schema_tests;
 #[cfg(test)]
 mod tests;

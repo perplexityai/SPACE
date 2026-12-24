@@ -167,10 +167,13 @@ const FINISHED: &str = "the statement finished without waiting for the row";
 
 /// Wait until a statement of another session waits for a lock that `holder`
 /// holds. `finished` says that the other session ended without waiting.
-pub(super) async fn wait_until_blocked(
-    holder: &mut sqlx::PgConnection,
+pub(super) async fn wait_until_blocked<C>(
+    holder: &mut C,
     finished: impl Fn() -> bool,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     // A lock request that the holder blocks. Each poll takes 10 ms.
     let blocked = sql!(
         "SELECT EXISTS (
@@ -185,7 +188,7 @@ pub(super) async fn wait_until_blocked(
             return Err(FINISHED.to_owned());
         }
         match sqlx::query_scalar::<_, bool>(blocked)
-            .fetch_one(&mut *holder)
+            .fetch_one((&mut *holder).into_sqlx())
             .await
         {
             Ok(true) => return Ok(()),
@@ -340,7 +343,7 @@ async fn prune_expired_volumes_passes_over_a_volume_that_is_being_reserved() -> 
     bind(&mut *holder, id(1), IN_USE[0], Uuid::now_v7()).await?;
     let pool = db.pool.clone();
     let pass = tokio::spawn(async move { prune_expired_volumes(&pool, 10).await });
-    let waited = wait_until_blocked(&mut holder, || pass.is_finished()).await;
+    let waited = wait_until_blocked(&mut *holder, || pass.is_finished()).await;
     // The holder ends before any assert, so a failure leaves no blocked pass.
     holder.commit().await?;
     let deleted = pass.await.expect("pass task")?;
@@ -385,7 +388,7 @@ async fn prune_expired_volumes_does_not_wait_for_a_volume_while_it_holds_another
     assert!(lock_row(&mut *other, id(2)).await?);
     let pool = db.pool.clone();
     let pass = tokio::spawn(async move { prune_expired_volumes(&pool, 10).await });
-    let waited = wait_until_blocked(&mut other, || pass.is_finished()).await;
+    let waited = wait_until_blocked(&mut *other, || pass.is_finished()).await;
     // The other transaction asks for its second volume. Against a pass that
     // waits for volume 2 while it holds volume 1 this is a deadlock, which
     // PostgreSQL ends by failing one of the two; an assert below then fails.
@@ -416,7 +419,7 @@ async fn delete_volume_keeps_a_volume_that_was_reserved_while_it_waited() -> Tes
     bind(&mut *holder, id(1), IN_USE[0], Uuid::now_v7()).await?;
     let pool = db.pool.clone();
     let delete = tokio::spawn(async move { delete_volume(&pool, org, id(1)).await });
-    let seen = wait_until_blocked(&mut holder, || delete.is_finished()).await;
+    let seen = wait_until_blocked(&mut *holder, || delete.is_finished()).await;
     holder.commit().await?;
     let deleted = delete.await.expect("delete task")?;
     assert_eq!(seen, Ok(()));
@@ -425,11 +428,12 @@ async fn delete_volume_keeps_a_volume_that_was_reserved_while_it_waited() -> Tes
     Ok(())
 }
 
-/// One place says what a volume in use is: the production file names the
-/// state column once, in the text that the expiry rule, the delete and the
-/// lock are all built from. A statement that judged the state by a rule of
-/// its own would name the column a second time. The names of the test
-/// modules are not statements.
+/// One place says what a volume in use is: the file of the verbs that read,
+/// lock, delete and expire a volume names the state column once, in the text
+/// that the expiry rule, the delete and the lock are all built from. A
+/// statement there that judged the state by a rule of its own would name the
+/// column a second time. The names of the modules are not statements. The
+/// verbs that write the state are in a file of their own.
 #[test]
 fn the_store_says_in_one_place_which_volume_is_in_use() {
     let reads: usize = include_str!("lib.rs")
