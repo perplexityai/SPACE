@@ -783,7 +783,7 @@ def _check_forward_rules_label_env(key: str, value: str | None) -> None:
 
 
 def _node_ctl_poll_interval_seconds(args: Sequence[object]) -> int:
-    """node-ctl's poll interval from its container args; the default when none is given."""
+    """node-ctl's poll interval from its container command and args; the default when none is given."""
 
     given = [str(arg)[len(NODE_CTL_POLL_INTERVAL_ARG):] for arg in args if str(arg).startswith(NODE_CTL_POLL_INTERVAL_ARG)]
     if not given:
@@ -5944,6 +5944,13 @@ class KindHarness:
         result = self._as_sa(kubeconfig, *args, input_text=manifest)
         return SaWriteOutcome(result.returncode, (result.stdout + result.stderr).strip())
 
+    def apply_as_json(self, kubeconfig: str, manifest: str, *, field_manager: str) -> SaWriteOutcome:
+        result = self._as_sa(kubeconfig, *_server_side_apply_args(field_manager), "-o", "json", input_text=manifest)
+        if result.returncode != 0:
+            return SaWriteOutcome(result.returncode, (result.stdout + result.stderr).strip())
+        applied = json.loads(result.stdout or "{}")
+        return SaWriteOutcome(0, result.stderr.strip(), applied if isinstance(applied, dict) else None)
+
     def admin_label_node(self, node_name: str, key: str, value: str | None) -> None:
         self._require_isolated_kind("admin node label")
         assignment = f"{_label_key(key)}-" if value is None else f"{_label_key(key)}={_label_value(value)}"
@@ -10685,13 +10692,14 @@ console.log(JSON.stringify({
         return self._node_service_env(node_name, NODE_CTL, *FORWARD_RULES_LABEL_ENV_KEYS)
 
     def node_ctl_poll_interval_seconds(self) -> int:
-        result = self.kubectl(
-            "get", "daemonset", WORKER_NODE_CTL_DAEMONSET, "-o",
-            f"jsonpath={{.spec.template.spec.containers[?(@.name=='{NODE_CTL}')].args}}",
-            timeout=15,
-        )
-        args = json.loads(_require_ok(result, f"read args of {WORKER_NODE_CTL_DAEMONSET}") or "[]")
-        return _node_ctl_poll_interval_seconds(args)
+        result = self.kubectl("get", "daemonset", WORKER_NODE_CTL_DAEMONSET, "-o", "json", timeout=15)
+        daemonset = json.loads(_require_ok(result, f"read {WORKER_NODE_CTL_DAEMONSET}") or "{}")
+        containers = ((((daemonset.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers")) or []
+        matching = [container for container in containers if container.get("name") == NODE_CTL]
+        if len(matching) != 1:
+            raise SmokeConfigurationError(f"{WORKER_NODE_CTL_DAEMONSET} has {len(matching)} {NODE_CTL} containers")
+        # The chart passes the flag in `command`; `args` is read too.
+        return _node_ctl_poll_interval_seconds([*(matching[0].get("command") or []), *(matching[0].get("args") or [])])
 
     def link_smoke_shim(self, node_name: str, *, present: bool) -> None:
         """Point `FORWARD_RULES_SMOKE_SHIM_LINK` on the worker at the installed shim, or remove it."""
@@ -10710,9 +10718,17 @@ console.log(JSON.stringify({
         field = f"f:{_label_key(key)}"
         return sorted({
             str(entry.get("manager"))
-            for entry in (self.node_json(node_name).get("metadata") or {}).get("managedFields") or []
+            for entry in (self._node_json_with_managed_fields(node_name).get("metadata") or {}).get("managedFields") or []
             if field in (((entry.get("fieldsV1") or {}).get("f:metadata") or {}).get("f:labels") or {})
         })
+
+    def _node_json_with_managed_fields(self, node_name: str) -> dict[str, Any]:
+        """The Node with its managed fields, which `kubectl get -o json` leaves out by default."""
+
+        result = self.kubectl(
+            "get", "node", _kube_node_name(node_name), "-o", "json", "--show-managed-fields=true", timeout=15
+        )
+        return json.loads(_require_ok(result, f"read node {node_name} with its managed fields") or "{}")
 
     # --- node-manager's execution allowlist ----------------------------------
     #

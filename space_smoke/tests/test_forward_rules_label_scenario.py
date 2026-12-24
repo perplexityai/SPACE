@@ -246,9 +246,58 @@ class Settings(_ClockedCase):
                 control.fail_set = True
                 raise InvariantViolation("boom")
         self.assertIn("also failed", " ".join(getattr(raised.exception, "__notes__", [])))
+        self.assertNotIn("release", control.calls)
         control.fail_set = False
         self.assertFalse(scope.close())
         self.assertEqual(control.env, dict(CHART_SETTINGS))
+        self.assertEqual(control.calls[-1], "release")
+
+    def test_a_restore_that_keeps_failing_never_releases_the_lease(self) -> None:
+        _, label, scope, control = self._assertions()
+        with self.assertRaises(InvariantViolation):
+            with label.scoped_settings():
+                label.take_settings()
+                label.link_shim(W1, present=True)
+                label.apply({PUBLISH_ENV: "true"}, workers=(W1,))
+                control.fail_set = True
+                raise InvariantViolation("boom")
+        self.assertTrue(scope.close())
+        self.assertNotIn("release", control.calls)
+
+    def test_the_backstop_finishes_a_passing_restore_whose_label_stayed_and_releases_last(self) -> None:
+        fixture, label, scope, control = self._assertions()
+        label.take_settings()
+        label.link_shim(W1, present=True)
+        label.apply({PUBLISH_ENV: "true", ASSUME_HOOK_ENV: W1}, workers=(W1,))
+        control.labels[W1] = "true"
+        label.expect_label_only_on(W1, since=control.clock.now, within=90, why="hooked")
+        with self.assertRaisesRegex(InvariantViolation, "stayed on the worker"):
+            label.restore_standing()
+        self.assertEqual(control.links, {W1})
+        sets = sum(call.startswith("set:") for call in control.calls)
+        started = control.clock.now
+        self.assertFalse(scope.close())
+        after = cast(dict, fixture.records[f"label_after_restore_{W1}"])
+        self.assertEqual(after["value"], "true")
+        self.assertLessEqual(control.clock.now - started, frl.BACKSTOP_LABEL_SECONDS + frl.POLL_SECONDS)
+        self.assertEqual(sum(call.startswith("set:") for call in control.calls), sets)
+        self.assertEqual(control.links, set())
+        self.assertEqual(control.calls[-2:], [f"link:{W1}:False", "release"])
+
+    def test_a_label_that_stays_after_a_failed_body_is_noted_on_its_error_and_the_lease_released(self) -> None:
+        _, label, scope, control = self._assertions()
+        with self.assertRaisesRegex(InvariantViolation, "boom") as raised:
+            with label.scoped_settings():
+                label.take_settings()
+                label.apply({PUBLISH_ENV: "true", ASSUME_HOOK_ENV: W1}, workers=(W1,))
+                control.labels[W1] = "true"
+                label.expect_label_only_on(W1, since=control.clock.now, within=90, why="hooked")
+                raise InvariantViolation("boom")
+        self.assertIn(f"stayed on {W1}", " ".join(getattr(raised.exception, "__notes__", [])))
+        self.assertEqual(control.calls[-1], "release")
+        calls_before = list(control.calls)
+        self.assertFalse(scope.close())
+        self.assertEqual(control.calls, calls_before)
 
     def test_a_worker_running_other_settings_fails(self) -> None:
         _, label, _, control = self._assertions()
@@ -367,6 +416,29 @@ class Adapter(unittest.TestCase):
             with self.assertRaises(SmokeConfigurationError):
                 _node_ctl_poll_interval_seconds(args)
 
+    def test_the_poll_interval_is_read_from_the_charts_command(self) -> None:
+        def daemonset(container: dict[str, Any]) -> str:
+            return json.dumps({"spec": {"template": {"spec": {"containers": [
+                {"name": "other", "args": ["--poll-interval-secs=7"]},
+                {"name": "node-ctl", **container},
+            ]}}}})
+
+        class _Kubectl:
+            def __init__(self, body: str) -> None:
+                self.body = body
+
+            def run(self, command, **_options) -> CommandResult:
+                return CommandResult(tuple(command), 0, self.body, "")
+
+        for container, expected in (
+            # The chart's shape: the flag in `command`, no `args`.
+            ({"command": ["/opt/space/bin/space-nodectl-svc", "--health-socket=/s", "--poll-interval-secs=120"]}, 120),
+            ({"command": ["/opt/space/bin/space-nodectl-svc"], "args": ["--poll-interval-secs=30"]}, 30),
+            ({"command": ["/opt/space/bin/space-nodectl-svc"]}, 60),
+        ):
+            harness = KindHarness(cast(Any, _Kubectl(daemonset(container))), KindConfig())
+            self.assertEqual(harness.node_ctl_poll_interval_seconds(), expected, container)
+
     def test_label_field_managers_reads_the_label_from_managed_fields(self) -> None:
         node = {"metadata": {"managedFields": [
             {"manager": FIELD_MANAGER, "fieldsV1": {"f:metadata": {"f:labels": {f"f:{LABEL}": {}}}}},
@@ -374,12 +446,19 @@ class Adapter(unittest.TestCase):
             {"manager": "kube-controller-manager", "fieldsV1": {"f:spec": {}}},
         ]}}
 
+        commands: list[tuple[str, ...]] = []
+
         class _Kubectl:
             def run(self, command, **_options) -> CommandResult:
-                return CommandResult(tuple(command), 0, json.dumps(node), "")
+                commands.append(tuple(command))
+                # Like kubectl, the JSON carries managed fields only when asked for them.
+                shown = node if "--show-managed-fields=true" in command else {"metadata": {}}
+                return CommandResult(tuple(command), 0, json.dumps(shown), "")
 
         managers = KindHarness(cast(Any, _Kubectl()), KindConfig()).label_field_managers(W1, LABEL)
         self.assertEqual(managers, [FIELD_MANAGER])
+        self.assertEqual(len(commands), 1)
+        self.assertIn("--show-managed-fields=true", commands[0])
 
 
 if __name__ == "__main__":

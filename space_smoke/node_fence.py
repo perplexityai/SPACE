@@ -54,7 +54,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -89,6 +89,11 @@ HOST_CPU_FIELD_MANAGER = "space-node-ctl-host-cpu"
 # applies it with (crates/l40_api/node/ctl/kubernetes/src/egress_forward_rules.rs).
 FORWARD_RULES_LABEL = "space.pplx.net/egress-forward-rules"
 FORWARD_RULES_FIELD_MANAGER = "space-node-ctl-egress-forward-rules"
+# Set/remove pairs the replay runs before a removal that keeps meeting a
+# changed Node fails it.
+FORWARD_RULES_REPLAY_ATTEMPTS = 5
+# kubectl's text for an apply whose resourceVersion is no longer the Node's.
+CONFLICT_TEXT = "the object has been modified"
 SLOTS_RESOURCE = "space.pplx.net/network-slots"
 FOREIGN_CAPACITY_RESOURCE = "nvidia.com/gpu"
 PROBE_KEY_MARKER = "smoke-fence-probe"
@@ -255,6 +260,12 @@ def slots_repair_action(*, armed: bool, live: str | None) -> str:
     return "restore"
 
 
+def _is_conflict(output: str) -> bool:
+    """A write refused because the object changed since the version it carried; never a fence refusal."""
+
+    return CONFLICT_TEXT in output and "denied" not in output
+
+
 def owned_labels_manifest(node: str) -> str:
     return (
         f"apiVersion: v1\nkind: Node\nmetadata:\n  name: {node}\n  labels:\n"
@@ -271,10 +282,16 @@ def host_cpu_manifest(node: str, value: str | None) -> str:
     return head + f'  labels:\n    {HOST_CPU_LABEL}: "{value}"\n'
 
 
-def forward_rules_manifest(node: str, *, present: bool) -> str:
-    """node-ctl's forward-rules label apply; without the label, the apply that removes it."""
+def forward_rules_manifest(node: str, *, present: bool, resource_version: str | None = None) -> str:
+    """node-ctl's forward-rules label apply; without the label, the apply that removes it.
+
+    With `resource_version`, the API server refuses the apply with a conflict
+    unless the Node is still at that version.
+    """
 
     head = f"apiVersion: v1\nkind: Node\nmetadata:\n  name: {node}\n"
+    if resource_version is not None:
+        head += f"  resourceVersion: {json.dumps(resource_version)}\n"
     if not present:
         return head
     return head + f'  labels:\n    {FORWARD_RULES_LABEL}: "true"\n'
@@ -468,6 +485,66 @@ class NodeFenceAssertions:
             self._control.admin_label_node(own, BOUNDARY_LABEL, None)
         self._fixture.record("control_write", "admin wrote and removed the boundary label; the SA strip was refused by the label rule")
 
+    def _replay_forward_rules_label(self, own: str, kubeconfig: str, ok: Callable[[str, SaWriteOutcome], None]) -> None:
+        """Set node-ctl's forward-rules label and remove exactly that set, as node-ctl.
+
+        Kind leaves the label off, so the set changes the key. The set returns
+        the Node it wrote; the removal carries that Node's resourceVersion, so
+        it applies only to the Node the set left and so removes the label
+        itself. When anything changes the Node in between (node-ctl's own
+        label pass among them), the API server refuses the removal with a
+        conflict and the pair runs again, up to `FORWARD_RULES_REPLAY_ATTEMPTS`
+        times. A fence refusal of either apply fails at once.
+        """
+
+        conflicts: list[str] = []
+        for attempt in range(1, FORWARD_RULES_REPLAY_ATTEMPTS + 1):
+            standing = self._control.node_label(own, FORWARD_RULES_LABEL)
+            if standing is not None and attempt > 1:
+                # The previous attempt's set, left by its refused removal.
+                self._control.admin_label_node(own, FORWARD_RULES_LABEL, None)
+                standing = self._control.node_label(own, FORWARD_RULES_LABEL)
+            self._fixture.verify(
+                standing is None,
+                "the node already carries the forward-rules label; node-ctl publishes it or an earlier run left it, "
+                "so the replayed set would change nothing",
+                observed=standing,
+                attempt=attempt,
+            )
+            set_outcome = self._control.apply_as_json(
+                kubeconfig, forward_rules_manifest(own, present=True), field_manager=FORWARD_RULES_FIELD_MANAGER
+            )
+            ok("the forward-rules label (server-side apply)", set_outcome)
+            metadata = (set_outcome.applied or {}).get("metadata") or {}
+            assert isinstance(metadata, Mapping)
+            written = (metadata.get("labels") or {}).get(FORWARD_RULES_LABEL)  # type: ignore[union-attr]
+            version = metadata.get("resourceVersion")
+            self._fixture.verify(
+                written == "true" and isinstance(version, str) and bool(version),
+                "the admitted forward-rules label apply did not return a Node carrying the label",
+                observed=written,
+                resource_version=version,
+            )
+            assert isinstance(version, str)
+            removal = self._control.apply_as(
+                kubeconfig,
+                forward_rules_manifest(own, present=False, resource_version=version),
+                field_manager=FORWARD_RULES_FIELD_MANAGER,
+            )
+            if removal.returncode != 0 and _is_conflict(removal.output):
+                conflicts.append(removal.output[:300])
+                continue
+            ok("removing the forward-rules label (server-side apply)", removal)
+            left_label = self._control.node_label(own, FORWARD_RULES_LABEL)
+            self._fixture.verify(left_label is None, "the forward-rules label survived its removal apply", observed=left_label)
+            self._fixture.record("forward_rules_replay_attempts", attempt)
+            return
+        self._fixture.verify(
+            False,
+            f"the forward-rules label removal met a changed Node on all {FORWARD_RULES_REPLAY_ATTEMPTS} attempts",
+            conflicts=conflicts,
+        )
+
     # --- permissive half ------------------------------------------------------------
 
     def expect_owned_writes_succeed(self) -> None:
@@ -505,27 +582,7 @@ class NodeFenceAssertions:
         )
         restored = self._control.node_label(own, HOST_CPU_LABEL)
         self._fixture.verify(restored == host_cpu, "the host-cpu label was not restored", before=host_cpu, after=restored)
-        # Kind leaves node-ctl's forward-rules label off, so both applies
-        # change the key. A label already there would make the set vacuous.
-        standing = self._control.node_label(own, FORWARD_RULES_LABEL)
-        self._fixture.verify(
-            standing is None,
-            "the node already carries the forward-rules label; node-ctl publishes it or an earlier run left it, "
-            "so the replayed set would change nothing",
-            observed=standing,
-        )
-        ok(
-            "the forward-rules label (server-side apply)",
-            self._control.apply_as(kubeconfig, forward_rules_manifest(own, present=True), field_manager=FORWARD_RULES_FIELD_MANAGER),
-        )
-        written = self._control.node_label(own, FORWARD_RULES_LABEL)
-        self._fixture.verify(written == "true", "the admitted forward-rules label apply did not set the label", observed=written)
-        ok(
-            "removing the forward-rules label (server-side apply)",
-            self._control.apply_as(kubeconfig, forward_rules_manifest(own, present=False), field_manager=FORWARD_RULES_FIELD_MANAGER),
-        )
-        left_label = self._control.node_label(own, FORWARD_RULES_LABEL)
-        self._fixture.verify(left_label is None, "the forward-rules label survived its removal apply", observed=left_label)
+        self._replay_forward_rules_label(own, kubeconfig, ok)
         ok(
             "a template-presence label and annotation (server-side apply)",
             self._control.apply_as(kubeconfig, presence_manifest(own, present=True), field_manager="space-node-ctl-fence-smoke"),

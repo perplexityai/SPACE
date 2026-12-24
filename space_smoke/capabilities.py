@@ -1691,10 +1691,14 @@ class WhoAmI:
 
 @dataclass(frozen=True)
 class SaWriteOutcome:
-    """A kubectl write made with the ServiceAccount kubeconfig: exit code and combined output."""
+    """A kubectl write made with the ServiceAccount kubeconfig: exit code and combined output.
+
+    `applied` is the object the API server returned, when the write asked for it and was admitted.
+    """
 
     returncode: int
     output: str
+    applied: Mapping[str, object] | None = None
 
 
 class NodeFenceControl(Protocol):
@@ -1757,6 +1761,10 @@ class NodeFenceControl(Protocol):
         self, kubeconfig: str, manifest: str, *, field_manager: str, subresource: str | None = None
     ) -> SaWriteOutcome:
         """`kubectl apply --server-side --force-conflicts` as the ServiceAccount."""
+        ...
+
+    def apply_as_json(self, kubeconfig: str, manifest: str, *, field_manager: str) -> SaWriteOutcome:
+        """`apply_as` with `-o json`: an admitted write carries the object the API server returned."""
         ...
 
     def admin_label_node(self, node_name: str, key: str, value: str | None) -> None: ...

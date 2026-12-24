@@ -23,9 +23,11 @@ from space_smoke.adapters import KindConfig, KindHarness
 from space_smoke.capabilities import FencePolicy, NodeCtlIdentity, SaWriteOutcome, WhoAmI
 from space_smoke.node_fence import (
     BOUNDARY_LABEL,
+    CONFLICT_TEXT,
     FOREIGN_CAPACITY_RESOURCE,
     FORWARD_RULES_FIELD_MANAGER,
     FORWARD_RULES_LABEL,
+    FORWARD_RULES_REPLAY_ATTEMPTS,
     HOST_CPU_FIELD_MANAGER,
     HOST_CPU_LABEL,
     OWNED_LABEL,
@@ -186,7 +188,12 @@ class _Control:
         elif field_manager == "space-node-ctl-fence-smoke":
             self.nodes[OWN]["metadata"]["labels"].pop("space.pplx.net/template-build-smoke-fence-probe", None)
         elif field_manager == FORWARD_RULES_FIELD_MANAGER:
-            labels = self.nodes[OWN]["metadata"]["labels"]
+            metadata = self.nodes[OWN]["metadata"]
+            version = re.search(r'resourceVersion: "([^"]*)"', manifest)
+            if version and version.group(1) != metadata.get("resourceVersion", "1"):
+                return SaWriteOutcome(1, f'Error from server (Conflict): Operation cannot be fulfilled on nodes "{OWN}": {CONFLICT_TEXT}')
+            metadata["resourceVersion"] = str(int(metadata.get("resourceVersion", "1")) + 1)
+            labels = metadata["labels"]
             if FORWARD_RULES_LABEL in manifest:
                 labels[FORWARD_RULES_LABEL] = "true"
             else:
@@ -200,9 +207,17 @@ class _Control:
             self.nodes[OWN]["status"]["capacity"][SLOTS_RESOURCE] = "7"
         return SaWriteOutcome(0, "applied")
 
+    def apply_as_json(self, kubeconfig, manifest, *, field_manager):
+        outcome = self.apply_as(kubeconfig, manifest, field_manager=field_manager)
+        if outcome.returncode != 0:
+            return outcome
+        return SaWriteOutcome(0, "", json.loads(json.dumps(self.nodes[OWN])))
+
     def admin_label_node(self, node, key, value):
         self.calls.append(f"admin-label:{node}:{key}={value}")
-        labels = self.nodes[node]["metadata"]["labels"]
+        metadata = self.nodes[node]["metadata"]
+        metadata["resourceVersion"] = str(int(metadata.get("resourceVersion", "1")) + 1)
+        labels = metadata["labels"]
         if value is None:
             labels.pop(key, None)
         else:
@@ -494,6 +509,81 @@ class Permissive(unittest.TestCase):
         control.apply_as = keep  # type: ignore[method-assign]
         _, fence, _, _ = _through_credential(control)
         with self.assertRaisesRegex(InvariantViolation, "survived its removal apply"):
+            fence.expect_owned_writes_succeed()
+
+    def test_node_ctl_removing_the_replayed_label_first_makes_the_pair_run_again(self) -> None:
+        control = _Control()
+        original = control.apply_as
+        removals: list[bool] = []
+
+        def node_ctl_removes_first(kubeconfig, manifest, *, field_manager, subresource=None):
+            if field_manager == FORWARD_RULES_FIELD_MANAGER and FORWARD_RULES_LABEL not in manifest:
+                if not removals:
+                    # node-ctl's label pass takes the label off before the replay's removal arrives.
+                    control.admin_label_node(OWN, FORWARD_RULES_LABEL, None)
+                had = FORWARD_RULES_LABEL in control.nodes[OWN]["metadata"]["labels"]
+                outcome = original(kubeconfig, manifest, field_manager=field_manager, subresource=subresource)
+                removals.append(had and outcome.returncode == 0)
+                return outcome
+            return original(kubeconfig, manifest, field_manager=field_manager, subresource=subresource)
+
+        control.apply_as = node_ctl_removes_first  # type: ignore[method-assign]
+        fixture, fence, _, _ = _through_credential(control)
+        fence.expect_owned_writes_succeed()
+        self.assertEqual(removals, [False, True])
+        self.assertEqual(fixture.records["forward_rules_replay_attempts"], 2)
+        self.assertNotIn(FORWARD_RULES_LABEL, control.nodes[OWN]["metadata"]["labels"])
+
+    def test_a_removal_that_meets_a_changed_node_every_time_fails_after_the_bounded_attempts(self) -> None:
+        control = _Control()
+        original = control.apply_as
+        removals = 0
+
+        def always_changed(kubeconfig, manifest, *, field_manager, subresource=None):
+            nonlocal removals
+            if field_manager == FORWARD_RULES_FIELD_MANAGER and FORWARD_RULES_LABEL not in manifest:
+                removals += 1
+                metadata = control.nodes[OWN]["metadata"]
+                metadata["resourceVersion"] = str(int(metadata.get("resourceVersion", "1")) + 1)
+            return original(kubeconfig, manifest, field_manager=field_manager, subresource=subresource)
+
+        control.apply_as = always_changed  # type: ignore[method-assign]
+        _, fence, _, _ = _through_credential(control)
+        with self.assertRaisesRegex(InvariantViolation, "met a changed Node on all 5 attempts"):
+            fence.expect_owned_writes_succeed()
+        self.assertEqual(removals, FORWARD_RULES_REPLAY_ATTEMPTS)
+
+    def test_a_refused_removal_fails_at_once_and_is_not_taken_for_a_conflict(self) -> None:
+        control = _Control()
+        original = control.apply_as
+        removals = 0
+
+        def refuse_removal(kubeconfig, manifest, *, field_manager, subresource=None):
+            nonlocal removals
+            if field_manager == FORWARD_RULES_FIELD_MANAGER and FORWARD_RULES_LABEL not in manifest:
+                removals += 1
+                return SaWriteOutcome(1, f'"{POLICY}" denied: {CONFLICT_TEXT}; may only write the Node labels it owns')
+            return original(kubeconfig, manifest, field_manager=field_manager, subresource=subresource)
+
+        control.apply_as = refuse_removal  # type: ignore[method-assign]
+        _, fence, _, _ = _through_credential(control)
+        with self.assertRaisesRegex(InvariantViolation, "own write was refused — removing the forward-rules label"):
+            fence.expect_owned_writes_succeed()
+        self.assertEqual(removals, 1)
+
+    def test_the_label_check_reads_the_node_the_set_returned(self) -> None:
+        control = _Control()
+        original = control.apply_as_json
+
+        def returns_no_label(kubeconfig, manifest, *, field_manager):
+            outcome = original(kubeconfig, manifest, field_manager=field_manager)
+            applied = json.loads(json.dumps(outcome.applied))
+            applied["metadata"]["labels"].pop(FORWARD_RULES_LABEL, None)
+            return SaWriteOutcome(outcome.returncode, outcome.output, applied)
+
+        control.apply_as_json = returns_no_label  # type: ignore[method-assign]
+        _, fence, _, _ = _through_credential(control)
+        with self.assertRaisesRegex(InvariantViolation, "did not return a Node carrying the label"):
             fence.expect_owned_writes_succeed()
 
     def test_a_refused_owned_write_fails_by_name(self) -> None:

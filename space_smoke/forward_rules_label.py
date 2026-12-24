@@ -18,8 +18,10 @@ answer are still read, so a label on that worker means both passed.
 
 The scenario sets the three keys on the worker node-ctl DaemonSet under the
 node-ctl mutation Lease, captures their standing literals first and puts
-them back in a phase of its own; a failed body puts them back as it unwinds,
-and the scope's restore stays armed as the backstop. A worker's input is
+them back in a phase of its own; a failed body puts them back as it unwinds.
+The restore puts the settings back, waits for the label to go, removes the
+smoke's shim links and only then releases the Lease; one critical scope
+compensation runs whatever part of that is left. A worker's input is
 failed for real by pointing that worker's node-ctl at a smoke-owned link to
 the installed shim and removing the link.
 
@@ -30,7 +32,7 @@ log is attached to a failure as evidence and never judged.
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -58,6 +60,9 @@ PASS_SECONDS = 15
 # Headroom for the Node read behind each check.
 SLACK_SECONDS = 15
 POLL_SECONDS = 5
+# How long the scope's backstop waits for a label to go; the cleanup window
+# is short, so a label that stays is recorded rather than waited out.
+BACKSTOP_LABEL_SECONDS = 20
 
 
 class ForwardRulesLabelAssertions:
@@ -68,9 +73,11 @@ class ForwardRulesLabelAssertions:
         self._control = control
         self._scope = scope
         self._standing: dict[str, str | None] | None = None
-        self._restore_env: Compensation | None = None
-        self._release_lease: Compensation | None = None
-        self._unlink: dict[str, Compensation] = {}
+        # The restore sequence's remaining steps: settings, labels, links, Lease.
+        self._restore: Compensation | None = None
+        self._settings_changed = False
+        self._release_lease: Callable[[], None] | None = None
+        self._linked: set[str] = set()
         # Workers seen labeled since the settings were last put back.
         self._labeled: set[str] = set()
         self._poll_seconds: int | None = None
@@ -97,23 +104,30 @@ class ForwardRulesLabelAssertions:
     def scoped_settings(self) -> Iterator[None]:
         """Put the standing settings back as the body unwinds, success or failure alike.
 
-        The scope's compensations stay armed as the backstop, but the cleanup
+        The scope's compensation stays armed as the backstop, but the cleanup
         window is too short to own a DaemonSet rollout, so the restore runs
         here. A failed body's error is the one that propagates; a restore
-        failure is attached to it as a note.
+        failure, or a label still on a worker once the settings are back, is
+        attached to it as a note.
         """
 
         try:
             yield
         except BaseException as body_error:
             try:
-                self.restore_standing(strict=False)
+                stayed = self.restore_standing(strict=False)
             except Exception as restore_error:  # noqa: BLE001 - attached to the body's error below
                 self._fixture.record("forward_rules_env_restore_failure", repr(restore_error)[:1_000])
                 body_error.add_note(
                     f"restoring the standing node-ctl forward rules label settings also failed: {restore_error!r}; "
-                    "the scope's restore compensation stays armed"
+                    "the scope's restore compensation stays armed and releases the node-ctl mutation lease last"
                 )
+            else:
+                if stayed:
+                    body_error.add_note(
+                        f"the forward rules label stayed on {', '.join(stayed)} after the standing settings were "
+                        "restored; the node-ctl mutation lease was released"
+                    )
             raise
         self.restore_standing()
 
@@ -124,10 +138,13 @@ class ForwardRulesLabelAssertions:
         and capturing them as standing would make them permanent.
         """
 
-        release = self._control.acquire_node_ctl_mutation()
-        self._release_lease = self._scope.defer("release the node-ctl mutation lease", release, critical=True)
+        self._release_lease = self._control.acquire_node_ctl_mutation()
+        self._restore = self._scope.defer(
+            "restore the standing node-ctl forward rules label settings, then release the node-ctl mutation lease",
+            self._backstop,
+            critical=True,
+        )
         standing = self._control.forward_rules_label_env()
-        self._standing = standing
         self._fixture.record("forward_rules_env_before", standing)
         self._fixture.verify(
             standing == dict(CHART_SETTINGS),
@@ -136,17 +153,14 @@ class ForwardRulesLabelAssertions:
             standing=standing,
             chart=dict(CHART_SETTINGS),
         )
-        # Armed before any write: a change that half-applies is still put back.
-        self._restore_env = self._scope.defer(
-            "restore the standing node-ctl forward rules label settings",
-            lambda: self._control.set_forward_rules_label_env(standing),
-            critical=True,
-        )
+        # Set before any write: a change that half-applies is still put back.
+        self._standing = standing
+        self._settings_changed = True
 
     def apply(self, values: Mapping[str, str | None], *, workers: tuple[str, ...]) -> float:
         """Change the settings; returns once every worker's node-ctl runs with them, at that monotonic time."""
 
-        if self._restore_env is None:
+        if self._standing is None:
             raise RuntimeError("the settings were not taken")
         self._control.set_forward_rules_label_env(values)
         rolled = time.monotonic()
@@ -162,18 +176,32 @@ class ForwardRulesLabelAssertions:
         )
         return rolled
 
-    def restore_standing(self, *, strict: bool = True) -> None:
+    def restore_standing(self, *, strict: bool = True) -> list[str]:
         """Put the captured settings back now and check they took; then release the Lease.
 
-        The compensation is disarmed only once the restore is verified. With
-        publishing off again, each worker seen labeled must lose the label
-        within a refresh period and a pass before the Lease is released;
-        `strict=False`, on a failed body's path, records a label that stays
-        instead of failing.
+        In order: the settings go back and read back, each worker seen
+        labeled loses the label within a refresh period and a pass, the
+        smoke's shim links are removed, and the Lease is released. The scope's
+        compensation is disarmed only once all of that is done; a step that
+        raises leaves it armed for the steps still left. `strict=False`, on a
+        failed body's path, records a label that stays instead of failing and
+        returns those workers.
         """
 
-        rolled = time.monotonic()
-        if self._restore_env is not None:
+        stayed = self._finish_restore(label_seconds=self.stale_seconds + SLACK_SECONDS, strict=strict)
+        if self._restore is not None:
+            self._restore.disarm()
+            self._restore = None
+        return stayed
+
+    def _backstop(self) -> None:
+        """The scope's compensation: the restore's remaining steps, with a short recorded label wait."""
+
+        self._finish_restore(label_seconds=BACKSTOP_LABEL_SECONDS, strict=False)
+        self._restore = None
+
+    def _finish_restore(self, *, label_seconds: float, strict: bool) -> list[str]:
+        if self._settings_changed:
             assert self._standing is not None
             self._control.set_forward_rules_label_env(self._standing)
             after = self._control.forward_rules_label_env()
@@ -183,36 +211,34 @@ class ForwardRulesLabelAssertions:
                 standing=self._standing,
                 after=after,
             )
-            self._restore_env.disarm()
-            self._restore_env = None
-            rolled = time.monotonic()
+            self._settings_changed = False
+        since = time.monotonic()
+        stayed: list[str] = []
         for node in sorted(self._labeled):
             if strict:
-                self.expect_label_gone(
-                    node, since=rolled, within=self.stale_seconds + SLACK_SECONDS, why="with the standing settings back"
-                )
-            else:
-                self._await_label_gone(node, since=rolled, within=self.stale_seconds + SLACK_SECONDS)
+                self.expect_label_gone(node, since=since, within=label_seconds, why="with the standing settings back")
+            elif not self._await_label_gone(node, since=since, within=label_seconds):
+                stayed.append(node)
         self._labeled.clear()
-        for node in list(self._unlink):
+        for node in sorted(self._linked):
             self.link_shim(node, present=False)
         if self._release_lease is not None:
             release, self._release_lease = self._release_lease, None
-            release.release()
+            release()
+        return stayed
 
     # --- a worker's shim input ------------------------------------------------------
 
     def link_shim(self, node_name: str, *, present: bool) -> None:
-        """Add or remove the smoke-owned link to the installed shim on that worker."""
+        """Add or remove the smoke-owned link to the installed shim on that worker; the restore removes any left."""
 
-        if present and node_name not in self._unlink:
-            self._unlink[node_name] = self._scope.defer(
-                f"remove the smoke shim link on {node_name}",
-                lambda: self._control.link_smoke_shim(node_name, present=False),
-            )
+        if present:
+            if self._restore is None:
+                raise RuntimeError("the settings were not taken")
+            self._linked.add(node_name)
         self._control.link_smoke_shim(node_name, present=present)
-        if not present and node_name in self._unlink:
-            self._unlink.pop(node_name).disarm()
+        if not present:
+            self._linked.discard(node_name)
 
     # --- the Nodes' labels ------------------------------------------------------------
 
@@ -308,7 +334,7 @@ class ForwardRulesLabelAssertions:
                 )
             self._fixture.wait(min(POLL_SECONDS, max(0.0, deadline - time.monotonic())))
 
-    def _await_label_gone(self, node_name: str, *, since: float, within: float) -> None:
+    def _await_label_gone(self, node_name: str, *, since: float, within: float) -> bool:
         """Wait up to `within` s of `since` for the label to leave `node_name`; record the outcome, never raise."""
 
         deadline = since + within
@@ -319,7 +345,7 @@ class ForwardRulesLabelAssertions:
                     _record_name("label_after_restore", node_name),
                     {"value": value, "seconds": round(time.monotonic() - since, 1)},
                 )
-                return
+                return value is None
             self._fixture.wait(min(POLL_SECONDS, max(0.0, deadline - time.monotonic())))
 
     def expect_written_by_node_ctl(self, node_name: str) -> None:
