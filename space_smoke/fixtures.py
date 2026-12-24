@@ -37,6 +37,7 @@ from space_smoke.capabilities import (
     OrphanedSandboxLostControl,
     ReconcileQueueGcControl,
     UnansweredTemplateEvictionControl,
+    ForwardRulesLabelControl,
     TemplateBuildControl,
     TemplateBuilder,
     RateLimiterControl,
@@ -122,6 +123,7 @@ from space_smoke.orphaned_restore_pod_gc import OrphanedRestorePodGcAssertions
 from space_smoke.warm_pool_worker_readiness import WarmPoolWorkerReadinessAssertions
 from space_smoke.orphaned_sandbox_lost import OrphanedSandboxLostAssertions
 from space_smoke.unanswered_template_eviction import UnansweredTemplateEvictionAssertions
+from space_smoke.forward_rules_label import ForwardRulesLabelAssertions
 from space_smoke.pending_backup import PendingBackupAssertions
 from space_smoke.retained_only_copy import RetainedOnlyCopyAssertions
 from space_smoke.teardown_restart import TeardownRestartAssertions
@@ -3597,6 +3599,23 @@ class KindEcw(Ecw, KindAdmin):
                 self, self._unanswered_template_control, self._context.scope
             )
         return self._unanswered_template_assertions
+
+    _forward_rules_label_control: ForwardRulesLabelControl | None = None
+    _forward_rules_label_assertions: ForwardRulesLabelAssertions | None = None
+
+    @property
+    def forward_rules_label(self) -> ForwardRulesLabelAssertions:
+        """Privileged assertions for node-ctl's egress forward rules Node label."""
+
+        if self._forward_rules_label_control is None:
+            raise SmokeConfigurationError(
+                "forward rules label control is only available on the kind backend"
+            )
+        if self._forward_rules_label_assertions is None:
+            self._forward_rules_label_assertions = ForwardRulesLabelAssertions(
+                self, self._forward_rules_label_control, self._context.scope
+            )
+        return self._forward_rules_label_assertions
 
     _rate_limiter_control: RateLimiterControl | None = None
     _rate_limit_probe: RateLimitProbe | None = None

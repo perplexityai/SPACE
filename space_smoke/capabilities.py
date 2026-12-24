@@ -1424,6 +1424,60 @@ class UnansweredTemplateEvictionControl(NodeCtlFacetControl, Protocol):
         ...
 
 
+class ForwardRulesLabelControl(Protocol):
+    """Kind-only operations for node-ctl's egress forward rules label scenario.
+
+    node-ctl reads its label settings once at start, so the scenario sets
+    the keys on the worker node-ctl DaemonSet (publishing, the shim path and
+    the test hook naming one worker) under the node-ctl mutation Lease and
+    puts the captured literals back. One worker's shim input is failed by a
+    smoke-owned link to the installed shim on its host. The observables are
+    the Nodes' labels and managed fields; node-ctl's log is failure evidence.
+    """
+
+    def acquire_node_ctl_mutation(self) -> Callable[[], None]:
+        """Take the cluster-visible worker node-ctl DaemonSet Lease; returns its release."""
+        ...
+
+    def forward_rules_label_env(self) -> dict[str, str | None]:
+        """The label keys' literals on the worker node-ctl DaemonSet, None where unset."""
+        ...
+
+    def set_forward_rules_label_env(self, values: Mapping[str, str | None]) -> None:
+        """Set the keys (None unsets) and await the rollout; refuses any other key or value."""
+        ...
+
+    def running_forward_rules_label_env(self, node_name: str) -> dict[str, str | None]:
+        """The label keys' literals on the node-ctl pod running on that worker."""
+        ...
+
+    def node_ctl_poll_interval_seconds(self) -> int:
+        """The worker node-ctl DaemonSet's poll interval, node-ctl's default if it sets none."""
+        ...
+
+    def link_smoke_shim(self, node_name: str, *, present: bool) -> None:
+        """Add or remove the smoke-owned link to the installed shim on that worker's host."""
+        ...
+
+    def label_field_managers(self, node_name: str, key: str) -> list[str]:
+        """The field managers whose managed fields on that Node hold the label `key`."""
+        ...
+
+    def kube_node_names(self) -> list[str]: ...
+
+    def node_label(self, node_name: str, key: str) -> str | None: ...
+
+    def sandbox_pool_nodes(self) -> list[str]: ...
+
+    def sandbox_pod_node_affinity(self, sandbox_id: str) -> list[dict[str, Any]]:
+        """As `DrainV2Control.sandbox_pod_node_affinity`."""
+        ...
+
+    def node_ctl_log(self, node_name: str, *, since_time: str) -> str:
+        """That worker's node-ctl log since `since_time`. Failure evidence only."""
+        ...
+
+
 @dataclass(frozen=True)
 class TemplateRecipe:
     """A Dockerfile-plus-SDK template definition, rendered by the SDK adapter."""

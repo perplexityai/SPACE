@@ -24,7 +24,8 @@ Two halves, and the second is the one that would fail silently:
    every cluster at once and the refusals cannot see it. So every write shape
    node-ctl has is replayed with the same credential — the SSD placement
    apply, the host-CPU label apply (a value change; its unknown-CPU removal
-   isn't replayed, since that strips node-ctl's label mid-run), the template-presence
+   isn't replayed, since that strips node-ctl's label mid-run), the
+   egress-forward-rules label apply and its removal, the template-presence
    apply and its same-manager prune, the merge
    patch clearing a `template-write` annotation, the `nodes/status` capacity
    apply — and then a label and the slot capacity node-ctl owns are stripped
@@ -84,6 +85,10 @@ OWNED_LABEL = "space.pplx.net/ssd-headroom-tier"
 BLOCKED_LABEL = "space.pplx.net/ssd-placement-blocked"
 HOST_CPU_LABEL = "space.pplx.net/host-cpu"
 HOST_CPU_FIELD_MANAGER = "space-node-ctl-host-cpu"
+# node-ctl's `EGRESS_FORWARD_RULES_NODE_LABEL` and the field manager it
+# applies it with (crates/l40_api/node/ctl/kubernetes/src/egress_forward_rules.rs).
+FORWARD_RULES_LABEL = "space.pplx.net/egress-forward-rules"
+FORWARD_RULES_FIELD_MANAGER = "space-node-ctl-egress-forward-rules"
 SLOTS_RESOURCE = "space.pplx.net/network-slots"
 FOREIGN_CAPACITY_RESOURCE = "nvidia.com/gpu"
 PROBE_KEY_MARKER = "smoke-fence-probe"
@@ -264,6 +269,15 @@ def host_cpu_manifest(node: str, value: str | None) -> str:
     if value is None:
         return head
     return head + f'  labels:\n    {HOST_CPU_LABEL}: "{value}"\n'
+
+
+def forward_rules_manifest(node: str, *, present: bool) -> str:
+    """node-ctl's forward-rules label apply; without the label, the apply that removes it."""
+
+    head = f"apiVersion: v1\nkind: Node\nmetadata:\n  name: {node}\n"
+    if not present:
+        return head
+    return head + f'  labels:\n    {FORWARD_RULES_LABEL}: "true"\n'
 
 
 def presence_manifest(node: str, *, present: bool) -> str:
@@ -491,6 +505,27 @@ class NodeFenceAssertions:
         )
         restored = self._control.node_label(own, HOST_CPU_LABEL)
         self._fixture.verify(restored == host_cpu, "the host-cpu label was not restored", before=host_cpu, after=restored)
+        # Kind leaves node-ctl's forward-rules label off, so both applies
+        # change the key. A label already there would make the set vacuous.
+        standing = self._control.node_label(own, FORWARD_RULES_LABEL)
+        self._fixture.verify(
+            standing is None,
+            "the node already carries the forward-rules label; node-ctl publishes it or an earlier run left it, "
+            "so the replayed set would change nothing",
+            observed=standing,
+        )
+        ok(
+            "the forward-rules label (server-side apply)",
+            self._control.apply_as(kubeconfig, forward_rules_manifest(own, present=True), field_manager=FORWARD_RULES_FIELD_MANAGER),
+        )
+        written = self._control.node_label(own, FORWARD_RULES_LABEL)
+        self._fixture.verify(written == "true", "the admitted forward-rules label apply did not set the label", observed=written)
+        ok(
+            "removing the forward-rules label (server-side apply)",
+            self._control.apply_as(kubeconfig, forward_rules_manifest(own, present=False), field_manager=FORWARD_RULES_FIELD_MANAGER),
+        )
+        left_label = self._control.node_label(own, FORWARD_RULES_LABEL)
+        self._fixture.verify(left_label is None, "the forward-rules label survived its removal apply", observed=left_label)
         ok(
             "a template-presence label and annotation (server-side apply)",
             self._control.apply_as(kubeconfig, presence_manifest(own, present=True), field_manager="space-node-ctl-fence-smoke"),

@@ -5,6 +5,10 @@
 //! v2, accepts forward rules and has a gateway that enforces them. Otherwise
 //! the label is removed. The label is re-checked every poll interval, by a
 //! task of its own.
+//!
+//! [`ManagerAssumption::ForwardRules`] takes Sandbox Manager's two forward
+//! rules answers as served whenever its read answers in time; the shim's
+//! answer and guarded lifecycle v2 are still read.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -49,6 +53,28 @@ pub struct ManagerAnswer {
     pub enforces_forward_rules: bool,
 }
 
+impl ManagerAnswer {
+    /// This answer with both forward rules services taken as served.
+    fn assuming_forward_rules(self) -> Self {
+        Self {
+            accepts_forward_rules: true,
+            enforces_forward_rules: true,
+            ..self
+        }
+    }
+}
+
+/// What the label decision takes from Sandbox Manager's answer as read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ManagerAssumption {
+    /// Every input as read.
+    #[default]
+    None,
+    /// `accepts_forward_rules` and `enforces_forward_rules` as served when
+    /// the read answers within its bound; `guarded_lifecycle_v2` as read.
+    ForwardRules,
+}
+
 /// Reads [`ManagerAnswer`] from Sandbox Manager.
 pub trait ManagerServices: Send + Sync + 'static {
     fn read(&self) -> BoxFuture<'_, ManagerAnswer>;
@@ -87,6 +113,11 @@ impl KubeNodeLabel {
             node_name,
             node_cache,
         }
+    }
+
+    /// The Node the label is written on.
+    pub fn node_name(&self) -> &str {
+        &self.node_name
     }
 }
 
@@ -245,6 +276,7 @@ fn needs_write(publish: bool, set: bool, cached: Option<&Option<String>>, last: 
 /// what it last did.
 struct Publisher<S, M, N> {
     publish: bool,
+    assumption: ManagerAssumption,
     shim: S,
     manager: M,
     node: N,
@@ -254,9 +286,10 @@ struct Publisher<S, M, N> {
 }
 
 impl<S: ShimCapabilities, M: ManagerServices, N: NodeLabel> Publisher<S, M, N> {
-    fn new(publish: bool, shim: S, manager: M, node: N) -> Self {
+    fn new(publish: bool, assumption: ManagerAssumption, shim: S, manager: M, node: N) -> Self {
         Self {
             publish,
+            assumption,
             shim,
             manager,
             node,
@@ -276,7 +309,12 @@ impl<S: ShimCapabilities, M: ManagerServices, N: NodeLabel> Publisher<S, M, N> {
             tokio::time::timeout(SHIM_CHECK_TIMEOUT, self.shim.delivers_forward_rules()),
             tokio::time::timeout(MANAGER_READ_TIMEOUT, self.manager.read()),
         );
-        let missing = first_missing(shim.unwrap_or(false), manager.unwrap_or_default());
+        let manager = match (manager, self.assumption) {
+            (Ok(answer), ManagerAssumption::None) => answer,
+            (Ok(answer), ManagerAssumption::ForwardRules) => answer.assuming_forward_rules(),
+            (Err(_), _) => ManagerAnswer::default(),
+        };
+        let missing = first_missing(shim.unwrap_or(false), manager);
         if self.decision != Some(missing) {
             match missing {
                 None => tracing::info!("egress forward rules node label wanted"),
@@ -362,6 +400,7 @@ async fn run<S: ShimCapabilities, M: ManagerServices, N: NodeLabel>(
 /// `shutdown` is cancelled.
 pub fn spawn(
     publish: bool,
+    assumption: ManagerAssumption,
     shim_path: &Path,
     manager: impl ManagerServices,
     node: KubeNodeLabel,
@@ -370,6 +409,7 @@ pub fn spawn(
 ) -> tokio::task::JoinHandle<()> {
     let publisher = Publisher::new(
         publish,
+        assumption,
         InstalledShim::new(shim_path.to_path_buf()),
         manager,
         node,

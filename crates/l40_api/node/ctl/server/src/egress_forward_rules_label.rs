@@ -5,13 +5,35 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use pplx_space_env_vars::{Environment, ProcessEnvironment};
 use pplx_space_node_ctl_kubernetes::egress_forward_rules::{
-    self, DEFAULT_SHIM_PATH, KubeNodeLabel, ManagerAnswer, ManagerServices, PUBLISH_LABEL_ENV,
-    SHIM_PATH_ENV,
+    self, DEFAULT_SHIM_PATH, KubeNodeLabel, ManagerAnswer, ManagerAssumption, ManagerServices,
+    PUBLISH_LABEL_ENV, SHIM_PATH_ENV,
 };
 use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
+
+/// Names one worker, by Kubernetes node name, whose label decision takes
+/// Sandbox Manager's forward rules answers as served
+/// ([`ManagerAssumption::ForwardRules`]), so a Kind scenario can see the
+/// label set and removed on a real Node. Read only with `test-hooks`.
+const ASSUME_FORWARD_RULES_HOOK: &str = "SPACE_NODECTL_TEST_EGRESS_FORWARD_RULES_ASSUME_SERVED";
+
+/// [`ManagerAssumption::ForwardRules`] when [`ASSUME_FORWARD_RULES_HOOK`]
+/// names `node_name`; otherwise [`ManagerAssumption::None`].
+fn assumption(env: &dyn Environment, node_name: &str) -> ManagerAssumption {
+    let Some(named) = pplx_space_test_hooks::test_hook(env, ASSUME_FORWARD_RULES_HOOK) else {
+        return ManagerAssumption::None;
+    };
+    let named = named.trim();
+    // An empty hook names no worker, even one with an empty node name.
+    if !named.is_empty() && named == node_name.trim() {
+        ManagerAssumption::ForwardRules
+    } else {
+        ManagerAssumption::None
+    }
+}
 
 /// Sandbox Manager's health service on its node-local socket: one
 /// connection, three checks.
@@ -81,16 +103,19 @@ impl LabelTask {
             .ok()
             .filter(|path| !path.trim().is_empty())
             .map_or_else(|| PathBuf::from(DEFAULT_SHIM_PATH), PathBuf::from);
+        let assumption = assumption(&ProcessEnvironment, node.node_name());
         tracing::info!(
             setting = PUBLISH_LABEL_ENV,
             raw = raw.as_deref().unwrap_or("<unset>"),
             publish,
             shim_path = %shim_path.display(),
+            ?assumption,
             poll_interval_secs = poll_interval.as_secs(),
             "egress forward rules node label"
         );
         let task = egress_forward_rules::spawn(
             publish,
+            assumption,
             &shim_path,
             SandboxManagerHealth,
             node,
@@ -113,3 +138,6 @@ impl LabelTask {
         ended
     }
 }
+
+#[cfg(test)]
+mod tests;

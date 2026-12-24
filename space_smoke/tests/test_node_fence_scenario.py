@@ -24,6 +24,8 @@ from space_smoke.capabilities import FencePolicy, NodeCtlIdentity, SaWriteOutcom
 from space_smoke.node_fence import (
     BOUNDARY_LABEL,
     FOREIGN_CAPACITY_RESOURCE,
+    FORWARD_RULES_FIELD_MANAGER,
+    FORWARD_RULES_LABEL,
     HOST_CPU_FIELD_MANAGER,
     HOST_CPU_LABEL,
     OWNED_LABEL,
@@ -183,6 +185,12 @@ class _Control:
             self.nodes[OWN]["metadata"]["labels"]["space.pplx.net/template-build-smoke-fence-probe"] = "true"
         elif field_manager == "space-node-ctl-fence-smoke":
             self.nodes[OWN]["metadata"]["labels"].pop("space.pplx.net/template-build-smoke-fence-probe", None)
+        elif field_manager == FORWARD_RULES_FIELD_MANAGER:
+            labels = self.nodes[OWN]["metadata"]["labels"]
+            if FORWARD_RULES_LABEL in manifest:
+                labels[FORWARD_RULES_LABEL] = "true"
+            else:
+                labels.pop(FORWARD_RULES_LABEL, None)
         elif field_manager == HOST_CPU_FIELD_MANAGER:
             labels = self.nodes[OWN]["metadata"]["labels"]
             match = re.search(rf'{re.escape(HOST_CPU_LABEL)}: "([^"]*)"', manifest)
@@ -394,11 +402,13 @@ class Permissive(unittest.TestCase):
     def test_owned_writes_pass_and_the_slots_strip_is_armed_before_the_apply(self) -> None:
         fixture, fence, _, control = _through_credential()
         fence.expect_owned_writes_succeed()
-        self.assertEqual(len(fixture.records["owned_writes"]), 7)
+        self.assertEqual(len(fixture.records["owned_writes"]), 9)
         strip = control.calls.index(f"strip:{OWN}:{SLOTS_RESOURCE}")
         apply_status = control.calls.index("sa-apply:space-node-ctl-network-slots:status")
         self.assertLess(strip, apply_status)
         self.assertEqual(control.nodes[OWN]["status"]["capacity"][SLOTS_RESOURCE], "7")
+        self.assertEqual(control.calls.count(f"sa-apply:{FORWARD_RULES_FIELD_MANAGER}:node"), 2)
+        self.assertNotIn(FORWARD_RULES_LABEL, control.nodes[OWN]["metadata"]["labels"])
 
     def test_the_host_cpu_replay_changes_the_label_and_puts_back_what_node_ctl_had(self) -> None:
         control = _Control()
@@ -450,6 +460,42 @@ class Permissive(unittest.TestCase):
         with self.assertRaisesRegex(InvariantViolation, "host-cpu label was not restored"):
             fence.expect_owned_writes_succeed()
 
+    def test_a_standing_forward_rules_label_fails_before_its_replay(self) -> None:
+        control = _Control()
+        control.nodes[OWN]["metadata"]["labels"][FORWARD_RULES_LABEL] = "true"
+        _, fence, _, control = _through_credential(control)
+        with self.assertRaisesRegex(InvariantViolation, "already carries the forward-rules label"):
+            fence.expect_owned_writes_succeed()
+        self.assertNotIn(f"sa-apply:{FORWARD_RULES_FIELD_MANAGER}:node", control.calls)
+
+    def test_a_refused_forward_rules_label_fails_by_name(self) -> None:
+        control = _Control()
+        original = control.apply_as
+
+        def refuse(kubeconfig, manifest, *, field_manager, subresource=None):
+            if field_manager == FORWARD_RULES_FIELD_MANAGER and FORWARD_RULES_LABEL in manifest:
+                return SaWriteOutcome(1, f'"{POLICY}" denied: may only write the Node labels it owns')
+            return original(kubeconfig, manifest, field_manager=field_manager, subresource=subresource)
+
+        control.apply_as = refuse  # type: ignore[method-assign]
+        _, fence, _, _ = _through_credential(control)
+        with self.assertRaisesRegex(InvariantViolation, "own write was refused — the forward-rules label"):
+            fence.expect_owned_writes_succeed()
+
+    def test_a_removal_that_leaves_the_forward_rules_label_fails(self) -> None:
+        control = _Control()
+        original = control.apply_as
+
+        def keep(kubeconfig, manifest, *, field_manager, subresource=None):
+            if field_manager == FORWARD_RULES_FIELD_MANAGER and FORWARD_RULES_LABEL not in manifest:
+                return SaWriteOutcome(0, "applied")
+            return original(kubeconfig, manifest, field_manager=field_manager, subresource=subresource)
+
+        control.apply_as = keep  # type: ignore[method-assign]
+        _, fence, _, _ = _through_credential(control)
+        with self.assertRaisesRegex(InvariantViolation, "survived its removal apply"):
+            fence.expect_owned_writes_succeed()
+
     def test_a_refused_owned_write_fails_by_name(self) -> None:
         control = _Control()
         original = control.apply_as
@@ -479,7 +525,7 @@ class Permissive(unittest.TestCase):
         control.admin_remove_capacity = race_once  # type: ignore[method-assign]
         fixture, fence, _, control = _through_credential(control)
         fence.expect_owned_writes_succeed()
-        self.assertEqual(len(fixture.records["owned_writes"]), 7)
+        self.assertEqual(len(fixture.records["owned_writes"]), 9)
         self.assertEqual(control.calls.count(f"strip:{OWN}:{SLOTS_RESOURCE}"), 2)
         last_strip = len(control.calls) - 1 - control.calls[::-1].index(f"strip:{OWN}:{SLOTS_RESOURCE}")
         apply_status = control.calls.index("sa-apply:space-node-ctl-network-slots:status")
@@ -656,6 +702,22 @@ class HarnessOps(unittest.TestCase):
         self.assertEqual(len(restore), 1)
         self.assertIn("--server-side", restore[0])
         self.assertIn(f'{HOST_CPU_LABEL}: "{NODE_CTL_HOST_CPU}"', kubectl.inputs[kubectl.calls.index(restore[0])])
+
+    def test_revert_from_snapshot_removes_a_forward_rules_label_the_snapshot_lacked(self) -> None:
+        snapshot = _node(OWN)
+        live = json.loads(json.dumps(snapshot))
+        live["metadata"]["labels"][FORWARD_RULES_LABEL] = "true"
+        results = [CommandResult(ARGV, 0, json.dumps(live), "")] + [CommandResult(ARGV, 0, "", "")] * 20
+        kubectl = _ScriptedKubectl(results)
+        repairs = KindHarness(kubectl, KindConfig()).revert_node_from_snapshot(OWN, snapshot)
+        self.assertEqual(repairs, ["removing the forward-rules label"])
+        removal = [call for call in kubectl.calls if f"--field-manager={FORWARD_RULES_FIELD_MANAGER}" in call]
+        self.assertEqual(len(removal), 1)
+        self.assertNotIn(FORWARD_RULES_LABEL, kubectl.inputs[kubectl.calls.index(removal[0])] or "")
+
+        snapshot["metadata"]["labels"][FORWARD_RULES_LABEL] = "true"
+        kubectl = _ScriptedKubectl([CommandResult(ARGV, 0, json.dumps(live), "")] + [CommandResult(ARGV, 0, "", "")] * 20)
+        self.assertEqual(KindHarness(kubectl, KindConfig()).revert_node_from_snapshot(OWN, snapshot), [])
 
     def test_revert_from_snapshot_leaves_node_ctls_host_cpu_label_alone(self) -> None:
         snapshot = _node(OWN)

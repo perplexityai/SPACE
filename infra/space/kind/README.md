@@ -630,6 +630,7 @@ the Kind services with no crate's `test-hooks` feature enabled:
 | `local.leader_election_brownout_keeps_one_leader` | the cluster-controller's lease TTL and liveness budget, `SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_LEASE_TTL_SECS` and `..._LEASE_FAILURE_GRACE_SECS` | at the release 60 s TTL and 600 s budget, the budget control and the refusal watch each take minutes longer |
 | `native_recovery.inline_work_survives_api_pod_kill_and_leader_failover` | `SPACE_NATIVE_INLINE_TEST_HOLD_SECS` and `SPACE_NATIVE_INLINE_TEST_RELEASE_FILE`, which hold each claimed inline operation `running`, renewing its claim, until the scenario releases it or the bounded hold expires | a wake or create the API runs inline can end before the scenario kills its API pod or fails the controller's leadership over |
 | `local.firewall_rules_rollout_proves_and_adopts` | `SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_REPORT`, which names the one worker whose node-ctl drops its firewall rules reports | without it no worker installs a revision yet leaves it unreported, so the withheld-report step can't show that working rules without a report never complete |
+| `local.egress_forward_rules_label_follows_node_ctl` | `SPACE_NODECTL_TEST_EGRESS_FORWARD_RULES_ASSUME_SERVED`, which names the one worker whose node-ctl takes Sandbox Manager's forward rules answers as served | Sandbox Manager doesn't serve forward rules yet, so without it no node-ctl labels its Node |
 
 The 40 GiB cache needs no replacement for the reservation hook: release
 binaries reserve 8 GiB per pending cache allocation

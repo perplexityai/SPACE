@@ -1,0 +1,368 @@
+"""node-ctl's egress forward rules Node label, proven live on Kind workers.
+
+With `SPACE_NODECTL_PUBLISH_EGRESS_FORWARD_RULES_LABEL` on, each worker's
+node-ctl keeps `space.pplx.net/egress-forward-rules: "true"` on its Node
+while four inputs hold: the shim at `SPACE_NODECTL_SHIM_CAPABILITIES_PATH`
+lists `egress_forward_rules` in its `--print-capabilities` answer, and
+Sandbox Manager's health service reports guarded lifecycle v2, forward rules
+acceptance and forward rules enforcement as serving. It re-checks them every
+poll interval and removes the label when one fails or publishing is off
+(crates/l40_api/node/ctl/kubernetes/src/egress_forward_rules.rs).
+
+This build's Sandbox Manager doesn't accept forward rules yet, so no worker
+qualifies on its own. The test hook
+`SPACE_NODECTL_TEST_EGRESS_FORWARD_RULES_ASSUME_SERVED` names one worker
+whose node-ctl takes the two forward rules answers as served whenever
+Sandbox Manager's health read answers in time. The shim probe and the v2
+answer are still read, so a label on that worker means both passed.
+
+The scenario sets the three keys on the worker node-ctl DaemonSet under the
+node-ctl mutation Lease, captures their standing literals first and puts
+them back in a phase of its own; a failed body puts them back as it unwinds,
+and the scope's restore stays armed as the backstop. A worker's input is
+failed for real by pointing that worker's node-ctl at a smoke-owned link to
+the installed shim and removing the link.
+
+The observables are the Nodes' labels and their managed fields. node-ctl's
+log is attached to a failure as evidence and never judged.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+
+from space_smoke.capabilities import ForwardRulesLabelControl
+from space_smoke.runtime import Compensation, ResourceScope
+
+if TYPE_CHECKING:
+    from space_smoke.fixtures import KindEcw
+
+LABEL = "space.pplx.net/egress-forward-rules"
+LABEL_VALUE = "true"
+# node-ctl's field manager for the label.
+FIELD_MANAGER = "space-node-ctl-egress-forward-rules"
+PUBLISH_ENV = "SPACE_NODECTL_PUBLISH_EGRESS_FORWARD_RULES_LABEL"
+SHIM_PATH_ENV = "SPACE_NODECTL_SHIM_CAPABILITIES_PATH"
+ASSUME_HOOK_ENV = "SPACE_NODECTL_TEST_EGRESS_FORWARD_RULES_ASSUME_SERVED"
+INSTALLED_SHIM = "/usr/local/lib/space/containerd-shim-space-v2"
+SMOKE_SHIM_LINK = "/usr/local/lib/space/space-smoke-forward-rules-shim"
+# What the Kind chart renders: publishing off, the installed shim, no hook.
+CHART_SETTINGS: Mapping[str, str | None] = {PUBLISH_ENV: "false", SHIM_PATH_ENV: INSTALLED_SHIM, ASSUME_HOOK_ENV: None}
+# One label pass at most: the shim probe (2 s) and Sandbox Manager's read
+# (5 s) run together, then the apply (10 s).
+PASS_SECONDS = 15
+# Headroom for the Node read behind each check.
+SLACK_SECONDS = 15
+POLL_SECONDS = 5
+
+
+class ForwardRulesLabelAssertions:
+    """Change node-ctl's label settings for the scenario and watch the Nodes' labels."""
+
+    def __init__(self, fixture: KindEcw, control: ForwardRulesLabelControl, scope: ResourceScope) -> None:
+        self._fixture = fixture
+        self._control = control
+        self._scope = scope
+        self._standing: dict[str, str | None] | None = None
+        self._restore_env: Compensation | None = None
+        self._release_lease: Compensation | None = None
+        self._unlink: dict[str, Compensation] = {}
+        # Workers seen labeled since the settings were last put back.
+        self._labeled: set[str] = set()
+        self._poll_seconds: int | None = None
+        self._since_time = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    @property
+    def poll_seconds(self) -> int:
+        """node-ctl's poll interval, which is also the label's refresh period."""
+
+        if self._poll_seconds is None:
+            self._poll_seconds = self._control.node_ctl_poll_interval_seconds()
+            self._fixture.record("node_ctl_poll_seconds", self._poll_seconds)
+        return self._poll_seconds
+
+    @property
+    def stale_seconds(self) -> int:
+        """How long a label may trail its inputs: one refresh period and a pass."""
+
+        return self.poll_seconds + PASS_SECONDS
+
+    # --- the scoped settings ------------------------------------------------------
+
+    @contextmanager
+    def scoped_settings(self) -> Iterator[None]:
+        """Put the standing settings back as the body unwinds, success or failure alike.
+
+        The scope's compensations stay armed as the backstop, but the cleanup
+        window is too short to own a DaemonSet rollout, so the restore runs
+        here. A failed body's error is the one that propagates; a restore
+        failure is attached to it as a note.
+        """
+
+        try:
+            yield
+        except BaseException as body_error:
+            try:
+                self.restore_standing(strict=False)
+            except Exception as restore_error:  # noqa: BLE001 - attached to the body's error below
+                self._fixture.record("forward_rules_env_restore_failure", repr(restore_error)[:1_000])
+                body_error.add_note(
+                    f"restoring the standing node-ctl forward rules label settings also failed: {restore_error!r}; "
+                    "the scope's restore compensation stays armed"
+                )
+            raise
+        self.restore_standing()
+
+    def take_settings(self) -> None:
+        """Hold the node-ctl Lease, capture the standing settings and arm their restore.
+
+        Refuses settings other than the chart's: an earlier run left them,
+        and capturing them as standing would make them permanent.
+        """
+
+        release = self._control.acquire_node_ctl_mutation()
+        self._release_lease = self._scope.defer("release the node-ctl mutation lease", release, critical=True)
+        standing = self._control.forward_rules_label_env()
+        self._standing = standing
+        self._fixture.record("forward_rules_env_before", standing)
+        self._fixture.verify(
+            standing == dict(CHART_SETTINGS),
+            "the worker node-ctl DaemonSet's forward rules label settings are not the chart's; "
+            "an earlier run likely left them, so put the chart's back and rerun",
+            standing=standing,
+            chart=dict(CHART_SETTINGS),
+        )
+        # Armed before any write: a change that half-applies is still put back.
+        self._restore_env = self._scope.defer(
+            "restore the standing node-ctl forward rules label settings",
+            lambda: self._control.set_forward_rules_label_env(standing),
+            critical=True,
+        )
+
+    def apply(self, values: Mapping[str, str | None], *, workers: tuple[str, ...]) -> float:
+        """Change the settings; returns once every worker's node-ctl runs with them, at that monotonic time."""
+
+        if self._restore_env is None:
+            raise RuntimeError("the settings were not taken")
+        self._control.set_forward_rules_label_env(values)
+        rolled = time.monotonic()
+        running = {node: self._control.running_forward_rules_label_env(node) for node in workers}
+        wrong = {
+            node: env for node, env in running.items() if any(env.get(key) != value for key, value in values.items())
+        }
+        self._fixture.verify(
+            not wrong,
+            "the rolled worker node-ctl pods don't run with the scenario's label settings",
+            expected=dict(values),
+            running=running,
+        )
+        return rolled
+
+    def restore_standing(self, *, strict: bool = True) -> None:
+        """Put the captured settings back now and check they took; then release the Lease.
+
+        The compensation is disarmed only once the restore is verified. With
+        publishing off again, each worker seen labeled must lose the label
+        within a refresh period and a pass before the Lease is released;
+        `strict=False`, on a failed body's path, records a label that stays
+        instead of failing.
+        """
+
+        rolled = time.monotonic()
+        if self._restore_env is not None:
+            assert self._standing is not None
+            self._control.set_forward_rules_label_env(self._standing)
+            after = self._control.forward_rules_label_env()
+            self._fixture.verify(
+                after == self._standing,
+                "the worker node-ctl DaemonSet did not come back to its standing forward rules label settings",
+                standing=self._standing,
+                after=after,
+            )
+            self._restore_env.disarm()
+            self._restore_env = None
+            rolled = time.monotonic()
+        for node in sorted(self._labeled):
+            if strict:
+                self.expect_label_gone(
+                    node, since=rolled, within=self.stale_seconds + SLACK_SECONDS, why="with the standing settings back"
+                )
+            else:
+                self._await_label_gone(node, since=rolled, within=self.stale_seconds + SLACK_SECONDS)
+        self._labeled.clear()
+        for node in list(self._unlink):
+            self.link_shim(node, present=False)
+        if self._release_lease is not None:
+            release, self._release_lease = self._release_lease, None
+            release.release()
+
+    # --- a worker's shim input ------------------------------------------------------
+
+    def link_shim(self, node_name: str, *, present: bool) -> None:
+        """Add or remove the smoke-owned link to the installed shim on that worker."""
+
+        if present and node_name not in self._unlink:
+            self._unlink[node_name] = self._scope.defer(
+                f"remove the smoke shim link on {node_name}",
+                lambda: self._control.link_smoke_shim(node_name, present=False),
+            )
+        self._control.link_smoke_shim(node_name, present=present)
+        if not present and node_name in self._unlink:
+            self._unlink.pop(node_name).disarm()
+
+    # --- the Nodes' labels ------------------------------------------------------------
+
+    def workers(self) -> tuple[str, ...]:
+        """The sandbox workers; the scenario needs a second one to leave unnamed."""
+
+        workers = tuple(sorted(self._control.sandbox_pool_nodes()))
+        self._fixture.verify(len(workers) >= 2, "the bench has fewer than two sandbox workers", workers=workers)
+        return workers
+
+    def labels(self) -> dict[str, str | None]:
+        """The label's value on every Node, None where it's absent."""
+
+        return {node: self._control.node_label(node, LABEL) for node in self._control.kube_node_names()}
+
+    def expect_no_label(self, why: str) -> None:
+        labels = self.labels()
+        self._fixture.verify(
+            all(value is None for value in labels.values()),
+            f"a Node carries the forward rules label {why}",
+            labels=labels,
+        )
+
+    def expect_no_label_for(self, seconds: float, *, since: float, why: str) -> None:
+        """No Node carries the label at any check until `seconds` after `since`."""
+
+        deadline = since + seconds
+        checks = 0
+        while True:
+            labels = self.labels()
+            checks += 1
+            labeled = sorted(node for node, value in labels.items() if value is not None)
+            self._fixture.verify(
+                not labeled,
+                f"a Node carries the forward rules label {why}",
+                labeled=labeled,
+                labels=labels,
+                seconds_after_rollout=round(time.monotonic() - since, 1),
+                checks=checks,
+                failure_evidence=lambda: self._evidence(labeled),
+            )
+            if time.monotonic() >= deadline:
+                self._fixture.record(_record_name("no_label_checks", why), checks)
+                return
+            self._fixture.wait(min(POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+
+    def expect_label_only_on(self, node_name: str, *, since: float, within: float, why: str) -> None:
+        """The label appears on `node_name` within `within` s of `since`, and nowhere else meanwhile."""
+
+        deadline = since + within
+        while True:
+            labels = self.labels()
+            others = sorted(node for node, value in labels.items() if node != node_name and value is not None)
+            self._fixture.verify(
+                not others,
+                f"the forward rules label appeared on a Node the hook doesn't name, {why}",
+                named=node_name,
+                labeled_others=others,
+                labels=labels,
+                failure_evidence=lambda: self._evidence(others),
+            )
+            if labels.get(node_name) == LABEL_VALUE:
+                self._labeled.add(node_name)
+                self._fixture.record(_record_name("label_seconds", why), round(time.monotonic() - since, 1))
+                return
+            if time.monotonic() >= deadline:
+                self._fixture.verify(
+                    False,
+                    f"the forward rules label did not appear on the named worker within {within:g} s, {why}",
+                    named=node_name,
+                    labels=labels,
+                    failure_evidence=lambda: self._evidence([node_name]),
+                )
+            self._fixture.wait(min(POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+
+    def expect_label_gone(self, node_name: str, *, since: float, within: float, why: str) -> None:
+        """The label leaves `node_name` within `within` s of `since`."""
+
+        deadline = since + within
+        while True:
+            value = self._control.node_label(node_name, LABEL)
+            if value is None:
+                self._labeled.discard(node_name)
+                self._fixture.record(_record_name("unlabel_seconds", why), round(time.monotonic() - since, 1))
+                return
+            if time.monotonic() >= deadline:
+                self._fixture.verify(
+                    False,
+                    f"the forward rules label stayed on the worker past {within:g} s, {why}",
+                    node=node_name,
+                    value=value,
+                    failure_evidence=lambda: self._evidence([node_name]),
+                )
+            self._fixture.wait(min(POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+
+    def _await_label_gone(self, node_name: str, *, since: float, within: float) -> None:
+        """Wait up to `within` s of `since` for the label to leave `node_name`; record the outcome, never raise."""
+
+        deadline = since + within
+        while True:
+            value = self._control.node_label(node_name, LABEL)
+            if value is None or time.monotonic() >= deadline:
+                self._fixture.record(
+                    _record_name("label_after_restore", node_name),
+                    {"value": value, "seconds": round(time.monotonic() - since, 1)},
+                )
+                return
+            self._fixture.wait(min(POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+
+    def expect_written_by_node_ctl(self, node_name: str) -> None:
+        """Only node-ctl's field manager owns the label on that Node."""
+
+        managers = self._control.label_field_managers(node_name, LABEL)
+        self._fixture.verify(
+            managers == [FIELD_MANAGER],
+            "the forward rules label on the worker is not owned by node-ctl's field manager alone",
+            node=node_name,
+            expected=[FIELD_MANAGER],
+            managers=managers,
+        )
+
+    # --- a rule-free sandbox's Pod ------------------------------------------------------
+
+    def expect_no_label_requirement(self, sandbox_id: str) -> list[dict[str, Any]]:
+        """None of the sandbox's Pods requires the forward rules label of its node."""
+
+        pods = self._control.sandbox_pod_node_affinity(sandbox_id)
+        self._fixture.verify(bool(pods), "the sandbox has no Pod to read node affinity from", sandbox_id=sandbox_id)
+        requiring = [
+            pod["pod_name"]
+            for pod in pods
+            for term in pod["required_terms"]
+            for expression in term.get("matchExpressions") or []
+            if expression.get("key") == LABEL
+        ]
+        self._fixture.verify(
+            not requiring,
+            "a rule-free sandbox's Pod requires the forward rules label",
+            sandbox_id=sandbox_id,
+            requiring=requiring,
+            pods=pods,
+        )
+        return pods
+
+    def _evidence(self, nodes: list[str]) -> dict[str, object]:
+        return {
+            f"node_ctl_log_{node}": self._control.node_ctl_log(node, since_time=self._since_time)[-20_000:]
+            for node in nodes
+        }
+
+
+def _record_name(prefix: str, why: str) -> str:
+    return f"{prefix}_" + "_".join(why.replace(",", " ").split())
