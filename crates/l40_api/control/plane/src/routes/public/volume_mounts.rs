@@ -41,9 +41,11 @@ const SERVED_SOURCE_TYPES: &[MountSourceType] = &[MountSourceType::Volume];
 /// How admission names the fields of the one mount of this call.
 const ENTRY_PREFIX: &str = "mounts[0].";
 
-/// The admission of a deployment that serves this call. A deployment that
-/// lacks it, or the volume store that the call reads the volume from, answers
-/// as an unknown route before the body is read.
+/// The admission of a deployment that serves this call. The router does not
+/// mount the call in a deployment that lacks it, or the volume store that the
+/// call reads the volume from. A request that reaches the handler in such a
+/// deployment all the same gets the answer of an unknown route before its
+/// body is read.
 pub(super) struct SwitchedOn(VolumeMountAdmission);
 
 impl FromRequestParts<AppState> for SwitchedOn {
@@ -122,7 +124,10 @@ fn admitted_volume_mount(
         .ok_or_else(PublicApiError::internal)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the mount call's request-scoped inputs; bundling them only moves the list"
+)]
 pub(super) async fn mount_volume(
     SwitchedOn(admission): SwitchedOn,
     State(state): State<AppState>,

@@ -606,6 +606,88 @@ where
     .await
 }
 
+/// When the claim of a running execution is renewed.
+trait RenewalClock {
+    /// Waits until the next renewal is due. A wait that is dropped loses no
+    /// renewal.
+    async fn due(&mut self);
+
+    /// Counts a whole interval from now to the next renewal.
+    fn restart(&mut self);
+}
+
+impl RenewalClock for tokio::time::Interval {
+    async fn due(&mut self) {
+        self.tick().await;
+    }
+
+    fn restart(&mut self) {
+        self.reset();
+    }
+}
+
+/// Run `execution` to its answer and renew the claim each time `renewals`
+/// has one due. `None` means that the claim is lost: another claimant owns
+/// the operation, or ended it.
+async fn run_under_renewed_claim<F>(
+    store: &PublicOperationStore,
+    claim_token: &str,
+    operation: &ClaimedPublicOperation,
+    refused_renewal: RefusedRenewal,
+    mut renewals: impl RenewalClock,
+    execution: F,
+) -> Result<Option<OperationExecution>, PublicOperationStoreError>
+where
+    F: Future<Output = OperationExecution>,
+{
+    let mut execution = std::pin::pin!(execution);
+    loop {
+        tokio::select! {
+            executed = &mut execution => return Ok(Some(executed)),
+            () = renewals.due() => {}
+        }
+        let started = Instant::now();
+        // The execution runs on while the store answers the renewal. An
+        // execution that ends its own operation holds the row of the
+        // operation from its ending statement to its commit, and the renewal
+        // waits for that row: an execution that stood still meanwhile would
+        // never commit, and the two would wait for each other.
+        let renewed = tokio::select! {
+            biased;
+            executed = &mut execution => return Ok(Some(executed)),
+            renewed = store.renew_claimed_operation(claim_token, operation) => renewed?,
+        };
+        tracing::info!(
+            operation_id = %operation.id,
+            claim_generation = operation.claim_generation,
+            phase = "claim_renewal",
+            result = if renewed { "renewed" } else { "lost" },
+            elapsed_ms = started.elapsed().as_millis(),
+            "public operation lease renewal completed"
+        );
+        if renewed {
+            continue;
+        }
+        // The execution's own commit ends the claim. If the operation has
+        // ended, the answer that follows that commit tells whether this
+        // execution ended it. The answer has one renewal interval to come.
+        if refused_renewal == RefusedRenewal::LostUnlessEnded
+            && operation_ended(store, operation).await?
+        {
+            renewals.restart();
+            return Ok(tokio::select! {
+                biased;
+                executed = &mut execution => match executed {
+                    ended @ OperationExecution::Ended(_) => Some(ended),
+                    OperationExecution::Result(_) => None,
+                },
+                () = renewals.due() => None,
+            });
+        }
+        return Ok(None);
+    }
+}
+
 /// The execution half of [`drive_claimed`]: run `execution` under the
 /// renewed claim, then record its result, or count the end that it made
 /// itself. Every exit returns how the execution ended beside the report of
@@ -627,43 +709,21 @@ where
     let api_product_label = api_product.as_str();
     let kind = operation.kind;
     let attempts = operation.attempts;
-    let renew_every = claim_renewal_interval(config.claim_stale_after);
-    let mut renewal = tokio::time::interval(renew_every);
-    renewal.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    renewal.tick().await;
-    let mut execution = std::pin::pin!(execution);
-    let executed = loop {
-        tokio::select! {
-            executed = &mut execution => break executed,
-            _ = renewal.tick() => {
-                let started = Instant::now();
-                let renewed = store
-                    .renew_claimed_operation(&claim_token, &operation)
-                    .await?;
-                tracing::info!(
-                    operation_id = %operation_id,
-                    claim_generation = operation.claim_generation,
-                    phase = "claim_renewal",
-                    result = if renewed { "renewed" } else { "lost" },
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "public operation lease renewal completed"
-                );
-                if !renewed {
-                    // The execution's own commit ends the claim. If the
-                    // operation has ended, the answer that follows that
-                    // commit tells whether this execution ended it.
-                    if refused_renewal == RefusedRenewal::LostUnlessEnded
-                        && operation_ended(&store, &operation).await?
-                        && let Ok(OperationExecution::Ended(end)) =
-                            tokio::time::timeout(renew_every, &mut execution).await
-                    {
-                        return Ok(count_ended(end, api_product_label, kind, executor));
-                    }
-                    // Another claimant owns the operation: nothing to record.
-                    return Ok((TickReport::default(), ExecutionOutcome::Lost));
-                }
-            }
-        }
+    let mut renewals = tokio::time::interval(claim_renewal_interval(config.claim_stale_after));
+    renewals.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    renewals.tick().await;
+    let executed = run_under_renewed_claim(
+        &store,
+        &claim_token,
+        &operation,
+        refused_renewal,
+        renewals,
+        execution,
+    )
+    .await?;
+    let Some(executed) = executed else {
+        // Another claimant owns the operation: nothing to record.
+        return Ok((TickReport::default(), ExecutionOutcome::Lost));
     };
     let result = match executed {
         OperationExecution::Result(result) => *result,

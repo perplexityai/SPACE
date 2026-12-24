@@ -601,32 +601,65 @@ mod ended_by_the_execution {
         Ok(())
     }
 
+    /// Renewals that fall due when the test says so, and that tell how often
+    /// the driver has asked for the next one and what it called, in order.
+    struct RenewalsByHand {
+        due: tokio::sync::mpsc::UnboundedReceiver<()>,
+        asked: tokio::sync::watch::Sender<usize>,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    impl RenewalClock for RenewalsByHand {
+        async fn due(&mut self) {
+            self.calls.lock().expect("calls").push("due");
+            self.asked.send_modify(|asked| *asked += 1);
+            if self.due.recv().await.is_none() {
+                std::future::pending::<()>().await;
+            }
+        }
+
+        fn restart(&mut self) {
+            self.calls.lock().expect("calls").push("restart");
+        }
+    }
+
+    /// The wait for the answer of an execution is a whole interval from the
+    /// refusal, however much of the running interval the renewal took. An
+    /// interval that is not restarted falls due after the rest of it.
+    #[tokio::test]
+    async fn a_restarted_interval_falls_due_a_whole_interval_later() {
+        let every = Duration::from_millis(400);
+        let mut renewals = tokio::time::interval(every);
+        renewals.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        RenewalClock::due(&mut renewals).await;
+        tokio::time::sleep(every * 3 / 4).await;
+
+        RenewalClock::restart(&mut renewals);
+        let restarted = std::time::Instant::now();
+        RenewalClock::due(&mut renewals).await;
+
+        let waited = restarted.elapsed();
+        assert!(waited >= every * 9 / 10, "{waited:?}");
+    }
+
     /// The commit of the execution ends the claim, so a renewal that runs
-    /// before the execution answers is refused. The driver still counts the
-    /// operation as ended by this execution. A driver that reads every
-    /// refused renewal as a lost claim does not.
+    /// before the execution answers is refused. The driver still takes the
+    /// answer of the execution that it ended the operation. A driver that
+    /// reads every refused renewal as a lost claim does not.
+    ///
+    /// The order is the one of the events, and no clock sets it: the commit,
+    /// then the renewal that falls due, then its refusal, then the answer.
     #[tokio::test]
     async fn a_renewal_between_the_commit_and_the_answer_is_not_a_lost_claim() -> TestDbResult<()> {
         let db = pg_test_db().await?;
         let store = PublicOperationStore::new(db.pool.clone());
-        // A renewal runs every 500 ms. The execution answers 750 ms after
-        // its commit: after the first renewal, and inside the wait for the
-        // answer that follows it.
-        let config = OperationExecutionConfig {
-            claim_stale_after: Duration::from_millis(1_500),
-            ..OperationExecutionConfig::default()
-        };
-        let answers_after = Duration::from_millis(750);
-        for (refused_renewal, expected) in [
-            (RefusedRenewal::LostUnlessEnded, counted(How::Succeeds)),
-            (
-                RefusedRenewal::Lost,
-                (TickReport::default(), ExecutionOutcome::Lost),
-            ),
-        ] {
+        for refused_renewal in [RefusedRenewal::LostUnlessEnded, RefusedRenewal::Lost] {
             let sandbox = format!("sbx_answers_late_{refused_renewal:?}");
             let (claim_token, operation) =
                 claimed(&store, OperationKind::WakeSandbox, &sandbox).await?;
+            let (fall_due, due) = tokio::sync::mpsc::unbounded_channel();
+            let (asked, mut asks) = tokio::sync::watch::channel(0_usize);
+            let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let execution = {
                 let store = store.clone();
                 let claim_token = claim_token.clone();
@@ -634,22 +667,110 @@ mod ended_by_the_execution {
                 async move {
                     let ended =
                         end_and_commit(&store, How::Succeeds, &claim_token, operation_id).await;
-                    tokio::time::sleep(answers_after).await;
+                    fall_due.send(()).expect("the driver holds the renewals");
+                    // The driver asks for a renewal a second time only when
+                    // the first one was refused and it waits for this answer.
+                    asks.wait_for(|asked| *asked >= 2)
+                        .await
+                        .expect("the driver holds the renewals");
                     ended
                 }
             };
-            let ended = execute_and_count(
-                store.clone(),
-                claim_token,
-                config,
-                operation.clone(),
-                OperationExecutor::Dispatcher,
+
+            let executed = run_under_renewed_claim(
+                &store,
+                &claim_token,
+                &operation,
                 refused_renewal,
+                RenewalsByHand {
+                    due,
+                    asked,
+                    calls: calls.clone(),
+                },
                 execution,
             )
             .await?;
-            assert_eq!(ended, expected, "{refused_renewal:?}");
+
+            // The wait for the answer is counted from the refusal: the
+            // driver restarts the renewals before it asks a second time.
+            let calls = calls.lock().expect("calls").clone();
+            match refused_renewal {
+                RefusedRenewal::LostUnlessEnded => {
+                    assert!(
+                        matches!(
+                            executed,
+                            Some(OperationExecution::Ended(OperationEnd::Succeeded { .. }))
+                        ),
+                        "{executed:?}"
+                    );
+                    assert_eq!(calls, ["due", "restart", "due"]);
+                }
+                RefusedRenewal::Lost => {
+                    assert!(executed.is_none(), "{executed:?}");
+                    assert_eq!(calls, ["due"]);
+                }
+            }
             assert_eq!(state(&store, &operation).await?, OperationState::Succeeded);
+            assert_eq!(end_events(&store, &operation).await?, vec!["completed"]);
+        }
+        Ok(())
+    }
+
+    /// An execution that ends its own operation holds the row of the
+    /// operation from its ending statement to its commit, and a renewal that
+    /// falls due in between waits for that row. The execution runs on
+    /// meanwhile and commits. A driver that stands still on the renewal
+    /// never lets it commit: the two wait for each other.
+    #[tokio::test]
+    async fn a_renewal_that_waits_for_the_row_of_the_execution_does_not_stop_the_execution()
+    -> TestDbResult<()> {
+        let db = pg_test_db().await?;
+        let store = PublicOperationStore::new(db.pool.clone());
+        let config = OperationExecutionConfig {
+            claim_stale_after: Duration::from_millis(30),
+            ..OperationExecutionConfig::default()
+        };
+        for how in [How::Succeeds, How::Fails] {
+            let sandbox = format!("sbx_renewed_while_it_ends_{how:?}");
+            let (claim_token, operation) =
+                claimed(&store, OperationKind::WakeSandbox, &sandbox).await?;
+            let execution = {
+                let store = store.clone();
+                let claim_token = claim_token.clone();
+                let operation_id = operation.id;
+                async move {
+                    let mut tx = store.db().begin().await.expect("a transaction begins");
+                    let end = end_in(&mut tx, how, &claim_token, operation_id)
+                        .await
+                        .expect("the store answers")
+                        .expect("the claim holds the operation");
+                    // The commit comes only once a renewal waits for the row.
+                    crate::test_support::wait_until_blocked_by(&mut tx)
+                        .await
+                        .expect("a renewal waits for the row");
+                    tx.commit().await.expect("the transaction commits");
+                    OperationExecution::Ended(end)
+                }
+            };
+
+            let ended = tokio::time::timeout(
+                Duration::from_secs(30),
+                execute_and_count(
+                    store.clone(),
+                    claim_token,
+                    config,
+                    operation.clone(),
+                    OperationExecutor::Dispatcher,
+                    RefusedRenewal::LostUnlessEnded,
+                    execution,
+                ),
+            )
+            .await
+            .map_err(|_| format!("{how:?}: the execution and the renewal wait for each other"))??;
+
+            assert_eq!(ended, counted(how), "{how:?}");
+            assert_eq!(state(&store, &operation).await?, how.state());
+            assert_eq!(end_events(&store, &operation).await?, vec![how.event()]);
         }
         Ok(())
     }

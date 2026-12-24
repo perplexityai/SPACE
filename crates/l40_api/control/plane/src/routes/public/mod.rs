@@ -296,6 +296,13 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
             )
         });
     }
+    // The mount call needs the volume store and its admission. Where one is
+    // absent the route is not mounted: a route that only refused in its
+    // handler would first check the sandbox it names, and so tell an unknown
+    // sandbox from a known one.
+    if state.volume_store.is_none() || state.volume_mounts.is_none() {
+        operations.retain(|(operation, _)| !matches!(*operation, native::MOUNT_VOLUME));
+    }
     native_router(state, operations)
 }
 

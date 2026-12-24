@@ -13,6 +13,7 @@ use super::{
     MountAdmission, MountAdmissionRequest, MountAdmissionStore, MountAdmissionUnavailable,
     MountRefusal, SandboxMountFacts, admit_mount, refused_reservation,
 };
+use crate::public_operations::{HttpOperationMethod, OperationPathTemplate};
 use crate::public_volume_mount_operations::{
     MountReservationKey, MountSlot, MountStateStore, ReserveMountError, ReservedMount,
     VolumeAccess, VolumeAttachment, VolumeFailureReason, VolumeMount, VolumeState,
@@ -167,10 +168,8 @@ impl Fixture {
             path: path.to_owned(),
             subpath: None,
             access: VolumeAccess::Write,
-            method: crate::public_operations::HttpOperationMethod::Post,
-            path_template: crate::public_operations::OperationPathTemplate::new(
-                "/v1/sandboxes/{sandbox_id}/mounts",
-            ),
+            method: HttpOperationMethod::Post,
+            path_template: OperationPathTemplate::new("/v1/sandboxes/{sandbox_id}/mounts"),
             idempotency_key: IdempotencyKey::parse(key).expect("a valid key"),
             request_fingerprint: RequestFingerprint::parse(hex::encode(Sha256::digest(format!(
                 "{volume_id}{path}"
@@ -326,18 +325,51 @@ async fn a_key_used_for_another_request_is_a_conflict_and_stores_nothing() {
     );
 }
 
+/// Makes the second request of a case from the fixture of that case.
+type SecondRequest<'a> = &'a dyn Fn(&Fixture) -> MountAdmissionRequest;
+
 #[tokio::test]
 async fn a_key_belongs_to_one_organization_method_and_path() {
-    let fixture = Fixture::new();
-    fixture.accepted(fixture.request("key-1")).await;
-    let other = fixture.add_volume();
+    // Each case is the same key in one other part of its name. Each has a
+    // sandbox and a volume that take the mount, so that only the key can
+    // turn the request away.
+    let other_organization = |fixture: &Fixture| {
+        let org_id = OrgId::from_uuid(Uuid::now_v7());
+        let sandbox_id = PublicSandboxId::from_uuid(Uuid::now_v7());
+        let volume_id = PublicVolumeId::from_uuid(Uuid::now_v7());
+        fixture.store.add_volume(org_id, volume_id);
+        fixture.store.set_sandbox(org_id, sandbox_id, started(2));
+        MountAdmissionRequest {
+            org_id,
+            sandbox_id,
+            ..fixture.request_for(volume_id, "/data", "key-1")
+        }
+    };
+    let other_method = |fixture: &Fixture| MountAdmissionRequest {
+        method: HttpOperationMethod::Patch,
+        ..fixture.request_for(fixture.add_volume(), "/cache", "key-1")
+    };
+    let other_path = |fixture: &Fixture| MountAdmissionRequest {
+        path_template: OperationPathTemplate::new("/v1/other"),
+        ..fixture.request_for(fixture.add_volume(), "/cache", "key-1")
+    };
+    let cases: [(&str, SecondRequest<'_>); 3] = [
+        ("another organization", &other_organization),
+        ("another method", &other_method),
+        ("another path", &other_path),
+    ];
+    for (case, request) in cases {
+        let fixture = Fixture::new();
+        fixture.accepted(fixture.request("key-1")).await;
 
-    // The same key on another route is another request.
-    let mut elsewhere = fixture.request_for(other, "/cache", "key-1");
-    elsewhere.path_template = crate::public_operations::OperationPathTemplate::new("/v1/other");
+        let answer = fixture.store.admit(request(&fixture)).await;
 
-    fixture.accepted(elsewhere).await;
-    assert_eq!(fixture.store.recorded_requests(), 2);
+        assert!(
+            matches!(answer, Ok(MountAdmission::Accepted { .. })),
+            "{case}: {answer:?}"
+        );
+        assert_eq!(fixture.store.recorded_requests(), 2, "{case}");
+    }
 }
 
 #[tokio::test]

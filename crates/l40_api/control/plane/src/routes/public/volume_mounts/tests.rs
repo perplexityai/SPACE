@@ -440,22 +440,34 @@ async fn the_route_answers_as_an_unknown_route_until_it_is_switched_on() -> Test
             fixture.app_with(EnabledOrgs::All, false, true).await?,
         ),
     ];
-    for (case, app) in closed {
-        let (status, answer) = post_raw(&app, KEY, &sandbox, Some("key-1"), &request).await;
+    // A closed route does not tell what it was asked about: the sandbox of
+    // the caller, one that does not exist and a name that is not an id get
+    // one answer.
+    let absent = PublicSandboxId::from_uuid(Uuid::now_v7()).to_string();
+    let named = [
+        ("the sandbox of the caller", sandbox.as_str()),
+        ("a sandbox that does not exist", absent.as_str()),
+        ("a name that is not an id", "not-a-sandbox-id"),
+    ];
+    for (closed_by, app) in closed {
+        for (sandbox_named, sandbox) in named {
+            let case = format!("{closed_by}, {sandbox_named}");
+            let (status, answer) = post_raw(&app, KEY, sandbox, Some("key-1"), &request).await;
 
-        assert_eq!(status, StatusCode::NOT_FOUND, "{case}");
-        assert_eq!(answer["code"], "not_found", "{case}");
-        assert_eq!(answer["message"], unknown["message"], "{case}");
-        fixture.nothing_changed(volume_id, 0, case);
+            assert_eq!(status, StatusCode::NOT_FOUND, "{case}");
+            assert_eq!(answer["code"], "not_found", "{case}");
+            assert_eq!(answer["message"], unknown["message"], "{case}");
+            fixture.nothing_changed(volume_id, 0, &case);
 
-        // The body is not read: one that is not JSON gets the same answer.
-        let (status, answer) = post_raw(&app, KEY, &sandbox, Some("key-1"), "{").await;
-        assert_eq!(
-            status,
-            StatusCode::NOT_FOUND,
-            "{case}: a body that is not JSON"
-        );
-        assert_eq!(answer["message"], unknown["message"], "{case}");
+            // The body is not read: one that is not JSON gets the same answer.
+            let (status, answer) = post_raw(&app, KEY, sandbox, Some("key-1"), "{").await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{case}: a body that is not JSON"
+            );
+            assert_eq!(answer["message"], unknown["message"], "{case}");
+        }
     }
 
     // The same request is accepted where the route is on.
