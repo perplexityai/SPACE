@@ -402,6 +402,42 @@ async fn a_seeded_slot_moves_onto_the_policy_its_template_has_now() -> TestResul
     Ok(())
 }
 
+/// With emission off, a slot seeded with forward rules whose template has
+/// since dropped them still sends its update with the template's current
+/// reference, and is promoted once that is confirmed.
+#[tokio::test]
+async fn a_seeded_slot_sends_its_update_with_a_reference_with_emission_off() -> TestResult {
+    if !enter_probe_process() {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let built = forward_rule_policy();
+    let pool = TemplatePool::new(&db.pool, &built, 2, 0x65).await?;
+    let slot = pool.warming_slot().await?;
+    let pod = slot_pod(&slot, pool.config_id, Some(&template_ref(2, &built)));
+    let now = NetworkPolicyV1::deny_all();
+    set_template_policy(&db.pool, &now, 3).await?;
+    let expected = template_ref(3, &now);
+    let worker =
+        TestWorkerApi::spawn_answering_policy(vec![confirmed(&now, &expected.to_string())]).await;
+    let reconciler = observing_reconciler(
+        &pool,
+        &db.pool,
+        pod,
+        &worker,
+        GuardedClusterPolicyWrites::Off,
+    );
+
+    let summary = observe(&reconciler, &pool).await?;
+
+    assert_eq!(summary.marked_ready_slots, 1);
+    let [request] = worker.policy_requests().try_into().unwrap();
+    assert_eq!(request.expected_policy_ref, expected.to_string());
+    assert_eq!(request.template_network_policy, Some((&now).into()));
+    assert_eq!(request.template_network_policy_generation, 3);
+    Ok(())
+}
+
 /// A slot whose Pod was built without a seed takes its template's policy
 /// from its first Create, and is promoted without a policy update.
 #[tokio::test]
@@ -545,8 +581,8 @@ async fn a_refill_builds_slot_pods_with_their_template_policy_as_a_seed(
 }
 
 /// With emission off, a slot for a template whose policy has no forward
-/// rules is built as before: no policy annotations, and its first Create
-/// inherits the template's policy.
+/// rules is built without policy annotations, and its first Create inherits
+/// the template's policy.
 #[tokio::test]
 async fn a_refill_without_forward_rules_or_emission_builds_slot_pods_without_a_seed() -> TestResult
 {

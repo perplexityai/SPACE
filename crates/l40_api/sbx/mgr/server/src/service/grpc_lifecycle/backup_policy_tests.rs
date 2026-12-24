@@ -3736,3 +3736,39 @@ async fn a_seeded_warm_slot_update_lands_on_the_template_generation_served_now(
     );
     drain_service_tasks(&service).await;
 }
+
+/// A slot seeded with forward rules whose template has since dropped them:
+/// the update with the template's current reference replaces the seed with
+/// an inheriting row at the template's current policy.
+#[tokio::test]
+async fn a_forward_rule_seed_is_replaced_by_an_inheriting_row_on_the_guarded_update() {
+    let (service, id) =
+        seeded_warm_slot(Egress::Allow, template_manager_serving(Egress::Allow, 6)).await;
+    let seed = crate::service::host_control::tests::forward_rule_policy();
+    assert!(seed.has_egress_forward_rules());
+    crate::db::set_network_policy_fields(
+        &service.db_conn().unwrap(),
+        &id,
+        Some(&seed),
+        0,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
+
+    let answer = service
+        .set_network_policy(warm_slot_template_update(&id, Egress::Allow, 6))
+        .await
+        .unwrap()
+        .into_inner();
+
+    assert!(answer.inherited, "{answer:?}");
+    assert_eq!(answer.effective_generation, 6);
+    assert_eq!(
+        NetworkPolicyV1::try_from(answer.effective_policy.as_ref().unwrap()).unwrap(),
+        stored_policy(Egress::Allow)
+    );
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert!(row.network_policy_override.is_none());
+    assert_eq!(row.network_policy_generation, 1);
+    drain_service_tasks(&service).await;
+}

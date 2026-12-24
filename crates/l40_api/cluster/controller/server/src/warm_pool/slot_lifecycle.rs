@@ -493,9 +493,11 @@ impl Reconciler {
     /// (it carries the template reference), moves the slot onto its
     /// template's policy before the slot is promoted, from the policy and
     /// generation the template has now ([`super::probe::SbxManagerWarmSlotReadyProbe::follow_template_policy`]).
-    /// A slot built without one inherits from its first Create and sends
-    /// nothing. `Err(reason)` leaves the slot unpromoted for this pass; only
-    /// shutdown fails the observation.
+    /// The update carries the template's reference whatever the emission
+    /// setting, which decides only whether a new slot is seeded. A slot built
+    /// without one inherits from its first Create and sends nothing.
+    /// `Err(reason)` leaves the slot unpromoted for this pass; only shutdown
+    /// fails the observation.
     async fn seeded_slot_follows_template_policy(
         &self,
         config: &PoolConfig,
@@ -528,7 +530,7 @@ impl Reconciler {
         let generation = u64::try_from(template_policy.network_policy_generation).unwrap_or(0);
         let template_default = (&template_policy.network_policy_json, generation);
         let network_policy = match slot_network_policy(
-            self.guarded_cluster_policy_writes,
+            pplx_space_policy_authority::GuardedClusterPolicyWrites::Emit,
             slot.reserved_sandbox_id,
             config.template_name.as_str(),
             Some(template_default),
