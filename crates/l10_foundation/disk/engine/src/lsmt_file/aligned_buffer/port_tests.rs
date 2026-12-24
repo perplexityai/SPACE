@@ -3,14 +3,24 @@
 
 use super::*;
 use std::alloc::{GlobalAlloc, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// A layout that no other test of this crate allocates, so the two counters belong to one test.
+/// The layout whose allocations and releases are counted, on a thread that has set
+/// `COUNTS_PROBE`. One test sets it, so the two counters belong to that test: an allocation of
+/// this layout on any other thread of the test binary is not counted.
 const PROBE_LEN: usize = 3 * 8192;
 const PROBE_ALIGN: usize = 8192;
 
 static PROBE_ALLOCATED: AtomicUsize = AtomicUsize::new(0);
 static PROBE_RELEASED: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Whether this thread counts the probe layout. The allocator reads it, so the read must
+    /// not allocate: the value has a `const` start and no destructor, and with them the read is
+    /// a plain load where the target has native thread-local storage, as Linux and macOS do.
+    static COUNTS_PROBE: Cell<bool> = const { Cell::new(false) };
+}
 
 /// A second layout that no other test allocates. Memory of this layout that is not asked for
 /// as zeroed comes filled with `DIRTY_BYTE`.
@@ -18,23 +28,27 @@ const DIRTY_LEN: usize = 5 * 8192;
 const DIRTY_ALIGN: usize = 8192;
 const DIRTY_BYTE: u8 = 0xA5;
 
-/// The system allocator, with a count of the allocations and the releases of the probe layout,
-/// and with memory that is not zero for the dirty layout.
+/// The system allocator, with a count of the allocations and the releases of the probe layout
+/// on a thread that counts, and with memory that is not zero for the dirty layout.
 struct CountingAllocator;
 
-fn is_probe(layout: Layout) -> bool {
-    layout.size() == PROBE_LEN && layout.align() == PROBE_ALIGN
+/// Whether `layout` is the probe layout and this thread counts it. The flag is read for the
+/// probe layout only. A thread whose thread-locals are gone does not count.
+fn is_counted(layout: Layout) -> bool {
+    layout.size() == PROBE_LEN
+        && layout.align() == PROBE_ALIGN
+        && COUNTS_PROBE.try_with(Cell::get).unwrap_or(false)
 }
 
 fn is_dirty(layout: Layout) -> bool {
     layout.size() == DIRTY_LEN && layout.align() == DIRTY_ALIGN
 }
 
-// SAFETY: every call goes to `System` with the arguments it came with. The counters do not touch
-// the memory, and `alloc` writes only inside the allocation that `System` gave it.
+// SAFETY: every call goes to `System` with the arguments it came with. The counters and the flag
+// do not touch the memory, and `alloc` writes only inside the allocation that `System` gave it.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if is_probe(layout) {
+        if is_counted(layout) {
             PROBE_ALLOCATED.fetch_add(1, Ordering::SeqCst);
         }
         // SAFETY: the caller keeps the contract of `GlobalAlloc::alloc`.
@@ -47,7 +61,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if is_probe(layout) {
+        if is_counted(layout) {
             PROBE_ALLOCATED.fetch_add(1, Ordering::SeqCst);
         }
         // SAFETY: the caller keeps the contract of `GlobalAlloc::alloc_zeroed`.
@@ -55,7 +69,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if is_probe(layout) {
+        if is_counted(layout) {
             PROBE_RELEASED.fetch_add(1, Ordering::SeqCst);
         }
         // SAFETY: the caller keeps the contract of `GlobalAlloc::dealloc`.
@@ -73,11 +87,23 @@ fn probe_counts() -> (usize, usize) {
     )
 }
 
+/// Allocates and releases the probe layout on a thread of its own, which does not count.
+fn use_the_probe_layout_on_another_thread() {
+    std::thread::spawn(|| drop(AlignedBuffer::new(PROBE_LEN, PROBE_ALIGN).unwrap()))
+        .join()
+        .unwrap();
+}
+
 /// A buffer that is dropped gives its allocation back once, with the layout it was allocated
 /// with: whole, narrowed to a part, and when `into_sub_range` refuses the range and drops it.
+/// The counts are those of this thread: the tests of this binary run as threads of one process,
+/// and a thread that uses the same layout in the middle of the test does not move them.
 #[test]
 fn drop_releases_the_allocation_once_with_its_layout() {
+    COUNTS_PROBE.set(true);
     let whole = AlignedBuffer::new(PROBE_LEN, PROBE_ALIGN).unwrap();
+    assert_eq!(probe_counts(), (1, 0));
+    use_the_probe_layout_on_another_thread();
     assert_eq!(probe_counts(), (1, 0));
     drop(whole);
     assert_eq!(probe_counts(), (1, 1));

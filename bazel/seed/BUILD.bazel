@@ -132,8 +132,7 @@ py_binary(
     deps = [":build_dpkg_database_lib"],
 )
 
-# Every package unpacked into the seed, including transitive dependencies that
-# @seed_resolute_apt//:dpkg_status leaves out.
+# Every package unpacked into the seed, including transitive dependencies.
 _SEED_PACKAGES = {
     "//bazel/core:linux_aarch64": RESOLVED_PACKAGES["arm64"],
     "//bazel/core:linux_x86_64": RESOLVED_PACKAGES["amd64"],

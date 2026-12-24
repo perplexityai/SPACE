@@ -31,6 +31,15 @@ pub(crate) trait Endpoint {
     /// Leaves the path empty, as an unlink of a device node does. The
     /// endpoint that was there stays as it is for whoever pinned it.
     fn remove(&self);
+
+    /// With `true`, the next flush that reaches the endpoint fails, once:
+    /// a flush reaches it when the backend syncs it. With `false`, no
+    /// flush is set to fail. It is for the calls of this thread.
+    fn fail_next_flush(&self, armed: bool);
+
+    /// Writes one byte to the first endpoint as a guest does, not through
+    /// the backend.
+    fn write(&self, value: u8);
 }
 
 /// The rules a caller may rely on for any backend. It ends with another
@@ -63,6 +72,50 @@ pub(crate) fn assert_drive_backend_contract<E: Endpoint>(endpoint: &E) {
 
     drive.flush().unwrap();
     assert_eq!(data(), stored, "flush must not change the endpoint");
+
+    // A flush that failed is final: until a release no flush succeeds, and
+    // none reaches the endpoint again.
+    endpoint.fail_next_flush(true);
+    if first.read_only() {
+        assert!(
+            drive.flush().is_ok(),
+            "flush must not reach a read-only endpoint, so it cannot fail"
+        );
+        endpoint.fail_next_flush(false);
+    } else {
+        assert!(
+            matches!(drive.flush(), Err(DriveError::Io(_))),
+            "the flush that the endpoint fails must fail with Io"
+        );
+        assert!(
+            matches!(drive.flush(), Err(DriveError::FlushFailed)),
+            "flush after one that failed must fail with FlushFailed"
+        );
+        assert_pin_holds(drive.as_mut(), &first, pinned, "after a failed flush");
+        endpoint.fail_next_flush(true);
+        assert!(
+            matches!(drive.flush(), Err(DriveError::FlushFailed)),
+            "prepare with the endpoint pinned must not clear a failed flush"
+        );
+        // The endpoint is still set to fail a flush: none reached it.
+        drive.release().unwrap();
+        drive.prepare().unwrap();
+        assert!(
+            matches!(drive.flush(), Err(DriveError::Io(_))),
+            "flush after one that failed must not reach the endpoint"
+        );
+        drive.release().unwrap();
+        drive.prepare().unwrap();
+        assert!(
+            drive.flush().is_ok(),
+            "flush must succeed after a release when the endpoint fails none"
+        );
+    }
+    assert_eq!(
+        data(),
+        stored,
+        "a failed flush must not change the endpoint"
+    );
 
     drive.release().unwrap();
     assert!(drive.release().is_ok(), "release twice must succeed");
@@ -200,6 +253,8 @@ enum Fault {
     SwapUndetected,
     RemovalUndetected,
     FlushWrites,
+    FailedFlushForgotten,
+    PrepareClearsFailedFlush,
     ReleaseTruncates,
     ReleaseFailsBeforePrepare,
     ReleaseFailsWhenRepeated,
@@ -210,7 +265,7 @@ enum Fault {
 
 /// Every [`Fault`], `None` first. [`calls_can_show`] matches every variant, so
 /// a new one fails the build there until it is sorted and added here.
-const ALL_FAULTS: [Fault; 16] = [
+const ALL_FAULTS: [Fault; 18] = [
     Fault::None,
     Fault::PinnedBeforePrepare,
     Fault::PrepareDrifts,
@@ -221,6 +276,8 @@ const ALL_FAULTS: [Fault; 16] = [
     Fault::SwapUndetected,
     Fault::RemovalUndetected,
     Fault::FlushWrites,
+    Fault::FailedFlushForgotten,
+    Fault::PrepareClearsFailedFlush,
     Fault::ReleaseTruncates,
     Fault::ReleaseFailsBeforePrepare,
     Fault::ReleaseFailsWhenRepeated,
@@ -238,6 +295,8 @@ fn calls_can_show(fault: Fault) -> bool {
         | Fault::PrepareDrifts
         | Fault::PrepareRepins
         | Fault::FlushWrites
+        | Fault::FailedFlushForgotten
+        | Fault::PrepareClearsFailedFlush
         | Fault::ReleaseTruncates
         | Fault::ReleaseFailsBeforePrepare
         | Fault::ReleaseFailsWhenRepeated
@@ -273,7 +332,9 @@ struct FakeDevice {
     opens: u64,
     clones: u64,
     prepares: u64,
+    /// The flushes that reached the device.
     flushes: u64,
+    fail_next_flush: bool,
 }
 
 impl FakeDevice {
@@ -288,6 +349,7 @@ impl FakeDevice {
             clones: 0,
             prepares: 0,
             flushes: 0,
+            fail_next_flush: false,
         }))
     }
 
@@ -302,6 +364,8 @@ struct FakeDrive {
     device: Arc<Mutex<FakeDevice>>,
     fault: Fault,
     pin: Option<OwnedFd>,
+    /// A flush of the pin failed.
+    flush_failed: bool,
     opened: u64,
 }
 
@@ -315,6 +379,7 @@ impl FakeDrive {
             device: Arc::clone(device),
             fault,
             pin: None,
+            flush_failed: false,
             opened: 0,
         };
         let mut device = lock(device);
@@ -346,6 +411,9 @@ impl DriveBackend for FakeDrive {
             self.pin = Some(UnixStream::pair().map_err(DriveError::Io)?.0.into());
         }
         device.prepares += 1;
+        if self.fault == Fault::PrepareClearsFailedFlush {
+            self.flush_failed = false;
+        }
         let growth_bytes = match self.fault {
             Fault::PrepareDrifts => device.prepares,
             Fault::StateOutlivesTheValue => self.opened,
@@ -381,11 +449,21 @@ impl DriveBackend for FakeDrive {
     fn flush(&mut self) -> Result<(), DriveError> {
         self.pinned()?;
         let mut device = lock(&self.device);
-        if !device.read_only {
-            device.flushes += 1;
-        }
         if self.fault == Fault::FlushWrites {
             device.bytes[0] ^= 1;
+        }
+        if device.read_only {
+            return Ok(());
+        }
+        if self.flush_failed {
+            return Err(DriveError::FlushFailed);
+        }
+        device.flushes += 1;
+        if std::mem::take(&mut device.fail_next_flush) {
+            self.flush_failed = self.fault != Fault::FailedFlushForgotten;
+            return Err(DriveError::Io(std::io::Error::other(
+                "the device failed the flush",
+            )));
         }
         Ok(())
     }
@@ -403,6 +481,7 @@ impl DriveBackend for FakeDrive {
         if self.fault != Fault::PinSurvivesRelease {
             self.pin = None;
         }
+        self.flush_failed = false;
         if self.fault == Fault::ReleaseTruncates {
             lock(&self.device).bytes.clear();
         }
@@ -442,6 +521,14 @@ impl Endpoint for FakeEndpoint {
 
     fn remove(&self) {
         lock(&self.device).present = false;
+    }
+
+    fn fail_next_flush(&self, armed: bool) {
+        lock(&self.device).fail_next_flush = armed;
+    }
+
+    fn write(&self, value: u8) {
+        lock(&self.device).bytes[0] = value;
     }
 }
 
@@ -490,7 +577,9 @@ fn attachment_reports_growth_without_a_limit() {
 fn contract_holds_for_a_block_device_shaped_fake() {
     let device = run_contract(Fault::None, false);
     let device = lock(&device);
-    assert_eq!((device.opens, device.flushes), (2, 1));
+    // Four flushes reach the device: two that succeed and two that it
+    // fails. The three after a failed one do not.
+    assert_eq!((device.opens, device.flushes), (2, 4));
 }
 
 #[test]
@@ -578,6 +667,18 @@ fn contract_catches_a_prepare_that_needs_the_path_while_pinned() {
 #[should_panic(expected = "flush must not change the endpoint")]
 fn contract_catches_a_flush_that_writes() {
     run_contract(Fault::FlushWrites, false);
+}
+
+#[test]
+#[should_panic(expected = "flush after one that failed must fail with FlushFailed")]
+fn contract_catches_a_flush_that_succeeds_after_one_that_failed() {
+    run_contract(Fault::FailedFlushForgotten, false);
+}
+
+#[test]
+#[should_panic(expected = "prepare with the endpoint pinned must not clear a failed flush")]
+fn contract_catches_a_prepare_that_clears_a_failed_flush() {
+    run_contract(Fault::PrepareClearsFailedFlush, false);
 }
 
 #[test]

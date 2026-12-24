@@ -75,6 +75,7 @@ space_rust_test(
         "src/lsmt_index/index/tests/carried_index_rw.rs",
         "src/lsmt_index/index/tests/carried_segment.rs",
         "src/lsmt_index/index/tests/port_compress.rs",
+        "src/lsmt_index/index/tests/port_cut.rs",
         "src/lsmt_index/index/tests/port_index.rs",
         "src/lsmt_index/index/tests/port_segment.rs",
         "src/lsmt_index/index/tests/reference.rs",
