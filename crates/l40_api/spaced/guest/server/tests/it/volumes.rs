@@ -2,6 +2,7 @@
 //! of the system calls. No test here mounts anything.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -66,9 +67,25 @@ struct State {
     /// The directories of the guest, and whether each has entries.
     folders: HashMap<PathBuf, bool>,
     mounts: Vec<MountEntry>,
+    /// The mounts that were made, so each mount gets an id of its own.
+    mounts_made: u64,
     binds_fail: bool,
     /// Every call of the system, by name, in order.
     calls: Vec<&'static str>,
+}
+
+impl State {
+    /// Adds a mount to the table, with an id that no mount had before.
+    fn add_mount(&mut self, path: &Path, device: DeviceNumber, shows: &Path) {
+        self.mounts_made += 1;
+        self.mounts.push(MountEntry {
+            id: self.mounts_made,
+            path: path.to_path_buf(),
+            device,
+            root: shows.to_path_buf(),
+            read_only: false,
+        });
+    }
 }
 
 #[derive(Default)]
@@ -119,8 +136,14 @@ impl FakeSystem {
         self.state().calls.len()
     }
 
+    /// The mount table as a test names it: each row without its id, which
+    /// says only which mount is which.
     fn mounts(&self) -> Vec<MountEntry> {
-        self.state().mounts.clone()
+        let without_id = |mount: &MountEntry| MountEntry {
+            id: 0,
+            ..mount.clone()
+        };
+        self.state().mounts.iter().map(without_id).collect()
     }
 
     /// From here a call of that name waits inside the system.
@@ -227,12 +250,7 @@ impl VolumeSystem for FakeSystem {
             return Err(io::Error::other("a mount onto a directory of a volume"));
         };
         let mut state = self.called("mount");
-        state.mounts.push(MountEntry {
-            path: path.clone(),
-            device: disk.number,
-            root: PathBuf::from("/"),
-            read_only: false,
-        });
+        state.add_mount(path, disk.number, Path::new("/"));
         Ok(())
     }
 
@@ -264,17 +282,28 @@ impl VolumeSystem for FakeSystem {
         if state.binds_fail {
             return Err(io::Error::other("injected"));
         }
-        state.mounts.push(MountEntry {
-            path: path.clone(),
-            device: SLOT_0,
-            root: shows.clone(),
-            read_only: false,
-        });
+        state.add_mount(path, SLOT_0, shows);
         Ok(())
     }
 
-    fn unmount(&self, path: &Path) -> Result<(), UnmountError> {
+    /// As [`Self::mount_at`]: the newest mount at the path, from its parent.
+    fn mount_place(&self, path: &Path) -> io::Result<Option<(Folder, u64)>> {
+        let state = self.called("mount_place");
+        let newest = state.mounts.iter().rfind(|mount| mount.path == path);
+        Ok(path
+            .parent()
+            .zip(newest)
+            .map(|(parent, mount)| (Folder::Guest(parent.to_path_buf()), mount.id)))
+    }
+
+    fn unmount(&self, parent: &Folder, name: &OsStr) -> Result<(), UnmountError> {
         self.pass_gate("unmount");
+        let Folder::Guest(parent) = parent else {
+            return Err(UnmountError::Other(io::Error::other(
+                "an unmount in a directory of a volume",
+            )));
+        };
+        let path = parent.join(name);
         let mut state = self.called("unmount");
         let top = state
             .mounts
@@ -413,6 +442,23 @@ async fn came_true(mut done: impl FnMut() -> bool) -> bool {
     false
 }
 
+/// How long a test waits for what must not come. A call that does not wait
+/// where it must comes over the local connection and takes its next step
+/// within milliseconds, so the wrong order is seen well inside this time.
+const MUST_NOT_COME: Duration = Duration::from_millis(500);
+
+/// Whether it came true within that time. It never panics.
+async fn came_within(time: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + time;
+    while Instant::now() < until {
+        if done() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    done()
+}
+
 /// The refusal of a call that the guest must refuse at once, or why there is
 /// none. It never panics and does not wait for a call that waits in the
 /// guest, so a test can let the calls it holds go before it fails.
@@ -468,9 +514,11 @@ const NOT_KNOWN: VolumeMountAftermath = VolumeMountAftermath {
     undo_complete: None,
 };
 
-/// A mount of the slot's device that shows that directory of it.
+/// A mount of the slot's device that shows that directory of it, as
+/// [`FakeSystem::mounts`] gives it: without the id of the mount.
 fn mount_entry(path: &str, shows: &str) -> MountEntry {
     MountEntry {
+        id: 0,
         path: PathBuf::from(path),
         device: SLOT_0,
         root: PathBuf::from(shows),
@@ -540,8 +588,8 @@ async fn an_entry_that_is_not_for_writing_is_refused_before_any_system_call() {
     guest.stop().await;
 }
 
-/// The guest keeps no record of a slot: each mount and each unmount asks the
-/// host for the slot the call names.
+/// The guest keeps no answer of the host: each mount and each unmount asks
+/// the host for the slot the call names.
 #[tokio::test]
 async fn each_mount_and_unmount_asks_the_host_for_the_slot_of_the_call() {
     let system = FakeSystem::default();
@@ -900,10 +948,15 @@ async fn a_volume_call_over_the_bound_is_refused_before_any_work_until_a_call_th
     guest.stop().await;
 }
 
-/// The host makes a slot "leaving" before it sends the unmount of the volume
-/// in it. Here the unmount is held inside the system, so it holds the slot,
-/// and a mount of the same claim comes then. When the unmount has answered,
-/// the mount is not taken: it calls no system and mounts nothing.
+/// A mount of the claim of an unmount in progress waits for that unmount
+/// and then mounts nothing, also when the host says the whole time that the
+/// volume may be mounted. Here the unmount is held inside the system, so it
+/// holds the slot, and the mount comes then. The first step of a mount that
+/// has the slot is its question to the host. So a mount that did not wait
+/// for the slot asks inside the unmount, and the test sees that question;
+/// such a mount would also find no unmount that is done, and would mount
+/// the volume again when the unmount has ended. A mount that waits asks
+/// after the unmount, finds it done, and is refused.
 #[tokio::test]
 async fn a_mount_that_waits_for_the_unmount_of_its_claim_is_refused_and_mounts_nothing() {
     let system = FakeSystem::default();
@@ -913,7 +966,6 @@ async fn a_mount_that_waits_for_the_unmount_of_its_claim_is_refused_and_mounts_n
         .mount(mount_request("/data", VolumeAccess::Write))
         .await
         .expect("mount answer");
-    guest.host_holds(0, Some(leaving_content(VOLUME_ID, 1)));
     system.hold_calls_of("unmount");
 
     let mut client = guest.volumes();
@@ -925,15 +977,21 @@ async fn a_mount_that_waits_for_the_unmount_of_its_claim_is_refused_and_mounts_n
             .mount(mount_request("/data", VolumeAccess::Write))
             .await
     });
-    // The mount waits for the slot, or has not come yet: in both cases it
-    // asks the host only after the unmount, and the answer must be the same.
-    let asked_inside = guest.asked_slots().len();
+    // The unmount is in its unmount call, so until it is let go each
+    // question to the host after the second is the mount's.
+    let asked_inside = came_within(MUST_NOT_COME, || {
+        mount.is_finished() || guest.asked_slots().len() > 2
+    })
+    .await;
     system.release_calls();
     let unmounted = unmount.await.expect("the unmount call ended");
     let mounted = mount.await.expect("the mount call ended");
 
     assert!(unmount_is_held, "the unmount is not in its unmount call");
-    assert_eq!(asked_inside, 2, "the first mount and the unmount asked");
+    assert!(
+        !asked_inside,
+        "the mount did not wait for the unmount in progress of its slot"
+    );
     unmounted.expect("the unmount answers");
     let status = mounted.expect_err("the mount after the unmount of its claim");
     assert_eq!(
@@ -941,6 +999,10 @@ async fn a_mount_that_waits_for_the_unmount_of_its_claim_is_refused_and_mounts_n
         Some(VolumeFailure::SlotLeaving)
     );
     assert_eq!(status.code(), Code::FailedPrecondition);
+    assert_eq!(
+        status.message(),
+        "the guest unmounted the volume at this counter; a mount needs a new counter"
+    );
     assert_eq!(VolumeMountAftermath::from_status(&status), NOT_KNOWN);
     assert_eq!(guest.asked_slots(), [0, 0, 0]);
     assert_eq!(system.calls("mount"), 1, "the first mount alone");

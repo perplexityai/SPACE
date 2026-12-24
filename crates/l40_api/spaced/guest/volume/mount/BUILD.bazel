@@ -31,11 +31,16 @@ space_rust_library(
     }),
 )
 
-# The halves that need root: a bind that works, and a volume root whose owner
-# is not the user of the test. `:unit_test` runs every other test.
+# The halves that need root: a bind that works, a bind whose held source or
+# held target has a name that leads elsewhere by then, a volume root whose
+# owner is not the user of the test, and an unmount of a bind in a held
+# directory. `:unit_test` runs every other test.
 _PRIVILEGED_FILTERS = [
+    "linux::tests::a_bind_by_root_goes_on_the_held_target_after_its_name_came_to_lead_elsewhere",
+    "linux::tests::a_bind_by_root_shows_the_held_source_after_its_name_came_to_lead_elsewhere",
     "linux::tests::a_bind_by_root_shows_the_held_source_on_the_held_target",
     "linux::tests::a_directory_made_in_a_volume_of_another_owner_carries_the_owner_of_its_root",
+    "linux::tests::an_unmount_by_root_takes_off_the_mount_in_the_held_parent_after_the_names_above_it_changed",
 ]
 
 space_rust_test(

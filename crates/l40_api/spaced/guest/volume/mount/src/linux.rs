@@ -240,8 +240,26 @@ impl VolumeSystem for LinuxSystem {
         .map_err(io::Error::from)
     }
 
-    fn unmount(&self, path: &Path) -> Result<(), UnmountError> {
-        match nix::mount::umount2(path, UNMOUNT_FLAGS) {
+    fn mount_place(&self, path: &Path) -> io::Result<Option<(OwnedFd, u64)>> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Ok(None);
+        };
+        let Walk::Folder(parent) = walk(parent, None)? else {
+            return Ok(None);
+        };
+        // The open goes into the mount at the name, and the kernel names the
+        // mount of an open directory. It is closed before this returns: a
+        // directory that is held open inside a mount keeps a plain unmount
+        // from it.
+        let Walk::Folder(inside) = walk_below(parent.try_clone()?, Path::new(name), None)? else {
+            return Ok(None);
+        };
+        let id = mount_id(&fs::read_to_string(descriptor_info(&inside))?)?;
+        Ok(Some((parent, id)))
+    }
+
+    fn unmount(&self, parent: &OwnedFd, name: &OsStr) -> Result<(), UnmountError> {
+        match nix::mount::umount2(name_in(parent, name).as_path(), UNMOUNT_FLAGS) {
             Ok(()) => Ok(()),
             Err(Errno::EBUSY) => Err(UnmountError::Busy),
             Err(error) => Err(UnmountError::Other(error.into())),
@@ -420,13 +438,16 @@ fn parse_mount_row(row: &[u8]) -> Option<MountEntry> {
     let separator = row.windows(3).position(|part| part == b" - ")?;
     let (mount, filesystem) = row.split_at(separator);
     let filesystem = filesystem.strip_prefix(b" - ")?;
-    let mut mount = fields(mount).skip(2);
+    let mut mount = fields(mount);
+    let id = std::str::from_utf8(mount.next()?).ok()?.parse().ok()?;
+    let _parent = mount.next()?;
     let device = parse_device_number(std::str::from_utf8(mount.next()?).ok()?)?;
     let root = unescape(mount.next()?)?;
     let path = unescape(mount.next()?)?;
     let mount_read_only = has_read_only(mount.next()?);
     let filesystem_read_only = has_read_only(fields(filesystem).nth(2)?);
     Some(MountEntry {
+        id,
         path,
         device,
         root,
@@ -554,6 +575,13 @@ fn folder_flags() -> OFlag {
 
 fn descriptor_path(folder: &OwnedFd) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd()))
+}
+
+/// A name in an open directory, as a path that the kernel walks from that
+/// directory and not from the root: no name above the directory is read, so
+/// none of them can lead the path to another place.
+fn name_in(folder: &OwnedFd, name: &OsStr) -> PathBuf {
+    descriptor_path(folder).join(name)
 }
 
 fn descriptor_info(folder: &OwnedFd) -> PathBuf {

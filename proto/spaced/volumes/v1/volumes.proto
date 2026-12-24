@@ -146,10 +146,15 @@ message VolumeSlotContent {
   // LEAVING with `volume-slot-leaving`. It takes an unmount on both, so the
   // repeat of an unmount is still taken.
   //
-  // The guest keeps no list of the calls it answered. A mount that waited,
-  // or that comes late, mounts nothing after an unmount of the same volume
-  // and counter only when the host made the state LEAVING before it sent
-  // that unmount and does not make it MOUNTABLE again for that counter. That
-  // is the host's rule; the guest cannot check it.
+  // The guest notes one thing of the calls it answered: for each slot, the
+  // volume and counter of the last unmount it answered "done". It refuses a
+  // mount of that volume and counter with `volume-slot-leaving`, also on
+  // MOUNTABLE, so a mount after that unmount needs a new counter value. The
+  // note is in the memory of the guest agent and is gone when the agent
+  // starts again. From then on a mount that waited, or that comes late,
+  // mounts nothing after an unmount of the same volume and counter only when
+  // the host made the state LEAVING before it sent that unmount and does not
+  // make it MOUNTABLE again for that counter. That is the host's rule; the
+  // guest cannot check it.
   VolumeSlotState state = 3;
 }
