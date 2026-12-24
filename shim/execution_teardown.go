@@ -75,6 +75,26 @@ func (e *podExecution) other(sandbox *pb.SandboxInfo) string {
 	return ""
 }
 
+// answeredOther describes how a sandbox-manager answer's route identity
+// (answered) differs from this execution, or returns "". The answer must
+// name both this execution's pod UID and its execution generation: a
+// missing route identity, or a missing field, differs too.
+func (e *podExecution) answeredOther(answered *gatewaypb.SpaceApiRouteIdentity) string {
+	switch {
+	case answered == nil:
+		return "no route identity"
+	case answered.PodUid == nil || answered.GetPodUid() == "":
+		return "no pod UID"
+	case answered.GetPodUid() != e.podUID:
+		return fmt.Sprintf("pod UID %s, not %s", answered.GetPodUid(), e.podUID)
+	case answered.ExecutionGeneration == nil || answered.GetExecutionGeneration() <= 0:
+		return "no execution generation"
+	case answered.GetExecutionGeneration() != e.generation:
+		return fmt.Sprintf("execution generation %d, not %d", answered.GetExecutionGeneration(), e.generation)
+	}
+	return ""
+}
+
 // guardedMethodUnserved reports an answer that means sandbox-manager didn't
 // run the guarded method at all: Unimplemented (a sandbox-manager without
 // it; a newer one never answers that code from these methods) or
@@ -183,8 +203,9 @@ func startMayRun(sandbox *pb.SandboxInfo, execution *podExecution) bool {
 // execution, in any lifecycle, returns that refusal at once, so the
 // caller sees it without waiting; a row that holds this execution
 // STOPPED, STOPPING or DELETING doesn't end it. Anything else fails when ctx
-// ends. A gone row is logged with the call's answer, so a refused call
-// followed by no row reads as that, not as a finished stop.
+// ends, with ctx's own code: DeadlineExceeded, or Canceled. A gone row is
+// logged with the call's answer, so a refused call followed by no row reads
+// as that, not as a finished stop.
 func confirmExecutionTeardown(ctx context.Context, client pb.SandboxManagerClient, sandboxID string, execution *podExecution, call string, callErr error, notAdmitted bool) (bool, error) {
 	last := "unread"
 	for {
@@ -209,7 +230,7 @@ func confirmExecutionTeardown(ctx context.Context, client pb.SandboxManagerClien
 			return false, status.Errorf(codes.FailedPrecondition, "sandbox %s is %s for this execution, and its %s wasn't admitted: %v; a Start may still be running", sandboxID, last, call, callErr)
 		}
 		if err := sleepContext(ctx, sandboxStateRetryDelay); err != nil {
-			return false, status.Errorf(codes.DeadlineExceeded, "sandbox %s is %s; its %s answered %v and wasn't sent again", sandboxID, last, call, callErr)
+			return false, status.Errorf(status.FromContextError(err).Code(), "sandbox %s is %s; its %s answered %v and wasn't sent again", sandboxID, last, call, callErr)
 		}
 	}
 }

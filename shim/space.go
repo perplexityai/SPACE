@@ -656,7 +656,13 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 				// which would boot the environment the upgrade moves off.
 				startResp, err = upgradeRuntime(startCtx, client, startRequest, runtimeUpgrade)
 			case expectedRef != nil:
-				startResp, err = guardedStart(startCtx, spec, startRequest, *expectedRef, start)
+				// A stopped materialization launches nothing and answers
+				// with no route identity, so its answer isn't compared.
+				answerExecution := execution
+				if materializeStopped {
+					answerExecution = nil
+				}
+				startResp, err = guardedStart(startCtx, spec, startRequest, *expectedRef, answerExecution, start)
 			default:
 				startResp, err = start(startCtx)
 			}
@@ -827,6 +833,14 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 	if netnsPath != "" {
 		logShim("Create: using CNI network namespace %s", netnsPath)
 	}
+	// A reused row is read first for an annotated Pod: a live row of
+	// another pod UID isn't woken.
+	if execution != nil && reusedExisting {
+		if err := checkReusedRowExecution(ctx, client, sbxID, execution); err != nil {
+			emitShimStepError("create", "reused_row_execution", "reused_row_execution", err, metricTag("template", sandboxTemplate))
+			return nil, annotateStatus("sbx-manager State before Wake", err)
+		}
+	}
 	redirectCh := make(chan dataPlaneRedirectResult, 1)
 	go prepareDataPlaneRedirect(ctx, sbxID, netnsPath, sandboxTemplate, redirectCh)
 
@@ -852,7 +866,7 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 			),
 		},
 	}
-	_, err = callPastUnreadableSeal(wakeCtx, func(ctx context.Context) (*pb.WakeResponse, error) {
+	wakeResp, err := callPastUnreadableSeal(wakeCtx, func(ctx context.Context) (*pb.WakeResponse, error) {
 		return client.Wake(ctx, wakeRequest)
 	})
 	wakeSpanSbxmgr.End(err)
@@ -866,6 +880,18 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		cleanupCreatedSandbox("wake failure")
 		emitShimStepError("create", "sbxmgr_wake", "sbxmgr_wake", err, metricTag("template", sandboxTemplate))
 		return nil, annotateStatus("sbx-manager Wake", err)
+	}
+	// An annotated Pod's Wake must answer for its execution. Another one
+	// fails the Create, and nothing is stopped or deleted.
+	if execution != nil {
+		if other := execution.answeredOther(wakeResp.GetRouteIdentity()); other != "" {
+			if redirect.podIP != "" {
+				removeDataPlaneRedirect(netnsPath, sbxID)
+			}
+			err := status.Errorf(codes.FailedPrecondition, "sbx-manager Wake of sandbox %s answered %s; nothing was stopped or deleted", sbxID, other)
+			emitShimStepError("create", "sbxmgr_wake_execution", "sbxmgr_wake_execution", err, metricTag("template", sandboxTemplate))
+			return nil, err
+		}
 	}
 	if redirect.err != nil {
 		if redirect.podIP != "" {
@@ -1270,7 +1296,9 @@ func releaseLegacyTaskTeardown(ctx context.Context, client pb.SandboxManagerClie
 // without IDs, ends the Kill as a plain Stop's OK does. With no IDs,
 // sandbox-manager found no registered runtime running and, where a row exists,
 // no activation, rollback or recovery holding it when it decided; it compared
-// nothing.
+// nothing. The task owns the stop (legacyStopIssued) once its StopExecution
+// may have been admitted; an answer that admitted nothing
+// (executionStopAdmittedNothing) leaves the ownership as it was.
 // DeleteExecution's OK with no IDs means the sandbox has no row and no
 // sandbox cache directory on this node. Any other answer than OK or NotFound
 // is followed by State reads only (confirmExecutionTeardown), within
@@ -1298,7 +1326,10 @@ func releaseLegacyExecutionTeardown(ctx context.Context, client pb.SandboxManage
 		var resp *pb.StopResponse
 		resp, err = client.StopExecution(ctx, &pb.StopExecutionRequest{SandboxId: identity.sandboxID, ExpectedExecution: execution.identity()}, grpc.Trailer(&trailer))
 		ids = resp.GetStoppedIds()
-		if stopRefused(err, trailer) && recordStopIssued != nil {
+		// The ownership goes back to what it was when sandbox-manager admitted
+		// nothing: an OK with no IDs, a refusal marked as not admitted, or a
+		// method it didn't serve. Any other error keeps it.
+		if recordStopIssued != nil && executionStopAdmittedNothing(err, len(ids), trailer) {
 			recordStopIssued(identity.legacyStopIssued)
 		}
 	case "delete":
@@ -1331,6 +1362,17 @@ func releaseLegacyExecutionTeardown(ctx context.Context, client pb.SandboxManage
 		return false, annotateStatus("sbx-manager legacy teardown", err)
 	}
 	return gone, nil
+}
+
+// executionStopAdmittedNothing reports a StopExecution answer that admitted
+// nothing: OK with no IDs (stopped is how many it answered), a refusal marked
+// as not admitted, or a method sandbox-manager didn't serve
+// (guardedMethodUnserved). Each of its other errors may follow an admission.
+func executionStopAdmittedNothing(err error, stopped int, trailer metadata.MD) bool {
+	if err == nil {
+		return stopped == 0
+	}
+	return stopNotAdmitted(trailer) || guardedMethodUnserved(err)
 }
 
 // cleanupOwned reports whether a node-local cleanup owns the row, whatever

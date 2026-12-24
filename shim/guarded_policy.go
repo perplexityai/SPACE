@@ -356,6 +356,84 @@ func deleteCreatedSandbox(client pb.SandboxManagerClient, sandboxID, stage strin
 	return err
 }
 
+// checkReusedRowExecution reads a row GuardedCreate reused for an annotated
+// Pod's execution before Wake is sent. A live row (rowLive) that names
+// another pod UID, or none, fails with FailedPrecondition, and Wake isn't
+// sent. A row on this Pod's UID, a row that isn't live, or a row State no
+// longer has goes on to Wake. A row still STOPPING or SUSPENDING, or STOPPED
+// or SUSPENDED with a live process, under another pod UID is read again until
+// it settles. So is a read that fails or is degraded. The reads last as long
+// as guardedPolicyRetryBudget, after which the call fails with
+// FailedPrecondition, naming the last read. When ctx itself is cancelled or
+// expires first, the call fails with ctx's own code.
+func checkReusedRowExecution(ctx context.Context, client pb.SandboxManagerClient, sandboxID string, execution *podExecution) error {
+	readCtx, cancel := context.WithTimeout(ctx, guardedPolicyRetryBudget)
+	defer cancel()
+	last := "unread"
+	for {
+		resp, err := sandboxStateWithRetry(readCtx, client, sandboxID)
+		switch {
+		case status.Code(err) == codes.NotFound:
+			return nil
+		case err != nil:
+			last = fmt.Sprintf("unread (%v)", err)
+		default:
+			sandbox := firstSandboxState(resp)
+			if sandbox == nil {
+				return nil
+			}
+			lifecycle, err := observedSandboxLifecycle(sandbox)
+			if err != nil {
+				return err
+			}
+			last = lifecycle.String()
+			switch {
+			case sandbox.GetStateDegraded():
+				last += " read degraded"
+			case sandbox.GetPodUid() == execution.podUID, !rowLive(sandbox, lifecycle):
+				return nil
+			case rowSettling(lifecycle):
+				last += " for pod UID " + sandbox.GetPodUid()
+			case sandbox.GetPodUid() == "":
+				return status.Errorf(codes.FailedPrecondition, "reused sandbox %s is %s and names no pod UID; Wake wasn't sent", sandboxID, last)
+			default:
+				return status.Errorf(codes.FailedPrecondition, "reused sandbox %s is %s for pod UID %s, not %s; Wake wasn't sent", sandboxID, last, sandbox.GetPodUid(), execution.podUID)
+			}
+		}
+		if err := sleepContext(readCtx, sandboxStateRetryDelay); err != nil {
+			code := codes.FailedPrecondition
+			if ctx.Err() != nil {
+				code = status.FromContextError(ctx.Err()).Code()
+			}
+			return status.Errorf(code, "reused sandbox %s is %s; Wake wasn't sent", sandboxID, last)
+		}
+	}
+}
+
+// rowLive reports a row whose runtime is running or activating: State names
+// a live process or a PID, or the lifecycle is any other than CREATED,
+// STOPPED, SUSPENDED or FAILED.
+func rowLive(sandbox *pb.SandboxInfo, lifecycle pb.SandboxLifecycleState) bool {
+	if sandbox.GetRuntimeAlive() || sandbox.GetPid() != 0 {
+		return true
+	}
+	return !isLifecycle(lifecycle,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_CREATED,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDED,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_FAILED)
+}
+
+// rowSettling reports a live row on its way to STOPPED or SUSPENDED: STOPPING
+// or SUSPENDING, or already STOPPED or SUSPENDED while its process exits.
+func rowSettling(lifecycle pb.SandboxLifecycleState) bool {
+	return isLifecycle(lifecycle,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDING,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDED)
+}
+
 // errStartUnconfirmed is a Start that succeeded without confirming the Pod's
 // policy. The sandbox may run.
 type errStartUnconfirmed struct {
@@ -370,7 +448,13 @@ func (e *errStartUnconfirmed) GRPCStatus() *status.Status { return status.Conver
 // guardedStart sends a Start with the Pod's reference through call, which
 // passes the trailer option on, and checks the answer. Start already compared
 // the row's policy, so an answer that doesn't confirm it isn't retried.
-func guardedStart(ctx context.Context, spec *ociSpec, request *pb.StartRequest, ref policyRef, call func(context.Context, ...grpc.CallOption) (*pb.StartResponse, error)) (*pb.StartResponse, error) {
+//
+// With execution set, the answer's route identity is compared first: an
+// answer that doesn't name execution's pod UID and execution generation
+// (answeredOther) fails with FailedPrecondition, before the policy checks,
+// and nothing is stopped, suspended or deleted. A stopped materialization,
+// which launches nothing and answers with no route identity, passes nil.
+func guardedStart(ctx context.Context, spec *ociSpec, request *pb.StartRequest, ref policyRef, execution *podExecution, call func(context.Context, ...grpc.CallOption) (*pb.StartResponse, error)) (*pb.StartResponse, error) {
 	request.ExpectedPolicyRef = spec.Annotations[sandboxExpectedNetworkPolicyRefAnnotation]
 	var answer *pb.StartResponse
 	err := retryGuardedPolicy(ctx, func(ctx context.Context) error {
@@ -381,6 +465,11 @@ func guardedStart(ctx context.Context, spec *ociSpec, request *pb.StartRequest, 
 		}
 		if err != nil {
 			return refusalAnswer(err, trailer, ref, fmt.Sprintf("the node's network policy for sandbox %s didn't reach expected policy reference %s", request.GetSandboxId(), ref))
+		}
+		if execution != nil {
+			if other := execution.answeredOther(response.GetRouteIdentity()); other != "" {
+				return status.Errorf(codes.FailedPrecondition, "sandbox-manager Start of sandbox %s answered %s; nothing was stopped, suspended or deleted", request.GetSandboxId(), other)
+			}
 		}
 		answer = response
 		acceptedRaw := response.GetAcceptedPolicyRef()
