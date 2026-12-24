@@ -177,8 +177,9 @@ impl MountAdmissionRequest {
 /// the text of the sandbox of the request, which the operation borrows.
 ///
 /// The target is the sandbox and not the volume, so the operation waits its
-/// turn among the operations of that sandbox. The volume is in the payload,
-/// and in the result of a mount that succeeded.
+/// turn among the operations of that sandbox. The volume is in the payload.
+/// The operation of a mount has no result: a read of the volume gives the
+/// path, the access and the id of the operation.
 ///
 /// The store of operations gives an operation its id. So the operation is
 /// stored first, and the volume is then reserved for that id.

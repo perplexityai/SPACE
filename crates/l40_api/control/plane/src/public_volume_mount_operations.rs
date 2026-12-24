@@ -44,8 +44,7 @@ use std::{fmt, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use pplx_space_accounts::{NodeId, OrgId};
 use pplx_space_public_api::{
-    OperationId, PublicErrorCode, PublicOperationResult, PublicSandboxId, PublicVolumeId,
-    PublicVolumeMountOperationResult,
+    OperationId, OperationState, PublicErrorCode, PublicSandboxId, PublicVolumeId,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -57,7 +56,7 @@ pub use crate::routes::public::volumes::{
 };
 use crate::{
     public_operation_driver::{OperationEnd, OperationExecution, PublicOperationExecutionResult},
-    public_operations::ClaimedPublicOperation,
+    public_operations::{ClaimedPublicOperation, PublicOperationRequeueReason},
 };
 
 pub mod admission;
@@ -261,13 +260,14 @@ pub enum MountOutcome {
 }
 
 /// The end of an operation whose volume is mounted, for the store to write
-/// in the step that records the mount.
+/// in the step that records the mount. The operation of a mount has no
+/// result, so the store ends it with none: a read of the volume gives the
+/// path, the access and the id of the operation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OperationSuccess {
     /// The claim of the attempt that ends the operation.
     pub claim_token: String,
     pub progress_message: String,
-    pub result_json: serde_json::Value,
 }
 
 /// The end of an operation whose mount failed, for the store to write in
@@ -712,8 +712,6 @@ impl VolumeMountOperationExecutor {
             let end = OperationSuccess {
                 claim_token: step.claim_token.to_owned(),
                 progress_message: MOUNTED.to_owned(),
-                result_json: serde_json::to_value(mounted(step.mount))
-                    .expect("public operation result serializes"),
             };
             return self.store.confirm(key.clone(), end).await;
         };
@@ -937,9 +935,7 @@ fn recorded_end(
     mount: &VolumeMount,
 ) -> PublicOperationExecutionResult {
     match (outcome, failure) {
-        (MountOutcome::Attached, _) => {
-            PublicOperationExecutionResult::succeeded(MOUNTED, mounted(mount))
-        }
+        (MountOutcome::Attached, _) => mounted(),
         // The store holds the failure that this attempt found, so the
         // operation keeps its exact reason.
         (MountOutcome::FailedBound(reason), Some(failure))
@@ -1189,12 +1185,19 @@ const VOLUME_NOT_FOUND: &str = "volume not found";
 /// The progress text of an operation whose volume is mounted.
 const MOUNTED: &str = "volume mounted";
 
-/// The result of an operation whose volume is mounted.
-fn mounted(mount: &VolumeMount) -> PublicOperationResult {
-    PublicOperationResult::VolumeMount(PublicVolumeMountOperationResult {
-        volume_id: mount.volume_id,
-        sandbox_id: mount.sandbox_id,
-    })
+/// The end of an operation whose volume is mounted, for the driver to
+/// record. The operation of a mount has no result. The JSON null tells that
+/// to the store of the operations, which then keeps none.
+fn mounted() -> PublicOperationExecutionResult {
+    PublicOperationExecutionResult {
+        state: OperationState::Succeeded,
+        progress_message: MOUNTED.to_owned(),
+        result_json: Some(serde_json::Value::Null),
+        terminal_error_code: None,
+        terminal_error_json: None,
+        retry_after: None,
+        requeue_reason: PublicOperationRequeueReason::TransientFailure,
+    }
 }
 
 fn mount_failure(reason: MountFailureReason) -> TerminalError {

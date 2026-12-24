@@ -22,10 +22,10 @@ use uuid::Uuid;
 use super::{Fixture, KEY, OTHER_ORG_KEY, body, post_raw, seed_key};
 use crate::{
     public_operation_driver::{
-        OperationExecutionConfig, OperationExecutor, drive_claimed_execution,
+        OperationExecution, OperationExecutionConfig, OperationExecutor, drive_claimed_execution,
     },
     public_operations::{
-        ClaimLimits, ClaimPublicOperations, CompleteClaimedPublicOperation,
+        ClaimLimits, ClaimPublicOperations, ClaimedPublicOperation, CompleteClaimedPublicOperation,
         CreatePublicOperationResult, FailClaimedPublicOperation, PublicOperationClaim,
         PublicOperationStore,
     },
@@ -127,14 +127,15 @@ impl StoredMounts {
             StoredOperationEnd::Succeeded(OperationSuccess {
                 claim_token,
                 progress_message,
-                result_json,
             }) => {
+                // A mount has no result: JSON null ends the operation with
+                // none.
                 self.operations
                     .complete_claimed_operation_with_duration(CompleteClaimedPublicOperation {
                         claim_token,
                         operation_id,
                         progress_message,
-                        result_json,
+                        result_json: Value::Null,
                     })
                     .await
             }
@@ -339,32 +340,63 @@ impl Requested {
         targets: FakeMountTargets,
         node: FakeVolumeMountNode,
     ) -> TestDbResult<i32> {
-        let mut claim = self.claim().await?;
-        let operation = claim.operations.pop().expect("the mount is claimable");
-        assert!(claim.operations.is_empty(), "one request, one operation");
-        assert_eq!(operation.id, self.operation_id);
+        let (claim_token, operation) = self.claimed().await?;
         let attempts = operation.attempts;
-        let claim_token = claim.claim_token.clone();
-        self.fixture.mounts.claim_as(operation.id, &claim_token);
+        let store = Arc::new(StoredMounts {
+            operations: self.operations.clone(),
+            mounts: self.fixture.mounts.clone(),
+        });
         let executor = VolumeMountOperationExecutor::new(
-            Arc::new(StoredMounts {
-                operations: self.operations.clone(),
-                mounts: self.fixture.mounts.clone(),
-            }),
+            store,
             Arc::new(targets),
             Arc::new(node),
             NODE_DEADLINE,
         );
+        self.drive(config, executor, claim_token, operation).await?;
+        Ok(attempts)
+    }
+
+    /// Claim the operation, as the dispatcher does, for one attempt.
+    async fn claimed(&self) -> TestDbResult<(String, ClaimedPublicOperation)> {
+        let mut claim = self.claim().await?;
+        let operation = claim.operations.pop().expect("the mount is claimable");
+        assert!(claim.operations.is_empty(), "one request, one operation");
+        assert_eq!(operation.id, self.operation_id);
+        self.fixture
+            .mounts
+            .claim_as(operation.id, &claim.claim_token);
+        Ok((claim.claim_token, operation))
+    }
+
+    /// One attempt of `executor` under the driver of the dispatcher.
+    async fn drive(
+        &self,
+        config: OperationExecutionConfig,
+        executor: VolumeMountOperationExecutor,
+        claim_token: String,
+        operation: ClaimedPublicOperation,
+    ) -> TestDbResult<()> {
         drive_claimed_execution(
             self.operations.clone(),
-            claim.claim_token,
+            claim_token.clone(),
             config,
             operation.clone(),
             OperationExecutor::Dispatcher,
             async move { executor.execute(&operation, &claim_token).await },
         )
         .await?;
-        Ok(attempts)
+        Ok(())
+    }
+
+    /// Whether the row of the operation holds no result at all.
+    async fn stores_no_result(&self) -> TestDbResult<bool> {
+        let none = sqlx::query_scalar::<_, bool>(sql!(
+            "SELECT result_json IS NULL FROM public_operations WHERE operation_id = $1"
+        ))
+        .bind(self.operation_id.as_uuid())
+        .fetch_one(&self.fixture.db.pool)
+        .await?;
+        Ok(none)
     }
 
     /// Make the next attempt of the operation due now, as the time of its
@@ -423,16 +455,13 @@ async fn a_finished_mount_shows_in_its_operation_and_in_its_volume() -> TestDbRe
         .run(FakeVolumeMountNode::new(FakeNodeAnswer::Succeeds))
         .await?;
 
+    // The operation of a mount has no result: its row holds none, so every
+    // reader of an operation reads it, also one that knows no mount. The
+    // volume shows the path, the access and the id of the operation.
     let (operation, volume) = requested.shown().await;
     assert_eq!(operation["state"], "succeeded");
-    assert_eq!(
-        operation["result"],
-        json!({
-            "type": "volume_mount",
-            "volume_id": requested.volume_id,
-            "sandbox_id": requested.sandbox_id,
-        })
-    );
+    assert_eq!(operation["result"], Value::Null);
+    assert!(requested.stores_no_result().await?);
     assert_eq!(operation["terminal_error_code"], Value::Null);
     assert_eq!(operation["terminal_error"], Value::Null);
     assert_eq!(volume["state"], "attached");
@@ -441,6 +470,56 @@ async fn a_finished_mount_shows_in_its_operation_and_in_its_volume() -> TestDbRe
     assert_eq!(volume["failure_reason"], Value::Null);
     // The operation has ended, so no claim gets it and no attempt begins.
     assert!(requested.claim().await?.operations.is_empty());
+    Ok(())
+}
+
+/// An attempt that finds its mount recorded as done hands the end of the
+/// operation to the driver. That end has no result either: the row holds
+/// none and the operation reads as succeeded.
+#[tokio::test]
+async fn a_mount_that_the_store_holds_as_done_ends_its_operation_with_no_result() -> TestDbResult<()>
+{
+    let requested = Requested::new().await?;
+    let (claim_token, operation) = requested.claimed().await?;
+    let executor = |store: Arc<dyn MountStateStore>| {
+        VolumeMountOperationExecutor::new(
+            store,
+            Arc::new(FakeMountTargets::new(MountTarget {
+                node_id: NodeId::from_uuid(Uuid::now_v7()),
+            })),
+            Arc::new(FakeVolumeMountNode::new(FakeNodeAnswer::Succeeds)),
+            NODE_DEADLINE,
+        )
+    };
+    // The mount is recorded as done and the operation is not ended: the
+    // store in memory alone ends no operation of the API.
+    let mounted = executor(requested.fixture.mounts.clone())
+        .execute(&operation, &claim_token)
+        .await;
+    assert!(matches!(mounted, OperationExecution::Ended(_)));
+    let (shown, volume) = requested.shown().await;
+    assert_eq!(shown["state"], "running");
+    assert_eq!(volume["state"], "attached");
+
+    let stored = Arc::new(StoredMounts {
+        operations: requested.operations.clone(),
+        mounts: requested.fixture.mounts.clone(),
+    });
+    requested
+        .drive(
+            OperationExecutionConfig::default(),
+            executor(stored),
+            claim_token,
+            operation,
+        )
+        .await?;
+
+    let (shown, volume) = requested.shown().await;
+    assert_eq!(shown["state"], "succeeded", "{shown}");
+    assert_eq!(shown["result"], Value::Null);
+    assert!(requested.stores_no_result().await?);
+    assert_eq!(volume["state"], "attached");
+    assert_eq!(volume["attachments"], requested.attachments());
     Ok(())
 }
 

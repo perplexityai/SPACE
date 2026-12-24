@@ -397,14 +397,12 @@ async fn attempt(
     };
     match stored {
         StoredOperationEnd::Succeeded(OperationSuccess {
-            progress_message,
-            result_json,
-            ..
+            progress_message, ..
         }) => {
             assert_eq!(ended, OperationEnd::Succeeded { duration_ms: 0.0 });
             OperationExecutionResult {
                 progress_message,
-                result_json: Some(result_json),
+                result_json: Some(serde_json::Value::Null),
                 ..result
             }
         }
@@ -441,16 +439,11 @@ fn ended_as_failed() -> Result<MountEnd, MountStateError> {
     }))
 }
 
-fn succeeded(result: &OperationExecutionResult, fixture: &Fixture) {
+/// The operation succeeded. A mount has no result: the end carries JSON
+/// null, which the store of the operations keeps as no result.
+fn succeeded(result: &OperationExecutionResult) {
     assert_eq!(result.state, OperationState::Succeeded);
-    assert_eq!(
-        result.result_json,
-        Some(json!({
-            "type": "volume_mount",
-            "volume_id": fixture.volume_id.to_string(),
-            "sandbox_id": fixture.sandbox_id.to_string(),
-        }))
-    );
+    assert_eq!(result.result_json, Some(serde_json::Value::Null));
     assert_eq!(result.terminal_error_code, None);
     assert_eq!(result.terminal_error_json, None);
 }
@@ -497,7 +490,7 @@ async fn a_first_mount_checks_the_path_makes_the_file_system_and_attaches_in_tha
 
     let result = fixture.run(&operation).await;
 
-    succeeded(&result, &fixture);
+    succeeded(&result);
     assert_eq!(
         fixture.state(),
         VolumeState::Attached {
@@ -567,7 +560,7 @@ async fn the_end_of_a_mount_and_the_end_of_its_operation_are_written_together_or
         let end = fixture.store.operation_end(operation.id);
         match ending {
             "confirm" => {
-                succeeded(&result, &fixture);
+                succeeded(&result);
                 assert!(matches!(fixture.state(), VolumeState::Attached { .. }));
                 assert!(matches!(end, Some(StoredOperationEnd::Succeeded(_))));
             }
@@ -665,7 +658,7 @@ async fn a_check_that_gets_no_answer_is_asked_once_more_and_the_mount_goes_on() 
     let operation = fixture.reserved().await;
     let started = tokio::time::Instant::now();
 
-    succeeded(&fixture.run(&operation).await, &fixture);
+    succeeded(&fixture.run(&operation).await);
 
     assert_eq!(started.elapsed(), VOLUME_MOUNT_CHECK_DEADLINE);
     assert_eq!(
@@ -713,7 +706,7 @@ async fn a_repeat_of_the_format_carries_the_owner_that_the_store_holds_and_asks_
         gid: 5252,
     });
 
-    succeeded(&fixture.run(&operation).await, &fixture);
+    succeeded(&fixture.run(&operation).await);
 
     let next = fixture.calls(&operation, &[Step::Format, Step::Attach]);
     assert_eq!(fixture.node.calls(), [first, next].concat());
@@ -858,7 +851,7 @@ async fn a_volume_that_has_a_file_system_gets_no_second_one() {
     );
     let operation = fixture.reserved().await;
 
-    succeeded(&fixture.run(&operation).await, &fixture);
+    succeeded(&fixture.run(&operation).await);
 
     assert_eq!(fixture.filesystem_uuid(), filesystem_uuid);
     assert_eq!(
@@ -875,7 +868,7 @@ async fn a_volume_that_has_a_file_system_gets_no_second_one() {
         .set_file_system(fixture.org_id, fixture.volume_id, filesystem_uuid, None);
     let operation = fixture.reserved().await;
 
-    succeeded(&fixture.run(&operation).await, &fixture);
+    succeeded(&fixture.run(&operation).await);
 
     assert_eq!(
         fixture.store.file_system(fixture.org_id, fixture.volume_id),
@@ -935,7 +928,7 @@ async fn a_volume_freed_by_a_failed_mount_can_be_mounted_again() {
     let operation = fixture.reserved().await;
     let result = fixture.run(&operation).await;
 
-    succeeded(&result, &fixture);
+    succeeded(&result);
     assert_eq!(
         fixture.state(),
         VolumeState::Attached {
@@ -968,7 +961,7 @@ async fn an_unreadable_payload_makes_the_operation_wait_without_a_node_or_store_
 
     // An attempt that reads the payload finishes the mount.
     operation.payload = readable;
-    succeeded(&fixture.run(&operation).await, &fixture);
+    succeeded(&fixture.run(&operation).await);
 }
 
 /// A refusal of the store ends the operation only where it tells that no
@@ -1033,7 +1026,7 @@ async fn records_that_do_not_answer_requeue_the_operation_before_the_node_is_cal
     );
 
     fixture.targets.set_answer(Ok(fixture.target));
-    succeeded(&fixture.run(&operation).await, &fixture);
+    succeeded(&fixture.run(&operation).await);
 }
 
 #[tokio::test]
@@ -1059,7 +1052,7 @@ async fn an_attempt_that_follows_a_stopped_one_goes_on_from_what_the_store_holds
         assert_eq!(fixture.node.calls().len(), stopped.len(), "{answered}");
 
         fixture.store.set_records_unavailable(false);
-        succeeded(&fixture.run(&operation).await, &fixture);
+        succeeded(&fixture.run(&operation).await);
 
         assert!(matches!(fixture.state(), VolumeState::Attached { .. }));
         assert_eq!(
@@ -1078,12 +1071,12 @@ async fn an_attempt_that_follows_a_stopped_one_goes_on_from_what_the_store_holds
 async fn a_second_attempt_ends_with_the_outcome_the_first_one_recorded_and_calls_no_node() {
     let attached = Fixture::new(FakeNodeAnswer::Succeeds);
     let operation = attached.reserved().await;
-    succeeded(&attached.run(&operation).await, &attached);
+    succeeded(&attached.run(&operation).await);
     let calls = attached.node.calls();
 
     let again = attached.run(&operation).await;
 
-    succeeded(&again, &attached);
+    succeeded(&again);
     assert!(matches!(attached.state(), VolumeState::Attached { .. }));
     assert_eq!(attached.node.calls(), calls);
 
@@ -2092,7 +2085,7 @@ async fn a_command_of_an_older_mount_changes_nothing_once_a_newer_one_holds_the_
                 requeued(&fixture.run(&operation).await);
                 store.set_records_unavailable(false);
             }
-            Newer::Attached => succeeded(&fixture.run(&operation).await, &fixture),
+            Newer::Attached => succeeded(&fixture.run(&operation).await),
             Newer::FailedBound => {
                 fixture
                     .node
@@ -2742,7 +2735,7 @@ async fn an_attempt_that_another_one_outran_answers_the_recorded_outcome_and_cha
         match failure {
             None => {
                 assert_eq!(result.state, OperationState::Succeeded, "{row}");
-                succeeded(&result, &fixture);
+                succeeded(&result);
             }
             Some((reason, message)) => {
                 assert_eq!(result.state, OperationState::Failed, "{row}");
@@ -2800,7 +2793,7 @@ async fn the_uuid_of_a_file_system_goes_to_a_node_in_lower_case_with_hyphens() {
     }
     let fixture = Fixture::new(FakeNodeAnswer::Succeeds);
     let operation = fixture.reserved().await;
-    succeeded(&fixture.run(&operation).await, &fixture);
+    succeeded(&fixture.run(&operation).await);
     let with_letters = Uuid::from_u128(0xABCD_EF01_2345_6789_ABCD_EF01_2345_6789);
 
     // The UUID that the driver made for the volume, and one with letters.

@@ -1975,6 +1975,8 @@ pub struct CompleteClaimedPublicOperation {
     pub claim_token: String,
     pub operation_id: OperationId,
     pub progress_message: String,
+    /// The result of the operation, or JSON null for a success that has
+    /// none: the operation is then stored, and read, with no result.
     pub result_json: serde_json::Value,
 }
 

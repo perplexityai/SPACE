@@ -103,7 +103,6 @@ pub fn success_under(claim_token: &str) -> OperationSuccess {
     OperationSuccess {
         claim_token: claim_token.to_owned(),
         progress_message: "the volume is mounted".to_owned(),
-        result_json: serde_json::json!({ "mounted": true }),
     }
 }
 

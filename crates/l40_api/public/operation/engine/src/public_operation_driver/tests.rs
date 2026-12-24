@@ -265,6 +265,7 @@ mod ended_by_the_execution {
         PublicOperationEventType, PublicSandboxId, PublicSandboxOperationResult,
         SandboxLifecycleState,
     };
+    use pplx_space_sql_locator::sql;
 
     use super::*;
     use crate::public_operations::{complete_claimed_operation_tx, fail_claimed_operation_tx};
@@ -898,6 +899,66 @@ mod ended_by_the_execution {
         ));
         for (entry, size) in [("recording", recording), ("ending", ending)] {
             assert!((LARGE..2 * LARGE).contains(&size), "{entry}: {size} bytes");
+        }
+        Ok(())
+    }
+
+    /// A success that ends with JSON null has no result. The row of the
+    /// operation then holds none, and the operation reads as succeeded with
+    /// no result, whether the driver records the end or the execution writes
+    /// it beside its own writes.
+    #[tokio::test]
+    async fn a_success_that_ends_with_json_null_is_stored_and_read_with_no_result()
+    -> TestDbResult<()> {
+        let db = pg_test_db().await?;
+        let store = PublicOperationStore::new(db.pool.clone());
+        for by_the_driver in [true, false] {
+            let sandbox = format!("sbx_no_result_{by_the_driver}");
+            let (claim_token, operation) =
+                claimed(&store, OperationKind::WakeSandbox, &sandbox).await?;
+            if by_the_driver {
+                let result = OperationExecutionResult {
+                    result_json: Some(serde_json::Value::Null),
+                    ..executed(OperationState::Succeeded).await
+                };
+                drive_claimed_operation(
+                    store.clone(),
+                    claim_token,
+                    OperationExecutionConfig::default(),
+                    operation.clone(),
+                    OperationExecutor::Dispatcher,
+                    std::future::ready(result),
+                )
+                .await?;
+            } else {
+                let mut tx = store.db().begin().await?;
+                let ended = complete_claimed_operation_tx(
+                    &mut tx,
+                    CompleteClaimedPublicOperation {
+                        claim_token,
+                        operation_id: operation.id,
+                        progress_message: String::new(),
+                        result_json: serde_json::Value::Null,
+                    },
+                )
+                .await?;
+                assert!(ended.is_some(), "the claim holds the operation");
+                tx.commit().await?;
+            }
+
+            let stores_none = sqlx::query_scalar::<_, bool>(sql!(
+                "SELECT result_json IS NULL FROM public_operations WHERE operation_id = $1"
+            ))
+            .bind(operation.id.as_uuid())
+            .fetch_one(&db.pool)
+            .await?;
+            assert!(stores_none, "by the driver: {by_the_driver}");
+            let record = store
+                .fetch_operation(operation.org_id, operation.id)
+                .await?
+                .ok_or("the operation exists")?;
+            assert_eq!(record.state, OperationState::Succeeded);
+            assert_eq!(record.result, None, "by the driver: {by_the_driver}");
         }
         Ok(())
     }
