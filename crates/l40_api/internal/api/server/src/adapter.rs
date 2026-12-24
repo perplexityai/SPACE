@@ -347,6 +347,13 @@ impl ClusterApiService {
 
 #[tonic::async_trait]
 impl ClusterApi for ClusterApiService {
+    async fn report_sandbox_usage(
+        &self,
+        request: Request<crate::proto::ReportSandboxUsageRequest>,
+    ) -> Result<Response<crate::proto::ReportSandboxUsageResponse>, Status> {
+        self.receive_usage(request).await
+    }
+
     async fn create_system_template_publication_grant(
         &self,
         request: Request<CreateSystemTemplatePublicationGrantRequest>,
