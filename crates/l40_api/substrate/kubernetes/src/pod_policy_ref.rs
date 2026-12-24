@@ -100,6 +100,7 @@ impl PodNetworkPolicy {
 
     /// The reference this policy names under the setting it was resolved
     /// with, whatever Pod carries it.
+    #[cfg(test)]
     pub(crate) fn reference(&self) -> Option<&EffectiveNetworkPolicyRef> {
         self.reference.as_ref()
     }
@@ -134,6 +135,26 @@ impl PodNetworkPolicy {
                  carries only with its policy reference, and {without}"
             ),
         })
+    }
+
+    /// The reference a warm-pool adoption sends with its policy update, or
+    /// `None`. The adoption sends it itself, not through the Pod's shim, so
+    /// only the policy decides, by the rule [`Self::expected_ref`] applies to
+    /// a Pod build: `FailedPrecondition` when the policy has forward rules
+    /// and no reference can be named for it.
+    pub(crate) fn adopted_ref(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<Option<&EffectiveNetworkPolicyRef>, SubstrateError> {
+        self.expected_ref(
+            sandbox_id,
+            PodBuildIdentity {
+                execution_generation: 1,
+                has_activation_attempt: true,
+                gvisor: false,
+                runtime_upgrade: false,
+            },
+        )
     }
 }
 

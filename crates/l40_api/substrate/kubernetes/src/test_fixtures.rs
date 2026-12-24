@@ -1547,6 +1547,10 @@ pub mod pooled_adoption {
     pub struct PooledInputs {
         pub create: CreateInputs,
         pub claim: PooledExecutionClaim,
+        /// The claim request's override, at the request's generation.
+        pub network_policy_override: Option<NetworkPolicyV1>,
+        /// The generation of the claim request's template policy.
+        pub template_network_policy_generation: u64,
     }
 
     impl PooledInputs {
@@ -1576,6 +1580,8 @@ pub mod pooled_adoption {
                     active_node_id: None,
                     route_identity: None,
                 },
+                network_policy_override: None,
+                template_network_policy_generation: 7,
             }
         }
 
@@ -1591,10 +1597,10 @@ pub mod pooled_adoption {
                 memory_mib: None,
                 env: &self.create.env,
                 auto_lifecycle: &self.create.auto_lifecycle,
-                network_policy_override: None,
+                network_policy_override: self.network_policy_override.as_ref(),
                 network_policy_generation: 3,
                 template_network_policy: &self.create.template_policy,
-                template_network_policy_generation: 7,
+                template_network_policy_generation: self.template_network_policy_generation,
                 volume_encryption: false,
                 client_id: None,
             }
@@ -1649,10 +1655,27 @@ pub mod pooled_adoption {
     }
 
     pub fn network_policy_confirmed<R: From<Bytes>>(policy: &NetworkPolicyV1) -> R {
+        network_policy_installed(policy, "")
+    }
+
+    /// A confirmed policy update whose gateway reports `applied_policy_ref`
+    /// installed.
+    pub fn network_policy_installed<R: From<Bytes>>(
+        policy: &NetworkPolicyV1,
+        applied_policy_ref: &str,
+    ) -> R {
         message(&sbx::SetNetworkPolicyResponse {
             effective_policy: Some(pplx_space_net_common::proto::NetworkPolicyV1::from(policy)),
+            applied_policy_ref: applied_policy_ref.to_string(),
             ..Default::default()
         })
+    }
+
+    /// Have `substrate` build and send policy references for every cluster
+    /// policy, as `SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES` does.
+    pub fn emit_policy_refs(substrate: &mut KubernetesSubstrate) {
+        substrate.k8s.guarded_cluster_policy_writes =
+            pplx_space_policy_authority::GuardedClusterPolicyWrites::Emit;
     }
 
     /// Replace the scripted reply for `method`.

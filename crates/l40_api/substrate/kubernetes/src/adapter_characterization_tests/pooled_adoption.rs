@@ -595,3 +595,378 @@ async fn pooled_readiness_poll_reports_the_nodes_last_answer_at_the_deadline() -
     assert!(probe_count > 0);
     Ok(())
 }
+
+mod policy_reference {
+    use super::*;
+    use pplx_space_net_common::{
+        CredentialHeaderBindingV1, EffectiveNetworkPolicyRefScope, EgressForwardRuleV1,
+        EgressForwardTargetV1, NetworkCredentialDestinationV1, NetworkPolicyV1,
+    };
+    use pplx_space_policy_authority::{GuardedClusterPolicyWrites, expected_cluster_policy_ref};
+
+    /// The template generation [`PooledInputs::request`] reads.
+    const TEMPLATE_GENERATION: u64 = 7;
+
+    fn rule_bearing_policy() -> NetworkPolicyV1 {
+        let mut policy = NetworkPolicyV1::deny_all();
+        policy.tls_interception = pplx_space_net_common::TlsInterception::On;
+        policy.egress.allow = vec![pplx_space_net_common::EgressDestinationV1::Domain(
+            "api.example.test".parse().unwrap(),
+        )];
+        policy.egress.forward_rules = vec![EgressForwardRuleV1 {
+            rule_id: "r1".into(),
+            destination: NetworkCredentialDestinationV1::new(
+                "api.example.test".parse().unwrap(),
+                None,
+                None,
+            )
+            .unwrap(),
+            target: EgressForwardTargetV1::new("proxy.example.net".parse().unwrap(), None, None)
+                .unwrap(),
+            credential_header_bindings: vec![CredentialHeaderBindingV1 {
+                header_name: "authorization".into(),
+                credential_reference_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            }],
+        }];
+        policy
+    }
+
+    fn policy_ref(
+        scope: EffectiveNetworkPolicyRefScope,
+        owner: &str,
+        generation: u64,
+        policy: &NetworkPolicyV1,
+    ) -> String {
+        expected_cluster_policy_ref(
+            GuardedClusterPolicyWrites::Emit,
+            scope,
+            owner,
+            generation,
+            policy,
+        )
+        .expect("a cluster policy at a generation has a reference")
+        .to_string()
+    }
+
+    fn template_ref(generation: u64, policy: &NetworkPolicyV1) -> String {
+        policy_ref(
+            EffectiveNetworkPolicyRefScope::Template,
+            "seed",
+            generation,
+            policy,
+        )
+    }
+
+    /// Adopt `inputs`' pod without starting it, the gateway confirming
+    /// `confirmed` and reporting `applied_policy_ref` installed. Returns the
+    /// outcome, the one SetNetworkPolicy the node received, and the worker.
+    async fn adopt(
+        inputs: &PooledInputs,
+        emit: bool,
+        confirmed: &NetworkPolicyV1,
+        applied_policy_ref: &str,
+    ) -> Result<
+        (
+            Result<(), ControllerError>,
+            sbx::SetNetworkPolicyRequest,
+            ScriptedWorker,
+        ),
+        BoxError,
+    > {
+        let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
+            inputs.accepted(),
+            SET_NETWORK_POLICY,
+            network_policy_installed(confirmed, applied_policy_ref),
+        )))
+        .await?;
+        let mut substrate = substrate_without_store(worker.port);
+        if emit {
+            emit_policy_refs(&mut substrate);
+        }
+        let outcome = prepare(&substrate, inputs, false).await;
+        let [request] = worker
+            .received(SET_NETWORK_POLICY)
+            .try_into()
+            .map_err(|_| "one policy update")?;
+        let request = sbx::SetNetworkPolicyRequest::decode(request)?;
+        Ok((outcome, request, worker))
+    }
+
+    /// The adoption went ahead: its setup reached the node before its Wake.
+    fn assert_adopted(outcome: &Result<(), ControllerError>, worker: &ScriptedWorker) {
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_setup_precedes_wake(worker);
+    }
+
+    /// The adoption rolled back as one whose gateway confirmed another
+    /// policy does, before any Wake.
+    fn assert_rolled_back(outcome: &Result<(), ControllerError>, worker: &ScriptedWorker) {
+        let Err(error) = outcome else {
+            panic!("the adoption must roll back");
+        };
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{error:?}");
+        assert!(
+            worker.received(WAKE).is_empty(),
+            "no Wake may follow a rolled-back policy update"
+        );
+        assert!(
+            worker.received(SET_AUTO_LIFECYCLE).is_empty(),
+            "no later setup step may run"
+        );
+    }
+
+    /// Without a reference to send, the adoption's policy update is the one
+    /// sent before references, and whatever reference the answer reports
+    /// installed, a confirmed matching value adopts the pod.
+    #[rstest::rstest]
+    #[case::none_reported("")]
+    #[case::another_reported(
+        "cluster:template:other:generation:1:sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    )]
+    #[tokio::test(flavor = "current_thread")]
+    async fn adoption_without_a_reference_sends_and_checks_none(
+        #[case] applied_policy_ref: &str,
+    ) -> TestResult {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let inputs = PooledInputs::new();
+        let (outcome, request, worker) = adopt(
+            &inputs,
+            false,
+            &inputs.create.template_policy,
+            applied_policy_ref,
+        )
+        .await?;
+
+        assert_adopted(&outcome, &worker);
+        assert_eq!(
+            request,
+            sbx::SetNetworkPolicyRequest {
+                sandbox_id: inputs.claim.sandbox_id.to_string(),
+                inherit_template: true,
+                authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
+                sync_to_gateway: true,
+                ..Default::default()
+            }
+        );
+        Ok(())
+    }
+
+    /// An inheriting adoption sends the template default it read with its
+    /// reference, and adopts the pod only when the gateway installed that
+    /// reference or a later generation of the template's, and confirmed the
+    /// request's policy. A later generation with other content rolls back
+    /// on its value, as any other policy does. A gateway that reports no
+    /// reference confirms a policy without forward rules by its value.
+    #[rstest::rstest]
+    #[case::the_expected_reference(None, Some(TEMPLATE_GENERATION), true)]
+    #[case::a_later_generation_with_the_same_content(None, Some(9), true)]
+    #[case::a_later_generation_with_other_content(
+        Some(NetworkPolicyV1::allow_all()),
+        Some(9),
+        false
+    )]
+    #[case::an_earlier_generation(None, Some(6), false)]
+    #[case::no_reference_reported(None, None, true)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn inheriting_adoption_checks_the_installed_reference(
+        #[case] confirmed: Option<NetworkPolicyV1>,
+        #[case] installed_generation: Option<u64>,
+        #[case] adopted: bool,
+    ) -> TestResult {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let inputs = PooledInputs::new();
+        let template_policy = inputs.create.template_policy.clone();
+        let confirmed = confirmed.unwrap_or_else(|| template_policy.clone());
+        let installed = installed_generation
+            .map(|generation| template_ref(generation, &confirmed))
+            .unwrap_or_default();
+
+        let (outcome, request, worker) = adopt(&inputs, true, &confirmed, &installed).await?;
+
+        assert_eq!(
+            request.expected_policy_ref,
+            template_ref(TEMPLATE_GENERATION, &template_policy)
+        );
+        assert!(request.inherit_template);
+        assert_eq!(request.policy_generation, 0);
+        assert_eq!(
+            request.template_network_policy,
+            Some((&template_policy).into()),
+            "the template default the reference names"
+        );
+        assert_eq!(
+            request.template_network_policy_generation,
+            TEMPLATE_GENERATION
+        );
+        assert_eq!(
+            request.template_network_policy_authority,
+            pplx_space_net_common::proto::PolicyAuthority::Cluster as i32
+        );
+        if adopted {
+            assert_adopted(&outcome, &worker);
+        } else {
+            assert_rolled_back(&outcome, &worker);
+        }
+        Ok(())
+    }
+
+    /// A reference to another owner's policy doesn't confirm the adoption's,
+    /// even at a later generation with the same content.
+    #[rstest::rstest]
+    #[case::another_template(EffectiveNetworkPolicyRefScope::Template, "other")]
+    #[case::the_sandbox(EffectiveNetworkPolicyRefScope::Sandbox, "")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn inheriting_adoption_refuses_another_owners_reference(
+        #[case] scope: EffectiveNetworkPolicyRefScope,
+        #[case] owner: &str,
+    ) -> TestResult {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let inputs = PooledInputs::new();
+        let owner = if owner.is_empty() {
+            inputs.claim.sandbox_id.to_string()
+        } else {
+            owner.to_string()
+        };
+        let policy = inputs.create.template_policy.clone();
+        let installed = policy_ref(scope, &owner, 9, &policy);
+
+        let (outcome, _, worker) = adopt(&inputs, true, &policy, &installed).await?;
+
+        assert_rolled_back(&outcome, &worker);
+        Ok(())
+    }
+
+    /// A template default with forward rules carries its reference with
+    /// emission off, and a gateway must report the reference installed.
+    #[rstest::rstest]
+    #[case::installed(true)]
+    #[case::not_reported(false)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn forward_rules_need_their_installed_reference(#[case] reported: bool) -> TestResult {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let mut inputs = PooledInputs::new();
+        inputs.create.template_policy = rule_bearing_policy();
+        let policy = inputs.create.template_policy.clone();
+        let expected = template_ref(TEMPLATE_GENERATION, &policy);
+        let installed = if reported { expected.as_str() } else { "" };
+
+        let (outcome, request, worker) = adopt(&inputs, false, &policy, installed).await?;
+
+        assert_eq!(request.expected_policy_ref, expected);
+        if reported {
+            assert_adopted(&outcome, &worker);
+        } else {
+            assert_rolled_back(&outcome, &worker);
+        }
+        Ok(())
+    }
+
+    /// A template policy with no reference to name, at generation 0: with
+    /// forward rules the adoption fails before any setup step reaches the
+    /// node, as a Pod with it isn't built; without, it is adopted with no
+    /// reference, as before.
+    #[rstest::rstest]
+    #[case::forward_rules(true)]
+    #[case::no_forward_rules(false)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_policy_without_a_reference_to_name_is_adopted_only_without_forward_rules(
+        #[case] forward_rules: bool,
+    ) -> TestResult {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let mut inputs = PooledInputs::new();
+        if forward_rules {
+            inputs.create.template_policy = rule_bearing_policy();
+        }
+        inputs.template_network_policy_generation = 0;
+        let policy = inputs.create.template_policy.clone();
+        let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
+            inputs.accepted(),
+            SET_NETWORK_POLICY,
+            network_policy_confirmed(&policy),
+        )))
+        .await?;
+        let mut substrate = substrate_without_store(worker.port);
+        emit_policy_refs(&mut substrate);
+
+        let outcome = prepare(&substrate, &inputs, false).await;
+
+        if forward_rules {
+            let Err(error) = &outcome else {
+                panic!("the adoption must roll back");
+            };
+            assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{error:?}");
+            for step in SETUP_STEPS.into_iter().chain([WAKE]) {
+                assert!(
+                    worker.received(step).is_empty(),
+                    "{step} must not reach the node"
+                );
+            }
+        } else {
+            assert_adopted(&outcome, &worker);
+            let [request] = worker
+                .received(SET_NETWORK_POLICY)
+                .try_into()
+                .map_err(|_| "one policy update")?;
+            let request = sbx::SetNetworkPolicyRequest::decode(request)?;
+            assert_eq!(request.expected_policy_ref, "");
+            assert_eq!(request.template_network_policy, None);
+        }
+        Ok(())
+    }
+
+    /// An overriding adoption names the sandbox's policy at the request's
+    /// generation and sends no template default.
+    #[rstest::rstest]
+    #[case::installed(3, true)]
+    #[case::an_earlier_generation(2, false)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn overriding_adoption_checks_the_sandbox_reference(
+        #[case] installed_generation: u64,
+        #[case] adopted: bool,
+    ) -> TestResult {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let mut inputs = PooledInputs::new();
+        let policy = NetworkPolicyV1::allow_all();
+        inputs.network_policy_override = Some(policy.clone());
+        let sandbox = inputs.claim.sandbox_id.to_string();
+        let installed = policy_ref(
+            EffectiveNetworkPolicyRefScope::Sandbox,
+            &sandbox,
+            installed_generation,
+            &policy,
+        );
+
+        let (outcome, request, worker) = adopt(&inputs, true, &policy, &installed).await?;
+
+        assert_eq!(
+            request.expected_policy_ref,
+            policy_ref(
+                EffectiveNetworkPolicyRefScope::Sandbox,
+                &sandbox,
+                3,
+                &policy
+            )
+        );
+        assert!(!request.inherit_template);
+        assert_eq!(request.policy_generation, 3);
+        assert_eq!(request.template_network_policy, None);
+        if adopted {
+            assert_adopted(&outcome, &worker);
+        } else {
+            assert_rolled_back(&outcome, &worker);
+        }
+        Ok(())
+    }
+}

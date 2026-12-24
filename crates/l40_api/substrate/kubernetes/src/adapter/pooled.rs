@@ -320,6 +320,7 @@ impl KubernetesSubstrate {
         setup: PerSandboxSetup,
         network_policy_generation: u64,
         expected_network_policy_ref: Option<EffectiveNetworkPolicyRef>,
+        template_default: (&pplx_space_net_common::NetworkPolicyV1, u64),
     ) -> Result<(), ControllerError> {
         let mut client = RetryingWorkerApiClient::new(client);
         let sandbox_id = claim.sandbox_id;
@@ -434,15 +435,19 @@ impl KubernetesSubstrate {
         let inherit_template = override_policy.is_none();
         let set_policy_response = client
             .set_sandbox_network_policy(
-                pplx_space_sbx_mgr_client::proto::SetNetworkPolicyRequest {
-                    sandbox_id: claim.sandbox_id.to_string(),
-                    policy: policy_proto,
-                    inherit_template,
-                    policy_generation: network_policy_generation,
-                    authority: authority.as_proto_i32(),
-                    sync_to_gateway: true,
-                    ..Default::default()
-                },
+                adopted_set_network_policy_request(
+                    pplx_space_sbx_mgr_client::proto::SetNetworkPolicyRequest {
+                        sandbox_id: claim.sandbox_id.to_string(),
+                        policy: policy_proto,
+                        inherit_template,
+                        policy_generation: network_policy_generation,
+                        authority: authority.as_proto_i32(),
+                        sync_to_gateway: true,
+                        ..Default::default()
+                    },
+                    expected_network_policy_ref.as_ref(),
+                    template_default,
+                ),
                 WARM_POOL_SETUP_RPC_TIMEOUT,
             )
             .instrument(tracing::info_span!(
@@ -489,6 +494,22 @@ impl KubernetesSubstrate {
                 "pooled sandbox gateway confirmed a network policy that differs from the \
                  request-resolved policy (sbx-mgr template cache may be stale); rolling back",
             ));
+        }
+        // With a reference, the gateway must also have installed the policy it
+        // names, or its owner's later generation. The value check above still
+        // decides whether a later generation is the request's policy.
+        if let Some(reference) = expected_network_policy_ref.as_ref()
+            && !adopted_policy_ref_confirmed(
+                reference,
+                &set_policy_response.applied_policy_ref,
+                &effective_policy,
+            )
+        {
+            return Err(ControllerError::service_unavailable(format!(
+                "pooled sandbox gateway installed network policy {:?}, not {reference} or a later \
+                 generation of it; rolling back",
+                set_policy_response.applied_policy_ref
+            )));
         }
 
         // Patch the pod's network-policy annotations so that if sbx-mgr ever
@@ -710,6 +731,45 @@ pub(crate) fn adopted_network_policy_annotations<'r>(
         && (confirmed.applied_policy_ref.is_empty()
             || confirmed.applied_policy_ref == reference.to_string());
     names_reference.then_some(Some(reference))
+}
+
+/// The SetNetworkPolicy an adoption sends: `request`, and with a reference,
+/// the reference and, for an inheriting adoption, the template default it
+/// names. Without a reference, `request` is sent as it is.
+pub(crate) fn adopted_set_network_policy_request(
+    mut request: pplx_space_sbx_mgr_client::proto::SetNetworkPolicyRequest,
+    reference: Option<&EffectiveNetworkPolicyRef>,
+    (template_policy, template_generation): (&pplx_space_net_common::NetworkPolicyV1, u64),
+) -> pplx_space_sbx_mgr_client::proto::SetNetworkPolicyRequest {
+    let Some(reference) = reference else {
+        return request;
+    };
+    request.expected_policy_ref = reference.to_string();
+    if request.inherit_template {
+        request.template_network_policy = Some(template_policy.into());
+        request.template_network_policy_generation = template_generation;
+        request.template_network_policy_authority = PolicyAuthority::Cluster.as_proto_i32();
+    }
+    request
+}
+
+/// Whether the reference a confirmed adoption reports installed, `applied`,
+/// confirms `expected`: it is `expected`, or names the same owner's policy at
+/// a later generation. A gateway that doesn't check a pulled policy against
+/// its reference's digest reports none; that confirms a policy without
+/// forward rules, whose value the caller has already compared, and not one
+/// with forward rules.
+pub(crate) fn adopted_policy_ref_confirmed(
+    expected: &EffectiveNetworkPolicyRef,
+    applied: &str,
+    policy: &pplx_space_net_common::NetworkPolicyV1,
+) -> bool {
+    if applied.is_empty() {
+        return !policy.has_egress_forward_rules();
+    }
+    applied
+        .parse::<EffectiveNetworkPolicyRef>()
+        .is_ok_and(|applied| applied.meets(expected))
 }
 
 /// The merge patch an adopted pod's network-policy annotations get: the
