@@ -141,3 +141,49 @@ fn token_file_cache_refreshes_after_short_ttl() {
         "second"
     );
 }
+
+#[test]
+fn folder_without_a_token_file_falls_back_to_env() {
+    let mut env = pplx_space_test_env::TestEnv::default();
+    env.set(SPACE_INTERNAL_TOKEN_ENV, " env-token ");
+    let dir = tempfile::tempdir().unwrap();
+
+    let token = space_bearer_token_with_default_path(
+        SpaceBearerToken::NodeApi,
+        &env,
+        dir.path().join("node-api.token"),
+    );
+    assert!(matches!(token.as_deref(), Ok("env-token")));
+}
+
+#[test]
+fn default_file_wins_over_env() {
+    let mut env = pplx_space_test_env::TestEnv::default();
+    env.set(SPACE_INTERNAL_TOKEN_ENV, "env-token");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("node-api.token"), "file-token\n").unwrap();
+
+    let token = space_bearer_token_with_default_path(
+        SpaceBearerToken::NodeApi,
+        &env,
+        dir.path().join("node-api.token"),
+    );
+    assert!(matches!(token.as_deref(), Ok("file-token")));
+}
+
+#[test]
+fn missing_token_names_the_default_path_it_tried() {
+    let env = pplx_space_test_env::TestEnv::default();
+    let dir = tempfile::tempdir().unwrap();
+    let tried = dir.path().join("node-api.token");
+
+    let token = space_bearer_token_with_default_path(
+        SpaceBearerToken::NodeApi,
+        &env,
+        dir.path().join("node-api.token"),
+    );
+    assert!(matches!(
+        token,
+        Err(BearerTokenError::Missing { default_path, .. }) if default_path == tried
+    ));
+}
