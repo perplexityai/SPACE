@@ -7,42 +7,43 @@ use pplx_space_execution_spec::{
 };
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_template_model::TemplateName;
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 /// Current sandbox `metadata.json` schema version.
 pub const SANDBOX_ARTIFACT_METADATA_VERSION: u32 = 2;
 const GUEST_ARTIFACT_METADATA_VERSION: u32 = 4;
+/// The version a schema 2 file is written with when its sandbox has empty
+/// disk slots. A release that predates the slots reads a schema 2 file that
+/// holds a count as a file without slots, and it refuses this version. A
+/// guest-image (schema 4) file needs no version of its own: that release
+/// refuses a field it does not know.
+const SLOTTED_ARTIFACT_METADATA_VERSION: u32 = 5;
 
 /// Metadata stored at the sandbox cache root beside `instance/` and `snapshots/`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SandboxArtifactMetadata {
     schema_version: u32,
     pub sandbox_id: SandboxId,
     pub execution: ExecutionMetadata,
     pub template: TemplateName,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<ContentHash>,
     /// Admitted CPU allocation, preserved across snapshots and restores.
     /// Absence on older artifacts does not establish a default allocation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_budget: Option<VcpuCount>,
     /// Admitted guest RAM, independent of the host cgroup overhead.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_memory: Option<MemorySize>,
     /// The guest's vCPU topology where it differs from `cpu_budget`: a
     /// restore keeps the snapshot's vCPUs under whatever allocation it was
     /// given. Absent means the guest runs `cpu_budget` vCPUs. Set through
     /// [`Self::record_guest_vcpu`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     guest_vcpu: Option<VcpuCount>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     guest_image: Option<GuestImageContract>,
     /// Empty disk slots the VM booted with, which a snapshot of it records.
     /// Absent means zero. A release that predates the field cannot boot the
-    /// slots, so a count above zero is written to a guest-image (schema 4)
-    /// file too: that release refuses the file instead of restoring the VM
-    /// without the drives its saved state names.
-    #[serde(default, skip_serializing_if = "EmptyDiskSlots::is_zero")]
+    /// slots, so a file with a count above zero is one that release refuses
+    /// instead of restoring the VM without the drives its saved state names:
+    /// a schema 2 file is written with schema version 5, and a guest-image
+    /// (schema 4) file holds a field that release does not know.
     pub empty_disk_slots: EmptyDiskSlots,
 }
 
@@ -114,6 +115,55 @@ impl SandboxArtifactMetadata {
     }
 }
 
+/// The file as it is written: the fields of [`SandboxArtifactMetadata`] in
+/// their order, under the version the file is written with.
+#[derive(Serialize)]
+struct SandboxArtifactMetadataFile<'a> {
+    schema_version: u32,
+    sandbox_id: &'a SandboxId,
+    execution: &'a ExecutionMetadata,
+    template: &'a TemplateName,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_hash: Option<&'a ContentHash>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpu_budget: Option<&'a VcpuCount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guest_memory: Option<&'a MemorySize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guest_vcpu: Option<&'a VcpuCount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guest_image: Option<&'a GuestImageContract>,
+    #[serde(skip_serializing_if = "EmptyDiskSlots::is_zero")]
+    empty_disk_slots: EmptyDiskSlots,
+}
+
+impl Serialize for SandboxArtifactMetadata {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let slotted = self.schema_version == SANDBOX_ARTIFACT_METADATA_VERSION
+            && !self.empty_disk_slots.is_zero();
+        SandboxArtifactMetadataFile {
+            schema_version: if slotted {
+                SLOTTED_ARTIFACT_METADATA_VERSION
+            } else {
+                self.schema_version
+            },
+            sandbox_id: &self.sandbox_id,
+            execution: &self.execution,
+            template: &self.template,
+            content_hash: self.content_hash.as_ref(),
+            cpu_budget: self.cpu_budget.as_ref(),
+            guest_memory: self.guest_memory.as_ref(),
+            guest_vcpu: self.guest_vcpu.as_ref(),
+            guest_image: self.guest_image.as_ref(),
+            empty_disk_slots: self.empty_disk_slots,
+        }
+        .serialize(serializer)
+    }
+}
+
 #[derive(Deserialize)]
 struct SandboxArtifactMetadataWire {
     schema_version: u32,
@@ -142,8 +192,12 @@ impl<'de> Deserialize<'de> for SandboxArtifactMetadata {
         D: Deserializer<'de>,
     {
         let wire = SandboxArtifactMetadataWire::deserialize(deserializer)?;
+        let slotted = !wire.empty_disk_slots.is_zero();
         let supported = match wire.schema_version {
             SANDBOX_ARTIFACT_METADATA_VERSION => wire.guest_image.is_none(),
+            SLOTTED_ARTIFACT_METADATA_VERSION => {
+                wire.guest_image.is_none() && slotted && wire.unknown.is_empty()
+            }
             GUEST_ARTIFACT_METADATA_VERSION => wire.unknown.is_empty(),
             _ => false,
         };
@@ -153,8 +207,20 @@ impl<'de> Deserialize<'de> for SandboxArtifactMetadata {
                 wire.schema_version
             )));
         }
+        if slotted && wire.schema_version == SANDBOX_ARTIFACT_METADATA_VERSION {
+            return Err(de::Error::custom(
+                "sandbox metadata schema version 2 cannot record empty disk slots",
+            ));
+        }
+        // The slot version is a schema 2 file on disk only: in memory the
+        // metadata keeps one version, and the count says which is written.
+        let schema_version = if wire.schema_version == SLOTTED_ARTIFACT_METADATA_VERSION {
+            SANDBOX_ARTIFACT_METADATA_VERSION
+        } else {
+            wire.schema_version
+        };
         Ok(Self {
-            schema_version: wire.schema_version,
+            schema_version,
             sandbox_id: wire.sandbox_id,
             execution: wire.execution,
             template: wire.template,

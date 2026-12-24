@@ -682,6 +682,7 @@ space_rust_test(
         "src/snapshot_scheduler.rs",
         "src/snapshot_scheduler/retention.rs",
         "src/snapshot_scheduler/tests.rs",
+        "src/snapshot_scheduler/tests/checkpoint_slots.rs",
         "src/snapshot_scheduler/tests/incomplete_checkpoint.rs",
         "src/snapshot_upload.rs",
         "src/snapshot_upload/tests.rs",

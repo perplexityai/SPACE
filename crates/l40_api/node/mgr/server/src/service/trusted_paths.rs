@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use nix::fcntl::{OFlag, open, openat};
 use nix::sys::stat::{Mode, fchmod};
-use nix::unistd::{Gid, Uid, fchown};
+use nix::unistd::{Gid, Uid, UnlinkatFlags, fchown, unlinkat};
 use pplx_space_sandbox_model::SandboxId;
 use tonic::Status;
 
@@ -176,13 +176,39 @@ pub(crate) fn open_regular_file(directory: &File, name: &std::ffi::OsStr) -> Res
     open_regular_file_with_flags(directory, name, OFlag::O_RDONLY)
 }
 
-/// A new, empty regular file. Fails if anything already has the name.
+/// A new, empty regular file. Fails if anything already has the name. A file
+/// this call created is removed again when it fails its check, so a failed
+/// call leaves no name behind.
 pub(super) fn create_empty_file(directory: &File, name: &std::ffi::OsStr) -> Result<File, Status> {
-    open_regular_file_with_flags(
+    create_empty_file_with(directory, name, require_regular_file)
+}
+
+fn create_empty_file_with(
+    directory: &File,
+    name: &std::ffi::OsStr,
+    check: impl FnOnce(&File) -> Result<(), Status>,
+) -> Result<File, Status> {
+    let file = open_file_with_flags(
         directory,
         name,
         OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
-    )
+    )?;
+    let Err(error) = check(&file) else {
+        return Ok(file);
+    };
+    // `O_EXCL` means this call made the name, so the file is its own to
+    // remove. A name that was already taken fails the open above.
+    match unlinkat(directory, Path::new(name), UnlinkatFlags::NoRemoveDir) {
+        Ok(()) => Err(error),
+        Err(errno) => Err(Status::new(
+            error.code(),
+            format!(
+                "{}; could not remove {} ({errno})",
+                error.message(),
+                name.to_string_lossy()
+            ),
+        )),
+    }
 }
 
 pub(super) fn open_bind_target(directory: &File, name: &std::ffi::OsStr) -> Result<File, Status> {
@@ -225,8 +251,18 @@ fn open_regular_file_with_flags(
     name: &std::ffi::OsStr,
     flags: OFlag,
 ) -> Result<File, Status> {
+    let file = open_file_with_flags(directory, name, flags)?;
+    require_regular_file(&file)?;
+    Ok(file)
+}
+
+fn open_file_with_flags(
+    directory: &File,
+    name: &std::ffi::OsStr,
+    flags: OFlag,
+) -> Result<File, Status> {
     require_file_name(name)?;
-    let file = File::from(
+    Ok(File::from(
         openat(
             directory,
             Path::new(name),
@@ -234,7 +270,10 @@ fn open_regular_file_with_flags(
             Mode::from_bits_truncate(0o600),
         )
         .map_err(path_error)?,
-    );
+    ))
+}
+
+fn require_regular_file(file: &File) -> Result<(), Status> {
     let metadata = file.metadata().map_err(path_error)?;
     // A restore-memory bind can retain an inode after its artifact name is
     // retired. Zero links are safe: no other pathname can alias that inode.
@@ -243,7 +282,7 @@ fn open_regular_file_with_flags(
             "snapshot input must be regular and not multiply linked",
         ));
     }
-    Ok(file)
+    Ok(())
 }
 
 pub(super) fn reown(file: &File, uid: u32) -> Result<(), Status> {

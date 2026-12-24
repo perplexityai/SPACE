@@ -174,8 +174,9 @@ fn guest_vcpu_is_recorded_only_where_older_readers_tolerate_it() {
 }
 
 /// A sandbox without slots writes the metadata it wrote before the count
-/// existed. A count above zero is written to both schemas, and one above the
-/// maximum makes the file unreadable rather than a smaller count.
+/// existed. A count above zero is read back from the slot version and from a
+/// guest-image file, and one above the maximum makes the file unreadable
+/// rather than a smaller count.
 #[test]
 fn metadata_records_empty_disk_slots_only_above_zero() {
     let metadata = SandboxArtifactMetadata::new(
@@ -192,7 +193,7 @@ fn metadata_records_empty_disk_slots_only_above_zero() {
         serde_json::to_value(metadata.with_empty_disk_slots(EmptyDiskSlots::default())).unwrap(),
         legacy
     );
-    for version in [2, 4] {
+    for version in [5, 4] {
         let mut recorded = legacy.clone();
         recorded["schema_version"] = version.into();
         recorded["empty_disk_slots"] = 3.into();
@@ -202,6 +203,124 @@ fn metadata_records_empty_disk_slots_only_above_zero() {
         recorded["empty_disk_slots"] = (EmptyDiskSlots::MAX + 1).into();
         assert!(
             serde_json::from_value::<SandboxArtifactMetadata>(recorded).is_err(),
+            "schema {version}"
+        );
+    }
+}
+
+fn slots(count: u8) -> EmptyDiskSlots {
+    EmptyDiskSlots::new(count).unwrap()
+}
+
+fn schema_2_metadata() -> SandboxArtifactMetadata {
+    SandboxArtifactMetadata::new(
+        SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3a3a2").unwrap(),
+        ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![]),
+        TemplateName::parse("seed").unwrap(),
+        None,
+    )
+}
+
+fn opaque_guest_image() -> GuestImageContract {
+    use pplx_space_execution_spec::guest_image::{
+        GuestAgent, GuestDiskLayout, GuestNetwork, GuestReadiness,
+    };
+    GuestImageContract::new(
+        GuestDiskLayout::OpaqueRawDisk,
+        GuestReadiness::TcpService {
+            port: std::num::NonZeroU16::new(3389).unwrap(),
+        },
+        GuestNetwork::SlotDhcpV1,
+        GuestAgent::Absent,
+    )
+    .unwrap()
+}
+
+/// A release that predates the slots reads a schema 2 file with a count as a
+/// file without slots, so the count moves the file to a version that release
+/// refuses. The metadata in memory stays schema 2, with its guest vCPUs.
+#[test]
+fn a_count_above_zero_is_written_in_a_version_an_older_reader_refuses() {
+    let vcpus = |count| Some(VcpuCount::try_from_u32(count).unwrap());
+    let mut metadata = schema_2_metadata()
+        .with_cpu_budget(vcpus(8))
+        .with_empty_disk_slots(slots(2));
+    metadata.record_guest_vcpu(vcpus(2));
+    assert_eq!(metadata.schema_version(), 2);
+
+    let written = serde_json::to_value(&metadata).unwrap();
+    assert_eq!(written["schema_version"], 5);
+    assert_eq!(written["empty_disk_slots"], 2);
+    assert_eq!(written["guest_vcpu"], 2);
+
+    let read = serde_json::from_value::<SandboxArtifactMetadata>(written.clone()).unwrap();
+    assert_eq!(read, metadata);
+    assert_eq!(read.schema_version(), 2);
+    assert_eq!(read.effective_guest_vcpu(), vcpus(2));
+    assert_eq!(serde_json::to_value(&read).unwrap(), written);
+
+    // Without the count the same sandbox writes a schema 2 file again.
+    let without = serde_json::to_value(read.with_empty_disk_slots(slots(0))).unwrap();
+    assert_eq!(without["schema_version"], 2);
+    assert_eq!(without.get("empty_disk_slots"), None);
+}
+
+/// The slot version says the file holds a count and nothing a schema 2 reader
+/// does not know. A file that says otherwise is refused, not read as the
+/// nearest valid one.
+#[test]
+fn the_slot_version_is_strict() {
+    let refused = |document: &serde_json::Value| {
+        serde_json::from_value::<SandboxArtifactMetadata>(document.clone())
+            .unwrap_err()
+            .to_string()
+    };
+    let slotted =
+        serde_json::to_value(schema_2_metadata().with_empty_disk_slots(slots(3))).unwrap();
+    assert_eq!(slotted["schema_version"], 5);
+
+    let mut zero = slotted.clone();
+    zero["empty_disk_slots"] = 0.into();
+    assert!(refused(&zero).contains("schema version 5"), "count 0");
+    let mut missing = slotted.clone();
+    missing.as_object_mut().unwrap().remove("empty_disk_slots");
+    assert!(refused(&missing).contains("schema version 5"), "no count");
+    let mut with_image = slotted.clone();
+    with_image["guest_image"] = serde_json::to_value(opaque_guest_image()).unwrap();
+    assert!(
+        refused(&with_image).contains("schema version 5"),
+        "guest image"
+    );
+    let mut extended = slotted.clone();
+    extended["extension"] = serde_json::json!({"nested": [1, 2]});
+    assert!(
+        refused(&extended).contains("schema version 5"),
+        "unknown field"
+    );
+
+    let mut schema_2 = slotted.clone();
+    schema_2["schema_version"] = 2.into();
+    assert!(
+        refused(&schema_2)
+            .contains("sandbox metadata schema version 2 cannot record empty disk slots")
+    );
+
+    let guest_image = schema_2_metadata()
+        .with_guest_image(opaque_guest_image())
+        .with_empty_disk_slots(slots(3));
+    let written = serde_json::to_value(&guest_image).unwrap();
+    assert_eq!(written["schema_version"], 4);
+    assert_eq!(written["empty_disk_slots"], 3);
+    assert_eq!(
+        serde_json::from_value::<SandboxArtifactMetadata>(written.clone()).unwrap(),
+        guest_image
+    );
+
+    for mut document in [slotted, written] {
+        document["empty_disk_slots"] = (EmptyDiskSlots::MAX + 1).into();
+        let version = document["schema_version"].clone();
+        assert!(
+            serde_json::from_value::<SandboxArtifactMetadata>(document).is_err(),
             "schema {version}"
         );
     }

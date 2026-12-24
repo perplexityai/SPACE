@@ -149,6 +149,8 @@ fn checkpoint_context(state: impl Into<SandboxStatus>) -> (CheckpointContext, St
             auto_lifecycle,
             health_lifecycle: crate::watchdog::HealthLifecycleEpochs::default(),
             node_manager: crate::node_manager_transport::fake::unbound_in_absent_dir(),
+            config: crate::config::SandboxConfig::default(),
+            cache_root: CheckpointContext::absent_cache_root(),
         },
         sandbox_id,
     )
@@ -1623,6 +1625,7 @@ fn gc_staging_ids_are_canonical() {
     }
 }
 
+mod checkpoint_slots;
 mod incomplete_checkpoint;
 
 /// `ctx` with its own seal, read from its database, sealed when `sealed`.

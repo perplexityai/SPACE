@@ -1733,6 +1733,8 @@ impl SandboxManagerService {
             health_lifecycle: health_lifecycle.clone(),
             node_manager: options.node_manager.clone(),
             write_gate: write_gate.clone(),
+            config: config.clone(),
+            cache_root: PathBuf::from(CACHE_DIR),
         });
         let snapshot_scheduler = Arc::new(
             crate::snapshot_scheduler::SnapshotScheduler::new_with_ownership(

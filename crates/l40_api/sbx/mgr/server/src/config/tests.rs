@@ -1,4 +1,5 @@
 use super::*;
+use pplx_space_accounts::{SandboxOwner, UserId};
 
 #[test]
 fn only_an_absent_config_uses_defaults() {
@@ -148,8 +149,42 @@ fn a_cold_boot_takes_the_larger_of_the_setting_and_the_recorded_count() {
     }
 }
 
+/// The owner kind after `kind`, with a representative for the kinds that hold
+/// a value. No wildcard arm: a new kind does not compile until this sweep
+/// names it.
+fn owner_kind_after(kind: Option<&SandboxOwnerKind>) -> Option<SandboxOwnerKind> {
+    match kind {
+        None => Some(SandboxOwnerKind::TemplateManager),
+        Some(SandboxOwnerKind::TemplateManager) => Some(SandboxOwnerKind::Builder),
+        Some(SandboxOwnerKind::Builder) => Some(SandboxOwnerKind::Root),
+        Some(SandboxOwnerKind::Root) => Some(SandboxOwnerKind::Deploy),
+        Some(SandboxOwnerKind::Deploy) => Some(SandboxOwnerKind::Dev),
+        Some(SandboxOwnerKind::Dev) => Some(SandboxOwnerKind::Orphaned),
+        Some(SandboxOwnerKind::Orphaned) => Some(SandboxOwner::platform_user(UserId::new()).kind()),
+        Some(SandboxOwnerKind::PlatformUser(_)) => {
+            Some(SandboxOwner::parse("user").unwrap().kind())
+        }
+        Some(SandboxOwnerKind::Local(_)) => None,
+    }
+}
+
+/// Whether the node's setting gives slots to a sandbox of `owner`.
+fn the_setting_counts_for(owner: &SandboxOwnerKind) -> bool {
+    match owner {
+        SandboxOwnerKind::Builder => false,
+        SandboxOwnerKind::TemplateManager
+        | SandboxOwnerKind::Root
+        | SandboxOwnerKind::Deploy
+        | SandboxOwnerKind::Dev
+        | SandboxOwnerKind::Orphaned
+        | SandboxOwnerKind::PlatformUser(_)
+        | SandboxOwnerKind::Local(_) => true,
+    }
+}
+
 /// The setting gives slots to Firecracker sandboxes that are not builders,
-/// and to no other. The recorded count is not the setting's to drop.
+/// and to no other, for every owner kind and every runtime. The recorded
+/// count is not the setting's to drop.
 #[test]
 fn the_setting_counts_for_firecracker_sandboxes_that_are_not_builders() {
     let slots = |count| EmptyDiskSlots::new(count).unwrap();
@@ -157,32 +192,31 @@ fn the_setting_counts_for_firecracker_sandboxes_that_are_not_builders() {
         empty_disk_slots: slots(2),
         ..SandboxConfig::default()
     };
-    for owner in [
-        SandboxOwnerKind::Root,
-        SandboxOwnerKind::Deploy,
-        SandboxOwnerKind::Dev,
-        SandboxOwnerKind::TemplateManager,
-    ] {
-        assert_eq!(
-            node.cold_boot_empty_disk_slots(RuntimeKind::Firecracker, &owner, slots(0)),
-            slots(2),
-            "{owner:?}"
-        );
-    }
-    for (runtime, owner) in [
-        (RuntimeKind::Firecracker, SandboxOwnerKind::Builder),
-        (RuntimeKind::CloudHypervisor, SandboxOwnerKind::Root),
-        (RuntimeKind::Gvisor, SandboxOwnerKind::Root),
-    ] {
-        assert_eq!(
-            node.cold_boot_empty_disk_slots(runtime, &owner, slots(0)),
-            slots(0),
-            "{runtime:?} {owner:?}"
-        );
-        assert_eq!(
-            node.cold_boot_empty_disk_slots(runtime, &owner, slots(1)),
-            slots(1),
-            "{runtime:?} {owner:?}"
-        );
+    // The two kinds that hold a value are the ones the sweep ends with.
+    let platform_user = owner_kind_after(Some(&SandboxOwnerKind::Orphaned)).unwrap();
+    assert!(matches!(platform_user, SandboxOwnerKind::PlatformUser(_)));
+    let local = owner_kind_after(Some(&platform_user)).unwrap();
+    assert!(matches!(local, SandboxOwnerKind::Local(_)));
+
+    let owners: Vec<SandboxOwnerKind> =
+        std::iter::successors(owner_kind_after(None), |kind| owner_kind_after(Some(kind)))
+            .collect();
+    assert_eq!(owners.len(), 8);
+    for owner in &owners {
+        for runtime in RuntimeKind::all() {
+            let setting: u8 =
+                if runtime == RuntimeKind::Firecracker && the_setting_counts_for(owner) {
+                    2
+                } else {
+                    0
+                };
+            for (recorded, booted) in [(0, setting), (1, setting.max(1)), (3, 3)] {
+                assert_eq!(
+                    node.cold_boot_empty_disk_slots(runtime, owner, slots(recorded)),
+                    slots(booted),
+                    "{runtime:?} {owner:?} recorded {recorded}"
+                );
+            }
+        }
     }
 }

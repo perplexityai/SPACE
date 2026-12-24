@@ -1144,6 +1144,8 @@ async fn pause_failed_recovery_fixture(
             health_lifecycle: lifecycle_epochs.clone(),
             node_manager: crate::node_manager_transport::fake::unbound_in_absent_dir(),
             write_gate: write_gate.clone(),
+            config: crate::config::SandboxConfig::default(),
+            cache_root: crate::snapshot_scheduler::CheckpointContext::absent_cache_root(),
         },
     )));
     snapshot_scheduler

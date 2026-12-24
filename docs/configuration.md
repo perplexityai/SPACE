@@ -595,10 +595,38 @@ A sandbox keeps the slots it had. Its cold boot takes the larger of the setting
 and the count the sandbox recorded on the node at its last boot or restore, so
 a lower setting takes no slot away, and neither does 0.
 
-Slot `i` is the drive `slot_<i>`, a sparse 1 MiB file `slot_<i>.img` in the
-sandbox's instance directory, writable, with the rate limiter of the root disk.
-The node creates the files when it launches the VM and refuses the launch when
-it cannot.
+Slot `i` is the drive `slot_<i>`, a sparse 1 MiB file `slot_<i>.img` in the root
+of the VM's Firecracker jail
+(`/space/cache/firecracker/jails/firecracker/<sandbox id>/root`), writable, with
+the rate limiter of the root disk. The node creates the files when it launches
+the VM and refuses the launch when it cannot.
+
+`empty_disk_slots` is raised above 0 only when every sandbox manager and node
+manager of the cluster runs a release that has this setting, and it is set back
+to 0 and the VMs with slots are ended before any of them returns to an older
+release. An older release does not know the count. For example, a node on the
+older release takes a checkpoint of a VM with 2 slots and does not record them;
+the restore of that checkpoint boots with no slot drive while the saved VM state
+names 2.
+
+Two files carry the count. The sandbox's `metadata.json` is written with schema
+version 5 when the count is above 0; a sandbox with a guest image keeps schema
+version 4 and adds the count. An older sandbox manager refuses to read that file
+in either version. The `runtime.json` of a checkpoint has no version of its own:
+an older reader takes the file and drops the count. This is why the rule above
+is for the whole cluster.
+
+A checkpoint of a VM with slots is complete only when its `runtime.json` holds
+the count. When the node's setting gives the sandbox a count above 0 and the
+sandbox's `metadata.json` cannot be read, the checkpoint is refused before the
+VM is paused. When the count is known and `runtime.json` cannot be written, the
+checkpoint fails and its directory is removed. With no slots, a checkpoint goes
+as before.
+
+One case is not covered: the setting is 0, the VM has slots from an earlier boot
+or restore, and its `metadata.json` cannot be read. The checkpoint then
+completes without a count. What a restore of that checkpoint does is not proven:
+no test restores it.
 
 
 ## Object storage and snapshots

@@ -1278,6 +1278,8 @@ impl SandboxManagerService {
                 health_lifecycle: self.watchdog.lifecycle_epochs(),
                 node_manager: self.node_manager.clone(),
                 write_gate: self.write_gate.clone(),
+                config: self.config.clone(),
+                cache_root: self.cache_root().to_path_buf(),
             };
 
             let completion = crate::snapshot_scheduler::do_checkpoint(&ctx, id, &snapshot_name)
