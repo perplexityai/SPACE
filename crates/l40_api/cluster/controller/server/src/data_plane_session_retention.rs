@@ -10,8 +10,8 @@ const DEFAULT_MAX_RECORDS_PER_BATCH: u32 = 5_000;
 /// Native API traffic creates a data-plane session per command/process, so
 /// expired sessions can arrive faster than one batch per tick removes them.
 /// A tick keeps deleting while its batches come back full, up to this many,
-/// which bounds a tick's work at 100,000 sessions.
-const DEFAULT_MAX_BATCHES_PER_TICK: u32 = 20;
+/// which bounds a tick's work at 300,000 sessions, about 1,000 a second.
+const DEFAULT_MAX_BATCHES_PER_TICK: u32 = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconcilerConfig {

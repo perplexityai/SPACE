@@ -32,6 +32,7 @@ struct FakeSink {
     scrub_requests: Arc<Mutex<Vec<Vec<OperationKind>>>>,
     /// Each kind's answers in turn; past them, a scrub of nothing.
     scrubs: Arc<Mutex<HashMap<OperationKind, VecDeque<Scrub>>>>,
+    cancel_after_first: Option<CancellationToken>,
 }
 
 impl FakeSink {
@@ -67,6 +68,9 @@ impl RetentionSink for FakeSink {
         request: PublicOperationGcRequest,
     ) -> Result<PublicOperationGcReport, PublicOperationStoreError> {
         self.requests.lock().unwrap().push(request);
+        if let Some(token) = &self.cancel_after_first {
+            token.cancel();
+        }
         match self.reports.lock().unwrap().pop() {
             Some(Ok(report)) => Ok(report),
             Some(Err(())) => Err(PublicOperationStoreError::InvalidStoredForkResult),
@@ -114,6 +118,7 @@ fn config(max_records_per_batch: u32, max_batches_per_tick: u32) -> ReconcilerCo
         max_records_per_batch,
         max_batches_per_tick,
         payload_scrub_max_records: 10,
+        payload_scrub_max_batches_per_tick: 2,
         payload_scrub_statement_timeout: Duration::from_secs(1),
     }
 }
@@ -197,7 +202,31 @@ async fn tick_stops_at_its_batch_budget() {
 
     assert_eq!(sink.requests().len(), 3);
     assert_eq!(report.idempotency_records_deleted, 30);
-    assert_eq!(sink.scrub_requests().len(), 3);
+    assert_eq!(sink.scrub_requests().len(), 2);
+}
+
+/// When shutdown is requested during a full batch, the tick finishes that
+/// batch, reports it, and starts neither another nor a scrub.
+#[tokio::test]
+async fn tick_stops_between_batches_on_shutdown() {
+    let shutdown = CancellationToken::new();
+    let sink = FakeSink {
+        cancel_after_first: Some(shutdown.clone()),
+        ..FakeSink::default()
+    };
+    for _ in 0..5 {
+        sink.push_report(batch(0, 10));
+    }
+    let reconciler = Reconciler::new(config(10, 20), sink.clone());
+
+    let report = reconciler
+        .tick_until(&shutdown)
+        .await
+        .expect("tick should succeed");
+
+    assert_eq!(sink.requests().len(), 1);
+    assert_eq!(report.idempotency_records_deleted, 10);
+    assert!(sink.scrub_requests().is_empty());
 }
 
 /// A rule scrubs again while its batches come back full. One that times out
@@ -210,7 +239,13 @@ async fn tick_scrubs_full_rules_again_and_leaves_timed_out_ones() {
         [Scrub::Scrubbed(10), Scrub::Scrubbed(10), Scrub::Scrubbed(4)],
     );
     sink.script_scrubs(CREATE, [Scrub::TimedOut]);
-    let reconciler = Reconciler::new(config(10, 20), sink.clone());
+    let reconciler = Reconciler::new(
+        ReconcilerConfig {
+            payload_scrub_max_batches_per_tick: 20,
+            ..config(10, 20)
+        },
+        sink.clone(),
+    );
 
     reconciler.tick().await.expect("tick should succeed");
 
