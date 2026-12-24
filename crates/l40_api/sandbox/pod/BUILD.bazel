@@ -5,6 +5,7 @@ space_rust_library(
     srcs = [
         "src/environment_labels.rs",
         "src/lib.rs",
+        "src/node_fit.rs",
         "src/node_selector.rs",
         "src/placement.rs",
         "src/runtime_upgrade.rs",
@@ -56,6 +57,8 @@ space_rust_test(
         "src/environment_labels.rs",
         "src/environment_labels/tests.rs",
         "src/lib.rs",
+        "src/node_fit.rs",
+        "src/node_fit/tests.rs",
         "src/node_selector.rs",
         "src/node_selector/tests.rs",
         "src/placement.rs",

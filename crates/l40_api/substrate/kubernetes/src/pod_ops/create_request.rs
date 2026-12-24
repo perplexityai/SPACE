@@ -132,6 +132,61 @@ impl KubernetesSubstrate {
         Ok(resolved)
     }
 
+    /// [`Self::egress_forward_rules_placement`] for a Pod built in `context`,
+    /// against the node group and the environment its affinity requires,
+    /// resolved from the current rows. It writes nothing, so a caller runs it
+    /// before it claims an execution or deletes a Pod, and a refusal leaves
+    /// both as they are.
+    pub(super) async fn egress_forward_rules_placement_for_context(
+        &self,
+        sandbox: &Sandbox,
+        context: &PodCreateContext<'_>,
+    ) -> Result<(), SubstrateError> {
+        let placement = self.resolve_node_group_placement(sandbox, context).await?;
+        let environment = self.resolve_pod_environment(sandbox, context).await?;
+        self.egress_forward_rules_placement(
+            sandbox.id,
+            context.direct_node_name(),
+            placement.placement(),
+            environment.as_ref(),
+        )
+    }
+
+    /// [`Self::egress_forward_rules_pod_placement`] for the Pod
+    /// [`Self::sandbox_pod_request`] builds from the same arguments, so the
+    /// check reads the constraints the sent Pod carries.
+    pub(super) fn egress_forward_rules_placement_for_build(
+        &self,
+        sandbox: &Sandbox,
+        execution: &SandboxExecutionRow,
+        inputs: SandboxPodRequestInputs<'_>,
+        pod_create_context: PodCreateContext<'_>,
+    ) -> Result<(), SubstrateError> {
+        let pod = build_sandbox_pod(
+            &sandbox_pod_config(&self.k8s),
+            self.sandbox_pod_request(sandbox, execution, inputs, pod_create_context),
+        );
+        self.egress_forward_rules_pod_placement(sandbox.id, &pod)
+    }
+
+    /// Whether `sandbox_id`'s active execution has a Pod that carries
+    /// `upgrade`'s operation, read as a takeover reads its kept upgrade. A
+    /// pass rendering `upgrade` goes on with that Pod rather than building
+    /// one. It writes nothing.
+    pub(super) async fn execution_pod_carries_upgrade(
+        &self,
+        sandbox_id: SandboxId,
+        upgrade: Option<&crate::pod_runtime_upgrade::PodUpgrade>,
+    ) -> Result<bool, SubstrateError> {
+        let Some(upgrade) = upgrade else {
+            return Ok(false);
+        };
+        Ok(self
+            .kept_runtime_upgrade(sandbox_id)
+            .await?
+            .is_some_and(|carried| carried.upgrade.operation_id == upgrade.operation_id))
+    }
+
     /// [`Self::resolve_node_group_placement`] with the claim discipline
     /// `pod_create_context_for_claim` uses: a claim this call is about to
     /// leave unmaterialized is retired before the error propagates, so the
@@ -164,7 +219,7 @@ impl KubernetesSubstrate {
 
     /// Pass `resolved` through, retiring `claim` first when it failed and the
     /// create is still in flight.
-    async fn retire_unmaterialized_claim_on_error<T>(
+    pub(super) async fn retire_unmaterialized_claim_on_error<T>(
         &self,
         sandbox: &Sandbox,
         claim: &SandboxExecutionClaim,
@@ -428,6 +483,7 @@ impl KubernetesSubstrate {
             network_policy_json,
             network_policy_generation,
             expected_network_policy_ref,
+            egress_forward_rules,
             node_group_placement,
             environment,
             client_id,
@@ -458,6 +514,7 @@ impl KubernetesSubstrate {
             network_policy_generation,
             network_policy_authority: PolicyAuthority::Cluster,
             expected_network_policy_ref,
+            egress_forward_rules,
             vcpu: sandbox_vcpu_option(sandbox),
             memory_mib: sandbox_memory_mib_option(sandbox),
             disk_mib: sandbox_disk_mib_option(sandbox),
@@ -521,6 +578,7 @@ impl KubernetesSubstrate {
                             source,
                             node_group_placement,
                             common.environment.as_ref(),
+                            egress_forward_rules,
                         )
                     }
                     _ => Vec::new(),

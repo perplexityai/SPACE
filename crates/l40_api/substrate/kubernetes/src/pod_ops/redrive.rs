@@ -883,6 +883,28 @@ impl KubernetesSubstrate {
             .filter(|value| !value.trim().is_empty())
             .map(str::to_owned)
             .or_else(|| caller_source_node.map(str::to_string));
+        // A successor whose policy has egress forward rules needs a node it
+        // can run on that publishes the label. Checked before the predecessor
+        // is deleted, so a refusal here keeps the predecessor and its claim.
+        // The check before the successor's create runs again on what that
+        // pass resolves; a refusal there comes after the delete and retires
+        // the successor's claim, so a retry rebuilds.
+        if self
+            .pod_network_policy(sandbox.id)
+            .await?
+            .policy
+            .has_egress_forward_rules()
+        {
+            let successor_context = PodCreateContext::Restore(RestoreContext::UserRestore {
+                suspend_restore_storage_uri,
+                suspend_restore_source_node: source_node_annotation.as_deref(),
+                direct_node_name: None,
+                preferred_node_name: None,
+                runtime_upgrade,
+            });
+            self.egress_forward_rules_placement_for_context(sandbox, &successor_context)
+                .await?;
+        }
         // UID + resourceVersion preconditioned delete: it can only remove the
         // exact pod *state* inspected above. A same-name successor created in
         // the GET->DELETE window has a different UID; a concurrent scheduler
@@ -1152,6 +1174,7 @@ impl KubernetesSubstrate {
                     }
                 })?;
             ensure_network_policy_annotation_size(&network_policy_json)?;
+            let egress_forward_rules = network_policy.policy.has_egress_forward_rules();
             let sandbox_owner = self.store.sandbox_owner_for_user(sandbox.user_id);
             // Inside the guard's block on purpose: a resolution failure here
             // retires the reset claim through `RedriveClaimGuard` rather than
@@ -1162,6 +1185,25 @@ impl KubernetesSubstrate {
             let environment = self
                 .resolve_pod_environment(sandbox, &cross_node_context)
                 .await?;
+            let pod_inputs = SandboxPodRequestInputs {
+                sandbox_owner: &sandbox_owner,
+                auto_lifecycle_json: &auto_lifecycle_json,
+                network_policy_json: &network_policy_json,
+                network_policy_generation: network_policy.generation,
+                expected_network_policy_ref,
+                egress_forward_rules,
+                node_group_placement: node_group_placement.placement(),
+                environment,
+                client_id,
+            };
+            if egress_forward_rules {
+                self.egress_forward_rules_placement_for_build(
+                    sandbox,
+                    &claim.row,
+                    pod_inputs.clone(),
+                    cross_node_context,
+                )?;
+            }
 
             if runtime_upgrade.is_some() {
                 upgrade_pod_sent = true;
@@ -1180,21 +1222,7 @@ impl KubernetesSubstrate {
             };
             let cross_node_pod = match create_sandbox_pod(
                 &self.k8s,
-                self.sandbox_pod_request(
-                    sandbox,
-                    &claim.row,
-                    SandboxPodRequestInputs {
-                        sandbox_owner: &sandbox_owner,
-                        auto_lifecycle_json: &auto_lifecycle_json,
-                        network_policy_json: &network_policy_json,
-                        network_policy_generation: network_policy.generation,
-                        expected_network_policy_ref,
-                        node_group_placement: node_group_placement.placement(),
-                        environment,
-                        client_id,
-                    },
-                    cross_node_context,
-                ),
+                self.sandbox_pod_request(sandbox, &claim.row, pod_inputs, cross_node_context),
             )
             .await
             {

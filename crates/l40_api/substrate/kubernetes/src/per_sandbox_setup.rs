@@ -174,6 +174,15 @@ impl PerSandboxSetup {
         )
     }
 
+    /// Whether the effective policy has egress forward rules, which places the
+    /// cold Pod only on a node that publishes
+    /// [`pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL`].
+    pub(super) fn egress_forward_rules(&self) -> bool {
+        self.network_policy
+            .effective_policy
+            .has_egress_forward_rules()
+    }
+
     /// Cold consumer: serialize the setup into the owned strings a pod runtime
     /// metadata block borrows. Exhaustively destructures `self`, so a new setup
     /// field fails to compile here until handled.
@@ -224,6 +233,7 @@ impl PerSandboxSetup {
         ensure_network_policy_annotation_size(&network_policy_json)?;
 
         Ok(ColdPodMetadata {
+            egress_forward_rules: effective_policy.has_egress_forward_rules(),
             sandbox_owner,
             user_id,
             org_id,
@@ -250,6 +260,8 @@ pub(super) struct ColdPodMetadata {
     network_policy_json: String,
     network_policy_generation: u64,
     expected_network_policy_ref: Option<EffectiveNetworkPolicyRef>,
+    /// Whether `network_policy_json` has egress forward rules.
+    egress_forward_rules: bool,
     authority: PolicyAuthority,
     volume_encryption: bool,
     disk_io_limits: DiskIoLimits,
@@ -276,6 +288,7 @@ impl ColdPodMetadata {
             network_policy_generation: self.network_policy_generation,
             network_policy_authority: self.authority,
             expected_network_policy_ref: self.expected_network_policy_ref.as_ref(),
+            egress_forward_rules: self.egress_forward_rules,
             vcpu: resources.vcpu,
             memory_mib: resources.memory_mib,
             memory_declared,
