@@ -215,7 +215,9 @@ impl Fixture {
     /// stays bound with a reason or is `available` again. A mount that is
     /// cancelled never recorded that the node is asked, and a mount that
     /// stays bound is never cancelled. The call of the store that recorded
-    /// the failure ended the operation.
+    /// the failure ended the operation. A volume that stays bound keeps its
+    /// slot and takes no new mount; one that is `available` gave its slot
+    /// back.
     async fn fails(
         &self,
         reason: &str,
@@ -263,6 +265,25 @@ impl Fixture {
                     (1, 1, 0),
                     "{reason}"
                 );
+                assert_eq!(
+                    self.store.slot(self.org_id, self.volume_id),
+                    Some(FIRST_RESERVATION.slot),
+                    "{reason}"
+                );
+                let failed_bound = self.state();
+                assert_eq!(
+                    self.store
+                        .reserve(MountReservation {
+                            org_id: self.org_id,
+                            operation_id: OperationId::from_uuid(Uuid::now_v7()),
+                            mount: self.mount(),
+                            slots: SLOTS,
+                        })
+                        .await,
+                    Err(ReserveMountError::VolumeInUse),
+                    "{reason}"
+                );
+                assert_eq!(self.state(), failed_bound, "{reason}");
             }
             None => {
                 assert_eq!(
@@ -275,6 +296,11 @@ impl Fixture {
                 assert_eq!(
                     (calls.mark_node_asked, calls.fail, calls.cancel),
                     (0, 0, 1),
+                    "{reason}"
+                );
+                assert_eq!(
+                    self.store.slot(self.org_id, self.volume_id),
+                    None,
                     "{reason}"
                 );
             }
@@ -429,9 +455,16 @@ fn succeeded(result: &OperationExecutionResult, fixture: &Fixture) {
     assert_eq!(result.terminal_error_json, None);
 }
 
+/// The operation waits for its next attempt, and the wait spends none of
+/// its attempts.
 fn requeued(result: &OperationExecutionResult) {
     assert_eq!(result.state, OperationState::Queued);
     assert_eq!(result.retry_after, Some(Duration::from_secs(5)));
+    assert_eq!(
+        result.requeue_reason,
+        PublicOperationRequeueReason::WorkflowProgress
+    );
+    assert_eq!(result.terminal_error_code, None);
     assert_eq!(result.terminal_error_json, None);
 }
 
@@ -913,19 +946,17 @@ async fn a_volume_freed_by_a_failed_mount_can_be_mounted_again() {
 }
 
 #[tokio::test]
-async fn an_unreadable_payload_fails_the_operation_without_a_node_or_store_call() {
+async fn an_unreadable_payload_makes_the_operation_wait_without_a_node_or_store_call() {
     let fixture = Fixture::new(FakeNodeAnswer::Succeeds);
     let mut operation = fixture.reserved().await;
+    let readable = operation.payload.clone();
     operation.payload = json!({"volume_id": fixture.volume_id.to_string()});
 
-    let result = fixture.run(&operation).await;
+    // The attempt cannot tell which mount it would end, so it ends none and
+    // the volume stays reserved for the operation.
+    requeued(&fixture.run(&operation).await);
 
-    assert_eq!(result.state, OperationState::Failed);
-    assert_eq!(result.terminal_error_code, Some(PublicErrorCode::Internal));
-    assert_eq!(
-        result.terminal_error_json,
-        Some(json!({"message": "The operation does not describe a volume mount."}))
-    );
+    assert_eq!(fixture.state(), fixture.attaching(&operation));
     assert_eq!(fixture.node.calls(), vec![]);
     assert_eq!(
         fixture.store.calls(),
@@ -934,6 +965,46 @@ async fn an_unreadable_payload_fails_the_operation_without_a_node_or_store_call(
             ..MountStateCalls::default()
         }
     );
+
+    // An attempt that reads the payload finishes the mount.
+    operation.payload = readable;
+    succeeded(&fixture.run(&operation).await, &fixture);
+}
+
+/// A refusal of the store ends the operation only where it tells that no
+/// mount of the operation is left to end. After every other one the
+/// operation waits for its next attempt.
+#[test]
+fn a_refusal_of_the_store_ends_the_operation_only_where_no_mount_is_left_to_end() {
+    let org_id = OrgId::from_uuid(Uuid::now_v7());
+    let mount = mount(
+        PublicVolumeId::from_uuid(Uuid::now_v7()),
+        PublicSandboxId::from_uuid(Uuid::now_v7()),
+        "/data",
+    );
+    let operation = claimed(org_id, OperationId::new(), &mount);
+    let refused = |error| -> OperationExecutionResult {
+        super::store_refusal(error, "waiting", &operation, &mount).into()
+    };
+
+    for waits in [
+        MountStateError::Unavailable,
+        MountStateError::NodeAsked,
+        MountStateError::ClaimLost,
+        MountStateError::OtherNode,
+        MountStateError::NotFormatted,
+        MountStateError::SandboxGone,
+    ] {
+        requeued(&refused(waits));
+    }
+
+    let not_reserved = refused(MountStateError::NotReserved);
+    assert_eq!(not_reserved.state, OperationState::Failed);
+    assert_eq!(
+        not_reserved.terminal_error_code,
+        Some(PublicErrorCode::Internal)
+    );
+    volume_not_found(&refused(MountStateError::VolumeNotFound));
 }
 
 #[tokio::test]

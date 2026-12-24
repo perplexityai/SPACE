@@ -14,6 +14,7 @@ use http_body_util::BodyExt;
 use pplx_space_accounts::{NodeId, OrgId, UserId};
 use pplx_space_db_test_fixtures::TestDbResult;
 use pplx_space_public_api::{OperationId, OperationKind, PublicSandboxId, PublicVolumeId};
+use pplx_space_sql_locator::sql;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -30,9 +31,9 @@ use crate::{
     },
     public_volume_mount_operations::{
         FileSystemOwner, MountEnd, MountRecord, MountReservation, MountReservationKey,
-        MountStateError, MountStateFuture, MountStateStore, MountTarget, NodeAsked,
-        OperationFailure, OperationSuccess, ReserveMountError, ReservedMount, VolumeFailureReason,
-        VolumeMountNodeError, VolumeMountOperationExecutor,
+        MountStateError, MountStateFuture, MountStateStore, MountTarget, MountTargetError,
+        NodeAsked, OperationFailure, OperationSuccess, ReserveMountError, ReservedMount,
+        VolumeFailureReason, VolumeMountNodeError, VolumeMountOperationExecutor,
         admission::{
             MountAdmission, MountAdmissionRequest, MountAdmissionStore, MountAdmissionUnavailable,
             mount_operation, refused_reservation,
@@ -320,10 +321,29 @@ impl Requested {
     /// in the way of `node`. The run holds the operation under the claim of
     /// the store of the API, and the call that ends the mount ends it there.
     async fn run(&self, node: FakeVolumeMountNode) -> TestDbResult<()> {
+        let targets = FakeMountTargets::new(MountTarget {
+            node_id: NodeId::from_uuid(Uuid::now_v7()),
+        });
+        self.run_under(OperationExecutionConfig::default(), targets, node)
+            .await?;
+        Ok(())
+    }
+
+    /// [`Self::run`] under the settings `config` of the dispatcher, with
+    /// `targets` as the place of the sandbox. The answer is the number of
+    /// attempts that the operation had spent when this run claimed it, this
+    /// one counted.
+    async fn run_under(
+        &self,
+        config: OperationExecutionConfig,
+        targets: FakeMountTargets,
+        node: FakeVolumeMountNode,
+    ) -> TestDbResult<i32> {
         let mut claim = self.claim().await?;
         let operation = claim.operations.pop().expect("the mount is claimable");
         assert!(claim.operations.is_empty(), "one request, one operation");
         assert_eq!(operation.id, self.operation_id);
+        let attempts = operation.attempts;
         let claim_token = claim.claim_token.clone();
         self.fixture.mounts.claim_as(operation.id, &claim_token);
         let executor = VolumeMountOperationExecutor::new(
@@ -331,21 +351,32 @@ impl Requested {
                 operations: self.operations.clone(),
                 mounts: self.fixture.mounts.clone(),
             }),
-            Arc::new(FakeMountTargets::new(MountTarget {
-                node_id: NodeId::from_uuid(Uuid::now_v7()),
-            })),
+            Arc::new(targets),
             Arc::new(node),
             NODE_DEADLINE,
         );
         drive_claimed_execution(
             self.operations.clone(),
             claim.claim_token,
-            OperationExecutionConfig::default(),
+            config,
             operation.clone(),
             OperationExecutor::Dispatcher,
             async move { executor.execute(&operation, &claim_token).await },
         )
         .await?;
+        Ok(attempts)
+    }
+
+    /// Make the next attempt of the operation due now, as the time of its
+    /// wait does.
+    async fn wait_is_over(&self) -> TestDbResult<()> {
+        let due = sqlx::query(sql!(
+            "UPDATE public_operations SET next_attempt_at = NOW() WHERE operation_id = $1"
+        ))
+        .bind(self.operation_id.as_uuid())
+        .execute(&self.fixture.db.pool)
+        .await?;
+        assert_eq!(due.rows_affected(), 1);
         Ok(())
     }
 
@@ -410,6 +441,69 @@ async fn a_finished_mount_shows_in_its_operation_and_in_its_volume() -> TestDbRe
     assert_eq!(volume["failure_reason"], Value::Null);
     // The operation has ended, so no claim gets it and no attempt begins.
     assert!(requested.claim().await?.operations.is_empty());
+    Ok(())
+}
+
+/// A mount that waits for the store or for the place of its sandbox spends
+/// none of the attempts of its operation. So the operation is not ended as
+/// failed while its volume is `attaching` and holds its slot, however long
+/// the wait lasts, and the attempt that the store answers finishes the mount.
+#[tokio::test]
+async fn a_mount_that_waits_spends_no_attempt_and_is_not_ended_while_its_volume_is_attaching()
+-> TestDbResult<()> {
+    let requested = Requested::new().await?;
+    let mounts = &requested.fixture.mounts;
+    let slot = mounts.slot(requested.fixture.org_id, requested.volume_id);
+    assert!(slot.is_some());
+    // One attempt is all that the operation has: a wait that spends an
+    // attempt ends it.
+    let config = OperationExecutionConfig {
+        max_retry_attempts: 1,
+        ..OperationExecutionConfig::default()
+    };
+    let target = MountTarget {
+        node_id: NodeId::from_uuid(Uuid::now_v7()),
+    };
+    let node = || FakeVolumeMountNode::new(FakeNodeAnswer::Succeeds);
+
+    for round in 0..4 {
+        // The store of the mounts gives no answer in the first two rounds,
+        // the place of the sandbox none in the next two.
+        let targets = FakeMountTargets::new(target);
+        if round < 2 {
+            mounts.set_records_unavailable(true);
+        } else {
+            mounts.set_records_unavailable(false);
+            targets.set_answer(Err(MountTargetError::Unavailable));
+        }
+
+        let attempts = requested.run_under(config, targets, node()).await?;
+
+        assert_eq!(attempts, 1, "round {round}");
+        let (operation, volume) = requested.shown().await;
+        assert_eq!(operation["state"], "queued", "round {round}: {operation}");
+        assert_eq!(operation["terminal_error"], Value::Null, "round {round}");
+        assert_eq!(volume["state"], "attaching", "round {round}");
+        assert_eq!(volume["attachments"], requested.attachments());
+        assert_eq!(
+            mounts.slot(requested.fixture.org_id, requested.volume_id),
+            slot,
+            "round {round}"
+        );
+        // The operation waits: no claim gets it before its time.
+        assert!(requested.claim().await?.operations.is_empty());
+        requested.wait_is_over().await?;
+    }
+
+    let attempts = requested
+        .run_under(config, FakeMountTargets::new(target), node())
+        .await?;
+
+    assert_eq!(attempts, 1);
+    let (operation, volume) = requested.shown().await;
+    assert_eq!(operation["state"], "succeeded", "{operation}");
+    assert_eq!(volume["state"], "attached");
+    assert_eq!(volume["attachments"], requested.attachments());
     Ok(())
 }
 

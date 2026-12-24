@@ -82,6 +82,15 @@ const PATH_CHECK_ASKS: u32 = 2;
 /// did not answer.
 const STORE_RETRY_AFTER: Duration = Duration::from_secs(5);
 
+/// The result of an attempt that waits: the operation is queued for its next
+/// attempt, and the wait spends none of its attempts. A wait that spent them
+/// would let the last one end the operation as failed while its volume is
+/// still `attaching` and holds its slot, with no attempt left to end the
+/// mount.
+fn waiting(progress: &'static str) -> PublicOperationExecutionResult {
+    PublicOperationExecutionResult::workflow_progress(progress, STORE_RETRY_AFTER)
+}
+
 /// The place of a sandbox that a mounted disk takes. A sandbox boots with a
 /// fixed number of them, counted from zero. The reservation of a volume
 /// chooses the slot; a caller of the public API never names one.
@@ -597,11 +606,14 @@ impl VolumeMountOperationExecutor {
     ///
     /// The answer is [`OperationExecution::Ended`] when that step ended the
     /// operation: the driver records nothing more. Every other attempt
-    /// answers a result for the driver to record, and has ended no mount: an
-    /// attempt that waits for the store, an operation whose volume is not
-    /// reserved for it or is gone (it fails before the node is called), and
-    /// an operation whose outcome the store holds already (it ends with that
-    /// outcome and calls no node).
+    /// answers a result for the driver to record, and has ended no mount.
+    /// That result ends the operation only where no mount of it is left to
+    /// end: its volume is not reserved for it or is gone (it fails before
+    /// the node is called), or the store holds the outcome already (it ends
+    /// with that outcome and calls no node). Every other such attempt waits
+    /// for its next one, and the wait spends none of the attempts of the
+    /// operation: see [`waiting`]. So no count of attempts ends an operation
+    /// whose volume is `attaching`, and nothing bounds that wait in time.
     ///
     /// `operation` is one that `claim_token` held when the attempt began.
     /// The operation store hands no operation that has ended to a claim, so
@@ -636,8 +648,10 @@ impl VolumeMountOperationExecutor {
                     %error,
                     "volume mount operation has an unreadable payload"
                 );
-                return Err(Box::new(internal_failure(
-                    "The operation does not describe a volume mount.",
+                // The payload names the volume, so this attempt can end no
+                // mount. The operation waits for an attempt that reads it.
+                return Err(Box::new(waiting(
+                    "waiting for an attempt that reads the volume mount",
                 )));
             }
         };
@@ -737,12 +751,9 @@ impl VolumeMountOperationExecutor {
         {
             Ok(target) => target,
             Err(MountTargetError::Unavailable) => {
-                return Err(Stopped::Attempt(Box::new(
-                    PublicOperationExecutionResult::retry(
-                        "waiting to read the sandbox of the volume mount",
-                        STORE_RETRY_AFTER,
-                    ),
-                )));
+                return Err(Stopped::Attempt(Box::new(waiting(
+                    "waiting to read the sandbox of the volume mount",
+                ))));
             }
             Err(MountTargetError::SandboxNotFound) => {
                 return Err(step.failed(phase, MountFailure::SandboxGone));
@@ -878,9 +889,9 @@ impl NodeStep<'_> {
     fn refused(
         &self,
         error: MountStateError,
-        waiting: &'static str,
+        progress: &'static str,
     ) -> Box<PublicOperationExecutionResult> {
-        Box::new(store_refusal(error, waiting, self.operation, self.mount))
+        Box::new(store_refusal(error, progress, self.operation, self.mount))
     }
 
     /// Wait until `deadline` for the answer of the node to one command. The
@@ -945,30 +956,24 @@ fn recorded_end(
 }
 
 /// The end of an attempt whose call to the store was refused or not
-/// answered. `waiting` is the progress of an operation that tries again.
+/// answered. `progress` is the progress of an operation that tries again.
+/// The operation ends only where the refusal tells that no mount of it is
+/// left to end.
 fn store_refusal(
     error: MountStateError,
-    waiting: &'static str,
+    progress: &'static str,
     operation: &ClaimedPublicOperation,
     mount: &VolumeMount,
 ) -> PublicOperationExecutionResult {
     match error {
-        MountStateError::Unavailable => {
-            PublicOperationExecutionResult::retry(waiting, STORE_RETRY_AFTER)
-        }
+        MountStateError::Unavailable => waiting(progress),
         // Another attempt of the operation asked the node meanwhile. The
         // next attempt goes on from its record.
-        MountStateError::NodeAsked => PublicOperationExecutionResult::retry(
-            "waiting for another attempt of the volume mount",
-            STORE_RETRY_AFTER,
-        ),
+        MountStateError::NodeAsked => waiting("waiting for another attempt of the volume mount"),
         // Another attempt holds the operation, or the operation has ended.
         // The driver writes a result only under a claim that holds its
         // operation, so it records nothing for this one.
-        MountStateError::ClaimLost => PublicOperationExecutionResult::retry(
-            "the volume mount runs under another claim",
-            STORE_RETRY_AFTER,
-        ),
+        MountStateError::ClaimLost => waiting("the volume mount runs under another claim"),
         MountStateError::NotReserved => not_reserved(operation, mount),
         // No volume is left to change, so the operation is the one write.
         MountStateError::VolumeNotFound => TerminalError {
@@ -978,7 +983,8 @@ fn store_refusal(
         }
         .result(),
         // The steps that the store can refuse for a deleted sandbox end the
-        // mount themselves, so that refusal does not come here.
+        // mount themselves, so that refusal does not come here. None of the
+        // three tells that the mount has ended, so the operation waits.
         MountStateError::OtherNode
         | MountStateError::NotFormatted
         | MountStateError::SandboxGone => {
@@ -989,7 +995,7 @@ fn store_refusal(
                 %error,
                 "the store refused a step of a volume mount"
             );
-            internal_failure("The volume mount is not in the state for this step.")
+            waiting("waiting for the volume mount to be in the state for its next step")
         }
     }
 }
