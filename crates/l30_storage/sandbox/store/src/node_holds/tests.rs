@@ -499,6 +499,55 @@ async fn a_bound_volume_lists_a_row_that_no_placement_column_names() -> TestResu
     Ok(())
 }
 
+/// A row whose snapshot still uploads from the node after its
+/// `target_node_id` moved to another node names the node through neither
+/// placement column and has no bound volume there. It is listed as a drain
+/// blocker by its upload, and its placement is `UploadSource`, not `Volume`.
+#[tokio::test(flavor = "current_thread")]
+async fn an_upload_lists_a_row_that_no_placement_column_names_as_its_source() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node = insert_node(pool).await?;
+    let other = insert_node(pool).await?;
+    let moved = insert(pool, node, case(NodeHoldReason::UploadInFlight).0).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
+    ))
+    .bind(moved)
+    .bind(other)
+    .execute(pool)
+    .await?;
+
+    for residency in [
+        ResidencyEvidence::LifecycleOnly,
+        ResidencyEvidence::NodeCensusAware,
+    ] {
+        let holds = list(pool, node, residency, LIMIT).await?;
+        assert_eq!(holds.total, 1, "{residency}: {:?}", holds.rows);
+        let hold = held(&holds.rows, moved);
+        assert_eq!(
+            hold.placement,
+            NodeHoldPlacement::UploadSource,
+            "{residency}"
+        );
+        assert_eq!(hold.reason, NodeHoldReason::UploadInFlight, "{residency}");
+        assert!(!hold.facts.volume_on_node, "{residency}");
+        assert!(hold.facts.upload_in_flight, "{residency}");
+        assert_eq!(
+            hold.terms,
+            NodeHoldTerms {
+                resident: false,
+                drain_blocker: true,
+                active_resident: false,
+            },
+            "{residency}"
+        );
+    }
+    Ok(())
+}
+
 /// History and other nodes' rows are not holds, and the cap trims the rows
 /// returned without trimming the counts.
 #[tokio::test(flavor = "current_thread")]
