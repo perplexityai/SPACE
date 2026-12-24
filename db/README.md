@@ -575,6 +575,82 @@ read-only query counts the rows that hold it back:
 SELECT COUNT(*) FROM sandbox_runtime_upgrade_outcomes WHERE outcome = 'upgraded';
 ```
 
+## Volume mount facts
+
+`20261223085327_volume_mount_facts` adds five columns to `volumes` and the
+table `volume_device_slots`. The columns are the node that was asked to hold
+the bytes of a volume (`node_id`), the UUID of its file system
+(`filesystem_uuid`), two marks of how far a mount came (`node_asked_at` and
+`formatted_at`) and a counter of the operations that were started on the
+volume (`command_counter`, 0 by default). A row of the table is the slot of
+its sandbox at which the disk of a bound volume is connected.
+`pplx-space-volume-store` writes all of them, and only for a volume that it
+has reserved for a sandbox. A release that applies this migration and reserves
+no volume leaves the four columns NULL, the counter 0 and the table empty, so
+the down goes through. Its down refuses, before it changes the schema, while
+any volume has one of the four columns set or a counter other than 0, or the
+table holds a row. Without `node_id` the bytes of a volume are on a node that
+no row names. Without `filesystem_uuid` and `formatted_at` a volume with data
+looks as if it had no file system, and the next mount would make a new one
+over the data. A counter that starts again at 0 is below what a node has seen,
+so the node would refuse every later command for the volume. These read-only
+queries count the rows that hold it back:
+
+```sql
+SELECT COUNT(*) FROM volumes
+ WHERE node_id IS NOT NULL OR filesystem_uuid IS NOT NULL
+    OR node_asked_at IS NOT NULL OR formatted_at IS NOT NULL
+    OR command_counter <> 0;
+SELECT COUNT(*) FROM volume_device_slots;
+```
+
+An image-only rollback runs no down and keeps the columns and the table, so
+once either count is nonzero, roll the binary back only to a release whose
+store releases a bound volume and removes its slot. A release that does not
+know the table leaves the slot of a bound volume in place. The foreign key of
+`volume_device_slots` then refuses the delete of that volume and a change of
+the sandbox it is bound to, so that release can neither free the volume nor
+delete it. A release that removes the slot can, once it is deployed again.
+Dropping the columns or the table by hand is not the way back, since it loses
+what the down refuses to lose.
+
+A volume that is free again keeps its `node_id` unless the node answered that
+no file of the volume is left on it: the bytes are still on that node, and the
+row is the only record of where they are. The expiry pass and the delete of a
+volume judge a free volume by its age and do not read `node_id`. So a release
+whose control plane asks a node to hold a volume has to hand the bytes of a
+free volume to a cleanup before the row of that volume goes.
+
+## Volume file-system owner
+
+`20261223085328_volume_filesystem_owner` adds nullable `owner_uid` and
+`owner_gid` columns to `volumes`: the user and the group that own the root of
+a volume's file system. `pplx-space-volume-store` writes the pair in the
+transaction that marks that a node is asked, and clears it in the statement
+that frees a volume without a file system. The migration's
+`volumes_owner_check` holds the same rule for every write: both columns are
+set or both are NULL, and a volume that is bound to no sandbox and has no file
+system has neither. A release that applies this migration and never marks a
+node as asked leaves both columns NULL, so the down goes through. Its down
+refuses, before it changes the schema, while any volume has an owner, since
+dropping the columns would lose the owner that a repeat of the command that
+makes a file system must carry, and the owner that a file system was made for.
+This read-only query counts the rows that hold it back:
+
+```sql
+SELECT COUNT(*) FROM volumes
+ WHERE owner_uid IS NOT NULL OR owner_gid IS NOT NULL;
+```
+
+An image-only rollback runs no down and keeps the columns and the check, so
+once that count is nonzero, roll the binary back only to a release whose store
+clears the pair when it frees a volume without a file system. A store that
+frees such a volume and leaves the pair has its write refused by the check:
+the volume stays bound to its sandbox, and that release cannot free it. A
+release that clears the pair can free it once it is deployed again. Dropping
+the columns by hand is not the way back, since it loses the owner of every
+file system that was made.
+
 ## Console password provisioning
 
 The password hash marker `!` locks console password login and rejects existing

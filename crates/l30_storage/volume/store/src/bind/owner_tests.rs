@@ -456,3 +456,38 @@ async fn an_owner_that_is_no_uid_and_gid_is_neither_read_nor_marked() -> TestRes
     assert_eq!(answer, asked(Some(owner(1)), false, 1));
     Ok(())
 }
+
+/// An operation that begins on a bound volume writes no owner. A volume
+/// whose file system was made while the row held no pair has none after
+/// the operation began: after a pass of the cleanup, which begins on a
+/// volume whose attach failed, and after the removal of the sandbox, here
+/// of a mounted volume. Each answer names the raised command counter, so
+/// each operation did begin.
+#[tokio::test]
+async fn an_operation_that_begins_on_a_volume_without_an_owner_writes_none() -> TestResult {
+    let db = test_db().await?;
+    let failed: &[Ask] = &[Ask::Node, Ask::Formatted, Ask::Fail];
+    let mounted: &[Ask] = &[Ask::Node, Ask::Formatted, Ask::Confirm];
+    let cases = [
+        (OperationKind::CleanupPass, failed),
+        (OperationKind::SandboxRemoval, mounted),
+    ];
+    for (n, (kind, asks)) in (1..).zip(cases) {
+        volume_after(&db.pool, n, asks).await?;
+        set_pair(&db.pool, id(n), NO_PAIR).await?;
+
+        let begins = VolumeOperation {
+            org_id: seed_org(),
+            volume_id: id(n),
+            operation_id: operation(50 + n),
+            expected_operation_id: operation(n),
+            kind,
+        };
+        let mut tx = begin(&db.pool).await?;
+        let answer = begin_volume_operation(&mut tx, &begins).await?;
+        tx.commit().await?;
+        assert_eq!(answer, Begin::Begun { command_counter: 2 }, "{kind:?}");
+        assert_eq!(pair(&db.pool, id(n)).await?, NO_PAIR, "{kind:?}");
+    }
+    Ok(())
+}
