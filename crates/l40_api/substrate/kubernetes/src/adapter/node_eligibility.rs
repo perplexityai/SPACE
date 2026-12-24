@@ -95,6 +95,30 @@ pub(crate) fn node_publishes_egress_forward_rules(node: &Node) -> bool {
         .is_some_and(pplx_space_sandbox_pod::node_publishes_egress_forward_rules)
 }
 
+/// Whether `node` is in a node group `placement` admits, which the Pod's
+/// required node-group term places it on. `None` admits every node.
+pub(crate) fn node_in_node_group(node: &Node, placement: Option<&NodeGroupPlacement>) -> bool {
+    placement.is_none_or(|placement| {
+        node_group_label(node).is_some_and(|group| placement.admits_group(group))
+    })
+}
+
+/// Whether `node` publishes `environment` when the Pod requires it. An
+/// environment the Pod only records (`required: false`), or none, admits
+/// every node.
+pub(crate) fn node_publishes_required_environment(
+    node: &Node,
+    environment: Option<&pplx_space_sandbox_pod::PodEnvironment>,
+) -> bool {
+    environment
+        .filter(|environment| environment.required)
+        .is_none_or(|environment| {
+            node.metadata.labels.as_ref().is_some_and(|labels| {
+                pplx_space_sandbox_pod::node_publishes_environment(labels, &environment.reference)
+            })
+        })
+}
+
 /// Whether `node` has a network slot free for one more sandbox pod. `held`
 /// is what a pod the caller will reuse instead of creating already holds
 /// there: it's counted in the node's requests but takes no new slot.
@@ -180,13 +204,17 @@ impl KubernetesSubstrate {
     /// local-only restore or a stopped start), a cached node that doesn't
     /// publish the label refuses, with a message that names the node; a node
     /// the cache doesn't have keeps the pin, with kubelet's affinity check as
-    /// the backstop. Unpinned, it refuses when no schedulable sandbox node
-    /// publishes the label. A cold Node cache passes, and the Pod's required
+    /// the backstop. Unpinned, it refuses when no node the Pod's affinity
+    /// admits publishes the label: a schedulable sandbox node in the node
+    /// group `node_group_placement` admits that publishes the `environment`
+    /// the Pod requires. A cold Node cache passes, and the Pod's required
     /// affinity places it.
     pub(crate) fn egress_forward_rules_placement(
         &self,
         sandbox_id: SandboxId,
         pinned_node: Option<&str>,
+        node_group_placement: Option<&NodeGroupPlacement>,
+        environment: Option<&pplx_space_sandbox_pod::PodEnvironment>,
     ) -> Result<(), SubstrateError> {
         if !self.k8s.caches.nodes_ready() {
             return Ok(());
@@ -210,6 +238,8 @@ impl KubernetesSubstrate {
         let labeled = self.k8s.caches.nodes.state().iter().any(|node| {
             node_schedulable(node)
                 && selector.matches(node)
+                && node_in_node_group(node, node_group_placement)
+                && node_publishes_required_environment(node, environment)
                 && node_publishes_egress_forward_rules(node)
         });
         if labeled {
@@ -218,7 +248,7 @@ impl KubernetesSubstrate {
             Err(SubstrateError::Unavailable {
                 message: format!(
                     "sandbox {sandbox_id}'s network policy has egress forward rules, and no \
-                     schedulable sandbox node publishes the {} node label",
+                     schedulable sandbox node it can run on publishes the {} node label",
                     pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL
                 ),
             })

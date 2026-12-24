@@ -66,15 +66,15 @@ async fn activate(
     source_in_v2_drain: bool,
 ) -> Result<Activated, BoxError> {
     let node = worker_node_publishing(node_publishes);
-    activate_on(activation, gate, node, source_in_v2_drain, false).await
+    activate_on(activation, gate, vec![node], source_in_v2_drain, false).await
 }
 
-/// [`activate`] on `node`, with a policy that has egress forward rules when
-/// `forward_rules`.
+/// [`activate`] with `nodes` in the Node cache, the first the sandbox's, with
+/// a policy that has egress forward rules when `forward_rules`.
 async fn activate_on(
     activation: Activation,
     gate: EnvironmentPlacementGate,
-    node: k8s_openapi::api::core::v1::Node,
+    nodes: Vec<k8s_openapi::api::core::v1::Node>,
     source_in_v2_drain: bool,
     forward_rules: bool,
 ) -> Result<Activated, BoxError> {
@@ -142,7 +142,7 @@ async fn activate_on(
         .await?;
     }
     // The subjects' own substrates cache a node that publishes nothing.
-    let mut substrate = cluster.substrate_with_nodes(&db.pool, vec![node]);
+    let mut substrate = cluster.substrate_with_nodes(&db.pool, nodes);
     substrate.k8s.runtime_upgrade_at_activation = RuntimeUpgradeAtActivation::Enabled;
     substrate.k8s.environment_placement = gate;
     let result = match activation {
@@ -472,7 +472,7 @@ async fn an_upgrade_with_forward_rules_and_no_labeled_node_is_released(
     let activated = activate_on(
         activation,
         EnvironmentPlacementGate::Shadow,
-        worker_node_for_forward_rules(false),
+        vec![worker_node_for_forward_rules(false)],
         false,
         true,
     )
@@ -512,7 +512,7 @@ async fn an_upgrade_with_forward_rules_boots_on_a_labeled_node(
     let activated = activate_on(
         activation,
         EnvironmentPlacementGate::Shadow,
-        worker_node_for_forward_rules(true),
+        vec![worker_node_for_forward_rules(true)],
         false,
         true,
     )
@@ -540,10 +540,10 @@ async fn an_upgrade_with_forward_rules_boots_on_a_labeled_node(
 /// A plain start, with no runtime upgrade, of a sandbox whose policy has
 /// egress forward rules: E0 is deprecated and the disk node publishes only
 /// E0, so with the gate on the start boots as recorded on that node. Without
-/// the forward-rules label there, the check refuses it with the retryable
-/// `Unavailable` before any Pod, and the sandbox is `stopped` again with no
-/// activation claim. With the label it boots as recorded on a Pod that
-/// requires the label.
+/// the forward-rules label there, the check before its Pod is built refuses
+/// it with the retryable `Unavailable`, and the sandbox is `stopped` again
+/// with no active execution and no Pod. With the label it boots as recorded
+/// on a Pod that requires the label.
 #[rstest::rstest]
 #[case::unlabeled(false)]
 #[case::labeled(true)]
@@ -567,7 +567,7 @@ async fn a_plain_start_with_forward_rules_needs_its_node_to_publish_the_label(
     let activated = activate_on(
         Activation::StartDeprecated,
         EnvironmentPlacementGate::On,
-        node,
+        vec![node],
         false,
         true,
     )
@@ -588,7 +588,16 @@ async fn a_plain_start_with_forward_rules_needs_its_node_to_publish_the_label(
             "{:?}",
             activated.checkpoints
         );
-        assert_released(&activated, Activation::StartDeprecated).await?;
+        assert_eq!(
+            sandbox_lifecycle(&activated.db.pool, activated.sandbox_id).await?,
+            "stopped"
+        );
+        let active = execution_rows(&activated.db.pool, activated.sandbox_id)
+            .await?
+            .iter()
+            .filter(|execution| execution.active)
+            .count();
+        assert_eq!(active, 0, "the refused start left an active execution");
         return Ok(());
     }
     let result = &activated.result;
@@ -606,6 +615,135 @@ async fn a_plain_start_with_forward_rules_needs_its_node_to_publish_the_label(
         activated.forward_rules.iter().all(|required| *required),
         "{:?}",
         activated.forward_rules
+    );
+    Ok(())
+}
+
+/// A start that renders a runtime upgrade is pinned to its disk's node. With
+/// that node unlabeled and another node labeled, the check before the claim
+/// refuses it on the disk's node, as `Unavailable` naming that node, and
+/// leaves no claim behind.
+#[tokio::test(flavor = "current_thread")]
+async fn an_upgrade_start_is_checked_on_its_disk_node() -> Result<(), BoxError> {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let labels = worker_node_for_forward_rules(true)
+        .metadata
+        .labels
+        .unwrap_or_default();
+    let elsewhere =
+        (*node_with_network_slots("labeled-elsewhere", labels, Some(8), None, true, false)).clone();
+    let activated = activate_on(
+        Activation::Start,
+        EnvironmentPlacementGate::Shadow,
+        vec![worker_node_for_forward_rules(false), elsewhere],
+        false,
+        true,
+    )
+    .await?;
+
+    let error = activated
+        .result
+        .as_ref()
+        .expect_err("the disk's node doesn't publish the forward-rules label");
+    assert!(
+        matches!(error, SubstrateError::Unavailable { message }
+            if message.contains(&format!("node {WORKER_NODE}"))),
+        "{error:?}"
+    );
+    assert!(
+        activated.checkpoints.is_empty(),
+        "{:?}",
+        activated.checkpoints
+    );
+    assert_released(&activated, Activation::Start).await?;
+    Ok(())
+}
+
+/// A resume whose policy has egress forward rules places its upgrade's Pod
+/// on a labeled node and runs out its wait. Its node then stops publishing
+/// the label, and no other node publishes it. A later resume that renders the
+/// same upgrade finds the execution and settles on the Pod it already has:
+/// the refusal the node recorded for it answers the resume and the Pod is
+/// deleted. The forward-rules check doesn't stop it, and nothing new is
+/// placed.
+#[tokio::test(flavor = "current_thread")]
+async fn a_resume_settles_on_its_upgrade_pod_after_the_node_drops_the_label() -> Result<(), BoxError>
+{
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let pool = db.pool.clone();
+    let sandbox_id = SandboxId::new();
+    let (_, cluster) = user_restore_subject(&pool, sandbox_id).await?;
+    block_e0_for_e1(&pool, &[E1]).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET network_policy_override_json = $1,
+                network_policy_generation = 4
+          WHERE id = $2"
+    ))
+    .bind(serde_json::to_value(forward_rules_policy()?)?)
+    .bind(sandbox_id)
+    .execute(&pool)
+    .await?;
+    let mut substrate =
+        cluster.substrate_with_nodes(&pool, vec![worker_node_for_forward_rules(true)]);
+    substrate.k8s.runtime_upgrade_at_activation = RuntimeUpgradeAtActivation::Enabled;
+    cluster.pods.keep_creating();
+    cluster.node.report(Report::InProgress);
+    let earlier = restore_within(&substrate, sandbox_id, Duration::from_millis(800))
+        .await
+        .expect_err("the earlier resume settled");
+    assert!(
+        matches!(
+            earlier,
+            SubstrateError::Timeout { .. } | SubstrateError::RestoreInFlight { .. }
+        ),
+        "{earlier:?}"
+    );
+    assert!(cluster.pods.exists());
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
+          WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(&pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second',
+                updated_at = NOW() - INTERVAL '1 hour'
+          WHERE sandbox_id = $1 AND active"
+    ))
+    .bind(sandbox_id)
+    .execute(&pool)
+    .await?;
+    cluster.node.report(Report::Refused);
+    let mut substrate = cluster.substrate_caching(
+        &pool,
+        cluster.pods.current().into_iter().collect(),
+        vec![worker_node_for_forward_rules(false)],
+    );
+    substrate.k8s.runtime_upgrade_at_activation = RuntimeUpgradeAtActivation::Enabled;
+
+    let error = restore(&substrate, sandbox_id)
+        .await
+        .expect_err("the resume woke a pod that never runs");
+
+    assert!(
+        matches!(&error, SubstrateError::FailedPrecondition { message } if message.contains("was refused before it began")),
+        "{error:?}"
+    );
+    assert!(!cluster.pods.exists(), "the refused pod is still there");
+    assert_eq!(
+        cluster
+            .pods
+            .creates
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
     );
     Ok(())
 }

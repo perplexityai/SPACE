@@ -152,7 +152,7 @@ async fn the_placement_check_needs_a_labeled_node_once_the_node_cache_is_warm() 
     let sandbox_id = SandboxId::new();
     let unlabeled_only = substrate_with_node_cache(&[node("unlabeled", false, 8)], true);
     let refused = unlabeled_only
-        .egress_forward_rules_placement(sandbox_id, None)
+        .egress_forward_rules_placement(sandbox_id, None, None, None)
         .expect_err("no node publishes the label");
     assert!(
         matches!(&refused, SubstrateError::Unavailable { message }
@@ -176,7 +176,7 @@ async fn the_placement_check_needs_a_labeled_node_once_the_node_cache_is_warm() 
         true,
     );
     substrate_with_node_cache(&[cordoned], true)
-        .egress_forward_rules_placement(sandbox_id, None)
+        .egress_forward_rules_placement(sandbox_id, None, None, None)
         .expect_err("an unschedulable labeled node doesn't count");
 
     let mixed = substrate_with_node_cache(
@@ -184,11 +184,11 @@ async fn the_placement_check_needs_a_labeled_node_once_the_node_cache_is_warm() 
         true,
     );
     mixed
-        .egress_forward_rules_placement(sandbox_id, None)
+        .egress_forward_rules_placement(sandbox_id, None, None, None)
         .expect("a labeled node places it");
 
     let cold = substrate_with_node_cache(&[node("unlabeled", false, 8)], false);
-    cold.egress_forward_rules_placement(sandbox_id, None)
+    cold.egress_forward_rules_placement(sandbox_id, None, None, None)
         .expect("a cold Node cache leaves placement to the Pod's affinity");
 }
 
@@ -201,20 +201,20 @@ async fn a_pinned_pod_is_refused_on_a_cached_node_without_the_label() {
     );
 
     let refused = substrate
-        .egress_forward_rules_placement(sandbox_id, Some("unlabeled"))
+        .egress_forward_rules_placement(sandbox_id, Some("unlabeled"), None, None)
         .expect_err("the pinned node doesn't publish the label");
     assert!(
         matches!(&refused, SubstrateError::Unavailable { message } if message.contains("node unlabeled")),
         "{refused:?}"
     );
     substrate
-        .egress_forward_rules_placement(sandbox_id, Some("labeled"))
+        .egress_forward_rules_placement(sandbox_id, Some("labeled"), None, None)
         .expect("a labeled node places it");
     substrate
-        .egress_forward_rules_placement(sandbox_id, Some("not-in-the-cache"))
+        .egress_forward_rules_placement(sandbox_id, Some("not-in-the-cache"), None, None)
         .expect("kubelet stays the backstop for a node the cache doesn't have");
     substrate_with_node_cache(&[node("unlabeled", false, 8)], false)
-        .egress_forward_rules_placement(sandbox_id, Some("unlabeled"))
+        .egress_forward_rules_placement(sandbox_id, Some("unlabeled"), None, None)
         .expect("a cold Node cache keeps the pin");
 }
 
@@ -576,8 +576,8 @@ async fn a_taken_over_restore_with_no_labeled_node_keeps_restoring_and_frees_its
 }
 
 /// The cross-node re-drive builds its successor from scratch, so it checks
-/// placement itself: with no labeled node it creates nothing and gives back
-/// the claim it reset.
+/// placement itself before it deletes its predecessor: with no labeled node
+/// it creates nothing and leaves the predecessor's claim as it was.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cross_node_redrive_with_no_labeled_node_creates_no_successor() -> Result<(), BoxError> {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -615,6 +615,7 @@ async fn a_cross_node_redrive_with_no_labeled_node_creates_no_successor() -> Res
         .store
         .ensure_active_execution_claim(sandbox_id)
         .await?;
+    let before = format!("{:?}", execution_rows(&db.pool, sandbox_id).await?);
 
     let outcome = substrate
         .redrive_unschedulable_restore_cross_node_recorded(
@@ -636,6 +637,213 @@ async fn a_cross_node_redrive_with_no_labeled_node_creates_no_successor() -> Res
         creates.lock().unwrap().is_empty(),
         "no successor was created"
     );
-    assert_eq!(creating_executions(&db.pool, sandbox_id).await?, 0);
+    assert_eq!(
+        format!("{:?}", execution_rows(&db.pool, sandbox_id).await?),
+        before,
+        "the predecessor's execution rows changed"
+    );
+    Ok(())
+}
+
+/// `node` labeled with node group `group` and, when given, with the usable
+/// label of environment `environment`.
+fn labeled_node_in(
+    name: &str,
+    group: &str,
+    environment: Option<&pplx_space_execution_spec::EnvironmentReference>,
+) -> Arc<k8s_openapi::api::core::v1::Node> {
+    let mut labels = SandboxPodConfigValues::default()
+        .base_node_selector()
+        .into_labels();
+    labels.insert(
+        EGRESS_FORWARD_RULES_NODE_LABEL.to_string(),
+        EGRESS_FORWARD_RULES_NODE_LABEL_VALUE.to_string(),
+    );
+    labels.insert(
+        pplx_space_sandbox_pod::SANDBOX_NODE_GROUP_LABEL.to_string(),
+        group.to_string(),
+    );
+    if let Some(environment) = environment {
+        labels.insert(
+            pplx_space_sandbox_pod::environment_label_key(environment),
+            pplx_space_sandbox_pod::ENVIRONMENT_USABLE_LABEL_VALUE.to_string(),
+        );
+    }
+    node_with_network_slots(name, labels, Some(8), None, true, false)
+}
+
+/// The `workers` default group's placement for a generic `seed` template.
+fn workers_placement() -> pplx_space_sandbox_pod::NodeGroupPlacement {
+    let template = pplx_space_node_model::TemplateCompatSpec {
+        name: pplx_space_template_model::TemplateName::parse("seed").expect("valid template name"),
+        org_id: None,
+        visibility: pplx_space_template_model::TemplateVisibility::Generic,
+    };
+    pplx_space_sandbox_pod::NodeGroupPlacement::for_caller(
+        Some(pplx_space_accounts::OrgId::new()),
+        &template,
+        &[pplx_space_node_model::NodeGroup {
+            id: pplx_space_node_model::NodeGroupId::new(),
+            name: pplx_space_node_model::NodeGroupName::parse("workers").expect("valid group name"),
+            policy: pplx_space_node_model::NodeGroupPolicy::Generic { is_default: true },
+            template_allowlist: std::collections::BTreeSet::new(),
+        }],
+    )
+    .expect("a generic group admits a generic template")
+}
+
+/// An unpinned Pod may run only in its node group and, when its environment
+/// is required, on a node publishing that environment, so only a labeled
+/// node there satisfies the check.
+#[tokio::test(flavor = "current_thread")]
+async fn only_a_labeled_node_in_the_pods_group_and_environment_satisfies_the_check() {
+    let sandbox_id = SandboxId::new();
+    let environment: pplx_space_execution_spec::EnvironmentReference =
+        "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+            .parse()
+            .expect("valid environment reference");
+    let required = pplx_space_sandbox_pod::PodEnvironment {
+        reference: environment,
+        required: true,
+    };
+    let placement = workers_placement();
+
+    let other_group = substrate_with_node_cache(
+        &[labeled_node_in(
+            "other-group",
+            "org-b-1",
+            Some(&environment),
+        )],
+        true,
+    );
+    let error = other_group
+        .egress_forward_rules_placement(sandbox_id, None, Some(&placement), Some(&required))
+        .expect_err("the labeled node is outside the Pod's node group");
+    assert!(is_placement_refusal(&error), "{error:?}");
+
+    let other_environment = substrate_with_node_cache(
+        &[labeled_node_in("other-environment", "workers", None)],
+        true,
+    );
+    let error = other_environment
+        .egress_forward_rules_placement(sandbox_id, None, Some(&placement), Some(&required))
+        .expect_err("the labeled node doesn't publish the Pod's environment");
+    assert!(is_placement_refusal(&error), "{error:?}");
+    let not_required = pplx_space_sandbox_pod::PodEnvironment {
+        reference: environment,
+        required: false,
+    };
+    other_environment
+        .egress_forward_rules_placement(sandbox_id, None, Some(&placement), Some(&not_required))
+        .expect("an environment the Pod doesn't require doesn't narrow the set");
+
+    let in_set = substrate_with_node_cache(
+        &[labeled_node_in("in-set", "workers", Some(&environment))],
+        true,
+    );
+    in_set
+        .egress_forward_rules_placement(sandbox_id, None, Some(&placement), Some(&required))
+        .expect("a labeled node in the Pod's group and environment satisfies the check");
+}
+
+/// With node-group placement on, the re-drive's successor may run only in the
+/// sandbox's node group. A labeled node outside it doesn't satisfy the check:
+/// the re-drive creates no successor and leaves its predecessor's claim as it
+/// was.
+#[tokio::test(flavor = "current_thread")]
+async fn a_redrive_with_the_only_labeled_node_outside_its_group_keeps_its_predecessor()
+-> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    pplx_space_template_store::templates::insert_if_absent(
+        &db.pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: pplx_space_template_model::TemplateId::new(),
+            name: "seed",
+            description: None,
+            org_id: None,
+            visibility: pplx_space_template_model::TemplateVisibility::Generic,
+            network_policy: &pplx_space_net_common::NetworkPolicyV1::deny_all(),
+            desired_state: pplx_space_template_model::TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or("the seed template already exists")?;
+    if !pplx_space_node_group_store::insert_default_node_group(
+        &db.pool,
+        pplx_space_node_model::NodeGroupId::new(),
+        &pplx_space_node_model::NodeGroupName::parse("workers")?,
+    )
+    .await?
+    {
+        return Err("a default node group already exists".into());
+    }
+    let unlabeled = (*node("unlabeled", false, 8)).clone();
+    let outside = (*labeled_node_in("outside", "org-b-1", None)).clone();
+    let (sandbox_id, substrate, creates) =
+        suspended_forward_rules_sandbox(&db.pool, vec![unlabeled, outside]).await?;
+    let substrate = KubernetesSubstrate {
+        node_group_placement: NodeGroupPlacementResolver::new(db.pool.clone(), true),
+        ..substrate
+    };
+    let restore = substrate
+        .store
+        .begin_restore_lifecycle(sandbox_id, false)
+        .await?;
+    let token = restore
+        .restore_lease_token()
+        .ok_or("a user restore carries a lease token")?;
+    let sandbox = fetch_sandbox(&db.pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox must be visible")?;
+    let owner = substrate
+        .store
+        .prepare_wake_sandbox(&sandbox, sandbox_id, Some(restore))
+        .await?;
+    let created = substrate
+        .store
+        .ensure_active_execution_claim(sandbox_id)
+        .await?;
+    substrate
+        .store
+        .assign_activation_attempt(
+            sandbox_id,
+            created.row.generation,
+            SandboxActivationAttemptId::new(),
+            SandboxTransitionTargetState::Started,
+        )
+        .await?;
+    let claim = substrate
+        .store
+        .ensure_active_execution_claim(sandbox_id)
+        .await?;
+    let before = format!("{:?}", execution_rows(&db.pool, sandbox_id).await?);
+
+    let outcome = substrate
+        .redrive_unschedulable_restore_cross_node_recorded(
+            crate::metrics::sandbox::restore::RedrivePath::Retry,
+            &owner.sandbox,
+            &claim,
+            SandboxLifecycle::Restoring,
+            Some("unlabeled"),
+            Some(URI),
+            Some(token),
+            None,
+            None,
+        )
+        .await;
+
+    let error = outcome
+        .err()
+        .ok_or("no node in the sandbox's group publishes the label")?;
+    assert!(is_placement_refusal(&error), "{error:?}");
+    assert!(
+        creates.lock().unwrap().is_empty(),
+        "no successor was created"
+    );
+    assert_eq!(
+        format!("{:?}", execution_rows(&db.pool, sandbox_id).await?),
+        before,
+        "the predecessor's execution rows changed"
+    );
     Ok(())
 }

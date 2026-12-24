@@ -56,8 +56,9 @@ use create_execution::create_ready_timeout_error;
 pub(crate) use create_execution::{KueueTimeoutCleanupTarget, KueueTimeoutResolution};
 pub(super) use node_eligibility::{
     NetworkSlotCapacityPreflight, network_slot_capacity_preflight, network_slot_headroom,
-    node_network_slot_available, node_not_placement_blocked, node_publishes_egress_forward_rules,
-    node_schedulable, node_services_not_ready,
+    node_in_node_group, node_network_slot_available, node_not_placement_blocked,
+    node_publishes_egress_forward_rules, node_publishes_required_environment, node_schedulable,
+    node_services_not_ready,
 };
 #[cfg(test)]
 pub(super) use pooled::PooledPodEnvironment;

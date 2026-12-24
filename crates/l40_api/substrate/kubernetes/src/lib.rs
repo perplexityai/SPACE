@@ -1444,9 +1444,7 @@ impl KubernetesSubstrate {
         let narrowed: Option<Vec<std::sync::Arc<Node>>> = node_group_placement.map(|placement| {
             eligible
                 .iter()
-                .filter(|node| {
-                    node_group_label(node).is_some_and(|group| placement.admits_group(group))
-                })
+                .filter(|node| adapter::node_in_node_group(node, Some(placement)))
                 .cloned()
                 .collect()
         });
@@ -1478,14 +1476,7 @@ impl KubernetesSubstrate {
             environment.filter(|env| env.required).map(|env| {
                 in_set
                     .iter()
-                    .filter(|node| {
-                        node.metadata.labels.as_ref().is_some_and(|labels| {
-                            pplx_space_sandbox_pod::node_publishes_environment(
-                                labels,
-                                &env.reference,
-                            )
-                        })
-                    })
+                    .filter(|node| adapter::node_publishes_required_environment(node, Some(env)))
                     .cloned()
                     .collect()
             });

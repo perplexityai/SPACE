@@ -64,6 +64,22 @@ impl KubernetesSubstrate {
         result
     }
 
+    /// The environment a cold create's Pod boots: the fork source's disk
+    /// artifact's, or else the requested template build's.
+    async fn cold_pod_environment(
+        &self,
+        request: &CreateExecutionRequest<'_>,
+    ) -> Result<Option<pplx_space_sandbox_pod::PodEnvironment>, SubstrateError> {
+        match (&request.restore_from, request.template_ref.content_hash) {
+            (Some(restore), _) => self.fork_pod_environment(restore.snapshot_id).await,
+            (None, Some(content_hash)) => {
+                self.template_pod_environment(request.template_ref.template.as_str(), content_hash)
+                    .await
+            }
+            (None, None) => Ok(None),
+        }
+    }
+
     async fn execute_create_execution_inner<'a>(
         &'a self,
         request: CreateExecutionRequest<'a>,
@@ -104,25 +120,6 @@ impl KubernetesSubstrate {
         // Pod's policy can run on.
         let setup = PerSandboxSetup::from_create_request(&request);
         let egress_forward_rules = setup.egress_forward_rules();
-        if egress_forward_rules
-            && let Err(error) = self.egress_forward_rules_placement(sandbox_id, None)
-        {
-            crate::metrics::sandbox::api::create_step_error(
-                sandbox_uuid,
-                request.metric_identity,
-                "fc",
-                Some(request.template_ref.template.as_str()),
-                "execution_create",
-                EGRESS_FORWARD_RULES_NODE_UNAVAILABLE_REASON,
-                None,
-            );
-            tracing::warn!(
-                sandbox_id = %sandbox_id,
-                %error,
-                "create_execution rejected: no node publishes the egress-forward-rules label"
-            );
-            return Err(error);
-        }
 
         match network_slot_capacity_preflight(
             &self.k8s.caches.nodes.state(),
@@ -186,6 +183,39 @@ impl KubernetesSubstrate {
                 request.template_ref.template.as_str(),
             )
             .await?;
+
+        // A Pod whose policy has egress forward rules needs a node its
+        // affinity admits that publishes the label: in the node group above,
+        // publishing the environment the Pod requires. Its environment is
+        // resolved here for the check, and the Pod uses it.
+        let forward_rules_environment = if egress_forward_rules {
+            let environment = self.cold_pod_environment(&request).await?;
+            if let Err(error) = self.egress_forward_rules_placement(
+                sandbox_id,
+                None,
+                node_group_placement.placement(),
+                environment.as_ref(),
+            ) {
+                crate::metrics::sandbox::api::create_step_error(
+                    sandbox_uuid,
+                    request.metric_identity,
+                    "fc",
+                    Some(request.template_ref.template.as_str()),
+                    "execution_create",
+                    EGRESS_FORWARD_RULES_NODE_UNAVAILABLE_REASON,
+                    None,
+                );
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    %error,
+                    "create_execution rejected: no node publishes the egress-forward-rules label"
+                );
+                return Err(error);
+            }
+            Some(environment)
+        } else {
+            None
+        };
 
         let requested_attempt_id = pplx_space_sandbox_model::SandboxActivationAttemptId::new();
         let execution = match self
@@ -399,18 +429,9 @@ impl KubernetesSubstrate {
                         })
                 })
                 .transpose()?;
-            // The pod boots the fork source's disk artifact, or else the
-            // requested template build.
-            let environment = match (&request.restore_from, request.template_ref.content_hash) {
-                (Some(restore), _) => self.fork_pod_environment(restore.snapshot_id).await?,
-                (None, Some(content_hash)) => {
-                    self.template_pod_environment(
-                        request.template_ref.template.as_str(),
-                        content_hash,
-                    )
-                    .await?
-                }
-                (None, None) => None,
+            let environment = match forward_rules_environment {
+                Some(environment) => environment,
+                None => self.cold_pod_environment(&request).await?,
             };
             Ok::<_, SubstrateError>((cold_metadata, fork_restore, environment))
         }

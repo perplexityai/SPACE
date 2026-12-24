@@ -883,6 +883,27 @@ impl KubernetesSubstrate {
             .filter(|value| !value.trim().is_empty())
             .map(str::to_owned)
             .or_else(|| caller_source_node.map(str::to_string));
+        // A successor whose policy has egress forward rules needs a node it
+        // can run on that publishes the label. Checked before the predecessor
+        // is deleted, so a refusal leaves it and its claim as they are; the
+        // check before the successor's create runs again on what that pass
+        // resolves.
+        if self
+            .pod_network_policy(sandbox.id)
+            .await?
+            .policy
+            .has_egress_forward_rules()
+        {
+            let successor_context = PodCreateContext::Restore(RestoreContext::UserRestore {
+                suspend_restore_storage_uri,
+                suspend_restore_source_node: source_node_annotation.as_deref(),
+                direct_node_name: None,
+                preferred_node_name: None,
+                runtime_upgrade,
+            });
+            self.egress_forward_rules_placement_for_context(sandbox, &successor_context)
+                .await?;
+        }
         // UID + resourceVersion preconditioned delete: it can only remove the
         // exact pod *state* inspected above. A same-name successor created in
         // the GET->DELETE window has a different UID; a concurrent scheduler
@@ -1153,9 +1174,6 @@ impl KubernetesSubstrate {
                 })?;
             ensure_network_policy_annotation_size(&network_policy_json)?;
             let egress_forward_rules = network_policy.policy.has_egress_forward_rules();
-            if egress_forward_rules {
-                self.egress_forward_rules_placement(sandbox.id, None)?;
-            }
             let sandbox_owner = self.store.sandbox_owner_for_user(sandbox.user_id);
             // Inside the guard's block on purpose: a resolution failure here
             // retires the reset claim through `RedriveClaimGuard` rather than
@@ -1166,6 +1184,14 @@ impl KubernetesSubstrate {
             let environment = self
                 .resolve_pod_environment(sandbox, &cross_node_context)
                 .await?;
+            if egress_forward_rules {
+                self.egress_forward_rules_placement(
+                    sandbox.id,
+                    None,
+                    node_group_placement.placement(),
+                    environment.as_ref(),
+                )?;
+            }
 
             if runtime_upgrade.is_some() {
                 upgrade_pod_sent = true;

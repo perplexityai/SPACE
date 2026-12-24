@@ -797,25 +797,59 @@ impl KubernetesSubstrate {
         // it deletes a Pod or replaces a claim, or when it builds a Pod. A pass
         // that keeps or hydrates a Pod doesn't read it.
         let mut pod_policy: Option<PodNetworkPolicy> = None;
-        // A pass that renders a new runtime upgrade, and any pass for a
-        // stopped sandbox, checks for a node that publishes the
-        // egress-forward-rules label before it claims the execution, so a
-        // refusal leaves no claim behind. Outside an evacuation, the Pod is
-        // pre-bound to the source or disk node when the pass has no storage
-        // URI.
-        if (runtime_upgrade.is_some() || materialization_lifecycle == SandboxLifecycle::Stopped)
-            && !runtime_upgrade_kept
-        {
+        // A pass that renders a new runtime upgrade checks for a node it can
+        // run on that publishes the egress-forward-rules label before it
+        // claims the execution, so a refusal leaves no claim behind. A pass
+        // whose active execution already has a Pod carrying this upgrade
+        // skips it and goes on to adopt, hydrate or settle that Pod; the
+        // check before a Pod is built covers any new one. Outside an
+        // evacuation, the Pod is pre-bound to the source node, or a start's
+        // to its disk's node, when the pass has no storage URI.
+        if runtime_upgrade.is_some() && !runtime_upgrade_kept {
             let policy = self.pod_network_policy(sandbox_id).await?;
-            if policy.policy.has_egress_forward_rules() {
-                let evacuation = matches!(
-                    restore.map(|intent| &intent.pod_placement),
-                    Some(RestorePodPlacement::Evacuation { .. })
-                );
-                let pinned_node = (!evacuation && suspend_restore_storage_uri.is_none())
-                    .then_some(suspend_restore_source_node)
-                    .flatten();
-                self.egress_forward_rules_placement(sandbox_id, pinned_node)?;
+            if policy.policy.has_egress_forward_rules()
+                && !self
+                    .execution_pod_carries_upgrade(sandbox_id, runtime_upgrade.as_ref())
+                    .await?
+            {
+                let disk_node = if materialization_lifecycle == SandboxLifecycle::Stopped
+                    && suspend_restore_source_node.is_none()
+                    && suspend_restore_storage_uri.is_none()
+                {
+                    self.disk_node_name(sandbox_id).await?
+                } else {
+                    None
+                };
+                let source_node = suspend_restore_source_node.or(disk_node.as_deref());
+                let context = match restore.map(|intent| &intent.pod_placement) {
+                    Some(RestorePodPlacement::Evacuation { .. }) => {
+                        PodCreateContext::Restore(RestoreContext::Evacuation {
+                            suspend_restore_storage_uri,
+                            extra_tolerations: &[],
+                            extra_required_affinity: None,
+                            stopped_materialization: stopped_materialization_artifact_id.map(
+                                |artifact_id| StoppedMaterialization {
+                                    artifact_id,
+                                    excluded_node_names: &[],
+                                },
+                            ),
+                        })
+                    }
+                    Some(RestorePodPlacement::SourceAffine) | None => {
+                        PodCreateContext::Restore(RestoreContext::UserRestore {
+                            suspend_restore_storage_uri,
+                            suspend_restore_source_node: source_node,
+                            direct_node_name: suspend_restore_storage_uri
+                                .is_none()
+                                .then_some(source_node)
+                                .flatten(),
+                            preferred_node_name: None,
+                            runtime_upgrade: runtime_upgrade.as_ref(),
+                        })
+                    }
+                };
+                self.egress_forward_rules_placement_for_context(&sandbox, &context)
+                    .await?;
             }
         }
         // A Pod built in a replaced Pod's place takes the replacement claim's
@@ -2073,8 +2107,12 @@ impl KubernetesSubstrate {
         let expected_network_policy_ref = network_policy.expected_ref(sandbox.id, build)?;
         let egress_forward_rules = network_policy.policy.has_egress_forward_rules();
         if egress_forward_rules {
-            let placement = self
-                .egress_forward_rules_placement(sandbox.id, pod_create_context.direct_node_name());
+            let placement = self.egress_forward_rules_placement(
+                sandbox.id,
+                pod_create_context.direct_node_name(),
+                node_group_placement.placement(),
+                environment.as_ref(),
+            );
             self.retire_unmaterialized_claim_on_error(
                 &sandbox,
                 &claim,

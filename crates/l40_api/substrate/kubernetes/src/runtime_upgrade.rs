@@ -749,7 +749,7 @@ impl KubernetesSubstrate {
 
     /// The node holding stopped `sandbox_id`'s disk, which its start is
     /// pinned to (`stopped_restore_plan`); `None` for a disk on no node.
-    async fn disk_node_name(
+    pub(crate) async fn disk_node_name(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<String>, SubstrateError> {
