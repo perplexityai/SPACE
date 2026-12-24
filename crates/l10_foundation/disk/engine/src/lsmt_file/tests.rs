@@ -2,8 +2,11 @@
 //! primitives and of the local file are those of Linux. The upstream tests of `release_space`
 //! are in `sys/release_space/tests.rs`, and those of the local file in
 //! `backend/local/tests.rs`. `probe` is not a test file: it has the two probes of the filesystem
-//! that the tests of direct I/O and of the page cache call, those of the source too.
+//! that the tests of direct I/O and of the page cache call, those of the source too. The
+//! upstream tests of the file helpers are in `tests/carried_file.rs`.
 
+mod carried_file;
+mod port_file;
 mod port_io;
 #[cfg(target_os = "linux")]
 mod port_local;

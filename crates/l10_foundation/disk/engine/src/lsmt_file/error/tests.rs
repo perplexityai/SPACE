@@ -223,3 +223,19 @@ fn context_keeps_the_kind_of_the_error_under_it() {
     let message = refuse_above_four(5).context("write the tail");
     assert_eq!(message.unwrap_err().kind(), FileErrorKind::Other);
 }
+
+/// An error of the index passes through `?` with its own text, as the kind `Other`.
+#[test]
+fn an_index_error_is_taken_over_with_its_text() {
+    fn refuse() -> Result<()> {
+        Err(IndexError::TooManyLayers { count: 300 })?;
+        Ok(())
+    }
+    let err = refuse().unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        IndexError::TooManyLayers { count: 300 }.to_string()
+    );
+    assert_eq!(err.kind(), FileErrorKind::Other);
+    assert!(err.source().is_none());
+}

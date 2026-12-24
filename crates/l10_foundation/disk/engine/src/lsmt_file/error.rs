@@ -4,6 +4,7 @@
 //! struct with a small kind, for a caller that must decide by it.
 
 use crate::lsmt_file::sys::SysError;
+use crate::lsmt_index::index::IndexError;
 use std::error::Error as StdError;
 use std::fmt::Display;
 
@@ -95,6 +96,12 @@ impl From<nix::errno::Errno> for FileError {
 
 impl From<SysError> for FileError {
     fn from(err: SysError) -> Self {
+        Self(Repr::Wrapped(Box::new(err)))
+    }
+}
+
+impl From<IndexError> for FileError {
+    fn from(err: IndexError) -> Self {
         Self(Repr::Wrapped(Box::new(err)))
     }
 }
