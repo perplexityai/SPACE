@@ -69,8 +69,9 @@ impl GuardedClusterPolicyWrites {
 /// `generation`, or `None` when it goes without one: a generation of zero
 /// names no write, an owner the reference format can't carry (empty, or
 /// holding `:`) has no reference, and a policy
-/// [`GuardedClusterPolicyWrites::references`] leaves out goes without. An override's owner is its sandbox at the sandbox's
-/// generation; an inheritor's is its template at the template's generation.
+/// [`GuardedClusterPolicyWrites::references`] leaves out goes without. An
+/// override's owner is its sandbox at the sandbox's generation; an
+/// inheritor's is its template at the template's generation.
 pub fn expected_cluster_policy_ref(
     writes: GuardedClusterPolicyWrites,
     scope: EffectiveNetworkPolicyRefScope,

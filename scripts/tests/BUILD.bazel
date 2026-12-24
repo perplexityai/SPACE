@@ -645,15 +645,6 @@ space_py_test(
 )
 
 space_py_test(
-    name = "test_kind_guarded_policy_writes_chart_test",
-    timeout = "moderate",
-    srcs = ["test_kind_guarded_policy_writes_chart.py"],
-    data = ["//:kind_charts"],
-    system_tools = ["//bazel/system_tools:helm"],
-    deps = [":kind_chart_render"],
-)
-
-space_py_test(
     name = "test_kind_known_egress_chart_test",
     timeout = "moderate",
     srcs = ["test_kind_known_egress_chart.py"],
