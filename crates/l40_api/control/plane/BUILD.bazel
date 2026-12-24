@@ -583,6 +583,7 @@ space_rust_test(
         "src/routes/public/timeout.rs",
         "src/routes/public/timeout/tests.rs",
         "src/routes/public/volumes.rs",
+        "src/routes/public/volumes/delete_after_release_tests.rs",
         "src/routes/public/volumes/postgres.rs",
         "src/routes/public/volumes/tests.rs",
         "src/routes/public/volumes/tests/postgres.rs",

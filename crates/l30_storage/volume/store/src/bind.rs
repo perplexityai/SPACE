@@ -96,7 +96,7 @@ use sqlx::Row;
 use sqlx::postgres::PgRow;
 use uuid::Uuid;
 
-use crate::expired_sql;
+use crate::{expired_sql, judge_locked_volume};
 
 /// Whether a volume is in use. The word is what the `bind_state` column
 /// holds.
@@ -414,33 +414,34 @@ fn other_sandbox() -> DbError {
 /// `None` when no row has that id, when the row is of another organization
 /// and when the volume is expired, as [`crate::volume_by_id`] reads it. Only
 /// an available volume expires, so a bound volume is found at any age.
+///
+/// The expiry is judged in a second statement, after the row lock is held:
+/// [`judge_locked_volume`]. The statement that takes the lock can wait for
+/// another transaction, and would judge by the mount rows as they were
+/// before it waited.
 async fn lock_volume(
     tx: &mut Tx<'_>,
     org_id: OrgId,
     volume_id: Uuid,
 ) -> Result<Option<Locked>, DbError> {
-    static QUERY: LazyLock<String> = LazyLock::new(|| {
-        let expired = expired_sql();
-        sql!(format!(
-            "SELECT v.bind_state, v.latest_operation_id, v.bound_sandbox_id, v.node_id,
-                    v.node_asked_at IS NOT NULL AS node_asked,
-                    v.formatted_at IS NOT NULL AS formatted,
-                    ({expired}) AS expired
-               FROM volumes v
-              WHERE v.id = $1
-                AND v.org_id = $2
-                FOR UPDATE"
-        ))
-    });
-    let row = sqlx::query(sqlx::AssertSqlSafe(QUERY.as_str()))
+    let lock = sqlx::query(sql!(
+        "SELECT v.bind_state, v.latest_operation_id, v.bound_sandbox_id, v.node_id,
+                v.node_asked_at IS NOT NULL AS node_asked,
+                v.formatted_at IS NOT NULL AS formatted
+           FROM volumes v
+          WHERE v.id = $1
+            AND v.org_id = $2
+            FOR UPDATE"
+    ));
+    let row = lock
         .bind(volume_id)
         .bind(org_id)
-        .fetch_optional(tx.into_sqlx())
+        .fetch_optional((&mut *tx).into_sqlx())
         .await?;
     let Some(row) = row else {
         return Ok(None);
     };
-    if row.try_get::<bool, _>("expired")? {
+    if judge_locked_volume(tx, volume_id).await?.expired {
         return Ok(None);
     }
     Ok(Some(Locked {

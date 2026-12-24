@@ -154,8 +154,9 @@ macro_rules! mounted_sql {
 /// The rule that a volume is not in use, as a SQL predicate on a `volumes`
 /// row aliased `v`: its state word is `available`, it names no sandbox, and
 /// no mount row names it. It is built from the two texts above, and so is
-/// the answer of [`lock_volume_owner`]: the expiry rule and
-/// [`delete_volume`] read the three in one statement, the lock in two.
+/// the answer of [`lock_volume_owner`]. Each reader reads the three in one
+/// statement. A verb that locks the row reads them in a statement after
+/// the one that takes the lock: [`judge_locked_volume`].
 ///
 /// The schema keeps the three in step for a row that is written under its
 /// constraints, and then the word alone decides. A row that names a sandbox
@@ -175,6 +176,45 @@ const AVAILABLE_SQL: &str = concat!("(", unbound_sql!(), " AND NOT ", mounted_sq
 fn expired_sql() -> String {
     let lifetime_secs = VOLUME_LIFETIME.as_secs();
     format!("{AVAILABLE_SQL} AND v.created_at <= now() - INTERVAL '{lifetime_secs} seconds'")
+}
+
+/// What [`judge_locked_volume`] reads of a `volumes` row.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JudgedVolume {
+    /// Whether the volume is not in use.
+    pub(crate) free: bool,
+    /// Whether the volume is expired.
+    pub(crate) expired: bool,
+}
+
+/// Judge the `volumes` row `id`, which the caller's transaction has locked:
+/// whether the volume is free, and whether it is expired.
+///
+/// The statement that takes a row lock can wait for another transaction.
+/// Under Read Committed it then reads the row as that transaction left it,
+/// and the mount rows as they were before it waited. This is a statement of
+/// its own, after the lock: it reads the row and the mount rows as they are
+/// while the lock is held, and no other transaction changes either before
+/// the caller's transaction ends. So every verb that locks a volume judges
+/// here whether it is in use and whether it is expired, and not in the
+/// statement that takes the lock.
+pub(crate) async fn judge_locked_volume(
+    tx: &mut Tx<'_>,
+    id: Uuid,
+) -> Result<JudgedVolume, DbError> {
+    static QUERY: LazyLock<String> = LazyLock::new(|| {
+        let expired = expired_sql();
+        sql!(format!(
+            "SELECT {AVAILABLE_SQL} AS free, ({expired}) AS expired
+               FROM volumes v
+              WHERE v.id = $1"
+        ))
+    });
+    let (free, expired) = sqlx::query_as::<_, (bool, bool)>(sqlx::AssertSqlSafe(QUERY.as_str()))
+        .bind(id)
+        .fetch_one(tx.into_sqlx())
+        .await?;
+    Ok(JudgedVolume { free, expired })
 }
 
 /// A volume that is not expired, as [`volume_by_id`] reads it: the `volumes`
@@ -274,9 +314,11 @@ pub struct LockedVolume {
 /// `user_id` of the row, and whether it is free.
 ///
 /// `None` when no row has that id, when the row is of another organization,
-/// and when the row is expired. No row is locked then. A volume in use is
-/// not expired at any age: the lock returns it, as not free.
+/// and when the row is expired. A volume in use is not expired at any age:
+/// the lock returns it, as not free.
 ///
+/// A row that has that id in that organization is locked, also when it is
+/// expired and the answer is `None`: the expiry is judged after the lock.
 /// The row lock (`FOR UPDATE`) lasts until the caller's transaction ends.
 /// Until then no other transaction changes or deletes the row, so the owner
 /// and the state that this verb returns are those of the row that a
@@ -286,13 +328,14 @@ pub struct LockedVolume {
 /// the new state of a row that was bound or released, and `None` for a row
 /// that was deleted or is expired now.
 ///
-/// The mount rows are read in a second statement, after the row lock is
-/// held. One statement would read them as they were before it waited, and
-/// miss a mount row that the transaction it waited for inserted. An insert
-/// of a mount row takes a key-share lock on its volume row for the foreign
-/// key. So it waits for this lock, and this lock waits for it: the second
-/// statement sees every mount row that can be there before the caller's
-/// transaction ends.
+/// Whether the volume is free and whether it is expired are read in a
+/// second statement, after the row lock is held: [`judge_locked_volume`].
+/// One statement would read the mount rows as they were before it waited:
+/// it would miss a mount row that the transaction it waited for inserted,
+/// and count one that it removed. An insert of a mount row takes a
+/// key-share lock on its volume row for the foreign key. So it waits for
+/// this lock, and this lock waits for it: the second statement sees every
+/// mount row that can be there before the caller's transaction ends.
 ///
 /// It takes the caller's open transaction and nothing else, so the lock has
 /// a transaction to last in. A call with a pool, or with a connection that
@@ -346,37 +389,28 @@ pub async fn lock_volume_owner(
     org_id: OrgId,
     id: Uuid,
 ) -> Result<Option<LockedVolume>, DbError> {
-    static QUERY: LazyLock<String> = LazyLock::new(|| {
-        let expired = expired_sql();
-        let unbound = unbound_sql!();
-        sql!(format!(
-            "SELECT v.user_id, {unbound}
-               FROM volumes v
-              WHERE v.id = $1
-                AND v.org_id = $2
-                AND NOT ({expired})
-                FOR UPDATE"
-        ))
-    });
-    let row = sqlx::query_as::<_, (UserId, bool)>(sqlx::AssertSqlSafe(QUERY.as_str()))
+    let lock = sqlx::query_scalar::<_, UserId>(sql!(
+        "SELECT v.user_id
+           FROM volumes v
+          WHERE v.id = $1
+            AND v.org_id = $2
+            FOR UPDATE"
+    ));
+    let owner = lock
         .bind(id)
         .bind(org_id)
         .fetch_optional((&mut *tx).into_sqlx())
         .await?;
-    let Some((user_id, unbound)) = row else {
+    let Some(user_id) = owner else {
         return Ok(None);
     };
-    // A statement of its own, so that it reads the mount rows as they are
-    // now that the row lock is held.
-    static MOUNTED: LazyLock<String> =
-        LazyLock::new(|| sql!(concat!("SELECT ", mounted_sql!("$1"))));
-    let mounted = sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(MOUNTED.as_str()))
-        .bind(id)
-        .fetch_one(tx.into_sqlx())
-        .await?;
+    let judged = judge_locked_volume(tx, id).await?;
+    if judged.expired {
+        return Ok(None);
+    }
     Ok(Some(LockedVolume {
         user_id,
-        free: unbound && !mounted,
+        free: judged.free,
     }))
 }
 
@@ -394,7 +428,10 @@ pub async fn lock_volume_owner(
 /// One statement applies the four conditions to the row it deletes. A volume
 /// that is reserved while the statement waits for the row is in use when the
 /// statement looks at it again, and stays. The statement reads the mount
-/// rows as they were when it began.
+/// rows as they were when it began. So a statement that waited can leave a
+/// volume that it found in use and that is free now, and answer `false`
+/// for it. After [`lock_volume_owner`] in the same transaction the
+/// statement does not wait, and reads what the lock read.
 ///
 /// The statement does not test `user_id`: called alone, it does not leave a
 /// row because of its owner. A caller that lets only the owner delete, and
