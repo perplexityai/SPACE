@@ -74,10 +74,13 @@ type guardedClient struct {
 	// lifecycles, when set, scripts State's answers in order (the last
 	// entry repeats) in place of lifecycle.
 	lifecycles []pb.SandboxLifecycleState
-	stateCalls int
-	stopErr    error
-	stopBlocks bool // Stop waits for its context to end
-	deleteErr  error
+	// unspecified answers an UNSPECIFIED lifecycle as it is, instead of
+	// STARTED.
+	unspecified bool
+	stateCalls  int
+	stopErr     error
+	stopBlocks  bool // Stop waits for its context to end
+	deleteErr   error
 	// Errors the first Stop and PrepareTeardownSuspend calls answer, in
 	// order; later calls succeed.
 	stopErrs     []error
@@ -265,7 +268,7 @@ func (c *guardedClient) State(_ context.Context, r *pb.StateRequest, _ ...grpc.C
 			lifecycle = pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED
 		}
 	}
-	if lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_UNSPECIFIED {
+	if lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_UNSPECIFIED && !c.unspecified {
 		lifecycle = pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTED
 	}
 	info := &pb.SandboxInfo{SandboxId: r.SandboxIds[0], Lifecycle: lifecycle.Enum(), StateDegraded: degraded}
@@ -470,6 +473,13 @@ func withinTheBudget(t *testing.T, started time.Time) {
 // can inspect its task.
 func runGuardedPod(t *testing.T, client *guardedClient, annotations map[string]string) (*spaceTaskService, error) {
 	t.Helper()
+	return runGuardedPodContext(t, context.Background(), client, annotations)
+}
+
+// runGuardedPodContext is runGuardedPod with Create's context derived from
+// parent.
+func runGuardedPodContext(t *testing.T, parent context.Context, client *guardedClient, annotations map[string]string) (*spaceTaskService, error) {
+	t.Helper()
 	bundle := t.TempDir()
 	raw, err := json.Marshal(map[string]any{"annotations": annotations})
 	if err != nil {
@@ -479,7 +489,7 @@ func runGuardedPod(t *testing.T, client *guardedClient, annotations map[string]s
 		t.Fatal(err)
 	}
 	svc := &spaceTaskService{tasks: map[string]*task{}, sandboxManagerClientFactory: func() (pb.SandboxManagerClient, io.Closer, error) { return client, client, nil }}
-	ctx, cancel := context.WithTimeout(context.Background(), guardedPodTimeout)
+	ctx, cancel := context.WithTimeout(parent, guardedPodTimeout)
 	defer cancel()
 	_, err = svc.Create(ctx, &taskAPI.CreateTaskRequest{ID: "guarded", Bundle: bundle})
 	return svc, err
@@ -1531,23 +1541,62 @@ func TestExecutionTeardownLeavesAMovedRow(t *testing.T) {
 }
 
 // StopExecution's OK with no IDs ends the Kill as a plain Stop's OK does,
-// with the task kept, whatever the row's lifecycle: one call, and no read
-// after it.
+// with the task kept: one call, and no read after it. Every lifecycle is
+// covered. A row STOPPED or STOPPING whose stop the task doesn't own, or one
+// SUSPENDING, SUSPENDED or RESTORING, releases the task before any call;
+// UNSPECIFIED is refused before any call; every other lifecycle gets the one
+// StopExecution. A lifecycle with no expectation here fails.
 func TestExecutionKillEndsOnAStopWithNoIDs(t *testing.T) {
-	for _, lifecycle := range []pb.SandboxLifecycleState{
-		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTED,
-		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_FAILED,
-		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_QUARANTINED,
-	} {
+	const (
+		stopsOnce = "one StopExecution, no read after it"
+		released  = "released before any call"
+		refused   = "refused before any call"
+	)
+	want := map[pb.SandboxLifecycleState]string{
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_UNSPECIFIED:   refused,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_CREATING:      stopsOnce,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_CREATED:       stopsOnce,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTING:      stopsOnce,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTED:       stopsOnce,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING:      released,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED:       released,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_DELETING:      stopsOnce,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_PAUSING:       stopsOnce,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_PAUSED:        stopsOnce,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_RESUMING:      stopsOnce,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_CHECKPOINTING: stopsOnce,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDING:    released,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDED:     released,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_RESTORING:     released,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_QUARANTINED:   stopsOnce,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_FAILED:        stopsOnce,
+	}
+	for value := range pb.SandboxLifecycleState_name {
+		lifecycle := pb.SandboxLifecycleState(value)
 		t.Run(lifecycle.String(), inBubble(func(t *testing.T) {
-			client := &guardedClient{rowID: guardedExecution(), noRuntime: true, lifecycle: lifecycle}
-			identity := executionIdentity()
-			released, err := releaseExecution(client, "kill", &identity)
-			if err != nil || released {
-				t.Fatalf("Kill = %v, %v; want held, nil", released, err)
+			expected, ok := want[lifecycle]
+			if !ok {
+				t.Fatalf("no expectation for %s", lifecycle)
 			}
-			if len(client.stopExecution) != 1 || client.stateCalls != 1 || client.readsAtStop[0] != 1 {
-				t.Fatalf("StopExecution %d after reads %v, %d reads in all; want 1 after 1, and no read after it", len(client.stopExecution), client.readsAtStop, client.stateCalls)
+			client := &guardedClient{rowID: guardedExecution(), noRuntime: true, lifecycle: lifecycle, unspecified: true}
+			identity := executionIdentity()
+			got, err := releaseExecution(client, "kill", &identity)
+			switch expected {
+			case stopsOnce:
+				if err != nil || got {
+					t.Fatalf("Kill = %v, %v; want held, nil", got, err)
+				}
+				if len(client.stopExecution) != 1 || client.stateCalls != 1 || client.readsAtStop[0] != 1 {
+					t.Fatalf("StopExecution %d after reads %v, %d reads in all; want 1 after 1, and no read after it", len(client.stopExecution), client.readsAtStop, client.stateCalls)
+				}
+			case released:
+				if err != nil || !got || len(client.stopExecution) != 0 || client.stateCalls != 1 {
+					t.Fatalf("Kill = %v, %v, with %d StopExecution and %d reads; want released, nil, after one read and no call", got, err, len(client.stopExecution), client.stateCalls)
+				}
+			case refused:
+				if status.Code(err) != codes.FailedPrecondition || got || len(client.stopExecution) != 0 {
+					t.Fatalf("Kill = %v, %v, with %d StopExecution; want FailedPrecondition and no call", got, err, len(client.stopExecution))
+				}
 			}
 		}))
 	}
@@ -1999,16 +2048,26 @@ func TestUnannotatedReusedRowIsWokenAsBefore(t *testing.T) {
 }
 
 // A read before Wake whose caller's context is cancelled fails with Canceled,
-// and Wake isn't sent.
+// and Wake isn't sent: through the read itself, and through Create.
 func TestReusedRowReadIsCanceled(t *testing.T) {
-	inBubble(func(t *testing.T) {
-		previous := execution("pod-previous", 1, "")
-		client := &guardedClient{lifecycle: pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING, rowID: previous}
+	stopping := pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING
+	previous := execution("pod-previous", 1, "")
+	t.Run("the read", inBubble(func(t *testing.T) {
+		client := &guardedClient{lifecycle: stopping, rowID: previous}
 		ctx, cancel := context.WithCancel(context.Background())
 		time.AfterFunc(time.Second, cancel)
 		err := checkReusedRowExecution(ctx, client, guardedSandboxID, &podExecution{podUID: guardedPodUID, generation: 1})
 		if status.Code(err) != codes.Canceled || client.count("wake") != 0 {
 			t.Fatalf("err = %v, calls = %v; want Canceled and no Wake", err, client.calls)
 		}
-	})(t)
+	}))
+	t.Run("through Create", inBubble(func(t *testing.T) {
+		client := &guardedClient{creates: []guardedCall{{accepted: sandboxPolicyRef("2"), reused: true}}, lifecycle: stopping, rowID: previous}
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(time.Second, cancel)
+		_, err := runGuardedPodContext(t, ctx, client, coldPod(withRef(sandboxPolicyRef("2"))))
+		if status.Code(err) != codes.Canceled || client.count("wake") != 0 || client.count("stop") != 0 || client.count("delete") != 0 {
+			t.Fatalf("err = %v, calls = %v; want Canceled and no Wake, stop or delete", err, client.calls)
+		}
+	}))
 }
