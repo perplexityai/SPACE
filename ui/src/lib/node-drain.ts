@@ -437,12 +437,25 @@ export function holdGroup(hold: Pick<NodeHold, 'reason' | 'lifecycle' | 'counted
   }
 }
 
+// `:force-upload-local-snapshots` lists the suspended sandboxes pinned to the
+// node that have no durable snapshot and no upload in flight. A hold has one
+// reason, so a `volume_bound` row can be such a sandbox too: its lifecycle,
+// placement and facts say it.
+const snapshotOnlyHere = (hold: Pick<NodeHold, 'lifecycle' | 'placement' | 'facts'>) =>
+  hold.lifecycle === 'suspended' && (hold.placement === 'target' || hold.placement === 'both')
+  && !hold.facts.durable_snapshot && !hold.facts.upload_in_flight;
+
+const uploadListsRow = (hold: NodeHold) =>
+  hold.reason === 'local_only_snapshot' || (hold.reason === 'volume_bound' && snapshotOnlyHere(hold));
+
 export interface HoldGroup {
   key: HoldGroupKey;
   title: string;
   rows: NodeHold[];
   open: boolean;
   kinds: HoldKind[];
+  // A row of the group is one `Upload local snapshots` lists.
+  offersUpload: boolean;
 }
 
 export interface HoldKind {
@@ -510,7 +523,7 @@ function summarizeKinds(rows: NodeHold[], nowMs: number): HoldKind[] {
 export function groupHolds(holds: NodeHold[], stage: DrainStage, nowMs: number): HoldGroup[] {
   return HOLD_GROUPS.map(({ key, title }) => ({ key, title, rows: holds.filter((h) => holdGroup(h, stage) === key) }))
     .filter((group) => group.rows.length > 0)
-    .map((group) => ({ ...group, open: group.key === 'needs_you', kinds: summarizeKinds(group.rows, nowMs) }));
+    .map((group) => ({ ...group, open: group.key === 'needs_you', kinds: summarizeKinds(group.rows, nowMs), offersUpload: group.rows.some(uploadListsRow) }));
 }
 
 // ------------------------------------------------------------- hold sentences
@@ -557,7 +570,9 @@ function heldSentence(hold: NodeHold, nowMs: number, stuckAfterSecs: number, sta
         // The API refuses Undrain on a terminating node.
         parked: `${here} The node cannot be terminated until the sandbox is deleted${phase === 'drained' ? '; Undrain returns the node to service' : ''}.`,
       };
-      return sentences[stage];
+      // The upload makes that snapshot durable; the volume still holds the node.
+      const snapshot = snapshotOnlyHere(hold) ? " It is also suspended with its only snapshot on this node's disk; uploading the snapshot does not release the node." : '';
+      return `${sentences[stage]}${snapshot}`;
     }
     case 'census_absent':
       return `The database says this sandbox is ${hold.lifecycle} here, but the node's latest sandbox report does not list it: a row with nothing behind it on the node.`;
