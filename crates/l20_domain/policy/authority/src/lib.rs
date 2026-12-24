@@ -8,6 +8,12 @@ use serde::{Deserialize, Serialize};
 
 use pplx_space_net_common::proto::PolicyAuthority as ProtoPolicyAuthority;
 
+mod guarded_writes;
+
+pub use guarded_writes::{
+    EMIT_GUARDED_CLUSTER_POLICY_WRITES_ENV, GuardedClusterPolicyWrites, expected_cluster_policy_ref,
+};
+
 /// Authority that owns the currently stored value for policy data.
 ///
 /// `Cluster` means the value should follow cluster reconciliation. `Local`
