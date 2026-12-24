@@ -985,6 +985,31 @@ pub fn update_space_api_route_identity(
     Ok(())
 }
 
+/// [`update_space_api_route_identity`] for the Wake of one pod. In the same
+/// transaction, before it writes, a row that
+/// [`super::route_names_another_live_pod`] for `pod_uid` is answered
+/// `Ok(false)` and nothing is written. Otherwise it writes as
+/// [`update_space_api_route_identity`] does and answers `Ok(true)`.
+pub fn update_space_api_route_identity_for_pod(
+    conn: &Connection,
+    sandbox_id: SandboxId,
+    identity: &SpaceApiRouteIdentity,
+    provenance: crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance,
+    pod_uid: &PodUid,
+) -> Result<bool> {
+    let tx = immediate_transaction(conn)?;
+    if get_sandbox(&tx, &sandbox_id.to_string())?
+        .is_some_and(|row| super::route_names_another_live_pod(&row, Some(pod_uid)))
+    {
+        return Ok(false);
+    }
+    let receipt_supersession =
+        update_space_api_route_identity_in_transaction(&tx, sandbox_id, identity, provenance)?;
+    tx.commit()?;
+    emit_auto_lifecycle_delete_receipt_superseded_if_present(sandbox_id, receipt_supersession);
+    Ok(true)
+}
+
 pub fn update_space_api_route_identity_in_transaction(
     conn: &Connection,
     sandbox_id: SandboxId,

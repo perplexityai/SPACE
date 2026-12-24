@@ -729,3 +729,121 @@ fn only_an_unavailable_without_a_transport_failure_is_read_again() {
         );
     }
 }
+
+/// Name pod `uid` on the paused pool member's route, at execution generation
+/// 7 and a fixed activation attempt.
+fn name_pod(conn: &crate::db::Connection, sandbox_id: SandboxId, uid: &str) {
+    crate::db::update_space_api_route_identity(
+        conn,
+        sandbox_id,
+        &SpaceApiRouteIdentity {
+            sandbox_id: Some(sandbox_id),
+            route_generation: Some(RouteGeneration::new(3).unwrap()),
+            execution_generation: Some(ExecutionGeneration::new(7).unwrap()),
+            substrate_kind: Some(pplx_space_node_model::NodeManagedBy::Kubernetes),
+            pod_uid: Some(pplx_space_k8s_ids::PodUid::parse(uid).unwrap()),
+            activation_attempt_id: Some("019b4c2e-0000-7000-8000-000000000001".parse().unwrap()),
+            current_node_id: None,
+        },
+        crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+    )
+    .unwrap();
+}
+
+/// Start doesn't take the wake lock, so the paused row can come to run for
+/// another pod between a GuardedWake's compare and its `resuming` write.
+/// The write compares again in its own transaction: a GuardedWake for pod A
+/// that finds the row naming pod B there is refused with
+/// `FailedPrecondition`, every row unchanged and no node-manager call. A
+/// Wake, which doesn't compare, goes on to ask node-manager to resume the
+/// VM, as before.
+#[tokio::test]
+async fn guarded_wake_resume_write_compares_the_pod_again() {
+    for guarded in [true, false] {
+        let case = if guarded { "GuardedWake" } else { "Wake" };
+        let scratch = tempfile::tempdir().unwrap();
+        let node_manager = FakeNodeManager::default()
+            .unary(
+                "ResumeSandbox",
+                |_: ResumeSandboxRequest| -> Result<ResumeSandboxResponse, Status> {
+                    Err(Status::not_found("no Firecracker process for the sandbox"))
+                },
+            )
+            .serve();
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
+        insert_paused_pool_member(&conn, sandbox_id, &scratch.path().to_string_lossy());
+        name_pod(&conn, sandbox_id, "pod-a");
+        let service = SandboxManagerService::new_with_options(
+            conn,
+            SandboxManagerServiceOptions {
+                node_manager: node_manager.connector(),
+                ..SandboxManagerServiceOptions::for_test_in(scratch.path())
+            },
+        );
+        let barrier = Arc::new(TestAdmissionBarrier {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let request = crate::proto::WakeRequest {
+            sandbox_id: id.clone(),
+            blocking: true,
+            start_context: Some(crate::proto::WakeStartContext {
+                route_identity: Some(crate::proto::SpaceApiRouteIdentity {
+                    sandbox_id: Some(id.clone()),
+                    pod_uid: Some("pod-a".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let wake = tokio::spawn(BEGIN_BARRIER.scope(Arc::clone(&barrier), {
+            let service = service.clone();
+            async move {
+                let request = internal_request(request);
+                if guarded {
+                    service.guarded_wake(request).await.map(drop)
+                } else {
+                    service.wake(request).await.map(drop)
+                }
+            }
+        }));
+        tokio::time::timeout(WAIT, barrier.entered.notified())
+            .await
+            .expect("the resume reaches its write within 30 seconds");
+        let swapped = {
+            let db = service.db_conn().unwrap();
+            name_pod(&db, sandbox_id, "pod-b");
+            snapshot(&db)
+        };
+        barrier.release.add_permits(1);
+        let result = tokio::time::timeout(WAIT, wake)
+            .await
+            .expect("the Wake finishes within 30 seconds")
+            .unwrap()
+            .map_err(|status| (status.code(), status.message().to_owned()));
+        let calls = node_manager.calls();
+        if guarded {
+            let (code, message) = result.expect_err(case);
+            assert_eq!(code, Code::FailedPrecondition, "{case}: {message}");
+            assert!(
+                message.starts_with("GuardedWake: sandbox runs for another pod"),
+                "{case}: {message}"
+            );
+            assert!(calls.is_empty(), "{case}: {calls:?}");
+            assert_eq!(snapshot(&service.db_conn().unwrap()), swapped, "{case}");
+        } else {
+            assert!(
+                calls.iter().any(|call| call == "ResumeSandbox"),
+                "{case}: {result:?}, {calls:?}"
+            );
+        }
+        service.shutdown_token.cancel();
+        service.task_tracker.close();
+        tokio::time::timeout(WAIT, service.task_tracker.wait())
+            .await
+            .expect("service tasks stop within 30 seconds of shutdown");
+    }
+}

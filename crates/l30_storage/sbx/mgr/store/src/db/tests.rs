@@ -7450,13 +7450,12 @@ fn split_operation_receipts_survive_restart_and_preserve_route_ownership() {
     }
 }
 
-/// `bind_activation_operation_for_pod` refuses a STARTED or PAUSED row whose
-/// route names another pod, or none, and writes nothing; it binds for the
-/// row's own pod, and a retry of that operation after its receipt was
-/// written is admitted again and writes nothing. A row with no runtime isn't
-/// compared.
+/// `compare_guarded_wake_row` refuses a STARTED or PAUSED row whose route
+/// names another pod, or none, and writes nothing. For the row's own pod it
+/// answers `Compared`, and the Wake's receipt and a retry of it go on as
+/// before. A row with no runtime is compared without its pod.
 #[test]
-fn bind_for_pod_compares_a_live_row_and_admits_a_retry_of_its_own_pod() {
+fn guarded_wake_read_compares_a_live_row_and_admits_a_retry_of_its_own_pod() {
     use super::test_fixtures::state_write_fixtures::{assert_unchanged, snapshot};
     let own = PodUid::parse("pod-a").unwrap();
     let other = PodUid::parse("pod-b").unwrap();
@@ -7487,31 +7486,37 @@ fn bind_for_pod_compares_a_live_row_and_admits_a_retry_of_its_own_pod() {
             let operation = SandboxActivationAttemptId::new_after(route_attempt).unwrap();
             let before = snapshot(&conn);
 
-            for operation in [Some(operation), None] {
-                assert!(
-                    matches!(
-                        bind_activation_operation_for_pod(&conn, &id, &route, operation, &other),
-                        Err(ActivationOperationError::OtherPod)
-                    ),
-                    "{case}"
-                );
-            }
+            assert!(
+                matches!(
+                    compare_guarded_wake_row(&conn, &id, &other),
+                    Err(ActivationOperationError::OtherPod)
+                ),
+                "{case}"
+            );
             assert_unchanged(&case, &before, &conn);
             if row_pod.is_none() {
                 assert!(matches!(
-                    bind_activation_operation_for_pod(&conn, &id, &route, Some(operation), &own),
+                    compare_guarded_wake_row(&conn, &id, &own),
                     Err(ActivationOperationError::OtherPod)
                 ));
                 assert_unchanged(&case, &before, &conn);
                 continue;
             }
 
-            bind_activation_operation_for_pod(&conn, &id, &route, Some(operation), &own).unwrap();
+            assert_eq!(
+                compare_guarded_wake_row(&conn, &id, &own).unwrap(),
+                GuardedWakeRead::Compared,
+                "{case}"
+            );
+            assert_unchanged(&case, &before, &conn);
             complete_resident_wake_operation(&conn, &id, &route, operation, state).unwrap();
             let answered = snapshot(&conn);
             assert_ne!(answered, before, "{case}: the receipt is written");
-            bind_activation_operation_for_pod(&conn, &id, &route, Some(operation), &own)
-                .unwrap_or_else(|error| panic!("{case}: retry: {error}"));
+            assert_eq!(
+                compare_guarded_wake_row(&conn, &id, &own)
+                    .unwrap_or_else(|error| panic!("{case}: retry: {error}")),
+                GuardedWakeRead::Compared
+            );
             complete_resident_wake_operation(&conn, &id, &route, operation, state)
                 .unwrap_or_else(|error| panic!("{case}: retry: {error}"));
             assert_unchanged(&case, &answered, &conn);
@@ -7525,25 +7530,67 @@ fn bind_for_pod_compares_a_live_row_and_admits_a_retry_of_its_own_pod() {
         let conn = test_conn();
         let id = SandboxId::new().to_string();
         insert_test_sandbox(&conn, TestSandboxInsert::new(&id, "podbind2", state));
-        bind_activation_operation_for_pod(
-            &conn,
-            &id,
-            &SpaceApiRouteIdentity::default(),
-            None,
-            &other,
-        )
-        .unwrap_or_else(|error| panic!("{state}: {error}"));
+        assert_eq!(
+            compare_guarded_wake_row(&conn, &id, &other)
+                .unwrap_or_else(|error| panic!("{state}: {error}")),
+            GuardedWakeRead::Compared
+        );
     }
     assert!(matches!(
-        bind_activation_operation_for_pod(
-            &test_conn(),
-            &SandboxId::new().to_string(),
-            &SpaceApiRouteIdentity::default(),
-            None,
-            &other,
-        ),
+        compare_guarded_wake_row(&test_conn(), &SandboxId::new().to_string(), &other),
         Err(ActivationOperationError::MissingSandbox)
     ));
+}
+
+/// A row an activation is armed on, or a transition is moving, is answered
+/// `Unsettled` for any pod, and nothing is compared or written: the armed
+/// episode keeps the operation it holds.
+#[test]
+fn guarded_wake_read_does_not_compare_an_unsettled_row() {
+    use super::test_fixtures::state_write_fixtures::{assert_unchanged, snapshot};
+    let other = PodUid::parse("pod-b").unwrap();
+    for (from, kind) in [
+        (SandboxState::Suspended, ActivationKind::Restore),
+        (SandboxState::Stopped, ActivationKind::ColdStart),
+    ] {
+        let case = format!("{from} {kind:?}");
+        let conn = test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, TestSandboxInsert::new(&id, "podbind3", from));
+        let attempt = SandboxActivationAttemptId::new();
+        let operation = SandboxActivationAttemptId::new_after(attempt).unwrap();
+        begin_activation_with_route_evidence(
+            &conn,
+            &id,
+            from,
+            kind,
+            Some(ExecutionGeneration::new(4).unwrap()),
+            Some(attempt),
+            ActivationRouteAdmission {
+                operation_activation_attempt_id: Some(operation),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let before = snapshot(&conn);
+        assert_eq!(
+            compare_guarded_wake_row(&conn, &id, &other).unwrap(),
+            GuardedWakeRead::Unsettled,
+            "{case}"
+        );
+        assert_unchanged(&case, &before, &conn);
+    }
+    for state in [SandboxState::Resuming, SandboxState::Pausing] {
+        let conn = test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, TestSandboxInsert::new(&id, "podbind4", state));
+        assert_eq!(
+            compare_guarded_wake_row(&conn, &id, &other).unwrap(),
+            GuardedWakeRead::Unsettled,
+            "{state}"
+        );
+    }
 }
 
 #[test]

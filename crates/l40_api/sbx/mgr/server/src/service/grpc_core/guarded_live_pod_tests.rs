@@ -674,20 +674,546 @@ async fn guarded_wake_requires_a_pod_uid() {
     assert_unchanged("no pod", &before, &service.db_conn().unwrap());
 }
 
-/// Only root and the local operator role may send GuardedWake; the services
-/// that send Wake are refused.
+/// Only root may send GuardedWake: it always carries a start context, which
+/// the operator role may not send. Root gets past GuardedWake's own check;
+/// the operator role and the services that send Wake are refused there.
 #[tokio::test]
-async fn guarded_wake_admits_only_root_and_the_operator_role() {
-    let (id, service) = live(SandboxState::Started, Some(POD_A));
+async fn guarded_wake_admits_only_root() {
+    const OPERATOR_ROLE_UID: u32 = 3_999_102;
+    let (id, mut service) = live(SandboxState::Started, Some(POD_A));
+    service.peer_authorizer = pplx_space_uds_peer_auth::UdsPeerAuthorizer::new(
+        "space-sandbox-manager",
+        [
+            pplx_space_host_layout::identities::users::SPACE_NODEAPI,
+            pplx_space_host_layout::identities::users::SPACE_TMPLMGR,
+            pplx_space_host_layout::identities::users::SPACE_NODECTL,
+        ]
+        .map(|user| {
+            pplx_space_uds_peer_auth::UdsPeerAccount::with_fallback_uid(user.name, user.uid)
+        })
+        .into_iter()
+        .chain([
+            pplx_space_uds_peer_auth::UdsPeerAccount::role_with_fallback_uid(
+                "guarded-wake-test-operator",
+                pplx_space_uds_peer_auth::LocalRole::Operator,
+                OPERATOR_ROLE_UID,
+            ),
+        ]),
+    );
     let before = snapshot(&service.db_conn().unwrap());
     let request = || wake_request(&id, Some(POD_B), true);
+    let operator_request = {
+        let mut request = Request::new(request());
+        request
+            .extensions_mut()
+            .insert(pplx_space_uds_peer_auth::PeerIdentity::new(
+                OPERATOR_ROLE_UID,
+                OPERATOR_ROLE_UID,
+                None,
+            ));
+        request
+    };
     for (caller, request) in [
+        ("operator role", operator_request),
         ("template manager", tmplmgr_request(request())),
         ("node-ctl", node_ctl_request(request())),
         ("node-api", node_api_trusted_lifecycle_request(request())),
     ] {
         let error = service.guarded_wake(request).await.expect_err(caller);
-        assert_eq!(error.code(), tonic::Code::PermissionDenied, "{caller}");
+        assert_eq!(
+            error.code(),
+            tonic::Code::PermissionDenied,
+            "{caller}: {error}"
+        );
+        assert!(
+            error
+                .message()
+                .ends_with("is not authorized for GuardedWake"),
+            "{caller}: {error}"
+        );
     }
     assert_unchanged("callers", &before, &service.db_conn().unwrap());
+
+    // Root gets past it, to the pod compare.
+    let error = service
+        .guarded_wake(internal_request(request()))
+        .await
+        .expect_err("root");
+    assert_eq!(
+        error.code(),
+        tonic::Code::FailedPrecondition,
+        "root: {error}"
+    );
+    assert!(
+        error
+            .message()
+            .contains("GuardedWake: sandbox runs for another pod"),
+        "root: {error}"
+    );
+}
+
+/// GuardedWake refuses, with `InvalidArgument` and before it reads the row,
+/// the fields that send a Wake to Start before the pod compare: a STOPPED
+/// target and the checkpoint fields. A sandbox with no row is answered
+/// `NotFound`, and nothing is staged.
+#[tokio::test]
+async fn guarded_wake_refuses_what_starts_before_the_compare() {
+    let (id, service) = live(SandboxState::Started, Some(POD_A));
+    let before = snapshot(&service.db_conn().unwrap());
+    let with = |edit: fn(&mut WakeRequest)| {
+        let mut request = wake_request(&id, Some(POD_A), false);
+        edit(&mut request);
+        request
+    };
+    for (case, request, message) in [
+        (
+            "stopped target",
+            with(|request| request.target_state = crate::proto::WakeTargetState::Stopped as i32),
+            "GuardedWake doesn't take target_state STOPPED",
+        ),
+        (
+            "storage URI",
+            with(|request| {
+                request
+                    .start_context
+                    .as_mut()
+                    .unwrap()
+                    .suspend_restore_storage_uri = Some("s3://bucket/checkpoint".to_owned())
+            }),
+            "GuardedWake doesn't take suspend_restore_storage_uri, suspend_restore_source_node \
+             or expected_local_artifact_id",
+        ),
+        (
+            "source node",
+            with(|request| {
+                request
+                    .start_context
+                    .as_mut()
+                    .unwrap()
+                    .suspend_restore_source_node = Some("node".to_owned())
+            }),
+            "GuardedWake doesn't take suspend_restore_storage_uri, suspend_restore_source_node \
+             or expected_local_artifact_id",
+        ),
+        (
+            "local artifact",
+            with(|request| {
+                request
+                    .start_context
+                    .as_mut()
+                    .unwrap()
+                    .expected_local_artifact_id = Some("artifact".to_owned())
+            }),
+            "GuardedWake doesn't take suspend_restore_storage_uri, suspend_restore_source_node \
+             or expected_local_artifact_id",
+        ),
+    ] {
+        let error = service
+            .guarded_wake(internal_request(request))
+            .await
+            .expect_err(case);
+        assert_eq!(
+            error.code(),
+            tonic::Code::InvalidArgument,
+            "{case}: {error}"
+        );
+        assert_eq!(error.message(), message, "{case}");
+    }
+    assert_unchanged("fields", &before, &service.db_conn().unwrap());
+
+    let missing = SandboxId::new().to_string();
+    for blocking in [true, false] {
+        let error = service
+            .guarded_wake(internal_request(wake_request(
+                &missing,
+                Some(POD_A),
+                blocking,
+            )))
+            .await
+            .expect_err("missing");
+        assert_eq!(
+            error.code(),
+            tonic::Code::NotFound,
+            "blocking {blocking}: {error}"
+        );
+        assert!(
+            error
+                .message()
+                .starts_with("GuardedWake: sandbox not found"),
+            "{error}"
+        );
+    }
+    assert_unchanged("missing", &before, &service.db_conn().unwrap());
+}
+
+/// A row pod A's activation is armed on: a cold start (STARTING) or a
+/// restore (RESTORING) at execution generation 4 and the sandbox's attempt,
+/// with operation `operation`. The route names pod A, as the activation's
+/// runtime fields write leaves it.
+fn armed(
+    kind: crate::db::ActivationKind,
+) -> (String, SandboxManagerService, SandboxActivationAttemptId) {
+    let from = match kind {
+        crate::db::ActivationKind::ColdStart => SandboxState::Stopped,
+        crate::db::ActivationKind::Restore => SandboxState::Suspended,
+    };
+    let (id, service) = dormant(from);
+    let operation = SandboxActivationAttemptId::new_after(attempt(&id)).unwrap();
+    crate::db::begin_activation_with_route_evidence(
+        &service.db_conn().unwrap(),
+        &id,
+        from,
+        kind,
+        Some(ExecutionGeneration::new(4).unwrap()),
+        Some(attempt(&id)),
+        crate::db::ActivationRouteAdmission {
+            operation_activation_attempt_id: Some(operation),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    (id, service, operation)
+}
+
+/// A Wake for pod B at the generation and attempt pod A's armed activation
+/// holds, with a newer operation.
+fn other_pod_wake(id: &str, blocking: bool) -> WakeRequest {
+    let mut request = wake_request(id, Some(POD_B), blocking);
+    let newer = SandboxActivationAttemptId::new_after(
+        SandboxActivationAttemptId::new_after(attempt(id)).unwrap(),
+    )
+    .unwrap();
+    request
+        .start_context
+        .as_mut()
+        .unwrap()
+        .operation_activation_attempt_id = Some(newer.to_string());
+    request
+}
+
+/// Assert that pod A's armed activation still holds `operation`.
+fn assert_armed_operation(
+    service: &SandboxManagerService,
+    id: &str,
+    operation: SandboxActivationAttemptId,
+    case: &str,
+) {
+    let episode = crate::db::cleanup_episode(&service.db_conn().unwrap(), id)
+        .unwrap()
+        .expect("the activation stays armed");
+    assert_eq!(
+        episode.operation_activation_attempt_id,
+        Some(operation),
+        "{case}"
+    );
+}
+
+/// GuardedWake doesn't compare or bind on a row an activation is armed on.
+/// A blocking one waits for it to settle, writing nothing; a non-blocking
+/// one answers `WAKE_TRANSITION_WAIT` with the route the row holds, starts
+/// nothing and records no completed wake. The armed activation keeps its
+/// operation, and every row of every table is as it was.
+#[tokio::test]
+async fn guarded_wake_does_not_bind_another_pod_to_an_armed_activation() {
+    for kind in [
+        crate::db::ActivationKind::Restore,
+        crate::db::ActivationKind::ColdStart,
+    ] {
+        for blocking in [true, false] {
+            let case = format!("{kind:?}, blocking {blocking}");
+            let (id, service, operation) = armed(kind);
+            let before = snapshot(&service.db_conn().unwrap());
+            let mut request = internal_request(other_pod_wake(&id, blocking));
+            request
+                .metadata_mut()
+                .insert("grpc-timeout", "300m".parse().unwrap());
+
+            let answer = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                service.guarded_wake(request),
+            )
+            .await
+            .expect("GuardedWake answers");
+
+            if blocking {
+                let error = answer.expect_err(&case);
+                assert!(!error.message().contains("GuardedWake"), "{case}: {error}");
+            } else {
+                let answer = answer
+                    .unwrap_or_else(|error| panic!("{case}: {error}"))
+                    .into_inner();
+                assert_eq!(
+                    answer.transition,
+                    crate::proto::WakeTransition::Wait as i32,
+                    "{case}"
+                );
+                assert_eq!(
+                    answer
+                        .route_identity
+                        .and_then(|route| route.pod_uid)
+                        .as_deref(),
+                    Some(POD_A),
+                    "{case}"
+                );
+            }
+            assert_armed_operation(&service, &id, operation, &case);
+            assert!(
+                service.auto_lifecycle.last_wake_completed_at(&id).is_none(),
+                "{case}: no completed wake is recorded"
+            );
+            if !blocking {
+                take_inventory_publish(&service, &id, &case);
+            }
+            assert_unchanged(&case, &before, &service.db_conn().unwrap());
+        }
+    }
+}
+
+/// An answered Wake, `WAKE_TRANSITION_WAIT` included, queues the node's
+/// inventory publish for the sandbox, as before. Check that it was queued,
+/// then take it back out so the rest of the database can be compared whole.
+fn take_inventory_publish(service: &SandboxManagerService, id: &str, case: &str) {
+    let db = service.db_conn().unwrap();
+    let removed = db
+        .execute(
+            "DELETE FROM node_dirty_refs
+             WHERE element_kind = 'sandbox_inventory' AND element_value = ?1",
+            [id],
+        )
+        .unwrap();
+    assert_eq!(
+        removed, 1,
+        "{case}: the answer queues the inventory publish"
+    );
+    db.execute("UPDATE node_dirty_ref_revision SET value = value - 1", [])
+        .unwrap();
+}
+
+/// Once pod A's activation settles, a blocking GuardedWake for pod B that
+/// waited on it compares the row and is refused, writing nothing; and a
+/// GuardedWake for pod A, as a retry of its Create after the cold start or
+/// restore completed, goes on as Wake.
+#[tokio::test]
+async fn guarded_wake_compares_once_the_activation_settles() {
+    for kind in [
+        crate::db::ActivationKind::Restore,
+        crate::db::ActivationKind::ColdStart,
+    ] {
+        let case = format!("{kind:?}");
+        let (id, service, _) = armed(kind);
+        let waiting = {
+            let service = service.clone();
+            let id = id.clone();
+            tokio::spawn(async move {
+                service
+                    .guarded_wake(internal_request(other_pod_wake(&id, true)))
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            !waiting.is_finished(),
+            "{case}: GuardedWake waits for the row"
+        );
+        {
+            let conn = service.db_conn().unwrap();
+            let episode = crate::db::cleanup_episode(&conn, &id).unwrap().unwrap();
+            let settled = match kind {
+                crate::db::ActivationKind::ColdStart => {
+                    crate::db::mark_start_succeeded(&conn, &id, Some(episode.id)).unwrap()
+                }
+                crate::db::ActivationKind::Restore => crate::db::mark_restore_succeeded(
+                    &conn,
+                    &id,
+                    SandboxState::Started,
+                    Some(episode.id),
+                )
+                .unwrap(),
+            };
+            assert!(settled, "{case}");
+            name_pod(&conn, &id, Some(POD_A));
+        }
+        let settled = snapshot(&service.db_conn().unwrap());
+
+        let error = tokio::time::timeout(std::time::Duration::from_secs(30), waiting)
+            .await
+            .expect("GuardedWake answers")
+            .unwrap()
+            .expect_err(&case);
+        assert_eq!(
+            error.code(),
+            tonic::Code::FailedPrecondition,
+            "{case}: {error}"
+        );
+        assert!(error.message().contains("GuardedWake"), "{case}: {error}");
+        assert_unchanged(&case, &settled, &service.db_conn().unwrap());
+
+        for blocking in [true, false] {
+            let (code, message) = outcome(
+                &id,
+                service
+                    .guarded_wake(internal_request(wake_request(&id, Some(POD_A), blocking)))
+                    .await,
+            );
+            assert_eq!(
+                code,
+                tonic::Code::Aborted,
+                "{case}, retry, blocking {blocking}: {message}"
+            );
+            assert!(
+                message.starts_with(AT_GATEWAY_PUSH),
+                "{case}, retry, blocking {blocking}: {message}"
+            );
+        }
+    }
+}
+
+/// Start doesn't take the wake lock, so the row can come to run for another
+/// pod between GuardedWake's compare and its route adoption. The adoption
+/// write compares again and refuses it with `FailedPrecondition`, writing
+/// nothing. Wake, which doesn't compare, writes the adoption as before and
+/// ends at the route check of its operation receipt.
+#[tokio::test]
+async fn the_adoption_write_compares_the_pod_again() {
+    for guarded in [true, false] {
+        let case = if guarded { "GuardedWake" } else { "Wake" };
+        let (id, service) = live(SandboxState::Started, Some(POD_A));
+        let barrier = std::sync::Arc::new(crate::service::cleanup_executor::TestAdmissionBarrier {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let wake = tokio::spawn(super::super::activation::ADOPT_BARRIER.scope(
+            std::sync::Arc::clone(&barrier),
+            {
+                let service = service.clone();
+                let request = internal_request(wake_request(&id, Some(POD_A), true));
+                async move {
+                    if guarded {
+                        service.guarded_wake(request).await
+                    } else {
+                        service.wake(request).await
+                    }
+                }
+            },
+        ));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            barrier.entered.notified(),
+        )
+        .await
+        .expect("the Wake reaches its adoption");
+        let swapped = {
+            let conn = service.db_conn().unwrap();
+            name_pod(&conn, &id, Some(POD_B));
+            snapshot(&conn)
+        };
+        barrier.release.add_permits(1);
+        let (code, message) = outcome(
+            &id,
+            tokio::time::timeout(std::time::Duration::from_secs(30), wake)
+                .await
+                .expect("the Wake answers")
+                .unwrap(),
+        );
+        if guarded {
+            assert_eq!(code, tonic::Code::FailedPrecondition, "{case}: {message}");
+            assert!(
+                message.starts_with("GuardedWake: sandbox runs for another pod"),
+                "{message}"
+            );
+            assert_unchanged(case, &swapped, &service.db_conn().unwrap());
+        } else {
+            assert_eq!(
+                (code, message.as_str()),
+                (
+                    tonic::Code::Aborted,
+                    "activation route evidence does not match the selected execution"
+                ),
+                "{case}"
+            );
+            assert_ne!(
+                snapshot(&service.db_conn().unwrap()),
+                swapped,
+                "{case}: adopted"
+            );
+        }
+    }
+}
+
+/// GuardedWake compares the pod UID again before route adoption, also when
+/// adoption has nothing to write: here the row comes to name pod B at the
+/// same generations, attempt and node, so the adoption of pod A's request
+/// finds the route current, or the request names no activation attempt and
+/// isn't adopted. Neither request carries an operation. The Wake is refused with
+/// `FailedPrecondition` before it records a completed wake, and every row of
+/// every table is as it was after the swap.
+#[tokio::test]
+async fn guarded_wake_compares_the_pod_before_adoption_that_writes_nothing() {
+    for provisional in [false, true] {
+        let case = if provisional {
+            "provisional attempt"
+        } else {
+            "unchanged route"
+        };
+        let (id, service) = live(SandboxState::Started, Some(POD_A));
+        let mut request = wake_request(&id, Some(POD_A), true);
+        let start = request.start_context.as_mut().unwrap();
+        start.operation_activation_attempt_id = None;
+        if provisional {
+            start.route_identity.as_mut().unwrap().activation_attempt_id = None;
+        }
+        let barrier = std::sync::Arc::new(crate::service::cleanup_executor::TestAdmissionBarrier {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let wake = tokio::spawn(super::super::activation::ADOPT_BARRIER.scope(
+            std::sync::Arc::clone(&barrier),
+            {
+                let service = service.clone();
+                let request = internal_request(request);
+                async move { service.guarded_wake(request).await }
+            },
+        ));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            barrier.entered.notified(),
+        )
+        .await
+        .expect("the Wake reaches its adoption");
+        let swapped = {
+            // The route adoption would write, node ID included, so the
+            // adoption finds it current.
+            let conn = service.db_conn().unwrap();
+            crate::db::update_space_api_route_identity(
+                &conn,
+                id.parse().unwrap(),
+                &SpaceApiRouteIdentity {
+                    current_node_id: service.local_node_id,
+                    ..route(&id, Some(POD_B))
+                },
+                crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+            )
+            .unwrap();
+            snapshot(&conn)
+        };
+        barrier.release.add_permits(1);
+        let (code, message) = outcome(
+            &id,
+            tokio::time::timeout(std::time::Duration::from_secs(30), wake)
+                .await
+                .expect("the Wake answers")
+                .unwrap(),
+        );
+        assert_eq!(code, tonic::Code::FailedPrecondition, "{case}: {message}");
+        assert!(
+            message.starts_with("GuardedWake: sandbox runs for another pod"),
+            "{case}: {message}"
+        );
+        assert!(
+            service.auto_lifecycle.last_wake_completed_at(&id).is_none(),
+            "{case}: no completed wake is recorded"
+        );
+        assert_unchanged(case, &swapped, &service.db_conn().unwrap());
+    }
 }

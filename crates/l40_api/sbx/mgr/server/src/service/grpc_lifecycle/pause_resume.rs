@@ -459,8 +459,14 @@ impl SandboxManagerService {
 
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         self.authorize_template_manager_sandbox(&peer, &sandbox, "Resume")?;
-        self.resume_after_wake_lock(&sandbox.id, resume_policy, blocking, ready_timeout_secs)
-            .await?;
+        self.resume_after_wake_lock(
+            &sandbox.id,
+            resume_policy,
+            None,
+            blocking,
+            ready_timeout_secs,
+        )
+        .await?;
         if publish_node_state {
             mark_sandbox_dirty(&self.db, &sandbox_id);
         }
@@ -675,6 +681,13 @@ impl SandboxManagerService {
                 self.lookup_sandbox(&sandbox_id),
                 Err(ref status) if status.code() == tonic::Code::NotFound
             );
+        // GuardedWake refuses a stopped target before it gets here and wakes
+        // only a row that exists: it compares the pod UID of the row it wakes.
+        if stage_from_checkpoint && start.guarded_pod_uid.is_some() {
+            return Err(Status::not_found(format!(
+                "GuardedWake: sandbox not found: {sandbox_id}"
+            )));
+        }
         if stage_from_checkpoint {
             // `target_state` propagates here too: with `blocking: false`,
             // `start_sandbox` still routes through `start_from_checkpoint`

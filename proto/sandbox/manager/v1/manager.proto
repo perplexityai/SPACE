@@ -151,14 +151,22 @@ service SandboxManager {
   rpc Wake(WakeRequest) returns (WakeResponse);
 
   // Wake for the Pod named in start_context.route_identity.pod_uid, which is
-  // required: a request without it is refused with InvalidArgument before
-  // anything runs. A STARTED or PAUSED sandbox whose route names another Pod,
-  // or none, is refused with FailedPrecondition, and nothing is bound,
-  // adopted or resumed. The compare runs under the sandbox's wake lock,
-  // inside the transaction that binds the activation operation. Otherwise
-  // the request runs as Wake. As for GuardedCreate and GuardedStart, an
-  // Unimplemented the Wake handler returns is answered as
-  // FailedPrecondition, so Unimplemented from this method only means it
+  // required. Only root may call it. A request without that pod_uid, with
+  // target_state STOPPED, or with suspend_restore_storage_uri,
+  // suspend_restore_source_node or expected_local_artifact_id is refused with
+  // InvalidArgument before anything runs, and a sandbox with no row on this
+  // node with NotFound. Under the sandbox's wake lock it waits while a
+  // transition moves the sandbox, a cleanup owns it or an activation is armed
+  // on it; a non-blocking call answers WAKE_TRANSITION_WAIT then, with the
+  // route the sandbox holds, and starts nothing. Then a STARTED or PAUSED
+  // sandbox whose route names another Pod, or none, is refused with
+  // FailedPrecondition, and nothing is adopted, resumed or started. The
+  // resume write compares the pod_uid again in its own transaction. Before
+  // route adoption it is compared again, also when adoption has nothing to
+  // write, and the adoption write compares it once more in its own
+  // transaction. Otherwise the request runs as Wake. As for GuardedCreate
+  // and GuardedStart, an Unimplemented the Wake handler returns is answered
+  // as FailedPrecondition, so Unimplemented from this method only means it
   // isn't served.
   rpc GuardedWake(WakeRequest) returns (WakeResponse);
 

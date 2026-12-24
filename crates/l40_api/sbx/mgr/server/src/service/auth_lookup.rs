@@ -813,6 +813,7 @@ impl SandboxManagerService {
         &self,
         sandbox_id: &str,
         activation_policy: Option<(&AutoLifecyclePolicy, Option<ExecutionGeneration>)>,
+        guarded_pod_uid: Option<&pplx_space_k8s_ids::PodUid>,
         blocking: bool,
         ready_timeout_secs: u32,
     ) -> Result<(), Status> {
@@ -859,7 +860,7 @@ impl SandboxManagerService {
             .admit_vm_activation(ActivationAdmissionKind::ResidentResume, &sandbox.id)
             .await?
             .into_parts();
-        self.begin_resident_resume(&sandbox.id, activation_policy)
+        self.begin_resident_resume(&sandbox.id, activation_policy, guarded_pod_uid)
             .await?;
         self.guest_auto_updates.activation(&sandbox.id);
         self.watchdog.record_lifecycle_edge(&sandbox.id).await;

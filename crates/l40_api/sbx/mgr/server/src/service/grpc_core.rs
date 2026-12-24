@@ -837,28 +837,49 @@ impl SandboxManagerService {
     }
 
     /// `GuardedWake`: [`Self::wake`] for the pod named in
-    /// `start_context.route_identity.pod_uid`. A request without it is
-    /// refused with `InvalidArgument` before any row or node call. Otherwise
-    /// the request runs as `Wake`, which refuses a STARTED or PAUSED sandbox
-    /// whose route names another pod, or none, with `FailedPrecondition`
-    /// before it binds, adopts or resumes anything, and a handler's
-    /// `Unimplemented` is answered as `FailedPrecondition` (see
-    /// [`guarded_handler_status`]).
+    /// `start_context.route_identity.pod_uid`. Only root may send it. A
+    /// request without that pod UID, with `target_state` STOPPED, or with
+    /// `suspend_restore_storage_uri`, `suspend_restore_source_node` or
+    /// `expected_local_artifact_id` is refused with `InvalidArgument` before
+    /// any row or node call, and a sandbox with no row with `NotFound`.
+    /// Otherwise the request runs as `Wake`. Under the wake lock it waits
+    /// while a transition moves the row, a cleanup owns it or an activation
+    /// is armed on it (a non-blocking one answers `WAKE_TRANSITION_WAIT` and
+    /// starts nothing), then refuses a STARTED or PAUSED sandbox whose route
+    /// names another pod, or none, with `FailedPrecondition` before it adopts,
+    /// resumes or starts anything. The resume write compares again in its own
+    /// transaction. Before route adoption the pod UID is compared again, also
+    /// when adoption has nothing to write, and inside the adoption write's own
+    /// transaction. A handler's `Unimplemented` is answered as
+    /// `FailedPrecondition` (see [`guarded_handler_status`]).
     pub(super) async fn guarded_wake(
         &self,
         request: Request<WakeRequest>,
     ) -> Result<Response<WakeResponse>, Status> {
-        self.authorize_peer(&request, "GuardedWake", ALLOW_SANDBOX_GUARDED_LIFECYCLE)?;
-        let names_pod = request
-            .get_ref()
-            .start_context
-            .as_ref()
+        self.authorize_peer(&request, "GuardedWake", ALLOW_SANDBOX_GUARDED_WAKE)?;
+        let start = request.get_ref().start_context.as_ref();
+        let names_pod = start
             .and_then(|start| start.route_identity.as_ref())
             .and_then(|identity| identity.pod_uid.as_deref())
             .is_some_and(|pod_uid| !pod_uid.is_empty());
         if !names_pod {
             return Err(Status::invalid_argument(
                 "GuardedWake requires start_context.route_identity.pod_uid",
+            ));
+        }
+        if request.get_ref().target_state == crate::proto::WakeTargetState::Stopped as i32 {
+            return Err(Status::invalid_argument(
+                "GuardedWake doesn't take target_state STOPPED",
+            ));
+        }
+        if start.is_some_and(|start| {
+            start.suspend_restore_storage_uri.is_some()
+                || start.suspend_restore_source_node.is_some()
+                || start.expected_local_artifact_id.is_some()
+        }) {
+            return Err(Status::invalid_argument(
+                "GuardedWake doesn't take suspend_restore_storage_uri, \
+                 suspend_restore_source_node or expected_local_artifact_id",
             ));
         }
         let mut request = request;
