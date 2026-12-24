@@ -793,25 +793,39 @@ impl KubernetesSubstrate {
         } else {
             materialization_lifecycle
         };
-        // The Pod's policy is read once, when this pass first needs it: before
-        // it deletes a Pod or replaces a claim, or when it builds a Pod. A pass
-        // that keeps or hydrates a Pod doesn't read it.
+        // The policy a Pod is built with is read once, when this pass first
+        // needs it: before it deletes a Pod or replaces a claim, or when it
+        // builds a Pod. A pass that keeps or hydrates a Pod doesn't read it.
+        // The check before the claim below reads the policy on its own and
+        // doesn't fill this.
         let mut pod_policy: Option<PodNetworkPolicy> = None;
         // A pass that renders a new runtime upgrade checks for a node it can
         // run on that publishes the egress-forward-rules label before it
-        // claims the execution, so a refusal leaves no claim behind. A pass
+        // claims the execution, so a refusal from this check leaves no claim
+        // behind. The policy read when the Pod is built decides that Pod: a
+        // policy that gains forward rules after this read is refused by the
+        // check before the Pod is built, which retires the claim. A pass
         // whose active execution already has a Pod carrying this upgrade
-        // skips it and goes on to adopt, hydrate or settle that Pod; the
-        // check before a Pod is built covers any new one. Outside an
+        // skips this check and goes on to adopt, hydrate or settle that Pod;
+        // the check before a Pod is built covers any new one. Outside an
         // evacuation, the Pod is pre-bound to the source node, or a start's
         // to its disk's node, when the pass has no storage URI.
+        //
+        // Until the lookup answers, an earlier attempt's Pod carrying this
+        // upgrade may be running, so an error from either read reports
+        // `MayRun`. A policy without forward rules, or a lookup that finds no
+        // such Pod, reports `Absent` again; a Pod that carries the upgrade
+        // stays `MayRun`.
         if runtime_upgrade.is_some() && !runtime_upgrade_kept {
+            witness.state = UpgradePod::MayRun;
             let policy = self.pod_network_policy(sandbox_id).await?;
-            if policy.policy.has_egress_forward_rules()
-                && !self
-                    .execution_pod_carries_upgrade(sandbox_id, runtime_upgrade.as_ref())
-                    .await?
+            if !policy.policy.has_egress_forward_rules() {
+                witness.state = UpgradePod::Absent;
+            } else if !self
+                .execution_pod_carries_upgrade(sandbox_id, runtime_upgrade.as_ref())
+                .await?
             {
+                witness.state = UpgradePod::Absent;
                 let disk_node = if materialization_lifecycle == SandboxLifecycle::Stopped
                     && suspend_restore_source_node.is_none()
                     && suspend_restore_storage_uri.is_none()

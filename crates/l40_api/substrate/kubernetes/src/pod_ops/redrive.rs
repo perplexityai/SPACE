@@ -885,9 +885,10 @@ impl KubernetesSubstrate {
             .or_else(|| caller_source_node.map(str::to_string));
         // A successor whose policy has egress forward rules needs a node it
         // can run on that publishes the label. Checked before the predecessor
-        // is deleted, so a refusal leaves it and its claim as they are; the
-        // check before the successor's create runs again on what that pass
-        // resolves.
+        // is deleted, so a refusal here keeps the predecessor and its claim.
+        // The check before the successor's create runs again on what that
+        // pass resolves; a refusal there comes after the delete and retires
+        // the successor's claim, so a retry rebuilds.
         if self
             .pod_network_policy(sandbox.id)
             .await?

@@ -207,8 +207,9 @@ impl KubernetesSubstrate {
     /// the backstop. Unpinned, it refuses when no node the Pod's affinity
     /// admits publishes the label: a schedulable sandbox node in the node
     /// group `node_group_placement` admits that publishes the `environment`
-    /// the Pod requires. A cold Node cache passes, and the Pod's required
-    /// affinity places it.
+    /// the Pod requires and, with the SSD-headroom-tier affinity on, isn't
+    /// `ssd-placement-blocked`. A cold Node cache passes, and the Pod's
+    /// required affinity places it.
     pub(crate) fn egress_forward_rules_placement(
         &self,
         sandbox_id: SandboxId,
@@ -234,10 +235,17 @@ impl KubernetesSubstrate {
                 _ => Ok(()),
             };
         }
-        let selector = self.k8s.sandbox_pod_config.base_node_selector();
+        let config = &self.k8s.sandbox_pod_config;
+        let selector = config.base_node_selector();
+        // An unpinned Pod carries the `ssd-placement-blocked` NotIn term
+        // whenever the SSD-headroom-tier affinity is on, so a blocked node
+        // doesn't count then. A pinned Pod is bound by node name and carries
+        // no such term.
+        let exclude_placement_blocked = config.ssd_headroom_tier_affinity;
         let labeled = self.k8s.caches.nodes.state().iter().any(|node| {
             node_schedulable(node)
                 && selector.matches(node)
+                && (!exclude_placement_blocked || node_not_placement_blocked(node))
                 && node_in_node_group(node, node_group_placement)
                 && node_publishes_required_environment(node, environment)
                 && node_publishes_egress_forward_rules(node)

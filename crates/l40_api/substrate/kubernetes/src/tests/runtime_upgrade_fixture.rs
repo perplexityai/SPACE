@@ -476,6 +476,10 @@ pub(crate) struct Pods {
     /// The API holds every pod GET while this is set, and answers each one
     /// it held once it's cleared. Left set, a GET is never answered.
     pub(crate) pod_reads_hang: AtomicBool,
+    /// While set, the API answers `pod_reads_before_failing` more pod GETs,
+    /// then the next one with a 403, which clears it.
+    pub(crate) pod_reads_fail: AtomicBool,
+    pub(crate) pod_reads_before_failing: AtomicUsize,
     /// Pod GETs the API answers before it drops the pod, as a forced delete
     /// takes a pod from the API with nothing confirmed on the node. Zero
     /// never drops it.
@@ -734,6 +738,17 @@ pub(crate) fn pods_client(pods: Arc<Pods>) -> kube::Client {
                 Method::GET if request.path.starts_with(pods_path) => {
                     while pods.pod_reads_hang.load(Ordering::SeqCst) {
                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    if pods.pod_reads_fail.load(Ordering::SeqCst)
+                        && pods
+                            .pod_reads_before_failing
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                                left.checked_sub(1)
+                            })
+                            .is_err()
+                    {
+                        pods.pod_reads_fail.store(false, Ordering::SeqCst);
+                        return kube_status(StatusCode::FORBIDDEN, "Forbidden");
                     }
                     let pod = {
                         let mut stored = pods.pod.lock().unwrap();
