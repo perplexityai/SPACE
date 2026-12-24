@@ -28,12 +28,13 @@ use k8s_openapi::api::core::v1::{Container, ContainerStatus, Pod, PodCondition};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::runtime::{reflector, watcher};
 use pplx_space_sandbox_pod::{
-    NODE_NAME_MATCH_FIELD, NODE_SERVICES_NOT_READY_VALUE, NODE_SERVICES_READY_LABEL,
-    NVIDIA_GPU_RESOURCE, SANDBOX_CHECKPOINT_ANNOTATION, SANDBOX_CLIENT_ID_LABEL,
-    SANDBOX_ENVIRONMENT_ANNOTATION, SANDBOX_ENVIRONMENT_REQUIRED_ANNOTATION,
-    SANDBOX_EXECUTION_GENERATION_ANNOTATION, SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION,
-    SANDBOX_ID_ANNOTATION, SANDBOX_MANAGED_BY_LABEL, SANDBOX_NETWORK_SLOTS_RESOURCE,
-    SANDBOX_POOL_CONFIG_ID_KEY, SANDBOX_POOL_ROLE_KEY, SANDBOX_POOL_SLOT_ID_KEY,
+    EGRESS_FORWARD_RULES_NODE_LABEL, NODE_NAME_MATCH_FIELD, NODE_SERVICES_NOT_READY_VALUE,
+    NODE_SERVICES_READY_LABEL, NVIDIA_GPU_RESOURCE, SANDBOX_CHECKPOINT_ANNOTATION,
+    SANDBOX_CLIENT_ID_LABEL, SANDBOX_ENVIRONMENT_ANNOTATION,
+    SANDBOX_ENVIRONMENT_REQUIRED_ANNOTATION, SANDBOX_EXECUTION_GENERATION_ANNOTATION,
+    SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION, SANDBOX_ID_ANNOTATION,
+    SANDBOX_MANAGED_BY_LABEL, SANDBOX_NETWORK_SLOTS_RESOURCE, SANDBOX_POOL_CONFIG_ID_KEY,
+    SANDBOX_POOL_ROLE_KEY, SANDBOX_POOL_SLOT_ID_KEY,
     SANDBOX_RUNTIME_UPGRADE_AUTHORIZATION_ID_ANNOTATION,
     SANDBOX_RUNTIME_UPGRADE_AUTHORIZATION_REASON_ANNOTATION,
     SANDBOX_RUNTIME_UPGRADE_CHECKPOINT_LOCAL_ARTIFACT_ID_ANNOTATION,
@@ -188,6 +189,7 @@ pub struct SandboxPodView {
     requests_gpu: bool,
     required_source_pin: bool,
     requires_environment_label: bool,
+    requires_egress_forward_rules_label: bool,
     requires_node_services_ready: bool,
     network_slot_request: u64,
     phase: Option<Box<str>>,
@@ -315,6 +317,13 @@ impl SandboxPodView {
     /// take it.
     pub fn requires_environment_label(&self) -> bool {
         self.requires_environment_label
+    }
+
+    /// Whether a required node-affinity term asks for
+    /// [`EGRESS_FORWARD_RULES_NODE_LABEL`]: the pod's policy has egress
+    /// forward rules, so a node without the label can't take it.
+    pub fn requires_egress_forward_rules_label(&self) -> bool {
+        self.requires_egress_forward_rules_label
     }
 
     /// Whether every required node-affinity term excludes nodes labelled
@@ -496,6 +505,13 @@ impl From<Pod> for SandboxPodView {
                     .any(|expression| is_environment_label_key(&expression.key))
             })
         });
+        let requires_egress_forward_rules_label = required_terms.iter().any(|term| {
+            term.match_expressions.as_ref().is_some_and(|expressions| {
+                expressions
+                    .iter()
+                    .any(|expression| expression.key == EGRESS_FORWARD_RULES_NODE_LABEL)
+            })
+        });
         let requires_node_services_ready = !required_terms.is_empty()
             && required_terms.iter().all(|term| {
                 term.match_expressions.as_ref().is_some_and(|expressions| {
@@ -567,6 +583,7 @@ impl From<Pod> for SandboxPodView {
             requests_gpu,
             required_source_pin,
             requires_environment_label,
+            requires_egress_forward_rules_label,
             requires_node_services_ready,
             network_slot_request,
             phase: status.phase.map(Into::into),

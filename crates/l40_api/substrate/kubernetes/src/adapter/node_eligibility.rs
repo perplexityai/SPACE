@@ -325,6 +325,27 @@ impl KubernetesSubstrate {
         }
     }
 
+    /// The nodes a warm-pool claim takes a slot on. A claim whose policy has
+    /// egress forward rules takes slots only on the cached nodes that publish
+    /// [`pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL`]; with a
+    /// cold Node cache that set is empty and the claim misses. Any other claim
+    /// is `None`, which takes a slot on any node.
+    pub(crate) fn pool_claim_slot_nodes(&self, egress_forward_rules: bool) -> Option<Vec<String>> {
+        egress_forward_rules.then(|| {
+            if !self.k8s.caches.nodes_ready() {
+                return Vec::new();
+            }
+            self.k8s
+                .caches
+                .nodes
+                .state()
+                .iter()
+                .filter(|node| node_publishes_egress_forward_rules(node))
+                .filter_map(|node| node.metadata.name.clone())
+                .collect()
+        })
+    }
+
     /// Resolve the node a slow-create pod can be preserved on, or `None` if it
     /// isn't usefully preservable. Used by the slow-create preserve path to
     /// decide whether returning the sandbox as `started` would actually let a

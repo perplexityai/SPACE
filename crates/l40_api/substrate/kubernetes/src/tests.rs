@@ -12062,9 +12062,37 @@ mod kubernetes_tests {
         env: BTreeMap<String, String>,
         auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy,
         network_policy: pplx_space_net_common::NetworkPolicyV1,
+        network_policy_override: Option<pplx_space_net_common::NetworkPolicyV1>,
+        pods: Vec<Pod>,
     }
 
     impl PoolClaimFixture {
+        /// Swap the substrate's Node cache for `nodes` in group `workers`,
+        /// each with `node_labels`, over the same database and pods.
+        fn replace_nodes(&mut self, nodes: &[&str], node_labels: &[(String, String)]) {
+            let config = SandboxPodConfigValues::default();
+            let nodes = nodes
+                .iter()
+                .map(|name| {
+                    let mut node = (*node_with_node_group(name, &config, Some("workers"))).clone();
+                    node.metadata
+                        .labels
+                        .get_or_insert_default()
+                        .extend(node_labels.iter().cloned());
+                    node
+                })
+                .collect();
+            self.substrate = KubernetesSubstrate {
+                store: K8sStore::new(
+                    self.db.pool.clone(),
+                    "space".to_string(),
+                    pplx_space_substrate::ActivationClientAttribution::Enabled,
+                ),
+                node_group_placement: NodeGroupPlacementResolver::new(self.db.pool.clone(), true),
+                ..substrate_with_inventory_caches(self.pods.clone(), nodes)
+            };
+        }
+
         fn request(&self) -> pplx_space_substrate::PooledExecutionClaimRequest<'_> {
             pplx_space_substrate::PooledExecutionClaimRequest {
                 metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity {
@@ -12082,7 +12110,7 @@ mod kubernetes_tests {
                 memory_mib: Some(1024),
                 env: &self.env,
                 auto_lifecycle: &self.auto_lifecycle,
-                network_policy_override: None,
+                network_policy_override: self.network_policy_override.as_ref(),
                 network_policy_generation: 1,
                 template_network_policy: &self.network_policy,
                 template_network_policy_generation: 1,
@@ -12261,6 +12289,26 @@ mod kubernetes_tests {
         node_labels: &[(String, String)],
         pod_annotations: &[(&str, &str)],
     ) -> Result<PoolClaimFixture, BoxError> {
+        pool_claim_fixture_with_slots(pod, node_labels, pod_annotations, &[]).await
+    }
+
+    /// A second ready slot in a [`pool_claim_fixture_with_slots`] pool, its
+    /// `Running` pod on `node_name`, and that node with `node_labels`. It
+    /// turns ready after the fixture's own slot, so it is younger.
+    struct ExtraPooledSlot<'a> {
+        pod_name: &'a str,
+        node_name: &'a str,
+        node_labels: &'a [(String, String)],
+    }
+
+    /// [`pool_claim_fixture_with_node_labels`] with `extra` slots in the same
+    /// pool config. The fixture's own slot is the oldest.
+    async fn pool_claim_fixture_with_slots(
+        pod: PooledSlotPod<'_>,
+        node_labels: &[(String, String)],
+        pod_annotations: &[(&str, &str)],
+        extra: &[ExtraPooledSlot<'_>],
+    ) -> Result<PoolClaimFixture, BoxError> {
         use pplx_space_byte_size::MemorySize;
         use pplx_space_cluster_pool::{NewPoolSlot, WarmPoolStore};
         use pplx_space_content_digest::{ContentHash, Digest};
@@ -12342,6 +12390,58 @@ mod kubernetes_tests {
                 pod.node_name.unwrap_or("unscheduled"),
             )
             .await?;
+        sqlx::query("UPDATE kubernetes_pool_slots SET ready_at = NOW() - INTERVAL '1 minute'")
+            .execute(&db.pool)
+            .await?;
+        let mut extra_pods = Vec::new();
+        let mut extra_nodes = Vec::new();
+        for extra in extra {
+            let extra_slot = store
+                .insert_warming_slot(NewPoolSlot {
+                    config_id,
+                    template_release_id: release_id,
+                    reserved_sandbox_id: SandboxId::new(),
+                    template_name: &TemplateName::parse("seed")?,
+                    content_hash,
+                    vcpu: VcpuCount::try_from_u32(2)?,
+                    memory: MemorySize::mib(1024)?,
+                    pod_name: extra.pod_name,
+                    pod_namespace: "space",
+                })
+                .await?;
+            let uid = format!("{}-uid", extra.pod_name);
+            store
+                .mark_slot_ready(extra_slot.id, &uid, "10.90.0.8", extra.node_name)
+                .await?;
+            extra_pods.push(Pod {
+                metadata: kube::api::ObjectMeta {
+                    name: Some(extra.pod_name.to_string()),
+                    namespace: Some("space".to_string()),
+                    uid: Some(uid),
+                    ..Default::default()
+                },
+                spec: Some(k8s_openapi::api::core::v1::PodSpec {
+                    node_name: Some(extra.node_name.to_string()),
+                    ..Default::default()
+                }),
+                status: Some(PodStatus {
+                    phase: Some("Running".to_string()),
+                    pod_ip: Some("10.90.0.8".to_string()),
+                    ..Default::default()
+                }),
+            });
+            let mut node = (*node_with_node_group(
+                extra.node_name,
+                &SandboxPodConfigValues::default(),
+                Some("workers"),
+            ))
+            .clone();
+            node.metadata
+                .labels
+                .get_or_insert_default()
+                .extend(extra.node_labels.iter().cloned());
+            extra_nodes.push(node);
+        }
 
         let config = SandboxPodConfigValues::default();
         let pooled_pod = Pod {
@@ -12378,7 +12478,11 @@ mod kubernetes_tests {
                     .extend(node_labels.iter().cloned());
                 node
             })
+            .chain(extra_nodes)
             .collect();
+        let mut pods = vec![pooled_pod];
+        pods.extend(extra_pods);
+        let fixture_pods = pods.clone();
         let substrate = KubernetesSubstrate {
             store: K8sStore::new(
                 db.pool.clone(),
@@ -12386,7 +12490,7 @@ mod kubernetes_tests {
                 pplx_space_substrate::ActivationClientAttribution::Enabled,
             ),
             node_group_placement: NodeGroupPlacementResolver::new(db.pool.clone(), true),
-            ..substrate_with_inventory_caches(vec![pooled_pod], nodes)
+            ..substrate_with_inventory_caches(pods, nodes)
         };
 
         Ok(PoolClaimFixture {
@@ -12403,6 +12507,8 @@ mod kubernetes_tests {
             env: BTreeMap::new(),
             auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
             network_policy: pplx_space_net_common::NetworkPolicyV1::default(),
+            network_policy_override: None,
+            pods: fixture_pods,
         })
     }
 
@@ -12671,6 +12777,425 @@ mod kubernetes_tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// The forward-rules node label, as a node that publishes it carries it.
+    fn forward_rules_node_label() -> [(String, String); 1] {
+        [(
+            pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL.to_string(),
+            pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL_VALUE.to_string(),
+        )]
+    }
+
+    /// A pool whose older slot runs on a node without the forward-rules label
+    /// and whose younger slot runs on a node that publishes it.
+    async fn unlabeled_and_labeled_slot_fixture() -> Result<PoolClaimFixture, BoxError> {
+        pool_claim_fixture_with_slots(
+            PooledSlotPod {
+                phase: "Running",
+                node_name: Some("unlabeled-worker"),
+                nodes: &[("unlabeled-worker", Some("workers"))],
+            },
+            &[],
+            &[],
+            &[ExtraPooledSlot {
+                pod_name: "space-sbx-labeled-g1",
+                node_name: "labeled-worker",
+                node_labels: &forward_rules_node_label(),
+            }],
+        )
+        .await
+    }
+
+    /// A claim whose policy has egress forward rules takes the slot on the
+    /// labeled node even when an older slot on an unlabeled node is first in
+    /// line, and leaves that slot ready for other claims. A claim without
+    /// forward rules takes the oldest slot as before.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_forward_rules_claim_takes_the_labeled_slot_over_an_older_one() -> Result<(), BoxError>
+    {
+        for forward_rules in [true, false] {
+            let mut fixture = unlabeled_and_labeled_slot_fixture().await?;
+            if forward_rules {
+                fixture.network_policy =
+                    super::egress_forward_rules_placement::forward_rules_policy()?;
+            }
+
+            let attempt = fixture
+                .substrate
+                .claim_pooled_execution(&fixture.request())
+                .await?;
+
+            let claim = attempt.claim.ok_or("a warm slot is adopted")?;
+            if forward_rules {
+                assert_eq!(claim.pod_name, "space-sbx-labeled-g1");
+                assert_eq!(
+                    fixture.slot_disposition().await?,
+                    ("ready".to_string(), None),
+                    "the older slot stays in the pool"
+                );
+            } else {
+                assert_eq!(claim.pod_name, "space-sbx-pooled-g1");
+            }
+        }
+        Ok(())
+    }
+
+    /// With a cold Node cache no node is known to publish the label, so a
+    /// claim with forward rules takes no slot and leaves the pool as it is.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_forward_rules_claim_misses_on_a_cold_node_cache() -> Result<(), BoxError> {
+        let mut fixture = unlabeled_and_labeled_slot_fixture().await?;
+        fixture.network_policy = super::egress_forward_rules_placement::forward_rules_policy()?;
+        let warm = fixture.substrate.k8s.caches.clone();
+        fixture.substrate.k8s.caches = Arc::new(crate::caches::K8sCaches::for_test(
+            warm.node_api_pods.clone(),
+            warm.nodes.clone(),
+            false,
+        ));
+
+        let attempt = fixture
+            .substrate
+            .claim_pooled_execution(&fixture.request())
+            .await?;
+
+        assert!(attempt.claim.is_none());
+        assert_eq!(
+            fixture.slot_disposition().await?,
+            ("ready".to_string(), None)
+        );
+        Ok(())
+    }
+
+    /// Admission takes the slot on the labeled node over an older slot on an
+    /// unlabeled node when the create's policy has forward rules, and the
+    /// oldest slot as before when it has none.
+    #[tokio::test(flavor = "current_thread")]
+    async fn admission_takes_the_labeled_slot_for_a_forward_rules_create() -> Result<(), BoxError> {
+        for forward_rules in [true, false] {
+            let fixture = unlabeled_and_labeled_slot_fixture().await?;
+
+            let mut tx = fixture.substrate.store.pool().begin().await?;
+            let admitted = fixture
+                .substrate
+                .claim_admission_pool_slot(&mut tx, fixture.release_id, forward_rules)
+                .await?
+                .ok_or("admission takes a slot")?;
+            tx.commit().await?;
+
+            assert_eq!(
+                admitted.claim.pool_slot_id == fixture.slot_id,
+                !forward_rules,
+                "forward rules {forward_rules}"
+            );
+            assert_eq!(
+                fixture.slot_disposition().await?.0,
+                if forward_rules { "ready" } else { "claimed" },
+                "forward rules {forward_rules}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A create whose template policy has no egress forward rules and whose
+    /// override adds them doesn't adopt a ready slot on an unlabeled node: the
+    /// ordinary claim takes no slot and leaves it ready, and on the admitted
+    /// path the lookup takes the admitted slot out of the inventory. Without
+    /// the override both adopt the slot.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_override_with_forward_rules_adopts_no_slot_on_an_unlabeled_node()
+    -> Result<(), BoxError> {
+        use pplx_space_substrate::AdmittedPoolClaimLookup;
+        let unlabeled = || PooledSlotPod {
+            phase: "Running",
+            node_name: Some("unlabeled-worker"),
+            nodes: &[("unlabeled-worker", Some("workers"))],
+        };
+        for overridden in [true, false] {
+            let mut fixture = pool_claim_fixture_with_node_labels(unlabeled(), &[], &[]).await?;
+            if overridden {
+                fixture.network_policy_override =
+                    Some(super::egress_forward_rules_placement::forward_rules_policy()?);
+            }
+
+            let attempt = fixture
+                .substrate
+                .claim_pooled_execution(&fixture.request())
+                .await?;
+
+            assert_eq!(
+                attempt.claim.is_some(),
+                !overridden,
+                "override {overridden}"
+            );
+            if overridden {
+                assert_eq!(
+                    fixture.slot_disposition().await?,
+                    ("ready".to_string(), None),
+                    "the slot stays in the pool"
+                );
+            }
+
+            let mut fixture = pool_claim_fixture_with_node_labels(unlabeled(), &[], &[]).await?;
+            let admitted = admit_fixture_slot(&fixture, false).await?;
+            if overridden {
+                fixture.network_policy_override =
+                    Some(super::egress_forward_rules_placement::forward_rules_policy()?);
+            }
+
+            let lookup = fixture
+                .substrate
+                .lookup_admitted_pooled_execution(
+                    &fixture.request(),
+                    admitted.claim,
+                    admitted.sandbox_id,
+                )
+                .await?;
+
+            if overridden {
+                assert!(
+                    matches!(lookup, AdmittedPoolClaimLookup::ReleasePending),
+                    "admitted path"
+                );
+                assert_eq!(
+                    fixture.slot_disposition().await?,
+                    ("claimed".to_string(), None),
+                    "the admitted slot leaves the inventory"
+                );
+            } else {
+                assert!(
+                    matches!(lookup, AdmittedPoolClaimLookup::Adoptable { .. }),
+                    "admitted path"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Admit the fixture's slot, as a create with or without forward rules.
+    async fn admit_fixture_slot(
+        fixture: &PoolClaimFixture,
+        egress_forward_rules: bool,
+    ) -> Result<pplx_space_substrate::AdmissionPoolClaim, BoxError> {
+        let mut tx = fixture.substrate.store.pool().begin().await?;
+        let admitted = fixture
+            .substrate
+            .claim_admission_pool_slot(&mut tx, fixture.release_id, egress_forward_rules)
+            .await?
+            .ok_or("admission takes a slot")?;
+        tx.commit().await?;
+        if admitted.claim.pool_slot_id != fixture.slot_id {
+            return Err("admission took another slot".into());
+        }
+        Ok(admitted)
+    }
+
+    /// The lookup of an admitted slot checks its node against a policy with
+    /// forward rules, including one that gained them after admission. A
+    /// labeled node adopts. An unlabeled node takes the slot out of the
+    /// inventory so the create builds cold under the same ID. A node the
+    /// cache doesn't have keeps the claim for a retry. Without forward rules
+    /// the node's labels don't matter.
+    #[tokio::test(flavor = "current_thread")]
+    async fn looking_up_an_admitted_slot_checks_its_node_for_forward_rules() -> Result<(), BoxError>
+    {
+        use pplx_space_substrate::AdmittedPoolClaimLookup;
+        enum Expect {
+            Adoptable,
+            Invalidated,
+            Transient,
+        }
+        let labeled = forward_rules_node_label();
+        for (case, node, node_labels, admit_with_rules, lookup_with_rules, expect) in [
+            (
+                "labeled",
+                "labeled-worker",
+                &labeled[..],
+                true,
+                true,
+                Expect::Adoptable,
+            ),
+            (
+                "rules gained on a labeled node",
+                "labeled-worker",
+                &labeled[..],
+                false,
+                true,
+                Expect::Adoptable,
+            ),
+            (
+                "rules gained on an unlabeled node",
+                "unlabeled-worker",
+                &[][..],
+                false,
+                true,
+                Expect::Invalidated,
+            ),
+            (
+                "not cached",
+                "uncached-worker",
+                &[][..],
+                false,
+                true,
+                Expect::Transient,
+            ),
+            (
+                "no rules on an unlabeled node",
+                "unlabeled-worker",
+                &[][..],
+                false,
+                false,
+                Expect::Adoptable,
+            ),
+        ] {
+            let cached = [(node, Some("workers"))];
+            let mut fixture = pool_claim_fixture_with_node_labels(
+                PooledSlotPod {
+                    phase: "Running",
+                    node_name: Some(node),
+                    nodes: if node == "uncached-worker" {
+                        &[]
+                    } else {
+                        &cached
+                    },
+                },
+                node_labels,
+                &[],
+            )
+            .await?;
+            let admitted = admit_fixture_slot(&fixture, admit_with_rules).await?;
+            if lookup_with_rules {
+                fixture.network_policy =
+                    super::egress_forward_rules_placement::forward_rules_policy()?;
+            }
+
+            let lookup = fixture
+                .substrate
+                .lookup_admitted_pooled_execution(
+                    &fixture.request(),
+                    admitted.claim,
+                    admitted.sandbox_id,
+                )
+                .await?;
+
+            let disposition = fixture.slot_disposition().await?;
+            match expect {
+                Expect::Adoptable => {
+                    assert!(
+                        matches!(lookup, AdmittedPoolClaimLookup::Adoptable { .. }),
+                        "{case}"
+                    );
+                }
+                Expect::Invalidated => {
+                    assert!(
+                        matches!(lookup, AdmittedPoolClaimLookup::ReleasePending),
+                        "{case}"
+                    );
+                    assert_eq!(disposition, ("claimed".to_string(), None), "{case}");
+                }
+                Expect::Transient => {
+                    assert!(
+                        matches!(lookup, AdmittedPoolClaimLookup::Transient),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        disposition,
+                        ("claimed".to_string(), Some(admitted.claim.claim_id)),
+                        "{case}: the slot stays bound to the claim"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A retry of an admitted create whose first attempt adopted the slot
+    /// and persisted its execution finds the slot bound and gets `Released`
+    /// without a node check, even after the node lost the label. The slot
+    /// stays bound and the execution stays active on the slot's Pod.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_already_bound_admitted_slot_is_not_checked_again() -> Result<(), BoxError> {
+        use pplx_space_substrate::{AdmittedPoolClaimLookup, SubstrateAdapter};
+        let labeled = forward_rules_node_label();
+        let mut fixture = pool_claim_fixture_with_node_labels(
+            PooledSlotPod {
+                phase: "Running",
+                node_name: Some("worker"),
+                nodes: &[("worker", Some("workers"))],
+            },
+            &labeled,
+            &[],
+        )
+        .await?;
+        fixture.network_policy = super::egress_forward_rules_placement::forward_rules_policy()?;
+        let admitted = admit_fixture_slot(&fixture, true).await?;
+
+        let first = fixture
+            .substrate
+            .lookup_admitted_pooled_execution(
+                &fixture.request(),
+                admitted.claim,
+                admitted.sandbox_id,
+            )
+            .await?;
+        let AdmittedPoolClaimLookup::Adoptable { claim, .. } = first else {
+            return Err("the first attempt adopts the slot".into());
+        };
+        let mut tx = fixture.db.pool.begin().await?;
+        pplx_space_sandbox_store::create::insert_pooled(
+            &mut *tx,
+            &pplx_space_sandbox_store::create::SandboxCreate {
+                id: claim.sandbox_id,
+                name: None,
+                user_id: fixture.actor.user_id,
+                org_id: fixture.actor.org_id,
+                managed_by: pplx_space_node_model::SubstrateKind::Kubernetes.as_str(),
+                template: "seed",
+                content_hash: &claim.content_hash,
+                vcpu: claim.vcpu.map(i32::try_from).transpose()?,
+                memory_mib: claim.memory_mib.map(i32::try_from).transpose()?,
+                disk_mib: claim.disk_mib.map(i32::try_from).transpose()?,
+                disk_io_limits: claim.disk_io_limits,
+                env: &BTreeMap::new(),
+                metadata: &BTreeMap::new(),
+                auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::default(),
+                network_policy_override_json: None,
+                egress_profiles: &[],
+                activating_client_id: None,
+            },
+            claim.active_node_id,
+        )
+        .await?;
+        fixture
+            .substrate
+            .persist_pooled_execution_claim(&mut *tx, &fixture.request(), &claim)
+            .await?;
+        tx.commit().await?;
+        fixture.replace_nodes(&["worker"], &[]);
+
+        let retry = fixture
+            .substrate
+            .lookup_admitted_pooled_execution(
+                &fixture.request(),
+                admitted.claim,
+                admitted.sandbox_id,
+            )
+            .await?;
+
+        assert!(matches!(retry, AdmittedPoolClaimLookup::Released));
+        assert_eq!(
+            fixture.slot_disposition().await?,
+            ("bound".to_string(), Some(admitted.claim.claim_id)),
+            "the slot stays bound to the first attempt's claim"
+        );
+        let [execution] = <[_; 1]>::try_from(
+            pplx_space_sandbox_store::debug_reads::executions(&fixture.db.pool, claim.sandbox_id)
+                .await?,
+        )
+        .map_err(|executions| format!("expected one execution, got {executions:?}"))?;
+        assert!(execution.active, "the persisted execution stays active");
+        assert_eq!(execution.pod_name, claim.pod_name);
         Ok(())
     }
 

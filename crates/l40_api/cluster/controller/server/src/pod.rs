@@ -32,6 +32,9 @@ pub fn pool_pod_name(sandbox_id: SandboxId) -> String {
 pub struct SlotPodNetworkPolicy {
     pub network_policy_json: String,
     pub expected_network_policy_ref: EffectiveNetworkPolicyRef,
+    /// The policy has egress forward rules, so the Pod requires the
+    /// forward-rules node label.
+    pub egress_forward_rules: bool,
 }
 
 /// Why a warm slot's Pod can't carry its template's policy.
@@ -73,6 +76,7 @@ pub fn slot_network_policy(
         network_policy_json: serde_json::to_string(&policy.policy)
             .map_err(SlotNetworkPolicyError::Serialize)?,
         expected_network_policy_ref: reference.clone(),
+        egress_forward_rules: policy.policy.has_egress_forward_rules(),
     }))
 }
 
@@ -121,6 +125,7 @@ pub fn build_pool_pod(
             network_policy: network_policy.map(|policy| PooledPodNetworkPolicy {
                 network_policy_json: &policy.network_policy_json,
                 expected_network_policy_ref: &policy.expected_network_policy_ref,
+                egress_forward_rules: policy.egress_forward_rules,
             }),
         },
     )

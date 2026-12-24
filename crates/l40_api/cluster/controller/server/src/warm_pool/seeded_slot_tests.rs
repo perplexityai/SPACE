@@ -508,15 +508,22 @@ async fn refill(
     pool: &TemplatePool,
     writes: GuardedClusterPolicyWrites,
 ) -> TestResult<(ReconcileSummary, Vec<Pod>)> {
+    refill_with_nodes(postgres, pool, writes, &NodeHealthSnapshot::empty()).await
+}
+
+async fn refill_with_nodes(
+    postgres: &sqlx::PgPool,
+    pool: &TemplatePool,
+    writes: GuardedClusterPolicyWrites,
+    node_health: &NodeHealthSnapshot,
+) -> TestResult<(ReconcileSummary, Vec<Pod>)> {
     let (kube, creates) = pod_recording_kube();
     let reconciler = Reconciler {
         guarded_cluster_policy_writes: writes,
         ..reconcile_test_reconciler(kube, pool.store.clone(), postgres.clone())
     };
     let config = seeded_pool_config(&pool.store, pool.config_id).await;
-    let summary = reconciler
-        .reconcile_config(&config, &NodeHealthSnapshot::empty())
-        .await?;
+    let summary = reconciler.reconcile_config(&config, node_health).await?;
     let creates = creates.lock().unwrap().clone();
     Ok((summary, creates))
 }
@@ -612,5 +619,46 @@ async fn a_refill_builds_no_slot_for_forward_rules_without_a_reference() -> Test
     assert!(creates.is_empty());
     let counts = pool.store.slot_counts(pool.config_id).await?;
     assert_eq!((counts.warming, counts.ready), (0, 0));
+    Ok(())
+}
+
+/// A refill for a template whose policy has egress forward rules counts only
+/// workers that publish the forward-rules label: with one unlabeled worker it
+/// builds no slot, and once that worker publishes the label it builds one.
+#[tokio::test]
+async fn a_forward_rules_refill_builds_slots_only_with_a_labeled_worker() -> TestResult {
+    for labeled in [false, true] {
+        let db = pg_test_db().await?;
+        let pool = TemplatePool::new(&db.pool, &forward_rule_policy(), 3, 0x68).await?;
+        let mut worker = super::readiness_tests::wnode_slots(
+            "w",
+            false,
+            true,
+            super::readiness_tests::OK,
+            Some("4"),
+        );
+        if labeled {
+            worker.metadata.labels.get_or_insert_default().insert(
+                pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL.into(),
+                pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL_VALUE.into(),
+            );
+        }
+        let node_health = super::readiness_tests::cap([worker], &super::tests::pool_pod_config());
+
+        let (summary, creates) = refill_with_nodes(
+            &db.pool,
+            &pool,
+            GuardedClusterPolicyWrites::Emit,
+            &node_health,
+        )
+        .await?;
+
+        assert_eq!(
+            summary.created_slots,
+            usize::from(labeled),
+            "labeled {labeled}"
+        );
+        assert_eq!(creates.len(), usize::from(labeled), "labeled {labeled}");
+    }
     Ok(())
 }

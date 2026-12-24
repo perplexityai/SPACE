@@ -230,7 +230,7 @@ fn surviving_pre_fail_open_unbound_pod_narrows_to_ready_workers_after_fail_open(
     let nh = NodeHealthSnapshot::capture(&node_store, &pod_store, &pod_config);
     // Verify fail-open engaged for new pods.
     assert!(
-        !nh.effective_pool_pod_config(&pod_config, None, None)
+        !nh.effective_pool_pod_config(&pod_config, None, None, false)
             .node_services_ready_affinity
     );
 
@@ -244,6 +244,7 @@ fn surviving_pre_fail_open_unbound_pod_narrows_to_ready_workers_after_fail_open(
         required_environment: None,
         requires_node_services_ready: view.requires_node_services_ready(),
         unscoped: false,
+        requires_egress_forward_rules: false,
     }];
     nh.charge_unbound_warming_pods(&unbound, None);
 
@@ -265,6 +266,7 @@ fn surviving_pre_fail_open_unbound_pod_narrows_to_ready_workers_after_fail_open(
                 required_environment: None,
                 requires_node_services_ready: true,
                 unscoped: false,
+                requires_egress_forward_rules: false,
             },
             UnboundWarmingSlot {
                 pod_name: "pre-fail-open-2".into(),
@@ -272,6 +274,7 @@ fn surviving_pre_fail_open_unbound_pod_narrows_to_ready_workers_after_fail_open(
                 required_environment: None,
                 requires_node_services_ready: true,
                 unscoped: false,
+                requires_egress_forward_rules: false,
             },
         ],
         None,
@@ -328,6 +331,57 @@ fn surviving_pre_fail_open_unbound_pod_narrows_to_ready_workers_after_fail_open(
     assert!(collected[0].requires_node_services_ready && !collected[0].unscoped);
     assert!(!collected[1].requires_node_services_ready && !collected[1].unscoped);
     assert!(!collected[2].requires_node_services_ready && collected[2].unscoped);
+    assert!(
+        collected
+            .iter()
+            .all(|unbound| !unbound.requires_egress_forward_rules)
+    );
+
+    // A warming pod built from a template policy with egress forward rules
+    // requires the forward-rules label, and its unbound slot says so.
+    let forward_rules_policy: pplx_space_net_common::NetworkPolicyV1 =
+        serde_json::from_value(serde_json::json!({
+            "version": "v1",
+            "tls_interception": "on",
+            "egress": {
+                "default_action": "deny",
+                "allow": [{"domain": "api.example.test"}],
+                "forward_rules": [{
+                    "rule_id": "r1",
+                    "destination": {"exact_host": "api.example.test"},
+                    "target": {"host": "proxy.example.net", "port": 8443, "path_prefix": "/in"},
+                    "credential_header_bindings": [{
+                        "header_name": "authorization",
+                        "credential_reference_id": "00000000-0000-4000-8000-000000000001"
+                    }]
+                }]
+            }
+        }))
+        .expect("a valid forward-rule policy");
+    let forward_rules_slot = unbound_slot("forward-rules-warming");
+    let network_policy = crate::pod::slot_network_policy(
+        pplx_space_policy_authority::GuardedClusterPolicyWrites::Emit,
+        forward_rules_slot.reserved_sandbox_id,
+        "tpl-unbound",
+        Some((&forward_rules_policy, 1)),
+    )
+    .expect("the policy names a reference")
+    .expect("the slot carries the template policy");
+    assert!(network_policy.egress_forward_rules);
+    let forward_rules_pod = crate::pod::build_pool_pod(
+        &pod_config,
+        &forward_rules_slot,
+        None,
+        None,
+        Some(&network_policy),
+    );
+    let pods_by_name = std::collections::HashMap::from([(
+        "forward-rules-warming".to_string(),
+        Arc::new(SandboxPodView::from(forward_rules_pod)),
+    )]);
+    let collected = collect_unbound_warming_slots(vec![forward_rules_slot], &pods_by_name, false);
+    assert_eq!(collected.len(), 1);
+    assert!(collected[0].requires_egress_forward_rules);
 }
 
 #[tokio::test]

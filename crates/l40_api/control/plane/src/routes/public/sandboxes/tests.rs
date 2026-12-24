@@ -2632,7 +2632,8 @@ mod admission_pool_claim {
                 )
                 .await,
             AdmissionPoolPlan::Eligible {
-                template_release_id: fixture.release_id
+                template_release_id: fixture.release_id,
+                egress_forward_rules: false,
             },
             "positive control"
         );
@@ -2660,6 +2661,67 @@ mod admission_pool_claim {
                 )
                 .await,
             AdmissionPoolPlan::Ineligible
+        );
+        Ok(())
+    }
+
+    /// A template whose policy has egress forward rules plans a claim that
+    /// takes only slots on nodes publishing the forward-rules label.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_admission_plan_carries_the_template_forward_rules() -> TestDbResult<()> {
+        let fixture = AdmissionPoolFixture::new(1).await?;
+        let controller = fixture.controller();
+        sqlx::query("UPDATE templates SET network_policy_json = $1 WHERE name = $2")
+            .bind(serde_json::to_value(
+                crate::test_support::policy_with_egress_forward_rule(),
+            )?)
+            .bind(super::super::admission_test_fixture::TEMPLATE)
+            .execute(&fixture.db.pool)
+            .await?;
+        let request =
+            crate::public_sandbox_operations::controller_create_request(fixture.request(), None);
+
+        assert_eq!(
+            controller
+                .plan_admission_pool_claim(
+                    &pplx_space_postgres_pool::Db::from(fixture.db.pool.clone()),
+                    fixture.org_id,
+                    &request
+                )
+                .await,
+            AdmissionPoolPlan::Eligible {
+                template_release_id: fixture.release_id,
+                egress_forward_rules: true,
+            }
+        );
+        Ok(())
+    }
+
+    /// A create whose network policy override has egress forward rules plans
+    /// a claim that takes only slots on labeled nodes, even when the
+    /// template's own policy has none.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_admission_plan_carries_an_override_with_forward_rules() -> TestDbResult<()> {
+        let fixture = AdmissionPoolFixture::new(1).await?;
+        let controller = fixture.controller();
+        let mut public_request = fixture.request();
+        public_request.network_policy =
+            Some(crate::test_support::policy_with_egress_forward_rule());
+        let request =
+            crate::public_sandbox_operations::controller_create_request(public_request, None);
+
+        assert_eq!(
+            controller
+                .plan_admission_pool_claim(
+                    &pplx_space_postgres_pool::Db::from(fixture.db.pool.clone()),
+                    fixture.org_id,
+                    &request
+                )
+                .await,
+            AdmissionPoolPlan::Eligible {
+                template_release_id: fixture.release_id,
+                egress_forward_rules: true,
+            }
         );
         Ok(())
     }

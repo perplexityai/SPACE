@@ -478,8 +478,12 @@ fn create_auto_lifecycle_policy(
 /// [`SandboxController::plan_admission_pool_claim`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionPoolPlan {
-    /// Claim a ready slot of this template release.
-    Eligible { template_release_id: Uuid },
+    /// Claim a ready slot of this template release. `egress_forward_rules`:
+    /// the create's policy has egress forward rules.
+    Eligible {
+        template_release_id: Uuid,
+        egress_forward_rules: bool,
+    },
     /// The request cannot adopt a slot, or something the decision needs is
     /// unknown at admission.
     Ineligible,

@@ -320,7 +320,7 @@ fn evict(
 }
 
 fn eff(s: &NodeHealthSnapshot, cfg: &SandboxPodConfigValues) -> bool {
-    s.effective_pool_pod_config(cfg, None, None)
+    s.effective_pool_pod_config(cfg, None, None, false)
         .node_services_ready_affinity
 }
 
@@ -330,7 +330,7 @@ fn eff_scoped(
     pl: Option<&NodeGroupPlacement>,
     env: Option<&EnvironmentReference>,
 ) -> bool {
-    s.effective_pool_pod_config(cfg, pl, env)
+    s.effective_pool_pod_config(cfg, pl, env, false)
         .node_services_ready_affinity
 }
 
@@ -829,6 +829,135 @@ fn mk_ng_placement(grp: &str, name: TemplateName) -> NodeGroupPlacement {
     NodeGroupPlacement::for_caller(None, &tmpl, &[ng]).unwrap()
 }
 
+/// A worker that publishes the egress forward-rules label.
+fn forward_rules_labeled(mut node: Node) -> Node {
+    node.metadata.labels.get_or_insert_default().insert(
+        pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL.into(),
+        pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL_VALUE.into(),
+    );
+    node
+}
+
+/// A config whose template policy has egress forward rules budgets only the
+/// workers that publish the label, and an unbound warming pod that requires
+/// the label is charged to those workers. Without forward rules every worker
+/// counts as before.
+#[test]
+fn the_forward_rules_slot_budget_counts_only_labeled_workers() {
+    let mut cfg = pool_pod_config();
+    cfg.node_services_ready_affinity = true;
+    let nodes = || {
+        [
+            forward_rules_labeled(wnode_slots("w-labeled", false, true, OK, Some("2"))),
+            wnode_slots("w-plain", false, true, OK, Some("5")),
+        ]
+    };
+    let snap = cap(nodes(), &cfg);
+    assert_eq!(
+        snap.reserve_slot_budget(0, &cfg, None, None, true),
+        (0, Some(2))
+    );
+    assert_eq!(
+        snap.reserve_slot_budget(0, &cfg, None, None, false),
+        (0, Some(7))
+    );
+    assert_eq!(
+        snap.reserve_slot_budget(3, &cfg, None, None, true),
+        (2, Some(2))
+    );
+    assert_eq!(
+        snap.reserve_slot_budget(1, &cfg, None, None, true),
+        (0, Some(0))
+    );
+    assert_eq!(
+        snap.reserve_slot_budget(0, &cfg, None, None, false),
+        (0, Some(5))
+    );
+
+    // The freest worker is the unlabeled one, so only the pod's requirement
+    // puts its charge on the labeled worker.
+    for requires_egress_forward_rules in [true, false] {
+        let snap = cap(nodes(), &cfg);
+        snap.charge_unbound_warming_pods(
+            &[UnboundWarmingSlot {
+                pod_name: "unbound-forward-rules".into(),
+                requested_slots: 1,
+                required_environment: None,
+                requires_node_services_ready: true,
+                unscoped: false,
+                requires_egress_forward_rules,
+            }],
+            None,
+        );
+        assert_eq!(
+            snap.reserve_slot_budget(0, &cfg, None, None, true),
+            (0, Some(if requires_egress_forward_rules { 1 } else { 2 })),
+            "requires {requires_egress_forward_rules}"
+        );
+        assert_eq!(
+            snap.reserve_slot_budget(0, &cfg, None, None, false),
+            (0, Some(6)),
+            "requires {requires_egress_forward_rules}"
+        );
+    }
+}
+
+/// With the SSD headroom affinity on, a labeled worker that is SSD
+/// placement-blocked leaves a forward-rules config's scope, so its budget is
+/// empty; with the affinity off the same worker counts.
+#[test]
+fn the_forward_rules_slot_budget_skips_a_placement_blocked_worker_under_the_ssd_affinity() {
+    let blocked = || {
+        let mut node = forward_rules_labeled(wnode_slots("w-labeled", false, true, OK, Some("2")));
+        node.metadata.labels.get_or_insert_default().insert(
+            pplx_space_sandbox_pod::SSD_PLACEMENT_BLOCKED_LABEL.into(),
+            pplx_space_sandbox_pod::SSD_PLACEMENT_BLOCKED_VALUE.into(),
+        );
+        [node, wnode_slots("w-plain", false, true, OK, Some("5"))]
+    };
+    for ssd_affinity in [true, false] {
+        let mut cfg = pool_pod_config();
+        cfg.ssd_headroom_tier_affinity = ssd_affinity;
+        let snap = cap(blocked(), &cfg);
+        assert_eq!(
+            snap.reserve_slot_budget(1, &cfg, None, None, true),
+            if ssd_affinity {
+                (0, Some(0))
+            } else {
+                (1, Some(2))
+            },
+            "ssd affinity {ssd_affinity}"
+        );
+    }
+}
+
+/// The node-services-ready share a forward-rules config trusts is the share
+/// among labeled workers: a fleet that trusts the signal still fails open for
+/// a config whose labeled workers are mostly not ready.
+#[test]
+fn the_forward_rules_services_signal_counts_only_labeled_workers() {
+    let mut cfg = pool_pod_config();
+    cfg.node_services_ready_affinity = true;
+    let snap = cap(
+        [
+            forward_rules_labeled(wnode_slots("w-labeled", false, true, NR, Some("2"))),
+            wnode_slots("w-plain-1", false, true, OK, Some("2")),
+            wnode_slots("w-plain-2", false, true, OK, Some("2")),
+            wnode_slots("w-plain-3", false, true, OK, Some("2")),
+        ],
+        &cfg,
+    );
+    assert!(
+        snap.effective_pool_pod_config(&cfg, None, None, false)
+            .node_services_ready_affinity
+    );
+    assert!(
+        !snap
+            .effective_pool_pod_config(&cfg, None, None, true)
+            .node_services_ready_affinity
+    );
+}
+
 #[test]
 fn node_health_snapshot_subtracts_per_node_network_slot_headroom() {
     // Full Kubernetes Quantity syntax coverage lives in `pplx-space-substrate-kubernetes`
@@ -854,7 +983,10 @@ fn node_health_snapshot_subtracts_per_node_network_slot_headroom() {
         [(SANDBOX_NETWORK_SLOTS_RESOURCE, "0")],
     );
     let no_res = cap([node_res("w-no-res", &cpu, &cpu)], &cfg);
-    assert_eq!(no_res.reserve_slot_budget(5, &cfg, None, None), (5, None));
+    assert_eq!(
+        no_res.reserve_slot_budget(5, &cfg, None, None, false),
+        (5, None)
+    );
     let omit = cap([node_res("w-omit", &cpu, &s4)], &cfg);
     let mut no_alloc_n = node_res("w-no-alloc", &cpu, &s4);
     no_alloc_n.status.as_mut().unwrap().allocatable = None;
@@ -916,6 +1048,7 @@ fn node_health_snapshot_subtracts_per_node_network_slot_headroom() {
         required_environment: None,
         requires_node_services_ready: true,
         unscoped,
+        requires_egress_forward_rules: false,
     };
     let u0 = [
         ubs("pend-unbound", false),
@@ -931,8 +1064,14 @@ fn node_health_snapshot_subtracts_per_node_network_slot_headroom() {
     snap2.charge_unbound_warming_pods(&u0, None);
     snap2.charge_unbound_warming_pods(&[ubs("pend-grp-a", false)], Some(&pl_a));
     assert_eq!(av(&snap2, Some(&pl_a)), Some(0));
-    assert_eq!(snap2.reserve_slot_budget(3, &cfg, None, None), (1, Some(1)));
-    assert_eq!(snap2.reserve_slot_budget(1, &cfg, None, None), (0, Some(0)));
+    assert_eq!(
+        snap2.reserve_slot_budget(3, &cfg, None, None, false),
+        (1, Some(1))
+    );
+    assert_eq!(
+        snap2.reserve_slot_budget(1, &cfg, None, None, false),
+        (0, Some(0))
+    );
 
     // Replay sorts narrowest-scope unbound bookings (`{w-grp-a}`) ahead of broader ones (`{w-grp-a, w-grp-b}`).
     let ord_ns = node_store_from([
@@ -946,7 +1085,10 @@ fn node_health_snapshot_subtracts_per_node_network_slot_headroom() {
     let ord = NodeHealthSnapshot::capture(&ord_ns, &ord_pc.store, &cfg);
     ord.charge_unbound_warming_pods(&[ubs("ub-broad", false)], None);
     ord.charge_unbound_warming_pods(&[ubs("ub-narrow", false)], Some(&pl_a));
-    assert_eq!(ord.reserve_slot_budget(1, &cfg, None, None), (0, Some(0)));
+    assert_eq!(
+        ord.reserve_slot_budget(1, &cfg, None, None, false),
+        (0, Some(0))
+    );
 
     // > 50% `node-services-ready=false` fails open; unscoped unbound slots reserve 1 slot per worker.
     let fo_nodes = || {

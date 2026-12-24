@@ -842,7 +842,14 @@ impl Reconciler {
             .collect();
         let env_reads = stream::iter(env_targets)
             .map(|(idx, cfg, warned)| async move {
-                let res = catch_config_future(self.resolve_refill_environment(&cfg, warned)).await;
+                let res = catch_config_future(async {
+                    let Some(env) = self.resolve_refill_environment(&cfg, warned).await? else {
+                        return Ok(None);
+                    };
+                    let forward_rules = self.refill_egress_forward_rules(&cfg, warned).await?;
+                    Ok(forward_rules.map(|forward_rules| (env, forward_rules)))
+                })
+                .await;
                 (idx, res)
             })
             .buffered(conc)
@@ -868,7 +875,7 @@ impl Reconciler {
                     continue;
                 }
             };
-            let Some(env) = resolved_env else {
+            let Some((env, egress_forward_rules)) = resolved_env else {
                 if let Some(entry) = results.get_mut(idx)
                     && let Ok(summary) = &mut entry.result
                 {
@@ -888,8 +895,13 @@ impl Reconciler {
             if !self.allow_refill_after_unscheduled_reap(entry.config.id, now) {
                 continue;
             }
-            let (granted, avail) =
-                nh.reserve_slot_budget(d.desired_creates, &self.pod_config, pl, req.as_ref());
+            let (granted, avail) = nh.reserve_slot_budget(
+                d.desired_creates,
+                &self.pod_config,
+                pl,
+                req.as_ref(),
+                egress_forward_rules,
+            );
             if granted < d.desired_creates {
                 tracing::info!(
                     config_id = %entry.config.id,
@@ -901,16 +913,29 @@ impl Reconciler {
                 );
             }
             if granted > 0 {
-                admitted.push((idx, entry.config.clone(), d.clone(), env, granted));
+                admitted.push((
+                    idx,
+                    entry.config.clone(),
+                    d.clone(),
+                    env,
+                    egress_forward_rules,
+                    granted,
+                ));
             }
         }
         let outcomes = stream::iter(admitted)
-            .map(|(idx, cfg, def, env, granted)| {
+            .map(|(idx, cfg, def, env, egress_forward_rules, granted)| {
                 let pods = &pods;
                 async move {
-                    let res = catch_config_future(
-                        self.execute_admitted_refill(&cfg, &def, env, granted, nh, pods),
-                    )
+                    let res = catch_config_future(self.execute_admitted_refill(
+                        &cfg,
+                        &def,
+                        env,
+                        egress_forward_rules,
+                        granted,
+                        nh,
+                        pods,
+                    ))
                     .await;
                     (idx, res)
                 }
@@ -971,11 +996,53 @@ impl Reconciler {
         }
     }
 
+    /// Whether the template's present policy has egress forward rules, so its
+    /// warm Pods require the forward-rules node label and the slot budget
+    /// counts only workers that publish it. A template without a present row
+    /// reads as `false`. `Ok(None)` skips the config's refill this tick.
+    async fn refill_egress_forward_rules(
+        &self,
+        config: &PoolConfig,
+        warned: bool,
+    ) -> Result<Option<bool>, WarmPoolError> {
+        let read = timed_io_cancellable(
+            "warm-pool-refill-template-network-policy",
+            self.io_timeouts.postgres(),
+            &self.shutdown_token,
+            pplx_space_template_store::templates::present_network_policy(
+                &self.pool,
+                config.template_name.as_str(),
+            ),
+        )
+        .await;
+        match read {
+            Ok(present) => Ok(Some(present.is_some_and(|present| {
+                present.network_policy_json.has_egress_forward_rules()
+            }))),
+            Err(TimedIoError::Shutdown) => Err(WarmPoolError::Shutdown),
+            Err(error) => {
+                let (cid, rid) = (config.id, config.template_release_id);
+                let msg = "warm pool: the template's network policy could not be read; not creating slots for this config this tick";
+                if warned {
+                    tracing::debug!(pool_config_id = %cid, template_release_id = %rid, %error, "{msg}");
+                } else {
+                    tracing::warn!(pool_config_id = %cid, template_release_id = %rid, %error, "{msg}");
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the admitted refill's config, environment, forward-rules flag and budget"
+    )]
     async fn execute_admitted_refill(
         &self,
         config: &PoolConfig,
         d: &DeferredConfigRefill,
         env: Option<PodEnvironment>,
+        egress_forward_rules: bool,
         granted: usize,
         nh: &NodeHealthSnapshot,
         pods: &Api<Pod>,
@@ -985,7 +1052,8 @@ impl Reconciler {
         }
         let pl = d.placement.as_ref();
         let req = env.filter(|e| e.required).map(|e| e.reference);
-        let eff = nh.effective_pool_pod_config(&self.pod_config, pl, req.as_ref());
+        let eff =
+            nh.effective_pool_pod_config(&self.pod_config, pl, req.as_ref(), egress_forward_rules);
         let conc = warm_slot_create_concurrency(config);
         let retained_warming_slot = AtomicBool::new(false);
         let results = create_warming_slots(granted, conc, || {
@@ -1284,6 +1352,7 @@ fn synthetic_unbound_warming_slots(config_id: Uuid, warming_count: i64) -> Vec<U
             required_environment: None,
             requires_node_services_ready: false,
             unscoped: true,
+            requires_egress_forward_rules: false,
         })
         .collect()
 }
@@ -1315,6 +1384,7 @@ fn collect_unbound_warming_slots(
                     required_environment: req,
                     requires_node_services_ready: p.requires_node_services_ready(),
                     unscoped,
+                    requires_egress_forward_rules: p.requires_egress_forward_rules_label(),
                 })
             }
             // Before the pod reflector observes the pod, its creation-time environment and
@@ -1325,6 +1395,7 @@ fn collect_unbound_warming_slots(
                 required_environment: None,
                 requires_node_services_ready: false,
                 unscoped: true,
+                requires_egress_forward_rules: false,
             }),
         })
         .collect()
