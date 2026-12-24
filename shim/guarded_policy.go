@@ -505,7 +505,11 @@ const unconfirmedStartTeardownTimeout = 30 * time.Second
 // generation suspend for a durable-teardown Pod, otherwise a single Stop.
 // launched is the execution the Start asked for and the one it answered for.
 // It returns what finished, or an error when the sandbox may still be
-// running.
+// running. For the generation suspend, what finished is sandbox-manager's
+// answer: this execution suspended durably, a delete committed for it or a
+// newer one, or this execution no longer holding the sandbox (a newer
+// execution or another Pod holds it, or it was retired), which says nothing
+// about a runtime having stopped.
 func tearDownUnconfirmedStart(ctx context.Context, client pb.SandboxManagerClient, t *task, sandboxID string, launched launchedExecution) (string, error) {
 	identity := t.teardownIdentity()
 	identity.sandboxID = sandboxID
@@ -517,10 +521,13 @@ func tearDownUnconfirmedStart(ctx context.Context, client pb.SandboxManagerClien
 		// The suspend names this execution's generation, which sbx-manager
 		// answers as superseded once a newer execution holds the sandbox,
 		// so a repeat never reaches another execution.
-		done = "this execution was torn down"
+		var release generationRelease
 		err = retryTransientTeardown(teardownCtx, func() error {
-			return releaseTaskAfterGenerationTeardown(teardownCtx, client, identity)
+			var releaseErr error
+			release, releaseErr = generationTeardownRelease(teardownCtx, client, identity)
+			return releaseErr
 		})
+		done = release.done()
 	} else {
 		done, err = stopUnconfirmedLegacyStart(teardownCtx, client, sandboxID, launched, t.execution)
 	}
