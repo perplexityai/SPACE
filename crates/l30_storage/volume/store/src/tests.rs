@@ -631,14 +631,14 @@ where
     }
 }
 
-/// The `DELETE` judges the row it deletes, not only the row it selected. A
-/// pass selects an expired volume and waits for a transaction that has
-/// changed the volume's `created_at`; when that commits a live volume, the
-/// pass leaves it. No verb changes `created_at` today, so the test does it
-/// in SQL.
+/// A pass does not wait for a volume whose row another transaction holds,
+/// and it does not delete that volume. Volume 1 is expired, and a
+/// transaction that has changed its `created_at` is open: the pass ends
+/// without waiting and deletes nothing. The transaction rolls back, the
+/// volume is expired as before, and the next pass deletes it. No verb
+/// changes `created_at` today, so the test does it in SQL.
 #[tokio::test]
-async fn prune_expired_volumes_keeps_a_volume_that_stopped_being_expired_while_it_waited()
--> TestResult {
+async fn prune_expired_volumes_passes_over_a_volume_that_another_transaction_holds() -> TestResult {
     let db = pg_test_db().await?;
     insert(&db.pool, id(1)).await?;
     backdate(&db.pool, &[id(1)], HOUR).await?;
@@ -655,12 +655,18 @@ async fn prune_expired_volumes_keeps_a_volume_that_stopped_being_expired_while_i
     let pass = tokio::spawn(async move { prune_expired_volumes(&pool, 10).await });
     let seen = seen_waiting(&mut *holder, &pass, "the pass").await;
     // The holder ends before any assert, so a failure leaves no blocked pass.
-    holder.commit().await?;
+    holder.rollback().await?;
     let deleted = pass.await.expect("pass task")?;
-    assert_eq!(seen, Ok(()));
+    assert_eq!(
+        seen,
+        Err("the pass finished without waiting for the row".to_owned())
+    );
     assert_eq!(deleted, 0);
     assert_eq!(volume_ids(&db.pool).await?, [id(1)]);
-    assert_eq!(count_expired_volumes(&db.pool).await?, 0);
+
+    assert_eq!(count_expired_volumes(&db.pool).await?, 1);
+    assert_eq!(prune_expired_volumes(&db.pool, 10).await?, 1);
+    assert!(volume_ids(&db.pool).await?.is_empty());
     Ok(())
 }
 

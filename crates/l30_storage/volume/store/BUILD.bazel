@@ -29,6 +29,8 @@ space_rust_library(
 space_rust_test(
     name = "unit_test",
     srcs = [
+        "src/bind_state_schema_tests.rs",
+        "src/in_use_tests.rs",
         "src/lib.rs",
         "src/tests.rs",
     ],
@@ -40,6 +42,7 @@ space_rust_test(
         "//crates/test_support/db/test/fixtures:lib": "pplx_space_db_test_fixtures",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
+    compile_data = ["//db:inputs"],
     crate_features = ["default"],
     crate_name = "pplx_space_volume_store",
     crate_root = "src/lib.rs",

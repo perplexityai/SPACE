@@ -6,12 +6,18 @@
 //! create in the transaction that inserts the volume.
 //!
 //! A volume lives [`VOLUME_LIFETIME`] from its `created_at`, and then it is
-//! expired. The table has no state column, so the age of a row, by the
-//! database clock, is all that says so. One SQL predicate in this crate
-//! defines the rule, and every verb that asks whether a row is expired
-//! ([`volume_by_id`], [`lock_volume_owner`], [`delete_volume`],
-//! [`prune_expired_volumes`], [`count_expired_volumes`],
-//! [`user_volume_rows`], [`org_volume_rows`]) is built from it.
+//! expired, unless it is in use. A volume is in use while its `bind_state`
+//! is not `available`: it is reserved for a sandbox, mounted in one, or left
+//! bound by a failed attach. A volume in use does not expire and is not
+//! deleted, however old it is. The time in use does not move the expiry
+//! time: a volume that is available again is judged by its `created_at`
+//! alone, and one that is past its lifetime is expired at once.
+//!
+//! One SQL predicate in this crate defines the expiry rule, and every verb
+//! that asks whether a row is expired ([`volume_by_id`],
+//! [`lock_volume_owner`], [`delete_volume`], [`prune_expired_volumes`],
+//! [`count_expired_volumes`], [`user_volume_rows`], [`org_volume_rows`]) is
+//! built from it.
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -102,16 +108,52 @@ pub async fn insert_volume(
 /// changes it.
 pub const VOLUME_LIFETIME: Duration = Duration::from_hours(720);
 
+/// The two conditions of a volume that is not in use that its own `volumes`
+/// row, aliased `v`, answers: its state word is `available`, and it names no
+/// sandbox. This is the only place that states them.
+macro_rules! unbound_sql {
+    () => {
+        "v.bind_state = 'available' AND v.bound_sandbox_id IS NULL"
+    };
+}
+
+/// The third condition, which the mount rows answer: whether a mount row
+/// names the volume whose id is the SQL expression `$volume_id`. This is the
+/// only place that states it.
+macro_rules! mounted_sql {
+    ($volume_id:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = ",
+            $volume_id,
+            ")"
+        )
+    };
+}
+
+/// The rule that a volume is not in use, as a SQL predicate on a `volumes`
+/// row aliased `v`: its state word is `available`, it names no sandbox, and
+/// no mount row names it. It is built from the two texts above, and so is
+/// the answer of [`lock_volume_owner`]: the expiry rule and
+/// [`delete_volume`] read the three in one statement, the lock in two.
+///
+/// The schema keeps the three in step for a row that is written under its
+/// constraints, and then the word alone decides. A row that names a sandbox
+/// or has a mount row while its word says `available` was written without
+/// them; it is taken as in use, so it does not expire and is not deleted.
+/// A mount row is looked for in the snapshot of the statement.
+const AVAILABLE_SQL: &str = concat!("(", unbound_sql!(), " AND NOT ", mounted_sql!("v.id"), ")");
+
 /// The rule that a volume is expired, as a SQL predicate on a `volumes` row
-/// aliased `v`: its `created_at` is [`VOLUME_LIFETIME`] or more before the
-/// database's `now()`. A row that is exactly that old is expired.
+/// aliased `v`: it is not in use, and its `created_at` is [`VOLUME_LIFETIME`]
+/// or more before the database's `now()`. A row that is exactly that old is
+/// expired. A volume in use is not expired at any age.
 ///
 /// This is the only place that states the rule. `now()` is the start time of
 /// the caller's transaction, so all verbs called in one transaction judge by
 /// the same instant.
 fn expired_sql() -> String {
     let lifetime_secs = VOLUME_LIFETIME.as_secs();
-    format!("v.created_at <= now() - INTERVAL '{lifetime_secs} seconds'")
+    format!("{AVAILABLE_SQL} AND v.created_at <= now() - INTERVAL '{lifetime_secs} seconds'")
 }
 
 /// A volume that is not expired, as [`volume_by_id`] reads it: the `volumes`
@@ -145,7 +187,8 @@ pub struct LiveVolume {
 /// `None` when no row has that id, when the row is of another organization,
 /// when the row's user is not a user of the row's organization, and when the
 /// row is expired. An expired volume is absent from this read from the
-/// instant it expires, before [`prune_expired_volumes`] deletes it.
+/// instant it expires, before [`prune_expired_volumes`] deletes it. A volume
+/// in use is not expired, so the read returns it at any age.
 ///
 /// An error of kind `Decode` when the `owner_source` of the row's user is not
 /// one that [`SandboxOwnerSource`] has. The schema refuses such a row.
@@ -200,7 +243,9 @@ pub struct LockedVolume {
     /// when all three hold: the `bind_state` of the row is `available`, its
     /// `bound_sandbox_id` is null, and no `volume_mounts` row names the
     /// volume. The constraints of the two tables make the three agree. The
-    /// lock reads each of them and does not rest on that.
+    /// lock reads each of them and does not rest on that. These are the
+    /// three conditions under which [`delete_volume`] deletes the row and
+    /// the volume can expire, read from the same text.
     pub free: bool,
 }
 
@@ -208,8 +253,8 @@ pub struct LockedVolume {
 /// `user_id` of the row, and whether it is free.
 ///
 /// `None` when no row has that id, when the row is of another organization,
-/// and when the row is expired: the cases in which [`delete_volume`] deletes
-/// nothing. No row is locked then.
+/// and when the row is expired. No row is locked then. A volume in use is
+/// not expired at any age: the lock returns it, as not free.
 ///
 /// The row lock (`FOR UPDATE`) lasts until the caller's transaction ends.
 /// Until then no other transaction changes or deletes the row, so the owner
@@ -282,8 +327,9 @@ pub async fn lock_volume_owner(
 ) -> Result<Option<LockedVolume>, DbError> {
     static QUERY: LazyLock<String> = LazyLock::new(|| {
         let expired = expired_sql();
+        let unbound = unbound_sql!();
         sql!(format!(
-            "SELECT v.user_id, v.bind_state = 'available' AND v.bound_sandbox_id IS NULL
+            "SELECT v.user_id, {unbound}
                FROM volumes v
               WHERE v.id = $1
                 AND v.org_id = $2
@@ -301,12 +347,12 @@ pub async fn lock_volume_owner(
     };
     // A statement of its own, so that it reads the mount rows as they are
     // now that the row lock is held.
-    let mounted = sqlx::query_scalar::<_, bool>(sql!(
-        "SELECT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = $1)"
-    ))
-    .bind(id)
-    .fetch_one(tx.into_sqlx())
-    .await?;
+    static MOUNTED: LazyLock<String> =
+        LazyLock::new(|| sql!(concat!("SELECT ", mounted_sql!("$1"))));
+    let mounted = sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(MOUNTED.as_str()))
+        .bind(id)
+        .fetch_one(tx.into_sqlx())
+        .await?;
     Ok(Some(LockedVolume {
         user_id,
         free: unbound && !mounted,
@@ -321,8 +367,13 @@ pub async fn lock_volume_owner(
 /// these cases. An expired row stays until [`prune_expired_volumes`]
 /// deletes it.
 ///
-/// One statement applies the three conditions to the row it deletes. It
-/// reads no other table.
+/// Also `false` when the volume is in use, and the row stays;
+/// [`volume_by_id`] reads that volume.
+///
+/// One statement applies the four conditions to the row it deletes. A volume
+/// that is reserved while the statement waits for the row is in use when the
+/// statement looks at it again, and stays. The statement reads the mount
+/// rows as they were when it began.
 ///
 /// The statement does not test `user_id`: called alone, it does not leave a
 /// row because of its owner. A caller that lets only the owner delete, and
@@ -345,6 +396,7 @@ pub async fn delete_volume(
             "DELETE FROM volumes v
               WHERE v.id = $1
                 AND v.org_id = $2
+                AND {AVAILABLE_SQL}
                 AND NOT ({expired})"
         ))
     });
@@ -359,10 +411,17 @@ pub async fn delete_volume(
 /// Delete up to `max_records` expired volumes, oldest first by `created_at`
 /// and then by `id`, and return how many it deleted: 0 when none is expired.
 ///
-/// The `DELETE` applies the expiry rule again to the row it deletes, not only
-/// to the rows it selected. A row that is no longer expired when the
-/// statement gets its lock stays. The statement takes no row lock first.
-/// The rule is [`VOLUME_LIFETIME`] alone: the call takes no retention.
+/// The statement locks each volume as it selects it, and it passes over a
+/// volume whose row another transaction holds (`FOR UPDATE SKIP LOCKED`); the
+/// next call judges that volume again. So the statement does not wait for
+/// the row of one volume while it holds the row of another, which a
+/// deadlock with a transaction that locks two volumes needs.
+///
+/// Under Read Committed the statement judges a row as it is when it locks
+/// it, and the `DELETE` applies the expiry rule again to the row it deletes.
+/// A volume that was reserved after the statement began is in use, not
+/// expired, and stays. The rule is the expiry rule alone: the call takes no
+/// retention.
 pub async fn prune_expired_volumes(
     executor: impl Executor<'_>,
     max_records: i64,
@@ -376,6 +435,7 @@ pub async fn prune_expired_volumes(
                   WHERE {expired}
                   ORDER BY v.created_at ASC, v.id ASC
                   LIMIT $1
+                    FOR UPDATE OF v SKIP LOCKED
              )
              DELETE FROM volumes v
               USING candidates c
@@ -475,5 +535,9 @@ pub async fn org_volume_rows(
     Ok(VolumeRows::from_any_live(live))
 }
 
+#[cfg(test)]
+mod bind_state_schema_tests;
+#[cfg(test)]
+mod in_use_tests;
 #[cfg(test)]
 mod tests;
