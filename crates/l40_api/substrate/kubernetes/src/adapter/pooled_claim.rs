@@ -995,9 +995,11 @@ impl KubernetesSubstrate {
         } else {
             0
         };
-        // The reference the adopted pod's policy names, recorded with its
-        // annotations. The pool pod's shim has already run, so nothing here
-        // depends on the build identity a new pod's reference does.
+        // The reference the adopted pod's policy names. The adoption's
+        // SetNetworkPolicy carries it and checks the gateway installed it,
+        // and the pod's annotations record it. A policy with forward rules
+        // and no reference to name fails the adoption before any setup step,
+        // as a Pod build with it isn't built.
         let expected_network_policy_ref = PodNetworkPolicy::resolve(
             self.k8s.guarded_cluster_policy_writes,
             PodNetworkPolicyInputs {
@@ -1012,7 +1014,8 @@ impl KubernetesSubstrate {
                 )),
             },
         )
-        .reference()
+        .adopted_ref(claim.sandbox_id)
+        .map_err(|error| ControllerError::service_unavailable(error.to_string()))?
         .cloned();
         self.apply_adopted_per_sandbox_setup(
             &mut node_api,
@@ -1020,6 +1023,10 @@ impl KubernetesSubstrate {
             setup,
             network_policy_generation,
             expected_network_policy_ref,
+            (
+                request.template_network_policy,
+                request.template_network_policy_generation,
+            ),
         )
         .await?;
 

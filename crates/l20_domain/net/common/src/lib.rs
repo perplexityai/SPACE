@@ -1241,6 +1241,36 @@ impl EffectiveNetworkPolicyRef {
     pub fn is_no_identity(&self) -> bool {
         matches!(self.kind, EffectiveNetworkPolicyRefKind::NoIdentity)
     }
+
+    /// Whether this ref is `expected`, or names the same owner's cluster
+    /// policy at a later generation: the policy a cluster write expected, or
+    /// one its owner has written since.
+    pub fn meets(&self, expected: &Self) -> bool {
+        if self == expected {
+            return true;
+        }
+        match (&self.kind, &expected.kind) {
+            (
+                EffectiveNetworkPolicyRefKind::Cluster {
+                    scope,
+                    owner,
+                    generation,
+                    ..
+                },
+                EffectiveNetworkPolicyRefKind::Cluster {
+                    scope: expected_scope,
+                    owner: expected_owner,
+                    generation: expected_generation,
+                    ..
+                },
+            ) => {
+                scope == expected_scope
+                    && owner == expected_owner
+                    && generation > expected_generation
+            }
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for EffectiveNetworkPolicyRef {
