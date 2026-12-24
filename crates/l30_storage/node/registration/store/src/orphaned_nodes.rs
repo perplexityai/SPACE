@@ -34,7 +34,8 @@
 //! The delete locks `nodes` `FOR UPDATE` then `node_k8s` `FOR SHARE` matching
 //! `expected_uid` (`nodes -> node_k8s` lock order): `nodes.id` derives from the
 //! Kubernetes node name, so a replacement instance behind the same name lands
-//! on the same row, and its registration moves the uid.
+//! on the same row, and its registration moves the uid. The handoff takes the
+//! same two locks in the same order.
 
 use std::sync::LazyLock;
 
@@ -245,9 +246,16 @@ pub async fn pinned_candidates(
 
 /// Start a v1 `forced` drain on a pinned undrained Kubernetes worker confirmed
 /// gone in Kubernetes and EC2, re-checking `(k8s_node_uid, instance_id)` under
-/// `nodes -> node_k8s` lock order ([`crate::locks::lock_node_for_no_key_update`]
+/// `nodes -> node_k8s` lock order ([`crate::locks::lock_node_for_update`]
 /// then [`crate::locks::share_lock_k8s_identity`]). Caller must pass its open
-/// transaction.
+/// transaction, with the `nodes` row as that transaction's first lock.
+///
+/// The `nodes` lock is `FOR UPDATE` and not the weaker `FOR NO KEY UPDATE` the
+/// write itself takes: the guard reads `volumes` and `sandboxes` in the
+/// statement's own snapshot, and a transaction that holds `FOR KEY SHARE` on
+/// this row while it adds a holder passes `FOR NO KEY UPDATE`. Behind
+/// `FOR UPDATE` that transaction has committed before the guarded statement
+/// starts, or waits for this one to commit.
 pub async fn start_forced_drain_if_gone<C>(
     tx: &mut C,
     node_id: NodeId,
@@ -285,7 +293,7 @@ where
     if expected_instance_id.is_empty() {
         return Ok(false);
     }
-    if !crate::locks::lock_node_for_no_key_update(&mut *tx, node_id).await? {
+    if !crate::locks::lock_node_for_update(&mut *tx, node_id).await? {
         return Ok(false);
     }
     let Some((uid, instance_id)) = crate::locks::share_lock_k8s_identity(&mut *tx, node_id).await?

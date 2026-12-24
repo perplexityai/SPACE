@@ -15,6 +15,15 @@ const SYNTHETIC_INSTANCE_ID: &str = "i-0123456789abcdef0";
 /// Wait (well within the 4s test budget) until a session on this database is
 /// blocked by `holder_pid` (`pg_blocking_pids`).
 async fn wait_until_blocked_by_pid(pool: &PgPool, holder_pid: i32) {
+    assert!(
+        becomes_blocked_by_pid(pool, holder_pid).await,
+        "timed out waiting for a session to block on holder pid {holder_pid}"
+    );
+}
+
+/// Whether, within two seconds, a session on this database is blocked by
+/// `holder_pid` (`pg_blocking_pids`).
+async fn becomes_blocked_by_pid(pool: &PgPool, holder_pid: i32) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         let blocked: bool = sqlx::query_scalar(sql!(
@@ -29,12 +38,11 @@ async fn wait_until_blocked_by_pid(pool: &PgPool, holder_pid: i32) {
         .await
         .expect("pg_blocking_pids query must succeed");
         if blocked {
-            return;
+            return true;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for a session to block on holder pid {holder_pid}"
-        );
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -546,7 +554,11 @@ async fn durable_suspended_orphans_reap_while_local_uploading_active_and_unregis
 
 /// Binds a new volume to `sandbox_id`, with its bytes on `node_id`, by the rows
 /// a reserved mount leaves.
-async fn bind_volume(pool: &PgPool, sandbox_id: Uuid, node_id: NodeId) -> TestDbResult<()> {
+async fn bind_volume(
+    executor: impl sqlx::PgExecutor<'_>,
+    sandbox_id: Uuid,
+    node_id: NodeId,
+) -> TestDbResult<()> {
     sqlx::query(sql!(
         "WITH volume AS (
              INSERT INTO volumes (
@@ -561,7 +573,7 @@ async fn bind_volume(pool: &PgPool, sandbox_id: Uuid, node_id: NodeId) -> TestDb
     .bind(SEED_USER_ID)
     .bind(sandbox_id)
     .bind(node_id)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
 }
@@ -684,5 +696,92 @@ async fn delete_if_orphan_serializes_under_node_and_k8s_row_locks() -> TestDbRes
     tx_k8s.commit().await?;
     assert!(!t2.await.unwrap()?);
     assert!(exists(pool, replaced_k8s_lock).await?);
+    Ok(())
+}
+
+/// A model of a mount's reserve, left open: a transaction that holds
+/// `node_id`'s `nodes` row `FOR KEY SHARE` and has written, and not committed,
+/// the `volumes` row and its `volume_device_slots` row for `sandbox_id`.
+/// Returns the transaction and its backend pid.
+async fn open_reserve(
+    pool: &PgPool,
+    sandbox_id: Uuid,
+    node_id: NodeId,
+) -> TestDbResult<(sqlx::Transaction<'static, sqlx::Postgres>, i32)> {
+    let mut reserve = pool.begin().await?;
+    let pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *reserve)
+        .await?;
+    sqlx::query_scalar::<_, i32>(sql!("SELECT 1 FROM nodes WHERE id = $1 FOR KEY SHARE"))
+        .bind(node_id)
+        .fetch_one(&mut *reserve)
+        .await?;
+    bind_volume(&mut *reserve, sandbox_id, node_id).await?;
+    Ok((reserve, pid))
+}
+
+/// The handoff takes the `nodes` row `FOR UPDATE` first, so it refuses a worker
+/// that a reserve ([`open_reserve`]: `FOR KEY SHARE` on the `nodes` row, the
+/// slot rows uncommitted) binds a volume on while the handoff runs. Under
+/// `FOR NO KEY UPDATE` its UPDATE passes the reserve and starts a drain.
+#[tokio::test]
+async fn a_volume_bound_while_the_handoff_runs_starts_no_drain() -> TestDbResult<()> {
+    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(3).await?;
+    let pool = &db.pool;
+
+    // A worker with a `started` resident.
+    let pinned = node(pool, None).await?;
+    let resident = sandbox(pool, pinned, "started", true).await?;
+    assert!(listed_pinned(pool, &[]).await?.contains(&pinned));
+    let (reserve, pid) = open_reserve(pool, resident, pinned).await?;
+    let writer_pool = pool.clone();
+    let writer = tokio::spawn(async move {
+        handoff(&writer_pool, pinned, Some("uid"), SYNTHETIC_INSTANCE_ID).await
+    });
+    let blocked = becomes_blocked_by_pid(pool, pid).await;
+    reserve.commit().await?;
+    assert!(
+        !writer.await.unwrap()?,
+        "the handoff started a drain no sandbox with a volume can leave by"
+    );
+    assert!(blocked, "the handoff did not wait for the reserve");
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<String>>(sql!(
+            "SELECT drain_phase FROM nodes WHERE id = $1"
+        ))
+        .bind(pinned)
+        .fetch_one(pool)
+        .await?,
+        None
+    );
+    Ok(())
+}
+
+/// The delete takes the `nodes` row `FOR UPDATE` first, so it refuses a worker
+/// that a reserve ([`open_reserve`]) binds a volume on while the delete runs.
+/// Under `FOR NO KEY UPDATE` the DELETE waits for the reserve by itself and
+/// then deletes, having read its guard before the wait.
+#[tokio::test]
+async fn a_volume_bound_while_the_delete_runs_keeps_the_node_row() -> TestDbResult<()> {
+    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(3).await?;
+    let pool = &db.pool;
+
+    // An empty worker, and a durably suspended sandbox of another node.
+    let home = node(pool, None).await?;
+    let holder = node(pool, None).await?;
+    let suspended = sandbox(pool, home, "suspended", false).await?;
+    insert_ready_durable_snapshot(pool, suspended, home).await?;
+    assert!(listed(pool).await?.contains(&holder));
+    let (reserve, pid) = open_reserve(pool, suspended, holder).await?;
+    let writer_pool = pool.clone();
+    let writer = tokio::spawn(async move { reap(&writer_pool, holder, Some("uid")).await });
+    let blocked = becomes_blocked_by_pid(pool, pid).await;
+    reserve.commit().await?;
+    assert!(
+        !writer.await.unwrap()?,
+        "the delete took the row of a worker that holds the bytes of a bound volume"
+    );
+    assert!(blocked, "the delete did not wait for the reserve");
+    assert!(exists(pool, holder).await?);
     Ok(())
 }

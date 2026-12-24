@@ -90,6 +90,13 @@ static MARK_TERMINATING_CENSUS_AWARE: LazyLock<String> =
 /// leaves the anomaly for an operator. `residency` must be what node-drain's
 /// `draining → drained` gate used, or a node that converged past that gate
 /// parks here.
+///
+/// Each guard reads this statement's own snapshot, and the UPDATE's row lock
+/// lets a `FOR KEY SHARE` on the row pass. A caller that needs the guards to
+/// see a holder added under a lock on this `nodes` row passes its open
+/// transaction with the row locked `FOR UPDATE` first
+/// ([`crate::locks::lock_node_for_update`]), as the drained-node terminator
+/// does.
 pub async fn mark_terminating(
     executor: impl Executor<'_>,
     node_id: NodeId,
@@ -161,6 +168,10 @@ static DELETE_IF_ORPHAN_CENSUS_AWARE: LazyLock<String> =
 /// resident. `residency` is as for [`mark_terminating`]. After a refusal,
 /// [`crate::orphan_reap_refusal::diagnose`] re-evaluates the phase and
 /// substrate, uid, snapshot and resident guards on their own.
+///
+/// The caller's lock is as for [`mark_terminating`]: the DELETE waits for a
+/// lock on its row, but checks its guards against the snapshot from before
+/// the wait.
 pub async fn delete_if_orphan(
     executor: impl Executor<'_>,
     node_id: NodeId,

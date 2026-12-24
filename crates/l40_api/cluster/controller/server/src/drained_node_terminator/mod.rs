@@ -373,6 +373,12 @@ pub trait InstanceStateLookup: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<NodeInstanceState, InstanceLookupError>> + Send + '_>>;
 }
 
+/// True iff `error` is the bounded wait for a `nodes` row ending (Postgres
+/// `55P03`), which the store's guarded moves out of `drained` can return.
+fn is_lock_wait_timeout(error: &sqlx::Error) -> bool {
+    pplx_space_postgres_pool::contention::is_lock_not_available(error)
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TickReport {
     pub drained_nodes: usize,
@@ -578,6 +584,15 @@ impl<S: DrainedNodeTerminatorSink, A: DrainKeepAnnotationLookup> Reconciler<S, A
                 );
                 report.drift_skips += 1;
             }
+            Err(err) if is_lock_wait_timeout(&err) => {
+                // The bounded wait for the `nodes` row ended, not a database
+                // fault: another transaction holds the row. Debug, as
+                // node-drain logs the same wait; the next tick asks again.
+                tracing::debug!(
+                    node_id = %node_id,
+                    "drained_node_terminator: flip deferred; nodes row contended"
+                );
+            }
             Err(err) => {
                 tracing::warn!(
                     node_id = %node_id,
@@ -660,6 +675,14 @@ impl<S: DrainedNodeTerminatorSink, A: DrainKeepAnnotationLookup> Reconciler<S, A
                             .await;
                         report.sandboxes_marked_lost += marked_lost;
                         self.log_delete_refusal(node_id, &refusal, marked_lost);
+                        report.kube_node_gone_parked += 1;
+                    }
+                    Err(err) if is_lock_wait_timeout(&err) => {
+                        tracing::debug!(
+                            node_id = %node_id,
+                            "drained_node_terminator: orphan delete deferred; nodes row \
+                             contended"
+                        );
                         report.kube_node_gone_parked += 1;
                     }
                     Err(err) => {
