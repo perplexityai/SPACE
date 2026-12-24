@@ -514,3 +514,5 @@ mod tests;
 
 #[cfg(test)]
 mod teardown_backup_tests;
+#[cfg(test)]
+mod teardown_pod_uid_tests;

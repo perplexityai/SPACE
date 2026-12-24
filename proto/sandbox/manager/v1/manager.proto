@@ -2358,6 +2358,13 @@ message PrepareTeardownSuspendRequest {
   // uses it only as a local lease; it does not query the control plane.
   int64 execution_generation = 2;
   TeardownSuspendAction action = 3;
+  // The Pod this execution runs in. When set, and the sandbox's route names
+  // another pod UID at the requested generation, the answer is SUPERSEDED
+  // and nothing is written. This holds for a repeat of a request whose
+  // suspend already finished once another Pod holds the sandbox at the same
+  // generation. A route without a pod UID is answered by the generation
+  // alone, as when this field is absent.
+  optional string pod_uid = 4;
 }
 
 message PrepareTeardownSuspendResponse {
@@ -2366,6 +2373,11 @@ message PrepareTeardownSuspendResponse {
   // Present only with DURABLE. Identifies the exact artifact published for
   // the requested execution generation.
   optional PublishedArtifact published_artifact = 3;
+  // True on every answer to a request that carried pod_uid, whatever the
+  // outcome: this sandbox-manager applies the rule described on
+  // PrepareTeardownSuspendRequest.pod_uid. A sandbox-manager without that
+  // rule leaves it false, and the generation alone decides the answer.
+  bool pod_uid_rule_applied = 4;
 }
 message RestoreArtifactAsNewContext {
   string source_sandbox_id = 1;

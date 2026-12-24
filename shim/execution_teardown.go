@@ -133,6 +133,21 @@ func unservedGuardedCall(method string, ref policyRef, err error) error {
 	return status.Errorf(codes.FailedPrecondition, "sandbox-manager doesn't serve %s, so it can't take expected network policy reference %s: %s", method, ref, status.Convert(err).Message())
 }
 
+// wakeSandbox sends an annotated Pod's Wake as GuardedWake, which compares
+// the pod UID its route identity names, and any other Pod's as Wake. A
+// sandbox-manager that doesn't serve GuardedWake fails an annotated Pod's
+// Wake with FailedPrecondition.
+func wakeSandbox(ctx context.Context, client pb.SandboxManagerClient, request *pb.WakeRequest, execution *podExecution) (*pb.WakeResponse, error) {
+	if execution == nil {
+		return client.Wake(ctx, request)
+	}
+	response, err := client.GuardedWake(ctx, request)
+	if status.Code(err) == codes.Unimplemented {
+		return nil, status.Errorf(codes.FailedPrecondition, "sandbox-manager doesn't serve GuardedWake, so it can't compare pod UID %s: %s", execution.podUID, status.Convert(err).Message())
+	}
+	return response, err
+}
+
 // startMethod is the sandbox-manager method a Start request goes to:
 // GuardedStart when it carries an expected policy reference, otherwise
 // Start.

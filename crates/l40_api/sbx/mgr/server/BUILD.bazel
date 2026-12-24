@@ -559,6 +559,7 @@ space_rust_test(
         "src/service/grpc_lifecycle/suspend/tests.rs",
         "src/service/grpc_lifecycle/suspend_snapshot.rs",
         "src/service/grpc_lifecycle/teardown_backup_tests.rs",
+        "src/service/grpc_lifecycle/teardown_pod_uid_tests.rs",
         "src/service/grpc_lifecycle/teardown_suspend.rs",
         "src/service/grpc_lifecycle/teardown_suspend/backup_refusal.rs",
         "src/service/grpc_lifecycle/tests.rs",

@@ -12592,8 +12592,15 @@ type PrepareTeardownSuspendRequest struct {
 	// uses it only as a local lease; it does not query the control plane.
 	ExecutionGeneration int64                 `protobuf:"varint,2,opt,name=execution_generation,json=executionGeneration,proto3" json:"execution_generation,omitempty"`
 	Action              TeardownSuspendAction `protobuf:"varint,3,opt,name=action,proto3,enum=space.sandbox.manager.v1.TeardownSuspendAction" json:"action,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// The Pod this execution runs in. When set, and the sandbox's route names
+	// another pod UID at the requested generation, the answer is SUPERSEDED
+	// and nothing is written. This holds for a repeat of a request whose
+	// suspend already finished once another Pod holds the sandbox at the same
+	// generation. A route without a pod UID is answered by the generation
+	// alone, as when this field is absent.
+	PodUid        *string `protobuf:"bytes,4,opt,name=pod_uid,json=podUid,proto3,oneof" json:"pod_uid,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PrepareTeardownSuspendRequest) Reset() {
@@ -12647,6 +12654,13 @@ func (x *PrepareTeardownSuspendRequest) GetAction() TeardownSuspendAction {
 	return TeardownSuspendAction_TEARDOWN_SUSPEND_ACTION_UNSPECIFIED
 }
 
+func (x *PrepareTeardownSuspendRequest) GetPodUid() string {
+	if x != nil && x.PodUid != nil {
+		return *x.PodUid
+	}
+	return ""
+}
+
 type PrepareTeardownSuspendResponse struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	Outcome TeardownSuspendOutcome `protobuf:"varint,1,opt,name=outcome,proto3,enum=space.sandbox.manager.v1.TeardownSuspendOutcome" json:"outcome,omitempty"`
@@ -12654,6 +12668,11 @@ type PrepareTeardownSuspendResponse struct {
 	// Present only with DURABLE. Identifies the exact artifact published for
 	// the requested execution generation.
 	PublishedArtifact *PublishedArtifact `protobuf:"bytes,3,opt,name=published_artifact,json=publishedArtifact,proto3,oneof" json:"published_artifact,omitempty"`
+	// True on every answer to a request that carried pod_uid, whatever the
+	// outcome: this sandbox-manager applies the rule described on
+	// PrepareTeardownSuspendRequest.pod_uid. A sandbox-manager without that
+	// rule leaves it false, and the generation alone decides the answer.
+	PodUidRuleApplied bool `protobuf:"varint,4,opt,name=pod_uid_rule_applied,json=podUidRuleApplied,proto3" json:"pod_uid_rule_applied,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -12707,6 +12726,13 @@ func (x *PrepareTeardownSuspendResponse) GetPublishedArtifact() *PublishedArtifa
 		return x.PublishedArtifact
 	}
 	return nil
+}
+
+func (x *PrepareTeardownSuspendResponse) GetPodUidRuleApplied() bool {
+	if x != nil {
+		return x.PodUidRuleApplied
+	}
+	return false
 }
 
 type RestoreArtifactAsNewContext struct {
@@ -15641,16 +15667,20 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\tauthority\x18\b \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\tauthority\x12,\n" +
 	"\x12applied_policy_ref\x18\t \x01(\tR\x10appliedPolicyRef\x12\x1a\n" +
 	"\borphaned\x18\n" +
-	" \x01(\bR\borphaned\"\xba\x01\n" +
+	" \x01(\bR\borphaned\"\xe4\x01\n" +
 	"\x1dPrepareTeardownSuspendRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x121\n" +
 	"\x14execution_generation\x18\x02 \x01(\x03R\x13executionGeneration\x12G\n" +
-	"\x06action\x18\x03 \x01(\x0e2/.space.sandbox.manager.v1.TeardownSuspendActionR\x06action\"\x8c\x02\n" +
+	"\x06action\x18\x03 \x01(\x0e2/.space.sandbox.manager.v1.TeardownSuspendActionR\x06action\x12\x1c\n" +
+	"\apod_uid\x18\x04 \x01(\tH\x00R\x06podUid\x88\x01\x01B\n" +
+	"\n" +
+	"\b_pod_uid\"\xbd\x02\n" +
 	"\x1ePrepareTeardownSuspendResponse\x12J\n" +
 	"\aoutcome\x18\x01 \x01(\x0e20.space.sandbox.manager.v1.TeardownSuspendOutcomeR\aoutcome\x12\x1b\n" +
 	"\x06reason\x18\x02 \x01(\tH\x00R\x06reason\x88\x01\x01\x12_\n" +
-	"\x12published_artifact\x18\x03 \x01(\v2+.space.sandbox.manager.v1.PublishedArtifactH\x01R\x11publishedArtifact\x88\x01\x01B\t\n" +
+	"\x12published_artifact\x18\x03 \x01(\v2+.space.sandbox.manager.v1.PublishedArtifactH\x01R\x11publishedArtifact\x88\x01\x01\x12/\n" +
+	"\x14pod_uid_rule_applied\x18\x04 \x01(\bR\x11podUidRuleAppliedB\t\n" +
 	"\a_reasonB\x15\n" +
 	"\x13_published_artifact\"\xf6\x03\n" +
 	"\x1bRestoreArtifactAsNewContext\x12*\n" +
@@ -16847,6 +16877,7 @@ func file_sandbox_manager_v1_manager_proto_init() {
 	file_sandbox_manager_v1_manager_proto_msgTypes[141].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[142].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[143].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[150].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[151].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[152].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[161].OneofWrappers = []any{

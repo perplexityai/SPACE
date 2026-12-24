@@ -11015,3 +11015,59 @@ fn cleanup_and_eviction_keep_the_capture_attempt_until_physical_work_settles() {
 }
 
 mod published_suspend;
+
+#[test]
+fn teardown_suspend_claim_for_pod_compares_the_route_pod_uid_in_its_transaction() {
+    use super::test_fixtures::state_write_fixtures::{assert_unchanged, snapshot};
+    let generation = ExecutionGeneration::new(7).unwrap();
+    let own = PodUid::parse("pod-own").unwrap();
+    let route_pod = |conn: &Connection, uid: Option<&str>| {
+        conn.execute(
+            "UPDATE sandboxes SET space_api_route_pod_uid = ?1 WHERE id = 'sandbox-1'",
+            params![uid],
+        )
+        .unwrap();
+    };
+    let paused = || {
+        let conn = test_conn();
+        insert_test_sandbox(
+            &conn,
+            TestSandboxInsert::new("sandbox-1", "sandbox1", SandboxState::Paused),
+        );
+        conn
+    };
+
+    // Another pod: refused before anything is written, begin and bind alike.
+    let conn = paused();
+    route_pod(&conn, Some("pod-other"));
+    assert!(route_names_another_pod(&conn, "sandbox-1", &own).unwrap());
+    let before = snapshot(&conn);
+    assert!(matches!(
+        begin_teardown_suspend_operation_for_pod(&conn, "sandbox-1", generation, &own),
+        Err(TeardownSuspendClaimError::OtherPod)
+    ));
+    assert_unchanged("begin for another pod", &before, &conn);
+    assert!(matches!(
+        bind_suspended_teardown_operation_for_pod(&conn, "sandbox-1", generation, &own),
+        Err(TeardownSuspendClaimError::OtherPod)
+    ));
+    assert_unchanged("bind for another pod", &before, &conn);
+
+    // The same pod, or a route without a pod UID, claims as before.
+    for uid in [Some("pod-own"), None] {
+        let conn = paused();
+        route_pod(&conn, uid);
+        assert!(!route_names_another_pod(&conn, "sandbox-1", &own).unwrap());
+        begin_teardown_suspend_operation_for_pod(&conn, "sandbox-1", generation, &own).unwrap();
+        assert_eq!(
+            latest_teardown_suspend_operation(&conn, "sandbox-1")
+                .unwrap()
+                .unwrap()
+                .status,
+            TeardownSuspendOperationStatus::Running,
+            "{uid:?}"
+        );
+    }
+    // A missing row names no other pod.
+    assert!(!route_names_another_pod(&test_conn(), "sandbox-1", &own).unwrap());
+}

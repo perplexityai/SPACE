@@ -807,6 +807,7 @@ impl WorkerApi for SimWorkerApiService {
                 outcome: sbx::TeardownSuspendOutcome::Superseded as i32,
                 reason: Some("a newer simulated execution owns suspend".to_string()),
                 published_artifact: None,
+                pod_uid_rule_applied: false,
             }));
         }
         if let Some(entry) = journal
@@ -822,6 +823,7 @@ impl WorkerApi for SimWorkerApiService {
                 outcome: outcome as i32,
                 reason: None,
                 published_artifact: entry.published_artifact.clone(),
+                pod_uid_rule_applied: false,
             }));
         }
         if action == sbx::TeardownSuspendAction::ObserveOnly {
@@ -829,6 +831,7 @@ impl WorkerApi for SimWorkerApiService {
                 outcome: sbx::TeardownSuspendOutcome::Pending as i32,
                 reason: Some("generation suspend has not started".to_string()),
                 published_artifact: None,
+                pod_uid_rule_applied: false,
             }));
         }
         journal.insert(
@@ -866,6 +869,7 @@ impl WorkerApi for SimWorkerApiService {
                 outcome: sbx::TeardownSuspendOutcome::Pending as i32,
                 reason: None,
                 published_artifact: None,
+                pod_uid_rule_applied: false,
             }));
         }
         let artifact = published_artifact(sbx::ArtifactKind::Full, sbx::ArtifactOrigin::Suspend);
@@ -878,6 +882,7 @@ impl WorkerApi for SimWorkerApiService {
                 outcome: sbx::TeardownSuspendOutcome::Superseded as i32,
                 reason: Some("a newer simulated execution owns suspend".to_string()),
                 published_artifact: None,
+                pod_uid_rule_applied: false,
             }));
         };
         entry.published_artifact = Some(artifact.clone());
@@ -885,6 +890,7 @@ impl WorkerApi for SimWorkerApiService {
             outcome: sbx::TeardownSuspendOutcome::Durable as i32,
             reason: None,
             published_artifact: Some(artifact),
+            pod_uid_rule_applied: false,
         }))
     }
 

@@ -58,6 +58,9 @@ type guardedClient struct {
 	// unserved makes the four guarded methods answer Unimplemented, as a
 	// sandbox-manager without them does.
 	unserved bool
+	// unservedWake makes GuardedWake alone answer Unimplemented, as a
+	// sandbox-manager that serves the other guarded methods but not it does.
+	unservedWake bool
 	// The guarded methods called, in order, and the expected executions
 	// StopExecution and DeleteExecution named.
 	guarded                        []string
@@ -165,6 +168,19 @@ func (c *guardedClient) GuardedStart(ctx context.Context, r *pb.StartRequest, op
 		return nil, err
 	}
 	return c.Start(ctx, r, opts...)
+}
+
+func (c *guardedClient) GuardedWake(ctx context.Context, r *pb.WakeRequest, opts ...grpc.CallOption) (*pb.WakeResponse, error) {
+	if c.unservedWake {
+		c.guarded = append(c.guarded, "GuardedWake")
+		c.calls = append(c.calls, "wake")
+		return nil, status.Errorf(codes.Unimplemented, "unknown method GuardedWake")
+	}
+	if err := c.unservedGuarded("GuardedWake"); err != nil {
+		c.calls = append(c.calls, "wake")
+		return nil, err
+	}
+	return c.Wake(ctx, r, opts...)
 }
 
 func (c *guardedClient) StopExecution(ctx context.Context, r *pb.StopExecutionRequest, opts ...grpc.CallOption) (*pb.StopResponse, error) {
@@ -559,7 +575,8 @@ func TestPolicyRefComparison(t *testing.T) {
 }
 
 // The Create goes to GuardedCreate with no capability read first, carries
-// the annotation's reference, and Wake follows the acknowledgement.
+// the annotation's reference, and GuardedWake, naming the Pod's UID, follows
+// the acknowledgement.
 func TestGuardedColdCreate(t *testing.T) {
 	client := &guardedClient{creates: []guardedCall{{accepted: sandboxPolicyRef("2")}}}
 	svc, err := runGuardedPod(t, client, coldPod(withRef(sandboxPolicyRef("2"))))
@@ -569,8 +586,11 @@ func TestGuardedColdCreate(t *testing.T) {
 	if got := strings.Join(client.calls, ","); got != "create,wake" {
 		t.Fatalf("calls = %s, want create,wake", got)
 	}
-	if got := strings.Join(client.guarded, ","); got != "GuardedCreate" {
-		t.Fatalf("guarded calls = %s, want GuardedCreate", got)
+	if got := strings.Join(client.guarded, ","); got != "GuardedCreate,GuardedWake" {
+		t.Fatalf("guarded calls = %s, want GuardedCreate,GuardedWake", got)
+	}
+	if got := client.wakeReqs[0].GetStartContext().GetRouteIdentity().GetPodUid(); got != guardedPodUID {
+		t.Fatalf("GuardedWake pod UID = %q, want %q", got, guardedPodUID)
 	}
 	if got := client.createReqs[0].GetExpectedPolicyRef(); got != sandboxPolicyRef("2") {
 		t.Fatalf("ExpectedPolicyRef = %q", got)
@@ -605,6 +625,23 @@ func TestGuardedCreateUnserved(t *testing.T) {
 	}
 	if got := strings.Join(client.calls, ","); got != "create" {
 		t.Fatalf("calls = %s, want only the create", got)
+	}
+}
+
+// A sandbox-manager that serves GuardedCreate but not GuardedWake fails an
+// annotated Pod's Wake with FailedPrecondition, after one GuardedWake call
+// and no plain Wake, and the sandbox the Create made is deleted.
+func TestGuardedWakeUnserved(t *testing.T) {
+	client := &guardedClient{creates: []guardedCall{{accepted: sandboxPolicyRef("2")}}, unservedWake: true}
+	_, err := runGuardedPod(t, client, coldPod(withRef(sandboxPolicyRef("2"))))
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "doesn't serve GuardedWake") || !strings.Contains(err.Error(), guardedPodUID) {
+		t.Fatalf("Create: got %v, want FailedPrecondition naming GuardedWake and the pod UID", err)
+	}
+	if got := strings.Join(client.guarded, ","); got != "GuardedCreate,GuardedWake,DeleteExecution" {
+		t.Fatalf("guarded calls = %s, want GuardedCreate,GuardedWake,DeleteExecution", got)
+	}
+	if client.count("wake") != 1 {
+		t.Fatalf("calls = %v, want one wake", client.calls)
 	}
 }
 

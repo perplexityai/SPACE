@@ -1700,23 +1700,30 @@ async fn guarded_policy_delivery_is_advertised_serving() {
     assert_eq!(status, ServingStatus::Serving as i32);
 }
 
-/// The guarded lifecycle service is advertised serving: this build serves
-/// GuardedCreate, GuardedStart, StopExecution and DeleteExecution.
+/// Both guarded lifecycle services are advertised serving: this build serves
+/// GuardedCreate, GuardedStart, StopExecution and DeleteExecution, and, under
+/// v2, GuardedWake and the pod UID compares.
 #[tokio::test]
 async fn guarded_lifecycle_is_advertised_serving() {
     use tonic_health::pb::health_check_response::ServingStatus;
     use tonic_health::pb::health_server::Health;
     let (reporter, _service) = pplx_space_grpc_server::grpc_health_service();
     crate::gateway_capabilities::advertise_guarded_lifecycle(&reporter).await;
-    let status = tonic_health::server::HealthService::from_health_reporter(reporter)
-        .check(tonic::Request::new(tonic_health::pb::HealthCheckRequest {
-            service: pplx_space_sbx_mgr_client::GUARDED_LIFECYCLE_HEALTH_SERVICE.to_owned(),
-        }))
-        .await
-        .expect("the capability is registered")
-        .into_inner()
-        .status;
-    assert_eq!(status, ServingStatus::Serving as i32);
+    let health = tonic_health::server::HealthService::from_health_reporter(reporter);
+    for service in [
+        pplx_space_sbx_mgr_client::GUARDED_LIFECYCLE_HEALTH_SERVICE,
+        pplx_space_sbx_mgr_client::GUARDED_LIFECYCLE_V2_HEALTH_SERVICE,
+    ] {
+        let status = health
+            .check(tonic::Request::new(tonic_health::pb::HealthCheckRequest {
+                service: service.to_owned(),
+            }))
+            .await
+            .unwrap_or_else(|error| panic!("{service} is registered: {error}"))
+            .into_inner()
+            .status;
+        assert_eq!(status, ServingStatus::Serving as i32, "{service}");
+    }
 }
 
 /// A fetch that outlasted its caller's wait is cached for the same thirty

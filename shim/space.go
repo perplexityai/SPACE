@@ -871,7 +871,7 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		},
 	}
 	wakeResp, err := callPastUnreadableSeal(wakeCtx, func(ctx context.Context) (*pb.WakeResponse, error) {
-		return client.Wake(ctx, wakeRequest)
+		return wakeSandbox(ctx, client, wakeRequest, execution)
 	})
 	wakeSpanSbxmgr.End(err)
 	redirect := <-redirectCh
@@ -1043,11 +1043,17 @@ func releaseTaskAfterGenerationTeardown(ctx context.Context, client pb.SandboxMa
 		if err := waitCtx.Err(); err != nil {
 			return waitEnded(status.FromContextError(err).Err())
 		}
-		response, err := client.PrepareTeardownSuspend(waitCtx, &pb.PrepareTeardownSuspendRequest{
+		request := &pb.PrepareTeardownSuspendRequest{
 			SandboxId:           identity.sandboxID,
 			ExecutionGeneration: identity.executionGeneration,
 			Action:              pb.TeardownSuspendAction_TEARDOWN_SUSPEND_ACTION_BEGIN_OR_JOIN,
-		})
+		}
+		// An annotated Pod names its pod UID, so sandbox-manager answers
+		// SUPERSEDED once another Pod holds the sandbox at this generation.
+		if identity.execution != nil {
+			request.PodUid = ptr(identity.execution.podUID)
+		}
+		response, err := client.PrepareTeardownSuspend(waitCtx, request)
 		if err != nil {
 			err = annotateStatus("sbx-manager PrepareTeardownSuspend", err)
 			// Only the wait ending can leave a release pending. Any other
@@ -1057,6 +1063,9 @@ func releaseTaskAfterGenerationTeardown(ctx context.Context, client pb.SandboxMa
 				return waitEnded(err)
 			}
 			return err
+		}
+		if request.PodUid != nil && !response.GetPodUidRuleApplied() {
+			logShim("PrepareTeardownSuspend: sandbox-manager didn't apply the pod UID rule for sandbox %s, pod %s, generation %d; the generation alone decides its answer %s", identity.sandboxID, request.GetPodUid(), identity.executionGeneration, response.GetOutcome())
 		}
 		switch response.GetOutcome() {
 		case pb.TeardownSuspendOutcome_TEARDOWN_SUSPEND_OUTCOME_DURABLE,
