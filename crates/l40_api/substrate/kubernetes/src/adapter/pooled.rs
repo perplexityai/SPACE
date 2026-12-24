@@ -736,7 +736,7 @@ pub(crate) fn adopted_network_policy_annotations<'r>(
 /// The SetNetworkPolicy an adoption sends: `request`, and with a reference,
 /// the reference and, for an inheriting adoption, the template default it
 /// names. Without a reference, `request` is sent as it is.
-pub(crate) fn adopted_set_network_policy_request(
+pub fn adopted_set_network_policy_request(
     mut request: pplx_space_sbx_mgr_client::proto::SetNetworkPolicyRequest,
     reference: Option<&EffectiveNetworkPolicyRef>,
     (template_policy, template_generation): (&pplx_space_net_common::NetworkPolicyV1, u64),
@@ -759,7 +759,7 @@ pub(crate) fn adopted_set_network_policy_request(
 /// its reference's digest reports none; that confirms a policy without
 /// forward rules, whose value the caller has already compared, and not one
 /// with forward rules.
-pub(crate) fn adopted_policy_ref_confirmed(
+pub fn adopted_policy_ref_confirmed(
     expected: &EffectiveNetworkPolicyRef,
     applied: &str,
     policy: &pplx_space_net_common::NetworkPolicyV1,

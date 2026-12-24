@@ -1683,7 +1683,8 @@ mod wait_ready;
 
 pub use adapter::{
     CreateRollbackTeardownLock, GenerationTeardownEvidence, ReleasedAttemptProbe,
-    ReleasedAttemptProof, observe_generation_teardown_with_node_api,
+    ReleasedAttemptProof, adopted_policy_ref_confirmed, adopted_set_network_policy_request,
+    observe_generation_teardown_with_node_api,
 };
 use execution::WakeTarget;
 pub use node_sync::SyncNodeInventoryError;

@@ -28,6 +28,7 @@ pub enum PromoteOutcome {
     Promoted,
     PodNotReady,
     ProbeFailed,
+    TemplatePolicyNotConfirmed,
 }
 
 /// Why the warm-pool reconciler deleted a slot. One tag stream per reason on
@@ -87,6 +88,7 @@ impl PromoteOutcome {
             Self::Promoted => "promoted",
             Self::PodNotReady => "pod_not_ready",
             Self::ProbeFailed => "probe_failed",
+            Self::TemplatePolicyNotConfirmed => "template_policy_not_confirmed",
         }
     }
 }
