@@ -23,6 +23,13 @@
 //!
 //! A command with a counter above the written one is new, also under the
 //! written operation ID: the cleanup of an operation is such a command.
+//! One command is not: an attach under the operation ID of a written
+//! detach. It is refused at every counter. A detach names the attach that
+//! it undoes by the operation ID of that attach and by nothing else, so
+//! under an ID that was an attach's twice, a cleanup of the first attach
+//! would undo the second. The record holds one operation, so it refuses
+//! this only for the ID of the operation that it holds: a caller must not
+//! send one operation ID for two attaches.
 //!
 //! The node also keeps the highest counter that it saw for the volume, in a
 //! file of its own, and writes it before it answers: for a command that it
@@ -347,7 +354,9 @@ pub enum RecordError {
     NoVolume,
     #[error("counter {counter} is below {recorded}, the highest that this node saw for the volume")]
     Stale { counter: u64, recorded: u64 },
-    #[error("the counter belongs to another operation, or the command to other input")]
+    #[error(
+        "the counter belongs to another operation, the command to other input, or the operation ID to a detach"
+    )]
     Reused,
     #[error("the record does not wait for the outcome of this command")]
     NotBegun,
@@ -392,6 +401,16 @@ fn decide(
             counter: command.counter,
             recorded: highest,
         });
+    }
+    // The ID of an operation whose detach is written is no attach's again,
+    // at any counter: a cleanup of the attach from before names that ID,
+    // and would take out the disk of the later attach.
+    if command.step == ATTACH_STEP
+        && stored.is_some_and(|stored| {
+            stored.operation_id == command.operation_id && stored.steps.contains_key(DETACH_STEP)
+        })
+    {
+        return Err(RecordError::Reused);
     }
     // A counter above the operation's is a new command, also under the
     // operation's ID.
