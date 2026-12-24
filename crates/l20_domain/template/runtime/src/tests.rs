@@ -115,3 +115,31 @@ fn startup_policy_defaults_and_required_version_are_explicit() {
     input["apps"][0]["startup_policy"] = serde_json::json!("requred");
     serde_json::from_value::<TemplateRuntime>(input).unwrap_err();
 }
+
+#[test]
+fn render_units_emits_escaped_units_and_rejects_invalid_exec_or_user() {
+    let runtime: TemplateRuntime = serde_json::from_value(declaration()).unwrap();
+    let files = render_units(&runtime).unwrap();
+    assert_eq!(
+        files.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec![
+            "runtime.toml",
+            "space-apps.target",
+            "space-runtime@app.service",
+        ]
+    );
+    let target = std::str::from_utf8(&files["space-apps.target"]).unwrap();
+    assert!(target.contains("Wants=space-runtime@app.service"));
+    let unit = std::str::from_utf8(&files["space-runtime@app.service"]).unwrap();
+    assert!(unit.contains("ExecStart=:\"/bin/sh\" \"-lc\" \"exec app\""));
+    assert!(unit.contains("Environment=\"TOKEN=secret\""));
+    assert!(unit.contains("ExecStartPost=:\"/bin/sh\""));
+
+    let mut bad_exec = declaration();
+    bad_exec["apps"][0]["command"] = serde_json::json!(["FOO=bar", "arg"]);
+    let bad_exec: TemplateRuntime = serde_json::from_value(bad_exec).unwrap();
+    assert!(matches!(
+        render_units(&bad_exec),
+        Err(TemplateRuntimeError::Executable)
+    ));
+}

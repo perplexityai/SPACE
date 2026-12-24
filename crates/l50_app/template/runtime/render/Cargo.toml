@@ -1,0 +1,19 @@
+[package]
+name = "pplx-space-template-runtime-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "space-template-runtime-render"
+path = "src/main.rs"
+
+[dependencies]
+pplx-space-template-runtime = { workspace = true }
+tar = { workspace = true }

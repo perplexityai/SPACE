@@ -35,6 +35,7 @@ members = [
     "crates/l50_app/template/mgr/svc",
     "crates/l50_app/template/mgr/cli",
     "crates/l50_app/template/publish",
+    "crates/l50_app/template/runtime/render",
     "crates/l50_app/volmgr/cli",
     "crates/test_support/mock/branching/key/provider/svc",
     "crates/l10_foundation/spaced/build",
