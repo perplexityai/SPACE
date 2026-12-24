@@ -318,6 +318,10 @@ impl SandboxManagerService {
         let template = &req.template;
         let owner = &req.owner;
         let sandbox_owner = Self::authorize_sandbox_owner_label(&peer, owner)?;
+        let usage_owner = req
+            .usage_owner_json
+            .as_deref()
+            .filter(|_| self.may_set_usage_owner(&request));
         let process_env: BTreeMap<String, String> = req.env.clone().into_iter().collect();
         let process_env = sanitize_process_env(process_env, "pool_adopt");
         let requested_policy = req
@@ -512,6 +516,7 @@ impl SandboxManagerService {
                 required_user,
                 &sandbox_owner,
                 &process_env,
+                usage_owner,
             ) {
                 Ok(claimed) => break claimed,
                 Err(status) if status.code() == tonic::Code::Unavailable => {
@@ -786,6 +791,10 @@ impl SandboxManagerService {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one claim writes every field together"
+    )]
     fn claim_pool_donor(
         &self,
         id: &str,
@@ -794,6 +803,7 @@ impl SandboxManagerService {
         required_user: Option<&SandboxOwner>,
         owner: &SandboxOwner,
         process_env: &BTreeMap<String, String>,
+        usage_owner_json: Option<&str>,
     ) -> Result<
         (
             crate::db::SandboxRow,
@@ -815,6 +825,7 @@ impl SandboxManagerService {
             required_user,
             owner,
             process_env,
+            usage_owner_json,
         )
         .map_err(|error| Status::internal(format!("claim pool donor: {error}")))?
         .ok_or_else(|| Status::unavailable("pool donor changed before adoption"))?;

@@ -517,6 +517,7 @@ fn evacuation_runtime(_sandbox_owner: &SandboxOwner) -> SandboxRuntimePodMetadat
         runtime_kind: None,
         gvisor: None,
         gpu: None,
+        usage_owner_json: None,
         memory_declared: false,
     }
 }

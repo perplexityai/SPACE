@@ -376,6 +376,7 @@ pub fn direct_restore_start_request(
         sandbox_id,
         vcpu: None,
         memory_mib: None,
+        usage_owner_json: None,
         memory_declared: false,
         checkpoint: Some("suspend".to_string()),
         from_warm: false,

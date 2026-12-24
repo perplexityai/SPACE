@@ -209,6 +209,61 @@ async fn worker_refuses_durable_snapshot_copy_from_denied_caller() {
     assert_eq!(backend_calls.load(Ordering::SeqCst), 0);
 }
 
+#[tokio::test]
+async fn only_the_control_plane_names_a_usage_owner() {
+    use pplx_space_rpc_auth::NodeApiAuthenticatedCaller;
+    let (sent, mut bodies) = tokio::sync::mpsc::unbounded_channel();
+    let backend = axum::Router::new().fallback(move |body: bytes::Bytes| {
+        sent.send(body).unwrap();
+        async {
+            http::Response::builder()
+                .header("content-type", "application/grpc")
+                .header("grpc-status", "12")
+                .body(axum::body::Body::empty())
+                .unwrap()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() });
+    let channel = tonic::transport::Endpoint::from_shared(endpoint)
+        .unwrap()
+        .connect_lazy();
+    let worker = WorkerApiService::new(crate::clients::BackendClients::with_channel(channel));
+    let owner = Some("claimed-owner".to_owned());
+    let id = SandboxId::new().to_string();
+    for trusted in [true, false] {
+        fn from<T>(message: T, trusted: bool) -> Request<T> {
+            let mut request = Request::new(message);
+            request.extensions_mut().insert(if trusted {
+                NodeApiAuthenticatedCaller::control_plane_for_test()
+            } else {
+                NodeApiAuthenticatedCaller::unprivileged_workload_for_test()
+            });
+            request
+        }
+        let adopt = proto::AdoptPoolSandboxRequest {
+            usage_owner_json: owner.clone(),
+            ..Default::default()
+        };
+        let wake = proto::WakeRequest {
+            sandbox_id: id.clone(),
+            start_context: Some(proto::WakeStartContext {
+                usage_owner_json: owner.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let _ = worker.adopt_pool_sandbox(from(adopt, trusted)).await;
+        let _ = worker.wake_sandbox(from(wake, trusted)).await;
+        let mut named = Vec::new();
+        while let Ok(body) = bodies.try_recv() {
+            named.push(body.windows(13).any(|bytes| bytes == b"claimed-owner"));
+        }
+        assert_eq!(named, [trusted; 2]);
+    }
+}
+
 /// A backend that answers every call with `Unimplemented`, so a call node-api
 /// forwarded is told apart from one it refused at admission.
 fn unimplemented_backend() -> axum::Router {

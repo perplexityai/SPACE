@@ -284,6 +284,7 @@ impl PoolTestSeed {
         template_network_policy: &'a NetworkPolicyV1,
     ) -> PooledExecutionClaimRequest<'a> {
         PooledExecutionClaimRequest {
+            usage_owner_json: None,
             metric_identity: SandboxApiMetricIdentity::native("create"),
             actor,
             template: "seed",

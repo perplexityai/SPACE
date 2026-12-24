@@ -1016,6 +1016,7 @@ async fn direct_create_rejects_node_pool_placement() -> TestResult {
     let result = fixture
         .substrate
         .create_execution(CreateExecutionRequest {
+            usage_owner_json: None,
             metric_identity:
                 pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
                     "create",
@@ -3204,6 +3205,7 @@ async fn direct_create_receipt_failure_deletes_node_local_sandbox() -> TestResul
     let result = fixture
         .substrate
         .create_execution(CreateExecutionRequest {
+            usage_owner_json: None,
             metric_identity:
                 pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
                     "create",
@@ -3286,6 +3288,7 @@ async fn direct_create_identity_preparation_failure_deletes_node_local_sandbox()
     let result = fixture
         .substrate
         .create_execution(CreateExecutionRequest {
+            usage_owner_json: None,
             metric_identity:
                 pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
                     "create",
@@ -3364,6 +3367,7 @@ async fn two_step_direct_create_initializes_identity_for_initial_start() -> Test
     let outcome = fixture
         .substrate
         .create_execution(CreateExecutionRequest {
+            usage_owner_json: None,
             metric_identity:
                 pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native(
                     "create",
@@ -3437,7 +3441,7 @@ async fn activation_cpu_is_the_stored_allocation_after_a_live_cpu_update() -> Te
     insert_ready_worker(&fixture.pool, node_id, server.endpoint(), "9.0.0").await?;
 
     assert_eq!(
-        fixture.substrate.activation_vcpu(sandbox_id).await?,
+        fixture.substrate.activation_inputs(sandbox_id).await?.0,
         Some(8)
     );
 
@@ -3467,7 +3471,7 @@ async fn activation_cpu_is_the_stored_allocation_after_a_live_cpu_update() -> Te
         "requested quota is not evidence"
     );
     assert_eq!(
-        fixture.substrate.activation_vcpu(sandbox_id).await?,
+        fixture.substrate.activation_inputs(sandbox_id).await?.0,
         Some(8)
     );
     drop(server);
@@ -4041,6 +4045,7 @@ async fn pooled_claim_persists_route_receipt_after_api_sandbox_insert() -> TestR
     let auto_lifecycle = AutoLifecyclePolicy::disabled();
     let policy = NetworkPolicyV1::deny_all();
     let request = PooledExecutionClaimRequest {
+        usage_owner_json: None,
         metric_identity:
             pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("create"),
         actor: &actor,
@@ -4680,6 +4685,7 @@ async fn pooled_claim_checks_capability_before_adopting_and_retains_its_generati
     let policy = suspend_on_access_idle(60, true);
     let network = NetworkPolicyV1::deny_all();
     let request = PooledExecutionClaimRequest {
+        usage_owner_json: None,
         metric_identity:
             pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("create"),
         actor: &actor,
@@ -4936,6 +4942,7 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     for (sandbox_id, wait_until_ready) in [(sbx_a, false), (sbx_b, true)] {
         insert_creating_sandbox(pool, sandbox_id, SubstrateKind::Space, None).await?;
         let req = CreateExecutionRequest {
+            usage_owner_json: None,
             metric_identity,
             sandbox_id,
             actor: &actor,

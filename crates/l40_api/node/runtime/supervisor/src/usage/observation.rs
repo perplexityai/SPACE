@@ -15,6 +15,7 @@ use super::meter::Counters;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Observation {
     pub(crate) event_id: Uuid,
+    pub(crate) usage_owner_json: Option<String>,
     /// When the counters were last brought up to date, not when this was sent.
     pub(crate) observed_at: Timestamp,
     /// The epoch has ended and nothing more follows for it. Usually the VM

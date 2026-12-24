@@ -134,6 +134,7 @@ impl WakeStartConfig {
             sandbox_id: sandbox_id.to_string(),
             vcpu: self.vcpu,
             memory_mib: self.memory_mib,
+            usage_owner_json: self.usage_owner_json.clone(),
             memory_declared: self.memory_declared,
             checkpoint: restore_from_suspend.then(|| "suspend".to_string()),
             blocking: blocking_ready_timeout_secs.is_some(),
@@ -444,6 +445,19 @@ impl SandboxManagerService {
         .await
     }
 
+    /// The usage owner to save for a sandbox whose VM is resident. The shim,
+    /// whose wake names the network namespace, repeats the pod's creation-time
+    /// owner, so that one only fills a gap.
+    fn resident_wake_owner<'a>(&self, id: &str, start: &'a WakeStartConfig) -> Option<&'a str> {
+        let owner = start.usage_owner_json.as_deref()?;
+        let fills_gap = || {
+            self.db_conn()
+                .is_ok_and(|db| matches!(crate::db::usage_owner(&db, id), Ok(None)))
+        };
+        (!matches!(start.network_context, WakeNetworkContext::RuntimePath(_)) || fills_gap())
+            .then_some(owner)
+    }
+
     /// Finish a resident Wake while the wake lock remains held.
     ///
     /// After a real resume, recording precedes every fallible completion step
@@ -488,6 +502,12 @@ impl SandboxManagerService {
         }
         self.adopt_wake_route_identity_locally(sandbox_id, start)?;
         if completion == ResidentWakeCompletion::AlreadySatisfied {
+            // A resume already wrote it with Started, before its first report.
+            if let Some(owner) = self.resident_wake_owner(sandbox_id, start)
+                && let Ok(db) = self.db_conn()
+            {
+                crate::usage_reports::save_owner(&db, sandbox_id, owner);
+            }
             self.auto_lifecycle.record_wake_completed(sandbox_id);
         }
         let adopted = self.lookup_sandbox(sandbox_id)?;
@@ -738,6 +758,7 @@ impl SandboxManagerService {
                                     DEFAULT_RESUME_READY_TIMEOUT_SECS,
                                     sandbox.state,
                                 )?,
+                                self.resident_wake_owner(&sandbox.id, &start),
                             ),
                         )
                         .await;
@@ -968,6 +989,7 @@ impl SandboxManagerService {
                         start.resume_policy(),
                         false,
                         DEFAULT_RESUME_READY_TIMEOUT_SECS,
+                        self.resident_wake_owner(&sandbox.id, &start),
                     ),
                 )
                 .await?;

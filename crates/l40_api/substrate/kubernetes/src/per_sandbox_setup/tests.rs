@@ -47,6 +47,7 @@ fn assert_cold_matches_adoption(
     };
 
     let cold = CreateExecutionRequest {
+        usage_owner_json: None,
         metric_identity: SandboxApiMetricIdentity::native("create"),
         sandbox_id: SandboxId::from_uuid(Uuid::from_u128(3)),
         actor: &actor,
@@ -70,6 +71,7 @@ fn assert_cold_matches_adoption(
     };
 
     let pooled = PooledExecutionClaimRequest {
+        usage_owner_json: None,
         metric_identity: SandboxApiMetricIdentity::native("create"),
         actor: &actor,
         template: "seed",

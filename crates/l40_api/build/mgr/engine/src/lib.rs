@@ -548,6 +548,7 @@ fn build_vm_create_request(
         disk_io_max_bandwidth_mib_per_sec: None,
         required_environment: None,
         guest_config_json: None,
+        usage_owner_json: None,
         guest_config_generation: 0,
         warm_pool_slot: false,
     };
@@ -580,6 +581,7 @@ fn build_vm_start_request(sandbox_id: String, vcpu: u32, memory_mib: u32) -> Sta
         suspend_restore_storage_uri: None,
         suspend_restore_source_node: None,
         route_identity: None,
+        usage_owner_json: None,
         memory_declared: false,
     }
 }

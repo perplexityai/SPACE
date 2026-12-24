@@ -169,6 +169,7 @@ pub(super) fn pool_adoption_request(
     content_hash: Option<String>,
 ) -> AdoptPoolSandboxRequest {
     AdoptPoolSandboxRequest {
+        usage_owner_json: req.usage_owner_json.clone(),
         expected_policy_sha256: expected_policy_ref
             .and_then(|reference| reference.sha256())
             .unwrap_or_default()
@@ -221,12 +222,22 @@ impl SandboxManagerService {
         .map_err(|_| Status::deadline_exceeded("environment admission timed out"))?
     }
 
+    /// Attribution is optional, so an unprivileged caller's is ignored and the
+    /// control plane's own record is used. It never refuses the operation.
+    pub(super) fn may_set_usage_owner<T>(&self, request: &Request<T>) -> bool {
+        self.authorize_peer(request, "usage_owner_json", ALLOW_SANDBOX_START_CONTEXT)
+            .is_ok()
+    }
+
     pub(super) async fn create(
         &self,
         request: Request<CreateRequest>,
     ) -> Result<Response<CreateResponse>, Status> {
         let peer = self.authorize_peer(&request, "Create", ALLOW_SANDBOX_OPERATOR_OR_TMPLMGR)?;
         let mut request = request;
+        if request.get_ref().usage_owner_json.is_some() && !self.may_set_usage_owner(&request) {
+            request.get_mut().usage_owner_json = None;
+        }
         let environment = super::validation::normalize_environment_input(request.get_mut())?;
         let required_environment =
             super::validation::required_environment(request.get_ref(), environment)?;
@@ -712,7 +723,10 @@ impl SandboxManagerService {
         admission: super::start::StartAdmission,
     ) -> Result<Response<StartResponse>, Status> {
         let peer = self.authorize_peer(&request, "Start", ALLOW_SANDBOX_OPERATOR_OR_TMPLMGR)?;
-        let req = request.get_ref().clone();
+        let mut req = request.get_ref().clone();
+        if req.usage_owner_json.is_some() && !self.may_set_usage_owner(&request) {
+            req.usage_owner_json = None;
+        }
         if req.activation_auto_lifecycle.is_some() {
             self.authorize_peer(
                 &request,

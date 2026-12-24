@@ -2514,7 +2514,9 @@ pub(crate) mod service_tests {
             false,
             true,
             &normalized,
+            Some("owner".into()),
         );
+        assert_eq!(request.usage_owner_json.as_deref(), Some("owner"));
         let forwarded = space_api_route_identity_from_start_request(&request).unwrap();
 
         assert_eq!(forwarded, normalized);
@@ -3111,6 +3113,7 @@ pub(crate) mod service_tests {
         let claim = WakeStartConfig {
             space_api_route_identity: published.space_api_route_identity.clone(),
             authoritative_route_identity: true,
+            usage_owner_json: Some("claimer".to_owned()),
             network_context: WakeNetworkContext::MissingRuntimePath,
             ..WakeStartConfig::default()
         };
@@ -3119,12 +3122,15 @@ pub(crate) mod service_tests {
             .unwrap();
         let shim_retry = WakeStartConfig {
             network_context: WakeNetworkContext::RuntimePath("/run/netns/slot".into()),
+            usage_owner_json: Some("creator".to_owned()),
             ..claim.clone()
         };
-        for (start, reported) in [
-            (WakeStartConfig::default(), false),
-            (shim_retry, false),
-            (claim, true),
+        for (start, owner, reported) in [
+            (WakeStartConfig::default(), None, false),
+            (shim_retry.clone(), Some("creator"), false),
+            (claim, Some("claimer"), true),
+            // The shim's older owner does not replace the claimer's.
+            (shim_retry, Some("claimer"), false),
         ] {
             service
                 .finish_resident_wake_with_gateway_push(&id, &start, None, |_, _| async {
@@ -3139,7 +3145,8 @@ pub(crate) mod service_tests {
                 .unwrap();
             let db = service.db.lock().unwrap();
             let running = crate::db::read::running_execution(&db, &id).unwrap();
-            assert_eq!(running.is_some(), reported);
+            assert_eq!(running.is_some(), owner == Some("claimer"));
+            assert_eq!(crate::db::usage_owner(&db, &id).unwrap().as_deref(), owner);
             // Reported at once, not at the next resync.
             assert_eq!(crate::usage_reports::take_started().contains(&id), reported);
         }
@@ -6290,6 +6297,7 @@ pub(crate) mod service_tests {
                 &sandbox_id,
                 Err(Status::new(failure, "guest setup failed")),
                 Some(VmState::Paused),
+                Some("owner"),
             )
             .expect_err("failed guest setup must reach the caller");
 
@@ -6315,6 +6323,7 @@ pub(crate) mod service_tests {
                 &sandbox_id,
                 Err(Status::internal("spaced-host unavailable")),
                 rollback_vm_state,
+                None,
             )
             .expect_err("unconfirmed environment rollback must reach the caller");
 
@@ -10348,6 +10357,7 @@ pub(crate) mod service_tests {
             restore_artifact_as_new: None,
             expected_local_artifact_id: None,
             cold_boot_target_environment: None,
+            usage_owner_json: None,
             memory_declared: false,
         }
     }
@@ -18909,6 +18919,7 @@ pub(crate) mod service_tests {
                     target_state,
                     vcpu: populated.then_some(0),
                     memory_mib: populated.then_some(512),
+                    usage_owner_json: None,
                     memory_declared: populated,
                     suspend_restore_storage_uri: populated.then(|| "s3://bucket/checkpoint".into()),
                     suspend_restore_source_node: populated.then(|| "source-node".into()),
@@ -23731,6 +23742,7 @@ pub(crate) mod service_tests {
             suspend_restore_storage_uri: None,
             suspend_restore_source_node: None,
             route_identity: None,
+            usage_owner_json: None,
             memory_declared: false,
         };
         assert_eq!(

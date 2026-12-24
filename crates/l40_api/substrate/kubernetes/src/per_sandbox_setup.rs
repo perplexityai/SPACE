@@ -262,6 +262,7 @@ impl ColdPodMetadata {
         gpu: Option<&'a pplx_space_sandbox_pod::SandboxGpuPodSpec>,
     ) -> SandboxRuntimePodMetadata<'a> {
         SandboxRuntimePodMetadata {
+            usage_owner_json: None,
             sandbox_owner: &self.sandbox_owner,
             user_id: self.user_id,
             org_id: self.org_id,

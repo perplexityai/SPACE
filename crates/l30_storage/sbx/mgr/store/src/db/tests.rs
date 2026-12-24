@@ -3998,6 +3998,7 @@ fn claim_pool_sandbox_claims_matching_required_user() {
         Some(&pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER),
         &adopter_owner,
         &adopted_env,
+        Some(r#"{"tenant_id":null,"metadata":{"group":"test"}}"#),
     )
     .unwrap()
     .unwrap();
@@ -4007,6 +4008,14 @@ fn claim_pool_sandbox_claims_matching_required_user() {
     assert_eq!(adopted.pool_template, None);
     assert_eq!(adopted.user, adopter_owner);
     assert_eq!(adopted.process_env, adopted_env);
+    let owner: String = conn
+        .query_row(
+            "SELECT usage_owner_json FROM sandboxes WHERE id = ?1",
+            [&donor.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(owner, r#"{"tenant_id":null,"metadata":{"group":"test"}}"#);
 
     assert!(
         claim_pool_sandbox(
@@ -4017,6 +4026,7 @@ fn claim_pool_sandbox_claims_matching_required_user() {
             None,
             &adopter_owner,
             &BTreeMap::new(),
+            None,
         )
         .unwrap()
         .is_none(),
@@ -4065,9 +4075,19 @@ fn pool_adoption_rollback_restores_donor_route_identity() {
         Some(&pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER),
         &adopter_owner,
         &BTreeMap::new(),
+        Some("claimer"),
     )
     .unwrap()
     .unwrap();
+    let usage_owner = |conn: &Connection| -> Option<String> {
+        conn.query_row(
+            "SELECT usage_owner_json FROM sandboxes WHERE id = ?1",
+            [&sandbox_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(usage_owner(&conn).as_deref(), Some("claimer"));
     let adopted_identity = SpaceApiRouteIdentity {
         route_generation: Some(pplx_space_sandbox_model::RouteGeneration::new(8).unwrap()),
         ..Default::default()
@@ -4086,6 +4106,7 @@ fn pool_adoption_rollback_restores_donor_route_identity() {
     );
     let restored = get_sandbox(&conn, &sandbox_id).unwrap().unwrap();
     assert_eq!(restored.space_api_route_identity, donor_identity);
+    assert_eq!(usage_owner(&conn), None);
 
     let donor = claim_pool_sandbox(
         &conn,
@@ -4095,6 +4116,7 @@ fn pool_adoption_rollback_restores_donor_route_identity() {
         Some(&pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER),
         &adopter_owner,
         &BTreeMap::new(),
+        None,
     )
     .unwrap()
     .unwrap();
@@ -4160,6 +4182,7 @@ fn claim_pool_sandbox_returns_none_without_required_user_match() {
         Some(&pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER),
         &adopter_owner,
         &BTreeMap::new(),
+        None,
     )
     .unwrap();
 

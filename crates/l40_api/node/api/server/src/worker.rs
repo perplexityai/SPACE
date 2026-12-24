@@ -54,6 +54,19 @@ fn require_policy_mutation_authority<T>(request: &Request<T>) -> Result<(), Stat
     )
 }
 
+/// Sandbox-manager trusts node-api, so drop a usage owner that a caller without
+/// control-plane authority named. Attribution never refuses the operation.
+fn drop_untrusted_usage_owner<T>(
+    request: &mut Request<T>,
+    owner: impl FnOnce(&mut T) -> Option<&mut Option<String>>,
+) {
+    if require_policy_mutation_authority(request).is_err()
+        && let Some(owner) = owner(request.get_mut())
+    {
+        *owner = None;
+    }
+}
+
 /// Refuse a request carrying egress forward rules in any of `policies` unless
 /// the Sandbox Manager `clients` reach accepts them.
 async fn require_forward_rules_accepted(
@@ -925,6 +938,7 @@ impl WorkerApi for WorkerApiService {
         if let Some(sandbox_id) = r.get_ref().sandbox_id.as_deref() {
             record_sandbox_id(&tracing::Span::current(), sandbox_id);
         }
+        drop_untrusted_usage_owner(&mut r, |req| Some(&mut req.usage_owner_json));
         crate::template_lookup::bind_create_caller_scope(&mut r)?;
         // Overrides and nonzero generations require policy authority. A generation
         // persists even without an override and can block later sandbox-specific
@@ -957,9 +971,10 @@ impl WorkerApi for WorkerApiService {
 
     async fn start_sandbox(
         &self,
-        r: Request<pplx_space_sbx_mgr_client::proto::StartRequest>,
+        mut r: Request<pplx_space_sbx_mgr_client::proto::StartRequest>,
     ) -> Result<Response<pplx_space_sbx_mgr_client::proto::StartResponse>, Status> {
         record_sandbox_id(&tracing::Span::current(), &r.get_ref().sandbox_id);
+        drop_untrusted_usage_owner(&mut r, |req| Some(&mut req.usage_owner_json));
         reject_public_netns_path("StartSandbox", &r.get_ref().netns_path)?;
         reject_public_operation_activation_attempt(&r.get_ref().operation_activation_attempt_id)?;
         reject_public_suspend_restore_context(
@@ -1778,8 +1793,9 @@ impl WorkerApi for WorkerApiService {
 impl WorkerApiInternal for WorkerApiService {
     async fn adopt_pool_sandbox(
         &self,
-        r: Request<pplx_space_sbx_mgr_client::proto::AdoptPoolSandboxRequest>,
+        mut r: Request<pplx_space_sbx_mgr_client::proto::AdoptPoolSandboxRequest>,
     ) -> Result<Response<pplx_space_sbx_mgr_client::proto::AdoptPoolSandboxResponse>, Status> {
+        drop_untrusted_usage_owner(&mut r, |req| Some(&mut req.usage_owner_json));
         // As with cold create, policy overrides and nonzero generations require
         // the control-plane capability, including generation-only requests.
         {
@@ -1806,9 +1822,14 @@ impl WorkerApiInternal for WorkerApiService {
 
     async fn wake_sandbox(
         &self,
-        r: Request<pplx_space_sbx_mgr_client::proto::WakeRequest>,
+        mut r: Request<pplx_space_sbx_mgr_client::proto::WakeRequest>,
     ) -> Result<Response<pplx_space_sbx_mgr_client::proto::WakeResponse>, Status> {
         record_sandbox_id(&tracing::Span::current(), &r.get_ref().sandbox_id);
+        drop_untrusted_usage_owner(&mut r, |req| {
+            req.start_context
+                .as_mut()
+                .map(|start| &mut start.usage_owner_json)
+        });
         // A runtime upgrade discards a suspended sandbox's memory under an
         // authorization the caller names, so it takes the same control-plane
         // authority as a policy write.

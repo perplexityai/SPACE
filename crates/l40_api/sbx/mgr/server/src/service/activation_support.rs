@@ -31,6 +31,7 @@ pub(super) struct WakeStartConfig {
     pub(super) operation_activation_attempt_id: Option<SandboxActivationAttemptId>,
     pub(super) vcpu: Option<u32>,
     pub(super) memory_mib: Option<u32>,
+    pub(super) usage_owner_json: Option<String>,
     pub(super) memory_declared: bool,
     pub(super) network_context: WakeNetworkContext,
     /// Target lifecycle for the wake. Defaults to `SandboxState::Started`
@@ -75,6 +76,7 @@ impl Default for WakeStartConfig {
             operation_activation_attempt_id: None,
             vcpu: None,
             memory_mib: None,
+            usage_owner_json: None,
             memory_declared: false,
             network_context: WakeNetworkContext::Unspecified,
             target_state: SandboxState::Started,
@@ -1711,6 +1713,7 @@ fn emit_guest_observed_specs(
 
 #[derive(Default)]
 pub(super) struct RestoreCompletion {
+    pub(super) usage_owner_json: Option<String>,
     pub(super) cleanup_id: Option<SandboxCleanupEpisodeId>,
     pub(super) prepared_claim: Option<crate::db::route_activation_claims::OpenRouteActivationClaim>,
 }
@@ -1875,10 +1878,16 @@ async fn mark_restore_after_network_ready(
         let db = db
             .lock()
             .map_err(|error| Status::internal(format!("database mutex poisoned: {error}")))?;
-        let persisted = crate::db::mark_restore_succeeded(&db, sandbox_id, final_state, cleanup_id)
-            .map_err(|error| {
-                Status::internal(format!("failed to persist final restore state: {error}"))
-            })?;
+        let persisted = crate::db::mark_restore_succeeded_with_owner(
+            &db,
+            sandbox_id,
+            final_state,
+            cleanup_id,
+            completion.usage_owner_json.as_deref(),
+        )
+        .map_err(|error| {
+            Status::internal(format!("failed to persist final restore state: {error}"))
+        })?;
         if !persisted {
             return Err(Status::aborted(
                 "sandbox left restoring while restore activation was completing",

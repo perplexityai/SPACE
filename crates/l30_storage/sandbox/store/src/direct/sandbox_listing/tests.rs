@@ -115,3 +115,16 @@ async fn a_page_stops_at_its_byte_budget_and_says_whether_more_follow() -> TestR
     db.pool.close().await;
     Ok(())
 }
+
+/// A node keeps its saved owner when none is sent, so an oversized one must
+/// still be sent, as a document that the receiver looks up.
+#[test]
+fn an_oversized_usage_owner_is_sent_empty() {
+    let owner = |value: String| {
+        let value = crate::SandboxMetadataValue::String(value);
+        usage_owner_json(None, &SandboxMetadata::from([("tag".to_owned(), value)])).unwrap()
+    };
+    assert!(owner("a".into()).contains(r#""tag":"a""#));
+    // Each control character is six bytes of JSON.
+    assert_eq!(owner("\u{1}".repeat(10 * 1024 + 1)), "{}");
+}

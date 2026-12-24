@@ -33,7 +33,9 @@ fn disk_snapshot_rollback_delegates_generation_minting() {
     let request = disk_snapshot_rollback_start_request(
         "019f8000-0000-7000-8000-000000000001".to_string(),
         Some("/var/run/netns/sns-test".to_string()),
+        Some("owner".to_string()),
     );
 
     assert_eq!(request.route_identity, None);
+    assert_eq!(request.usage_owner_json.as_deref(), Some("owner"));
 }

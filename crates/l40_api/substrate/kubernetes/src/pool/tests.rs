@@ -456,6 +456,7 @@ fn pooled_claim_request<'a>(
     template_network_policy: &'a NetworkPolicyV1,
 ) -> PooledExecutionClaimRequest<'a> {
     PooledExecutionClaimRequest {
+        usage_owner_json: None,
         metric_identity: SandboxApiMetricIdentity::native("test"),
         actor,
         template: "seed",

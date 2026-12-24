@@ -105,8 +105,10 @@ pub(super) fn is_internal_snapshot_name(snapshot_name: &str) -> bool {
 fn disk_snapshot_rollback_start_request(
     sandbox_id: String,
     netns_path: Option<String>,
+    usage_owner_json: Option<String>,
 ) -> StartRequest {
     StartRequest {
+        usage_owner_json,
         sandbox_id,
         blocking: false,
         netns_path,
@@ -1266,6 +1268,11 @@ impl SandboxManagerService {
             .await;
         }
         self.require_snapshot_mutation_ownership(&sandbox.id)?;
+        // Read before the stop: a restart's new execution clears the saved
+        // owner. Accounting must not fail the rollback.
+        let usage_owner_json = crate::db::usage_owner(&*self.db_conn()?, &sandbox.id)
+            .ok()
+            .flatten();
         // A full rollback restages the canonical checkpoint, which a verified
         // upgrade still owes the retirement of the old runtime's checkpoint at.
         self.refuse_unretired_runtime_upgrade(&sandbox.id)?;
@@ -1598,6 +1605,7 @@ impl SandboxManagerService {
                 // Re-read the sandbox to get updated state
                 let sandbox = self.lookup_sandbox(&id)?;
                 self.start_from_checkpoint(StartFromCheckpointLaunch {
+                    usage_owner_json: usage_owner_json.as_deref(),
                     vcpu: None,
                     activation_auto_lifecycle: None,
                     operation_activation_attempt_id: None,
@@ -1619,7 +1627,8 @@ impl SandboxManagerService {
                 })?;
             } else {
                 // Disk-only snapshot: fresh boot
-                let mut start = disk_snapshot_rollback_start_request(id.clone(), netns_path);
+                let mut start =
+                    disk_snapshot_rollback_start_request(id.clone(), netns_path, usage_owner_json);
                 start.route_identity = space_api_route_identity_to_wire(&route_identity);
                 self.start_sandbox_with_authority(start, false, restart_authority)
                     .await
