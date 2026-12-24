@@ -624,6 +624,16 @@ async fn a_newer_generation_before_the_write_supersedes() {
         crate::db::bind_suspended_teardown_operation(&service.db.lock().unwrap(), id, newer())
             .unwrap();
     };
+    let job_then_delete: Change = |service, id| {
+        let db = service.db.lock().unwrap();
+        crate::db::bind_suspended_teardown_operation(&db, id, newer()).unwrap();
+        crate::db::mark_deleting_superseding_activation(&db, id).unwrap();
+    };
+    let no_job: Change = |service, id| {
+        let db = service.db.lock().unwrap();
+        db.execute("DELETE FROM jobs WHERE subject_id = ?1", [id])
+            .unwrap();
+    };
     let mut unexpected = Vec::new();
     for (name, setup, write, change) in [
         (
@@ -643,6 +653,24 @@ async fn a_newer_generation_before_the_write_supersedes() {
             roll_back_in_pod_b,
             TeardownSuspendWrite::Open,
             runtime,
+        ),
+        (
+            "bind without a job, runtime",
+            no_job,
+            TeardownSuspendWrite::Open,
+            runtime,
+        ),
+        (
+            "bind without a job, job",
+            no_job,
+            TeardownSuspendWrite::Open,
+            job,
+        ),
+        (
+            "bind without a job, job then delete",
+            no_job,
+            TeardownSuspendWrite::Open,
+            job_then_delete,
         ),
         (
             "completion, runtime",

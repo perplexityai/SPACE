@@ -176,19 +176,33 @@ fn run_teardown_suspend_operation(
     Ok(TeardownSuspendClaim::Running(superseded))
 }
 
+/// Whether the sandbox's runtime or its latest teardown job is of a newer
+/// generation.
+fn newer_generation_owns_teardown(
+    conn: &Connection,
+    id: &str,
+    execution_generation: ExecutionGeneration,
+) -> Result<bool> {
+    let runtime = runtime_execution_generation(conn, id)?;
+    let job = latest_teardown_suspend_operation(conn, id)?.map(|job| job.execution_generation);
+    Ok(runtime
+        .into_iter()
+        .chain(job)
+        .any(|generation| generation > execution_generation))
+}
+
 /// Why the sandbox can't take the generation's job, read in the transaction
-/// that found it can't.
+/// that found it can't. A newer generation is an invalid-query error.
 fn refused_teardown_suspend_claim(
     conn: &Connection,
     id: &str,
     execution_generation: ExecutionGeneration,
 ) -> Result<TeardownSuspendClaim> {
+    if newer_generation_owns_teardown(conn, id, execution_generation)? {
+        return Err(Error::invalid_query());
+    }
     if !teardown_suspend_ended_by_activation(conn, id, execution_generation)? {
         return Err(Error::no_rows());
-    }
-    if runtime_execution_generation(conn, id)?.is_some_and(|current| current > execution_generation)
-    {
-        return Err(Error::invalid_query());
     }
     Ok(TeardownSuspendClaim::AwaitingActivation)
 }
@@ -198,13 +212,7 @@ pub(super) fn ensure_teardown_suspend_operation(
     id: &str,
     execution_generation: ExecutionGeneration,
 ) -> Result<SupersededTeardownGeneration> {
-    if runtime_execution_generation(conn, id)?.is_some_and(|current| current > execution_generation)
-    {
-        return Err(Error::invalid_query());
-    }
-    if latest_teardown_suspend_operation(conn, id)?
-        .is_some_and(|latest| latest.execution_generation > execution_generation)
-    {
+    if newer_generation_owns_teardown(conn, id, execution_generation)? {
         return Err(Error::invalid_query());
     }
     if latest_teardown_suspend_operation(conn, id)?.is_some_and(|latest| {
