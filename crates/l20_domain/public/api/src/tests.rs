@@ -942,3 +942,48 @@ fn set_sandbox_privilege_elevation_request_validates_and_converts() {
         "unknown fields must be rejected"
     );
 }
+
+#[cfg(feature = "serde")]
+#[test]
+fn a_volume_mount_operation_has_its_kind_and_a_tagged_result() {
+    assert_eq!(
+        "attach_volume".parse::<OperationKind>().unwrap(),
+        OperationKind::AttachVolume
+    );
+    assert_eq!(OperationKind::AttachVolume.as_str(), "attach_volume");
+
+    let volume_id = PublicVolumeId::new();
+    let sandbox_id = PublicSandboxId::new();
+    let result = PublicOperationResult::VolumeMount(PublicVolumeMountOperationResult {
+        volume_id,
+        sandbox_id,
+    });
+    let encoded = serde_json::to_value(&result).unwrap();
+    assert_eq!(
+        encoded,
+        serde_json::json!({
+            "type": "volume_mount",
+            "volume_id": volume_id.to_string(),
+            "sandbox_id": sandbox_id.to_string()
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<PublicOperationResult>(encoded).unwrap(),
+        result
+    );
+}
+
+/// The mount call is not public yet, so the published operation result must
+/// not describe a mount. The fork result proves that the search finds a
+/// result that is published.
+#[cfg(feature = "schema")]
+#[test]
+fn the_published_operation_result_schema_leaves_the_volume_mount_out() {
+    let schema = schemars::generate::SchemaSettings::draft2020_12()
+        .for_serialize()
+        .into_generator()
+        .into_root_schema_for::<PublicOperationResult>();
+    let schema = serde_json::to_string(&schema).expect("schema should serialize");
+    assert!(schema.contains("\"fork\""));
+    assert!(!schema.contains("volume_mount"));
+}

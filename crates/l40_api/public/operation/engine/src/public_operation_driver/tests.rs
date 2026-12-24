@@ -257,3 +257,564 @@ async fn each_exit_of_an_execution_returns_how_it_ended() -> TestDbResult<()> {
     }
     Ok(())
 }
+
+/// Executions that end their operation in a transaction of their own.
+mod ended_by_the_execution {
+    use pplx_space_postgres_pool::Tx;
+    use pplx_space_public_api::{
+        PublicOperationEventType, PublicSandboxId, PublicSandboxOperationResult,
+        SandboxLifecycleState,
+    };
+
+    use super::*;
+    use crate::public_operations::{complete_claimed_operation_tx, fail_claimed_operation_tx};
+
+    #[derive(Debug, Clone, Copy)]
+    enum How {
+        Succeeds,
+        Fails,
+    }
+
+    impl How {
+        fn state(self) -> OperationState {
+            match self {
+                Self::Succeeds => OperationState::Succeeded,
+                Self::Fails => OperationState::Failed,
+            }
+        }
+
+        fn event(self) -> &'static str {
+            match self {
+                Self::Succeeds => "completed",
+                Self::Fails => "failed",
+            }
+        }
+    }
+
+    /// A result that the store can read back from the row.
+    fn a_result() -> serde_json::Value {
+        serde_json::to_value(PublicOperationResult::Sandbox(
+            PublicSandboxOperationResult {
+                sandbox_id: PublicSandboxId::new(),
+                state: SandboxLifecycleState::Running,
+                action: None,
+                controller_response: None,
+            },
+        ))
+        .expect("the result serializes")
+    }
+
+    /// End the operation in `tx`, as an execution does beside its own
+    /// writes. `None` means that the claim does not hold the operation.
+    async fn end_in(
+        tx: &mut Tx<'static>,
+        how: How,
+        claim_token: &str,
+        operation_id: OperationId,
+    ) -> Result<Option<OperationEnd>, PublicOperationStoreError> {
+        let claim_token = claim_token.to_owned();
+        let progress_message = "ended by the execution".to_owned();
+        Ok(match how {
+            How::Succeeds => complete_claimed_operation_tx(
+                tx,
+                CompleteClaimedPublicOperation {
+                    claim_token,
+                    operation_id,
+                    progress_message,
+                    result_json: a_result(),
+                },
+            )
+            .await?
+            .map(|duration_ms| OperationEnd::Succeeded { duration_ms }),
+            How::Fails => fail_claimed_operation_tx(
+                tx,
+                FailClaimedPublicOperation {
+                    claim_token,
+                    operation_id,
+                    progress_message,
+                    terminal_error_code: PublicErrorCode::OperationFailed,
+                    terminal_error_json: serde_json::json!({}),
+                },
+            )
+            .await?
+            .map(|duration_ms| OperationEnd::Failed {
+                terminal_error_code: PublicErrorCode::OperationFailed,
+                duration_ms,
+            }),
+        })
+    }
+
+    /// End the operation and commit, then hand the end to the driver.
+    async fn end_and_commit(
+        store: &PublicOperationStore,
+        how: How,
+        claim_token: &str,
+        operation_id: OperationId,
+    ) -> OperationExecution {
+        let mut tx = store.db().begin().await.expect("a transaction begins");
+        let end = end_in(&mut tx, how, claim_token, operation_id)
+            .await
+            .expect("the store answers")
+            .expect("the claim holds the operation");
+        tx.commit().await.expect("the transaction commits");
+        OperationExecution::Ended(end)
+    }
+
+    async fn state(
+        store: &PublicOperationStore,
+        operation: &ClaimedPublicOperation,
+    ) -> TestDbResult<OperationState> {
+        let record = store
+            .fetch_operation(operation.org_id, operation.id)
+            .await?
+            .ok_or("the operation exists")?;
+        Ok(record.state)
+    }
+
+    /// The whole record of the operation and all its events, as text.
+    async fn stored(
+        store: &PublicOperationStore,
+        operation: &ClaimedPublicOperation,
+    ) -> TestDbResult<String> {
+        let record = store
+            .fetch_operation(operation.org_id, operation.id)
+            .await?
+            .ok_or("the operation exists")?;
+        let events = store
+            .fetch_operation_events(operation.org_id, operation.id, None, 50)
+            .await?
+            .ok_or("the operation exists")?;
+        Ok(format!("{record:?} {events:?}"))
+    }
+
+    /// The events that end an operation, of the ones `operation` has.
+    async fn end_events(
+        store: &PublicOperationStore,
+        operation: &ClaimedPublicOperation,
+    ) -> TestDbResult<Vec<&'static str>> {
+        let events = store
+            .fetch_operation_events(operation.org_id, operation.id, None, 50)
+            .await?
+            .ok_or("the operation exists")?;
+        Ok(events
+            .iter()
+            .filter_map(|event| match event.event_type {
+                PublicOperationEventType::Completed => Some("completed"),
+                PublicOperationEventType::Failed => Some("failed"),
+                _ => None,
+            })
+            .collect())
+    }
+
+    fn counted(how: How) -> (TickReport, ExecutionOutcome) {
+        match how {
+            How::Succeeds => (
+                TickReport {
+                    succeeded: 1,
+                    ..TickReport::default()
+                },
+                ExecutionOutcome::Succeeded,
+            ),
+            How::Fails => (
+                TickReport {
+                    failed: 1,
+                    ..TickReport::default()
+                },
+                ExecutionOutcome::Failed,
+            ),
+        }
+    }
+
+    /// The end is part of the caller's transaction: it is gone with a
+    /// rollback and stands with a commit. A repeat, and a claim that does
+    /// not hold the operation, write nothing.
+    #[tokio::test]
+    async fn an_operation_ends_with_the_commit_of_the_callers_transaction_or_not_at_all()
+    -> TestDbResult<()> {
+        let db = pg_test_db().await?;
+        let store = PublicOperationStore::new(db.pool.clone());
+        for how in [How::Succeeds, How::Fails] {
+            let sandbox = format!("sbx_ends_in_a_transaction_{how:?}");
+            let (claim_token, operation) =
+                claimed(&store, OperationKind::WakeSandbox, &sandbox).await?;
+
+            let mut tx = store.db().begin().await?;
+            let other = end_in(&mut tx, how, "taken", operation.id).await?;
+            tx.commit().await?;
+            assert!(other.is_none(), "{how:?}: {other:?}");
+            assert_eq!(state(&store, &operation).await?, OperationState::Running);
+
+            let mut tx = store.db().begin().await?;
+            let end = end_in(&mut tx, how, &claim_token, operation.id).await?;
+            tx.rollback().await?;
+            assert!(end.is_some(), "{how:?}");
+            assert_eq!(state(&store, &operation).await?, OperationState::Running);
+            assert_eq!(end_events(&store, &operation).await?, Vec::<&str>::new());
+            assert!(
+                store
+                    .renew_claimed_operation(&claim_token, &operation)
+                    .await?,
+                "{how:?}: the claim still holds the operation"
+            );
+
+            let mut tx = store.db().begin().await?;
+            let end = end_in(&mut tx, how, &claim_token, operation.id).await?;
+            tx.commit().await?;
+            assert!(end.is_some(), "{how:?}");
+            assert_eq!(state(&store, &operation).await?, how.state());
+            assert_eq!(end_events(&store, &operation).await?, vec![how.event()]);
+
+            for repeat in [How::Succeeds, How::Fails] {
+                let mut tx = store.db().begin().await?;
+                let again = end_in(&mut tx, repeat, &claim_token, operation.id).await?;
+                tx.commit().await?;
+                assert!(again.is_none(), "{how:?} then {repeat:?}: {again:?}");
+            }
+            assert_eq!(state(&store, &operation).await?, how.state());
+            assert_eq!(end_events(&store, &operation).await?, vec![how.event()]);
+        }
+        Ok(())
+    }
+
+    /// A newer claimant took the operation over. An end under the older
+    /// claim changes nothing: the record, its events and the newer claim are
+    /// as before, whether or not the newer claimant has ended the operation.
+    #[tokio::test]
+    async fn an_end_under_an_older_claim_changes_nothing_once_a_newer_claimant_holds_the_operation()
+    -> TestDbResult<()> {
+        let db = pg_test_db().await?;
+        let store = PublicOperationStore::new(db.pool.clone());
+        let wake = OperationKind::WakeSandbox;
+        for newer_ended_it in [false, true] {
+            for how in [How::Succeeds, How::Fails] {
+                let sandbox = format!("sbx_older_claim_{newer_ended_it}_{how:?}");
+                let (older, operation) = claimed(&store, wake, &sandbox).await?;
+                let mut newer = store
+                    .claim_operations(ClaimPublicOperations {
+                        limits: ClaimLimits::any(1),
+                        claim_stale_after: Duration::ZERO,
+                        claimable_kinds: &[wake],
+                    })
+                    .await?;
+                let taken = newer
+                    .operations
+                    .pop()
+                    .ok_or("the newer claimant takes the operation over")?;
+                assert_eq!(taken.id, operation.id);
+                assert_ne!(newer.claim_token, older);
+                if newer_ended_it {
+                    end_and_commit(&store, How::Succeeds, &newer.claim_token, operation.id).await;
+                }
+                let before = stored(&store, &operation).await?;
+
+                let mut tx = store.db().begin().await?;
+                let end = end_in(&mut tx, how, &older, operation.id).await?;
+                tx.commit().await?;
+
+                assert!(end.is_none(), "{newer_ended_it} {how:?}: {end:?}");
+                assert_eq!(stored(&store, &operation).await?, before);
+                if !newer_ended_it {
+                    // The newer claim still holds the operation and ends it,
+                    // so that the next round claims its own.
+                    assert!(
+                        store
+                            .renew_claimed_operation(&newer.claim_token, &taken)
+                            .await?,
+                        "{how:?}"
+                    );
+                    end_and_commit(&store, How::Succeeds, &newer.claim_token, operation.id).await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The driver counts an end that the execution made and writes nothing
+    /// for it. An execution that hands back a result is recorded as before.
+    #[tokio::test]
+    async fn an_end_that_the_execution_made_is_counted_and_not_recorded() -> TestDbResult<()> {
+        let db = pg_test_db().await?;
+        let store = PublicOperationStore::new(db.pool.clone());
+        let config = OperationExecutionConfig::default();
+        let dispatcher = OperationExecutor::Dispatcher;
+        let wake = OperationKind::WakeSandbox;
+        for how in [How::Succeeds, How::Fails] {
+            let sandbox = format!("sbx_ended_by_its_execution_{how:?}");
+            let (claim_token, operation) = claimed(&store, wake, &sandbox).await?;
+            let execution = end_and_commit(&store, how, &claim_token, operation.id);
+            let ended = execute_and_count(
+                store.clone(),
+                claim_token.clone(),
+                config,
+                operation.clone(),
+                dispatcher,
+                RefusedRenewal::LostUnlessEnded,
+                execution,
+            )
+            .await?;
+            assert_eq!(ended, counted(how), "{how:?}");
+            assert_eq!(state(&store, &operation).await?, how.state());
+            assert_eq!(end_events(&store, &operation).await?, vec![how.event()]);
+
+            // The driver takes the word of the execution: it writes nothing
+            // for an end, also for one that no transaction holds.
+            let sandbox = format!("sbx_not_ended_{how:?}");
+            let (claim_token, operation) = claimed(&store, wake, &sandbox).await?;
+            let end = match how {
+                How::Succeeds => OperationEnd::Succeeded { duration_ms: 1.0 },
+                How::Fails => OperationEnd::Failed {
+                    terminal_error_code: PublicErrorCode::OperationFailed,
+                    duration_ms: 1.0,
+                },
+            };
+            let report = drive_claimed_execution(
+                store.clone(),
+                claim_token,
+                config,
+                operation.clone(),
+                dispatcher,
+                std::future::ready(OperationExecution::Ended(end)),
+            )
+            .await?;
+            assert_eq!(report, counted(how).0, "{how:?}");
+            assert_eq!(state(&store, &operation).await?, OperationState::Running);
+            assert_eq!(end_events(&store, &operation).await?, Vec::<&str>::new());
+        }
+
+        let (claim_token, operation) = claimed(&store, wake, "sbx_recorded_by_the_driver").await?;
+        let report = drive_claimed_execution(
+            store.clone(),
+            claim_token,
+            config,
+            operation.clone(),
+            dispatcher,
+            async {
+                let mut result = executed(OperationState::Succeeded).await;
+                result.result_json = Some(a_result());
+                OperationExecution::Result(Box::new(result))
+            },
+        )
+        .await?;
+        assert_eq!(report, counted(How::Succeeds).0);
+        assert_eq!(state(&store, &operation).await?, OperationState::Succeeded);
+        assert_eq!(end_events(&store, &operation).await?, vec!["completed"]);
+        Ok(())
+    }
+
+    /// The commit of the execution ends the claim, so a renewal that runs
+    /// before the execution answers is refused. The driver still counts the
+    /// operation as ended by this execution. A driver that reads every
+    /// refused renewal as a lost claim does not.
+    #[tokio::test]
+    async fn a_renewal_between_the_commit_and_the_answer_is_not_a_lost_claim() -> TestDbResult<()> {
+        let db = pg_test_db().await?;
+        let store = PublicOperationStore::new(db.pool.clone());
+        // A renewal runs every 500 ms. The execution answers 750 ms after
+        // its commit: after the first renewal, and inside the wait for the
+        // answer that follows it.
+        let config = OperationExecutionConfig {
+            claim_stale_after: Duration::from_millis(1_500),
+            ..OperationExecutionConfig::default()
+        };
+        let answers_after = Duration::from_millis(750);
+        for (refused_renewal, expected) in [
+            (RefusedRenewal::LostUnlessEnded, counted(How::Succeeds)),
+            (
+                RefusedRenewal::Lost,
+                (TickReport::default(), ExecutionOutcome::Lost),
+            ),
+        ] {
+            let sandbox = format!("sbx_answers_late_{refused_renewal:?}");
+            let (claim_token, operation) =
+                claimed(&store, OperationKind::WakeSandbox, &sandbox).await?;
+            let execution = {
+                let store = store.clone();
+                let claim_token = claim_token.clone();
+                let operation_id = operation.id;
+                async move {
+                    let ended =
+                        end_and_commit(&store, How::Succeeds, &claim_token, operation_id).await;
+                    tokio::time::sleep(answers_after).await;
+                    ended
+                }
+            };
+            let ended = execute_and_count(
+                store.clone(),
+                claim_token,
+                config,
+                operation.clone(),
+                OperationExecutor::Dispatcher,
+                refused_renewal,
+                execution,
+            )
+            .await?;
+            assert_eq!(ended, expected, "{refused_renewal:?}");
+            assert_eq!(state(&store, &operation).await?, OperationState::Succeeded);
+        }
+        Ok(())
+    }
+
+    /// An operation that another claimant holds or ended is lost to an
+    /// execution that does not answer that it ended it.
+    #[tokio::test]
+    async fn an_operation_that_another_claimant_ended_is_lost() -> TestDbResult<()> {
+        let db = pg_test_db().await?;
+        let store = PublicOperationStore::new(db.pool.clone());
+        let config = OperationExecutionConfig {
+            claim_stale_after: Duration::from_millis(30),
+            ..OperationExecutionConfig::default()
+        };
+        for other_ended_it in [false, true] {
+            let sandbox = format!("sbx_of_another_claimant_{other_ended_it}");
+            let (claim_token, operation) =
+                claimed(&store, OperationKind::WakeSandbox, &sandbox).await?;
+            if other_ended_it {
+                end_and_commit(&store, How::Succeeds, &claim_token, operation.id).await;
+            }
+            let events = end_events(&store, &operation).await?;
+            let ended = execute_and_count(
+                store.clone(),
+                "taken".to_owned(),
+                config,
+                operation.clone(),
+                OperationExecutor::Dispatcher,
+                RefusedRenewal::LostUnlessEnded,
+                std::future::pending(),
+            )
+            .await?;
+            assert_eq!(
+                ended,
+                (TickReport::default(), ExecutionOutcome::Lost),
+                "{other_ended_it}"
+            );
+            assert_eq!(end_events(&store, &operation).await?, events);
+        }
+        Ok(())
+    }
+
+    /// A refused renewal of an operation that still runs is a lost claim at
+    /// once. The driver waits for the answer of the execution only when the
+    /// operation has ended, so an execution that would answer an end inside
+    /// that wait is not counted.
+    #[tokio::test]
+    async fn a_refused_renewal_of_a_running_operation_is_lost_without_the_wait() -> TestDbResult<()>
+    {
+        let db = pg_test_db().await?;
+        let store = PublicOperationStore::new(db.pool.clone());
+        // A renewal runs every 200 ms. The execution answers after 300 ms:
+        // after the first renewal, and inside the wait that follows a
+        // refused renewal of an operation that has ended.
+        let config = OperationExecutionConfig {
+            claim_stale_after: Duration::from_millis(600),
+            ..OperationExecutionConfig::default()
+        };
+        let (_, operation) = claimed(
+            &store,
+            OperationKind::WakeSandbox,
+            "sbx_runs_under_another_claim",
+        )
+        .await?;
+        let ended = execute_and_count(
+            store.clone(),
+            "taken".to_owned(),
+            config,
+            operation.clone(),
+            OperationExecutor::Dispatcher,
+            RefusedRenewal::LostUnlessEnded,
+            async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                OperationExecution::Ended(OperationEnd::Succeeded { duration_ms: 1.0 })
+            },
+        )
+        .await?;
+        assert_eq!(ended, (TickReport::default(), ExecutionOutcome::Lost));
+        assert_eq!(state(&store, &operation).await?, OperationState::Running);
+        assert_eq!(end_events(&store, &operation).await?, Vec::<&str>::new());
+        Ok(())
+    }
+
+    /// What an execution keeps across its await, in bytes: far more than the
+    /// driver keeps of its own.
+    const LARGE: usize = 32 * 1024;
+
+    async fn large<T>(answer: T) -> T {
+        let kept = [0_u8; LARGE];
+        tokio::task::yield_now().await;
+        std::hint::black_box(&kept);
+        answer
+    }
+
+    /// Each entry heap-pins the execution before the state machines of the
+    /// driver embed it, so the future that a caller holds contains a large
+    /// execution once. A driver that hands the execution on by value holds
+    /// it once more for each layer, and a caller that is built without
+    /// optimization pays for each on its stack.
+    #[tokio::test]
+    async fn the_future_of_each_entry_holds_a_large_execution_once() -> TestDbResult<()> {
+        let db = pg_test_db().await?;
+        let store = PublicOperationStore::new(db.pool.clone());
+        let (claim_token, operation) =
+            claimed(&store, OperationKind::WakeSandbox, "sbx_large_execution").await?;
+        let config = OperationExecutionConfig::default();
+        let result = executed(OperationState::Succeeded).await;
+        let recording = size_of_val(&drive_claimed_operation(
+            store.clone(),
+            claim_token.clone(),
+            config,
+            operation.clone(),
+            OperationExecutor::Dispatcher,
+            large(result),
+        ));
+        let ending = size_of_val(&drive_claimed_execution(
+            store,
+            claim_token,
+            config,
+            operation,
+            OperationExecutor::Dispatcher,
+            large(OperationExecution::Ended(OperationEnd::Succeeded {
+                duration_ms: 0.0,
+            })),
+        ));
+        for (entry, size) in [("recording", recording), ("ending", ending)] {
+            assert!((LARGE..2 * LARGE).contains(&size), "{entry}: {size} bytes");
+        }
+        Ok(())
+    }
+
+    /// The entry that records: an execution that hands back its result
+    /// leaves the end to the driver, which writes it once and counts it.
+    /// The execution runs behind the heap pin of the entry.
+    #[tokio::test]
+    async fn a_result_that_the_execution_hands_back_is_recorded_by_the_driver() -> TestDbResult<()>
+    {
+        let db = pg_test_db().await?;
+        let store = PublicOperationStore::new(db.pool.clone());
+        let config = OperationExecutionConfig::default();
+        for how in [How::Succeeds, How::Fails] {
+            let sandbox = format!("sbx_recorded_by_the_driver_{how:?}");
+            let (claim_token, operation) =
+                claimed(&store, OperationKind::WakeSandbox, &sandbox).await?;
+            let result = OperationExecutionResult {
+                result_json: matches!(how, How::Succeeds).then(a_result),
+                ..executed(how.state()).await
+            };
+            let report = drive_claimed_operation(
+                store.clone(),
+                claim_token,
+                config,
+                operation.clone(),
+                OperationExecutor::Dispatcher,
+                large(result),
+            )
+            .await?;
+            assert_eq!(report, counted(how).0, "{how:?}");
+            assert_eq!(state(&store, &operation).await?, how.state(), "{how:?}");
+            assert_eq!(
+                end_events(&store, &operation).await?,
+                vec![how.event()],
+                "{how:?}"
+            );
+        }
+        Ok(())
+    }
+}

@@ -600,6 +600,7 @@ wire_enum_open_schema!(OperationKind, "operation kind", {
     DropSandboxMemory => "drop_sandbox_memory",
     DeleteTemplate => "delete_template",
     CreateSession => "create_session",
+    AttachVolume => "attach_volume",
 });
 
 open_wire_enum!(OperationTargetType, "operation target type", {
@@ -1861,6 +1862,19 @@ pub enum PublicOperationResult {
     Template(PublicTemplateOperationResult),
     Session(PublicSessionOperationResult),
     Fork(PublicForkOperationResult),
+    /// A volume mounted in a sandbox. The mount call is not public yet, so
+    /// the schema leaves this result out.
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    VolumeMount(PublicVolumeMountOperationResult),
+}
+
+/// The volume and the sandbox of a mount that succeeded. The path and the
+/// access of the mount are on the volume.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublicVolumeMountOperationResult {
+    pub volume_id: PublicVolumeId,
+    pub sandbox_id: PublicSandboxId,
 }
 
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]

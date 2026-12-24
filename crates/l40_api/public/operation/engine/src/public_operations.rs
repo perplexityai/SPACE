@@ -2653,8 +2653,34 @@ async fn complete_claimed_operation(
     input: CompleteClaimedPublicOperation,
 ) -> Result<Option<f64>, PublicOperationStoreError> {
     let mut tx = db.begin().await?;
+    let duration_ms = complete_claimed_operation_tx(&mut tx, input).await?;
+    tx.commit().await?;
+    Ok(duration_ms)
+}
+
+/// Record the operation that `input.claim_token` holds as `succeeded`, with
+/// its event, in the caller's transaction, so that the operation ends in the
+/// commit that holds the caller's own writes, or not at all. It returns how
+/// long the operation took, in milliseconds. `None` means that the claim
+/// does not hold the operation any more (another claimant took it, or it
+/// has ended) and that nothing was written. On `None` the caller rolls its
+/// transaction back: the writes it holds belong to an end that did not take
+/// place.
+///
+/// The caller must pass its open transaction: a `Tx`, or a driver
+/// transaction's connection as `&mut *tx`. An execution that ends its
+/// operation this way hands
+/// [`OperationExecution::Ended`](crate::public_operation_driver::OperationExecution::Ended)
+/// to the driver once the commit has returned.
+pub async fn complete_claimed_operation_tx<C>(
+    tx: &mut C,
+    input: CompleteClaimedPublicOperation,
+) -> Result<Option<f64>, PublicOperationStoreError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let duration_ms = operation_store::operations::complete_claimed_with_duration(
-        &mut tx,
+        &mut *tx,
         input.operation_id,
         &input.claim_token,
         &input.progress_message,
@@ -2664,7 +2690,7 @@ async fn complete_claimed_operation(
 
     if duration_ms.is_some() {
         operation_store::events::append(
-            &mut tx,
+            &mut *tx,
             input.operation_id,
             PublicOperationEventType::Completed,
             serde_json::json!({
@@ -2674,7 +2700,6 @@ async fn complete_claimed_operation(
         )
         .await?;
     }
-    tx.commit().await?;
     Ok(duration_ms)
 }
 
@@ -2683,8 +2708,23 @@ async fn fail_claimed_operation(
     input: FailClaimedPublicOperation,
 ) -> Result<Option<f64>, PublicOperationStoreError> {
     let mut tx = db.begin().await?;
+    let duration_ms = fail_claimed_operation_tx(&mut tx, input).await?;
+    tx.commit().await?;
+    Ok(duration_ms)
+}
+
+/// [`complete_claimed_operation_tx`] for an operation that ends as `failed`
+/// with `input.terminal_error_code`. On `None` the caller rolls its
+/// transaction back, as there.
+pub async fn fail_claimed_operation_tx<C>(
+    tx: &mut C,
+    input: FailClaimedPublicOperation,
+) -> Result<Option<f64>, PublicOperationStoreError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let duration_ms = operation_store::operations::fail_claimed_with_duration(
-        &mut tx,
+        &mut *tx,
         input.operation_id,
         &input.claim_token,
         operation_store::operations::TerminalError {
@@ -2697,7 +2737,7 @@ async fn fail_claimed_operation(
 
     if duration_ms.is_some() {
         operation_store::events::append(
-            &mut tx,
+            &mut *tx,
             input.operation_id,
             PublicOperationEventType::Failed,
             serde_json::json!({
@@ -2708,7 +2748,6 @@ async fn fail_claimed_operation(
         )
         .await?;
     }
-    tx.commit().await?;
     Ok(duration_ms)
 }
 

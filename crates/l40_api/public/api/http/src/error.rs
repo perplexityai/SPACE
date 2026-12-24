@@ -243,10 +243,20 @@ impl PublicApiError {
     }
 
     /// Name the request field this error is about in `details`.
-    pub(crate) fn with_field(mut self, field: String) -> Self {
+    pub fn with_field(mut self, field: String) -> Self {
         self.details.push(PublicErrorDetail {
             key: pplx_space_public_api::INVALID_REQUEST_FIELD_DETAIL_KEY.to_string(),
             value: field,
+        });
+        self
+    }
+
+    /// Name why the request was refused in a `reason` detail, for an error
+    /// that is not a `conflict`; see [`Self::conflict_with_reason`].
+    pub fn with_reason(mut self, reason: &str) -> Self {
+        self.details.push(PublicErrorDetail {
+            key: pplx_space_public_api::CONFLICT_REASON_DETAIL_KEY.to_string(),
+            value: reason.to_string(),
         });
         self
     }

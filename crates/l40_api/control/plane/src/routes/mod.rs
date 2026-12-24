@@ -96,6 +96,10 @@ pub struct AppState {
     pub external_console: Option<crate::external_console::ExternalConsole>,
     /// With no store configured the native volume routes are not mounted.
     pub volume_store: Option<std::sync::Arc<dyn public::volumes::VolumeStore>>,
+    /// With no admission configured the native route that mounts a volume
+    /// answers as an unknown route.
+    pub volume_mounts:
+        Option<crate::public_volume_mount_operations::admission::VolumeMountAdmission>,
     pub data_plane_base_url: String,
     /// Relays a new command's event stream from `POST .../commands` when the
     /// caller accepts `text/event-stream`; `None` keeps the JSON-only answer.
@@ -419,6 +423,7 @@ impl AppState {
             federated_identity,
             external_console: None,
             volume_store: None,
+            volume_mounts: None,
             data_plane_base_url,
             command_stream,
             feature_flags,

@@ -78,6 +78,9 @@ expression: paths_by_method
   "/sandboxes/{sandbox_id}/metrics-stream": [
     "get"
   ],
+  "/sandboxes/{sandbox_id}/mounts": [
+    "post"
+  ],
   "/sandboxes/{sandbox_id}/network-policy": [
     "get"
   ],
