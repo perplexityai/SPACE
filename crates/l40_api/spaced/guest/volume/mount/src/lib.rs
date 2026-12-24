@@ -334,7 +334,12 @@ impl MountError {
     }
 
     /// The two facts of the failure. Each is known from the point where the
-    /// guest found the slot's device; before that it is `None`.
+    /// guest found the slot's device; before that it is `None`. A refusal
+    /// gives `None` also when the device is not at the base of its slot and
+    /// the mount table shows a sign of another disk: another mount at that
+    /// base, the device at the base of another slot, or a disk of a slot at
+    /// a path and at no base. The volume of the call may then be mounted
+    /// from another disk, and the mounts of the device say nothing of it.
     ///
     /// `path_bound` says that a path outside the base showed the device, at
     /// the start of the call or after it. It is a flag that the call sets
@@ -607,12 +612,23 @@ impl<S: VolumeSystem> Volumes<S> {
         let device = self
             .disk(slot, VolumeFailure::MountFailed)
             .map(|(disk, of_slots)| (Facts::read(&mounts, disk.number, &base), disk, of_slots));
-        let known = device.as_ref().ok().map(|(facts, ..)| *facts);
+        // The mounts of the device are the facts of the volume of the call
+        // only when the device is the disk of that volume. The base of the
+        // slot says so. For a device that is not at it, the table must show
+        // no sign that another disk carries the volume.
+        let known = device.as_ref().ok().and_then(|(facts, disk, of_slots)| {
+            let another_disk = !facts.base_mounted
+                && (top_mount(&mounts, &base).is_some()
+                    || at_base_of_another_slot(&mounts, disk.number, slot)
+                    || without_a_base(&mounts, of_slots));
+            (!another_disk).then_some(*facts)
+        });
         let volume = device.and_then(|(facts, disk, of_slots)| {
             Ok((facts, self.with_filesystem(disk, request)?, of_slots))
         });
         // Until this call mounts the device, the answer of a failure is what
-        // the mount table showed when the call began.
+        // the mount table showed of the device when the call began, or
+        // neither fact.
         let as_found = move |error| MountError {
             error,
             aftermath: VolumeMountAftermath {

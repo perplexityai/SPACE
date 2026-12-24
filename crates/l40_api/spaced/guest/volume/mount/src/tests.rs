@@ -1054,6 +1054,11 @@ fn the_same_mount_again_succeeds_and_changes_nothing() {
 /// Each row changes one thing of the guest or of the request. The mount is
 /// refused, or fails, before anything in the guest changes. Each failure has
 /// its own words, and none of them holds a path.
+///
+/// The answer gives the two facts of the slot's device when the device is
+/// at the base of the slot, or when nothing in the table speaks of another
+/// disk. In a row with a mount of something else at the base, or with a disk
+/// of a slot at a path and at no base, it gives neither.
 #[test]
 fn a_mount_that_is_refused_changes_nothing() {
     type Arrange = fn(&Fake);
@@ -1065,7 +1070,7 @@ fn a_mount_that_is_refused_changes_nothing() {
         VolumeFailure,
         &str,
         VolumeMountAftermath,
-    ); 21] = [
+    ); 22] = [
         (
             "a file at the path",
             |fake| fake.path(PATH, At::File),
@@ -1104,11 +1109,22 @@ fn a_mount_that_is_refused_changes_nothing() {
             write_first(),
             VolumeFailure::PathIsMountPoint,
             "another mount is at the mount path",
-            none_mounted,
+            NOT_KNOWN,
         ),
         (
             "the volume mounted at the path and not for writing",
             |fake| fake.mounted(PATH, "vdb", "/", true),
+            write_first(),
+            VolumeFailure::PathIsMountPoint,
+            "another mount is at the mount path",
+            NOT_KNOWN,
+        ),
+        (
+            "the volume at its base, and at the path not for writing",
+            |fake| {
+                fake.mounted(BASE, "vdb", "/", false);
+                fake.mounted(PATH, "vdb", "/", true);
+            },
             write_first(),
             VolumeFailure::PathIsMountPoint,
             "another mount is at the mount path",
@@ -1120,7 +1136,7 @@ fn a_mount_that_is_refused_changes_nothing() {
             write_first(),
             VolumeFailure::PathIsMountPoint,
             "another mount is at the mount path",
-            aftermath(true, false),
+            NOT_KNOWN,
         ),
         (
             "the root of the volume at the path of a directory",
@@ -1128,7 +1144,7 @@ fn a_mount_that_is_refused_changes_nothing() {
             three_places(),
             VolumeFailure::PathIsMountPoint,
             "another mount is at the mount path",
-            aftermath(true, false),
+            NOT_KNOWN,
         ),
         (
             "a slot past the last disk",
@@ -1178,7 +1194,7 @@ fn a_mount_that_is_refused_changes_nothing() {
             mount_of(0, SECOND, vec![root_at(PATH)]),
             VolumeFailure::PathIsMountPoint,
             "another mount is at the mount path",
-            aftermath(true, false),
+            NOT_KNOWN,
         ),
         (
             "a disk that cannot be read",
@@ -1226,7 +1242,7 @@ fn a_mount_that_is_refused_changes_nothing() {
             write_first(),
             VolumeFailure::MountFailed,
             "another mount is at the base of the slot",
-            none_mounted,
+            NOT_KNOWN,
         ),
         (
             "the volume mounted at the base and not for writing",
@@ -1234,7 +1250,7 @@ fn a_mount_that_is_refused_changes_nothing() {
             write_first(),
             VolumeFailure::MountFailed,
             "another mount is at the base of the slot",
-            aftermath(false, false),
+            NOT_KNOWN,
         ),
     ];
 
@@ -2589,24 +2605,29 @@ fn a_mount_of_the_device_that_cannot_be_taken_off_stays_and_the_undo_is_not_comp
 /// One call makes the paths of a volume. Each row has a mount of the first
 /// volume's device beside the base, and a request with a path that does not
 /// show the volume. The mount is refused. Nothing is made, mounted or taken
-/// off, and the answer says that a path shows the device and that the guest
-/// holds a mount of it.
+/// off. With the device at the base of its slot the answer says that a path
+/// shows the device and that the guest holds a mount of it, also while the
+/// disk of another slot is at a path and at no base. With no mount at the
+/// base the answer gives neither fact.
 #[test]
 fn a_mount_with_a_path_the_mounted_volume_does_not_show_is_refused_and_changes_nothing() {
     type Arrange = fn(&Asked, &Fake);
     let mounted_at_one_path: Arrange = |volumes, _| {
         assert_eq!(volumes.mount(&write_first()), Ok(()));
     };
-    let rows: [(&str, Arrange, VolumeMount); 5] = [
+    let at_its_base = aftermath(true, false);
+    let rows: [(&str, Arrange, VolumeMount, VolumeMountAftermath); 6] = [
         (
             "one path more than an earlier call mounted",
             mounted_at_one_path,
             three_places(),
+            at_its_base,
         ),
         (
             "another path than an earlier call mounted",
             mounted_at_one_path,
             mount_of(0, FIRST, vec![directory_at(MODELS, "models")]),
+            at_its_base,
         ),
         (
             "an empty directory at the path that is new",
@@ -2615,11 +2636,22 @@ fn a_mount_with_a_path_the_mounted_volume_does_not_show_is_refused_and_changes_n
                 fake.path(MODELS, At::Empty);
             },
             mount_of(0, FIRST, vec![directory_at(MODELS, "models")]),
+            at_its_base,
+        ),
+        (
+            "one path more, and the disk of another slot at a path and at no base",
+            |volumes, fake| {
+                assert_eq!(volumes.mount(&write_first()), Ok(()));
+                fake.mounted("/mnt/two", "vdc", "/", false);
+            },
+            three_places(),
+            at_its_base,
         ),
         (
             "a bind of the volume that the guest finds and no mount at the base",
             |_, fake| fake.mounted(PATH, "vdb", "/", false),
             three_places(),
+            NOT_KNOWN,
         ),
         (
             "a mount of the volume under a mount of another device",
@@ -2628,10 +2660,11 @@ fn a_mount_with_a_path_the_mounted_volume_does_not_show_is_refused_and_changes_n
                 fake.mounted("/mnt/old", "tmpfs", "/", false);
             },
             write_first(),
+            NOT_KNOWN,
         ),
     ];
 
-    for (name, arrange, request) in rows {
+    for (name, arrange, request, facts) in rows {
         let (volumes, fake) = guest();
         arrange(&volumes, &fake);
         let (changes, mounts) = (fake.changes(), fake.mount_table());
@@ -2645,7 +2678,7 @@ fn a_mount_with_a_path_the_mounted_volume_does_not_show_is_refused_and_changes_n
             "the volume is mounted already, and a path of the request does not show it",
             "{name}"
         );
-        assert_eq!(error.aftermath(), aftermath(true, false), "{name}");
+        assert_eq!(error.aftermath(), facts, "{name}");
         assert_eq!(fake.changes(), changes, "{name}");
         assert_eq!(fake.mount_table(), mounts, "{name}");
         assert_eq!(fake.folders(), folders, "{name}");
@@ -3506,8 +3539,9 @@ fn guest_with_the_disk_of_slot_one_at_slot_zero(
 
 /// The bus gives slot 0 the disk of the volume of slot 1, and that disk
 /// carries another file system than the request names. The mount is refused
-/// for the file system before it makes a directory, a mount or a bind, and
-/// its answer counts the base of slot 1 as a path that shows the device.
+/// for the file system before it makes a directory, a mount or a bind. Its
+/// answer gives neither fact: the mounts of the device are those of the
+/// volume of slot 1.
 #[test]
 fn a_mount_of_a_slot_whose_disk_is_at_the_base_of_another_slot_is_refused_and_changes_nothing() {
     let rows = [
@@ -3524,7 +3558,7 @@ fn a_mount_of_a_slot_whose_disk_is_at_the_base_of_another_slot_is_refused_and_ch
         let error = volumes.mount(&write_first()).unwrap_err();
 
         assert_eq!(error.failure(), VolumeFailure::FilesystemMismatch, "{name}");
-        assert_eq!(error.aftermath(), aftermath(true, false), "{name}");
+        assert_eq!(error.aftermath(), NOT_KNOWN, "{name}");
         assert_eq!(unmounts_since(&fake, before), NO_CHANGE, "{name}");
         assert_eq!(fake.mount_table(), mounts, "{name}");
         assert_eq!(fake.folders(), folders, "{name}");
@@ -3535,7 +3569,7 @@ fn a_mount_of_a_slot_whose_disk_is_at_the_base_of_another_slot_is_refused_and_ch
 /// disk of the volume of slot 1, the mount table shows that disk at the base
 /// of slot 1, and the disk carries the file system that the request names.
 /// The mount is refused and changes nothing, also when each path of the
-/// request shows that disk already.
+/// request shows that disk already. The answer gives neither fact.
 #[test]
 fn a_mount_for_a_slot_is_refused_when_its_disk_is_at_the_base_of_another_slot() {
     let rows = [
@@ -3567,7 +3601,7 @@ fn a_mount_for_a_slot_is_refused_when_its_disk_is_at_the_base_of_another_slot() 
         );
         assert_eq!(
             answer.map_err(|error| error.aftermath()),
-            Err(aftermath(true, false)),
+            Err(NOT_KNOWN),
             "{name}"
         );
         assert_eq!(unmounts_since(&fake, before), NO_CHANGE, "{name}");
@@ -3745,41 +3779,77 @@ fn an_unmount_of_a_slot_whose_disk_is_at_its_base_is_taken_beside_a_disk_with_no
 /// disk. With no base left, the table shows a disk of a slot at a path and at
 /// no base, so nothing says which disk the slot has. Both mounts are refused
 /// and change nothing.
+///
+/// In each row the volume of the call is still at its path, and the disk
+/// that the bus gives has no mount. That is no fact of the volume, so the
+/// answer gives neither fact. It is the same for a mount that is refused
+/// before those tests: for the file system of the disk, or for its path.
 #[test]
 fn a_mount_for_a_slot_is_refused_when_the_bases_do_not_say_that_its_disk_is_free() {
+    let at_a_new_path = || mount_of(0, FIRST, vec![root_at("/mnt/new")]);
     let rows = [
         (
             "the base of the slot is left",
             false,
+            FIRST,
+            at_a_new_path(),
+            VolumeFailure::MountFailed,
             "another mount is at the base of the slot",
         ),
-        ("no base is left", true, WITHOUT_A_BASE),
+        (
+            "no base is left",
+            true,
+            FIRST,
+            at_a_new_path(),
+            VolumeFailure::MountFailed,
+            WITHOUT_A_BASE,
+        ),
+        (
+            "the base of the slot is left, and the disk carries another file system",
+            false,
+            SECOND,
+            at_a_new_path(),
+            VolumeFailure::FilesystemMismatch,
+            "the slot's device does not carry the expected file system",
+        ),
+        (
+            "no base is left, and the call names the path of the volume again",
+            true,
+            FIRST,
+            write_first(),
+            VolumeFailure::PathIsMountPoint,
+            "another mount is at the mount path",
+        ),
     ];
 
-    for (name, no_base, message) in rows {
+    for (name, no_base, carried, request, failure, message) in rows {
         let (volumes, fake) = guest();
         assert_eq!(volumes.mount(&write_first()), Ok(()), "{name}");
         if no_base {
             take_off_each_base(&fake);
         }
         change_places(&fake);
-        let first = FIRST.parse().unwrap();
-        fake.state().filesystems.insert("vdc".to_owned(), first);
+        let carried = carried.parse().unwrap();
+        fake.state().filesystems.insert("vdc".to_owned(), carried);
         let (changes, mounts, folders) = (fake.changes(), fake.mount_table(), fake.folders());
+        assert!(
+            mounts.contains(&entry(PATH, "/")),
+            "{name}: the volume of the call is at its path"
+        );
 
-        let answer = volumes.mount(&mount_of(0, FIRST, vec![root_at("/mnt/new")]));
+        let answer = volumes.mount(&request);
 
         assert_eq!(
             answer
                 .as_ref()
                 .map_err(|error| (error.failure(), error.message())),
-            Err((VolumeFailure::MountFailed, message)),
+            Err((failure, message)),
             "{name}: the mount is refused"
         );
         assert_eq!(
             answer.map_err(|error| error.aftermath()),
-            Err(aftermath(false, true)),
-            "{name}: the guest holds no mount of the disk the bus gives"
+            Err(NOT_KNOWN),
+            "{name}: the volume is mounted from another disk"
         );
         assert_eq!(fake.changes(), changes, "{name}");
         assert_eq!(fake.mount_table(), mounts, "{name}");
