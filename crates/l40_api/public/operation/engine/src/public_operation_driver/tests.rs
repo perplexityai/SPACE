@@ -855,6 +855,180 @@ mod ended_by_the_execution {
         Ok(())
     }
 
+    /// When the claim of the operation was last renewed, as the store
+    /// holds it.
+    async fn claimed_at(pool: &sqlx::PgPool, operation_id: OperationId) -> String {
+        sqlx::query_scalar::<_, String>(sql!(
+            "SELECT claimed_at::TEXT FROM public_operations WHERE operation_id = $1"
+        ))
+        .bind(operation_id.as_uuid())
+        .fetch_one(pool)
+        .await
+        .expect("the operation is claimed")
+    }
+
+    /// A renewal that the store takes leaves the execution running. The
+    /// driver goes on to the next renewal and then to the answer, and it
+    /// records the result under the claim that it kept. A driver that
+    /// stops at a renewal that succeeds records nothing.
+    #[tokio::test]
+    async fn an_execution_runs_on_under_each_renewed_claim_to_its_result() -> TestDbResult<()> {
+        let db = pg_test_db().await?;
+        let store = PublicOperationStore::new(db.pool.clone());
+        // A renewal runs every 10 ms.
+        let config = OperationExecutionConfig {
+            claim_stale_after: Duration::from_millis(30),
+            ..OperationExecutionConfig::default()
+        };
+        for refused_renewal in [RefusedRenewal::Lost, RefusedRenewal::LostUnlessEnded] {
+            let sandbox = format!("sbx_renewed_while_it_runs_{refused_renewal:?}");
+            let (claim_token, operation) =
+                claimed(&store, OperationKind::WakeSandbox, &sandbox).await?;
+            let execution = {
+                let pool = db.pool.clone();
+                let operation_id = operation.id;
+                async move {
+                    // The answer comes once the store has taken two
+                    // renewals: the second one shows that the driver went
+                    // on after the first.
+                    let mut renewed_at = claimed_at(&pool, operation_id).await;
+                    let mut renewals = 0;
+                    while renewals < 2 {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        let now = claimed_at(&pool, operation_id).await;
+                        if now != renewed_at {
+                            renewed_at = now;
+                            renewals += 1;
+                        }
+                    }
+                    let mut result = executed(OperationState::Succeeded).await;
+                    result.result_json = Some(a_result());
+                    OperationExecution::Result(Box::new(result))
+                }
+            };
+
+            let ended = tokio::time::timeout(
+                Duration::from_secs(30),
+                execute_and_count(
+                    store.clone(),
+                    claim_token,
+                    config,
+                    operation.clone(),
+                    OperationExecutor::Dispatcher,
+                    refused_renewal,
+                    execution,
+                ),
+            )
+            .await
+            .map_err(|_| format!("{refused_renewal:?}: the store took no second renewal"))??;
+
+            assert_eq!(
+                ended,
+                counted(How::Succeeds),
+                "with RefusedRenewal::{refused_renewal:?}"
+            );
+            let record = store
+                .fetch_operation(operation.org_id, operation.id)
+                .await?
+                .ok_or("the operation exists")?;
+            assert_eq!(record.state, OperationState::Succeeded);
+            assert!(record.result.is_some(), "{refused_renewal:?}");
+            assert_eq!(end_events(&store, &operation).await?, vec!["completed"]);
+        }
+        Ok(())
+    }
+
+    /// The wait that follows a refused renewal of an ended operation is for
+    /// the answer that the execution ended it. A result that comes in that
+    /// wait is dropped. The claim is gone, so the store would record none,
+    /// and the operation keeps the end that it has. The driver answers a lost
+    /// claim, also where the execution itself ended the operation.
+    #[tokio::test]
+    async fn a_result_that_follows_a_refused_renewal_of_an_ended_operation_is_dropped()
+    -> TestDbResult<()> {
+        let db = pg_test_db().await?;
+        let store = PublicOperationStore::new(db.pool.clone());
+        let wake = OperationKind::WakeSandbox;
+        // The result does not agree with the end that the store holds.
+        let a_result_that_differs = || async {
+            OperationExecution::Result(Box::new(executed(OperationState::Failed).await))
+        };
+
+        // A renewal runs every 400 ms. The execution ends the operation at
+        // once and answers a result after 600 ms: after the renewal that the
+        // store refuses, and inside the wait that follows it.
+        let config = OperationExecutionConfig {
+            claim_stale_after: Duration::from_millis(1200),
+            ..OperationExecutionConfig::default()
+        };
+        let (claim_token, operation) = claimed(&store, wake, "sbx_result_after_its_end").await?;
+        let execution = {
+            let store = store.clone();
+            let claim_token = claim_token.clone();
+            let operation_id = operation.id;
+            async move {
+                end_and_commit(&store, How::Succeeds, &claim_token, operation_id).await;
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                a_result_that_differs().await
+            }
+        };
+        let ended = execute_and_count(
+            store.clone(),
+            claim_token,
+            config,
+            operation.clone(),
+            OperationExecutor::Dispatcher,
+            RefusedRenewal::LostUnlessEnded,
+            execution,
+        )
+        .await?;
+        // A driver that hands the result on asks the store to record it, is
+        // refused, and counts a stale claim.
+        assert_eq!(ended, (TickReport::default(), ExecutionOutcome::Lost));
+        assert_eq!(state(&store, &operation).await?, OperationState::Succeeded);
+        assert_eq!(end_events(&store, &operation).await?, vec!["completed"]);
+
+        // The same order with no clock: the commit, the renewal that falls
+        // due, its refusal, then the result.
+        let (claim_token, operation) = claimed(&store, wake, "sbx_result_in_the_wait").await?;
+        let (fall_due, due) = tokio::sync::mpsc::unbounded_channel();
+        let (asked, mut asks) = tokio::sync::watch::channel(0_usize);
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let execution = {
+            let store = store.clone();
+            let claim_token = claim_token.clone();
+            let operation_id = operation.id;
+            async move {
+                end_and_commit(&store, How::Succeeds, &claim_token, operation_id).await;
+                fall_due.send(()).expect("the driver holds the renewals");
+                // The driver asks for a renewal a second time only when the
+                // first one was refused and it waits for the answer.
+                asks.wait_for(|asked| *asked >= 2)
+                    .await
+                    .expect("the driver holds the renewals");
+                a_result_that_differs().await
+            }
+        };
+        let answer = run_under_renewed_claim(
+            &store,
+            &claim_token,
+            &operation,
+            RefusedRenewal::LostUnlessEnded,
+            RenewalsByHand {
+                due,
+                asked,
+                calls: calls.clone(),
+            },
+            execution,
+        )
+        .await?;
+        assert!(answer.is_none(), "{answer:?}");
+        assert_eq!(*calls.lock().expect("calls"), ["due", "restart", "due"]);
+        assert_eq!(state(&store, &operation).await?, OperationState::Succeeded);
+        assert_eq!(end_events(&store, &operation).await?, vec!["completed"]);
+        Ok(())
+    }
+
     /// What an execution keeps across its await, in bytes: far more than the
     /// driver keeps of its own.
     const LARGE: usize = 32 * 1024;
