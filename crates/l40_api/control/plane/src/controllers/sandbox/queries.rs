@@ -1896,6 +1896,10 @@ impl SandboxController {
             .lifecycle
             .substrate
             .create_execution(CreateExecutionRequest {
+                usage_owner_json: sandbox_store::direct::sandbox_listing::usage_owner_json(
+                    federated.tenant.stored(),
+                    &req.metadata,
+                ),
                 metric_identity,
                 sandbox_id,
                 actor: &actor_ref,
@@ -3531,6 +3535,10 @@ fn pooled_execution_claim_request<'a>(
     actor: &'a ActorRef,
 ) -> PooledExecutionClaimRequest<'a> {
     PooledExecutionClaimRequest {
+        usage_owner_json: sandbox_store::direct::sandbox_listing::usage_owner_json(
+            input.tenant.stored(),
+            &input.req.metadata,
+        ),
         metric_identity: input.metric_identity,
         actor,
         template: input.template,

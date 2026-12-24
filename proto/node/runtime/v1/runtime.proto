@@ -132,6 +132,8 @@ enum UsageTransition {
 }
 
 message RecordUsageTransitionRequest {
+  // Snapshot of tenant_id and sandbox metadata. Absent means unknown, not unowned.
+  optional string usage_owner_json = 8;
   string sandbox_id = 1;
   string execution_id = 2;
   UsageTransition transition = 3;

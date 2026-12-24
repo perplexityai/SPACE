@@ -380,13 +380,14 @@ impl KubernetesSubstrate {
         let gvisor = (runtime_kind == Some(pplx_space_execution_spec::RuntimeKind::Gvisor))
             .then_some(&self.k8s.gvisor_pod_config);
         let gpu_pod_spec = build_gpu_pod_spec(&self.k8s, request.gpu);
-        let runtime = cold_metadata.runtime_metadata(
+        let mut runtime = cold_metadata.runtime_metadata(
             request.resources,
             request.memory_declared,
             runtime_kind,
             gvisor,
             gpu_pod_spec.as_ref(),
         );
+        runtime.usage_owner_json = request.usage_owner_json.as_deref();
         let restore_source_sandbox_id: String;
         let pod_request = match fork_restore {
             Some((restore, storage_uri)) => {

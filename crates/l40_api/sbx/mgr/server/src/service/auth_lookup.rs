@@ -815,6 +815,7 @@ impl SandboxManagerService {
         activation_policy: Option<(&AutoLifecyclePolicy, Option<ExecutionGeneration>)>,
         blocking: bool,
         ready_timeout_secs: u32,
+        usage_owner: Option<&str>,
     ) -> Result<(), Status> {
         let resume_t0 = tokio::time::Instant::now();
 
@@ -1008,10 +1009,11 @@ impl SandboxManagerService {
                     &sandbox.id,
                     Err(status),
                     rollback_vm_state,
+                    None,
                 );
             }
         };
-        finish_resident_resume_after_guest_setup(&self.db, &sandbox.id, Ok(()), None)?;
+        finish_resident_resume_after_guest_setup(&self.db, &sandbox.id, Ok(()), None, usage_owner)?;
 
         if sandbox.snapshots_enabled && sandbox.pool_template.is_none() {
             self.snapshot_scheduler
@@ -1524,6 +1526,7 @@ pub(crate) fn finish_resident_resume_after_guest_setup(
     sandbox_id: &str,
     setup_result: Result<(), Status>,
     rollback_vm_state: Option<VmState>,
+    usage_owner: Option<&str>,
 ) -> Result<(), Status> {
     if let Err(status) = setup_result {
         let failure_status = if status.code() == tonic::Code::FailedPrecondition {
@@ -1566,7 +1569,7 @@ pub(crate) fn finish_resident_resume_after_guest_setup(
         let db = db
             .lock()
             .map_err(|_| Status::internal("database mutex poisoned"))?;
-        crate::db::restore_resident_resume_state(&db, sandbox_id, SandboxState::Started)
+        crate::db::complete_resident_resume(&db, sandbox_id, usage_owner)
             .map_err(|error| Status::internal(format!("complete resident resume: {error}")))?
     };
     if !restored {

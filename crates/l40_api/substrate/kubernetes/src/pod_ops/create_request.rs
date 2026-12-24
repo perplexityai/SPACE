@@ -361,6 +361,7 @@ impl KubernetesSubstrate {
         pod_create_context: PodCreateContext<'a>,
     ) -> SandboxPodRequest<'a> {
         let SandboxPodRequestInputs {
+            usage_owner_json,
             sandbox_owner,
             auto_lifecycle_json,
             network_policy_json,
@@ -384,6 +385,7 @@ impl KubernetesSubstrate {
                 pplx_space_execution_spec::DiskIoLimits::default()
             });
         let runtime = SandboxRuntimePodMetadata {
+            usage_owner_json,
             sandbox_owner,
             user_id: sandbox.user_id,
             org_id: sandbox.org_id,

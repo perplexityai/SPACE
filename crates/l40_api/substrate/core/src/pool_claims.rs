@@ -34,6 +34,7 @@ pub fn pool_eligible_with_env(
 }
 
 pub struct PooledExecutionClaimRequest<'a> {
+    pub usage_owner_json: Option<String>,
     pub metric_identity: SandboxApiMetricIdentity,
     pub actor: &'a ActorRef,
     pub template: &'a str,

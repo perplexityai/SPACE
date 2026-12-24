@@ -1484,6 +1484,8 @@ message UpdateCgroupRequest {
 message UpdateCgroupResponse {}
 
 message ReportSandboxRunningRequest {
+  // Snapshot of tenant_id and sandbox metadata. Absent means unknown, not unowned.
+  optional string usage_owner_json = 3;
   // Empty only asks whether this node meters usage.
   string sandbox_id = 1;
   ExecutionFence execution_fence = 2;

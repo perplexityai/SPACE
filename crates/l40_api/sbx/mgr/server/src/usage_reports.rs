@@ -174,9 +174,16 @@ fn read_one(db: &SharedConnection, sandbox_id: &str) -> Option<RunningExecution>
     })
 }
 
+pub(crate) fn save_owner(db: &crate::db::Connection, id: &str, owner: &str) {
+    if crate::db::set_usage_owner(db, id, owner).is_err() {
+        tracing::warn!("could not persist sandbox usage owner");
+    }
+}
+
 fn request(running: RunningExecution) -> ReportSandboxRunningRequest {
     ReportSandboxRunningRequest {
         sandbox_id: running.sandbox_id,
+        usage_owner_json: running.usage_owner_json,
         execution_fence: Some(ExecutionFence::new(running.execution, None).into()),
     }
 }

@@ -7137,6 +7137,7 @@ mod kubernetes_tests {
                 sandbox,
                 &execution,
                 crate::pod_ops::SandboxPodRequestInputs {
+                    usage_owner_json: None,
                     sandbox_owner: &owner,
                     auto_lifecycle_json: "{}",
                     network_policy_json: "{}",
@@ -7244,6 +7245,7 @@ mod kubernetes_tests {
                 &sandbox,
                 &execution,
                 crate::pod_ops::SandboxPodRequestInputs {
+                    usage_owner_json: None,
                     sandbox_owner: &owner,
                     auto_lifecycle_json,
                     network_policy_json,
@@ -11345,6 +11347,7 @@ mod kubernetes_tests {
             ..Default::default()
         };
         let request = |sandbox_id, end: Option<CreateEnd>| CreateExecutionRequest {
+            usage_owner_json: None,
             metric_identity: SandboxApiMetricIdentity::native("create"),
             sandbox_id,
             actor: &actor,
@@ -11935,6 +11938,7 @@ mod kubernetes_tests {
     impl PoolClaimFixture {
         fn request(&self) -> pplx_space_substrate::PooledExecutionClaimRequest<'_> {
             pplx_space_substrate::PooledExecutionClaimRequest {
+                usage_owner_json: None,
                 metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity {
                     op: "create",
                     surface: crate::metrics::sandbox::api::SandboxApiSurface::Native,
@@ -17810,9 +17814,8 @@ mod kubernetes_tests {
             Some(14_400)
         );
         for bad in ["0", "-1", "abc", "14.5"] {
-            let err =
-                parse_optional_positive_i64("SPACE_GPU_ACTIVE_DEADLINE_SECONDS", Some(bad))
-                    .unwrap_err();
+            let err = parse_optional_positive_i64("SPACE_GPU_ACTIVE_DEADLINE_SECONDS", Some(bad))
+                .unwrap_err();
             assert!(
                 matches!(
                     err,

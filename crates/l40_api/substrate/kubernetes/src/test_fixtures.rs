@@ -1204,6 +1204,7 @@ pub fn substrate_with_failed_pod_creates(
 
 pub fn test_sandbox_with_lifecycle(lifecycle: &str) -> Sandbox {
     Sandbox {
+        tenant_id: None,
         id: SandboxId::from_uuid(Uuid::nil()),
         name: None,
         user_id: UserId::from_uuid(Uuid::nil()),
@@ -1581,6 +1582,7 @@ pub mod pooled_adoption {
 
         pub fn request(&self) -> PooledExecutionClaimRequest<'_> {
             PooledExecutionClaimRequest {
+                usage_owner_json: None,
                 metric_identity: SandboxApiMetricIdentity::native("create"),
                 actor: &self.create.actor,
                 template: self.create.template.as_str(),
@@ -2193,6 +2195,7 @@ pub mod adapter_characterization_tests {
             template_ref: &'a TemplateRef<'a>,
         ) -> CreateExecutionRequest<'a> {
             CreateExecutionRequest {
+                usage_owner_json: None,
                 metric_identity: SandboxApiMetricIdentity::native("create"),
                 sandbox_id,
                 actor: &self.actor,

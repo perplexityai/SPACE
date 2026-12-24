@@ -1150,14 +1150,20 @@ impl DirectSubstrate {
             })
     }
 
-    async fn activation_vcpu(&self, sandbox_id: SandboxId) -> Result<Option<u32>, SubstrateError> {
+    async fn activation_inputs(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<(Option<u32>, Option<String>), SubstrateError> {
         let sandbox = pplx_space_substrate::fetch_sandbox(&self.pool, sandbox_id)
             .await
             .db_context("failed to reload activation CPU allocation")?
             .ok_or_else(|| SubstrateError::NotFound {
                 message: format!("sandbox not found: {sandbox_id}"),
             })?;
-        Ok(sandbox.vcpu.and_then(|value| u32::try_from(value).ok()))
+        Ok((
+            sandbox.vcpu.and_then(|value| u32::try_from(value).ok()),
+            sandbox.usage_owner_json(),
+        ))
     }
 
     async fn wake_request_with_policy(
@@ -1172,6 +1178,7 @@ impl DirectSubstrate {
         let mut request = direct_wake_request(sandbox_id, vcpu, route_identity, activity);
         let context = request.start_context.get_or_insert_default();
         context.activation_auto_lifecycle = Some(self.activation_auto_lifecycle(sandbox_id).await?);
+        context.usage_owner_json = sandbox.usage_owner_json();
         context.expected_execution_generation = expected_execution_generation;
         Ok(request)
     }
@@ -3234,7 +3241,7 @@ impl DirectSubstrate {
                     return Err(error);
                 }
             };
-            let vcpu = match self.activation_vcpu(sandbox_id).await {
+            let (vcpu, owner) = match self.activation_inputs(sandbox_id).await {
                 Ok(vcpu) => vcpu,
                 Err(error) => {
                     self.release_direct_restore_lease_for_attempt(
@@ -3255,6 +3262,7 @@ impl DirectSubstrate {
                 &candidate,
                 Some(route_identity.clone()),
             );
+            request.usage_owner_json = owner;
             request.activation_auto_lifecycle =
                 match self.activation_auto_lifecycle(sandbox_id).await {
                     Ok(policy) => Some(policy),
@@ -4010,6 +4018,7 @@ impl DirectSubstrate {
                             required_environment: None,
                             guest_config_json: None,
                             guest_config_generation: 0,
+                            usage_owner_json: request.usage_owner_json.clone(),
                         })
                         .await;
 
@@ -4242,6 +4251,7 @@ impl SubstrateAdapter for DirectSubstrate {
             let response = client
                 .adopt_pool_sandbox(pplx_space_sbx_mgr_client::proto::AdoptPoolSandboxRequest {
                     expected_policy_sha256: String::new(),
+                    usage_owner_json: request.usage_owner_json.clone(),
                     template: request.template.to_string(),
                     owner: request.actor.sandbox_owner.to_string(),
                     env: request
@@ -4813,6 +4823,7 @@ impl SubstrateAdapter for DirectSubstrate {
                 suspend_restore_storage_uri: None,
                 suspend_restore_source_node: None,
                 route_identity: Some(start_route_identity.clone()),
+                usage_owner_json: request.usage_owner_json.clone(),
                 memory_declared: false,
             })
             .await;
@@ -4954,7 +4965,7 @@ impl SubstrateAdapter for DirectSubstrate {
                 message: error.to_string(),
             })?;
         let activation_auto_lifecycle = Some(self.activation_auto_lifecycle(sandbox_id).await?);
-        let vcpu = self.activation_vcpu(sandbox_id).await?;
+        let (vcpu, owner) = self.activation_inputs(sandbox_id).await?;
         let response = client
             .start_sandbox(pplx_space_sbx_mgr_client::proto::StartRequest {
                 activation_auto_lifecycle,
@@ -4974,6 +4985,7 @@ impl SubstrateAdapter for DirectSubstrate {
                 suspend_restore_storage_uri: None,
                 suspend_restore_source_node: None,
                 route_identity: Some(route_identity),
+                usage_owner_json: owner,
                 memory_declared: false,
             })
             .await

@@ -72,6 +72,7 @@ const (
 	sandboxCheckpointAnnotation                  = "space.pplx.net/checkpoint"
 	sandboxVCPUAnnotation                        = "space.pplx.net/vcpu"
 	sandboxMemoryMiBAnnotation                   = "space.pplx.net/memory-mib"
+	sandboxUsageOwnerAnnotation                  = "space.pplx.net/usage-owner"
 	sandboxMemoryDeclaredAnnotation              = "space.pplx.net/memory-declared"
 	sandboxExecutionGenerationAnnotation         = "space.pplx.net/execution-generation"
 	sandboxActivationAttemptIDAnnotation         = "space.pplx.net/activation-attempt-id"
@@ -566,6 +567,7 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 			attribute.String("restore_mode", restoreMode),
 		)
 		startRequest := &pb.StartRequest{
+			UsageOwnerJson:           spec.usageOwner(),
 			SandboxId:                sbxID,
 			Vcpu:                     sandboxVCPU,
 			MemoryMib:                sandboxMemoryMiB,
@@ -737,6 +739,7 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		return nil, status.Errorf(codes.InvalidArgument, "parse sandbox network policy: %v", err)
 	}
 	createReq := &pb.CreateRequest{
+		UsageOwnerJson:          spec.usageOwner(),
 		Template:                sandboxTemplate,
 		Owner:                   sandboxOwner,
 		Runtime:                 runtime,
@@ -820,6 +823,7 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		SandboxId: sbxID,
 		Blocking:  false,
 		StartContext: &pb.WakeStartContext{
+			UsageOwnerJson: spec.usageOwner(),
 			Vcpu:           sandboxVCPU,
 			MemoryMib:      sandboxMemoryMiB,
 			MemoryDeclared: spec.Annotations[sandboxMemoryDeclaredAnnotation] == "true",
@@ -2615,6 +2619,13 @@ func (s *ociSpec) sandboxTemplate() string {
 		return value
 	}
 	return defaultTemplate
+}
+
+func (s *ociSpec) usageOwner() *string {
+	if value := s.Annotations[sandboxUsageOwnerAnnotation]; value != "" && len(value) <= 60*1024 {
+		return &value
+	}
+	return nil
 }
 
 func (s *ociSpec) sandboxContentHash() *string {

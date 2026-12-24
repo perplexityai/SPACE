@@ -173,6 +173,7 @@ impl NodeManagerService {
             .and_then(|recorded| recorded.guest_memory)
             .and_then(|memory| u32::try_from(memory.as_mib_floor()).ok());
         self.send_usage_transition(RecordUsageTransitionRequest {
+            usage_owner_json: req.usage_owner_json,
             guest_memory_mib,
             cgroup_memory_mib: guest_memory_mib
                 .map(|guest_mib| self.sandbox_cgroup_config.cgroup_memory_mib_for(guest_mib)),

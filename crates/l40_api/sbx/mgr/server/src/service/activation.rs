@@ -133,6 +133,7 @@ impl WakeStartConfig {
             sandbox_id: sandbox_id.to_string(),
             vcpu: self.vcpu,
             memory_mib: self.memory_mib,
+            usage_owner_json: self.usage_owner_json.clone(),
             memory_declared: self.memory_declared,
             checkpoint: restore_from_suspend.then(|| "suspend".to_string()),
             blocking: blocking_ready_timeout_secs.is_some(),
@@ -487,6 +488,12 @@ impl SandboxManagerService {
         }
         self.adopt_wake_route_identity_locally(sandbox_id, start)?;
         if completion == ResidentWakeCompletion::AlreadySatisfied {
+            // A resume already wrote it with Started, before its first report.
+            if let Some(owner) = &start.usage_owner_json
+                && let Ok(db) = self.db_conn()
+            {
+                crate::usage_reports::save_owner(&db, sandbox_id, owner);
+            }
             self.auto_lifecycle.record_wake_completed(sandbox_id);
         }
         let adopted = self.lookup_sandbox(sandbox_id)?;
@@ -726,6 +733,7 @@ impl SandboxManagerService {
                                     DEFAULT_RESUME_READY_TIMEOUT_SECS,
                                     sandbox.state,
                                 )?,
+                                start.usage_owner_json.as_deref(),
                             ),
                         )
                         .await;
@@ -956,6 +964,7 @@ impl SandboxManagerService {
                         start.resume_policy(),
                         false,
                         DEFAULT_RESUME_READY_TIMEOUT_SECS,
+                        start.usage_owner_json.as_deref(),
                     ),
                 )
                 .await?;

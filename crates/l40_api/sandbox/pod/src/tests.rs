@@ -135,6 +135,7 @@ fn test_pod_config() -> SandboxPodConfig<'static> {
         ssd_headroom_tier_affinity: DEFAULT_SANDBOX_SSD_HEADROOM_TIER_AFFINITY,
         restore_source_node_hard_pin: DEFAULT_SANDBOX_RESTORE_SOURCE_NODE_HARD_PIN,
         node_services_ready_affinity: DEFAULT_SANDBOX_NODE_SERVICES_READY_AFFINITY,
+        usage_owner_annotation: false,
         sandbox_resource_requests: false,
         sandbox_memory_headroom_guest_mib_per_mib: None,
     }
@@ -521,6 +522,7 @@ fn test_runtime<'a>(
         runtime_kind: None,
         gvisor: None,
         gpu: None,
+        usage_owner_json: None,
         memory_declared: false,
     }
 }
@@ -544,6 +546,33 @@ fn test_common<'a>(
         traceparent: None,
         environment: None,
     }
+}
+
+#[test]
+fn usage_owner_is_carried_by_cold_pods() {
+    let env = BTreeMap::new();
+    let policy = test_auto_lifecycle_json();
+    let network = test_network_policy_json();
+    let user = test_sandbox_owner();
+    let mut runtime = test_runtime(&user, &policy, &network);
+    let snapshot = r#"{"tenant_id":null,"metadata":{"color":"blue"}}"#;
+    runtime.usage_owner_json = Some(snapshot);
+    let common = test_common("space-sbx-owner-g1", TEST_SANDBOX_ID, 1, &env);
+    let mut config = test_pod_config();
+    let pod = build_sandbox_pod(&config, on_demand_request(common, runtime));
+    assert!(
+        !pod.metadata
+            .annotations
+            .unwrap()
+            .contains_key("space.pplx.net/usage-owner")
+    );
+    config.usage_owner_annotation = true;
+    let common = test_common("space-sbx-owner-g1", TEST_SANDBOX_ID, 1, &env);
+    let pod = build_sandbox_pod(&config, on_demand_request(common, runtime));
+    assert_eq!(
+        pod.metadata.annotations.unwrap()["space.pplx.net/usage-owner"],
+        snapshot
+    );
 }
 
 #[test]
@@ -2871,6 +2900,7 @@ fn placement_test_runtime<'a>(
         runtime_kind: None,
         gvisor: None,
         gpu: None,
+        usage_owner_json: None,
         memory_declared: false,
     }
 }

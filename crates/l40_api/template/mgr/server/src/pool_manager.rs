@@ -506,6 +506,7 @@ async fn do_create_from_base(
             template_network_policy_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
             route_identity: None,
             guest_config_json: None,
+            usage_owner_json: None,
             guest_config_generation: 0,
         })
         .await?;
@@ -534,6 +535,7 @@ async fn do_create_from_base(
                 suspend_restore_storage_uri: None,
                 suspend_restore_source_node: None,
                 route_identity: None,
+                usage_owner_json: None,
                 memory_declared: false,
             })
             .await?;
@@ -650,6 +652,7 @@ async fn do_clone_and_start(
                 suspend_restore_storage_uri: None,
                 suspend_restore_source_node: None,
                 route_identity: None,
+                usage_owner_json: None,
                 memory_declared: false,
             })
             .await?;

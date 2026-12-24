@@ -489,6 +489,8 @@ message AutoLifecycleStatus {
 }
 
 message CreateRequest {
+  // Snapshot of tenant_id and sandbox metadata. Absent means unknown, not unowned.
+  optional string usage_owner_json = 35;
   // Mutually exclusive with template and runtime. Old readers see no required
   // runtime and reject before any template lookup or sandbox mutation.
   EnvironmentCreateInput environment = 30;
@@ -610,6 +612,8 @@ message CreateResponse {
 }
 
 message StartRequest {
+  // Snapshot of tenant_id and sandbox metadata. Absent means unknown, not unowned.
+  optional string usage_owner_json = 23;
   string sandbox_id = 1;
   optional uint32 vcpu = 2;
   optional uint32 memory_mib = 3; // Guest RAM in MiB
@@ -1173,6 +1177,8 @@ enum WakeTargetState {
   WAKE_TARGET_STATE_STOPPED = 3;
 }
 message WakeStartContext {
+  // Snapshot of tenant_id and sandbox metadata. Absent means unknown, not unowned.
+  optional string usage_owner_json = 16;
   optional uint32 vcpu = 1;
   optional uint32 memory_mib = 2; // Guest RAM in MiB
   optional string netns_path = 3;
@@ -2087,6 +2093,8 @@ message CycleNetGatewayResponse {
 }
 
 message AdoptPoolSandboxRequest {
+  // Snapshot of tenant_id and sandbox metadata. Absent means unknown, not unowned.
+  optional string usage_owner_json = 16;
   string template = 1;
   string owner = 2;
   map<string, string> env = 3;

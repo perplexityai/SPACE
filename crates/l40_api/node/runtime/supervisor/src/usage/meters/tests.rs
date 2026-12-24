@@ -555,7 +555,15 @@ fn a_restarted_supervisor_never_counts_twice() {
             node.meters.ended_all();
         }
         node.restart_supervisor();
-        node.report(420, VERIFIED);
+        let owner = r#"{"tenant_id":null,"metadata":{"test":42}}"#;
+        node.meters
+            .record_with_owner(
+                node.sandbox,
+                node.execution,
+                node.fact(420, VERIFIED),
+                Some(owner.to_owned()),
+            )
+            .unwrap();
         node.cpu(5_000 + 450_000);
         node.report(450, Transition::HaltRequested);
         node.meters.ended(node.sandbox);
@@ -567,6 +575,8 @@ fn a_restarted_supervisor_never_counts_twice() {
         let seen = node.sink.0.lock().unwrap();
         let last = seen.last().unwrap();
         assert_ne!(last.counters.counter_epoch, seen[0].counters.counter_epoch);
+        assert_eq!(last.usage_owner_json.as_deref(), Some(owner));
+        assert_eq!(seen[0].usage_owner_json, None);
         assert_eq!(last.counters.cpu_usage_usec, Some(50_000));
     }
 }

@@ -1135,6 +1135,7 @@ impl KubernetesSubstrate {
                             blocking: true,
                             start_context: Some(
                                 pplx_space_sbx_mgr_client::proto::WakeStartContext {
+                                    usage_owner_json: sandbox.usage_owner_json(),
                                     memory_declared: false,
                                     activation_auto_lifecycle: Some(activation_policy),
                                     expected_execution_generation: route_identity
@@ -2480,6 +2481,7 @@ impl KubernetesSubstrate {
                             blocking: true,
                             start_context: Some(
                                 pplx_space_sbx_mgr_client::proto::WakeStartContext {
+                                    usage_owner_json: sandbox.usage_owner_json(),
                                     memory_declared: false,
                                     activation_auto_lifecycle: Some(activation_policy),
                                     expected_execution_generation: route_identity

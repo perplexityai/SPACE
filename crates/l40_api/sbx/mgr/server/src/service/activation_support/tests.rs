@@ -329,6 +329,7 @@ async fn restore_publication_waits_for_network_readiness_and_preserves_activatio
             &sandbox_id,
             SandboxState::Started,
             RestoreCompletion {
+                usage_owner_json: None,
                 cleanup_id: Some(episode.id),
                 ..Default::default()
             },
@@ -740,6 +741,7 @@ async fn restore_finalizer_retains_cleanup_until_state_persistence_succeeds() {
             Some(snapshot_dir.to_string_lossy().into_owned()),
             cleanup_guard,
             RestoreCompletion {
+                usage_owner_json: None,
                 cleanup_id: Some(cleanup_id),
                 ..Default::default()
             },

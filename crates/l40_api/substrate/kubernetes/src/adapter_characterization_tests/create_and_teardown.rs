@@ -195,6 +195,7 @@ async fn cold_create_seeds_the_network_policy_generation_on_the_sandbox_lineage(
     let template_ref = inputs.template_ref();
     let override_policy = NetworkPolicyV1::allow_all();
     let request = CreateExecutionRequest {
+        usage_owner_json: None,
         network_policy_override: has_override.then_some(&override_policy),
         network_policy_generation: 2,
         template_network_policy_generation: 3,
@@ -321,6 +322,7 @@ async fn a_fork_requires_its_source_snapshot_environment_not_the_templates() -> 
 
     let _ = substrate
         .create_execution(CreateExecutionRequest {
+            usage_owner_json: None,
             restore_from: Some(pplx_space_substrate::SnapshotRef {
                 snapshot_id: &snapshot_id,
                 storage_uri: Some(source_uri),

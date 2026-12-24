@@ -3965,6 +3965,7 @@ fn claim_pool_sandbox_claims_matching_required_user() {
         Some(&pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER),
         &adopter_owner,
         &adopted_env,
+        Some(r#"{"tenant_id":null,"metadata":{"group":"test"}}"#),
     )
     .unwrap()
     .unwrap();
@@ -3974,6 +3975,14 @@ fn claim_pool_sandbox_claims_matching_required_user() {
     assert_eq!(adopted.pool_template, None);
     assert_eq!(adopted.user, adopter_owner);
     assert_eq!(adopted.process_env, adopted_env);
+    let owner: String = conn
+        .query_row(
+            "SELECT usage_owner_json FROM sandboxes WHERE id = ?1",
+            [&donor.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(owner, r#"{"tenant_id":null,"metadata":{"group":"test"}}"#);
 
     assert!(
         claim_pool_sandbox(
@@ -3984,6 +3993,7 @@ fn claim_pool_sandbox_claims_matching_required_user() {
             None,
             &adopter_owner,
             &BTreeMap::new(),
+            None,
         )
         .unwrap()
         .is_none(),
@@ -4032,6 +4042,7 @@ fn pool_adoption_rollback_restores_donor_route_identity() {
         Some(&pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER),
         &adopter_owner,
         &BTreeMap::new(),
+        None,
     )
     .unwrap()
     .unwrap();
@@ -4062,6 +4073,7 @@ fn pool_adoption_rollback_restores_donor_route_identity() {
         Some(&pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER),
         &adopter_owner,
         &BTreeMap::new(),
+        None,
     )
     .unwrap()
     .unwrap();
@@ -4127,6 +4139,7 @@ fn claim_pool_sandbox_returns_none_without_required_user_match() {
         Some(&pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER),
         &adopter_owner,
         &BTreeMap::new(),
+        None,
     )
     .unwrap();
 
