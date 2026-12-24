@@ -333,7 +333,10 @@ impl Reconciler {
 
     /// Evict unclaimed (`warming`/`ready`) slots on cordoned or unhealthy nodes before
     /// probing or refill. Inspects cached `pod.spec.node_name` for `warming` slots only
-    /// when `node_services_ready_affinity` is enabled and the pod reflector is ready.
+    /// when `node_services_ready_affinity` is enabled or unlabeled-node eviction is
+    /// allowed, and the pod reflector is ready. For a config whose policy has
+    /// forward rules, also evicts slots off workers without the forward-rules
+    /// label, up to [`NodeEvictionScope::unlabeled_eviction_budget`].
     pub(super) async fn evict_slots_on_unhealthy_nodes(
         &self,
         config: &PoolConfig,
@@ -354,10 +357,13 @@ impl Reconciler {
             return Ok(summary);
         }
 
-        let warm_pods = (self.pod_config.node_services_ready_affinity
+        let warm_pods = ((self.pod_config.node_services_ready_affinity
+            || eviction_scope.allow_unlabeled_eviction)
             && self.pod_cache.ready.is_ready())
         .then(|| cached_warm_pods_by_name(&self.pod_cache.store, config));
 
+        let unlabeled_budget = eviction_scope.unlabeled_eviction_budget(&self.pod_config);
+        let mut unlabeled_evictions = 0;
         for slot in open_slots {
             if self.shutdown_token.is_cancelled() {
                 return Err(WarmPoolError::Shutdown);
@@ -369,10 +375,19 @@ impl Reconciler {
             let Some(node) = slot.k8s_node_name.as_deref().or(cached_node) else {
                 continue;
             };
-            let Some(reason) = eviction_scope.reason(node, &self.pod_config) else {
-                continue;
+            let reason = match eviction_scope.reason(node, &self.pod_config) {
+                Some(reason) => reason,
+                None if unlabeled_evictions < unlabeled_budget
+                    && eviction_scope.is_long_unlabeled(node) =>
+                {
+                    UnhealthyNodeReason::ForwardRulesLabelMissing
+                }
+                None => continue,
             };
             if self.delete_slot_pod(&slot).await? {
+                if reason == UnhealthyNodeReason::ForwardRulesLabelMissing {
+                    unlabeled_evictions += 1;
+                }
                 record_unhealthy_slot_eviction(&mut summary, &slot, node, reason);
             }
         }
@@ -682,6 +697,13 @@ pub(super) fn record_unhealthy_slot_eviction(
             (
                 "warm_pool_evict_unhealthy_node",
                 "warm pool: evicted unclaimed slot from unhealthy node",
+            )
+        }
+        UnhealthyNodeReason::ForwardRulesLabelMissing => {
+            summary.deleted_unlabeled_node_slots += 1;
+            (
+                "warm_pool_evict_forward_rules_label_missing",
+                "warm pool: evicted unclaimed slot from node without the forward-rules label",
             )
         }
     };

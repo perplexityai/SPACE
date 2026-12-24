@@ -244,6 +244,7 @@ fn reconcile_stage_test_reconciler_inner() -> Reconciler {
         config_reconcile_cursor: AtomicUsize::new(0),
         unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
+        forward_rules_label_absence: Mutex::new(ForwardRulesLabelAbsence::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
         guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
@@ -304,6 +305,7 @@ pub(super) fn reconcile_test_reconciler(
         config_reconcile_cursor: AtomicUsize::new(0),
         unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
+        forward_rules_label_absence: Mutex::new(ForwardRulesLabelAbsence::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
         guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
@@ -1134,6 +1136,7 @@ async fn observe_warming_slots_retries_not_started_probe_and_promotes_slot() -> 
         config_reconcile_cursor: AtomicUsize::new(0),
         unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
+        forward_rules_label_absence: Mutex::new(ForwardRulesLabelAbsence::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
         guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
@@ -1281,6 +1284,7 @@ async fn observe_warming_slots_probes_slots_concurrently_within_permit_bound() -
         config_reconcile_cursor: AtomicUsize::new(0),
         unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
+        forward_rules_label_absence: Mutex::new(ForwardRulesLabelAbsence::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
         guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
@@ -1376,6 +1380,7 @@ async fn observe_warming_slots_keeps_young_slot_missing_from_cache() -> TestResu
         config_reconcile_cursor: AtomicUsize::new(0),
         unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
+        forward_rules_label_absence: Mutex::new(ForwardRulesLabelAbsence::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
         guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
@@ -1845,6 +1850,7 @@ fn pool_creating_reconciler(db: &TestDb, store: &WarmPoolStore) -> Reconciler {
         config_reconcile_cursor: AtomicUsize::new(0),
         unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
+        forward_rules_label_absence: Mutex::new(ForwardRulesLabelAbsence::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
         guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
@@ -2070,6 +2076,7 @@ fn summary_delete_counts_maps_every_delete_field_to_its_reason() {
         deleted_cleanup_pending_slots: 17,
         deleted_cordoned_slots: 19,
         deleted_unhealthy_node_slots: 29,
+        deleted_unlabeled_node_slots: 31,
         ..Default::default()
     };
 
@@ -2086,11 +2093,12 @@ fn summary_delete_counts_maps_every_delete_field_to_its_reason() {
             (SlotDeleteReason::CleanupPending, 17),
             (SlotDeleteReason::Cordoned, 19),
             (SlotDeleteReason::UnhealthyNode, 29),
+            (SlotDeleteReason::UnlabeledNode, 31),
         ]
     );
     assert_eq!(
         summary.deleted_slots(),
-        2 + 3 + 5 + 7 + 11 + 13 + 17 + 19 + 23 + 29
+        2 + 3 + 5 + 7 + 11 + 13 + 17 + 19 + 23 + 29 + 31
     );
 }
 
@@ -2493,7 +2501,7 @@ fn cached_cordoned_node_names_filters_reflector_state() {
     let cfg = pool_pod_config();
     let (pod_store, _) = reflector::store();
     let snap = NodeHealthSnapshot::capture(&node_store, &pod_store, &cfg);
-    let reason = |n| snap.eviction_reason(n, &cfg, false, None, None);
+    let reason = |n| snap.eviction_reason(n, &cfg, false, None, None, false);
     assert_eq!(
         reason("cordoned-worker"),
         Some(UnhealthyNodeReason::Cordoned)

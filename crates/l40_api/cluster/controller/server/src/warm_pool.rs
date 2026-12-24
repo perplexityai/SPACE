@@ -46,7 +46,7 @@ use uuid::Uuid;
 
 use crate::env_config::EnvConfig;
 
-use self::node_health::{NodeEvictionScope, NodeHealthSnapshot};
+use self::node_health::{ForwardRulesLabelAbsence, NodeEvictionScope, NodeHealthSnapshot};
 use self::pass::{AutoscaleOutcome, ConfigStage, PassReport};
 use self::probe::SbxManagerWarmSlotReadyProbe;
 use self::slot_lifecycle::{
@@ -279,6 +279,7 @@ async fn run_pass(reconciler: &Reconciler) {
                 deleted_cleanup_pending_slots = summary.deleted_cleanup_pending_slots,
                 deleted_cordoned_slots = summary.deleted_cordoned_slots,
                 deleted_unhealthy_node_slots = summary.deleted_unhealthy_node_slots,
+                deleted_unlabeled_node_slots = summary.deleted_unlabeled_node_slots,
                 deferred_refill_configs = summary.deferred_refill_configs,
                 "warm pool reconcile completed"
             );
@@ -491,6 +492,10 @@ struct Reconciler {
     /// backstops; see [`sweeps::RECEIPT_BACKSTOP_INTERVAL`]. Reset to the table
     /// start on process restart, which only shortens the current lap.
     receipt_backstops: Mutex<ReceiptBackstopState>,
+    /// When each worker was first seen without the egress forward-rules
+    /// label. In memory only, so a restarted controller waits the full
+    /// period again before evicting slots for a missing label.
+    forward_rules_label_absence: Mutex<ForwardRulesLabelAbsence>,
     /// Resolves each config's node-group candidate set, once per config per
     /// tick. Gated by `pod_config.node_group_placement` — the same
     /// `SPACE_SANDBOX_NODE_GROUP_PLACEMENT` the API reads, from the same chart
@@ -548,6 +553,7 @@ pub struct ReconcileSummary {
     pub deleted_cleanup_pending_slots: usize,
     pub deleted_cordoned_slots: usize,
     pub deleted_unhealthy_node_slots: usize,
+    pub deleted_unlabeled_node_slots: usize,
     pub deferred_refill_configs: usize,
     reconciled_slot_counts: Option<PoolSlotCounts>,
     failed_required_operations: usize,
@@ -589,6 +595,7 @@ impl Reconciler {
             config_reconcile_cursor: AtomicUsize::new(0),
             unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
             receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
+            forward_rules_label_absence: Mutex::new(ForwardRulesLabelAbsence::default()),
             node_group_placement,
             pass_report: Mutex::new(PassReport::default()),
             guarded_cluster_policy_writes:
@@ -818,8 +825,16 @@ impl Reconciler {
         summary += self.delete_stale_claimed_slots().await?;
         summary += self.sweep_receipt_backstops().await?;
 
-        let nh =
+        let mut nh =
             NodeHealthSnapshot::capture(&self.node_store, &self.pod_cache.store, &self.pod_config);
+        nh.record_forward_rules_label_absence(
+            &mut self
+                .forward_rules_label_absence
+                .lock()
+                .expect("forward-rules label absence mutex poisoned"),
+            &self.pod_config,
+            Instant::now(),
+        );
         self.record_invalid_configs_unbound_warming_slots(&invalid_config_ids, &nh)
             .await?;
         let mut config_results = reconcile_configs(configs, self.max_concurrent_configs, |c| {
@@ -1214,12 +1229,16 @@ impl Reconciler {
         let placement_ref = node_group_placement
             .as_ref()
             .and_then(ResolvedPlacement::placement);
-        // Re-read the build's environment after annotations for NotReady eviction;
-        // refill reads again immediately before creating pods so bindings reported
-        // during observation/count I/O are never missed.
+        // Re-read the build's environment after annotations for NotReady and
+        // unlabeled-node eviction; refill reads again immediately before
+        // creating pods so bindings reported during observation/count I/O are
+        // never missed.
+        let scoped_eviction_candidates = node_health
+            .has_not_ready_eviction_candidates(&self.pod_config)
+            || node_health.has_unlabeled_eviction_candidates();
         let eviction_environment = if node_group_placement.is_some()
             && self.substrate.environment_placement().refuses()
-            && node_health.has_not_ready_eviction_candidates(&self.pod_config)
+            && scoped_eviction_candidates
         {
             let read = self.pool_environment(config).await?;
             if let Err(error) = &read
@@ -1231,15 +1250,25 @@ impl Reconciler {
                     template_release_id = %config.template_release_id,
                     %error,
                     "warm pool: the template build's environment could not be read; \
-                     skipping NotReady slot eviction for this config this tick"
+                     skipping NotReady and unlabeled-node slot eviction for this config \
+                     this tick"
                 );
             }
             Some(read)
         } else {
             None
         };
-        let allow_not_ready_eviction =
-            node_group_placement.is_some() && !matches!(eviction_environment, Some(Err(_)));
+        // `None` when the template's policy could not be read.
+        let eviction_forward_rules = if node_group_placement.is_some() && scoped_eviction_candidates
+        {
+            self.eviction_egress_forward_rules(config).await?
+        } else {
+            Some(false)
+        };
+        let allow_not_ready_eviction = node_group_placement.is_some()
+            && !matches!(eviction_environment, Some(Err(_)))
+            && eviction_forward_rules.is_some();
+        let egress_forward_rules = eviction_forward_rules == Some(true);
         let eviction_required_env = eviction_environment
             .as_ref()
             .and_then(|read| read.as_ref().ok().copied().flatten())
@@ -1250,6 +1279,8 @@ impl Reconciler {
             allow_not_ready_eviction,
             placement: placement_ref,
             required_environment: eviction_required_env.as_ref(),
+            egress_forward_rules,
+            allow_unlabeled_eviction: allow_not_ready_eviction && egress_forward_rules,
         };
         // Evict unclaimed slots on cordoned/unhealthy workers before probing or refill.
         summary += self

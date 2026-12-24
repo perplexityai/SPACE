@@ -1005,20 +1005,11 @@ impl Reconciler {
         config: &PoolConfig,
         warned: bool,
     ) -> Result<Option<bool>, WarmPoolError> {
-        let read = timed_io_cancellable(
-            "warm-pool-refill-template-network-policy",
-            self.io_timeouts.postgres(),
-            &self.shutdown_token,
-            pplx_space_template_store::templates::present_network_policy(
-                &self.pool,
-                config.template_name.as_str(),
-            ),
-        )
-        .await;
-        match read {
-            Ok(present) => Ok(Some(present.is_some_and(|present| {
-                present.network_policy_json.has_egress_forward_rules()
-            }))),
+        match self
+            .read_egress_forward_rules("warm-pool-refill-template-network-policy", config)
+            .await
+        {
+            Ok(forward_rules) => Ok(Some(forward_rules)),
             Err(TimedIoError::Shutdown) => Err(WarmPoolError::Shutdown),
             Err(error) => {
                 let (cid, rid) = (config.id, config.template_release_id);
@@ -1031,6 +1022,54 @@ impl Reconciler {
                 Ok(None)
             }
         }
+    }
+
+    /// The eviction stage's read of whether the template's present policy has
+    /// egress forward rules. `Ok(None)` skips the config's NotReady and
+    /// unlabeled-node eviction this tick.
+    pub(super) async fn eviction_egress_forward_rules(
+        &self,
+        config: &PoolConfig,
+    ) -> Result<Option<bool>, WarmPoolError> {
+        match self
+            .read_egress_forward_rules("warm-pool-eviction-template-network-policy", config)
+            .await
+        {
+            Ok(forward_rules) => Ok(Some(forward_rules)),
+            Err(TimedIoError::Shutdown) => Err(WarmPoolError::Shutdown),
+            Err(error) => {
+                tracing::warn!(
+                    pool_config_id = %config.id,
+                    template_release_id = %config.template_release_id,
+                    %error,
+                    "warm pool: the template's network policy could not be read; skipping \
+                     NotReady and unlabeled-node slot eviction for this config this tick"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    /// Whether the template's present policy has egress forward rules; a
+    /// template without a present row reads as `false`.
+    async fn read_egress_forward_rules(
+        &self,
+        operation: &'static str,
+        config: &PoolConfig,
+    ) -> Result<bool, TimedIoError<pplx_space_postgres_pool::DbError>> {
+        timed_io_cancellable(
+            operation,
+            self.io_timeouts.postgres(),
+            &self.shutdown_token,
+            pplx_space_template_store::templates::present_network_policy(
+                &self.pool,
+                config.template_name.as_str(),
+            ),
+        )
+        .await
+        .map(|present| {
+            present.is_some_and(|present| present.network_policy_json.has_egress_forward_rules())
+        })
     }
 
     #[allow(
