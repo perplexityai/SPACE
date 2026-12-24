@@ -4,7 +4,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use super::*;
-use crate::file::lock::{LOCK_ATTEMPTS, in_attempts};
+use crate::file::lock::{BEFORE_LOCK_WAITS, LOCK_ATTEMPTS, in_attempts};
 
 fn kept_directories(host: &Host) -> PathBuf {
     host.root.join(KEPT_DIRECTORY_NAME)
@@ -204,25 +204,36 @@ fn a_lock_is_held_until_it_is_dropped_and_holds_one_drive_only() {
     assert!(!is_held(&host));
 }
 
-/// Holds the drive's lock, starts a second lock and, once that one waits,
-/// runs `change` and lets the first go. Gives the answer of the lock that
-/// waited, and a descriptor of the lock file of before the change. The
-/// second lock is taken on another thread and comes back over a channel: a
-/// held lock can go to another thread.
+/// Holds the drive's lock, starts a second lock and, once that one has
+/// opened the kept directory and the lock file and waits, runs `change`
+/// and lets the first go. Gives the answer of the lock that waited, and a
+/// descriptor of the lock file of before the change. The second lock is
+/// taken on another thread and comes back over a channel: a held lock can
+/// go to another thread.
+///
+/// The second lock says that the two are open from inside `lock`, at the
+/// step that only a test build has, right before it asks for the lock. So
+/// it holds what was at the two paths before `change`, whenever its
+/// thread runs: only its look after the wait can tell what `change` did.
 fn answer_of_a_lock_that_waited_through(
     host: &Host,
     change: impl FnOnce(),
 ) -> (Result<DriveLock, DriveError>, File) {
     let first = host.lock();
     let before = File::open(lock_file(host)).unwrap();
-    let (started, starts) = mpsc::channel();
+    let (opened, opens) = mpsc::channel();
     let (taken, wait) = mpsc::channel();
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            started.send(()).unwrap();
+            BEFORE_LOCK_WAITS.set(Some(Box::new(move || opened.send(()).unwrap())));
             taken.send(host.drive().lock()).unwrap();
         });
-        wait_for_starts(&starts, 1);
+        if opens.recv_timeout(START_BOUND).is_err() {
+            // The second lock waits for the first, and the scope waits for
+            // the second: the first goes before the test fails.
+            drop(first);
+            panic!("the second lock did not say that its files are open");
+        }
         // A lock that does not wait is here long before this.
         let early = wait.recv_timeout(Duration::from_millis(300));
         assert!(

@@ -115,6 +115,12 @@ impl FileDrive {
         sync_directory(&kept).map_err(DriveError::Io)?;
         sync_directory(&all).map_err(DriveError::Io)?;
         self.sync_root()?;
+        #[cfg(test)]
+        {
+            if let Some(step) = BEFORE_LOCK_WAITS.take() {
+                step();
+            }
+        }
         locked.lock().map_err(DriveError::Io)?;
         // The wait can have been long. The drop lets the lock go.
         if !is_at(&kept, &kept_path)? || !is_at(&locked, &lock_path)? {
@@ -175,6 +181,17 @@ pub(super) fn in_attempts<T>(
         }
     }
     Err(DriveError::LockMoved)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test: what the next attempt of `lock` on this thread runs,
+    /// once, after it has opened the kept directory and the lock file and
+    /// before it asks for the lock. A test says there that the two are
+    /// open. What the host changes after that, the attempt finds by its
+    /// look after the wait and in no other way.
+    pub(super) static BEFORE_LOCK_WAITS: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Whether `path` leads to `held` now: to the same device and inode.
