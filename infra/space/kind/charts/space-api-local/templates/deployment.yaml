@@ -91,9 +91,9 @@ spec:
             - --shutdown-grace-secs
             - {{ .Values.shutdownGraceSeconds | quote }}
           env:
-            # Guarded cluster policy writes (docs/configuration.md): a later
-            # change reads it for the sandbox Pods this process builds. Off by
-            # default.
+            # Guarded cluster policy writes (docs/configuration.md): whether
+            # the sandbox Pods this process builds carry the policy reference
+            # of a policy without forward rules. Off by default.
             - name: SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES
               value: {{ .Values.emitGuardedClusterPolicyWrites | quote }}
             {{- if $shared }}

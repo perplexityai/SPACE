@@ -504,6 +504,11 @@ pub struct KubernetesState {
     /// readiness selector). Applied only when a sandbox requests
     /// `RuntimeKind::Gvisor`.
     pub gvisor_pod_config: SandboxGvisorPodConfig,
+    /// Whether the sandbox Pods this process builds carry the expected
+    /// policy reference of a policy without forward rules
+    /// (`SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES`, default off). A policy
+    /// with forward rules carries one either way.
+    pub guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites,
     /// Optional default Kueue LocalQueue name stamped on GPU sandbox pods when
     /// the create request does not specify one (`SPACE_GPU_KUEUE_QUEUE_NAME`).
     pub default_gpu_queue_name: Option<String>,
@@ -590,6 +595,8 @@ impl KubernetesState {
             activation_client_attribution: pplx_space_substrate::ActivationClientAttribution::from_env(),
             restore_dispatch_fence: RestoreDispatchFence::from_env(),
             gvisor_pod_config: gvisor_pod_config_from_env(),
+            guarded_cluster_policy_writes:
+                pplx_space_policy_authority::GuardedClusterPolicyWrites::from_env(),
             default_gpu_queue_name: non_empty_env("SPACE_GPU_KUEUE_QUEUE_NAME"),
             default_gpu_priority_class_name: non_empty_env("SPACE_GPU_KUEUE_PRIORITY_CLASS"),
             default_gpu_active_deadline_seconds: parse_optional_positive_i64_env(
@@ -1656,6 +1663,7 @@ mod metrics;
 mod node_sync;
 mod per_sandbox_setup;
 mod pod_ops;
+mod pod_policy_ref;
 mod pod_runtime_upgrade;
 mod pool;
 mod restore_intent;

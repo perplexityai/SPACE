@@ -378,6 +378,7 @@ nodeCensusResidency: "true"
 snapshotRegion: ""
 snapshotCredentialsSecretName: ""
 
-# SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES (docs/configuration.md): a later
-# change reads it for the sandbox Pods this process builds. Off by default.
+# SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES (docs/configuration.md): whether
+# the sandbox Pods this process builds carry the policy reference of a policy
+# without forward rules. Off by default.
 emitGuardedClusterPolicyWrites: false

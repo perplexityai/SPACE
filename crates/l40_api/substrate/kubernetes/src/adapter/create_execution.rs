@@ -1,6 +1,7 @@
 //! Cold/restore `create_execution` orchestration for `KubernetesSubstrate`.
 
 use super::*;
+use crate::pod_policy_ref::{PodBuildIdentity, PodNetworkPolicy, PodNetworkPolicyInputs};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct KueueTimeoutCleanupTarget<'a> {
@@ -317,15 +318,49 @@ impl KubernetesSubstrate {
             request.network_policy_override.is_some(),
             request.network_policy_generation,
         );
+        let runtime_kind =
+            pplx_space_execution_spec::RuntimeKind::parse(request.template_ref.runtime).ok();
+        let gvisor = (runtime_kind == Some(pplx_space_execution_spec::RuntimeKind::Gvisor))
+            .then_some(&self.k8s.gvisor_pod_config);
         // Every fallible step between the claim and the pod create, so a
         // failure gives the claim back before the error is returned.
         let prepared = async {
+            // The request's policy, as the setup below resolves it, with the
+            // reference it names; a Pod that can't carry the reference its
+            // forward rules need isn't built.
+            let expected_network_policy_ref = PodNetworkPolicy::resolve(
+                self.k8s.guarded_cluster_policy_writes,
+                PodNetworkPolicyInputs {
+                    sandbox_id: sandbox_uuid,
+                    override_policy: request
+                        .network_policy_override
+                        .map(|policy| (policy, request.network_policy_generation)),
+                    template: Some(request.template_ref.template.as_str()),
+                    template_policy: Some((
+                        request.template_network_policy,
+                        request.template_network_policy_generation,
+                    )),
+                },
+            )
+            .expected_ref(
+                sandbox_uuid,
+                PodBuildIdentity {
+                    execution_generation: execution.generation,
+                    has_activation_attempt: execution.bootstrap_route_activation_id().is_some(),
+                    gvisor: gvisor.is_some(),
+                    runtime_upgrade: false,
+                },
+            )?
+            .cloned();
             let mut setup = PerSandboxSetup::from_create_request(&request);
             setup.auto_lifecycle = self
                 .store
                 .auto_lifecycle_policy_after_claim(sandbox_id)
                 .await?;
-            let cold_metadata = setup.into_cold_pod_metadata(cold_network_policy_generation)?;
+            let cold_metadata = setup.into_cold_pod_metadata(
+                cold_network_policy_generation,
+                expected_network_policy_ref,
+            )?;
             let fork_restore = request
                 .restore_from
                 .as_ref()
@@ -375,10 +410,6 @@ impl KubernetesSubstrate {
             traceparent: pplx_space_observability::trace_propagation::current_traceparent(),
             environment,
         };
-        let runtime_kind =
-            pplx_space_execution_spec::RuntimeKind::parse(request.template_ref.runtime).ok();
-        let gvisor = (runtime_kind == Some(pplx_space_execution_spec::RuntimeKind::Gvisor))
-            .then_some(&self.k8s.gvisor_pod_config);
         let gpu_pod_spec = build_gpu_pod_spec(&self.k8s, request.gpu);
         let runtime = cold_metadata.runtime_metadata(
             request.resources,
