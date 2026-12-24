@@ -764,6 +764,67 @@ fn create_does_not_make_the_root() {
     );
 }
 
+/// `create` itself with no root. The lock is taken while the root is
+/// there and the root is moved away after it: with no root from the
+/// start the lock fails first, and `create` is not reached.
+#[test]
+fn create_with_its_lock_held_needs_the_root_and_makes_nothing() {
+    let host = Host::empty();
+    let drive = host.drive();
+    let mut lock = drive.lock().unwrap();
+    fs::rename(&host.root, host.outside("moved-root")).unwrap();
+    let before = host.listing();
+
+    let error = drive.create(&mut lock, size()).unwrap_err();
+    assert!(is_missing(&error), "{error:?}");
+    assert_eq!(host.listing(), before, "the host changed");
+}
+
+/// Sets what the next `create` on this thread meets after its last step
+/// in the drive's directory: the host moved that directory out of the
+/// root and, with `replace`, made an empty one at its path.
+fn move_the_directory_before_create_looks_again(host: &Host, replace: bool) {
+    let (directory, moved) = (host.directory(), host.outside("moved"));
+    super::BEFORE_CREATE_LOOKS_AGAIN.set(Some(Box::new(move || {
+        fs::rename(&directory, moved).unwrap();
+        if replace {
+            fs::create_dir(directory).unwrap();
+        }
+    })));
+}
+
+/// What `create` made is not at the drive's path, and an `Ok` would say
+/// that it is.
+#[test]
+fn create_fails_when_its_directory_was_moved_away_before_it_answers() {
+    let host = Host::empty();
+    move_the_directory_before_create_looks_again(&host, false);
+
+    let error = host.create(size()).unwrap_err();
+    assert!(is_missing(&error), "{error:?}");
+    assert_eq!(
+        names_in(&host.outside("moved")),
+        [DISK_FILE_NAME, SAVE_COUNTER_FILE_NAME],
+        "the move did not come after the last step in the directory"
+    );
+    assert_eq!(names_in(&host.root), [KEPT_DIRECTORY_NAME]);
+}
+
+#[test]
+fn create_fails_when_another_directory_is_at_its_path_before_it_answers() {
+    let host = Host::empty();
+    move_the_directory_before_create_looks_again(&host, true);
+
+    let error = host.create(size()).unwrap_err();
+    assert!(matches!(error, DriveError::Replaced), "{error:?}");
+    assert_eq!(
+        names_in(&host.outside("moved")),
+        [DISK_FILE_NAME, SAVE_COUNTER_FILE_NAME],
+        "the move did not come after the last step in the directory"
+    );
+    assert!(host.names().is_empty(), "{:?}", host.names());
+}
+
 /// A link must not send the new directory or the new file out of the root.
 #[test]
 fn create_refuses_a_symbolic_link_on_the_way() {

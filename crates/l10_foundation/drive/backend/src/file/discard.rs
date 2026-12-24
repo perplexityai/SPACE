@@ -51,8 +51,10 @@ impl FileDrive {
     /// left, and `create` is refused until one did. Each syncs the root
     /// before it removes anything of it, so that the move is durable
     /// first. It returns once the move and the removal are durable. A
-    /// `discard` of a drive that is not there, or a second one, passes and
-    /// changes nothing.
+    /// `discard` of a drive that is not there passes and changes nothing,
+    /// and so does a second one while no `create` ran between the two:
+    /// after a `create` the name holds a new drive, and a `discard` takes
+    /// that one.
     ///
     /// `lock` is the drive's lock, held by the caller: see
     /// [`FileDrive::lock`]. `others` are the names that the caller keeps

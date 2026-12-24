@@ -305,3 +305,69 @@ fn create_raise_retire_and_discard_refuse_the_lock_of_another_drive_and_change_n
         assert_eq!(host.listing(), before);
     }
 }
+
+/// Takes the drive's lock, puts the root aside and makes a new root at
+/// the root's path. The lock that it gives was taken in the old root.
+fn lock_of_a_root_put_aside(host: &Host) -> DriveLock {
+    let lock = host.lock();
+    fs::rename(&host.root, host.outside("aside")).unwrap();
+    fs::create_dir(&host.root).unwrap();
+    lock
+}
+
+/// The lock holds the drive of the root it was taken in, and not the
+/// drive that has the same name in the root at that path now.
+#[test]
+fn retire_refuses_the_lock_of_a_root_put_aside_and_keeps_the_drive_of_the_new_root() {
+    let host = Host::with_drive();
+    let mut stale = lock_of_a_root_put_aside(&host);
+    host.create(size()).unwrap();
+    let before = host.listing();
+
+    let error = host.drive().retire(&mut stale, &[]).unwrap_err();
+    assert!(is_other_lock(&error), "{error:?}");
+    assert_eq!(host.listing(), before, "the host changed");
+}
+
+/// The new root has no kept directory for the drive: nothing is at the
+/// path of the lock.
+#[test]
+fn create_refuses_the_lock_of_a_root_put_aside_and_makes_nothing_in_the_new_root() {
+    let host = Host::empty();
+    let mut stale = lock_of_a_root_put_aside(&host);
+    let before = host.listing();
+
+    let error = host.drive().create(&mut stale, size()).unwrap_err();
+    assert!(is_other_lock(&error), "{error:?}");
+    assert!(!host.file().exists(), "a file was made in the new root");
+    assert_eq!(host.listing(), before, "the host changed");
+}
+
+/// The same lock through `discard`. The drive of the new root ran no
+/// guest, so the lock is all that keeps it.
+#[test]
+fn discard_refuses_the_lock_of_a_root_put_aside_and_keeps_the_drive_of_the_new_root() {
+    let host = Host::empty();
+    let mut stale = lock_of_a_root_put_aside(&host);
+    host.create(size()).unwrap();
+    let before = host.listing();
+
+    let error = host.drive().discard(&mut stale, &[]).unwrap_err();
+    assert!(is_other_lock(&error), "{error:?}");
+    assert_eq!(host.listing(), before, "the host changed");
+}
+
+/// The kept directory was moved out of the root and a link leads to it.
+/// The lock is held in it still, and it is not under the root.
+#[test]
+fn discard_refuses_a_lock_whose_kept_directory_is_behind_a_link_and_keeps_the_drive() {
+    let host = Host::with_drive();
+    let mut lock = host.lock();
+    fs::rename(host.kept(), host.outside("kept")).unwrap();
+    symlink(host.outside("kept"), host.kept()).unwrap();
+    let before = host.listing();
+
+    let error = host.drive().discard(&mut lock, &[]).unwrap_err();
+    assert!(is_unsafe(&error), "{error:?}");
+    assert_eq!(host.listing(), before, "the host changed");
+}
