@@ -251,15 +251,18 @@ type TeardownSuspendLocks = (
 );
 
 impl SandboxManagerService {
-    /// Answers PrepareTeardownSuspend. A request that names its pod UID is
-    /// answered SUPERSEDED, with nothing written, when the sandbox's route
-    /// names another pod UID at the requested generation, and every answer to
-    /// it sets `pod_uid_rule_applied`. A route without a pod UID leaves the
+    /// Answers PrepareTeardownSuspend. The caller is authorized before the
+    /// request is read. A request that names its pod UID is answered
+    /// SUPERSEDED, with nothing written, when the sandbox's route names
+    /// another pod UID at the requested generation, and every answer to it
+    /// sets `pod_uid_rule_applied`. A route without a pod UID leaves the
     /// generation alone to decide.
     pub(in crate::service) async fn prepare_teardown_suspend(
         &self,
         request: Request<PrepareTeardownSuspendRequest>,
     ) -> Result<Response<PrepareTeardownSuspendResponse>, Status> {
+        let metric_started_at = std::time::Instant::now();
+        self.authorize_peer(&request, "PrepareTeardownSuspend", ALLOW_SANDBOX_OPERATOR)?;
         let pod_uid = request
             .get_ref()
             .pod_uid
@@ -268,7 +271,7 @@ impl SandboxManagerService {
             .transpose()
             .map_err(|error| Status::invalid_argument(format!("invalid pod_uid: {error}")))?;
         let mut response = self
-            .prepare_teardown_suspend_for(request, pod_uid.as_ref())
+            .prepare_teardown_suspend_for(request, pod_uid.as_ref(), metric_started_at)
             .await?;
         response.get_mut().pod_uid_rule_applied = pod_uid.is_some();
         Ok(response)
@@ -278,9 +281,8 @@ impl SandboxManagerService {
         &self,
         request: Request<PrepareTeardownSuspendRequest>,
         pod_uid: Option<&pplx_space_k8s_ids::PodUid>,
+        metric_started_at: std::time::Instant,
     ) -> Result<Response<PrepareTeardownSuspendResponse>, Status> {
-        let metric_started_at = std::time::Instant::now();
-        self.authorize_peer(&request, "PrepareTeardownSuspend", ALLOW_SANDBOX_OPERATOR)?;
         let event_trigger = teardown_suspend_event_trigger(&request)?;
         let req = request.get_ref();
         let sandbox_id: SandboxId = req

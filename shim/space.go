@@ -1033,6 +1033,7 @@ func releaseTaskAfterGenerationTeardown(ctx context.Context, client pb.SandboxMa
 	waitCtx, cancel := teardownSuspendWaitContext(ctx)
 	defer cancel()
 	pending := false
+	loggedWithoutRule := false
 	waitEnded := func(err error) error {
 		if pending {
 			return &teardownReleasePendingError{err: err}
@@ -1064,7 +1065,9 @@ func releaseTaskAfterGenerationTeardown(ctx context.Context, client pb.SandboxMa
 			}
 			return err
 		}
-		if request.PodUid != nil && !response.GetPodUidRuleApplied() {
+		// Logged once per release, on the first answer without the rule.
+		if request.PodUid != nil && !response.GetPodUidRuleApplied() && !loggedWithoutRule {
+			loggedWithoutRule = true
 			logShim("PrepareTeardownSuspend: sandbox-manager didn't apply the pod UID rule for sandbox %s, pod %s, generation %d; the generation alone decides its answer %s", identity.sandboxID, request.GetPodUid(), identity.executionGeneration, response.GetOutcome())
 		}
 		switch response.GetOutcome() {

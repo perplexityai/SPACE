@@ -14,7 +14,9 @@ use pplx_space_sbx_mgr_client::proto::{
 use crate::db::test_fixtures::state_write_fixtures::{assert_unchanged, snapshot};
 use crate::service::SandboxManagerService;
 use crate::service::activation_support::internal_request;
-use crate::service::tests::service_tests::{insert_test_sandbox, prepare_teardown_suspend_request};
+use crate::service::tests::service_tests::{
+    insert_test_sandbox, node_ctl_request, prepare_teardown_suspend_request, tmplmgr_request,
+};
 use crate::state::SandboxState;
 
 /// A service, the Sandbox it holds and that Sandbox's runtime generation.
@@ -246,4 +248,52 @@ async fn teardown_suspend_marks_every_answer_to_a_request_with_a_pod_uid() {
             assert_unchanged(case, &before, &service.db.lock().unwrap());
         }
     }
+}
+
+/// A caller that isn't allowed to send PrepareTeardownSuspend is refused
+/// before its pod UID is read, so an empty or blank one still gets
+/// PermissionDenied. An allowed caller with an empty or blank pod UID gets
+/// InvalidArgument. Neither writes anything.
+#[tokio::test]
+async fn teardown_suspend_authorizes_before_reading_the_pod_uid() {
+    let (conn, sandbox_id) = paused(Some(OWN));
+    let service = SandboxManagerService::for_test(conn);
+    let before = snapshot(&service.db.lock().unwrap());
+    let request = |pod_uid: &str| {
+        let mut request = prepare_teardown_suspend_request(
+            sandbox_id.to_string(),
+            GENERATION,
+            TeardownSuspendAction::BeginOrJoin,
+        );
+        request.pod_uid = Some(pod_uid.to_owned());
+        request
+    };
+    for pod_uid in ["", "  "] {
+        for (caller, request) in [
+            ("template manager", tmplmgr_request(request(pod_uid))),
+            ("node-ctl", node_ctl_request(request(pod_uid))),
+        ] {
+            let error = service
+                .prepare_teardown_suspend(request)
+                .await
+                .expect_err(caller);
+            assert_eq!(
+                error.code(),
+                tonic::Code::PermissionDenied,
+                "{caller}, {pod_uid:?}: {error}"
+            );
+        }
+        let error = service
+            .prepare_teardown_suspend(internal_request(request(pod_uid)))
+            .await
+            .expect_err("root");
+        assert_eq!(
+            error.code(),
+            tonic::Code::InvalidArgument,
+            "root, {pod_uid:?}: {error}"
+        );
+        assert!(error.message().contains("invalid pod_uid"), "{error}");
+    }
+    assert_unchanged("refused callers", &before, &service.db.lock().unwrap());
+    assert!(service.teardown_suspend_drivers.is_empty());
 }

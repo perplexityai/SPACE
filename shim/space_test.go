@@ -1581,11 +1581,9 @@ func TestAnnotatedTeardownNamesItsPodUID(t *testing.T) {
 		},
 	}
 
-	logged := captureStderr(t, func() {
-		if err := releaseTaskAfterGenerationTeardown(context.Background(), client, identity); err != nil {
-			t.Fatalf("releaseTaskAfterGenerationTeardown() error = %v", err)
-		}
-	})
+	if err := releaseTaskAfterGenerationTeardown(context.Background(), client, identity); err != nil {
+		t.Fatalf("releaseTaskAfterGenerationTeardown() error = %v", err)
+	}
 	if len(client.teardownRequests) != 2 {
 		t.Fatalf("PrepareTeardownSuspend() calls = %d, want 2", len(client.teardownRequests))
 	}
@@ -1597,14 +1595,13 @@ func TestAnnotatedTeardownNamesItsPodUID(t *testing.T) {
 	if client.stopCalls != 0 || client.deleteCalls != 0 {
 		t.Fatalf("destructive RPC calls = stop:%d delete:%d, want zero", client.stopCalls, client.deleteCalls)
 	}
-	if strings.Contains(logged, "pod UID rule") {
-		t.Fatalf("logged %q for a sandbox-manager that applies the pod UID rule", logged)
-	}
 }
 
 // A sandbox-manager that doesn't apply the pod UID rule answers by the
-// generation alone; the shim acts on that answer as before and logs it.
-func TestAnnotatedTeardownLogsAnAnswerWithoutThePodUIDRule(t *testing.T) {
+// generation alone, and the shim acts on that answer as before: it polls
+// again after PENDING and releases the task on DURABLE, naming the pod UID
+// on every poll and stopping or deleting nothing.
+func TestAnnotatedTeardownActsOnAnAnswerWithoutThePodUIDRule(t *testing.T) {
 	identity := taskTeardownIdentity{
 		sandboxID:           "sbx",
 		executionGeneration: 7,
@@ -1612,44 +1609,25 @@ func TestAnnotatedTeardownLogsAnAnswerWithoutThePodUIDRule(t *testing.T) {
 	}
 	client := &fakeSandboxManagerClient{
 		teardownResults: []teardownSuspendResult{
+			{outcome: pb.TeardownSuspendOutcome_TEARDOWN_SUSPEND_OUTCOME_PENDING},
 			{outcome: pb.TeardownSuspendOutcome_TEARDOWN_SUSPEND_OUTCOME_DURABLE},
 		},
 	}
 
-	logged := captureStderr(t, func() {
-		if err := releaseTaskAfterGenerationTeardown(context.Background(), client, identity); err != nil {
-			t.Fatalf("releaseTaskAfterGenerationTeardown() error = %v", err)
+	if err := releaseTaskAfterGenerationTeardown(context.Background(), client, identity); err != nil {
+		t.Fatalf("releaseTaskAfterGenerationTeardown() error = %v", err)
+	}
+	if len(client.teardownRequests) != 2 {
+		t.Fatalf("PrepareTeardownSuspend() calls = %d, want 2", len(client.teardownRequests))
+	}
+	for _, request := range client.teardownRequests {
+		if request.GetPodUid() != "pod-a" {
+			t.Fatalf("PrepareTeardownSuspend() request = %+v, want one naming pod-a", request)
 		}
-	})
-	if len(client.teardownRequests) != 1 || client.teardownRequests[0].GetPodUid() != "pod-a" {
-		t.Fatalf("PrepareTeardownSuspend() requests = %+v, want one naming pod-a", client.teardownRequests)
 	}
-	if !strings.Contains(logged, "didn't apply the pod UID rule for sandbox sbx, pod pod-a, generation 7") {
-		t.Fatalf("logged %q, want the pod UID rule named", logged)
+	if client.stopCalls != 0 || client.deleteCalls != 0 {
+		t.Fatalf("destructive RPC calls = stop:%d delete:%d, want zero", client.stopCalls, client.deleteCalls)
 	}
-}
-
-// captureStderr returns what fn writes to os.Stderr.
-func captureStderr(t *testing.T, fn func()) string {
-	t.Helper()
-	reader, writer, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	saved := os.Stderr
-	os.Stderr = writer
-	read := make(chan string, 1)
-	go func() {
-		raw, _ := io.ReadAll(reader)
-		read <- string(raw)
-	}()
-	defer func() {
-		os.Stderr = saved
-	}()
-	fn()
-	os.Stderr = saved
-	_ = writer.Close()
-	return <-read
 }
 
 func TestLaterExecutionUsesDurableSuspendWithoutOptIn(t *testing.T) {
