@@ -5,6 +5,7 @@ space_rust_library(
     srcs = [
         "src/cluster_reconcile_trigger.rs",
         "src/dirty_state.rs",
+        "src/egress_forward_rules_label.rs",
         "src/facets.rs",
         "src/facets/cluster_deleted_eviction.rs",
         "src/facets/execution_inventory.rs",
@@ -140,6 +141,7 @@ space_rust_library(
     srcs = [
         "src/cluster_reconcile_trigger.rs",
         "src/dirty_state.rs",
+        "src/egress_forward_rules_label.rs",
         "src/facets.rs",
         "src/facets/cluster_deleted_eviction.rs",
         "src/facets/execution_inventory.rs",
@@ -279,6 +281,7 @@ space_rust_test(
         "src/cluster_reconcile_trigger/tests.rs",
         "src/dirty_state.rs",
         "src/dirty_state/tests.rs",
+        "src/egress_forward_rules_label.rs",
         "src/facets.rs",
         "src/facets/cluster_deleted_eviction.rs",
         "src/facets/execution_inventory.rs",

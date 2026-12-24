@@ -21,7 +21,7 @@ pub const IDENTITY_PROFILE_VERSION: u32 = 1;
 /// for the installed binary, which Sandbox Manager asks before a launch; a
 /// running gateway keeps its launch-time binary and answers through
 /// `GetStatsResponse.supports_egress_forward_rules`.
-pub const PRINT_CAPABILITIES_FLAG: &str = "--print-capabilities";
+pub use pplx_space_capability_probe::PRINT_CAPABILITIES_FLAG;
 
 /// The capability of a gateway that enforces egress forward rules.
 pub const EGRESS_FORWARD_RULES_CAPABILITY: &str = "egress_forward_rules";

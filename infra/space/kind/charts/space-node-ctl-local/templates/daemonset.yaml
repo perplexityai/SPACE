@@ -60,12 +60,23 @@ spec:
               value: {{ .enabled | quote }}
             {{- end }}
             {{- end }}
+            # The egress forward rules node label
+            # (crates/l40_api/node/ctl/kubernetes/src/egress_forward_rules.rs):
+            # published only when this is on, from the shim install-shim.sh
+            # puts under /usr/local/lib/space.
+            - name: SPACE_NODECTL_PUBLISH_EGRESS_FORWARD_RULES_LABEL
+              value: {{ .Values.publishEgressForwardRulesLabel | toString | quote }}
+            - name: SPACE_NODECTL_SHIM_CAPABILITIES_PATH
+              value: /usr/local/lib/space/containerd-shim-space-v2
           {{- include "space-node-service.probes" $ctx | nindent 10 }}
           volumeMounts:
             {{- include "space-node-service.mount.run" . | nindent 12 }}
             {{- include "space-node-service.mount.clusterApiToken" . | nindent 12 }}
             {{- include "space-node-service.mount.rpcCa" . | nindent 12 }}
             {{- include "space-node-service.mount.private" . | nindent 12 }}
+            - name: space-lib
+              mountPath: /usr/local/lib/space
+              readOnly: true
             {{- if eq (include "space-node-service.substrate" .) "direct" }}
             {{- include "space-node-service.mount.nodeId" . | nindent 12 }}
             {{- end }}
@@ -78,6 +89,10 @@ spec:
         {{- include "space-node-service.volume.clusterApiToken" . | nindent 8 }}
         {{- include "space-node-service.volume.rpcCa" . | nindent 8 }}
         {{- include "space-node-service.volume.private" . | nindent 8 }}
+        - name: space-lib
+          hostPath:
+            path: /usr/local/lib/space
+            type: DirectoryOrCreate
         {{- if eq (include "space-node-service.substrate" .) "direct" }}
         {{- include "space-node-service.volume.nodeId" . | nindent 8 }}
         {{- end }}

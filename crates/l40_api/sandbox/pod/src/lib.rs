@@ -217,6 +217,12 @@ pub const SANDBOX_MEMORY_MIB_RESOURCE: &str = "space.pplx.net/sandbox-memory-mib
 /// identified carries no label.
 pub const HOST_CPU_LABEL: &str = "space.pplx.net/host-cpu";
 
+/// Node label node-ctl keeps, as `true`, on a worker that can run sandboxes
+/// whose policies carry egress forward rules: its shim delivers them, and its
+/// Sandbox Manager serves guarded lifecycle v2, accepts forward rules and has
+/// a gateway that enforces them. A worker without it carries no label.
+pub const EGRESS_FORWARD_RULES_NODE_LABEL: &str = "space.pplx.net/egress-forward-rules";
+
 /// Node label carrying the bucketed SSD-headroom signal for sandbox placement.
 ///
 /// Coarse `/space/cache` headroom tier `0..=3`, keyed off disk *usage* (see
