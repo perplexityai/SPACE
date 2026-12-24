@@ -386,11 +386,17 @@ impl Reconciler {
                 }
                 None => continue,
             };
+            // An unlabeled eviction is charged before the delete, and returned
+            // only when nothing was fenced: once the fence commits the slot
+            // has left open inventory, whatever the delete does next.
+            let unlabeled = reason == UnhealthyNodeReason::ForwardRulesLabelMissing;
+            if unlabeled {
+                unlabeled_budget.spend();
+            }
             if self.delete_slot_pod(&slot).await? {
-                if reason == UnhealthyNodeReason::ForwardRulesLabelMissing {
-                    unlabeled_budget.spend();
-                }
                 record_unhealthy_slot_eviction(&mut summary, &slot, node, reason);
+            } else if unlabeled {
+                unlabeled_budget.refund();
             }
         }
 

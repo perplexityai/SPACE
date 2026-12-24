@@ -34,7 +34,7 @@ use pplx_space_sandbox_pod::{
 };
 
 /// The network slots the pod store's live Pods request, by bound node, and
-/// those of unbound Pods that require the forward-rules label.
+/// those of unbound Pods not being deleted.
 fn pod_slot_usage(pod_store: &Store<SandboxPodView>) -> PodSlotUsage {
     let mut usage = PodSlotUsage::default();
     for pod in &pod_store.state() {
@@ -47,8 +47,8 @@ fn pod_slot_usage(pod_store: &Store<SandboxPodView>) -> PodSlotUsage {
                 let used = usage.used_by_node.entry(node_name.to_string()).or_insert(0);
                 *used = used.saturating_add(slots);
             }
-            None if !pod.is_deleting() && pod.requires_egress_forward_rules_label() => {
-                usage.unbound_labeled = usage.unbound_labeled.saturating_add(slots);
+            None if !pod.is_deleting() => {
+                usage.unbound = usage.unbound.saturating_add(slots);
             }
             None => {}
         }
@@ -188,9 +188,14 @@ impl UnlabeledEvictionBudget<'_> {
         self.left
     }
 
-    /// Records one eviction against the budget.
+    /// Charges one eviction to the budget.
     pub(super) fn spend(&mut self) {
         self.left = self.left.saturating_sub(1);
+    }
+
+    /// Returns one charged eviction that fenced nothing.
+    pub(super) fn refund(&mut self) {
+        self.left = self.left.saturating_add(1);
     }
 }
 
@@ -279,12 +284,12 @@ struct WorkerSlotHeadroom {
     free_slots: u64,
 }
 
-/// Network slots each node's Pods request, and those of unbound Pods that
-/// require the forward-rules label, read from the pod store once per pass.
+/// Network slots each node's Pods request, and those of unbound Pods not
+/// being deleted, read from the pod store once per pass.
 #[derive(Debug, Default)]
 struct PodSlotUsage {
     used_by_node: HashMap<String, u64>,
-    unbound_labeled: u64,
+    unbound: u64,
 }
 
 /// The pass's labeled-worker room for evictions off long-unlabeled workers:
@@ -486,13 +491,14 @@ impl NodeHealthSnapshot {
 
     /// Free `space.pplx.net/network-slots` on ready, schedulable workers in
     /// the given scope that publish the forward-rules label: each worker's
-    /// capacity less the Pods bound to it, less the unbound Pods that require
-    /// the label. `0` with no such worker; unbounded when no worker advertises
+    /// capacity less the Pods bound to it, less every unbound Pod not being
+    /// deleted. `0` with no such worker; unbounded when no worker advertises
     /// network slots, as the slot budget is.
     ///
-    /// Every unbound Pod that requires the label is subtracted, whichever
-    /// scope it belongs to, so the room is a low estimate: it can only keep a
-    /// slot that could have moved, never retire one the refill can't rebuild.
+    /// Every unbound Pod is subtracted, whichever scope it belongs to and
+    /// whether or not it requires the label, so the room is a low estimate: it
+    /// can only keep a slot that could have moved, never retire one the
+    /// refill can't rebuild.
     fn labeled_rebuild_room(
         &self,
         state: &mut LabeledRoomState,
@@ -535,7 +541,7 @@ impl NodeHealthSnapshot {
                     .saturating_sub(used)
             })
             .fold(0, u64::saturating_add)
-            .saturating_sub(usage.unbound_labeled)
+            .saturating_sub(usage.unbound)
     }
 
     pub(super) fn mark_budget_incomplete(&self) {
@@ -599,28 +605,37 @@ impl NodeHealthSnapshot {
         if !node_is_not_ready_for_eviction(node) {
             return None;
         }
-        // A forward-rules config's share counts only labeled workers when the
-        // host judged publishes the label; an unlabeled host is judged
-        // against the config's whole scope.
-        let labeled_population = egress_forward_rules
+        if !self.scope_within_not_ready_cap(placement, required_environment, false) {
+            return None;
+        }
+        // For a forward-rules config judging a host that publishes the label,
+        // the labeled workers in scope must also be within the cap.
+        let labeled_host = egress_forward_rules
             && node
                 .metadata
                 .labels
                 .as_ref()
                 .is_some_and(node_publishes_egress_forward_rules);
-        let candidates =
-            self.candidate_workers(placement, required_environment, labeled_population);
-        if candidates.is_empty() {
-            return None;
-        }
-        let candidate_not_ready = candidates
-            .iter()
-            .filter(|candidate| node_is_not_ready_for_eviction(candidate))
-            .count();
-        if !population_within_not_ready_cap(candidate_not_ready, candidates.len()) {
+        if labeled_host && !self.scope_within_not_ready_cap(placement, required_environment, true) {
             return None;
         }
         Some(UnhealthyNodeReason::NotReady)
+    }
+
+    /// Whether the candidate workers in scope, or only those that publish
+    /// the forward-rules label, are non-empty and within the NotReady cap.
+    fn scope_within_not_ready_cap(
+        &self,
+        placement: Option<&NodeGroupPlacement>,
+        required_environment: Option<&EnvironmentReference>,
+        labeled_only: bool,
+    ) -> bool {
+        let candidates = self.candidate_workers(placement, required_environment, labeled_only);
+        let not_ready = candidates
+            .iter()
+            .filter(|candidate| node_is_not_ready_for_eviction(candidate))
+            .count();
+        population_within_not_ready_cap(not_ready, candidates.len())
     }
 
     /// Keeps `node_services_ready_affinity` enabled only while fleet and

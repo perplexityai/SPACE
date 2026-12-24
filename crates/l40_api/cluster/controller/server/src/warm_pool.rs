@@ -1258,16 +1258,17 @@ impl Reconciler {
         } else {
             None
         };
-        // `None` when the template's policy could not be read.
+        // `None` when the template's policy could not be read: NotReady
+        // eviction then runs as for a policy without forward rules, and
+        // nothing is evicted for a missing forward-rules label.
         let eviction_forward_rules = if node_group_placement.is_some() && scoped_eviction_candidates
         {
             self.eviction_egress_forward_rules(config).await?
         } else {
             Some(false)
         };
-        let allow_not_ready_eviction = node_group_placement.is_some()
-            && !matches!(eviction_environment, Some(Err(_)))
-            && eviction_forward_rules.is_some();
+        let allow_not_ready_eviction =
+            node_group_placement.is_some() && !matches!(eviction_environment, Some(Err(_)));
         let egress_forward_rules = eviction_forward_rules == Some(true);
         let eviction_required_env = eviction_environment
             .as_ref()

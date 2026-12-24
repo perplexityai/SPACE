@@ -1882,6 +1882,13 @@ fn the_unlabeled_eviction_budget_is_the_free_room_on_labeled_workers_in_scope() 
             1,
         ),
         (
+            "labeled worker with one slot and an unbound Pod without the requirement",
+            Box::new(|| vec![old(), new(false, true, Some("1"))]),
+            Box::new(|| vec![wpod_state("unbound-plain", Uuid::now_v7(), None, "Pending")]),
+            &cfg,
+            0,
+        ),
+        (
             "labeled worker with no network slots",
             Box::new(|| vec![old(), new(false, true, Some("0"))]),
             Box::new(Vec::new),
@@ -2530,4 +2537,185 @@ fn not_ready_eviction_judges_an_unlabeled_host_against_the_whole_scope() {
         (Some(NotReady), Some(NotReady)),
         "hosts without forward rules"
     );
+}
+
+/// One free labeled slot, two configs in turn. When the first config's Pod
+/// DELETE fails after its slot is fenced, the charge stays and the second
+/// retires nothing. When the first fences nothing, because another
+/// transaction holds its slot, the charge comes back and the second retires
+/// its slot.
+#[tokio::test]
+async fn an_unlabeled_eviction_stays_charged_once_its_slot_is_fenced() -> TestResult {
+    let cfg = pool_pod_config();
+    let nodes = || {
+        vec![
+            wnode("w-old", false, true, OK),
+            forward_rules_labeled(wnode_slots("w-new", false, true, OK, Some("1"))),
+        ]
+    };
+    for (fill, delete_fails) in [(0x74, true), (0x76, false)] {
+        let db = pg_test_db().await?;
+        let a = SeededPool::new(&db.pool, fill).await?;
+        let b = SeededPool::new(&db.pool, fill + 1).await?;
+        let a_slot = a.ready("space-sbx-a-old", "w-old").await?;
+        let b_slot = b.ready("space-sbx-b-old", "w-old").await?;
+        let snapshot = long_unlabeled_snapshot(nodes, &cfg);
+        let faults = Arc::new(MockKubeFaults::default());
+        faults
+            .conflict_delete_once
+            .store(delete_fails, Ordering::SeqCst);
+        let (kube, deleted_pods, _) = mock_kube_faults(Some(Arc::clone(&faults)));
+        let config_a = seeded_pool_config(&a.store, a.config_id).await;
+        let config_b = seeded_pool_config(&b.store, b.config_id).await;
+        let reconciler = Reconciler {
+            pod_cache: pod_cache_from([]),
+            pod_config: cfg.clone(),
+            ..reconcile_test_reconciler(kube, a.store.clone(), db.pool.clone())
+        };
+
+        let mut holder = db.pool.begin().await?;
+        if !delete_fails {
+            sqlx::query(sql!(
+                "SELECT id FROM kubernetes_pool_slots WHERE id = $1 FOR UPDATE"
+            ))
+            .bind(a_slot.id)
+            .execute(&mut *holder)
+            .await?;
+        }
+        let first = reconciler
+            .evict_slots_on_unhealthy_nodes(&config_a, forward_rules_scope(&snapshot))
+            .await;
+        let second = reconciler
+            .evict_slots_on_unhealthy_nodes(&config_b, forward_rules_scope(&snapshot))
+            .await?;
+        holder.rollback().await?;
+
+        if delete_fails {
+            assert!(first.is_err(), "first config's pass with a failed DELETE");
+            assert!(
+                !a.open_ids().await?.contains(&a_slot.id),
+                "first config's slot after its fence"
+            );
+        } else {
+            assert_eq!(
+                first?.deleted_unlabeled_node_slots, 0,
+                "first config, not fenced"
+            );
+            assert!(
+                a.open_ids().await?.contains(&a_slot.id),
+                "first config's slot"
+            );
+        }
+        assert_eq!(
+            (
+                second.deleted_unlabeled_node_slots,
+                b.open_ids().await?.contains(&b_slot.id)
+            ),
+            (usize::from(!delete_fails), delete_fails),
+            "second config's retirements and whether its slot is open, delete fails {delete_fails}"
+        );
+        let expected_deletes = if delete_fails {
+            vec![a_slot.pod_name.clone()]
+        } else {
+            vec![b_slot.pod_name.clone()]
+        };
+        assert_eq!(*deleted_pods.lock().unwrap(), expected_deletes);
+    }
+    Ok(())
+}
+
+/// A NotReady labeled host of a forward-rules config keeps its slot while
+/// most of the config's scope is NotReady, even with the labeled workers and
+/// the fleet within the cap: the whole-scope check still applies.
+#[test]
+fn not_ready_eviction_for_forward_rules_also_needs_the_whole_scope_within_the_cap() {
+    let mut cfg = pool_pod_config();
+    cfg.node_services_ready_affinity = true;
+    let pl_a = mk_ng_placement("group-a", TemplateName::parse("app-runtime").unwrap());
+    let grouped = |mut node: Node, group: &str| {
+        node.metadata
+            .labels
+            .get_or_insert_default()
+            .insert(SANDBOX_NODE_GROUP_LABEL.into(), group.into());
+        node
+    };
+    let mut nodes = vec![
+        forward_rules_labeled(grouped(wnode("labeled-nr", false, true, NR), "group-a")),
+        forward_rules_labeled(grouped(wnode("labeled-ok-1", false, true, OK), "group-a")),
+        forward_rules_labeled(grouped(wnode("labeled-ok-2", false, true, OK), "group-a")),
+    ];
+    for n in 0..3 {
+        nodes.push(grouped(
+            wnode(&format!("plain-nr-{n}"), false, true, NR),
+            "group-a",
+        ));
+    }
+    for n in 0..6 {
+        nodes.push(grouped(
+            wnode(&format!("other-ok-{n}"), false, true, OK),
+            "group-b",
+        ));
+    }
+    let snapshot = cap(nodes, &cfg);
+    for forward_rules in [true, false] {
+        assert_eq!(
+            snapshot.eviction_reason("labeled-nr", &cfg, true, Some(&pl_a), None, forward_rules),
+            None,
+            "forward rules {forward_rules}"
+        );
+    }
+}
+
+/// When the template's policy can't be read, NotReady eviction runs as for
+/// a policy without forward rules and nothing is retired for a missing
+/// label.
+#[tokio::test]
+async fn an_unread_policy_keeps_not_ready_eviction_and_skips_unlabeled_eviction() -> TestResult {
+    let db = pg_test_db().await?;
+    let p = SeededPool::new(&db.pool, 0x78).await?;
+    set_seeded_template_policy(&p, true).await?;
+    let old = p.ready("space-sbx-old", "w-old").await?;
+    let not_ready = p.ready("space-sbx-nr", "w-nr").await?;
+    sqlx::query(sql!(
+        "ALTER TABLE templates RENAME COLUMN network_policy_json TO network_policy_json_unread"
+    ))
+    .execute(&db.pool)
+    .await?;
+    let mut cfg = pool_pod_config();
+    cfg.node_services_ready_affinity = true;
+    let nodes = || {
+        vec![
+            wnode("w-old", false, true, OK),
+            wnode("w-nr", false, true, NR),
+            forward_rules_labeled(wnode("w-new", false, true, OK)),
+            wnode("w-other", false, true, OK),
+        ]
+    };
+    let snapshot = long_unlabeled_snapshot(nodes, &cfg);
+    assert!(snapshot.is_long_unlabeled_worker("w-old"));
+    let (kube, deleted_pods, _) = mock_kube();
+    let reconciler = Reconciler {
+        pod_cache: pod_cache_from([
+            wpod(&old.pod_name, p.config_id, "w-old", true),
+            wpod(&not_ready.pod_name, p.config_id, "w-nr", true),
+        ]),
+        node_store: node_store_from(nodes()),
+        pod_config: cfg,
+        ..reconcile_test_reconciler(kube, p.store.clone(), db.pool.clone())
+    };
+    let config = seeded_pool_config(&p.store, p.config_id).await;
+
+    let summary = reconciler.reconcile_config(&config, &snapshot).await?;
+
+    assert_eq!(
+        (
+            summary.deleted_unhealthy_node_slots,
+            summary.deleted_unlabeled_node_slots
+        ),
+        (1, 0),
+        "NotReady and unlabeled-node evictions"
+    );
+    assert!(deleted_pods.lock().unwrap().contains(&not_ready.pod_name));
+    assert!(p.open_ids().await?.contains(&old.id));
+    Ok(())
 }

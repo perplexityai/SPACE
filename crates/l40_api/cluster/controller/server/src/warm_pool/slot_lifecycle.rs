@@ -1025,8 +1025,9 @@ impl Reconciler {
     }
 
     /// The eviction stage's read of whether the template's present policy has
-    /// egress forward rules. `Ok(None)` skips the config's NotReady and
-    /// unlabeled-node eviction this tick.
+    /// egress forward rules. `Ok(None)` skips the config's unlabeled-node
+    /// eviction this tick; NotReady eviction runs as for a policy without
+    /// forward rules.
     pub(super) async fn eviction_egress_forward_rules(
         &self,
         config: &PoolConfig,
@@ -1043,7 +1044,7 @@ impl Reconciler {
                     template_release_id = %config.template_release_id,
                     %error,
                     "warm pool: the template's network policy could not be read; skipping \
-                     NotReady and unlabeled-node slot eviction for this config this tick"
+                     unlabeled-node slot eviction for this config this tick"
                 );
                 Ok(None)
             }
