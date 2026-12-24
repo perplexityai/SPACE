@@ -117,23 +117,70 @@ impl TeardownSuspendStatus {
 pub enum TeardownSuspendClaimError {
     #[error("teardown suspend database operation failed: {0}")]
     Database(#[from] Error),
-    /// The sandbox's route names a pod UID other than the request's.
+    /// The sandbox's route names a pod UID other than the request's, and
+    /// [`other_pod_answer`] gives the answer.
     #[error("sandbox route names another pod")]
-    OtherPod,
+    OtherPod(OtherPodAnswer),
 }
 
-/// Whether the sandbox's route names a pod UID other than `pod_uid`. A
-/// missing row, or a route without a pod UID, names no other pod.
-pub fn route_names_another_pod(conn: &Connection, id: &str, pod_uid: &PodUid) -> Result<bool> {
-    let route_pod_uid = conn
+/// The answer to a teardown suspend request for one pod while the sandbox's
+/// route names another pod.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OtherPodAnswer {
+    /// An activation or a cleanup is in flight: the row is `restoring`, or a
+    /// cleanup other than a delete owns it. Which pod holds the sandbox isn't
+    /// settled yet.
+    Pending,
+    /// The other pod holds the sandbox.
+    Superseded,
+}
+
+/// The answer to a teardown suspend request for the pod `pod_uid` when the
+/// sandbox's route names another pod, or `None` when the request goes on as
+/// one without a pod UID:
+///
+/// - the route names `pod_uid`, names no pod UID, or the row is missing;
+/// - the row is `suspended` and no cleanup owns it: no pod runs the sandbox,
+///   so the pod UID isn't compared.
+///
+/// Otherwise the route names another pod, and the answer is
+/// [`OtherPodAnswer::Pending`] while the row is `restoring` or a cleanup
+/// other than a delete owns it, and [`OtherPodAnswer::Superseded`] in every
+/// other state.
+pub fn other_pod_answer(
+    conn: &Connection,
+    id: &str,
+    pod_uid: &PodUid,
+) -> Result<Option<OtherPodAnswer>> {
+    let Some((route_pod_uid, state, cleanup_state)) = conn
         .query_row(
-            "SELECT space_api_route_pod_uid FROM sandboxes WHERE id = ?1",
+            "SELECT space_api_route_pod_uid, state, cleanup_state FROM sandboxes WHERE id = ?1",
             params![id],
-            |row| row.get::<_, Option<String>>(0),
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
         )
         .optional()?
-        .flatten();
-    Ok(route_pod_uid.is_some_and(|route_pod_uid| route_pod_uid != pod_uid.as_str()))
+    else {
+        return Ok(None);
+    };
+    if route_pod_uid.is_none_or(|route_pod_uid| route_pod_uid == pod_uid.as_str()) {
+        return Ok(None);
+    }
+    Ok(
+        match SandboxStatus::from_columns(&state, cleanup_state.as_deref()) {
+            Some(SandboxStatus::Unowned(SandboxState::Suspended)) => None,
+            Some(SandboxStatus::Unowned(SandboxState::Restoring)) => Some(OtherPodAnswer::Pending),
+            Some(SandboxStatus::Owned { teardown, .. }) if teardown != Teardown::Deleting => {
+                Some(OtherPodAnswer::Pending)
+            }
+            _ => Some(OtherPodAnswer::Superseded),
+        },
+    )
 }
 
 /// Run `claim` in one IMMEDIATE transaction and announce the generation it
@@ -152,9 +199,9 @@ fn claim_teardown_suspend<E: From<Error>>(
 }
 
 /// [`claim_teardown_suspend`] for the execution in the pod `pod_uid`. In the
-/// same transaction, before anything is written, a sandbox whose route
-/// [`route_names_another_pod`] is refused with
-/// [`TeardownSuspendClaimError::OtherPod`].
+/// same transaction, before anything is written, a request that
+/// [`other_pod_answer`] answers is refused with
+/// [`TeardownSuspendClaimError::OtherPod`] carrying that answer.
 fn claim_teardown_suspend_for_pod(
     conn: &Connection,
     id: &str,
@@ -163,8 +210,8 @@ fn claim_teardown_suspend_for_pod(
     claim: impl FnOnce(&Connection) -> Result<SupersededTeardownGeneration>,
 ) -> std::result::Result<SupersededTeardownGeneration, TeardownSuspendClaimError> {
     claim_teardown_suspend(conn, id, execution_generation, |tx| {
-        if route_names_another_pod(tx, id, pod_uid)? {
-            return Err(TeardownSuspendClaimError::OtherPod);
+        if let Some(answer) = other_pod_answer(tx, id, pod_uid)? {
+            return Err(TeardownSuspendClaimError::OtherPod(answer));
         }
         Ok(claim(tx)?)
     })

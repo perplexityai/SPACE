@@ -12593,11 +12593,17 @@ type PrepareTeardownSuspendRequest struct {
 	ExecutionGeneration int64                 `protobuf:"varint,2,opt,name=execution_generation,json=executionGeneration,proto3" json:"execution_generation,omitempty"`
 	Action              TeardownSuspendAction `protobuf:"varint,3,opt,name=action,proto3,enum=space.sandbox.manager.v1.TeardownSuspendAction" json:"action,omitempty"`
 	// The Pod this execution runs in. When set, and the sandbox's route names
-	// another pod UID at the requested generation, the answer is SUPERSEDED
-	// and nothing is written. This holds for a repeat of a request whose
-	// suspend already finished once another Pod holds the sandbox at the same
-	// generation. A route without a pod UID is answered by the generation
-	// alone, as when this field is absent.
+	// another pod UID at the requested generation, the row's state decides:
+	// - SUSPENDED with no cleanup owning it: no Pod runs the sandbox, so the
+	//   pod UID isn't compared, and the request joins or binds the backup as
+	//   when this field is absent.
+	// - RESTORING, or owned by a cleanup other than a delete: PENDING, and
+	//   nothing is written.
+	// - Any other state: SUPERSEDED, and nothing is written. This holds for a
+	//   repeat of a request whose suspend already finished once another Pod
+	//   holds the sandbox at the same generation.
+	// A route without a pod UID is answered by the generation alone, as when
+	// this field is absent.
 	PodUid        *string `protobuf:"bytes,4,opt,name=pod_uid,json=podUid,proto3,oneof" json:"pod_uid,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

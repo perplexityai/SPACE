@@ -2359,11 +2359,17 @@ message PrepareTeardownSuspendRequest {
   int64 execution_generation = 2;
   TeardownSuspendAction action = 3;
   // The Pod this execution runs in. When set, and the sandbox's route names
-  // another pod UID at the requested generation, the answer is SUPERSEDED
-  // and nothing is written. This holds for a repeat of a request whose
-  // suspend already finished once another Pod holds the sandbox at the same
-  // generation. A route without a pod UID is answered by the generation
-  // alone, as when this field is absent.
+  // another pod UID at the requested generation, the row's state decides:
+  // - SUSPENDED with no cleanup owning it: no Pod runs the sandbox, so the
+  //   pod UID isn't compared, and the request joins or binds the backup as
+  //   when this field is absent.
+  // - RESTORING, or owned by a cleanup other than a delete: PENDING, and
+  //   nothing is written.
+  // - Any other state: SUPERSEDED, and nothing is written. This holds for a
+  //   repeat of a request whose suspend already finished once another Pod
+  //   holds the sandbox at the same generation.
+  // A route without a pod UID is answered by the generation alone, as when
+  // this field is absent.
   optional string pod_uid = 4;
 }
 
