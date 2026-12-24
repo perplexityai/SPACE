@@ -235,6 +235,15 @@ fn answer_of_a_lock_that_waited_through(
             panic!("the second lock did not say that its files are open");
         }
         // A lock that does not wait is here long before this.
+        // This is evidence from time, not proof that the second lock
+        // waited: a thread that is slow between the step and its request
+        // for the lock is as silent. It can pass with a lock that does not
+        // wait; it cannot fail with one that waits. Only the test of the
+        // wait itself leans on it. The tests of a changed host do not: by
+        // the step, the second lock has its two descriptors from before
+        // `change`, and what they assert of its answer holds whether its
+        // request waited or came late. That a held lock keeps another
+        // descriptor out is asserted with no wait, with `is_held`.
         let early = wait.recv_timeout(Duration::from_millis(300));
         assert!(
             matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
