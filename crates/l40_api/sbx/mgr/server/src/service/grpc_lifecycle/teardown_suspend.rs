@@ -828,7 +828,7 @@ impl SandboxManagerService {
     /// Settle a teardown-suspend drive's outcome: a backup refusal is checked
     /// against the cluster, which may have retired this execution, before
     /// the failure is recorded. `job` is the job the drive worked on, `None`
-    /// if it failed before reading one. The drive no longer holds the
+    /// if it read none of its generation. The drive no longer holds the
     /// sandbox's locks, so another job may be active by now.
     pub(super) async fn settle_teardown_suspend_drive(
         &self,
@@ -1026,9 +1026,10 @@ impl SandboxManagerService {
         Ok(())
     }
 
-    /// `job` is set to the sandbox's latest job, read under the drive's locks:
-    /// the one it works on, whichever was active when it was admitted.
-    async fn drive_teardown_suspend_inner(
+    /// `job` is set to the sandbox's latest job if it belongs to
+    /// `execution_generation`, read under the drive's locks: the one it works
+    /// on, whichever was active when it was admitted.
+    pub(super) async fn drive_teardown_suspend_inner(
         &self,
         sandbox_id: SandboxId,
         execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
@@ -1055,7 +1056,11 @@ impl SandboxManagerService {
                 .status()
                 .map_err(|error| Status::internal(format!("db error: {error}")))?
                 .ok_or_else(|| Status::not_found("sandbox record no longer exists"))?;
-            *job = status.operation.as_ref().map(|operation| operation.job_id);
+            *job = status
+                .operation
+                .as_ref()
+                .filter(|operation| operation.execution_generation == execution_generation)
+                .map(|operation| operation.job_id);
             // A scan isn't authority over a replacement runtime, job or pin.
             // Leave any new owner to its own admission, without deferring it.
             if let Some(expected) = resident {

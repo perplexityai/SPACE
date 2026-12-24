@@ -377,3 +377,71 @@ async fn a_failed_drive_defers_the_job_it_worked_on() {
         );
     }
 }
+
+/// A failed drive leaves the job of another generation alone.
+#[tokio::test]
+async fn a_failed_drive_leaves_another_generations_job_alone() {
+    for drive_generation in [GENERATION - 1, GENERATION + 1] {
+        let conn = crate::db::test_conn();
+        let id = suspended_by_pod_a(&conn);
+        let service = service_with_runtime_probe(conn, true);
+        let artifact = crate::db::teardown_suspend_status(&service.db.lock().unwrap(), &id)
+            .unwrap()
+            .unwrap()
+            .artifact
+            .unwrap()
+            .local_artifact_id;
+        let latest = latest_job(&service, &id).job_id;
+        let sandbox_id: SandboxId = id.parse().unwrap();
+        let drive_generation = ExecutionGeneration::new(drive_generation).unwrap();
+
+        let mut job = None;
+        let not_owner = service
+            .drive_teardown_suspend_inner(
+                sandbox_id,
+                drive_generation,
+                SandboxEventTrigger::System,
+                std::path::Path::new(CACHE_DIR),
+                None,
+                &mut job,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(not_owner.code(), tonic::Code::Aborted);
+        let refused = teardown_artifact_backup_status(
+            ArtifactBackupSubmissionError::Begin {
+                error: pplx_space_common_jobs::JobError::permanent("registration refused"),
+                superseded_generation: None,
+            },
+            artifact,
+        );
+        for (error, lookup) in [
+            (not_owner, None),
+            (
+                refused,
+                Some(&OrgSnapshotConfigResolution::ClusterRowMissing),
+            ),
+        ] {
+            service
+                .settle_teardown_suspend_driver_failure(
+                    sandbox_id,
+                    drive_generation,
+                    job,
+                    Err(error),
+                    lookup,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                pacing(&service, latest),
+                (None, false),
+                "{drive_generation}"
+            );
+            assert_eq!(
+                latest_job(&service, &id).status,
+                crate::db::TeardownSuspendOperationStatus::Running
+            );
+        }
+    }
+}
