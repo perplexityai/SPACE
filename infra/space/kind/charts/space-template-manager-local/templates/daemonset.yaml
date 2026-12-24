@@ -44,6 +44,11 @@ spec:
             - --health-socket={{ include "space-node-service.healthSocket" $ctx }}
           {{- include "space-node-service.restrictedContainer" . | nindent 10 }}
           env:
+            # Guarded cluster policy writes (docs/configuration.md): whether this
+            # Manager refuses a cluster policy write without an expected policy
+            # reference. Off by default.
+            - name: SPACE_REQUIRE_GUARDED_CLUSTER_POLICY_WRITES
+              value: {{ .Values.requireGuardedClusterPolicyWrites | quote }}
             {{- with .Values.hashAlgorithm }}
             {{- if not (has . (list "sha256" "blake3")) }}
             {{- fail "hashAlgorithm must be sha256 or blake3" }}

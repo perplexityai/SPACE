@@ -377,3 +377,7 @@ nodeCensusResidency: "true"
 # Optional static object-store credentials + signing region for `MemoryDrop::from_env`.
 snapshotRegion: ""
 snapshotCredentialsSecretName: ""
+
+# SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES (docs/configuration.md): a later
+# change reads it for the sandbox Pods this process builds. Off by default.
+emitGuardedClusterPolicyWrites: false
