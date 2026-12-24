@@ -1037,7 +1037,7 @@ impl Reconciler {
         clippy::too_many_arguments,
         reason = "the admitted refill's config, environment, forward-rules flag and budget"
     )]
-    async fn execute_admitted_refill(
+    pub(super) async fn execute_admitted_refill(
         &self,
         config: &PoolConfig,
         d: &DeferredConfigRefill,
@@ -1063,6 +1063,7 @@ impl Reconciler {
                 &eff,
                 pl,
                 env,
+                egress_forward_rules,
                 Some(&retained_warming_slot),
             )
         })
@@ -1095,11 +1096,20 @@ impl Reconciler {
             pod_config,
             node_group_placement,
             environment,
+            false,
             None,
         )
         .await
     }
 
+    /// Inserts a warming slot and creates its Pod. `egress_forward_rules` is
+    /// the forward-rules flag the refill was admitted with, which set the slot
+    /// budget and `pod_config`; the slot is skipped when the template's policy
+    /// read with the slot row disagrees with it.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the slot's config, Pod inputs, admitted forward-rules flag and retention flag"
+    )]
     async fn create_warming_slot_with_retention(
         &self,
         config: &PoolConfig,
@@ -1107,6 +1117,7 @@ impl Reconciler {
         pod_config: &SandboxPodConfigValues,
         node_group_placement: Option<&NodeGroupPlacement>,
         environment: Option<PodEnvironment>,
+        egress_forward_rules: bool,
         retained_warming_slot: Option<&AtomicBool>,
     ) -> Result<Option<PoolSlot>, WarmPoolError> {
         with_create_permit_cancellable(&self.create_permits, &self.shutdown_token, async {
@@ -1163,6 +1174,22 @@ impl Reconciler {
                     ),
                 )
                 .await?;
+            let policy_forward_rules = template_policy
+                .as_ref()
+                .is_some_and(|present| present.network_policy_json.has_egress_forward_rules());
+            if policy_forward_rules != egress_forward_rules {
+                // Dropping the transaction rolls the slot row back; the next
+                // tick plans the refill with the template's current policy.
+                tracing::info!(
+                    config_id = %config.id,
+                    template_release_id = %config.template_release_id,
+                    template = %config.template_name,
+                    admitted_forward_rules = egress_forward_rules,
+                    policy_forward_rules,
+                    "warm pool: skipping warming slot creation because the template's forward rules changed after the refill was planned"
+                );
+                return Ok(None);
+            }
             let network_policy = match slot_network_policy(
                 self.guarded_cluster_policy_writes,
                 reserved_sandbox_id,
