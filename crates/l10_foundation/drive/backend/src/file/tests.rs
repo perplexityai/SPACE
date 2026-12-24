@@ -485,18 +485,39 @@ fn create_syncs_the_directory_and_the_root_when_it_finds_the_directory() {
     }
 }
 
+/// How long a test waits for a thread to say that it runs.
+const START_BOUND: Duration = Duration::from_secs(30);
+
+/// Waits until each of `count` threads has said that it runs. A test that
+/// then gives a call a time in which it must not come back counts that
+/// time from threads that run, and not from threads that the host has not
+/// started yet: for those, a call that does not wait is not back in time
+/// either.
+fn wait_for_starts(starts: &mpsc::Receiver<()>, count: usize) {
+    for _ in 0..count {
+        starts
+            .recv_timeout(START_BOUND)
+            .expect("a thread did not start in time");
+    }
+}
+
 /// Two calls that both found a file of length zero must not both give it a
 /// size: the later one would cut off what a guest wrote after the first.
 #[test]
 fn create_waits_for_another_in_the_directory_and_keeps_the_file_it_made() {
     let host = Host::with_unfinished_drive();
     let larger = SIZE_BYTES * 2;
+    let (started, starts) = mpsc::channel();
     let (done, wait) = mpsc::channel();
     std::thread::scope(|scope| {
         // What a `create` holds while it works. It is let go when this
         // block ends, also by a failed assertion, so the thread ends.
         let other = host.lock();
-        scope.spawn(|| done.send(host.create(size())).unwrap());
+        scope.spawn(|| {
+            started.send(()).unwrap();
+            done.send(host.create(size())).unwrap();
+        });
+        wait_for_starts(&starts, 1);
         // A `create` that does not wait is here long before this.
         let early = wait.recv_timeout(Duration::from_millis(300));
         assert!(
@@ -528,6 +549,7 @@ fn create_waits_for_another_in_the_directory_and_keeps_the_file_it_made() {
 #[test]
 fn creates_with_different_sizes_at_the_same_time_keep_the_file_of_the_first() {
     let host = Host::with_unfinished_drive();
+    let (started, starts) = mpsc::channel();
     let (done, wait) = mpsc::channel();
     std::thread::scope(|scope| {
         // Held until both calls are in `create`, so that neither is over
@@ -535,8 +557,9 @@ fn creates_with_different_sizes_at_the_same_time_keep_the_file_of_the_first() {
         // by a failed assertion, so the threads end.
         let _held = host.lock();
         for bytes in [SIZE_BYTES, SIZE_BYTES * 2] {
-            let (host, done) = (&host, done.clone());
+            let (host, started, done) = (&host, started.clone(), done.clone());
             scope.spawn(move || {
+                started.send(()).unwrap();
                 host.create(DiskSize::b(bytes).unwrap()).unwrap();
                 // What a caller does next: it takes the size that it finds
                 // and writes near the end of it.
@@ -546,6 +569,7 @@ fn creates_with_different_sizes_at_the_same_time_keep_the_file_of_the_first() {
                 done.send(found).unwrap();
             });
         }
+        wait_for_starts(&starts, 2);
         // A `create` that does not wait is here long before this.
         let early = wait.recv_timeout(Duration::from_millis(300));
         assert!(
