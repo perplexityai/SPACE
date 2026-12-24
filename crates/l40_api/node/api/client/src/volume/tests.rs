@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use pplx_space_bearer_token::{
-    SPACE_NODE_API_TOKEN_PATH_ENV, SpaceBearerToken, space_bearer_token,
+    SPACE_INTERNAL_TOKEN_ENV, SPACE_NODE_API_TOKEN_PATH_ENV, SpaceBearerToken, space_bearer_token,
 };
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::body::Body;
@@ -301,8 +301,17 @@ fn only_a_known_outcome_or_an_old_worker_is_a_clear_answer() {
     assert!(!detach.disconnected());
 }
 
-/// The method and the `authorization` header of each request, in order.
-type Received = Arc<Mutex<Vec<(String, Option<String>)>>>;
+/// What the `authorization` header of a request held. It keeps no header
+/// value, so a compare that fails cannot print one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Authorization {
+    TestToken,
+    Other,
+    Absent,
+}
+
+/// The method and the authorization of each request, in order.
+type Received = Arc<Mutex<Vec<(String, Authorization)>>>;
 
 /// A worker that knows no method: it keeps what each request carried and
 /// answers every path with `code`, as a worker built before the volume calls
@@ -324,11 +333,16 @@ impl tower::Service<http::Request<Body>> for CountingWorker {
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
         let method = request.uri().path().rsplit('/').next();
-        let authorization = request.headers().get(http::header::AUTHORIZATION);
-        self.received.lock().unwrap().push((
-            method.unwrap_or_default().to_owned(),
-            authorization.and_then(|value| value.to_str().ok().map(str::to_owned)),
-        ));
+        let expected = format!("Bearer {OWNED_TOKEN}");
+        let authorization = match request.headers().get(http::header::AUTHORIZATION) {
+            Some(value) if value.as_bytes() == expected.as_bytes() => Authorization::TestToken,
+            Some(_) => Authorization::Other,
+            None => Authorization::Absent,
+        };
+        self.received
+            .lock()
+            .unwrap()
+            .push((method.unwrap_or_default().to_owned(), authorization));
         let response = http::Response::builder()
             .status(200)
             .header("content-type", "application/grpc")
@@ -369,7 +383,8 @@ const OWNED_TOKEN: &str = "volume-test-token-of-a-file";
 
 // The token path names a file of this test, as the simulator's test process
 // does: with none, the client reads the token file of the host when it has
-// one. The parent keeps the file until its child exits.
+// one. The fallback variable is removed, so no token of the host is left to
+// fall back to. The parent keeps the file until its child exits.
 fn enter_client_process() -> bool {
     let tokens = tempfile::tempdir().expect("create test token directory");
     let node_api = tokens.path().join("node-api.token");
@@ -379,10 +394,7 @@ fn enter_client_process() -> bool {
             "SPACE_INTERNAL_RPC_INSECURE_DEV",
             Some(std::ffi::OsStr::new("true")),
         ),
-        (
-            "SPACE_INTERNAL_TOKEN",
-            Some(std::ffi::OsStr::new("volume-test-token")),
-        ),
+        (SPACE_INTERNAL_TOKEN_ENV, None),
         (SPACE_NODE_API_TOKEN_PATH_ENV, Some(node_api.as_os_str())),
     ])
 }
@@ -392,17 +404,28 @@ async fn each_volume_call_is_sent_once_and_an_invalid_one_is_not_sent() {
     if !enter_client_process() {
         return;
     }
-    // This process resolves the node API token from this test's file.
-    assert_eq!(
-        space_bearer_token(SpaceBearerToken::NodeApi)
-            .ok()
-            .as_deref(),
-        Some(OWNED_TOKEN)
+    // Checked before anything resolves a token, and no message holds a value:
+    // a token of the host must not reach the output of a failing run.
+    let file_is_pinned = std::env::var_os(SPACE_NODE_API_TOKEN_PATH_ENV)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .is_some_and(|token| token == OWNED_TOKEN);
+    assert!(
+        file_is_pinned,
+        "the token path does not name the file of this test"
     );
-    let bearer = Some(format!("Bearer {OWNED_TOKEN}"));
+    assert!(
+        std::env::var_os(SPACE_INTERNAL_TOKEN_ENV).is_none(),
+        "the fallback token variable is set"
+    );
+    // This process resolves the node API token from this test's file.
+    let resolved = space_bearer_token(SpaceBearerToken::NodeApi);
+    assert!(
+        matches!(resolved.as_deref(), Ok(OWNED_TOKEN)),
+        "the node API token is not the one of this test's file"
+    );
     let one_of_each = [
-        ("AttachVolume".to_owned(), bearer.clone()),
-        ("DetachVolume".to_owned(), bearer),
+        ("AttachVolume".to_owned(), Authorization::TestToken),
+        ("DetachVolume".to_owned(), Authorization::TestToken),
     ];
 
     // An old worker: one request each, a refusal that proves nothing.
