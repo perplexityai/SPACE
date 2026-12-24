@@ -22573,6 +22573,7 @@ pub(crate) mod service_tests {
             &sandbox_id,
             existing.state,
             &requested_policy,
+            None,
         )
         .expect("policy update should succeed");
         let row = crate::db::get_sandbox(&conn, &sandbox_id)
@@ -22700,6 +22701,7 @@ pub(crate) mod service_tests {
             &sandbox_id,
             existing.state,
             &requested_policy,
+            None,
         )
         .expect("policy update should succeed");
 

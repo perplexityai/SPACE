@@ -807,6 +807,12 @@ async fn grpc_writer_during_pre_handoff_drain_returns_retry_on_successor() {
             ..Default::default()
         })
         .await;
+    let guarded_wake = client
+        .guarded_wake(crate::proto::WakeRequest {
+            sandbox_id: "sandbox".to_string(),
+            ..Default::default()
+        })
+        .await;
     let stop_execution = client
         .stop_execution(crate::proto::StopExecutionRequest {
             sandbox_id: "sandbox".to_string(),
@@ -826,6 +832,7 @@ async fn grpc_writer_during_pre_handoff_drain_returns_retry_on_successor() {
         ("Update", update.map(|_| ())),
         ("GuardedCreate", guarded_create.map(|_| ())),
         ("GuardedStart", guarded_start.map(|_| ())),
+        ("GuardedWake", guarded_wake.map(|_| ())),
         ("StopExecution", stop_execution.map(|_| ())),
         ("DeleteExecution", delete_execution.map(|_| ())),
     ] {
@@ -850,10 +857,10 @@ fn from_root<B>(mut request: http::Request<B>) -> http::Request<B> {
     request
 }
 
-/// The served stack routes GuardedCreate, GuardedStart, StopExecution and
-/// DeleteExecution to their handlers, past restart admission: a request
-/// without a reference or an execution is answered InvalidArgument, never
-/// Unimplemented.
+/// The served stack routes GuardedCreate, GuardedStart, GuardedWake,
+/// StopExecution and DeleteExecution to their handlers, past restart
+/// admission: a request without a reference, a pod UID or an execution is
+/// answered InvalidArgument, never Unimplemented.
 #[tokio::test]
 async fn grpc_serves_guarded_lifecycle_methods() {
     let dir = temp_socket_dir();
@@ -894,6 +901,12 @@ async fn grpc_serves_guarded_lifecycle_methods() {
         .await;
     let start = client
         .guarded_start(crate::proto::StartRequest {
+            sandbox_id: "sandbox".to_string(),
+            ..Default::default()
+        })
+        .await;
+    let wake = client
+        .guarded_wake(crate::proto::WakeRequest {
             sandbox_id: "sandbox".to_string(),
             ..Default::default()
         })
@@ -947,6 +960,14 @@ async fn grpc_serves_guarded_lifecycle_methods() {
             "{method}: {status:?}"
         );
     }
+    let status = wake.expect_err("a request without a pod UID is refused");
+    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    assert!(
+        status
+            .message()
+            .contains("requires start_context.route_identity.pod_uid"),
+        "{status:?}"
+    );
 }
 
 #[tokio::test]

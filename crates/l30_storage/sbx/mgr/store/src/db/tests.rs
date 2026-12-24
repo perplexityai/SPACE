@@ -7450,6 +7450,102 @@ fn split_operation_receipts_survive_restart_and_preserve_route_ownership() {
     }
 }
 
+/// `bind_activation_operation_for_pod` refuses a STARTED or PAUSED row whose
+/// route names another pod, or none, and writes nothing; it binds for the
+/// row's own pod, and a retry of that operation after its receipt was
+/// written is admitted again and writes nothing. A row with no runtime isn't
+/// compared.
+#[test]
+fn bind_for_pod_compares_a_live_row_and_admits_a_retry_of_its_own_pod() {
+    use super::test_fixtures::state_write_fixtures::{assert_unchanged, snapshot};
+    let own = PodUid::parse("pod-a").unwrap();
+    let other = PodUid::parse("pod-b").unwrap();
+    for state in [SandboxState::Started, SandboxState::Paused] {
+        for row_pod in [Some(&own), None] {
+            let case = format!("{state}: row {row_pod:?}");
+            let conn = test_conn();
+            let sandbox_id = SandboxId::new();
+            let id = sandbox_id.to_string();
+            insert_test_sandbox(&conn, TestSandboxInsert::new(&id, "podbind1", state));
+            let route_attempt = SandboxActivationAttemptId::new();
+            let route = SpaceApiRouteIdentity {
+                sandbox_id: Some(sandbox_id),
+                route_generation: Some(RouteGeneration::new(4).unwrap()),
+                current_node_id: Some(pplx_space_accounts::NodeId::new()),
+                substrate_kind: Some(NodeManagedBy::Kubernetes),
+                execution_generation: Some(ExecutionGeneration::new(4).unwrap()),
+                pod_uid: row_pod.cloned(),
+                activation_attempt_id: Some(route_attempt),
+            };
+            update_space_api_route_identity(
+                &conn,
+                sandbox_id,
+                &route,
+                crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+            )
+            .unwrap();
+            let operation = SandboxActivationAttemptId::new_after(route_attempt).unwrap();
+            let before = snapshot(&conn);
+
+            for operation in [Some(operation), None] {
+                assert!(
+                    matches!(
+                        bind_activation_operation_for_pod(&conn, &id, &route, operation, &other),
+                        Err(ActivationOperationError::OtherPod)
+                    ),
+                    "{case}"
+                );
+            }
+            assert_unchanged(&case, &before, &conn);
+            if row_pod.is_none() {
+                assert!(matches!(
+                    bind_activation_operation_for_pod(&conn, &id, &route, Some(operation), &own),
+                    Err(ActivationOperationError::OtherPod)
+                ));
+                assert_unchanged(&case, &before, &conn);
+                continue;
+            }
+
+            bind_activation_operation_for_pod(&conn, &id, &route, Some(operation), &own).unwrap();
+            complete_resident_wake_operation(&conn, &id, &route, operation, state).unwrap();
+            let answered = snapshot(&conn);
+            assert_ne!(answered, before, "{case}: the receipt is written");
+            bind_activation_operation_for_pod(&conn, &id, &route, Some(operation), &own)
+                .unwrap_or_else(|error| panic!("{case}: retry: {error}"));
+            complete_resident_wake_operation(&conn, &id, &route, operation, state)
+                .unwrap_or_else(|error| panic!("{case}: retry: {error}"));
+            assert_unchanged(&case, &answered, &conn);
+        }
+    }
+    for state in [
+        SandboxState::Created,
+        SandboxState::Suspended,
+        SandboxState::Stopped,
+    ] {
+        let conn = test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, TestSandboxInsert::new(&id, "podbind2", state));
+        bind_activation_operation_for_pod(
+            &conn,
+            &id,
+            &SpaceApiRouteIdentity::default(),
+            None,
+            &other,
+        )
+        .unwrap_or_else(|error| panic!("{state}: {error}"));
+    }
+    assert!(matches!(
+        bind_activation_operation_for_pod(
+            &test_conn(),
+            &SandboxId::new().to_string(),
+            &SpaceApiRouteIdentity::default(),
+            None,
+            &other,
+        ),
+        Err(ActivationOperationError::MissingSandbox)
+    ));
+}
+
 #[test]
 fn generic_lifecycle_writers_reject_failed_targets() {
     let conn = test_conn();

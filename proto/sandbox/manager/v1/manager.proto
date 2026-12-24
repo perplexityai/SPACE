@@ -41,7 +41,10 @@ service SandboxManager {
   // metadata, so Unimplemented from these methods only means the method isn't
   // served. A sandbox-manager that doesn't serve them runs nothing for them,
   // so a caller that must deliver a reference calls these rather than Create
-  // or Start.
+  // or Start. A GuardedCreate that reuses a STARTED or PAUSED sandbox also
+  // compares the pod_uid its route names with route_identity.pod_uid: another
+  // Pod, or none on either side, is refused with FailedPrecondition before the
+  // reuse writes anything. Create doesn't compare it.
   rpc GuardedCreate(CreateRequest) returns (CreateResponse);
   rpc GuardedStart(StartRequest) returns (StartResponse);
 
@@ -146,6 +149,18 @@ service SandboxManager {
 
   // Wake a sandbox from any dormant state for guest-facing access.
   rpc Wake(WakeRequest) returns (WakeResponse);
+
+  // Wake for the Pod named in start_context.route_identity.pod_uid, which is
+  // required: a request without it is refused with InvalidArgument before
+  // anything runs. A STARTED or PAUSED sandbox whose route names another Pod,
+  // or none, is refused with FailedPrecondition, and nothing is bound,
+  // adopted or resumed. The compare runs under the sandbox's wake lock,
+  // inside the transaction that binds the activation operation. Otherwise
+  // the request runs as Wake. As for GuardedCreate and GuardedStart, an
+  // Unimplemented the Wake handler returns is answered as
+  // FailedPrecondition, so Unimplemented from this method only means it
+  // isn't served.
+  rpc GuardedWake(WakeRequest) returns (WakeResponse);
 
   // Create a snapshot of a sandbox (disk-only or full VM state).
   // For full: pause + FC snapshot + full memory file + resume.

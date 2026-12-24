@@ -65,6 +65,10 @@ pub(super) struct WakeStartConfig {
     /// The runtime upgrade to wake a stopped or suspended sandbox by, in place
     /// of its start or restore (`WakeRequest.runtime_upgrade`).
     pub(super) runtime_upgrade: Option<super::runtime_upgrade::WakeRuntimeUpgrade>,
+    /// `GuardedWake` only: the pod UID the request names. A STARTED or
+    /// PAUSED sandbox whose route names another pod, or none, is refused
+    /// under the wake lock before anything is bound, adopted or resumed.
+    pub(super) guarded_pod_uid: Option<pplx_space_k8s_ids::PodUid>,
 }
 
 impl Default for WakeStartConfig {
@@ -88,6 +92,7 @@ impl Default for WakeStartConfig {
             authoritative_route_identity: false,
             provisional_activation_attempt: false,
             runtime_upgrade: None,
+            guarded_pod_uid: None,
         }
     }
 }

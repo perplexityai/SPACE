@@ -203,6 +203,14 @@ impl SandboxManager for SandboxManagerService {
         SandboxManagerService::wake(self, request).await
     }
 
+    async fn guarded_wake(
+        &self,
+        request: Request<WakeRequest>,
+    ) -> Result<Response<WakeResponse>, Status> {
+        record_entry_sandbox_id(&request.get_ref().sandbox_id);
+        SandboxManagerService::guarded_wake(self, request).await
+    }
+
     async fn set_auto_lifecycle_policy(
         &self,
         request: Request<SetAutoLifecyclePolicyRequest>,

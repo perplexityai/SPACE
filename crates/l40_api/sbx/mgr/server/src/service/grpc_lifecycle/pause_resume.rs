@@ -526,6 +526,19 @@ impl SandboxManagerService {
                 crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::for_activation_identity(
                     &space_api_route_identity,
                 );
+            let guarded_pod_uid = if request
+                .extensions()
+                .get::<super::super::grpc_core::ComparesLivePodUid>()
+                .is_some()
+            {
+                Some(space_api_route_identity.pod_uid.clone().ok_or_else(|| {
+                    Status::invalid_argument(
+                        "GuardedWake requires start_context.route_identity.pod_uid",
+                    )
+                })?)
+            } else {
+                None
+            };
             if start_context.expected_execution_generation.is_some()
                 && start_context.activation_auto_lifecycle.is_none()
             {
@@ -562,6 +575,7 @@ impl SandboxManagerService {
                 authoritative_route_identity: start_context.route_identity.is_some(),
                 provisional_activation_attempt: false,
                 runtime_upgrade: None,
+                guarded_pod_uid,
             }
         } else {
             self.authorize_peer(&request, "Wake", ALLOW_SANDBOX_OPERATOR)?;

@@ -519,6 +519,20 @@ pub enum ActivationOperationError {
     InvalidTarget,
     #[error("activation cleanup is still pending")]
     CleanupPending,
+    /// The sandbox is STARTED or PAUSED and its route names another pod UID,
+    /// or none.
+    #[error("sandbox runs for another pod")]
+    OtherPod,
+}
+
+/// Whether `row` is STARTED or PAUSED, with no cleanup owning it, and its
+/// route names a pod UID other than `pod_uid`. A route without a pod UID, or
+/// a `pod_uid` of `None`, counts as another pod.
+pub fn route_names_another_live_pod(row: &SandboxRow, pod_uid: Option<&PodUid>) -> bool {
+    matches!(
+        row.state.unowned(),
+        Some(SandboxState::Started | SandboxState::Paused)
+    ) && (pod_uid.is_none() || row.space_api_route_identity.pod_uid.as_ref() != pod_uid)
 }
 
 /// Join an armed activation without changing its route-ownership fence. The
@@ -531,7 +545,41 @@ pub fn bind_activation_operation(
     operation: SandboxActivationAttemptId,
 ) -> std::result::Result<(), ActivationOperationError> {
     let tx = immediate_transaction(conn)?;
-    if let Some(episode) = cleanup_episode(&tx, id)?
+    bind_activation_operation_in(&tx, id, route, operation)?;
+    tx.commit().map_err(Into::into)
+}
+
+/// [`bind_activation_operation`] for the Wake of one pod. In the same
+/// transaction, before anything is written, a row that
+/// [`route_names_another_live_pod`] for `pod_uid` is refused with
+/// [`ActivationOperationError::OtherPod`], and a missing row with
+/// [`ActivationOperationError::MissingSandbox`]. With no `operation` it only
+/// compares.
+pub fn bind_activation_operation_for_pod(
+    conn: &Connection,
+    id: &str,
+    route: &SpaceApiRouteIdentity,
+    operation: Option<SandboxActivationAttemptId>,
+    pod_uid: &PodUid,
+) -> std::result::Result<(), ActivationOperationError> {
+    let tx = immediate_transaction(conn)?;
+    let row = get_sandbox(&tx, id)?.ok_or(ActivationOperationError::MissingSandbox)?;
+    if route_names_another_live_pod(&row, Some(pod_uid)) {
+        return Err(ActivationOperationError::OtherPod);
+    }
+    if let Some(operation) = operation {
+        bind_activation_operation_in(&tx, id, route, operation)?;
+    }
+    tx.commit().map_err(Into::into)
+}
+
+fn bind_activation_operation_in(
+    tx: &Connection,
+    id: &str,
+    route: &SpaceApiRouteIdentity,
+    operation: SandboxActivationAttemptId,
+) -> std::result::Result<(), ActivationOperationError> {
+    if let Some(episode) = cleanup_episode(tx, id)?
         && episode.requested_at.is_none()
     {
         if episode.execution_generation != route.execution_generation
@@ -551,7 +599,7 @@ pub fn bind_activation_operation(
             params![id, episode.id.to_string(), operation.to_string()],
         )?;
     }
-    tx.commit().map_err(Into::into)
+    Ok(())
 }
 
 /// A resident Wake has no cleanup episode. Persist fresh completion evidence

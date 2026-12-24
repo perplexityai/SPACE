@@ -7,6 +7,9 @@ fn map_activation_operation_error(error: crate::db::ActivationOperationError) ->
         | ActivationOperationError::Superseded
         | ActivationOperationError::InvalidTarget
         | ActivationOperationError::CleanupPending => Status::aborted(error.to_string()),
+        ActivationOperationError::OtherPod => Status::failed_precondition(format!(
+            "GuardedWake: {error}, not the pod the request names"
+        )),
     }
 }
 
@@ -581,6 +584,36 @@ impl SandboxManagerService {
         .await
     }
 
+    /// Binds the wake's activation operation, under the wake lock. A
+    /// `GuardedWake` (`start.guarded_pod_uid` set) first compares, in the
+    /// same transaction, the pod UID a STARTED or PAUSED row's route names
+    /// with the request's, and refuses another pod, or none, with
+    /// `FailedPrecondition` before anything is bound, adopted or resumed;
+    /// with no operation it only compares. A `Wake` with no operation does
+    /// nothing here.
+    fn bind_wake_operation(&self, sandbox_id: &str, start: &WakeStartConfig) -> Result<(), Status> {
+        match (
+            &start.guarded_pod_uid,
+            start.operation_activation_attempt_id,
+        ) {
+            (Some(pod_uid), operation) => crate::db::bind_activation_operation_for_pod(
+                &*self.db_conn()?,
+                sandbox_id,
+                &start.space_api_route_identity,
+                operation,
+                pod_uid,
+            ),
+            (None, Some(operation)) => crate::db::bind_activation_operation(
+                &*self.db_conn()?,
+                sandbox_id,
+                &start.space_api_route_identity,
+                operation,
+            ),
+            (None, None) => return Ok(()),
+        }
+        .map_err(map_activation_operation_error)
+    }
+
     async fn ensure_active_with_start(
         &self,
         sandbox_id: &str,
@@ -661,15 +694,7 @@ impl SandboxManagerService {
             if let Some(route_auth) = route_auth {
                 route_auth.authorize_sandbox(&sandbox)?;
             }
-            if let Some(operation) = start.operation_activation_attempt_id {
-                crate::db::bind_activation_operation(
-                    &*self.db_conn()?,
-                    &sandbox.id,
-                    &start.space_api_route_identity,
-                    operation,
-                )
-                .map_err(map_activation_operation_error)?;
-            }
+            self.bind_wake_operation(&sandbox.id, &start)?;
             match sandbox.state.wake_as() {
                 SandboxState::Started => {
                     // Asymmetry note: wake with `target_state = Paused`
@@ -925,15 +950,7 @@ impl SandboxManagerService {
 
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         let transition = wake_transition_for_state(sandbox.state)?;
-        if let Some(operation) = start.operation_activation_attempt_id {
-            crate::db::bind_activation_operation(
-                &*self.db_conn()?,
-                &sandbox.id,
-                &start.space_api_route_identity,
-                operation,
-            )
-            .map_err(map_activation_operation_error)?;
-        }
+        self.bind_wake_operation(&sandbox.id, &start)?;
         // A failed cleanup was refused above.
         match sandbox.state.wake_as() {
             SandboxState::Started => {

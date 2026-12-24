@@ -675,11 +675,38 @@ pub(super) fn requested_sandbox_create_auto_lifecycle_changed(
     existing.auto_lifecycle != *requested.auto_lifecycle
 }
 
+/// Refuses, with `FailedPrecondition`, a guarded call for the pod `pod_uid`
+/// on a sandbox that is STARTED or PAUSED for another pod, or whose route
+/// names none (see [`crate::db::route_names_another_live_pod`]).
+pub(super) fn refuse_another_live_pod(
+    method: &str,
+    row: &crate::db::SandboxRow,
+    pod_uid: Option<&pplx_space_k8s_ids::PodUid>,
+) -> Result<(), Status> {
+    if !crate::db::route_names_another_live_pod(row, pod_uid) {
+        return Ok(());
+    }
+    let named = |uid: Option<&pplx_space_k8s_ids::PodUid>| {
+        uid.map_or_else(|| "no pod UID".to_owned(), |uid| format!("pod UID {uid}"))
+    };
+    Err(Status::failed_precondition(format!(
+        "{method}: sandbox {} is {} for {}, and the request names {}",
+        row.id,
+        row.state,
+        named(row.space_api_route_identity.pod_uid.as_ref()),
+        named(pod_uid),
+    )))
+}
+
+/// Writes `policy` to a reused sandbox. With `live_pod_uid` set (a
+/// `GuardedCreate`), the row is read again inside the write's transaction
+/// and [`refuse_another_live_pod`] runs on it before the write.
 pub(super) fn update_existing_sandbox_create_auto_lifecycle(
     conn: &crate::db::Connection,
     sandbox_id: &str,
     state: impl Into<SandboxStatus>,
     policy: &AutoLifecyclePolicy,
+    live_pod_uid: Option<Option<&pplx_space_k8s_ids::PodUid>>,
 ) -> Result<(), Status> {
     let state = state.into();
     let mut runtime_state = if state.is_unowned(SandboxState::Started) {
@@ -689,8 +716,19 @@ pub(super) fn update_existing_sandbox_create_auto_lifecycle(
     };
     recompute_runtime_state(&mut runtime_state, policy);
 
-    let transaction = crate::db::Transaction::deferred(conn)
-        .map_err(|e| Status::internal(format!("db transaction failed: {e}")))?;
+    let transaction = match live_pod_uid {
+        None => crate::db::Transaction::deferred(conn),
+        Some(_) => crate::db::Transaction::immediate(conn),
+    }
+    .map_err(|e| Status::internal(format!("db transaction failed: {e}")))?;
+    if let Some(pod_uid) = live_pod_uid {
+        let row = crate::db::read::sandbox(&transaction, sandbox_id)
+            .map_err(|e| Status::internal(format!("db lookup failed: {e}")))?
+            .ok_or_else(|| {
+                Status::not_found(format!("requested sandbox {sandbox_id} disappeared"))
+            })?;
+        refuse_another_live_pod("GuardedCreate", &row, pod_uid)?;
+    }
     crate::db::update_auto_lifecycle_with_state(
         &transaction,
         sandbox_id,
