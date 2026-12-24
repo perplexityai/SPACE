@@ -128,7 +128,7 @@ fn ended() -> (String, Option<String>) {
 }
 
 /// What a request that may open a job does with the row's settled state.
-fn request(conn: &Connection, id: &str) -> Result<SupersededTeardownGeneration> {
+fn request(conn: &Connection, id: &str) -> Result<TeardownSuspendClaim> {
     let state = get_sandbox(conn, id)?
         .ok_or(rusqlite::Error::QueryReturnedNoRows)?
         .state;
@@ -206,15 +206,13 @@ fn no_job_opens_until_the_activation_and_its_cleanup_settle() {
     write_runtime(&conn, &id, episode, "pod-b");
     let refused = |conn: &Connection| {
         assert!(!teardown_suspend_retry_admissible(conn, &id, generation()).unwrap());
-        assert!(
-            begin_teardown_suspend_operation(conn, &id, generation())
-                .unwrap_err()
-                .is_no_rows()
+        assert_eq!(
+            begin_teardown_suspend_operation(conn, &id, generation()).unwrap(),
+            TeardownSuspendClaim::AwaitingActivation
         );
-        assert!(
-            bind_suspended_teardown_operation(conn, &id, generation())
-                .unwrap_err()
-                .is_no_rows()
+        assert_eq!(
+            bind_suspended_teardown_operation(conn, &id, generation()).unwrap(),
+            TeardownSuspendClaim::AwaitingActivation
         );
         assert_eq!(jobs(conn, &id), [ended()]);
     };

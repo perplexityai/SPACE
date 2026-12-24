@@ -1,3 +1,4 @@
+use super::teardown_suspend::{BEFORE_TEARDOWN_SUSPEND_WRITE, TeardownSuspendWrite};
 use super::*;
 use crate::proto::TeardownSuspendAction;
 use crate::service::tests::service_tests::{
@@ -443,5 +444,188 @@ async fn a_failed_drive_leaves_another_generations_job_alone() {
                 crate::db::TeardownSuspendOperationStatus::Running
             );
         }
+    }
+}
+
+/// [`prepare`] a begin with `change` landing just before `write`.
+async fn begin_with_change_before(
+    service: &SandboxManagerService,
+    id: &str,
+    write: TeardownSuspendWrite,
+    change: impl FnOnce(&SandboxManagerService, &str) + 'static,
+) -> Result<crate::proto::PrepareTeardownSuspendResponse, Status> {
+    let (changed, owned_id) = (service.clone(), id.to_owned());
+    BEFORE_TEARDOWN_SUSPEND_WRITE.with(|hook| {
+        *hook.borrow_mut() = Some((write, Box::new(move || change(&changed, &owned_id))));
+    });
+    let response = prepare(service, id, TeardownSuspendAction::BeginOrJoin).await;
+    assert!(
+        BEFORE_TEARDOWN_SUSPEND_WRITE.with(|hook| hook.borrow().is_none()),
+        "the request didn't reach {write:?}"
+    );
+    response
+}
+
+fn claim_for_cleanup(service: &SandboxManagerService, id: &str) {
+    service
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE sandboxes SET cleanup_completion = 'mark_suspended',
+                    cleanup_keep_filesystem = 1 WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+}
+
+/// A suspended row that a second activation or a cleanup takes before the
+/// request binds its job: the request waits and opens nothing.
+#[tokio::test]
+async fn a_claim_before_the_bind_is_pending() {
+    type Change = fn(&SandboxManagerService, &str);
+    let changes: [(&str, Change); 4] = [
+        ("activation", |service, id| {
+            begin_restore_in_pod_b(service, id);
+        }),
+        ("settled activation", |service, id| {
+            restore_in_pod_b(service, id, SandboxState::Started);
+        }),
+        ("cleanup", claim_for_cleanup),
+        ("delete", |service, id| {
+            crate::db::mark_deleting_superseding_activation(&service.db.lock().unwrap(), id)
+                .unwrap();
+        }),
+    ];
+    for (name, change) in changes {
+        let conn = crate::db::test_conn();
+        let id = suspended_by_pod_a(&conn);
+        let service = service_with_runtime_probe(conn, true);
+        let first = latest_job(&service, &id).job_id;
+        roll_back_in_pod_b(&service, &id);
+
+        let response =
+            begin_with_change_before(&service, &id, TeardownSuspendWrite::Open, change).await;
+        assert_eq!(
+            response
+                .map(|response| response.outcome())
+                .map_err(|error| error.to_string()),
+            Ok(crate::proto::TeardownSuspendOutcome::Pending),
+            "{name}"
+        );
+        assert!(service.teardown_suspend_drivers.is_empty(), "{name}");
+        assert_eq!(latest_job(&service, &id).job_id, first, "{name}");
+    }
+}
+
+/// The same for a started or paused row a suspend or a cleanup takes before
+/// the request begins its job.
+#[tokio::test]
+async fn a_claim_before_the_begin_is_pending() {
+    type Change = fn(&SandboxManagerService, &str);
+    let suspend: Change = |service, id| {
+        assert!(
+            crate::db::begin_suspend(&service.db.lock().unwrap(), id, LocalArtifactId::new())
+                .unwrap()
+        );
+    };
+    for (name, state, change) in [
+        ("suspend", SandboxState::Paused, suspend),
+        ("cleanup", SandboxState::Paused, claim_for_cleanup as Change),
+        (
+            "cleanup",
+            SandboxState::Started,
+            claim_for_cleanup as Change,
+        ),
+    ] {
+        let conn = crate::db::test_conn();
+        let id = suspended_by_pod_a(&conn);
+        let service = service_with_runtime_probe(conn, true);
+        let first = latest_job(&service, &id).job_id;
+        restore_in_pod_b(&service, &id, state);
+
+        let response =
+            begin_with_change_before(&service, &id, TeardownSuspendWrite::Open, change).await;
+        assert_eq!(
+            response
+                .map(|response| response.outcome())
+                .map_err(|error| error.to_string()),
+            Ok(crate::proto::TeardownSuspendOutcome::Pending),
+            "{name} {state}"
+        );
+        assert!(
+            service.teardown_suspend_drivers.is_empty(),
+            "{name} {state}"
+        );
+        assert_eq!(latest_job(&service, &id).job_id, first, "{name} {state}");
+    }
+}
+
+/// An activation that ends the job and is rolled back before the request
+/// completes it leaves nothing to complete: the request waits.
+#[tokio::test]
+async fn an_activation_before_the_completion_is_pending() {
+    let conn = crate::db::test_conn();
+    let id = suspended_by_pod_a(&conn);
+    let artifact = crate::db::teardown_suspend_status(&conn, &id)
+        .unwrap()
+        .unwrap()
+        .artifact
+        .unwrap()
+        .local_artifact_id;
+    crate::db::mark_local_artifact_backup_completed(&conn, &artifact.to_string()).unwrap();
+    let service = service_with_runtime_probe(conn, true);
+
+    assert_pending(
+        begin_with_change_before(
+            &service,
+            &id,
+            TeardownSuspendWrite::Complete,
+            roll_back_in_pod_b,
+        )
+        .await,
+    );
+    let durable = prepare(&service, &id, TeardownSuspendAction::BeginOrJoin)
+        .await
+        .unwrap();
+    assert_eq!(
+        durable.outcome(),
+        crate::proto::TeardownSuspendOutcome::Durable
+    );
+}
+
+/// A newer execution's runtime still supersedes the request.
+#[tokio::test]
+async fn a_newer_generation_before_the_write_supersedes() {
+    for state in [SandboxState::Started, SandboxState::Suspended] {
+        let conn = crate::db::test_conn();
+        let id = suspended_by_pod_a(&conn);
+        let service = service_with_runtime_probe(conn, true);
+        if state == SandboxState::Suspended {
+            roll_back_in_pod_b(&service, &id);
+        } else {
+            restore_in_pod_b(&service, &id, state);
+        }
+
+        let response =
+            begin_with_change_before(&service, &id, TeardownSuspendWrite::Open, |service, id| {
+                let newer = ExecutionGeneration::new(GENERATION + 1).unwrap();
+                let db = service.db.lock().unwrap();
+                crate::db::update_runtime_fields(
+                    &db,
+                    id.parse().unwrap(),
+                    runtime_fields(newer, 9),
+                )
+                .unwrap();
+                db.execute("UPDATE sandboxes SET state = 'started' WHERE id = ?1", [id])
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            response.outcome(),
+            crate::proto::TeardownSuspendOutcome::Superseded,
+            "{state}"
+        );
     }
 }

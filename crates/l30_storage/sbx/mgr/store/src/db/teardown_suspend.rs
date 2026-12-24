@@ -33,6 +33,17 @@ pub struct TeardownSuspendOperation {
 
 pub type SupersededTeardownGeneration = Option<ExecutionGeneration>;
 
+/// What a request to run a generation's teardown job did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TeardownSuspendClaim {
+    /// The generation's job is running. An older generation's job it replaced
+    /// is named.
+    Running(SupersededTeardownGeneration),
+    /// An activation ended the generation's last job, and the sandbox can't
+    /// take another as it is now. Nothing was written.
+    AwaitingActivation,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TeardownSuspendOperationStatus {
     Pending,
@@ -123,7 +134,7 @@ pub fn bind_suspended_teardown_operation(
     conn: &Connection,
     id: &str,
     execution_generation: ExecutionGeneration,
-) -> Result<SupersededTeardownGeneration> {
+) -> Result<TeardownSuspendClaim> {
     let tx = immediate_transaction(conn)?;
     let has_suspended_artifact = tx.query_row(
         "SELECT EXISTS (
@@ -143,13 +154,43 @@ pub fn bind_suspended_teardown_operation(
         |row| row.get::<_, bool>(0),
     )?;
     if !has_suspended_artifact {
-        return Err(Error::no_rows());
+        return refused_teardown_suspend_claim(&tx, id, execution_generation);
     }
-    let claim = ensure_teardown_suspend_operation(&tx, id, execution_generation)?;
+    run_teardown_suspend_operation(tx, id, execution_generation)
+}
+
+fn run_teardown_suspend_operation(
+    tx: Transaction<'_>,
+    id: &str,
+    execution_generation: ExecutionGeneration,
+) -> Result<TeardownSuspendClaim> {
+    let superseded = match ensure_teardown_suspend_operation(&tx, id, execution_generation) {
+        Err(error) if error.is_no_rows() => {
+            return refused_teardown_suspend_claim(&tx, id, execution_generation);
+        }
+        superseded => superseded?,
+    };
     mark_teardown_suspend_operation_running(&tx, id, execution_generation)?;
     tx.commit()?;
-    emit_teardown_suspend_lease_claim(id, execution_generation, claim);
-    Ok(claim)
+    emit_teardown_suspend_lease_claim(id, execution_generation, superseded);
+    Ok(TeardownSuspendClaim::Running(superseded))
+}
+
+/// Why the sandbox can't take the generation's job, read in the transaction
+/// that found it can't.
+fn refused_teardown_suspend_claim(
+    conn: &Connection,
+    id: &str,
+    execution_generation: ExecutionGeneration,
+) -> Result<TeardownSuspendClaim> {
+    if !teardown_suspend_ended_by_activation(conn, id, execution_generation)? {
+        return Err(Error::no_rows());
+    }
+    if runtime_execution_generation(conn, id)?.is_some_and(|current| current > execution_generation)
+    {
+        return Err(Error::invalid_query());
+    }
+    Ok(TeardownSuspendClaim::AwaitingActivation)
 }
 
 pub(super) fn ensure_teardown_suspend_operation(
@@ -252,13 +293,9 @@ pub fn begin_teardown_suspend_operation(
     conn: &Connection,
     id: &str,
     execution_generation: ExecutionGeneration,
-) -> Result<SupersededTeardownGeneration> {
+) -> Result<TeardownSuspendClaim> {
     let tx = immediate_transaction(conn)?;
-    let claim = ensure_teardown_suspend_operation(&tx, id, execution_generation)?;
-    mark_teardown_suspend_operation_running(&tx, id, execution_generation)?;
-    tx.commit()?;
-    emit_teardown_suspend_lease_claim(id, execution_generation, claim);
-    Ok(claim)
+    run_teardown_suspend_operation(tx, id, execution_generation)
 }
 
 pub(super) fn mark_teardown_suspend_operation_running(

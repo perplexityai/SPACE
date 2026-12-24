@@ -144,18 +144,24 @@ impl TerminalTeardownSuspend {
                 crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
                 started_at,
             )),
-            Self::AwaitingActivation => Some(teardown_suspend_prepare_response(
-                TeardownSuspendOutcome::Pending,
-                Some(
-                    "an activation ended this generation's suspend and the sandbox has not settled"
-                        .to_string(),
-                ),
-                crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
-                started_at,
-            )),
+            Self::AwaitingActivation => Some(awaiting_activation_response(started_at)),
             Self::Deleted => Some(deleted_teardown_suspend_response(started_at)),
         }
     }
+}
+
+fn awaiting_activation_response(
+    started_at: std::time::Instant,
+) -> Response<PrepareTeardownSuspendResponse> {
+    teardown_suspend_prepare_response(
+        TeardownSuspendOutcome::Pending,
+        Some(
+            "an activation ended this generation's suspend and the sandbox has not settled"
+                .to_string(),
+        ),
+        crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
+        started_at,
+    )
 }
 
 fn deleted_teardown_suspend_response(
@@ -213,6 +219,36 @@ fn durable_teardown_suspend_prepare_response(
         snapshot_name: None,
     });
     Ok(Response::new(response))
+}
+
+/// A step of [`SandboxManagerService::prepare_teardown_suspend`] that writes
+/// after an earlier read.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TeardownSuspendWrite {
+    Open,
+    Complete,
+}
+
+#[cfg(test)]
+type BeforeTeardownSuspendWrite = (TeardownSuspendWrite, Box<dyn FnOnce()>);
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once, on this thread, just before the named write.
+    pub(super) static BEFORE_TEARDOWN_SUSPEND_WRITE: std::cell::RefCell<Option<BeforeTeardownSuspendWrite>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn before_teardown_suspend_write(write: TeardownSuspendWrite) {
+    let hook = BEFORE_TEARDOWN_SUSPEND_WRITE.with(|hook| {
+        hook.borrow_mut()
+            .take_if(|(expected, _)| *expected == write)
+    });
+    if let Some((_, run)) = hook {
+        run();
+    }
 }
 
 /// The wake and artifact locks the teardown driver holds for its whole run.
@@ -353,6 +389,8 @@ impl SandboxManagerService {
         {
             return Ok(response);
         }
+        #[cfg(test)]
+        before_teardown_suspend_write(TeardownSuspendWrite::Open);
         if action == TeardownSuspendAction::BeginOrJoin
             && matches!(
                 status.state.unowned(),
@@ -365,7 +403,10 @@ impl SandboxManagerService {
                 &sandbox_id.to_string(),
                 execution_generation,
             ) {
-                Ok(_) => {}
+                Ok(crate::db::TeardownSuspendClaim::Running(_)) => {}
+                Ok(crate::db::TeardownSuspendClaim::AwaitingActivation) => {
+                    return Ok(awaiting_activation_response(metric_started_at));
+                }
                 Err(error) if error.is_invalid_query() => {
                     return Ok(teardown_suspend_prepare_response(
                         TeardownSuspendOutcome::Superseded,
@@ -402,7 +443,10 @@ impl SandboxManagerService {
                 &sandbox_id.to_string(),
                 execution_generation,
             ) {
-                Ok(_) => {}
+                Ok(crate::db::TeardownSuspendClaim::Running(_)) => {}
+                Ok(crate::db::TeardownSuspendClaim::AwaitingActivation) => {
+                    return Ok(awaiting_activation_response(metric_started_at));
+                }
                 Err(error) if error.is_invalid_query() => {
                     return Ok(teardown_suspend_prepare_response(
                         TeardownSuspendOutcome::Superseded,
@@ -433,11 +477,18 @@ impl SandboxManagerService {
             return durable_teardown_suspend_prepare_response(&status, metric_started_at);
         }
         if status.is_ready_for(execution_generation) {
-            self.complete_teardown_suspend_operation(
+            #[cfg(test)]
+            before_teardown_suspend_write(TeardownSuspendWrite::Complete);
+            match self.complete_teardown_suspend_operation(
                 &sandbox_id.to_string(),
                 execution_generation,
                 event_trigger,
-            )?;
+            ) {
+                Err(error) if error.code() == tonic::Code::Aborted => {
+                    return Ok(awaiting_activation_response(metric_started_at));
+                }
+                completed => completed?,
+            }
             status = {
                 let db = self.db_conn()?;
                 crate::db::read::sandbox_view(&db, &sandbox_id_string)
@@ -1326,6 +1377,8 @@ impl SandboxManagerService {
         Ok(())
     }
 
+    /// Bind the generation's running job to its backed-up artifact. Aborted if
+    /// an activation has ended that job.
     fn complete_teardown_suspend_operation(
         &self,
         sandbox_id: &str,
@@ -1340,6 +1393,16 @@ impl SandboxManagerService {
                 .map_err(|error| Status::internal(format!("db error: {error}")))?
                 .ok_or_else(|| Status::not_found("sandbox record no longer exists"))?;
             let is_ready = status.is_ready_for(execution_generation);
+            if !is_ready
+                && crate::db::read::sandbox_view(&db, sandbox_id)
+                    .teardown()
+                    .ended_by_activation(execution_generation)
+                    .map_err(|error| Status::internal(format!("db error: {error}")))?
+            {
+                return Err(Status::aborted(
+                    "an activation ended this generation's suspend",
+                ));
+            }
             let artifact_id = status
                 .artifact
                 .filter(|_| is_ready)
