@@ -1396,6 +1396,7 @@ impl KubernetesSubstrate {
         source_node: &str,
         node_group_placement: Option<&NodeGroupPlacement>,
         environment: Option<&pplx_space_sandbox_pod::PodEnvironment>,
+        egress_forward_rules: bool,
     ) -> Vec<String> {
         if !self.k8s.caches.nodes_ready() {
             return vec![source_node.to_string()];
@@ -1489,6 +1490,18 @@ impl KubernetesSubstrate {
                     .collect()
             });
         let in_set: &[std::sync::Arc<Node>] = environment_narrowed.as_deref().unwrap_or(in_set);
+        // A Pod whose policy has egress forward rules repeats
+        // `egress_forward_rules_requirement` into every ORed term the same way,
+        // so a fallback without the label is dropped here too.
+        let forward_rules_narrowed: Option<Vec<std::sync::Arc<Node>>> =
+            egress_forward_rules.then(|| {
+                in_set
+                    .iter()
+                    .filter(|node| adapter::node_publishes_egress_forward_rules(node))
+                    .cloned()
+                    .collect()
+            });
+        let in_set: &[std::sync::Arc<Node>] = forward_rules_narrowed.as_deref().unwrap_or(in_set);
         // The readiness valve is asked about **both** populations, and the
         // filter runs only if the signal looks trustworthy in each. That is the
         // conservative conjunction, not a way to have it both ways, so be

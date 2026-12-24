@@ -509,6 +509,7 @@ fn evacuation_runtime(_sandbox_owner: &SandboxOwner) -> SandboxRuntimePodMetadat
         network_policy_generation: 1,
         network_policy_authority: PolicyAuthority::Cluster,
         expected_network_policy_ref: None,
+        egress_forward_rules: false,
         volume_encryption: false,
         vcpu: None,
         memory_mib: None,

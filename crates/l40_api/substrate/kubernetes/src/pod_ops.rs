@@ -161,6 +161,10 @@ pub(super) struct SandboxPodRequestInputs<'a> {
     /// The policy reference the Pod carries, from
     /// [`crate::pod_policy_ref::PodNetworkPolicy::expected_ref`].
     pub(super) expected_network_policy_ref: Option<&'a EffectiveNetworkPolicyRef>,
+    /// Whether the policy has egress forward rules, which the Pod and its
+    /// restore shortlist then place only on nodes that publish
+    /// [`pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL`].
+    pub(super) egress_forward_rules: bool,
     /// `None` renders no node-group constraints: the gate is off, or the
     /// cluster has no generic node group.
     pub(super) node_group_placement: Option<&'a NodeGroupPlacement>,

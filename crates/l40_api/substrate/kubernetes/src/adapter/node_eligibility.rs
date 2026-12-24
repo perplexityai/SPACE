@@ -85,6 +85,16 @@ fn node_network_slot_capacity(node: &Node) -> Option<u64> {
         .or(Some(advertised))
 }
 
+/// Whether `node` satisfies
+/// [`pplx_space_sandbox_pod::egress_forward_rules_requirement`], which a Pod
+/// whose policy has egress forward rules carries.
+pub(crate) fn node_publishes_egress_forward_rules(node: &Node) -> bool {
+    node.metadata
+        .labels
+        .as_ref()
+        .is_some_and(pplx_space_sandbox_pod::node_publishes_egress_forward_rules)
+}
+
 /// Whether `node` has a network slot free for one more sandbox pod. `held`
 /// is what a pod the caller will reuse instead of creating already holds
 /// there: it's counted in the node's requests but takes no new slot.
@@ -106,6 +116,7 @@ pub(crate) fn network_slot_capacity_preflight(
     nodes: &[std::sync::Arc<Node>],
     network_slots: &NodeNetworkSlots,
     config: &SandboxPodConfigValues,
+    egress_forward_rules: bool,
 ) -> NetworkSlotCapacityPreflight {
     let selector = config.base_node_selector();
     let mut saw_capacity_node = false;
@@ -113,7 +124,10 @@ pub(crate) fn network_slot_capacity_preflight(
         let Some(node_name) = node.metadata.name.as_deref() else {
             continue;
         };
-        if !node_schedulable(node) || !selector.matches(node) {
+        if !node_schedulable(node)
+            || !selector.matches(node)
+            || (egress_forward_rules && !node_publishes_egress_forward_rules(node))
+        {
             continue;
         }
         let Some(capacity) = node_network_slot_capacity(node) else {
@@ -160,6 +174,57 @@ pub(crate) fn network_slot_headroom(
 }
 
 impl KubernetesSubstrate {
+    /// Checks that a Pod for `sandbox_id` whose policy has egress forward
+    /// rules has a node to run on, from the Node cache. Both refusals are
+    /// `Unavailable`, which the caller retries. Pinned to `pinned_node` (a
+    /// local-only restore or a stopped start), a cached node that doesn't
+    /// publish the label refuses, with a message that names the node; a node
+    /// the cache doesn't have keeps the pin, with kubelet's affinity check as
+    /// the backstop. Unpinned, it refuses when no schedulable sandbox node
+    /// publishes the label. A cold Node cache passes, and the Pod's required
+    /// affinity places it.
+    pub(crate) fn egress_forward_rules_placement(
+        &self,
+        sandbox_id: SandboxId,
+        pinned_node: Option<&str>,
+    ) -> Result<(), SubstrateError> {
+        if !self.k8s.caches.nodes_ready() {
+            return Ok(());
+        }
+        if let Some(node_name) = pinned_node {
+            return match self.k8s.caches.node_by_name(node_name) {
+                Some(node) if !node_publishes_egress_forward_rules(&node) => {
+                    Err(SubstrateError::Unavailable {
+                        message: format!(
+                            "sandbox {sandbox_id}'s network policy has egress forward rules, and \
+                             it can only run on node {node_name}, which doesn't publish the {} \
+                             node label",
+                            pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL
+                        ),
+                    })
+                }
+                _ => Ok(()),
+            };
+        }
+        let selector = self.k8s.sandbox_pod_config.base_node_selector();
+        let labeled = self.k8s.caches.nodes.state().iter().any(|node| {
+            node_schedulable(node)
+                && selector.matches(node)
+                && node_publishes_egress_forward_rules(node)
+        });
+        if labeled {
+            Ok(())
+        } else {
+            Err(SubstrateError::Unavailable {
+                message: format!(
+                    "sandbox {sandbox_id}'s network policy has egress forward rules, and no \
+                     schedulable sandbox node publishes the {} node label",
+                    pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL
+                ),
+            })
+        }
+    }
+
     /// Resolve the node a slow-create pod can be preserved on, or `None` if it
     /// isn't usefully preservable. Used by the slow-create preserve path to
     /// decide whether returning the sandbox as `started` would actually let a

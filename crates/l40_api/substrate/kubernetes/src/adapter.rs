@@ -56,8 +56,8 @@ use create_execution::create_ready_timeout_error;
 pub(crate) use create_execution::{KueueTimeoutCleanupTarget, KueueTimeoutResolution};
 pub(super) use node_eligibility::{
     NetworkSlotCapacityPreflight, network_slot_capacity_preflight, network_slot_headroom,
-    node_network_slot_available, node_not_placement_blocked, node_schedulable,
-    node_services_not_ready,
+    node_network_slot_available, node_not_placement_blocked, node_publishes_egress_forward_rules,
+    node_schedulable, node_services_not_ready,
 };
 #[cfg(test)]
 pub(super) use pooled::PooledPodEnvironment;
@@ -112,6 +112,7 @@ const MAX_LOGGED_SUSPEND_PENDING_REASON_BYTES: usize = 512;
 const MAX_SUSPEND_PENDING_REASON_LOGS: u8 = 3;
 const SUSPEND_PENDING_REASON_LOG_INTERVAL: Duration = Duration::from_secs(30);
 const NETWORK_SLOT_CAPACITY_UNAVAILABLE_REASON: &str = "network_slot_capacity_unavailable";
+const EGRESS_FORWARD_RULES_NODE_UNAVAILABLE_REASON: &str = "egress_forward_rules_node_unavailable";
 const SUSPEND_TRIGGER_METADATA: &str = "x-space-suspend-trigger";
 
 #[cfg(test)]

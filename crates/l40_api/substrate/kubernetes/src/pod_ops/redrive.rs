@@ -1152,6 +1152,10 @@ impl KubernetesSubstrate {
                     }
                 })?;
             ensure_network_policy_annotation_size(&network_policy_json)?;
+            let egress_forward_rules = network_policy.policy.has_egress_forward_rules();
+            if egress_forward_rules {
+                self.egress_forward_rules_placement(sandbox.id, None)?;
+            }
             let sandbox_owner = self.store.sandbox_owner_for_user(sandbox.user_id);
             // Inside the guard's block on purpose: a resolution failure here
             // retires the reset claim through `RedriveClaimGuard` rather than
@@ -1189,6 +1193,7 @@ impl KubernetesSubstrate {
                         network_policy_json: &network_policy_json,
                         network_policy_generation: network_policy.generation,
                         expected_network_policy_ref,
+                        egress_forward_rules,
                         node_group_placement: node_group_placement.placement(),
                         environment,
                         client_id,

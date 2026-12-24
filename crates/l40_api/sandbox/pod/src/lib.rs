@@ -223,6 +223,30 @@ pub const HOST_CPU_LABEL: &str = "space.pplx.net/host-cpu";
 /// a gateway that enforces them. A worker without it carries no label.
 pub const EGRESS_FORWARD_RULES_NODE_LABEL: &str = "space.pplx.net/egress-forward-rules";
 
+/// The value of [`EGRESS_FORWARD_RULES_NODE_LABEL`] on a worker that carries it.
+pub const EGRESS_FORWARD_RULES_NODE_LABEL_VALUE: &str = "true";
+
+/// The required node-affinity expression a Pod whose policy has egress
+/// forward rules carries in every required term:
+/// [`EGRESS_FORWARD_RULES_NODE_LABEL`] set to
+/// [`EGRESS_FORWARD_RULES_NODE_LABEL_VALUE`].
+pub fn egress_forward_rules_requirement() -> NodeSelectorRequirement {
+    NodeSelectorRequirement {
+        key: EGRESS_FORWARD_RULES_NODE_LABEL.to_string(),
+        operator: "In".to_string(),
+        values: Some(vec![EGRESS_FORWARD_RULES_NODE_LABEL_VALUE.to_string()]),
+    }
+}
+
+/// Whether a node labeled `labels` satisfies
+/// [`egress_forward_rules_requirement`].
+pub fn node_publishes_egress_forward_rules(labels: &BTreeMap<String, String>) -> bool {
+    labels
+        .get(EGRESS_FORWARD_RULES_NODE_LABEL)
+        .map(String::as_str)
+        == Some(EGRESS_FORWARD_RULES_NODE_LABEL_VALUE)
+}
+
 /// Node label carrying the bucketed SSD-headroom signal for sandbox placement.
 ///
 /// Coarse `/space/cache` headroom tier `0..=3`, keyed off disk *usage* (see
@@ -811,6 +835,10 @@ pub struct SandboxRuntimePodMetadata<'a> {
     /// reference on an upgrade's Start, so that Pod never carries one.
     /// Cluster reference only; the shim refuses any other.
     pub expected_network_policy_ref: Option<&'a EffectiveNetworkPolicyRef>,
+    /// Whether the policy in `network_policy_json` has egress forward rules.
+    /// The Pod then carries [`egress_forward_rules_requirement`] in every
+    /// required node-affinity term.
+    pub egress_forward_rules: bool,
     pub vcpu: Option<u32>,
     pub memory_mib: Option<u32>,
     /// Renders [`SANDBOX_MEMORY_DECLARED_ANNOTATION`] alongside `memory_mib`.
@@ -1967,6 +1995,9 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
                         environment_labels::environment_requirement(&reference)
                     },
                 ),
+                required_egress_forward_rules: runtime
+                    .is_some_and(|runtime| runtime.egress_forward_rules)
+                    .then(egress_forward_rules_requirement),
                 // Scoring term, suppressed whenever the pod already has a
                 // source-node preference of its own — a hard pin, a shortlist,
                 // *or* the legacy soft preference, which is the default
@@ -2165,6 +2196,8 @@ struct SandboxNodeAffinityInput<'a> {
     required_node_group_expressions: Vec<NodeSelectorRequirement>,
     /// The bound environment's node label, required in every term.
     required_environment: Option<NodeSelectorRequirement>,
+    /// [`egress_forward_rules_requirement`], required in every term.
+    required_egress_forward_rules: Option<NodeSelectorRequirement>,
     preferred_dedicated_term: Option<PreferredSchedulingTerm>,
     ssd_placement_block: bool,
     node_services_ready_block: bool,
@@ -2182,6 +2215,7 @@ fn sandbox_node_affinity(input: SandboxNodeAffinityInput<'_>) -> Option<Affinity
         extra_required_label,
         required_node_group_expressions,
         required_environment,
+        required_egress_forward_rules,
         preferred_dedicated_term,
         ssd_placement_block,
         node_services_ready_block,
@@ -2208,6 +2242,7 @@ fn sandbox_node_affinity(input: SandboxNodeAffinityInput<'_>) -> Option<Affinity
         && extra_required_label.is_none()
         && required_node_group_expressions.is_empty()
         && required_environment.is_none()
+        && required_egress_forward_rules.is_none()
         && preferred_dedicated_term.is_none()
         && !ssd_placement_block
         && !node_services_ready_block
@@ -2238,6 +2273,7 @@ fn sandbox_node_affinity(input: SandboxNodeAffinityInput<'_>) -> Option<Affinity
     }
     match_expressions.extend(required_node_group_expressions);
     match_expressions.extend(required_environment);
+    match_expressions.extend(required_egress_forward_rules);
     if ssd_placement_block {
         match_expressions.push(NodeSelectorRequirement {
             key: SSD_PLACEMENT_BLOCKED_LABEL.to_string(),

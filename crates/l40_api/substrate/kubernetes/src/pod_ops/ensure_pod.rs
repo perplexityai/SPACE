@@ -797,6 +797,27 @@ impl KubernetesSubstrate {
         // it deletes a Pod or replaces a claim, or when it builds a Pod. A pass
         // that keeps or hydrates a Pod doesn't read it.
         let mut pod_policy: Option<PodNetworkPolicy> = None;
+        // A pass that renders a new runtime upgrade, and any pass for a
+        // stopped sandbox, checks for a node that publishes the
+        // egress-forward-rules label before it claims the execution, so a
+        // refusal leaves no claim behind. Outside an evacuation, the Pod is
+        // pre-bound to the source or disk node when the pass has no storage
+        // URI.
+        if (runtime_upgrade.is_some() || materialization_lifecycle == SandboxLifecycle::Stopped)
+            && !runtime_upgrade_kept
+        {
+            let policy = self.pod_network_policy(sandbox_id).await?;
+            if policy.policy.has_egress_forward_rules() {
+                let evacuation = matches!(
+                    restore.map(|intent| &intent.pod_placement),
+                    Some(RestorePodPlacement::Evacuation { .. })
+                );
+                let pinned_node = (!evacuation && suspend_restore_storage_uri.is_none())
+                    .then_some(suspend_restore_source_node)
+                    .flatten();
+                self.egress_forward_rules_placement(sandbox_id, pinned_node)?;
+            }
+        }
         // A Pod built in a replaced Pod's place takes the replacement claim's
         // generation, above the replaced one, and this pass's activation
         // attempt.
@@ -2050,6 +2071,18 @@ impl KubernetesSubstrate {
             .pod_network_policy_for_build(sandbox.id, &mut pod_policy, build, &claim)
             .await?;
         let expected_network_policy_ref = network_policy.expected_ref(sandbox.id, build)?;
+        let egress_forward_rules = network_policy.policy.has_egress_forward_rules();
+        if egress_forward_rules {
+            let placement = self
+                .egress_forward_rules_placement(sandbox.id, pod_create_context.direct_node_name());
+            self.retire_unmaterialized_claim_on_error(
+                &sandbox,
+                &claim,
+                placement,
+                "the egress-forward-rules node",
+            )
+            .await?;
+        }
         let network_policy_generation = network_policy.generation;
         let network_policy_json = serde_json::to_string(&network_policy.policy).map_err(|err| {
             SubstrateError::Failed {
@@ -2143,6 +2176,7 @@ impl KubernetesSubstrate {
                     network_policy_json: &network_policy_json,
                     network_policy_generation,
                     expected_network_policy_ref,
+                    egress_forward_rules,
                     node_group_placement: node_group_placement.placement(),
                     environment,
                     client_id: pod_client.as_ref(),

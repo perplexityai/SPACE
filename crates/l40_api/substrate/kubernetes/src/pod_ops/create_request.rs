@@ -164,7 +164,7 @@ impl KubernetesSubstrate {
 
     /// Pass `resolved` through, retiring `claim` first when it failed and the
     /// create is still in flight.
-    async fn retire_unmaterialized_claim_on_error<T>(
+    pub(super) async fn retire_unmaterialized_claim_on_error<T>(
         &self,
         sandbox: &Sandbox,
         claim: &SandboxExecutionClaim,
@@ -428,6 +428,7 @@ impl KubernetesSubstrate {
             network_policy_json,
             network_policy_generation,
             expected_network_policy_ref,
+            egress_forward_rules,
             node_group_placement,
             environment,
             client_id,
@@ -458,6 +459,7 @@ impl KubernetesSubstrate {
             network_policy_generation,
             network_policy_authority: PolicyAuthority::Cluster,
             expected_network_policy_ref,
+            egress_forward_rules,
             vcpu: sandbox_vcpu_option(sandbox),
             memory_mib: sandbox_memory_mib_option(sandbox),
             disk_mib: sandbox_disk_mib_option(sandbox),
@@ -521,6 +523,7 @@ impl KubernetesSubstrate {
                             source,
                             node_group_placement,
                             common.environment.as_ref(),
+                            egress_forward_rules,
                         )
                     }
                     _ => Vec::new(),

@@ -14,7 +14,9 @@ use k8s_openapi::api::core::v1::Node;
 use kube::api::{Patch, PatchParams};
 use kube::{Api, Client};
 use pplx_space_capability_probe::{BinaryIdentity, binary_identity, probe_capabilities};
-use pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL;
+use pplx_space_sandbox_pod::{
+    EGRESS_FORWARD_RULES_NODE_LABEL, EGRESS_FORWARD_RULES_NODE_LABEL_VALUE as LABEL_VALUE,
+};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
@@ -30,7 +32,6 @@ pub const DEFAULT_SHIM_PATH: &str = "/usr/local/lib/space/containerd-shim-space-
 pub const SHIM_EGRESS_FORWARD_RULES_CAPABILITY: &str = "egress_forward_rules";
 
 const FIELD_MANAGER: &str = "space-node-ctl-egress-forward-rules";
-const LABEL_VALUE: &str = "true";
 
 /// How long the shim check may take, binary identity included.
 const SHIM_CHECK_TIMEOUT: Duration = Duration::from_secs(2);

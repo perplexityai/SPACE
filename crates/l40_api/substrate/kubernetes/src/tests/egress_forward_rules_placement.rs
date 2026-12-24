@@ -1,0 +1,641 @@
+//! Placement of a Pod whose network policy has egress forward rules: only on
+//! nodes that publish the forward-rules label, as the Pod's required affinity,
+//! the restore shortlist, the cold-create capacity count and the placement
+//! check before a Pod is built each decide it.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use pplx_space_sandbox_model::{
+    SandboxActivationAttemptId, SandboxId, SandboxLifecycle, SandboxTransitionTargetState,
+};
+use pplx_space_sandbox_pod::{
+    EGRESS_FORWARD_RULES_NODE_LABEL, EGRESS_FORWARD_RULES_NODE_LABEL_VALUE, SandboxPodConfigValues,
+    build_sandbox_pod, egress_forward_rules_requirement,
+};
+use pplx_space_sandbox_test_fixtures::aged;
+use pplx_space_sql_locator::sql;
+use pplx_space_substrate::fetch_sandbox;
+use uuid::Uuid;
+
+use super::*;
+use crate::adapter::{NetworkSlotCapacityPreflight, network_slot_capacity_preflight};
+use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+const URI: &str = "s3://space-test/suspend-snapshots/forward-rules?region=us-east-1";
+
+/// A schedulable sandbox node with `slots` network slots, labeled with the
+/// forward-rules label when `publishes`.
+fn node(name: &str, publishes: bool, slots: u64) -> Arc<k8s_openapi::api::core::v1::Node> {
+    node_in(&SandboxPodConfigValues::default(), name, publishes, slots)
+}
+
+fn node_in(
+    config: &SandboxPodConfigValues,
+    name: &str,
+    publishes: bool,
+    slots: u64,
+) -> Arc<k8s_openapi::api::core::v1::Node> {
+    let mut labels = config.base_node_selector().into_labels();
+    if publishes {
+        labels.insert(
+            EGRESS_FORWARD_RULES_NODE_LABEL.to_string(),
+            EGRESS_FORWARD_RULES_NODE_LABEL_VALUE.to_string(),
+        );
+    }
+    node_with_network_slots(name, labels, Some(slots), None, true, false)
+}
+
+/// A substrate whose Node cache holds `nodes`, synced when `nodes_ready`.
+fn substrate_with_node_cache(
+    nodes: &[Arc<k8s_openapi::api::core::v1::Node>],
+    nodes_ready: bool,
+) -> KubernetesSubstrate {
+    substrate_with_node_cache_and_config(nodes, nodes_ready, SandboxPodConfigValues::default())
+}
+
+/// A policy with one egress forward rule.
+pub(super) fn forward_rules_policy() -> Result<pplx_space_net_common::NetworkPolicyV1, BoxError> {
+    let mut policy = pplx_space_net_common::NetworkPolicyV1::deny_all();
+    policy.tls_interception = pplx_space_net_common::TlsInterception::On;
+    policy.egress.allow = vec![pplx_space_net_common::EgressDestinationV1::Domain(
+        "api.example.test".parse()?,
+    )];
+    policy.egress.forward_rules = vec![pplx_space_net_common::EgressForwardRuleV1 {
+        rule_id: "r1".into(),
+        destination: pplx_space_net_common::NetworkCredentialDestinationV1::new(
+            "api.example.test".parse()?,
+            None,
+            None,
+        )?,
+        target: pplx_space_net_common::EgressForwardTargetV1::new(
+            "proxy.example.net".parse()?,
+            None,
+            None,
+        )?,
+        credential_header_bindings: vec![pplx_space_net_common::CredentialHeaderBindingV1 {
+            header_name: "authorization".into(),
+            credential_reference_id: "00000000-0000-4000-8000-000000000001".parse()?,
+        }],
+    }];
+    Ok(policy)
+}
+
+/// Whether every required node-affinity term of `pod` carries the
+/// forward-rules requirement.
+fn pod_requires_forward_rules(pod: &k8s_openapi::api::core::v1::Pod) -> bool {
+    let requirement = egress_forward_rules_requirement();
+    let terms = pod
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.affinity.as_ref())
+        .and_then(|affinity| affinity.node_affinity.as_ref())
+        .and_then(|node_affinity| {
+            node_affinity
+                .required_during_scheduling_ignored_during_execution
+                .as_ref()
+        })
+        .map(|selector| selector.node_selector_terms.clone())
+        .unwrap_or_default();
+    !terms.is_empty()
+        && terms.iter().all(|term| {
+            term.match_expressions
+                .as_deref()
+                .unwrap_or_default()
+                .contains(&requirement)
+        })
+}
+
+/// The same `pod` as JSON, as the API received it.
+pub(super) fn created_pod_requires_forward_rules(pod: &serde_json::Value) -> bool {
+    serde_json::from_value::<k8s_openapi::api::core::v1::Pod>(pod.clone())
+        .is_ok_and(|pod| pod_requires_forward_rules(&pod))
+}
+
+#[test]
+fn the_capacity_count_counts_only_labeled_nodes_for_forward_rules() {
+    let config = SandboxPodConfigValues::default();
+    let full_labeled = node("labeled", true, 1);
+    let free_unlabeled = node("unlabeled", false, 8);
+    let pods = [sandbox_pod_on_node("sandbox-a", "labeled", 1, "Running")];
+    let (_, indexes, _) =
+        sandbox_pod_view::seeded_sandbox_pod_cache(pods.iter().map(|pod| (**pod).clone()));
+    let nodes = vec![full_labeled, free_unlabeled];
+
+    assert_eq!(
+        network_slot_capacity_preflight(&nodes, &indexes.network_slots, &config, false),
+        NetworkSlotCapacityPreflight::Available,
+        "without forward rules the unlabeled node's free slots count"
+    );
+    assert_eq!(
+        network_slot_capacity_preflight(&nodes, &indexes.network_slots, &config, true),
+        NetworkSlotCapacityPreflight::Full,
+        "with forward rules only the full labeled node counts"
+    );
+    assert_eq!(
+        network_slot_capacity_preflight(
+            &[node("unlabeled", false, 8)],
+            &NodeNetworkSlots::default(),
+            &config,
+            true
+        ),
+        NetworkSlotCapacityPreflight::Unknown,
+        "no labeled node leaves nothing to count"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_placement_check_needs_a_labeled_node_once_the_node_cache_is_warm() {
+    let sandbox_id = SandboxId::new();
+    let unlabeled_only = substrate_with_node_cache(&[node("unlabeled", false, 8)], true);
+    let refused = unlabeled_only
+        .egress_forward_rules_placement(sandbox_id, None)
+        .expect_err("no node publishes the label");
+    assert!(
+        matches!(&refused, SubstrateError::Unavailable { message }
+            if message.contains(EGRESS_FORWARD_RULES_NODE_LABEL)),
+        "{refused:?}"
+    );
+
+    let mut unschedulable_labels = SandboxPodConfigValues::default()
+        .base_node_selector()
+        .into_labels();
+    unschedulable_labels.insert(
+        EGRESS_FORWARD_RULES_NODE_LABEL.to_string(),
+        EGRESS_FORWARD_RULES_NODE_LABEL_VALUE.to_string(),
+    );
+    let cordoned = node_with_network_slots(
+        "labeled-cordoned",
+        unschedulable_labels,
+        Some(8),
+        None,
+        true,
+        true,
+    );
+    substrate_with_node_cache(&[cordoned], true)
+        .egress_forward_rules_placement(sandbox_id, None)
+        .expect_err("an unschedulable labeled node doesn't count");
+
+    let mixed = substrate_with_node_cache(
+        &[node("unlabeled", false, 8), node("labeled", true, 8)],
+        true,
+    );
+    mixed
+        .egress_forward_rules_placement(sandbox_id, None)
+        .expect("a labeled node places it");
+
+    let cold = substrate_with_node_cache(&[node("unlabeled", false, 8)], false);
+    cold.egress_forward_rules_placement(sandbox_id, None)
+        .expect("a cold Node cache leaves placement to the Pod's affinity");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_pinned_pod_is_refused_on_a_cached_node_without_the_label() {
+    let sandbox_id = SandboxId::new();
+    let substrate = substrate_with_node_cache(
+        &[node("unlabeled", false, 8), node("labeled", true, 8)],
+        true,
+    );
+
+    let refused = substrate
+        .egress_forward_rules_placement(sandbox_id, Some("unlabeled"))
+        .expect_err("the pinned node doesn't publish the label");
+    assert!(
+        matches!(&refused, SubstrateError::Unavailable { message } if message.contains("node unlabeled")),
+        "{refused:?}"
+    );
+    substrate
+        .egress_forward_rules_placement(sandbox_id, Some("labeled"))
+        .expect("a labeled node places it");
+    substrate
+        .egress_forward_rules_placement(sandbox_id, Some("not-in-the-cache"))
+        .expect("kubelet stays the backstop for a node the cache doesn't have");
+    substrate_with_node_cache(&[node("unlabeled", false, 8)], false)
+        .egress_forward_rules_placement(sandbox_id, Some("unlabeled"))
+        .expect("a cold Node cache keeps the pin");
+}
+
+/// The Pod's required affinity, the restore shortlist and the cold-create
+/// capacity count decide on one node set the same way: only labeled nodes,
+/// and only for a Pod whose policy has forward rules.
+#[tokio::test(flavor = "current_thread")]
+async fn the_affinity_shortlist_and_capacity_count_agree_on_one_node_set() {
+    let config = SandboxPodConfigValues {
+        restore_source_node_hard_pin: true,
+        ..SandboxPodConfigValues::default()
+    };
+    let mut nodes = vec![
+        node_in(&config, "labeled-a", true, 8),
+        node_in(&config, "labeled-b", true, 8),
+    ];
+    for idx in 0..20 {
+        nodes.push(node_in(&config, &format!("unlabeled-{idx}"), false, 8));
+    }
+    let substrate = substrate_with_node_cache_and_config(&nodes, true, config.clone());
+    let labeled = |name: &str| name.starts_with("labeled-");
+
+    let unrestricted =
+        substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None, false);
+    assert!(
+        unrestricted
+            .iter()
+            .any(|name| name.starts_with("unlabeled-")),
+        "{unrestricted:?}"
+    );
+
+    let shortlist =
+        substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None, true);
+    assert_eq!(shortlist[0], "source-node", "the source stays first");
+    assert!(
+        shortlist.iter().any(|name| name == "labeled-a")
+            && shortlist.iter().any(|name| name == "labeled-b"),
+        "{shortlist:?}"
+    );
+    assert!(
+        shortlist[1..].iter().all(|name| labeled(name)),
+        "unlabeled fallbacks must not occupy shortlist slots: {shortlist:?}"
+    );
+
+    let counted: Vec<_> = nodes
+        .iter()
+        .filter(|node| {
+            network_slot_capacity_preflight(
+                std::slice::from_ref(*node),
+                &NodeNetworkSlots::default(),
+                &config,
+                true,
+            ) == NetworkSlotCapacityPreflight::Available
+        })
+        .filter_map(|node| node.metadata.name.clone())
+        .collect();
+    assert_eq!(counted, ["labeled-a", "labeled-b"]);
+
+    let sandbox = test_sandbox_with_lifecycle("suspended");
+    let execution = SandboxExecutionRow {
+        generation: 2,
+        pod_name: "space-sbx-forward-rules-g2".to_string(),
+        pod_uid: None,
+        pod_materialized: false,
+        state: ActiveExecutionState::Creating,
+        create_age_expired: false,
+        updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        activation_attempt_id: None,
+        route_activation_id: None,
+    };
+    let owner = pplx_space_accounts::SandboxOwner::platform_user(sandbox.user_id);
+    let restore_pod = |egress_forward_rules| {
+        let request = substrate.sandbox_pod_request(
+            &sandbox,
+            &execution,
+            crate::pod_ops::SandboxPodRequestInputs {
+                sandbox_owner: &owner,
+                auto_lifecycle_json: "{}",
+                network_policy_json: "{}",
+                network_policy_generation: 0,
+                expected_network_policy_ref: None,
+                egress_forward_rules,
+                node_group_placement: None,
+                environment: None,
+                client_id: None,
+            },
+            PodCreateContext::Restore(RestoreContext::UserRestore {
+                suspend_restore_storage_uri: Some(URI),
+                suspend_restore_source_node: Some("source-node"),
+                direct_node_name: None,
+                preferred_node_name: Some("source-node"),
+                runtime_upgrade: None,
+            }),
+        );
+        build_sandbox_pod(&sandbox_pod_config(&substrate.k8s), request)
+    };
+    let pod = restore_pod(true);
+    assert!(pod_requires_forward_rules(&pod), "{pod:?}");
+    let names: Vec<String> = pod
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.affinity.as_ref())
+        .and_then(|affinity| affinity.node_affinity.as_ref())
+        .and_then(|node_affinity| {
+            node_affinity
+                .required_during_scheduling_ignored_during_execution
+                .as_ref()
+        })
+        .map(|selector| {
+            selector
+                .node_selector_terms
+                .iter()
+                .flat_map(|term| term.match_fields.clone().unwrap_or_default())
+                .flat_map(|field| field.values.unwrap_or_default())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        names[1..].iter().all(|name| labeled(name)),
+        "the Pod's ORed name terms are the shortlist's labeled nodes: {names:?}"
+    );
+    assert!(!pod_requires_forward_rules(&restore_pod(false)));
+}
+
+/// A cold create whose policy has forward rules is refused, retryably, when
+/// no node publishes the label, before anything is written.
+#[tokio::test(flavor = "current_thread")]
+async fn a_cold_create_with_forward_rules_needs_a_labeled_node() -> Result<(), BoxError> {
+    let actor = pplx_space_substrate::ActorRef::new(
+        pplx_space_accounts::UserId::from_uuid(pplx_space_db_test_fixtures::SEED_USER_ID),
+        pplx_space_accounts::OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+        pplx_space_accounts::Email::parse("forward-rules-create@example.com")?,
+    );
+    let template = pplx_space_template_model::TemplateName::parse("seed")?;
+    let template_ref = pplx_space_substrate::TemplateRef {
+        template: &template,
+        content_hash: Some("sha256:seed"),
+        boot_mode: pplx_space_substrate::CreateBootMode::Cold,
+        runtime: "fc",
+    };
+    let resources = pplx_space_substrate::SandboxResources {
+        vcpu: None,
+        memory_mib: None,
+        disk_mib: None,
+    };
+    let env = BTreeMap::new();
+    let auto_lifecycle = pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled();
+    let template_network_policy = pplx_space_net_common::NetworkPolicyV1::default();
+    let forward_rules = forward_rules_policy()?;
+    let request = |sandbox_id| CreateExecutionRequest {
+        metric_identity: SandboxApiMetricIdentity::native("create"),
+        sandbox_id,
+        actor: &actor,
+        template_ref: &template_ref,
+        resources: &resources,
+        disk_io_limits: Default::default(),
+        env: &env,
+        auto_lifecycle: &auto_lifecycle,
+        network_policy_override: Some(&forward_rules),
+        network_policy_generation: 1,
+        template_network_policy: &template_network_policy,
+        template_network_policy_generation: 1,
+        restore_from: None,
+        wait_until_ready: false,
+        command_ready_wait: None,
+        volume_encryption: false,
+        node_pool: None,
+        gpu: None,
+        client_id: None,
+        memory_declared: false,
+    };
+
+    let refused = substrate_with_node_cache(&[node("unlabeled", false, 8)], true)
+        .create_execution(request(SandboxId::new()))
+        .await
+        .err()
+        .ok_or("a create with no labeled node must be refused")?;
+    assert!(
+        matches!(&refused, SubstrateError::Unavailable { message }
+            if message.contains(EGRESS_FORWARD_RULES_NODE_LABEL)),
+        "{refused:?}"
+    );
+
+    // With a labeled node the create gets past placement, to the store this
+    // substrate can't reach.
+    let past_placement = substrate_with_node_cache(&[node("labeled", true, 8)], true)
+        .create_execution(request(SandboxId::new()))
+        .await
+        .err();
+    assert!(
+        !matches!(&past_placement, Some(SubstrateError::Unavailable { message })
+            if message.contains(EGRESS_FORWARD_RULES_NODE_LABEL)),
+        "{past_placement:?}"
+    );
+    Ok(())
+}
+
+/// A suspended sandbox with forward rules, a ready checkpoint at [`URI`], and
+/// a substrate whose synced Node cache holds `nodes`.
+async fn suspended_forward_rules_sandbox(
+    pool: &sqlx::PgPool,
+    nodes: Vec<k8s_openapi::api::core::v1::Node>,
+) -> Result<
+    (
+        SandboxId,
+        KubernetesSubstrate,
+        Arc<Mutex<Vec<serde_json::Value>>>,
+    ),
+    BoxError,
+> {
+    let sandbox_id = SandboxId::new();
+    insert_unplaced_k8s_sandbox(pool, sandbox_id, "suspended").await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET network_policy_override_json = $1,
+                network_policy_generation = 4
+          WHERE id = $2"
+    ))
+    .bind(serde_json::to_value(forward_rules_policy()?)?)
+    .bind(sandbox_id)
+    .execute(pool)
+    .await?;
+    insert_ready_full_snapshot_relative_to_lifecycle(pool, sandbox_id, URI, 0, Uuid::now_v7())
+        .await?;
+    let creates = Arc::new(Mutex::new(Vec::new()));
+    let substrate = substrate_with_store_client_proxy_port_pods_and_nodes(
+        pool.clone(),
+        mock_kubernetes_client(Arc::clone(&creates)),
+        DEFAULT_SANDBOX_PROXY_PORT,
+        Vec::new(),
+        nodes,
+    );
+    Ok((sandbox_id, substrate, creates))
+}
+
+async fn wake(
+    substrate: &KubernetesSubstrate,
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+) -> Result<Result<(), SubstrateError>, BoxError> {
+    let sandbox = fetch_sandbox(pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox must be visible")?;
+    Ok(substrate
+        .wake_execution_with_metric_identity(
+            &sandbox,
+            Duration::from_secs(1),
+            SandboxApiMetricIdentity::ecw("connect"),
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+        )
+        .await
+        .map(|_| ()))
+}
+
+async fn lease_held(pool: &sqlx::PgPool, sandbox_id: SandboxId) -> Result<bool, BoxError> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT restore_lease_token IS NOT NULL AND restore_lease_expires_at > NOW()
+           FROM sandboxes WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+async fn creating_executions(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+) -> Result<usize, BoxError> {
+    Ok(execution_rows(pool, sandbox_id)
+        .await?
+        .iter()
+        .filter(|execution| execution.active && execution.state == "creating")
+        .count())
+}
+
+fn is_placement_refusal(error: &SubstrateError) -> bool {
+    matches!(error, SubstrateError::Unavailable { message }
+        if message.contains(EGRESS_FORWARD_RULES_NODE_LABEL))
+}
+
+/// A fresh restore with no labeled node is refused before its Pod, and goes
+/// back to `suspended` with its lease and execution claim given back, so a
+/// later retry restores it once a node is labeled.
+#[tokio::test(flavor = "current_thread")]
+async fn a_fresh_restore_with_no_labeled_node_reverts_to_suspended() -> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let unlabeled = (*node("unlabeled", false, 8)).clone();
+    let (sandbox_id, substrate, creates) =
+        suspended_forward_rules_sandbox(&db.pool, vec![unlabeled]).await?;
+
+    let error = wake(&substrate, &db.pool, sandbox_id)
+        .await?
+        .expect_err("no node publishes the label");
+
+    assert!(is_placement_refusal(&error), "{error:?}");
+    assert!(creates.lock().unwrap().is_empty(), "no Pod was created");
+    let lifecycle = super::runtime_upgrade_dispatch::read_until_settled(
+        || sandbox_lifecycle(&db.pool, sandbox_id),
+        |lifecycle| lifecycle == "suspended",
+    )
+    .await?;
+    assert_eq!(lifecycle, "suspended");
+    assert!(!lease_held(&db.pool, sandbox_id).await?);
+    assert_eq!(creating_executions(&db.pool, sandbox_id).await?, 0);
+
+    let labeled = (*node("labeled", true, 8)).clone();
+    let relabeled = substrate_with_store_client_proxy_port_pods_and_nodes(
+        db.pool.clone(),
+        mock_kubernetes_client(Arc::clone(&creates)),
+        DEFAULT_SANDBOX_PROXY_PORT,
+        Vec::new(),
+        vec![labeled],
+    );
+    let retried = wake(&relabeled, &db.pool, sandbox_id).await?;
+    assert!(
+        !retried.as_ref().is_err_and(is_placement_refusal),
+        "{retried:?}"
+    );
+    let creates = creates.lock().unwrap();
+    let [pod] = creates.as_slice() else {
+        panic!("expected one Pod create, got {}", creates.len());
+    };
+    assert!(created_pod_requires_forward_rules(pod), "{pod}");
+    Ok(())
+}
+
+/// A restore that takes over a claim an earlier attempt left `restoring` is
+/// refused the same way, stays `restoring` (only a fresh claim goes back to
+/// `suspended`), and gives its lease back so the next retry claims at once.
+#[tokio::test(flavor = "current_thread")]
+async fn a_taken_over_restore_with_no_labeled_node_keeps_restoring_and_frees_its_lease()
+-> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let unlabeled = (*node("unlabeled", false, 8)).clone();
+    let (sandbox_id, substrate, creates) =
+        suspended_forward_rules_sandbox(&db.pool, vec![unlabeled]).await?;
+    substrate
+        .store
+        .begin_restore_lifecycle(sandbox_id, false)
+        .await?;
+    aged::restore_lease_lapsed(&db.pool, sandbox_id).await?;
+
+    for attempt in 0..2 {
+        let error = wake(&substrate, &db.pool, sandbox_id)
+            .await?
+            .expect_err("no node publishes the label");
+        assert!(is_placement_refusal(&error), "attempt {attempt}: {error:?}");
+        let held = super::runtime_upgrade_dispatch::read_until_settled(
+            || lease_held(&db.pool, sandbox_id),
+            |held| !held,
+        )
+        .await?;
+        assert!(!held, "attempt {attempt}: the lease must be given back");
+        assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, "restoring");
+        assert_eq!(creating_executions(&db.pool, sandbox_id).await?, 0);
+    }
+    assert!(creates.lock().unwrap().is_empty(), "no Pod was created");
+    Ok(())
+}
+
+/// The cross-node re-drive builds its successor from scratch, so it checks
+/// placement itself: with no labeled node it creates nothing and gives back
+/// the claim it reset.
+#[tokio::test(flavor = "current_thread")]
+async fn a_cross_node_redrive_with_no_labeled_node_creates_no_successor() -> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let unlabeled = (*node("unlabeled", false, 8)).clone();
+    let (sandbox_id, substrate, creates) =
+        suspended_forward_rules_sandbox(&db.pool, vec![unlabeled]).await?;
+    let restore = substrate
+        .store
+        .begin_restore_lifecycle(sandbox_id, false)
+        .await?;
+    let token = restore
+        .restore_lease_token()
+        .ok_or("a user restore carries a lease token")?;
+    let sandbox = fetch_sandbox(&db.pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox must be visible")?;
+    let owner = substrate
+        .store
+        .prepare_wake_sandbox(&sandbox, sandbox_id, Some(restore))
+        .await?;
+    let created = substrate
+        .store
+        .ensure_active_execution_claim(sandbox_id)
+        .await?;
+    substrate
+        .store
+        .assign_activation_attempt(
+            sandbox_id,
+            created.row.generation,
+            SandboxActivationAttemptId::new(),
+            SandboxTransitionTargetState::Started,
+        )
+        .await?;
+    let claim = substrate
+        .store
+        .ensure_active_execution_claim(sandbox_id)
+        .await?;
+
+    let outcome = substrate
+        .redrive_unschedulable_restore_cross_node_recorded(
+            crate::metrics::sandbox::restore::RedrivePath::Retry,
+            &owner.sandbox,
+            &claim,
+            SandboxLifecycle::Restoring,
+            Some("unlabeled"),
+            Some(URI),
+            Some(token),
+            None,
+            None,
+        )
+        .await;
+
+    let error = outcome.err().ok_or("no node publishes the label")?;
+    assert!(is_placement_refusal(&error), "{error:?}");
+    assert!(
+        creates.lock().unwrap().is_empty(),
+        "no successor was created"
+    );
+    assert_eq!(creating_executions(&db.pool, sandbox_id).await?, 0);
+    Ok(())
+}

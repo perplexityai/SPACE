@@ -515,6 +515,7 @@ fn test_runtime<'a>(
         network_policy_generation: 1,
         network_policy_authority: PolicyAuthority::Cluster,
         expected_network_policy_ref: None,
+        egress_forward_rules: false,
         vcpu: None,
         memory_mib: None,
         disk_mib: None,
@@ -2967,6 +2968,7 @@ fn placement_test_runtime<'a>(
         network_policy_generation: 1,
         network_policy_authority: PolicyAuthority::Cluster,
         expected_network_policy_ref: None,
+        egress_forward_rules: false,
         vcpu: None,
         memory_mib: None,
         disk_mib: None,
@@ -5182,4 +5184,146 @@ fn the_shim_reads_the_expected_policy_ref_annotation_by_the_same_name() {
         }),
         "shim/guarded_policy.go must declare {declaration}"
     );
+}
+
+/// The required node-affinity terms `pod` carries.
+fn required_node_terms(pod: &Pod) -> Vec<NodeSelectorTerm> {
+    pod.spec
+        .as_ref()
+        .and_then(|spec| spec.affinity.as_ref())
+        .and_then(|affinity| affinity.node_affinity.as_ref())
+        .and_then(|node_affinity| {
+            node_affinity
+                .required_during_scheduling_ignored_during_execution
+                .as_ref()
+        })
+        .map(|selector| selector.node_selector_terms.clone())
+        .unwrap_or_default()
+}
+
+/// A Pod whose policy has egress forward rules carries the forward-rules
+/// label in every required term, the ORed shortlist terms of a restore
+/// included, and differs from the same Pod without forward rules in nothing
+/// else.
+#[test]
+fn a_forward_rules_pod_requires_the_label_in_every_required_term() {
+    let env = BTreeMap::new();
+    let auto_lifecycle_json = test_auto_lifecycle_json();
+    let network_policy_json = test_network_policy_json();
+    let sandbox_owner = test_sandbox_owner();
+    let config = SandboxPodConfig {
+        restore_source_node_hard_pin: true,
+        ..test_pod_config()
+    };
+    let build = |egress_forward_rules: bool, restore: bool| {
+        let runtime = SandboxRuntimePodMetadata {
+            egress_forward_rules,
+            ..test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json)
+        };
+        let common = test_common("space-sbx-forward-rules-g2", TEST_SANDBOX_ID, 2, &env);
+        let request = if restore {
+            SandboxPodRequest::Restore {
+                stopped_materialization: None,
+                artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
+                common,
+                runtime,
+                node_group_placement: None,
+                suspend_restore_storage_uri: Some(
+                    "s3://space-test/suspend-snapshots/current?region=us-east-1",
+                ),
+                suspend_restore_source_node: Some("space-worker-a"),
+                fork_disk_restore: None,
+                restore_node_shortlist: vec![
+                    "space-worker-a".to_string(),
+                    "space-worker-b".to_string(),
+                    "space-worker-c".to_string(),
+                ],
+                extra_tolerations: &[],
+                extra_required_affinity: None,
+                runtime_upgrade: None,
+                cold_boot_target_environment: None,
+                direct_node_name: None,
+                preferred_node_name: Some("space-worker-a"),
+            }
+        } else {
+            SandboxPodRequest::OnDemand {
+                common,
+                runtime,
+                node_pool: None,
+                node_group_placement: None,
+            }
+        };
+        build_sandbox_pod(&config, request)
+    };
+    let requirement = egress_forward_rules_requirement();
+
+    for restore in [false, true] {
+        let without = build(false, restore);
+        let with = build(true, restore);
+        let terms = required_node_terms(&with);
+        assert_eq!(
+            terms.len(),
+            if restore { 3 } else { 1 },
+            "restore {restore}: {terms:?}"
+        );
+        for term in &terms {
+            assert!(
+                term.match_expressions
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(&requirement),
+                "restore {restore}: {term:?}"
+            );
+        }
+        assert!(
+            required_node_terms(&without).iter().all(|term| {
+                term.match_expressions
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .all(|expression| expression.key != EGRESS_FORWARD_RULES_NODE_LABEL)
+            }),
+            "restore {restore}: a Pod without forward rules carries no requirement"
+        );
+
+        let mut stripped = with.clone();
+        for term in stripped
+            .spec
+            .as_mut()
+            .and_then(|spec| spec.affinity.as_mut())
+            .and_then(|affinity| affinity.node_affinity.as_mut())
+            .and_then(|node_affinity| {
+                node_affinity
+                    .required_during_scheduling_ignored_during_execution
+                    .as_mut()
+            })
+            .map(|selector| selector.node_selector_terms.iter_mut())
+            .into_iter()
+            .flatten()
+        {
+            if let Some(expressions) = term.match_expressions.as_mut() {
+                expressions.retain(|expression| expression != &requirement);
+            }
+        }
+        assert_eq!(stripped, without, "restore {restore}");
+    }
+}
+
+#[test]
+fn node_publishes_egress_forward_rules_matches_only_the_published_value() {
+    let labels = |value: Option<&str>| {
+        value
+            .map(|value| {
+                BTreeMap::from([(
+                    EGRESS_FORWARD_RULES_NODE_LABEL.to_string(),
+                    value.to_string(),
+                )])
+            })
+            .unwrap_or_default()
+    };
+    assert!(node_publishes_egress_forward_rules(&labels(Some(
+        EGRESS_FORWARD_RULES_NODE_LABEL_VALUE
+    ))));
+    assert!(!node_publishes_egress_forward_rules(&labels(Some("false"))));
+    assert!(!node_publishes_egress_forward_rules(&labels(None)));
 }

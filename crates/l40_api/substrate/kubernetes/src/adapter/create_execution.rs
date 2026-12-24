@@ -100,10 +100,35 @@ impl KubernetesSubstrate {
             });
         }
 
+        // Resolved before the capacity count, which counts only the nodes the
+        // Pod's policy can run on.
+        let setup = PerSandboxSetup::from_create_request(&request);
+        let egress_forward_rules = setup.egress_forward_rules();
+        if egress_forward_rules
+            && let Err(error) = self.egress_forward_rules_placement(sandbox_id, None)
+        {
+            crate::metrics::sandbox::api::create_step_error(
+                sandbox_uuid,
+                request.metric_identity,
+                "fc",
+                Some(request.template_ref.template.as_str()),
+                "execution_create",
+                EGRESS_FORWARD_RULES_NODE_UNAVAILABLE_REASON,
+                None,
+            );
+            tracing::warn!(
+                sandbox_id = %sandbox_id,
+                %error,
+                "create_execution rejected: no node publishes the egress-forward-rules label"
+            );
+            return Err(error);
+        }
+
         match network_slot_capacity_preflight(
             &self.k8s.caches.nodes.state(),
             &self.pod_network_slots,
             &self.k8s.sandbox_pod_config,
+            egress_forward_rules,
         ) {
             NetworkSlotCapacityPreflight::Available => {}
             NetworkSlotCapacityPreflight::Unknown => {
@@ -352,7 +377,7 @@ impl KubernetesSubstrate {
                 },
             )?
             .cloned();
-            let mut setup = PerSandboxSetup::from_create_request(&request);
+            let mut setup = setup;
             setup.auto_lifecycle = self
                 .store
                 .auto_lifecycle_policy_after_claim(sandbox_id)
