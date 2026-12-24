@@ -3609,3 +3609,130 @@ async fn an_inheritor_keeps_its_override_until_the_expected_default_is_served() 
         drain_service_tasks(&service).await;
     }
 }
+
+/// A warm slot's sandbox as its first Create leaves it: started, with the
+/// template's policy at build time stored as a cluster override at
+/// generation 0 (the seed), and guarded writes required.
+async fn seeded_warm_slot(
+    seed: Egress,
+    template_manager: Arc<crate::template_resolver::fake::FakeTemplateResolver>,
+) -> (SandboxManagerService, String) {
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Started);
+    crate::db::set_network_policy_fields(
+        &conn,
+        &id,
+        Some(&stored_policy(seed)),
+        0,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
+    let mut service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions {
+            template_resolver: template_manager,
+            ..SandboxManagerServiceOptions::for_test()
+        },
+    );
+    service.requires_guarded_cluster_policy_writes = true;
+    (service, id)
+}
+
+/// The update cluster-controller sends before promoting a seeded slot: no
+/// override, inherit at generation 0 with cluster authority, and the
+/// template's policy `egress` at `generation` as the expected default, named
+/// by the template's reference.
+fn warm_slot_template_update(
+    id: &str,
+    egress: Egress,
+    generation: u64,
+) -> tonic::Request<crate::proto::SetNetworkPolicyRequest> {
+    use pplx_space_net_common::EffectiveNetworkPolicyRefScope::Template;
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+    let mut request = set_policy_request(id, None, true, 0, cluster);
+    let body = request.get_mut();
+    body.template_network_policy = Some(wire_policy(egress));
+    body.template_network_policy_generation = generation;
+    body.template_network_policy_authority = cluster;
+    guarded(
+        request,
+        &cluster_reference(Template, "seed", generation, egress),
+    )
+}
+
+/// The update replaces a seeded slot's seed with an inheriting row; sent
+/// again (after a controller restart) it changes nothing, and the slot then
+/// takes the template's later defaults as any inheriting sandbox does.
+#[tokio::test]
+async fn a_seeded_warm_slot_inherits_on_its_template_update_and_follows_later_defaults() {
+    let (service, id) =
+        seeded_warm_slot(Egress::Allow, template_manager_serving(Egress::Allow, 5)).await;
+
+    let answer = service
+        .set_network_policy(warm_slot_template_update(&id, Egress::Allow, 5))
+        .await
+        .unwrap()
+        .into_inner();
+
+    assert!(answer.inherited, "{answer:?}");
+    assert_eq!(answer.effective_generation, 5);
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert!(row.network_policy_override.is_none());
+    assert_eq!(row.network_policy_generation, 1);
+
+    service
+        .set_network_policy(warm_slot_template_update(&id, Egress::Allow, 5))
+        .await
+        .unwrap();
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert!(row.network_policy_override.is_none());
+    assert_eq!(row.network_policy_generation, 1);
+
+    service.template_network_policies.invalidate("seed").await;
+    let pushed = EffectiveNetworkPolicy::new(
+        stored_policy(Egress::Ruled),
+        6,
+        PolicyAuthority::Cluster,
+        true,
+    );
+    service
+        .template_network_policies
+        .get_or_fetch_with("seed", move |_| async move { Ok(pushed) })
+        .await
+        .unwrap();
+    let effective = service.effective_network_policy(&row).await.unwrap();
+    assert!(effective.inherited);
+    assert_eq!(effective.generation, 6);
+    assert_eq!(effective.policy, stored_policy(Egress::Ruled));
+    drain_service_tasks(&service).await;
+}
+
+/// When the template has moved since the slot's Pod was built, the update
+/// lands on the template's policy served now: named at the current
+/// generation, as cluster-controller sends it, or at the build's generation.
+#[rstest::rstest]
+#[case::named_at_the_current_generation(Egress::Ruled, 6)]
+#[case::named_at_the_build_generation(Egress::Allow, 5)]
+#[tokio::test]
+async fn a_seeded_warm_slot_update_lands_on_the_template_generation_served_now(
+    #[case] named: Egress,
+    #[case] generation: u64,
+) {
+    let (service, id) =
+        seeded_warm_slot(Egress::Allow, template_manager_serving(Egress::Ruled, 6)).await;
+
+    let answer = service
+        .set_network_policy(warm_slot_template_update(&id, named, generation))
+        .await
+        .unwrap()
+        .into_inner();
+
+    assert!(answer.inherited, "{answer:?}");
+    assert_eq!(answer.effective_generation, 6);
+    assert_eq!(
+        NetworkPolicyV1::try_from(answer.effective_policy.as_ref().unwrap()).unwrap(),
+        stored_policy(Egress::Ruled)
+    );
+    drain_service_tasks(&service).await;
+}
