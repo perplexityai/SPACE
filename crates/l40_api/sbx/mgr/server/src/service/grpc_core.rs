@@ -847,10 +847,15 @@ impl SandboxManagerService {
     /// is armed on it (a non-blocking one answers `WAKE_TRANSITION_WAIT` and
     /// starts nothing), then refuses a STARTED or PAUSED sandbox whose route
     /// names another pod, or none, with `FailedPrecondition` before it adopts,
-    /// resumes or starts anything. The resume write compares again in its own
-    /// transaction. Before route adoption the pod UID is compared again, also
-    /// when adoption has nothing to write, and inside the adoption write's own
-    /// transaction. A handler's `Unimplemented` is answered as
+    /// resumes or starts anything, and goes on from the row it compared. The
+    /// resume write compares again in its own transaction. Route adoption
+    /// compares the pod UID again on the row it reads, also when it has
+    /// nothing to write, and inside the adoption write's own transaction. The
+    /// row the answer is built from is compared too, except for a
+    /// non-blocking `WAKE_TRANSITION_WAIT`: another pod there is answered with
+    /// `FailedPrecondition` after the Wake's own writes, which stay. The row
+    /// can still change once the answer is sent, so the caller checks the
+    /// route it gets back. A handler's `Unimplemented` is answered as
     /// `FailedPrecondition` (see [`guarded_handler_status`]).
     pub(super) async fn guarded_wake(
         &self,

@@ -7503,20 +7503,21 @@ fn guarded_wake_read_compares_a_live_row_and_admits_a_retry_of_its_own_pod() {
                 continue;
             }
 
-            assert_eq!(
-                compare_guarded_wake_row(&conn, &id, &own).unwrap(),
-                GuardedWakeRead::Compared,
-                "{case}"
-            );
+            let GuardedWakeRead::Compared(read) =
+                compare_guarded_wake_row(&conn, &id, &own).unwrap()
+            else {
+                panic!("{case}: compared");
+            };
+            assert_eq!(read.state, state.into(), "{case}: the row it read");
             assert_unchanged(&case, &before, &conn);
             complete_resident_wake_operation(&conn, &id, &route, operation, state).unwrap();
             let answered = snapshot(&conn);
             assert_ne!(answered, before, "{case}: the receipt is written");
-            assert_eq!(
+            assert!(matches!(
                 compare_guarded_wake_row(&conn, &id, &own)
                     .unwrap_or_else(|error| panic!("{case}: retry: {error}")),
-                GuardedWakeRead::Compared
-            );
+                GuardedWakeRead::Compared(_)
+            ));
             complete_resident_wake_operation(&conn, &id, &route, operation, state)
                 .unwrap_or_else(|error| panic!("{case}: retry: {error}"));
             assert_unchanged(&case, &answered, &conn);
@@ -7530,11 +7531,11 @@ fn guarded_wake_read_compares_a_live_row_and_admits_a_retry_of_its_own_pod() {
         let conn = test_conn();
         let id = SandboxId::new().to_string();
         insert_test_sandbox(&conn, TestSandboxInsert::new(&id, "podbind2", state));
-        assert_eq!(
+        assert!(matches!(
             compare_guarded_wake_row(&conn, &id, &other)
                 .unwrap_or_else(|error| panic!("{state}: {error}")),
-            GuardedWakeRead::Compared
-        );
+            GuardedWakeRead::Compared(_)
+        ));
     }
     assert!(matches!(
         compare_guarded_wake_row(&test_conn(), &SandboxId::new().to_string(), &other),
@@ -7574,9 +7575,11 @@ fn guarded_wake_read_does_not_compare_an_unsettled_row() {
         .unwrap()
         .unwrap();
         let before = snapshot(&conn);
-        assert_eq!(
-            compare_guarded_wake_row(&conn, &id, &other).unwrap(),
-            GuardedWakeRead::Unsettled,
+        assert!(
+            matches!(
+                compare_guarded_wake_row(&conn, &id, &other).unwrap(),
+                GuardedWakeRead::Unsettled(_)
+            ),
             "{case}"
         );
         assert_unchanged(&case, &before, &conn);
@@ -7585,12 +7588,34 @@ fn guarded_wake_read_does_not_compare_an_unsettled_row() {
         let conn = test_conn();
         let id = SandboxId::new().to_string();
         insert_test_sandbox(&conn, TestSandboxInsert::new(&id, "podbind4", state));
-        assert_eq!(
-            compare_guarded_wake_row(&conn, &id, &other).unwrap(),
-            GuardedWakeRead::Unsettled,
+        assert!(
+            matches!(
+                compare_guarded_wake_row(&conn, &id, &other).unwrap(),
+                GuardedWakeRead::Unsettled(_)
+            ),
             "{state}"
         );
     }
+    // Create commits `created` before `complete_create` retires its armed
+    // episode. In that window no transition moves the row, and the armed
+    // episode alone makes it `Unsettled`. The fixture runs Create's own
+    // writes up to that point.
+    let conn = test_conn();
+    let id = SandboxId::new().to_string();
+    let insert = TestSandboxInsert::new(&id, "podbind5", SandboxState::Creating);
+    let uuid8 = SandboxRuntimeLabel::parse(insert.uuid8.clone()).unwrap();
+    let user = SandboxOwner::parse(insert.user.clone()).unwrap();
+    super::test_fixtures::crashed::created_with_armed_create_cleanup(
+        &conn,
+        insert.insert_params(&uuid8, &user),
+    );
+    let before = snapshot(&conn);
+    let read = compare_guarded_wake_row(&conn, &id, &other).unwrap();
+    let GuardedWakeRead::Unsettled(row) = read else {
+        panic!("armed create: compared");
+    };
+    assert_eq!(row.state, SandboxState::Created.into(), "armed create");
+    assert_unchanged("armed create", &before, &conn);
 }
 
 #[test]

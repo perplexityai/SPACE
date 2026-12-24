@@ -604,20 +604,20 @@ pub fn bind_activation_operation(
     tx.commit().map_err(Into::into)
 }
 
-/// What [`compare_guarded_wake_row`] read.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// What [`compare_guarded_wake_row`] read, with the row it read.
 pub enum GuardedWakeRead {
     /// No transition is moving the row and no activation is armed on it. A
     /// STARTED or PAUSED row names the pod UID compared.
-    Compared,
+    Compared(Box<SandboxRow>),
     /// A transition is moving the row, a cleanup owns it, or an activation
     /// is armed on it. The pod UID wasn't compared.
-    Unsettled,
+    Unsettled(Box<SandboxRow>),
 }
 
 /// The read a Wake of one pod makes under the wake lock, before it binds,
-/// adopts, resumes or starts anything. It writes nothing. A row a transition
-/// is moving, that a cleanup owns, or with an armed activation is answered
+/// adopts, resumes or starts anything. It writes nothing, and answers the row
+/// it read, so the caller decides from that one read. A row a transition is
+/// moving, that a cleanup owns, or with an armed activation is answered
 /// [`GuardedWakeRead::Unsettled`]: the pod UID it names may not be the one
 /// that activation ends with, so the caller waits for it to settle and reads
 /// it again. Otherwise, in the same transaction, a row that
@@ -653,12 +653,12 @@ pub fn compare_guarded_wake_row(
     };
     let armed = cleanup_episode(&tx, id)?.is_some_and(|episode| episode.requested_at.is_none());
     if moving || armed {
-        return Ok(GuardedWakeRead::Unsettled);
+        return Ok(GuardedWakeRead::Unsettled(Box::new(row)));
     }
     if route_names_another_live_pod(&row, Some(pod_uid)) {
         return Err(ActivationOperationError::OtherPod);
     }
-    Ok(GuardedWakeRead::Compared)
+    Ok(GuardedWakeRead::Compared(Box::new(row)))
 }
 
 fn bind_activation_operation_in(

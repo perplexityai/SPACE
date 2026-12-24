@@ -1295,12 +1295,13 @@ impl SandboxManagerService {
     /// signs afterwards would be rejected against the runtime's older
     /// identity. Adopt it here instead.
     ///
-    /// For a `GuardedWake` (`guarded_pod_uid` set) the write compares, in its
-    /// own transaction, the pod UID a STARTED or PAUSED row's route names
-    /// with `guarded_pod_uid`, and refuses another pod, or none, with
-    /// `FailedPrecondition`, writing nothing. A Wake's adoption compares the
-    /// pod UID before it calls this too, also when it has nothing to write.
-    /// A `Wake` passes `None`.
+    /// For a `GuardedWake` (`guarded_pod_uid` set) the row adoption reads,
+    /// under the same database guard and before any early return, is
+    /// compared: a STARTED or PAUSED row whose route names another pod, or
+    /// none, is refused with `FailedPrecondition` and nothing is written.
+    /// The write compares again in its own transaction. An identity with
+    /// nothing to adopt returns before that read; a Wake's adoption compares
+    /// the pod UID itself on that path. A `Wake` passes `None`.
     pub(super) fn adopt_authoritative_route_identity_for(
         &self,
         sandbox_id: SandboxId,
@@ -1350,6 +1351,15 @@ impl SandboxManagerService {
             );
             return Err(Status::not_found("sandbox not found"));
         };
+        if let Some(pod_uid) = guarded_pod_uid
+            && crate::db::route_names_another_live_pod(&sandbox, Some(pod_uid))
+        {
+            route_identity_adoption(
+                RouteIdentityAdoptionOutcome::Rejected,
+                RouteIdentityAdoptionReason::StaleOrConflict,
+            );
+            return Err(guarded_wake_other_pod_status());
+        }
         let current = sandbox.space_api_route_identity;
         let mut local = current.clone();
         if incoming.effective_substrate_kind() == Some(NodeManagedBy::Space)

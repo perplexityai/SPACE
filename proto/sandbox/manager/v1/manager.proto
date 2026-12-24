@@ -160,11 +160,17 @@ service SandboxManager {
   // on it; a non-blocking call answers WAKE_TRANSITION_WAIT then, with the
   // route the sandbox holds, and starts nothing. Then a STARTED or PAUSED
   // sandbox whose route names another Pod, or none, is refused with
-  // FailedPrecondition, and nothing is adopted, resumed or started. The
-  // resume write compares the pod_uid again in its own transaction. Before
-  // route adoption it is compared again, also when adoption has nothing to
-  // write, and the adoption write compares it once more in its own
-  // transaction. Otherwise the request runs as Wake. As for GuardedCreate
+  // FailedPrecondition, and nothing is adopted, resumed or started; the Wake
+  // goes on from the row it compared. The resume write compares the pod_uid
+  // again in its own transaction. Route adoption compares it again on the
+  // row it reads, also when it has nothing to write, and the adoption write
+  // compares it once more in its own transaction. The row the answer is
+  // built from is compared too, except for a non-blocking
+  // WAKE_TRANSITION_WAIT: a sandbox that has come to run for another Pod by
+  // then is answered with FailedPrecondition after the Wake's own writes,
+  // which stay. The sandbox can still change once the answer is sent, so the
+  // caller checks the route it gets back. Otherwise the request runs as
+  // Wake. As for GuardedCreate
   // and GuardedStart, an Unimplemented the Wake handler returns is answered
   // as FailedPrecondition, so Unimplemented from this method only means it
   // isn't served.

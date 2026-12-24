@@ -910,10 +910,11 @@ fn assert_armed_operation(
 }
 
 /// GuardedWake doesn't compare or bind on a row an activation is armed on.
-/// A blocking one waits for it to settle, writing nothing; a non-blocking
-/// one answers `WAKE_TRANSITION_WAIT` with the route the row holds, starts
-/// nothing and records no completed wake. The armed activation keeps its
-/// operation, and every row of every table is as it was.
+/// A blocking one waits for it to settle, writing nothing, until its
+/// deadline; a non-blocking one answers `WAKE_TRANSITION_WAIT` with the route
+/// the row holds, starts nothing and records no completed wake. The armed
+/// activation keeps its operation, and every row of every table is as it
+/// was.
 #[tokio::test]
 async fn guarded_wake_does_not_bind_another_pod_to_an_armed_activation() {
     for kind in [
@@ -929,15 +930,34 @@ async fn guarded_wake_does_not_bind_another_pod_to_an_armed_activation() {
                 .metadata_mut()
                 .insert("grpc-timeout", "300m".parse().unwrap());
 
+            let unsettled_wait = std::sync::Arc::new(tokio::sync::Notify::new());
+
             let answer = tokio::time::timeout(
                 std::time::Duration::from_secs(30),
-                service.guarded_wake(request),
+                super::super::activation::UNSETTLED_WAIT.scope(
+                    std::sync::Arc::clone(&unsettled_wait),
+                    service.guarded_wake(request),
+                ),
             )
             .await
             .expect("GuardedWake answers");
+            // A blocking GuardedWake waited on the unsettled row; a
+            // non-blocking one didn't.
+            let waited = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                unsettled_wait.notified(),
+            )
+            .await
+            .is_ok();
+            assert_eq!(waited, blocking, "{case}: waited on the unsettled row");
 
             if blocking {
                 let error = answer.expect_err(&case);
+                assert_eq!(
+                    error.code(),
+                    tonic::Code::DeadlineExceeded,
+                    "{case}: {error}"
+                );
                 assert!(!error.message().contains("GuardedWake"), "{case}: {error}");
             } else {
                 let answer = answer
@@ -1002,16 +1022,21 @@ async fn guarded_wake_compares_once_the_activation_settles() {
     ] {
         let case = format!("{kind:?}");
         let (id, service, _) = armed(kind);
-        let waiting = {
-            let service = service.clone();
-            let id = id.clone();
-            tokio::spawn(async move {
-                service
-                    .guarded_wake(internal_request(other_pod_wake(&id, true)))
-                    .await
-            })
-        };
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let unsettled_wait = std::sync::Arc::new(tokio::sync::Notify::new());
+        let waiting = tokio::spawn(super::super::activation::UNSETTLED_WAIT.scope(
+            std::sync::Arc::clone(&unsettled_wait),
+            {
+                let service = service.clone();
+                let request = internal_request(other_pod_wake(&id, true));
+                async move { service.guarded_wake(request).await }
+            },
+        ));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            unsettled_wait.notified(),
+        )
+        .await
+        .expect("GuardedWake waits on the unsettled row");
         assert!(
             !waiting.is_finished(),
             "{case}: GuardedWake waits for the row"
@@ -1215,5 +1240,166 @@ async fn guarded_wake_compares_the_pod_before_adoption_that_writes_nothing() {
             "{case}: no completed wake is recorded"
         );
         assert_unchanged(case, &swapped, &service.db_conn().unwrap());
+    }
+}
+
+/// Start and Stop don't take the wake lock, so after a resident Wake's own
+/// writes and its gateway push the row can come to run for another pod
+/// before the Wake reads the row its answer is built from. GuardedWake
+/// compares that row and answers `FailedPrecondition`, blocking or not,
+/// writing nothing more; Wake answers with the route the row holds. With no
+/// swap, GuardedWake answers as Wake does.
+#[tokio::test]
+async fn guarded_wake_compares_the_row_its_answer_is_built_from() {
+    for blocking in [true, false] {
+        for (guarded, swap) in [(true, true), (false, true), (true, false)] {
+            let case = format!("guarded {guarded}, swap {swap}, blocking {blocking}");
+            let (id, service) = live(SandboxState::Started, Some(POD_A));
+            let barrier =
+                std::sync::Arc::new(crate::service::cleanup_executor::TestAdmissionBarrier {
+                    entered: tokio::sync::Notify::new(),
+                    release: tokio::sync::Semaphore::new(0),
+                });
+            let wake = tokio::spawn(super::super::activation::ROUTE_PUSH_APPLIED.scope(
+                (),
+                super::super::activation::ANSWER_BARRIER.scope(std::sync::Arc::clone(&barrier), {
+                    let service = service.clone();
+                    let request = internal_request(wake_request(&id, Some(POD_A), blocking));
+                    async move {
+                        if guarded {
+                            service.guarded_wake(request).await
+                        } else {
+                            service.wake(request).await
+                        }
+                    }
+                }),
+            ));
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                barrier.entered.notified(),
+            )
+            .await
+            .expect("the Wake reaches its answer");
+            let written = {
+                let conn = service.db_conn().unwrap();
+                if swap {
+                    name_pod(&conn, &id, Some(POD_B));
+                }
+                snapshot(&conn)
+            };
+            barrier.release.add_permits(1);
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(30), wake)
+                .await
+                .expect("the Wake answers")
+                .unwrap();
+            if guarded && swap {
+                let (code, message) = outcome(&id, answer);
+                assert_eq!(code, tonic::Code::FailedPrecondition, "{case}: {message}");
+                assert!(
+                    message.starts_with("GuardedWake: sandbox runs for another pod"),
+                    "{case}: {message}"
+                );
+                assert_unchanged(&case, &written, &service.db_conn().unwrap());
+            } else {
+                let answer = answer
+                    .unwrap_or_else(|error| panic!("{case}: {error}"))
+                    .into_inner();
+                assert_eq!(
+                    answer
+                        .route_identity
+                        .and_then(|route| route.pod_uid)
+                        .as_deref(),
+                    Some(if swap { POD_B } else { POD_A }),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// Create commits CREATED before it retires its armed episode, so in that
+/// window no transition moves the row and the armed episode alone makes it
+/// unsettled. A blocking GuardedWake waits on it until its deadline and
+/// starts nothing; a non-blocking one answers `WAKE_TRANSITION_WAIT`. Every
+/// row of every table is as it was.
+#[tokio::test]
+async fn guarded_wake_waits_on_a_created_row_with_an_armed_create() {
+    for blocking in [true, false] {
+        let case = format!("blocking {blocking}");
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
+        crate::db::test_fixtures::crashed::created_with_armed_create_cleanup(
+            &conn,
+            crate::db::InsertSandboxParams {
+                guest_image: Default::default(),
+                id: &id,
+                uuid8: &pplx_space_sandbox_model::SandboxRuntimeLabel::from_sandbox_id(sandbox_id),
+                state: SandboxState::Creating.into(),
+                template: "seed",
+                template_hash: Some("hash"),
+                user: &pplx_space_accounts::SandboxOwner::parse("user").unwrap(),
+                runtime: pplx_space_execution_spec::RuntimeKind::Firecracker.alias(),
+                snapshots_enabled: false,
+                rootfs_size_mb: None,
+                disk_io_limits: Default::default(),
+                pool_template: None,
+                volume_encryption: false,
+                process_env: &std::collections::BTreeMap::new(),
+                auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+                network_policy_override: None,
+                network_policy_generation: 0,
+                network_policy_authority: PolicyAuthority::Cluster,
+                auto_lifecycle_authority: PolicyAuthority::Cluster,
+            },
+        );
+        let service = SandboxManagerService::for_test(conn);
+        let before = snapshot(&service.db_conn().unwrap());
+        let mut request = internal_request(wake_request(&id, Some(POD_B), blocking));
+        request
+            .metadata_mut()
+            .insert("grpc-timeout", "300m".parse().unwrap());
+        let unsettled_wait = std::sync::Arc::new(tokio::sync::Notify::new());
+
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            super::super::activation::UNSETTLED_WAIT.scope(
+                std::sync::Arc::clone(&unsettled_wait),
+                service.guarded_wake(request),
+            ),
+        )
+        .await
+        .expect("GuardedWake answers");
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            unsettled_wait.notified(),
+        )
+        .await
+        .is_ok();
+        assert_eq!(waited, blocking, "{case}: waited on the unsettled row");
+
+        if blocking {
+            let error = answer.expect_err(&case);
+            assert_eq!(
+                error.code(),
+                tonic::Code::DeadlineExceeded,
+                "{case}: {error}"
+            );
+        } else {
+            let answer = answer
+                .unwrap_or_else(|error| panic!("{case}: {error}"))
+                .into_inner();
+            assert_eq!(
+                answer.transition,
+                crate::proto::WakeTransition::Wait as i32,
+                "{case}"
+            );
+            take_inventory_publish(&service, &id, &case);
+        }
+        assert!(
+            service.auto_lifecycle.last_wake_completed_at(&id).is_none(),
+            "{case}: no completed wake is recorded"
+        );
+        assert_unchanged(&case, &before, &service.db_conn().unwrap());
     }
 }
