@@ -19,7 +19,7 @@ use nix::sys::stat::Mode;
 use pplx_space_atomic_file::{Durability, WriteOptions, write_at_with};
 use pplx_space_nofollow_fs::contained_copy::require_single_link_regular_file;
 
-use super::{DriveLock, FileDrive, io_error, walk_error};
+use super::{DriveLock, FileDrive, open_error, walk_error};
 use crate::DriveError;
 
 /// The name of a drive's save counter in the drive's directory.
@@ -96,7 +96,7 @@ impl FileDrive {
             .map_err(|errno| match errno {
                 // The name is a symbolic link.
                 Errno::ELOOP => DriveError::Unsafe,
-                errno => io_error(errno.into()),
+                errno => open_error(errno.into()),
             })?;
         let path = self.directory.join(SAVE_COUNTER_FILE_NAME);
         require_single_link_regular_file(&self.root, &path, &file).map_err(walk_error)?;

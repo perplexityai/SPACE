@@ -58,8 +58,8 @@ use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
 use nix::errno::Errno;
-use nix::fcntl::{OFlag, openat};
-use nix::sys::stat::Mode;
+use nix::fcntl::{OFlag, open, openat};
+use nix::sys::stat::{Mode, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use pplx_space_byte_size::DiskSize;
 use pplx_space_nofollow_fs::contained_copy::{
@@ -137,7 +137,11 @@ impl FileDrive {
     /// Makes the drive's directory and its file of `size` bytes, all of it
     /// a hole, where they are absent, and returns once they are durable.
     ///
-    /// It never makes the root. A file that is there keeps its length and
+    /// It never makes the root, and it opens the root once: the walk to
+    /// the drive's directory, the making of it and the last sync are in
+    /// the root that it opened. A directory that has the root's path by
+    /// then gets nothing, and the last look fails the call: no drive is
+    /// at the drive's path. A file that is there keeps its length and
     /// its data, whatever `size` is, with one exception: a file of length
     /// zero holds no data and gets the size. So a `create` that a crash cut
     /// short is finished by the next one. A `create` that fails can leave
@@ -189,7 +193,13 @@ impl FileDrive {
         self.require_lock(lock)?;
         self.refuse_retired()?;
         refuse_discarded(lock)?;
-        let directory = self.open_or_make_directory(&self.directory)?;
+        self.create_in(&self.open_root()?, size)
+    }
+
+    /// What `create` does after its checks, in `root`: the root, open.
+    /// It looks the root up by its path nowhere.
+    fn create_in(&self, root: &File, size: DiskSize) -> Result<(), DriveError> {
+        let directory = open_or_make_directory_in(root, self.directory_name()?)?;
         let file = open_or_make_file(&directory)?;
         let metadata = self.checked_metadata(&file)?;
         if metadata.len() == 0 {
@@ -204,7 +214,9 @@ impl FileDrive {
             }
             file.set_len(size.as_bytes()).map_err(DriveError::Io)?;
         }
-        file.sync_all().map_err(DriveError::Io)?;
+        // The file before the directories: a name that is durable leads
+        // to a file that has its size.
+        sync_file(&file).map_err(DriveError::Io)?;
         sync_directory(&directory).map_err(DriveError::Io)?;
         #[cfg(test)]
         {
@@ -220,10 +232,18 @@ impl FileDrive {
         // Each time, not only when this call made the directory: a call
         // that made it and stopped before this sync has no later call that
         // knows of it.
-        File::open(&self.root)
-            .and_then(|root| sync_directory(&root))
-            .map_err(DriveError::Io)?;
-        Ok(())
+        sync_directory(root).map_err(DriveError::Io)
+    }
+
+    /// Opens the root, and no symbolic link at its name.
+    fn open_root(&self) -> Result<File, DriveError> {
+        // As the shared walk opens it: after a `/` or a `.` at the end
+        // the OS would follow a link at the root's name.
+        let root: PathBuf = self.root.components().collect();
+        let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        open(root.as_path(), flags, Mode::empty())
+            .map(File::from)
+            .map_err(|errno| open_error(errno.into()))
     }
 
     /// Retires the drive: writes the record that the drive's name is used
@@ -329,9 +349,10 @@ impl FileDrive {
     }
 
     fn sync_root(&self) -> Result<(), DriveError> {
-        File::open(&self.root)
-            .and_then(|root| sync_directory(&root))
-            .map_err(io_error)
+        let root = File::open(&self.root).map_err(open_error)?;
+        // Not as the error of the open: what a sync answers says nothing
+        // of the kind of a name.
+        sync_directory(&root).map_err(io_error)
     }
 
     /// Refuses a directory that holds a name that is not the drive's and
@@ -416,7 +437,8 @@ impl FileDrive {
             Err(Errno::ENOENT) => Ok(None),
             // The name is a symbolic link, a directory where a file is to
             // be made, or a socket.
-            Err(Errno::ELOOP | Errno::EISDIR | Errno::ENXIO) => Err(DriveError::Unsafe),
+            Err(Errno::ELOOP | Errno::EISDIR) => Err(DriveError::Unsafe),
+            Err(errno) if is_socket_answer(errno) => Err(DriveError::Unsafe),
             Err(errno) => Err(DriveError::Io(errno.into())),
         }
     }
@@ -554,6 +576,44 @@ fn make_directory(path: &Path) -> Result<(), DriveError> {
     }
 }
 
+/// Opens the directory at `name` in `parent`, and makes it (0700) where it
+/// is absent. Another call can have made it since the look: one that is
+/// there is taken as made.
+fn open_or_make_directory_in(parent: &File, name: &OsStr) -> Result<File, DriveError> {
+    match open_directory_in(parent, name) {
+        Err(DriveError::Missing) => {
+            match mkdirat(parent, name, Mode::S_IRWXU) {
+                Ok(()) | Err(Errno::EEXIST) => {}
+                Err(errno) => return Err(io_error(errno.into())),
+            }
+            open_directory_in(parent, name)
+        }
+        other => other,
+    }
+}
+
+/// Opens the directory at `name` in `parent`, from the descriptor of
+/// `parent`: what is at the path of `parent` now has no part in it.
+fn open_directory_in(parent: &File, name: &OsStr) -> Result<File, DriveError> {
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    match openat(parent, name, flags, Mode::empty()) {
+        Ok(directory) => Ok(File::from(directory)),
+        Err(Errno::ENOENT) => Err(DriveError::Missing),
+        // The name is not a directory. A symbolic link answers so too, or
+        // with the first of the two.
+        Err(Errno::ELOOP | Errno::ENOTDIR) => Err(DriveError::Unsafe),
+        Err(errno) => Err(DriveError::Io(errno.into())),
+    }
+}
+
+/// Whether `errno` is what an open answers for the name of a socket: ENXIO
+/// on Linux, EOPNOTSUPP on macOS. Both count on every OS, so that the tests
+/// of the second number run wherever the tests run. Only the error of an
+/// open is asked: see [`open_error`].
+fn is_socket_answer(errno: Errno) -> bool {
+    matches!(errno, Errno::ENXIO | Errno::EOPNOTSUPP)
+}
+
 /// Opens the drive's file in `directory`, the drive's directory, and makes
 /// it (0600) where it is absent.
 ///
@@ -572,7 +632,8 @@ fn open_or_make_file(directory: &File) -> Result<File, DriveError> {
     .map(File::from)
     .map_err(|errno| match errno {
         // The name is a symbolic link, a directory, or a socket.
-        Errno::ELOOP | Errno::EISDIR | Errno::ENXIO => DriveError::Unsafe,
+        Errno::ELOOP | Errno::EISDIR => DriveError::Unsafe,
+        errno if is_socket_answer(errno) => DriveError::Unsafe,
         errno => DriveError::Io(errno.into()),
     })
 }
@@ -599,10 +660,34 @@ thread_local! {
 fn walk_error(error: ContainedCopyError) -> DriveError {
     match error {
         ContainedCopyError::Escape { .. } => DriveError::Unsafe,
+        // The walk names the call that failed. Its opens are opens of a
+        // name; its look at a file that is open is not.
+        ContainedCopyError::Io {
+            op: WALK_OPEN,
+            source,
+            ..
+        } => open_error(source),
         ContainedCopyError::Io { source, .. } => io_error(source),
     }
 }
 
+/// How the shared walk names a failed open in its error.
+const WALK_OPEN: &str = "open";
+
+/// The error of the open of a name. Here, and nowhere else, EOPNOTSUPP is
+/// [`DriveError::Unsafe`]: macOS answers it for the name of a socket.
+fn open_error(error: io::Error) -> DriveError {
+    if error.raw_os_error() == Some(Errno::EOPNOTSUPP as i32) {
+        return DriveError::Unsafe;
+    }
+    io_error(error)
+}
+
+/// The error of a call that opens no name: a sync, a mkdir, a look at a
+/// path. EOPNOTSUPP stays an I/O error with its source here. On Linux it
+/// is the number of ENOTSUP, which a file system answers for a call that
+/// it does not have, and [`DriveError::Unsafe`] is a word on what is at a
+/// name, not on what the file system can do.
 fn io_error(error: io::Error) -> DriveError {
     // The name is a socket: the open itself refuses it.
     if error.raw_os_error() == Some(Errno::ENXIO as i32) {
@@ -641,9 +726,10 @@ thread_local! {
     static FAIL_NEXT_FILE_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Syncs a drive's file for `flush`, data and metadata. Outside a test
-/// build it is the sync and nothing else. A test can tell that a call
-/// synced the file, and can make one call fail, which no file on a
+/// Syncs a drive's file, data and metadata. Every sync of a drive's file
+/// goes through here. Outside a test build it is the sync and nothing
+/// else. A test can tell that a call synced the file, and where among its
+/// syncs of directories, and can make one call fail, which no file on a
 /// healthy disk does.
 fn sync_file(file: &File) -> io::Result<()> {
     #[cfg(test)]

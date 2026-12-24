@@ -10,12 +10,14 @@ use std::time::Duration;
 use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 use nix::sys::stat::Mode;
 use pplx_space_byte_size::DiskSize;
+use pplx_space_nofollow_fs::contained_copy::{ContainedCopyError, open_contained};
 use tempfile::TempDir;
 
 use super::{
     ATTACHED_ONCE_FILE_NAME, DISCARDED_DIRECTORY_NAME, DISK_FILE_NAME, DriveLock,
     FAIL_NEXT_FILE_SYNC, FileDrive, KEPT_DIRECTORY_NAME, LOCK_FILE_NAME, RETIRED_DIRECTORY_NAME,
-    SAVE_COUNTER_FILE_NAME, SYNCED, make_directory, open_or_make_file,
+    SAVE_COUNTER_FILE_NAME, SYNCED, WALK_OPEN, io_error, is_socket_answer, make_directory,
+    open_error, open_or_make_file, walk_error,
 };
 use crate::tests::model::{check_drive_backend_model, check_drive_backend_model_on_walks};
 use crate::tests::{Endpoint, assert_drive_backend_contract};
@@ -475,26 +477,37 @@ fn synced_by(call: impl FnOnce()) -> Vec<(u64, u64)> {
     SYNCED.take()
 }
 
-/// Runs `create` on `host`, under a lock taken before, and gives the
-/// directories it synced, in order.
-fn directories_synced_by_create(host: &Host) -> Vec<(u64, u64)> {
+/// Runs `create` on `host`, under a lock taken before, and gives what it
+/// synced, in order.
+fn synced_by_create(host: &Host) -> Vec<(u64, u64)> {
     let mut lock = host.lock();
     synced_by(|| host.drive().create(&mut lock, size()).unwrap())
+}
+
+/// What a `create` syncs, in its order: the drive's file first, so that a
+/// name that is durable leads to a file that has its size, then the
+/// drive's directory, then the root.
+fn create_order(host: &Host) -> [(u64, u64); 3] {
+    [
+        id_of(&host.file()),
+        id_of(&host.directory()),
+        id_of(&host.root),
+    ]
 }
 
 /// The root holds the name of the drive's directory, so a new drive is
 /// durable only when the root is synced too.
 #[test]
-fn create_syncs_the_directory_and_the_root_when_it_makes_the_directory() {
+fn create_syncs_the_file_then_the_directory_then_the_root_when_it_makes_the_directory() {
     let host = Host::empty();
-    let synced = directories_synced_by_create(&host);
-    assert_eq!(synced, [id_of(&host.directory()), id_of(&host.root)]);
+    let synced = synced_by_create(&host);
+    assert_eq!(synced, create_order(&host));
 }
 
 /// A `create` that made the directory and stopped before its sync of the
 /// root leaves that sync to the next one, which finds the directory.
 #[test]
-fn create_syncs_the_directory_and_the_root_when_it_finds_the_directory() {
+fn create_syncs_the_file_then_the_directory_then_the_root_when_it_finds_the_directory() {
     let with_directory = Host::empty();
     fs::create_dir(with_directory.directory()).unwrap();
     let cases = [
@@ -503,8 +516,55 @@ fn create_syncs_the_directory_and_the_root_when_it_finds_the_directory() {
         ("a whole drive", Host::with_drive()),
     ];
     for (case, host) in cases {
-        let want = [id_of(&host.directory()), id_of(&host.root)];
-        assert_eq!(directories_synced_by_create(&host), want, "{case}");
+        let synced = synced_by_create(&host);
+        assert_eq!(synced, create_order(&host), "{case}");
+    }
+}
+
+/// `create` holds one descriptor of the root. Another directory takes the
+/// root's path after the open: the drive is made in the root that was
+/// opened, and the directory now at the path gets nothing. No drive is at
+/// the drive's path then, which the last look of `create` answers.
+#[test]
+fn create_makes_nothing_in_a_directory_that_took_the_roots_path_and_answers_missing() {
+    let host = Host::empty();
+    let drive = host.drive();
+    let opened = drive.open_root().unwrap();
+    let moved = host.outside("moved-root");
+    fs::rename(&host.root, &moved).unwrap();
+    fs::create_dir(&host.root).unwrap();
+
+    let mut answer = None;
+    let synced = synced_by(|| answer = Some(drive.create_in(&opened, size())));
+    let error = answer.unwrap().unwrap_err();
+    assert!(is_missing(&error), "{error:?}");
+    assert_eq!(
+        names_in(&host.root),
+        [""; 0],
+        "create made a name in the directory that took the root's path"
+    );
+    let directory = moved.join(DIRECTORY);
+    assert_eq!(
+        names_in(&directory),
+        [DISK_FILE_NAME, SAVE_COUNTER_FILE_NAME]
+    );
+    let file = directory.join(DISK_FILE_NAME);
+    assert_eq!(fs::symlink_metadata(&file).unwrap().len(), SIZE_BYTES);
+    assert_eq!(synced, [id_of(&file), id_of(&directory)]);
+}
+
+/// The root is opened as the shared walk opens it: a symbolic link at its
+/// name is refused, also when the name ends in a `/` or a `.`, after which
+/// the OS would follow the link.
+#[test]
+fn the_root_is_not_opened_through_a_symbolic_link_at_its_name() {
+    let mut host = Host::empty();
+    host.link_root();
+    for end in ["", "/", "/."] {
+        let root = PathBuf::from(format!("{}{end}", host.root.display()));
+        let drive = FileDrive::new(&root, DIRECTORY, false).unwrap();
+        let error = drive.open_root().unwrap_err();
+        assert!(is_unsafe(&error), "{end:?}: {error:?}");
     }
 }
 
@@ -719,15 +779,12 @@ fn with_a_counter_and_no_size() -> Host {
 }
 
 /// The counter's name is in the drive's directory, so that directory is
-/// the one to sync for it, before the two syncs that every `create` makes.
+/// the one to sync for it, before the syncs that every `create` makes.
 #[test]
 fn create_syncs_the_directory_of_a_counter_that_it_finds_with_no_size() {
     let host = with_a_counter_and_no_size();
-    let directory = id_of(&host.directory());
-    assert_eq!(
-        directories_synced_by_create(&host),
-        [directory, directory, id_of(&host.root)]
-    );
+    let [file, directory, root] = create_order(&host);
+    assert_eq!(synced_by_create(&host), [directory, file, directory, root]);
 }
 
 /// The sync of a found counter's name comes before the size. With the size
@@ -1070,6 +1127,80 @@ fn prepare_refuses_what_is_not_a_regular_file_in_a_directory() {
         "file at the directory",
         |host| host.put_file_at_directory(),
         is_unsafe,
+    );
+}
+
+/// macOS refuses the open of a socket's name with EOPNOTSUPP, where Linux
+/// answers ENXIO. No socket on Linux gives the second number, so the tests
+/// hand it to the mappings; the sockets of the tests above give the first.
+fn the_number_of_macos() -> io::Error {
+    io::Error::from_raw_os_error(nix::errno::Errno::EOPNOTSUPP as i32)
+}
+
+/// Whether `error` is an I/O error that kept the number of macOS as its
+/// source.
+fn is_io_with_the_number_of_macos(error: &DriveError) -> bool {
+    matches!(error, DriveError::Io(source)
+        if source.raw_os_error() == the_number_of_macos().raw_os_error())
+}
+
+/// An error of the shared walk, from its call `op`, with the number.
+fn of_the_walk(op: &'static str) -> ContainedCopyError {
+    ContainedCopyError::Io {
+        op,
+        path: PathBuf::new(),
+        source: the_number_of_macos(),
+    }
+}
+
+#[test]
+fn the_number_that_macos_answers_for_the_open_of_a_socket_is_unsafe() {
+    let of_an_open = open_error(the_number_of_macos());
+    assert!(is_unsafe(&of_an_open), "{of_an_open:?}");
+}
+
+/// The open of the drive's file and the open of a record or a lock file
+/// ask `is_socket_answer` for the number that the open gave. No open on
+/// Linux gives it the number of macOS, and no test makes one of those
+/// opens fail with a number that names no socket, so the two are handed
+/// to it here.
+#[test]
+fn the_number_of_macos_is_a_socket_answer_and_a_refused_permission_is_not() {
+    assert!(is_socket_answer(nix::errno::Errno::EOPNOTSUPP));
+    assert!(!is_socket_answer(nix::errno::Errno::EACCES));
+}
+
+/// On Linux the same number is what a file system answers for a call that
+/// it does not have: a sync of a directory, a mkdir.
+#[test]
+fn the_number_of_macos_stays_an_io_error_of_a_call_that_opens_no_name() {
+    let of_a_sync = io_error(the_number_of_macos());
+    assert!(is_io_with_the_number_of_macos(&of_a_sync), "{of_a_sync:?}");
+}
+
+#[test]
+fn the_number_of_macos_is_unsafe_from_an_open_of_the_walk() {
+    let of_an_open = walk_error(of_the_walk(WALK_OPEN));
+    assert!(is_unsafe(&of_an_open), "{of_an_open:?}");
+}
+
+#[test]
+fn the_number_of_macos_stays_an_io_error_from_a_look_of_the_walk() {
+    let of_a_look = walk_error(of_the_walk("stat"));
+    assert!(is_io_with_the_number_of_macos(&of_a_look), "{of_a_look:?}");
+}
+
+/// The mapping tells an open of the walk by the name that the walk gives
+/// it. With another name there, a socket on macOS would be an I/O error,
+/// and no socket on Linux would show it.
+#[test]
+fn the_walk_names_a_refused_open_as_the_mapping_reads_it() {
+    let host = Host::with_drive();
+    host.put_socket_at_file();
+    let refused = open_contained(&host.root, &host.file()).unwrap_err();
+    assert!(
+        matches!(&refused, ContainedCopyError::Io { op, .. } if *op == WALK_OPEN),
+        "{refused:?}"
     );
 }
 
