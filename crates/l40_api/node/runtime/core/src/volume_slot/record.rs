@@ -286,18 +286,23 @@ impl RecordStore for RecordFile {
 }
 
 // The one place that syncs a file or a directory of the record. The test
-// build counts the syncs that were done, so that a test sees a missing one.
+// build notes each sync that was done, so that a test sees a missing one
+// and one of the wrong kind.
 fn synced(file: &File) -> io::Result<()> {
     file.sync_all()?;
     #[cfg(test)]
-    SYNCS.with(|syncs| syncs.set(syncs.get() + 1));
+    {
+        let directory = file.metadata()?.is_dir();
+        SYNCS.with_borrow_mut(|syncs| syncs.push(directory));
+    }
     Ok(())
 }
 
 #[cfg(test)]
 thread_local! {
-    // The syncs that the thread did.
-    static SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    // The syncs that the thread did, in order: whether each was of a
+    // directory.
+    static SYNCS: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 // Makes `path` as a new and empty file. What a cut write left under the name

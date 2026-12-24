@@ -18,6 +18,14 @@
 //! with its command in one write: the record never says that such a
 //! command started.
 //!
+//! A write that fails late leaves an answer that the record shows and that
+//! the node did not give. The slot stays kept then, and the record lets
+//! another sandbox of the node attach the volume. So the slot is free when
+//! the command comes again and gets that answer, which is durable then. And
+//! a detach of a kept slot is written only over a record that names no
+//! hold, or the hold of that slot: over the hold of another sandbox, or of
+//! another attach, nothing is written.
+//!
 //! It makes no file system: the guest mounts the file system whose UUID the
 //! request names, or nothing. Nothing here frees a slot or a disk on a
 //! timer.
@@ -229,6 +237,11 @@ pub enum VolumeDetachOutcome {
     Detached,
     /// The slot the command names does not hold the volume under the attach
     /// operation and the path the command names.
+    /// Or the sandbox keeps the slot for that attach, and the volume's
+    /// record names the hold of another sandbox or of another attach.
+    /// Written only when nothing holds the volume, with
+    /// [`DiskAfter::Disconnected`]: with any other `disk` the node wrote no
+    /// more than the command's counter.
     AttachmentNotFound { disk: DiskAfter },
     /// The guest did not unmount the disk of a slot that was certain, and
     /// the disk is in the slot as before. Answered, and written down, only
@@ -611,6 +624,32 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
         Ok(())
     }
 
+    // Whether `slot` is kept for the volume under the attach `operation_id`.
+    fn keeps(&self, slot: u8, volume_id: &str, operation_id: &str) -> bool {
+        self.attached.get(&slot).is_some_and(|attached| {
+            attached.volume_id == volume_id && attached.operation_id == operation_id
+        })
+    }
+
+    // Whether a detach of the kept `slot` may be written over the volume's
+    // record: the record names no hold, or the hold of that slot under the
+    // attach that the slot is kept for. A slot can stay kept after the
+    // record showed an answer that holds nothing, and another sandbox can
+    // have attached the volume since. A command written over its record
+    // would lose the one record of that hold.
+    fn record_is_of<S: RecordStore>(
+        &self,
+        slot: u8,
+        record: &OperationRecord<S>,
+    ) -> Result<bool, RecordError> {
+        let Some(hold) = record_hold(record)? else {
+            return Ok(true);
+        };
+        Ok(hold.sandbox_id == self.sandbox_id
+            && hold.slot == slot
+            && self.keeps(slot, &hold.volume_id, &hold.attach_operation_id))
+    }
+
     /// Puts the disk behind `backend` into the slot and mounts it in the
     /// guest. The guest is asked about the path before the disk connects.
     /// When the guest does not mount, the disk is taken out again.
@@ -622,7 +661,8 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
     /// written until an answer that holds nothing is written: a command
     /// with no written answer keeps it, until a [`DetachVolume`] that names
     /// the attach is answered.
-    /// The same command again gets the written answer and nothing is done.
+    /// The same command again gets the written answer and nothing is done;
+    /// when that answer holds nothing, the slot is free from then on.
     /// When it has no answer, because the call was dropped or the node
     /// stopped, the answer is [`VolumeAttachOutcome::Unknown`]. A command
     /// that the record refuses is an `Err`, and nothing is done for it.
@@ -640,6 +680,14 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
             input: &input,
         };
         if let Some(answer) = recorded(record.check(&command), VolumeAttachOutcome::Unknown) {
+            // An answer that holds nothing is durable when the record gives
+            // it. The write of it can have failed late: the slot was kept
+            // then, and is free from here on.
+            if matches!(&answer, Ok(outcome) if holds(outcome.disk()).is_none())
+                && self.keeps(request.slot, &request.volume_id, &request.operation_id)
+            {
+                self.attached.remove(&request.slot);
+            }
             return answer;
         }
         // The record of a held volume says which slot holds it. A new
@@ -757,7 +805,9 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
     /// The record is used as in [`attach_volume`](Self::attach_volume). A
     /// detach of a volume that nothing holds, or of a slot that is kept for
     /// an attach and has no disk in it, asks nothing of the guest and is
-    /// answered in one write. A
+    /// answered in one write. A detach of a kept slot whose volume's record
+    /// names the hold of another sandbox, or of another attach, does
+    /// nothing and writes no more than its counter: the slot stays kept. A
     /// detach can be an operation of its own, or a second command of the
     /// operation that attached. After it the record refuses each attach
     /// whose counter is not above the detach's, also the attach it undid.
@@ -774,6 +824,13 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
             input: &input,
         };
         if let Some(answer) = recorded(record.check(&command), VolumeDetachOutcome::Unknown) {
+            // As in an attach: the slot that this detach emptied is free
+            // once the answer that says so is durable.
+            if matches!(&answer, Ok(outcome) if holds(outcome.disk()).is_none())
+                && let Some((unmount, true)) = self.held(request)
+            {
+                self.attached.remove(&unmount.slot);
+            }
             return answer;
         }
         let nothing_held = VolumeDetachOutcome::AttachmentNotFound {
@@ -792,7 +849,9 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
             return answer_at_once(record, &command, nothing_held, VolumeDetachOutcome::Unknown);
         };
         let slot = unmount.slot;
-        if !named {
+        // The slot stays kept, and the record stays: of the attach that the
+        // command does not name, or of the hold that the record names.
+        if !named || !self.record_is_of(slot, record)? {
             record.saw(request.counter)?;
             return Ok(VolumeDetachOutcome::AttachmentNotFound {
                 disk: self.disk_in(slot),

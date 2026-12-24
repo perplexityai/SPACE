@@ -1644,9 +1644,10 @@ fn a_stale_refusal_from_a_counter_that_was_not_synced_stays_after_a_crash() {
         .check(&forty)
         .map_err(|error| refusal(&error));
 
-    assert!(
-        before.is_ok() || after.is_err(),
-        "the caller of command 40 was answered {before:?} before the crash, and the same command 40 is {after:?} after it"
+    assert_eq!(before, Err("stale 40 below 41".to_owned()));
+    assert_eq!(
+        after, before,
+        "command 40 was refused as stale before the crash and is not after it"
     );
 }
 
@@ -1708,18 +1709,20 @@ fn a_refusal_whose_sync_fails_is_a_write_error_and_not_the_refusal() {
 fn each_sync_that_the_files_promise_is_done() {
     let volume = tempfile::tempdir().unwrap();
     let mut file = RecordFile::lock(volume.path()).unwrap();
-    let syncs = || SYNCS.with(|syncs| syncs.replace(0));
+    // What a sync was of: a file, or the directory that holds its name.
+    let (file_synced, name_synced) = (false, true);
+    let syncs = || SYNCS.take();
     syncs();
 
     // A sync by itself is one of the directory.
     file.sync().unwrap();
-    assert_eq!(syncs(), 1);
+    assert_eq!(syncs(), [name_synced]);
     // A write syncs the new file and then its name.
     file.write(Kept::Counter, b"41\n").unwrap();
-    assert_eq!(syncs(), 2);
+    assert_eq!(syncs(), [file_synced, name_synced]);
     // So does the mark. When it is there, only the name is synced.
     file.mark_attached_once().unwrap();
-    assert_eq!(syncs(), 2);
+    assert_eq!(syncs(), [file_synced, name_synced]);
     file.mark_attached_once().unwrap();
-    assert_eq!(syncs(), 1);
+    assert_eq!(syncs(), [name_synced]);
 }

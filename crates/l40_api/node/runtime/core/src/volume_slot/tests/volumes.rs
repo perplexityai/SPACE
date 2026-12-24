@@ -44,6 +44,9 @@ struct NotedStore {
     counter_writes: Answers,
     marked: Arc<AtomicBool>,
     mark_writes: Answers,
+    // While set, a write of the operation that fails does so late: its
+    // bytes are to be seen all the same.
+    late: Arc<AtomicBool>,
 }
 
 impl NotedStore {
@@ -75,6 +78,9 @@ impl RecordStore for NotedStore {
         }
         note(&self.calls, RECORD_WRITE.to_owned());
         if next(&self.writes) != Answer::Fine {
+            if self.late.load(Ordering::SeqCst) {
+                *self.bytes() = Some(bytes.to_vec());
+            }
             return Err(io::Error::other("the record's disk is full").into());
         }
         *self.bytes() = Some(bytes.to_vec());
@@ -194,6 +200,7 @@ struct Volumes {
     record_writes: Answers,
     counter_writes: Answers,
     mark_writes: Answers,
+    late_writes: Arc<AtomicBool>,
     stores: BTreeMap<String, NotedStore>,
     volumes: SandboxVolumes<FakeHost, FakeHypervisor, FakeGuest>,
 }
@@ -212,6 +219,7 @@ impl Volumes {
                 counter_writes: self.counter_writes.clone(),
                 marked: Arc::default(),
                 mark_writes: self.mark_writes.clone(),
+                late: self.late_writes.clone(),
             });
         OperationRecord::new(store.clone())
     }
@@ -288,6 +296,7 @@ impl Volumes {
             store.writes = self.record_writes.clone();
             store.counter_writes = self.counter_writes.clone();
             store.mark_writes = self.mark_writes.clone();
+            store.late = self.late_writes.clone();
         }
         self.stores = stores;
         let names: Vec<String> = self.stores.keys().cloned().collect();
@@ -330,6 +339,7 @@ fn volumes_of(sandbox_id: &str, count: u8) -> Volumes {
         record_writes: Answers::default(),
         counter_writes: Answers::default(),
         mark_writes: Answers::default(),
+        late_writes: Arc::default(),
         stores: BTreeMap::new(),
         volumes: SandboxVolumes::new(sandbox_id, slots, guest),
     }
@@ -1598,6 +1608,194 @@ async fn a_slot_is_free_again_only_when_an_answer_that_holds_nothing_is_written(
     let disk = backend(&sandbox.calls);
     let outcome = sandbox.attach(&attach(3, "other", 1), disk).await;
     assert_eq!(outcome, VolumeAttachOutcome::Attached);
+}
+
+// An attach of "data" to slot 1 whose answer, that the path holds files, is
+// to be seen in the record and was not given: its write failed late. The
+// record names no hold, and the sandbox keeps the slot.
+async fn keep_slot_1_after_a_late_write(sandbox: &mut Volumes) {
+    sandbox
+        .not_empty
+        .lock()
+        .unwrap()
+        .push("/mnt/data".to_owned());
+    answer(&sandbox.record_writes, &[Answer::Fine, Answer::Fails]);
+    sandbox.late_writes.store(true, Ordering::SeqCst);
+    let disk = backend(&sandbox.calls);
+    let outcome = sandbox.attach(&attach(1, "data", 1), disk).await;
+    sandbox.late_writes.store(false, Ordering::SeqCst);
+    assert_eq!(outcome, VolumeAttachOutcome::Unknown);
+    assert_eq!(sandbox.hold("data"), None);
+    let disk = backend(&sandbox.calls);
+    let outcome = sandbox.attach(&attach(1, "other", 1), disk).await;
+    assert_eq!(outcome, VolumeAttachOutcome::SlotTaken);
+}
+
+#[tokio::test]
+async fn a_detach_of_a_kept_slot_is_not_written_over_the_hold_of_another() {
+    // Who attached the volume after its record showed no hold: the sandbox,
+    // the slot and the attach operation. The slot is kept for "op-1" in
+    // slot 1 of `SANDBOX`: the first row differs in all three, each other
+    // row in one.
+    let rows = [
+        ("sandbox-2", 0, "op-2"),
+        ("sandbox-2", 1, "op-1"),
+        (SANDBOX, 0, "op-1"),
+        (SANDBOX, 1, "op-2"),
+    ];
+    for (holder, slot, operation) in rows {
+        let name = format!("{holder} slot {slot} {operation}");
+        let mut first = volumes(2);
+        keep_slot_1_after_a_late_write(&mut first).await;
+        // The holder has the same records and its own table.
+        let mut second = volumes_of(holder, 2);
+        second.stores = first.stores.clone();
+        let disk = backend(&second.calls);
+        let held = AttachVolume {
+            operation_id: operation.to_owned(),
+            ..attach(2, "data", slot)
+        };
+        let outcome = second.attach(&held, disk).await;
+        assert_eq!(outcome, VolumeAttachOutcome::Attached, "{name}");
+        let hold = second.hold("data");
+        assert_eq!(
+            hold,
+            Some(RecordedHold {
+                sandbox_id: holder.to_owned(),
+                volume_id: "data".to_owned(),
+                slot,
+                path: "/mnt/data".to_owned(),
+                attach_operation_id: operation.to_owned(),
+                confirmed: true,
+            }),
+            "{name}"
+        );
+        let written = second.written("data");
+        clear(&first.calls);
+
+        // The cleanup of the first attach comes under a counter above the
+        // holder's.
+        let outcome = first.detach(&detach(3, "data", 1)).await;
+
+        let disk = DiskAfter::Unknown;
+        assert_eq!(
+            outcome,
+            VolumeDetachOutcome::AttachmentNotFound { disk },
+            "{name}"
+        );
+        assert_eq!(first.written("data"), written, "{name}");
+        assert_eq!(first.hold("data"), hold, "{name}: the hold is lost");
+        // The command was seen, and no more of it is written.
+        assert_eq!(log(&first.calls), lines(&[&COUNTER]), "{name}");
+        assert_eq!(first.record("data").highest_counter().unwrap(), 3);
+        // The slot stays kept.
+        let disk = backend(&first.calls);
+        let outcome = first.attach(&attach(2, "other", 1), disk).await;
+        assert_eq!(outcome, VolumeAttachOutcome::SlotTaken, "{name}");
+
+        // Once the holder's detach is written, the record names no hold:
+        // the cleanup is written, and the slot is free.
+        let cleanup = DetachVolume {
+            slot,
+            attach_operation_id: operation.to_owned(),
+            ..detach(4, "data", 2)
+        };
+        let outcome = second.detach(&cleanup).await;
+        assert_eq!(outcome, VolumeDetachOutcome::Detached, "{name}");
+        let outcome = first.detach(&detach(5, "data", 1)).await;
+        let disk = DiskAfter::Disconnected;
+        assert_eq!(
+            outcome,
+            VolumeDetachOutcome::AttachmentNotFound { disk },
+            "{name}"
+        );
+        let disk = backend(&first.calls);
+        let outcome = first.attach(&attach(3, "other", 1), disk).await;
+        assert_eq!(outcome, VolumeAttachOutcome::Attached, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn an_attach_that_comes_again_frees_its_slot_when_its_answer_holds_nothing() {
+    let mut sandbox = volumes(2);
+    keep_slot_1_after_a_late_write(&mut sandbox).await;
+    clear(&sandbox.calls);
+
+    // The record gives the answer, and nothing is done or written.
+    let disk = backend(&sandbox.calls);
+    let outcome = sandbox.attach(&attach(1, "data", 1), disk).await;
+    assert_eq!(outcome, VolumeAttachOutcome::PathNotEmpty);
+    assert_eq!(log(&sandbox.calls), NO_CALLS);
+    let disk = backend(&sandbox.calls);
+    let outcome = sandbox.attach(&attach(2, "other", 1), disk).await;
+    assert_eq!(outcome, VolumeAttachOutcome::Attached);
+    // When it comes once more, the slot is kept for another attach, and
+    // stays so.
+    let disk = backend(&sandbox.calls);
+    let outcome = sandbox.attach(&attach(1, "data", 1), disk).await;
+    assert_eq!(outcome, VolumeAttachOutcome::PathNotEmpty);
+    let outcome = sandbox.detach(&detach(3, "other", 2)).await;
+    assert_eq!(outcome, VolumeDetachOutcome::Detached);
+
+    // An attach whose answer the record does not have keeps its slot, also
+    // when it comes again.
+    let mut sandbox = volumes(2);
+    sandbox
+        .not_empty
+        .lock()
+        .unwrap()
+        .push("/mnt/data".to_owned());
+    answer(&sandbox.record_writes, &[Answer::Fine, Answer::Fails]);
+    for _ in 0..2 {
+        let disk = backend(&sandbox.calls);
+        let outcome = sandbox.attach(&attach(1, "data", 1), disk).await;
+        assert_eq!(outcome, VolumeAttachOutcome::Unknown);
+    }
+    let disk = backend(&sandbox.calls);
+    let outcome = sandbox.attach(&attach(1, "other", 1), disk).await;
+    assert_eq!(outcome, VolumeAttachOutcome::SlotTaken);
+}
+
+#[tokio::test]
+async fn a_detach_that_comes_again_frees_its_slot_when_its_answer_holds_nothing() {
+    let mut sandbox = volumes(2);
+    let disk = backend(&sandbox.calls);
+    sandbox.attach(&attach(1, "data", 1), disk).await;
+    // The disk goes out of the slot, and the write of the answer fails late.
+    answer(&sandbox.record_writes, &[Answer::Fine, Answer::Fails]);
+    sandbox.late_writes.store(true, Ordering::SeqCst);
+    let cleanup = detach(2, "data", 1);
+    let outcome = sandbox.detach(&cleanup).await;
+    sandbox.late_writes.store(false, Ordering::SeqCst);
+    assert_eq!(outcome, VolumeDetachOutcome::Unknown);
+    assert_eq!(sandbox.volumes.slot_state(1), SlotState::Empty);
+    assert_eq!(sandbox.hold("data"), None);
+    let disk = backend(&sandbox.calls);
+    let outcome = sandbox.attach(&attach(1, "other", 1), disk).await;
+    assert_eq!(outcome, VolumeAttachOutcome::SlotTaken);
+    clear(&sandbox.calls);
+
+    // The record gives the answer, and nothing is done or written.
+    let outcome = sandbox.detach(&cleanup).await;
+    assert_eq!(outcome, VolumeDetachOutcome::Detached);
+    assert_eq!(log(&sandbox.calls), NO_CALLS);
+    let disk = backend(&sandbox.calls);
+    let outcome = sandbox.attach(&attach(2, "other", 1), disk).await;
+    assert_eq!(outcome, VolumeAttachOutcome::Attached);
+
+    // A detach whose answer the record does not have keeps its slot, also
+    // when it comes again.
+    let mut sandbox = volumes(2);
+    let disk = backend(&sandbox.calls);
+    sandbox.attach(&attach(1, "data", 1), disk).await;
+    answer(&sandbox.record_writes, &[Answer::Fine, Answer::Fails]);
+    for _ in 0..2 {
+        let outcome = sandbox.detach(&cleanup).await;
+        assert_eq!(outcome, VolumeDetachOutcome::Unknown);
+    }
+    let disk = backend(&sandbox.calls);
+    let outcome = sandbox.attach(&attach(1, "other", 1), disk).await;
+    assert_eq!(outcome, VolumeAttachOutcome::SlotTaken);
 }
 
 #[tokio::test]
