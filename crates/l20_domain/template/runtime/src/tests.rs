@@ -118,7 +118,10 @@ fn startup_policy_defaults_and_required_version_are_explicit() {
 
 #[test]
 fn render_units_emits_escaped_units_and_rejects_invalid_exec_or_user() {
-    let runtime: TemplateRuntime = serde_json::from_value(declaration()).unwrap();
+    let mut input = declaration();
+    input["apps"][0]["command"] = serde_json::json!(["/bin/sh", "-lc", "echo %n \"a\\b\""]);
+    input["apps"][0]["env"] = serde_json::json!({"TOKEN": "100% \"a\\b\""});
+    let runtime: TemplateRuntime = serde_json::from_value(input).unwrap();
     let files = render_units(&runtime).unwrap();
     assert_eq!(
         files.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -131,8 +134,8 @@ fn render_units_emits_escaped_units_and_rejects_invalid_exec_or_user() {
     let target = std::str::from_utf8(&files["space-apps.target"]).unwrap();
     assert!(target.contains("Wants=space-runtime@app.service"));
     let unit = std::str::from_utf8(&files["space-runtime@app.service"]).unwrap();
-    assert!(unit.contains("ExecStart=:\"/bin/sh\" \"-lc\" \"exec app\""));
-    assert!(unit.contains("Environment=\"TOKEN=secret\""));
+    assert!(unit.contains(r#"ExecStart=:"/bin/sh" "-lc" "echo %%n \"a\\b\"""#));
+    assert!(unit.contains(r#"Environment="TOKEN=100%% \"a\\b\"""#));
     assert!(unit.contains("ExecStartPost=:\"/bin/sh\""));
 
     let mut bad_exec = declaration();
@@ -141,5 +144,13 @@ fn render_units_emits_escaped_units_and_rejects_invalid_exec_or_user() {
     assert!(matches!(
         render_units(&bad_exec),
         Err(TemplateRuntimeError::Executable)
+    ));
+
+    let mut bad_user = declaration();
+    bad_user["apps"][0]["user"] = serde_json::json!("bad user");
+    let bad_user: TemplateRuntime = serde_json::from_value(bad_user).unwrap();
+    assert!(matches!(
+        render_units(&bad_user),
+        Err(TemplateRuntimeError::User)
     ));
 }

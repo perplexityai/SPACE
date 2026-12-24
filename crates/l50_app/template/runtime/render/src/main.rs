@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -118,8 +118,8 @@ fn append_symlink<W: io::Write>(
 fn write_installed_tar<W: io::Write>(writer: W, files: &RenderedUnits) -> io::Result<W> {
     let mut builder = tar::Builder::new(writer);
 
-    append_dir(&mut builder, "etc", 0o755)?;
-    append_dir(&mut builder, "etc/space", 0o755)?;
+    // Emit only the directory header this overlay owns (`etc/space/apps` at 0700)
+    // so extracting over an existing rootfs preserves parent directory permissions.
     append_dir(&mut builder, "etc/space/apps", 0o700)?;
     for (name, bytes) in files {
         append_file(
@@ -130,8 +130,6 @@ fn write_installed_tar<W: io::Write>(writer: W, files: &RenderedUnits) -> io::Re
         )?;
     }
 
-    append_dir(&mut builder, "etc/systemd", 0o755)?;
-    append_dir(&mut builder, "etc/systemd/system", 0o755)?;
     for name in files.keys() {
         if name.ends_with(".service") || name.ends_with(".target") {
             append_symlink(
@@ -142,7 +140,6 @@ fn write_installed_tar<W: io::Write>(writer: W, files: &RenderedUnits) -> io::Re
         }
     }
 
-    append_dir(&mut builder, "etc/systemd/system/space.target.wants", 0o755)?;
     append_symlink(
         &mut builder,
         "etc/systemd/system/space.target.wants/space-apps.target",
@@ -177,8 +174,11 @@ fn run(args: &Args) -> Result<(), String> {
             }
             let file = fs::File::create(path)
                 .map_err(|err| format!("failed to create {}: {err}", path.display()))?;
-            write_installed_tar(io::BufWriter::new(file), &files)
+            let mut writer = write_installed_tar(io::BufWriter::new(file), &files)
                 .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
+            writer
+                .flush()
+                .map_err(|err| format!("failed to flush {}: {err}", path.display()))?;
         }
         Output::Dir(dir) => {
             write_out_dir(dir, &files)
@@ -275,8 +275,6 @@ command = ["/bin/true"]
         assert_eq!(
             summary,
             vec![
-                ("etc", tar::EntryType::Directory, 0o755, None),
-                ("etc/space", tar::EntryType::Directory, 0o755, None),
                 ("etc/space/apps", tar::EntryType::Directory, 0o700, None),
                 (
                     "etc/space/apps/runtime.toml",
@@ -302,8 +300,6 @@ command = ["/bin/true"]
                     0o600,
                     None,
                 ),
-                ("etc/systemd", tar::EntryType::Directory, 0o755, None),
-                ("etc/systemd/system", tar::EntryType::Directory, 0o755, None),
                 (
                     "etc/systemd/system/space-apps.target",
                     tar::EntryType::Symlink,
@@ -321,12 +317,6 @@ command = ["/bin/true"]
                     tar::EntryType::Symlink,
                     0o777,
                     Some("/etc/space/apps/space-runtime@worker.service"),
-                ),
-                (
-                    "etc/systemd/system/space.target.wants",
-                    tar::EntryType::Directory,
-                    0o755,
-                    None,
                 ),
                 (
                     "etc/systemd/system/space.target.wants/space-apps.target",
