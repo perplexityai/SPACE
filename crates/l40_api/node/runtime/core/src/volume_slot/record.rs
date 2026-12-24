@@ -489,6 +489,23 @@ impl<S: RecordStore> OperationRecord<S> {
     /// when it comes again. An outcome is durable when [`Begin::Finished`]
     /// answers it, also one whose [`finish`](Self::finish) failed late.
     pub fn begin(&mut self, command: &Command<'_>) -> Result<Begin, RecordError> {
+        self.open(command, Progress::Started)
+    }
+
+    /// As [`begin`](Self::begin), for a new command whose outcome the node
+    /// has before it acts. On [`Begin::New`] the command is written with
+    /// `outcome` in one write, so the record never holds it without an
+    /// outcome, and the same command again gets `outcome`.
+    pub(super) fn begin_finished(
+        &mut self,
+        command: &Command<'_>,
+        outcome: &Value,
+    ) -> Result<Begin, RecordError> {
+        self.open(command, Progress::Finished(outcome.clone()))
+    }
+
+    // Writes a new command with `progress`. All else is as `begin` says.
+    fn open(&mut self, command: &Command<'_>, progress: Progress) -> Result<Begin, RecordError> {
         let stored = self.load()?;
         let highest = self.highest(stored.as_ref())?;
         let begin = decide(highest, stored.as_ref(), command)?;
@@ -510,7 +527,7 @@ impl<S: RecordStore> OperationRecord<S> {
                 command.step.to_owned(),
                 Step {
                     input: command.input.clone(),
-                    progress: Progress::Started,
+                    progress,
                 },
             );
             self.save(&stored)?;
