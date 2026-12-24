@@ -16,6 +16,7 @@ tokio = { workspace = true, features = ["net"] }
 tonic = { workspace = true }
 
 # internal
+pplx-space-capability-probe = { workspace = true }
 pplx-space-common-grpc = { workspace = true }
 pplx-space-host-layout = { workspace = true }
 pplx-space-net-common = { workspace = true }
