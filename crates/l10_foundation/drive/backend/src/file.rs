@@ -212,9 +212,10 @@ impl FileDrive {
     ///
     /// Before the record it removes what a `discard` moved into the kept
     /// directory and did not remove, as the next `discard` does, with the
-    /// `others`, and a repeat of it does the same. So a `retire` that
-    /// passes leaves neither the drive's directory nor what a `discard`
-    /// moved.
+    /// `others`, and a repeat of it does the same. It syncs the root
+    /// before that removal, so that the move is durable first. So a
+    /// `retire` that passes leaves neither the drive's directory nor what
+    /// a `discard` moved.
     ///
     /// `lock` is the drive's lock, held by the caller: see
     /// [`FileDrive::lock`].
@@ -246,10 +247,11 @@ impl FileDrive {
     /// `others` are gone.
     ///
     /// After the record it can stop part of the way: on an I/O error, on a
-    /// directory at one of the drive's names, which stays, or on a name put
-    /// into the directory while it runs. The drive is then retired and is
-    /// whole, or has no counter, or is its directory with no file. The
-    /// counter is gone, and durably so, before the file is touched.
+    /// directory at one of the drive's names or at one of the `others`,
+    /// which stays, or on a name put into the directory while it runs. The
+    /// drive is then retired and is whole, or has no counter, or is its
+    /// directory with no file. The counter is gone, and durably so, before
+    /// the file is touched.
     pub fn retire(self, lock: &mut DriveLock, others: &[&str]) -> Result<(), DriveError> {
         if !others.iter().copied().all(is_one_name) {
             return Err(DriveError::Unsafe);
@@ -265,7 +267,10 @@ impl FileDrive {
         }
         // What a `discard` moved and did not remove holds the drive's
         // bytes. Before the record, so that a failure here leaves a drive
-        // that is not retired, with its directory as it was.
+        // that is not retired, with its directory as it was. The root
+        // first: until it is synced a crash can undo the move, so nothing
+        // of what was moved is removed before it.
+        self.sync_root()?;
         remove_discarded(lock, others)?;
         self.record_retired()?;
         let Some(directory) = directory else {

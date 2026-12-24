@@ -48,9 +48,11 @@ impl FileDrive {
     /// step every call finds the drive as it was. After it every call
     /// finds no drive, also when this call fails later or a crash cuts it
     /// short. The next `discard` or `retire` then removes what the move
-    /// left, and `create` is refused until one did. It returns once the
-    /// move and the removal are durable. A `discard` of a drive that is
-    /// not there, or a second one, passes and changes nothing.
+    /// left, and `create` is refused until one did. Each syncs the root
+    /// before it removes anything of it, so that the move is durable
+    /// first. It returns once the move and the removal are durable. A
+    /// `discard` of a drive that is not there, or a second one, passes and
+    /// changes nothing.
     ///
     /// `lock` is the drive's lock, held by the caller: see
     /// [`FileDrive::lock`]. `others` are the names that the caller keeps
@@ -79,6 +81,11 @@ impl FileDrive {
             return Err(DriveError::Unsafe);
         }
         self.require_lock(lock)?;
+        // A `discard` before this one can have moved the directory and
+        // stopped before its sync of the root. Until the root is synced a
+        // crash can bring the drive's name back, so nothing of what was
+        // moved is removed before it.
+        self.sync_root()?;
         // What a `discard` before this one moved and did not remove.
         remove_discarded(lock, others)?;
         self.refuse_retired()?;

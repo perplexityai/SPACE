@@ -1,6 +1,7 @@
 use std::io;
 
 use super::*;
+use crate::file::FAIL_NEXT_DIRECTORY_SYNC;
 use crate::file::counter::SAVE_COUNTER_TEMPORARY_NAME;
 
 /// The names in the root when a drive is discarded: the kept directories
@@ -101,19 +102,45 @@ fn a_create_after_a_discard_makes_a_new_drive() {
 /// The move is durable before the removal starts, and the removal before
 /// `discard` returns: after the move the root, which lost the name, and
 /// the kept directory, which got it; after the removal the kept directory.
-/// The first sync is of the look for what an earlier `discard` left.
+/// The first two syncs are of the look for what an earlier `discard` left:
+/// the root, then the kept directory.
 #[test]
 fn discard_syncs_the_root_and_the_kept_directory_after_the_move_and_after_the_removal() {
     let host = Host::with_drive();
     let mut lock = host.lock();
     let synced = directories_synced_by(|| host.drive().discard(&mut lock, &[]).unwrap());
     let (kept, root) = (directory_id(&host.kept()), directory_id(&host.root));
-    assert_eq!(synced, [kept, root, kept, kept]);
+    assert_eq!(synced, [root, kept, root, kept, kept]);
+}
+
+/// A `discard` that moved the directory and stopped before its sync of the
+/// root leaves a move that a crash can undo. The next one can run under
+/// the same lock, so no `lock` syncs for it: it syncs the root before it
+/// removes anything of what was moved. With that sync failed, every name
+/// is still there, and the one after it finishes.
+#[test]
+fn a_discard_removes_nothing_of_what_was_moved_before_the_root_is_synced() {
+    let host = Host::with_drive();
+    fs::write(host.directory().join("record"), "kept").unwrap();
+    let names = host.names();
+    // The lock first: taking it syncs directories too.
+    let mut lock = host.lock();
+    move_directory(&host);
+    FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    let error = host.drive().discard(&mut lock, &["record"]).unwrap_err();
+    assert!(matches!(error, DriveError::Io(_)), "{error:?}");
+    assert!(discarded(&host).is_dir(), "what was moved is gone");
+    assert_eq!(names_in(&discarded(&host)), names);
+
+    host.drive().discard(&mut lock, &["record"]).unwrap();
+    assert_eq!(names_in(&host.kept()), [LOCK_FILE_NAME]);
+    assert_eq!(names_in(&host.root), LEFT);
 }
 
 /// A `discard` that moved or removed and stopped before its sync leaves
 /// that sync to the next one, which finds no drive. The next one can run
-/// under the same lock, so no `lock` syncs for it.
+/// under the same lock, so no `lock` syncs for it. The root comes first,
+/// before the look for what was moved.
 #[test]
 fn a_discard_that_finds_no_drive_syncs_the_kept_directory_and_the_root() {
     let second = Host::with_drive();
@@ -128,8 +155,8 @@ fn a_discard_that_finds_no_drive_syncs_the_kept_directory_and_the_root() {
     for (case, host) in cases {
         let mut lock = host.lock();
         let synced = directories_synced_by(|| host.drive().discard(&mut lock, &[]).unwrap());
-        let want = [directory_id(&host.kept()), directory_id(&host.root)];
-        assert_eq!(synced, want, "{case}");
+        let (kept, root) = (directory_id(&host.kept()), directory_id(&host.root));
+        assert_eq!(synced, [root, kept, root], "{case}");
     }
 }
 

@@ -1,5 +1,6 @@
 use super::discard::{discarded, is_not_empty, move_directory};
 use super::*;
+use crate::file::FAIL_NEXT_DIRECTORY_SYNC;
 use crate::file::counter::SAVE_COUNTER_TEMPORARY_NAME;
 
 /// The names in the root when a drive is retired and gone: the records and
@@ -228,15 +229,16 @@ pub(super) fn write_record(host: &Host) {
 /// record is durable before the first name of the drive goes, so the
 /// directory of the records and the root that holds its name come before
 /// the drive's directory, which is synced when the counter is gone, and
-/// the root at the end. The first sync is of the look for what a `discard`
-/// left.
+/// the root at the end. The first two syncs are of the look for what a
+/// `discard` left: the root, then the kept directory.
 fn assert_retire_syncs_the_record_first(case: &str, host: &Host) {
     let directory = directory_id(&host.directory());
     let mut lock = host.lock();
     let synced = directories_synced_by(|| host.drive().retire(&mut lock, &[]).unwrap());
     let records = directory_id(&host.root.join(RETIRED_DIRECTORY_NAME));
     let (kept, root) = (directory_id(&host.kept()), directory_id(&host.root));
-    assert_eq!(synced, [kept, records, root, directory, root], "{case}");
+    let want = [root, kept, records, root, directory, root];
+    assert_eq!(synced, want, "{case}");
 }
 
 #[test]
@@ -269,7 +271,7 @@ fn a_repeat_of_retire_syncs_the_records_and_the_root() {
     let synced = directories_synced_by(|| host.drive().retire(&mut lock, &[]).unwrap());
     let records = directory_id(&host.root.join(RETIRED_DIRECTORY_NAME));
     let (kept, root) = (directory_id(&host.kept()), directory_id(&host.root));
-    assert_eq!(synced, [kept, records, root]);
+    assert_eq!(synced, [root, kept, records, root]);
 }
 
 /// Every call that makes, attaches or counts the drive answers `Missing`,
@@ -362,6 +364,32 @@ fn retire_removes_what_a_discard_that_stopped_left() {
         fs::remove_dir_all(discarded(host)).unwrap();
         fs::create_dir(discarded(host)).unwrap();
     });
+}
+
+/// A `discard` that moved the directory and stopped before its sync of the
+/// root leaves a move that a crash can undo. A `retire` under the same
+/// lock syncs the root before it removes anything of what was moved. With
+/// that sync failed, every name is still there and no record is written,
+/// and the next `retire` finishes.
+#[test]
+fn a_retire_removes_nothing_of_what_was_moved_before_the_root_is_synced() {
+    let host = Host::with_drive();
+    fs::write(host.directory().join("record"), "kept").unwrap();
+    let names = host.names();
+    // The lock first: taking it syncs directories too.
+    let mut lock = host.lock();
+    move_directory(&host);
+    FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    let error = host.drive().retire(&mut lock, &["record"]).unwrap_err();
+    assert!(matches!(error, DriveError::Io(_)), "{error:?}");
+    assert!(discarded(&host).is_dir(), "what was moved is gone");
+    assert_eq!(names_in(&discarded(&host)), names);
+    assert!(!host.drive().is_retired().unwrap());
+
+    host.drive().retire(&mut lock, &["record"]).unwrap();
+    assert_eq!(names_in(&host.kept()), [LOCK_FILE_NAME]);
+    assert_eq!(names_in_root(&host), LEFT);
+    assert!(host.drive().is_retired().unwrap());
 }
 
 /// A record beside what a `discard` left: the drive is retired for every
