@@ -944,6 +944,7 @@ fn pooled_pod_carries_its_template_policy_as_a_seed() {
     let seeded = render(Some(PooledPodNetworkPolicy {
         network_policy_json: &policy_json,
         expected_network_policy_ref: &reference,
+        egress_forward_rules: false,
     }));
     let unseeded = render(None);
 
@@ -969,6 +970,127 @@ fn pooled_pod_carries_its_template_policy_as_a_seed() {
         ])
     );
     assert_eq!(policy_annotations(&unseeded), BTreeMap::new());
+}
+
+/// A warm pod whose template policy has egress forward rules requires the
+/// forward-rules label in every required term, and differs from the same pod
+/// without forward rules in nothing else.
+#[test]
+fn a_pooled_pod_with_forward_rules_requires_the_label() {
+    let env = BTreeMap::new();
+    let policy_json = test_network_policy_json();
+    let reference = pplx_space_net_common::EffectiveNetworkPolicyRef::cluster(
+        pplx_space_net_common::EffectiveNetworkPolicyRefScope::Template,
+        "seed",
+        3,
+        pplx_space_net_common::network_policy_hash(
+            &pplx_space_net_common::NetworkPolicyV1::deny_all(),
+        ),
+    )
+    .unwrap();
+    let render = |egress_forward_rules: bool| {
+        let common = SandboxPodCommon {
+            pod_name: "space-sbx-pool-seed-g1",
+            sandbox_id: TEST_POOL_SANDBOX_ID,
+            execution_generation: 1,
+            template: "seed",
+            content_hash: Some(TEST_CONTENT_HASH),
+            env: &env,
+            traceparent: None,
+            activation_attempt_id: None,
+            environment: None,
+        };
+        let pool = SandboxPoolPodMetadata {
+            slot_id: TEST_POOL_SLOT_ID,
+            config_id: TEST_POOL_CONFIG_ID,
+            vcpu: VcpuCount::try_from_u32(2).unwrap(),
+            memory: MemorySize::mib(2048).unwrap(),
+            disk_mib: None,
+            disk_io_limits: Default::default(),
+        };
+        build_sandbox_pod(
+            &test_pod_config(),
+            SandboxPodRequest::Pooled {
+                common,
+                pool,
+                node_group_placement: None,
+                network_policy: Some(PooledPodNetworkPolicy {
+                    network_policy_json: &policy_json,
+                    expected_network_policy_ref: &reference,
+                    egress_forward_rules,
+                }),
+            },
+        )
+    };
+    let requirement = egress_forward_rules_requirement();
+    let with = render(true);
+    let without = render(false);
+
+    let terms = required_node_terms(&with);
+    assert!(!terms.is_empty());
+    for term in &terms {
+        assert!(
+            term.match_expressions
+                .as_deref()
+                .unwrap_or_default()
+                .contains(&requirement),
+            "{term:?}"
+        );
+    }
+    assert!(required_node_terms(&without).iter().all(|term| {
+        term.match_expressions
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .all(|expression| expression.key != EGRESS_FORWARD_RULES_NODE_LABEL)
+    }));
+
+    let mut stripped = with.clone();
+    for term in stripped
+        .spec
+        .as_mut()
+        .and_then(|spec| spec.affinity.as_mut())
+        .and_then(|affinity| affinity.node_affinity.as_mut())
+        .and_then(|node_affinity| {
+            node_affinity
+                .required_during_scheduling_ignored_during_execution
+                .as_mut()
+        })
+        .map(|selector| selector.node_selector_terms.iter_mut())
+        .into_iter()
+        .flatten()
+    {
+        if let Some(expressions) = term.match_expressions.as_mut() {
+            expressions.retain(|expression| expression != &requirement);
+        }
+    }
+    // The pod without forward rules may have no required affinity at all.
+    let strip_empty = |pod: &mut Pod| {
+        if let Some(node_affinity) = pod
+            .spec
+            .as_mut()
+            .and_then(|spec| spec.affinity.as_mut())
+            .and_then(|affinity| affinity.node_affinity.as_mut())
+            && node_affinity
+                .required_during_scheduling_ignored_during_execution
+                .as_ref()
+                .is_some_and(|selector| {
+                    selector.node_selector_terms.iter().all(|term| {
+                        term.match_expressions
+                            .as_deref()
+                            .unwrap_or_default()
+                            .is_empty()
+                            && term.match_fields.as_deref().unwrap_or_default().is_empty()
+                    })
+                })
+        {
+            node_affinity.required_during_scheduling_ignored_during_execution = None;
+        }
+    };
+    strip_empty(&mut stripped);
+    let mut without = without;
+    strip_empty(&mut without);
+    assert_eq!(stripped, without);
 }
 
 #[test]

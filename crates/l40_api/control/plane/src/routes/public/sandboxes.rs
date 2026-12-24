@@ -311,9 +311,11 @@ pub(crate) async fn create_native_sandbox_operation(
             {
                 AdmissionPoolPlan::Eligible {
                     template_release_id,
+                    egress_forward_rules,
                 } => NativeCreatePoolPlan::Claim {
                     controller,
                     template_release_id,
+                    egress_forward_rules,
                 },
                 AdmissionPoolPlan::TemplateMiss => {
                     NativeCreatePoolPlan::Unclaimed(AdmissionClaimOutcome::Miss)
@@ -378,6 +380,7 @@ pub(crate) async fn create_native_sandbox_operation(
         NativeCreatePoolPlan::Claim {
             controller,
             template_release_id,
+            egress_forward_rules,
         } => {
             // Take the idempotency lock before touching the pool: a retry or
             // a conflicting reuse of the key answers without claiming, and a
@@ -422,7 +425,11 @@ pub(crate) async fn create_native_sandbox_operation(
                         admit_within_sandbox_quota(&mut admission, quota).await?;
                     }
                     match controller
-                        .claim_admission_pool_slot(admission.transaction(), template_release_id)
+                        .claim_admission_pool_slot(
+                            admission.transaction(),
+                            template_release_id,
+                            egress_forward_rules,
+                        )
                         .await
                     {
                         // The create's public ID is the slot's reserved ID:
@@ -677,6 +684,7 @@ enum NativeCreatePoolPlan<'a> {
     Claim {
         controller: &'a SandboxController,
         template_release_id: uuid::Uuid,
+        egress_forward_rules: bool,
     },
 }
 

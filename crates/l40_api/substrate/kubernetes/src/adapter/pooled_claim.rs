@@ -58,12 +58,21 @@ impl KubernetesSubstrate {
             let mut placement: Option<ResolvedPlacement> = None;
             let mut attempted_pool_shape = None;
             let mut spent_reflector_wait = false;
+            // The adopted Pod keeps the node it is on, so a policy with egress
+            // forward rules claims only slots on nodes that publish the label.
+            let slot_nodes = self.pool_claim_slot_nodes(
+                request
+                    .network_policy_override
+                    .unwrap_or(request.template_network_policy)
+                    .has_egress_forward_rules(),
+            );
             for attempt in 1..=MAX_STALE_POOL_CLAIMS_PER_REQUEST {
                 let claim_attempt = pool::claim_pooled_execution(
                     self.store.pool(),
                     request,
                     &self.k8s.sandbox_namespace,
                     self.boots_template_twins(),
+                    slot_nodes.as_deref(),
                 )
                 .await?;
                 attempted_pool_shape = claim_attempt.pool_shape;
@@ -708,6 +717,35 @@ impl KubernetesSubstrate {
                 if !pooled_claim_pod_is_usable(&claim, pod.as_deref()) {
                     false
                 } else {
+                    let egress_forward_rules = request
+                        .network_policy_override
+                        .unwrap_or(request.template_network_policy)
+                        .has_egress_forward_rules();
+                    match self
+                        .admitted_slot_forward_rules_node(egress_forward_rules, pod.as_deref())
+                    {
+                        AdmittedSlotForwardRulesNode::Admits => {}
+                        AdmittedSlotForwardRulesNode::Unlabeled => {
+                            tracing::info!(
+                                claim_id = %claim.claim_id,
+                                sandbox_id = %claim.sandbox_id,
+                                pod_name = %claim.pod_name,
+                                "the admitted warm-pool pod's node doesn't publish the \
+                                 egress-forward-rules label; not adopting it"
+                            );
+                            return self.invalidate_admitted_pool_slot(&claim).await;
+                        }
+                        AdmittedSlotForwardRulesNode::Unknown => {
+                            tracing::info!(
+                                claim_id = %claim.claim_id,
+                                sandbox_id = %claim.sandbox_id,
+                                pod_name = %claim.pod_name,
+                                "the admitted warm-pool pod's node isn't in the Node cache; \
+                                 keeping claim for retry"
+                            );
+                            return Ok(AdmittedPoolClaimLookup::Transient);
+                        }
+                    }
                     match self
                         .admitted_pool_pod_placement_admits(request, pod.as_deref())
                         .await
@@ -781,16 +819,51 @@ impl KubernetesSubstrate {
             }
         };
         if !usable {
-            tracing::info!(
-                claim_id = %claim.claim_id,
-                sandbox_id = %claim.sandbox_id,
-                pod_name = %claim.pod_name,
-                "invalidating an admitted warm-pool slot this create will not adopt"
-            );
-            pool::invalidate_claimed_pool_slot(self.store.pool(), &claim).await?;
-            return Ok(AdmittedPoolClaimLookup::ReleasePending);
+            return self.invalidate_admitted_pool_slot(&claim).await;
         }
         Ok(AdmittedPoolClaimLookup::Adoptable { claim, pool_shape })
+    }
+
+    /// Take an admitted slot this create won't adopt out of the inventory;
+    /// the create builds cold under the same ID once the pool collects it.
+    async fn invalidate_admitted_pool_slot(
+        &self,
+        claim: &PooledExecutionClaim,
+    ) -> Result<AdmittedPoolClaimLookup, ControllerError> {
+        tracing::info!(
+            claim_id = %claim.claim_id,
+            sandbox_id = %claim.sandbox_id,
+            pod_name = %claim.pod_name,
+            "invalidating an admitted warm-pool slot this create will not adopt"
+        );
+        pool::invalidate_claimed_pool_slot(self.store.pool(), claim).await?;
+        Ok(AdmittedPoolClaimLookup::ReleasePending)
+    }
+
+    /// Whether an admitted slot's `pod` runs on a node a policy with egress
+    /// forward rules can run on. Without forward rules every node admits. A
+    /// node the Node cache doesn't have, or a cold cache, is `Unknown`.
+    fn admitted_slot_forward_rules_node(
+        &self,
+        egress_forward_rules: bool,
+        pod: Option<&SandboxPodView>,
+    ) -> AdmittedSlotForwardRulesNode {
+        if !egress_forward_rules {
+            return AdmittedSlotForwardRulesNode::Admits;
+        }
+        if !self.k8s.caches.nodes_ready() {
+            return AdmittedSlotForwardRulesNode::Unknown;
+        }
+        let node = pod
+            .and_then(SandboxPodView::node_name)
+            .and_then(|node_name| self.k8s.caches.node_by_name(node_name));
+        match node {
+            None => AdmittedSlotForwardRulesNode::Unknown,
+            Some(node) if node_publishes_egress_forward_rules(&node) => {
+                AdmittedSlotForwardRulesNode::Admits
+            }
+            Some(_) => AdmittedSlotForwardRulesNode::Unlabeled,
+        }
     }
 
     pub(super) async fn execute_skip_admitted_pool_generation(
@@ -814,8 +887,16 @@ impl KubernetesSubstrate {
         &self,
         tx: &mut pplx_space_postgres_pool::Tx<'_>,
         template_release_id: Uuid,
+        egress_forward_rules: bool,
     ) -> Result<Option<AdmissionPoolClaim>, ControllerError> {
-        pool::claim_admission_pool_slot(tx, template_release_id, &self.k8s.sandbox_namespace).await
+        let slot_nodes = self.pool_claim_slot_nodes(egress_forward_rules);
+        pool::claim_admission_pool_slot(
+            tx,
+            template_release_id,
+            &self.k8s.sandbox_namespace,
+            slot_nodes.as_deref(),
+        )
+        .await
     }
 
     pub(super) async fn execute_persist_pooled_execution_claim<C>(
@@ -1314,4 +1395,12 @@ impl KubernetesSubstrate {
 
         Ok(effective_shape)
     }
+}
+
+/// [`KubernetesSubstrate::admitted_slot_forward_rules_node`]'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdmittedSlotForwardRulesNode {
+    Admits,
+    Unlabeled,
+    Unknown,
 }

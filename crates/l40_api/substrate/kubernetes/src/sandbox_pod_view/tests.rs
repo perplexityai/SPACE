@@ -482,6 +482,44 @@ fn view_reads_whether_a_pod_requires_its_environment_label() {
     assert!(!SandboxPodView::from(Pod::default()).requires_environment_label());
 }
 
+/// A pod whose policy has egress forward rules requires the forward-rules
+/// label in a required node-affinity term; a preferred term doesn't count.
+#[test]
+fn view_reads_whether_a_pod_requires_the_forward_rules_label() {
+    let pod = |required: serde_json::Value, preferred: serde_json::Value| -> SandboxPodView {
+        serde_json::from_value::<Pod>(serde_json::json!({
+            "metadata": {"name": "space-sbx-forward-g1"},
+            "spec": {
+                "containers": [],
+                "affinity": {"nodeAffinity": {
+                    "requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": required},
+                    "preferredDuringSchedulingIgnoredDuringExecution": preferred,
+                }},
+            },
+        }))
+        .expect("valid pod")
+        .into()
+    };
+    let expression =
+        |key: &str| serde_json::json!({"key": key, "operator": "In", "values": ["true"]});
+    let label = pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL;
+    assert!(
+        pod(
+            serde_json::json!([{"matchExpressions": [expression("space.pplx.net/node-pool"), expression(label)]}]),
+            serde_json::json!([]),
+        )
+        .requires_egress_forward_rules_label()
+    );
+    assert!(
+        !pod(
+            serde_json::json!([{"matchExpressions": [expression("space.pplx.net/node-pool")]}]),
+            serde_json::json!([{"weight": 1, "preference": {"matchExpressions": [expression(label)]}}]),
+        )
+        .requires_egress_forward_rules_label()
+    );
+    assert!(!SandboxPodView::from(Pod::default()).requires_egress_forward_rules_label());
+}
+
 #[test]
 fn quantity_as_u64_parses_exact_whole_number_kubernetes_quantities() {
     let q = |s: &str| quantity_as_u64(&Quantity(s.into()));

@@ -25,7 +25,8 @@ use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_sandbox_pod::{
     NODE_SERVICES_NOT_READY_VALUE, NODE_SERVICES_READY_LABEL, NodeGroupPlacement,
     SANDBOX_NETWORK_SLOTS_RESOURCE, SSD_PLACEMENT_BLOCKED_LABEL, SSD_PLACEMENT_BLOCKED_VALUE,
-    SandboxPodConfigValues, node_group_label, node_publishes_environment,
+    SandboxPodConfigValues, node_group_label, node_publishes_egress_forward_rules,
+    node_publishes_environment,
 };
 
 /// Maximum `NotReady` share (`0.5`, matching `pplx_space_control_plane`) before warm-pool
@@ -96,6 +97,9 @@ pub(super) struct UnboundWarmingSlot {
     /// for an unbound pod; conservatively reserves headroom across every worker
     /// instead of freezing peer configs via `budget_incomplete`.
     pub(super) unscoped: bool,
+    /// Whether the rendered pod requires the egress forward-rules node label,
+    /// narrowing its candidate workers to nodes that publish it.
+    pub(super) requires_egress_forward_rules: bool,
 }
 
 #[derive(Debug)]
@@ -279,7 +283,7 @@ impl NodeHealthSnapshot {
         if !node_is_not_ready_for_eviction(node) {
             return None;
         }
-        let candidates = self.candidate_workers(placement, required_environment);
+        let candidates = self.candidate_workers(placement, required_environment, false);
         if candidates.is_empty() {
             return None;
         }
@@ -300,10 +304,15 @@ impl NodeHealthSnapshot {
         base: &SandboxPodConfigValues,
         placement: Option<&NodeGroupPlacement>,
         required_environment: Option<&EnvironmentReference>,
+        egress_forward_rules: bool,
     ) -> SandboxPodConfigValues {
         let mut effective = base.clone();
         effective.node_services_ready_affinity = base.node_services_ready_affinity
-            && self.trusts_services_signal_for(placement, required_environment);
+            && self.trusts_services_signal_for(
+                placement,
+                required_environment,
+                egress_forward_rules,
+            );
         effective
     }
 
@@ -311,11 +320,12 @@ impl NodeHealthSnapshot {
         &self,
         placement: Option<&NodeGroupPlacement>,
         required_environment: Option<&EnvironmentReference>,
+        egress_forward_rules: bool,
     ) -> bool {
         if !self.fleet_trusts_services_signal {
             return false;
         }
-        if placement.is_none() && required_environment.is_none() {
+        if placement.is_none() && required_environment.is_none() && !egress_forward_rules {
             return true;
         }
         let schedulable_candidates: Vec<&Node> = self
@@ -324,7 +334,12 @@ impl NodeHealthSnapshot {
             .map(Arc::as_ref)
             .filter(|node| {
                 node_kubelet_ready(node)
-                    && node_matches_config_scope(node, placement, required_environment)
+                    && node_matches_config_scope(
+                        node,
+                        placement,
+                        required_environment,
+                        egress_forward_rules,
+                    )
             })
             .collect();
         let not_ready = schedulable_candidates
@@ -338,11 +353,19 @@ impl NodeHealthSnapshot {
         &self,
         placement: Option<&NodeGroupPlacement>,
         required_environment: Option<&EnvironmentReference>,
+        egress_forward_rules: bool,
     ) -> Vec<&Node> {
         self.eligible_workers
             .iter()
             .map(Arc::as_ref)
-            .filter(|node| node_matches_config_scope(node, placement, required_environment))
+            .filter(|node| {
+                node_matches_config_scope(
+                    node,
+                    placement,
+                    required_environment,
+                    egress_forward_rules,
+                )
+            })
             .collect()
     }
 
@@ -401,7 +424,15 @@ impl NodeHealthSnapshot {
             eff.node_services_ready_affinity = pod.requires_node_services_ready;
             let mut cand: Vec<&mut WorkerSlotHeadroom> = workers
                 .iter_mut()
-                .filter(|w| node_can_schedule_pool_config(&w.node, &eff, placement, req_env))
+                .filter(|w| {
+                    node_can_schedule_pool_config(
+                        &w.node,
+                        &eff,
+                        placement,
+                        req_env,
+                        pod.requires_egress_forward_rules,
+                    )
+                })
                 .collect();
             subtract_pod_slots(&mut cand, req_slots);
         }
@@ -414,12 +445,14 @@ impl NodeHealthSnapshot {
         pl: Option<&NodeGroupPlacement>,
         req: Option<&EnvironmentReference>,
     ) -> Option<u64> {
-        self.reserve_slot_budget(0, pc, pl, req).1
+        self.reserve_slot_budget(0, pc, pl, req, false).1
     }
 
     /// Greedily subtract up to `desired` `space.pplx.net/network-slots` across
     /// matching candidate workers, returning `(granted, available_before)` (with
     /// `None` failing open when no base-matching node advertises `network-slots`).
+    /// With `egress_forward_rules`, only workers that publish the forward-rules
+    /// label are candidates.
     ///
     /// Intentional design: warm-pool slots are best-effort pre-warmed inventory
     /// reconciled every `5s` (misses fall back to cold create). Single-pass greedy
@@ -433,19 +466,20 @@ impl NodeHealthSnapshot {
         pc: &SandboxPodConfigValues,
         pl: Option<&NodeGroupPlacement>,
         req: Option<&EnvironmentReference>,
+        egress_forward_rules: bool,
     ) -> (usize, Option<u64>) {
         let mut state = self.lock_budget();
         if !self.ensure_budget_initialized(&mut state, pc) {
             return (desired, None);
         }
-        let eff = self.effective_pool_pod_config(pc, pl, req);
+        let eff = self.effective_pool_pod_config(pc, pl, req, egress_forward_rules);
         let workers = state
             .workers
             .as_mut()
             .expect("initialized by ensure_budget_initialized");
         let mut cand: Vec<&mut WorkerSlotHeadroom> = workers
             .iter_mut()
-            .filter(|w| node_can_schedule_pool_config(&w.node, &eff, pl, req))
+            .filter(|w| node_can_schedule_pool_config(&w.node, &eff, pl, req, egress_forward_rules))
             .collect();
         let avail = cand
             .iter()
@@ -548,7 +582,15 @@ impl NodeHealthSnapshot {
         eff.node_services_ready_affinity = pod.requires_node_services_ready;
         1 + state.workers.as_ref().map_or(0, |ws| {
             ws.iter()
-                .filter(|w| node_can_schedule_pool_config(&w.node, &eff, pl, req))
+                .filter(|w| {
+                    node_can_schedule_pool_config(
+                        &w.node,
+                        &eff,
+                        pl,
+                        req,
+                        pod.requires_egress_forward_rules,
+                    )
+                })
                 .count()
         })
     }
@@ -634,6 +676,7 @@ fn node_matches_config_scope(
     node: &Node,
     placement: Option<&NodeGroupPlacement>,
     required_environment: Option<&EnvironmentReference>,
+    egress_forward_rules: bool,
 ) -> bool {
     if let Some(p) = placement
         && !node_group_label(node).is_some_and(|g| p.admits_group(g))
@@ -649,7 +692,12 @@ fn node_matches_config_scope(
     {
         return false;
     }
-    true
+    !egress_forward_rules
+        || node
+            .metadata
+            .labels
+            .as_ref()
+            .is_some_and(node_publishes_egress_forward_rules)
 }
 
 /// True when `node.spec.unschedulable` is explicitly `true` (cordoned/draining).
@@ -687,11 +735,12 @@ fn node_can_schedule_pool_config(
     eff: &SandboxPodConfigValues,
     pl: Option<&NodeGroupPlacement>,
     req: Option<&EnvironmentReference>,
+    egress_forward_rules: bool,
 ) -> bool {
     node_is_schedulable_base_worker(node, eff)
         && node_kubelet_ready(node)
         && (!eff.node_services_ready_affinity || !node_services_not_ready(node))
-        && node_matches_config_scope(node, pl, req)
+        && node_matches_config_scope(node, pl, req, egress_forward_rules)
 }
 
 /// Allocatable `space.pplx.net/network-slots` on `node` (`Some(0)` when

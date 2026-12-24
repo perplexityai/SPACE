@@ -1320,8 +1320,16 @@ impl SandboxController {
         if !self.admitted_pool_adoption_eligible(req, &auto_lifecycle, boot_mode, backend) {
             return AdmissionPoolPlan::Ineligible;
         }
+        // An override replaces the template's policy, as the create resolves
+        // it; the claim takes only a slot this policy's Pod could run on.
+        let egress_forward_rules = req
+            .network_policy
+            .as_ref()
+            .unwrap_or(&resolved_template.default_network_policy)
+            .has_egress_forward_rules();
         AdmissionPoolPlan::Eligible {
             template_release_id: resolved_template.template_release_id,
+            egress_forward_rules,
         }
     }
 
@@ -1332,10 +1340,11 @@ impl SandboxController {
         &self,
         tx: &mut pplx_space_postgres_pool::Tx<'_>,
         template_release_id: Uuid,
+        egress_forward_rules: bool,
     ) -> Result<Option<AdmissionPoolClaim>, ControllerError> {
         self.lifecycle
             .substrate
-            .claim_admission_pool_slot(tx, template_release_id)
+            .claim_admission_pool_slot(tx, template_release_id, egress_forward_rules)
             .await
     }
 

@@ -992,6 +992,9 @@ pub enum SandboxPodRequest<'a> {
 pub struct PooledPodNetworkPolicy<'a> {
     pub network_policy_json: &'a str,
     pub expected_network_policy_ref: &'a EffectiveNetworkPolicyRef,
+    /// The policy has egress forward rules. The Pod then carries
+    /// [`egress_forward_rules_requirement`] in every required term.
+    pub egress_forward_rules: bool,
 }
 
 /// SPACE-internal representation of a Kubernetes pod toleration.
@@ -2000,9 +2003,10 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
                         environment_labels::environment_requirement(&reference)
                     },
                 ),
-                required_egress_forward_rules: runtime
+                required_egress_forward_rules: (runtime
                     .is_some_and(|runtime| runtime.egress_forward_rules)
-                    .then(egress_forward_rules_requirement),
+                    || pooled_network_policy.is_some_and(|policy| policy.egress_forward_rules))
+                .then(egress_forward_rules_requirement),
                 // Scoring term, suppressed whenever the pod already has a
                 // source-node preference of its own — a hard pin, a shortlist,
                 // *or* the legacy soft preference, which is the default
