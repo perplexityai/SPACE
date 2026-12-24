@@ -145,6 +145,12 @@ impl<'a> NodeEvictionScope<'a> {
         }
     }
 
+    /// Whether this pass already builds no slots: the pod cache is marked
+    /// cold or the worker slot budget is incomplete.
+    pub(super) fn pass_refills_blocked(&self) -> bool {
+        self.node_health.is_pod_cache_cold() || self.node_health.is_budget_incomplete()
+    }
+
     /// Whether `node_name` has gone without the forward-rules label for
     /// [`FORWARD_RULES_LABEL_ABSENCE_WAIT`].
     pub(super) fn is_long_unlabeled(&self, node_name: &str) -> bool {

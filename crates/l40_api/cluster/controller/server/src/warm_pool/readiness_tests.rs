@@ -2719,3 +2719,65 @@ async fn an_unread_policy_keeps_not_ready_eviction_and_skips_unlabeled_eviction(
     assert!(p.open_ids().await?.contains(&old.id));
     Ok(())
 }
+
+/// With the pass's pod cache marked cold or its worker slot budget marked
+/// incomplete, the refill builds nothing this pass, so a slot on a
+/// long-unlabeled worker stays while a slot on a cordoned worker is still
+/// evicted.
+#[tokio::test]
+async fn a_pass_that_cannot_refill_keeps_slots_on_unlabeled_workers() -> TestResult {
+    let cfg = pool_pod_config();
+    let nodes = || {
+        vec![
+            wnode("w-old", false, true, OK),
+            wnode("w-cordoned", true, true, OK),
+            forward_rules_labeled(wnode("w-new", false, true, OK)),
+        ]
+    };
+    type Mark = fn(&NodeHealthSnapshot);
+    let cases: [(&str, u8, Mark, usize); 3] = [
+        ("no marker", 0x7a, |_| {}, 1),
+        (
+            "pod cache cold",
+            0x7b,
+            NodeHealthSnapshot::mark_pod_cache_cold,
+            0,
+        ),
+        (
+            "budget incomplete",
+            0x7c,
+            NodeHealthSnapshot::mark_budget_incomplete,
+            0,
+        ),
+    ];
+    for (case, fill, mark, unlabeled) in cases {
+        let db = pg_test_db().await?;
+        let p = SeededPool::new(&db.pool, fill).await?;
+        let old = p.ready("space-sbx-old", "w-old").await?;
+        p.ready("space-sbx-cordoned", "w-cordoned").await?;
+        let snapshot = long_unlabeled_snapshot(nodes, &cfg);
+        mark(&snapshot);
+        let (kube, _, _) = mock_kube();
+        let config = seeded_pool_config(&p.store, p.config_id).await;
+        let reconciler = Reconciler {
+            pod_cache: pod_cache_from([]),
+            pod_config: cfg.clone(),
+            ..reconcile_test_reconciler(kube, p.store.clone(), db.pool.clone())
+        };
+
+        let summary = reconciler
+            .evict_slots_on_unhealthy_nodes(&config, forward_rules_scope(&snapshot))
+            .await?;
+
+        assert_eq!(
+            (
+                summary.deleted_cordoned_slots,
+                summary.deleted_unlabeled_node_slots,
+                p.open_ids().await?.contains(&old.id),
+            ),
+            (1, unlabeled, unlabeled == 0),
+            "{case}: cordoned and unlabeled evictions, and whether the unlabeled slot stays"
+        );
+    }
+    Ok(())
+}

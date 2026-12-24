@@ -336,8 +336,9 @@ impl Reconciler {
     /// when `node_services_ready_affinity` is enabled or unlabeled-node eviction is
     /// allowed, and the pod reflector is ready. For a config whose policy has
     /// forward rules, also evicts slots off workers without the forward-rules
-    /// label, up to [`NodeEvictionScope::take_unlabeled_eviction_budget`], and
-    /// only once the pod reflector is ready.
+    /// label, up to [`NodeEvictionScope::take_unlabeled_eviction_budget`],
+    /// only once the pod reflector is ready and only while the pass can still
+    /// build slots ([`NodeEvictionScope::pass_refills_blocked`]).
     pub(super) async fn evict_slots_on_unhealthy_nodes(
         &self,
         config: &PoolConfig,
@@ -363,11 +364,12 @@ impl Reconciler {
             && self.pod_cache.ready.is_ready())
         .then(|| cached_warm_pods_by_name(&self.pod_cache.store, config));
 
-        let mut unlabeled_budget = if self.pod_cache.ready.is_ready() {
-            eviction_scope.take_unlabeled_eviction_budget(&self.pod_config)
-        } else {
-            UnlabeledEvictionBudget::none()
-        };
+        let mut unlabeled_budget =
+            if self.pod_cache.ready.is_ready() && !eviction_scope.pass_refills_blocked() {
+                eviction_scope.take_unlabeled_eviction_budget(&self.pod_config)
+            } else {
+                UnlabeledEvictionBudget::none()
+            };
         for slot in open_slots {
             if self.shutdown_token.is_cancelled() {
                 return Err(WarmPoolError::Shutdown);
@@ -381,7 +383,12 @@ impl Reconciler {
             };
             let reason = match eviction_scope.reason(node, &self.pod_config) {
                 Some(reason) => reason,
-                None if unlabeled_budget.left() > 0 && eviction_scope.is_long_unlabeled(node) => {
+                // Configs run concurrently, so the pass's refill markers are
+                // read again before each unlabeled eviction.
+                None if unlabeled_budget.left() > 0
+                    && eviction_scope.is_long_unlabeled(node)
+                    && !eviction_scope.pass_refills_blocked() =>
+                {
                     UnhealthyNodeReason::ForwardRulesLabelMissing
                 }
                 None => continue,
