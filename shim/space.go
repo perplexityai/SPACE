@@ -313,18 +313,21 @@ type task struct {
 	// without sbx-manager's release, refused or unreachable. containerd v2.1
 	// doesn't retry that exit-path Delete, so Kill retries its release instead.
 	exitDeleteRefused bool
-	releasedAfterExit bool   // release proof arrived after the VM exited; Kill re-announces the exit
-	containerID       string // OCI container type
-	pid               int
-	podIP             string
-	netnsPath         string
-	status            tasktypes.Status
-	exitCode          uint32
-	exitedAt          time.Time
-	bundle            string
-	stdout            *os.File
-	stderr            *os.File
-	execs             map[string]*execProcess
+	releasedAfterExit bool // release proof arrived after the VM exited; Kill re-announces the exit
+	// execution is the execution an annotated Pod names; its legacy teardown
+	// uses StopExecution and DeleteExecution. nil for any other Pod.
+	execution   *podExecution
+	containerID string // OCI container type
+	pid         int
+	podIP       string
+	netnsPath   string
+	status      tasktypes.Status
+	exitCode    uint32
+	exitedAt    time.Time
+	bundle      string
+	stdout      *os.File
+	stderr      *os.File
+	execs       map[string]*execProcess
 }
 
 type execProcess struct {
@@ -520,6 +523,7 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 	// A runtime upgrade isn't guarded: sandbox-manager refuses a reference on
 	// it, and the gateway still takes the stored policy from its own pull.
 	var expectedRef *policyRef
+	var execution *podExecution
 	if _, ok := spec.Annotations[sandboxExpectedNetworkPolicyRefAnnotation]; ok && runtimeUpgrade != nil {
 		logShim("Create: a runtime upgrade sends no expected network policy reference; ignoring %s", sandboxExpectedNetworkPolicyRefAnnotation)
 	} else if ok {
@@ -531,6 +535,11 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 			emitShimStepError("create", "parse_expected_policy_ref", "parse_expected_policy_ref", err)
 			return nil, status.Errorf(codes.InvalidArgument, "parse expected network policy reference: %v", err)
 		}
+		if execution, err = guardedPodExecution(spec, sandboxPodUID, sandboxExecutionGeneration, sandboxActivationAttemptID); err != nil {
+			emitShimStepError("create", "guarded_pod_execution", "guarded_pod_execution", err)
+			return nil, err
+		}
+		t.execution = execution
 	}
 	// A restore target only means something on a cold-boot checkpoint start.
 	// Without a checkpoint the pod would take the ordinary create path below,
@@ -631,15 +640,12 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 			startRequest.ActivationAutoLifecycle = sandboxAutoLifecycle
 			err = requireActivationPolicySupport(startCtx, conn)
 		}
-		if err == nil && expectedRef != nil {
-			err = requireGuardedPolicyDeliverySupport(startCtx, conn)
-		}
 		start := func(ctx context.Context, opts ...grpc.CallOption) (*pb.StartResponse, error) {
 			if materializeStopped || (sandboxCheckpoint != nil && *sandboxCheckpoint == "stopped" && startRequest.Checkpoint != nil) {
 				return startStoppedCheckpoint(ctx, client, startRequest, opts...)
 			}
 			return callPastUnreadableSeal(ctx, func(ctx context.Context) (*pb.StartResponse, error) {
-				return client.Start(ctx, startRequest, opts...)
+				return startMethod(client, startRequest)(ctx, startRequest, opts...)
 			})
 		}
 		if err == nil {
@@ -787,19 +793,13 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		// probe above and this create, if a rollback swaps the manager.
 		createReq.Runtime = ""
 	}
-	if expectedRef != nil {
-		if err := requireGuardedPolicyDeliverySupport(ctx, conn); err != nil {
-			emitShimStepError("create", "guarded_policy_support", "guarded_policy_support", err)
-			return nil, err
-		}
-	}
 	createRPCStartedAt := time.Now()
 	createSpan, createCtx := startSpan(ctx, "shim.sbxmgr.create", attribute.String("template", sandboxTemplate))
 	var createResp *pb.CreateResponse
 	if expectedRef != nil {
-		createResp, err = guardedCreate(createCtx, spec, client, createReq, *expectedRef)
+		createResp, err = guardedCreate(createCtx, spec, client, createReq, *expectedRef, execution)
 	} else {
-		createResp, err = spec.createSandbox(createCtx, client, createReq)
+		createResp, err = spec.createSandbox(createCtx, client.Create, createReq)
 	}
 	createSpan.End(err)
 	if err != nil {
@@ -815,7 +815,7 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		if reusedExisting {
 			return
 		}
-		deleteCreatedSandbox(client, sbxID, stage)
+		deleteCreatedSandbox(client, sbxID, stage, execution)
 	}
 
 	// Wake the sandbox. For newly-created sandboxes this starts it; for existing
@@ -959,6 +959,7 @@ type taskTeardownIdentity struct {
 	sandboxDetached     bool
 	legacyStopIssued    bool
 	exitDeleteRefused   bool
+	execution           *podExecution
 }
 
 func (task *task) teardownIdentity() taskTeardownIdentity {
@@ -969,6 +970,7 @@ func (task *task) teardownIdentity() taskTeardownIdentity {
 		sandboxDetached:     task.sandboxDetached,
 		legacyStopIssued:    task.legacyStopIssued,
 		exitDeleteRefused:   task.exitDeleteRefused,
+		execution:           task.execution,
 	}
 }
 
@@ -1217,6 +1219,9 @@ func releaseLegacyTaskTeardown(ctx context.Context, client pb.SandboxManagerClie
 	if stop && !identity.legacyStopIssued {
 		return true, nil
 	}
+	if identity.execution != nil {
+		return releaseLegacyExecutionTeardown(ctx, client, operation, identity, sandbox, stop, recordStopIssued)
+	}
 
 	switch operation {
 	case "kill":
@@ -1254,6 +1259,78 @@ func releaseLegacyTaskTeardown(ctx context.Context, client pb.SandboxManagerClie
 		return false, annotateStatus("sbx-manager legacy teardown", err)
 	}
 	return false, nil
+}
+
+// releaseLegacyExecutionTeardown is releaseLegacyTaskTeardown's call for an
+// annotated Pod's task, once its State read (sandbox) didn't release it. A row
+// that names another pod UID or execution generation releases the task with no
+// call. Kill sends nothing to a row its own stop already left STOPPED or
+// STOPPING, and otherwise one StopExecution; Delete sends one DeleteExecution,
+// unless a refused exit Delete keeps it to reads. StopExecution's OK, with or
+// without IDs, ends the Kill as a plain Stop's OK does. With no IDs,
+// sandbox-manager found no registered runtime running and, where a row exists,
+// no activation, rollback or recovery holding it when it decided; it compared
+// nothing.
+// DeleteExecution's OK with no IDs means the sandbox has no row and no
+// sandbox cache directory on this node. Any other answer than OK or NotFound
+// is followed by State reads only (confirmExecutionTeardown), within
+// unconfirmedStartTeardownTimeout. A retried Kill is a new call, and reads the
+// row again first; so is a retried Delete, unless the task recorded a refused
+// Delete, which only reads.
+func releaseLegacyExecutionTeardown(ctx context.Context, client pb.SandboxManagerClient, operation string, identity taskTeardownIdentity, sandbox *pb.SandboxInfo, stop bool, recordStopIssued func(bool)) (bool, error) {
+	execution := identity.execution
+	if execution.other(sandbox) != "" {
+		return true, nil
+	}
+	var call string
+	var err error
+	var ids []string
+	var trailer metadata.MD
+	switch operation {
+	case "kill":
+		if stop {
+			return false, nil
+		}
+		call = "StopExecution"
+		if recordStopIssued != nil {
+			recordStopIssued(true)
+		}
+		var resp *pb.StopResponse
+		resp, err = client.StopExecution(ctx, &pb.StopExecutionRequest{SandboxId: identity.sandboxID, ExpectedExecution: execution.identity()}, grpc.Trailer(&trailer))
+		ids = resp.GetStoppedIds()
+		if stopRefused(err, trailer) && recordStopIssued != nil {
+			recordStopIssued(identity.legacyStopIssued)
+		}
+	case "delete":
+		if identity.exitDeleteRefused {
+			return false, status.Error(codes.FailedPrecondition, "sbx-manager still holds the sandbox; a retried exit release doesn't resend its delete")
+		}
+		call = "DeleteExecution"
+		var resp *pb.DeleteResponse
+		resp, err = client.DeleteExecution(ctx, &pb.DeleteExecutionRequest{SandboxId: identity.sandboxID, ExpectedExecution: execution.identity()}, grpc.Trailer(&trailer))
+		ids = resp.GetDeletedIds()
+	default:
+		return false, status.Errorf(codes.Internal, "unsupported legacy teardown operation %q", operation)
+	}
+	switch {
+	case err == nil && (operation == "kill" || len(ids) > 0):
+		return false, nil
+	case err == nil:
+		// DeleteExecution answers OK with no IDs only for a sandbox with
+		// no row and no sandbox cache directory.
+		return true, nil
+	case status.Code(err) == codes.NotFound:
+		return true, nil
+	case guardedMethodUnserved(err):
+		return false, annotateStatus("sbx-manager "+call, err)
+	}
+	confirmCtx, cancel := context.WithTimeout(ctx, unconfirmedStartTeardownTimeout)
+	defer cancel()
+	gone, err := confirmExecutionTeardown(confirmCtx, client, identity.sandboxID, execution, call, err, stopNotAdmitted(trailer))
+	if err != nil {
+		return false, annotateStatus("sbx-manager legacy teardown", err)
+	}
+	return gone, nil
 }
 
 // cleanupOwned reports whether a node-local cleanup owns the row, whatever
@@ -1398,7 +1475,7 @@ func startStoppedCheckpoint(ctx context.Context, client pb.SandboxManagerClient,
 	defer cancel()
 	for {
 		var trailer metadata.MD
-		response, err := client.Start(ctx, request, append(callOpts, grpc.Trailer(&trailer))...)
+		response, err := startMethod(client, request)(ctx, request, append(callOpts, grpc.Trailer(&trailer))...)
 		if status.Code(err) != codes.Unavailable || guardedRefusalMarked(trailer) {
 			answer(trailer)
 			return response, err
@@ -3402,14 +3479,14 @@ func (s *ociSpec) traceparent() string {
 }
 
 // createSandbox assembles the initial manager request before the caller can Wake.
-func (s *ociSpec) createSandbox(ctx context.Context, client pb.SandboxManagerClient, request *pb.CreateRequest, opts ...grpc.CallOption) (*pb.CreateResponse, error) {
+func (s *ociSpec) createSandbox(ctx context.Context, create func(context.Context, *pb.CreateRequest, ...grpc.CallOption) (*pb.CreateResponse, error), request *pb.CreateRequest, opts ...grpc.CallOption) (*pb.CreateResponse, error) {
 	env, err := s.initialSandboxEnv()
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "invalid cold-create environment metadata")
 	}
 	request.Env = env
 	return callPastUnreadableSeal(ctx, func(ctx context.Context) (*pb.CreateResponse, error) {
-		return client.Create(ctx, request, opts...)
+		return create(ctx, request, opts...)
 	})
 }
 

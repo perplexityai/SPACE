@@ -3456,7 +3456,7 @@ func TestCallPastUnreadableSeal(t *testing.T) {
 					case "Create":
 						request := &pb.CreateRequest{SandboxId: ptr("sandbox"), Template: "seed"}
 						var response *pb.CreateResponse
-						response, err = (&ociSpec{}).createSandbox(ctx, client, request)
+						response, err = (&ociSpec{}).createSandbox(ctx, client.Create, request)
 						if err == nil && response.GetSandboxId() != "sandbox" {
 							t.Fatal("lost created sandbox")
 						}
@@ -3609,7 +3609,7 @@ func TestColdCreateReceivesRenderedPodEnv(t *testing.T) {
 	}
 	spec := &ociSpec{Annotations: pod.Metadata.Annotations, Process: &ociProcess{Env: []string{"PATH=/usr/bin"}}}
 	client := &initialCreateRecorder{}
-	if _, err := spec.createSandbox(context.Background(), client, &pb.CreateRequest{Template: "seed"}); err != nil {
+	if _, err := spec.createSandbox(context.Background(), client.Create, &pb.CreateRequest{Template: "seed"}); err != nil {
 		t.Fatal(err)
 	}
 	if client.calls != 1 || !reflect.DeepEqual(client.request.Env, want) {
@@ -3687,7 +3687,7 @@ func TestInitialCreateEnvMetadataBoundaries(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			spec := &ociSpec{Annotations: tc.annotations, Process: &ociProcess{Env: []string{"PATH=/usr/bin"}}}
 			client := &initialCreateRecorder{}
-			_, err := spec.createSandbox(context.Background(), client, &pb.CreateRequest{})
+			_, err := spec.createSandbox(context.Background(), client.Create, &pb.CreateRequest{})
 			if tc.invalid {
 				if status.Code(err) != codes.InvalidArgument || status.Convert(err).Message() != "invalid cold-create environment metadata" || client.calls != 0 {
 					t.Fatal("malformed explicit metadata reached initial Create")

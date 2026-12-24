@@ -27,12 +27,6 @@ import (
 // key.
 const sandboxExpectedNetworkPolicyRefAnnotation = "space.pplx.net/expected-network-policy-ref"
 
-// The health service a sandbox-manager serves when it checks an expected
-// policy reference on Create and Start and answers the policy it accepted,
-// the same name as GUARDED_POLICY_DELIVERY_HEALTH_SERVICE in
-// crates/l20_domain/sbx/mgr/protocol/src/lib.rs.
-const guardedPolicyDeliveryCapability = "space.sandbox-manager.capability.guarded-policy-delivery.v1"
-
 // sandbox-manager's trailers on a guarded call's refusal, the same names as
 // POLICY_REF_MISMATCH_METADATA, TEMPLATE_POLICY_DEPENDENCY_METADATA and
 // GUARDED_POLICY_WRITE_REQUIRED_METADATA in
@@ -161,13 +155,6 @@ func checkColdCreatePolicyRef(ref *policyRef, policy sandboxNetworkPolicyConfig)
 		return fmt.Errorf("%s names generation %d, not the policy's generation %d", sandboxExpectedNetworkPolicyRefAnnotation, ref.generation, policy.Generation)
 	}
 	return nil
-}
-
-// requireGuardedPolicyDeliverySupport probes the connection the guarded call
-// uses. An older sandbox-manager would drop the reference and launch under
-// whatever policy its row holds.
-func requireGuardedPolicyDeliverySupport(ctx context.Context, connection io.Closer) error {
-	return requireSandboxManagerCapability(ctx, connection, guardedPolicyDeliveryCapability, "expected network policy references")
 }
 
 // acceptedPolicyMatches reports whether sandbox-manager's answer accepted
@@ -310,14 +297,17 @@ func refusalAnswer(err error, trailer metadata.MD, ref policyRef, mismatch strin
 // acknowledgement, or another policy, is deleted before any Wake. A reused row
 // is never deleted: the shim can't tell its own lost answer from a row an
 // earlier Pod left, whose disk may hold data.
-func guardedCreate(ctx context.Context, spec *ociSpec, client pb.SandboxManagerClient, request *pb.CreateRequest, ref policyRef) (*pb.CreateResponse, error) {
+func guardedCreate(ctx context.Context, spec *ociSpec, client pb.SandboxManagerClient, request *pb.CreateRequest, ref policyRef, execution *podExecution) (*pb.CreateResponse, error) {
 	request.ExpectedPolicyRef = spec.Annotations[sandboxExpectedNetworkPolicyRefAnnotation]
 	seedForm := request.NetworkPolicy != nil && request.NetworkPolicyGeneration == 0 &&
 		request.NetworkPolicyAuthority == netpb.PolicyAuthority_POLICY_AUTHORITY_CLUSTER
 	var answer *pb.CreateResponse
 	err := retryGuardedPolicy(ctx, func(ctx context.Context) error {
 		var trailer metadata.MD
-		response, err := spec.createSandbox(ctx, client, request, grpc.Trailer(&trailer))
+		response, err := spec.createSandbox(ctx, client.GuardedCreate, request, grpc.Trailer(&trailer))
+		if status.Code(err) == codes.Unimplemented {
+			return unservedGuardedCall("GuardedCreate", ref, err)
+		}
 		if err != nil {
 			return refusalAnswer(err, trailer, ref, fmt.Sprintf("the existing sandbox holds another network policy than expected policy reference %s", ref))
 		}
@@ -338,7 +328,7 @@ func guardedCreate(ctx context.Context, spec *ociSpec, client pb.SandboxManagerC
 		case response.GetReusedExisting():
 			return status.Error(codes.FailedPrecondition, failure)
 		}
-		if err := deleteCreatedSandbox(client, sandboxID, "an unconfirmed network policy"); err != nil {
+		if err := deleteCreatedSandbox(client, sandboxID, "an unconfirmed network policy", execution); err != nil {
 			failure += fmt.Sprintf("; the created sandbox may remain: its cleanup Delete failed: %v", err)
 		} else {
 			failure += "; the created sandbox's deletion was requested"
@@ -349,11 +339,17 @@ func guardedCreate(ctx context.Context, spec *ociSpec, client pb.SandboxManagerC
 }
 
 // deleteCreatedSandbox deletes a sandbox this Create created, never one it
-// reused, and returns the Delete's error.
-func deleteCreatedSandbox(client pb.SandboxManagerClient, sandboxID, stage string) error {
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_, err := client.Delete(cleanupCtx, &pb.DeleteRequest{SandboxId: sandboxID})
+// reused, and returns the Delete's error. An annotated Pod's execution is
+// deleted with DeleteExecution (deleteCreatedExecution).
+func deleteCreatedSandbox(client pb.SandboxManagerClient, sandboxID, stage string, execution *podExecution) error {
+	var err error
+	if execution != nil {
+		err = deleteCreatedExecution(client, sandboxID, execution)
+	} else {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err = client.Delete(cleanupCtx, &pb.DeleteRequest{SandboxId: sandboxID})
+	}
 	if err != nil {
 		logShim("Create: cleanup after %s failed for sandbox %s: %v", stage, sandboxID, err)
 	}
@@ -380,6 +376,9 @@ func guardedStart(ctx context.Context, spec *ociSpec, request *pb.StartRequest, 
 	err := retryGuardedPolicy(ctx, func(ctx context.Context) error {
 		var trailer metadata.MD
 		response, err := call(ctx, grpc.Trailer(&trailer))
+		if status.Code(err) == codes.Unimplemented {
+			return unservedGuardedCall("GuardedStart", ref, err)
+		}
 		if err != nil {
 			return refusalAnswer(err, trailer, ref, fmt.Sprintf("the node's network policy for sandbox %s didn't reach expected policy reference %s", request.GetSandboxId(), ref))
 		}
@@ -431,8 +430,7 @@ func tearDownUnconfirmedStart(ctx context.Context, client pb.SandboxManagerClien
 			return releaseTaskAfterGenerationTeardown(teardownCtx, client, identity)
 		})
 	} else {
-		done = "the sandbox was stopped"
-		err = stopUnconfirmedLegacyStart(teardownCtx, client, sandboxID, launched)
+		done, err = stopUnconfirmedLegacyStart(teardownCtx, client, sandboxID, launched, t.execution)
 	}
 	if err != nil {
 		logShim("Create: teardown after an unconfirmed Start failed for sandbox %s (%s): %v", sandboxID, identity.logContext(), err)
@@ -459,50 +457,71 @@ func retryTransientTeardown(ctx context.Context, teardown func() error) error {
 	}
 }
 
-// stopUnconfirmedLegacyStart stops a legacy Pod's unconfirmed launch and
-// waits, until ctx ends, for the row to show it stopped. It returns nil only
-// once the row is gone, or STOPPED or SUSPENDED with no cleanup owning it, no
-// live process and a full (not degraded) read.
-// The Pod's own Kill and Delete keep their teardown.
+// What stopUnconfirmedLegacyStart reports as finished.
+const (
+	legacyStopDone           = "the sandbox was stopped"
+	legacyStopFoundNoRuntime = "sandbox-manager found no running runtime"
+	legacyStopRowGone        = "sandbox-manager no longer has the sandbox"
+)
+
+// stopUnconfirmedLegacyStart stops a legacy Pod's unconfirmed launch with a
+// StopExecution naming execution, and waits, until ctx ends, for the row to
+// show it stopped, and returns what finished. It returns
+// legacyStopFoundNoRuntime once StopExecution answers OK with no IDs: no
+// registered runtime was running and, where a row exists, no activation,
+// rollback or recovery held it when sandbox-manager decided; with no row, the
+// row was read at selection, before the liveness read. It compared nothing.
+// It returns legacyStopRowGone once State finds no row. It returns
+// legacyStopDone once the row is STOPPED or SUSPENDED with
+// no cleanup owning it, no live process and a full (not degraded) read. The
+// Pod's own Kill and Delete keep their teardown.
 //
-// It sends at most one Stop that may have been admitted: a Stop is sent
-// again only when its trailer marks it as not admitted. The Stop is
-// non-blocking, so its answer only admits it, and the row is read until it
-// settles. While the row is RESTORING (a non-blocking checkpoint Start
-// answers before the restore finishes), SUSPENDING, STOPPING, DELETING, or
-// owned by a cleanup, no Stop is sent. A suspend that rolls back to a live
-// state gets the Stop then, if none was sent.
+// sandbox-manager admits StopExecution only while the row holds this
+// execution. The Stop is non-blocking, so an OK with the sandbox's ID only
+// admits it, and the row is read until it settles. While the row is RESTORING
+// (a non-blocking checkpoint Start answers before the restore finishes),
+// SUSPENDING, STOPPING, DELETING, or owned by a cleanup, nothing is sent. A
+// suspend that rolls back to a live state gets the StopExecution then, if
+// none was sent.
 //
-// A Stop refused before admission is sent again only when its code can
-// clear (stopRefusalClears); any other refusal is returned at once.
+// A StopExecution refused before admission with Unavailable or Aborted
+// (stopRefusalClears) is sent again after a State read that still holds this
+// execution. Any other refusal marked as not admitted, followed by a row that
+// holds this execution STARTING or STARTED, fails at once: the Start may
+// still be running. An error without the marker may have been admitted, so
+// it's never sent again, and only State is read after it. Unimplemented or
+// PermissionDenied fails at once too: nothing ran.
 //
-// Before the Stop, otherExecution compares the execution the Start asked for
+// Before the call, otherExecution compares the execution the Start asked for
 // with its answer and the row, and a row held by another execution isn't
-// stopped. Where no field is known on both sides, the Stop is by sandbox ID
-// alone.
-func stopUnconfirmedLegacyStart(ctx context.Context, client pb.SandboxManagerClient, sandboxID string, launched launchedExecution) error {
-	stopSent := false
+// stopped.
+func stopUnconfirmedLegacyStart(ctx context.Context, client pb.SandboxManagerClient, sandboxID string, launched launchedExecution, execution *podExecution) (string, error) {
+	// stopSent: a StopExecution that may have been admitted, or that is
+	// never sent again, was sent. resend: the last one was refused before
+	// admission with a code that can clear. notAdmitted: it was refused
+	// before admission with any other code.
+	stopSent, resend, notAdmitted := false, false, false
 	var stopErr error
 	last := "unread"
 	for {
 		resp, err := sandboxStateWithRetry(ctx, client, sandboxID)
 		switch {
 		case status.Code(err) == codes.NotFound:
-			return nil
+			return legacyStopRowGone, nil
 		case err != nil:
 			last = fmt.Sprintf("unread (%v)", err)
 		default:
 			sandbox := firstSandboxState(resp)
 			if sandbox == nil {
-				return nil
+				return legacyStopRowGone, nil
 			}
 			lifecycle, err := observedSandboxLifecycle(sandbox)
 			if err != nil {
-				return err
+				return "", err
 			}
 			owned, err := cleanupOwned(sandbox, lifecycle)
 			if err != nil {
-				return err
+				return "", err
 			}
 			settled := lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED ||
 				lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDED
@@ -524,9 +543,12 @@ func stopUnconfirmedLegacyStart(ctx context.Context, client pb.SandboxManagerCli
 			case sandbox.GetStateDegraded():
 				last += " read degraded"
 			}
+			if notAdmitted && !owned && startMayRun(sandbox, execution) {
+				return "", status.Errorf(codes.FailedPrecondition, "sandbox %s is %s for this execution, and its StopExecution wasn't admitted: %v; the Start may still be running", sandboxID, last, stopErr)
+			}
 			switch {
 			case !owned && settled && !live:
-				return nil
+				return legacyStopDone, nil
 			case owned, stopSent, settled,
 				lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_RESTORING,
 				lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDING,
@@ -536,38 +558,58 @@ func stopUnconfirmedLegacyStart(ctx context.Context, client pb.SandboxManagerCli
 				if sandbox.GetStateDegraded() && lacksSentExecution(sandbox, launched.sent) {
 					// A degraded read can omit the row's execution; with a
 					// field the request sent missing, nothing could be
-					// compared, so read again rather than Stop by ID alone.
+					// compared, so read again.
 					last += " without its execution"
 					break
 				}
 				if other := otherExecution(sandbox, launched); other != "" {
-					return status.Errorf(codes.FailedPrecondition, "sandbox %s now holds another execution (%s); it wasn't stopped", sandboxID, other)
+					return "", status.Errorf(codes.FailedPrecondition, "sandbox %s now holds another execution (%s); it wasn't stopped", sandboxID, other)
+				}
+				if resend && !execution.holds(sandbox) {
+					// Sent again only after a read that holds this
+					// execution.
+					last += " without this execution"
+					break
 				}
 				var trailer metadata.MD
-				_, stopErr = client.Stop(ctx, &pb.StopRequest{SandboxId: sandboxID}, grpc.Trailer(&trailer))
-				// Only a refusal carrying the not-admitted marker counts as
-				// not admitted. Anything else, the rate limiter's
-				// ResourceExhausted included, may have been admitted, so the
-				// Stop isn't sent again.
-				stopSent = !stopNotAdmitted(trailer)
-				if !stopSent && !stopRefusalClears(stopErr) {
-					return status.Errorf(status.Code(stopErr), "sandbox %s is %s; its Stop was refused: %v", sandboxID, last, stopErr)
+				var stopResp *pb.StopResponse
+				stopResp, stopErr = client.StopExecution(ctx, &pb.StopExecutionRequest{SandboxId: sandboxID, ExpectedExecution: execution.identity()}, grpc.Trailer(&trailer))
+				resend = false
+				switch {
+				case guardedMethodUnserved(stopErr):
+					return "", status.Errorf(status.Code(stopErr), "sandbox %s is %s; sandbox-manager didn't run its StopExecution: %v", sandboxID, last, stopErr)
+				case stopErr == nil && len(stopResp.GetStoppedIds()) == 0:
+					// No registered runtime was running and, where a row
+					// exists, no activation, rollback or recovery held it when
+					// sandbox-manager decided. It compared nothing.
+					return legacyStopFoundNoRuntime, nil
+				case stopErr != nil && stopNotAdmitted(trailer) && stopRefusalClears(stopErr):
+					resend = true
+				case stopErr != nil && stopNotAdmitted(trailer):
+					stopSent, notAdmitted = true, true
+					if startMayRun(sandbox, execution) {
+						return "", status.Errorf(codes.FailedPrecondition, "sandbox %s is %s for this execution, and its StopExecution wasn't admitted: %v; the Start may still be running", sandboxID, last, stopErr)
+					}
+				default:
+					stopSent = true
 				}
 			}
 		}
 		if err := sleepContext(ctx, sandboxStateRetryDelay); err != nil {
 			message := fmt.Sprintf("sandbox %s is %s", sandboxID, last)
 			switch {
+			case resend:
+				message += fmt.Sprintf("; its StopExecution wasn't admitted: %v", stopErr)
+			case notAdmitted:
+				message += fmt.Sprintf("; its StopExecution wasn't admitted and wasn't sent again: %v", stopErr)
 			case stopSent && stopErr != nil:
-				message += fmt.Sprintf(" after its Stop answered: %v", stopErr)
+				message += fmt.Sprintf(" after its StopExecution answered %v; it wasn't sent again", stopErr)
 			case stopSent:
-				message += " after its Stop was admitted"
-			case stopErr != nil:
-				message += fmt.Sprintf("; no Stop was admitted: %v", stopErr)
+				message += " after its StopExecution was admitted"
 			default:
-				message += "; no Stop was admitted"
+				message += "; no StopExecution was sent"
 			}
-			return status.Error(codes.DeadlineExceeded, message)
+			return "", status.Error(codes.DeadlineExceeded, message)
 		}
 	}
 }
@@ -579,12 +621,13 @@ func stopNotAdmitted(trailer metadata.MD) bool {
 		slices.Contains(trailer.Get(retryOnSuccessorTrailer), "true")
 }
 
-// stopRefusalClears reports whether a Stop refused before admission may be
-// admitted when sent again. sandbox-manager refuses with Unavailable while
-// its cleanup admission or storage is closing, a quarantine recovery is
-// finishing or a restart drains, and with Aborted when the row moved under
-// the admission's comparison. Its other refusals (permission, argument,
-// precondition, internal) don't clear on their own.
+// stopRefusalClears reports whether a StopExecution refused before admission
+// may be admitted when sent again. sandbox-manager refuses with Unavailable
+// while its cleanup admission or storage is closing, an activation, its
+// rollback or a quarantine recovery holds the row, or a restart drains, and
+// with Aborted when the row moved under the admission's comparison. Its other
+// refusals (permission, argument, precondition, internal) don't clear on
+// their own.
 func stopRefusalClears(err error) bool {
 	switch status.Code(err) {
 	case codes.Unavailable, codes.Aborted:
