@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -647,42 +646,60 @@ func TestGuardedPodUIDIsKubelets(t *testing.T) {
 			a[sandboxPodUIDAnnotation] = "pod-control-plane"
 		}, "", "pod-control-plane"},
 	} {
-		for _, reused := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s, reused %t", tc.name, reused), func(t *testing.T) {
+		for _, kind := range []string{"created", "reused", "checkpoint restore"} {
+			t.Run(tc.name+", "+kind, func(t *testing.T) {
 				annotations := withRef(sandboxPolicyRef("2"))
 				tc.annotate(annotations)
-				call := guardedCall{reused: reused}
-				if _, ok := annotations[sandboxExpectedNetworkPolicyRefAnnotation]; ok {
+				_, annotated := annotations[sandboxExpectedNetworkPolicyRefAnnotation]
+				call := guardedCall{reused: kind == "reused"}
+				if annotated {
 					call.accepted = sandboxPolicyRef("2")
 				}
-				client := &guardedClient{creates: []guardedCall{call}, rowID: execution(tc.wantPodUID, 1, guardedAttemptID)}
-				svc, err := runGuardedPod(t, client, coldPod(annotations))
+				client := &guardedClient{creates: []guardedCall{call}, starts: []guardedCall{call}, rowID: execution(tc.wantPodUID, 1, guardedAttemptID)}
+				pod := coldPod(annotations)
+				if kind == "checkpoint restore" {
+					pod = startPod(kind, annotations)
+				}
+				svc, err := runGuardedPod(t, client, pod)
 				if tc.refused != "" {
-					if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), tc.refused) || len(client.calls) != 0 {
-						t.Fatalf("err = %v, calls = %v; want InvalidArgument with %q and no calls", err, client.calls, tc.refused)
+					if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), tc.refused) || len(client.calls) != 0 || client.stateCalls != 0 {
+						t.Fatalf("err = %v, calls = %v, %d State reads; want InvalidArgument with %q and no calls", err, client.calls, client.stateCalls, tc.refused)
 					}
 					return
 				}
 				if err != nil {
 					t.Fatalf("Create error = %v", err)
 				}
-				sent := []*gatewaypb.SpaceApiRouteIdentity{client.createReqs[0].GetRouteIdentity()}
+				var sent []*gatewaypb.SpaceApiRouteIdentity
+				for _, r := range client.createReqs {
+					sent = append(sent, r.GetRouteIdentity())
+				}
 				for _, r := range client.startReqs {
 					sent = append(sent, r.GetRouteIdentity())
 				}
 				for _, r := range client.wakeReqs {
 					sent = append(sent, r.GetStartContext().GetRouteIdentity())
 				}
-				if len(sent) != 2 {
-					t.Fatalf("calls = %v, want a Create and a Start or Wake", client.calls)
+				creates, starts, wakes := 1, 0, 1
+				if kind == "checkpoint restore" {
+					creates, starts, wakes = 0, 1, 0
+				}
+				if client.count("create") != creates || client.count("start") != starts || client.count("wake") != wakes || len(sent) != creates+starts+wakes {
+					t.Fatalf("calls = %v, want %d Create, %d Start and %d Wake", client.calls, creates, starts, wakes)
 				}
 				for _, id := range sent {
 					if id.GetPodUid() != tc.wantPodUID {
 						t.Fatalf("calls = %v sent pod UID %q, want %q", client.calls, id.GetPodUid(), tc.wantPodUID)
 					}
 				}
-				if execution := svc.tasks["guarded"].execution; execution != nil && execution.podUID != tc.wantPodUID {
+				execution := svc.tasks["guarded"].execution
+				switch {
+				case annotated && execution == nil:
+					t.Fatal("annotated Pod recorded no execution")
+				case annotated && execution.podUID != tc.wantPodUID:
 					t.Fatalf("execution pod UID = %q, want %q", execution.podUID, tc.wantPodUID)
+				case !annotated && execution != nil:
+					t.Fatalf("unannotated Pod recorded execution %+v", execution)
 				}
 			})
 		}
