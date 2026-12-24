@@ -6275,6 +6275,10 @@ mod kubernetes_tests {
         let sandbox_id = SandboxId::new();
         insert_unplaced_k8s_sandbox(&pool, sandbox_id, "suspended").await?;
         let mut policy = pplx_space_net_common::NetworkPolicyV1::deny_all();
+        policy.tls_interception = pplx_space_net_common::TlsInterception::On;
+        policy.egress.allow = vec![pplx_space_net_common::EgressDestinationV1::Domain(
+            "api.example.test".parse()?,
+        )];
         policy.egress.forward_rules = vec![pplx_space_net_common::EgressForwardRuleV1 {
             rule_id: "r1".into(),
             destination: pplx_space_net_common::NetworkCredentialDestinationV1::new(
