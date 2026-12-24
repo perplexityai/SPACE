@@ -177,16 +177,41 @@ fn teardown_suspend_prepare_response(
 }
 
 /// The answer when the sandbox's route names a pod UID other than the
-/// request's.
+/// request's, as [`crate::db::other_pod_answer`] decides it.
 fn other_pod_teardown_suspend_response(
+    answer: crate::db::OtherPodAnswer,
     started_at: std::time::Instant,
 ) -> Response<PrepareTeardownSuspendResponse> {
-    teardown_suspend_prepare_response(
-        TeardownSuspendOutcome::Superseded,
-        Some("another pod holds the sandbox at this execution generation".to_string()),
-        crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Superseded,
-        started_at,
-    )
+    match answer {
+        crate::db::OtherPodAnswer::Pending => teardown_suspend_prepare_response(
+            TeardownSuspendOutcome::Pending,
+            Some("an activation or cleanup for another pod is in flight".to_string()),
+            crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
+            started_at,
+        ),
+        crate::db::OtherPodAnswer::Superseded => teardown_suspend_prepare_response(
+            TeardownSuspendOutcome::Superseded,
+            Some("another pod holds the sandbox at this execution generation".to_string()),
+            crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Superseded,
+            started_at,
+        ),
+    }
+}
+
+/// The answer [`crate::db::other_pod_answer`] gives a request for `pod_uid`,
+/// or `None` when the request goes on.
+fn other_pod_teardown_suspend_answer(
+    db: &crate::db::Connection,
+    sandbox_id: &str,
+    pod_uid: Option<&pplx_space_k8s_ids::PodUid>,
+    started_at: std::time::Instant,
+) -> Result<Option<Response<PrepareTeardownSuspendResponse>>, Status> {
+    let Some(pod_uid) = pod_uid else {
+        return Ok(None);
+    };
+    Ok(crate::db::other_pod_answer(db, sandbox_id, pod_uid)
+        .map_err(|error| Status::internal(format!("db error: {error}")))?
+        .map(|answer| other_pod_teardown_suspend_response(answer, started_at)))
 }
 
 fn durable_teardown_suspend_prepare_response(
@@ -252,11 +277,14 @@ type TeardownSuspendLocks = (
 
 impl SandboxManagerService {
     /// Answers PrepareTeardownSuspend. The caller is authorized before the
-    /// request is read. A request that names its pod UID is answered
-    /// SUPERSEDED, with nothing written, when the sandbox's route names
-    /// another pod UID at the requested generation, and every answer to it
-    /// sets `pod_uid_rule_applied`. A route without a pod UID leaves the
-    /// generation alone to decide.
+    /// request is read. When a request names its pod UID and the sandbox's
+    /// route names another pod at the requested generation, the answer
+    /// depends on the row: `suspended` with no cleanup owning it goes on as
+    /// a request without a pod UID and joins or binds the backup; `restoring`,
+    /// or owned by a cleanup other than a delete, is PENDING; any other state
+    /// is SUPERSEDED. PENDING and SUPERSEDED write nothing. Every answer to a
+    /// request with a pod UID sets `pod_uid_rule_applied`. A route without a
+    /// pod UID leaves the generation alone to decide.
     pub(in crate::service) async fn prepare_teardown_suspend(
         &self,
         request: Request<PrepareTeardownSuspendRequest>,
@@ -379,15 +407,15 @@ impl SandboxManagerService {
                 metric_started_at,
             ));
         }
-        // Another pod at this generation holds the sandbox. Answered before
-        // anything below writes, closing this generation's job included.
-        if let Some(pod_uid) = pod_uid {
-            let db = self.db_conn()?;
-            if crate::db::route_names_another_pod(&db, &sandbox_id_string, pod_uid)
-                .map_err(|error| Status::internal(format!("db error: {error}")))?
-            {
-                return Ok(other_pod_teardown_suspend_response(metric_started_at));
-            }
+        // The route names another pod: answered before anything below
+        // writes, closing this generation's job included.
+        if let Some(response) = other_pod_teardown_suspend_answer(
+            &*self.db_conn()?,
+            &sandbox_id_string,
+            pod_uid,
+            metric_started_at,
+        )? {
+            return Ok(response);
         }
         // A completed STOP has already released this execution's runtime;
         // retain its disk and let containerd discard only the obsolete task.
@@ -434,8 +462,11 @@ impl SandboxManagerService {
                 crate::db::begin_teardown_suspend_operation_for_pod,
             ) {
                 Ok(_) => {}
-                Err(crate::db::TeardownSuspendClaimError::OtherPod) => {
-                    return Ok(other_pod_teardown_suspend_response(metric_started_at));
+                Err(crate::db::TeardownSuspendClaimError::OtherPod(answer)) => {
+                    return Ok(other_pod_teardown_suspend_response(
+                        answer,
+                        metric_started_at,
+                    ));
                 }
                 Err(crate::db::TeardownSuspendClaimError::Database(error))
                     if error.is_invalid_query() =>
@@ -479,8 +510,11 @@ impl SandboxManagerService {
                 crate::db::bind_suspended_teardown_operation_for_pod,
             ) {
                 Ok(_) => {}
-                Err(crate::db::TeardownSuspendClaimError::OtherPod) => {
-                    return Ok(other_pod_teardown_suspend_response(metric_started_at));
+                Err(crate::db::TeardownSuspendClaimError::OtherPod(answer)) => {
+                    return Ok(other_pod_teardown_suspend_response(
+                        answer,
+                        metric_started_at,
+                    ));
                 }
                 Err(crate::db::TeardownSuspendClaimError::Database(error))
                     if error.is_invalid_query() =>
