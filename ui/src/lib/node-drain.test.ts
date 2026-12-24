@@ -275,7 +275,7 @@ test('a full page of audit events may hide older history', () => {
 
 type HoldRow = Parameters<typeof holdSentence>[0];
 type DrainStageType = Parameters<typeof holdGroup>[1];
-const REASONS = ['census_absent', 'evacuating', 'upload_in_flight', 'stuck_transient', 'transient', 'local_only_snapshot', 'resident', 'termination_blocking'] as const;
+const REASONS = ['volume_bound', 'census_absent', 'evacuating', 'upload_in_flight', 'stuck_transient', 'transient', 'local_only_snapshot', 'resident', 'termination_blocking'] as const;
 const hold = (reason: string, overrides: Record<string, unknown> = {}): HoldRow => ({
   sandbox_id: `${reason}-id`,
   lifecycle: 'started',
@@ -285,7 +285,7 @@ const hold = (reason: string, overrides: Record<string, unknown> = {}): HoldRow 
   counted_by: { terminate: true, drain: true, drain_with_termination_blocking_gate: true },
   terms: { resident: true, drain_blocker: false, active_resident: true },
   facts: {
-    census_absent: false, durable_snapshot: false, upload_in_flight: false, upload_started_at: null,
+    volume_on_node: false, census_absent: false, durable_snapshot: false, upload_in_flight: false, upload_started_at: null,
     evacuation_restore_target: null, restore_attempt_count: null, next_restore_attempt_at: null, past_stuck_threshold: true,
   },
   ...overrides,
@@ -299,6 +299,7 @@ const NOT_COUNTED = { terminate: false, drain: false, drain_with_termination_blo
 test('every reason has a group under every drain stage', () => {
   const N = 'needs_you', H = 'handled_automatically', W = 'waiting_on_users', B = 'blocks_terminate';
   const expected = {
+    volume_bound: [N, N, N, N],
     census_absent: [N, N, N, N],
     evacuating: [H, H, H, H],
     upload_in_flight: [H, H, H, H],
@@ -391,6 +392,20 @@ test('a newer hold reason remains visible for inspection without assuming a reme
   assert.match(holdSentence(unknown, NOW, 600, 'none', null), /new_reason/);
 });
 
+// A hold for a bound volume is a kind of its own: without its entry the panel
+// calls it an unrecognized reason. Its sentence names Undrain only where the
+// API takes it.
+test('a bound volume has its own explanation and offers Undrain only before terminating', () => {
+  const row = hold('volume_bound', { lifecycle: 'suspended', placement: 'volume', facts: { ...hold('x').facts, volume_on_node: true } });
+  const [group] = groupHolds([row], 'gentle', NOW);
+  assert.ok(group, 'the hold must have a group');
+  assert.equal(group.key, 'needs_you');
+  assert.match(group.kinds[0].explanation, /^These sandboxes have a bound volume whose data is on this node/);
+  assert.match(holdSentence(row, NOW, 600, 'none', null), /A drain of this node would not finish until the sandbox is deleted\.$/);
+  assert.match(holdSentence(row, NOW, 600, 'parked', 'drained'), /cannot be terminated until the sandbox is deleted; Undrain returns the node to service\.$/);
+  assert.match(holdSentence(row, NOW, 600, 'parked', 'terminating'), /cannot be terminated until the sandbox is deleted\.$/);
+});
+
 test('the same evacuation explanation covers a restore and a parked stopped sandbox', () => {
   const groups = groupHolds(['restoring', 'stopped'].map((lifecycle) => hold('evacuating', { lifecycle })), 'parked', NOW);
   assert.deepEqual(groups.map((g) => g.key), ['handled_automatically', 'blocks_terminate']);
@@ -425,6 +440,10 @@ test('empty ID fragments do not open every hold reason', () => {
 
 test('each reason reads as one sentence built from its facts', () => {
   const sentences: Record<(typeof REASONS)[number], [HoldRow, RegExp]> = {
+    volume_bound: [
+      hold('volume_bound', { lifecycle: 'suspended', placement: 'volume', facts: { ...hold('x').facts, volume_on_node: true } }),
+      /^A volume bound to this sandbox has its data on this node, so no drain moves the sandbox\. The drain does not finish until the sandbox is deleted; Undrain returns the node to service\.$/,
+    ],
     census_absent: [hold('census_absent'), /^The database says this sandbox is started here, but the node's latest sandbox report does not list it/],
     evacuating: [
       hold('evacuating', { lifecycle: 'suspending', facts: { ...hold('x').facts, evacuation_restore_target: 'paused', restore_attempt_count: 2, next_restore_attempt_at: '2026-01-01T12:05:00Z' } }),
