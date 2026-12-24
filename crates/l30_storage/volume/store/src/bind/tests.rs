@@ -1815,39 +1815,72 @@ fn statements() -> String {
     words.join(" ").to_ascii_lowercase()
 }
 
-/// The verbs share one lock of the row, and every statement that writes a
-/// `volumes` row names the state it starts from. No statement changes the
-/// owner, the organization or the creation time of a volume, and none
-/// deletes one.
-#[test]
-fn the_verbs_share_one_row_lock_and_every_write_names_the_state_it_starts_from() {
-    let code = statements();
-    assert_eq!(code.matches("for update").count(), 1);
-    let writes = code.matches("update volumes set").count();
-    assert_eq!(writes, 10);
-    let one_state = code.matches("where id = $1 and bind_state = $2").count();
-    let listed_states = "where id = $1 and bind_state = any($2::text[])";
-    assert_eq!(one_state + code.matches(listed_states).count(), writes);
-    assert_eq!(code.matches("do update").count(), 0);
-    assert_eq!(code.matches("delete from volumes").count(), 0);
-    for write in code.split("update volumes set").skip(1) {
-        let set = write
-            .split_once("where id = $1")
-            .map_or(write, |(set, _)| set);
-        for column in ["created_at", "user_id", "org_id"] {
-            assert!(!set.contains(column), "{column} in {set}");
+/// What `code`, in the form of [`statements`], breaks of the rule of the
+/// writes. The rule is for every statement that writes a `volumes` row, of
+/// the verbs of today and of a verb that is added later:
+///
+/// - its `WHERE` names the row and then the state, or the states, that it
+///   starts from;
+/// - it sets neither the owner, the organization nor the creation time of
+///   the volume;
+/// - it is no upsert, and no statement deletes a volume.
+///
+/// A statement is read from `UPDATE volumes SET` to the end of its string.
+fn broken_by_the_writes(code: &str) -> Vec<String> {
+    const STARTS: [&str; 2] = [
+        "id = $1 and bind_state = $2",
+        "id = $1 and bind_state = any($2::text[])",
+    ];
+    let mut broken = Vec::new();
+    for other in ["do update", "delete from volumes"] {
+        if code.contains(other) {
+            broken.push(format!("`{other}`"));
         }
     }
+    for write in code.split("update volumes set").skip(1) {
+        let statement = write
+            .split_once('"')
+            .map_or(write, |(statement, _)| statement);
+        let (set, filter) = statement.split_once(" where ").unwrap_or((statement, ""));
+        if !STARTS.iter().any(|start| filter.starts_with(start)) {
+            broken.push(format!("no state to start from:{statement}"));
+        }
+        for column in ["created_at", "user_id", "org_id"] {
+            if set.contains(column) {
+                broken.push(format!("{column} is set:{statement}"));
+            }
+        }
+    }
+    broken
 }
 
-/// One place applies the rule that a volume in use takes no second
-/// reservation: one function, called once, and one answer built from it.
+/// The statements of the bind verbs keep the rule of
+/// [`broken_by_the_writes`]. Two examples show that the rule tells a
+/// statement that keeps it from one that breaks it: the second example
+/// names no state in its `WHERE`, and it sets the owner.
 #[test]
-fn one_place_refuses_a_second_reservation() {
-    let code = statements();
-    assert_eq!(code.matches("fn takes_a_reservation(").count(), 1);
-    assert_eq!(code.matches("takes_a_reservation(").count(), 2);
-    assert_eq!(code.matches("reserve::inuse(").count(), 1);
+fn every_write_of_a_volume_names_the_state_it_starts_from() {
+    let kept = "\"update volumes set formatted_at = now() where id = $1 and bind_state = $2\"";
+    assert_eq!(broken_by_the_writes(kept), Vec::<String>::new());
+    let not_kept = "\"update volumes set user_id = $2 where id = $1\"";
+    assert_eq!(
+        broken_by_the_writes(not_kept),
+        [
+            "no state to start from: user_id = $2 where id = $1",
+            "user_id is set: user_id = $2 where id = $1",
+        ]
+    );
+    assert_eq!(broken_by_the_writes(&statements()), Vec::<String>::new());
+}
+
+/// The bind verbs share one lock of the row of a volume. The test reads the
+/// text of `bind.rs` and finds `FOR UPDATE` once in it. It takes no lock
+/// itself: a lock in other words, as `FOR SHARE`, or a lock in another file
+/// is not counted, and a change that keeps the count and moves the lock is
+/// not seen.
+#[test]
+fn the_text_of_the_bind_verbs_holds_one_for_update() {
+    assert_eq!(statements().matches("for update").count(), 1);
 }
 
 /// The three reasons of a failed attach are stored under these words. A

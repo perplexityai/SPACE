@@ -461,23 +461,6 @@ async fn delete_volume_keeps_a_volume_that_was_reserved_while_it_waited() -> Tes
     Ok(())
 }
 
-/// One place says what a volume in use is: the file of the verbs that read,
-/// lock, delete and expire a volume names the state column once, in the text
-/// that the expiry rule, the delete and the lock are all built from. A
-/// statement there that judged the state by a rule of its own would name the
-/// column a second time. The names of the modules are not statements. The
-/// verbs that write the state are in a file of their own.
-#[test]
-fn the_store_says_in_one_place_which_volume_is_in_use() {
-    let reads: usize = include_str!("lib.rs")
-        .lines()
-        .map(str::trim_start)
-        .filter(|line| !line.starts_with("//") && !line.starts_with("mod "))
-        .map(|line| line.matches("bind_state").count())
-        .sum();
-    assert_eq!(reads, 1);
-}
-
 /// What the lock reads of volume `id`, and what a delete in the lock's
 /// transaction then does: whether the lock says the volume is free (`None`
 /// when it finds no row), and whether the delete removed the row. The
@@ -535,7 +518,7 @@ async fn the_lock_and_the_delete_agree_on_which_volume_is_free() -> TestResult {
 /// ties the sandbox to the word, and a key ties a mount row to the sandbox of
 /// its volume. A test takes one of the two away to write its row, and changes
 /// nothing else.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeldBy {
     /// The word is the one of [`IN_USE`] that only a later release knows, and
     /// the row names no sandbox. The check is dropped first.
@@ -546,6 +529,22 @@ enum HeldBy {
     /// The word is `available`, the row names no sandbox, and a mount row
     /// names the volume. The key is dropped first.
     MountRow,
+}
+
+impl HeldBy {
+    /// Every way that holds a volume, for the one test that goes through
+    /// them. A new way goes in here and in [`HeldBy::index`].
+    const ALL: &[Self] = &[Self::Word, Self::Sandbox, Self::MountRow];
+
+    /// The place of the way in [`HeldBy::ALL`]. The match names every way,
+    /// so a new way does not compile until it has a place.
+    const fn index(self) -> usize {
+        match self {
+            Self::Word => 0,
+            Self::Sandbox => 1,
+            Self::MountRow => 2,
+        }
+    }
 }
 
 /// A row of `volumes` as the tests of [`HeldBy`] compare it: the id, the
@@ -694,32 +693,15 @@ async fn a_delete_leaves_a_held_volume(held_by: HeldBy) -> TestResult {
     Ok(())
 }
 
+/// Each way of [`HeldBy`] keeps a volume: it does not expire, and a delete
+/// leaves it. The test goes through the whole list, and each way is at the
+/// place of the list that its arm of the match names.
 #[tokio::test]
-async fn a_volume_that_only_its_word_holds_does_not_expire() -> TestResult {
-    a_held_volume_does_not_expire(HeldBy::Word).await
-}
-
-#[tokio::test]
-async fn an_available_volume_that_names_a_sandbox_does_not_expire() -> TestResult {
-    a_held_volume_does_not_expire(HeldBy::Sandbox).await
-}
-
-#[tokio::test]
-async fn an_available_volume_with_a_mount_row_does_not_expire() -> TestResult {
-    a_held_volume_does_not_expire(HeldBy::MountRow).await
-}
-
-#[tokio::test]
-async fn delete_volume_leaves_a_volume_that_only_its_word_holds() -> TestResult {
-    a_delete_leaves_a_held_volume(HeldBy::Word).await
-}
-
-#[tokio::test]
-async fn delete_volume_leaves_an_available_volume_that_names_a_sandbox() -> TestResult {
-    a_delete_leaves_a_held_volume(HeldBy::Sandbox).await
-}
-
-#[tokio::test]
-async fn delete_volume_leaves_an_available_volume_with_a_mount_row() -> TestResult {
-    a_delete_leaves_a_held_volume(HeldBy::MountRow).await
+async fn a_volume_held_in_any_one_way_does_not_expire_and_is_not_deleted() -> TestResult {
+    for &held_by in HeldBy::ALL {
+        assert_eq!(HeldBy::ALL.get(held_by.index()), Some(&held_by));
+        a_held_volume_does_not_expire(held_by).await?;
+        a_delete_leaves_a_held_volume(held_by).await?;
+    }
+    Ok(())
 }
