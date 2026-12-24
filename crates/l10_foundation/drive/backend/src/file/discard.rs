@@ -12,13 +12,18 @@
 //! directory, under [`DISCARDED_DIRECTORY_NAME`]. What is there is no
 //! drive, and is removed after the move, or by the next `discard` or
 //! `retire`. Until then `create` refuses the name.
+//!
+//! A `create` that found its directory moved by the host uses the same
+//! stop: it leaves an empty directory at that name, see
+//! [`FileDrive::create`]. A `discard` or a `retire` removes it in the same
+//! way.
 
 use std::fs::{self, File};
 use std::io;
 
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, openat, renameat};
-use nix::sys::stat::Mode;
+use nix::sys::stat::{Mode, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 
 use super::counter::{SAVE_COUNTER_FILE_NAME, SAVE_COUNTER_TEMPORARY_NAME};
@@ -33,7 +38,9 @@ use crate::DriveError;
 pub const ATTACHED_ONCE_FILE_NAME: &str = "attached-once";
 
 /// The name, in a drive's kept directory, of the drive's directory after
-/// [`FileDrive::discard`] moved it there and before it is removed.
+/// [`FileDrive::discard`] moved it there and before it is removed, and of
+/// the empty directory that a [`FileDrive::create`] leaves when it found
+/// its directory moved by the host.
 pub const DISCARDED_DIRECTORY_NAME: &str = "discarded";
 
 impl FileDrive {
@@ -48,8 +55,11 @@ impl FileDrive {
     /// step every call finds the drive as it was. After it every call
     /// finds no drive, also when this call fails later or a crash cuts it
     /// short. The next `discard` or `retire` then removes what the move
-    /// left, and `create` is refused until one did. Each syncs the root
-    /// before it removes anything of it, so that the move is durable
+    /// left, and `create` is refused until one did. The empty directory
+    /// that a `create` left at that name, see [`FileDrive::create`], goes
+    /// as what a `discard` left does: before the checks of the drive, so
+    /// also in a `discard` that one of them then refuses. Each syncs the
+    /// root before it removes anything of it, so that the move is durable
     /// first. It returns once the move and the removal are durable. A
     /// `discard` of a drive that is not there passes and changes nothing,
     /// and so does a second one while no `create` ran between the two:
@@ -142,8 +152,8 @@ impl FileDrive {
     }
 }
 
-/// Opens what a `discard` moved into the kept directory. `None` when
-/// nothing is there.
+/// Opens what a `discard` moved into the kept directory, or what
+/// [`hold_the_name`] made there. `None` when nothing is there.
 fn open_discarded(lock: &DriveLock) -> Result<Option<File>, DriveError> {
     let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
     match openat(lock.kept(), DISCARDED_DIRECTORY_NAME, flags, Mode::empty()) {
@@ -158,20 +168,36 @@ fn open_discarded(lock: &DriveLock) -> Result<Option<File>, DriveError> {
 /// Refuses, for `create`, a drive that a `discard` moved away and did not
 /// remove. Its bytes are on the host until a `discard` or a `retire`
 /// removes them. `create` does not: it is not given the names that the
-/// caller keeps in a drive.
+/// caller keeps in a drive. What [`hold_the_name`] left is refused in the
+/// same way.
 pub(super) fn refuse_discarded(lock: &DriveLock) -> Result<(), DriveError> {
     if open_discarded(lock)?.is_some() {
         return Err(DriveError::Io(io::Error::new(
             io::ErrorKind::ResourceBusy,
-            "a discard of the drive is not finished",
+            "a discard or a retire of the drive must run first",
         )));
     }
     Ok(())
 }
 
+/// Stops the next `create` of the drive, for a `create` that found its
+/// directory moved by the host: makes an empty directory (0700) where
+/// `discard` puts a drive, durably. It holds nothing of the drive.
+/// [`refuse_discarded`] finds it, and [`remove_discarded`] removes it.
+///
+/// It fails when a name is there. The `create` that calls it found none
+/// when it started, and holds the drive's lock.
+pub(super) fn hold_the_name(lock: &DriveLock) -> Result<(), DriveError> {
+    mkdirat(lock.kept(), DISCARDED_DIRECTORY_NAME, Mode::S_IRWXU)
+        .map_err(|errno| DriveError::Io(errno.into()))?;
+    sync_directory(lock.kept()).map_err(DriveError::Io)
+}
+
 /// Removes what a `discard` moved into the kept directory: the names of
-/// the drive and `others` in it, then the directory, durably. Passes when
-/// nothing is there, and syncs the kept directory then too.
+/// the drive and `others` in it, then the directory, durably. What
+/// [`hold_the_name`] made there has no name in it and goes in the same
+/// way. Passes when nothing is there, and syncs the kept directory then
+/// too.
 pub(super) fn remove_discarded(lock: &DriveLock, others: &[&str]) -> Result<(), DriveError> {
     let Some(discarded) = open_discarded(lock)? else {
         // A call before this one can have removed it and stopped before

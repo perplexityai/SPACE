@@ -1,8 +1,8 @@
 use std::io;
 
 use super::*;
-use crate::file::FAIL_NEXT_DIRECTORY_SYNC;
 use crate::file::counter::SAVE_COUNTER_TEMPORARY_NAME;
+use crate::file::{BEFORE_CREATE_LOOKS_AGAIN, FAIL_NEXT_DIRECTORY_SYNC};
 
 /// The names in the root when a drive is discarded: the kept directories
 /// only, and no record.
@@ -19,8 +19,10 @@ pub(super) fn move_directory(host: &Host) {
     fs::rename(host.directory(), discarded(host)).unwrap();
 }
 
-/// The answer of `create` to what a `discard` moved and did not remove.
-fn is_unfinished_discard(error: &DriveError) -> bool {
+/// The answer of `create` while the place of the move holds a directory:
+/// what a `discard` moved and did not remove, or the empty one that a
+/// `create` left when it found its directory moved.
+fn is_held(error: &DriveError) -> bool {
     matches!(error, DriveError::Io(error) if error.kind() == io::ErrorKind::ResourceBusy)
 }
 
@@ -353,7 +355,7 @@ fn a_create_after_a_discard_that_stopped_is_refused_until_the_discard_is_finishe
     move_directory(&host);
     let before = host.listing();
     let error = host.create(size()).unwrap_err();
-    assert!(is_unfinished_discard(&error), "{error:?}");
+    assert!(is_held(&error), "{error:?}");
     assert_eq!(host.listing(), before, "the host changed");
 
     host.discard(&["record"]).unwrap();
@@ -527,4 +529,337 @@ fn discards_at_the_same_time_all_pass() {
     });
     assert_eq!(names_in(&host.root), LEFT);
     assert_eq!(names_in(&host.kept()), [LOCK_FILE_NAME]);
+}
+
+/// What the host leaves at the drive's path when it moves the drive's
+/// directory out of the root while a `create` runs.
+#[derive(Clone, Copy, Debug)]
+enum Left {
+    Nothing,
+    EmptyDirectory,
+    Link,
+}
+
+/// Sets what the next `create` on this thread meets after its last step
+/// in the drive's directory: the host moved that directory to
+/// `outside/moved`, and left `left` at its path.
+fn move_the_directory_while_create_runs(host: &Host, left: Left) {
+    let (directory, moved) = (host.directory(), host.outside("moved"));
+    BEFORE_CREATE_LOOKS_AGAIN.set(Some(Box::new(move || {
+        fs::rename(&directory, &moved).unwrap();
+        match left {
+            Left::Nothing => {}
+            Left::EmptyDirectory => fs::create_dir(&directory).unwrap(),
+            Left::Link => symlink(&moved, &directory).unwrap(),
+        }
+    })));
+}
+
+/// A host with no drive at the drive's path, after one `create` that
+/// found its directory moved away and said so.
+fn host_after_a_create_that_found_its_directory_moved() -> Host {
+    let host = Host::empty();
+    move_the_directory_while_create_runs(&host, Left::Nothing);
+    let error = host.create(size()).unwrap_err();
+    assert!(is_missing(&error), "{error:?}");
+    host
+}
+
+/// How many files with the name of a drive's file are on the host, in the
+/// root and beside it.
+fn disk_files(host: &Host) -> usize {
+    host.listing()
+        .iter()
+        .filter(|entry| entry.path.ends_with(DISK_FILE_NAME))
+        .count()
+}
+
+/// A `create` on `host` now is refused as held and changes nothing.
+fn assert_create_is_held(case: &str, host: &Host) {
+    let before = host.listing();
+    let answer = host.create(size());
+    assert!(
+        matches!(&answer, Err(error) if is_held(error)),
+        "{case}: {answer:?}"
+    );
+    assert_eq!(host.listing(), before, "{case}: the host changed");
+}
+
+/// The host moves the drive's directory while `create` runs, and `create`
+/// says that the drive is not at its path. The caller runs `create` again,
+/// twice. The file of the first one is on the host, where the host put it,
+/// so a file made now would be the second file of the one drive. Both
+/// calls are refused, with one answer, and make nothing.
+fn assert_a_create_after_a_move_makes_no_second_file(
+    left: Left,
+    first: impl FnOnce(&DriveError) -> bool,
+) {
+    let host = Host::empty();
+    move_the_directory_while_create_runs(&host, left);
+    let error = host.create(size()).unwrap_err();
+    assert!(
+        first(&error),
+        "{left:?}, the create that met the move: {error:?}"
+    );
+    if let Left::Link = left {
+        // The host takes its link away again. While it is there, the
+        // link itself refuses a `create`.
+        fs::remove_file(host.directory()).unwrap();
+    }
+    let before = host.listing();
+
+    let second = host.create(size());
+    let third = host.create(size());
+    assert_eq!(disk_files(&host), 1, "{left:?}: the files of the one drive");
+    let (second, third) = (second.unwrap_err(), third.unwrap_err());
+    assert!(is_held(&second), "{left:?}: {second:?}");
+    assert_eq!(format!("{second:?}"), format!("{third:?}"), "{left:?}");
+    assert_eq!(host.listing(), before, "{left:?}: the host changed");
+}
+
+#[test]
+fn a_create_after_one_that_found_its_directory_gone_makes_no_second_file() {
+    assert_a_create_after_a_move_makes_no_second_file(Left::Nothing, is_missing);
+}
+
+#[test]
+fn a_create_after_one_that_found_another_directory_at_its_path_makes_no_second_file() {
+    assert_a_create_after_a_move_makes_no_second_file(Left::EmptyDirectory, |error| {
+        matches!(error, DriveError::Replaced)
+    });
+}
+
+#[test]
+fn a_create_after_one_that_found_a_link_at_its_path_makes_no_second_file() {
+    assert_a_create_after_a_move_makes_no_second_file(Left::Link, is_unsafe);
+}
+
+/// What stops the next `create` is an empty directory at the place where
+/// `discard` puts a drive, private, and durable before the answer: the
+/// kept directory is the last thing that the `create` syncs.
+#[test]
+fn a_create_that_found_its_directory_moved_leaves_an_empty_directory_at_the_place_of_the_move() {
+    for left in [Left::Nothing, Left::EmptyDirectory, Left::Link] {
+        let host = Host::empty();
+        let mut lock = host.lock();
+        move_the_directory_while_create_runs(&host, left);
+        let mut answer = None;
+        let synced = synced_by(|| answer = Some(host.drive().create(&mut lock, size())));
+        assert!(answer.unwrap().is_err(), "{left:?}");
+
+        assert_eq!(
+            names_in(&host.kept()),
+            [DISCARDED_DIRECTORY_NAME, LOCK_FILE_NAME],
+            "{left:?}"
+        );
+        let made = fs::symlink_metadata(discarded(&host)).unwrap();
+        assert!(made.is_dir(), "{left:?}");
+        assert_eq!(made.mode() & 0o777, 0o700, "{left:?}");
+        assert_eq!(names_in(&discarded(&host)), [""; 0], "{left:?}");
+        let moved = host.outside("moved");
+        assert_eq!(
+            synced,
+            [
+                id_of(&moved.join(DISK_FILE_NAME)),
+                id_of(&moved),
+                id_of(&host.kept())
+            ],
+            "{left:?}"
+        );
+    }
+}
+
+/// With no move a `create` leaves nothing at the place of the move, and
+/// the next one passes and finds the file of the first.
+#[test]
+fn a_create_whose_directory_stayed_leaves_nothing_at_the_place_of_the_move() {
+    let host = Host::empty();
+    host.create(size()).unwrap();
+    assert_eq!(names_in(&host.kept()), [LOCK_FILE_NAME]);
+    host.create(size()).unwrap();
+    assert_eq!(names_in(&host.kept()), [LOCK_FILE_NAME]);
+    assert_eq!(disk_files(&host), 1);
+}
+
+/// The caller's way on, when the drive is to be made again: a `discard`.
+/// It takes the empty directory away and leaves the name free.
+#[test]
+fn a_discard_after_a_create_that_found_its_directory_moved_frees_the_name() {
+    let host = host_after_a_create_that_found_its_directory_moved();
+    assert_create_is_held("before the discard", &host);
+
+    host.discard(&[]).unwrap();
+    assert_eq!(names_in(&host.kept()), [LOCK_FILE_NAME]);
+    assert_eq!(names_in(&host.root), LEFT);
+    host.create(size()).unwrap();
+    assert_eq!(host.names(), [DISK_FILE_NAME, SAVE_COUNTER_FILE_NAME]);
+}
+
+/// The caller's other way on, when the drive is to go: a `retire`. It
+/// takes the empty directory away and uses the name up.
+#[test]
+fn a_retire_after_a_create_that_found_its_directory_moved_uses_the_name_up() {
+    let host = host_after_a_create_that_found_its_directory_moved();
+    assert_create_is_held("before the retire", &host);
+
+    host.retire(&[]).unwrap();
+    assert_eq!(names_in(&host.kept()), [LOCK_FILE_NAME]);
+    assert!(host.drive().is_retired().unwrap());
+    assert!(is_missing(&host.create(size()).unwrap_err()));
+    assert_eq!(disk_files(&host), 1, "the file that the host moved");
+}
+
+/// One name, two states. One host holds what a `discard` moved and did not
+/// remove, with the drive's file in it. The other holds the empty
+/// directory of a `create` that found its directory moved. They are there
+/// at the same time, and a `create`, a `discard` and a `retire` do the
+/// same on both.
+#[test]
+fn a_discard_and_a_retire_end_what_a_discard_left_and_what_a_create_left_in_the_same_way() {
+    for retire in [false, true] {
+        let unfinished = Host::with_drive();
+        move_directory(&unfinished);
+        let stopped = host_after_a_create_that_found_its_directory_moved();
+        assert_eq!(
+            names_in(&discarded(&unfinished)),
+            [DISK_FILE_NAME, SAVE_COUNTER_FILE_NAME]
+        );
+        assert_eq!(names_in(&discarded(&stopped)), [""; 0]);
+
+        for (case, host) in [
+            ("a discard left it", &unfinished),
+            ("a create left it", &stopped),
+        ] {
+            assert_eq!(
+                names_in(&host.kept()),
+                [DISCARDED_DIRECTORY_NAME, LOCK_FILE_NAME],
+                "{case}"
+            );
+            assert_no_drive(case, host);
+            assert_create_is_held(case, host);
+            if retire {
+                host.retire(&[]).unwrap();
+            } else {
+                host.discard(&[]).unwrap();
+            }
+            assert_eq!(names_in(&host.kept()), [LOCK_FILE_NAME], "{case}");
+        }
+
+        assert_eq!(names_in(&unfinished.root), names_in(&stopped.root));
+        for (case, host) in [
+            ("a discard left it", &unfinished),
+            ("a create left it", &stopped),
+        ] {
+            assert_eq!(host.drive().is_retired().unwrap(), retire, "{case}");
+            let answer = host.create(size());
+            if retire {
+                assert!(
+                    matches!(&answer, Err(DriveError::Missing)),
+                    "{case}: {answer:?}"
+                );
+            } else {
+                assert!(answer.is_ok(), "{case}: {answer:?}");
+                assert_eq!(
+                    host.names(),
+                    [DISK_FILE_NAME, SAVE_COUNTER_FILE_NAME],
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// The host can put the directory back. The empty directory stays, and
+/// `create` is refused, until the caller rules. A `prepare` does not look
+/// there: it finds the drive. A `discard` takes the drive and the empty
+/// directory, and the name is free.
+#[test]
+fn a_create_stays_refused_when_the_host_puts_the_directory_back() {
+    let host = host_after_a_create_that_found_its_directory_moved();
+    fs::rename(host.outside("moved"), host.directory()).unwrap();
+    assert_create_is_held("the directory is back", &host);
+    host.drive().prepare().unwrap();
+
+    host.discard(&[]).unwrap();
+    assert_eq!(names_in(&host.root), LEFT);
+    assert_eq!(names_in(&host.kept()), [LOCK_FILE_NAME]);
+    assert_eq!(disk_files(&host), 0);
+    host.create(size()).unwrap();
+    assert_eq!(disk_files(&host), 1);
+}
+
+/// The same with a drive that a guest ran on. A `discard` refuses that
+/// drive and keeps it, and takes the empty directory away before it
+/// refuses. A `create` then passes and finds the drive as it was.
+#[test]
+fn a_discard_of_an_attached_drive_that_the_host_put_back_keeps_it_and_ends_the_refusal() {
+    let host = host_after_a_create_that_found_its_directory_moved();
+    fs::rename(host.outside("moved"), host.directory()).unwrap();
+    fs::write(host.directory().join(ATTACHED_ONCE_FILE_NAME), "").unwrap();
+    let file = id_of(&host.file());
+    assert_create_is_held("the directory is back", &host);
+
+    let error = host.discard(&[]).unwrap_err();
+    assert!(is_attached_once(&error), "{error:?}");
+    assert_eq!(names_in(&host.kept()), [LOCK_FILE_NAME]);
+    host.create(size()).unwrap();
+    assert_eq!(
+        host.names(),
+        [
+            ATTACHED_ONCE_FILE_NAME,
+            DISK_FILE_NAME,
+            SAVE_COUNTER_FILE_NAME
+        ]
+    );
+    assert_eq!(id_of(&host.file()), file, "the file of the drive");
+}
+
+/// The empty directory comes before the answer. When it cannot be made
+/// durable, the answer is that failure and not what the look found, so
+/// the caller is not told less than happened. The directory is there, and
+/// the next `create` is refused.
+#[test]
+fn a_create_that_cannot_sync_what_it_left_answers_with_that_failure() {
+    let host = Host::empty();
+    let (directory, moved) = (host.directory(), host.outside("moved"));
+    BEFORE_CREATE_LOOKS_AGAIN.set(Some(Box::new(move || {
+        fs::rename(directory, moved).unwrap();
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    })));
+
+    let error = host.create(size()).unwrap_err();
+    assert!(
+        matches!(&error, DriveError::Io(error) if error.kind() == io::ErrorKind::Other),
+        "{error:?}"
+    );
+    assert!(
+        !FAIL_NEXT_DIRECTORY_SYNC.get(),
+        "no sync came after the move"
+    );
+    assert_eq!(
+        names_in(&host.kept()),
+        [DISCARDED_DIRECTORY_NAME, LOCK_FILE_NAME]
+    );
+    assert_create_is_held("after the failed sync", &host);
+}
+
+/// The host takes the kept directory away too, so the empty directory
+/// cannot be made. The answer is the failure of that step: a caller that
+/// reads it knows that nothing stops the next `create`.
+#[test]
+fn a_create_that_cannot_leave_its_empty_directory_answers_with_that_failure() {
+    let host = Host::empty();
+    let (directory, moved, kept) = (host.directory(), host.outside("moved"), host.kept());
+    BEFORE_CREATE_LOOKS_AGAIN.set(Some(Box::new(move || {
+        fs::rename(directory, moved).unwrap();
+        fs::remove_dir_all(kept).unwrap();
+    })));
+
+    let error = host.create(size()).unwrap_err();
+    assert!(
+        matches!(&error, DriveError::Io(error) if error.kind() == io::ErrorKind::NotFound),
+        "{error:?}"
+    );
+    assert_eq!(names_in(&host.root), [KEPT_DIRECTORY_NAME]);
+    assert_eq!(names_in(&host.root.join(KEPT_DIRECTORY_NAME)), [""; 0]);
 }
