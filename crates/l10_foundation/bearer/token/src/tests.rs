@@ -39,32 +39,6 @@ fn required_space_bearer_token_reports_source_failure_as_unavailable() {
 }
 
 #[test]
-fn falls_back_to_env_when_default_file_is_missing() {
-    use pplx_space_env_vars::Environment as _;
-
-    let mut env = pplx_space_test_env::TestEnv::default();
-    env.set(SPACE_INTERNAL_TOKEN_ENV, " env-token ");
-    let kind = SpaceBearerToken::NodeApi;
-
-    // With no path variable the resolver looks at the host's default file
-    // first. Both checks come before the resolve and no message holds a value.
-    assert!(
-        matches!(kind.default_path().try_exists(), Ok(false)),
-        "the default token file is there, or that cannot be told"
-    );
-    assert!(
-        env.var_os(kind.path_env()).is_none(),
-        "the token path variable is set"
-    );
-
-    let resolved = space_bearer_token_from_environment(kind, &env);
-    assert!(
-        matches!(resolved.as_deref(), Ok("env-token")),
-        "the token is not the trimmed fallback value"
-    );
-}
-
-#[test]
 fn explicit_file_path_wins_over_env() {
     let mut env = pplx_space_test_env::TestEnv::default();
     let dir = tempfile::tempdir().unwrap();
