@@ -11,6 +11,8 @@ mod port_io;
 #[cfg(target_os = "linux")]
 mod port_local;
 #[cfg(target_os = "linux")]
+mod port_local_offload;
+#[cfg(target_os = "linux")]
 mod port_release_space;
 #[cfg(target_os = "linux")]
 mod port_reserve_space;

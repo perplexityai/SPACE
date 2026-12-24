@@ -882,9 +882,9 @@ async fn evict_range_and_evict_all_report_the_errno_of_a_failed_call() {
     assert_eq!(err.to_string(), Errno::ESPIPE.to_string());
 }
 
-/// Each call that runs on the blocking pool of a runtime that is shut down gets an error
-/// that names that call, not a panic. An empty read and an empty write return before the
-/// pool.
+/// Each call that the source runs on the blocking pool gets, on a runtime that is shut down,
+/// an error that names that call, not a panic. An empty read and an empty write return before
+/// the pool. `read_at_into` and `write_at` have this test in `port_local_offload.rs`.
 #[test]
 fn a_call_on_a_runtime_that_is_shut_down_is_an_error_that_names_the_call() {
     let dir = tempdir();

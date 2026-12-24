@@ -76,6 +76,7 @@ space_rust_test(
         "src/lsmt_file/tests/port_file.rs",
         "src/lsmt_file/tests/port_io.rs",
         "src/lsmt_file/tests/port_local.rs",
+        "src/lsmt_file/tests/port_local_offload.rs",
         "src/lsmt_file/tests/port_release_space.rs",
         "src/lsmt_file/tests/port_reserve_space.rs",
         "src/lsmt_file/tests/port_sys.rs",
