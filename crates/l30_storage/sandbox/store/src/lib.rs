@@ -6,7 +6,8 @@
 //! a typed record, `sql!` locators, and a small error enum. Verbs
 //! so far: [`get`], [`update_desired_state`], [`user_sandbox_rows`],
 //! [`org_has_sandbox_rows`], [`any_undescribed_artifact_owner`],
-//! [`network_policy_inputs_placed_on`], [`snapshot_storage_placed_on`].
+//! [`network_policy_inputs_placed_on`], [`network_policy_inputs`],
+//! [`snapshot_storage_placed_on`].
 //!
 //! # Boundaries
 //!
@@ -545,6 +546,29 @@ pub async fn network_policy_inputs_placed_on(
     .fetch_all(executor.into_sqlx())
     .await?;
     Ok(rows)
+}
+
+/// The network-policy inputs of `sandbox_id`, read together in one
+/// statement, or `None` when no row names it.
+pub async fn network_policy_inputs(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Option<SandboxNetworkPolicyInputs>, SandboxStoreError> {
+    let row = sqlx::query_as::<_, SandboxNetworkPolicyInputs>(sql!(
+        "SELECT s.id AS sandbox_id,
+                s.template_id,
+                s.network_policy_override_json AS network_policy_json,
+                s.network_policy_generation,
+                t.network_policy_json AS template_network_policy_json,
+                t.network_policy_generation AS template_network_policy_generation
+         FROM sandboxes s
+         LEFT JOIN templates t ON t.name = s.template_id
+         WHERE s.id = $1"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(executor.into_sqlx())
+    .await?;
+    Ok(row)
 }
 
 /// The snapshot storage of one sandbox's organization, read by the node that

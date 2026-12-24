@@ -19,6 +19,7 @@ fn keep_live(live: Option<pplx_space_substrate::client_live_cap::LiveReservation
         live.keep();
     }
 }
+use crate::pod_policy_ref::{PodBuildIdentity, PodNetworkPolicy};
 use crate::pod_runtime_upgrade::PodUpgrade;
 use crate::store::StoppedUpgradeRecord;
 use pplx_space_sandbox_pod::PodRuntimeUpgradeTargetState;
@@ -792,6 +793,19 @@ impl KubernetesSubstrate {
         } else {
             materialization_lifecycle
         };
+        // The Pod's policy is read once, when this pass first needs it: before
+        // it deletes a Pod or replaces a claim, or when it builds a Pod. A pass
+        // that keeps or hydrates a Pod doesn't read it.
+        let mut pod_policy: Option<PodNetworkPolicy> = None;
+        // A Pod built in a replaced Pod's place takes the replacement claim's
+        // generation, above the replaced one, and this pass's activation
+        // attempt.
+        let replacement_build = |replaced_generation: i64| PodBuildIdentity {
+            execution_generation: replaced_generation.saturating_add(1),
+            has_activation_attempt: activation_attempt.is_some(),
+            gvisor: false,
+            runtime_upgrade: runtime_upgrade.is_some(),
+        };
         // A restore that would mint its claim sweeps first, against the
         // generation that claim would take. The sweep's deferral otherwise
         // retires each freshly minted claim, so a pod that stays unconfirmed
@@ -1521,6 +1535,13 @@ impl KubernetesSubstrate {
                     )
                     .await?
                 {
+                    self.pod_network_policy_for_build(
+                        sandbox_id,
+                        &mut pod_policy,
+                        replacement_build(claim.row.generation),
+                        &claim,
+                    )
+                    .await?;
                     tracing::info!(
                         sandbox_id = %sandbox.id,
                         pod_name = %pod_name,
@@ -1572,6 +1593,13 @@ impl KubernetesSubstrate {
                     return Ok(());
                 }
             } else {
+                self.pod_network_policy_for_build(
+                    sandbox_id,
+                    &mut pod_policy,
+                    replacement_build(claim.row.generation),
+                    &claim,
+                )
+                .await?;
                 tracing::warn!(
                     sandbox_id = %sandbox.id,
                     pod_name = %pod_name,
@@ -1676,6 +1704,13 @@ impl KubernetesSubstrate {
                     )
                     .await?
                 {
+                    self.pod_network_policy_for_build(
+                        sandbox_id,
+                        &mut pod_policy,
+                        replacement_build(claim.row.generation),
+                        &claim,
+                    )
+                    .await?;
                     if started_recovery_requires_handoff
                         && let Some(pod_uid) =
                             existing.uid().and_then(|uid| PodUid::parse(uid).ok())
@@ -1821,8 +1856,15 @@ impl KubernetesSubstrate {
                     .await?;
                     return Ok(());
                 }
-            } else if started_recovery_requires_handoff
-                && !self
+            } else if started_recovery_requires_handoff {
+                self.pod_network_policy_for_build(
+                    sandbox_id,
+                    &mut pod_policy,
+                    replacement_build(claim.row.generation),
+                    &claim,
+                )
+                .await?;
+                if !self
                     .replace_started_recovery_pod(
                         &sandbox,
                         &mut claim,
@@ -1837,8 +1879,9 @@ impl KubernetesSubstrate {
                         },
                     )
                     .await?
-            {
-                return Ok(());
+                {
+                    return Ok(());
+                }
             }
         }
 
@@ -1995,11 +2038,24 @@ impl KubernetesSubstrate {
             serde_json::to_string(&auto_lifecycle).map_err(|err| SubstrateError::Failed {
                 message: format!("failed to serialize auto lifecycle policy: {err}"),
             })?;
-        let network_policy = self.effective_network_policy_for_sandbox(&sandbox).await?;
-        let network_policy_json =
-            serde_json::to_string(&network_policy).map_err(|err| SubstrateError::Failed {
+        // The claim is this Pod's now, so the build checks its own identity.
+        // A Pod it can't build gives back a claim this call created.
+        let build = PodBuildIdentity {
+            execution_generation: claim.row.generation,
+            has_activation_attempt: claim.row.bootstrap_route_activation_id().is_some(),
+            gvisor: false,
+            runtime_upgrade: runtime_upgrade.is_some(),
+        };
+        let network_policy = self
+            .pod_network_policy_for_build(sandbox.id, &mut pod_policy, build, &claim)
+            .await?;
+        let expected_network_policy_ref = network_policy.expected_ref(sandbox.id, build)?;
+        let network_policy_generation = network_policy.generation;
+        let network_policy_json = serde_json::to_string(&network_policy.policy).map_err(|err| {
+            SubstrateError::Failed {
                 message: format!("failed to serialize network policy: {err}"),
-            })?;
+            }
+        })?;
         ensure_network_policy_annotation_size(&network_policy_json)?;
         let sandbox_owner = self.store.sandbox_owner_for_user(sandbox.user_id);
 
@@ -2085,6 +2141,8 @@ impl KubernetesSubstrate {
                     sandbox_owner: &sandbox_owner,
                     auto_lifecycle_json: &auto_lifecycle_json,
                     network_policy_json: &network_policy_json,
+                    network_policy_generation,
+                    expected_network_policy_ref,
                     node_group_placement: node_group_placement.placement(),
                     environment,
                     client_id: pod_client.as_ref(),

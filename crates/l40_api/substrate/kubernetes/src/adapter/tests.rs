@@ -966,3 +966,132 @@ async fn access_runtime_client_fences_wake_on_access_against_open_and_committed_
     let _ = control_task.await;
     Ok(())
 }
+
+fn adopted_template_ref(generation: u64) -> pplx_space_net_common::EffectiveNetworkPolicyRef {
+    pplx_space_net_common::EffectiveNetworkPolicyRef::cluster(
+        pplx_space_net_common::EffectiveNetworkPolicyRefScope::Template,
+        "base",
+        generation,
+        "a".repeat(64),
+    )
+    .expect("a template reference")
+}
+
+fn confirmed_inherited(
+    generation: u64,
+    applied_policy_ref: String,
+) -> pplx_space_sbx_mgr_client::proto::SetNetworkPolicyResponse {
+    pplx_space_sbx_mgr_client::proto::SetNetworkPolicyResponse {
+        inherited: true,
+        source_template: "base".to_string(),
+        effective_generation: generation,
+        applied_policy_ref,
+        ..Default::default()
+    }
+}
+
+/// An adoption writes an override's annotations with or without a
+/// reference, and an inheritor's only with the reference its confirmed
+/// template default names.
+#[test]
+fn an_adoption_annotates_an_inheritor_only_with_its_confirmed_template_reference() {
+    use super::pooled::adopted_network_policy_annotations as annotations;
+
+    let reference = adopted_template_ref(4);
+    let at_reference = confirmed_inherited(4, reference.to_string());
+    let unchecked = confirmed_inherited(4, String::new());
+
+    // An override is written whatever the answer, with its reference if any.
+    let overriding = pplx_space_sbx_mgr_client::proto::SetNetworkPolicyResponse {
+        effective_generation: 7,
+        ..Default::default()
+    };
+    assert_eq!(
+        annotations(true, Some(&reference), &overriding),
+        Some(Some(&reference))
+    );
+    assert_eq!(annotations(true, None, &overriding), Some(None));
+
+    // An inheritor without a reference is left unannotated.
+    assert_eq!(annotations(false, None, &at_reference), None);
+
+    // An inheritor whose confirmed default is the one its reference names
+    // is written with that reference, whether or not the gateway reports
+    // the reference it installed.
+    assert_eq!(
+        annotations(false, Some(&reference), &at_reference),
+        Some(Some(&reference))
+    );
+    assert_eq!(
+        annotations(false, Some(&reference), &unchecked),
+        Some(Some(&reference))
+    );
+
+    // The template moved after the request read it: nothing is written.
+    let newer = adopted_template_ref(5);
+    for (case, confirmed) in [
+        (
+            "a newer generation",
+            confirmed_inherited(5, newer.to_string()),
+        ),
+        (
+            "a newer generation, unchecked",
+            confirmed_inherited(5, String::new()),
+        ),
+        (
+            "another installed reference",
+            confirmed_inherited(4, newer.to_string()),
+        ),
+        (
+            "an override",
+            pplx_space_sbx_mgr_client::proto::SetNetworkPolicyResponse {
+                inherited: false,
+                ..confirmed_inherited(4, String::new())
+            },
+        ),
+    ] {
+        assert_eq!(
+            annotations(false, Some(&reference), &confirmed),
+            None,
+            "{case}"
+        );
+    }
+}
+
+/// The policy, its generation and authority, and the reference when there
+/// is one, go in one patch.
+#[test]
+fn an_adopted_pod_takes_its_policy_annotations_in_one_patch() {
+    use super::pooled::adopted_network_policy_patch;
+    use pplx_space_sandbox_pod::{
+        SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION, SANDBOX_NETWORK_POLICY_ANNOTATION,
+        SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION, SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION,
+    };
+
+    let reference = adopted_template_ref(4);
+    let with_reference = adopted_network_policy_patch(
+        "{}".to_string(),
+        0,
+        PolicyAuthority::Cluster,
+        Some(&reference),
+    );
+    assert_eq!(
+        with_reference,
+        serde_json::json!({ "metadata": { "annotations": {
+            SANDBOX_NETWORK_POLICY_ANNOTATION: "{}",
+            SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION: "0",
+            SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION: PolicyAuthority::Cluster.to_string(),
+            SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION: reference.to_string(),
+        } } })
+    );
+    let without_reference =
+        adopted_network_policy_patch("{}".to_string(), 3, PolicyAuthority::Cluster, None);
+    assert_eq!(
+        without_reference,
+        serde_json::json!({ "metadata": { "annotations": {
+            SANDBOX_NETWORK_POLICY_ANNOTATION: "{}",
+            SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION: "3",
+            SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION: PolicyAuthority::Cluster.to_string(),
+        } } })
+    );
+}

@@ -26,7 +26,6 @@ use pplx_space_events::{
 };
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_k8s_node_id::Ec2InstanceId;
-use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_node_model::NodeRole;
 use pplx_space_postgres_pool::{Db, Executor, Tx};
 use pplx_space_sandbox_model::{
@@ -996,13 +995,19 @@ impl K8sStore {
         &self.namespace
     }
 
-    pub(super) async fn template_network_policy(
+    /// `sandbox_id`'s override, its generation, its template and the
+    /// template's policy and generation, read together in one statement.
+    pub(super) async fn sandbox_network_policy_inputs(
         &self,
-        template: &str,
-    ) -> Result<Option<NetworkPolicyV1>, SubstrateError> {
-        pplx_space_template_store::templates::network_policy(&self.pool, template)
+        sandbox_id: SandboxId,
+    ) -> Result<pplx_space_sandbox_store::SandboxNetworkPolicyInputs, SubstrateError> {
+        pplx_space_sandbox_store::network_policy_inputs(&self.pool, sandbox_id)
             .await
-            .db_context("failed to load template network policy")
+            .map_err(|pplx_space_sandbox_store::SandboxStoreError::Database(error)| error)
+            .db_context("failed to load sandbox network policy inputs")?
+            .ok_or_else(|| SubstrateError::NotFound {
+                message: format!("sandbox not found: {sandbox_id}"),
+            })
     }
 
     pub(super) fn sandbox_owner_for_user(&self, user_id: UserId) -> SandboxOwner {

@@ -35,7 +35,7 @@ use pplx_space_accounts::SandboxOwner;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_guest_process::EnvMap;
-use pplx_space_net_common::NetworkPolicyV1;
+use pplx_space_net_common::{EffectiveNetworkPolicyRef, NetworkPolicyV1};
 use pplx_space_policy_authority::PolicyAuthority;
 use pplx_space_sandbox_pod::SandboxRuntimePodMetadata;
 
@@ -179,11 +179,13 @@ impl PerSandboxSetup {
     /// field fails to compile here until handled.
     ///
     /// `network_policy_generation` is supplied by the caller, which derives it
-    /// from its request (see `cold_pod_network_policy_generation`); the
+    /// from its request (see `cold_pod_network_policy_generation`), and so is
+    /// the policy reference the Pod carries (`crate::pod_policy_ref`); the
     /// effective policy and owner are shared.
     pub(super) fn into_cold_pod_metadata(
         self,
         network_policy_generation: u64,
+        expected_network_policy_ref: Option<EffectiveNetworkPolicyRef>,
     ) -> Result<ColdPodMetadata, SubstrateError> {
         let PerSandboxSetup {
             sandbox_owner,
@@ -228,6 +230,7 @@ impl PerSandboxSetup {
             auto_lifecycle_json,
             network_policy_json,
             network_policy_generation,
+            expected_network_policy_ref,
             authority,
             volume_encryption,
             disk_io_limits,
@@ -246,6 +249,7 @@ pub(super) struct ColdPodMetadata {
     auto_lifecycle_json: String,
     network_policy_json: String,
     network_policy_generation: u64,
+    expected_network_policy_ref: Option<EffectiveNetworkPolicyRef>,
     authority: PolicyAuthority,
     volume_encryption: bool,
     disk_io_limits: DiskIoLimits,
@@ -271,7 +275,7 @@ impl ColdPodMetadata {
             network_policy_json: &self.network_policy_json,
             network_policy_generation: self.network_policy_generation,
             network_policy_authority: self.authority,
-            expected_network_policy_ref: None,
+            expected_network_policy_ref: self.expected_network_policy_ref.as_ref(),
             vcpu: resources.vcpu,
             memory_mib: resources.memory_mib,
             memory_declared,

@@ -1,24 +1,86 @@
-//! Pod create request: node-group placement, the effective network policy,
-//! the create context for a claim, and building the sandbox pod request.
+//! Pod create request: node-group placement, the network policy and its
+//! reference, the create context for a claim, and building the sandbox pod
+//! request.
 
 use super::*;
+use crate::pod_policy_ref::{PodBuildIdentity, PodNetworkPolicy, PodNetworkPolicyInputs};
 
 impl KubernetesSubstrate {
-    pub(super) async fn effective_network_policy_for_sandbox(
+    /// The policy a Pod built for `sandbox_id` now carries
+    /// ([`PodNetworkPolicy`]), from one fresh read of the sandbox's override,
+    /// its generation, its template and the template's policy and generation.
+    pub(crate) async fn pod_network_policy(
         &self,
-        sandbox: &Sandbox,
-    ) -> Result<pplx_space_net_common::NetworkPolicy, SubstrateError> {
-        if let Some(policy) = sandbox.network_policy.as_ref() {
-            return Ok(policy.clone());
-        }
-        let Some(template) = sandbox.template_id.as_deref() else {
-            return Ok(pplx_space_net_common::NetworkPolicyV1::default());
+        sandbox_id: SandboxId,
+    ) -> Result<PodNetworkPolicy, SubstrateError> {
+        let inputs = self.store.sandbox_network_policy_inputs(sandbox_id).await?;
+        let decode = |json: Option<serde_json::Value>, what: &str| {
+            json.map(serde_json::from_value::<pplx_space_net_common::NetworkPolicyV1>)
+                .transpose()
+                .map_err(|err| SubstrateError::Failed {
+                    message: format!("failed to decode sandbox {sandbox_id}'s {what}: {err}"),
+                })
         };
-        Ok(self
-            .store
-            .template_network_policy(template)
-            .await?
-            .unwrap_or_default())
+        let override_policy = decode(inputs.network_policy_json, "network policy override")?;
+        let template_policy = decode(
+            inputs.template_network_policy_json,
+            "template network policy",
+        )?;
+        let generation = |generation: i64| u64::try_from(generation).unwrap_or(0);
+        Ok(PodNetworkPolicy::resolve(
+            self.k8s.guarded_cluster_policy_writes,
+            PodNetworkPolicyInputs {
+                sandbox_id,
+                override_policy: override_policy
+                    .as_ref()
+                    .map(|policy| (policy, generation(inputs.network_policy_generation))),
+                template: inputs.template_id.as_deref(),
+                template_policy: template_policy.as_ref().map(|policy| {
+                    (
+                        policy,
+                        inputs
+                            .template_network_policy_generation
+                            .map_or(0, generation),
+                    )
+                }),
+            },
+        ))
+    }
+
+    /// [`Self::pod_network_policy`], read once per pass into `cached` and
+    /// checked for a Pod built as `build`: a `FailedPrecondition` when the
+    /// Pod couldn't be built ([`PodNetworkPolicy::expected_ref`]). A pass
+    /// runs this before it deletes a Pod or replaces its claim, so a Pod it
+    /// couldn't build in their place isn't removed. When the read or the
+    /// check fails, a `creating` claim this call created is given back.
+    pub(super) async fn pod_network_policy_for_build<'p>(
+        &self,
+        sandbox_id: SandboxId,
+        cached: &'p mut Option<PodNetworkPolicy>,
+        build: PodBuildIdentity,
+        claim: &SandboxExecutionClaim,
+    ) -> Result<&'p PodNetworkPolicy, SubstrateError> {
+        let checked = match cached {
+            Some(policy) => policy.expected_ref(sandbox_id, build).map(|_| ()),
+            None => match self.pod_network_policy(sandbox_id).await {
+                Ok(policy) => cached
+                    .insert(policy)
+                    .expected_ref(sandbox_id, build)
+                    .map(|_| ()),
+                Err(error) => Err(error),
+            },
+        };
+        if let Err(error) = checked {
+            if claim.created && execution_pod_create_in_flight(claim.row.state) {
+                self.store
+                    .abandon_created_unmaterialized_create_claim(sandbox_id, claim)
+                    .await?;
+            }
+            return Err(error);
+        }
+        cached.as_ref().ok_or_else(|| SubstrateError::Failed {
+            message: format!("sandbox {sandbox_id}'s network policy wasn't read"),
+        })
     }
 
     /// Resolve this pod build's node-group candidate set, and pre-check a
@@ -364,6 +426,8 @@ impl KubernetesSubstrate {
             sandbox_owner,
             auto_lifecycle_json,
             network_policy_json,
+            network_policy_generation,
+            expected_network_policy_ref,
             node_group_placement,
             environment,
             client_id,
@@ -391,12 +455,9 @@ impl KubernetesSubstrate {
             auto_lifecycle_json,
             auto_lifecycle_authority: PolicyAuthority::Cluster,
             network_policy_json,
-            network_policy_generation: cold_pod_network_policy_generation(
-                sandbox.network_policy.is_some(),
-                u64::try_from(sandbox.network_policy_generation).unwrap_or(0),
-            ),
+            network_policy_generation,
             network_policy_authority: PolicyAuthority::Cluster,
-            expected_network_policy_ref: None,
+            expected_network_policy_ref,
             vcpu: sandbox_vcpu_option(sandbox),
             memory_mib: sandbox_memory_mib_option(sandbox),
             disk_mib: sandbox_disk_mib_option(sandbox),
