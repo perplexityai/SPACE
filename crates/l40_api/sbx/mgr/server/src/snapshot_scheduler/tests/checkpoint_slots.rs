@@ -26,6 +26,9 @@ enum Record {
     Absent,
     Slots(u8),
     Unreadable,
+    /// A directory at the file's name. A read of it fails for every user,
+    /// root too, and not because the name is absent.
+    Directory,
 }
 
 #[derive(Clone, Copy)]
@@ -95,6 +98,10 @@ async fn checkpoint(case: Case) -> Outcome {
             .unwrap(),
         ),
         Record::Unreadable => Some(b"{".to_vec()),
+        Record::Directory => {
+            std::fs::create_dir(sandbox_dir.join("metadata.json")).unwrap();
+            None
+        }
     };
     if let Some(record) = record {
         std::fs::write(sandbox_dir.join("metadata.json"), record).unwrap();
@@ -305,6 +312,48 @@ async fn a_record_that_cannot_be_read_does_not_stop_a_checkpoint_where_the_node_
         assert_eq!(names, ["snapshot.json"], "setting {setting}");
         assert!(outcome.deleted.is_empty(), "{:?}", outcome.deleted);
     }
+}
+
+/// A sandbox with no record on this node has no slots. Where the node gives
+/// slots its checkpoint is not refused: it completes without `runtime.json`,
+/// as it did before the count existed.
+#[tokio::test]
+async fn a_sandbox_without_a_record_is_checkpointed_where_the_node_gives_slots() {
+    let outcome = checkpoint(Case {
+        setting: 2,
+        ..Case::paused(Record::Absent)
+    })
+    .await;
+
+    assert_eq!(outcome.result, Ok(CheckpointCompletion::Complete));
+    assert!(
+        !outcome.snapshot_dir.join("runtime.json").exists(),
+        "a runtime.json was written with no record to write it from"
+    );
+    assert!(outcome.deleted.is_empty(), "{:?}", outcome.deleted);
+}
+
+/// A record that is there and cannot be read is not an absent record. Where
+/// the node gives slots the checkpoint is refused with the read error, before
+/// the row is written and before node-manager is reached.
+#[tokio::test]
+async fn a_record_whose_read_fails_is_not_taken_as_absent_where_the_node_gives_slots() {
+    let outcome = checkpoint(Case {
+        setting: 2,
+        ..Case::paused(Record::Directory)
+    })
+    .await;
+
+    let refusal = outcome.result.clone().err().unwrap_or_default();
+    assert!(
+        refusal.contains("cannot read the recorded empty disk slots"),
+        "{:?}",
+        outcome.result
+    );
+    assert!(refusal.contains(": read "), "{refusal}");
+    assert_eq!(outcome.calls, Vec::<String>::new());
+    assert_eq!(outcome.state, SandboxStatus::Unowned(SandboxState::Paused));
+    assert!(!outcome.snapshot_dir.parent().unwrap().exists());
 }
 
 /// The host layout names one cache directory for every spelling of a sandbox
