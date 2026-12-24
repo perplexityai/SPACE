@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -13,11 +13,11 @@ use pplx_space_byte_size::DiskSize;
 use tempfile::TempDir;
 
 use super::{
-    ATTACHED_ONCE_FILE_NAME, DISCARDED_DIRECTORY_NAME, DISK_FILE_NAME, DriveLock, FileDrive,
-    KEPT_DIRECTORY_NAME, LOCK_FILE_NAME, RETIRED_DIRECTORY_NAME, SAVE_COUNTER_FILE_NAME,
-    SYNCED_DIRECTORIES, make_directory, open_or_make_file,
+    ATTACHED_ONCE_FILE_NAME, DISCARDED_DIRECTORY_NAME, DISK_FILE_NAME, DriveLock,
+    FAIL_NEXT_FILE_SYNC, FileDrive, KEPT_DIRECTORY_NAME, LOCK_FILE_NAME, RETIRED_DIRECTORY_NAME,
+    SAVE_COUNTER_FILE_NAME, SYNCED, make_directory, open_or_make_file,
 };
-use crate::tests::model::check_drive_backend_model;
+use crate::tests::model::{check_drive_backend_model, check_drive_backend_model_on_walks};
 use crate::tests::{Endpoint, assert_drive_backend_contract};
 use crate::{DriveBackend, DriveError};
 
@@ -293,8 +293,8 @@ fn is_missing(error: &DriveError) -> bool {
     matches!(error, DriveError::Missing)
 }
 
-/// The file that was first at the path, read by a descriptor of the test's
-/// own.
+/// The file that was first at the path, read and written by a descriptor
+/// of the test's own.
 struct FileEndpoint {
     host: Host,
     first: File,
@@ -304,7 +304,11 @@ struct FileEndpoint {
 impl FileEndpoint {
     fn new(read_only: bool) -> Self {
         let host = Host::with_drive();
-        let first = File::open(host.file()).unwrap();
+        let first = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(host.file())
+            .unwrap();
         Self {
             host,
             first,
@@ -341,6 +345,16 @@ impl Endpoint for FileEndpoint {
     fn remove(&self) {
         fs::remove_file(self.host.file()).unwrap();
     }
+
+    /// The file drive reaches its file through `sync_file`, which fails
+    /// once for the thread that set this.
+    fn fail_next_flush(&self, armed: bool) {
+        FAIL_NEXT_FILE_SYNC.set(armed);
+    }
+
+    fn write(&self, value: u8) {
+        self.first.write_all_at(&[value], DATA_AT).unwrap();
+    }
 }
 
 #[test]
@@ -364,7 +378,18 @@ fn every_call_sequence_up_to_five_matches_the_model_for_a_plain_file() {
     for read_only in [false, true] {
         assert_eq!(
             check_drive_backend_model(&FileEndpoint::new(read_only)),
-            Ok(3906),
+            Ok(9331),
+            "read_only {read_only}"
+        );
+    }
+}
+
+#[test]
+fn long_call_sequences_from_fixed_seeds_match_the_model_for_a_plain_file() {
+    for read_only in [false, true] {
+        assert_eq!(
+            check_drive_backend_model_on_walks(&FileEndpoint::new(read_only)),
+            Ok(64),
             "read_only {read_only}"
         );
     }
@@ -436,24 +461,25 @@ fn create_finishes_a_file_of_length_zero() {
     assert_eq!(host.drive().prepare().unwrap().size(), size());
 }
 
-/// A directory as [`SYNCED_DIRECTORIES`] names it.
-fn directory_id(path: &Path) -> (u64, u64) {
+/// A file or a directory as [`SYNCED`] names it.
+fn id_of(path: &Path) -> (u64, u64) {
     let metadata = fs::metadata(path).unwrap();
     (metadata.dev(), metadata.ino())
 }
 
-/// Runs `call` and gives the directories it synced, in order.
-fn directories_synced_by(call: impl FnOnce()) -> Vec<(u64, u64)> {
-    SYNCED_DIRECTORIES.take();
+/// Runs `call` and gives what it synced, the drive's file and directories,
+/// in order.
+fn synced_by(call: impl FnOnce()) -> Vec<(u64, u64)> {
+    SYNCED.take();
     call();
-    SYNCED_DIRECTORIES.take()
+    SYNCED.take()
 }
 
 /// Runs `create` on `host`, under a lock taken before, and gives the
 /// directories it synced, in order.
 fn directories_synced_by_create(host: &Host) -> Vec<(u64, u64)> {
     let mut lock = host.lock();
-    directories_synced_by(|| host.drive().create(&mut lock, size()).unwrap())
+    synced_by(|| host.drive().create(&mut lock, size()).unwrap())
 }
 
 /// The root holds the name of the drive's directory, so a new drive is
@@ -462,10 +488,7 @@ fn directories_synced_by_create(host: &Host) -> Vec<(u64, u64)> {
 fn create_syncs_the_directory_and_the_root_when_it_makes_the_directory() {
     let host = Host::empty();
     let synced = directories_synced_by_create(&host);
-    assert_eq!(
-        synced,
-        [directory_id(&host.directory()), directory_id(&host.root)]
-    );
+    assert_eq!(synced, [id_of(&host.directory()), id_of(&host.root)]);
 }
 
 /// A `create` that made the directory and stopped before its sync of the
@@ -480,9 +503,44 @@ fn create_syncs_the_directory_and_the_root_when_it_finds_the_directory() {
         ("a whole drive", Host::with_drive()),
     ];
     for (case, host) in cases {
-        let want = [directory_id(&host.directory()), directory_id(&host.root)];
+        let want = [id_of(&host.directory()), id_of(&host.root)];
         assert_eq!(directories_synced_by_create(&host), want, "{case}");
     }
+}
+
+/// A flush syncs the file that the drive pinned.
+#[test]
+fn flush_syncs_the_file_it_pinned() {
+    let host = Host::with_drive();
+    let mut drive = host.drive();
+    drive.prepare().unwrap();
+    let synced = synced_by(|| drive.flush().unwrap());
+    assert_eq!(synced, [id_of(&host.file())]);
+}
+
+/// A sync that the OS itself fails, with no help from the file drive: the
+/// test puts the end of a pipe in the place of the pinned file, and no
+/// pipe can be synced. With the file back, a flush must still fail.
+#[test]
+fn a_flush_that_the_os_failed_stays_failed_with_the_file_back() {
+    let host = Host::with_drive();
+    let mut drive = host.drive();
+    drive.prepare().unwrap();
+    let (_reader, writer) = io::pipe().unwrap();
+    let pinned = &mut drive.pin.as_mut().unwrap().file;
+    let file = std::mem::replace(pinned, File::from(OwnedFd::from(writer)));
+    assert!(
+        matches!(drive.flush(), Err(DriveError::Io(_))),
+        "the OS must fail the sync of a pipe"
+    );
+    drive.pin.as_mut().unwrap().file = file;
+    assert!(
+        drive.flush().is_err(),
+        "flush after one that the OS failed must fail"
+    );
+    drive.release().unwrap();
+    drive.prepare().unwrap();
+    drive.flush().unwrap();
 }
 
 /// How long a test waits for a thread to say that it runs.
@@ -665,10 +723,10 @@ fn with_a_counter_and_no_size() -> Host {
 #[test]
 fn create_syncs_the_directory_of_a_counter_that_it_finds_with_no_size() {
     let host = with_a_counter_and_no_size();
-    let directory = directory_id(&host.directory());
+    let directory = id_of(&host.directory());
     assert_eq!(
         directories_synced_by_create(&host),
-        [directory, directory, directory_id(&host.root)]
+        [directory, directory, id_of(&host.root)]
     );
 }
 

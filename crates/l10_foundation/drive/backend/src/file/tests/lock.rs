@@ -77,11 +77,11 @@ fn lock_finishes_a_place_that_is_there_in_part() {
 fn lock_syncs_its_place_and_the_root_when_it_makes_the_place_and_when_it_finds_it() {
     let host = Host::bare();
     for case in ["makes the place", "finds the place"] {
-        let synced = directories_synced_by(|| drop(host.lock()));
+        let synced = synced_by(|| drop(host.lock()));
         let want = [
-            directory_id(&host.kept()),
-            directory_id(&kept_directories(&host)),
-            directory_id(&host.root),
+            id_of(&host.kept()),
+            id_of(&kept_directories(&host)),
+            id_of(&host.root),
         ];
         assert_eq!(synced, want, "{case}");
     }

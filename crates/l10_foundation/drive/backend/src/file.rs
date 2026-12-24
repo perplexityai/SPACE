@@ -103,6 +103,8 @@ struct Pin {
     device: u64,
     inode: u64,
     attachment: Attachment,
+    /// A flush of `file` failed. Nothing sets it back: the pin is dropped.
+    flush_failed: bool,
 }
 
 impl FileDrive {
@@ -464,6 +466,7 @@ impl DriveBackend for FileDrive {
             device: metadata.dev(),
             inode: metadata.ino(),
             attachment: attachment.clone(),
+            flush_failed: false,
         });
         Ok(attachment)
     }
@@ -507,13 +510,24 @@ impl DriveBackend for FileDrive {
     }
 
     /// Syncs the pinned file, data and metadata, whatever the path leads to
-    /// now.
+    /// now. After a sync that failed it syncs this pin no more, as the
+    /// trait says: Linux can take the pages of a failed write-back as
+    /// written, and the next sync of the same descriptor then succeeds
+    /// without them.
     fn flush(&mut self) -> Result<(), DriveError> {
-        let pin = self.pin.as_ref().ok_or(DriveError::NotPrepared)?;
+        let pin = self.pin.as_mut().ok_or(DriveError::NotPrepared)?;
         if self.read_only {
             return Ok(());
         }
-        pin.file.sync_all().map_err(DriveError::Io)
+        if pin.flush_failed {
+            return Err(DriveError::FlushFailed);
+        }
+        if let Err(error) = sync_file(&pin.file) {
+            // Before the answer: no later call finds the pin without it.
+            pin.flush_failed = true;
+            return Err(DriveError::Io(error));
+        }
+        Ok(())
     }
 
     fn release(&mut self) -> Result<(), DriveError> {
@@ -606,10 +620,40 @@ fn io_error(error: io::Error) -> DriveError {
 
 #[cfg(test)]
 thread_local! {
-    /// The directories that [`sync_directory`] synced on this thread, each
-    /// as its device and its inode, in order. A test takes the list.
-    static SYNCED_DIRECTORIES: std::cell::RefCell<Vec<(u64, u64)>> =
+    /// What [`sync_file`] and [`sync_directory`] synced on this thread,
+    /// each as its device and its inode, in order. A test takes the list.
+    static SYNCED: std::cell::RefCell<Vec<(u64, u64)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Puts `synced` on the list of the test build.
+#[cfg(test)]
+fn record_synced(synced: &File) -> io::Result<()> {
+    let metadata = synced.metadata()?;
+    SYNCED.with_borrow_mut(|list| list.push((metadata.dev(), metadata.ino())));
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test: the next [`sync_file`] on this thread fails, once,
+    /// and syncs nothing.
+    static FAIL_NEXT_FILE_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Syncs a drive's file for `flush`, data and metadata. Outside a test
+/// build it is the sync and nothing else. A test can tell that a call
+/// synced the file, and can make one call fail, which no file on a
+/// healthy disk does.
+fn sync_file(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_FILE_SYNC.take() {
+        return Err(io::Error::other("a test failed this sync"));
+    }
+    file.sync_all()?;
+    #[cfg(test)]
+    record_synced(file)?;
+    Ok(())
 }
 
 /// Syncs a directory. Every sync of a directory that the file drive makes
@@ -624,10 +668,7 @@ fn sync_directory(directory: &File) -> io::Result<()> {
     }
     directory.sync_all()?;
     #[cfg(test)]
-    {
-        let metadata = directory.metadata()?;
-        SYNCED_DIRECTORIES.with_borrow_mut(|synced| synced.push((metadata.dev(), metadata.ino())));
-    }
+    record_synced(directory)?;
     Ok(())
 }
 
