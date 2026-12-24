@@ -3,6 +3,15 @@
 //! Each drive has a directory of its own under a root that the caller
 //! gives, and one file in it, [`DISK_FILE_NAME`]. [`FileDrive::create`]
 //! makes the directory and the file; [`DriveBackend::prepare`] never does.
+//! Beside the file is the drive's save counter, [`SAVE_COUNTER_FILE_NAME`].
+//! A write of the counter makes the new one at
+//! [`SAVE_COUNTER_TEMPORARY_NAME`] first.
+//! [`FileDrive::retire`] takes all three away, and first writes a record
+//! under [`RETIRED_DIRECTORY_NAME`] that stays: the drive's name is then
+//! used up on this host. [`FileDrive::discard`] takes away a drive that
+//! was never attached and leaves its name free. [`FileDrive::lock`] gives
+//! the drive's lock, which is on a file under [`KEPT_DIRECTORY_NAME`] that
+//! stays in both cases.
 //!
 //! The file is on this host only. When the host is lost, the drive's data
 //! is lost with it, and only this host can attach the drive again.
@@ -10,13 +19,30 @@
 //! The caller's duties, besides those of [`DriveBackend`]:
 //!
 //! - Make the root, and keep it out of the reach of a guest.
+//! - Keep nothing of its own at [`DISK_FILE_NAME`], at
+//!   [`SAVE_COUNTER_FILE_NAME`] or at [`SAVE_COUNTER_TEMPORARY_NAME`] in
+//!   the drive's directory: the three names are the backend's. Each write
+//!   of the counter removes a file that is at the last one.
 //! - Compare [`Attachment::size`] with the size it expects. The size of a
 //!   drive is the length of its file, as the size of a block device is the
 //!   device's.
 //! - Give the hypervisor's user access to the file: `create` makes it for
 //!   its own user only.
+//! - Hold the drive's lock for each `create`, raise of the counter,
+//!   `retire` and `discard`. They take none of their own.
+//! - Make the name [`ATTACHED_ONCE_FILE_NAME`] in the drive's directory,
+//!   durably and with the drive's lock held, before the first guest runs
+//!   on the drive, and `discard` no drive that a snapshot holds. A drive
+//!   made again after a `discard` starts its counter at zero.
+//! - Let no guest run on the file while it retires the drive, and attach
+//!   the file to one guest at a time. Nothing here knows of a guest.
+//! - Use a directory name for one drive only, ever. A retired name is
+//!   refused. A name whose directory was taken away in another way is not:
+//!   a drive made again under it starts its counter at zero, and a snapshot
+//!   of the old drive could then seem to fit the new file.
 
-use std::fs::{DirBuilder, File, Metadata};
+use std::ffi::OsStr;
+use std::fs::{self, DirBuilder, File, Metadata};
 use std::io;
 use std::os::fd::{AsFd as _, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
@@ -25,12 +51,25 @@ use std::path::{Path, PathBuf};
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, openat};
 use nix::sys::stat::Mode;
+use nix::unistd::{UnlinkatFlags, unlinkat};
 use pplx_space_byte_size::DiskSize;
 use pplx_space_nofollow_fs::contained_copy::{
     ContainedCopyError, open_contained, require_single_link_regular_file,
 };
 
 use crate::{Attachment, DriveBackend, DriveError, SECTOR_BYTES};
+
+mod counter;
+mod discard;
+mod lock;
+mod retired;
+
+use counter::write_counter;
+pub use counter::{SAVE_COUNTER_FILE_NAME, SAVE_COUNTER_TEMPORARY_NAME};
+pub use discard::{ATTACHED_ONCE_FILE_NAME, DISCARDED_DIRECTORY_NAME};
+use discard::{refuse_discarded, remove_discarded};
+pub use lock::{DriveLock, KEPT_DIRECTORY_NAME, LOCK_FILE_NAME};
+pub use retired::RETIRED_DIRECTORY_NAME;
 
 /// The name of a drive's file in the drive's directory.
 pub const DISK_FILE_NAME: &str = "disk.img";
@@ -62,18 +101,16 @@ impl FileDrive {
     ///
     /// `directory` is the drive's own directory under `root`: one name, not
     /// a path. Fails with [`DriveError::Unsafe`] when `root` is not absolute
-    /// or `directory` is empty, `.`, `..`, longer than 255 bytes, or holds a
-    /// `/` or a NUL.
+    /// or `directory` is empty, `.`, `..`, [`RETIRED_DIRECTORY_NAME`],
+    /// [`KEPT_DIRECTORY_NAME`], longer than 255 bytes, or holds a `/` or a
+    /// NUL.
     ///
     /// `read_only` is the caller's word. [`Attachment::read_only`] reports
-    /// it, and [`DriveBackend::flush`] then does nothing.
+    /// it, [`DriveBackend::flush`] then does nothing, and
+    /// [`FileDrive::create`] refuses.
     pub fn new(root: &Path, directory: &str, read_only: bool) -> Result<Self, DriveError> {
-        let one_name = !directory.is_empty()
-            && directory.len() <= NAME_MAX_BYTES
-            && directory != "."
-            && directory != ".."
-            && !directory.contains(['/', '\0']);
-        if !one_name || !root.is_absolute() {
+        let reserved = [RETIRED_DIRECTORY_NAME, KEPT_DIRECTORY_NAME].contains(&directory);
+        if reserved || !is_one_name(directory) || !root.is_absolute() {
             return Err(DriveError::Unsafe);
         }
         let directory = root.join(directory);
@@ -93,63 +130,60 @@ impl FileDrive {
     /// its data, whatever `size` is, with one exception: a file of length
     /// zero holds no data and gets the size. So a `create` that a crash cut
     /// short is finished by the next one. A `create` that fails can leave
-    /// the directory, the directory and a file of length zero, or the whole
-    /// drive with a sync still to do; the next `create` does what is left.
+    /// the directory, a file of length zero in it, a save counter, or the
+    /// whole drive with a sync still to do; the next `create` does what is
+    /// left.
     ///
     /// One `create` at a time works in a drive's directory. Another waits
     /// for it, in this process and in every other on the host, and then
     /// finds the file that the first one made.
     ///
+    /// Before a file gets its size, a save counter of zero is made where
+    /// there is none, so a file with a size has a counter. A counter that
+    /// is there is kept, and its name is made durable before the size: a
+    /// `create` that failed can have left it not yet so. A file with a size
+    /// that has lost its counter gets none.
+    ///
     /// It does not tell whether it made the file. A caller that must put a
     /// file system on a new drive looks at the drive's content: a crash
     /// between `create` and that step leaves a file that is there and empty.
     ///
-    /// Fails with [`DriveError::InvalidSize`] before it touches the host
-    /// unless `size` is a multiple of [`SECTOR_BYTES`], with
-    /// [`DriveError::Missing`] when the root is absent, and with
-    /// [`DriveError::Unsafe`] for what `prepare` refuses with it.
-    pub fn create(&self, size: DiskSize) -> Result<(), DriveError> {
+    /// `lock` is the drive's lock, held by the caller: see
+    /// [`FileDrive::lock`]. With it, one `create`, raise of the counter or
+    /// `retire` runs on the drive at a time, and a `create` after a
+    /// `retire` finds the record and makes nothing.
+    ///
+    /// Fails with [`DriveError::Io`] before it touches the host when the
+    /// drive was named read-only: such a handle makes no drive, and finishes
+    /// none. Fails with [`DriveError::InvalidSize`] before it touches the
+    /// host unless `size` is a multiple of [`SECTOR_BYTES`], with
+    /// [`DriveError::Io`] when `lock` is not this drive's, with
+    /// [`DriveError::Missing`] when the root is absent or the drive is
+    /// retired, and with [`DriveError::Unsafe`] for what `prepare` refuses
+    /// with it. Fails with [`DriveError::Io`] of the kind `ResourceBusy`,
+    /// and makes nothing, when a `discard` moved the drive away and did
+    /// not remove it: a `discard` or a `retire` finishes that first.
+    pub fn create(&self, lock: &mut DriveLock, size: DiskSize) -> Result<(), DriveError> {
+        self.refuse_read_only()?;
         if !size.as_bytes().is_multiple_of(SECTOR_BYTES) {
             return Err(DriveError::InvalidSize(size.as_bytes()));
         }
-        let directory = match self.open_directory() {
-            Err(DriveError::Missing) => {
-                match DirBuilder::new().mode(0o700).create(&self.directory) {
-                    // Another `create` can have made it since the open.
-                    Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
-                        return Err(io_error(error));
-                    }
-                    _ => {}
-                }
-                self.open_directory()?
-            }
-            other => other?,
-        };
-        // One `create` at a time in the directory, so that the length read
-        // below is still the file's when the file gets its size. Held until
-        // the directory closes.
-        directory.lock().map_err(DriveError::Io)?;
-        // From the directory's descriptor, so that a link put at the
-        // directory's name after the walk cannot move the file.
-        let flags = OFlag::O_RDWR
-            | OFlag::O_CREAT
-            | OFlag::O_NOFOLLOW
-            | OFlag::O_NONBLOCK
-            | OFlag::O_CLOEXEC;
-        let file = openat(
-            &directory,
-            DISK_FILE_NAME,
-            flags,
-            Mode::S_IRUSR | Mode::S_IWUSR,
-        )
-        .map(File::from)
-        .map_err(|errno| match errno {
-            // The name is a symbolic link, a directory, or a socket.
-            Errno::ELOOP | Errno::EISDIR | Errno::ENXIO => DriveError::Unsafe,
-            errno => DriveError::Io(errno.into()),
-        })?;
+        self.require_lock(lock)?;
+        self.refuse_retired()?;
+        refuse_discarded(lock)?;
+        let directory = self.open_or_make_directory(&self.directory)?;
+        let file = open_or_make_file(&directory)?;
         let metadata = self.checked_metadata(&file)?;
         if metadata.len() == 0 {
+            match self.read_counter(&directory) {
+                // A `create` that failed in the write of the counter can
+                // have left the counter's name not yet durable. With the
+                // size set first, a crash could keep the size and lose the
+                // name: a drive that lost its counter.
+                Ok(_) => sync_directory(&directory).map_err(DriveError::Io)?,
+                Err(DriveError::Missing) => write_counter(&directory, 0)?,
+                Err(error) => return Err(error),
+            }
             file.set_len(size.as_bytes()).map_err(DriveError::Io)?;
         }
         file.sync_all().map_err(DriveError::Io)?;
@@ -163,17 +197,194 @@ impl FileDrive {
         Ok(())
     }
 
+    /// Retires the drive: writes the record that the drive's name is used
+    /// up on this host, then removes the drive's save counter, its file,
+    /// the `others` and its directory, in that order, and returns once that
+    /// is durable.
+    ///
+    /// The record stays, see [`FileDrive::is_retired`], and so does the
+    /// drive's kept directory, see [`FileDrive::lock`]. From then on
+    /// `create`, `prepare` and the calls of the save counter fail with
+    /// [`DriveError::Missing`] for this drive, and a `retire` passes: a
+    /// `retire` that failed, or that a crash cut short, is finished by the
+    /// next one. A drive that was never made is retired in the same way:
+    /// the record is written and nothing else is made.
+    ///
+    /// Before the record it removes what a `discard` moved into the kept
+    /// directory and did not remove, as the next `discard` does, with the
+    /// `others`, and a repeat of it does the same. It syncs the root
+    /// before that removal, so that the move is durable first. So a
+    /// `retire` that passes leaves neither the drive's directory nor what
+    /// a `discard` moved.
+    ///
+    /// `lock` is the drive's lock, held by the caller: see
+    /// [`FileDrive::lock`].
+    ///
+    /// `others` are the names that the caller keeps in the drive's
+    /// directory. Each is one name, as for [`FileDrive::new`]. They are
+    /// there for as long as the file is.
+    ///
+    /// It takes the drive, so no call on this handle comes after it. A
+    /// handle that `prepare` pinned keeps the file open until `retire`
+    /// returns, and the host frees the file's space no sooner. It does not
+    /// know whether a guest runs on the file: the caller decides when a
+    /// drive goes.
+    ///
+    /// Fails with [`DriveError::Missing`] when the root is absent, with
+    /// [`DriveError::Unsafe`] when a symbolic link is on the way to the
+    /// directory or to the record, when the directory is not one, or when
+    /// one of the `others` is not one name, and with [`DriveError::Io`]
+    /// when `lock` is not this drive's or the directory holds a name that
+    /// is not the drive's and not one of the `others`. Nothing is written
+    /// or removed then.
+    ///
+    /// Fails with [`DriveError::Unsafe`] when what is at
+    /// [`DISCARDED_DIRECTORY_NAME`] in the kept directory is not a
+    /// directory, and with [`DriveError::Io`] when what a `discard` left
+    /// there holds a name that is not the drive's and not one of the
+    /// `others`. No record is written then and the drive's directory is as
+    /// it was; of what the `discard` left, the drive's names and the
+    /// `others` are gone.
+    ///
+    /// After the record it can stop part of the way: on an I/O error, on a
+    /// directory at one of the drive's names or at one of the `others`,
+    /// which stays, or on a name put into the directory while it runs. The
+    /// drive is then retired and is whole, or has no counter, or is its
+    /// directory with no file. The counter is gone, and durably so, before
+    /// the file is touched.
+    pub fn retire(self, lock: &mut DriveLock, others: &[&str]) -> Result<(), DriveError> {
+        if !others.iter().copied().all(is_one_name) {
+            return Err(DriveError::Unsafe);
+        }
+        self.require_lock(lock)?;
+        let directory = match self.open_directory() {
+            // Never made, or a `retire` before this one took it.
+            Err(DriveError::Missing) => None,
+            directory => Some(directory?),
+        };
+        if directory.is_some() {
+            self.refuse_unknown_names(others)?;
+        }
+        // What a `discard` moved and did not remove holds the drive's
+        // bytes. Before the record, so that a failure here leaves a drive
+        // that is not retired, with its directory as it was. The root
+        // first: until it is synced a crash can undo the move, so nothing
+        // of what was moved is removed before it.
+        self.sync_root()?;
+        remove_discarded(lock, others)?;
+        self.record_retired()?;
+        let Some(directory) = directory else {
+            return Ok(());
+        };
+        remove_name(&directory, SAVE_COUNTER_FILE_NAME)?;
+        remove_name(&directory, SAVE_COUNTER_TEMPORARY_NAME)?;
+        sync_directory(&directory).map_err(DriveError::Io)?;
+        remove_name(&directory, DISK_FILE_NAME)?;
+        for other in others {
+            remove_name(&directory, other)?;
+        }
+        fs::remove_dir(&self.directory).map_err(DriveError::Io)?;
+        self.sync_root()
+    }
+
+    /// Refuses a drive that the caller named read-only. What the refusal
+    /// is, is said here and nowhere else.
+    fn refuse_read_only(&self) -> Result<(), DriveError> {
+        if self.read_only {
+            return Err(DriveError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a drive named read-only is not made",
+            )));
+        }
+        Ok(())
+    }
+
+    fn sync_root(&self) -> Result<(), DriveError> {
+        File::open(&self.root)
+            .and_then(|root| sync_directory(&root))
+            .map_err(io_error)
+    }
+
+    /// Refuses a directory that holds a name that is not the drive's and
+    /// not one of `others`. Such a name stops `retire` at its last step,
+    /// with the drive gone and the directory still there, so it is looked
+    /// for before the first step.
+    fn refuse_unknown_names(&self, others: &[&str]) -> Result<(), DriveError> {
+        for entry in fs::read_dir(&self.directory).map_err(DriveError::Io)? {
+            let name = entry.map_err(DriveError::Io)?.file_name();
+            let own = [
+                SAVE_COUNTER_FILE_NAME,
+                SAVE_COUNTER_TEMPORARY_NAME,
+                DISK_FILE_NAME,
+            ];
+            if !own.iter().chain(others).any(|known| name == *known) {
+                return Err(DriveError::Io(io::ErrorKind::DirectoryNotEmpty.into()));
+            }
+        }
+        Ok(())
+    }
+
     /// Opens a path under the root with the walk that every backend shares.
     fn open_beneath_root(&self, path: &Path) -> Result<File, DriveError> {
         open_contained(&self.root, path).map_err(walk_error)
     }
 
     fn open_directory(&self) -> Result<File, DriveError> {
-        let directory = self.open_beneath_root(&self.directory)?;
+        self.open_directory_at(&self.directory)
+    }
+
+    fn open_directory_at(&self, path: &Path) -> Result<File, DriveError> {
+        let directory = self.open_beneath_root(path)?;
         if !directory.metadata().map_err(DriveError::Io)?.is_dir() {
             return Err(DriveError::Unsafe);
         }
         Ok(directory)
+    }
+
+    /// Opens the directory at `path`, which is one name under the root,
+    /// and makes it (0700) where it is absent.
+    fn open_or_make_directory(&self, path: &Path) -> Result<File, DriveError> {
+        match self.open_directory_at(path) {
+            Err(DriveError::Missing) => {
+                make_directory(path)?;
+                self.open_directory_at(path)
+            }
+            other => other,
+        }
+    }
+
+    /// Opens the file at `path`, one name in `directory`, that is there to
+    /// be there and holds nothing: a record, a lock file. Makes it (0600)
+    /// where it is absent when `make` is set. `None` when it is absent.
+    fn open_empty_file(
+        &self,
+        directory: &File,
+        path: &Path,
+        make: bool,
+    ) -> Result<Option<File>, DriveError> {
+        // Not for writing, and with no wait for the other end of a pipe.
+        let mut flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+        if make {
+            flags |= OFlag::O_CREAT;
+        }
+        let name = path.file_name().ok_or(DriveError::Unsafe)?;
+        match openat(directory, name, flags, Mode::S_IRUSR | Mode::S_IWUSR) {
+            Ok(file) => {
+                let file = File::from(file);
+                require_single_link_regular_file(&self.root, path, &file).map_err(walk_error)?;
+                Ok(Some(file))
+            }
+            Err(Errno::ENOENT) => Ok(None),
+            // The name is a symbolic link, a directory where a file is to
+            // be made, or a socket.
+            Err(Errno::ELOOP | Errno::EISDIR | Errno::ENXIO) => Err(DriveError::Unsafe),
+            Err(errno) => Err(DriveError::Io(errno.into())),
+        }
+    }
+
+    /// The name of the drive's directory in the root.
+    fn directory_name(&self) -> Result<&OsStr, DriveError> {
+        self.directory.file_name().ok_or(DriveError::Unsafe)
     }
 
     /// Refuses `file` unless it is a regular file with one name at most.
@@ -191,7 +402,17 @@ impl DriveBackend for FileDrive {
     /// and 0 for a read-only one. It does not subtract the blocks the file
     /// has: a file system can change that count with no write to the file,
     /// and an unchanged drive must give an equal attachment.
+    ///
+    /// Besides what the trait says: it looks for the drive's record each
+    /// time, also with the file pinned. So a handle that pinned the file
+    /// before the drive was retired gets [`DriveError::Missing`] from then
+    /// on, as a new handle does, and not the attachment it got before.
+    /// With the file pinned it fails as [`FileDrive::is_retired`] does
+    /// too, and the pin stays as it is until `release`.
     fn prepare(&mut self) -> Result<Attachment, DriveError> {
+        // Before the answer from the pin: the record can be younger than
+        // the pin.
+        self.refuse_retired()?;
         if let Some(pin) = &self.pin {
             return Ok(pin.attachment.clone());
         }
@@ -212,18 +433,25 @@ impl DriveBackend for FileDrive {
 
     /// The descriptor is read-only, also on a writable drive: it is for
     /// binding the file where the hypervisor opens it, not for I/O.
+    ///
+    /// It reads the pin only, and not the drive's record: a handle that
+    /// pinned the file before the drive was retired gets the same
+    /// descriptor here until `release`. `prepare` and `check` tell that
+    /// the drive is retired.
     fn pinned(&self) -> Result<BorrowedFd<'_>, DriveError> {
         let pin = self.pin.as_ref().ok_or(DriveError::NotPrepared)?;
         Ok(pin.file.as_fd())
     }
 
-    /// Besides what the trait says: fails with [`DriveError::Unsafe`] when
-    /// a symbolic link is on the way, a socket is at the file's name or
-    /// the file has got a second name, and with
+    /// Besides what the trait says: fails with [`DriveError::Missing`]
+    /// when the drive is retired, also while its file is there, with
+    /// [`DriveError::Unsafe`] when a symbolic link is on the way, a socket
+    /// is at the file's name or the file has got a second name, and with
     /// [`DriveError::Unavailable`] when its length is no longer the size
     /// `prepare` found.
     fn check(&self) -> Result<(), DriveError> {
         let pin = self.pin.as_ref().ok_or(DriveError::NotPrepared)?;
+        self.refuse_retired()?;
         let found = self
             .open_beneath_root(&self.path)?
             .metadata()
@@ -257,6 +485,56 @@ impl DriveBackend for FileDrive {
     }
 }
 
+/// Whether `name` is one name in a directory, and not a path.
+fn is_one_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= NAME_MAX_BYTES
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\0'])
+}
+
+/// Makes the directory at `path` (0700). One that is there is taken as
+/// made: another call can have made it since the caller looked.
+fn make_directory(path: &Path) -> Result<(), DriveError> {
+    match DirBuilder::new().mode(0o700).create(path) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(io_error(error)),
+        _ => Ok(()),
+    }
+}
+
+/// Opens the drive's file in `directory`, the drive's directory, and makes
+/// it (0600) where it is absent.
+///
+/// From the directory's descriptor, so that a link put at the directory's
+/// name after the walk cannot move the file. A program that the process
+/// starts does not get the descriptor.
+fn open_or_make_file(directory: &File) -> Result<File, DriveError> {
+    let flags =
+        OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    openat(
+        directory,
+        DISK_FILE_NAME,
+        flags,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    )
+    .map(File::from)
+    .map_err(|errno| match errno {
+        // The name is a symbolic link, a directory, or a socket.
+        Errno::ELOOP | Errno::EISDIR | Errno::ENXIO => DriveError::Unsafe,
+        errno => DriveError::Io(errno.into()),
+    })
+}
+
+/// Takes `name` out of `directory`. A symbolic link at the name goes, not
+/// what it leads to, and a directory at the name stays.
+fn remove_name(directory: &File, name: &str) -> Result<(), DriveError> {
+    match unlinkat(directory, name, UnlinkatFlags::NoRemoveDir) {
+        Ok(()) | Err(Errno::ENOENT) => Ok(()),
+        Err(errno) => Err(DriveError::Io(errno.into())),
+    }
+}
+
 fn walk_error(error: ContainedCopyError) -> DriveError {
     match error {
         ContainedCopyError::Escape { .. } => DriveError::Unsafe,
@@ -287,9 +565,16 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Syncs a directory. Every sync of a directory goes through here, so
-/// that a test can tell which directories a call synced.
+/// Syncs a directory. Every sync of a directory that the file drive makes
+/// itself goes through here, so that a test can tell which directories a
+/// call synced, and can make one sync fail, which no directory on a
+/// healthy disk does. The counter is written by `write_at_with`, which
+/// syncs the directory for itself.
 fn sync_directory(directory: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_DIRECTORY_SYNC.take() {
+        return Err(io::Error::other("a test failed this sync"));
+    }
     directory.sync_all()?;
     #[cfg(test)]
     {
@@ -297,6 +582,13 @@ fn sync_directory(directory: &File) -> io::Result<()> {
         SYNCED_DIRECTORIES.with_borrow_mut(|synced| synced.push((metadata.dev(), metadata.ino())));
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test: the next [`sync_directory`] on this thread fails,
+    /// once, and syncs nothing.
+    static FAIL_NEXT_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]

@@ -1,15 +1,22 @@
 use std::fs::{self, File, OpenOptions};
-use std::os::unix::fs::{FileExt as _, MetadataExt as _, symlink};
+use std::io;
+use std::os::fd::AsFd;
+use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 use nix::sys::stat::Mode;
 use pplx_space_byte_size::DiskSize;
 use tempfile::TempDir;
 
-use super::{DISK_FILE_NAME, FileDrive, SYNCED_DIRECTORIES};
+use super::{
+    ATTACHED_ONCE_FILE_NAME, DISCARDED_DIRECTORY_NAME, DISK_FILE_NAME, DriveLock, FileDrive,
+    KEPT_DIRECTORY_NAME, LOCK_FILE_NAME, RETIRED_DIRECTORY_NAME, SAVE_COUNTER_FILE_NAME,
+    SYNCED_DIRECTORIES, make_directory, open_or_make_file,
+};
 use crate::tests::model::check_drive_backend_model;
 use crate::tests::{Endpoint, assert_drive_backend_contract};
 use crate::{DriveBackend, DriveError};
@@ -51,7 +58,7 @@ enum Content {
 
 impl Host {
     /// A root with nothing in it.
-    fn empty() -> Self {
+    fn bare() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         fs::create_dir(&root).unwrap();
@@ -59,10 +66,19 @@ impl Host {
         Self { temp, root }
     }
 
+    /// A root with no drive, and with what the first lock of the drive
+    /// makes. A later lock changes nothing, so a listing before a call and
+    /// one after it differ by what the call did.
+    fn empty() -> Self {
+        let host = Self::bare();
+        drop(host.lock());
+        host
+    }
+
     /// A root with one drive that `create` made and a guest wrote to.
     fn with_drive() -> Self {
         let host = Self::empty();
-        host.drive().create(size()).unwrap();
+        host.create(size()).unwrap();
         let file = OpenOptions::new().write(true).open(host.file()).unwrap();
         file.write_all_at(DATA, DATA_AT).unwrap();
         file.sync_all().unwrap();
@@ -86,12 +102,58 @@ impl Host {
         self.directory().join(DISK_FILE_NAME)
     }
 
+    fn counter(&self) -> PathBuf {
+        self.directory().join(SAVE_COUNTER_FILE_NAME)
+    }
+
+    /// The names in the drive's directory, in order.
+    fn names(&self) -> Vec<String> {
+        names_in(&self.directory())
+    }
+
     fn outside(&self, name: &str) -> PathBuf {
         self.temp.path().join("outside").join(name)
     }
 
     fn drive(&self) -> FileDrive {
         FileDrive::new(&self.root, DIRECTORY, false).unwrap()
+    }
+
+    fn lock(&self) -> DriveLock {
+        self.drive().lock().unwrap()
+    }
+
+    /// `create` as a caller runs it: with the drive's lock held.
+    fn create(&self, size: DiskSize) -> Result<(), DriveError> {
+        let drive = self.drive();
+        let mut lock = drive.lock()?;
+        drive.create(&mut lock, size)
+    }
+
+    /// A raise of the save counter as a caller runs it.
+    fn raise(&self) -> Result<u64, DriveError> {
+        let drive = self.drive();
+        let mut lock = drive.lock()?;
+        drive.raise_save_counter(&mut lock)
+    }
+
+    /// `retire` as a caller runs it.
+    fn retire(&self, others: &[&str]) -> Result<(), DriveError> {
+        let drive = self.drive();
+        let mut lock = drive.lock()?;
+        drive.retire(&mut lock, others)
+    }
+
+    /// `discard` as a caller runs it.
+    fn discard(&self, others: &[&str]) -> Result<(), DriveError> {
+        let drive = self.drive();
+        let mut lock = drive.lock()?;
+        drive.discard(&mut lock, others)
+    }
+
+    /// The drive's kept directory.
+    fn kept(&self) -> PathBuf {
+        self.root.join(KEPT_DIRECTORY_NAME).join(DIRECTORY)
     }
 
     fn set_len(&self, length: u64) {
@@ -138,8 +200,7 @@ impl Host {
     }
 
     fn put_file_at_directory(&self) {
-        fs::remove_file(self.file()).unwrap();
-        fs::remove_dir(self.directory()).unwrap();
+        fs::remove_dir_all(self.directory()).unwrap();
         fs::write(self.directory(), b"not a directory").unwrap();
     }
 
@@ -175,6 +236,16 @@ impl Host {
     }
 }
 
+/// The names in the directory at `path`, in order.
+fn names_in(path: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
 /// `prepare` on a drive with one thing wrong: the answer, and that nothing
 /// is pinned and nothing on the host changed.
 fn assert_prepare_refuses(
@@ -196,16 +267,20 @@ fn assert_prepare_refuses(
 }
 
 /// `create` on a host with one thing wrong: the answer, and that nothing on
-/// the host changed.
+/// the host changed. The lock is taken before the thing is made wrong, so
+/// that the answer is the one of `create`: with no root, or with a link at
+/// it, a lock that is taken after that fails first.
 fn assert_create_refuses(
     case: &str,
-    mut host: Host,
-    wrong: impl FnOnce(&mut Host),
+    host: Host,
+    wrong: impl FnOnce(&Host),
     want: impl FnOnce(&DriveError) -> bool,
 ) {
-    wrong(&mut host);
+    let drive = host.drive();
+    let mut lock = drive.lock().unwrap();
+    wrong(&host);
     let before = host.listing();
-    let error = host.drive().create(size()).unwrap_err();
+    let error = drive.create(&mut lock, size()).unwrap_err();
     assert!(want(&error), "{case}: {error:?}");
     assert_eq!(host.listing(), before, "{case}: the host changed");
 }
@@ -298,7 +373,7 @@ fn every_call_sequence_up_to_five_matches_the_model_for_a_plain_file() {
 #[test]
 fn create_makes_a_private_directory_and_a_sparse_file_of_the_size() {
     let host = Host::empty();
-    host.drive().create(size()).unwrap();
+    host.create(size()).unwrap();
     let directory = fs::symlink_metadata(host.directory()).unwrap();
     assert!(directory.is_dir());
     // A new directory inherits the set-group-id bit of its parent, so only
@@ -312,8 +387,8 @@ fn create_makes_a_private_directory_and_a_sparse_file_of_the_size() {
         (SIZE_BYTES, 0, 1)
     );
     assert_eq!(
-        fs::read_dir(host.directory()).unwrap().count(),
-        1,
+        host.names(),
+        [DISK_FILE_NAME, SAVE_COUNTER_FILE_NAME],
         "create must leave no other name in the directory"
     );
 }
@@ -339,7 +414,7 @@ fn prepare_reports_the_file_as_it_is() {
 fn create_keeps_a_file_that_is_there_whatever_its_length() {
     let host = Host::with_drive();
     let before = host.listing();
-    host.drive().create(size()).unwrap();
+    host.create(size()).unwrap();
     assert_eq!(
         host.listing(),
         before,
@@ -347,7 +422,7 @@ fn create_keeps_a_file_that_is_there_whatever_its_length() {
     );
 
     let larger = DiskSize::b(SIZE_BYTES * 2).unwrap();
-    host.drive().create(larger).unwrap();
+    host.create(larger).unwrap();
     assert_eq!(host.listing(), before, "create must not resize a file");
     assert_eq!(host.drive().prepare().unwrap().size(), size());
 }
@@ -355,7 +430,7 @@ fn create_keeps_a_file_that_is_there_whatever_its_length() {
 #[test]
 fn create_finishes_a_file_of_length_zero() {
     let host = Host::with_unfinished_drive();
-    host.drive().create(size()).unwrap();
+    host.create(size()).unwrap();
     let file = fs::symlink_metadata(host.file()).unwrap();
     assert_eq!((file.len(), file.blocks()), (SIZE_BYTES, 0));
     assert_eq!(host.drive().prepare().unwrap().size(), size());
@@ -367,11 +442,18 @@ fn directory_id(path: &Path) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
-/// Runs `create` on `host` and gives the directories it synced, in order.
-fn directories_synced_by_create(host: &Host) -> Vec<(u64, u64)> {
+/// Runs `call` and gives the directories it synced, in order.
+fn directories_synced_by(call: impl FnOnce()) -> Vec<(u64, u64)> {
     SYNCED_DIRECTORIES.take();
-    host.drive().create(size()).unwrap();
+    call();
     SYNCED_DIRECTORIES.take()
+}
+
+/// Runs `create` on `host`, under a lock taken before, and gives the
+/// directories it synced, in order.
+fn directories_synced_by_create(host: &Host) -> Vec<(u64, u64)> {
+    let mut lock = host.lock();
+    directories_synced_by(|| host.drive().create(&mut lock, size()).unwrap())
 }
 
 /// The root holds the name of the drive's directory, so a new drive is
@@ -413,9 +495,8 @@ fn create_waits_for_another_in_the_directory_and_keeps_the_file_it_made() {
     std::thread::scope(|scope| {
         // What a `create` holds while it works. It is let go when this
         // block ends, also by a failed assertion, so the thread ends.
-        let other = File::open(host.directory()).unwrap();
-        other.lock().unwrap();
-        scope.spawn(|| done.send(host.drive().create(size())).unwrap());
+        let other = host.lock();
+        scope.spawn(|| done.send(host.create(size())).unwrap());
         // A `create` that does not wait is here long before this.
         let early = wait.recv_timeout(Duration::from_millis(300));
         assert!(
@@ -452,12 +533,11 @@ fn creates_with_different_sizes_at_the_same_time_keep_the_file_of_the_first() {
         // Held until both calls are in `create`, so that neither is over
         // before the other starts. It is let go when this block ends, also
         // by a failed assertion, so the threads end.
-        let other = File::open(host.directory()).unwrap();
-        other.lock().unwrap();
+        let _held = host.lock();
         for bytes in [SIZE_BYTES, SIZE_BYTES * 2] {
             let (host, done) = (&host, done.clone());
             scope.spawn(move || {
-                host.drive().create(DiskSize::b(bytes).unwrap()).unwrap();
+                host.create(DiskSize::b(bytes).unwrap()).unwrap();
                 // What a caller does next: it takes the size that it finds
                 // and writes near the end of it.
                 let found = fs::symlink_metadata(host.file()).unwrap().len();
@@ -492,12 +572,50 @@ fn creates_with_different_sizes_at_the_same_time_keep_the_file_of_the_first() {
     assert_eq!(data, DATA, "a create cut the other caller's data");
 }
 
+/// `create` as a caller runs it on a drive that it named read-only.
+fn create_read_only(host: &Host) -> Result<(), DriveError> {
+    let drive = FileDrive::new(&host.root, DIRECTORY, true)?;
+    let mut lock = drive.lock()?;
+    drive.create(&mut lock, size())
+}
+
+/// The kind alone does not tell this refusal from the refusal of another
+/// drive's lock, which has the same kind; the words do.
+fn is_read_only_refusal(error: &DriveError) -> bool {
+    matches!(error, DriveError::Io(error)
+        if error.kind() == io::ErrorKind::InvalidInput
+            && error.to_string() == "a drive named read-only is not made")
+}
+
+/// No directory, no file and no counter, and the same on the next call.
+#[test]
+fn create_of_a_read_only_drive_is_refused_and_makes_nothing() {
+    let host = Host::empty();
+    let before = host.listing();
+    for call in ["first", "second"] {
+        let error = create_read_only(&host).unwrap_err();
+        assert!(is_read_only_refusal(&error), "{call}: {error:?}");
+        assert_eq!(host.listing(), before, "{call}: the host changed");
+    }
+}
+
+/// A file of length zero is what a `create` leaves that a crash cut short.
+/// The file gets no size and no counter.
+#[test]
+fn create_of_a_read_only_drive_does_not_finish_a_file_of_length_zero() {
+    let host = Host::with_unfinished_drive();
+    let before = host.listing();
+    let error = create_read_only(&host).unwrap_err();
+    assert!(is_read_only_refusal(&error), "{error:?}");
+    assert_eq!(host.listing(), before);
+}
+
 #[test]
 fn creates_at_the_same_time_leave_one_good_file() {
     let host = Host::empty();
     std::thread::scope(|scope| {
         let creates: Vec<_> = (0..8)
-            .map(|_| scope.spawn(|| host.drive().create(size())))
+            .map(|_| scope.spawn(|| host.create(size())))
             .collect();
         for create in creates {
             create.join().unwrap().unwrap();
@@ -505,7 +623,100 @@ fn creates_at_the_same_time_leave_one_good_file() {
     });
     let file = fs::symlink_metadata(host.file()).unwrap();
     assert_eq!((file.len(), file.nlink()), (SIZE_BYTES, 1));
-    assert_eq!(fs::read_dir(host.directory()).unwrap().count(), 1);
+    assert_eq!(host.names(), [DISK_FILE_NAME, SAVE_COUNTER_FILE_NAME]);
+    assert_eq!(host.drive().save_counter().unwrap(), 0);
+}
+
+/// What a `create` leaves that failed at the last step of the write of the
+/// counter: a file of length zero, and a counter whose name is there and is
+/// not yet durable.
+fn with_a_counter_and_no_size() -> Host {
+    let host = Host::with_unfinished_drive();
+    fs::write(host.counter(), "0\n").unwrap();
+    host
+}
+
+/// The counter's name is in the drive's directory, so that directory is
+/// the one to sync for it, before the two syncs that every `create` makes.
+#[test]
+fn create_syncs_the_directory_of_a_counter_that_it_finds_with_no_size() {
+    let host = with_a_counter_and_no_size();
+    let directory = directory_id(&host.directory());
+    assert_eq!(
+        directories_synced_by_create(&host),
+        [directory, directory, directory_id(&host.root)]
+    );
+}
+
+/// The sync of a found counter's name comes before the size. With the size
+/// first, a crash before the sync keeps the size and can lose the name,
+/// and the next `create` gives a file with a size no counter.
+#[test]
+fn create_gives_no_size_before_the_name_of_a_found_counter_is_synced() {
+    let host = with_a_counter_and_no_size();
+    let drive = host.drive();
+    // The lock first: taking it syncs directories too.
+    let mut lock = drive.lock().unwrap();
+    super::FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    let error = drive.create(&mut lock, size()).unwrap_err();
+    assert!(matches!(error, DriveError::Io(_)), "{error:?}");
+    assert_eq!(fs::metadata(host.file()).unwrap().len(), 0);
+
+    // What a crash leaves then: the name that was not synced is gone.
+    fs::remove_file(host.counter()).unwrap();
+    drive.create(&mut lock, size()).unwrap();
+    assert_eq!(fs::metadata(host.file()).unwrap().len(), SIZE_BYTES);
+    assert_eq!(drive.save_counter().unwrap(), 0);
+}
+
+/// Another call can make the directory between the look that finds none
+/// and the making. The making then takes the directory that is there.
+#[test]
+fn a_directory_that_is_there_at_the_making_is_taken_and_not_changed() {
+    let host = Host::with_drive();
+    let before = host.listing();
+    make_directory(&host.directory()).unwrap();
+    assert_eq!(host.listing(), before);
+}
+
+/// No other failure of the making is taken for a directory that is there.
+#[test]
+fn a_directory_that_cannot_be_made_is_an_error_and_nothing_is_made() {
+    let host = Host::bare();
+    let before = host.listing();
+    let error = make_directory(&host.root.join("absent").join(DIRECTORY)).unwrap_err();
+    assert!(is_missing(&error), "{error:?}");
+    assert_eq!(host.listing(), before);
+}
+
+/// Whether a program that the process starts does not get `descriptor`.
+fn is_closed_on_a_program_start(descriptor: impl AsFd) -> bool {
+    let flags = fcntl(descriptor, FcntlArg::F_GETFD).unwrap();
+    FdFlag::from_bits_retain(flags).contains(FdFlag::FD_CLOEXEC)
+}
+
+/// `create` holds the drive's file while it runs. A program that another
+/// thread starts in that time must not get it.
+#[test]
+fn the_file_that_create_opens_is_closed_on_a_program_start() {
+    let host = Host::empty();
+    fs::create_dir(host.directory()).unwrap();
+    let directory = File::open(host.directory()).unwrap();
+    let made = open_or_make_file(&directory).unwrap();
+    assert!(is_closed_on_a_program_start(&made));
+    let found = open_or_make_file(&directory).unwrap();
+    assert!(is_closed_on_a_program_start(&found));
+    assert_eq!(host.names(), [DISK_FILE_NAME]);
+}
+
+/// The pin is open for as long as the caller keeps the drive prepared. A
+/// program that the process starts in that time must not get the file.
+#[test]
+fn the_pinned_descriptor_is_closed_on_a_program_start() {
+    let host = Host::with_drive();
+    let mut drive = host.drive();
+    drive.prepare().unwrap();
+    assert!(is_closed_on_a_program_start(drive.pinned().unwrap()));
 }
 
 #[test]
@@ -513,10 +724,7 @@ fn create_refuses_a_size_that_is_not_a_multiple_of_512_bytes() {
     for bytes in [1, 511, 513, SIZE_BYTES + 1] {
         let host = Host::empty();
         let before = host.listing();
-        let error = host
-            .drive()
-            .create(DiskSize::b(bytes).unwrap())
-            .unwrap_err();
+        let error = host.create(DiskSize::b(bytes).unwrap()).unwrap_err();
         assert!(matches!(error, DriveError::InvalidSize(found) if found == bytes));
         assert_eq!(host.listing(), before, "{bytes}: the host changed");
     }
@@ -527,7 +735,7 @@ fn create_does_not_make_the_root() {
     assert_create_refuses(
         "no root",
         Host::empty(),
-        |host| host.root = host.temp.path().join("absent"),
+        |host| fs::rename(&host.root, host.outside("moved-root")).unwrap(),
         is_missing,
     );
 }
@@ -535,7 +743,15 @@ fn create_does_not_make_the_root() {
 /// A link must not send the new directory or the new file out of the root.
 #[test]
 fn create_refuses_a_symbolic_link_on_the_way() {
-    assert_create_refuses("root", Host::empty(), Host::link_root, is_unsafe);
+    assert_create_refuses(
+        "root",
+        Host::empty(),
+        |host| {
+            fs::rename(&host.root, host.outside("moved-root")).unwrap();
+            symlink(host.outside("moved-root"), &host.root).unwrap();
+        },
+        is_unsafe,
+    );
     assert_create_refuses(
         "directory, to an empty directory",
         Host::empty(),
@@ -656,10 +872,7 @@ fn prepare_makes_nothing_where_the_file_or_its_directory_is_absent() {
     );
     assert_prepare_refuses(
         "no directory",
-        |host| {
-            fs::remove_file(host.file()).unwrap();
-            fs::remove_dir(host.directory()).unwrap();
-        },
+        |host| fs::remove_dir_all(host.directory()).unwrap(),
         is_missing,
     );
     assert_prepare_refuses(
@@ -840,8 +1053,7 @@ fn flush_needs_the_pin_and_not_the_path() {
     let host = Host::with_drive();
     let mut drive = host.drive();
     drive.prepare().unwrap();
-    fs::remove_file(host.file()).unwrap();
-    fs::remove_dir(host.directory()).unwrap();
+    fs::remove_dir_all(host.directory()).unwrap();
     drive.flush().unwrap();
 }
 
@@ -902,7 +1114,7 @@ mod linux {
         drop(drive);
         assert_eq!(descriptors_on(&file), 0, "after drop");
 
-        host.drive().create(size()).unwrap();
+        host.create(size()).unwrap();
         assert_eq!(descriptors_on(&file), 0, "after create");
 
         fs::hard_link(host.file(), host.outside("second.img")).unwrap();
@@ -911,3 +1123,8 @@ mod linux {
         assert_eq!(descriptors_on(&file), 0, "after a refused prepare");
     }
 }
+
+mod counter;
+mod discard;
+mod lock;
+mod retire;
