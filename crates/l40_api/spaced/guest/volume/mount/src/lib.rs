@@ -337,9 +337,10 @@ impl MountError {
     /// guest found the slot's device; before that it is `None`. A refusal
     /// gives `None` also when the device is not at the base of its slot and
     /// the mount table shows a sign of another disk: another mount at that
-    /// base, the device at the base of another slot, or a disk of a slot at
-    /// a path and at no base. The volume of the call may then be mounted
-    /// from another disk, and the mounts of the device say nothing of it.
+    /// base, the device at the base of another slot, a disk of a slot at a
+    /// path and at no base, or a virtio disk that the bus does not give
+    /// now. The volume of the call may then be mounted from another disk,
+    /// and the mounts of the device say nothing of it.
     ///
     /// `path_bound` says that a path outside the base showed the device, at
     /// the start of the call or after it. It is a flag that the call sets
@@ -550,12 +551,15 @@ impl<S: VolumeSystem> Volumes<S> {
     /// finished by its repeat, and one that stopped after it is not. The
     /// device of the slot is the disk that the bus gives for the slot now:
     /// when the mount table shows it at the base of another slot, it is the
-    /// disk of that slot's volume, and the call is refused. A
-    /// refusal changes nothing in the guest. A failure after the device was
-    /// mounted takes every mount of the device off again and asks whether
-    /// something in the guest still holds the device open, as an unmount
-    /// does; [`MountError::aftermath`] says whether both ended well and
-    /// whether a path showed the device.
+    /// disk of that slot's volume, and the call is refused. A device that
+    /// is not at the base of its slot is not mounted either while the table
+    /// shows a virtio disk that the bus does not give now: such a mount
+    /// stayed when its disk left the bus, and it can show the volume of the
+    /// call. A refusal changes nothing in the guest. A failure after the
+    /// device was mounted takes every mount of the device off again and asks
+    /// whether something in the guest still holds the device open, as an
+    /// unmount does; [`MountError::aftermath`] says whether both ended well
+    /// and whether a path showed the device.
     ///
     /// The call removes a directory only inside the volume, only one it made
     /// itself, only when it is empty and only before its first bind. A
@@ -611,20 +615,30 @@ impl<S: VolumeSystem> Volumes<S> {
         // the mount table shows of the device.
         let device = self
             .disk(slot, VolumeFailure::MountFailed)
-            .map(|(disk, of_slots)| (Facts::read(&mounts, disk.number, &base), disk, of_slots));
+            .map(|(disk, of_slots, on_bus)| {
+                let facts = Facts::read(&mounts, disk.number, &base);
+                (facts, disk, of_slots, on_bus)
+            });
         // The mounts of the device are the facts of the volume of the call
         // only when the device is the disk of that volume. The base of the
         // slot says so. For a device that is not at it, the table must show
         // no sign that another disk carries the volume.
-        let known = device.as_ref().ok().and_then(|(facts, disk, of_slots)| {
+        let found = device.as_ref().ok();
+        let known = found.and_then(|(facts, disk, of_slots, on_bus)| {
             let another_disk = !facts.base_mounted
                 && (top_mount(&mounts, &base).is_some()
                     || at_base_of_another_slot(&mounts, disk.number, slot)
-                    || without_a_base(&mounts, of_slots));
+                    || without_a_base(&mounts, of_slots)
+                    || off_the_bus(&mounts, disk.number, on_bus));
             (!another_disk).then_some(*facts)
         });
-        let volume = device.and_then(|(facts, disk, of_slots)| {
-            Ok((facts, self.with_filesystem(disk, request)?, of_slots))
+        let volume = device.and_then(|(facts, disk, of_slots, on_bus)| {
+            Ok((
+                facts,
+                self.with_filesystem(disk, request)?,
+                of_slots,
+                on_bus,
+            ))
         });
         // Until this call mounts the device, the answer of a failure is what
         // the mount table showed of the device when the call began, or
@@ -637,11 +651,11 @@ impl<S: VolumeSystem> Volumes<S> {
             },
         };
 
-        let ours = volume.as_ref().ok().map(|(_, disk, _)| disk.number);
+        let ours = volume.as_ref().ok().map(|(_, disk, ..)| disk.number);
         let targets = self
             .test_targets(request.places(), &mounts, ours, slot)
             .map_err(as_found)?;
-        let (mut facts, disk, of_slots) = volume.map_err(as_found)?;
+        let (mut facts, disk, of_slots, on_bus) = volume.map_err(as_found)?;
         if at_base_of_another_slot(&mounts, disk.number, slot) {
             return Err(as_found(VolumeError::new(
                 VolumeFailure::MountFailed,
@@ -672,6 +686,15 @@ impl<S: VolumeSystem> Volumes<S> {
             return Err(as_found(VolumeError::new(
                 VolumeFailure::MountFailed,
                 WITHOUT_A_BASE,
+            )));
+        }
+        if !facts.base_mounted && off_the_bus(&mounts, disk.number, &on_bus) {
+            // A disk left the bus and a mount of it stayed. Nothing says
+            // which volume that mount shows: it can be the volume of this
+            // call, on the disk the slot had before.
+            return Err(as_found(VolumeError::new(
+                VolumeFailure::MountFailed,
+                OFF_THE_BUS,
             )));
         }
         // Every test passed. From here the call changes the guest.
@@ -1074,7 +1097,7 @@ impl<S: VolumeSystem> Volumes<S> {
         // Taken in each state of the volume.
         taken(slot, request.claim(), host)?;
         let _serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
-        let (disk, of_slots) = self.disk(slot, VolumeFailure::UnmountFailed)?;
+        let (disk, of_slots, _) = self.disk(slot, VolumeFailure::UnmountFailed)?;
         self.release(&disk, slot, Some(&of_slots))?;
         self.unmounted().insert(slot, request.claim().clone());
         Ok(())
@@ -1115,13 +1138,13 @@ impl<S: VolumeSystem> Volumes<S> {
         }
     }
 
-    /// The disk of the slot, and the device of each slot's disk, as the bus
-    /// gives them now.
+    /// The disk of the slot, the device of each slot's disk and the device
+    /// of each virtio disk, as the bus gives them now.
     fn disk(
         &self,
         slot: u32,
         failure: VolumeFailure,
-    ) -> Result<(VirtioDisk, Vec<DeviceNumber>), VolumeError> {
+    ) -> Result<(VirtioDisk, Vec<DeviceNumber>, Vec<DeviceNumber>), VolumeError> {
         let read = |error: io::Error| {
             let message = "the block devices could not be read";
             tracing::warn!(slot, %error, "{message}");
@@ -1140,7 +1163,8 @@ impl<S: VolumeSystem> Volumes<S> {
                 )
             })?;
         let numbers = of_slots.iter().map(|disk| disk.number).collect();
-        Ok((disk.clone(), numbers))
+        let on_bus = disks.iter().map(|disk| disk.number).collect();
+        Ok((disk.clone(), numbers, on_bus))
     }
 
     /// The disk, if it carries the file system the request names.
@@ -1189,6 +1213,27 @@ fn without_a_base(mounts: &[MountEntry], of_slots: &[DeviceNumber]) -> bool {
             .peekable();
         of_disk.peek().is_some() && of_disk.all(|mount| mount.path.parent() != bases)
     })
+}
+
+/// The refusal of a mount in a guest where a disk left the bus and a mount
+/// of it stayed.
+const OFF_THE_BUS: &str = "a disk that the bus does not give now is still mounted";
+
+/// The minor numbers the kernel gives each virtio disk: its own, then one
+/// for each of its first 15 partitions.
+const MINORS_OF_A_VIRTIO_DISK: u32 = 16;
+
+/// Whether the mount table shows a virtio disk, or a partition of one, that
+/// the bus does not give now. A mount stays in the table when its disk
+/// leaves the bus. The virtio disks share the major number of `device`.
+fn off_the_bus(mounts: &[MountEntry], device: DeviceNumber, on_bus: &[DeviceNumber]) -> bool {
+    let given = |number: DeviceNumber| {
+        let minor = number.minor - number.minor % MINORS_OF_A_VIRTIO_DISK;
+        on_bus.contains(&DeviceNumber { minor, ..number })
+    };
+    mounts
+        .iter()
+        .any(|mount| mount.device.major == device.major && !given(mount.device))
 }
 
 /// Whether the mount table shows the device at the base of a slot that is

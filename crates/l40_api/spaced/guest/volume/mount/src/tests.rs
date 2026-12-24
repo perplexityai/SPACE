@@ -1051,14 +1051,59 @@ fn the_same_mount_again_succeeds_and_changes_nothing() {
     assert_eq!(fake.mount_table(), three_places_table());
 }
 
+/// A device at the base of its slot is the disk of the slot. A mount that
+/// stopped after the mount at the base is finished by its repeat, also
+/// beside a mount that the disk of another slot left when it went off the
+/// bus.
+#[test]
+fn a_mount_whose_device_is_at_its_base_is_finished_beside_a_mount_left_by_a_disk_off_the_bus() {
+    let (volumes, fake) = guest();
+    fake.mounted(BASE, "vdb", "/", false);
+    fake.mounted("/mnt/two", "vdc", "/", false);
+    fake.state().disks.retain(|disk| disk.name != "vdc");
+
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+
+    assert_eq!(
+        fake.mount_table(),
+        [
+            entry(BASE, "/"),
+            entry_of("/mnt/two", 32, "/", false),
+            entry(PATH, "/"),
+        ]
+    );
+}
+
+/// The bus gives the root disk, and with it each partition of that disk, so
+/// their mounts are mounts of no disk that left the bus.
+#[test]
+fn a_mount_succeeds_beside_the_mounts_of_the_root_disk_and_of_its_last_partition() {
+    let (volumes, fake) = guest();
+    fake.mounted("/", "vda", "/", false);
+    let partition = DeviceNumber {
+        major: 254,
+        minor: 15,
+    };
+    fake.state()
+        .add_mount(Path::new("/boot"), partition, Path::new("/"), false);
+
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+
+    assert!(fake.mount_table().contains(&entry(PATH, "/")));
+}
+
 /// Each row changes one thing of the guest or of the request. The mount is
 /// refused, or fails, before anything in the guest changes. Each failure has
 /// its own words, and none of them holds a path.
 ///
 /// The answer gives the two facts of the slot's device when the device is
 /// at the base of the slot, or when nothing in the table speaks of another
-/// disk. In a row with a mount of something else at the base, or with a disk
-/// of a slot at a path and at no base, it gives neither.
+/// disk. In a row with a mount of something else at the base, with a disk of
+/// a slot at a path and at no base, or with a mount of a virtio disk that the
+/// bus does not give now, it gives neither. A mount that would go through
+/// beside such a mount is refused. The mount of the root disk, or of a
+/// partition of it, is no such sign, and a device at the base of its slot
+/// keeps its facts beside such a mount.
 #[test]
 fn a_mount_that_is_refused_changes_nothing() {
     type Arrange = fn(&Fake);
@@ -1070,7 +1115,7 @@ fn a_mount_that_is_refused_changes_nothing() {
         VolumeFailure,
         &str,
         VolumeMountAftermath,
-    ); 22] = [
+    ); 28] = [
         (
             "a file at the path",
             |fake| fake.path(PATH, At::File),
@@ -1112,6 +1157,66 @@ fn a_mount_that_is_refused_changes_nothing() {
             NOT_KNOWN,
         ),
         (
+            "the volume at the path, and its disk off the bus",
+            |fake| {
+                fake.mounted(PATH, "vdb", "/", false);
+                fake.state().disks.retain(|disk| disk.name != "vdb");
+            },
+            write_first(),
+            VolumeFailure::PathIsMountPoint,
+            "another mount is at the mount path",
+            NOT_KNOWN,
+        ),
+        (
+            "a mount left by a disk off the bus, and the next disk for another path",
+            |fake| {
+                fake.mounted(PATH, "vdb", "/", false);
+                fake.state().disks.retain(|disk| disk.name != "vdb");
+            },
+            mount_of(0, SECOND, vec![root_at(MODELS)]),
+            VolumeFailure::MountFailed,
+            "a disk that the bus does not give now is still mounted",
+            NOT_KNOWN,
+        ),
+        (
+            "a mount left by a disk off the bus, and the next disk with another file system",
+            |fake| {
+                fake.mounted(PATH, "vdb", "/", false);
+                fake.state().disks.retain(|disk| disk.name != "vdb");
+            },
+            mount_of(0, FIRST, vec![root_at(MODELS)]),
+            VolumeFailure::FilesystemMismatch,
+            "the slot's device does not carry the expected file system",
+            NOT_KNOWN,
+        ),
+        (
+            "the last partition of the root disk mounted, and a file at the path",
+            |fake| {
+                let partition = DeviceNumber {
+                    major: 254,
+                    minor: 15,
+                };
+                fake.state()
+                    .add_mount(Path::new("/"), partition, Path::new("/"), false);
+                fake.path(PATH, At::File);
+            },
+            write_first(),
+            VolumeFailure::PathNotDirectory,
+            "the mount path, or a part of it, is not a directory",
+            none_mounted,
+        ),
+        (
+            "the root disk mounted, and a file at the path",
+            |fake| {
+                fake.mounted("/", "vda", "/", false);
+                fake.path(PATH, At::File);
+            },
+            write_first(),
+            VolumeFailure::PathNotDirectory,
+            "the mount path, or a part of it, is not a directory",
+            none_mounted,
+        ),
+        (
             "the volume mounted at the path and not for writing",
             |fake| fake.mounted(PATH, "vdb", "/", true),
             write_first(),
@@ -1124,6 +1229,19 @@ fn a_mount_that_is_refused_changes_nothing() {
             |fake| {
                 fake.mounted(BASE, "vdb", "/", false);
                 fake.mounted(PATH, "vdb", "/", true);
+            },
+            write_first(),
+            VolumeFailure::PathIsMountPoint,
+            "another mount is at the mount path",
+            aftermath(true, false),
+        ),
+        (
+            "the same, and a mount left by the disk of another slot off the bus",
+            |fake| {
+                fake.mounted(BASE, "vdb", "/", false);
+                fake.mounted(PATH, "vdb", "/", true);
+                fake.mounted("/mnt/two", "vdc", "/", false);
+                fake.state().disks.retain(|disk| disk.name != "vdc");
             },
             write_first(),
             VolumeFailure::PathIsMountPoint,
@@ -1259,7 +1377,9 @@ fn a_mount_that_is_refused_changes_nothing() {
         arrange(&fake);
         let (mounts, folders) = (fake.mount_table(), fake.folders());
 
-        let error = volumes.mount(&request).unwrap_err();
+        let Err(error) = volumes.mount(&request) else {
+            panic!("{name}: the mount was not refused");
+        };
 
         assert_eq!(error.failure(), failure, "{name}");
         assert_eq!(error.message(), message, "{name}");
