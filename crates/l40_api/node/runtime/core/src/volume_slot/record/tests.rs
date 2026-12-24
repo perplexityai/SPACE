@@ -1553,3 +1553,173 @@ fn a_sync_of_the_files_writes_nothing_and_needs_the_directory() {
     assert!(matches!(file.sync(), Err(StoreError::NoVolume)));
     assert!(names(root.path()).is_empty());
 }
+
+// A store that knows what a reader sees and what a crash leaves. A write
+// that fails late leaves its bytes to be seen and not durable, as a rename
+// whose directory did not sync. A sync, and each write that returns Ok,
+// makes all that is seen durable, as a sync of the directory does.
+#[derive(Clone, Default)]
+struct CrashDisk {
+    seen: Arc<Mutex<Files>>,
+    durable: Arc<Mutex<Files>>,
+    fails_late: Arc<Mutex<Option<Kept>>>,
+}
+
+// The operation and the counter.
+type Files = [Option<Vec<u8>>; 2];
+
+impl CrashDisk {
+    const fn index(kept: Kept) -> usize {
+        match kept {
+            Kept::Operation => 0,
+            Kept::Counter => 1,
+        }
+    }
+
+    fn seen(&self) -> MutexGuard<'_, Files> {
+        self.seen.lock().unwrap()
+    }
+
+    fn fail_late(&self, kept: Option<Kept>) {
+        *self.fails_late.lock().unwrap() = kept;
+    }
+
+    fn fails_late(&self, kept: Kept) -> bool {
+        *self.fails_late.lock().unwrap() == Some(kept)
+    }
+
+    fn make_durable(&self) {
+        let seen = self.seen().clone();
+        *self.durable.lock().unwrap() = seen;
+    }
+
+    fn crash(&self) {
+        let durable = self.durable.lock().unwrap().clone();
+        *self.seen() = durable;
+    }
+}
+
+impl RecordStore for CrashDisk {
+    fn read(&self, kept: Kept) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.seen()[Self::index(kept)].clone())
+    }
+
+    fn write(&mut self, kept: Kept, bytes: &[u8]) -> Result<(), StoreError> {
+        self.seen()[Self::index(kept)] = Some(bytes.to_vec());
+        if self.fails_late(kept) {
+            return Err(io::Error::other("the directory did not sync").into());
+        }
+        self.sync()
+    }
+
+    fn attached_once(&self) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    fn mark_attached_once(&mut self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn sync(&self) -> Result<(), StoreError> {
+        self.make_durable();
+        Ok(())
+    }
+}
+
+#[test]
+fn a_stale_refusal_from_a_counter_that_was_not_synced_stays_after_a_crash() {
+    let disk = CrashDisk::default();
+    let mut record = OperationRecord::new(disk.clone());
+    record.saw(39).unwrap();
+    disk.fail_late(Some(Kept::Counter));
+    record.saw(41).unwrap_err();
+    disk.fail_late(None);
+    let input = input();
+    let forty = command(40, "op-40", &input);
+    let before = record.check(&forty).map_err(|error| refusal(&error));
+    drop(record);
+    disk.crash();
+
+    let after = OperationRecord::new(disk.clone())
+        .check(&forty)
+        .map_err(|error| refusal(&error));
+
+    assert!(
+        before.is_ok() || after.is_err(),
+        "the caller of command 40 was answered {before:?} before the crash, and the same command 40 is {after:?} after it"
+    );
+}
+
+#[test]
+fn a_reused_refusal_from_an_operation_that_was_not_synced_stays_after_a_crash() {
+    let disk = CrashDisk::default();
+    let mut record = OperationRecord::new(disk.clone());
+    let input = input();
+    // The counter of op-41 is durable, and its command is only to be seen.
+    disk.fail_late(Some(Kept::Operation));
+    record.begin(&command(41, "op-41", &input)).unwrap_err();
+    disk.fail_late(None);
+    let other = command(41, "op-other", &input);
+    let before = record.begin(&other).map_err(|error| refusal(&error));
+    drop(record);
+    disk.crash();
+
+    let after = OperationRecord::new(disk.clone())
+        .begin(&other)
+        .map_err(|error| refusal(&error));
+
+    assert_eq!(before, Err("reused".to_owned()));
+    assert_eq!(
+        after, before,
+        "op-other was refused at counter 41 before the crash and is not after it"
+    );
+}
+
+#[test]
+fn a_refusal_whose_sync_fails_is_a_write_error_and_not_the_refusal() {
+    let store = Memory::default();
+    let mut record = OperationRecord::new(store.clone());
+    let input = input();
+    let first = command(41, "mount-1", &input);
+    assert_eq!(record.begin(&first).unwrap(), Begin::New);
+    assert_eq!(store.order(), [Kept::Counter, Kept::Operation]);
+    let stale = command(40, "mount-0", &input);
+    let reused = command(41, "mount-2", &input);
+
+    store.sync_fails.store(true, Atomic::SeqCst);
+    for refused in [&stale, &reused] {
+        assert_eq!(refusal(&record.check(refused).unwrap_err()), "write");
+        assert_eq!(refusal(&record.begin(refused).unwrap_err()), "write");
+    }
+    store.sync_fails.store(false, Atomic::SeqCst);
+    assert_eq!(
+        refusal(&record.begin(&stale).unwrap_err()),
+        "stale 40 below 41"
+    );
+    assert_eq!(refusal(&record.check(&reused).unwrap_err()), "reused");
+
+    // Each of the six answers asked for one sync, and none wrote.
+    assert_eq!(store.syncs.load(Atomic::SeqCst), 6);
+    assert_eq!(store.order(), []);
+    assert_eq!(record.check(&first).unwrap(), Begin::Unfinished);
+}
+
+#[test]
+fn each_sync_that_the_files_promise_is_done() {
+    let volume = tempfile::tempdir().unwrap();
+    let mut file = RecordFile::lock(volume.path()).unwrap();
+    let syncs = || SYNCS.with(|syncs| syncs.replace(0));
+    syncs();
+
+    // A sync by itself is one of the directory.
+    file.sync().unwrap();
+    assert_eq!(syncs(), 1);
+    // A write syncs the new file and then its name.
+    file.write(Kept::Counter, b"41\n").unwrap();
+    assert_eq!(syncs(), 2);
+    // So does the mark. When it is there, only the name is synced.
+    file.mark_attached_once().unwrap();
+    assert_eq!(syncs(), 2);
+    file.mark_attached_once().unwrap();
+    assert_eq!(syncs(), 1);
+}

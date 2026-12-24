@@ -240,10 +240,10 @@ impl RecordStore for RecordFile {
         let pending = self.directory.join(kept.pending_name());
         let mut file = new_file(&pending)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        synced(&file)?;
         fs::rename(&pending, self.directory.join(kept.file_name()))?;
         // The rename is durable only when the directory is.
-        directory.sync_all()?;
+        synced(&directory)?;
         Ok(())
     }
 
@@ -268,21 +268,36 @@ impl RecordStore for RecordFile {
             .create_new(true)
             .open(self.directory.join(ATTACHED_ONCE_FILE));
         match made {
-            Ok(file) => file.sync_all()?,
+            Ok(file) => synced(&file)?,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
         // The new name is durable only when the directory is.
-        directory.sync_all()?;
+        synced(&directory)?;
         Ok(())
     }
 
     fn sync(&self) -> Result<(), StoreError> {
         // A file is synced before it gets its name, so the names are what
         // a failed write can have left undone.
-        self.open_directory()?.sync_all()?;
+        synced(&self.open_directory()?)?;
         Ok(())
     }
+}
+
+// The one place that syncs a file or a directory of the record. The test
+// build counts the syncs that were done, so that a test sees a missing one.
+fn synced(file: &File) -> io::Result<()> {
+    file.sync_all()?;
+    #[cfg(test)]
+    SYNCS.with(|syncs| syncs.set(syncs.get() + 1));
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    // The syncs that the thread did.
+    static SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 // Makes `path` as a new and empty file. What a cut write left under the name
@@ -457,11 +472,11 @@ impl<S: RecordStore> OperationRecord<S> {
 
     /// What [`begin`](Self::begin) would answer for `command`, with nothing
     /// written. For a caller that refuses some new commands and wants no
-    /// record of them. An outcome that it answers is durable, as with
-    /// `begin`.
+    /// record of them. An outcome that it answers is durable, and so is
+    /// what refuses a command, as with `begin`.
     pub fn check(&self, command: &Command<'_>) -> Result<Begin, RecordError> {
         let stored = self.load()?;
-        let begin = decide(self.highest(stored.as_ref())?, stored.as_ref(), command)?;
+        let begin = decide(self.highest(stored.as_ref())?, stored.as_ref(), command);
         self.durable(begin)
     }
 
@@ -487,7 +502,9 @@ impl<S: RecordStore> OperationRecord<S> {
     /// but [`RecordError::Write`]: a write that fails late can leave the
     /// command written, and the command then answers [`Begin::Unfinished`]
     /// when it comes again. An outcome is durable when [`Begin::Finished`]
-    /// answers it, also one whose [`finish`](Self::finish) failed late.
+    /// answers it, also one whose [`finish`](Self::finish) failed late. So
+    /// is what [`RecordError::Stale`] and [`RecordError::Reused`] refuse a
+    /// command by: the command is refused also after the node stopped.
     pub fn begin(&mut self, command: &Command<'_>) -> Result<Begin, RecordError> {
         self.open(command, Progress::Started)
     }
@@ -508,8 +525,8 @@ impl<S: RecordStore> OperationRecord<S> {
     fn open(&mut self, command: &Command<'_>, progress: Progress) -> Result<Begin, RecordError> {
         let stored = self.load()?;
         let highest = self.highest(stored.as_ref())?;
-        let begin = decide(highest, stored.as_ref(), command)?;
-        if begin == Begin::New {
+        let begin = decide(highest, stored.as_ref(), command);
+        if matches!(begin, Ok(Begin::New)) {
             // The counter first. When the node stops between the two
             // writes, the operation from before is still the record, and
             // this command is new when it comes again.
@@ -576,13 +593,19 @@ impl<S: RecordStore> OperationRecord<S> {
         self.store.mark_attached_once().map_err(write_error)
     }
 
-    // An outcome that is read is durable before it is the answer: the
-    // `finish` that wrote it can have failed after it was to be seen.
-    fn durable(&self, begin: Begin) -> Result<Begin, RecordError> {
-        if matches!(begin, Begin::Finished(_)) {
+    // What an answer is read from is durable before it is the answer: an
+    // outcome, and the counter or the operation that refuses a command. The
+    // write that made it can have failed after it was to be seen. Without
+    // the sync a node that stops can lose it, and a command that was
+    // refused is then new when it comes again.
+    fn durable(&self, begin: Result<Begin, RecordError>) -> Result<Begin, RecordError> {
+        if matches!(
+            begin,
+            Ok(Begin::Finished(_)) | Err(RecordError::Stale { .. } | RecordError::Reused)
+        ) {
             self.store.sync().map_err(write_error)?;
         }
-        Ok(begin)
+        begin
     }
 
     fn load(&self) -> Result<Option<Stored>, RecordError> {

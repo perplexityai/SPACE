@@ -172,8 +172,10 @@ pub enum VolumeAttachOutcome {
     SlotOutOfRange,
     SlotTaken,
     /// A slot holds the volume: a slot of the sandbox, or one that only
-    /// the volume's record names. The command is refused and did nothing,
-    /// so this answer does not prove that the volume is attached. `disk` is
+    /// the volume's record names. The command is refused: the node took no
+    /// step for it, and wrote no more than its counter as the highest that
+    /// it saw. So this answer does not prove that the volume is attached,
+    /// and a command under a lower counter is stale after it. `disk` is
     /// [`DiskAfter::InUse`] only when a slot of the sandbox that answers
     /// holds the volume and the hypervisor serves the disk for certain. Of
     /// a hold that only the record names it is [`DiskAfter::Unknown`].
