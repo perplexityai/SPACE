@@ -7,8 +7,12 @@
 //! `pplx_space_sandbox_portability`. A node's statements come in a fixed set
 //! of shapes: without the drainability counters, and with them under each
 //! [`ResidencyEvidence`], plus the `:terminate` guard's count under each
-//! [`ResidencyEvidence`]. The `:force-upload-local-snapshots` enumeration
-//! writes its page size into its statement as a literal, for the planner; see
+//! [`ResidencyEvidence`]. The statements with the drainability counters write
+//! the drain gate's blocker rule out by hand, for their plans, the
+//! bound-volume term included; the api's differential tests hold them to
+//! `batched_occupancy`, which reads the gate's own form. The
+//! `:force-upload-local-snapshots` enumeration writes its page size into its
+//! statement as a literal, for the planner; see
 //! [`pinned_local_only_sandboxes`].
 //!
 //! `batched_occupancy`, the pre-optimization read the api's differential
@@ -26,7 +30,7 @@ use pplx_space_sandbox_model::SandboxId;
 #[cfg(any(test, feature = "test-support"))]
 use pplx_space_sandbox_portability::drain_gate_blocker_pairs;
 use pplx_space_sandbox_portability::{
-    drain_gate_blockers_for_node, inflight_suspend_upload_exists,
+    bound_volume_on_node_exists, drain_gate_blockers_for_node, inflight_suspend_upload_exists,
     inflight_suspend_upload_from_node_exists, snapshot_durable_for_source_release,
     snapshot_is_current_local_artifact,
 };
@@ -161,6 +165,12 @@ static NODE_OCCUPANCY: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// [`NODE_OCCUPANCY`] with the drainability counters, under `residency`.
+///
+/// `drain_blockers` also counts the bound-volume term of the drain gate: a
+/// sandbox, not `failed` and not `deleted`, with a bound volume whose bytes
+/// the node holds. Such a row can name the node through neither placement
+/// column, so `candidates` reaches it through the volume, and `facts` flags
+/// it once whichever branch listed it.
 fn ranked_node_occupancy(residency: ResidencyEvidence) -> String {
     let active = non_resident_lifecycle_exclusion("s");
     let active_candidate = non_resident_lifecycle_exclusion("sandboxes");
@@ -169,6 +179,7 @@ fn ranked_node_occupancy(residency: ResidencyEvidence) -> String {
     let pinned = snapshot_is_current_local_artifact("s", "sn");
     let durable = snapshot_durable_for_source_release("s");
     let heartbeat = node_heartbeat_fresh("$1::UUID");
+    let volume_bound = bound_volume_on_node_exists("s", "$1::UUID");
     sql!(format!(
         "WITH uploading AS MATERIALIZED (
              SELECT sn.sandbox_id,
@@ -204,6 +215,11 @@ fn ranked_node_occupancy(residency: ResidencyEvidence) -> String {
               )
              UNION
              SELECT sandbox_id FROM uploading
+             UNION
+             SELECT vds.sandbox_id
+               FROM volumes v
+               JOIN volume_device_slots vds ON vds.volume_id = v.id
+              WHERE v.node_id = $1::UUID
          ), facts AS MATERIALIZED (
              SELECT s.active_node_id = $1::UUID AND ({active}) AS active,
                     s.target_node_id = $1::UUID AS targeted,
@@ -212,6 +228,7 @@ fn ranked_node_occupancy(residency: ResidencyEvidence) -> String {
                          THEN {present} ELSE FALSE END AS present,
                     COALESCE(u.legacy_upload, FALSE) AS legacy_upload,
                     COALESCE(u.current_upload, FALSE) AS current_upload,
+                    {volume_bound} AS volume_bound,
                     CASE WHEN (s.target_node_id = $1::UUID AND s.lifecycle = 'suspended')
                               OR COALESCE(u.legacy_upload OR u.current_upload, FALSE)
                          THEN (SELECT {durable}) ELSE FALSE END AS durable
@@ -246,6 +263,7 @@ fn ranked_node_occupancy(residency: ResidencyEvidence) -> String {
                             OR (lifecycle = 'restoring' AND evacuation_restore_target IS NULL)
                             OR (lifecycle = 'suspended' AND NOT durable)
                         )) OR (current_upload AND NOT durable)
+                        OR (volume_bound AND lifecycle NOT IN ('failed', 'deleted'))
                     )
                 )::BIGINT AS drain_blockers,
                 {heartbeat} AS heartbeat_fresh
@@ -384,6 +402,8 @@ static RANKED_FLEET_OCCUPANCY: LazyLock<String> = LazyLock::new(|| {
     let pinned = snapshot_is_current_local_artifact("s", "sn");
     let durable = snapshot_durable_for_source_release("c");
     let heartbeat = node_heartbeat_fresh("scope.node_id");
+    let volume_on_target = bound_volume_on_node_exists("s", "s.target_node_id");
+    let volume_on_source = bound_volume_on_node_exists("s", "u.node_id");
     sql!(format!(
         "WITH uploading AS MATERIALIZED (
              SELECT sn.source_node_id AS node_id, sn.sandbox_id,
@@ -432,7 +452,8 @@ static RANKED_FLEET_OCCUPANCY: LazyLock<String> = LazyLock::new(|| {
                     s.current_local_artifact_id, s.current_local_artifact_kind,
                     s.evacuation_restore_target, TRUE AS targeted,
                     COALESCE(u.legacy_upload, FALSE) AS legacy_upload,
-                    COALESCE(u.current_upload, FALSE) AS current_upload
+                    COALESCE(u.current_upload, FALSE) AS current_upload,
+                    {volume_on_target} AS volume_bound
                FROM sandboxes s
                LEFT JOIN uploading u ON u.node_id = s.target_node_id AND u.sandbox_id = s.id
               WHERE s.target_node_id = ANY($1::UUID[]) AND (s.lifecycle = 'suspended' OR (true AND (
@@ -443,7 +464,8 @@ static RANKED_FLEET_OCCUPANCY: LazyLock<String> = LazyLock::new(|| {
              SELECT u.node_id, s.id, s.lifecycle, s.placement_changed_at,
                     s.current_local_artifact_id, s.current_local_artifact_kind,
                     s.evacuation_restore_target, FALSE AS targeted,
-                    u.legacy_upload, u.current_upload
+                    u.legacy_upload, u.current_upload,
+                    {volume_on_source} AS volume_bound
                FROM uploading u
                CROSS JOIN LATERAL (
                    SELECT id, target_node_id, lifecycle, placement_changed_at,
@@ -453,6 +475,34 @@ static RANKED_FLEET_OCCUPANCY: LazyLock<String> = LazyLock::new(|| {
                ) s
               WHERE s.target_node_id IS DISTINCT FROM u.node_id OR NOT (s.lifecycle = 'suspended' OR (true AND (
         s.lifecycle = 'suspending' OR (s.lifecycle = 'restoring' AND s.evacuation_restore_target IS NULL))))
+             UNION ALL
+             -- The bound-volume term of the drain gate. A pair either branch
+             -- above lists carries its own flag; this branch adds the pairs
+             -- neither lists, such as a suspended sandbox that names the
+             -- volume's node through no placement column.
+             SELECT vb.node_id, s.id, s.lifecycle, s.placement_changed_at,
+                    s.current_local_artifact_id, s.current_local_artifact_kind,
+                    s.evacuation_restore_target, FALSE AS targeted,
+                    FALSE AS legacy_upload, FALSE AS current_upload,
+                    TRUE AS volume_bound
+               FROM (
+                   SELECT DISTINCT v.node_id, vds.sandbox_id
+                     FROM volumes v
+                     JOIN volume_device_slots vds ON vds.volume_id = v.id
+                    WHERE v.node_id = ANY($1::UUID[])
+               ) vb
+               CROSS JOIN LATERAL (
+                   SELECT id, target_node_id, lifecycle, placement_changed_at,
+                          current_local_artifact_id, current_local_artifact_kind,
+                          evacuation_restore_target
+                     FROM sandboxes WHERE id = vb.sandbox_id OFFSET 0
+               ) s
+              WHERE (s.target_node_id IS DISTINCT FROM vb.node_id OR NOT (s.lifecycle = 'suspended' OR (true AND (
+        s.lifecycle = 'suspending' OR (s.lifecycle = 'restoring' AND s.evacuation_restore_target IS NULL)))))
+                AND NOT EXISTS (
+                    SELECT 1 FROM uploading u
+                     WHERE u.node_id = vb.node_id AND u.sandbox_id = s.id
+                )
          ), facts AS MATERIALIZED (
              SELECT c.*,
                     CASE WHEN (targeted AND lifecycle = 'suspended')
@@ -469,6 +519,7 @@ static RANKED_FLEET_OCCUPANCY: LazyLock<String> = LazyLock::new(|| {
                                 OR (lifecycle = 'restoring' AND evacuation_restore_target IS NULL)
                                 OR (lifecycle = 'suspended' AND NOT durable)
                             )) OR (current_upload AND NOT durable)
+                            OR (volume_bound AND lifecycle NOT IN ('failed', 'deleted'))
                         )
                     )::BIGINT AS drain_blockers
                FROM facts  GROUP BY node_id
@@ -501,6 +552,8 @@ static RANKED_FLEET_OCCUPANCY_CENSUS_AWARE: LazyLock<String> = LazyLock::new(|| 
     let pinned = snapshot_is_current_local_artifact("s", "sn");
     let durable = snapshot_durable_for_source_release("c");
     let heartbeat = node_heartbeat_fresh("scope.node_id");
+    let volume_on_target = bound_volume_on_node_exists("s", "s.target_node_id");
+    let volume_on_source = bound_volume_on_node_exists("s", "u.node_id");
     sql!(format!(
         "WITH uploading AS MATERIALIZED (
              SELECT sn.source_node_id AS node_id, sn.sandbox_id,
@@ -549,7 +602,8 @@ static RANKED_FLEET_OCCUPANCY_CENSUS_AWARE: LazyLock<String> = LazyLock::new(|| 
                     s.current_local_artifact_id, s.current_local_artifact_kind,
                     s.evacuation_restore_target, TRUE AS targeted,
                     COALESCE(u.legacy_upload, FALSE) AS legacy_upload,
-                    COALESCE(u.current_upload, FALSE) AS current_upload
+                    COALESCE(u.current_upload, FALSE) AS current_upload,
+                    {volume_on_target} AS volume_bound
                FROM sandboxes s
                LEFT JOIN uploading u ON u.node_id = s.target_node_id AND u.sandbox_id = s.id
               WHERE s.target_node_id = ANY($1::UUID[]) AND (s.lifecycle = 'suspended' OR (true AND (
@@ -560,7 +614,8 @@ static RANKED_FLEET_OCCUPANCY_CENSUS_AWARE: LazyLock<String> = LazyLock::new(|| 
              SELECT u.node_id, s.id, s.lifecycle, s.placement_changed_at,
                     s.current_local_artifact_id, s.current_local_artifact_kind,
                     s.evacuation_restore_target, FALSE AS targeted,
-                    u.legacy_upload, u.current_upload
+                    u.legacy_upload, u.current_upload,
+                    {volume_on_source} AS volume_bound
                FROM uploading u
                CROSS JOIN LATERAL (
                    SELECT id, target_node_id, lifecycle, placement_changed_at,
@@ -570,6 +625,34 @@ static RANKED_FLEET_OCCUPANCY_CENSUS_AWARE: LazyLock<String> = LazyLock::new(|| 
                ) s
               WHERE s.target_node_id IS DISTINCT FROM u.node_id OR NOT (s.lifecycle = 'suspended' OR (true AND (
         s.lifecycle = 'suspending' OR (s.lifecycle = 'restoring' AND s.evacuation_restore_target IS NULL))))
+             UNION ALL
+             -- The bound-volume term of the drain gate. A pair either branch
+             -- above lists carries its own flag; this branch adds the pairs
+             -- neither lists, such as a suspended sandbox that names the
+             -- volume's node through no placement column.
+             SELECT vb.node_id, s.id, s.lifecycle, s.placement_changed_at,
+                    s.current_local_artifact_id, s.current_local_artifact_kind,
+                    s.evacuation_restore_target, FALSE AS targeted,
+                    FALSE AS legacy_upload, FALSE AS current_upload,
+                    TRUE AS volume_bound
+               FROM (
+                   SELECT DISTINCT v.node_id, vds.sandbox_id
+                     FROM volumes v
+                     JOIN volume_device_slots vds ON vds.volume_id = v.id
+                    WHERE v.node_id = ANY($1::UUID[])
+               ) vb
+               CROSS JOIN LATERAL (
+                   SELECT id, target_node_id, lifecycle, placement_changed_at,
+                          current_local_artifact_id, current_local_artifact_kind,
+                          evacuation_restore_target
+                     FROM sandboxes WHERE id = vb.sandbox_id OFFSET 0
+               ) s
+              WHERE (s.target_node_id IS DISTINCT FROM vb.node_id OR NOT (s.lifecycle = 'suspended' OR (true AND (
+        s.lifecycle = 'suspending' OR (s.lifecycle = 'restoring' AND s.evacuation_restore_target IS NULL)))))
+                AND NOT EXISTS (
+                    SELECT 1 FROM uploading u
+                     WHERE u.node_id = vb.node_id AND u.sandbox_id = s.id
+                )
          ), facts AS MATERIALIZED (
              SELECT c.*,
                     CASE WHEN (targeted AND lifecycle = 'suspended')
@@ -586,6 +669,7 @@ static RANKED_FLEET_OCCUPANCY_CENSUS_AWARE: LazyLock<String> = LazyLock::new(|| 
                                 OR (lifecycle = 'restoring' AND evacuation_restore_target IS NULL)
                                 OR (lifecycle = 'suspended' AND NOT durable)
                             )) OR (current_upload AND NOT durable)
+                            OR (volume_bound AND lifecycle NOT IN ('failed', 'deleted'))
                         )
                     )::BIGINT AS drain_blockers
                FROM facts  GROUP BY node_id

@@ -1222,7 +1222,8 @@ pub fn drain_gate_blocks_capture_source_release(sandbox_alias: &str, node_expr: 
     let target_pinned = drain_gate_capture_target_pinned_blocks(sandbox_alias, node_expr);
     let durable = capture_durable_for_source_release(sandbox_alias);
     let inflight_upload = inflight_suspend_upload_from_node_exists(sandbox_alias, node_expr);
-    format!("({target_pinned} OR ({inflight_upload} AND NOT {durable}))")
+    let bound_volume = crate::drain_gate_bound_volume_blocks(sandbox_alias, node_expr);
+    format!("({target_pinned} OR ({inflight_upload} AND NOT {durable}) OR {bound_volume})")
 }
 
 /// Capture-ordered counterpart of [`crate::drain_gate_blocker_pairs`], gated by
@@ -1232,6 +1233,7 @@ pub fn drain_gate_capture_blocker_pairs(node_ids_param: &str) -> String {
     let target_pinned = drain_gate_capture_target_pinned_blocks("s", "s.target_node_id");
     let inflight_from_driver =
         inflight_suspend_upload_from_node_exists("s", "driver.source_node_id");
+    let bound_volume = crate::drain_gate_bound_volume_blocker_pairs(node_ids_param);
     format!(
         "SELECT s.target_node_id AS node_id, s.id AS sandbox_id FROM sandboxes s \
          WHERE s.target_node_id = ANY({node_ids_param}) AND {target_pinned} \
@@ -1240,7 +1242,9 @@ pub fn drain_gate_capture_blocker_pairs(node_ids_param: &str) -> String {
          FROM snapshots driver JOIN sandboxes s ON s.id = driver.sandbox_id \
          WHERE driver.source_node_id = ANY({node_ids_param}) \
            AND driver.type = 'full' AND driver.state = 'creating' \
-           AND {inflight_from_driver} AND NOT {durable}"
+           AND {inflight_from_driver} AND NOT {durable} \
+         UNION \
+         {bound_volume}"
     )
 }
 

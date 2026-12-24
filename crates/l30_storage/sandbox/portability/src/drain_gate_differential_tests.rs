@@ -12,7 +12,8 @@
 //! this fixture, or the comparison passes on a predicate that isn't being read.
 //! Deleting any one of `UNION`-not-`UNION ALL`, the `driver` alias,
 //! `AND NOT {durable}`, or the artifact pin must fail this test — which is what
-//! the durable rows and the artifact-pinned row are here for.
+//! the durable rows and the artifact-pinned row are here for. The bound-volume
+//! term has its own fixture and test, for the same reason.
 //!
 //! Two conjuncts are deliberately **not** covered, because no fixture can cover
 //! them: branch 2's `driver.type = 'full'` and `driver.state = 'creating'` are
@@ -34,7 +35,9 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use super::{
-    drain_gate_blocker_pairs, drain_gate_blockers_for_node, drain_gate_blocks_source_release,
+    drain_gate_blocker_pairs, drain_gate_blockers_for_node,
+    drain_gate_blocks_capture_source_release, drain_gate_blocks_source_release,
+    drain_gate_capture_blockers_for_node, node_unheld_by_sandbox,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -178,6 +181,168 @@ async fn batched_blocker_count_matches_the_single_node_predicate_per_node() -> T
     Ok(())
 }
 
+/// The bound-volume term: a sandbox with a bound volume blocks the node that
+/// holds the volume's bytes, in the batched form, in its per-node projection
+/// and in the reference predicate alike, whatever its placement columns name.
+///
+/// Each row pins one way the two shapes could part:
+///
+/// * A `suspended` row that names no node is reached by the volume alone.
+/// * A row with two volumes on the node, and a row the first branch counts
+///   too, are counted once: `UNION ALL` would double them.
+/// * A row pinned to another node blocks both nodes, each by its own branch.
+/// * A `failed` row and a `deleted` row block nothing, and neither does a
+///   volume that is bound to no sandbox.
+///
+/// The capture-ordered forms of the gate carry the same term, so their
+/// reference predicate and their per-node blockers are asked for the same
+/// counts.
+///
+/// `node_unheld_by_sandbox` reads the same rows for one node: it is false for
+/// a node whose only hold is such a volume and true for a node that holds
+/// only the volumes that block nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bound_volume_blocks_the_node_that_holds_its_bytes_in_both_shapes() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let holder = insert_node(pool).await?;
+    let pinned_to = insert_node(pool).await?;
+    let volume_only = insert_node(pool).await?;
+    let unblocked = insert_node(pool).await?;
+    let quiet = insert_node(pool).await?;
+
+    // Reached by the volume alone.
+    let unplaced = insert_unplaced(pool, "suspended").await?;
+    bind_volume(pool, unplaced, holder, 0).await?;
+    // Control: the same row with no volume.
+    insert_unplaced(pool, "suspended").await?;
+    // Two volumes on the node: one pair, not two.
+    let two_volumes = insert_unplaced(pool, "suspended").await?;
+    bind_volume(pool, two_volumes, holder, 0).await?;
+    bind_volume(pool, two_volumes, holder, 1).await?;
+    // Counted by the first branch too.
+    let also_pinned = insert_target_pinned(pool, holder, "suspending", None).await?;
+    bind_volume(pool, also_pinned, holder, 0).await?;
+    // Pinned to one node, its volume on another: each node by its own branch.
+    let split = insert_target_pinned(pool, pinned_to, "suspended", None).await?;
+    bind_volume(pool, split, holder, 0).await?;
+    // Terminal rows and a volume bound to no sandbox block nothing.
+    for lifecycle in ["failed", "deleted"] {
+        let terminal = insert_unplaced(pool, lifecycle).await?;
+        bind_volume(pool, terminal, holder, 0).await?;
+        let terminal = insert_unplaced(pool, lifecycle).await?;
+        bind_volume(pool, terminal, unblocked, 0).await?;
+    }
+    insert_free_volume(pool, holder).await?;
+    insert_free_volume(pool, unblocked).await?;
+
+    let only = insert_unplaced(pool, "suspended").await?;
+    bind_volume(pool, only, volume_only, 0).await?;
+
+    let nodes = [holder, pinned_to, volume_only, unblocked, quiet];
+    let batched = batched_blocker_counts(pool, &nodes).await?;
+    for (node, expected) in nodes.into_iter().zip([4, 1, 1, 0, 0]) {
+        let single = single_node_blocker_count(pool, node).await?;
+        assert_eq!(single, expected, "the reference predicate for {node}");
+        assert_eq!(
+            batched.get(&node).copied().unwrap_or(0),
+            single,
+            "batched and single-node blocker counts disagree for {node}"
+        );
+        assert_eq!(
+            single_node_projection_count(pool, node).await?,
+            single,
+            "the per-node blockers projection disagrees with the single-node \
+             predicate for {node}"
+        );
+        assert_eq!(
+            capture_ordered_reference_count(pool, node).await?,
+            expected,
+            "the capture-ordered reference predicate for {node}"
+        );
+        assert_eq!(
+            capture_ordered_projection_count(pool, node).await?,
+            expected,
+            "the capture-ordered per-node blockers for {node}"
+        );
+    }
+
+    for (node, expected) in [(volume_only, false), (unblocked, true), (quiet, true)] {
+        let unheld = node_unheld_by_sandbox("$1");
+        let statement = format!("SELECT {unheld}");
+        let unheld: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(statement.as_str())))
+            .bind(node)
+            .fetch_one(pool)
+            .await?;
+        assert_eq!(unheld, expected, "node_unheld_by_sandbox for {node}");
+    }
+    Ok(())
+}
+
+/// A row in `lifecycle` that names no node through either placement column.
+async fn insert_unplaced(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId> {
+    let sandbox_id = SandboxId::new();
+    sqlx::query(sql!(
+        "INSERT INTO sandboxes (
+             id, user_id, org_id, lifecycle, placement, managed_by,
+             placement_changed_at, lifecycle_changed_at, network_policy_generation
+         )
+         VALUES ($1, $2, $3, $4, 'unplaced', 'k8s', NOW() - INTERVAL '1 hour', NOW(), 1)"
+    ))
+    .bind(sandbox_id)
+    .bind(SEED_USER_ID)
+    .bind(SEED_ORG_ID)
+    .bind(lifecycle)
+    .execute(pool)
+    .await?;
+    Ok(sandbox_id)
+}
+
+/// Binds a new volume to `sandbox_id` at `slot`, as a reserved mount leaves
+/// it: the volume row names the sandbox and `node_id`, the node that holds its
+/// bytes, and the slot row names both.
+async fn bind_volume(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    slot: i64,
+) -> TestResult {
+    sqlx::query(sql!(
+        "WITH volume AS (
+             INSERT INTO volumes (
+                 id, org_id, user_id, limit_mib, bind_state, bound_sandbox_id, node_id
+             ) VALUES (gen_random_uuid(), $1, $2, 1, 'attached', $3, $4)
+             RETURNING id, bound_sandbox_id
+         )
+         INSERT INTO volume_device_slots (sandbox_id, slot, volume_id)
+         SELECT bound_sandbox_id, $5, id FROM volume"
+    ))
+    .bind(SEED_ORG_ID)
+    .bind(SEED_USER_ID)
+    .bind(sandbox_id)
+    .bind(node_id)
+    .bind(slot)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A volume bound to no sandbox whose bytes `node_id` holds.
+async fn insert_free_volume(pool: &PgPool, node_id: NodeId) -> TestResult {
+    sqlx::query(sql!(
+        "INSERT INTO volumes (id, org_id, user_id, limit_mib, node_id)
+         VALUES (gen_random_uuid(), $1, $2, 1, $3)"
+    ))
+    .bind(SEED_ORG_ID)
+    .bind(SEED_USER_ID)
+    .bind(node_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Distinct blocking sandboxes per node, from the batched form.
 async fn batched_blocker_counts(
     pool: &PgPool,
@@ -201,6 +366,30 @@ async fn batched_blocker_counts(
 /// the drained-node terminator both execute.
 async fn single_node_projection_count(pool: &PgPool, node: NodeId) -> TestResult<i64> {
     let blockers = drain_gate_blockers_for_node("$1");
+    let statement = format!("SELECT COUNT(*)::BIGINT FROM ({blockers}) node_blockers");
+    let count = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(statement.as_str())))
+        .bind(node)
+        .fetch_one(pool)
+        .await?;
+    Ok(count)
+}
+
+/// Blocking sandboxes for one node under the capture-ordered gate, from its
+/// reference predicate.
+async fn capture_ordered_reference_count(pool: &PgPool, node: NodeId) -> TestResult<i64> {
+    let blocks = drain_gate_blocks_capture_source_release("s", "$1");
+    let statement = format!("SELECT COUNT(*)::BIGINT FROM sandboxes s WHERE {blocks}");
+    let count = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(statement.as_str())))
+        .bind(node)
+        .fetch_one(pool)
+        .await?;
+    Ok(count)
+}
+
+/// Blocking sandboxes for one node under the capture-ordered gate, from its
+/// per-node blockers.
+async fn capture_ordered_projection_count(pool: &PgPool, node: NodeId) -> TestResult<i64> {
+    let blockers = drain_gate_capture_blockers_for_node("$1");
     let statement = format!("SELECT COUNT(*)::BIGINT FROM ({blockers}) node_blockers");
     let count = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(statement.as_str())))
         .bind(node)

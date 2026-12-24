@@ -2264,6 +2264,12 @@ pub fn portable_for_restore_affinity(sandbox_alias: &str) -> String {
 /// this node: terminating mid-upload kills the worker holding the only durable
 /// copy.
 ///
+/// Plus any sandbox, not `failed` and not `deleted`, with a bound volume whose
+/// bytes this node holds ([`drain_gate_bound_volume_blocks`]). A drain doesn't
+/// move such a sandbox, and a `suspended` one names the node through neither
+/// placement column, so without this term the node would be released with the
+/// volume on it.
+///
 /// Note that two of these states pin through `target_node_id` while
 /// `active_node_id` may be **NULL** — an in-flight user restore of a suspended
 /// sandbox is the common case. A caller that counts residency through
@@ -2296,10 +2302,97 @@ pub fn drain_gate_blocks_source_release(sandbox_alias: &str, node_expr: &str) ->
     let target_pinned = drain_gate_target_pinned_blocks(sandbox_alias, node_expr);
     let durable = snapshot_durable_for_source_release(sandbox_alias);
     let inflight_upload = inflight_suspend_upload_from_node_exists(sandbox_alias, node_expr);
+    let bound_volume = drain_gate_bound_volume_blocks(sandbox_alias, node_expr);
     format!(
         "(\n\
              {target_pinned}\n\
              OR ({inflight_upload} AND NOT {durable})\n\
+             OR {bound_volume}\n\
+         )"
+    )
+}
+
+/// SQL fragment evaluating to TRUE iff a volume is bound to the sandbox
+/// `{sandbox_alias}`: a `volume_device_slots` row names it. The row exists
+/// from the time a mount of the volume is reserved until the volume is
+/// released, whatever the sandbox's lifecycle.
+///
+/// A drain doesn't move such a sandbox. The bytes of a volume stay on the
+/// node that holds them, and the sandbox runs only on that node, so the
+/// evacuation list and both evacuation claims leave the row out, as they
+/// leave out an encrypted `stopped` row.
+pub fn sandbox_has_bound_volume(sandbox_alias: &str) -> String {
+    format!(
+        "EXISTS (\n\
+             SELECT 1 FROM volume_device_slots vds\n\
+              WHERE vds.sandbox_id = {sandbox_alias}.id\n\
+         )"
+    )
+}
+
+/// SQL fragment evaluating to TRUE iff a volume bound to the sandbox
+/// `{sandbox_alias}` names `node_expr` as the node that holds its bytes
+/// (`volumes.node_id`).
+///
+/// This is the per-sandbox form of the third branch of
+/// [`drain_gate_blocker_pairs`]. It doesn't look at the sandbox's lifecycle;
+/// its callers add that.
+pub fn bound_volume_on_node_exists(sandbox_alias: &str, node_expr: &str) -> String {
+    format!(
+        "EXISTS (\n\
+             SELECT 1\n\
+               FROM volume_device_slots vds\n\
+               JOIN volumes v ON v.id = vds.volume_id\n\
+              WHERE vds.sandbox_id = {sandbox_alias}.id\n\
+                AND v.node_id = {node_expr}\n\
+         )"
+    )
+}
+
+/// The bound-volume term of the drain gate for one sandbox row: the sandbox is
+/// neither `failed` nor `deleted`, and `node_expr` holds the bytes of a volume
+/// bound to it. The reference forms of the gate are built from it, and a read
+/// that explains one row may evaluate it for that row. The executed forms of
+/// the gate use `drain_gate_bound_volume_blocker_pairs`, and the differential
+/// tests hold the two together.
+pub fn drain_gate_bound_volume_blocks(sandbox_alias: &str, node_expr: &str) -> String {
+    let bound_volume = bound_volume_on_node_exists(sandbox_alias, node_expr);
+    format!("({sandbox_alias}.lifecycle NOT IN ('failed', 'deleted') AND {bound_volume})")
+}
+
+/// The bound-volume branch of [`drain_gate_blocker_pairs`]: a complete
+/// `SELECT` of one `(node_id, sandbox_id)` pair for each volume whose bytes one
+/// of the nodes holds and whose sandbox is neither `failed` nor `deleted`. It
+/// drives off `volumes` by `node_id` and reaches the sandbox through the slot
+/// row of the volume. One sandbox with two volumes on a node yields its pair
+/// twice; the caller's `UNION` collapses them.
+pub(crate) fn drain_gate_bound_volume_blocker_pairs(node_ids_param: &str) -> String {
+    format!(
+        "SELECT v.node_id AS node_id, s.id AS sandbox_id\n\
+           FROM volumes v\n\
+           JOIN volume_device_slots vds ON vds.volume_id = v.id\n\
+           JOIN sandboxes s ON s.id = vds.sandbox_id\n\
+          WHERE v.node_id = ANY({node_ids_param})\n\
+            AND s.lifecycle NOT IN ('failed', 'deleted')"
+    )
+}
+
+/// SQL fragment evaluating to TRUE iff `node_expr` holds the bytes of a volume
+/// bound to a sandbox that is neither `failed` nor `deleted`: the bound-volume
+/// term of the drain gate, asked of a node instead of a sandbox row. It drives
+/// off `volumes` by `node_id`, as `drain_gate_bound_volume_blocker_pairs` does.
+///
+/// No drain releases such a holder, so a caller that asks whether every holder
+/// of a node can release under a drain has to ask this too.
+pub fn bound_volume_holds_node(node_expr: &str) -> String {
+    format!(
+        "EXISTS (\n\
+             SELECT 1\n\
+               FROM volumes v\n\
+               JOIN volume_device_slots vds ON vds.volume_id = v.id\n\
+               JOIN sandboxes s ON s.id = vds.sandbox_id\n\
+              WHERE v.node_id = {node_expr}\n\
+                AND s.lifecycle NOT IN ('failed', 'deleted')\n\
          )"
     )
 }
@@ -2333,10 +2426,11 @@ fn drain_gate_target_pinned_blocks(sandbox_alias: &str, node_expr: &str) -> Stri
 /// `SELECT` yielding one `(node_id, sandbox_id)` pair per sandbox that blocks a
 /// node's drain gate, for an entire set of nodes in one pass.
 ///
-/// The single-node predicate cannot be reused per node at fleet scale. Its two
+/// The single-node predicate cannot be reused per node at fleet scale. Its
 /// disjuncts are attributed to *different* columns — one to the sandbox's
-/// `target_node_id`, one to a snapshot's `source_node_id` — so an `OR` over
-/// both leaves the planner no indexable driver on `sandboxes`, and a correlated
+/// `target_node_id`, one to a snapshot's `source_node_id`, one to a volume's
+/// `node_id` — so an `OR` over
+/// them leaves the planner no indexable driver on `sandboxes`, and a correlated
 /// evaluation degrades to a full scan of that table per node. This form drives
 /// each attribution from its own indexable column instead, so the work is
 /// proportional to the blocking rows rather than to nodes × sandboxes.
@@ -2366,6 +2460,11 @@ fn drain_gate_target_pinned_blocks(sandbox_alias: &str, node_expr: &str) -> Stri
 /// * A sandbox whose in-flight source *is* its target satisfies both branches;
 ///   `UNION` (not `UNION ALL`) collapses the duplicate, matching the single-node
 ///   form's `COUNT(*)` over one `sandboxes` scan, which counts such a row once.
+/// * The third branch is the bound-volume term
+///   (`drain_gate_bound_volume_blocker_pairs`). It drives off `volumes`, by
+///   the node that holds the bytes. A sandbox with two volumes on one node,
+///   or one that also satisfies an earlier branch, yields the same pair more
+///   than once; the `UNION` collapses those too.
 ///
 /// `node_ids_param` is the placeholder bound to a `UUID[]` of the nodes in
 /// question (e.g. `"$1::UUID[]"`).
@@ -2377,6 +2476,7 @@ pub fn drain_gate_blocker_pairs(node_ids_param: &str) -> String {
     let inflight_from_driver =
         inflight_suspend_upload_from_node_exists("s", "driver.source_node_id");
     let durable = snapshot_durable_for_source_release("s");
+    let bound_volume = drain_gate_bound_volume_blocker_pairs(node_ids_param);
     format!(
         "SELECT s.target_node_id AS node_id, s.id AS sandbox_id\n\
            FROM sandboxes s\n\
@@ -2390,15 +2490,17 @@ pub fn drain_gate_blocker_pairs(node_ids_param: &str) -> String {
             AND driver.type = 'full'\n\
             AND driver.state = 'creating'\n\
             AND {inflight_from_driver}\n\
-            AND NOT {durable}"
+            AND NOT {durable}\n\
+         UNION\n\
+         {bound_volume}"
     )
 }
 
 /// Complete `SELECT` of the sandbox ids blocking **one** node's drain gate.
 ///
 /// Same rows as `drain_gate_blocks_source_release` evaluated for that node,
-/// but reached through [`drain_gate_blocker_pairs`] so each of the gate's two
-/// attributions drives off its own indexable column. Use this anywhere a
+/// but reached through [`drain_gate_blocker_pairs`] so each of the gate's
+/// attributions drives off its own column. Use this anywhere a
 /// statement needs one node's blockers — as a `COUNT(*)` source, or inside a
 /// `NOT EXISTS` guard — and never the single-node predicate over a bare
 /// `sandboxes` scan.
@@ -2438,11 +2540,14 @@ pub fn drain_gate_blockers_for_node(node_param: &str) -> String {
 /// - No non-terminal sandbox has an in-flight suspend snapshot upload sourced
 ///   from `node_expr` ([`inflight_suspend_upload_from_node_exists`]), even if
 ///   its `target_node_id` no longer points at `node_expr`.
+/// - No non-terminal sandbox has a bound volume whose bytes `node_expr` holds
+///   ([`bound_volume_holds_node`]), even if neither placement column names
+///   `node_expr`, as on a `suspended` row.
 ///
-/// The three probes are written as separate `NOT EXISTS` subqueries rather than
-/// one `OR` over `active_node_id`, `target_node_id`, and
-/// `snapshots.source_node_id` so each probe walks its own index and stops at
-/// the first blocking row.
+/// The four probes are written as separate `NOT EXISTS` subqueries rather than
+/// one `OR` over `active_node_id`, `target_node_id`,
+/// `snapshots.source_node_id` and `volumes.node_id` so each probe drives off
+/// its own column and stops at the first blocking row.
 pub fn node_unheld_by_sandbox(node_expr: &str) -> String {
     let durable = snapshot_durable_for_source_release("s");
     let inflight_any = inflight_suspend_upload_exists("s");
@@ -2450,6 +2555,7 @@ pub fn node_unheld_by_sandbox(node_expr: &str) -> String {
     // own subquery, so an outer `sn` would be shadowed.
     let inflight_from_driver =
         inflight_suspend_upload_from_node_exists("s", "driver.source_node_id");
+    let bound_volume = bound_volume_holds_node(node_expr);
     format!(
         "(\n\
              NOT EXISTS (\n\
@@ -2477,6 +2583,7 @@ pub fn node_unheld_by_sandbox(node_expr: &str) -> String {
                     AND s.lifecycle NOT IN ('failed', 'deleted')\n\
                     AND {inflight_from_driver}\n\
              )\n\
+             AND NOT {bound_volume}\n\
          )"
     )
 }

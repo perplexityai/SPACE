@@ -544,6 +544,100 @@ async fn durable_suspended_orphans_reap_while_local_uploading_active_and_unregis
     Ok(())
 }
 
+/// Binds a new volume to `sandbox_id`, with its bytes on `node_id`, by the rows
+/// a reserved mount leaves.
+async fn bind_volume(pool: &PgPool, sandbox_id: Uuid, node_id: NodeId) -> TestDbResult<()> {
+    sqlx::query(sql!(
+        "WITH volume AS (
+             INSERT INTO volumes (
+                 id, org_id, user_id, limit_mib, bind_state, bound_sandbox_id, node_id
+             ) VALUES (gen_random_uuid(), $1, $2, 1, 'attached', $3, $4)
+             RETURNING id, bound_sandbox_id
+         )
+         INSERT INTO volume_device_slots (sandbox_id, slot, volume_id)
+         SELECT bound_sandbox_id, 0, id FROM volume"
+    ))
+    .bind(SEED_ORG_ID)
+    .bind(SEED_USER_ID)
+    .bind(sandbox_id)
+    .bind(node_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Releases every volume bound to `sandbox_id`, as the rows of a free volume
+/// are.
+async fn release_volumes(pool: &PgPool, sandbox_id: Uuid) -> TestDbResult<()> {
+    sqlx::query(sql!(
+        "DELETE FROM volume_device_slots WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE volumes SET bind_state = 'available', bound_sandbox_id = NULL
+          WHERE bound_sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A gone worker that holds the bytes of a bound volume is not an orphan and
+/// its delete refuses, though no placement column of the durably suspended
+/// sandbox names it; with the volume released the same worker is an orphan
+/// again and reaps. A worker with a `started` resident, which the handoff
+/// takes, is not handed to a forced drain while that resident has a volume on
+/// it: no drain moves the sandbox.
+#[tokio::test]
+async fn a_bound_volume_keeps_a_gone_worker_out_of_the_reap_and_the_handoff() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+
+    let home = node(pool, None).await?;
+    let holder = node(pool, None).await?;
+    let sandbox_id = sandbox(pool, home, "suspended", false).await?;
+    insert_ready_durable_snapshot(pool, sandbox_id, home).await?;
+    assert!(
+        listed(pool).await?.contains(&holder),
+        "empty before the bind"
+    );
+
+    bind_volume(pool, sandbox_id, holder).await?;
+    assert!(!listed(pool).await?.contains(&holder));
+    assert!(!reap(pool, holder, Some("uid")).await?);
+    assert!(exists(pool, holder).await?);
+    // The volume is on `holder` alone: the sandbox's own node is unheld.
+    assert!(listed(pool).await?.contains(&home));
+
+    release_volumes(pool, sandbox_id).await?;
+    assert!(listed(pool).await?.contains(&holder));
+    assert!(reap(pool, holder, Some("uid")).await?);
+    assert!(!exists(pool, holder).await?);
+
+    let pinned = node(pool, None).await?;
+    let resident = sandbox(pool, pinned, "started", true).await?;
+    assert!(listed_pinned(pool, &[]).await?.contains(&pinned));
+    bind_volume(pool, resident, pinned).await?;
+    assert!(!listed_pinned(pool, &[]).await?.contains(&pinned));
+    assert!(!handoff(pool, pinned, Some("uid"), SYNTHETIC_INSTANCE_ID).await?);
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<String>>(sql!(
+            "SELECT drain_phase FROM nodes WHERE id = $1"
+        ))
+        .bind(pinned)
+        .fetch_one(pool)
+        .await?,
+        None,
+        "the refused handoff starts no drain"
+    );
+    release_volumes(pool, resident).await?;
+    assert!(handoff(pool, pinned, Some("uid"), SYNTHETIC_INSTANCE_ID).await?);
+    Ok(())
+}
+
 /// `delete_if_orphan` locks `nodes` `FOR UPDATE` then `node_k8s` `FOR SHARE`
 /// matching `expected_uid`, serializing against concurrent UID replacements on
 /// either table.

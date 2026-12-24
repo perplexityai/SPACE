@@ -55,6 +55,8 @@ struct Seed {
     uploading: bool,
     /// A `ready` full snapshot with a live storage location.
     durable: bool,
+    /// A volume bound to the sandbox, its bytes on the node.
+    volume: bool,
 }
 
 impl Seed {
@@ -68,6 +70,7 @@ impl Seed {
             marker: None,
             uploading: false,
             durable: false,
+            volume: false,
         }
     }
 
@@ -147,7 +150,34 @@ async fn insert(pool: &PgPool, node: NodeId, seed: Seed) -> TestResult<SandboxId
         .execute(pool)
         .await?;
     }
+    if seed.volume {
+        bind_volume(pool, id, node, 0).await?;
+    }
     Ok(id)
+}
+
+/// Binds a new volume to `sandbox` at `slot`, as a reserved mount leaves it:
+/// the volume row names the sandbox and the node that holds its bytes, and
+/// the slot row names both.
+async fn bind_volume(pool: &PgPool, sandbox: SandboxId, node: NodeId, slot: i64) -> TestResult {
+    sqlx::query(sql!(
+        "WITH volume AS (
+             INSERT INTO volumes (
+                 id, org_id, user_id, limit_mib, bind_state, bound_sandbox_id, node_id
+             ) VALUES (gen_random_uuid(), $1, $2, 1, 'attached', $3, $4)
+             RETURNING id, bound_sandbox_id
+         )
+         INSERT INTO volume_device_slots (sandbox_id, slot, volume_id)
+         SELECT bound_sandbox_id, $5, id FROM volume"
+    ))
+    .bind(SEED_ORG_ID)
+    .bind(SEED_USER_ID)
+    .bind(sandbox)
+    .bind(node)
+    .bind(slot)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// The row that reaches `reason`, plus a `control` that differs in the one
@@ -155,6 +185,13 @@ async fn insert(pool: &PgPool, node: NodeId, seed: Seed) -> TestResult<SandboxId
 /// reason does not compile until it has a row here.
 fn case(reason: NodeHoldReason) -> (Seed, Seed) {
     match reason {
+        NodeHoldReason::VolumeBound => (
+            Seed {
+                volume: true,
+                ..Seed::on_active("started")
+            },
+            Seed::on_active("started"),
+        ),
         NodeHoldReason::CensusAbsent => (
             Seed {
                 reported: false,
@@ -390,6 +427,75 @@ async fn facts_and_placement_are_reported_per_row() -> TestResult {
     assert_eq!(uploading.facts.restore_attempt_count, None);
 
     assert_eq!(held(&holds.rows, both).placement, NodeHoldPlacement::Both);
+    Ok(())
+}
+
+/// A `suspended` row names the node through neither placement column. With a
+/// bound volume on the node it is listed as a drain blocker, by its volume;
+/// the same row with no volume, with its volume on another node, or `failed`
+/// is not listed. A second volume of one sandbox does not list it twice.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bound_volume_lists_a_row_that_no_placement_column_names() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node = insert_node(pool).await?;
+    let other = insert_node(pool).await?;
+    let unplaced = |lifecycle| Seed {
+        active: false,
+        ..Seed::on_active(lifecycle)
+    };
+    let bound = insert(
+        pool,
+        node,
+        Seed {
+            volume: true,
+            ..unplaced("suspended")
+        },
+    )
+    .await?;
+    bind_volume(pool, bound, node, 1).await?;
+    insert(pool, node, unplaced("suspended")).await?;
+    let elsewhere = insert(pool, node, unplaced("suspended")).await?;
+    bind_volume(pool, elsewhere, other, 0).await?;
+    insert(
+        pool,
+        node,
+        Seed {
+            volume: true,
+            ..unplaced("failed")
+        },
+    )
+    .await?;
+
+    for residency in [
+        ResidencyEvidence::LifecycleOnly,
+        ResidencyEvidence::NodeCensusAware,
+    ] {
+        let holds = list(pool, node, residency, LIMIT).await?;
+        assert_eq!(holds.total, 1, "{residency}: {:?}", holds.rows);
+        let hold = held(&holds.rows, bound);
+        assert_eq!(hold.reason, NodeHoldReason::VolumeBound, "{residency}");
+        assert_eq!(hold.placement, NodeHoldPlacement::Volume, "{residency}");
+        assert!(hold.facts.volume_on_node, "{residency}");
+        assert_eq!(
+            hold.terms,
+            NodeHoldTerms {
+                resident: false,
+                drain_blocker: true,
+                active_resident: false,
+            },
+            "{residency}"
+        );
+
+        let holds = list(pool, other, residency, LIMIT).await?;
+        assert_eq!(holds.total, 1, "{residency}: {:?}", holds.rows);
+        assert_eq!(
+            held(&holds.rows, elsewhere).placement,
+            NodeHoldPlacement::Volume
+        );
+    }
     Ok(())
 }
 

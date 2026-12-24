@@ -3692,7 +3692,7 @@ async fn node_holds_reports_each_row_with_its_gates_and_refuses_as_its_siblings(
             "reason_counts": {
                 "census_absent": 1, "evacuating": 0, "local_only_snapshot": 0,
                 "resident": 0, "stuck_transient": 0, "termination_blocking": 0,
-                "transient": 0, "upload_in_flight": 0
+                "transient": 0, "upload_in_flight": 0, "volume_bound": 0
             },
             "term_counts": { "resident": 1, "drain_blocker": 0, "active_resident": 1 },
             "holds": [{
@@ -3708,6 +3708,7 @@ async fn node_holds_reports_each_row_with_its_gates_and_refuses_as_its_siblings(
                 },
                 "terms": { "resident": true, "drain_blocker": false, "active_resident": true },
                 "facts": {
+                    "volume_on_node": false,
                     "census_absent": true, "durable_snapshot": false,
                     "upload_in_flight": false, "upload_started_at": null,
                     "evacuation_restore_target": null, "restore_attempt_count": null,
@@ -3736,6 +3737,90 @@ async fn node_holds_reports_each_row_with_its_gates_and_refuses_as_its_siblings(
     let mut member = actor;
     member.role = UserRole::Member;
     assert_eq!(holds(member, node_id).await.status(), StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+/// The holds route carries the volume fact of a row to its body. Of two
+/// `started` sandboxes on the node, the one with a bound volume on the node
+/// reads `volume_on_node: true` with the reason `volume_bound`; the other
+/// reads `false` with the reason it had before.
+#[tokio::test]
+async fn node_holds_reports_a_bound_volume_on_the_node() -> TestResult<()> {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
+    let actor = inventory_test_actor(
+        pplx_space_accounts_store::clusters::cluster_managing_org_id(&db.pool).await?,
+    );
+    let node_id = NodeId::new();
+    register_worker(&db.pool, node_id, "127.0.0.7").await?;
+    upsert_from_publish(&db.pool, &fresh_publication(node_id)).await?;
+    let mut sandboxes: Vec<Uuid> = Vec::new();
+    for _ in 0..2 {
+        sandboxes.push(
+            sqlx::query_scalar(sql!(
+                "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, managed_by,
+                    active_node_id, placement_changed_at, lifecycle_changed_at,
+                    network_policy_generation)
+                 VALUES (space_uuid_v7(), '00000000-0000-0000-0000-000000000010',
+                    '00000000-0000-0000-0000-000000000001', 'started', 'placed', 'k8s', $1,
+                    NOW() - INTERVAL '2 hours', '2026-01-01T00:00:00Z', 1)
+                 RETURNING id"
+            ))
+            .bind(node_id)
+            .fetch_one(&db.pool)
+            .await?,
+        );
+    }
+    let (bound, free) = (sandboxes[0], sandboxes[1]);
+    // The rows a reserved mount leaves: the volume names the sandbox and the
+    // node that holds its bytes, and the slot row names both.
+    sqlx::query(sql!(
+        "WITH volume AS (
+             INSERT INTO volumes (
+                 id, org_id, user_id, limit_mib, bind_state, bound_sandbox_id, node_id
+             ) VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000001',
+                 '00000000-0000-0000-0000-000000000010', 1, 'attached', $1, $2)
+             RETURNING id, bound_sandbox_id
+         )
+         INSERT INTO volume_device_slots (sandbox_id, slot, volume_id)
+         SELECT bound_sandbox_id, 0, id FROM volume"
+    ))
+    .bind(bound)
+    .bind(node_id)
+    .execute(&db.pool)
+    .await?;
+
+    let response = list_node_holds(
+        State(state.clone()),
+        Extension(AuthUser(actor)),
+        Path(node_id),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 100_000).await?)?;
+    assert_eq!(body["total"], 2, "{body}");
+    assert_eq!(body["reason_counts"]["volume_bound"], 1, "{body}");
+    let hold_of = |sandbox: Uuid| {
+        body["holds"]
+            .as_array()
+            .and_then(|holds| {
+                holds
+                    .iter()
+                    .find(|hold| hold["sandbox_id"] == sandbox.to_string())
+            })
+            .cloned()
+            .unwrap_or_default()
+    };
+    let (with_volume, without) = (hold_of(bound), hold_of(free));
+    assert_eq!(with_volume["reason"], "volume_bound", "{body}");
+    assert_eq!(with_volume["facts"]["volume_on_node"], true, "{body}");
+    assert_eq!(with_volume["terms"]["drain_blocker"], true, "{body}");
+    assert_ne!(without["reason"], "volume_bound", "{body}");
+    assert_eq!(without["facts"]["volume_on_node"], false, "{body}");
+    assert_eq!(without["terms"]["drain_blocker"], false, "{body}");
     Ok(())
 }
 

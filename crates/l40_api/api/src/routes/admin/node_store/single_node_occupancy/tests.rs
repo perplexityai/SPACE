@@ -671,6 +671,101 @@ async fn fleet_matches_legacy_occupancy_and_blockers() -> TestResult {
     Ok(())
 }
 
+/// Binds volumes to a fifth of the [`fixture`] rows, by the rows a reserved
+/// mount leaves, with their bytes spread over the three nodes. The third node
+/// is the target of no row, so it holds volumes of sandboxes that name it
+/// through no placement column. Every seventh of those rows gets a second
+/// volume, on the same node or on another.
+async fn bind_volumes(pool: &PgPool, nodes: [NodeId; 3]) -> TestResult {
+    let [node, other, third] = nodes;
+    let seed = format!(
+        "INSERT INTO volumes (id, org_id, user_id, limit_mib, bind_state, bound_sandbox_id, node_id)
+         SELECT space_uuid_v7(), '00000000-0000-0000-0000-000000000001',
+                '00000000-0000-0000-0000-000000000010', 1, 'attached', id,
+                (ARRAY['{node}', '{other}', '{third}']::UUID[])[i / 30 % 3 + 1]
+           FROM occupancy_cases WHERE i % 5 = 0
+         ;
+         INSERT INTO volume_device_slots (sandbox_id, slot, volume_id)
+         SELECT bound_sandbox_id, 0, id FROM volumes WHERE bound_sandbox_id IS NOT NULL
+         ;
+         INSERT INTO volumes (id, org_id, user_id, limit_mib, bind_state, bound_sandbox_id, node_id)
+         SELECT space_uuid_v7(), '00000000-0000-0000-0000-000000000001',
+                '00000000-0000-0000-0000-000000000010', 1, 'attached', id,
+                (ARRAY['{node}', '{other}', '{third}']::UUID[])[i / 35 % 3 + 1]
+           FROM occupancy_cases WHERE i % 35 = 0
+         ;
+         INSERT INTO volume_device_slots (sandbox_id, slot, volume_id)
+         SELECT v.bound_sandbox_id, 1, v.id FROM volumes v
+          WHERE v.bound_sandbox_id IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM volume_device_slots vds WHERE vds.volume_id = v.id)
+         ;
+         ANALYZE volumes, volume_device_slots"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(seed)))
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// The statements with the drainability counters write the drain gate's
+/// blocker rule out by hand, and the batched read takes it from the gate's own
+/// form. With bound volumes on the fixture's rows the two must still count the
+/// same, for one node and for the fleet, in every plan mode. The control is
+/// the same comparison before the volumes: the third node then has no blocker,
+/// and with them it has some, so the volumes reach the counter.
+#[tokio::test]
+async fn single_and_fleet_match_batched_with_bound_volumes() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(1).await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let nodes = fixture(pool).await?;
+    let third = nodes[2];
+    let store = AdminNodeStore::new(pool.clone());
+    let blockers_on_third = |oracle: &[(bool, ResidencyEvidence, Vec<OccupancyRow>)]| -> Vec<i64> {
+        oracle
+            .iter()
+            .filter(|(ranked, _, _)| *ranked)
+            .flat_map(|(_, _, rows)| rows.iter().filter(|row| row.node_id == third))
+            .map(|row| row.drain_blockers)
+            .collect()
+    };
+    assert_eq!(
+        blockers_on_third(&legacy_oracle(&store, &nodes).await?),
+        vec![0, 0]
+    );
+
+    bind_volumes(pool, nodes).await?;
+    let oracle = legacy_oracle(&store, &nodes).await?;
+    let with_volumes = blockers_on_third(&oracle);
+    assert!(
+        with_volumes.len() == 2 && with_volumes.iter().all(|blockers| *blockers > 0),
+        "the third node's volumes must block it: {with_volumes:?}"
+    );
+    for mode in ["force_custom_plan", "force_generic_plan", "auto"] {
+        sqlx::query(sql!("SELECT set_config('plan_cache_mode', $1, false)"))
+            .bind(mode)
+            .execute(pool)
+            .await?;
+        for (ranked, residency, expected) in &oracle {
+            let mut actual = fleet(pool, &nodes, *ranked, *residency).await?;
+            actual.sort_by_key(|row| row.node_id);
+            assert_eq!(
+                &actual, expected,
+                "fleet, {mode} ranked={ranked} residency={residency:?}"
+            );
+            for row in expected {
+                assert_eq!(
+                    &single(pool, row.node_id, *ranked, *residency).await?,
+                    row,
+                    "single, {mode} ranked={ranked} residency={residency:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 // This opt-in benchmark uses the migrated schema and real store queries. It
 // creates its own disposable database; no connection to a live SPACE DB is used.
 #[tokio::test]

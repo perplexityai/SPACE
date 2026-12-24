@@ -50,8 +50,9 @@ use pplx_space_sandbox_portability::{
     latest_full_snapshot_ready, newest_full_capture_unambiguous,
     newest_suspend_activity_capture_agreed, pinned_capture_is_restore_source,
     pinned_snapshot_is_restore_source, pod_less_drain_revert_loses_no_newer_bytes,
-    recoverable_suspend_snapshot_exists, restore_order_unordered, snapshot_durable_copy_exists,
-    unpinned_current_suspend_restore_source_agreed, unpinned_latest_restore_source_agreed,
+    recoverable_suspend_snapshot_exists, restore_order_unordered, sandbox_has_bound_volume,
+    snapshot_durable_copy_exists, unpinned_current_suspend_restore_source_agreed,
+    unpinned_latest_restore_source_agreed,
 };
 use pplx_space_sandbox_residency::active_execution_bound_elsewhere;
 use pplx_space_sql_locator::sql;
@@ -79,6 +80,12 @@ fn secs_bind(duration: PositiveDuration) -> i64 {
 /// this consistent with every other reader and keeps evacuation reachable only
 /// through a mode someone actually asked for.
 ///
+/// A row with a bound volume ([`sandbox_has_bound_volume`]) is refused, also
+/// when the claim would resume one: the volume's bytes stay on the source
+/// node, so a suspend that moves the sandbox away would part it from them.
+/// The listing already leaves such a row out; this clause covers a volume
+/// that was bound after the tick listed the row.
+///
 /// Writes an **operation step**: it claims the row for the evacuation by moving
 /// it to `suspending` with the pre-evacuation lifecycle as the marker, or
 /// resumes a claim that already carries the same marker.
@@ -88,35 +95,40 @@ pub async fn claim_evacuation_suspend(
     source_node_id: NodeId,
     pre_lifecycle: SandboxLifecycle,
 ) -> Result<bool, DbError> {
-    let claimed = sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle = 'suspending',
-                evacuation_restore_target = $2
-          WHERE id = $1
-            AND active_node_id = $3
-            AND (
-                lifecycle = $2
-                OR (
-                    lifecycle = 'suspending'
-                    AND evacuation_restore_target = $2
+    static CLAIM: LazyLock<String> = LazyLock::new(|| {
+        let has_bound_volume = sandbox_has_bound_volume("s");
+        sql!(format!(
+            "UPDATE sandboxes s
+                SET lifecycle = 'suspending',
+                    evacuation_restore_target = $2
+              WHERE s.id = $1
+                AND s.active_node_id = $3
+                AND (
+                    s.lifecycle = $2
+                    OR (
+                        s.lifecycle = 'suspending'
+                        AND s.evacuation_restore_target = $2
+                    )
                 )
-            )
-            AND EXISTS (
-                SELECT 1
-                  FROM nodes n
-                 WHERE n.id = $3
-                   AND n.drain_phase = $4
-                   AND n.drain_mode = $5
-                   AND n.drain_engine IS NULL
-            )"
-    ))
-    .bind(sandbox_id)
-    .bind(pre_lifecycle.as_str())
-    .bind(source_node_id)
-    .bind(NodeDrainPhase::Draining)
-    .bind(NodeDrainMode::Forced)
-    .execute(executor.into_sqlx())
-    .await?;
+                AND NOT {has_bound_volume}
+                AND EXISTS (
+                    SELECT 1
+                      FROM nodes n
+                     WHERE n.id = $3
+                       AND n.drain_phase = $4
+                       AND n.drain_mode = $5
+                       AND n.drain_engine IS NULL
+                )"
+        ))
+    });
+    let claimed = sqlx::query(sqlx::AssertSqlSafe(CLAIM.as_str()))
+        .bind(sandbox_id)
+        .bind(pre_lifecycle.as_str())
+        .bind(source_node_id)
+        .bind(NodeDrainPhase::Draining)
+        .bind(NodeDrainMode::Forced)
+        .execute(executor.into_sqlx())
+        .await?;
     Ok(claimed.rows_affected() == 1)
 }
 
@@ -303,6 +315,7 @@ pub async fn claim_stopped_evacuation(
     reused_durable_artifact: Option<LocalArtifactId>,
 ) -> Result<StoppedEvacuationClaim, DbError> {
     let durable = current_disk_artifact_backup_ready("s");
+    let has_bound_volume = sandbox_has_bound_volume("s");
     // The `prior` CTE reads the marker as it was before this statement: a
     // single statement evaluates against one snapshot, so the join yields the
     // pre-UPDATE value even though the SET overwrites it. That distinction is
@@ -378,6 +391,9 @@ pub async fn claim_stopped_evacuation(
                 )
                 OR prior.evacuation_restore_target = 'stopped'
             )
+            -- A row with a bound volume is refused on both arms: the volume's
+            -- bytes stay on this node.
+            AND NOT {has_bound_volume}
             AND EXISTS (
                 SELECT 1
                   FROM nodes n

@@ -16,13 +16,16 @@
 //!   deletion ([`candidates`] / [`delete_if_orphan`]): no sandbox outside
 //!   `failed` and `deleted` names the node through `active_node_id`, no
 //!   non-terminal sandbox names it through `target_node_id` unless it is
-//!   `suspended`, durably portable, and has no in-flight snapshot upload, and
-//!   no non-terminal sandbox has an in-flight upload sourced from the node.
+//!   `suspended`, durably portable, and has no in-flight snapshot upload,
+//!   no non-terminal sandbox has an in-flight upload sourced from the node, and
+//!   no non-terminal sandbox has a bound volume whose bytes the node holds.
 //!   `quarantined` is not terminal here: it keeps the node association until an
 //!   operator or a healer releases the sandbox.
 //! - `handoff_eligible_by_sandbox` guards the forced-drain handoff
 //!   ([`pinned_candidates`] / [`start_forced_drain_if_gone`]): the worker fails
-//!   `node_unheld_by_sandbox`, holds no `quarantined` sandbox, and holds no
+//!   `node_unheld_by_sandbox`, holds no `quarantined` sandbox, holds no bound
+//!   volume of a non-terminal sandbox (`bound_volume_holds_node`: no drain
+//!   moves that sandbox), and holds no
 //!   active resident counted by the drained-node terminator's residency guard
 //!   that v1's gone-node bulk give-up spares (outside `RESIDENT_LIFECYCLES`, or
 //!   marked `suspending` with [`recoverable_suspend_snapshot_exists`]). Workers
@@ -38,7 +41,9 @@ use std::sync::LazyLock;
 use pplx_space_accounts::NodeId;
 use pplx_space_node_model::{NodeDrainMode, NodeDrainPhase, NodeRole, SubstrateKind};
 use pplx_space_postgres_pool::{DbError, Executor};
-use pplx_space_sandbox_portability::{node_unheld_by_sandbox, recoverable_suspend_snapshot_exists};
+use pplx_space_sandbox_portability::{
+    bound_volume_holds_node, node_unheld_by_sandbox, recoverable_suspend_snapshot_exists,
+};
 use pplx_space_sandbox_residency::{non_resident_lifecycle_exclusion, resident_lifecycle};
 use pplx_space_sql_locator::sql;
 
@@ -50,6 +55,7 @@ fn handoff_eligible_by_sandbox(node_expr: &str) -> String {
     let terminator_holds = non_resident_lifecycle_exclusion("s");
     let v1_clears = resident_lifecycle("s");
     let recoverable = recoverable_suspend_snapshot_exists("s");
+    let bound_volume = bound_volume_holds_node(node_expr);
     format!(
         "(\n\
              NOT {unheld}\n\
@@ -71,6 +77,7 @@ fn handoff_eligible_by_sandbox(node_expr: &str) -> String {
                   WHERE s.target_node_id = {node_expr}\n\
                     AND s.lifecycle = 'quarantined'\n\
              )\n\
+             AND NOT {bound_volume}\n\
          )"
     )
 }

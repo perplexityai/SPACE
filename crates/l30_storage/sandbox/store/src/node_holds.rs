@@ -11,7 +11,8 @@
 //! A row is listed when one of the gates would count it without the census
 //! discount: its `active_node_id` names the node in a lifecycle
 //! [`active_resident_predicate`] counts, or it is one of the node's drain-gate
-//! blockers ([`drain_gate_blockers_for_node`]). Each listed row carries three
+//! blockers ([`drain_gate_blockers_for_node`]), a row with a bound volume
+//! whose bytes the node holds among them. Each listed row carries three
 //! terms, each the gates' own shared fragment evaluated for that row under the
 //! caller's [`ResidencyEvidence`]:
 //!
@@ -54,8 +55,8 @@ use pplx_space_accounts::NodeId;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_portability::{
-    drain_gate_blockers_for_node, inflight_suspend_upload_from_node_exists,
-    snapshot_durable_for_source_release,
+    drain_gate_blockers_for_node, drain_gate_bound_volume_blocks,
+    inflight_suspend_upload_from_node_exists, snapshot_durable_for_source_release,
 };
 use pplx_space_sandbox_residency::{
     RESIDENT_LIFECYCLES, ResidencyEvidence, active_resident_predicate, node_proves_sandbox_absent,
@@ -82,6 +83,12 @@ pub const STUCK_TRANSIENT_AFTER: Duration = crate::drain::STALE_ABANDON_AFTER;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeHoldReason {
+    /// The node holds the bytes of a volume bound to the sandbox, and the row
+    /// is neither `failed` nor `deleted`: the bound-volume arm of
+    /// `drain_blocker`, in any other lifecycle and whatever the placement
+    /// columns name. A drain doesn't move the sandbox; the hold ends when the
+    /// sandbox is deleted or the node is undrained.
+    VolumeBound,
     /// `active_node_id` names the node, the node's fresh, complete census
     /// omits the sandbox ([`node_proves_sandbox_absent`]), and the row is not
     /// a drain-gate blocker, which the census never discounts. Counted by
@@ -121,7 +128,8 @@ pub enum NodeHoldReason {
 }
 
 impl NodeHoldReason {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
+        Self::VolumeBound,
         Self::CensusAbsent,
         Self::Evacuating,
         Self::UploadInFlight,
@@ -134,6 +142,7 @@ impl NodeHoldReason {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::VolumeBound => "volume_bound",
             Self::CensusAbsent => "census_absent",
             Self::Evacuating => "evacuating",
             Self::UploadInFlight => "upload_in_flight",
@@ -150,7 +159,9 @@ impl NodeHoldReason {
     fn of(facts: &NodeHoldFacts, lifecycle: &str, terms: NodeHoldTerms) -> Self {
         let lifecycle = SandboxLifecycle::from_str(lifecycle).ok();
         let resident = lifecycle.is_some_and(|lifecycle| RESIDENT_LIFECYCLES.contains(&lifecycle));
-        if facts.census_absent && !terms.drain_blocker {
+        if facts.volume_on_node {
+            Self::VolumeBound
+        } else if facts.census_absent && !terms.drain_blocker {
             Self::CensusAbsent
         } else if facts.evacuation_restore_target.is_some() {
             Self::Evacuating
@@ -185,17 +196,22 @@ pub enum NodeHoldPlacement {
     Active,
     Target,
     Both,
-    /// Neither: the row is held only by a snapshot upload in flight from the
-    /// node, after its `target_node_id` moved elsewhere.
+    /// Neither, and no bound volume on the node: the row is held only by a
+    /// snapshot upload in flight from the node, after its `target_node_id`
+    /// moved elsewhere.
     UploadSource,
+    /// Neither: the node holds the bytes of a volume bound to the sandbox, as
+    /// for a `suspended` row.
+    Volume,
 }
 
 impl NodeHoldPlacement {
-    fn of(on_active: bool, on_target: bool) -> Self {
+    fn of(on_active: bool, on_target: bool, volume_on_node: bool) -> Self {
         match (on_active, on_target) {
             (true, true) => Self::Both,
             (true, false) => Self::Active,
             (false, true) => Self::Target,
+            (false, false) if volume_on_node => Self::Volume,
             (false, false) => Self::UploadSource,
         }
     }
@@ -243,6 +259,10 @@ impl NodeHoldTerms {
 /// What the reason is decided on, as the database saw it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeHoldFacts {
+    /// [`drain_gate_bound_volume_blocks`] for this node: the row is neither
+    /// `failed` nor `deleted`, and the node holds the bytes of a volume bound
+    /// to the sandbox.
+    pub volume_on_node: bool,
     /// [`node_proves_sandbox_absent`] for a row whose `active_node_id` names
     /// the node; false otherwise. Evaluated in every [`ResidencyEvidence`].
     pub census_absent: bool,
@@ -310,6 +330,7 @@ struct NodeHoldRow {
     restore_attempt_count: i32,
     next_restore_attempt_at: Option<OffsetDateTime>,
     past_stuck_threshold: bool,
+    volume_on_node: bool,
     census_absent: bool,
     resident: bool,
     drain_blocker: bool,
@@ -322,6 +343,7 @@ struct NodeHoldRow {
 impl From<NodeHoldRow> for NodeHold {
     fn from(row: NodeHoldRow) -> Self {
         let facts = NodeHoldFacts {
+            volume_on_node: row.volume_on_node,
             census_absent: row.census_absent,
             durable_snapshot: row.durable_snapshot,
             upload_in_flight: row.upload_in_flight,
@@ -343,7 +365,7 @@ impl From<NodeHoldRow> for NodeHold {
             reason: NodeHoldReason::of(&facts, &row.lifecycle, terms),
             lifecycle: row.lifecycle,
             lifecycle_changed_at: row.lifecycle_changed_at,
-            placement: NodeHoldPlacement::of(row.on_active, row.on_target),
+            placement: NodeHoldPlacement::of(row.on_active, row.on_target, row.volume_on_node),
             terms,
             facts,
         }
@@ -352,7 +374,7 @@ impl From<NodeHoldRow> for NodeHold {
 
 /// `$1` = node id, `$2` = [`STUCK_TRANSIENT_AFTER`] in seconds.
 ///
-/// `candidates` is the union of the two attributions the gates count,
+/// `candidates` is the union of the attributions the gates count,
 /// without the census term, so a discounted row is still read. Each term is
 /// then the gate's own fragment for that row. The terms and `census_absent`
 /// are `COALESCE`d because their `active_node_id = $1` comparisons are NULL
@@ -371,6 +393,7 @@ fn holds_query(residency: ResidencyEvidence) -> String {
     let absent = node_proves_sandbox_absent("s", "$1");
     let durable = snapshot_durable_for_source_release("s");
     let upload_in_flight = inflight_suspend_upload_from_node_exists("s", "$1");
+    let volume_on_node = drain_gate_bound_volume_blocks("s", "$1");
     sql!(format!(
         "WITH blockers AS MATERIALIZED (
 {blockers}
@@ -390,6 +413,7 @@ fn holds_query(residency: ResidencyEvidence) -> String {
                     s.next_restore_attempt_at,
                     s.lifecycle_changed_at < NOW() - make_interval(secs => $2::BIGINT)
                         AS past_stuck_threshold,
+                    {volume_on_node} AS volume_on_node,
                     COALESCE(s.active_node_id = $1 AND {absent}, FALSE) AS census_absent,
                     COALESCE(
                         s.active_node_id = $1 AND {resident_lifecycle} AND {occupies},
