@@ -1387,9 +1387,12 @@ impl SandboxManagerService {
             Arc::clone(&self.cleanup_locks),
             id.clone(),
             self.cleanup_lock(&id),
-        )
-        .lock_owned()
-        .await;
+        );
+        #[cfg(test)]
+        self.cleanup_executor
+            .admissions_at_fence
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let fence = fence.lock_owned().await;
         // A backup being admitted (`enqueue_artifact_backup`) holds the
         // artifact lock from reading the row until its upload job is
         // persisted, and the discard's upload check sees only a persisted job.
