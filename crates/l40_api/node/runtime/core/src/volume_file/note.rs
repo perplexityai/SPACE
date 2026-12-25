@@ -1,11 +1,12 @@
 //! The bytes of a note, and how they are read and replaced.
 
 use std::fmt::Display;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
+use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
 use serde::{Deserialize, Serialize};
 
 use crate::volume_slot::record::RecordError;
@@ -55,19 +56,13 @@ impl Note {
     }
 }
 
-/// The note in the directory `kept_path`, which `kept` is open on, or `None` when there is none. Whatever
-/// else is at the name is refused: it is never taken for no note.
+/// The note in the directory that `kept` is open on, or `None` when there is none there and that
+/// directory is at `kept_path`. Whatever else is at the name is refused: it is never taken for no
+/// note.
 pub(super) fn read(kept_path: &Path, kept: &File) -> Result<Option<Note>, RecordError> {
     in_place(kept_path, kept)?;
-    // Follows no link, and does not wait for the writer of a pipe.
-    let opened = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(kept_path.join(NOTE_FILE));
-    let file = match opened {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(unreadable(error)),
+    let Some(file) = open(kept_path, kept)? else {
+        return Ok(None);
     };
     if !file.metadata().map_err(unreadable)?.is_file() {
         return Err(unreadable("the note is not a regular file"));
@@ -89,6 +84,18 @@ pub(super) fn read(kept_path: &Path, kept: &File) -> Result<Option<Note>, Record
     Ok(note)
 }
 
+// The note's file in the locked directory. That there is none counts only when the locked directory
+// is still at its path, also when it left after the caller looked.
+pub(super) fn open(kept_path: &Path, kept: &File) -> Result<Option<File>, RecordError> {
+    // Follows no link, and does not wait for the writer of a pipe.
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    match openat(kept, NOTE_FILE, flags, Mode::empty()) {
+        Ok(file) => Ok(Some(file.into())),
+        Err(rustix::io::Errno::NOENT) => in_place(kept_path, kept).map(|()| None),
+        Err(error) => Err(unreadable(io::Error::from(error))),
+    }
+}
+
 // The lock is on the directory that was at the path when it was taken. In
 // another one, the lack of a note says nothing.
 fn in_place(kept_path: &Path, kept: &File) -> Result<(), RecordError> {
@@ -100,7 +107,8 @@ fn in_place(kept_path: &Path, kept: &File) -> Result<(), RecordError> {
     Ok(())
 }
 
-/// Replaces the note in the directory `kept_path`, which `kept` is open on.
+/// Replaces the note in the directory that `kept` is open on. It is an error when that directory is
+/// no longer at `kept_path`; the new note is then in the directory all the same.
 pub(super) fn write(kept_path: &Path, kept: &File, note: &Note) -> Result<(), RecordError> {
     let mut bytes = serde_json::to_vec(note).map_err(|error| RecordError::Write(error.into()))?;
     bytes.push(b'\n');
@@ -110,23 +118,18 @@ pub(super) fn write(kept_path: &Path, kept: &File, note: &Note) -> Result<(), Re
             "the note would be too long to read",
         )));
     }
-    replace(kept_path, kept, &bytes).map_err(RecordError::Write)?;
-    // The rename goes by path, so it can have put the note into a directory other than the locked
-    // one.
+    replace(kept, &bytes).map_err(RecordError::Write)?;
+    // The note went into the locked directory. After a swap the next command looks in another one.
     in_place(kept_path, kept)
 }
 
-fn replace(kept_path: &Path, kept: &File, bytes: &[u8]) -> io::Result<()> {
-    let pending = kept_path.join(PENDING_FILE);
-    remove_leftover(&pending)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&pending)?;
+fn replace(kept: &File, bytes: &[u8]) -> io::Result<()> {
+    remove_leftover(kept)?;
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+    let mut file = File::from(openat(kept, PENDING_FILE, flags, Mode::RUSR | Mode::WUSR)?);
     file.write_all(bytes)?;
     synced(&file)?;
-    fs::rename(&pending, kept_path.join(NOTE_FILE))?;
+    renameat(kept, PENDING_FILE, kept, NOTE_FILE)?;
     // The rename is durable only when the directory is.
     synced(kept)?;
     Ok(())
@@ -134,10 +137,10 @@ fn replace(kept_path: &Path, kept: &File, bytes: &[u8]) -> io::Result<()> {
 
 // A write that was cut short leaves the one pending name. What is there is
 // removed, never followed.
-fn remove_leftover(pending: &Path) -> io::Result<()> {
-    match fs::remove_file(pending) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
+fn remove_leftover(kept: &File) -> io::Result<()> {
+    match unlinkat(kept, PENDING_FILE, AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 

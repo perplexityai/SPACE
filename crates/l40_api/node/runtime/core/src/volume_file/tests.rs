@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::ErrorKind;
+use std::io::Read as _;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::PathBuf;
 use std::process::Command;
@@ -186,6 +186,8 @@ fn a_note_of_another_unreadable_form_is_refused() {
     // Root reads a file of any mode.
     if fs::File::open(&path).is_err() {
         refused(&hold, "denied");
+    } else {
+        eprintln!("skipped: this run reads a file of mode 000, so no refusal to check");
     }
     fs::remove_file(&path).unwrap();
 
@@ -230,11 +232,53 @@ fn a_write_into_a_swapped_kept_directory_is_not_ok() {
     let root = tempfile::tempdir().unwrap();
     let hold = take(root.path());
     let kept = hold.lock.kept_path();
-    fs::rename(kept, root.path().join("aside")).unwrap();
+    let aside = root.path().join("aside");
+    // What an earlier write left in the locked directory, and a file of the same name in the other.
+    fs::write(kept.join(PENDING_FILE), "left").unwrap();
+    fs::rename(kept, &aside).unwrap();
     fs::create_dir(kept).unwrap();
+    fs::write(kept.join(PENDING_FILE), "other").unwrap();
     // `write` checks the directory before it calls this, so the swap is between that check and the
     // replace.
     let error = note::write(kept, hold.lock.kept(), &Note::new(1, "make", None)).unwrap_err();
+    assert!(
+        matches!(&error, RecordError::Unreadable(why) if why.contains("not at its path")),
+        "{error:?}"
+    );
+    assert!(aside.join(NOTE_FILE).exists());
+    assert!(!kept.join(NOTE_FILE).exists());
+    assert_eq!(
+        fs::read_to_string(kept.join(PENDING_FILE)).unwrap(),
+        "other"
+    );
+}
+
+#[test]
+fn the_note_is_opened_in_the_locked_directory_and_not_at_its_path() {
+    let root = tempfile::tempdir().unwrap();
+    let mut hold = take(root.path());
+    hold.write(1, "make", None).unwrap();
+    let kept = hold.lock.kept_path();
+    fs::rename(kept, root.path().join("aside")).unwrap();
+    fs::create_dir(kept).unwrap();
+    fs::write(kept.join(NOTE_FILE), "other").unwrap();
+    // `read` checks the directory before it calls this, so the swap is between that check and the
+    // open.
+    let mut text = String::new();
+    let mut file = note::open(kept, hold.lock.kept()).unwrap().unwrap();
+    file.read_to_string(&mut text).unwrap();
+    assert!(text.contains("\"make\""), "{text}");
+}
+
+#[test]
+fn no_note_in_a_directory_that_left_its_path_is_an_error() {
+    let root = tempfile::tempdir().unwrap();
+    let hold = take(root.path());
+    let kept = hold.lock.kept_path();
+    fs::rename(kept, root.path().join("aside")).unwrap();
+    fs::create_dir(kept).unwrap();
+    // As above: the swap is between the check of `read` and the open.
+    let error = note::open(kept, hold.lock.kept()).unwrap_err();
     assert!(
         matches!(&error, RecordError::Unreadable(why) if why.contains("not at its path")),
         "{error:?}"
@@ -265,9 +309,12 @@ fn a_directory_at_the_pending_name_gives_the_error_of_the_remove() {
     let root = tempfile::tempdir().unwrap();
     let mut hold = take(root.path());
     fs::create_dir(hold.lock.kept_path().join(PENDING_FILE)).unwrap();
+    // The kind that this platform gives for a remove of a directory as a file.
+    let scratch = tempfile::tempdir().unwrap();
+    let expected = fs::remove_file(scratch.path()).unwrap_err().kind();
     let error = hold.write(1, "make", None).unwrap_err();
     assert!(
-        matches!(&error, RecordError::Write(cause) if cause.kind() == ErrorKind::IsADirectory),
+        matches!(&error, RecordError::Write(cause) if cause.kind() == expected),
         "{error:?}"
     );
 }
