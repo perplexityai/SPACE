@@ -7,7 +7,7 @@ package. Bazel also lets the package `//bazel` see them, because the macros
 `_space_rust_library` and `_space_rust_test` of `bazel/rust.bzl` make them. A
 target in the package of another crate that names the library does not build.
 
-- `linux_cap`: read the capability sets of a process, take one capability
+- `linux_cap`: read the capability sets of a thread, take one capability
   out of the effective set of the calling thread, and set the sets and the
   ambient set before an `exec`. Linux only.
 - `ublk_caps`: the `UPDATE_SIZE` control command, its feature bit, and the
@@ -197,6 +197,15 @@ Test names are module paths in this crate.
     `ctrl::added_tests::update_size_after_stop_dev_or_del_dev_sends_nothing`,
     `ctrl::added_tests::update_size_after_a_start_that_the_kernel_refused_sends_nothing`
     and `ctrl::added_tests::update_size_after_an_add_dev_of_the_handle_sends_nothing`.
+21. `CapabilitySets::current` and `has_effective_capabilities` answer for the
+    calling thread, from `/proc/thread-self/status`; upstream reads
+    `/proc/self/status`, which holds the sets of the first thread of the
+    process. `from_proc_status` takes a set value of 1 to 16 hex digits only;
+    upstream also takes a sign and more digits.
+    Tests: `linux_cap::added_tests::queries_of_the_calling_thread_agree_with_proc_thread_self_status`,
+    `linux_cap::added_tests::a_set_value_that_is_no_64_bit_hex_number_is_an_error`
+    and the case `the_query_on_a_thread_that_dropped_the_capability_is_false`
+    of `tests/capability.rs`.
 
 ## Known behaviour, as upstream
 
@@ -258,10 +267,11 @@ upstream. The drop of a capability of 32 or more, which is in the second
 word of each set, is tested in `tests/capability.rs` with `CAP_WAKE_ALARM`
 (35).
 
-The four capability tests of `tests/capability.rs` are the four cases of the
-one test `capability` of a binary without the libtest harness, because the
-suite check of this repository takes a whole privileged binary only without
-that harness.
+The capability tests of `tests/capability.rs` are the seven cases of the one
+test `capability` of a binary without the libtest harness, because the suite
+check of this repository takes a whole privileged binary only without that
+harness. The binary prints one line for each case that fails, with its name,
+and one line with the counts of cases run, passed and failed.
 
 The doc comments of `src/ublk_caps.rs` are carried unchanged from upstream.
 Three of them (lines 7, 25 and 33) name `UVMUblkCtrl::get_features`. That

@@ -72,11 +72,21 @@ impl CapabilitySets {
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("{name} is missing from /proc/self/status"),
+                        format!("{name} is missing from /proc/thread-self/status"),
                     )
                 })?;
-            u64::from_str_radix(value.trim(), 16)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+            // `from_str_radix` alone also takes a sign and more than 16
+            // digits, which the kernel does not write.
+            let value = value.trim();
+            Some(value)
+                .filter(|hex| hex.len() <= 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{name} is not 1 to 16 hex digits"),
+                    )
+                })
         }
 
         Ok(Self {
@@ -86,8 +96,9 @@ impl CapabilitySets {
         })
     }
 
+    /// The sets of the calling thread, read from `/proc/thread-self/status`.
     pub fn current() -> io::Result<Self> {
-        Self::from_proc_status(&fs::read_to_string("/proc/self/status")?)
+        Self::from_proc_status(&fs::read_to_string("/proc/thread-self/status")?)
     }
 
     /// Return whether a capability can be delegated through the ambient set:
@@ -106,7 +117,7 @@ impl CapabilitySets {
     }
 }
 
-/// Return whether every capability is effective in the current process.
+/// Return whether every capability is effective in the calling thread.
 pub fn has_effective_capabilities(capabilities: &[i32]) -> io::Result<bool> {
     let sets = CapabilitySets::current()?;
     capabilities.iter().try_fold(true, |present, capability| {
@@ -208,6 +219,10 @@ fn raise_ambient_capability(capability: i32) -> io::Result<()> {
 ///
 /// Like every capability call it changes the calling thread only: in a
 /// process with more threads, the other threads keep their sets.
+///
+/// A list that fails validation changes nothing. The kernel can refuse the
+/// `capset` call after the ambient set was cleared; the ambient set is then
+/// empty.
 pub fn configure_current_process_capabilities(capabilities: &[i32]) -> io::Result<()> {
     capability_masks(capabilities)?;
     clear_ambient_capabilities()?;

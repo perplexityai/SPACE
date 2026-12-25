@@ -85,6 +85,20 @@ fn a_missing_or_malformed_set_line_is_an_error() {
     }
 }
 
+/// The kernel writes each set line once. Of two, the first is read.
+#[test]
+fn the_first_of_two_lines_of_a_set_is_read() {
+    let status = "CapInh:\t1\nCapPrm:\t2\nCapEff:\t4\nCapInh:\t8\nCapPrm:\t8\nCapEff:\t8\n";
+    assert_eq!(
+        CapabilitySets::from_proc_status(status).unwrap(),
+        CapabilitySets {
+            inheritable: 1,
+            permitted: 2,
+            effective: 4
+        }
+    );
+}
+
 #[test]
 fn numbers_outside_0_to_63_are_refused() {
     let all = sets(u64::MAX, u64::MAX, u64::MAX);
@@ -129,11 +143,11 @@ fn masks_hold_each_capability_once_in_the_word_it_belongs_to() {
 }
 
 #[test]
-fn queries_of_the_process_agree_with_proc_self_status() {
+fn queries_of_the_calling_thread_agree_with_proc_thread_self_status() {
     let expected = CapabilitySets {
-        inheritable: status_field("/proc/self/status", "CapInh:"),
-        permitted: status_field("/proc/self/status", "CapPrm:"),
-        effective: status_field("/proc/self/status", "CapEff:"),
+        inheritable: status_field("/proc/thread-self/status", "CapInh:"),
+        permitted: status_field("/proc/thread-self/status", "CapPrm:"),
+        effective: status_field("/proc/thread-self/status", "CapEff:"),
     };
     assert_eq!(CapabilitySets::current().unwrap(), expected);
     assert!(has_effective_capabilities(&[]).unwrap());
@@ -332,6 +346,20 @@ mod failed_calls {
         assert_eq!(errno(result), Some(libc::ESPIPE));
     }
 
+    /// Promise: a number outside 0 to 63 is refused before any system call.
+    /// The filter answers the raise with another errno, so a function that
+    /// made the call returns that one.
+    #[test]
+    fn a_number_outside_0_to_63_is_refused_before_the_ambient_raise() {
+        for capability in OUTSIDE_RANGE {
+            let rules = vec![(libc::SYS_prctl, AMBIENT_RAISE, libc::EXDEV)];
+            let error = with_failing_calls(rules, move || raise_ambient_capability(capability))
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{capability}");
+            assert_eq!(error.raw_os_error(), Some(libc::EINVAL), "{capability}");
+        }
+    }
+
     // The three tests below make, in turn, each of the three steps of
     // `configure_current_process_capabilities` fail: the clearing of the
     // ambient set, the capset call, and the raising of an ambient capability.
@@ -392,5 +420,70 @@ mod failed_calls {
             configure_current_process_capabilities(&[CAP_SYS_ADMIN])
         });
         assert_eq!(errno(result), Some(libc::EXDEV));
+    }
+}
+
+/// A process chooses its name, which the kernel writes in the `Name:` line.
+/// The kernel writes a newline of the name as the two characters `\n`, so a
+/// name starts no line of its own.
+#[test]
+fn a_set_name_inside_another_line_is_no_set_line() {
+    for name_line in [
+        "Name:\tCapEff:\tffffffffffffffff\n",
+        "Name:\tx\\nCapEff:\tffffffffffffffff\n",
+        "Name:\t CapEff:\tffffffffffffffff\n",
+        " CapEff:\tffffffffffffffff\n",
+    ] {
+        let status = format!("{name_line}CapInh:\t0\nCapPrm:\t0\nCapEff:\t0\n");
+        assert_eq!(
+            CapabilitySets::from_proc_status(&status).unwrap(),
+            CapabilitySets {
+                inheritable: 0,
+                permitted: 0,
+                effective: 0
+            },
+            "{status:?}"
+        );
+
+        // With no line that starts with the name, the set is missing.
+        let status = format!("{name_line}CapInh:\t0\nCapPrm:\t0\n");
+        let error = CapabilitySets::from_proc_status(&status).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{status:?}");
+    }
+}
+
+#[test]
+fn a_set_value_that_is_no_64_bit_hex_number_is_an_error() {
+    const NAMES: [&str; 3] = ["CapInh:", "CapPrm:", "CapEff:"];
+    for value in [
+        // No value.
+        "",
+        // 2^64, and 72 bits: no value of a set is cut to 64 bits.
+        "10000000000000000",
+        "ffffffffffffffffff",
+        "0x1f",
+        // 17 digits, though the number fits, and a sign.
+        "00000000000000001",
+        "+ff",
+        "-1",
+        "1f 2",
+        "1f\0",
+        // A digit that is not ASCII.
+        "\u{664}",
+    ] {
+        for name in NAMES {
+            let status: String = NAMES
+                .iter()
+                .map(|line| {
+                    if *line == name {
+                        format!("{line}\t{value}\n")
+                    } else {
+                        format!("{line}\t0\n")
+                    }
+                })
+                .collect();
+            let error = CapabilitySets::from_proc_status(&status).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{status:?}");
+        }
     }
 }

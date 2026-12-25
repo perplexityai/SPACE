@@ -1,6 +1,6 @@
 //! The capability functions on threads that hold `CAP_SYS_ADMIN`.
 //!
-//! The binary is one test with four cases. It has no libtest harness, because
+//! The binary is one test with seven cases. It has no libtest harness, because
 //! the suite check of this repository takes a whole privileged binary only
 //! without one. Each case runs the executable again in a child process that
 //! holds the capability: directly when the test thread has it, otherwise inside
@@ -88,7 +88,7 @@ fn mask_of(capabilities: &[i32]) -> u64 {
 
 /// The cases, in the order in which they run.
 #[cfg(target_os = "linux")]
-const CASES: [(&str, fn()); 4] = [
+const CASES: [(&str, fn()); 7] = [
     (
         "drop_takes_the_capability_from_the_effective_set_of_the_calling_thread_only",
         drop_takes_the_capability_from_the_effective_set_of_the_calling_thread_only,
@@ -104,6 +104,18 @@ const CASES: [(&str, fn()); 4] = [
     (
         "a_drop_takes_one_capability_from_either_word_of_the_effective_set",
         a_drop_takes_one_capability_from_either_word_of_the_effective_set,
+    ),
+    (
+        "a_list_with_one_capability_that_is_not_held_is_not_effective_in_either_order",
+        a_list_with_one_capability_that_is_not_held_is_not_effective_in_either_order,
+    ),
+    (
+        "a_second_drop_of_the_same_capability_changes_nothing",
+        a_second_drop_of_the_same_capability_changes_nothing,
+    ),
+    (
+        "the_query_on_a_thread_that_dropped_the_capability_is_false",
+        the_query_on_a_thread_that_dropped_the_capability_is_false,
     ),
 ];
 
@@ -374,4 +386,72 @@ fn a_drop_takes_one_capability_from_either_word_of_the_effective_set() {
         );
     }
     assert_eq!(thread_caps().unwrap(), before);
+}
+
+/// No kernel has capability 63, so the child does not hold it. The unit
+/// tests ask the same of a process that holds no capability, where the
+/// answer is false for every list.
+#[cfg(target_os = "linux")]
+fn a_list_with_one_capability_that_is_not_held_is_not_effective_in_either_order() {
+    if !in_child_with_capability(
+        "a_list_with_one_capability_that_is_not_held_is_not_effective_in_either_order",
+    ) {
+        return;
+    }
+    let caps = held();
+    assert_eq!(caps.effective >> 63, 0);
+    assert_eq!(
+        has_effective_capabilities(&[CAP_SYS_ADMIN, CAP_SYS_ADMIN]).ok(),
+        Some(true)
+    );
+    assert_eq!(
+        has_effective_capabilities(&[CAP_SYS_ADMIN, 63]).ok(),
+        Some(false)
+    );
+    assert_eq!(
+        has_effective_capabilities(&[63, CAP_SYS_ADMIN]).ok(),
+        Some(false)
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn a_second_drop_of_the_same_capability_changes_nothing() {
+    if !in_child_with_capability("a_second_drop_of_the_same_capability_changes_nothing") {
+        return;
+    }
+    let before = held();
+    let (once, twice) = thread::spawn(|| {
+        drop_effective_capability_for_current_thread(CAP_SYS_ADMIN).unwrap();
+        let once = thread_caps().unwrap();
+        drop_effective_capability_for_current_thread(CAP_SYS_ADMIN).unwrap();
+        (once, thread_caps().unwrap())
+    })
+    .join()
+    .unwrap();
+    let dropped = ThreadCaps {
+        effective: before.effective & !SYS_ADMIN,
+        ..before
+    };
+    assert_eq!((once, twice), (dropped, dropped));
+    assert_eq!(thread_caps().unwrap(), before);
+}
+
+/// The first thread of the process keeps the capability. A query that reads
+/// its sets would tell a thread that dropped it that it is effective.
+#[cfg(target_os = "linux")]
+fn the_query_on_a_thread_that_dropped_the_capability_is_false() {
+    if !in_child_with_capability("the_query_on_a_thread_that_dropped_the_capability_is_false") {
+        return;
+    }
+    let before = held();
+    let (own, answer) = thread::spawn(|| {
+        drop_effective_capability_for_current_thread(CAP_SYS_ADMIN).unwrap();
+        let own = thread_caps().unwrap();
+        (own, has_effective_capabilities(&[CAP_SYS_ADMIN]).ok())
+    })
+    .join()
+    .unwrap();
+    // The thread does not hold the capability in its effective set.
+    assert_eq!(own.effective, before.effective & !SYS_ADMIN);
+    assert_eq!(answer, Some(false));
 }
