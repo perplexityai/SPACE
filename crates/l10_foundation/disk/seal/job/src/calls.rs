@@ -4,7 +4,7 @@ use crate::file::{self, Loaded};
 use crate::queue::{self, Job, Refused};
 use crate::{
     Decision, Error, InputError, JobDir, LayerId, Left, NewPoint, PointName, Report, SandboxId,
-    Unsent, VolumeInput,
+    Unsent, UnsentPoint, VolumeInput,
 };
 
 struct Opened {
@@ -20,13 +20,14 @@ fn open(dir: &JobDir, input: &VolumeInput<'_>, now_ms: u64) -> Result<Opened, Er
         Loaded::Job(job) => (job, None),
         Loaded::Unreadable(reason) => (Job::default(), Some(reason)),
         Loaded::Newer { found } => return Err(InputError::NewerBindCounter { found }.into()),
+        Loaded::Moved => return Err(Error::Moved),
     };
     let synced = queue::sync(&mut job.queue, input, now_ms)?;
     let dirty = unreadable.is_some() || synced.changed();
     let report = Report {
         unreadable,
         dropped_layers: synced.dropped_layers.clone(),
-        dropped_points: synced.dropped_points.clone(),
+        dropped_points: queue::dropped(&job.queue),
     };
     Ok(Opened { job, report, dirty })
 }
@@ -53,6 +54,7 @@ fn save(dir: &JobDir, input: &VolumeInput<'_>, job: Job) -> Result<(), Error> {
 ///
 /// [`Error::Full`] means that nothing was written: neither the name nor the new
 /// layers of this call. The next call that writes takes those layers in.
+/// [`acknowledge_dropped`] may make room.
 pub fn note(
     dir: &JobDir,
     input: &VolumeInput<'_>,
@@ -86,7 +88,8 @@ pub fn note(
 /// layer's loss, [`list_cut`] or later name takes a removal out.
 ///
 /// [`Error::Full`] means that nothing was written. Removals count with the
-/// waiting names against [`MAX_POINTS`](crate::MAX_POINTS) and
+/// waiting names, and with the dropped names not yet acknowledged, against
+/// [`MAX_POINTS`](crate::MAX_POINTS) and
 /// [`MAX_POINT_BYTES`](crate::MAX_POINT_BYTES), as the queue would be after the
 /// whole call.
 ///
@@ -147,7 +150,8 @@ pub fn left(dir: &JobDir, input: &VolumeInput<'_>, now_ms: u64) -> Result<Left, 
 
 /// Forgets layers that were taken out of the volume's layer list, and every
 /// name that points at them. The input must no longer hold those layers. The
-/// report names each name taken out.
+/// report names each name taken out, until [`acknowledge_dropped`] is told of
+/// it.
 pub fn list_cut(
     dir: &JobDir,
     input: &VolumeInput<'_>,
@@ -159,12 +163,33 @@ pub fn list_cut(
     if let Some(&layer) = removed.iter().find(listed) {
         return Err(InputError::StillListed { layer }.into());
     }
-    let taken = queue::list_cut(&mut opened.job.queue, removed);
-    opened.dirty |= !taken.is_empty();
+    opened.dirty |= !queue::list_cut(&mut opened.job.queue, removed).is_empty();
+    opened.report.dropped_points = queue::dropped(&opened.job.queue);
     if opened.dirty {
         save(dir, input, opened.job)?;
     }
-    opened.report.dropped_points.extend(taken);
+    Ok(opened.report)
+}
+
+/// Says that the caller has recorded these dropped names, taken from a
+/// [`Report`], so that they are no longer kept or reported. A name that is not
+/// on record is passed over, so the call is safe to repeat. The report holds
+/// the dropped names still on record.
+///
+/// The layers of the input are taken in as [`note`] does. A name this call
+/// finds to be dropped can be acknowledged by the same call.
+pub fn acknowledge_dropped(
+    dir: &JobDir,
+    input: &VolumeInput<'_>,
+    seen: &[UnsentPoint],
+    now_ms: u64,
+) -> Result<Report, Error> {
+    let mut opened = open(dir, input, now_ms)?;
+    opened.dirty |= queue::acknowledge_dropped(&mut opened.job.queue, seen);
+    opened.report.dropped_points = queue::dropped(&opened.job.queue);
+    if opened.dirty {
+        save(dir, input, opened.job)?;
+    }
     Ok(opened.report)
 }
 

@@ -1,5 +1,8 @@
 //! Made-up volumes, layers and names shared by the tests.
 
+use std::cell::RefCell;
+use std::fs::File;
+use std::io;
 use std::os::unix::fs::MetadataExt as _;
 
 use tempfile::TempDir;
@@ -105,6 +108,23 @@ pub(crate) fn set_rows_in(dir: &JobDir, input: &VolumeInput<'_>, ids: &[LayerId]
         }
     }
     file::store(dir, input.volume, input.bind_counter, job).unwrap();
+}
+
+thread_local! {
+    static SYNCED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Stands in for the sync of what was read, and keeps what was synced.
+pub(crate) fn sync(file: &File) -> io::Result<()> {
+    let inode = file.metadata()?.ino();
+    file.sync_all()?;
+    SYNCED.with_borrow_mut(|synced| synced.push(inode));
+    Ok(())
+}
+
+/// The inodes synced on this thread since the last time this was asked.
+pub(crate) fn take_synced() -> Vec<u64> {
+    SYNCED.with_borrow_mut(std::mem::take)
 }
 
 /// A replaced file is a new inode, so an unchanged one means no write.

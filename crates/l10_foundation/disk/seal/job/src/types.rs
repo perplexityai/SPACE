@@ -19,11 +19,11 @@ pub const MAX_ORDER_BYTES: usize = 255;
 /// The most layers one call accepts.
 pub const MAX_LAYERS: usize = 255;
 /// The most checkpoint names and owed removals that can wait to be sent,
-/// counted together.
+/// counted together with the dropped names not yet acknowledged.
 pub const MAX_POINTS: usize = 1024;
-/// The most bytes those waiting names and removals may take in the progress
-/// file. Some characters take six bytes each once written, so a count alone
-/// would not keep the file under [`MAX_FILE_BYTES`].
+/// The most bytes those names and removals may take in the progress file. Some
+/// characters take six bytes each once written, so a count alone would not keep
+/// the file under [`MAX_FILE_BYTES`].
 pub const MAX_POINT_BYTES: usize = 512 * 1024;
 /// The largest progress file that is read.
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
@@ -368,8 +368,13 @@ pub enum Error {
     #[error("read or write the progress file")]
     Io(#[from] io::Error),
     /// No room for another waiting name or removal; nothing was written.
+    /// Dropped names not yet acknowledged take room too.
     #[error("too many names and removals are waiting to be sent")]
     Full,
+    /// The path the [`JobDir`] was opened with no longer names that directory;
+    /// nothing was read or written.
+    #[error("the directory's path no longer names the opened directory")]
+    Moved,
 }
 
 /// What a call found out that the caller may want to record.
@@ -382,9 +387,13 @@ pub struct Report {
     /// Layers that left the input and were forgotten.
     pub dropped_layers: Vec<LayerId>,
     /// Unsent names that were forgotten because their layer left the input or
-    /// was given to [`list_cut`](crate::list_cut). Those that went in with a
-    /// layer of the input come first, then the others that call took out; each
-    /// group is in the order it was waiting.
+    /// was given to [`list_cut`](crate::list_cut), and that
+    /// [`acknowledge_dropped`](crate::acknowledge_dropped) has not been told
+    /// of. Every call that answers names them all again. They are in the order
+    /// they were forgotten: those that went in with a layer of the input come
+    /// before the others the same call took out, and each group is in the
+    /// order it was waiting. They live only in the progress file and are lost
+    /// with it, as waiting names are.
     pub dropped_points: Vec<UnsentPoint>,
 }
 

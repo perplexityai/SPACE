@@ -12,14 +12,19 @@
 //! starts no thread and no timer and keeps no global state.
 //!
 //! Every call here is safe to repeat with the layers the caller has now, after
-//! a crash or an error as well.
+//! a crash or an error as well. In [`Durability::Durable`] mode, what a call
+//! that returns `Ok` took from the file or wrote to it is synced to disk.
+//!
+//! A name forgotten before it was sent, because its layer went, is kept in the
+//! file and named in every [`Report`] until [`acknowledge_dropped`] is told of
+//! it.
 
 mod calls;
 mod file;
 mod queue;
 mod types;
 
-pub use calls::{decide, drop_points, left, list_cut, note, unsent};
+pub use calls::{acknowledge_dropped, decide, drop_points, left, list_cut, note, unsent};
 pub use file::Unreadable;
 pub use pplx_space_atomic_file::Durability;
 pub use types::{

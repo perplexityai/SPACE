@@ -28,6 +28,9 @@ pub(crate) enum Entry {
     Layer(LayerEntry),
     Point(PointEntry),
     Drop(DropEntry),
+    /// A name forgotten before it was sent, kept until the caller says it has
+    /// seen it. Nothing is sent for it.
+    Dropped(DroppedEntry),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +59,17 @@ pub(crate) struct PointEntry {
     /// The layer was in the input when the name was queued, so the name goes
     /// when the layer does.
     pub(crate) own: bool,
+}
+
+/// The record of a forgotten name. It is never longer than the entry of the
+/// name was, so forgetting a name cannot pass the limits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DroppedEntry {
+    pub(crate) sandbox: SandboxId,
+    pub(crate) name: PointName,
+    pub(crate) order: PointOrder,
+    pub(crate) layer: Option<LayerId>,
 }
 
 /// An owed removal of a name. No layer's loss and no later name removes it.
@@ -87,7 +101,7 @@ pub(crate) enum Refused {
     Changed(PointName),
 }
 
-/// The waiting names and removals would pass their limits.
+/// The waiting names, removals and records would pass their limits.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Full;
 
@@ -116,8 +130,9 @@ pub(crate) fn sync(
             }
             !gone
         }
-        Entry::Drop(_) => true,
+        Entry::Drop(_) | Entry::Dropped(_) => true,
     });
+    keep_record(queue, &synced.dropped_points);
     for layer in input.layers {
         if !known.contains(&layer.id) {
             synced.added.insert(layer.id);
@@ -139,14 +154,14 @@ pub(crate) fn sync(
 fn layers(queue: &[Entry]) -> impl Iterator<Item = &LayerEntry> {
     queue.iter().filter_map(|entry| match entry {
         Entry::Layer(layer) => Some(layer),
-        Entry::Point(_) | Entry::Drop(_) => None,
+        Entry::Point(_) | Entry::Drop(_) | Entry::Dropped(_) => None,
     })
 }
 
 fn points(queue: &[Entry]) -> impl Iterator<Item = &PointEntry> {
     queue.iter().filter_map(|entry| match entry {
         Entry::Point(point) => Some(point),
-        Entry::Layer(_) | Entry::Drop(_) => None,
+        Entry::Layer(_) | Entry::Drop(_) | Entry::Dropped(_) => None,
     })
 }
 
@@ -162,21 +177,65 @@ fn unsent_point(point: &PointEntry) -> UnsentPoint {
 fn drops(queue: &[Entry]) -> impl Iterator<Item = &DropEntry> {
     queue.iter().filter_map(|entry| match entry {
         Entry::Drop(drop) => Some(drop),
-        Entry::Layer(_) | Entry::Point(_) => None,
+        Entry::Layer(_) | Entry::Point(_) | Entry::Dropped(_) => None,
     })
+}
+
+/// The forgotten names still on record, in the order they were forgotten.
+pub(crate) fn dropped(queue: &[Entry]) -> Vec<UnsentPoint> {
+    queue
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Dropped(dropped) => Some(UnsentPoint {
+                sandbox: dropped.sandbox,
+                name: dropped.name.clone(),
+                order: dropped.order.clone(),
+                layer: dropped.layer,
+            }),
+            Entry::Layer(_) | Entry::Point(_) | Entry::Drop(_) => None,
+        })
+        .collect()
+}
+
+fn keep_record(queue: &mut Vec<Entry>, forgotten: &[UnsentPoint]) {
+    queue.extend(forgotten.iter().map(|point| {
+        Entry::Dropped(DroppedEntry {
+            sandbox: point.sandbox,
+            name: point.name.clone(),
+            order: point.order.clone(),
+            layer: point.layer,
+        })
+    }));
+}
+
+/// Takes out every record equal to one of `seen`. Returns whether the queue
+/// changed.
+pub(crate) fn acknowledge_dropped(queue: &mut Vec<Entry>, seen: &[UnsentPoint]) -> bool {
+    let before = queue.len();
+    queue.retain(|entry| match entry {
+        Entry::Dropped(dropped) => !seen.iter().any(|point| {
+            point.sandbox == dropped.sandbox
+                && point.name == dropped.name
+                && point.order == dropped.order
+                && point.layer == dropped.layer
+        }),
+        Entry::Layer(_) | Entry::Point(_) | Entry::Drop(_) => true,
+    });
+    queue.len() != before
 }
 
 fn encoded_len(value: &impl Serialize) -> usize {
     serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
 }
 
-/// The bytes an entry takes of the budget for names and removals. A layer's
-/// entry takes none: layers have their own limit.
+/// The bytes an entry takes of the budget for names, removals and records. A
+/// layer's entry takes none: layers have their own limit.
 fn waiting_len(entry: &Entry) -> Option<usize> {
     match entry {
         Entry::Layer(_) => None,
         Entry::Point(point) => Some(encoded_len(point)),
         Entry::Drop(drop) => Some(encoded_len(drop)),
+        Entry::Dropped(dropped) => Some(encoded_len(dropped)),
     }
 }
 
@@ -307,7 +366,7 @@ pub(crate) fn decide(job: &Job, dir: &JobDir, input: &VolumeInput<'_>, now_ms: u
                 size: layer.size,
             })
         }
-        Entry::Layer(_) => None,
+        Entry::Layer(_) | Entry::Dropped(_) => None,
     });
     let act = to_send.or_else(|| {
         layers(&job.queue)
@@ -359,7 +418,8 @@ pub(crate) fn left(queue: &[Entry]) -> Vec<LeftLayer> {
 }
 
 /// Removes the names that point at layers cut from the list. The entries of
-/// those layers are already gone: [`sync`] drops what the input lacks.
+/// those layers are already gone: [`sync`] drops what the input lacks. Keeps a
+/// record of each name, as [`sync`] does.
 pub(crate) fn list_cut(queue: &mut Vec<Entry>, removed: &[LayerId]) -> Vec<UnsentPoint> {
     let mut taken = Vec::new();
     queue.retain(|entry| match entry {
@@ -371,8 +431,9 @@ pub(crate) fn list_cut(queue: &mut Vec<Entry>, removed: &[LayerId]) -> Vec<Unsen
             }
             !cut
         }
-        Entry::Drop(_) => true,
+        Entry::Drop(_) | Entry::Dropped(_) => true,
     });
+    keep_record(queue, &taken);
     taken
 }
 

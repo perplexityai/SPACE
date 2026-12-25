@@ -1,6 +1,8 @@
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use rustix::fs::FileType;
+
 use super::{FILE_NAME, TEMPORARY_NAME, Unreadable, failed_open};
 use crate::queue::{Entry, Job, LayerEntry, PointEntry, Row, Wait, over_limits};
 use crate::test_support::{
@@ -250,7 +252,7 @@ fn a_failed_open_of_a_regular_file_is_an_error_and_keeps_the_file() {
     let path = temporary.path().join(FILE_NAME);
     std::fs::write(&path, bytes(&good())).unwrap();
     let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-    let seen = failed_open(denied, std::fs::symlink_metadata(&path));
+    let seen = failed_open(denied, Ok(FileType::RegularFile));
     assert!(matches!(seen, Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied));
     assert_eq!(std::fs::read(&path).unwrap(), bytes(&good()));
 }
@@ -329,13 +331,12 @@ fn a_file_of_the_wrong_shape_is_unreadable() {
 
 #[test]
 fn an_open_that_fails_is_an_error_and_not_an_empty_job() {
-    let temporary = tempfile::tempdir().unwrap();
+    let (temporary, mut dir) = job_dir();
     let path = temporary.path().join("job");
-    std::fs::create_dir(&path).unwrap();
-    let dir = JobDir::open(&path, Durability::Ephemeral).unwrap();
-    // The directory's path now names a file, so nothing below it opens.
-    std::fs::remove_dir(&path).unwrap();
     std::fs::write(&path, b"").unwrap();
+    // Nothing can be opened below a regular file.
+    dir.directory = std::fs::File::open(&path).unwrap();
+    dir.path = path;
     assert!(matches!(
         unsent(&dir, &input(&[]), NOW),
         Err(crate::Error::Io(_))

@@ -1,14 +1,15 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::fs::OpenOptions;
+use std::fs::File;
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::MetadataExt as _;
 
 use pplx_space_atomic_file::{WriteOptions, write_at_with};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
 use serde::{Deserialize, Serialize};
 
 use crate::queue::{self, Entry, Job, Wait};
-use crate::{JobDir, MAX_FILE_BYTES, MAX_LAYERS, VolumeId};
+use crate::{Durability, JobDir, MAX_FILE_BYTES, MAX_LAYERS, VolumeId};
 
 pub(crate) const FILE_NAME: &str = "seal-job";
 pub(crate) const TEMPORARY_NAME: &str = ".seal-job.tmp";
@@ -39,8 +40,8 @@ pub enum Unreadable {
         /// The volume the file names.
         found: VolumeId,
     },
-    /// The file holds more waiting names and removals than [`MAX_POINTS`] in
-    /// count or [`MAX_POINT_BYTES`] in bytes.
+    /// The file holds more waiting names, removals and dropped names than
+    /// [`MAX_POINTS`] in count or [`MAX_POINT_BYTES`] in bytes.
     ///
     /// [`MAX_POINTS`]: crate::MAX_POINTS
     /// [`MAX_POINT_BYTES`]: crate::MAX_POINT_BYTES
@@ -61,6 +62,8 @@ pub(crate) enum Loaded {
     Newer {
         found: u64,
     },
+    /// The directory's path no longer names the directory that was opened.
+    Moved,
 }
 
 #[derive(Deserialize)]
@@ -86,30 +89,41 @@ struct Stored {
 /// empty job. A file under a higher one, whatever its format version, is told
 /// apart, so that the caller does not write over it, unless the file names
 /// another volume: its counter says nothing about this one. A failed read is an
-/// error, so that a passing fault loses no progress.
+/// error, so that a passing fault loses no progress. In
+/// [`Durability::Durable`] mode, a file that is read is synced, with its
+/// directory, before it is used.
+///
+/// The file is read through the held directory, where it is also written.
+/// Layer paths are built from the directory's path, so a path that now names
+/// something else is refused.
 pub(crate) fn load(dir: &JobDir, volume: VolumeId, bind_counter: u64) -> io::Result<Loaded> {
-    let path = dir.path.join(FILE_NAME);
+    if !still_named(dir)? {
+        return Ok(Loaded::Moved);
+    }
     // A link would let another file be read as the job, and a link to nowhere
     // would read as no file. Opening a FIFO without O_NONBLOCK waits for a
     // writer that may never come. What was opened is then looked at, so that
     // nothing can take its place in between. A directory is left to the read,
     // which fails.
-    let opened = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path);
-    let file = match opened {
-        Ok(file) => {
-            if is_special(&file.metadata()?) {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match openat(&dir.directory, FILE_NAME, flags, Mode::empty()) {
+        Ok(opened) => {
+            let file = File::from(opened);
+            if is_special(file_type(&rustix::fs::fstat(&file)?)) {
                 return Ok(Loaded::Unreadable(Unreadable::NotAFile));
             }
             file
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(Loaded::Job(Job::default()));
-        }
-        Err(error) => return failed_open(error, std::fs::symlink_metadata(&path)),
+        Err(rustix::io::Errno::NOENT) => return Ok(Loaded::Job(Job::default())),
+        Err(error) => return failed_open(error.into(), look(dir)),
     };
+    // An earlier write may have renamed this file into place and then failed
+    // to sync the directory. An answer taken from it must be as safe against a
+    // crash as a write.
+    if dir.durability == Durability::Durable {
+        sync(&file)?;
+        sync(&dir.directory)?;
+    }
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
@@ -118,17 +132,53 @@ pub(crate) fn load(dir: &JobDir, volume: VolumeId, bind_counter: u64) -> io::Res
 
 /// Neither a link nor a socket can be opened by `load`, so a look at the name
 /// tells them apart. A regular file that could not be opened stays an error.
-fn failed_open(error: io::Error, look: io::Result<std::fs::Metadata>) -> io::Result<Loaded> {
+fn failed_open(error: io::Error, look: io::Result<FileType>) -> io::Result<Loaded> {
     match look {
-        Ok(found) if is_special(&found) => Ok(Loaded::Unreadable(Unreadable::NotAFile)),
+        Ok(found) if is_special(found) => Ok(Loaded::Unreadable(Unreadable::NotAFile)),
         _ => Err(error),
     }
 }
 
-/// A link, a FIFO, a socket or a device.
-fn is_special(found: &std::fs::Metadata) -> bool {
-    !found.is_file() && !found.is_dir()
+/// What is at the file's name, without following a link.
+fn look(dir: &JobDir) -> io::Result<FileType> {
+    let found = statat(&dir.directory, FILE_NAME, AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok(file_type(&found))
 }
+
+fn file_type(found: &rustix::fs::Stat) -> FileType {
+    FileType::from_raw_mode(found.st_mode)
+}
+
+/// A link, a FIFO, a socket or a device.
+fn is_special(found: FileType) -> bool {
+    !matches!(found, FileType::RegularFile | FileType::Directory)
+}
+
+/// Whether the directory's path still names the directory that was opened.
+fn still_named(dir: &JobDir) -> io::Result<bool> {
+    let named = match std::fs::metadata(&dir.path) {
+        Ok(named) => named,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    let held = dir.directory.metadata()?;
+    Ok((named.dev(), named.ino()) == (held.dev(), held.ino()))
+}
+
+#[cfg(not(test))]
+fn sync(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
+#[cfg(test)]
+use crate::test_support::sync;
 
 fn parse(bytes: &[u8], volume: VolumeId, bind_counter: u64) -> Loaded {
     if bytes.len() > MAX_FILE_BYTES {

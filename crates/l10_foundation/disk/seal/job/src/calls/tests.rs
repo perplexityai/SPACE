@@ -1,12 +1,12 @@
 use crate::file::{FILE_NAME, TEMPORARY_NAME};
 use crate::test_support::{
     NOW, fill_with_names, id, inode, input, job_dir, layer, name, order, point, sandbox,
-    set_rows_in,
+    set_rows_in, take_synced,
 };
 use crate::{
-    Act, Durability, Error, InputError, JobDir, LeftLayer, MAX_POINTS, NewPoint, PointName,
-    SandboxId, Step, UnsentDrop, UnsentPoint, VolumeInput, decide, drop_points, left, list_cut,
-    note, unsent,
+    Act, Durability, Error, InputError, JobDir, LeftLayer, MAX_POINTS, NewPoint, PointName, Report,
+    SandboxId, Step, UnsentDrop, UnsentPoint, VolumeInput, acknowledge_dropped, decide,
+    drop_points, left, list_cut, note, unsent,
 };
 
 #[test]
@@ -312,12 +312,16 @@ fn a_drop_with_no_names_takes_in_the_layers() {
 fn removals_outlive_a_lost_layer_and_a_cut_of_the_list() {
     let (_temporary, dir) = job_dir();
     let both = [layer(1), layer(2)];
+    // Queued before layer 1 is listed, so only the cut takes this name out.
+    note(&dir, &input(&[]), Some(point("early", Some(id(1)))), NOW).unwrap();
     drop_points(&dir, &input(&both), &[removal(1, "n")], NOW).unwrap();
     let one = [layer(2)];
     note(&dir, &input(&one), None, NOW).unwrap();
     assert_eq!(unsent(&dir, &input(&one), NOW).unwrap().drops.len(), 1);
     list_cut(&dir, &input(&one), &[id(1)], NOW).unwrap();
-    assert_eq!(unsent(&dir, &input(&one), NOW).unwrap().drops.len(), 1);
+    let answer = unsent(&dir, &input(&one), NOW).unwrap();
+    assert!(answer.points.is_empty());
+    assert_eq!(answer.drops, [owed(1, "n")]);
 }
 
 fn filled_with_names(dir: &JobDir) {
@@ -794,4 +798,201 @@ fn every_call_of_a_caller_with_a_lower_bind_counter_is_refused_by_name_and_write
     let owed = unsent(&dir, &newer, NOW).unwrap();
     assert_eq!(owed.drops.len(), 1);
     assert_eq!(owed.points.len(), 1);
+}
+
+/// Each call, over the layer of the input.
+type Call = fn(&JobDir, &VolumeInput<'_>) -> Result<(), Error>;
+
+const CALLS: [(&str, Call); 6] = [
+    ("note", |dir, input| note(dir, input, None, NOW).map(drop)),
+    ("drop_points", |dir, input| {
+        drop_points(dir, input, &[], NOW).map(drop)
+    }),
+    ("decide", |dir, input| decide(dir, input, NOW).map(drop)),
+    ("unsent", |dir, input| unsent(dir, input, NOW).map(drop)),
+    ("left", |dir, input| left(dir, input, NOW).map(drop)),
+    ("list_cut", |dir, input| {
+        list_cut(dir, input, &[], NOW).map(drop)
+    }),
+];
+
+/// The first write lands the file and then fails to sync the directory. A
+/// repeat finds nothing to write and must still not answer `Ok` before that
+/// sync has worked. The `O_PATH` handle cannot be synced, as in
+/// `a_durable_write_syncs_the_directory_and_an_ephemeral_one_does_not`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_repeat_after_a_failed_directory_sync_syncs_before_it_answers() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    const O_PATH: i32 = 0o10_000_000;
+    for (call, repeat) in CALLS {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut dir = JobDir::open(temporary.path(), Durability::Durable).unwrap();
+        let unsyncable = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH)
+            .open(temporary.path())
+            .unwrap();
+        let good = std::mem::replace(&mut dir.directory, unsyncable);
+        let layers = [layer(1)];
+        let input = input(&layers);
+        let first = note(&dir, &input, None, NOW);
+        assert!(matches!(first, Err(Error::Io(_))), "{call}");
+        assert!(temporary.path().join(FILE_NAME).exists(), "{call}");
+        assert!(matches!(repeat(&dir, &input), Err(Error::Io(_))), "{call}");
+        dir.directory = good;
+        repeat(&dir, &input).unwrap();
+    }
+}
+
+#[test]
+fn a_durable_call_that_writes_nothing_syncs_the_file_and_the_directory() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let layers = [layer(1)];
+    let input = input(&layers);
+    for (call, repeat) in CALLS {
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = JobDir::open(temporary.path(), Durability::Durable).unwrap();
+        take_synced();
+        repeat(&dir, &self::input(&[])).unwrap();
+        // With no file there is nothing to sync.
+        assert_eq!(take_synced(), [] as [u64; 0], "{call}");
+        note(&dir, &input, None, NOW).unwrap();
+        take_synced();
+        let written = inode(&temporary);
+        repeat(&dir, &input).unwrap();
+        assert_eq!(inode(&temporary), written, "{call}");
+        let directory = std::fs::metadata(temporary.path()).unwrap().ino();
+        assert_eq!(take_synced(), [written, directory], "{call}");
+        let ephemeral = JobDir::open(temporary.path(), Durability::Ephemeral).unwrap();
+        repeat(&ephemeral, &input).unwrap();
+        assert_eq!(take_synced(), [] as [u64; 0], "{call}");
+    }
+}
+
+fn forgotten(text: &str, layer: u128) -> UnsentPoint {
+    UnsentPoint {
+        sandbox: sandbox(1),
+        name: name(text),
+        order: order("1"),
+        layer: Some(id(layer)),
+    }
+}
+
+/// Queues "own" and "early" for layer 1; only "own" goes in with it.
+fn two_names_for_layer_1(dir: &JobDir) {
+    note(dir, &input(&[]), Some(point("early", Some(id(1)))), NOW).unwrap();
+    let one = [layer(1)];
+    note(dir, &input(&one), Some(point("own", Some(id(1)))), NOW).unwrap();
+}
+
+/// What every call that reports says is dropped.
+fn reports(dir: &JobDir, input: &VolumeInput<'_>) -> [Report; 6] {
+    [
+        note(dir, input, None, NOW).unwrap(),
+        drop_points(dir, input, &[], NOW).unwrap(),
+        decide(dir, input, NOW).unwrap().report,
+        unsent(dir, input, NOW).unwrap().report,
+        left(dir, input, NOW).unwrap().report,
+        list_cut(dir, input, &[], NOW).unwrap(),
+    ]
+}
+
+#[test]
+fn a_name_lost_with_its_layer_is_reported_until_acknowledged() {
+    let (_temporary, dir) = job_dir();
+    two_names_for_layer_1(&dir);
+    note(&dir, &input(&[]), None, NOW).unwrap();
+    for report in reports(&dir, &input(&[])) {
+        assert_eq!(report.dropped_points, [forgotten("own", 1)]);
+    }
+}
+
+#[test]
+fn a_cut_name_is_reported_until_acknowledged_and_never_sent() {
+    let (_temporary, dir) = job_dir();
+    two_names_for_layer_1(&dir);
+    let none = input(&[]);
+    list_cut(&dir, &none, &[id(1)], NOW).unwrap();
+    let both = [forgotten("own", 1), forgotten("early", 1)];
+    for report in reports(&dir, &none) {
+        assert_eq!(report.dropped_points, both);
+    }
+    assert!(unsent(&dir, &none, NOW).unwrap().points.is_empty());
+    assert_eq!(decide(&dir, &none, NOW).unwrap().step, Step::Nothing);
+}
+
+#[test]
+fn an_acknowledged_name_is_gone_and_acknowledging_it_again_writes_nothing() {
+    let (temporary, dir) = job_dir();
+    two_names_for_layer_1(&dir);
+    let none = input(&[]);
+    list_cut(&dir, &none, &[id(1)], NOW).unwrap();
+    let seen = [forgotten("own", 1)];
+    let report = acknowledge_dropped(&dir, &none, &seen, NOW).unwrap();
+    assert_eq!(report.dropped_points, [forgotten("early", 1)]);
+    let written = inode(&temporary);
+    let again = acknowledge_dropped(&dir, &none, &seen, NOW).unwrap();
+    assert_eq!(again, report);
+    assert_eq!(inode(&temporary), written);
+}
+
+#[test]
+fn an_acknowledgement_takes_only_the_record_it_names_in_full() {
+    let (_temporary, dir) = job_dir();
+    two_names_for_layer_1(&dir);
+    let none = input(&[]);
+    list_cut(&dir, &none, &[id(1)], NOW).unwrap();
+    let other = |change: fn(&mut UnsentPoint)| {
+        let mut point = forgotten("own", 1);
+        change(&mut point);
+        point
+    };
+    let near = [
+        other(|point| point.sandbox = sandbox(2)),
+        other(|point| point.name = name("other")),
+        other(|point| point.order = order("2")),
+        other(|point| point.layer = None),
+    ];
+    let report = acknowledge_dropped(&dir, &none, &near, NOW).unwrap();
+    assert_eq!(report.dropped_points.len(), 2);
+}
+
+#[test]
+fn dropped_names_take_room_until_acknowledged() {
+    let (_temporary, dir) = job_dir();
+    fill_with_names(&dir, &input(&[]), MAX_POINTS - 1);
+    note(&dir, &input(&[]), Some(point("cut", Some(id(1)))), NOW).unwrap();
+    let report = list_cut(&dir, &input(&[]), &[id(1)], NOW).unwrap();
+    let refused = note(&dir, &input(&[]), Some(point("more", None)), NOW);
+    assert!(matches!(refused, Err(Error::Full)));
+    acknowledge_dropped(&dir, &input(&[]), &report.dropped_points, NOW).unwrap();
+    note(&dir, &input(&[]), Some(point("more", None)), NOW).unwrap();
+}
+
+#[test]
+fn a_directory_path_that_names_something_else_is_refused() {
+    let layers = [layer(1)];
+    let input = input(&layers);
+    for (call, repeat) in CALLS {
+        for replaced in [true, false] {
+            let parent = tempfile::tempdir().unwrap();
+            let path = parent.path().join("volume");
+            std::fs::create_dir(&path).unwrap();
+            let dir = JobDir::open(&path, Durability::Ephemeral).unwrap();
+            note(&dir, &input, None, NOW).unwrap();
+            let moved = parent.path().join("moved");
+            std::fs::rename(&path, &moved).unwrap();
+            if replaced {
+                std::fs::create_dir(&path).unwrap();
+            }
+            let answer = repeat(&dir, &input);
+            assert!(matches!(answer, Err(Error::Moved)), "{call} {replaced}");
+            if replaced {
+                assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0, "{call}");
+            }
+        }
+    }
 }
