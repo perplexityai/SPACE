@@ -596,6 +596,47 @@ account, preserving passwords and sessions on subsequent bootstrap runs. The
 Kind bootstrap script and Tilt provision their local console fixture after
 migrations; that development password must not be used in shared environments.
 
+## Volumes by node
+
+`20261225121500_volumes_node_id_index` adds `volumes_node_id_idx`, an index on
+`volumes (node_id)`, for the reads that ask which volumes a node holds. The
+bytes of a volume are on one node, `volumes.node_id`. A component that decides
+about a node, a drain controller among them, asks which volumes that node
+holds and which sandboxes they are bound to. Without the index every such read
+goes through the whole of `volumes`. The index does not make the read of a
+node with many bound volumes cheap: that read returns each of their sandboxes.
+
+The build is one `CREATE INDEX CONCURRENTLY` statement in a
+`-- no-transaction` file, and the migrator does not retry it. It does not
+hold back a write to `volumes`. It waits for every transaction that has
+written `volumes` and is still open, and a wait past the lock timeout of the
+session ends it and leaves an INVALID index. The file names the steps to
+recover. The down drops the index and loses no data, so it goes through at
+any time; after the readers below are deployed it brings their scans of the
+table back.
+
+Roll out the binding of volumes in this order:
+
+1. The schema: `20261223085327_volume_mount_facts` and this index.
+2. The readers: every component that reads the volumes of a node to decide
+   about that node, and every drain controller, in a release that has that
+   read. Old and new readers can run on the schema at the same time.
+3. The binding: the first release in which a request can bind a volume to a
+   sandbox.
+
+A drain controller of a release before step 2 does not look at `volumes`, so
+it does not see a bound volume on a node that it drains. For the same reason
+a rollback of the code is free only while no volume is bound. This read-only
+query counts the bound volumes:
+
+```sql
+SELECT COUNT(*) FROM volumes WHERE bind_state <> 'available';
+```
+
+Once that count is nonzero, stop the binding and free the bound volumes before
+a component of step 2 goes back to a release that does not read
+`volumes.node_id`.
+
 ## UUID identifier generation
 
 New SPACE-owned durable identifiers use UUIDv7. Generate application-owned IDs

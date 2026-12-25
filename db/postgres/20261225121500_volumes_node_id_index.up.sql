@@ -1,0 +1,50 @@
+-- no-transaction
+-- squawk-disable-assume-in-transaction
+-- Non-partial B-tree index on `volumes (node_id)` for the reads that ask
+-- which volumes a node holds (`WHERE v.node_id = $1` and `WHERE v.node_id =
+-- ANY($1)`). With the index such a read finds the volumes of its nodes
+-- through the index; without it the read goes through the whole table.
+-- Additive: no release has such a read yet. The order in which the schema,
+-- the readers and the binding of volumes are rolled out is in db/README.md.
+--
+-- Non-partial by design: the migration guard forbids partial indexes (see
+-- db/README.md). A volume that no node was asked to hold has NULL here;
+-- B-tree deduplication stores those entries as posting lists.
+--
+-- node_id becomes an indexed column, so an update that sets it or clears it
+-- is no longer a HOT update.
+--
+-- CONCURRENTLY avoids blocking concurrent volume writes during the index
+-- build. That makes this a single-statement `-- no-transaction` migration,
+-- which the migrator does not retry. A failed build can leave an INVALID index
+-- behind with no history row. There is no IF NOT EXISTS so that a rerun fails
+-- on that index instead of skipping it and recording the migration as applied.
+-- To recover, first make sure that no run of the migrator is going (no
+-- migration Job is active), then look for this version in the migrator's
+-- history table, `_sqlx_migrations` (see db/README.md): `SELECT version FROM
+-- _sqlx_migrations WHERE version = 20261225121500;`. When the row is there,
+-- the migration is applied and these steps end here: do not drop the index.
+-- The migrator skips an applied version, so a drop and a second `up` would
+-- leave the database with no index, and `up` would not say so. When there is
+-- no row, read the migrator's report of INVALID indexes (see db/README.md).
+-- While it shows `in_progress` true for this index, a build may still be
+-- running, as after a killed Job: do not drop the index, wait for the
+-- statement to end, then check again. Then run this migration's down
+-- statement by hand (`DROP INDEX CONCURRENTLY IF EXISTS
+-- public.volumes_node_id_idx;`), whether the index is INVALID or valid,
+-- and rerun `space-db-migrator control-plane up`. Don't run `space-db-migrator
+-- control-plane down` after a failed up: this migration has no history row,
+-- so `down` would roll back the previous recorded migration.
+--
+-- The statement must be the file's only one, so it cannot set its own lock or
+-- statement timeout and runs under the session's (see db/README.md). The
+-- build takes SHARE UPDATE EXCLUSIVE on volumes, which does not block
+-- writers. It waits for every transaction that has written volumes and is
+-- still open, and after that for every transaction in the database whose
+-- snapshot is older than its second scan, whatever tables that transaction
+-- reads. A transaction that stays open past the session's lock timeout ends
+-- the build with lock_not_available and leaves the INVALID index.
+-- prefer-robust-stmts asks for the IF NOT EXISTS left out above.
+-- squawk-ignore require-lock-timeout, require-statement-timeout, prefer-robust-stmts
+CREATE INDEX CONCURRENTLY volumes_node_id_idx
+    ON public.volumes USING btree (node_id);

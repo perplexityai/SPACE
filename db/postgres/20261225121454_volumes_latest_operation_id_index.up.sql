@@ -1,0 +1,24 @@
+-- no-transaction
+-- squawk-disable-assume-in-transaction
+-- B-tree index on `volumes (latest_operation_id)` for looking up the volume
+-- that names an operation, as the garbage collection of finished operations
+-- has to for each operation it looks at. Without it each look reads the
+-- whole table. Additive: no release has such a read yet.
+--
+-- Non-partial: the migration guard forbids partial indexes (see db/README.md).
+--
+-- latest_operation_id becomes an indexed column, so an update that changes it,
+-- as the begin of each volume operation does, is no longer a HOT update.
+--
+-- CONCURRENTLY avoids blocking concurrent volume writes during the index
+-- build. That makes this a single-statement `-- no-transaction` migration,
+-- which the migrator does not retry. A failed build can leave an INVALID index
+-- behind with no history row. There is no IF NOT EXISTS, so a rerun fails on
+-- that index instead of recording it as built. To recover, make sure that no
+-- migrator is running and no build of this index is in progress, then run this
+-- migration's down statement by hand and rerun
+-- `space-db-migrator control-plane up`. Don't run `control-plane down` after a
+-- failed up: it would roll back the previous recorded migration.
+-- squawk-ignore require-lock-timeout, require-statement-timeout, prefer-robust-stmts
+CREATE INDEX CONCURRENTLY volumes_latest_operation_id_idx
+    ON public.volumes USING btree (latest_operation_id);
