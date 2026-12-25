@@ -111,6 +111,7 @@ space_rust_test(
         "src/lsmt_file/tests/port_release_space.rs",
         "src/lsmt_file/tests/port_reserve_space.rs",
         "src/lsmt_file/tests/port_seal.rs",
+        "src/lsmt_file/tests/port_seal_guards.rs",
         "src/lsmt_file/tests/port_seal_mends.rs",
         "src/lsmt_file/tests/port_sealed_index.rs",
         "src/lsmt_file/tests/port_stack.rs",

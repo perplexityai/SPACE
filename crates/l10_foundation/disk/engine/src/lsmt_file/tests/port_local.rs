@@ -34,7 +34,7 @@ use std::fs;
 use std::io::{self, PipeReader, PipeWriter};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -1143,4 +1143,91 @@ fn a_descriptor_that_is_open_for_append_is_refused() {
         )
     );
     assert_eq!(fs::read(&path).unwrap(), DIGITS);
+}
+
+/// Makes `fcntl(_, F_GETFL)` of the calling thread, and of no other, fail with `EBADF`, by
+/// a seccomp filter. No open descriptor makes the call fail, and a `File` over a number
+/// that names none aborts the process when it is dropped. The filter cannot be taken off:
+/// it ends with the thread.
+fn refuse_the_read_of_flags_in_this_thread() {
+    /// The offsets of `nr` and of the low half of `args[1]` in `seccomp_data`, on a
+    /// little-endian machine.
+    const CALL: u32 = 0;
+    const COMMAND: u32 = 24;
+    let step = |code: u32, jt: u8, jf: u8, k: u32| libc::sock_filter {
+        code: u16::try_from(code).unwrap(),
+        jt,
+        jf,
+        k,
+    };
+    let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+    let equal = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+    let answer = libc::BPF_RET | libc::BPF_K;
+    let mut filter = [
+        step(load, 0, 0, CALL),
+        step(equal, 0, 3, u32::try_from(libc::SYS_fcntl).unwrap()),
+        step(load, 0, 0, COMMAND),
+        step(equal, 0, 1, libc::F_GETFL.unsigned_abs()),
+        step(
+            answer,
+            0,
+            0,
+            libc::SECCOMP_RET_ERRNO | libc::EBADF.unsigned_abs(),
+        ),
+        step(answer, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    let program = libc::sock_fprog {
+        len: u16::try_from(filter.len()).unwrap(),
+        filter: filter.as_mut_ptr(),
+    };
+    let (one, zero): (libc::c_ulong, libc::c_ulong) = (1, 0);
+    let mode = libc::c_ulong::from(libc::SECCOMP_MODE_FILTER);
+    // SAFETY: the call takes numbers only and changes the calling thread only.
+    let kept = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, one, zero, zero, zero) };
+    assert_eq!(kept, 0, "{}", io::Error::last_os_error());
+    // SAFETY: `program` and the filter it points to live past the call, which copies them.
+    let set = unsafe { libc::prctl(libc::PR_SET_SECCOMP, mode, &raw const program) };
+    assert_eq!(set, 0, "{}", io::Error::last_os_error());
+}
+
+#[test]
+fn a_descriptor_whose_flags_cannot_be_read_is_an_error_that_names_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    fs::write(&path, DIGITS).unwrap();
+    let file = descriptor(&path, 0);
+    let err = std::thread::spawn(move || {
+        refuse_the_read_of_flags_in_this_thread();
+        LocalFile::from_file(file, PathBuf::from("/no/flags")).unwrap_err()
+    })
+    .join()
+    .unwrap();
+    assert_context(
+        &err,
+        os(Errno::EBADF),
+        "read the flags of /no/flags",
+        &Errno::EBADF.to_string(),
+    );
+}
+
+#[test]
+fn a_refused_descriptor_is_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    fs::write(&path, DIGITS).unwrap();
+    let file = descriptor(&path, OFlag::O_APPEND.bits());
+    assert_eq!(open_flags_of(&path).len(), 1);
+    LocalFile::from_file(file, path.clone()).unwrap_err();
+    assert_eq!(open_flags_of(&path), Vec::<i32>::new());
+}
+
+#[test]
+fn a_file_from_a_descriptor_leaves_no_descriptor_open_when_it_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    fs::write(&path, DIGITS).unwrap();
+    let file = LocalFile::from_file(descriptor(&path, 0), path.clone()).unwrap();
+    assert_eq!(open_flags_of(&path).len(), 1);
+    drop(file);
+    assert_eq!(open_flags_of(&path), Vec::<i32>::new());
 }
