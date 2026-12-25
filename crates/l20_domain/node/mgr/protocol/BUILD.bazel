@@ -32,6 +32,7 @@ space_rust_library(
         "src/capture_receipt.rs",
         "src/execution_fence.rs",
         "src/lib.rs",
+        "src/volume_slot_refusal.rs",
         "src/volume_stamp.rs",
     ],
     aliases = {
@@ -61,6 +62,7 @@ space_rust_test(
         "src/capture_receipt.rs",
         "src/execution_fence.rs",
         "src/lib.rs",
+        "src/volume_slot_refusal.rs",
         "src/volume_stamp.rs",
     ],
     aliases = {

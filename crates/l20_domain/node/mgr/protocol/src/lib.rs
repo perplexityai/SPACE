@@ -2,9 +2,9 @@
 //! and service stubs; the execution-fence and instance-target domain types
 //! with their proto conversions; `execution_preflight_result` with its limit
 //! and the deprecated execution-authority header constant; the cache-disk
-//! scheduling effect with the `CacheDiskStatus` methods that derive it; and
-//! the compare of the node's list of a sandbox's volumes with the control
-//! plane's stamp.
+//! scheduling effect with the `CacheDiskStatus` methods that derive it; the
+//! words that say why a disk slot call was refused; and the compare of the
+//! node's list of a sandbox's volumes with the control plane's stamp.
 //!
 //! It is its own crate so code that speaks the contract without dialing
 //! node-manager's socket need not link the client's connection and retry
@@ -27,6 +27,7 @@ pub mod proto {
 
 pub mod capture_receipt;
 pub mod execution_fence;
+pub mod volume_slot_refusal;
 pub mod volume_stamp;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -125,6 +125,13 @@ service NodeManager {
   rpc PauseSandbox(PauseSandboxRequest) returns (PauseSandboxResponse);
   // Resume the VM (thaw vCPUs).
   rpc ResumeSandbox(ResumeSandboxRequest) returns (ResumeSandboxResponse);
+  // Read one disk slot of a running sandbox: what the slot's path shows
+  // inside the jail, and what the node manager holds in memory of the volume
+  // in the slot. Changes nothing. A slot is a drive the VM started with; its
+  // file in the jail is a placeholder until a volume's file is shown over it.
+  // A refusal names its cause in the "x-space-volume-slot-cause" metadata
+  // value.
+  rpc GetVolumeSlot(GetVolumeSlotRequest) returns (GetVolumeSlotResponse);
   // Read VM state through the node's runtime adapter without granting the
   // caller access to the runtime's control socket.
   rpc GetVmState(GetVmStateRequest) returns (GetVmStateResponse);
@@ -1343,6 +1350,57 @@ message ResumeSandboxRequest {
   ExecutionFence execution_fence = 2;
 }
 message ResumeSandboxResponse {}
+
+// st_dev, st_ino and st_size of the file that a slot's path shows inside the
+// jail.
+message VolumeSlotFile {
+  uint64 device = 1;
+  uint64 inode = 2;
+  uint64 size_bytes = 3;
+}
+
+message GetVolumeSlotRequest {
+  string sandbox_id = 1;
+  ExecutionFence execution_fence = 2;
+  uint32 slot_index = 3;
+}
+
+// What the node manager holds in memory of the volume in a slot. It does not
+// outlive the node manager's process.
+enum VolumeSlotHeld {
+  // The node manager cannot say: the jail was not looked at or shows a file
+  // and no volume is held, or a volume is held and the guest has not been
+  // asked anything about it. Never read as mountable or as empty.
+  VOLUME_SLOT_HELD_NOT_KNOWN = 0;
+  // The slot is empty: the jail was looked at and the slot shows its
+  // placeholder, and the node manager holds no volume for it. After a restart
+  // of the node manager its memory is gone, and this rests on the look.
+  VOLUME_SLOT_HELD_NONE = 1;
+  // The last call to the guest for this volume, sent or about to be sent, is
+  // a mount.
+  VOLUME_SLOT_HELD_MOUNTABLE = 2;
+  // The last call to the guest for this volume, sent or about to be sent, is
+  // an unmount.
+  VOLUME_SLOT_HELD_LEAVING = 3;
+}
+
+message GetVolumeSlotResponse {
+  // Set only when file_read: the file the slot's path shows. Unset with
+  // file_read: the slot shows its placeholder.
+  VolumeSlotFile bound = 1;
+  // False: the sandbox's lock was held by another call, so the jail was not
+  // looked at and "bound" says nothing.
+  bool file_read = 2;
+  VolumeSlotHeld held = 3;
+  // Set with MOUNTABLE and LEAVING: the volume, and the counter of the
+  // command that the last call to the guest is part of.
+  string volume_id = 4;
+  uint64 counter = 5;
+  // The sandbox and the execution that the answer speaks for. The execution
+  // was the sandbox's current one after both parts were read.
+  string sandbox_id = 6;
+  string execution_id = 7;
+}
 
 // Runtime-neutral disk I/O token buckets; adapters reject unsupported limits.
 message DriveRateLimit {

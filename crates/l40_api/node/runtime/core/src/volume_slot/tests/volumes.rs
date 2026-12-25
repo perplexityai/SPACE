@@ -14,8 +14,10 @@ use crate::volume_slot::record::{
 use crate::volume_slot::volumes::{
     AttachInput, AttachVolume, DetachInput, DetachVolume, DiskAfter, GuestError, GuestMount,
     GuestUnmount, GuestVolumes, RecordedAccess, RecordedHold, RestoreError, SandboxVolumes,
-    VolumeAttachOutcome, VolumeDetachOutcome, recorded_hold,
+    SlotAnswer, SlotHolder, SlotReader, VolumeAttachOutcome, VolumeDetachOutcome, recorded_hold,
 };
+
+mod slot_reader;
 
 const SANDBOX: &str = "sandbox-1";
 
@@ -126,11 +128,22 @@ struct FakeGuest {
     parked: Arc<AtomicBool>,
     // What is mounted at each path: the slot and the volume of the disk.
     mounted: Mounted,
+    // While a reader is set, the guest asks it in each call and notes the
+    // answer.
+    reader: Arc<Mutex<Option<SlotReader>>>,
+    asked: Arc<Mutex<Vec<(&'static str, SlotAnswer)>>>,
 }
 
 type Mounted = Arc<Mutex<BTreeMap<String, (u8, String)>>>;
 
 impl FakeGuest {
+    fn ask(&self, call: &'static str, slot: u8) {
+        if let Some(reader) = self.reader.lock().unwrap().as_ref() {
+            let answer = reader.answer(slot);
+            self.asked.lock().unwrap().push((call, answer));
+        }
+    }
+
     fn holds_files(&self, path: &str) -> bool {
         self.not_empty
             .lock()
@@ -158,6 +171,7 @@ impl GuestVolumes for FakeGuest {
     }
 
     async fn mount(&self, mount: &GuestMount) -> Result<(), GuestError> {
+        self.ask("mount", mount.slot);
         note(
             &self.calls,
             format!(
@@ -179,6 +193,7 @@ impl GuestVolumes for FakeGuest {
         let (slot, volume, path) = (unmount.slot, &unmount.volume_id, &unmount.path);
         let line = format!("guest unmount slot={slot} volume={volume} path={path}");
         note(&self.calls, line);
+        self.ask("unmount", slot);
         guest_answer(&self.unmounts).await?;
         let mut mounted = self.mounted.lock().unwrap();
         if mounted.get(path) == Some(&(slot, volume.clone())) {
@@ -197,6 +212,8 @@ struct Volumes {
     unmounts: Answers,
     parked: Arc<AtomicBool>,
     mounted: Mounted,
+    reader: Arc<Mutex<Option<SlotReader>>>,
+    asked: Arc<Mutex<Vec<(&'static str, SlotAnswer)>>>,
     record_writes: Answers,
     counter_writes: Answers,
     mark_writes: Answers,
@@ -338,6 +355,8 @@ fn volumes_of(sandbox_id: &str, count: u8) -> Volumes {
         unmounts: guest.unmounts.clone(),
         parked: guest.parked.clone(),
         mounted: guest.mounted.clone(),
+        reader: guest.reader.clone(),
+        asked: guest.asked.clone(),
         record_writes: Answers::default(),
         counter_writes: Answers::default(),
         mark_writes: Answers::default(),

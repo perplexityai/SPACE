@@ -236,6 +236,7 @@ space_rust_test(
         "src/volume_slot/record/tests.rs",
         "src/volume_slot/tests.rs",
         "src/volume_slot/tests/volumes.rs",
+        "src/volume_slot/tests/volumes/slot_reader.rs",
         "src/volume_slot/volumes.rs",
     ],
     aliases = {

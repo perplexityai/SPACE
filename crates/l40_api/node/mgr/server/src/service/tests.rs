@@ -1286,6 +1286,7 @@ pub(super) mod service_tests {
             cleanup_operations: CleanupOperationRegistry::default(),
             orphan_inventory: orphan_inventory::OrphanInventory::default(),
             snapshot_inventory: snapshot_inventory::SnapshotInventory::default(),
+            volume_slot_readers: Default::default(),
             encrypted_capture_io: None,
             #[cfg(target_os = "linux")]
             firewall_sync: None,

@@ -278,6 +278,7 @@ pub struct NodeManagerService {
     cleanup_operations: cleanup_inspect::CleanupOperationRegistry,
     orphan_inventory: orphan_inventory::OrphanInventory,
     snapshot_inventory: snapshot_inventory::SnapshotInventory,
+    volume_slot_readers: volume_slots::SlotReaders,
     #[cfg(test)]
     encrypted_capture_io: Option<snapshots::EncryptedCaptureTestIo>,
     #[cfg(target_os = "linux")]
@@ -540,6 +541,7 @@ impl NodeManagerService {
             cleanup_operations: cleanup_inspect::CleanupOperationRegistry::new(task_tracker),
             orphan_inventory: orphan_inventory::OrphanInventory::default(),
             snapshot_inventory: snapshot_inventory::SnapshotInventory::default(),
+            volume_slot_readers: Default::default(),
             #[cfg(test)]
             encrypted_capture_io: None,
             #[cfg(target_os = "linux")]
@@ -938,6 +940,7 @@ mod tests;
 pub(crate) mod trusted_paths;
 mod usage;
 pub(crate) mod validation;
+mod volume_slots;
 
 pub(crate) use cleanup_helpers::RetainedCacheCleanupError;
 pub(crate) use cleanup_helpers::neutralize_retained_cache_owned_by_uid;
