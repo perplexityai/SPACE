@@ -965,19 +965,48 @@ async fn start_user_recovery_with_the_longest_timeout_retries_until_the_kernel_a
 }
 
 #[tokio::test(start_paused = true)]
-async fn start_user_recovery_retries_eintr_with_no_pause_and_no_deadline() {
+async fn start_user_recovery_retries_eintr_with_no_pause_before_the_deadline() {
     let start = tokio::time::Instant::now();
-    let mut ctrl = ctrl_of(
-        7,
-        [
-            Reply::completes(-libc::EINTR),
-            Reply::completes(-libc::EINTR),
-            Reply::completes(0),
-        ],
-    );
-    ctrl.start_user_recovery(Duration::ZERO).await.unwrap();
+    // The longest timeout sets no deadline.
+    for timeout in [Duration::from_secs(1), Duration::MAX] {
+        let mut ctrl = ctrl_of(
+            7,
+            [
+                Reply::completes(-libc::EINTR),
+                Reply::completes(-libc::EINTR),
+                Reply::completes(0),
+            ],
+        );
+        ctrl.start_user_recovery(timeout).await.unwrap();
+        assert_eq!(ctrl.port.sent(), vec![bare(START_USER_RECOVERY, 7, 0); 3]);
+    }
     assert_eq!(start.elapsed(), Duration::ZERO);
-    assert_eq!(ctrl.port.sent(), vec![bare(START_USER_RECOVERY, 7, 0); 3]);
+}
+
+fn assert_recovery_unknown(error: &CtrlError) {
+    let text = "start_user_recovery ctrl cmd: the outcome is unknown";
+    assert_lost(error, CtrlOp::StartUserRecovery, text);
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_user_recovery_sends_nothing_after_eintr_at_the_deadline() {
+    // The first command is sent also when the deadline is its start.
+    let mut ctrl = ctrl_of(7, [Reply::completes(-libc::EINTR)]);
+    let error = ctrl.start_user_recovery(Duration::ZERO).await.unwrap_err();
+    assert_recovery_unknown(&error);
+    assert_eq!(ctrl.port.sent(), vec![bare(START_USER_RECOVERY, 7, 0)]);
+
+    // The answer comes when the deadline is reached.
+    let mut ctrl = ctrl_of(7, [Reply::completes(-libc::EINTR).later()]);
+    let port = Arc::clone(&ctrl.port);
+    let timeout = Duration::from_secs(1);
+    let mut call = pin!(ctrl.start_user_recovery(timeout));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(call.as_mut().poll(&mut context).is_pending());
+    tokio::time::advance(timeout).await;
+    port.complete();
+    assert_recovery_unknown(&call.await.unwrap_err());
+    assert_eq!(port.sent(), vec![bare(START_USER_RECOVERY, 7, 0)]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1591,25 +1620,25 @@ fn lost() -> Reply {
 async fn a_lost_completion_is_lost_and_a_command_not_sent_is_submit() {
     let mut ctrl = ctrl_of(7, [lost()]);
     let error = ctrl.add_dev().await.unwrap_err();
-    let text = "add_dev ctrl cmd: the completion did not come back";
+    let text = "add_dev ctrl cmd: the outcome is unknown";
     assert_lost(&error, CtrlOp::AddDev, text);
     let mut ctrl = ctrl_of(7, [ebadf()]);
     let error = ctrl.add_dev().await.unwrap_err();
     assert_not_sent(&error, CtrlOp::AddDev, "send add_dev ctrl cmd to ring");
     let mut ctrl = ctrl_of(7, [lost()]);
     let error = ctrl.del_dev().await.unwrap_err();
-    let text = "del_dev ctrl cmd: the completion did not come back";
+    let text = "del_dev ctrl cmd: the outcome is unknown";
     assert_lost(&error, CtrlOp::DelDev, text);
     let mut ctrl = ctrl_of(7, [ebadf()]);
     let error = ctrl.del_dev().await.unwrap_err();
     assert_not_sent(&error, CtrlOp::DelDev, "send del_dev ctrl cmd to ring");
     let mut ctrl = ctrl_of(7, [lost()]);
     let error = ctrl.stop_dev().await.unwrap_err();
-    let text = "stop_dev ctrl cmd: the completion did not come back";
+    let text = "stop_dev ctrl cmd: the outcome is unknown";
     assert_lost(&error, CtrlOp::StopDev, text);
     let ctrl = ctrl_of(7, [lost()]);
     let error = ctrl.get_features().await.unwrap_err();
-    let text = "get_features ctrl cmd: the completion did not come back";
+    let text = "get_features ctrl cmd: the outcome is unknown";
     assert_lost(&error, CtrlOp::GetFeatures, text);
 }
 

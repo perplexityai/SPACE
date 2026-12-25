@@ -125,7 +125,8 @@ Test names are module paths in this crate.
    a command that did not reach the kernel (`Submit`, from
    `PortError::NotSent`), one whose completion did not come back, so that the
    state of the device in the kernel is unknown (`Lost`, from
-   `PortError::CompletionLost`), and one that the kernel completed with an
+   `PortError::CompletionLost`, and from `start_user_recovery` on an `EINTR`
+   at or after its deadline), and one that the kernel completed with an
    error (`Request`). `Submit` and `Request` keep the cause and its errno. No
    command is sent again after a `Lost`. A `Lost` confirms nothing: `del_dev`
    keeps the device id, and `start_dev` and `end_user_recovery` do not count
@@ -234,14 +235,15 @@ Test names are module paths in this crate.
     pauses are 5 of 10 ms, 10 of 100 ms, 10 of 500 ms and 24 of 1000 ms, less
     the last one.
     Test: `wait::added_tests::no_pause_follows_the_last_try`.
-23. The pause of `start_user_recovery` after `EBUSY` ends at the deadline, and
-    `EBUSY` sends no command at or after the deadline. Upstream pauses 20 ms
-    also past it, and then sends the command once more. The first command is
-    sent for every `timeout`, also `Duration::ZERO`. `EINTR` sends the command
-    again at any time.
+23. `start_user_recovery` sends no command at or after its deadline, but the
+    first one, which it sends for every `timeout`, also `Duration::ZERO`. The
+    pause after `EBUSY` ends at the deadline; upstream pauses 20 ms also past
+    it, and then sends the command once more. An `EINTR` at or after the
+    deadline fails with `CtrlError::Lost`; upstream sends the command again.
     Tests: `ctrl::added_tests::start_user_recovery_ends_its_pause_at_the_deadline_and_sends_no_more`,
-    `ctrl::added_tests::start_user_recovery_fails_with_ebusy_when_the_timeout_is_over`
-    and `ctrl::added_tests::start_user_recovery_retries_eintr_with_no_pause_and_no_deadline`.
+    `ctrl::added_tests::start_user_recovery_fails_with_ebusy_when_the_timeout_is_over`,
+    `ctrl::added_tests::start_user_recovery_sends_nothing_after_eintr_at_the_deadline`
+    and `ctrl::added_tests::start_user_recovery_retries_eintr_with_no_pause_before_the_deadline`.
 24. After a `del_dev` that succeeded the handle holds no device id:
     `dev_info.dev_id` is `u32::MAX`, and the rest of `dev_info` stays. The
     number can be another device's from then on. A later device command of
@@ -271,7 +273,10 @@ Test names are module paths in this crate.
 25. After a `Lost` the kernel may have acted. After an `add_dev` with an id that
     the kernel chose, nothing in this crate finds that device again. The way to
     find it belongs to the unit of work that adds the port on a real ring.
-    Test: `ctrl::added_tests::a_lost_completion_confirms_nothing`.
+    After a `start_user_recovery` that ends in `Lost` on an `EINTR`, the
+    recovery may or may not have begun.
+    Tests: `ctrl::added_tests::a_lost_completion_confirms_nothing` and
+    `ctrl::added_tests::start_user_recovery_sends_nothing_after_eintr_at_the_deadline`.
 
 ## Known behaviour, as upstream
 
@@ -282,14 +287,14 @@ Test names are module paths in this crate.
    host.
    Tests: `ctrl::added_tests::start_dev_sends_the_process_id_and_retries_on_eintr`
    and `ctrl::added_tests::end_user_recovery_sends_the_process_id_and_retries_on_eintr`.
-2. Four commands are sent again after an `EINTR` answer, with no limit and no
-   pause: `del_dev`, `start_dev`, `end_user_recovery` and
-   `start_user_recovery`. The deadline and the pause of `start_user_recovery`
-   are for `EBUSY` only.
+2. Four commands are sent again after an `EINTR` answer, with no pause:
+   `del_dev`, `start_dev`, `end_user_recovery` and `start_user_recovery`. The
+   first three have no limit. `start_user_recovery` stops at its deadline,
+   which upstream does not (item 23 above).
    Tests: `ctrl::added_tests::del_dev_sends_the_command_again_while_the_kernel_answers_eintr`,
    `ctrl::added_tests::start_dev_sends_the_process_id_and_retries_on_eintr`,
    `ctrl::added_tests::end_user_recovery_sends_the_process_id_and_retries_on_eintr`
-   and `ctrl::added_tests::start_user_recovery_retries_eintr_with_no_pause_and_no_deadline`.
+   and `ctrl::added_tests::start_user_recovery_retries_eintr_with_no_pause_before_the_deadline`.
 
 ## Not ported
 

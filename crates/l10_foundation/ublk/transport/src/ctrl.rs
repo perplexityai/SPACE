@@ -485,10 +485,13 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
     ///
     /// The kernel returns `EBUSY` until the previous ublk server has released
     /// `/dev/ublkcN` and the device is quiesced, so retry until `timeout`.
-    /// The pause between two tries ends at the deadline, and `EBUSY` sends no
-    /// command at or after it. `EINTR` sends the command again at any time.
+    /// The first command is sent for every `timeout`, and no other command at
+    /// or after the deadline. The pause after `EBUSY` ends at the deadline.
+    /// `EINTR` sends the command again at once; at or after the deadline it
+    /// fails with [`CtrlError::Lost`] instead, because the kernel may have
+    /// acted on the command that a signal ended.
     /// A `timeout` too long for the clock to hold, such as [`Duration::MAX`],
-    /// sets no deadline: `EBUSY` is then retried without end.
+    /// sets no deadline: `EBUSY` and `EINTR` are then retried without end.
     pub async fn start_user_recovery(&mut self, timeout: Duration) -> Result<(), CtrlError> {
         let cmd = ublk_sys::ublksrv_ctrl_cmd {
             dev_id: self.device_id(CtrlOp::StartUserRecovery)?,
@@ -507,7 +510,13 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             .map_err(|error| CtrlOp::StartUserRecovery.failed(error))?;
             match res {
                 0 => return Ok(()),
-                errno if errno == -libc::EINTR => continue,
+                errno if errno == -libc::EINTR => {
+                    if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+                        return Err(CtrlError::Lost {
+                            op: CtrlOp::StartUserRecovery,
+                        });
+                    }
+                }
                 errno if errno == -libc::EBUSY => {
                     let pause = Duration::from_millis(20);
                     let Some(end) = deadline else {

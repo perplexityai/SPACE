@@ -277,9 +277,10 @@ pub enum CtrlError {
         #[source]
         source: io::Error,
     },
-    /// The completion of the command did not come back: the state of the
-    /// device in the kernel is unknown.
-    #[error("{op} ctrl cmd: the completion did not come back")]
+    /// The command was sent, and its outcome is not known: the state of the
+    /// device in the kernel is unknown. Its completion did not come back, or
+    /// `start_user_recovery` got `EINTR` at or after its deadline.
+    #[error("{op} ctrl cmd: the outcome is unknown")]
     Lost { op: CtrlOp },
     /// The kernel completed the command with a result other than 0.
     #[error("{op} ctrl request")]
