@@ -1,11 +1,13 @@
 use std::fs::Permissions;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Barrier, mpsc};
+use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+use nix::sys::stat::{SFlag, mknod};
+use pplx_space_atomic_file::AtomicWriteError;
 use tempfile::TempDir;
 
 use super::*;
@@ -13,6 +15,9 @@ use crate::tests::{assert_refused, id, malformed_as, record};
 use crate::{Check, FailReason, MAX_ID_BYTES, MAX_NAME_BYTES, MAX_TEXT_BYTES, Malformed, to_bytes};
 
 const BOOT: &str = "boot-a";
+
+/// The longest that a call may take before a test says that it hangs.
+const CAP: Duration = Duration::from_secs(10);
 
 fn open() -> (TempDir, RecordDir) {
     let temp = tempfile::tempdir().unwrap();
@@ -35,6 +40,29 @@ fn names(temp: &TempDir) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+fn started<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
+    let (done, is_done) = mpsc::channel();
+    thread::spawn(move || {
+        // The test may be gone when a late call ends.
+        let _gone = done.send(call());
+    });
+    is_done
+}
+
+/// The bytes and the inode of the file at `name`.
+fn file_at(temp: &TempDir, name: &str) -> (Vec<u8>, u64) {
+    let path = temp.path().join(name);
+    let inode = std::fs::metadata(&path).unwrap().ino();
+    (std::fs::read(&path).unwrap(), inode)
+}
+
+/// The inode of what is at `name`, without following a symlink.
+fn inode(temp: &TempDir, name: &str) -> u64 {
+    std::fs::symlink_metadata(temp.path().join(name))
+        .unwrap()
+        .ino()
 }
 
 /// The record file's bytes and inode. A call wrote nothing when both are as
@@ -468,20 +496,21 @@ fn no_recovery_time_is_lost_when_many_threads_note_one_each() {
 fn a_change_waits_for_the_lock_and_a_read_does_not() {
     let start = record(1);
     let (_temp, dir) = with(&start);
-    let (dir, start) = (&dir, &start);
+    let dir = Arc::new(dir);
     let held = dir.lock().unwrap();
-    let (done, is_done) = mpsc::channel();
-    thread::scope(|scope| {
-        scope.spawn(move || {
-            dir.set_phase(&start.identity(), Phase::Serving).unwrap();
-            done.send(()).unwrap();
-        });
-        let waited = is_done.recv_timeout(Duration::from_millis(200));
-        assert_eq!(waited, Err(mpsc::RecvTimeoutError::Timeout));
-        assert_eq!(dir.read(BOOT).unwrap(), Some(start.clone()));
-        drop(held);
-        is_done.recv().unwrap();
-    });
+    let (changes, identity) = (Arc::clone(&dir), start.clone());
+    let is_done = started(move || changes.set_phase(&identity.identity(), Phase::Serving));
+    let waited = is_done.recv_timeout(Duration::from_millis(200));
+    assert!(
+        matches!(waited, Err(mpsc::RecvTimeoutError::Timeout)),
+        "{waited:?}"
+    );
+    let reads = Arc::clone(&dir);
+    let read = started(move || reads.read(BOOT)).recv_timeout(CAP);
+    assert_eq!(read.expect("a read waited").unwrap(), Some(start));
+    drop(held);
+    let done = is_done.recv_timeout(CAP);
+    done.expect("the change did not end").unwrap();
     assert_eq!(dir.read(BOOT).unwrap().unwrap().phase, Phase::Serving);
 }
 
@@ -701,4 +730,340 @@ fn every_descriptor_that_the_crate_opens_is_closed_on_exec() {
         let flags = FdFlag::from_bits_retain(fcntl(file, FcntlArg::F_GETFD).unwrap());
         assert!(flags.contains(FdFlag::FD_CLOEXEC));
     }
+}
+
+#[test]
+fn a_caller_with_a_lower_bind_counter_or_owner_tag_is_refused() {
+    let start = record(1);
+    let (temp, dir) = with(&start);
+    let before = file(&temp);
+    let mut older = start.identity();
+    older.bind_counter -= 1;
+    let mut lower = start.identity();
+    lower.owner_tag -= 1;
+    let refused = dir.set_phase(&older, Phase::Serving);
+    assert_refused!(refused, RecordError::OtherBind);
+    assert_refused!(dir.remove(&older), RecordError::OtherBind);
+    let refused = dir.set_phase(&lower, Phase::Serving);
+    assert_refused!(refused, RecordError::OtherOwner);
+    assert_refused!(dir.remove(&lower), RecordError::OtherOwner);
+    assert_eq!(file(&temp), before);
+}
+
+#[test]
+fn a_seal_keeps_the_key_of_the_sealed_layer() {
+    let start = record(1);
+    let (_temp, dir) = with(&start);
+    let mut layer = sealed(1000);
+    layer.key = Some("layers/1000".into());
+    dir.seal(&start.identity(), id(1000), layer, next(1001))
+        .unwrap();
+    let there = dir.read(BOOT).unwrap().unwrap();
+    let last = there.layers.last().unwrap();
+    assert_eq!(last.key.as_deref(), Some("layers/1000"));
+}
+
+#[test]
+fn of_creates_at_once_exactly_one_wins_and_its_record_stays() {
+    for _round in 0..10 {
+        let (_temp, dir) = open();
+        let dir = &dir;
+        let winners: Vec<u64> = thread::scope(|scope| {
+            let creates: Vec<_> = (0..8_u64)
+                .map(|node| {
+                    scope.spawn(move || {
+                        let mut mine = record(1);
+                        mine.node_counter = node;
+                        dir.create(&mine).is_ok().then_some(node)
+                    })
+                })
+                .collect();
+            creates
+                .into_iter()
+                .filter_map(|create| create.join().unwrap())
+                .collect()
+        });
+        assert_eq!(winners.len(), 1, "{winners:?}");
+        let there = dir.read(BOOT).unwrap().unwrap();
+        assert_eq!(there.node_counter, winners[0]);
+    }
+}
+
+// A change that ran beside the remove would rename its record into place
+// after the remove unlinked the old one.
+#[test]
+fn a_record_that_was_removed_beside_changes_does_not_come_back() {
+    let start = record(1);
+    for round in 0..100 {
+        let (_temp, dir) = with(&start);
+        let (dir, start, begin) = (&dir, &start, &Barrier::new(5));
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(move || {
+                    begin.wait();
+                    for at in 0..200 {
+                        if dir.note_recovery(&start.identity(), at).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            begin.wait();
+            dir.remove(&start.identity()).unwrap();
+        });
+        assert_eq!(dir.read(BOOT).unwrap(), None, "round {round}");
+    }
+}
+
+/// The directory of `temp` through a descriptor that finds names and cannot
+/// be synced: `fsync` on an `O_PATH` descriptor fails with `EBADF`.
+fn cannot_sync(temp: &TempDir) -> RecordDir {
+    let flags = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+    let dir = nix::fcntl::open(temp.path(), flags, Mode::empty()).unwrap();
+    RecordDir { dir: dir.into() }
+}
+
+#[test]
+fn a_write_whose_real_directory_sync_fails_is_a_store_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let refused = cannot_sync(&temp).create(&record(1));
+    assert_refused!(
+        refused,
+        RecordError::Store(AtomicWriteError::SyncDirectory(_))
+    );
+}
+
+#[test]
+fn a_repeat_and_a_remove_whose_real_directory_sync_fails_are_io_errors() {
+    let start = record(1);
+    let (temp, _dir) = with(&start);
+    let dir = cannot_sync(&temp);
+    assert_refused!(dir.create(&start), RecordError::Io(_));
+    assert_refused!(dir.remove(&start.identity()), RecordError::Io(_));
+}
+
+#[test]
+fn a_remove_whose_unlink_fails_is_an_io_error_and_the_record_stays() {
+    if !pplx_space_test_env::unprivileged_or_skip("be refused an unlink in a directory") {
+        return;
+    }
+    let start = record(1);
+    let (temp, dir) = with(&start);
+    let before = file(&temp);
+    let set_mode = |mode| std::fs::set_permissions(temp.path(), Permissions::from_mode(mode));
+    set_mode(0o500).unwrap();
+    let refused = dir.remove(&start.identity());
+    set_mode(0o700).unwrap();
+    assert_refused!(refused, RecordError::Io(_));
+    assert_eq!(file(&temp), before);
+}
+
+/// One call of the crate, as a test makes it on a directory of `record(1)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Call {
+    Read,
+    Create,
+    SetPhase,
+    SetListVersion,
+    NoteRecovery,
+    Seal,
+    Remove,
+}
+
+const CALLS: [Call; 7] = [
+    Call::Read,
+    Call::Create,
+    Call::SetPhase,
+    Call::SetListVersion,
+    Call::NoteRecovery,
+    Call::Seal,
+    Call::Remove,
+];
+
+/// The four calls that go through `change`.
+const CHANGES: [Call; 4] = [
+    Call::SetPhase,
+    Call::SetListVersion,
+    Call::NoteRecovery,
+    Call::Seal,
+];
+
+impl Call {
+    /// Makes the call: a create of `record(1)`, or a change that has work to
+    /// do on `record(1)`.
+    fn run(self, dir: &RecordDir, identity: &Identity<'_>) -> Result<(), RecordError> {
+        match self {
+            Self::Read => dir.read(BOOT).map(drop),
+            Self::Create => dir.create(&record(1)),
+            Self::SetPhase => dir.set_phase(identity, Phase::Serving),
+            Self::SetListVersion => dir.set_list_version(identity, 9),
+            Self::NoteRecovery => dir.note_recovery(identity, 5).map(drop),
+            Self::Seal => dir.seal(identity, id(1000), sealed(1000), next(1001)),
+            Self::Remove => dir.remove(identity),
+        }
+    }
+}
+
+/// How a call ended, in a form that two tests can compare.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Outcome {
+    Done,
+    NoRecord,
+    NotAFile(&'static str),
+    Other(String),
+    /// The call did not end in [`CAP`].
+    Hung,
+}
+
+fn outcome(result: Option<Result<(), RecordError>>) -> Outcome {
+    match result {
+        None => Outcome::Hung,
+        Some(Ok(())) => Outcome::Done,
+        Some(Err(RecordError::NoRecord)) => Outcome::NoRecord,
+        Some(Err(RecordError::NotAFile(name))) => Outcome::NotAFile(name),
+        Some(Err(other)) => Outcome::Other(format!("{other:?}")),
+    }
+}
+
+fn in_time(dir: &Arc<RecordDir>, call: Call) -> Outcome {
+    let dir = Arc::clone(dir);
+    let is_done = started(move || {
+        let start = record(1);
+        call.run(&dir, &start.identity())
+    });
+    outcome(is_done.recv_timeout(CAP).ok())
+}
+
+/// What a test puts at a name of the crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    SymlinkToAFile,
+    DanglingSymlink,
+    Directory,
+    Fifo,
+}
+
+fn put(temp: &TempDir, name: &str, kind: Kind) {
+    let entry = temp.path().join(name);
+    let mode = Mode::from_bits_truncate(0o600);
+    match kind {
+        Kind::SymlinkToAFile => {
+            std::fs::write(temp.path().join("target"), b"the target").unwrap();
+            symlink("target", &entry).unwrap();
+        }
+        Kind::DanglingSymlink => symlink("absent", &entry).unwrap(),
+        Kind::Directory => std::fs::create_dir(&entry).unwrap(),
+        Kind::Fifo => mknod(entry.as_path(), SFlag::S_IFIFO, mode, 0).unwrap(),
+    }
+}
+
+fn expected(name: &str, with_record: bool, call: Call, refusal: &Outcome) -> Outcome {
+    let refusal = refusal.clone();
+    if name == RECORD_FILE {
+        // Every call opens the record's name first.
+        return refusal;
+    }
+    if call == Call::Read {
+        // A read opens the record's name only.
+        return Outcome::Done;
+    }
+    if name == LOCK_FILE {
+        return refusal;
+    }
+    // The pending name is opened by a write and by a remove only.
+    match (call, with_record) {
+        (Call::Remove, _) | (Call::Create, false) => refusal,
+        // The same record is there: the create is a repeat and writes nothing.
+        (Call::Create, true) => Outcome::Done,
+        (_, true) => refusal,
+        (_, false) => Outcome::NoRecord,
+    }
+}
+
+/// time as [`expected`] says, and the thing and the record must stay.
+fn every_call_with_a_strange_thing(kinds: &[Kind]) {
+    let start = record(1);
+    for name in [RECORD_FILE, PENDING_FILE, LOCK_FILE] {
+        for &kind in kinds {
+            for with_record in [false, true] {
+                let (temp, dir) = if with_record { with(&start) } else { open() };
+                if name == RECORD_FILE && with_record {
+                    // The thing takes the record's place.
+                    continue;
+                }
+                if name == LOCK_FILE && with_record {
+                    std::fs::remove_file(temp.path().join(LOCK_FILE)).unwrap();
+                }
+                put(&temp, name, kind);
+                let thing = inode(&temp, name);
+                let dir = Arc::new(dir);
+                for call in CALLS {
+                    let case = (name, kind, with_record, call);
+                    let wanted = expected(name, with_record, call, &Outcome::NotAFile(name));
+                    assert_eq!(in_time(&dir, call), wanted, "{case:?}");
+                }
+                let case = (name, kind, with_record);
+                assert_eq!(inode(&temp, name), thing, "{case:?}");
+                if name != LOCK_FILE && temp.path().join(LOCK_FILE).exists() {
+                    assert!(lock_is_free(&dir), "{case:?}");
+                }
+                if with_record && name != RECORD_FILE {
+                    let there = decode(&file(&temp).0).unwrap();
+                    assert_eq!(there, start, "{case:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_symlink_a_directory_or_a_fifo_at_a_name_of_the_crate_is_refused_by_every_call_in_time() {
+    let kinds = [
+        Kind::SymlinkToAFile,
+        Kind::DanglingSymlink,
+        Kind::Directory,
+        Kind::Fifo,
+    ];
+    every_call_with_a_strange_thing(&kinds);
+}
+
+#[test]
+fn a_lock_file_that_was_left_is_used_as_it_is_and_no_call_makes_another() {
+    let start = record(1);
+    let (temp, dir) = open();
+    std::fs::write(temp.path().join(LOCK_FILE), b"left by a stopped process").unwrap();
+    let before = file_at(&temp, LOCK_FILE);
+    dir.create(&start).unwrap();
+    for call in CHANGES {
+        call.run(&dir, &start.identity()).unwrap();
+    }
+    dir.remove(&start.identity()).unwrap();
+    dir.create(&start).unwrap();
+    assert_eq!(file_at(&temp, LOCK_FILE), before);
+    assert!(lock_is_free(&dir));
+
+    // The lock file that the crate makes is empty, and no other user has it.
+    let (temp, dir) = with(&start);
+    let made = std::fs::metadata(temp.path().join(LOCK_FILE)).unwrap();
+    assert_eq!((made.len(), made.mode() & 0o077), (0, 0));
+    let made = made.ino();
+    dir.remove(&start.identity()).unwrap();
+    dir.create(&start).unwrap();
+    assert_eq!(inode(&temp, LOCK_FILE), made);
+}
+
+#[test]
+fn a_seal_fills_the_last_place_of_the_layers_and_the_next_one_is_refused() {
+    let almost = record(MAX_LAYERS as u128 - 1);
+    let (temp, dir) = with(&almost);
+    let identity = almost.identity();
+    let last = dir.seal(&identity, id(1000), sealed(1000), next(1001));
+    assert!(last.is_ok(), "{last:?}");
+    let full = dir.read(BOOT).unwrap().unwrap();
+    assert_eq!(full.layers.len(), MAX_LAYERS);
+    assert_eq!(full.write.parent, Some(id(1000)));
+    let before = file(&temp);
+    let refused = dir.seal(&identity, id(1001), sealed(1001), next(1002));
+    assert_refused!(refused, RecordError::LayersFull);
+    assert_eq!(file(&temp), before);
 }

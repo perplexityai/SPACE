@@ -24,7 +24,9 @@
 //! [`MAX_RECORD_BYTES`] is [`RecordError::TooLarge`]. A file that is not one
 //! JSON map with one version is [`RecordError::Malformed`], whatever version
 //! it has. Of every other file the version is read first: a file of another
-//! version is refused for its version, whatever else it holds.
+//! version is refused for its version, whatever else it holds. A map that
+//! the parser cannot read whole, as one nested too deep, is `Malformed` too:
+//! that does not prove an older format, so do not delete a file for it.
 
 use std::collections::BTreeSet;
 use std::io;

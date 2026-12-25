@@ -93,9 +93,12 @@ pub struct NewWrite {
 /// directory that was opened, also when its path is renamed or replaced.
 ///
 /// A change locks [`LOCK_FILE`] for its whole run, so two changes never mix,
-/// in one process or in two. It writes the new record to [`PENDING_FILE`],
-/// syncs it, renames it over [`RECORD_FILE`] and syncs the directory. A
-/// reader takes no lock: it sees the old record or the new one, whole.
+/// in one process or in two, while the lock file stays. The lock is on the
+/// file and not on its name: when a hand unlinks it under a change that
+/// holds it, the next change makes a new file and locks that one, and the two
+/// run at once. A change writes the new record to [`PENDING_FILE`], syncs it,
+/// renames it over [`RECORD_FILE`] and syncs the directory. A reader takes no
+/// lock: it sees the old record or the new one, whole.
 #[derive(Debug)]
 pub struct RecordDir {
     dir: File,

@@ -410,3 +410,96 @@ fn an_error_shows_no_byte_of_the_file() {
         "the record file is malformed: Parse Malformed(Parse)"
     );
 }
+
+/// The record with every limit at its top, each text made of `fill`.
+fn largest(fill: char) -> Record {
+    let grown = |bytes: usize| fill.to_string().repeat(bytes / fill.len_utf8());
+    // The last 16 characters make each name another one.
+    let name = |number: usize| -> String {
+        let last = (0..16).map(|bit| if number >> bit & 1 == 0 { '"' } else { '\\' });
+        grown(MAX_NAME_BYTES - 16).chars().chain(last).collect()
+    };
+    let mut largest = record(MAX_LAYERS as u128);
+    largest.boot_id = grown(MAX_ID_BYTES);
+    largest.volume_id = grown(MAX_ID_BYTES);
+    largest.holder = grown(MAX_ID_BYTES);
+    largest.bind_counter = u64::MAX;
+    largest.list_version = u64::MAX;
+    largest.node_counter = u64::MAX;
+    for (number, layer) in largest.layers.iter_mut().enumerate() {
+        layer.size = u64::MAX;
+        layer.key = Some(grown(MAX_TEXT_BYTES));
+        let local = layer.local.as_mut().unwrap();
+        local.file = name(number);
+        assert!(local.digest.is_some());
+    }
+    assert!(largest.write.parent.is_some());
+    largest.write.data = name(MAX_LAYERS);
+    largest.write.index = name(MAX_LAYERS + 1);
+    largest.device_id = u32::MAX;
+    largest.owner_tag = u64::MAX;
+    largest.phase = Phase::Failed(FailReason::TriesUsedUp);
+    largest.recoveries = vec![u64::MAX; MAX_RECOVERIES];
+    largest
+}
+
+#[test]
+fn the_largest_record_is_700_460_bytes_and_one_more_of_anything_breaks_a_rule() {
+    type Grow = fn(&mut Record);
+    // By hand: 13 for the version, 269 + 271 + 268 for the three IDs,
+    // 3 * 36 for the three counters, 255 layers of 2,736 and their 254
+    // commas and the key with its brackets (697,946), 1,143 for the write
+    // file, 23 + 33 for the device and the owner, 35 for the phase, 350
+    // for the recoveries and 1 for the last brace.
+    let quotes = largest('"');
+    assert_eq!(quotes.check(), Ok(()));
+    let bytes = encode(&quotes).unwrap();
+    assert_eq!(bytes.len(), 700_460);
+    assert!(bytes.len() < MAX_RECORD_BYTES);
+    assert_eq!(decode(&bytes).unwrap(), quotes);
+    // No character takes more than two bytes for one of its own: the
+    // other one that is written as two is the same size, and the rest are
+    // smaller.
+    assert_eq!(encode(&largest('\\')).unwrap().len(), 700_460);
+    assert!(encode(&largest('a')).unwrap().len() < 700_460);
+    assert!(encode(&largest('é')).unwrap().len() < 700_460);
+    assert!(encode(&largest('\u{10348}')).unwrap().len() < 700_460);
+    // The shorter phases and the other reason make a smaller file.
+    let mut other = quotes.clone();
+    other.phase = Phase::Failed(FailReason::NotOurs);
+    assert!(encode(&other).unwrap().len() < 700_460);
+
+    let more: [(Grow, Check); 8] = [
+        (|record| record.boot_id.push('"'), Check::BootId),
+        (|record| record.volume_id.push('"'), Check::VolumeId),
+        (|record| record.holder.push('"'), Check::Holder),
+        (
+            |record| record.layers[254].key.as_mut().unwrap().push('"'),
+            Check::Key,
+        ),
+        (
+            |record| record.layers[254].local.as_mut().unwrap().file.push('"'),
+            Check::Name,
+        ),
+        (|record| record.write.data.push('"'), Check::Name),
+        (|record| record.write.index.push('"'), Check::Name),
+        (|record| record.recoveries.push(0), Check::RecoveryCount),
+    ];
+    for (grow, check) in more {
+        let mut grown = quotes.clone();
+        grow(&mut grown);
+        assert_eq!(grown.check(), Err(check));
+        assert!(matches!(encode(&grown), Err(RecordError::Invalid(found)) if found == check));
+    }
+    let mut one_more = quotes.clone();
+    let mut layer = one_more.layers[0].clone();
+    layer.id = id(256);
+    layer.local = None;
+    one_more.layers.insert(0, layer);
+    assert_eq!(one_more.check(), Err(Check::LayerCount));
+    // A digest of 65 characters.
+    let mut longer = quotes;
+    let digest = longer.layers[0].local.as_mut().unwrap().digest.as_mut();
+    digest.unwrap().push('0');
+    assert_eq!(longer.check(), Err(Check::Digest));
+}
