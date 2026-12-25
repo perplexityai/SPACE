@@ -2,12 +2,12 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L157-175 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L195-579 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L606-766 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L812-860 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L951-1073 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1189-1418 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1550-1553 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1637-1798 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1809-1828 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1836-1839 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1809-1839 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1844-1846 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1909-1909 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
@@ -719,6 +719,62 @@ impl LSMTFile {
         Ok(())
     }
 
+    /// Not in the ported source, which makes one query and cuts its count of sectors to
+    /// 32 bits: the mappings of the sectors from `begin_blk` to `end_blk`, from queries
+    /// whose count fits 32 bits.
+    async fn lookup_sectors(&self, begin_blk: u64, end_blk: u64) -> Vec<SegmentMapping> {
+        let mut mappings = Vec::new();
+        let idx = self.index.read().await;
+        let mut blk = begin_blk;
+        while blk < end_blk {
+            let count = u32::try_from(end_blk - blk).unwrap_or(u32::MAX);
+            idx.lookup(Segment::new(blk, count), &mut mappings);
+            blk += u64::from(count);
+        }
+        mappings
+    }
+
+    pub async fn data_stat(&self) -> Result<DataStat> {
+        let total = if self.file_type == LSMTFileType::HybridReadWrite {
+            self.rw_data_append_offset
+                .load(Ordering::Acquire)
+                .saturating_sub(HEADER_SIZE)
+        } else {
+            self.rw_data_file.size().await?.saturating_sub(HEADER_SIZE)
+        };
+        let virtual_size = self.virtual_size.load(Ordering::Acquire);
+        let mappings = self
+            .lookup_sectors(0, virtual_size.div_ceil(ALIGNMENT))
+            .await;
+        let valid_blocks: u64 = mappings
+            .iter()
+            .map(|m| m.length() as u64 * (!m.zeroed as u64))
+            .sum();
+        Ok(DataStat {
+            total_data_size: total,
+            valid_data_size: valid_blocks * ALIGNMENT,
+        })
+    }
+
+    pub async fn seek_data(&self, begin: u64, end: u64, segs: &mut Vec<Segment>) -> Result<usize> {
+        if end <= begin {
+            return Ok(0);
+        }
+        let begin_blk = begin / ALIGNMENT;
+        let end_blk = end.div_ceil(ALIGNMENT);
+        if end_blk <= begin_blk {
+            return Ok(0);
+        }
+        let mappings = self.lookup_sectors(begin_blk, end_blk).await;
+        for m in mappings {
+            if m.zeroed {
+                continue;
+            }
+            segs.push(Segment::new(m.offset(), m.length()));
+        }
+        Ok(segs.len())
+    }
+
     /// Adds mappings to the index file, or to the group-commit buffer when one is
     /// set; the write to the index file goes through `writer`.
     async fn append_index_mappings_generic<W: FileWriter>(
@@ -1286,6 +1342,13 @@ impl VirtualFile for LSMTFile {
         let n = self.read_internal_into(offset, &mut buffer).await?;
         buffer.truncate(n);
         Ok(buffer.freeze())
+    }
+
+    async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        self.read_internal_into(offset, dst).await
     }
 
     async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {

@@ -18,6 +18,8 @@ mod port_local_offload;
 #[cfg(target_os = "linux")]
 mod port_readwrite_open;
 #[cfg(target_os = "linux")]
+mod port_readwrite_read;
+#[cfg(target_os = "linux")]
 mod port_readwrite_write;
 #[cfg(target_os = "linux")]
 mod port_release_space;

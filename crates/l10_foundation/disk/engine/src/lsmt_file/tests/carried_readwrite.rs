@@ -12,7 +12,8 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L2537-2627 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L2961-3033 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L3184-3202 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L3884-3890 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L3610-3706 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L3848-3904 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L3952-4012 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L5048-5077 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
@@ -729,11 +730,158 @@ async fn test_sparse_factory_without_index() {
     assert_eq!(&out[..], &payload[..]);
 }
 
+/// Helper: assert read_at and read_at_into return the same data.
+async fn assert_read_at_into_matches(file: &dyn VirtualFile, offset: u64, len: usize) {
+    let bytes_result = file.read_at(offset, len).await.expect("read_at failed");
+    let mut into_buf = vec![0u8; len];
+    let n = file
+        .read_at_into(offset, &mut into_buf)
+        .await
+        .expect("read_at_into failed");
+    assert_eq!(
+        n,
+        bytes_result.len(),
+        "read_at_into length mismatch at offset={offset} len={len}"
+    );
+    assert_eq!(
+        &into_buf[..n],
+        &bytes_result[..],
+        "read_at_into data mismatch at offset={offset} len={len}"
+    );
+}
+
+#[tokio::test]
+async fn test_lsmt_read_at_into_all_holes() {
+    let temp_dir = TempDir::new().unwrap();
+    let vsize = 64 * 1024u64;
+    let (_, _, lsmt) = create_lsmt_env(&temp_dir, vsize).await;
+
+    // Read from a region with no writes — should be all zeros.
+    assert_read_at_into_matches(&lsmt, 0, 4096).await;
+    assert_read_at_into_matches(&lsmt, 512, 512).await;
+    assert_read_at_into_matches(&lsmt, 0, vsize as usize).await;
+}
+
+#[tokio::test]
+async fn test_lsmt_read_at_into_single_write() {
+    let temp_dir = TempDir::new().unwrap();
+    let vsize = 64 * 1024u64;
+    let (_, _, lsmt) = create_lsmt_env(&temp_dir, vsize).await;
+
+    let data = vec![0xAA; 4096];
+    lsmt.write_at(4096, &data).await.unwrap();
+
+    // Exact read on written region
+    assert_read_at_into_matches(&lsmt, 4096, 4096).await;
+    // Read spanning hole + data
+    assert_read_at_into_matches(&lsmt, 0, 8192).await;
+    // Read spanning data + hole
+    assert_read_at_into_matches(&lsmt, 4096, 8192).await;
+}
+
+#[tokio::test]
+async fn test_lsmt_read_at_into_multiple_writes() {
+    let temp_dir = TempDir::new().unwrap();
+    let vsize = 64 * 1024u64;
+    let (_, _, lsmt) = create_lsmt_env(&temp_dir, vsize).await;
+
+    // Write several non-contiguous regions
+    let data_a = vec![0xAA; 512];
+    let data_b = vec![0xBB; 1024];
+    let data_c = vec![0xCC; 4096];
+    lsmt.write_at(512, &data_a).await.unwrap();
+    lsmt.write_at(2048, &data_b).await.unwrap();
+    lsmt.write_at(8192, &data_c).await.unwrap();
+
+    // Read spanning all three writes with holes in between
+    assert_read_at_into_matches(&lsmt, 0, 16384).await;
+    // Read individual segments
+    assert_read_at_into_matches(&lsmt, 512, 512).await;
+    assert_read_at_into_matches(&lsmt, 2048, 1024).await;
+    assert_read_at_into_matches(&lsmt, 8192, 4096).await;
+}
+
+#[tokio::test]
+async fn test_lsmt_read_at_into_beyond_eof() {
+    let temp_dir = TempDir::new().unwrap();
+    let vsize = 4096u64;
+    let (_, _, lsmt) = create_lsmt_env(&temp_dir, vsize).await;
+
+    // Read beyond virtual size — should return 0 bytes
+    let mut buf = vec![0xFFu8; 512];
+    let n = lsmt.read_at_into(vsize, &mut buf).await.unwrap();
+    assert_eq!(n, 0);
+
+    // Read straddling the end
+    assert_read_at_into_matches(&lsmt, 0, vsize as usize + 512).await;
+}
+
+#[tokio::test]
+async fn test_lsmt_read_at_into_empty_buffer() {
+    let temp_dir = TempDir::new().unwrap();
+    let vsize = 4096u64;
+    let (_, _, lsmt) = create_lsmt_env(&temp_dir, vsize).await;
+
+    let mut buf = [];
+    let n = lsmt.read_at_into(0, &mut buf).await.unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn test_read_partial_block() {
+    let dir = TempDir::new().unwrap();
+    let (_, _, lsmt) = create_lsmt_env(&dir, 16384).await;
+
+    let data = vec![0xAB; 4096];
+    lsmt.write_at(0, &data).await.unwrap();
+
+    let mut buf = vec![0u8; 512];
+    lsmt.read_at_into(512, &mut buf).await.unwrap();
+    assert_eq!(buf[0], 0xAB);
+}
+
+#[tokio::test]
+async fn test_write_multiple_blocks() {
+    let dir = TempDir::new().unwrap();
+    let (_, _, lsmt) = create_lsmt_env(&dir, 16384).await;
+
+    let data = vec![0xCD; 8192];
+    lsmt.write_at(0, &data).await.unwrap();
+
+    let mut buf = vec![0u8; 8192];
+    lsmt.read_at_into(0, &mut buf).await.unwrap();
+    assert_eq!(buf, data);
+}
+
+#[tokio::test]
+async fn test_read_at_vsize_boundary() {
+    let dir = TempDir::new().unwrap();
+    let (_, _, lsmt) = create_lsmt_env(&dir, 4096).await;
+
+    let mut buf = vec![0u8; 512];
+    let n = lsmt.read_at_into(4096, &mut buf).await.unwrap();
+    assert_eq!(n, 0);
+}
+
 #[tokio::test]
 async fn test_lsmt_size() {
     let dir = TempDir::new().unwrap();
     let (_, _, lsmt) = create_lsmt_env(&dir, 8192).await;
     assert_eq!(lsmt.size().await.unwrap(), 8192);
+}
+
+// Sparse LSMT files are rejected where the filesystem does not guarantee
+// that unwritten regions read back as holes; see
+// `sys::sparse_extents_are_reliable`. Lift this together with that gate.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_sparse_write_read() {
+    let dir = TempDir::new().unwrap();
+    let (_, lsmt) = create_sparse_lsmt_env(&dir, 16384).await;
+    lsmt.write_at(4096, &[0xAA; 512]).await.unwrap();
+    let mut buf = vec![0u8; 512];
+    lsmt.read_at_into(4096, &mut buf).await.unwrap();
+    assert_eq!(buf[0], 0xAA);
 }
 
 /// Create an LSMTFile whose data file is O_DIRECT; index file stays buffered.
