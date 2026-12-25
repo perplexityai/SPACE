@@ -71,6 +71,43 @@ Before enabling a service caller, verify incomplete-multipart lifecycle cleanup
 on its bucket/backend. Retain the file-backed selection for rollout and rollback.
 This API adds no persisted state, protobuf fields or database migration.
 
+## What errors and logs say of a failed call
+
+An answer of the store to a failed request has a status, an error code, a
+request id and a message. This crate repeats the first three and not the
+message:
+
+```text
+S3 get_object failed: status 403, code AccessDenied, request id 0A1B2C3D4E5F6071
+```
+
+- The HTTP status, the error code and the `x-amz-request-id` of the answer are
+  in the `ObjectStoreError` and in the log line of the failure. The message,
+  the rest of the body and the other headers are in neither.
+- A code is shown when it is 1 to 64 characters and a request id when it is 1
+  to 128, each of ASCII letters, digits, `.`, `_` and `-`. A value with another
+  form reads `not-shown`. A value that the answer did not have reads `none`.
+- A call that failed with no answer (a refused connection, a timeout, a body
+  that was cut) says its cause: up to 8 short texts of plain words. A text of
+  the cause with another form, such as one that holds a URL, reads
+  `(not shown)`.
+- The `error_code` tag of `object_store.s3.error` takes a code only from a fixed
+  list. Any other code is counted as `other`, so a code that the store makes up
+  adds no time series.
+- A log line names the endpoint as its host and port. A multipart upload id and
+  an entity tag from the store are logged only in the form of such a value;
+  requests still carry them as the store gave them.
+- What the crate decides on an error code (a missing object, a refused
+  credential, a failed condition, a throttled request) reads the code as the
+  store sent it.
+
+`StoreFailure::of` reads the same three values from an SDK error for a caller
+that reports a failed S3 call of its own.
+
+The check of a code and of a request id is a check of form. It does not know
+the credentials of the call, so it cannot tell a short value of letters and
+digits from a code.
+
 ## Validation
 
 `cargo test -p pplx-space-object-store` runs the real AWS SDK against local HTTP

@@ -36,6 +36,12 @@ const ERROR_CODE_MAX_LEN: usize = 64;
 /// Longest request id that is shown.
 const REQUEST_ID_MAX_LEN: usize = 128;
 
+/// Longest multipart upload id that is shown.
+const UPLOAD_ID_MAX_LEN: usize = 256;
+
+/// Longest entity tag that is shown.
+const ETAG_MAX_LEN: usize = 128;
+
 /// Most texts of one cause chain that are shown.
 const CAUSE_MAX_LINKS: usize = 8;
 
@@ -53,7 +59,7 @@ const CAUSE_MARKS: &[u8] = b" .,:;()[]'_-/";
 const CAUSE_NOT_SHOWN: &str = "(not shown)";
 
 /// Header in which S3 and the stores that speak its protocol name a request.
-const REQUEST_ID_HEADER: &str = "x-amz-request-id";
+pub(crate) const REQUEST_ID_HEADER: &str = "x-amz-request-id";
 
 /// Stands for a value of the store that has another form or length than the
 /// one allowed for it.
@@ -69,7 +75,7 @@ const NOT_BUILT: &str = "the request could not be built";
 
 /// Cause of a call that failed with no answer in a way this crate does not
 /// know.
-const NO_ANSWER: &str = "the call failed with no answer";
+pub(crate) const NO_ANSWER: &str = "the call failed with no answer";
 
 /// What an error or a log line says about one failed call to the store.
 ///
@@ -187,6 +193,27 @@ pub(crate) fn shown_error_code(code: &str) -> &str {
 pub(crate) fn shown_request_id(id: &str) -> &str {
     if is_plain_name(id, REQUEST_ID_MAX_LEN, b"._-") {
         id
+    } else {
+        NOT_SHOWN
+    }
+}
+
+/// `id` when it has the form of a multipart upload id, and a fixed word
+/// when it does not. For logs only: requests carry the id as the store gave
+/// it.
+pub(crate) fn shown_upload_id(id: &str) -> &str {
+    if is_plain_name(id, UPLOAD_ID_MAX_LEN, b"._-~") {
+        id
+    } else {
+        NOT_SHOWN
+    }
+}
+
+/// `etag` when it has the form of an entity tag, and a fixed word when it
+/// does not. For logs only: requests carry the tag as the store gave it.
+pub(crate) fn shown_etag(etag: &str) -> &str {
+    if is_plain_name(etag, ETAG_MAX_LEN, b"\"._-") {
+        etag
     } else {
         NOT_SHOWN
     }

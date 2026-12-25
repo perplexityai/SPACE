@@ -77,6 +77,37 @@ fn a_request_id_is_shown_only_in_the_form_of_a_request_id() {
 }
 
 #[test]
+fn an_upload_id_is_shown_only_in_the_form_of_an_upload_id() {
+    let longest = "u".repeat(256);
+    for id in ["2~made-up.Upload_Id7", longest.as_str()] {
+        assert_eq!(shown_upload_id(id), id);
+    }
+    let too_long = "u".repeat(257);
+    for id in [
+        "",
+        too_long.as_str(),
+        "made up",
+        "made+up/token==",
+        "made&up",
+        "made\nup",
+    ] {
+        assert_eq!(shown_upload_id(id), "not-shown", "{id:?}");
+    }
+}
+
+#[test]
+fn an_entity_tag_is_shown_only_in_the_form_of_an_entity_tag() {
+    let longest = "e".repeat(128);
+    for etag in ["\"9b2cf535f27731c974343645a3985328-2\"", longest.as_str()] {
+        assert_eq!(shown_etag(etag), etag);
+    }
+    let too_long = "e".repeat(129);
+    for etag in ["", too_long.as_str(), "W/\"made-up\"", "made+up/token=="] {
+        assert_eq!(shown_etag(etag), "not-shown", "{etag:?}");
+    }
+}
+
+#[test]
 fn an_answer_reads_as_its_status_its_code_and_its_request_id() {
     let failure = StoreFailure::answered(403, Some("AccessDenied"), Some("4B1D6E2A9C3F5071"));
     assert_eq!(

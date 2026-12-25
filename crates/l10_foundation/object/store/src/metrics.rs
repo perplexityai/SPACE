@@ -1,9 +1,86 @@
 use pplx_space_metrics_emit::{counter, metric_vocabulary, tag};
 
+/// The values of the `error_code` tag, apart from [`OTHER_ERROR_CODE`].
+///
+/// An error code is text of the store, and a tag value that the store
+/// chooses is a new time series for each value. So the tag takes a code only
+/// from this list: the codes that this crate decides on, the codes of S3
+/// that tell an operator what failed, and the names this crate gives a
+/// failure that has no code.
+const ERROR_CODE_TAGS: &[&str] = &[
+    // What the crate reads as a missing object, a refused credential, a
+    // failed condition or a throttled request.
+    "AccessDenied",
+    "InvalidAccessKeyId",
+    "InvalidClientTokenId",
+    "NoSuchBucket",
+    "NoSuchKey",
+    "PreconditionFailed",
+    "RequestLimitExceeded",
+    "RequestThrottled",
+    "RequestThrottledException",
+    "SlowDown",
+    "Throttling",
+    "ThrottlingException",
+    "TooManyRequests",
+    "TooManyRequestsError",
+    "TooManyRequestsException",
+    // Other codes of S3.
+    "BadDigest",
+    "EntityTooLarge",
+    "EntityTooSmall",
+    "ExpiredToken",
+    "InternalError",
+    "InvalidArgument",
+    "InvalidDigest",
+    "InvalidObjectState",
+    "InvalidPart",
+    "InvalidPartOrder",
+    "InvalidRange",
+    "InvalidRequest",
+    "InvalidToken",
+    "MalformedXML",
+    "MethodNotAllowed",
+    "MissingContentLength",
+    "NoSuchUpload",
+    "NotImplemented",
+    "OperationAborted",
+    "RequestTimeTooSkewed",
+    "RequestTimeout",
+    "ServiceUnavailable",
+    "SignatureDoesNotMatch",
+    "TokenRefreshRequired",
+    "XAmzContentSHA256Mismatch",
+    // A failure with no code of the store.
+    "construction",
+    "dispatch",
+    "http_429",
+    "http_4xx",
+    "http_503",
+    "http_5xx",
+    "http_other",
+    "timeout",
+    "unknown",
+];
+
+/// The `error_code` tag of a code that is not in [`ERROR_CODE_TAGS`].
+const OTHER_ERROR_CODE: &str = "other";
+
+/// The value of the `error_code` tag for `code`: the code when it is one of
+/// [`ERROR_CODE_TAGS`], and `other` when it is not.
+fn error_code_tag(code: &str) -> &'static str {
+    ERROR_CODE_TAGS
+        .iter()
+        .copied()
+        .find(|known| *known == code)
+        .unwrap_or(OTHER_ERROR_CODE)
+}
+
 /// One S3 SDK error observed by the shared object-store client.
 ///
 /// Target bucket/key stays in structured logs, not metric tags, to keep
-/// custom metric cardinality bounded.
+/// custom metric cardinality bounded. For the same reason the `error_code`
+/// tag takes a code only from a fixed list; any other code reads `other`.
 pub fn s3_error(operation: &str, error_kind: &str, error_code: &str, http_status: &str) {
     counter(
         "object_store.s3.error",
@@ -11,7 +88,7 @@ pub fn s3_error(operation: &str, error_kind: &str, error_code: &str, http_status
         &[
             tag("operation", operation),
             tag("error_kind", error_kind),
-            tag("error_code", error_code),
+            tag("error_code", error_code_tag(error_code)),
             tag("http_status", http_status),
         ],
     );
@@ -64,3 +141,6 @@ pub fn s3_attempt_failed(operation: &str, failure_kind: S3AttemptFailureKind, wi
         ],
     );
 }
+
+#[cfg(test)]
+mod tests;

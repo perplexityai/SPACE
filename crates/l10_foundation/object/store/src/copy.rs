@@ -33,14 +33,14 @@
 //! written once.
 
 use aws_sdk_s3::types::CompletedMultipartUpload;
-use aws_smithy_types::error::display::DisplayErrorContext;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use tracing::{info, warn};
 
+use crate::failure::shown_upload_id;
 use crate::{
     AbortGuard, ObjectCredentials, ObjectMeta, ObjectStoreError, ObjectTarget, S3ObjectStore,
-    S3Operation, byte_range_header, classify_terminal_s3_error, collect_completed_parts,
-    download_chunk_ranges, observe_s3_error,
+    S3Operation, StoreFailure, byte_range_header, classify_terminal_s3_error,
+    collect_completed_parts, download_chunk_ranges, observe_s3_error,
 };
 
 /// Upper bound on the data one server-side copy request may carry.
@@ -144,7 +144,7 @@ impl S3ObjectStore {
                     if let Some(error) = classify_terminal_s3_error(&err, &source_label) {
                         return error;
                     }
-                    ObjectStoreError::Copy(DisplayErrorContext(&err).to_string())
+                    ObjectStoreError::Copy(StoreFailure::of(&err).to_string())
                 })?;
             return Ok(());
         }
@@ -208,7 +208,7 @@ impl S3ObjectStore {
                 if let Some(error) = classify_terminal_s3_error(&err, dest.key) {
                     return error;
                 }
-                ObjectStoreError::Multipart(DisplayErrorContext(&err).to_string())
+                ObjectStoreError::Multipart(StoreFailure::of(&err).to_string())
             })?;
         let upload_id = create
             .upload_id()
@@ -244,10 +244,10 @@ impl S3ObjectStore {
                     .await
                     .map_err(|err| {
                         observe_s3_error(S3Operation::UploadPartCopy, &bucket, &key, &err);
-                        let error = DisplayErrorContext(&err).to_string();
+                        let error = StoreFailure::of(&err).to_string();
                         warn!(
                             key,
-                            upload_id,
+                            upload_id = shown_upload_id(&upload_id),
                             part_number = range.part_number,
                             range = range_header,
                             error,
@@ -291,7 +291,7 @@ impl S3ObjectStore {
                 if let Some(error) = classify_terminal_s3_error(&err, dest.key) {
                     return error;
                 }
-                ObjectStoreError::Multipart(DisplayErrorContext(&err).to_string())
+                ObjectStoreError::Multipart(StoreFailure::of(&err).to_string())
             })?;
         abort.disarm();
         info!(
