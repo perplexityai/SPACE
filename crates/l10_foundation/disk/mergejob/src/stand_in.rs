@@ -43,12 +43,15 @@ pub(crate) enum Mode {
     Differ,
     /// The control plane says no.
     Refuse,
+    /// The call panics.
+    Panic,
 }
 
 struct Vol {
     directory: TempDir,
     list: Vec<ListLayer>,
     moved: bool,
+    epoch: u64,
 }
 
 #[derive(Default)]
@@ -134,9 +137,32 @@ impl World {
                 directory: tempfile::tempdir().unwrap(),
                 list: Vec::new(),
                 moved: false,
+                epoch: 0,
             },
         );
         self.seal(volume, layers);
+    }
+
+    /// The volume leaves and is served again with the same id and layers,
+    /// with no look of the driver between.
+    pub(crate) fn serve_anew(&self, volume: Uuid) {
+        {
+            let mut lists = self.lists();
+            let found = lists.get_mut(&volume).unwrap();
+            found.directory = tempfile::tempdir().unwrap();
+            found.epoch += 1;
+        }
+        self.changed();
+    }
+
+    /// Cuts the list back to its oldest `layers` layers.
+    pub(crate) fn cut(&self, volume: Uuid, layers: usize) {
+        self.lists().get_mut(&volume).unwrap().list.truncate(layers);
+        self.changed();
+    }
+
+    pub(crate) fn epoch(&self, volume: Uuid) -> u64 {
+        self.lists()[&volume].epoch
     }
 
     pub(crate) fn unserve(&self, volume: Uuid) {
@@ -220,7 +246,8 @@ impl World {
     /// the driver, under the list's lock.
     pub(crate) fn adopt(&self, process: &Process, volume: Uuid) -> bool {
         let mut lists = self.lists();
-        let Some(offer) = process.driver.ready_merge(volume).unwrap() else {
+        let epoch = lists[&volume].epoch;
+        let Some(offer) = process.driver.ready_merge(volume, epoch).unwrap() else {
             return false;
         };
         assert_eq!(offer.list_version, LIST_VERSION);
@@ -297,6 +324,7 @@ impl World {
                 .copied()
                 .unwrap_or(Mode::Answer)
         };
+        assert!(mode != Mode::Panic, "the stand-in panics");
         if mode == Mode::Hang {
             std::future::pending::<()>().await;
         }
@@ -317,6 +345,7 @@ impl ServedLists for World {
                 list: &found.list,
                 fence: 7,
                 moved: found.moved,
+                epoch: found.epoch,
             });
         }
     }

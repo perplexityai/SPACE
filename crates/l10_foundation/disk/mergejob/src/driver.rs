@@ -38,6 +38,9 @@ pub struct Served<'a> {
     pub fence: u64,
     /// The record marks the volume as moved to another holder.
     pub moved: bool,
+    /// Another number each time the volume is served anew. The driver then
+    /// gives up what it held of the volume and takes it up again.
+    pub epoch: u64,
 }
 
 pub trait ServedLists: Send + Sync + 'static {
@@ -114,6 +117,7 @@ struct Flight {
 }
 
 struct Volume {
+    epoch: u64,
     merge: Option<VolumeMerge>,
     moved: bool,
     /// When to ask next. Nothing: at the next change or call.
@@ -125,8 +129,9 @@ struct Volume {
 }
 
 impl Volume {
-    fn new() -> Self {
+    fn new(epoch: u64) -> Self {
         Self {
+            epoch,
             merge: None,
             moved: false,
             due: Some(Instant::now()),
@@ -349,8 +354,11 @@ where
     }
 
     /// The merged layer that a seal of `volume` may put in its run's place.
-    pub fn ready_merge(&self, volume: Uuid) -> Result<Option<Offer>, Error> {
-        match self.state().get_mut(&volume).and_then(|v| v.merge.as_mut()) {
+    /// Nothing until the driver has taken up the serving `epoch`.
+    pub fn ready_merge(&self, volume: Uuid, epoch: u64) -> Result<Option<Offer>, Error> {
+        let mut state = self.state();
+        let found = state.get_mut(&volume).filter(|v| v.epoch == epoch);
+        match found.and_then(|v| v.merge.as_mut()) {
             Some(merge) => Ok(merge.ready_merge()?),
             None => Ok(None),
         }
@@ -439,7 +447,11 @@ where
 
     fn look(&self, id: Uuid, served: Served<'_>, acts: &mut JoinSet<Ended>) {
         let mut state = self.state();
-        let volume = state.entry(id).or_insert_with(Volume::new);
+        let volume = state.entry(id).or_insert_with(|| Volume::new(served.epoch));
+        if volume.epoch != served.epoch {
+            volume.stop_act();
+            *volume = Volume::new(served.epoch);
+        }
         if served.moved && !volume.moved {
             volume.mark_moved();
         }

@@ -339,7 +339,7 @@ async fn an_adopted_merge_ends_the_alarm() {
     pass(30 * MINUTE).await;
     world.set(one, Call::Build, Mode::Answer);
     pass(30 * MINUTE).await;
-    let offer = process.driver.ready_merge(one).unwrap().unwrap();
+    let offer = process.driver.ready_merge(one, 0).unwrap().unwrap();
     process.driver.not_taken(one, offer.merged).unwrap();
     pass(MINUTE).await;
     assert!(world.adopt(&process, one));
@@ -491,4 +491,94 @@ async fn another_list_version_is_logged_refused_and_counted_as_one_drop() {
     ] {
         assert!(line.contains(&part), "{part} is not in {line}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panic_in_an_act_frees_the_gate_and_is_counted() {
+    for call in [Call::Build, Call::Register, Call::Upload] {
+        let world = World::new();
+        let (bad, good) = (volume(1), volume(2));
+        world.serve(bad, 150);
+        world.set(bad, call, Mode::Panic);
+        world.serve(good, 100);
+        let capture = capture_counters_guard();
+        let process = world.start();
+        pass(5 * MINUTE).await;
+        assert!(world.adopt(&process, good), "{call:?}");
+        // Each panic costs a try, so jobs are dropped and the alarm counts.
+        pass(60 * MINUTE).await;
+        let tries = world.times(bad, call).len();
+        assert!(tries >= 15, "{call:?}: {tries}");
+        assert!(!alarms(capture).is_empty(), "{call:?}");
+        // The one task still serves a volume that comes now.
+        world.serve(volume(3), 100);
+        world.seal(volume(3), 0);
+        pass(30 * MINUTE).await;
+        assert!(world.adopt(&process, volume(3)), "{call:?}");
+        process.stop().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_volume_served_anew_between_two_looks_is_taken_up_again() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Build, Mode::Hang);
+    let process = world.start();
+    world.until(one, Call::Build, 1).await;
+    world.serve_anew(one);
+    pass(MINUTE).await;
+    // The old build is given up and the new serving gets its own.
+    assert_eq!(world.times(one, Call::Build).len(), 2);
+    assert_eq!(world.job(one).1, 1);
+
+    // A stored layer of the old serving is not offered to the new one.
+    world.set(one, Call::Build, Mode::Answer);
+    pass(2 * ACT_PAST).await;
+    let epoch = world.epoch(one);
+    assert!(process.driver.ready_merge(one, epoch).unwrap().is_some());
+    world.serve_anew(one);
+    assert_eq!(process.driver.ready_merge(one, epoch + 1).unwrap(), None);
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_volume_that_always_fails_holds_no_good_one_back() {
+    let world = World::new();
+    let bad = volume(1);
+    world.serve(bad, 150);
+    world.set(bad, Call::Build, Mode::Fail);
+    let good: Vec<_> = (2..10).map(volume).collect();
+    for &one in &good {
+        world.serve(one, 100);
+    }
+    let process = world.start();
+    pass(10 * MINUTE).await;
+    for &one in &good {
+        assert!(world.adopt(&process, one), "{one}");
+    }
+    let before = world.times(bad, Call::Build).len();
+    pass(60 * MINUTE).await;
+    assert!(world.times(bad, Call::Build).len() > before);
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_at_or_below_64_is_not_asked_without_end() {
+    let world = World::new();
+    let (short, cut) = (volume(1), volume(2));
+    world.serve(short, 64);
+    world.serve(cut, 70);
+    world.set(cut, Call::Build, Mode::Fail);
+    let process = world.start();
+    world.until(cut, Call::Build, 1).await;
+    world.cut(cut, 64);
+    pass(24 * 60 * MINUTE).await;
+    let asked = world.times(cut, Call::Build).len();
+    assert!(asked <= 5, "{asked}");
+    pass(24 * 60 * MINUTE).await;
+    assert_eq!(world.times(cut, Call::Build).len(), asked);
+    assert!(world.times(short, Call::Build).is_empty());
+    process.stop().await;
 }

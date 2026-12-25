@@ -4,11 +4,11 @@
 
 ## What the caller gives
 
-`ServedLists` says which volumes are served. For each it gives the directory, the list of layers, the fence number and whether the record marks the volume as moved. Its `changes` channel says when any of that changed. The caller also fills the merge's `Helper`, `Registry`, `Uploader` and `LayerIds`, and hands over one `HelperGate`.
+`ServedLists` says which volumes are served. For each it gives the directory, the list of layers, the fence number, whether the record marks the volume as moved and an `epoch`, a number that changes each time the volume is served anew. Its `changes` channel says when any of that changed. The caller also fills the merge's `Helper`, `Registry`, `Uploader` and `LayerIds`, and hands over one `HelperGate`.
 
 `with_served` calls back under the lock that guards the volume's list, and the driver takes its own lock inside that call. So a caller may hold its list lock while it calls a method of `Driver`. It takes no other order of the two.
 
-`Helper::build` and `Uploader::upload` must end their work when their future is dropped. The driver drops an act at its time limit, at a volume that moved and at a volume that left.
+`Helper::build` and `Uploader::upload` must end their work when their future is dropped. The driver drops an act at its time limit, at a volume that moved, at a volume that left and at one that is served anew. A volume served anew is taken up again, and its alarm counts start again. `ready_merge` takes the epoch and gives nothing until the driver has taken that serving up.
 
 ## What the driver does
 
@@ -25,7 +25,7 @@ Seals stay with the caller: `ready_merge` gives the offer, and the caller answer
 | No run, unproven layers, or an offer waits | At the next change |
 | The helper gate is full | When an act ends, or after 1 minute |
 
-A list above 64 layers is never given up.
+A list above 64 layers is never given up. A list of 64 layers or fewer gets no new job with the default settings, and a job it already has ends after its tries. A clear that is owed is repeated until it is answered, however short the list. A panic inside an act ends that act only: it counts as a try and frees its place at the gate.
 
 The task wakes for a change, a call of the caller, the end of an act, a retry that is due or an alarm that holds, and for nothing else. A save that wrote nothing adds no layer and must not send a change, so it wakes nothing: no pick, no job and no file write.
 
