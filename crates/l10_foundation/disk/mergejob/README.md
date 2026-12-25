@@ -8,10 +8,15 @@
 
 `with_served` calls back under the lock that guards the volume's list, and the driver takes its own lock inside that call. So a caller may hold its list lock while it calls a method of `Driver`. It takes no other order of the two.
 
-`Helper::build` and `Uploader::upload` must end their work when their future is dropped. The driver drops an act at its time limit, at a volume that moved, at a volume that left and at one that is served anew. A volume served anew is taken up again, and its alarm counts start again. 
+`Helper::build` and `Uploader::upload` must end their work when their future is dropped. The driver drops an act at its time limit, at a volume that moved, at a volume that left and at one that is served anew. A volume served anew is taken up again, and its alarm counts start again.
+
+The driver also drops the act of a serving whose `ended` flag is set. Such a serving that stays in the list is driven no more: no act, no try, no call, no file write and no alarm. The next serving needs a new flag; one that is given a set flag is not driven either.
+
 The caller keeps the epoch of each serving it started and passes it with every call about that serving. `ready_merge` gives nothing for another serving than the driver holds. `adopted`, `refused`, `not_taken`, `list_cut` and `drop_job` refuse it with `OtherEpoch`, and with `NotTakenUp` when the driver holds none. `moved` refuses an earlier serving, and keeps a later one in mind until the driver looks at it, so it is not lost when it comes first.
 
-Until the driver has looked at a new serving it still holds the one before. The `ended` flag closes that gap: once it is set, `ready_merge` gives nothing, the other calls refuse that serving with `ServingEnded`, and the answer of an act that is still in flight is not written. The caller sets the flag under the lock of `with_served`, before it starts the next serving, and makes its calls under that lock too, or a serving can end while a call runs. The driver only reads the flag and calls nothing back.
+Until the driver has looked at a new serving it still holds the one before. The `ended` flag closes that gap: once it is set, `ready_merge` gives nothing, the other calls refuse that serving with `ServingEnded`, and the answer of an act that is still in flight is not written. The caller sets the flag under the lock of `with_served`, before it starts the next serving, and makes its calls under that lock too, or a serving can end while a call runs. The driver only reads the flag and calls nothing back. A caller that does not set it can act on the job of the next serving until the driver looks at that one.
+
+A volume that comes back with a new directory leaves the job file, the merged file and any prepared row of its first serving behind. The driver reads only the new directory and calls no clear for the old job.
 
 ## What the driver does
 
@@ -22,6 +27,7 @@ Seals stay with the caller: `ready_merge` gives the offer, and the caller answer
 | Case | Asked again |
 |---|---|
 | A step succeeded | At once |
+| The job could not be taken up | After 1 minute, doubled with each failure in a row, at most 15 |
 | A step failed or had no answer in time | After 1 minute |
 | A clear failed | After 1 minute, doubled with each failure, at most 15 |
 | A job was dropped | After 1 minute, doubled with each drop in a row, at most 15 |
@@ -36,6 +42,8 @@ The task wakes for a change, a call of the caller, the end of an act, a retry th
 |---|---|
 | Build, upload | 1 hour |
 | Register, clear | 1 minute |
+
+The driver sets these limits by dropping the act's future; the merge crate has none of its own. Only a build holds a place at the helper gate, so a hung upload holds back its own volume only.
 
 ## The alarm
 

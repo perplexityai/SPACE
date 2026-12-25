@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -787,5 +788,74 @@ async fn an_answer_that_comes_after_its_stay_ended_is_not_written() {
     // The new stay finds the job still built and registers it itself.
     assert_eq!(world.times(one, Call::Register).len(), 2);
     assert!(process.offer(one, 1).is_some());
+    process.stop().await;
+}
+
+// In the tests below the flag is set and the serving stays in the list.
+
+/// What an ended serving may not change: its calls and its files, the job file
+/// among them.
+fn traces(world: &World, one: Uuid) -> (Vec<usize>, BTreeMap<String, Vec<u8>>) {
+    let calls = [Call::Build, Call::Register, Call::Upload, Call::Clear];
+    let made = calls.map(|call| world.times(one, call).len());
+    (made.to_vec(), world.files(one))
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ended_serving_that_stays_listed_is_driven_no_more() {
+    let world = World::new();
+    let (one, two) = (volume(1), volume(2));
+    world.serve(one, 150);
+    world.set(one, Call::Build, Mode::Hang);
+    let process = world.start();
+    world.until(one, Call::Build, 1).await;
+    world.set_ended(one);
+    let before = traces(&world, one);
+    // Its build is stopped, so another volume gets the place at the gate.
+    world.serve(two, 100);
+    pass(5 * MINUTE).await;
+    assert!(world.adopt(&process, two));
+    let passes = world.passes();
+    for _ in 0..3 {
+        world.seal(one, 1);
+        pass(120 * MINUTE).await;
+    }
+    assert_eq!(traces(&world, one), before);
+    assert!(world.passes() - passes <= 10);
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_that_falls_due_on_an_ended_serving_does_nothing() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Build, Mode::Fail);
+    let process = world.start();
+    world.until(one, Call::Build, 1).await;
+    pass(Duration::from_secs(1)).await;
+    // No change is sent: the next look is the retry's.
+    world.set_ended(one);
+    let before = traces(&world, one);
+    let passes = world.passes();
+    pass(120 * MINUTE).await;
+    assert_eq!(traces(&world, one), before);
+    assert_eq!(world.passes() - passes, 1);
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_serving_given_a_flag_that_is_set_is_not_driven() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Build, Mode::Hang);
+    let process = world.start();
+    world.until(one, Call::Build, 1).await;
+    world.set_ended(one);
+    let before = traces(&world, one);
+    world.next_epoch_with_the_same_flag(one);
+    pass(180 * MINUTE).await;
+    assert_eq!(traces(&world, one), before);
     process.stop().await;
 }

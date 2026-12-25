@@ -233,6 +233,17 @@ impl World {
         self.changed();
     }
 
+    /// Sets the flag of the serving, which stays in the served list.
+    pub(crate) fn set_ended(&self, volume: Uuid) {
+        self.lists()[&volume].ended.store(true, Ordering::Release);
+    }
+
+    /// A next serving that is given the flag of the one before.
+    pub(crate) fn next_epoch_with_the_same_flag(&self, volume: Uuid) {
+        self.lists().get_mut(&volume).unwrap().epoch += 1;
+        self.changed();
+    }
+
     /// Cuts the list back to its oldest `layers` layers.
     pub(crate) fn cut(&self, volume: Uuid, layers: usize) {
         self.lists().get_mut(&volume).unwrap().list.truncate(layers);

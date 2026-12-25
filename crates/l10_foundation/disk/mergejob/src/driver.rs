@@ -542,6 +542,14 @@ where
             let reached = early.get(&id).is_some_and(|&told| told <= served.epoch);
             reached.then(|| early.remove(&id)).flatten()
         };
+        // An ended serving that is still listed is driven no more. With nothing
+        // due and no alarm it gives the timer nothing to wake for.
+        if volume.has_ended() {
+            volume.stop_act();
+            volume.due = None;
+            volume.alarm = Alarm::default();
+            return;
+        }
         if (served.moved || told == Some(served.epoch)) && !volume.moved {
             volume.mark_moved();
         }
