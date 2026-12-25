@@ -208,15 +208,20 @@ pub struct VolumeInput<'a> {
     /// The version of the volume's layer list, passed on with each row.
     pub list_version: u64,
     /// The layers that this volume's own seals made, oldest first. A layer id
-    /// that was taken out of the list never comes back. Listing an older one
-    /// again, before newer ones, fails every call with [`InputError::Order`].
+    /// that was taken out of the list never comes back. Listing it again, before
+    /// a layer that is still in the file, fails every call with
+    /// [`InputError::Order`].
     ///
     /// Read under the same hold of the volume's lock as the call: an older list
-    /// undoes a newer one. A call that writes with it takes out the layers added
-    /// since, with the names waiting on them, which the report names, and brings
-    /// back the ones cut from the end since, until a call with the current list.
-    /// The names stay dropped. In between, [`decide`](crate::decide) may ask for
-    /// the row of a layer brought back.
+    /// undoes a newer one. A call that writes with it takes the layers added
+    /// since out of the file, with the names waiting on them, which the report
+    /// names, and brings back those cut since. When a brought-back layer stands
+    /// in the older list before a layer that is still in the file, the call
+    /// fails with [`InputError::Order`] and writes nothing. The names taken out
+    /// stay dropped. Until a call with the current list,
+    /// [`decide`](crate::decide) may ask for the row of a layer brought back.
+    /// [`unsent`](crate::unsent) and [`left`](crate::left) write nothing, but
+    /// their report names the same layers and names.
     pub layers: &'a [LocalLayer],
 }
 
