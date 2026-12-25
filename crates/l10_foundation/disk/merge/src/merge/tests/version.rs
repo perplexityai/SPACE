@@ -1,7 +1,7 @@
 use std::fs;
 
 use super::support::{Call, Fault, Volume, six, version_of};
-use crate::{ActKind, Committed, JOB_FILE, Stage, TakeUp};
+use crate::{Committed, Error, JOB_FILE, Stage, TakeUp};
 
 fn kept(volume: &Volume) -> serde_json::Value {
     volume.job_file().unwrap()["list_version"].clone()
@@ -46,8 +46,10 @@ async fn the_version_outlives_a_restart() {
     assert_eq!(registers(&v), 1);
 }
 
+/// The number is saved with the step that gets past the register, so only a
+/// damaged file lacks it there.
 #[tokio::test]
-async fn a_job_file_with_no_version_asks_the_register_again() {
+async fn a_job_past_its_register_with_no_list_version_is_broken() {
     for stage in [Stage::Registered, Stage::Stored, Stage::Offered] {
         let mut v = Volume::new(six());
         v.to(if stage == Stage::Offered {
@@ -59,7 +61,6 @@ async fn a_job_file_with_no_version_asks_the_register_again() {
         if stage == Stage::Offered {
             offered_version(&mut v);
         }
-        let merged = v.merge().job().unwrap().1;
         let mut file = v.job_file().unwrap();
         assert!(
             file.as_object_mut()
@@ -70,35 +71,14 @@ async fn a_job_file_with_no_version_asks_the_register_again() {
         v.stop();
         fs::write(v.directory.path().join(JOB_FILE), file.to_string()).unwrap();
 
-        assert_eq!(
-            v.restart().unwrap(),
-            TakeUp::Goes(Stage::Built),
-            "{stage:?}"
-        );
-        assert_eq!(kept(&v), serde_json::Value::Null);
-        assert_eq!(v.job_file().unwrap()["state"]["name"], "built");
-        assert_eq!(v.merge().ready_merge().unwrap(), None);
-        let act = v.decide().unwrap();
-        assert!(matches!(act.kind(), ActKind::Register(_)), "{stage:?}");
-        drop(act);
-        v.to(Stage::Stored).await;
-        assert_eq!(offered_version(&mut v), version_of(merged), "{stage:?}");
-        assert_eq!(registers(&v), 2, "{stage:?}");
-    }
-}
+        let refused = v.restart();
 
-#[tokio::test]
-async fn a_job_file_with_no_version_whose_layer_is_in_the_list_is_adopted() {
-    let mut v = Volume::new(six());
-    v.to(Stage::Stored).await;
-    let offer = v.merge().ready_merge().unwrap().unwrap();
-    let mut file = v.job_file().unwrap();
-    file.as_object_mut().unwrap().remove("list_version");
-    v.stop();
-    fs::write(v.directory.path().join(JOB_FILE), file.to_string()).unwrap();
-    v.swap_in(&offer.run, offer.merged);
-    assert_eq!(v.restart().unwrap(), TakeUp::Adopted(offer.merged));
-    assert_eq!(registers(&v), 1);
+        assert!(
+            matches!(refused, Err(Error::BrokenJob { .. })),
+            "{stage:?}: {refused:?}"
+        );
+        assert_eq!(v.job_file(), Some(file), "{stage:?}");
+    }
 }
 
 #[tokio::test]

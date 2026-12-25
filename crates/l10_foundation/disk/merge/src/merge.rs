@@ -176,8 +176,7 @@ pub enum Committed {
 pub enum TakeUp {
     NoJob,
     /// The job goes on from this stage. An offered job whose run is still in
-    /// the list is stored again. A job past its register with no list version
-    /// is built again, to ask for it.
+    /// the list is stored again.
     Goes(Stage),
     /// The offered layer is in the list: the job is over.
     Adopted(Uuid),
@@ -245,7 +244,7 @@ pub enum Error {
 /// job up to end it.
 ///
 /// A job file that cannot be read is removed, and no merged file is. For a
-/// file of version 1 the job file is the only file removed.
+/// file of an older version the job file is the only file removed.
 ///
 /// With `moved`, which says that the caller's record marks the volume as moved,
 /// it is refused with [`Error::DropAfterMove`] and no file changes.
@@ -260,7 +259,7 @@ pub fn discard(directory: &Path, moved: bool) -> Result<Discarded, Error> {
             job::write(directory, &found)?;
             Ok(Discarded::Dropping)
         }
-        Err(Error::UnknownVersion { version: 1 }) => {
+        Err(Error::UnknownVersion { version }) if version < job::VERSION => {
             job::remove_job_file_only(directory)?;
             Ok(Discarded::Removed)
         }
@@ -408,7 +407,6 @@ impl VolumeMerge {
                     return Err(Error::OfferLost { merged });
                 }
                 job.state = State::Stored { built, key };
-                job.register_again_without_version();
                 let stage = job.stage();
                 self.store(job)?;
                 Ok(TakeUp::Goes(stage))
@@ -421,12 +419,7 @@ impl VolumeMerge {
                 self.drop_job()?;
                 Ok(TakeUp::Dropped)
             }
-            _ => {
-                if job.register_again_without_version() {
-                    self.store(job.clone())?;
-                }
-                Ok(TakeUp::Goes(job.stage()))
-            }
+            _ => Ok(TakeUp::Goes(job.stage())),
         }
     }
 
@@ -727,7 +720,7 @@ impl VolumeMerge {
         else {
             return Ok(None);
         };
-        // Take-up leaves no stored job without one.
+        // A stored job without one is not read from its file.
         let Some(list_version) = job.list_version else {
             return Ok(None);
         };
