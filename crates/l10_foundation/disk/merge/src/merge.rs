@@ -449,8 +449,8 @@ impl VolumeMerge {
     /// helper.
     ///
     /// At a seal that the store answers with "moved", call this and not
-    /// [`Self::refused`], which before this call removes the job file and the
-    /// merged file.
+    /// [`Self::refused`], which before this call ends the job and removes its
+    /// file.
     ///
     /// This is kept in memory only: after a start of the process the caller
     /// passes it to [`Self::take_up`] and [`discard`] for a volume that its
@@ -700,6 +700,7 @@ impl VolumeMerge {
         // Written before the caller hears of it: after a stop, only the list
         // can say whether the adopt happened.
         job.state = State::Offered { built, key };
+        job.offered = true;
         self.store(job)?;
         Ok(Some(offer))
     }
@@ -718,8 +719,9 @@ impl VolumeMerge {
         Ok(self.status())
     }
 
-    /// The caller no longer holds the volume. The job and the merged file go,
-    /// and the control plane is not called.
+    /// The caller no longer holds the volume. The job goes, and the control
+    /// plane is not called. The merged file stays: a seal may have taken the
+    /// offer.
     ///
     /// After [`Self::moved`] it is refused with [`Error::DropAfterMove`].
     pub fn refused(&mut self, merged: Uuid) -> Result<Status, Error> {
@@ -964,15 +966,16 @@ impl VolumeMerge {
     }
 
     /// Ends a dropped job once nothing is left to do: no act in flight, which
-    /// could still write the merged file, and no row to clear.
+    /// could still write the merged file, and no row to clear. The merged file
+    /// of a job that was ever offered stays: a list may name it.
     fn settle(&mut self) -> Result<(), Error> {
-        let merged = match &self.job {
+        let (merged, offered) = match &self.job {
             Some(job) if job.state == State::Dropping && !job.register_asked && !self.busy() => {
-                job.merged
+                (job.merged, job.offered)
             }
             _ => return Ok(()),
         };
-        job::remove_merged(&self.directory, merged)?;
+        job::remove_merged(&self.directory, merged, offered)?;
         self.forget()
     }
 }

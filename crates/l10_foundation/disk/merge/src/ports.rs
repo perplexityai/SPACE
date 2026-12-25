@@ -69,6 +69,10 @@ pub enum BuildOutcome {
 pub trait Helper: Send + Sync {
     /// Builds the merged file from the run, compares it and renames it into
     /// place. A file that an earlier try left under the name is replaced.
+    ///
+    /// The work must end when the future is dropped. A build that goes on
+    /// after its act is gone could remove or rewrite a merged file that was
+    /// offered meanwhile.
     fn build(&self, request: &BuildRequest) -> impl Future<Output = BuildOutcome> + Send;
 }
 

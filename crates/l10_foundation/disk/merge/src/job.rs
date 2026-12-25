@@ -70,6 +70,15 @@ pub(crate) struct Job {
     pub(crate) register_asked: bool,
     /// Tries of the step the job is at, written before each act starts.
     pub(crate) tries: u32,
+    /// Set once the layer was offered to a seal, and never unset. A seal can
+    /// have taken it, so the merged file is not removed with the job.
+    /// A file without the field reads as offered, which removes less.
+    #[serde(default = "offered_if_absent")]
+    pub(crate) offered: bool,
+}
+
+fn offered_if_absent() -> bool {
+    true
 }
 
 impl Job {
@@ -82,6 +91,7 @@ impl Job {
             state: State::Planned,
             register_asked: false,
             tries: 0,
+            offered: false,
         }
     }
 
@@ -205,9 +215,17 @@ pub(crate) fn remove(directory: &Path) -> Result<(), Error> {
         .map_err(io_error("remove the job file"))
 }
 
-pub(crate) fn remove_merged(directory: &Path, merged: Uuid) -> Result<(), Error> {
+/// Removes what a dropped job left of its merged layer. No list names the
+/// temporary file. With `keep`, the file under the final name stays.
+pub(crate) fn remove_merged(directory: &Path, merged: Uuid, keep: bool) -> Result<(), Error> {
     let file = merged_file_name(merged);
     remove_if_there(&directory.join(merged_temporary_name(&file)))
-        .and_then(|()| remove_if_there(&directory.join(file)))
+        .and_then(|()| {
+            if keep {
+                Ok(())
+            } else {
+                remove_if_there(&directory.join(file))
+            }
+        })
         .map_err(io_error("remove the merged file"))
 }
