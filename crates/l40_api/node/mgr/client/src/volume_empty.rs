@@ -5,13 +5,14 @@
 use std::time::Duration;
 
 use pplx_space_node_mgr_protocol::volume_empty::VolumeEmptyRequestError;
-use tonic::{Code, Response, Status};
+use tonic::{Response, Status};
 
 use crate::NodeManagerGrpcClient;
 use crate::proto::{
     EmptySandboxVolumeRequest, EmptySandboxVolumeResponse, empty_sandbox_volume_response::Outcome,
 };
 use crate::volume_point::{MAX_VOLUME_POINT_CALL_TIME, send_once};
+use crate::volume_seal::no_such_call;
 
 /// Why a call was not sent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -60,7 +61,7 @@ fn empty_reply(
                 }
             }
         }
-        Err(status) if status.code() == Code::Unimplemented => Outcome::EmptyUnsupported,
+        Err(status) if no_such_call(&status) => Outcome::EmptyUnsupported,
         Err(_) => Outcome::EmptyOutcomeUnknown,
     };
     EmptySandboxVolumeResponse {

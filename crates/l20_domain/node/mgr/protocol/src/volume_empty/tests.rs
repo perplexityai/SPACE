@@ -114,3 +114,25 @@ fn the_empty_messages_keep_their_field_and_outcome_numbers() {
     }
     assert_eq!(Outcome::try_from(8).ok(), None);
 }
+
+// The sandbox ID in upper case and a huge ID are refused. A field from a
+// newer client does not break this build's decoding.
+#[test]
+fn odd_empty_ids_are_refused_and_a_newer_field_is_ignored() {
+    use VolumeEmptyRequestError as E;
+
+    for sandbox_id in [SANDBOX.to_uppercase(), "a".repeat(1 << 20), String::new()] {
+        let odd = EmptySandboxVolumeRequest {
+            sandbox_id,
+            ..request()
+        };
+        assert_eq!(odd.validate(), Err(E::SandboxId));
+    }
+    let mut bytes = request().encode_to_vec();
+    // Field 15, a varint.
+    bytes.extend([0x78, 1]);
+    assert_eq!(
+        EmptySandboxVolumeRequest::decode(bytes.as_slice()),
+        Ok(request())
+    );
+}

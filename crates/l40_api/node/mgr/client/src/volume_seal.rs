@@ -119,7 +119,7 @@ pub async fn list_unstored_sandbox_volumes_once(
 // The client makes UNIMPLEMENTED itself for a reply in an encoding that it did
 // not offer, and the node may have done the work. Only that status names the
 // encodings that the client takes.
-fn no_such_call(status: &Status) -> bool {
+pub(crate) fn no_such_call(status: &Status) -> bool {
     status.code() == Code::Unimplemented && !status.metadata().contains_key("grpc-accept-encoding")
 }
 

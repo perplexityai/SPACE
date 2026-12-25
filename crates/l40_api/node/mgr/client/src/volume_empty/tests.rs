@@ -4,12 +4,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use prost::Message;
-use tonic::Request;
 use tonic::body::Body;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::codegen::{BoxFuture, BoxStream, Context, Poll, Service, http, tokio_stream};
 use tonic::transport::Channel;
 use tonic::transport::server::TcpIncoming;
+use tonic::{Code, Request};
 
 use super::*;
 use crate::wrap_grpc_client_channel;
@@ -320,5 +320,224 @@ fn an_empty_with_more_than_one_hour_left_is_told_one_hour() {
         let received = received.lock().unwrap();
         let told = received[0].1.as_deref().map(header_time);
         assert_eq!(told, Some(Duration::from_secs(3600)));
+    });
+}
+
+// Every status but Unimplemented is "unknown". Cancelled and Unknown are
+// what a broken connection can give.
+#[test]
+fn every_other_status_of_an_empty_is_outcome_unknown() {
+    run(async {
+        for code in [
+            Code::Cancelled,
+            Code::Unknown,
+            Code::InvalidArgument,
+            Code::DeadlineExceeded,
+            Code::NotFound,
+            Code::AlreadyExists,
+            Code::PermissionDenied,
+            Code::ResourceExhausted,
+            Code::FailedPrecondition,
+            Code::Aborted,
+            Code::OutOfRange,
+            Code::Internal,
+            Code::Unavailable,
+            Code::DataLoss,
+            Code::Unauthenticated,
+        ] {
+            expect(Answer::Status(code), unknown()).await;
+        }
+    });
+}
+
+// A new client against a real tonic router without the rpc.
+#[test]
+fn a_server_without_the_empty_call_is_unsupported() {
+    run(async {
+        let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = incoming.local_addr().unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_routes(tonic::service::Routes::default())
+                .serve_with_incoming_shutdown(incoming, std::future::pending())
+                .await
+                .unwrap();
+        });
+        let channel = Channel::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect_lazy();
+        let mut client = NodeManagerGrpcClient::new(wrap_grpc_client_channel(channel));
+        assert_eq!(
+            empty_sandbox_volume_once(&mut client, request(), AMPLE).await,
+            Ok(reply(Outcome::EmptyUnsupported.into(), false))
+        );
+    });
+}
+
+// A huge ID and a bad request with no time left: nothing is sent, and the
+// request's error is the one named. The smallest time ends as "unknown".
+#[test]
+fn a_huge_id_is_not_sent_and_a_tiny_time_is_unknown() {
+    run(async {
+        let (mut client, received) = client_of(Answer::Silent);
+        for time in [AMPLE, Duration::ZERO] {
+            let huge = EmptySandboxVolumeRequest {
+                volume_id: "a".repeat(8 << 20),
+                ..request()
+            };
+            assert_eq!(
+                empty_sandbox_volume_once(&mut client, huge, time).await,
+                Err(VolumeEmptyCallError::Request(
+                    VolumeEmptyRequestError::VolumeId
+                ))
+            );
+        }
+        assert_eq!(received.lock().unwrap().len(), 0);
+
+        let answered = tokio::time::timeout(
+            AMPLE,
+            empty_sandbox_volume_once(&mut client, request(), Duration::from_nanos(1)),
+        )
+        .await;
+        assert_eq!(answered, Ok(Ok(unknown())));
+        assert!(received.lock().unwrap().len() <= 1);
+    });
+}
+
+type Answers = Arc<Mutex<std::collections::VecDeque<Answer>>>;
+type Bodies = Arc<Mutex<Vec<EmptySandboxVolumeRequest>>>;
+
+/// Gives its answers in order and keeps each request.
+#[derive(Clone)]
+struct Recorder {
+    answers: Answers,
+    bodies: Bodies,
+}
+
+impl tonic::server::UnaryService<EmptySandboxVolumeRequest> for Recorder {
+    type Response = EmptySandboxVolumeResponse;
+    type Future = BoxFuture<tonic::Response<EmptySandboxVolumeResponse>, Status>;
+
+    fn call(&mut self, request: Request<EmptySandboxVolumeRequest>) -> Self::Future {
+        self.bodies.lock().unwrap().push(request.into_inner());
+        let answer = self.answers.lock().unwrap().pop_front();
+        Box::pin(async move {
+            match answer.expect("one answer for each request") {
+                Answer::Status(code) => Err(Status::new(code, "injected")),
+                Answer::Reply(reply) => Ok(tonic::Response::new(reply)),
+                Answer::Silent | Answer::Stalls => std::future::pending().await,
+            }
+        })
+    }
+}
+
+impl Service<http::Request<Body>> for Recorder {
+    type Response = http::Response<Body>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        let node = self.clone();
+        Box::pin(async move {
+            Ok(tonic::server::Grpc::new(ReplyCodec)
+                .unary(node, request)
+                .await)
+        })
+    }
+}
+
+// After "unknown" the client itself does not send again. The caller's
+// repeat is byte for byte the same command, and its answer passes.
+#[test]
+fn a_repeated_empty_after_unknown_is_the_same_command() {
+    run(async {
+        let emptied = reply(Outcome::VolumeEmptied.into(), false);
+        let node = Recorder {
+            answers: Arc::new(Mutex::new(
+                [Answer::Status(Code::Unavailable), Answer::Reply(emptied)].into(),
+            )),
+            bodies: Bodies::default(),
+        };
+        let bodies = node.bodies.clone();
+        let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = incoming.local_addr().unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .serve_with_incoming_shutdown(node, incoming, std::future::pending())
+                .await
+                .unwrap();
+        });
+        let channel = Channel::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect_lazy();
+        let mut client = NodeManagerGrpcClient::new(wrap_grpc_client_channel(channel));
+
+        assert_eq!(
+            empty_sandbox_volume_once(&mut client, request(), AMPLE).await,
+            Ok(unknown())
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 1);
+        assert_eq!(
+            empty_sandbox_volume_once(&mut client, request(), AMPLE).await,
+            Ok(emptied)
+        );
+        assert_eq!(*bodies.lock().unwrap(), [request(), request()]);
+    });
+}
+
+/// A node that marks its reply with an encoding the client never offered.
+#[derive(Clone)]
+struct EncodedReply(FakeNode);
+
+impl Service<http::Request<Body>> for EncodedReply {
+    type Response = http::Response<Body>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        let reply = self.0.call(request);
+        Box::pin(async move {
+            let mut reply = reply.await?;
+            reply
+                .headers_mut()
+                .insert("grpc-encoding", http::HeaderValue::from_static("gzip"));
+            Ok(reply)
+        })
+    }
+}
+
+#[test]
+fn an_empty_whose_reply_has_an_unread_encoding_is_unknown_never_unsupported() {
+    run(async {
+        let received = Received::default();
+        let node = EncodedReply(FakeNode {
+            answer: Answer::Reply(reply(Outcome::VolumeEmptied.into(), false)),
+            received: received.clone(),
+        });
+        let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = incoming.local_addr().unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .serve_with_incoming_shutdown(node, incoming, std::future::pending())
+                .await
+                .expect("serve the fake node");
+        });
+        let channel = Channel::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect_lazy();
+        let mut client = NodeManagerGrpcClient::new(wrap_grpc_client_channel(channel));
+        assert_eq!(
+            empty_sandbox_volume_once(&mut client, request(), AMPLE).await,
+            Ok(unknown())
+        );
+        assert_eq!(received.lock().unwrap().len(), 1);
     });
 }
