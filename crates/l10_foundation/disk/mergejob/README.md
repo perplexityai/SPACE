@@ -39,7 +39,7 @@ The task wakes for a change, a call of the caller, the end of an act, a retry th
 One ERROR line and one count of the metric `space_volume_merge_stuck`, when
 
 - the list has 200 layers or more, or
-- 3 jobs in a row were dropped and the list is above 64 layers.
+- 3 jobs in a row were dropped and the list is above 64 layers. A refused list version counts as a drop, although the job is kept for its next try.
 
 It is sent again every 15 minutes while it holds, and at once when its reason changes. A merge that the record adopted clears the count of drops. The metric is tagged with `reason` only. The line carries the volume, the layer count and the reason.
 
@@ -49,6 +49,7 @@ It is sent again every 15 minutes while it holds, and at once when its reason ch
 | `clear_waits` | The clear of a dropped job gets no answer. |
 | `mismatch` | The merged file differs from the run, or from its size or digest. |
 | `points` | A register was refused, or a list of 200 layers has no run to merge. |
+| `list_version` | A register answered another list version than the job holds. |
 | `no_digest` | The digest of layers of the run is not known. |
 | `helper` | The build failed or ran past its limit, or it waits for the gate. |
 | `store` | A call to the record or the store failed, the job or the list could not be used, or an offer is not taken. |

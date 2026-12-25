@@ -7,7 +7,7 @@ use pplx_space_metrics_emit::test_capture::{CounterCaptureGuard, capture_counter
 use pplx_space_observability::test_capture::ensure_scoped_capture_safe;
 use tracing_subscriber::fmt::MakeWriter;
 
-use crate::stand_in::{Call, Mode, World, volume};
+use crate::stand_in::{Call, LIST_VERSION, Mode, World, volume};
 use crate::{ALARM_LAYERS, ALARM_METRIC};
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -443,4 +443,52 @@ async fn an_offer_that_is_not_taken_is_named_store() {
     // Raised by the count alone, then sent again every 15 minutes.
     assert_eq!(sent.last().unwrap(), "reason:store");
     assert!((3..=6).contains(&sent.len()), "{sent:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_list_version_is_logged_refused_and_counted_as_one_drop() {
+    ensure_scoped_capture_safe();
+    let lines = Lines::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(lines.clone())
+        .with_ansi(false)
+        .finish();
+    let _log = tracing::subscriber::set_default(subscriber);
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Register, Mode::Hang);
+    let process = world.start();
+    world.until(one, Call::Register, 1).await;
+    process.stop().await;
+    world.save_list_version(one, 5);
+    world.set(one, Call::Register, Mode::Answer);
+
+    // Two refusals are two drops: no alarm yet.
+    let capture = capture_counters_guard();
+    let process = world.start();
+    world.until(one, Call::Register, 3).await;
+    assert_eq!(alarms(capture), Vec::<String>::new());
+    // The third is the third.
+    let capture = capture_counters_guard();
+    world.until(one, Call::Register, 4).await;
+    pass(MINUTE).await;
+    process.stop().await;
+    assert_eq!(alarms(capture), ["reason:list_version"]);
+    assert!(world.job_text(one).contains("\"list_version\":5}"));
+    assert!(world.times(one, Call::Upload).is_empty());
+
+    let log = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    let line = log
+        .lines()
+        .find(|line| line.contains("another list version"))
+        .unwrap();
+    for part in [
+        "ERROR".to_owned(),
+        format!("volume={one}"),
+        "saved=5".to_owned(),
+        format!("answered={LIST_VERSION}"),
+    ] {
+        assert!(line.contains(&part), "{part} is not in {line}");
+    }
 }

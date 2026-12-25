@@ -141,3 +141,51 @@ async fn a_repeat_of_the_register_gives_the_same_version() {
         [merged]
     );
 }
+
+/// No path of the crate leaves a built job with a version, so the job file is
+/// written by hand.
+fn save_version(volume: &mut Volume, number: u64) {
+    let mut file = volume.job_file().unwrap();
+    file["list_version"] = number.into();
+    volume.stop();
+    fs::write(volume.directory.path().join(JOB_FILE), file.to_string()).unwrap();
+    assert_eq!(volume.restart().unwrap(), TakeUp::Goes(Stage::Built));
+}
+
+#[tokio::test]
+async fn an_answer_with_another_version_is_refused_and_the_saved_one_stays() {
+    let mut v = Volume::new(six());
+    v.to(Stage::Built).await;
+    let merged = v.merge().job().unwrap().1;
+    save_version(&mut v, 5);
+    let refused = format!(
+        "OtherListVersion {{ saved: 5, answered: {} }}",
+        version_of(merged)
+    );
+    for _ in 0..3 {
+        let committed = v.step().await.unwrap();
+        assert_eq!(kept(&v), 5);
+        assert_eq!(v.merge().job(), Some((Stage::Built, merged)));
+        assert_eq!(format!("{committed:?}"), refused);
+    }
+    // The tries are used up, so the job goes as after any failed step.
+    assert_eq!(v.step().await, Some(Committed::Cleared { refused: None }));
+    assert_eq!(registers(&v), 3);
+    assert_eq!(v.world.clears(), [merged]);
+}
+
+#[tokio::test]
+async fn an_answer_is_taken_with_no_saved_version_or_the_same_one() {
+    for saved in [false, true] {
+        let mut v = Volume::new(six());
+        v.to(Stage::Built).await;
+        let merged = v.merge().job().unwrap().1;
+        if saved {
+            save_version(&mut v, version_of(merged));
+        } else {
+            assert_eq!(kept(&v), serde_json::Value::Null);
+        }
+        assert_eq!(v.step().await, Some(Committed::Advanced), "{saved}");
+        assert_eq!(kept(&v), version_of(merged), "{saved}");
+    }
+}

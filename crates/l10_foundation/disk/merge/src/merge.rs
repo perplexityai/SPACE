@@ -154,6 +154,12 @@ pub enum Committed {
     /// dropped job of this object, its merged file is removed. A merged file
     /// of an older object's job is not removed by it.
     Discarded,
+    /// A register answered another list version than the job holds. The
+    /// answer is refused: the saved number stays, and so does the job. The try
+    /// counts, so a register that goes on like this drops the job. With no
+    /// number saved there is nothing to compare: that a repeat gets the same
+    /// number is the control plane's contract.
+    OtherListVersion { saved: u64, answered: u64 },
     /// The clear of a dropped job is over. `refused` holds the reason if the
     /// control plane said no.
     Cleared { refused: Option<String> },
@@ -596,6 +602,14 @@ impl VolumeMerge {
             }
             self.settle()?;
             return Ok(Committed::Discarded);
+        }
+        if let Outcome::Register(RegisterOutcome::Done {
+            list_version: Some(answered),
+        }) = outcome
+            && let Some(saved) = job.list_version
+            && saved != answered
+        {
+            return Ok(Committed::OtherListVersion { saved, answered });
         }
         let next = match (job.state.clone(), outcome) {
             (State::Planned, Outcome::Build(BuildOutcome::Built { size, digest }))

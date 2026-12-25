@@ -257,6 +257,19 @@ impl World {
         (after("\"merged\""), after("\"tries\"").parse().unwrap())
     }
 
+    /// Puts a list version into the job file, which holds none yet.
+    pub(crate) fn save_list_version(&self, volume: Uuid, version: u64) {
+        let path = self.lists()[&volume].directory.path().join(JOB_FILE);
+        let text = fs::read_to_string(&path).unwrap();
+        let rest = text.strip_prefix('{').unwrap();
+        fs::write(path, format!("{{\"list_version\":{version},{rest}")).unwrap();
+    }
+
+    pub(crate) fn job_text(&self, volume: Uuid) -> String {
+        let path = self.lists()[&volume].directory.path().join(JOB_FILE);
+        fs::read_to_string(path).unwrap()
+    }
+
     pub(crate) fn write_job_file(&self, volume: Uuid, bytes: &[u8]) {
         let path = self.lists()[&volume].directory.path().join(JOB_FILE);
         fs::write(path, bytes).unwrap();

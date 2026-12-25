@@ -639,6 +639,16 @@ where
                     backoff(volume.alarm.drops())
                 }
             }
+            Ok((Committed::OtherListVersion { saved, answered }, _)) => {
+                tracing::error!(
+                    volume = %id,
+                    saved,
+                    answered,
+                    "a register answered another list version and was refused"
+                );
+                volume.alarm.dropped(Reason::ListVersion);
+                backoff(volume.alarm.drops())
+            }
             Ok((Committed::Cleared { .. }, _)) => backoff(volume.alarm.drops()),
             Ok((Committed::HeldBack { .. } | Committed::Discarded | Committed::Moved, _)) => {
                 Duration::ZERO
