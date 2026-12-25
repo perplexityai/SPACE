@@ -8,7 +8,7 @@
 
 `with_served` calls back under the lock that guards the volume's list, and the driver takes its own lock inside that call. So a caller may hold its list lock while it calls a method of `Driver`. The driver puts the result of an act back inside that call too, so a serving cannot end between the check of its flag and the write. It takes no other order of the two.
 
-`Helper::build` and `Uploader::upload` must end their work when their future is dropped. The driver drops an act at its time limit, at a volume that moved, at a volume that left and at one that is served anew. A volume served anew is taken up again, and its alarm counts start again. A dropped act runs on until its task has really ended. Until then the driver takes up, decides and starts nothing for that volume, also for a next serving of it; other volumes go on. A dropped build that never ends keeps its place at the helper gate until it ends, so with one place no other volume builds.
+`Helper::build` and `Uploader::upload` must end their work when their future is dropped. The driver drops an act at its time limit, at a volume that moved, at a volume that left and at one that is served anew. A volume served anew is taken up again, and its alarm counts start again. A dropped act runs on until its task has really ended. Until then the driver takes up, decides and starts nothing for that volume, also for a next serving of it; other volumes go on. A dropped build keeps its place at the helper gate until it ends. With one place, no other volume builds until then.
 
 The driver also drops the act of a serving whose `ended` flag is set. Such a serving that stays in the list is driven no more: no act, no try, no call, no file write and no alarm. The next serving needs a new flag; one that is given a set flag is not driven either.
 
@@ -24,7 +24,7 @@ A volume that comes back with a new directory leaves the job file, the merged fi
 
 Seals stay with the caller: `ready_merge` gives the offer, and the caller answers `adopted`, `refused` or `not_taken`. `list_cut`, `drop_job` and `moved` pass the merge's calls through.
 
-When the store answers that a volume moved, the caller calls `Driver::moved`, before any `refused`. After a move, `refused`, `drop_job` and a `list_cut` that takes a layer of the run are refused with the merge's `DropAfterMove`, and a detach takes that error as done. `not_taken` is refused with `NotTakenAfterMove`, and `adopted` answers and writes nothing. A call about a volume that the driver has not taken up yet answers `NotTakenUp`, moved or not.
+When the store answers that a volume moved, the caller calls `Driver::moved`, before any `refused`. After a move, `refused`, `drop_job` and a `list_cut` that takes a layer of the run are refused with the merge's `DropAfterMove`, and a detach takes that error as done. `not_taken` is refused with `NotTakenAfterMove`, and `adopted` of the offered layer answers and writes nothing. `adopted`, `refused`, `not_taken`, `list_cut` and `drop_job` about a volume that the driver has not taken up yet answer `NotTakenUp`, moved or not.
 
 | Case | Asked again |
 |---|---|
@@ -32,13 +32,15 @@ When the store answers that a volume moved, the caller calls `Driver::moved`, be
 | The job could not be taken up | After 1 minute, doubled with each failure in a row, at most 15 |
 | A step failed or had no answer in time | After 1 minute |
 | A clear failed | After 1 minute, doubled with each failure, at most 15 |
-| A job was dropped | After 1 minute, doubled with each drop in a row, at most 15 |
+| A drop was counted | After 1 minute, doubled with each drop in a row, at most 15 |
 | No run, unproven layers, or an offer waits | At the next change |
-| The helper gate is full | When an act ends, or after 1 minute |
+| The helper gate is full | When an act of this call of `run` ends, or after 1 minute |
+
+A job that the merge gives up counts as a drop. One that the caller drops with `drop_job` or `refused`, one whose run left the list and one whose build gained too little do not count.
 
 A list above 64 layers is never given up. A list of 64 layers or fewer gets no new job with the default settings, and a job it already has ends after its tries. A clear that is owed is repeated until it is answered, however short the list. A panic inside an act ends that act only: it counts as a try and frees its place at the gate.
 
-The task wakes for a change, a call of the caller, the end of an act, a retry that is due or an alarm that holds, and for nothing else. A save that wrote nothing adds no layer and must not send a change, so it wakes nothing: no pick, no job and no file write.
+The task wakes for a change, a call of the caller, the end of an act, a retry that is due, an alarm that holds and, for a volume whose current serving has not ended, the time limit of a dropped act that goes on. While an act of an earlier call of `run` goes on for such a volume, it also wakes each second. It wakes for nothing else. A save that wrote nothing adds no layer and must not send a change, so it wakes nothing: no pick, no job and no file write.
 
 | Act | Time limit |
 |---|---|
@@ -62,11 +64,11 @@ It is sent again every 15 minutes while it holds, and at once when its reason ch
 | `stops` | Tries ran out with no answer, or no failure is known to this process. |
 | `clear_waits` | The clear of a dropped job gets no answer. |
 | `mismatch` | The merged file differs from the run, or from its size or digest. |
-| `points` | A register was refused, or a list of 200 layers has no run to merge. |
+| `points` | A register was refused, or a list of 200 layers or more has no run to merge. |
 | `list_version` | A register answered another list version than the job holds. |
 | `no_digest` | The digest of layers of the run is not known. |
-| `helper` | The build failed or ran past its limit, or it waits for the gate. |
+| `helper` | The build failed or ran past its limit, it waits for the gate, or an act panicked. |
 | `store` | A call to the record or the store failed, the job or the list could not be used, or an offer is not taken. |
 | `old_act` | A dropped act has not ended within its time limit, and the volume waits for it. |
 
-The counts are in memory. After a start of the process the layer count alone raises the alarm, until a failure or a drop is seen again. A volume that moved raises none.
+The counts are in memory. After a start of the process only the layer count or a dropped act that goes on raises the alarm, until jobs are dropped again. A volume that moved raises none.

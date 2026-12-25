@@ -380,7 +380,8 @@ where
     pub async fn run(&self) {
         let mut changes = self.lists.changes();
         let mut acts = JoinSet::new();
-        // The acts of an earlier call of this method are gone.
+        // The acts of an earlier call of this method were stopped and may
+        // still go on.
         for volume in self.state().values_mut() {
             volume.flight = None;
         }
@@ -886,8 +887,11 @@ where
         }
     }
 
-    /// When to look again if nothing else happens: at the next retry or the
-    /// next send of an alarm. With neither, the task only waits to be woken.
+    /// When to look again if nothing else happens: at the next retry, the next
+    /// send of an alarm or the time limit of a dropped act that goes on, and
+    /// each second while an act of an earlier call of `run` goes on; neither of
+    /// those two for a serving that has ended. With none of these, the task
+    /// only waits to be woken.
     fn wake(&self, now: Instant) -> Option<Instant> {
         let state = self.state();
         let running = self.running();
