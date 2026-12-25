@@ -767,6 +767,32 @@ def _recorded_network_pool_max_slots(recorded: str) -> tuple[str | None, dict[st
     return env, {str(node): int(count) for node, count in capacities.items()}
 
 
+def _check_forward_rules_label_env(key: str, value: str | None) -> None:
+    """Refuse a key or value the forward rules label scenario has no use for."""
+
+    if key == FORWARD_RULES_PUBLISH_ENV:
+        allowed = value in ("true", "false")
+    elif key == FORWARD_RULES_SHIM_PATH_ENV:
+        allowed = value in (FORWARD_RULES_INSTALLED_SHIM, FORWARD_RULES_SMOKE_SHIM_LINK)
+    elif key == FORWARD_RULES_ASSUME_HOOK_ENV:
+        allowed = value is None or bool(re.fullmatch(r"[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?", value))
+    else:
+        raise ValueError(f"refusing worker node-ctl env key {key!r}")
+    if not allowed:
+        raise ValueError(f"refusing {key}={value!r} on the worker node-ctl DaemonSet")
+
+
+def _node_ctl_poll_interval_seconds(args: Sequence[object]) -> int:
+    """node-ctl's poll interval from its container command and args; the default when none is given."""
+
+    given = [str(arg)[len(NODE_CTL_POLL_INTERVAL_ARG):] for arg in args if str(arg).startswith(NODE_CTL_POLL_INTERVAL_ARG)]
+    if not given:
+        return NODE_CTL_DEFAULT_POLL_INTERVAL_SECONDS
+    if len(given) > 1 or not given[0].isdigit() or int(given[0]) < 1:
+        raise SmokeConfigurationError(f"node-ctl has an unreadable poll interval: {given}")
+    return int(given[0])
+
+
 def _has_lease_holder_marker(document: Mapping[str, object], annotation_key: str) -> bool:
     # The marker carries the holder that stamped it, so a marker left behind
     # by a dead holder doesn't vouch for a later holder that kept it.
@@ -1126,6 +1152,21 @@ NODE_API = "node-api"
 WORKER_NODE_CTL_DAEMONSET = f"space-{NODE_CTL}"
 UNANSWERED_TEMPLATE_EVICT_AFTER_ENV = "SPACE_NODECTL_UNANSWERED_TEMPLATE_EVICT_AFTER_SECS"
 UNANSWERED_TEMPLATE_EVICT_AFTER_BOUNDS = (10, 600)
+# node-ctl's egress forward rules label settings on the worker node-ctl
+# DaemonSet, each read once at start
+# (crates/l40_api/node/ctl/server/src/egress_forward_rules_label.rs). The
+# chart renders the first two; the third is a test hook naming one worker.
+FORWARD_RULES_PUBLISH_ENV = "SPACE_NODECTL_PUBLISH_EGRESS_FORWARD_RULES_LABEL"
+FORWARD_RULES_SHIM_PATH_ENV = "SPACE_NODECTL_SHIM_CAPABILITIES_PATH"
+FORWARD_RULES_ASSUME_HOOK_ENV = "SPACE_NODECTL_TEST_EGRESS_FORWARD_RULES_ASSUME_SERVED"
+FORWARD_RULES_LABEL_ENV_KEYS = (FORWARD_RULES_PUBLISH_ENV, FORWARD_RULES_SHIM_PATH_ENV, FORWARD_RULES_ASSUME_HOOK_ENV)
+# The shim install-shim.sh puts on each worker, and a smoke-owned link to it
+# beside it, in the directory node-ctl mounts from the host.
+FORWARD_RULES_INSTALLED_SHIM = "/usr/local/lib/space/containerd-shim-space-v2"
+FORWARD_RULES_SMOKE_SHIM_LINK = "/usr/local/lib/space/space-smoke-forward-rules-shim"
+# node-ctl's `--poll-interval-secs` and its default (`DEFAULT_NODE_CTL_POLL_INTERVAL`).
+NODE_CTL_POLL_INTERVAL_ARG = "--poll-interval-secs="
+NODE_CTL_DEFAULT_POLL_INTERVAL_SECONDS = 60
 # The node-manager DaemonSets (worker and builder), on which the
 # execution-environment admission may set `ALLOWED_ENVIRONMENTS_ENV`
 # (`space_smoke/execution_environment.py`).
@@ -5903,6 +5944,13 @@ class KindHarness:
         result = self._as_sa(kubeconfig, *args, input_text=manifest)
         return SaWriteOutcome(result.returncode, (result.stdout + result.stderr).strip())
 
+    def apply_as_json(self, kubeconfig: str, manifest: str, *, field_manager: str) -> SaWriteOutcome:
+        result = self._as_sa(kubeconfig, *_server_side_apply_args(field_manager), "-o", "json", input_text=manifest)
+        if result.returncode != 0:
+            return SaWriteOutcome(result.returncode, (result.stdout + result.stderr).strip())
+        applied = json.loads(result.stdout or "{}")
+        return SaWriteOutcome(0, result.stderr.strip(), applied if isinstance(applied, dict) else None)
+
     def admin_label_node(self, node_name: str, key: str, value: str | None) -> None:
         self._require_isolated_kind("admin node label")
         assignment = f"{_label_key(key)}-" if value is None else f"{_label_key(key)}={_label_value(value)}"
@@ -10598,6 +10646,86 @@ console.log(JSON.stringify({
 
     def running_unanswered_template_evict_env(self, node_name: str) -> str | None:
         return self._node_service_env(node_name, NODE_CTL).get(UNANSWERED_TEMPLATE_EVICT_AFTER_ENV)
+
+    # --- node-ctl's egress forward rules label --------------------------------
+    #
+    # The three keys in `FORWARD_RULES_LABEL_ENV_KEYS` on the worker node-ctl
+    # DaemonSet, under the node-ctl mutation Lease, and one smoke-owned link
+    # to the installed shim on a worker's host.
+
+    def forward_rules_label_env(self) -> dict[str, str | None]:
+        return {
+            key: self._daemonset_env_literal(WORKER_NODE_CTL_DAEMONSET, NODE_CTL, key)
+            for key in FORWARD_RULES_LABEL_ENV_KEYS
+        }
+
+    def set_forward_rules_label_env(self, values: Mapping[str, str | None]) -> None:
+        """Set each key (None unsets) in one DaemonSet change, then await the rollout."""
+
+        for key, value in values.items():
+            _check_forward_rules_label_env(key, value)
+        self._require_isolated_kind("worker node-ctl env override")
+        ownership = self._node_ctl_lease_ownership
+        if ownership is None:
+            raise SmokeConfigurationError(
+                "refusing a worker node-ctl DaemonSet write without the caller's live mutation Lease"
+            )
+        self._renew_lease(ownership, "a worker node-ctl DaemonSet write")
+        _require_ok(
+            self.kubectl(
+                "set", "env", f"daemonset/{WORKER_NODE_CTL_DAEMONSET}", "-c", NODE_CTL,
+                *(f"{key}-" if value is None else f"{key}={value}" for key, value in values.items()),
+                timeout=30,
+            ),
+            f"set env on {WORKER_NODE_CTL_DAEMONSET}",
+        )
+        self._await_daemonset_rollout(WORKER_NODE_CTL_DAEMONSET, timeout=300)
+
+    def running_forward_rules_label_env(self, node_name: str) -> dict[str, str | None]:
+        return self._node_service_env(node_name, NODE_CTL, *FORWARD_RULES_LABEL_ENV_KEYS)
+
+    def node_ctl_poll_interval_seconds(self) -> int:
+        result = self.kubectl("get", "daemonset", WORKER_NODE_CTL_DAEMONSET, "-o", "json", timeout=15)
+        daemonset = json.loads(_require_ok(result, f"read {WORKER_NODE_CTL_DAEMONSET}") or "{}")
+        containers = ((((daemonset.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers")) or []
+        matching = [container for container in containers if container.get("name") == NODE_CTL]
+        if len(matching) != 1:
+            raise SmokeConfigurationError(f"{WORKER_NODE_CTL_DAEMONSET} has {len(matching)} {NODE_CTL} containers")
+        # The chart passes the flag in `command`; `args` is read too.
+        return _node_ctl_poll_interval_seconds([*(matching[0].get("command") or []), *(matching[0].get("args") or [])])
+
+    def link_smoke_shim(self, node_name: str, *, present: bool) -> None:
+        """Point `FORWARD_RULES_SMOKE_SHIM_LINK` on the worker at the installed shim, or remove it."""
+
+        self._require_isolated_kind("smoke shim link")
+        ownership = self._node_ctl_lease_ownership
+        if ownership is None:
+            raise SmokeConfigurationError("refusing a smoke shim link change without the caller's live mutation Lease")
+        self._renew_lease(ownership, "a smoke shim link change")
+        command = (
+            ("ln", "-sfn", FORWARD_RULES_INSTALLED_SHIM, FORWARD_RULES_SMOKE_SHIM_LINK)
+            if present
+            else ("rm", "-f", FORWARD_RULES_SMOKE_SHIM_LINK)
+        )
+        _require_ok(self._docker_exec(node_name, *command), f"{' '.join(command[:2])} the smoke shim link on {node_name}")
+
+    def label_field_managers(self, node_name: str, key: str) -> list[str]:
+        """The field managers whose managed fields hold the Node label `key`."""
+
+        field = f"f:{_label_key(key)}"
+        return sorted({
+            str(entry.get("manager"))
+            for entry in (self._node_json_with_managed_fields(node_name).get("metadata") or {}).get("managedFields") or []
+            if field in (((entry.get("fieldsV1") or {}).get("f:metadata") or {}).get("f:labels") or {})
+        })
+
+    def _node_json_with_managed_fields(self, node_name: str) -> dict[str, Any]:
+        """The Node with its managed fields, which `kubectl get -o json` leaves out by default."""
+
+        result = self.kubectl(
+            "get", "node", _kube_node_name(node_name), "-o", "json", "--show-managed-fields=true", timeout=15
+        )
+        return json.loads(_require_ok(result, f"read node {node_name} with its managed fields") or "{}")
 
     # --- node-manager's execution allowlist ----------------------------------
     #

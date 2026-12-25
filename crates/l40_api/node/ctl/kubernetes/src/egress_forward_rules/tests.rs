@@ -136,7 +136,27 @@ fn publisher(
     manager: &FakeManager,
     node: &FakeNode,
 ) -> Publisher<FakeShim, FakeManager, FakeNode> {
-    Publisher::new(publish, shim.clone(), manager.clone(), node.clone())
+    Publisher::new(
+        publish,
+        ManagerAssumption::None,
+        shim.clone(),
+        manager.clone(),
+        node.clone(),
+    )
+}
+
+fn assuming(
+    shim: &FakeShim,
+    manager: &FakeManager,
+    node: &FakeNode,
+) -> Publisher<FakeShim, FakeManager, FakeNode> {
+    Publisher::new(
+        true,
+        ManagerAssumption::ForwardRules,
+        shim.clone(),
+        manager.clone(),
+        node.clone(),
+    )
 }
 
 #[tokio::test]
@@ -202,6 +222,52 @@ async fn the_label_is_set_only_while_all_four_inputs_hold() {
         publisher(true, &shim, &manager, &node).pass().await;
         assert_eq!(node.applies(), vec![false], "{shim_delivers} {answer:?}");
     }
+}
+
+#[tokio::test]
+async fn assuming_forward_rules_sets_the_label_only_with_the_shim_and_v2() {
+    let read = ManagerAnswer {
+        guarded_lifecycle_v2: true,
+        accepts_forward_rules: false,
+        enforces_forward_rules: false,
+    };
+    let shim = FakeShim::new(Reply::Answer(true));
+    let manager = FakeManager::new(Reply::Answer(read));
+    let node = FakeNode::new(Some(None));
+    assuming(&shim, &manager, &node).pass().await;
+    assert_eq!(node.applies(), vec![true]);
+
+    let node = FakeNode::new(Some(None));
+    publisher(true, &shim, &manager, &node).pass().await;
+    assert_eq!(node.applies(), Vec::<bool>::new());
+
+    let without_v2 = ManagerAnswer {
+        guarded_lifecycle_v2: false,
+        ..read
+    };
+    for (shim_delivers, answer) in [
+        (false, read),
+        (false, ALL_SERVED),
+        (true, without_v2),
+        (true, ManagerAnswer::default()),
+    ] {
+        let shim = FakeShim::new(Reply::Answer(shim_delivers));
+        let manager = FakeManager::new(Reply::Answer(answer));
+        let node = FakeNode::new(Some(Some("true")));
+        assuming(&shim, &manager, &node).pass().await;
+        assert_eq!(node.applies(), vec![false], "{shim_delivers} {answer:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn assuming_forward_rules_needs_an_answer_in_time() {
+    let shim = FakeShim::new(Reply::Answer(true));
+    let manager = FakeManager::new(Reply::Hang);
+    let node = FakeNode::new(Some(Some("true")));
+    let started = Instant::now();
+    assuming(&shim, &manager, &node).pass().await;
+    assert_eq!(started.elapsed(), MANAGER_READ_TIMEOUT);
+    assert_eq!(node.applies(), vec![false]);
 }
 
 #[tokio::test]
