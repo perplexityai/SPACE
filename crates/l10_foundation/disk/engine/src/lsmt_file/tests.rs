@@ -27,6 +27,8 @@ mod port_readwrite_dropped;
 #[cfg(target_os = "linux")]
 mod port_readwrite_held;
 #[cfg(target_os = "linux")]
+mod port_readwrite_killed;
+#[cfg(target_os = "linux")]
 mod port_readwrite_limits;
 #[cfg(target_os = "linux")]
 mod port_readwrite_meets;

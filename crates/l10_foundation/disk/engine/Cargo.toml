@@ -27,6 +27,7 @@ uuid = { workspace = true, features = ["v7"] }
 zerocopy = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
+nix = { workspace = true, features = ["signal"] }
 pplx-space-test-env = { workspace = true }
 rand = { workspace = true }
 serde_json = { workspace = true }
