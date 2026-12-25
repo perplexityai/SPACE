@@ -30,6 +30,7 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use crate::lsmt_file::io::vfile_io::{DirectRead, DirectWrite, FileReader, FileWriter, read_exact};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
+use crate::lsmt_file::readonly::LSMTReadOnlyFile;
 use crate::lsmt_file::types::MAX_SEALED_INDEX_MAPPINGS;
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{
@@ -1518,6 +1519,10 @@ impl LSMTFile {
     /// is refused. The call waits for every write in flight. It does not sync: until the
     /// caller has synced the data file, a crash can lose the seal.
     ///
+    /// Gives `Ok` only after the sealed data file has opened as a layer: its header, its
+    /// trailer and its index are read back. A call that fails there leaves the file as
+    /// every failed seal does, and it is no layer to use.
+    ///
     /// Gives the digest and the size of the sealed data file where the upper has kept a
     /// digest of all of it (a log-structured upper that held no data when it was made or
     /// opened), and `None` elsewhere.
@@ -1647,6 +1652,12 @@ impl LSMTFile {
         {
             self.rw_data_file.truncate(final_size).await?;
         }
+
+        // Not in the ported source, which reads nothing back: the answer is `Ok` only
+        // for a file that opens as a layer.
+        LSMTReadOnlyFile::open(self.rw_data_file.clone())
+            .await
+            .context("the sealed file does not open as a layer")?;
 
         Ok(tracker.as_ref().map(AppendDigestTracker::descriptor))
     }
