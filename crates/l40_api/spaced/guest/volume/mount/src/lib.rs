@@ -1079,6 +1079,9 @@ impl<S: VolumeSystem> Volumes<S> {
     /// paths are still taken off; the mount at the base stays with each
     /// mount that stays.
     ///
+    /// The answer of an `Ok` says whether the base of the slot showed the
+    /// device, and no other device, before the first unmount.
+    ///
     /// Nothing is taken off when the table does not show that the device is
     /// the disk of the slot's volume. The device is at the base of another
     /// slot. Or it is not at the base of this slot, and the base holds a
@@ -1090,17 +1093,17 @@ impl<S: VolumeSystem> Volumes<S> {
         device: DeviceNumber,
         slot: u32,
         of_slots: Option<&[DeviceNumber]>,
-    ) -> Result<(), VolumeError> {
-        let unread = |error: io::Error| {
-            let message = "the mount table could not be read";
-            tracing::warn!(slot, %error, "{message}; the mounts of the volume stay");
-            VolumeError::new(VolumeFailure::UnmountFailed, message)
-        };
+    ) -> Result<bool, VolumeError> {
+        let unread = |error: io::Error| unread_at_unmount(slot, &error);
         let mounts = self.system.mounts().map_err(unread)?;
         let base = base_path(slot);
         let mut at_base = mounts.iter().filter(|mount| mount.path == base).peekable();
         let base_is_used = at_base.peek().is_some();
         let at_own_base = at_base.any(|mount| mount.device == device);
+        let named_by_base = at_own_base
+            && mounts
+                .iter()
+                .all(|mount| mount.path != base || mount.device == device);
         let refusal = match of_slots {
             _ if at_base_of_another_slot(&mounts, device, slot) => Some(OF_ANOTHER_SLOT),
             Some(_) if at_own_base => None,
@@ -1162,7 +1165,7 @@ impl<S: VolumeSystem> Volumes<S> {
         // The table decides, not the answers of the unmount calls.
         let left = self.system.mounts().map_err(unread)?;
         if !left.iter().any(|mount| mount.device == device) {
-            return Ok(());
+            return Ok(named_by_base);
         }
         Err(if in_use {
             VolumeError::new(
@@ -1230,6 +1233,15 @@ impl<S: VolumeSystem> Volumes<S> {
     /// left does not say which mounts are of this slot's volume. That
     /// refusal stays until the table changes.
     ///
+    /// A mount stays in the table when its disk leaves the bus, and the bus
+    /// can then give the slot another disk. So a call whose base does not
+    /// show the slot's device, and no other device, is not "all off" while
+    /// the table shows a virtio disk that the bus does not give now: that
+    /// mount can show the volume of the call. The call takes off the mounts
+    /// of the slot's device as above, then fails and notes nothing. Nothing
+    /// in this crate takes the other mount off. The repeat of a call that
+    /// ended "all off" still succeeds: the guest noted its claim.
+    ///
     /// Before all of that the call asks `host` what the slot holds, as a
     /// mount does. A call that is not taken leaves every mount as it is. An
     /// unmount is taken also of a volume that is leaving the slot, so its
@@ -1268,9 +1280,32 @@ impl<S: VolumeSystem> Volumes<S> {
             .serial
             .hold_within(GUEST, limit)
             .ok_or_else(out_of_time)?;
-        let (disk, of_slots, _) = self.disk(slot, VolumeFailure::UnmountFailed)?;
-        self.release(&disk, slot, Some(&of_slots))?;
+        let (disk, of_slots, on_bus) = self.disk(slot, VolumeFailure::UnmountFailed)?;
+        let done_before = self.unmounted().get(&slot) == Some(request.claim());
+        let named_by_base = self.release(&disk, slot, Some(&of_slots))?;
+        if !named_by_base && !done_before {
+            self.refuse_beside_a_left_mount(disk.number, &on_bus, slot)?;
+        }
         self.unmounted().insert(slot, request.claim().clone());
+        Ok(())
+    }
+
+    /// Refuses to end an unmount "all off" while the table shows a mount
+    /// that a disk off the bus left behind.
+    fn refuse_beside_a_left_mount(
+        &self,
+        device: DeviceNumber,
+        on_bus: &[DeviceNumber],
+        slot: u32,
+    ) -> Result<(), VolumeError> {
+        let mounts = self
+            .system
+            .mounts()
+            .map_err(|error| unread_at_unmount(slot, &error))?;
+        if off_the_bus(&mounts, device, on_bus) {
+            tracing::warn!(slot, "{OFF_THE_BUS}; the unmount is not done");
+            return Err(VolumeError::new(VolumeFailure::UnmountFailed, OFF_THE_BUS));
+        }
         Ok(())
     }
 
@@ -1285,18 +1320,19 @@ impl<S: VolumeSystem> Volumes<S> {
     /// holds the device. An unmount and the undo of a failed mount are done
     /// only when both are so: a device that something holds open with no
     /// mount of it is still a way to the disk. `of_slots` is as
-    /// [`Self::unmount_device`] takes it.
+    /// [`Self::unmount_device`] takes it, and the answer of an `Ok` is the
+    /// one of that call.
     fn release(
         &self,
         disk: &VirtioDisk,
         slot: u32,
         of_slots: Option<&[DeviceNumber]>,
-    ) -> Result<(), VolumeError> {
-        self.unmount_device(disk.number, slot, of_slots)?;
+    ) -> Result<bool, VolumeError> {
+        let named_by_base = self.unmount_device(disk.number, slot, of_slots)?;
         // No mount is left. The exclusive open says whether the kernel still
         // has a mount or an exclusive holder of the device.
         match self.system.device_free(disk) {
-            Ok(true) => Ok(()),
+            Ok(true) => Ok(named_by_base),
             Ok(false) => Err(VolumeError::new(
                 VolumeFailure::UnmountBusy,
                 "the device of the slot is still in use",
@@ -1373,6 +1409,13 @@ const UNMOUNTED_AT_THIS_COUNTER: &str =
 /// guest where the bases do not name every mounted disk of a slot.
 const WITHOUT_A_BASE: &str = "a disk of a slot is mounted with no mount at a base";
 
+/// A read of the mount table that failed in an unmount.
+fn unread_at_unmount(slot: u32, error: &io::Error) -> VolumeError {
+    let message = "the mount table could not be read";
+    tracing::warn!(slot, %error, "{message}; the unmount is not done");
+    VolumeError::new(VolumeFailure::UnmountFailed, message)
+}
+
 /// Whether the mount table shows the disk of a slot at a path and at the base
 /// of no slot.
 fn without_a_base(mounts: &[MountEntry], of_slots: &[DeviceNumber]) -> bool {
@@ -1386,8 +1429,8 @@ fn without_a_base(mounts: &[MountEntry], of_slots: &[DeviceNumber]) -> bool {
     })
 }
 
-/// The refusal of a mount in a guest where a disk left the bus and a mount
-/// of it stayed.
+/// The refusal of a mount, and of an unmount that would end "all off", in a
+/// guest where a disk left the bus and a mount of it stayed.
 const OFF_THE_BUS: &str = "a disk that the bus does not give now is still mounted";
 
 /// The minor numbers the kernel gives each virtio disk: its own, then one

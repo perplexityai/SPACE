@@ -4349,6 +4349,73 @@ fn an_unmount_of_a_slot_whose_disk_is_at_its_base_is_taken_beside_a_disk_with_no
     assert_eq!(fake.mount_table(), [entry_of("/mnt/two", 32, "/", false)]);
 }
 
+/// A disk left the bus, a mount of it stayed, and the bus gives slot 0 the
+/// next disk. The base of the slot does not show that disk alone, so nothing
+/// says that the volume of the call is not the one still mounted. The unmount
+/// is not done, takes off no mount of the disk that left and notes nothing:
+/// the same claim mounts once that mount is gone.
+#[test]
+fn an_unmount_is_not_done_while_a_mount_of_a_disk_off_the_bus_stays() {
+    let rows = [
+        (
+            "the mount is at a path alone",
+            &[(PATH, "vdb")][..],
+            OFF_THE_BUS,
+        ),
+        // The call takes the next disk's mount off the base, so the repeat
+        // finds the disk that left there.
+        (
+            "the next disk covers it at the base of the slot",
+            &[(BASE, "vdb"), (BASE, "vdc")][..],
+            "the base of the slot shows another device",
+        ),
+    ];
+
+    for (name, mounts, of_the_repeat) in rows {
+        let (volumes, fake) = guest();
+        for (path, disk) in mounts {
+            fake.mounted(path, disk, "/", false);
+        }
+        let left = [fake.mount_table().remove(0)];
+        fake.state().disks.retain(|disk| disk.name != "vdb");
+
+        for (call, told) in [("the call", OFF_THE_BUS), ("its repeat", of_the_repeat)] {
+            assert_eq!(
+                volumes
+                    .unmount(&unmount_request(0))
+                    .map_err(|error| (error.failure(), error.message())),
+                Err((VolumeFailure::UnmountFailed, told)),
+                "{name}: {call}"
+            );
+            assert_eq!(fake.mount_table(), left, "{name}: {call}");
+        }
+
+        fake.state().mounts.clear();
+        let next = mount_of(0, SECOND, vec![root_at(PATH)]);
+        assert_eq!(volumes.mount(&next), Ok(()), "{name}");
+    }
+}
+
+/// The controls of the test before. A slot whose base shows its disk is
+/// unmounted while another disk left a mount, and so is the repeat of that
+/// call, which finds no base: the guest noted that it was done.
+#[test]
+fn an_unmount_that_is_done_stays_done_beside_a_mount_of_a_disk_off_the_bus() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+    fake.mounted("/mnt/two", "vdc", "/", false);
+    fake.state().disks.retain(|disk| disk.name != "vdc");
+
+    for call in ["the call", "its repeat"] {
+        assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()), "{call}");
+        assert_eq!(
+            fake.mount_table(),
+            [entry_of("/mnt/two", 32, "/", false)],
+            "{call}"
+        );
+    }
+}
+
 /// A mount acts on the disk that the bus gives for the slot now. Here the
 /// volume of slot 0 is mounted at a path, and then the bus gives slot 0 the
 /// disk of slot 1, which carries the file system that the request names. A
