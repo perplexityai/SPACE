@@ -413,10 +413,7 @@ async fn a_list_that_points_hold_is_named_points_at_once() {
 #[tokio::test(start_paused = true)]
 async fn a_list_with_no_proof_is_named_no_digest() {
     let sent = alarms_of(220, MINUTE, |w| {
-        w.edit(volume(1), |layer| {
-            layer.file = None;
-            layer.digest = None;
-        });
+        w.edit(volume(1), |layer| layer.digest = None);
     })
     .await;
     assert_eq!(sent, ["reason:no_digest"]);

@@ -49,7 +49,7 @@ It is sent again every 15 minutes while it holds, and at once when its reason ch
 | `clear_waits` | The clear of a dropped job gets no answer. |
 | `mismatch` | The merged file differs from the run, or from its size or digest. |
 | `points` | A register was refused, or a list of 200 layers has no run to merge. |
-| `no_digest` | Layers of the run have no file on the node and no digest. |
+| `no_digest` | The digest of layers of the run is not known. |
 | `helper` | The build failed or ran past its limit, or it waits for the gate. |
 | `store` | A call to the record or the store failed, the job or the list could not be used, or an offer is not taken. |
 

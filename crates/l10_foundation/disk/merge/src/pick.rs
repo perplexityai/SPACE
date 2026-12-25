@@ -20,8 +20,8 @@ pub struct Layer {
     pub holds_point: bool,
     /// Mappings in the layer's index.
     pub mappings: u64,
-    /// The layer has no file on the node and the store has no digest for it;
-    /// such a layer is never merged.
+    /// The digest of the layer's file is not known; such a layer is never
+    /// merged.
     pub unproven: bool,
 }
 

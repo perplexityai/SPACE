@@ -29,7 +29,8 @@ pub struct ListLayer {
     /// Mappings in the layer's index, as the caller read them.
     pub mappings: u64,
     /// SHA-256 of the whole layer file as the store's row has it, 64
-    /// lower-case hex characters, if the row has one.
+    /// lower-case hex characters. `None` when it is not known, never an empty
+    /// string; such a layer is never merged, even with a file on the node.
     pub digest: Option<String>,
     /// Plain name of the file in the volume's directory, if there is one.
     pub file: Option<String>,
@@ -44,7 +45,7 @@ impl From<&ListLayer> for Layer {
             size: layer.size,
             holds_point: layer.holds_point,
             mappings: layer.mappings,
-            unproven: layer.file.is_none() && layer.digest.is_none(),
+            unproven: layer.digest.is_none(),
         }
     }
 }
@@ -112,8 +113,7 @@ pub enum Decision {
     /// There is no job, and the list has no run to merge.
     NoRun,
     /// There is no job and no run to merge, and the run that the pick would
-    /// take holds these layers, which have no file on the node and no digest
-    /// in the store.
+    /// take holds these layers, whose digest is not known.
     Unproven { layers: Vec<Uuid> },
     /// The run of this list gained too little, so it is not planned again.
     HeldBack,

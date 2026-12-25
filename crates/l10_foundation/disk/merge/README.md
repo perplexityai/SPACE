@@ -10,7 +10,7 @@ For each layer the caller also gives the mappings in the layer's index and, if t
 
 `pick_run` is a pure function. It takes the list of layers, oldest first, and the settings. For each layer it needs the id, the size of the layer's file in bytes, the mappings in its index, whether the layer holds a point, and whether it is unproven. A layer holds a point when a checkpoint of the sandbox names it, so that a rollback can cut the list back to that layer; a merge leaves such a layer as it is. It returns the ids of the picked run, oldest first, with the position of the first one, the sum of its mappings and which start gave it, or nothing.
 
-A layer is unproven when it has no file on the node and the store has no digest for it. Such a layer is never merged. When there is no run only because of that, `decide` answers `Unproven` and names the layers of the run it would have taken.
+A layer is unproven when its digest is not known, even when its file is on the node. Such a layer is never merged. A digest that is not known is `None`, never an empty string; an empty string is refused. When there is no run only because of that, `decide` answers `Unproven` and names the layers of the run it would have taken.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -97,7 +97,7 @@ The caller holds at most one `VolumeMerge` per directory at a time. A second `ta
 The request is one JSON document of at most 4 MiB, written by `write_request` and read by `read_request`. How it gets to the process is for the code that starts it.
 
 ```json
-{"version":1,"directory":"/volumes/a","run":[{"id":"00000000-0000-0000-0000-000000000001","size":4096,"mappings":3,"digest":null,"file":"1.layer","key":null},{"id":"00000000-0000-0000-0000-000000000002","size":4096,"mappings":2,"digest":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","file":null,"key":"layers/2"}],"merged":"00000000-0000-0000-0000-000000000009","file":"merge-00000000-0000-0000-0000-000000000009.layer","under":null,"least_gain":{"run_mappings":5,"per_cent":20}}
+{"version":1,"directory":"/volumes/a","run":[{"id":"00000000-0000-0000-0000-000000000001","size":4096,"mappings":3,"digest":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","file":"1.layer","key":null},{"id":"00000000-0000-0000-0000-000000000002","size":4096,"mappings":2,"digest":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","file":null,"key":"layers/2"}],"merged":"00000000-0000-0000-0000-000000000009","file":"merge-00000000-0000-0000-0000-000000000009.layer","under":null,"least_gain":{"run_mappings":5,"per_cent":20}}
 ```
 
 A request is refused for another version or an unknown field; a run of fewer than 2 or more than 254 layers; an id that is in the run twice; a merged id that is in the run or equal to `under`; an `under` that is in the run; a `file` that is not the merged file's name, `merge-<merged>.layer`; a source's `file` that is not a plain name of at most 255 bytes; a source's `file` or a `key` that an earlier layer of the run has; a source's `file` that is the merged file's name or its temporary name; a source with neither `file` nor `key`; mappings that sum past a `u64`; a digest that is not 64 lower-case hex characters; and a `per_cent` outside 1 to 100. The helper renames onto `file` and removes it, so no other name is taken there. Two layers that read one file would give a wrong merged layer that the compare cannot find, as it reads the same sources.
@@ -149,7 +149,7 @@ Not here: the three steps on layer files (plan, build and compare) and the code 
 
 - The helper has no code for the three steps on layer files, and no code starts it. There is no real control plane call or upload. Only `pplx-space-disk-mergejob` calls the crate, and nothing calls that.
 - The newest layer and a layer that holds a point are never in a run, so no merge lowers the mappings in those.
-- A source read from the node's own file is merged with no proof of its bytes.
+- A source read from the node's own file is not hashed. The job takes such a layer only when its digest is known, but nothing compares the file with it.
 - The job hands the size and the digest of the merged file to the upload and checks neither value itself. It checks only that the digest is 64 lower-case hex characters.
 - It does not look at points again after the pick: the control plane refuses a register when it must.
 - It does not decide when to run or how long to wait between tries; `pplx-space-disk-mergejob` does.

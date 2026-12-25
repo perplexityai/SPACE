@@ -200,7 +200,7 @@ fn why_dropped(
     let mut unproven = false;
     for id in pinned.iter().filter(|id| **id != merged) {
         let layer = list.iter().find(|layer| layer.id == *id)?;
-        unproven |= layer.file.is_none() && layer.digest.is_none();
+        unproven |= layer.digest.is_none();
     }
     Some(if unproven {
         Reason::NoDigest

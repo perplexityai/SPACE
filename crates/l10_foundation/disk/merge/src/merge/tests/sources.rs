@@ -66,9 +66,7 @@ async fn the_mappings_and_the_digest_reach_the_build_request() {
     for (mappings, layer) in (100..).zip(&mut list) {
         layer.mappings = mappings;
     }
-    list[2].digest = Some(digest_of(id(3)));
     list[3].file = None;
-    list[3].digest = Some(digest_of(id(4)));
     let mut v = Volume::new(list);
     let run = request(&v.decide().unwrap()).run;
     let got: Vec<(u64, Option<String>)> = run
@@ -78,10 +76,10 @@ async fn the_mappings_and_the_digest_reach_the_build_request() {
     assert_eq!(
         got,
         [
-            (101, None),
+            (101, Some(digest_of(id(2)))),
             (102, Some(digest_of(id(3)))),
             (103, Some(digest_of(id(4)))),
-            (104, None),
+            (104, Some(digest_of(id(5)))),
         ]
     );
 }
@@ -166,12 +164,13 @@ fn mappings_past_u64_are_refused_at_a_build_request_too() {
     assert_eq!(fs::read(v.directory.path().join(JOB_FILE)).unwrap(), before);
 }
 
-/// Takes the file of these layers away. Each keeps a key and has no digest.
+/// Takes the file and the digest of these layers away. Each keeps a key.
 fn unprove(list: &mut [ListLayer], ids: &[u128]) {
     for layer in list {
         if ids.iter().any(|&n| layer.id == id(n)) {
             layer.file = None;
             layer.key = Some("key".to_owned());
+            layer.digest = None;
         }
     }
 }
@@ -200,6 +199,21 @@ fn an_unproven_layer_is_left_out_of_the_run() {
     unprove(&mut v.list, &[3]);
     let run = request(&v.decide().unwrap()).run;
     assert_eq!(run.iter().map(|l| l.id).collect::<Vec<_>>(), [id(4), id(5)]);
+}
+
+#[tokio::test]
+async fn a_node_file_with_no_digest_is_never_merged() {
+    let mut v = Volume::new(six());
+    v.list[2].digest = None;
+    let run = request(&v.decide().unwrap()).run;
+    assert_eq!(run.iter().map(|l| l.id).collect::<Vec<_>>(), [id(4), id(5)]);
+
+    // A planned job whose run lost a digest is dropped, the file or not.
+    let mut v = Volume::new(six());
+    drop(v.decide().unwrap());
+    v.list[3].digest = None;
+    assert!(matches!(v.decision(), Decision::Dropped));
+    assert!(v.files().is_empty());
 }
 
 #[test]

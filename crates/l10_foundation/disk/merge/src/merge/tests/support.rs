@@ -38,7 +38,7 @@ pub(super) fn layer(n: u128, size: u64, holds_point: bool) -> ListLayer {
         size,
         holds_point,
         mappings: 0,
-        digest: None,
+        digest: Some(digest_of(id(n))),
         file: Some(format!("{n}.layer")),
         key: n.is_multiple_of(2).then(|| format!("key-{n}")),
     }
