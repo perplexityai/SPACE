@@ -8,7 +8,8 @@ use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{
     LSMTFile, RwLayout, UndoSyncError, create_file_rw, open_file_ro, undo_unfinished_seal,
 };
-use crate::lsmt_index::format::HeaderTrailer;
+use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
+use crate::lsmt_index::index::SegmentMapping;
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::error::Error;
@@ -1351,4 +1352,132 @@ async fn an_undo_changes_nothing_while_a_write_of_the_data_file_runs() {
     assert!(both(&w.upper) == before, "a file was changed");
     data.set_busy(false);
     assert!(call.await.unwrap());
+}
+
+/// A write can start on the data file while the undo waits for another call of the upper.
+#[tokio::test]
+async fn an_undo_waits_for_a_write_that_started_while_it_waited_for_other_calls() {
+    let w = written(LOG).await;
+    w.data.hold(Call::Sync);
+    let mut other = pin!(w.file.sync_for_undo(LIMIT));
+    tokio::select! {
+        _ = &mut other => panic!("the call ended"),
+        () = w.data.reached() => {}
+    }
+    let data = Unsettled::new(&w.upper.data);
+    let index = Some(w.upper.index.clone() as Arc<dyn VirtualFile>);
+    let mut call = pin!(undo_unfinished_seal(
+        data.clone(),
+        index,
+        w.data_len,
+        w.index_len
+    ));
+    assert!(still_runs(&mut call).await, "it did not wait for the call");
+    assert!(data.looks() > 0, "it is not past its first look");
+    data.set_busy(true);
+    w.data.release();
+    other.await.unwrap();
+    assert!(still_runs(&mut call).await, "it did not wait for the write");
+    data.set_busy(false);
+    assert!(!call.await.unwrap());
+}
+
+#[tokio::test]
+async fn an_undo_changes_nothing_while_a_write_of_the_index_file_runs() {
+    let w = sealed().await;
+    let index = Unsettled::new(&w.upper.index);
+    index.set_busy(true);
+    let before = both(&w.upper);
+    let mut call = pin!(undo_unfinished_seal(
+        w.upper.data.clone(),
+        Some(index.clone() as Arc<dyn VirtualFile>),
+        w.data_len,
+        w.index_len
+    ));
+    assert!(still_runs(&mut call).await, "it did not wait");
+    assert_eq!(index.looks(), 0, "the index file was read");
+    assert!(both(&w.upper) == before, "a file was changed");
+    index.set_busy(false);
+    assert!(call.await.unwrap());
+}
+
+/// A zeroed mapping names no byte of the data file, so it is no part of the end of data.
+#[tokio::test]
+async fn an_undo_takes_an_index_with_a_zeroed_mapping() {
+    for shape in [LOG, Shape::Plain(RwLayout::HybridLogStructured)] {
+        let w = written(shape).await;
+        drop(w.file);
+        let zero = SegmentMapping::new(128, 8, NO_PHYSICAL_OFFSET, true, 0);
+        let mut index = fs::read(w.upper.index_path()).unwrap();
+        index.extend_from_slice(DiskSegmentMapping::from_memory(&zero).unwrap().as_bytes());
+        fs::write(w.upper.index_path(), index).unwrap();
+        let file = w.upper.open(vec![]).await.unwrap();
+        let (data_len, index_len) = file.sync_for_undo(LIMIT).await.unwrap();
+        drop(file);
+        assert!(!undo(&w.upper, data_len, index_len).await.unwrap());
+        opens_and_writes(&w.upper, w.image, &format!("{shape:?}")).await;
+    }
+}
+
+/// `sync_for_undo` of a file whose data file, or whose index file, has a write on the pool.
+async fn sync_for_undo_waits_for_the_file(of_data: bool) {
+    let w = written(LOG).await;
+    drop(w.file);
+    let data = Unsettled::new(&w.upper.data);
+    let index = Unsettled::new(&w.upper.index);
+    let file = LSMTFile::open(data.clone(), Some(index.clone()), None, vec![])
+        .await
+        .unwrap();
+    let busy = if of_data { &data } else { &index };
+    busy.set_busy(true);
+    let mut lengths = pin!(file.sync_for_undo(LIMIT));
+    assert!(still_runs(&mut lengths).await, "it did not wait");
+    busy.set_busy(false);
+    assert_eq!(lengths.await.unwrap(), (w.data_len, w.index_len));
+}
+
+#[tokio::test]
+async fn sync_for_undo_waits_for_a_write_of_the_data_file_on_the_pool() {
+    sync_for_undo_waits_for_the_file(true).await;
+}
+
+#[tokio::test]
+async fn sync_for_undo_waits_for_a_write_of_the_index_file_on_the_pool() {
+    sync_for_undo_waits_for_the_file(false).await;
+}
+
+#[tokio::test]
+async fn an_undo_waits_for_the_sync_of_a_dropped_sync_for_undo() {
+    let w = written(LOG).await;
+    w.data.hold(Call::Sync);
+    {
+        let mut dropped = pin!(w.file.sync_for_undo(LIMIT));
+        tokio::select! {
+            _ = &mut dropped => panic!("the call ended"),
+            () = w.data.reached() => {}
+        }
+    }
+    let mut call = pin!(undo(&w.upper, w.data_len, w.index_len));
+    assert!(still_runs(&mut call).await, "it did not wait");
+    w.data.release();
+    assert!(!call.await.unwrap());
+}
+
+#[tokio::test]
+async fn an_undo_refuses_an_index_file_that_says_it_is_a_data_file() {
+    let w = written(LOG).await;
+    drop(w.file);
+    let block = w.upper.index.read_at(0, 4096).await.unwrap();
+    let mut header = HeaderTrailer::read_from_bytes(&block[..size_of::<HeaderTrailer>()]).unwrap();
+    header.set_data_file();
+    let mut block = block.to_vec();
+    block[..size_of::<HeaderTrailer>()].copy_from_slice(header.as_bytes());
+    w.upper.index.write_at(0, &block).await.unwrap();
+    refused_with_no_change(
+        &w.upper,
+        w.data_len,
+        w.index_len,
+        "undo_unfinished_seal refused: the index file is not the one of this data file",
+    )
+    .await;
 }
