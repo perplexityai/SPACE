@@ -826,20 +826,78 @@ async fn the_wait_of_the_client_itself_is_under_twice_the_limit() {
 fn enter_client_process_with_token_pipe() -> Option<std::path::PathBuf> {
     let tokens = tempfile::tempdir().expect("create test token directory");
     let pipe = tokens.path().join("node-api.token");
-    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
-    assert!(made.expect("run mkfifo").success(), "mkfifo failed");
+    make_pipe(&pipe);
     enter_client_process_with_token_path(pipe.as_os_str()).then(|| {
+        // The runtime of a test waits for a read that waits in the pipe, so a
+        // faulty test could hang: this ends the child process, which fails it.
+        std::thread::spawn(|| {
+            std::thread::sleep(HUNG * 3);
+            eprintln!("a test of the token pipe did not end");
+            std::process::exit(101);
+        });
         let path = std::env::var_os(SPACE_NODE_API_TOKEN_PATH_ENV);
         path.expect("the pipe of the parent").into()
     })
 }
 
+fn make_pipe(pipe: &std::path::Path) {
+    let made = std::process::Command::new("mkfifo").arg(pipe).status();
+    assert!(made.expect("run mkfifo").success(), "mkfifo failed");
+}
+
+/// Puts a new pipe in the place of `pipe`. A token that was read is kept for a
+/// second under the time its file had, and a write into a pipe does not move
+/// that time on every file system (overlayfs does not). A new pipe has a new
+/// time, so the next call opens it and does not take the kept token.
+fn renew(pipe: &std::path::Path) {
+    let next = pipe.with_extension("next");
+    make_pipe(&next);
+    std::fs::rename(next, pipe).expect("put a new pipe in place");
+}
+
+/// The flag of Linux, and of macOS, for an open that does not wait.
+const O_NONBLOCK: i32 = if cfg!(target_os = "macos") {
+    0x4
+} else {
+    0o4000
+};
+
+/// Opens `pipe` to write as soon as a reader has it open. With no reader for
+/// [`HUNG`] it fails, so that no writer waits for ever.
+fn open_to_write(pipe: &std::path::Path) -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let since = Instant::now();
+    loop {
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(O_NONBLOCK)
+            .open(pipe);
+        match opened {
+            Ok(writer) => return writer,
+            // The open fails while no reader has the pipe open.
+            Err(error) => assert!(
+                since.elapsed() < HUNG,
+                "no read opened the token pipe: {error}"
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Writes the test token into `writer`, the write end of a token pipe.
+fn write_token(mut writer: std::fs::File) {
+    std::io::Write::write_all(&mut writer, OWNED_TOKEN.as_bytes())
+        .expect("write the token into the pipe");
+}
+
 /// Writes the test token into `pipe` after `delay`.
 fn feed_after(pipe: &std::path::Path, delay: Duration) -> std::thread::JoinHandle<()> {
+    renew(pipe);
     let pipe = pipe.to_owned();
     std::thread::spawn(move || {
         std::thread::sleep(delay);
-        std::fs::write(pipe, OWNED_TOKEN).expect("write the token into the pipe");
+        write_token(open_to_write(&pipe));
     })
 }
 
@@ -852,16 +910,13 @@ const STALL: Duration = Duration::from_secs(2);
 fn feed_on_release(
     pipe: &std::path::Path,
 ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    renew(pipe);
     let pipe = pipe.to_owned();
     let (release, released) = std::sync::mpsc::channel();
     let writer = std::thread::spawn(move || {
         // Both ends of the wait, a drop and the bound, lead to the write.
         let _ = released.recv_timeout(STALL);
-        // A token is kept for a second under the time the file had when the
-        // read began. The delay gives the file a later time, so that the next
-        // call reads the pipe again.
-        let fed = feed_once_read(&pipe, Duration::from_millis(50));
-        fed.join().expect("the writer of the pipe");
+        write_token(open_to_write(&pipe));
     });
     (release, writer)
 }
@@ -869,14 +924,12 @@ fn feed_on_release(
 /// Writes the test token into `pipe` `delay` after a reader has opened it, so
 /// the read takes `delay` or more, however late it starts.
 fn feed_once_read(pipe: &std::path::Path, delay: Duration) -> std::thread::JoinHandle<()> {
+    renew(pipe);
     let pipe = pipe.to_owned();
     std::thread::spawn(move || {
-        // Opening a pipe to write waits for its reader.
-        let writer = std::fs::OpenOptions::new().write(true).open(pipe);
-        let mut writer = writer.expect("open the pipe");
+        let writer = open_to_write(&pipe);
         std::thread::sleep(delay);
-        std::io::Write::write_all(&mut writer, OWNED_TOKEN.as_bytes())
-            .expect("write the token into the pipe");
+        write_token(writer);
     })
 }
 
