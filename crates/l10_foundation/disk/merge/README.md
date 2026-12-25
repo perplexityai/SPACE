@@ -38,7 +38,7 @@ The build request of a list of `start_above` layers or fewer says, when `mapping
 
 ## The job
 
-A volume has at most one job. It names the volume, the ids of the run and the id of the merged layer. `LayerIds` must never give an id twice: the merged file is named by it, so a repeat could overwrite a file that was kept. It is one file, `merge-job.json`, in the volume's directory. The merged layer's file, `merge-<id>.layer`, is in the same directory. The file is not synced: the directory is not meant to outlive a boot of the machine, and the job goes with it.
+A volume has at most one job. It names the volume, the ids of the run and the id of the merged layer. `LayerIds` must never give an id twice: the merged file is named by it, so a repeat could overwrite a file that was kept. The job is one file, `merge-job.json`, in the volume's directory. The merged layer's file, `merge-<id>.layer`, is in the same directory. The file is not synced: the directory is not meant to outlive a boot of the machine, and the job goes with it.
 
 Each move has three parts.
 
