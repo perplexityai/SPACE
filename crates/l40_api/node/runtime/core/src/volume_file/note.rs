@@ -110,7 +110,10 @@ pub(super) fn write(kept_path: &Path, kept: &File, note: &Note) -> Result<(), Re
             "the note would be too long to read",
         )));
     }
-    replace(kept_path, kept, &bytes).map_err(RecordError::Write)
+    replace(kept_path, kept, &bytes).map_err(RecordError::Write)?;
+    // The rename goes by path, so it can have put the note into a directory other than the locked
+    // one.
+    in_place(kept_path, kept)
 }
 
 fn replace(kept_path: &Path, kept: &File, bytes: &[u8]) -> io::Result<()> {

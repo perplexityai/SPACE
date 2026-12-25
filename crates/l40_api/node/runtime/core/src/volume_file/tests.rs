@@ -1,12 +1,14 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use pplx_space_byte_size::DiskSize;
 
-use super::note::{PENDING_FILE, SYNCS};
+use super::note::{self, PENDING_FILE, SYNCS};
 use super::*;
 
 const VOLUME: &str = "volume-a";
@@ -220,6 +222,53 @@ fn a_leftover_of_a_cut_write_stops_neither_a_read_nor_a_write() {
     assert_eq!(
         written(&hold),
         (2, "delete".to_owned(), Some(Ending::Delete))
+    );
+}
+
+#[test]
+fn a_write_into_a_swapped_kept_directory_is_not_ok() {
+    let root = tempfile::tempdir().unwrap();
+    let hold = take(root.path());
+    let kept = hold.lock.kept_path();
+    fs::rename(kept, root.path().join("aside")).unwrap();
+    fs::create_dir(kept).unwrap();
+    // `write` checks the directory before it calls this, so the swap is between that check and the
+    // replace.
+    let error = note::write(kept, hold.lock.kept(), &Note::new(1, "make", None)).unwrap_err();
+    assert!(
+        matches!(&error, RecordError::Unreadable(why) if why.contains("not at its path")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_pipe_at_the_name_of_the_note_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let hold = take(root.path());
+    let made = Command::new("mkfifo")
+        .arg(note_path(&hold))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let (sender, receiver) = mpsc::channel();
+    // Not joined: a read that waits for a writer must fail the test and not hang it.
+    std::thread::spawn(move || sender.send(hold.note().map_err(|error| error.to_string())));
+    let error = receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the read waits for a writer")
+        .unwrap_err();
+    assert!(error.contains("not a regular file"), "{error}");
+}
+
+#[test]
+fn a_directory_at_the_pending_name_gives_the_error_of_the_remove() {
+    let root = tempfile::tempdir().unwrap();
+    let mut hold = take(root.path());
+    fs::create_dir(hold.lock.kept_path().join(PENDING_FILE)).unwrap();
+    let error = hold.write(1, "make", None).unwrap_err();
+    assert!(
+        matches!(&error, RecordError::Write(cause) if cause.kind() == ErrorKind::IsADirectory),
+        "{error:?}"
     );
 }
 
