@@ -20,7 +20,8 @@ target in the package of another crate that names the library does not build.
   handle has upstream's eleven control commands: `get_features`,
   `update_size`, `add_dev`, `del_dev`, `start_dev`, `stop_dev`,
   `set_params`, `get_params`, `start_user_recovery`, `end_user_recovery`
-  and `get_dev_info`. It also has the public fields `name` and `dev_info`, and
+  and `get_dev_info`. It also has the public field `name`, `dev_info`, which
+  reads the device info, and
   `get_cdev_path`, the path of the character device. A `CtrlError` names its
   command with a `CtrlOp`. `Payload` is the sealed trait of the memory of a
   command. `add_dev` stores
@@ -31,11 +32,13 @@ target in the package of another crate that names the library does not build.
   the kernel through a `CtrlPort`: one method that takes the command number,
   the 80-byte command area and the payload, which is the memory that the
   kernel reads or writes for the command and that the command area names,
-  and returns the result of the completion with the payload. The port owns the payload from the call until the
-  completion. When the future of the call is dropped first, the port keeps
-  the payload until the completion arrives and then frees it. A port leaks a
-  payload only when the completion can never arrive, because the port itself
-  is gone. No port in this crate reaches a kernel yet; the tests answer the
+  and returns the result of the completion with the payload. It returns
+  `PortError::NotSent` for a command that did not reach the kernel, and then
+  frees the payload, and `PortError::CompletionLost` for a command whose
+  completion did not come back, and then keeps the payload for ever, because
+  the kernel may still write to it. The port owns the payload from the call
+  until the completion. When the future of the call is dropped first, the port
+  keeps the payload until the completion arrives and then frees it. No port in this crate reaches a kernel yet; the tests answer the
   commands from a script. Linux only.
 - `wait_for_ublk_dev`: wait until the block node of a device opens for
   reading. Linux only.
@@ -118,12 +121,22 @@ Test names are module paths in this crate.
    is the same.
    Tests: `ctrl::added_tests::start_dev_sends_the_process_id_and_retries_on_eintr`
    and `ctrl::added_tests::end_user_recovery_sends_the_process_id_and_retries_on_eintr`.
-8. Errors are typed, not `anyhow::Error`. `CtrlError` tells a command that did
-   not reach the kernel (`Submit`) from one that the kernel completed with an
-   error (`Request`), and keeps the cause and its errno. `WaitForDevError`
+8. Errors are typed, not `anyhow::Error`. `CtrlError` tells three cases apart:
+   a command that did not reach the kernel (`Submit`, from
+   `PortError::NotSent`), one whose completion did not come back, so that the
+   state of the device in the kernel is unknown (`Lost`, from
+   `PortError::CompletionLost`), and one that the kernel completed with an
+   error (`Request`). `Submit` and `Request` keep the cause and its errno. No
+   command is sent again after a `Lost`. A `Lost` confirms nothing: `del_dev`
+   keeps the device id, and `start_dev` and `end_user_recovery` do not count
+   as succeeded. After an `add_dev` with an id that the kernel chose, the
+   handle does not know the device (item 25). `WaitForDevError`
    tells an open that a later try does not change (`Open`) from a node that did
    not appear (`NotAccessible`).
-   Tests: `ctrl::added_tests::get_features_tells_a_command_that_was_not_sent_from_one_the_kernel_refused`
+   Tests: `ctrl::added_tests::get_features_tells_a_command_that_was_not_sent_from_one_the_kernel_refused`,
+   `ctrl::added_tests::a_lost_completion_is_lost_and_a_command_not_sent_is_submit`,
+   `ctrl::added_tests::no_command_is_sent_again_after_a_lost_completion`,
+   `ctrl::added_tests::a_lost_completion_confirms_nothing`
    and `wait::added_tests::an_error_that_a_later_try_does_not_change_ends_the_wait_with_its_cause`.
 9. The text for a node that did not appear has no device id before the path,
    which holds the id.
@@ -198,8 +211,9 @@ Test names are module paths in this crate.
     after it no `stop_dev` or `del_dev` of the handle succeeded and no
     `add_dev` of the handle completed. A handle with no device id fails with
     `CtrlError::NoDevice` before this check (item 19), as after an `add_dev`
-    that the kernel refused. The check is at the call: a future that was made
-    before `stop_dev` still sends its command.
+    that the kernel refused or a `del_dev` that succeeded (item 24). This check
+    is at the call: a future that was made before `stop_dev` still sends its
+    command. A delete is different (item 24).
     Tests: `ctrl::added_tests::update_size_before_a_start_sends_nothing`,
     `ctrl::added_tests::update_size_is_sent_after_end_user_recovery`,
     `ctrl::added_tests::update_size_after_stop_dev_or_del_dev_sends_nothing`,
@@ -220,6 +234,44 @@ Test names are module paths in this crate.
     pauses are 5 of 10 ms, 10 of 100 ms, 10 of 500 ms and 24 of 1000 ms, less
     the last one.
     Test: `wait::added_tests::no_pause_follows_the_last_try`.
+23. The pause of `start_user_recovery` after `EBUSY` ends at the deadline, and
+    `EBUSY` sends no command at or after the deadline. Upstream pauses 20 ms
+    also past it, and then sends the command once more. The first command is
+    sent for every `timeout`, also `Duration::ZERO`. `EINTR` sends the command
+    again at any time.
+    Tests: `ctrl::added_tests::start_user_recovery_ends_its_pause_at_the_deadline_and_sends_no_more`,
+    `ctrl::added_tests::start_user_recovery_fails_with_ebusy_when_the_timeout_is_over`
+    and `ctrl::added_tests::start_user_recovery_retries_eintr_with_no_pause_and_no_deadline`.
+24. After a `del_dev` that succeeded the handle holds no device id:
+    `dev_info.dev_id` is `u32::MAX`, and the rest of `dev_info` stays. The
+    number can be another device's from then on. A later device command of
+    the handle fails with `CtrlError::NoDevice` and sends nothing, and a
+    later `add_dev` asks the kernel to choose the id. Upstream's handle
+    keeps the id. After a delete that succeeded `get_cdev_path` formats the id
+    4294967295, which names no device, as on a handle that was built with no
+    device id, before `add_dev`. Only the handle writes its device info:
+    `dev_info` reads it.
+    A future of `update_size` that was made before a delete, and is first
+    polled after `del_dev` sent its first command, sends nothing and fails
+    with `CtrlError::NoDevice`, also after a later `add_dev` of the handle.
+    Each device of a handle has a flag, which `del_dev` sets before that
+    command and which the future checks under the same lock that it holds
+    while the port takes its command. A delete that the kernel refused, or
+    that was not sent, restores the flag, unless an `EINTR` came first. A
+    delete that is dropped, or whose completion does not come back, leaves it
+    set, and so does a later delete that is refused.
+    Tests: `ctrl::added_tests::a_del_dev_that_succeeds_leaves_the_handle_without_a_device_id`,
+    `ctrl::added_tests::get_cdev_path_after_a_del_dev_that_succeeds_names_no_device`,
+    `ctrl::added_tests::update_size_after_stop_dev_or_del_dev_sends_nothing`,
+    `ctrl::added_tests::an_update_size_made_before_a_delete_sends_nothing_during_or_after_it`,
+    `ctrl::added_tests::a_delete_that_the_kernel_did_not_act_on_lets_an_earlier_update_size_send`,
+    `ctrl::added_tests::a_delete_that_may_have_happened_keeps_an_earlier_update_size_unsent`
+    and `ctrl::added_tests::update_size_holds_the_delete_flag_while_the_port_takes_the_command`,
+    and the two examples of `dev_info`.
+25. After a `Lost` the kernel may have acted. After an `add_dev` with an id that
+    the kernel chose, nothing in this crate finds that device again. The way to
+    find it belongs to the unit of work that adds the port on a real ring.
+    Test: `ctrl::added_tests::a_lost_completion_confirms_nothing`.
 
 ## Known behaviour, as upstream
 

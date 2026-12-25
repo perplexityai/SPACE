@@ -11,7 +11,7 @@
 //! reaches a kernel yet; the tests answer the commands from a script.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use pplx_space_ublk_uapi as ublk_sys;
@@ -21,7 +21,7 @@ use crate::ublk_caps;
 mod port;
 
 use port::ParamsPayload;
-pub use port::{CtrlError, CtrlOp, CtrlPort, Payload};
+pub use port::{CtrlError, CtrlOp, CtrlPort, Payload, PortError};
 
 pub struct UVMUblkCtrlBuilder<'a> {
     name: &'a str,
@@ -125,19 +125,29 @@ impl<'a> UVMUblkCtrlBuilder<'a> {
             dev_info,
             port: Arc::new(port),
             started: false,
+            deleting: Arc::default(),
         }
     }
 }
 
 pub struct UVMUblkCtrl<P> {
     pub name: String,
-    pub dev_info: ublk_sys::ublksrv_ctrl_dev_info,
+    dev_info: ublk_sys::ublksrv_ctrl_dev_info,
     /// Shared with each future of `update_size`, which does not borrow the
     /// handle.
     port: Arc<P>,
     /// True from a `start_dev` or `end_user_recovery` that succeeded until a
     /// `stop_dev` or `del_dev` that succeeded or an `add_dev` that completed.
     started: bool,
+    /// True from the first `DEL_DEV` of a delete that may have deleted the
+    /// device. Each device of the handle has its own flag, which the futures
+    /// of `update_size` for that device share.
+    deleting: Arc<Mutex<bool>>,
+}
+
+/// The flag holds a `bool`, which a panic cannot leave half written.
+fn lock(flag: &Mutex<bool>) -> MutexGuard<'_, bool> {
+    flag.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[repr(C)]
@@ -170,6 +180,26 @@ fn encode<T: Payload>(mut cmd: ublk_sys::ublksrv_ctrl_cmd, payload: &mut T) -> [
 }
 
 impl<P: CtrlPort> UVMUblkCtrl<P> {
+    /// The device info that the handle holds, to read. The device number in it
+    /// says which device a command names, so only the handle writes it.
+    ///
+    /// ```compile_fail,E0616
+    /// use pplx_space_ublk_transport::{CtrlPort, UVMUblkCtrl};
+    /// fn write<P: CtrlPort>(ctrl: &mut UVMUblkCtrl<P>) {
+    ///     ctrl.dev_info.dev_id = 3;
+    /// }
+    /// ```
+    ///
+    /// ```
+    /// use pplx_space_ublk_transport::{CtrlPort, UVMUblkCtrl};
+    /// fn read<P: CtrlPort>(ctrl: &UVMUblkCtrl<P>) -> u32 {
+    ///     ctrl.dev_info().dev_id
+    /// }
+    /// ```
+    pub fn dev_info(&self) -> &ublk_sys::ublksrv_ctrl_dev_info {
+        &self.dev_info
+    }
+
     /// The device id that the command `op` names. `u32::MAX` is no id: the
     /// kernel takes it in ADD_DEV only, to choose one.
     fn device_id(&self, op: CtrlOp) -> Result<u32, CtrlError> {
@@ -186,7 +216,7 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
         op: u32,
         cmd: ublk_sys::ublksrv_ctrl_cmd,
         mut payload: Box<T>,
-    ) -> impl Future<Output = (std::io::Result<i32>, Box<T>)> + Send {
+    ) -> impl Future<Output = Result<(i32, Box<T>), PortError>> + Send {
         let cmd = encode(cmd, &mut *payload);
         // SAFETY: `encode` wrote the address and the size of the payload into
         // the command. The payload is on the heap, so the move of the box
@@ -207,8 +237,8 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             cmd,
             Box::new(0u64),
         )
-        .await;
-        let res = res.map_err(|source| CtrlOp::GetFeatures.not_sent(source))?;
+        .await
+        .map_err(|error| CtrlOp::GetFeatures.failed(error))?;
         if res != 0 {
             return Err(CtrlOp::GetFeatures.refused(res));
         }
@@ -225,7 +255,13 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
     /// `del_dev` that succeeded or an `add_dev` that completed. Both are
     /// checked at the call: a future that was made before `stop_dev` still
     /// sends its command. A handle with no device id, as after a refused
-    /// `add_dev`, fails with `NoDevice` before the second check.
+    /// `add_dev` or a `del_dev` that succeeded, fails with `NoDevice` before
+    /// the second check.
+    ///
+    /// A future that is first polled after `del_dev` sent its first command
+    /// for the device sends nothing and fails with `NoDevice`, also after a
+    /// later `add_dev` of the handle. A delete that the kernel refused, or
+    /// that was not sent, lifts this.
     pub fn update_size(
         &self,
         new_sectors: u64,
@@ -243,6 +279,7 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             }
         });
         let port = Arc::clone(&self.port);
+        let deleting = Arc::clone(&self.deleting);
 
         async move {
             let dev_id = dev_id?;
@@ -253,9 +290,21 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
                 ..Default::default()
             };
 
-            let (res, _) =
-                Self::send(&port, ublk_caps::UBLK_U_CMD_UPDATE_SIZE, cmd, Box::new(())).await;
-            let res = res.map_err(|source| CtrlOp::UpdateSize.not_sent(source))?;
+            // The port takes the command inside the call of `send`. The lock
+            // is held across it, so a delete cannot start between the check
+            // and that call.
+            let sent = {
+                let deleting = lock(&deleting);
+                if *deleting {
+                    return Err(CtrlError::NoDevice {
+                        op: CtrlOp::UpdateSize,
+                    });
+                }
+                Self::send(&port, ublk_caps::UBLK_U_CMD_UPDATE_SIZE, cmd, Box::new(()))
+            };
+            let (res, _) = sent
+                .await
+                .map_err(|error| CtrlOp::UpdateSize.failed(error))?;
             if res != 0 {
                 return Err(CtrlOp::UpdateSize.refused(res));
             }
@@ -270,8 +319,9 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
     /// keeps the device info that it had, but with no device id, and nothing
     /// that the kernel wrote. A command that is not sent leaves the handle
     /// unchanged. So does a call that is dropped while the command is in
-    /// flight: when the kernel chose the device id, the kernel then has a
-    /// device that this handle does not know.
+    /// flight, or whose completion does not come back: when the kernel chose
+    /// the device id, the kernel then has a device that this handle does not
+    /// know.
     pub async fn add_dev(&mut self) -> Result<(), CtrlError> {
         // The ADD_DEV command needs: dev_info.dev_id == ublksrv_ctrl_cmd.dev_id.
         // The builder defaults to u32::MAX, which asks the kernel to assign an ID.
@@ -287,8 +337,8 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             cmd,
             Box::new(self.dev_info),
         )
-        .await;
-        let res = res.map_err(|source| CtrlOp::AddDev.not_sent(source))?;
+        .await
+        .map_err(|error| CtrlOp::AddDev.failed(error))?;
         if res != 0 {
             // The kernel can write the device info and then fail the command.
             // This call made no device, so the handle must not keep the id
@@ -300,9 +350,13 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
         }
         self.dev_info = *dev_info;
         self.started = false;
+        // A new device: a future for the one before keeps the old flag.
+        self.deleting = Arc::default();
         Ok(())
     }
 
+    /// After a delete that succeeded the handle holds no device id: the number
+    /// can be another device's from then on. The rest of `dev_info` stays.
     #[tracing::instrument(skip_all, fields(dev_id=self.dev_info.dev_id), err(Debug))]
     pub async fn del_dev(&mut self) -> Result<(), CtrlError> {
         let cmd = ublk_sys::ublksrv_ctrl_cmd {
@@ -310,25 +364,34 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             queue_id: u16::MAX,
             ..Default::default()
         };
+        // Marked before the first command: a delete that is dropped, or gets
+        // no answer, leaves the flag set.
+        let before = std::mem::replace(&mut *lock(&self.deleting), true);
         let mut interrupted = false;
         loop {
-            let (res, _) =
+            let sent =
                 Self::send(&self.port, ublk_sys::UBLK_U_CMD_DEL_DEV, cmd, Box::new(())).await;
-            let res = res.map_err(|source| CtrlOp::DelDev.not_sent(source))?;
-            match res {
-                0 => break,
-                errno if errno == -libc::EINTR => {
+            let error = match sent {
+                Ok((0, _)) => break,
+                Ok((errno, _)) if errno == -libc::EINTR => {
                     tracing::info!("del_dev encounter EINTR, just retry");
                     interrupted = true;
                     continue;
                 }
                 // The driver marks the device as deleted before it waits for
                 // the number, and EINTR ends that wait.
-                errno if errno == -libc::ENODEV && interrupted => break,
-                errno => return Err(CtrlOp::DelDev.refused(errno)),
+                Ok((errno, _)) if errno == -libc::ENODEV && interrupted => break,
+                Ok((errno, _)) => CtrlOp::DelDev.refused(errno),
+                Err(error) => CtrlOp::DelDev.failed(error),
+            };
+            // After an EINTR the driver may have marked the device already.
+            if !interrupted && !matches!(error, CtrlError::Lost { .. }) {
+                *lock(&self.deleting) = before;
             }
+            return Err(error);
         }
         self.started = false;
+        self.dev_info.dev_id = u32::MAX;
         Ok(())
     }
 
@@ -346,8 +409,8 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
                 cmd,
                 Box::new(()),
             )
-            .await;
-            let res = res.map_err(|source| CtrlOp::StartDev.not_sent(source))?;
+            .await
+            .map_err(|error| CtrlOp::StartDev.failed(error))?;
             match res {
                 0 => break,
                 // if encounter EINTR, just retry
@@ -367,9 +430,9 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             queue_id: u16::MAX,
             ..Default::default()
         };
-        let (res, _) =
-            Self::send(&self.port, ublk_sys::UBLK_U_CMD_STOP_DEV, cmd, Box::new(())).await;
-        let res = res.map_err(|source| CtrlOp::StopDev.not_sent(source))?;
+        let (res, _) = Self::send(&self.port, ublk_sys::UBLK_U_CMD_STOP_DEV, cmd, Box::new(()))
+            .await
+            .map_err(|error| CtrlOp::StopDev.failed(error))?;
         tracing::info!(dev_id, res, "stop_dev ctrl cmd completed");
         if res != 0 {
             return Err(CtrlOp::StopDev.refused(res));
@@ -389,8 +452,8 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             cmd,
             Box::new(ParamsPayload::from(param)),
         )
-        .await;
-        let res = res.map_err(|source| CtrlOp::SetParams.not_sent(source))?;
+        .await
+        .map_err(|error| CtrlOp::SetParams.failed(error))?;
         if res != 0 {
             return Err(CtrlOp::SetParams.refused(res));
         }
@@ -410,8 +473,8 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             cmd,
             Box::new(ParamsPayload::empty()),
         )
-        .await;
-        let res = res.map_err(|source| CtrlOp::GetParams.not_sent(source))?;
+        .await
+        .map_err(|error| CtrlOp::GetParams.failed(error))?;
         if res != 0 {
             return Err(CtrlOp::GetParams.refused(res));
         }
@@ -422,6 +485,8 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
     ///
     /// The kernel returns `EBUSY` until the previous ublk server has released
     /// `/dev/ublkcN` and the device is quiesced, so retry until `timeout`.
+    /// The pause between two tries ends at the deadline, and `EBUSY` sends no
+    /// command at or after it. `EINTR` sends the command again at any time.
     /// A `timeout` too long for the clock to hold, such as [`Duration::MAX`],
     /// sets no deadline: `EBUSY` is then retried without end.
     pub async fn start_user_recovery(&mut self, timeout: Duration) -> Result<(), CtrlError> {
@@ -438,16 +503,25 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
                 cmd,
                 Box::new(()),
             )
-            .await;
-            let res = res.map_err(|source| CtrlOp::StartUserRecovery.not_sent(source))?;
+            .await
+            .map_err(|error| CtrlOp::StartUserRecovery.failed(error))?;
             match res {
                 0 => return Ok(()),
                 errno if errno == -libc::EINTR => continue,
-                errno
-                    if errno == -libc::EBUSY
-                        && deadline.is_none_or(|end| tokio::time::Instant::now() < end) =>
-                {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                errno if errno == -libc::EBUSY => {
+                    let pause = Duration::from_millis(20);
+                    let Some(end) = deadline else {
+                        tokio::time::sleep(pause).await;
+                        continue;
+                    };
+                    let left = end.saturating_duration_since(tokio::time::Instant::now());
+                    if !left.is_zero() {
+                        tokio::time::sleep(pause.min(left)).await;
+                        if tokio::time::Instant::now() < end {
+                            continue;
+                        }
+                    }
+                    return Err(CtrlOp::StartUserRecovery.refused(errno));
                 }
                 errno => return Err(CtrlOp::StartUserRecovery.refused(errno)),
             }
@@ -472,8 +546,8 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
                 cmd,
                 Box::new(()),
             )
-            .await;
-            let res = res.map_err(|source| CtrlOp::EndUserRecovery.not_sent(source))?;
+            .await
+            .map_err(|error| CtrlOp::EndUserRecovery.failed(error))?;
             match res {
                 0 => break,
                 errno if errno == -libc::EINTR => continue,
@@ -488,7 +562,8 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
     ///
     /// When the command completes, the handle stores the device info that
     /// the kernel wrote. A call that is dropped while the command is in
-    /// flight leaves the handle with the device info that it had.
+    /// flight, or whose completion does not come back, leaves the handle with
+    /// the device info that it had.
     pub async fn get_dev_info(&mut self) -> Result<(), CtrlError> {
         let cmd = ublk_sys::ublksrv_ctrl_cmd {
             dev_id: self.device_id(CtrlOp::GetDevInfo)?,
@@ -500,10 +575,10 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             cmd,
             Box::new(self.dev_info),
         )
-        .await;
+        .await
+        .map_err(|error| CtrlOp::GetDevInfo.failed(error))?;
         // The kernel can write the device info and then fail the command.
         self.dev_info = *dev_info;
-        let res = res.map_err(|source| CtrlOp::GetDevInfo.not_sent(source))?;
         if res != 0 {
             return Err(CtrlOp::GetDevInfo.refused(res));
         }

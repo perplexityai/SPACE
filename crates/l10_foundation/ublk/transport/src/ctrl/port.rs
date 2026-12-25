@@ -14,17 +14,22 @@ use pplx_space_ublk_uapi as ublk_sys;
 /// whose `addr` and `len` name `payload`. The kernel reads or writes the
 /// payload before the command completes.
 ///
-/// The port owns the payload from the call of `submit` until the completion
-/// of the command. Until then the payload stays at its address, and the port
-/// does not free it. The call takes it; the returned future only waits for it.
-/// The future gives the payload back with the result. When the future is
-/// dropped first, the port keeps the payload until the completion arrives
-/// and then frees it. A port leaks a payload only when the completion can
-/// never arrive, because the port itself is gone.
+/// The port owns the payload from the call of `submit`. The call takes it;
+/// the returned future only waits for the completion. Until the completion the
+/// payload stays at its address, and the port does not free it.
 ///
-/// The result is `Ok` with the value that the kernel wrote in the
-/// completion: 0, or a negated errno. It is `Err` when the command did not
-/// reach the kernel, or when its completion did not come back.
+/// The future gives one of:
+///
+/// - `Ok((res, payload))`: the command completed with `res`, which is 0 or a
+///   negated errno, and the payload is back.
+/// - `Err(PortError::NotSent)`: the command did not reach the kernel, and the
+///   port frees the payload, because the kernel never had it.
+/// - `Err(PortError::CompletionLost)`: the completion of the command did not
+///   come back, and the port keeps the payload for ever, because the kernel
+///   may still write to it.
+///
+/// When the future is dropped first, the port keeps the payload until the
+/// completion and then frees it.
 ///
 /// The trait is sealed: the ports are in this crate.
 pub trait CtrlPort: sealed::Sealed {
@@ -38,7 +43,18 @@ pub trait CtrlPort: sealed::Sealed {
         op: u32,
         cmd: [u8; 80],
         payload: Box<T>,
-    ) -> impl Future<Output = (io::Result<i32>, Box<T>)> + Send;
+    ) -> impl Future<Output = Result<(i32, Box<T>), PortError>> + Send;
+}
+
+/// Why a port gave no result of a command.
+#[derive(Debug, thiserror::Error)]
+pub enum PortError {
+    /// The kernel never had the command. The payload is freed.
+    #[error("the control command did not reach the kernel")]
+    NotSent(#[source] io::Error),
+    /// The kernel may have run the command. The payload is kept for ever.
+    #[error("the completion of the control command did not come back")]
+    CompletionLost,
 }
 
 /// The memory of a control command that the kernel reads or writes: the
@@ -216,6 +232,14 @@ impl CtrlOp {
         CtrlError::Submit { op: self, source }
     }
 
+    /// The error of a command that the port gave no result of.
+    pub(super) fn failed(self, error: PortError) -> CtrlError {
+        match error {
+            PortError::NotSent(source) => self.not_sent(source),
+            PortError::CompletionLost => CtrlError::Lost { op: self },
+        }
+    }
+
     /// `res` is the result of a completion that is not 0.
     pub(super) fn refused(self, res: i32) -> CtrlError {
         CtrlError::Request {
@@ -246,14 +270,17 @@ impl fmt::Display for CtrlOp {
 /// Why a control command failed.
 #[derive(Debug, thiserror::Error)]
 pub enum CtrlError {
-    /// The command did not reach the kernel, or its completion did not come
-    /// back.
+    /// The command did not reach the kernel.
     #[error("send {op} ctrl cmd to ring")]
     Submit {
         op: CtrlOp,
         #[source]
         source: io::Error,
     },
+    /// The completion of the command did not come back: the state of the
+    /// device in the kernel is unknown.
+    #[error("{op} ctrl cmd: the completion did not come back")]
+    Lost { op: CtrlOp },
     /// The kernel completed the command with a result other than 0.
     #[error("{op} ctrl request")]
     Request {
@@ -262,6 +289,8 @@ pub enum CtrlError {
         source: io::Error,
     },
     /// The handle has no device id. Nothing was sent.
+    /// Also: a delete of that device has begun, for a future of `update_size`
+    /// that was made before it.
     #[error("{op} needs a device id")]
     NoDevice { op: CtrlOp },
     /// The handle did not start its device. Nothing was sent.
@@ -274,7 +303,7 @@ impl CtrlError {
     pub fn errno(&self) -> Option<i32> {
         match self {
             Self::Submit { source, .. } | Self::Request { source, .. } => source.raw_os_error(),
-            Self::NoDevice { .. } | Self::NotStarted { .. } => None,
+            Self::Lost { .. } | Self::NoDevice { .. } | Self::NotStarted { .. } => None,
         }
     }
 }

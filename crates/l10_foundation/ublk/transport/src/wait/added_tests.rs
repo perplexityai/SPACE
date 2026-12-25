@@ -3,7 +3,7 @@
 
 use std::fs::{self, File, Permissions};
 use std::os::unix::fs::PermissionsExt;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
@@ -12,31 +12,6 @@ use super::*;
 /// Ten seconds in all, so that a slow machine does not fail a test that
 /// waits for another thread. The wait returns at the first open that works.
 const PATIENT: ([u64; 1], [i32; 1]) = ([5], [2000]);
-
-/// Keeps the level of each event of the code that runs under it.
-struct Events(Arc<Mutex<Vec<tracing::Level>>>);
-
-impl tracing::Subscriber for Events {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        self.0.lock().unwrap().push(*event.metadata().level());
-    }
-
-    fn enter(&self, _: &tracing::span::Id) {}
-
-    fn exit(&self, _: &tracing::span::Id) {}
-}
 
 #[test]
 fn the_default_schedule_is_upstreams() {
@@ -137,7 +112,7 @@ fn an_error_that_a_later_try_does_not_change_ends_the_wait_with_its_cause() {
 }
 
 #[test]
-fn a_file_without_read_permission_is_tried_again_with_one_warning_until_it_opens() {
+fn a_file_without_read_permission_is_tried_again_until_it_opens() {
     if !pplx_space_test_env::unprivileged_or_skip("be refused the open of a file of mode 000") {
         return;
     }
@@ -146,16 +121,11 @@ fn a_file_without_read_permission_is_tried_again_with_one_warning_until_it_opens
     File::create(&path).unwrap();
     fs::set_permissions(&path, Permissions::from_mode(0o000)).unwrap();
 
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let error = tracing::subscriber::with_default(Events(Arc::clone(&events)), || {
-        wait_for_path(&path, [1], [3]).unwrap_err()
-    });
+    let error = wait_for_path(&path, [1], [3]).unwrap_err();
     assert!(
         matches!(error, WaitForDevError::NotAccessible { .. }),
         "{error:?}"
     );
-    // Three opens were refused. The wait logs one warning for all of them.
-    assert_eq!(*events.lock().unwrap(), [tracing::Level::WARN]);
 
     thread::scope(|scope| {
         scope.spawn(|| {

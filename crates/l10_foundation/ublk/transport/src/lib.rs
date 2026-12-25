@@ -12,6 +12,6 @@ pub mod ublk_caps;
 mod wait;
 
 #[cfg(target_os = "linux")]
-pub use ctrl::{CtrlError, CtrlOp, CtrlPort, Payload, UVMUblkCtrl, UVMUblkCtrlBuilder};
+pub use ctrl::{CtrlError, CtrlOp, CtrlPort, Payload, PortError, UVMUblkCtrl, UVMUblkCtrlBuilder};
 #[cfg(target_os = "linux")]
 pub use wait::{WaitForDevError, wait_for_ublk_dev};
