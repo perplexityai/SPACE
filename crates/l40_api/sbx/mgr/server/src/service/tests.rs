@@ -2381,43 +2381,50 @@ pub(crate) mod service_tests {
         assert!(!answer.serves_s3_volumes);
     }
 
-    #[test]
-    fn only_node_ctl_and_root_may_ask_for_volume_capabilities() {
-        let authorizer = sandbox_peer_authorizer();
-        let service_peer = |uid, gid| PeerIdentity::new(uid, gid, None);
-        let node_ctl = service_peer(
-            users::SPACE_NODECTL.uid,
-            users::SPACE_NODECTL.primary_group.gid,
-        );
-        let node_api = service_peer(
-            users::SPACE_NODEAPI.uid,
-            users::SPACE_NODEAPI.primary_group.gid,
-        );
+    /// Asked through the handler by every service user the repository defines:
+    /// only root and node-ctl get an answer.
+    #[tokio::test]
+    async fn only_node_ctl_and_root_get_volume_capabilities() {
+        let mut service = service_for_teardown_test(crate::db::test_conn());
+        let ask = |service: &SandboxManagerService, uid: u32, gid: u32| {
+            let mut request = Request::new(crate::proto::GetVolumeCapabilitiesRequest {});
+            request
+                .extensions_mut()
+                .insert(PeerIdentity::new(uid, gid, None));
+            let service = service.clone();
+            async move { SandboxManager::get_volume_capabilities(&service, request).await }
+        };
 
-        for allowed in [node_ctl.clone(), PeerIdentity::new(0, 0, None)] {
-            authorizer
-                .authorize_identity(
-                    allowed,
-                    "GetVolumeCapabilities",
-                    ALLOW_SANDBOX_VOLUME_CAPABILITIES,
-                )
-                .unwrap();
+        ask(&service, 0, 0).await.expect("root gets an answer");
+        for user in pplx_space_host_layout::identities::ALL_USERS {
+            let answer = ask(&service, user.uid, user.primary_group.gid).await;
+            if user.name == user_names::SPACE_NODECTL {
+                answer.expect("node-ctl gets an answer");
+            } else {
+                assert_eq!(
+                    answer.map(|_| ()).map_err(|status| status.code()),
+                    Err(tonic::Code::PermissionDenied),
+                    "{}",
+                    user.name
+                );
+            }
         }
-        authorizer
-            .authorize_identity(
-                node_api,
-                "GetVolumeCapabilities",
-                ALLOW_SANDBOX_VOLUME_CAPABILITIES,
-            )
-            .unwrap_err();
-        // The capability RPC that predates this one stays closed to node-ctl.
-        authorizer
-            .authorize_identity(
-                node_ctl,
-                "GetExecutionCapabilities",
-                ALLOW_SANDBOX_OPERATOR_OR_TMPLMGR,
-            )
-            .unwrap_err();
+
+        // The operator role's account is looked up on the host, so give it a
+        // uid of its own here.
+        let operator = 4_000_000;
+        service.peer_authorizer = pplx_space_uds_peer_auth::UdsPeerAuthorizer::new(
+            "space-sandbox-manager",
+            [
+                pplx_space_uds_peer_auth::UdsPeerAccount::role_with_fallback_uid(
+                    "volume-test-operator",
+                    pplx_space_uds_peer_auth::LocalRole::Operator,
+                    operator,
+                ),
+            ],
+        );
+        let refused = ask(&service, operator, operator).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied);
     }
 
     #[tokio::test]
