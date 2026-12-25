@@ -71,6 +71,7 @@ fn attach_request(operation_id: &str, volume_id: &str, slot: u32) -> AttachVolum
         subpath: None,
         filesystem_uuid: "11111111-2222-4333-8444-555555555555".into(),
         serve_counter: 0,
+        layer_list: None,
     }
 }
 

@@ -10,6 +10,7 @@ use http_body_util::BodyExt;
 use pplx_space_bearer_token::{
     SPACE_INTERNAL_TOKEN_ENV, SPACE_NODE_API_TOKEN_PATH_ENV, SpaceBearerToken, space_bearer_token,
 };
+use pplx_space_node_mgr_client::proto::{VolumeLayer, VolumeLayerList};
 use prost::Message;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::body::Body;
@@ -30,7 +31,36 @@ fn attach_request() -> AttachVolumeRequest {
         subpath: None,
         filesystem_uuid: "11111111-2222-4333-8444-555555555555".into(),
         serve_counter: 0,
+        layer_list: None,
     }
+}
+
+fn layer(number: usize) -> VolumeLayer {
+    VolumeLayer {
+        layer_id: format!("22222222-0000-4000-8000-{number:012x}"),
+        home_volume_id: "00000000-0000-4000-8000-000000000001".into(),
+        size_bytes: 4096,
+        stored: true,
+        sealed_node_id: "33333333-0000-4000-8000-000000000001".into(),
+        has_point: false,
+    }
+}
+
+fn layer_list(layers: usize) -> VolumeLayerList {
+    VolumeLayerList {
+        list_version: 7,
+        node_counter: 3,
+        org_id: "44444444-0000-4000-8000-000000000001".into(),
+        layers: (0..layers).map(layer).collect(),
+    }
+}
+
+fn check_with(list: VolumeLayerList) -> Result<(), VolumeRequestError> {
+    AttachVolumeRequest {
+        layer_list: Some(list),
+        ..attach_request()
+    }
+    .validate()
 }
 
 fn detach_request() -> DetachVolumeRequest {
@@ -133,6 +163,174 @@ fn an_attach_request_is_checked_field_by_field() {
             ..base.clone()
         };
         assert_eq!(request.validate(), Err(InvalidSubpath), "{subpath:?}");
+    }
+}
+
+/// `attach_request()` as it was encoded before the request had a layer list.
+const ATTACH_WITHOUT_LIST_HEX: &str = "\
+    0a096f702d61747461636812057362782d311a2430303030303030302d303030302d\
+    343030302d383030302d3030303030303030303030312a052f646174613002422431\
+    313131313131312d323232322d343333332d383434342d353535353535353535353535";
+
+#[test]
+fn an_attach_request_without_a_layer_list_adds_no_byte() {
+    let request = attach_request();
+    assert_eq!(request.layer_list, None);
+    assert_eq!(request.validate(), Ok(()));
+    let hex: String = request
+        .encode_to_vec()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(hex, ATTACH_WITHOUT_LIST_HEX);
+}
+
+#[test]
+fn a_layer_list_holds_at_most_255_layers() {
+    assert_eq!(check_with(layer_list(255)), Ok(()));
+    assert_eq!(
+        check_with(layer_list(256)),
+        Err(VolumeRequestError::LayerList("more than 255 layers"))
+    );
+}
+
+#[test]
+fn a_layer_list_names_its_organization_by_uuid() {
+    for (org_id, refusal) in [
+        ("", VolumeRequestError::Missing("org_id")),
+        (
+            "44444444-0000-4000-8000-00000000000A",
+            VolumeRequestError::NotAUuid("org_id"),
+        ),
+    ] {
+        let list = VolumeLayerList {
+            org_id: org_id.into(),
+            ..layer_list(1)
+        };
+        assert_eq!(check_with(list), Err(refusal), "{org_id:?}");
+    }
+}
+
+#[test]
+fn a_layer_is_named_by_uuids() {
+    use VolumeRequestError::NotAUuid;
+
+    let with = |change: fn(&mut VolumeLayer)| {
+        let mut list = layer_list(2);
+        change(&mut list.layers[1]);
+        check_with(list)
+    };
+    assert_eq!(
+        with(|l| l.layer_id = "layer-1".into()),
+        Err(NotAUuid("layer_id"))
+    );
+    assert_eq!(
+        with(|l| l.home_volume_id = "vol_1".into()),
+        Err(NotAUuid("home_volume_id"))
+    );
+    assert_eq!(
+        with(|l| l.sealed_node_id = "node-1".into()),
+        Err(NotAUuid("sealed_node_id"))
+    );
+}
+
+#[test]
+fn a_layer_named_twice_is_refused() {
+    let mut list = layer_list(3);
+    list.layers[2].layer_id = list.layers[0].layer_id.clone();
+    assert_eq!(
+        check_with(list),
+        Err(VolumeRequestError::LayerList("a layer is named twice"))
+    );
+}
+
+#[test]
+fn layers_with_list_version_0_are_refused() {
+    let list = VolumeLayerList {
+        list_version: 0,
+        ..layer_list(1)
+    };
+    assert_eq!(
+        check_with(list),
+        Err(VolumeRequestError::LayerList("layers with version 0"))
+    );
+}
+
+#[test]
+fn a_layer_list_counter_fits_a_signed_64_bit_value() {
+    let largest = i64::MAX.unsigned_abs();
+    let at_the_limit = VolumeLayerList {
+        list_version: largest,
+        node_counter: largest,
+        ..layer_list(1)
+    };
+    assert_eq!(check_with(at_the_limit.clone()), Ok(()));
+    let refusal = Err(VolumeRequestError::LayerList(
+        "a counter above the largest signed 64-bit value",
+    ));
+    for list in [
+        VolumeLayerList {
+            list_version: largest + 1,
+            ..at_the_limit.clone()
+        },
+        VolumeLayerList {
+            node_counter: largest + 1,
+            ..at_the_limit
+        },
+    ] {
+        assert_eq!(check_with(list.clone()), refusal, "{list:?}");
+    }
+}
+
+#[test]
+fn the_first_failed_check_of_a_layer_list_is_the_answer() {
+    use VolumeRequestError::{InvalidPath, LayerList, NotAUuid};
+
+    let mut list = layer_list(256);
+    list.org_id = "org".into();
+    list.layers[0].layer_id = "layer".into();
+    assert_eq!(
+        check_with(list.clone()),
+        Err(LayerList("more than 255 layers"))
+    );
+    // The checks of the request itself come before those of its list.
+    let request = AttachVolumeRequest {
+        path: "data".into(),
+        layer_list: Some(list.clone()),
+        ..attach_request()
+    };
+    assert_eq!(request.validate(), Err(InvalidPath));
+    list.layers.truncate(3);
+    assert_eq!(check_with(list.clone()), Err(NotAUuid("org_id")));
+    list.org_id = layer_list(0).org_id;
+    // Every UUID is checked before a layer is looked for twice.
+    list.layers[0] = layer(1);
+    list.layers[2].sealed_node_id = "node".into();
+    list.list_version = 0;
+    list.node_counter = u64::MAX;
+    assert_eq!(check_with(list.clone()), Err(NotAUuid("sealed_node_id")));
+    list.layers[2] = layer(2);
+    assert_eq!(
+        check_with(list.clone()),
+        Err(LayerList("a layer is named twice"))
+    );
+    list.layers[0] = layer(0);
+    assert_eq!(check_with(list), Err(LayerList("layers with version 0")));
+}
+
+#[test]
+fn a_layer_list_may_be_empty_or_hold_a_layer_of_size_0() {
+    let mut mixed = layer_list(2);
+    mixed.layers[0].size_bytes = 0;
+    // A layer that is stored may come after one that is not.
+    mixed.layers[0].stored = false;
+    let no_layers = layer_list(0);
+    let new_volume = VolumeLayerList {
+        list_version: 0,
+        ..layer_list(0)
+    };
+    for list in [mixed, no_layers, new_volume] {
+        assert_eq!(check_with(list.clone()), Ok(()), "{list:?}");
     }
 }
 
@@ -520,14 +718,16 @@ const HUNG: Duration = Duration::from_secs(10);
 /// The limits of a channel whose own limits must not end a call.
 const CHANNEL_TIME: Duration = Duration::from_secs(60);
 
-/// A worker that keeps the deadline of each call. With `replies` it answers
-/// an attach and a detach with them; with none it never answers.
+/// A worker that keeps the deadline of each call, and the body of each call it
+/// answers. With `replies` it answers an attach and a detach with them; with
+/// none it never answers.
 #[derive(Clone, Default)]
 struct TimedWorker {
     deadlines: Arc<Mutex<Vec<Option<String>>>>,
     /// For each request: whether it had one `authorization` value and that was
     /// the test token. No header value is kept.
     authorizations: Arc<Mutex<Vec<bool>>>,
+    bodies: Arc<Mutex<Vec<bytes::Bytes>>>,
     replies: Option<(AttachVolumeResponse, DetachVolumeResponse)>,
 }
 
@@ -579,7 +779,13 @@ impl tower::Service<http::Request<Body>> for TimedWorker {
             .header("content-type", "application/grpc")
             .body(Body::new(body))
             .expect("build gRPC response");
-        Box::pin(async move { Ok(response) })
+        let bodies = self.bodies.clone();
+        let body = request.into_body();
+        Box::pin(async move {
+            let sent = body.collect().await.expect("read the request").to_bytes();
+            bodies.lock().unwrap().push(sent);
+            Ok(response)
+        })
     }
 }
 
@@ -1228,4 +1434,31 @@ async fn an_attach_sends_the_serve_counter_it_is_given() {
     // The five bytes before a gRPC message are its frame.
     let sent = AttachVolumeRequest::decode(&bodies[0][5..]).expect("a request");
     assert_eq!(sent, request);
+}
+
+#[tokio::test]
+async fn a_layer_list_reaches_the_worker_as_sent() {
+    if !enter_client_process() {
+        return;
+    }
+    let worker = TimedWorker {
+        replies: Some(replies_with_proof()),
+        ..TimedWorker::default()
+    };
+    let mut client = client_of_timed(worker.clone()).await;
+    let mut list = layer_list(2);
+    list.layers[1].has_point = true;
+    let request = AttachVolumeRequest {
+        layer_list: Some(list),
+        ..attach_request()
+    };
+
+    let attach = client.attach_volume_once(request.clone(), AMPLE_TIME).await;
+    assert_eq!(attach, Ok(replies_with_proof().0));
+    let bodies = worker.bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1);
+    // One message that is not compressed: a flag, four bytes of length, then
+    // the message.
+    let received = AttachVolumeRequest::decode(&bodies[0][5..]).expect("a request");
+    assert_eq!(received, request);
 }

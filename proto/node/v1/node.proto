@@ -1756,6 +1756,37 @@ message PrepareSnapshotRootfsResponse {
   string mapper_path = 1;
 }
 
+// One layer of a volume that is kept as layers in an object store.
+message VolumeLayer {
+  // UUID, lower case with hyphens.
+  string layer_id = 1;
+  // The volume the layer was made for (UUID). A fork's child lists layers of
+  // its parent.
+  string home_volume_id = 2;
+  // May be 0.
+  uint64 size_bytes = 3;
+  // True: the layer's bytes are in the object store.
+  bool stored = 4;
+  // The node that sealed the layer (UUID).
+  string sealed_node_id = 5;
+  // True: a restore point of the volume ends at this layer.
+  bool has_point = 6;
+}
+
+// The layers of one volume, oldest first, with the version of the list.
+message VolumeLayerList {
+  // Rises with every change of the list. 0 only for a volume that has no layer
+  // yet.
+  uint64 list_version = 1;
+  // A counter the control plane keeps for the node that holds the volume. 0
+  // until it is used.
+  uint64 node_counter = 2;
+  // The organization that owns the volume (UUID).
+  string org_id = 3;
+  // Oldest first. At most 255.
+  repeated VolumeLayer layers = 4;
+}
+
 message PrepareEncryptedVolumeRequest {
   string sandbox_id = 1;
   // Logical volume name, unique per sandbox (e.g. "snapshot"). Names the

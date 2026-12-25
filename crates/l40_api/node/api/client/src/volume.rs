@@ -8,10 +8,12 @@
 //! limit itself. The bearer token is read inside the limit too: a call whose
 //! token is not read in time is not sent. No answer inside the limit is an
 //! unknown outcome.
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use pplx_space_bearer_token::{SpaceBearerToken, space_bearer_metadata};
 use pplx_space_guest_process::{normalize_volume_mount_subpath, validate_volume_mount_paths};
+use pplx_space_node_mgr_client::proto::VolumeLayerList;
 use tokio::sync::Semaphore;
 use tonic::metadata::{Ascii, MetadataValue};
 
@@ -22,8 +24,9 @@ use crate::proto::{
     detach_volume_response::Outcome as DetachOutcome,
 };
 
-/// Why a volume request is not sent. It names the field, or says that the
-/// time limit is zero, and never carries the text of a guest path.
+/// Why a volume request is not sent. It names the field, says what is wrong
+/// with the layer list, or says that the time limit is zero, and never carries
+/// the text of a guest path.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
 pub enum VolumeRequestError {
     #[error("missing {0}")]
@@ -36,6 +39,8 @@ pub enum VolumeRequestError {
     InvalidSubpath,
     #[error("{0} is not a UUID in lower case with hyphens")]
     NotAUuid(&'static str),
+    #[error("layer list: {0}")]
+    LayerList(&'static str),
     #[error("the time limit is zero")]
     ZeroTimeLimit,
 }
@@ -43,6 +48,9 @@ pub enum VolumeRequestError {
 /// The longest time limit of a volume call. A longer one is cut to this: the
 /// deadline header of a call cannot carry every duration.
 const MAX_CALL_TIME: Duration = Duration::from_secs(60 * 60);
+
+/// The most layers the list of an attach request may name.
+const MAX_VOLUME_LAYERS: usize = 255;
 
 /// The reason a failed attach leaves on its volume. [`Self::as_str`] is stable.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -85,6 +93,35 @@ fn lower_hyphenated_uuid(value: &str, field: &'static str) -> Result<(), VolumeR
     }
 }
 
+fn check_layer_list(list: &VolumeLayerList) -> Result<(), VolumeRequestError> {
+    use VolumeRequestError::LayerList;
+
+    if list.layers.len() > MAX_VOLUME_LAYERS {
+        return Err(LayerList("more than 255 layers"));
+    }
+    lower_hyphenated_uuid(&list.org_id, "org_id")?;
+    for layer in &list.layers {
+        lower_hyphenated_uuid(&layer.layer_id, "layer_id")?;
+        lower_hyphenated_uuid(&layer.home_volume_id, "home_volume_id")?;
+        lower_hyphenated_uuid(&layer.sealed_node_id, "sealed_node_id")?;
+    }
+    let mut named = HashSet::with_capacity(list.layers.len());
+    if !list
+        .layers
+        .iter()
+        .all(|layer| named.insert(&layer.layer_id))
+    {
+        return Err(LayerList("a layer is named twice"));
+    }
+    if !list.layers.is_empty() && list.list_version == 0 {
+        return Err(LayerList("layers with version 0"));
+    }
+    if list.list_version.max(list.node_counter) > i64::MAX.unsigned_abs() {
+        return Err(LayerList("a counter above the largest signed 64-bit value"));
+    }
+    Ok(())
+}
+
 fn proves_unused(cleanup: Option<VolumeCleanupEvidence>) -> bool {
     cleanup.is_some_and(|proof| proof.disconnected && proof.never_exposed_to_workload)
 }
@@ -95,7 +132,9 @@ impl AttachVolumeRequest {
     /// or WRITE, and the path and the subpath are already in the canonical
     /// form the public API admits. Whether the slot exists is the worker's
     /// answer, not a check here. Protected paths and paths that overlap are
-    /// still the caller's or the worker's to refuse.
+    /// still the caller's or the worker's to refuse. A layer list, when the
+    /// request has one, is checked last: its length, its UUIDs, a layer named
+    /// twice and its two counters.
     pub fn validate(&self) -> Result<(), VolumeRequestError> {
         present(&self.operation_id, "operation_id")?;
         present(&self.sandbox_id, "sandbox_id")?;
@@ -115,6 +154,9 @@ impl AttachVolumeRequest {
             if canonical.expose() != subpath {
                 return Err(VolumeRequestError::InvalidSubpath);
             }
+        }
+        if let Some(list) = &self.layer_list {
+            check_layer_list(list)?;
         }
         Ok(())
     }
