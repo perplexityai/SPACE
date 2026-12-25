@@ -155,3 +155,18 @@ async fn stack_files_refuses_a_write_file_whose_seal_failed() {
         "stack_files: the write file is sealed",
     );
 }
+
+#[tokio::test]
+async fn stack_files_refuses_a_write_file_that_was_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let layer = write_layer(&dir, "layer", MIB, &[(BLOCK, 1)], Uuid::now_v7(), None);
+    let lower = open_file_ro(layer).await.unwrap();
+    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    let file = upper.open(vec![]).await.unwrap();
+    assert!(file.stop_writes_if_unwritten().await.unwrap());
+
+    assert_message(
+        &refused(stack_files(&file, &lower, false).await),
+        "stack_files: the write file was stopped while it held nothing",
+    );
+}

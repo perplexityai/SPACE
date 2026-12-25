@@ -770,3 +770,102 @@ fn a_seal_waits_for_a_dropped_write_that_still_runs_on_the_pool() {
     // The dropped write: 16 blocks at block 20, after the header and the three writes.
     assert_eq!(places(&records).last(), Some(&(160, 128, 32)));
 }
+
+const STOPPED: &str = "File takes no write: it held nothing when it was stopped.";
+
+#[tokio::test]
+async fn a_file_that_no_write_reached_is_stopped_and_takes_no_write() {
+    for layout in LAYOUTS {
+        let upper = Upper::created(layout, SIZE).await;
+        let file = upper.open(vec![]).await.unwrap();
+        let data = fs::read(upper.data_path()).unwrap();
+        let index = fs::read(upper.index_path()).unwrap();
+
+        assert!(file.stop_writes_if_unwritten().await.unwrap(), "{layout:?}");
+        assert!(file.stop_writes_if_unwritten().await.unwrap(), "{layout:?}");
+
+        assert_message(&refused(file.write_at(0, &[7u8; 512]).await), STOPPED);
+        assert_message(&refused(file.write_at(0, &[]).await), STOPPED);
+        assert!(contents(&file).await == vec![0u8; SIZE as usize]);
+        assert!(fs::read(upper.data_path()).unwrap() == data, "{layout:?}");
+        assert!(fs::read(upper.index_path()).unwrap() == index, "{layout:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_took_a_write_is_not_stopped() {
+    let upper = Upper::created(RwLayout::LogStructured, SIZE).await;
+    let file = upper.open(vec![]).await.unwrap();
+    write_blocks(&file, &[0]).await;
+    assert!(!file.stop_writes_if_unwritten().await.unwrap());
+    write_blocks(&file, &[1]).await;
+}
+
+#[tokio::test]
+async fn a_reopened_file_that_holds_a_write_is_not_stopped() {
+    for layout in LAYOUTS {
+        let upper = Upper::created(layout, SIZE).await;
+        write_blocks(&upper.open(vec![]).await.unwrap(), &[0]).await;
+        let file = upper.open(vec![]).await.unwrap();
+        assert!(
+            !file.stop_writes_if_unwritten().await.unwrap(),
+            "{layout:?}"
+        );
+        write_blocks(&file, &[1]).await;
+    }
+}
+
+#[tokio::test]
+async fn a_file_with_data_that_no_mapping_names_is_not_stopped() {
+    let upper = Upper::created(RwLayout::LogStructured, SIZE).await;
+    let mut data = fs::read(upper.data_path()).unwrap();
+    data.extend([7u8; 512]);
+    fs::write(upper.data_path(), data).unwrap();
+    let file = upper.open(vec![]).await.unwrap();
+    assert!(!file.stop_writes_if_unwritten().await.unwrap());
+}
+
+#[test]
+fn a_stop_waits_for_a_dropped_write_that_still_runs_on_the_pool() {
+    let runtime = runtime_with_one_pool_thread();
+    let (_upper, file) = runtime.block_on(async {
+        let upper = Upper::created(RwLayout::LogStructured, SIZE).await;
+        let file = upper.open(vec![]).await.unwrap();
+        (upper, file)
+    });
+    let _context = runtime.enter();
+    let release = hold_the_pool(&runtime);
+
+    let data = vec![7u8; BLOCK as usize];
+    let mut write = Box::pin(file.write_at(0, &data));
+    assert!(poll_once(write.as_mut()).is_pending());
+    drop(write);
+    let mut stop = Box::pin(file.stop_writes_if_unwritten());
+    assert!(poll_once(stop.as_mut()).is_pending());
+    release.send(()).unwrap();
+    assert!(!runtime.block_on(stop).unwrap());
+}
+
+#[tokio::test]
+async fn a_stopped_file_is_not_sealed() {
+    let (upper, gate, file) = gated(RwLayout::LogStructured).await;
+    assert!(file.stop_writes_if_unwritten().await.unwrap());
+    let data = fs::read(upper.data_path()).unwrap();
+    let writes = gate.writes.load(Ordering::SeqCst);
+
+    assert_message(
+        &refused(file.close_seal().await),
+        "the file was stopped while it held nothing: it must not become a layer",
+    );
+    assert_eq!(gate.writes.load(Ordering::SeqCst), writes);
+    assert!(fs::read(upper.data_path()).unwrap() == data);
+}
+
+#[tokio::test]
+async fn a_sealed_file_is_not_answered_as_stopped() {
+    let upper = Upper::created(RwLayout::LogStructured, SIZE).await;
+    let file = upper.open(vec![]).await.unwrap();
+    file.close_seal().await.unwrap();
+    assert!(!file.stop_writes_if_unwritten().await.unwrap());
+    assert_message(&refused(file.write_at(0, &[7u8; 512]).await), SEALED);
+}

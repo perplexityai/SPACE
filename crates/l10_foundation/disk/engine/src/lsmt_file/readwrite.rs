@@ -328,6 +328,7 @@ struct PlannedHybridOp {
 
 /// Write data to an already prepared sparse upper without rebuilding its index.
 /// The caller excludes concurrent writes; sealing collects the sparse extents.
+/// It looks at no flag of an [`LSMTFile`]: never call it on a file that was sealed or stopped.
 ///
 /// Not in the ported source, which writes at any offset: `offset` and the length must be
 /// multiples of 512, and the write must end inside the virtual size of the header.
@@ -376,6 +377,10 @@ pub struct LsmtState {
     pub(super) virtual_size: AtomicU64,
     rw_tag: usize,
     sealed: AtomicBool,
+    /// A write call passed its checks on this object.
+    wrote: AtomicBool,
+    /// [`Self::stop_writes_if_unwritten`] found the write file empty; `sealed` is set too.
+    stopped_unwritten: AtomicBool,
     pub(super) max_io_size: AtomicUsize,
     /// The order of uuids is similar to [layers][Self::layers]
     pub(super) uuids: Vec<Uuid>,
@@ -618,6 +623,8 @@ impl LSMTFile {
             virtual_size: AtomicU64::new(header.virtual_size.get()),
             rw_tag,
             sealed: AtomicBool::new(false),
+            wrote: AtomicBool::new(false),
+            stopped_unwritten: AtomicBool::new(false),
             max_io_size: AtomicUsize::new(MAX_IO_SIZE),
             uuids,
             file_type,
@@ -735,6 +742,8 @@ impl LSMTFile {
             virtual_size: AtomicU64::new(virtual_size),
             rw_tag,
             sealed: AtomicBool::new(false),
+            wrote: AtomicBool::new(false),
+            stopped_unwritten: AtomicBool::new(false),
             max_io_size: AtomicUsize::new(MAX_IO_SIZE),
             uuids: vec![uuid],
             file_type,
@@ -1173,6 +1182,7 @@ impl LSMTFile {
     /// Not in the ported source, which looks at this in the write itself: the refusals
     /// of a write, before a byte is copied.
     fn check_write(&self, offset: u64, total_len: usize) -> Result<()> {
+        self.ensure_not_stopped()?;
         ensure!(!self.sealed.load(Ordering::Acquire), "File is sealed.");
 
         if total_len == 0 {
@@ -1436,10 +1446,12 @@ impl LSMTFile {
         let start_blk = offset / ALIGNMENT;
         let end_blk = start_blk + data.len() as u64 / ALIGNMENT;
         let range = self.inflight.acquire_write(start_blk, end_blk).await;
+        self.ensure_not_stopped()?;
         ensure!(!self.sealed.load(Ordering::Acquire), "File is sealed.");
         // After the wait for the range: the write that held it can have failed its append,
         // and a write in place adds no mapping that would be refused.
         self.check_index_appends()?;
+        self.wrote.store(true, Ordering::SeqCst);
         let file = Self {
             state: Arc::clone(&self.state),
         };
@@ -1483,6 +1495,10 @@ impl LSMTFile {
 
     /// [`Self::close_seal`] for an index of at most `limit` records.
     pub(super) async fn seal_at_most(&self, limit: u64) -> Result<Option<LayerDescriptor>> {
+        ensure!(
+            !self.stopped_unwritten.load(Ordering::SeqCst),
+            "the file was stopped while it held nothing: it must not become a layer"
+        );
         ensure!(
             !self.sealed.swap(true, Ordering::SeqCst),
             "File has already been sealed."
@@ -1583,9 +1599,47 @@ impl LSMTFile {
         Ok(tracker.as_ref().map(AppendDigestTracker::descriptor))
     }
 
+    /// Stops the file from taking writes if it took none: no write call was let in by
+    /// this object, the write file has no mapping, and its data append end is where
+    /// `create` leaves it. Then every later write and [`Self::close_seal`] are refused
+    /// and the answer is `true`; otherwise nothing changes and the answer is `false`.
+    /// The call waits for every write in flight. The flag is in memory, in this object.
+    pub async fn stop_writes_if_unwritten(&self) -> Result<bool> {
+        let _exclusive = self.inflight.acquire_exclusive().await;
+        self.rw_data_file.wait_for_pool_writes().await;
+
+        let created_end = if self.file_type == LSMTFileType::SparseReadWrite {
+            let size = self.virtual_size.load(Ordering::Acquire);
+            size.checked_add(HEADER_SIZE)
+                .context("sparse RW virtual size overflow")?
+        } else {
+            HEADER_SIZE
+        };
+        let unwritten = !self.wrote.load(Ordering::SeqCst)
+            && self.mapping_count().await == 0
+            && self.rw_data_append_offset.load(Ordering::Acquire) == created_end;
+        // A seal that claimed the file first keeps it.
+        if unwritten && !self.sealed.swap(true, Ordering::SeqCst) {
+            self.stopped_unwritten.store(true, Ordering::SeqCst);
+        }
+        Ok(unwritten && self.stopped_unwritten.load(Ordering::SeqCst))
+    }
+
+    fn ensure_not_stopped(&self) -> Result<()> {
+        ensure!(
+            !self.stopped_unwritten.load(Ordering::SeqCst),
+            "File takes no write: it held nothing when it was stopped."
+        );
+        Ok(())
+    }
+
     /// Not in the ported source: what this object refuses and a second object over its
     /// files would not know.
     pub(super) fn ensure_can_be_stacked(&self) -> Result<()> {
+        ensure!(
+            !self.stopped_unwritten.load(Ordering::SeqCst),
+            "stack_files: the write file was stopped while it held nothing"
+        );
         ensure!(
             !self.sealed.load(Ordering::Acquire),
             "stack_files: the write file is sealed"
