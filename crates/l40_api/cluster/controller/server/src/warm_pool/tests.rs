@@ -2645,7 +2645,7 @@ fn reconcile_config_stage_or_continue_marks_failure_and_returns_empty_work() {
     assert!(!summary.completed_required_operations());
 }
 
-fn pool_config(
+pub(super) fn pool_config(
     target_ready_slots: i32,
     refill_per_tick: i32,
     max_warming_slots: i32,

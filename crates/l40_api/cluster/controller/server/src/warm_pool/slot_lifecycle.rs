@@ -27,12 +27,14 @@ use pplx_space_sandbox_pod::{
 };
 use uuid::Uuid;
 
-use super::node_health::{NodeEvictionScope, NodeHealthSnapshot, UnboundWarmingSlot};
+use super::node_health::{
+    NodeEvictionScope, NodeHealthSnapshot, UnboundWarmingSlot, UnhealthyNodeReason,
+};
 use super::probe::{
     ClaimableSlotMetadata, WARM_SLOT_TEMPLATE_POLICY_TIMEOUT, claimable_slot_metadata,
     emit_promote_attempt, pod_ip_for_log, ready_slot_matches_pod,
 };
-use super::sweeps::record_unhealthy_slot_eviction;
+use super::sweeps::{RetirementCandidate, record_unhealthy_slot_eviction};
 use super::telemetry::{ConfigReconcileResult, emit_slot_gauges, panic_payload_message};
 use super::{
     DEFAULT_WARMING_SLOT_TIMEOUT, FINALIZE_AFTER_K8S_MUTATION_TIMEOUT,
@@ -86,9 +88,24 @@ pub(crate) fn unscheduled_warming_slot_timeout_from(env: &EnvConfig<'_>) -> Opti
 pub(super) struct DeferredConfigRefill {
     pub(super) counts_before_create: PoolSlotCounts,
     pub(super) desired_creates: usize,
+    /// Open slots on workers without the forward-rules label that the refill
+    /// may retire and rebuild with the slot budget left after every config's
+    /// `desired_creates`.
+    pub(super) retire: Vec<RetirementCandidate>,
     pub(super) placement: Option<NodeGroupPlacement>,
     pub(super) environment_read_warned: bool,
     pub(super) override_now: Option<Instant>,
+}
+
+/// A deferred refill [`Reconciler::finalize_pass_creates`] granted budget to.
+struct AdmittedRefill {
+    idx: usize,
+    config: PoolConfig,
+    deferred: DeferredConfigRefill,
+    env: Option<PodEnvironment>,
+    egress_forward_rules: bool,
+    creates: usize,
+    retirements: usize,
 }
 
 #[derive(Debug, Default)]
@@ -912,32 +929,51 @@ impl Reconciler {
                     "warm pool: capping warming slot creation to remaining worker network-slots"
                 );
             }
-            if granted > 0 {
-                admitted.push((
-                    idx,
-                    entry.config.clone(),
-                    d.clone(),
-                    env,
-                    egress_forward_rules,
-                    granted,
-                ));
-            }
+            admitted.push(AdmittedRefill {
+                idx,
+                config: entry.config.clone(),
+                deferred: d.clone(),
+                env,
+                egress_forward_rules,
+                creates: granted,
+                retirements: 0,
+            });
         }
+        // Retirements take only the room left after every config's creates,
+        // and only while the policy read here still has forward rules.
+        for refill in &mut admitted {
+            let retire = &refill.deferred.retire;
+            if !refill.egress_forward_rules || retire.is_empty() {
+                continue;
+            }
+            let req = refill.env.filter(|e| e.required).map(|e| e.reference);
+            refill.retirements = nh
+                .reserve_slot_budget(
+                    retire.len(),
+                    &self.pod_config,
+                    refill.deferred.placement.as_ref(),
+                    req.as_ref(),
+                    true,
+                )
+                .0;
+        }
+        admitted.retain(|refill| refill.creates + refill.retirements > 0);
         let outcomes = stream::iter(admitted)
-            .map(|(idx, cfg, def, env, egress_forward_rules, granted)| {
+            .map(|refill| {
                 let pods = &pods;
                 async move {
                     let res = catch_config_future(self.execute_admitted_refill(
-                        &cfg,
-                        &def,
-                        env,
-                        egress_forward_rules,
-                        granted,
+                        &refill.config,
+                        &refill.deferred,
+                        refill.env,
+                        refill.egress_forward_rules,
+                        refill.creates,
+                        refill.retirements,
                         nh,
                         pods,
                     ))
                     .await;
-                    (idx, res)
+                    (refill.idx, res)
                 }
             })
             .buffer_unordered(conc)
@@ -956,10 +992,10 @@ impl Reconciler {
                     if let Some(entry) = results.get_mut(idx)
                         && let (Some(d), Ok(summary)) = (&mut entry.deferred, &mut entry.result)
                     {
-                        let next = counts_after_create(d.counts_before_create, cs.created_slots);
-                        d.counts_before_create = next;
+                        if let Some(next) = cs.reconciled_slot_counts {
+                            d.counts_before_create = next;
+                        }
                         *summary += cs;
-                        summary.reconciled_slot_counts = Some(next);
                     }
                 }
                 Err(err) => {
@@ -1073,9 +1109,15 @@ impl Reconciler {
         })
     }
 
+    /// Retires up to `retirements` of `d.retire`, then creates `creates`
+    /// warming slots plus one for each slot the retirement fenced. A slot
+    /// that is no longer open fences nothing and gets no replacement. A
+    /// retirement that fails stops the retirements; a slot it fenced is left
+    /// for the next pass's refill to replace. The summary's slot counts are
+    /// `d.counts_before_create` after the retirements and creates.
     #[allow(
         clippy::too_many_arguments,
-        reason = "the admitted refill's config, environment, forward-rules flag and budget"
+        reason = "the admitted refill's config, environment, forward-rules flag and budgets"
     )]
     pub(super) async fn execute_admitted_refill(
         &self,
@@ -1083,13 +1125,43 @@ impl Reconciler {
         d: &DeferredConfigRefill,
         env: Option<PodEnvironment>,
         egress_forward_rules: bool,
-        granted: usize,
+        creates: usize,
+        retirements: usize,
         nh: &NodeHealthSnapshot,
         pods: &Api<Pod>,
     ) -> Result<ReconcileSummary, WarmPoolError> {
         if self.shutdown_token.is_cancelled() {
             return Err(WarmPoolError::Shutdown);
         }
+        let mut summary = ReconcileSummary::default();
+        let mut retired = Vec::new();
+        for candidate in d.retire.iter().take(retirements) {
+            match self.delete_slot_pod(&candidate.slot).await {
+                Ok(true) => {
+                    record_unhealthy_slot_eviction(
+                        &mut summary,
+                        &candidate.slot,
+                        &candidate.node,
+                        UnhealthyNodeReason::ForwardRulesLabelMissing,
+                    );
+                    retired.push(candidate.slot.state);
+                }
+                Ok(false) => {}
+                Err(err) if err.is_shutdown() => return Err(WarmPoolError::Shutdown),
+                Err(error) => {
+                    tracing::warn!(
+                        config_id = %config.id,
+                        template = %config.template_name,
+                        slot_id = %candidate.slot.id,
+                        %error,
+                        "warm pool: failed to retire slot on node without the forward-rules label"
+                    );
+                    summary.failed_required_operations += 1;
+                    break;
+                }
+            }
+        }
+        let granted = creates + retired.len();
         let pl = d.placement.as_ref();
         let req = env.filter(|e| e.required).map(|e| e.reference);
         let eff =
@@ -1118,7 +1190,13 @@ impl Reconciler {
         if cs.created_slots > 0 || retained_warming_slot.load(Ordering::Relaxed) {
             self.note_warming_slots_created(config.id);
         }
-        Ok(cs)
+        summary.reconciled_slot_counts = Some(counts_after_create(
+            d.counts_before_create,
+            &retired,
+            cs.created_slots,
+        ));
+        summary += cs;
+        Ok(summary)
     }
 
     #[cfg(test)]
