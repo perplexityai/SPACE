@@ -25,33 +25,33 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use zerocopy::FromBytes;
 
-const LAYOUTS: [RwLayout; 3] = [
+pub(super) const LAYOUTS: [RwLayout; 3] = [
     RwLayout::LogStructured,
     RwLayout::HybridLogStructured,
     RwLayout::Sparse,
 ];
 
 /// `len` bytes that differ from sector to sector and from `seed` to `seed`.
-fn pattern(len: usize, seed: usize) -> Vec<u8> {
+pub(super) fn pattern(len: usize, seed: usize) -> Vec<u8> {
     (0..len)
         .map(|i| u8::try_from((i / 512 * 31 + i + seed) % 251).unwrap())
         .collect()
 }
 
 /// A data mapping of the upper layer of a file without lower layers.
-fn data_mapping(offset: u64, length: u32, moffset: u64) -> SegmentMapping {
+pub(super) fn data_mapping(offset: u64, length: u32, moffset: u64) -> SegmentMapping {
     SegmentMapping::new(offset, length, moffset, false, 0)
 }
 
 /// The mappings that the upper index of `file` holds, in the order of their offsets.
-async fn upper_mappings(file: &LSMTFile) -> Vec<SegmentMapping> {
+pub(super) async fn upper_mappings(file: &LSMTFile) -> Vec<SegmentMapping> {
     let index = file.index();
     let index = index.read().await;
     index.upper.dump()
 }
 
 /// The records of the index file of `upper`, as mappings.
-fn records_of(upper: &Upper) -> Vec<SegmentMapping> {
+pub(super) fn records_of(upper: &Upper) -> Vec<SegmentMapping> {
     let bytes = fs::read(upper.index_path()).unwrap();
     let (_, records) = bytes.split_at(BLOCK as usize);
     assert_eq!(records.len() as u64 % RECORD, 0);
@@ -91,18 +91,18 @@ async fn state_of(upper: &Upper, file: &LSMTFile) -> State {
 }
 
 /// The bytes of the data file of `upper` from `offset`, `len` of them.
-fn data_at(upper: &Upper, offset: u64, len: usize) -> Vec<u8> {
+pub(super) fn data_at(upper: &Upper, offset: u64, len: usize) -> Vec<u8> {
     let mut bytes = vec![0u8; len];
     let file = fs::File::open(upper.data_path()).unwrap();
     file.read_exact_at(&mut bytes, offset).unwrap();
     bytes
 }
 
-fn data_len(upper: &Upper) -> u64 {
+pub(super) fn data_len(upper: &Upper) -> u64 {
     fs::metadata(upper.data_path()).unwrap().len()
 }
 
-fn index_len(upper: &Upper) -> u64 {
+pub(super) fn index_len(upper: &Upper) -> u64 {
     fs::metadata(upper.index_path()).unwrap().len()
 }
 
