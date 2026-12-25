@@ -128,12 +128,14 @@ impl SlotHost for BridgeSlotHost {
     ) -> Result<Option<SlotContent>, NoAnswer> {
         // The call runs on the runtime, and this thread only waits for it.
         let service = self.service.clone();
+        // Set here, so that a question that starts late has no more time.
+        let until = left.and_then(|left| tokio::time::Instant::now().checked_add(left));
         // The bridge has its own limit; the shorter of the two ends the
         // question. One that is dropped gives back its place among the
         // calls to the host.
         let asked = self
             .runtime
-            .spawn(async move { service.host_volume_slot(slot, left).await });
+            .spawn(async move { service.host_volume_slot(slot, until).await });
         let answer = self
             .runtime
             .block_on(asked)

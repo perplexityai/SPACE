@@ -724,7 +724,7 @@ impl SpacedGuestService {
         command: &'static str,
         client: fn(tonic::transport::Channel) -> C,
         call: F,
-        left: Option<Duration>,
+        until: Option<tokio::time::Instant>,
     ) -> Result<Response<T>, Status>
     where
         F: Fn(C) -> Fut + Clone,
@@ -770,10 +770,13 @@ impl SpacedGuestService {
                     .await;
             },
         );
-        let Some(left) = left else {
+        let Some(until) = until else {
             return answer.await;
         };
-        match tokio::time::timeout(left, answer).await {
+        // A call that runs out of time cannot tell a channel that hangs from
+        // one that is slow. It drops the channel at the cost of one
+        // reconnect, and the generation keeps a newer one.
+        match tokio::time::timeout_at(until, answer).await {
             Ok(answer) => answer,
             Err(late) => {
                 failed_generation
@@ -798,13 +801,13 @@ impl SpacedGuestService {
     async fn host_volume_slot(
         &self,
         slot: u32,
-        left: Option<Duration>,
+        until: Option<tokio::time::Instant>,
     ) -> Result<GetVolumeSlotResponse, Status> {
         self.call_bridge_host_service(
             "bridge_host_get_volume_slot",
             BridgeHostVolumeSlotsClient::new,
             |mut client| async move { client.get(GetVolumeSlotRequest { slot }).await },
-            left,
+            until,
         )
         .await
         .map(Response::into_inner)
