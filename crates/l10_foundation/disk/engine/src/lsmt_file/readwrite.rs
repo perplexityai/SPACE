@@ -1,24 +1,36 @@
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1-26 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L267-562 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L605-638 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L681-691 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1-133 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L157-175 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L195-579 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L606-766 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L951-1073 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1189-1418 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1550-1553 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1637-1639 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1809-1809 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1637-1798 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1809-1828 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1836-1839 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1844-1846 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1909-1909 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 use super::helper::*;
 use super::types::*;
-use crate::lsmt_file::error::{Context, Result, bail, ensure};
+use crate::lsmt_file::error::{Context, FileError, Result, bail, ensure};
+use async_trait::async_trait;
+use bytes::{Bytes, BytesMut};
+use std::cmp::min;
 use std::mem::size_of;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use tokio::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use tokio::sync::{Mutex, Notify, RwLock, RwLockWriteGuard};
 use uuid::Uuid;
+use zerocopy::IntoBytes;
 
+use crate::lsmt_file::io::vfile_io::{DirectRead, DirectWrite, FileReader, FileWriter, read_exact};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
-use crate::lsmt_index::index::{ComboIndex, MutableIndex, ReadOnlyIndex, Segment};
+use crate::lsmt_index::index::{
+    ComboIndex, LogIndex, MutableIndex, ReadOnlyIndex, Segment, SegmentMapping,
+};
 
 /// Not in the ported source: the largest `max_io_size`, in bytes. One piece of a write is
 /// one mapping of the index, and a mapping holds at most `Segment::MAX_LENGTH` sectors, so
@@ -29,21 +41,248 @@ const MAX_IO_SIZE_LIMIT: usize =
 // The size that `open` and `create` start with is inside the limit.
 const _: () = assert!(MAX_IO_SIZE <= MAX_IO_SIZE_LIMIT);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InflightKind {
+    Write,
+    UpperRead,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InflightEntry {
+    id: u64,
+    start: u64,
+    end: u64,
+    kind: InflightKind,
+}
+
+#[derive(Default)]
+struct InflightState {
+    next_id: u64,
+    entries: Vec<InflightEntry>,
+    exclusive_waiters: usize,
+    exclusive_active: bool,
+}
+
+impl InflightState {
+    fn has_conflict(&self, start: u64, end: u64, kind: InflightKind) -> bool {
+        self.exclusive_active
+            || self.exclusive_waiters > 0
+            || self.entries.iter().any(|e| {
+                (kind == InflightKind::Write || e.kind == InflightKind::Write)
+                    && e.start < end
+                    && start < e.end
+            })
+    }
+
+    fn insert(&mut self, start: u64, end: u64, kind: InflightKind) -> Option<u64> {
+        if self.has_conflict(start, end, kind) {
+            return None;
+        }
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        self.entries.push(InflightEntry {
+            id,
+            start,
+            end,
+            kind,
+        });
+        Some(id)
+    }
+}
+
+/// Per-range concurrency controller for `HybridReadWrite` and `SparseReadWrite`
+/// uppers so disjoint writes run I/O concurrently without holding `LSMTFile::index`.
+/// Lock order: awaiting `InflightRanges` -> `LSMTFile::index` -> `InflightRanges::state`.
+struct InflightRanges {
+    state: parking_lot::Mutex<InflightState>,
+    notify: Notify,
+}
+
+impl InflightRanges {
+    fn new() -> Self {
+        Self {
+            state: parking_lot::Mutex::new(InflightState::default()),
+            notify: Notify::new(),
+        }
+    }
+
+    async fn acquire_write(&self, start: u64, end: u64) -> InflightRangeGuard<'_> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(id) = self.state.lock().insert(start, end, InflightKind::Write) {
+                return InflightRangeGuard { ranges: self, id };
+            }
+            notified.await;
+        }
+    }
+
+    fn try_acquire_read_if(
+        &self,
+        start: u64,
+        end: u64,
+        keep_guard: bool,
+    ) -> Result<Option<InflightRangeGuard<'_>>, ()> {
+        let mut state = self.state.lock();
+        if state.has_conflict(start, end, InflightKind::UpperRead) {
+            return Err(());
+        }
+        if !keep_guard {
+            return Ok(None);
+        }
+        let id = state
+            .insert(start, end, InflightKind::UpperRead)
+            .ok_or(())?;
+        Ok(Some(InflightRangeGuard { ranges: self, id }))
+    }
+
+    async fn acquire_upper_read(&self, start: u64, end: u64) -> InflightRangeGuard<'_> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Ok(Some(guard)) = self.try_acquire_read_if(start, end, true) {
+                return guard;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct InflightRangeGuard<'a> {
+    ranges: &'a InflightRanges,
+    id: u64,
+}
+
+impl Drop for InflightRangeGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut state = self.ranges.state.lock();
+            if let Some(pos) = state.entries.iter().position(|e| e.id == self.id) {
+                state.entries.swap_remove(pos);
+            }
+        }
+        self.ranges.notify.notify_waiters();
+    }
+}
+
+const HYBRID_WRITEBACK_LAG_BYTES: u64 = 32 * 1024 * 1024;
+const HYBRID_WRITEBACK_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Lagging-window async writeback state (`flushed_end == u64::MAX` disables it).
+struct AsyncWriteback {
+    flushed_end: AtomicU64,
+    inflight: AtomicBool,
+}
+
+impl AsyncWriteback {
+    fn new(enabled: bool, initial_end: u64) -> Self {
+        let start = if enabled {
+            initial_end & !(ALIGNMENT_4K as u64 - 1)
+        } else {
+            u64::MAX
+        };
+        Self {
+            flushed_end: AtomicU64::new(start),
+            inflight: AtomicBool::new(false),
+        }
+    }
+
+    fn disable(&self) {
+        self.flushed_end.store(u64::MAX, Ordering::Release);
+    }
+
+    fn maybe_trigger(self: &Arc<Self>, file: &Arc<dyn VirtualFile>, append_end: u64) {
+        let flushed = self.flushed_end.load(Ordering::Relaxed);
+        let safe_end =
+            append_end.saturating_sub(HYBRID_WRITEBACK_LAG_BYTES) & !(ALIGNMENT_4K as u64 - 1);
+        if safe_end.saturating_sub(flushed) < HYBRID_WRITEBACK_WINDOW_BYTES
+            || self.inflight.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.inflight.store(false, Ordering::Release);
+            return;
+        };
+        let state = Arc::clone(self);
+        let file = Arc::clone(file);
+        handle.spawn(async move {
+            match file.start_writeback(flushed, safe_end - flushed).await {
+                Ok(true) => {
+                    state.flushed_end.fetch_max(safe_end, Ordering::Release);
+                }
+                Ok(false) | Err(_) => state.disable(),
+            }
+            state.inflight.store(false, Ordering::Release);
+        });
+    }
+}
+
+struct PlannedHybridOp {
+    logical_offset: u64,
+    data_offset: usize,
+    len: usize,
+    phys_offset: u64,
+    needs_index_update: bool,
+}
+
+/// Write data to an already prepared sparse upper without rebuilding its index.
+/// The caller excludes concurrent writes; sealing collects the sparse extents.
+pub async fn write_sparse_upper(
+    file: &crate::lsmt_file::backend::local::LocalFile,
+    offset: u64,
+    data: &[u8],
+) -> Result<usize> {
+    use crate::lsmt_file::io::virtual_file::VirtualFile;
+    file.write_at(HEADER_SIZE + offset, data).await
+}
+
 pub struct LSMTFile {
     pub(super) index: Arc<RwLock<ComboIndex>>,
     /// the layers order is as following:
     /// [top layer, top - 1 layer, ... , bottom layer, rw (i.e., upper) layer].
     /// Top means the newest (the direct parent of upper) and the bottom means the oldest (base layer)
     pub(super) layers: Vec<Arc<dyn VirtualFile>>,
+    pub(super) rw_data_file: Arc<dyn VirtualFile>,
+    pub(super) rw_index_file: Option<Arc<dyn VirtualFile>>,
+    pub(super) virtual_size: AtomicU64,
     rw_tag: usize,
     pub(super) max_io_size: AtomicUsize,
     /// The order of uuids is similar to [layers][Self::layers]
     pub(super) uuids: Vec<Uuid>,
     file_type: LSMTFileType,
     pub(super) group_commit_size: AtomicUsize,
+    group_commit_buf: Arc<Mutex<Vec<DiskSegmentMapping>>>,
+    /// In-memory append cursor for the RW data file. This avoids expensive
+    /// `size()` metadata calls in log/hybrid write hot paths.
+    ///
+    /// Log/Hybrid: tracks the committed logical data high-water mark (excluding
+    /// any preallocated tail). Sparse: initialized to `virtual_size + HEADER_SIZE`
+    /// so resize/seal paths can still reason about the physical EOF, but sparse
+    /// writes use logical offsets instead of this cursor.
+    rw_data_append_offset: AtomicU64,
     /// Chunk size in bytes for `fallocate` preallocation of `O_DIRECT` hybrid
     /// RW data files (`0` disables preallocation and 4 KiB append alignment).
     prealloc_chunk_size: AtomicU64,
+    /// Known physical preallocated EOF of `rw_data_file`.
+    rw_data_preallocated_end: AtomicU64,
+    /// Serializes chunked `fallocate` calls so concurrent appends crossing the
+    /// same watermark only invoke preallocation once.
+    prealloc_lock: Arc<Mutex<()>>,
+    /// In-memory append cursor for the RW index file. Index appends are
+    /// serialized by the same index write lock that protects mapping updates.
+    ///
+    /// Invariant: after completed index writes, this matches the RW index EOF.
+    rw_index_append_offset: AtomicU64,
+    append_digest: Arc<Mutex<Option<AppendDigestTracker>>>,
+    /// Tracks active writes, upper reads, and exclusive maintenance operations
+    /// so disjoint writes execute physical I/O concurrently without holding
+    /// `self.index`.
+    inflight: InflightRanges,
+    /// Lagging-window async writeback tracker for buffered `HybridReadWrite` uppers.
+    writeback: Arc<AsyncWriteback>,
 }
 
 impl LSMTFile {
@@ -105,6 +344,8 @@ impl LSMTFile {
         uuids.push(rw_uuid);
 
         let mut mutable_index = MutableIndex::new();
+        let mut rw_index_append_offset = HEADER_SIZE;
+        let mut max_mapped_data_end = HEADER_SIZE;
 
         if rw_layout == RwLayout::Sparse && rw_index_file.is_none() {
             // Redundant with the `ensure_supported` above, and kept anyway: the
@@ -129,6 +370,7 @@ impl LSMTFile {
         } else if let Some(ref idx_file) = rw_index_file {
             Self::truncate_torn_index_tail(idx_file).await?;
             let idx_file_size = idx_file.size().await?;
+            rw_index_append_offset = idx_file_size;
             if idx_file_size > HEADER_SIZE {
                 let mapping_area_size = idx_file_size - HEADER_SIZE;
                 let stride = size_of::<DiskSegmentMapping>() as u64;
@@ -137,6 +379,12 @@ impl LSMTFile {
                     load_index_and_reset_tags(idx_file, HEADER_SIZE, count as usize).await?;
 
                 for m in mappings {
+                    if m.has_physical_range()
+                        && let Some(phys_end_blk) = m.moffset.checked_add(u64::from(m.length()))
+                        && let Some(phys_end) = phys_end_blk.checked_mul(ALIGNMENT)
+                    {
+                        max_mapped_data_end = max_mapped_data_end.max(phys_end);
+                    }
                     mutable_index.insert(m)?;
                 }
             }
@@ -146,16 +394,41 @@ impl LSMTFile {
 
         let combo_index = ComboIndex::new(mutable_index, lower_index, rw_tag)?;
         let file_type = rw_layout.file_type();
+        let initial_append_offset = match rw_layout {
+            RwLayout::HybridLogStructured => {
+                max_mapped_data_end.min(data_file_size).max(HEADER_SIZE)
+            }
+            RwLayout::Sparse | RwLayout::LogStructured => data_file_size,
+        };
+        let append_digest = Self::initial_append_digest(&rw_data_file, file_type, data_file_size)
+            .await
+            .with_context(|| {
+                format!("initialize append digest tracker for rw data size {data_file_size}")
+            })?;
 
         Ok(Self {
             index: Arc::new(RwLock::new(combo_index)),
             layers: lower_layers,
+            rw_data_file,
+            rw_index_file,
+            virtual_size: AtomicU64::new(header.virtual_size.get()),
             rw_tag,
             max_io_size: AtomicUsize::new(MAX_IO_SIZE),
             uuids,
             file_type,
             group_commit_size: AtomicUsize::new(0),
+            group_commit_buf: Arc::new(Mutex::new(Vec::new())),
+            rw_data_append_offset: AtomicU64::new(initial_append_offset),
             prealloc_chunk_size: AtomicU64::new(0),
+            rw_data_preallocated_end: AtomicU64::new(data_file_size),
+            prealloc_lock: Arc::new(Mutex::new(())),
+            rw_index_append_offset: AtomicU64::new(rw_index_append_offset),
+            append_digest: Arc::new(Mutex::new(append_digest)),
+            inflight: InflightRanges::new(),
+            writeback: Arc::new(AsyncWriteback::new(
+                file_type == LSMTFileType::HybridReadWrite,
+                initial_append_offset,
+            )),
         })
     }
 
@@ -225,17 +498,59 @@ impl LSMTFile {
         let combo_index = ComboIndex::new(mutable_index, None, 0)?;
 
         let file_type = rw_layout.file_type();
+        let append_digest = Self::initial_append_digest(&rw_data_file, file_type, HEADER_SIZE)
+            .await
+            .context("initialize append digest tracker for created rw data")?;
+
+        let initial_data_end = sparse_data_size.unwrap_or(HEADER_SIZE);
 
         Ok(Self {
             index: Arc::new(RwLock::new(combo_index)),
-            layers: vec![rw_data_file],
+            layers: vec![rw_data_file.clone()],
+            rw_data_file,
+            rw_index_file,
+            virtual_size: AtomicU64::new(virtual_size),
             rw_tag,
             max_io_size: AtomicUsize::new(MAX_IO_SIZE),
             uuids: vec![uuid],
             file_type,
             group_commit_size: AtomicUsize::new(0),
+            group_commit_buf: Arc::new(Mutex::new(Vec::new())),
+            rw_data_append_offset: AtomicU64::new(initial_data_end),
             prealloc_chunk_size: AtomicU64::new(0),
+            rw_data_preallocated_end: AtomicU64::new(initial_data_end),
+            prealloc_lock: Arc::new(Mutex::new(())),
+            rw_index_append_offset: AtomicU64::new(HEADER_SIZE),
+            append_digest: Arc::new(Mutex::new(append_digest)),
+            inflight: InflightRanges::new(),
+            writeback: Arc::new(AsyncWriteback::new(
+                file_type == LSMTFileType::HybridReadWrite,
+                initial_data_end,
+            )),
         })
+    }
+
+    async fn initial_append_digest(
+        rw_data_file: &Arc<dyn VirtualFile>,
+        file_type: LSMTFileType,
+        data_file_size: u64,
+    ) -> Result<Option<AppendDigestTracker>> {
+        if file_type != LSMTFileType::ReadWrite {
+            return Ok(None);
+        }
+        if data_file_size != HEADER_SIZE {
+            return Ok(None);
+        }
+        AppendDigestTracker::from_header(rw_data_file)
+            .await
+            .map(Some)
+    }
+
+    /// Not in the ported source: the offset and the digest of the tracker, for the tests.
+    #[cfg(test)]
+    pub(super) async fn append_digest(&self) -> Option<(u64, [u8; 32])> {
+        let tracker = self.append_digest.lock().await;
+        tracker.as_ref().map(|state| (state.offset, state.digest()))
     }
 
     pub fn file_type(&self) -> LSMTFileType {
@@ -276,6 +591,48 @@ impl LSMTFile {
         self.prealloc_chunk_size.load(Ordering::Acquire)
     }
 
+    async fn ensure_preallocated(&self, needed_end: u64) {
+        let chunk = self.prealloc_chunk_size.load(Ordering::Acquire);
+        if chunk == 0 || needed_end <= self.rw_data_preallocated_end.load(Ordering::Acquire) {
+            return;
+        }
+        let _guard = self.prealloc_lock.lock().await;
+        let chunk = self.prealloc_chunk_size.load(Ordering::Acquire);
+        if chunk == 0 {
+            return;
+        }
+        let current = self.rw_data_preallocated_end.load(Ordering::Acquire);
+        if needed_end <= current {
+            return;
+        }
+        let raw_target = needed_end.max(current.saturating_add(chunk));
+        let target = raw_target.next_multiple_of(ALIGNMENT_4K as u64);
+        let len = target.saturating_sub(current);
+        if len == 0 {
+            return;
+        }
+        match self.rw_data_file.preallocate(current, len).await {
+            Ok(true) => {
+                self.rw_data_preallocated_end
+                    .store(target, Ordering::Release);
+            }
+            Ok(false) => {
+                // Backend or filesystem does not support fallocate; stop retrying.
+                self.prealloc_chunk_size.store(0, Ordering::Release);
+            }
+            Err(err) => {
+                // Do not fail a small write just because a larger chunk hit ENOSPC;
+                // let the subsequent physical write attempt its true length.
+                tracing::debug!(
+                    ?err,
+                    current,
+                    len,
+                    "hybrid upper preallocate failed; continuing without preallocation"
+                );
+            }
+        }
+    }
+
     pub fn get_uuid(&self, layer_idx: usize) -> Result<Uuid> {
         self.uuids
             .get(layer_idx)
@@ -287,11 +644,655 @@ impl LSMTFile {
         self.layers.clone()
     }
 
+    fn data_append_offset(&self) -> Result<u64> {
+        let offset = self.rw_data_append_offset.load(Ordering::Acquire);
+        ensure!(
+            offset.is_multiple_of(ALIGNMENT),
+            "Underlying RW data file is not aligned"
+        );
+        Ok(offset)
+    }
+
+    fn advance_data_append_offset(&self, start: u64, len: usize) -> Result<()> {
+        let next = start
+            .checked_add(len as u64)
+            .context("rw data append offset overflow")?;
+        // Data appends are structurally serialized by the LSMT index write
+        // lock. The CAS is a defensive invariant check: failure means a future
+        // code change introduced an unsynchronized append path. Return an
+        // error instead of panicking so production callers fail the write
+        // without aborting the process.
+        self.rw_data_append_offset
+            .compare_exchange(start, next, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|actual| {
+                FileError::msg(format!(
+                    "rw data append cursor race: expected {start}, got {actual}; append serialization is broken"
+                ))
+            })?;
+        Ok(())
+    }
+
+    fn index_append_offset(&self, _idx: &RwLockWriteGuard<'_, ComboIndex>) -> Result<u64> {
+        let offset = self.rw_index_append_offset.load(Ordering::Acquire);
+        ensure!(
+            offset.is_multiple_of(size_of::<DiskSegmentMapping>() as u64),
+            "Underlying RW index file is not mapping-aligned"
+        );
+        Ok(offset)
+    }
+
+    fn advance_index_append_offset(
+        &self,
+        _idx: &RwLockWriteGuard<'_, ComboIndex>,
+        start: u64,
+        len: usize,
+    ) -> Result<()> {
+        let next = start
+            .checked_add(len as u64)
+            .context("rw index append offset overflow")?;
+        // Index appends are serialized by the LSMT index write lock. The CAS
+        // is a defensive invariant check mirroring the data cursor.
+        self.rw_index_append_offset
+            .compare_exchange(start, next, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|actual| {
+                FileError::msg(format!(
+                    "rw index append cursor race: expected {start}, got {actual}; append serialization is broken"
+                ))
+            })?;
+        Ok(())
+    }
+
+    async fn append_index_bytes<W: FileWriter>(
+        &self,
+        idx: &RwLockWriteGuard<'_, ComboIndex>,
+        writer: &W,
+        bytes: &[u8],
+    ) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if let Some(ref idx_file) = self.rw_index_file {
+            let offset = self.index_append_offset(idx)?;
+            writer.write(idx_file.as_ref(), offset, bytes).await?;
+            self.advance_index_append_offset(idx, offset, bytes.len())?;
+        }
+        Ok(())
+    }
+
+    /// Adds mappings to the index file, or to the group-commit buffer when one is
+    /// set; the write to the index file goes through `writer`.
+    async fn append_index_mappings_generic<W: FileWriter>(
+        &self,
+        idx: &RwLockWriteGuard<'_, ComboIndex>,
+        writer: &W,
+        mappings: &[DiskSegmentMapping],
+    ) -> Result<()> {
+        if mappings.is_empty() {
+            return Ok(());
+        }
+        let buffer_size = self.group_commit_size.load(Ordering::Acquire);
+        if buffer_size == 0 {
+            if let [mapping] = mappings {
+                self.append_index_bytes(idx, writer, mapping.as_bytes())
+                    .await?;
+            } else {
+                let mut bytes = Vec::with_capacity(std::mem::size_of_val(mappings));
+                for m in mappings {
+                    bytes.extend_from_slice(m.as_bytes());
+                }
+                self.append_index_bytes(idx, writer, &bytes).await?;
+            }
+            return Ok(());
+        }
+
+        let capacity = (buffer_size / size_of::<DiskSegmentMapping>()).max(1);
+        let mut buf = self.group_commit_buf.lock().await;
+        buf.extend_from_slice(mappings);
+        if buf.len() >= capacity {
+            let mut bytes = Vec::with_capacity(buf.len() * size_of::<DiskSegmentMapping>());
+            for x in buf.iter() {
+                bytes.extend_from_slice(x.as_bytes());
+            }
+            self.append_index_bytes(idx, writer, &bytes).await?;
+            buf.clear();
+        }
+        Ok(())
+    }
+
+    fn plan_hybrid_write(
+        upper: &MutableIndex,
+        logical_offset: u64,
+        data_len: usize,
+    ) -> Result<Vec<WriteFragment>> {
+        let start_blk = logical_offset / ALIGNMENT;
+        let block_count = (data_len / ALIGNMENT_USIZE) as u32;
+        let end_blk = start_blk + u64::from(block_count);
+        let mut upper_results = Vec::new();
+        upper.lookup(Segment::new(start_blk, block_count), &mut upper_results);
+
+        let mut fragments = Vec::new();
+        let mut current_blk = start_blk;
+
+        for m in upper_results {
+            if m.offset() > current_blk {
+                let gap_blocks = m.offset() - current_blk;
+                fragments.push(WriteFragment::Append {
+                    logical_offset: current_blk * ALIGNMENT,
+                    data_offset: ((current_blk - start_blk) * ALIGNMENT) as usize,
+                    len: (gap_blocks * ALIGNMENT) as usize,
+                });
+                current_blk = m.offset();
+            }
+
+            if current_blk >= end_blk {
+                break;
+            }
+
+            let fragment_end = m.end().min(end_blk);
+            if fragment_end <= current_blk {
+                continue;
+            }
+
+            let fragment_blocks = fragment_end - current_blk;
+            let data_offset = ((current_blk - start_blk) * ALIGNMENT) as usize;
+            let len = (fragment_blocks * ALIGNMENT) as usize;
+            if m.zeroed && !m.has_physical_range() {
+                // meet a zeroed segment without physical allocation, overwrite data
+                // can only be appended
+                fragments.push(WriteFragment::Append {
+                    logical_offset: current_blk * ALIGNMENT,
+                    data_offset,
+                    len,
+                });
+            } else {
+                let phys_offset = m
+                    .moffset
+                    .checked_add(current_blk - m.offset())
+                    .context("hybrid write physical offset overflow")?
+                    * ALIGNMENT;
+                if m.zeroed {
+                    // meet a zeroed segment with physical allocation, reuse its physical range
+                    fragments.push(WriteFragment::ReuseZero {
+                        logical_offset: current_blk * ALIGNMENT,
+                        data_offset,
+                        len,
+                        phys_offset,
+                    });
+                } else {
+                    fragments.push(WriteFragment::InPlace {
+                        data_offset,
+                        len,
+                        phys_offset,
+                    });
+                }
+            }
+            current_blk = fragment_end;
+        }
+
+        if current_blk < end_blk {
+            let gap_blocks = end_blk - current_blk;
+            fragments.push(WriteFragment::Append {
+                logical_offset: current_blk * ALIGNMENT,
+                data_offset: ((current_blk - start_blk) * ALIGNMENT) as usize,
+                len: (gap_blocks * ALIGNMENT) as usize,
+            });
+        }
+
+        Ok(fragments)
+    }
+
+    async fn write_internal_generic<W: FileWriter>(
+        &self,
+        writer: &W,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize> {
+        let total_len = data.len();
+        if total_len == 0 {
+            return Ok(0);
+        }
+        check_alignment(offset, total_len)?;
+        // Not in the ported source: a write that ends past the virtual size is refused
+        // here, before the first byte is written and before the index has a mapping of
+        // it. The end of the write is a checked sum.
+        let virtual_size = self.virtual_size.load(Ordering::Acquire);
+        let end = offset
+            .checked_add(total_len as u64)
+            .filter(|end| *end <= virtual_size);
+        let Some(end) = end else {
+            bail!(
+                "write of {total_len} bytes at offset {offset} ends past the virtual size {virtual_size}"
+            );
+        };
+        // Not in the ported source: a record of the index holds an offset of 50 bits, in
+        // sectors. A write whose last sector is past that is refused here, where the
+        // source cuts the offset in the record of the index file.
+        let last_sector = (end - ALIGNMENT) / ALIGNMENT;
+        ensure!(
+            DiskSegmentMapping::check_fields(&SegmentMapping::new(last_sector, 1, 0, false, 0))
+                .is_ok(),
+            "write of {total_len} bytes at offset {offset} ends past the largest offset of a mapping"
+        );
+
+        let mut remaining_data = data;
+        let mut current_offset = offset;
+        let mut total_written = 0;
+        let max_io_size = self.max_io_size.load(Ordering::Acquire);
+
+        while !remaining_data.is_empty() {
+            let chunk_len = std::cmp::min(remaining_data.len(), max_io_size);
+            let (chunk, rest) = remaining_data.split_at(chunk_len);
+            let start_blk = current_offset / ALIGNMENT;
+            let end_blk = start_blk + (chunk_len as u64 / ALIGNMENT);
+            let _write_guard = self.inflight.acquire_write(start_blk, end_blk).await;
+
+            if self.file_type == LSMTFileType::HybridReadWrite {
+                // Phase 1 (short index lock): plan fragments and reserve append
+                // offsets up front. Overlapping readers/writers/discards on
+                // `[start_blk, end_blk)` are serialized by `_write_guard`, so
+                // disjoint writes run physical I/O concurrently without holding
+                // `self.index`.
+                let (ops, max_append_end, needs_index_update) = {
+                    let idx = self.index.write().await;
+                    let fragments = Self::plan_hybrid_write(&idx.upper, current_offset, chunk_len)?;
+                    let mut ops = Vec::with_capacity(fragments.len());
+                    let mut max_append_end = 0u64;
+                    let mut needs_index_update = false;
+                    for fragment in fragments {
+                        match fragment {
+                            WriteFragment::InPlace {
+                                data_offset,
+                                len,
+                                phys_offset,
+                            } => {
+                                ops.push(PlannedHybridOp {
+                                    logical_offset: 0,
+                                    data_offset,
+                                    len,
+                                    phys_offset,
+                                    needs_index_update: false,
+                                });
+                            }
+                            WriteFragment::ReuseZero {
+                                logical_offset,
+                                data_offset,
+                                len,
+                                phys_offset,
+                            } => {
+                                needs_index_update = true;
+                                ops.push(PlannedHybridOp {
+                                    logical_offset,
+                                    data_offset,
+                                    len,
+                                    phys_offset,
+                                    needs_index_update: true,
+                                });
+                            }
+                            WriteFragment::Append {
+                                logical_offset,
+                                data_offset,
+                                len,
+                            } => {
+                                let raw_offset = self.data_append_offset()?;
+                                let phys_offset =
+                                    if self.prealloc_chunk_size.load(Ordering::Acquire) > 0
+                                        && (len as u64).is_multiple_of(ALIGNMENT_4K as u64)
+                                    {
+                                        raw_offset.next_multiple_of(ALIGNMENT_4K as u64)
+                                    } else {
+                                        raw_offset
+                                    };
+                                let padding = usize::try_from(phys_offset - raw_offset)
+                                    .context("hybrid append alignment padding overflow")?;
+                                let advance_len = padding
+                                    .checked_add(len)
+                                    .context("hybrid append advance len overflow")?;
+                                self.advance_data_append_offset(raw_offset, advance_len)?;
+                                let phys_end = phys_offset
+                                    .checked_add(len as u64)
+                                    .context("hybrid append offset overflow")?;
+                                max_append_end = max_append_end.max(phys_end);
+                                needs_index_update = true;
+                                ops.push(PlannedHybridOp {
+                                    logical_offset,
+                                    data_offset,
+                                    len,
+                                    phys_offset,
+                                    needs_index_update: true,
+                                });
+                            }
+                        }
+                    }
+                    (ops, max_append_end, needs_index_update)
+                };
+
+                // Phase 2 (no index lock): extend preallocation if enabled,
+                // then execute all physical writes concurrently.
+                if max_append_end > 0 {
+                    self.ensure_preallocated(max_append_end).await;
+                }
+                for op in &ops {
+                    writer
+                        .write(
+                            self.rw_data_file.as_ref(),
+                            op.phys_offset,
+                            chunk
+                                .get(op.data_offset..op.data_offset + op.len)
+                                .context("hybrid write fragment is outside its chunk")?,
+                        )
+                        .await?;
+                }
+                if max_append_end > 0 && self.prealloc_chunk_size.load(Ordering::Relaxed) == 0 {
+                    self.writeback
+                        .maybe_trigger(&self.rw_data_file, max_append_end);
+                }
+
+                // Phase 3 (short index lock, skipped for pure InPlace overwrites):
+                // persist the batch of new/reactivated mappings and publish them.
+                if needs_index_update {
+                    let mut mem_mappings = Vec::with_capacity(ops.len());
+                    let mut disk_mappings = Vec::with_capacity(ops.len());
+                    for op in &ops {
+                        if op.needs_index_update {
+                            let m_mem = SegmentMapping::new(
+                                op.logical_offset / ALIGNMENT,
+                                (op.len / ALIGNMENT_USIZE) as u32,
+                                op.phys_offset / ALIGNMENT,
+                                false,
+                                self.rw_tag as u8,
+                            );
+                            let mut m_disk = m_mem;
+                            m_disk.tag = 0;
+                            mem_mappings.push(m_mem);
+                            disk_mappings.push(DiskSegmentMapping::from_memory(&m_disk)?);
+                        }
+                    }
+                    let mut idx = self.index.write().await;
+                    self.append_index_mappings_generic(&idx, writer, &disk_mappings)
+                        .await?;
+                    for m_mem in mem_mappings {
+                        idx.insert(m_mem)?;
+                    }
+                }
+
+                remaining_data = rest;
+                current_offset += chunk_len as u64;
+                total_written += chunk_len;
+                continue;
+            }
+
+            if self.file_type == LSMTFileType::SparseReadWrite {
+                let phys_offset = HEADER_SIZE + current_offset;
+                writer
+                    .write(self.rw_data_file.as_ref(), phys_offset, chunk)
+                    .await?;
+                let m_mem = SegmentMapping::new(
+                    start_blk,
+                    (chunk_len / ALIGNMENT_USIZE) as u32,
+                    phys_offset / ALIGNMENT,
+                    false,
+                    self.rw_tag as u8,
+                );
+                let mut idx = self.index.write().await;
+                idx.insert(m_mem)?;
+                if self.rw_index_file.is_some() {
+                    let mut m_disk = m_mem;
+                    m_disk.tag = 0;
+                    let disk_m = DiskSegmentMapping::from_memory(&m_disk)?;
+                    self.append_index_mappings_generic(&idx, writer, std::slice::from_ref(&disk_m))
+                        .await?;
+                }
+
+                remaining_data = rest;
+                current_offset += chunk_len as u64;
+                total_written += chunk_len;
+                continue;
+            }
+
+            let mut idx = self.index.write().await;
+            let phys_offset = self.data_append_offset()?;
+            writer
+                .write(self.rw_data_file.as_ref(), phys_offset, chunk)
+                .await?;
+            self.advance_data_append_offset(phys_offset, chunk_len)?;
+            let mut tracker = self.append_digest.lock().await;
+            if let Some(state) = tracker.as_mut()
+                && state.absorb(phys_offset, chunk).is_err()
+            {
+                *tracker = None;
+            }
+            let m_mem = SegmentMapping::new(
+                start_blk,
+                (chunk_len / ALIGNMENT_USIZE) as u32,
+                phys_offset / ALIGNMENT,
+                false,
+                self.rw_tag as u8,
+            );
+            let mut m_disk = m_mem;
+            m_disk.tag = 0;
+
+            idx.insert(m_mem)?;
+            if self.rw_index_file.is_some() {
+                let disk_m = DiskSegmentMapping::from_memory(&m_disk)?;
+                self.append_index_mappings_generic(&idx, writer, std::slice::from_ref(&disk_m))
+                    .await?;
+            }
+
+            remaining_data = rest;
+            current_offset += chunk_len as u64;
+            total_written += chunk_len;
+        }
+
+        Ok(total_written)
+    }
+
+    async fn write_internal(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.write_internal_generic(&DirectWrite, offset, data)
+            .await
+    }
+
     pub fn lower_count(&self) -> usize {
         self.rw_tag
     }
 
     pub fn get_index_group_commit_size(&self) -> usize {
         self.group_commit_size.load(Ordering::Acquire)
+    }
+
+    /// Core read logic that reads directly into the caller-provided buffer,
+    /// avoiding intermediate allocations. Each layer segment is read via
+    /// `read_at_into` so that data flows directly into `dst`.
+    async fn read_internal_into_generic<R: FileReader>(
+        &self,
+        reader: &R,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        check_alignment(offset, dst.len())?;
+        let virtual_size = self.virtual_size.load(Ordering::Acquire);
+
+        if offset >= virtual_size {
+            return Ok(0);
+        }
+        let read_len = min(dst.len() as u64, virtual_size - offset) as usize;
+        if read_len == 0 {
+            return Ok(0);
+        }
+
+        let buf = dst
+            .get_mut(..read_len)
+            .context("read length is past the buffer")?;
+        // Slice the read into MAX_IO_SIZE chunks (aligned with the C++ implementation).
+        let mut remaining = read_len;
+        let mut curr_offset = offset;
+        let mut buf_pos = 0;
+        let max_io_size = self.max_io_size.load(Ordering::Acquire);
+
+        while remaining > 0 {
+            let step = min(remaining, max_io_size);
+
+            let begin_blk = curr_offset / ALIGNMENT;
+            let count_blk = (step as u64).div_ceil(ALIGNMENT);
+            let query = Segment::new(begin_blk, count_blk as u32);
+
+            let mut mappings: Vec<SegmentMapping> = Vec::new();
+            if matches!(
+                self.file_type,
+                LSMTFileType::HybridReadWrite | LSMTFileType::SparseReadWrite
+            ) {
+                let end_blk = begin_blk + count_blk;
+                let _upper_read_guard = {
+                    let idx = self.index.read().await;
+                    idx.lookup(query, &mut mappings);
+                    let reads_upper = mappings
+                        .iter()
+                        .any(|m| !m.zeroed && m.tag as usize == self.rw_tag);
+                    match self
+                        .inflight
+                        .try_acquire_read_if(begin_blk, end_blk, reads_upper)
+                    {
+                        Ok(guard) => guard,
+                        Err(()) => {
+                            drop(idx);
+                            let g = self.inflight.acquire_upper_read(begin_blk, end_blk).await;
+                            mappings.clear();
+                            self.index.read().await.lookup(query, &mut mappings);
+                            Some(g)
+                        }
+                    }
+                };
+                let window = buf
+                    .get_mut(buf_pos..buf_pos + step)
+                    .context("read step is past the buffer")?;
+                self.read_mappings_into_generic(reader, mappings, begin_blk, count_blk, window)
+                    .await?;
+            } else {
+                {
+                    let idx = self.index.read().await;
+                    idx.lookup(query, &mut mappings);
+                }
+                let window = buf
+                    .get_mut(buf_pos..buf_pos + step)
+                    .context("read step is past the buffer")?;
+                self.read_mappings_into_generic(reader, mappings, begin_blk, count_blk, window)
+                    .await?;
+            }
+
+            remaining -= step;
+            curr_offset += step as u64;
+            buf_pos += step;
+        }
+
+        Ok(read_len)
+    }
+
+    async fn read_mappings_into_generic<R: FileReader>(
+        &self,
+        reader: &R,
+        mappings: Vec<SegmentMapping>,
+        begin_blk: u64,
+        count_blk: u64,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        // Not in the ported source, which takes the whole buffer with the position and
+        // the length of this step: here `buf` is the part of this step.
+        let step = buf.len();
+        let buf_pos = 0;
+        let mut current_blk = begin_blk;
+        let end_blk = begin_blk + count_blk;
+
+        for m in mappings {
+            if m.offset() > current_blk {
+                let hole_blks = m.offset() - current_blk;
+                let hole_bytes = (hole_blks * ALIGNMENT) as usize;
+                let local_buf_pos = buf_pos + ((current_blk - begin_blk) * ALIGNMENT) as usize;
+
+                let fill_len = min(hole_bytes, step.saturating_sub(local_buf_pos - buf_pos));
+                if fill_len > 0 {
+                    buf.get_mut(local_buf_pos..local_buf_pos + fill_len)
+                        .context("read range is past the buffer")?
+                        .fill(0);
+                }
+                current_blk = m.offset();
+            }
+
+            if current_blk >= end_blk {
+                break;
+            }
+
+            let local_buf_pos = buf_pos + ((current_blk - begin_blk) * ALIGNMENT) as usize;
+            if local_buf_pos - buf_pos >= step {
+                break;
+            }
+
+            let chunk_bytes = (m.length() as u64 * ALIGNMENT) as usize;
+            let actual_read_len = min(chunk_bytes, step - (local_buf_pos - buf_pos));
+
+            if m.zeroed {
+                buf.get_mut(local_buf_pos..local_buf_pos + actual_read_len)
+                    .context("read range is past the buffer")?
+                    .fill(0);
+            } else {
+                let phys_offset = m.moffset * ALIGNMENT;
+                let layer_idx = m.tag as usize;
+
+                if let Some(layer) = self.layers.get(layer_idx) {
+                    read_exact(
+                        reader,
+                        layer.as_ref(),
+                        phys_offset,
+                        buf.get_mut(local_buf_pos..local_buf_pos + actual_read_len)
+                            .context("read range is past the buffer")?,
+                    )
+                    .await?;
+                } else {
+                    bail!("Invalid layer tag {}", layer_idx);
+                }
+            }
+            current_blk = m.end();
+        }
+
+        if current_blk < end_blk {
+            let local_buf_pos = buf_pos + ((current_blk - begin_blk) * ALIGNMENT) as usize;
+            if local_buf_pos - buf_pos < step {
+                buf.get_mut(local_buf_pos..buf_pos + step)
+                    .context("read range is past the buffer")?
+                    .fill(0);
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn read_internal_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        self.read_internal_into_generic(&DirectRead, offset, dst)
+            .await
+    }
+}
+
+#[async_trait]
+impl VirtualFile for LSMTFile {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        let virtual_size = self.virtual_size.load(Ordering::Acquire);
+        if len == 0 || offset >= virtual_size {
+            return Ok(Bytes::new());
+        }
+        let read_len = min(len as u64, virtual_size - offset) as usize;
+        // NOTE: zeroed() means hole regions will be zeroed twice (once here, once
+        // in read_internal_into). This is acceptable because read_at is not the
+        // hot path in ublk — that uses read_at_into which avoids this allocation
+        // entirely.
+        let mut buffer = BytesMut::zeroed(read_len);
+        let n = self.read_internal_into(offset, &mut buffer).await?;
+        buffer.truncate(n);
+        Ok(buffer.freeze())
+    }
+
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.write_internal(offset, data).await
+    }
+
+    async fn size(&self) -> Result<u64> {
+        Ok(self.virtual_size.load(Ordering::Acquire))
     }
 }

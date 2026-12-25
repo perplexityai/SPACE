@@ -1,11 +1,13 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L1-22 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L108-155 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L237-242 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L166-227 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L235-242 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L279-306 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
-use crate::lsmt_file::error::{Result, ensure};
+use crate::lsmt_file::error::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -64,6 +66,77 @@ impl RwLayout {
              written"
         );
         Ok(self)
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum WriteFragment {
+    // Hybrid in-place writes intentionally share Sparse durability semantics:
+    // they overwrite the only physical upper copy and can expose a torn block
+    // after host crash. Snapshot correctness relies on upper-layer quiesce/sync.
+    InPlace {
+        data_offset: usize,
+        len: usize,
+        phys_offset: u64,
+    },
+    // Writing retained space must also publish a non-zero mapping. InPlace
+    // alone would leave this range reading as zero, including after reopen.
+    ReuseZero {
+        logical_offset: u64,
+        data_offset: usize,
+        len: usize,
+        phys_offset: u64,
+    },
+    Append {
+        logical_offset: u64,
+        data_offset: usize,
+        len: usize,
+    },
+}
+
+pub(super) struct AppendDigestTracker {
+    hasher: Sha256,
+    pub(super) offset: u64,
+}
+
+impl AppendDigestTracker {
+    pub(super) async fn from_header(file: &Arc<dyn VirtualFile>) -> Result<Self> {
+        let mut raw = vec![0u8; HEADER_SIZE as usize];
+        let read = file.read_at_into(0, &mut raw).await?;
+        ensure!(
+            read == HEADER_SIZE as usize,
+            "short read while initializing append digest tracker: expected {HEADER_SIZE}, got {read}"
+        );
+        let mut hasher = Sha256::new();
+        hasher.update(&raw);
+        Ok(Self {
+            hasher,
+            offset: HEADER_SIZE,
+        })
+    }
+
+    pub(super) fn absorb(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            offset == self.offset,
+            "append digest tracker saw out-of-order write at {offset}, expected {}",
+            self.offset
+        );
+        self.hasher.update(data);
+        self.offset = self
+            .offset
+            .checked_add(data.len() as u64)
+            .context("append digest size overflow")?;
+        Ok(())
+    }
+
+    /// SHA-256 of all bytes absorbed so far. The call clones the hasher and does not change
+    /// the tracker.
+    #[cfg(test)]
+    pub(super) fn digest(&self) -> [u8; 32] {
+        self.hasher.clone().finalize().into()
     }
 }
 

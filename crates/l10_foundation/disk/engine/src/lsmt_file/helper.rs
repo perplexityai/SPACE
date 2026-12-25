@@ -2,8 +2,7 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L33-171 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L180-209 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L787-796 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L912-1018 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L1030-1067 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L912-1067 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L1121-1177 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
@@ -321,6 +320,17 @@ pub async fn create_mappings_from_sparse(
         cursor = end;
     }
     Ok(mappings)
+}
+
+pub(super) fn check_alignment(offset: u64, len: usize) -> Result<()> {
+    ensure!(
+        offset.is_multiple_of(ALIGNMENT) && len.is_multiple_of(ALIGNMENT_USIZE),
+        "IO must be aligned to {} bytes (offset: {}, len: {})",
+        ALIGNMENT,
+        offset,
+        len
+    );
+    Ok(())
 }
 
 pub(super) async fn verify_ht(

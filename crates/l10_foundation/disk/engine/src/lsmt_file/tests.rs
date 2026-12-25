@@ -7,6 +7,7 @@
 
 mod carried_file;
 mod carried_readwrite;
+mod port_digest;
 mod port_file;
 mod port_header;
 mod port_io;
@@ -16,6 +17,8 @@ mod port_local;
 mod port_local_offload;
 #[cfg(target_os = "linux")]
 mod port_readwrite_open;
+#[cfg(target_os = "linux")]
+mod port_readwrite_write;
 #[cfg(target_os = "linux")]
 mod port_release_space;
 #[cfg(target_os = "linux")]

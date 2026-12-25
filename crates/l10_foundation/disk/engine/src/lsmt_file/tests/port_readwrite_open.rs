@@ -23,19 +23,19 @@ use tempfile::TempDir;
 use uuid::Uuid;
 use zerocopy::{FromBytes, IntoBytes};
 
-const BLOCK: u64 = 4096;
-const RECORD: u64 = 16;
-const MIB: u64 = 1024 * 1024;
+pub(super) const BLOCK: u64 = 4096;
+pub(super) const RECORD: u64 = 16;
+pub(super) const MIB: u64 = 1024 * 1024;
 /// The size of one I/O that `create` and `open` start with.
 const DEFAULT_IO_SIZE: usize = 4 * 1024 * 1024;
 /// The largest size of one I/O: 2047 blocks of 4096 bytes, 16376 sectors.
-const LARGEST_IO_SIZE: usize = 8_384_512;
+pub(super) const LARGEST_IO_SIZE: usize = 8_384_512;
 const UPPER_UUID: Uuid = Uuid::from_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
 const PARENT_UUID: Uuid = Uuid::from_u128(0xfedc_ba98_7654_3210_0123_4567_89ab_cdef);
 
 /// The error of a call that must be refused.
 #[track_caller]
-fn refused<T>(result: Result<T>) -> FileError {
+pub(super) fn refused<T>(result: Result<T>) -> FileError {
     match result {
         Ok(_) => panic!("the call was not refused"),
         Err(err) => err,
@@ -43,35 +43,35 @@ fn refused<T>(result: Result<T>) -> FileError {
 }
 
 #[track_caller]
-fn assert_message(err: &FileError, text: &str) {
+pub(super) fn assert_message(err: &FileError, text: &str) {
     assert_eq!(err.to_string(), text);
     assert_eq!(err.kind(), FileErrorKind::Other);
 }
 
 /// The two files of an upper in a directory of their own.
-struct Upper {
+pub(super) struct Upper {
     dir: TempDir,
-    data: Arc<LocalFile>,
-    index: Arc<LocalFile>,
+    pub(super) data: Arc<LocalFile>,
+    pub(super) index: Arc<LocalFile>,
 }
 
 impl Upper {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let data = Arc::new(LocalFile::new(dir.path().join("upper.data")).unwrap());
         let index = Arc::new(LocalFile::new(dir.path().join("upper.index")).unwrap());
         Self { dir, data, index }
     }
 
-    fn data_path(&self) -> std::path::PathBuf {
+    pub(super) fn data_path(&self) -> std::path::PathBuf {
         self.dir.path().join("upper.data")
     }
 
-    fn index_path(&self) -> std::path::PathBuf {
+    pub(super) fn index_path(&self) -> std::path::PathBuf {
         self.dir.path().join("upper.index")
     }
 
-    fn info(&self, layout: RwLayout, virtual_size: u64) -> LayerInfo {
+    pub(super) fn info(&self, layout: RwLayout, virtual_size: u64) -> LayerInfo {
         let mut info = LayerInfo::new(self.data.clone(), Some(self.index.clone()), virtual_size);
         info.rw_layout = layout;
         info.uuid = UPPER_UUID;
@@ -79,7 +79,7 @@ impl Upper {
     }
 
     /// An upper of `layout` with both files, made by `create_file_rw`.
-    async fn created(layout: RwLayout, virtual_size: u64) -> Self {
+    pub(super) async fn created(layout: RwLayout, virtual_size: u64) -> Self {
         let upper = Self::new();
         create_file_rw(upper.info(layout, virtual_size))
             .await
@@ -87,12 +87,12 @@ impl Upper {
         upper
     }
 
-    async fn open(&self, lowers: Vec<Arc<dyn VirtualFile>>) -> Result<LSMTFile> {
+    pub(super) async fn open(&self, lowers: Vec<Arc<dyn VirtualFile>>) -> Result<LSMTFile> {
         LSMTFile::open(self.data.clone(), Some(self.index.clone()), None, lowers).await
     }
 
     /// Writes `records` to the index file, after its header.
-    fn write_records(&self, records: &[SegmentMapping]) {
+    pub(super) fn write_records(&self, records: &[SegmentMapping]) {
         let file = fs::OpenOptions::new()
             .write(true)
             .open(self.index_path())
@@ -139,8 +139,8 @@ fn address<T: ?Sized>(file: &Arc<T>) -> *const () {
     Arc::as_ptr(file).cast::<()>()
 }
 
-/// A file in memory that keeps no bytes: it counts its writes and keeps the size of its
-/// last `truncate`.
+/// A file in memory that keeps no bytes: it counts its writes, keeps the size of its last
+/// `truncate` and gives zeros to a read.
 #[derive(Default)]
 struct CountingFile {
     writes: Mutex<Vec<(u64, usize)>>,
@@ -149,8 +149,8 @@ struct CountingFile {
 
 #[async_trait]
 impl VirtualFile for CountingFile {
-    async fn read_at(&self, _offset: u64, _len: usize) -> Result<Bytes> {
-        bail!("read_at not needed");
+    async fn read_at(&self, _offset: u64, len: usize) -> Result<Bytes> {
+        Ok(Bytes::from(vec![0u8; len]))
     }
 
     async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
@@ -316,6 +316,27 @@ async fn create_refuses_a_log_or_a_hybrid_upper_without_an_index_file() {
         info.findex = None;
         let err = refused(create_file_rw(info).await);
         assert_message(&err, "missing index file for non-sparse LSMT create");
+    }
+}
+
+/// A known limit, not a wanted result: `create` writes the header block of the data file
+/// before it looks for the index file, so the refusal leaves that block in the data file.
+#[tokio::test]
+async fn known_limit_create_leaves_the_header_block_when_it_refuses_a_missing_index_file() {
+    for layout in [RwLayout::LogStructured, RwLayout::HybridLogStructured] {
+        let upper = Upper::new();
+        assert_eq!(fs::metadata(upper.data_path()).unwrap().len(), 0);
+        let mut info = upper.info(layout, MIB);
+        info.findex = None;
+        let err = refused(create_file_rw(info).await);
+        assert_message(&err, "missing index file for non-sparse LSMT create");
+
+        // The data file holds what a create that is not refused writes to it.
+        let left = fs::read(upper.data_path()).unwrap();
+        assert_eq!(left.len() as u64, BLOCK, "{layout:?}");
+        let twin = Upper::created(layout, MIB).await;
+        assert!(left == fs::read(twin.data_path()).unwrap(), "{layout:?}");
+        assert_eq!(fs::metadata(upper.index_path()).unwrap().len(), 0);
     }
 }
 

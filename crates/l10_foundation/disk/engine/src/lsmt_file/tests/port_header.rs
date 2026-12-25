@@ -1,12 +1,14 @@
 //! Tests of the helpers that make, write, read and check the header block of a writable layer
 //! and that load the records of its index file: `parse_uuid_field`, `rw_header`,
 //! `write_header_block`, `verify_ht` and `load_index_and_reset_tags` of `helper.rs`, and
-//! `file_type` and the constants of `types.rs`. The source has no test that calls only these.
+//! `file_type` and the constants of `types.rs`; and of `check_alignment`, the check of the
+//! range of a read or a write. The source has no test that calls only these.
 
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{FileError, FileErrorKind, Result, bail};
 use crate::lsmt_file::helper::{
-    load_index_and_reset_tags, parse_uuid_field, rw_header, verify_ht, write_header_block,
+    check_alignment, load_index_and_reset_tags, parse_uuid_field, rw_header, verify_ht,
+    write_header_block,
 };
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 #[cfg(target_os = "linux")]
@@ -166,6 +168,39 @@ fn the_default_limit_of_one_io_is_4_mib_and_fits_the_length_of_a_record() {
     assert_eq!(HEADER_SIZE, 4096);
     assert!(MAX_IO_SIZE.is_multiple_of(ALIGNMENT_4K));
     assert!(MAX_IO_SIZE / ALIGNMENT_USIZE <= Segment::MAX_LENGTH as usize);
+}
+
+// ---------------------------------------------------------------------------
+// check_alignment
+// ---------------------------------------------------------------------------
+
+/// An offset and a length are taken when both are whole sectors of 512 bytes.
+#[test]
+fn check_alignment_takes_whole_sectors_and_refuses_each_other_range() {
+    for (offset, len) in [
+        (0, 0),
+        (0, 512),
+        (512, 4096),
+        (u64::MAX - 511, usize::MAX - 511),
+    ] {
+        check_alignment(offset, len).unwrap();
+    }
+    for (offset, len) in [
+        (1, 512),
+        (511, 512),
+        (513, 512),
+        (u64::MAX, 512),
+        (0, 1),
+        (0, 511),
+        (512, 513),
+        (4096, usize::MAX),
+    ] {
+        let err = check_alignment(offset, len).unwrap_err();
+        assert_message(
+            &err,
+            &format!("IO must be aligned to 512 bytes (offset: {offset}, len: {len})"),
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
