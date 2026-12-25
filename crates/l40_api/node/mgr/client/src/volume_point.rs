@@ -52,7 +52,7 @@ fn call_time(time_left: Duration) -> Result<Duration, VolumePointCallError> {
 
 // Sets the deadline of the call, sends it once and waits no longer than that.
 // The deadline header alone bounds the wait only until the reply starts.
-async fn send_once<Q, A, F>(
+pub(crate) async fn send_once<Q, A, F>(
     message: Q,
     time: Duration,
     send: impl FnOnce(Request<Q>) -> F,

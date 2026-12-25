@@ -33,6 +33,7 @@ space_rust_library(
         "src/execution_fence.rs",
         "src/lib.rs",
         "src/volume_point.rs",
+        "src/volume_seal.rs",
     ],
     aliases = {
         "//crates/l20_domain/execution/common:lib": "pplx_space_execution_common",
@@ -66,6 +67,8 @@ space_rust_test(
         "src/lib.rs",
         "src/volume_point.rs",
         "src/volume_point/tests.rs",
+        "src/volume_seal.rs",
+        "src/volume_seal/tests.rs",
     ],
     aliases = {
         "//crates/l20_domain/execution/common:lib": "pplx_space_execution_common",

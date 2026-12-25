@@ -428,6 +428,34 @@ impl NodeManager for NodeManagerService {
         NodeManagerService::list_sandbox_volumes(self, request).await
     }
 
+    async fn test_sandbox_volume_seal(
+        &self,
+        request: Request<crate::proto::TestSandboxVolumeSealRequest>,
+    ) -> Result<Response<crate::proto::TestSandboxVolumeSealResponse>, Status> {
+        NodeManagerService::test_sandbox_volume_seal(self, request).await
+    }
+
+    async fn seal_sandbox_volumes(
+        &self,
+        request: Request<crate::proto::SealSandboxVolumesRequest>,
+    ) -> Result<Response<crate::proto::SealSandboxVolumesResponse>, Status> {
+        NodeManagerService::seal_sandbox_volumes(self, request).await
+    }
+
+    async fn read_sandbox_volume_rows(
+        &self,
+        request: Request<crate::proto::ReadSandboxVolumeRowsRequest>,
+    ) -> Result<Response<crate::proto::ReadSandboxVolumeRowsResponse>, Status> {
+        NodeManagerService::read_sandbox_volume_rows(self, request).await
+    }
+
+    async fn list_unstored_sandbox_volumes(
+        &self,
+        request: Request<crate::proto::ListUnstoredSandboxVolumesRequest>,
+    ) -> Result<Response<crate::proto::ListUnstoredSandboxVolumesResponse>, Status> {
+        NodeManagerService::list_unstored_sandbox_volumes(self, request).await
+    }
+
     async fn commit_attempt_disk(
         &self,
         request: Request<crate::proto::CommitAttemptDiskRequest>,

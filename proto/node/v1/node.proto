@@ -161,6 +161,20 @@ service NodeManager {
   rpc DropVolumePoints(DropVolumePointsRequest) returns (DropVolumePointsResponse);
   // The volumes that the node's records say a sandbox holds. It only reads.
   rpc ListSandboxVolumes(ListSandboxVolumesRequest) returns (ListSandboxVolumesResponse);
+  // Ask, before a guest is touched, which of a sandbox's volumes may be sealed
+  // now. The node seals nothing and changes no record of a volume.
+  rpc TestSandboxVolumeSeal(TestSandboxVolumeSealRequest) returns (TestSandboxVolumeSealResponse);
+  // Seal the volumes of a sandbox: make what a volume holds now its newest
+  // layer, or, for a volume that takes points, take a point under
+  // checkpoint_name.
+  rpc SealSandboxVolumes(SealSandboxVolumesRequest) returns (SealSandboxVolumesResponse);
+  // Read whether the rows, or the stored bytes, of a sandbox's volumes are
+  // still owed.
+  rpc ReadSandboxVolumeRows(ReadSandboxVolumeRowsRequest) returns (ReadSandboxVolumeRowsResponse);
+  // The volumes on this node that are not sealed or not stored, for every
+  // sandbox. It only reads.
+  rpc ListUnstoredSandboxVolumes(ListUnstoredSandboxVolumesRequest)
+      returns (ListUnstoredSandboxVolumesResponse);
   // Make an attempt's disk clone (see LaunchDiskSource) the sandbox's
   // instance/ by atomically exchanging the two subvolumes. Unlike
   // RestoreInstanceSnapshot it runs while the VM runs, and requires the VM's
@@ -1634,6 +1648,287 @@ message SandboxVolume {
   repeated string point_names = 9;
   // True proves that point_names are all of them. False proves nothing.
   bool point_names_complete = 10;
+}
+
+// ─── Volume seal messages ──────────────────────────────────────────────
+
+// How one volume fared in a test, a seal or a read of rows. "Nothing changed"
+// means that the call did nothing to the volume.
+enum VolumeSealCode {
+  // Not a code. An answer with it, or with a number that the reader does not
+  // know, proves nothing.
+  VOLUME_SEAL_CODE_UNSPECIFIED = 0;
+  // The call did for this volume what it was asked: in a test, the volume may
+  // be sealed.
+  VOLUME_SEAL_CODE_OK = 1;
+  // The volume has 255 layers and no merge is ready. Nothing changed. Repeat
+  // later.
+  VOLUME_SEAL_CODE_LAYER_LIMIT = 2;
+  // The seal, or a flush that the call made, did not end in time. A repeat can
+  // pass.
+  VOLUME_SEAL_CODE_SEAL_TIMEOUT = 3;
+  // What holds the volume failed. A repeat does not help.
+  VOLUME_SEAL_CODE_UBLK_MGR_FAILED = 4;
+  // This node does not hold the volume. This is a final code, as is
+  // VOLUME_SEAL_CODE_FLUSH_FAILED.
+  VOLUME_SEAL_CODE_NOT_HELD = 5;
+  // Codes 6 to 10 come only from a kind of volume that has a save number. Each
+  // of them but 9 means that nothing changed.
+  //
+  // The request's attach is not the one that the node's record holds, or a call
+  // with a checkpoint_name has no attaches entry for the volume.
+  VOLUME_SEAL_CODE_FENCE_MISMATCH = 6;
+  // A kind of volume that has a save number takes a point only with the sandbox
+  // paused, and it is not paused. Nothing changed.
+  VOLUME_SEAL_CODE_SANDBOX_NOT_PAUSED = 7;
+  // The checkpoint of this name is already on the node, so its point is not
+  // replaced.
+  VOLUME_SEAL_CODE_CHECKPOINT_EXISTS = 8;
+  // A step of the point ran and failed. The caller drops the point by its name
+  // with DropVolumePoints, where an absent point passes, before it forgets the
+  // checkpoint.
+  VOLUME_SEAL_CODE_POINT_FAILED = 9;
+  // The volume's kind takes no point. Nothing changed. A repeat on this node
+  // does not help.
+  VOLUME_SEAL_CODE_POINTS_UNSUPPORTED = 10;
+  // A test's answer, before the guest is touched: the volume holds the guest's
+  // writes now because what stores them is slow or away. Nothing changed. A
+  // repeat can pass.
+  VOLUME_SEAL_CODE_HOLDING_WRITES = 11;
+  // The flush that a seal for a save point makes first has failed, or a write
+  // or a flush of the volume was answered with an error since its last seal;
+  // the guest may have been told "written" for bytes that the volume does not
+  // hold. A seal that answers this has sealed nothing; a test with flush true
+  // answers it too. A repeat does not help. The caller ends the sandbox as
+  // failed and names the volume. This is a final code, the second one beside
+  // VOLUME_SEAL_CODE_NOT_HELD.
+  VOLUME_SEAL_CODE_FLUSH_FAILED = 12;
+}
+
+message TestSandboxVolumeSealRequest {
+  string sandbox_id = 1;
+  // False or absent: the node only reads. True: before it answers, the node
+  // also flushes each volume of the sandbox, so that a seal that follows has
+  // little left to flush. VOLUME_SEAL_CODE_HOLDING_WRITES is answered first and
+  // nothing is flushed for that volume; a flush that does not end in the call's
+  // time is VOLUME_SEAL_CODE_SEAL_TIMEOUT; a failed flush is
+  // VOLUME_SEAL_CODE_FLUSH_FAILED. VOLUME_SEAL_CODE_OK with flush true proves
+  // that the flush ended well at that moment and nothing more; a seal still
+  // makes its own flush. The node flushes a volume only when every check of the
+  // test passed for it. The flush changes no record of the volume; it proves
+  // nothing by itself (the guest runs on after it) and only makes a later
+  // seal's flush short.
+  bool flush = 2;
+}
+
+message TestSandboxVolumeSealResponse {
+  enum Outcome {
+    // Not an outcome. It proves nothing.
+    OUTCOME_UNSPECIFIED = 0;
+    // volumes is all that this node answers for the sandbox. An answer with no
+    // volume does not say that the sandbox has none: a node leaves out a volume
+    // that this call does not handle.
+    OUTCOME_ANSWERED = 1;
+    // Another call that changes this sandbox's volumes runs. Nothing changed.
+    // Repeat.
+    OUTCOME_BUSY = 2;
+    // This node has no such call. It proves nothing about the volumes.
+    OUTCOME_UNSUPPORTED = 3;
+    // Never sent by a node: a client's word for a lost reply.
+    OUTCOME_OUTCOME_UNKNOWN = 4;
+  }
+  Outcome outcome = 1;
+  repeated VolumeSealTest volumes = 2;
+}
+
+message VolumeSealTest {
+  // The bare UUID of the volume, not its public ID, in lower case with hyphens.
+  string volume_id = 1;
+  VolumeSealCode code = 2;
+  // At most 512 bytes, for a person. Never parsed.
+  string detail = 3;
+}
+
+message SealSandboxVolumesRequest {
+  string sandbox_id = 1;
+  // 1 to 64 bytes, the same on a repeat. A seal with the try_id of one that
+  // runs joins it and gets its answer.
+  string try_id = 2;
+  // At most 8, none twice. Empty means every volume of the sandbox.
+  repeated string volume_ids = 3;
+  // The checkpoint that the seal is for, at most 208 bytes. A call with it must
+  // carry execution_fence; a call without it carries neither execution_fence
+  // nor attaches.
+  optional string checkpoint_name = 4;
+  ExecutionFence execution_fence = 5;
+  // The attaches that hold the volumes, at most one entry for a volume.
+  repeated SealVolumeAttach attaches = 6;
+  // The artifact that the seal is for: 36 bytes, a UUID in lower case with
+  // hyphens. At most one of checkpoint_name and artifact_id; a call with both
+  // is an invalid request. A call with it carries neither execution_fence nor
+  // attaches. The node hands it on as a point of each volume of the call, also
+  // of one for which the seal made no layer, and reports the volume as done
+  // only after the control plane took that point.
+  optional string artifact_id = 7;
+}
+
+// The attach that holds a volume, as ListSandboxVolumes gave it.
+message SealVolumeAttach {
+  string volume_id = 1;
+  string attach_operation_id = 2;
+  uint64 attach_counter = 3;
+}
+
+message SealSandboxVolumesResponse {
+  enum Outcome {
+    // Not an outcome. It proves nothing.
+    OUTCOME_UNSPECIFIED = 0;
+    // volumes is all that this node answers for the sandbox. An answer with no
+    // volume does not say that the sandbox has none: a node leaves out a volume
+    // that this call does not handle. It speaks of this boot of the node only
+    // (node_boot): a caller that holds another boot, or none, must read an
+    // empty list, and every "nothing owed", as proving nothing, because the
+    // node's records from before a boot are not in it.
+    OUTCOME_ANSWERED = 1;
+    // Another call that changes this sandbox's volumes runs, and it is not a
+    // seal with this try_id. Nothing changed. Repeat.
+    OUTCOME_BUSY = 2;
+    // This node has no such call. It proves nothing about the volumes.
+    OUTCOME_UNSUPPORTED = 3;
+    // Never sent by a node: a client's word for a lost reply.
+    OUTCOME_OUTCOME_UNKNOWN = 4;
+    // A call with a checkpoint_name whose execution_fence is not the node's.
+    // Nothing changed.
+    OUTCOME_EXECUTION_SUPERSEDED = 5;
+  }
+  Outcome outcome = 1;
+  repeated SealedVolume volumes = 2;
+  // The boot of the node that answered: the kernel's boot id, 36 bytes, a UUID
+  // in lower case with hyphens. Compared for equality only. Empty, or any other
+  // form, proves nothing. A node fills it in every answer that it sends itself,
+  // also in one with no volume.
+  string node_boot = 3;
+}
+
+message SealedVolume {
+  string volume_id = 1;
+  VolumeSealCode code = 2;
+  // At most 512 bytes, for a person. Never parsed.
+  string detail = 3;
+  // The volume's newest layer after the call. Absent when it has none or its
+  // kind has no layers.
+  optional string newest_layer_id = 4;
+  // True: this call made that layer. False proves nothing.
+  bool sealed = 5;
+  // The size of the layer that this call made. Only with sealed.
+  optional uint64 sealed_size_bytes = 6;
+  // The disk's save number, only from a kind of volume that has one. 0 is a
+  // real number.
+  optional uint64 save_counter = 7;
+}
+
+message ReadSandboxVolumeRowsRequest {
+  enum Level {
+    LEVEL_UNSPECIFIED = 0;
+    // The rows of the volume's layers are written.
+    LEVEL_ROWS = 1;
+    // The bytes of the volume's layers are stored.
+    LEVEL_STORED = 2;
+  }
+  string sandbox_id = 1;
+  // At most 8, none twice. Empty means every volume of the sandbox. With an
+  // empty list at LEVEL_STORED a node that cannot read one of its records fails
+  // the whole call; it never answers a shorter list.
+  repeated string volume_ids = 2;
+  Level level = 3;
+  // How long the node may wait before it answers, at most 30000. 0 means no
+  // wait. The node may wait less.
+  uint32 wait_ms = 4;
+}
+
+message ReadSandboxVolumeRowsResponse {
+  enum Outcome {
+    // Not an outcome. It proves nothing.
+    OUTCOME_UNSPECIFIED = 0;
+    // volumes is all that this node answers for the sandbox. An answer with no
+    // volume does not say that the sandbox has none: a node leaves out a volume
+    // that this call does not handle. It speaks of this boot of the node only
+    // (node_boot): a caller that holds another boot, or none, must read an
+    // empty list, and every "nothing owed", as proving nothing, because the
+    // node's records from before a boot are not in it.
+    OUTCOME_ANSWERED = 1;
+    // Another call that changes this sandbox's volumes runs. Nothing changed.
+    // Repeat.
+    OUTCOME_BUSY = 2;
+    // This node has no such call. It proves nothing about the volumes.
+    OUTCOME_UNSUPPORTED = 3;
+    // Never sent by a node: a client's word for a lost reply.
+    OUTCOME_OUTCOME_UNKNOWN = 4;
+  }
+  Outcome outcome = 1;
+  repeated VolumeRows volumes = 2;
+  // The boot of the node that answered: the kernel's boot id, 36 bytes, a UUID
+  // in lower case with hyphens. Compared for equality only. Empty, or any other
+  // form, proves nothing. A node fills it in every answer that it sends itself,
+  // also in one with no volume.
+  string node_boot = 3;
+}
+
+message VolumeRows {
+  string volume_id = 1;
+  VolumeSealCode code = 2;
+  // At most 512 bytes, for a person. Never parsed.
+  string detail = 3;
+  // True proves that at the asked level nothing of the volume is owed. False
+  // with VOLUME_SEAL_CODE_OK means owed. For a volume whose last seal carried
+  // an artifact_id, done also needs that the control plane took that point.
+  bool done = 4;
+}
+
+message ListUnstoredSandboxVolumesRequest {}
+
+message ListUnstoredSandboxVolumesResponse {
+  enum Outcome {
+    reserved 2;
+    // Not an outcome. It proves nothing.
+    OUTCOME_UNSPECIFIED = 0;
+    // The node has answered. Only complete says whether volumes are all.
+    OUTCOME_ANSWERED = 1;
+    // This node has no such call. It proves nothing about any volume.
+    OUTCOME_UNSUPPORTED = 3;
+    // Never sent by a node: a client's word for a lost reply.
+    OUTCOME_OUTCOME_UNKNOWN = 4;
+  }
+  Outcome outcome = 1;
+  // At most 16384 entries.
+  repeated UnstoredVolume volumes = 2;
+  // Records that the node could not read. With any, volumes may miss a volume.
+  uint32 unreadable_records = 3;
+  // True proves that volumes are all of them. False proves nothing. complete
+  // and an empty list speak of this boot of the node only.
+  bool complete = 4;
+  // The boot of the node that answered: the kernel's boot id, 36 bytes, a UUID
+  // in lower case with hyphens. Compared for equality only. Empty, or any other
+  // form, proves nothing. A node fills it in every answer that it sends itself,
+  // also in one with no volume.
+  string node_boot = 5;
+}
+
+message UnstoredVolume {
+  enum State {
+    // Not a state. An answer with it, or with a number that the reader does not
+    // know, is unknown as a whole.
+    STATE_UNSPECIFIED = 0;
+    // A sandbox of this node holds the volume and it is not sealed since its
+    // last write could have come: a seal is needed first. It does not say that
+    // the guest wrote.
+    STATE_NOT_SEALED = 1;
+    // Nothing is unsealed; a layer waits for its row or its store.
+    STATE_NOT_STORED = 2;
+  }
+  string sandbox_id = 1;
+  string volume_id = 2;
+  State state = 3;
 }
 
 message GetDiskUsageRequest {
