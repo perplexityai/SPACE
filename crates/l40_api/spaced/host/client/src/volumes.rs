@@ -30,10 +30,19 @@ impl SpacedHostClient {
     }
 
     /// Mount the volume of a disk slot at the paths of `request`. Success
-    /// says that every path is mounted, and the same request again succeeds
-    /// and changes nothing. After a failure, do not take the volume as let
-    /// go: look at `undo_complete` of
+    /// says that every path is mounted. While the slot holds that volume at
+    /// that counter, it is not leaving and no unmount of it was sent, the
+    /// same request again succeeds and changes nothing. A refusal of a
+    /// repeat, such as [`VolumeFailure::SlotLeaving`], does not say that the
+    /// first call mounted nothing. After a failure, do not take the volume
+    /// as let go: look at `undo_complete` of
     /// [`VolumeMountAftermath::from_status`].
+    ///
+    /// The host waits one minute for the answer of a mount or an unmount.
+    /// An error that carries no [`VolumeFailure`], such as the end of that
+    /// wait or a lost connection, does not say what the guest did: it may
+    /// still finish the call. Do not free the volume or give it away until
+    /// an unmount with the same volume and counter has succeeded.
     pub async fn mount_volume(
         &self,
         request: MountVolumeRequest,
@@ -46,7 +55,11 @@ impl SpacedHostClient {
     }
 
     /// Take the volume of a disk slot out of the guest. Success says that no
-    /// mount of the disk is left and nothing in the guest holds it.
+    /// mount of the disk is left and that an exclusive open of it passes,
+    /// so the guest's kernel has no exclusive holder of it. A process that
+    /// holds the disk by a plain open is not seen: success does not say that
+    /// all reads and writes of the disk have ended. An error that carries no
+    /// [`VolumeFailure`] does not say what the guest did, as for a mount.
     pub async fn unmount_volume(
         &self,
         request: UnmountVolumeRequest,
