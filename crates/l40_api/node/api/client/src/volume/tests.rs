@@ -489,10 +489,13 @@ async fn each_volume_call_is_sent_once_and_an_invalid_one_is_not_sent() {
 
 /// The time limit of a call that gets no answer.
 const SHORT_TIME: Duration = Duration::from_millis(500);
+/// How much later than its time limit a call may end on a loaded machine
+/// before a test calls it late. It is far below [`HUNG`].
+const SLACK: Duration = Duration::from_secs(1);
 /// [`SHORT_TIME`] as a worker is told it: in the unit that tonic picks for it.
 const SHORT_TIME_TOLD: &str = "500000u";
-/// A call that is not over by now does not keep its time limit. It is far
-/// above [`SHORT_TIME`] and far below [`CHANNEL_TIME`].
+/// Only here so that a call that never ends fails its test and does not hang
+/// it. It is far above [`SHORT_TIME`] and far below [`CHANNEL_TIME`].
 const HUNG: Duration = Duration::from_secs(10);
 /// The limits of a channel whose own limits must not end a call.
 const CHANNEL_TIME: Duration = Duration::from_secs(60);
@@ -608,7 +611,11 @@ async fn a_volume_call_with_no_answer_ends_at_its_time_limit() {
     let started = Instant::now();
     let call = client.attach_volume_once(attach_request(), SHORT_TIME);
     let attach = tokio::time::timeout(HUNG, call).await.expect("it ends");
-    assert!(started.elapsed() >= SHORT_TIME, "{:?}", started.elapsed());
+    let took = started.elapsed();
+    assert!(
+        took >= SHORT_TIME && took < SHORT_TIME + SLACK,
+        "attach took {took:?}"
+    );
     // No answer proves nothing: the outcome is unknown, with no evidence.
     assert_eq!(attach, Ok(ATTACH_UNKNOWN));
     assert_eq!(worker.deadlines(), [Some(SHORT_TIME_TOLD.to_owned())]);
@@ -616,7 +623,11 @@ async fn a_volume_call_with_no_answer_ends_at_its_time_limit() {
     let started = Instant::now();
     let call = client.detach_volume_once(detach_request(), SHORT_TIME);
     let detach = tokio::time::timeout(HUNG, call).await.expect("it ends");
-    assert!(started.elapsed() >= SHORT_TIME, "{:?}", started.elapsed());
+    let took = started.elapsed();
+    assert!(
+        took >= SHORT_TIME && took < SHORT_TIME + SLACK,
+        "detach took {took:?}"
+    );
     assert_eq!(detach, Ok(DETACH_UNKNOWN));
     // The worker was told the limit of each call, and got each call once.
     assert_eq!(
@@ -676,13 +687,9 @@ async fn a_volume_call_with_a_zero_time_limit_is_not_sent() {
     assert_eq!(received.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
-async fn a_volume_call_on_a_connection_never_made_ends_at_its_time_limit() {
-    if !enter_client_process() {
-        return;
-    }
-    // No worker is told a deadline here, so only the wait of the client can
-    // end the call.
+/// A client on a connection that is never made: no worker is told a deadline,
+/// so only the wait of the client itself can end a call.
+fn client_never_connected() -> RuntimeClient {
     let channel = node_api_endpoint("127.0.0.1:1", CHANNEL_TIME, CHANNEL_TIME)
         .unwrap()
         .connect_with_connector_lazy(tower::service_fn(|_: http::Uri| {
@@ -690,18 +697,36 @@ async fn a_volume_call_on_a_connection_never_made_ends_at_its_time_limit() {
                 Result<hyper_util::rt::TokioIo<tokio::net::TcpStream>, std::io::Error>,
             >()
         }));
-    let mut client = RuntimeClient::new(channel, "127.0.0.1:1");
+    RuntimeClient::new(channel, "127.0.0.1:1")
+}
+
+#[tokio::test]
+async fn a_volume_call_on_a_connection_never_made_ends_at_its_time_limit() {
+    if !enter_client_process() {
+        return;
+    }
+    // No worker is told a deadline here, so only the wait of the client can
+    // end the call.
+    let mut client = client_never_connected();
 
     let started = Instant::now();
     let call = client.attach_volume_once(attach_request(), SHORT_TIME);
     let attach = tokio::time::timeout(HUNG, call).await.expect("it ends");
-    assert!(started.elapsed() >= SHORT_TIME, "{:?}", started.elapsed());
+    let took = started.elapsed();
+    assert!(
+        took >= SHORT_TIME && took < SHORT_TIME + SLACK,
+        "attach took {took:?}"
+    );
     assert_eq!(attach, Ok(ATTACH_UNKNOWN));
 
     let started = Instant::now();
     let call = client.detach_volume_once(detach_request(), SHORT_TIME);
     let detach = tokio::time::timeout(HUNG, call).await.expect("it ends");
-    assert!(started.elapsed() >= SHORT_TIME, "{:?}", started.elapsed());
+    let took = started.elapsed();
+    assert!(
+        took >= SHORT_TIME && took < SHORT_TIME + SLACK,
+        "detach took {took:?}"
+    );
     assert_eq!(detach, Ok(DETACH_UNKNOWN));
 }
 
@@ -758,4 +783,25 @@ async fn an_answer_inside_the_time_limit_passes_unchanged() {
         worker.deadlines(),
         [Some("5000000u".to_owned()), Some("5000000u".to_owned())]
     );
+}
+
+#[tokio::test]
+async fn the_wait_of_the_client_itself_is_under_twice_the_limit() {
+    if !enter_client_process() {
+        return;
+    }
+    let mut client = client_never_connected();
+    let limit = Duration::from_secs(1);
+
+    let started = Instant::now();
+    let attach = client.attach_volume_once(attach_request(), limit).await;
+    let took = started.elapsed();
+    assert_eq!(attach, Ok(ATTACH_UNKNOWN));
+    assert!(took >= limit && took < 2 * limit, "attach took {took:?}");
+
+    let started = Instant::now();
+    let detach = client.detach_volume_once(detach_request(), limit).await;
+    let took = started.elapsed();
+    assert_eq!(detach, Ok(DETACH_UNKNOWN));
+    assert!(took >= limit && took < 2 * limit, "detach took {took:?}");
 }
