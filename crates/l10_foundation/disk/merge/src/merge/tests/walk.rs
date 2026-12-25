@@ -111,6 +111,7 @@ impl Walk {
                 self.model.dropped.insert(before.unwrap().0);
             }
             TakeUp::NoJob | TakeUp::Goes(_) => {}
+            TakeUp::Moved => panic!("the walk never marks a volume as moved"),
         }
     }
 

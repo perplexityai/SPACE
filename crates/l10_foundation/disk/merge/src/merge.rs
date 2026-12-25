@@ -171,6 +171,9 @@ pub enum TakeUp {
     Adopted(Uuid),
     /// The run is no longer whole in the list, or the job was being dropped.
     Dropped,
+    /// The caller said that the volume moved: nothing was reconciled and no
+    /// file was changed.
+    Moved,
 }
 
 /// What [`discard`] did.
@@ -304,13 +307,17 @@ pub struct VolumeMerge {
     status: watch::Sender<Status>,
     /// The ids of the list whose run gained too little. In memory only.
     held_back: Option<Vec<Uuid>>,
-    /// Set by [`Self::moved`]. In memory only.
+    /// Set by [`Self::moved`] or [`Self::take_up`]. In memory only.
     moved: bool,
 }
 
 impl VolumeMerge {
     /// Opens the merge of a volume at the start of the process, with the list
     /// as the caller's record has it. Call it before any change of the list.
+    ///
+    /// With `moved`, which says that the record marks the volume as moved,
+    /// nothing is reconciled, no file is changed, and the object is as after
+    /// [`Self::moved`].
     pub fn take_up(
         volume: Uuid,
         directory: PathBuf,
@@ -318,6 +325,7 @@ impl VolumeMerge {
         gate: Arc<HelperGate>,
         ids: Arc<dyn LayerIds>,
         list: &[ListLayer],
+        moved: bool,
     ) -> Result<(Self, TakeUp, Status), Error> {
         config.pick.check()?;
         let job = job::read(&directory)?;
@@ -328,7 +336,11 @@ impl VolumeMerge {
                 found: found.volume,
             });
         }
-        let status = watch::Sender::new(status_of(job.as_ref()));
+        let status = watch::Sender::new(if moved {
+            Status::NoJob
+        } else {
+            status_of(job.as_ref())
+        });
         let mut merge = Self {
             volume,
             directory,
@@ -339,9 +351,13 @@ impl VolumeMerge {
             in_flight: Weak::new(),
             status,
             held_back: None,
-            moved: false,
+            moved,
         };
-        let found = merge.reconcile(list)?;
+        let found = if moved {
+            TakeUp::Moved
+        } else {
+            merge.reconcile(list)?
+        };
         let status = merge.status();
         Ok((merge, found, status))
     }
@@ -418,8 +434,8 @@ impl VolumeMerge {
     /// At a seal that the store answers with "moved", call this and not
     /// [`Self::refused`], which removes the job file and the merged file.
     ///
-    /// This is kept in memory only: after [`Self::take_up`] the caller calls it
-    /// again for a volume that its record marks.
+    /// This is kept in memory only: after a start of the process the caller
+    /// passes it to [`Self::take_up`] for a volume that its record marks.
     pub fn moved(&mut self) {
         self.moved = true;
         self.publish();

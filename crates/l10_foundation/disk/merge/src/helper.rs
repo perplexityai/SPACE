@@ -274,6 +274,15 @@ fn check(request: &BuildRequest) -> Result<(), String> {
             ));
         }
     }
+    // The pick refuses a list with such a sum, so no caller means it.
+    if request
+        .run
+        .iter()
+        .try_fold(0u64, |sum, layer| sum.checked_add(layer.mappings))
+        .is_none()
+    {
+        return Err("run.mappings: the sum is past a u64".to_owned());
+    }
     if request
         .least_gain
         .is_some_and(|gain| !(1..=100).contains(&gain.per_cent))

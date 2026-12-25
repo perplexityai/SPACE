@@ -5,10 +5,8 @@
 use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
-use std::os::unix::process::CommandExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
@@ -290,37 +288,13 @@ fn a_file_that_cannot_be_synced_is_not_put_in_place() {
     );
 }
 
-/// Runs the calling test again, alone, as the user and group 65534.
-fn run_this_test_as_nobody() {
-    const NOBODY: u32 = 65534;
-    // The child makes its files under a directory that it owns.
-    let temporary = tempfile::tempdir_in("/tmp").unwrap();
-    chown(temporary.path(), Some(NOBODY), Some(NOBODY)).unwrap();
-    let test = std::thread::current().name().unwrap().to_owned();
-    let child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &test, "--nocapture"])
-        .env("TMPDIR", temporary.path())
-        .uid(NOBODY)
-        .gid(NOBODY)
-        .output()
-        .unwrap();
-    let output = String::from_utf8_lossy(&child.stdout);
-    let errors = String::from_utf8_lossy(&child.stderr);
-    // A name that matches no test also ends with success.
-    assert!(
-        child.status.success() && output.contains("test result: ok. 1 passed"),
-        "{output}{errors}"
-    );
-}
-
 #[test]
 fn a_directory_that_cannot_be_synced_fails_after_the_rename() {
-    let case = Case::new();
     // Root opens a directory whatever its mode says.
-    if case.directory.path().metadata().unwrap().uid() == 0 {
-        run_this_test_as_nobody();
+    if !pplx_space_test_env::unprivileged_or_skip("be refused the open of a directory") {
         return;
     }
+    let case = Case::new();
     let set_mode = |mode| {
         let permissions = fs::Permissions::from_mode(mode);
         fs::set_permissions(case.directory.path(), permissions).unwrap();
@@ -600,6 +574,25 @@ fn a_bad_request_is_refused_by_the_read_and_by_the_run() {
         assert_eq!(case.files.builds.get(), 0, "{name}");
         assert_eq!(fs::read(case.path("1.layer")).unwrap(), OLDER, "{name}");
     }
+}
+
+#[test]
+fn mappings_that_sum_past_a_u64_are_refused_before_any_file_is_touched() {
+    let mut case = Case::new();
+    fs::write(case.path(MERGED_TMP), b"left over").unwrap();
+    case.request.run[0].mappings = u64::MAX;
+    case.request.run[1].mappings = 1;
+
+    let (code, answer) = case.run();
+
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    assert_eq!(code, EXIT_BAD_REQUEST, "{answer}");
+    assert!(answer.contains("run.mappings:"), "{answer}");
+    assert_eq!(fs::read(case.path(MERGED_TMP)).unwrap(), b"left over");
+    assert_eq!(case.files.builds.get(), 0);
+    let mut wire = Vec::new();
+    write_request(&case.request, &mut wire).unwrap();
+    assert!(refused(&wire).contains("run.mappings:"));
 }
 
 #[test]

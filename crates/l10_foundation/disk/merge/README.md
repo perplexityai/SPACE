@@ -65,7 +65,7 @@ When the store answers that the volume moved to another holder, the caller calls
 
 At a seal that the store answers with "moved", the caller calls `moved` and not `refused`, because `refused` removes the job file and the merged file.
 
-The mark is kept in memory only, so the caller calls `moved` again after `take_up` for a volume that its record marks.
+The mark is kept in memory only. After a start of the process, the caller tells `take_up` that its record marks the volume. `take_up` then reconciles nothing, changes no file and answers `TakeUp::Moved`, and the object is as after `moved`. The job file is still read, so a broken file or the job of another volume is still an error.
 
 `watch_status` gives a handle that wakes a waiter when the status changes. It ends with an error when the `VolumeMerge` is dropped.
 
@@ -79,7 +79,7 @@ The caller calls exactly one of `adopted`, `refused` or `not_taken` for each off
 - A cut of a layer of the run (`list_cut`), `drop_job`, a helper that finds a difference, an upload that finds the file differs from its size or digest, a refused register, or too many failed tries of one step: the job is dropped. A cut that takes no layer of the run keeps the job. A cut or a drop while the layer is offered is an error.
 - A dropped job stays until its act in flight has ended. If the register was ever sent, it also stays until the clear gets an answer. The clear has no limit of tries.
 
-`take_up` opens a volume after a start of the process. It needs the list before the list changes again. If the run is no longer whole in the list, the job is dropped. `decide` does the same for a job that is not offered. It also drops a planned job whose run now holds an unproven layer. A job file that cannot be read is an error. `discard` removes it on the caller's word. `discard` does not ask whose job it is: the job of another volume is dropped too, and the volume that the `OtherVolume` error names must take the job up to end it.
+`take_up` opens a volume after a start of the process. It needs the list before the list changes again, and whether the volume moved. If the run is no longer whole in the list, the job of a volume that did not move is dropped. `decide` does the same for a job that is not offered. It also drops a planned job whose run now holds an unproven layer. A job file that cannot be read is an error. `discard` removes it on the caller's word. `discard` does not ask whose job it is: the job of another volume is dropped too, and the volume that the `OtherVolume` error names must take the job up to end it.
 
 The caller holds at most one `VolumeMerge` per directory at a time. A second `take_up` in one process makes a new object, which discards the result of an act of the first.
 
@@ -97,7 +97,7 @@ The request is one JSON document of at most 4 MiB, written by `write_request` an
 {"version":1,"directory":"/volumes/a","run":[{"id":"00000000-0000-0000-0000-000000000001","size":4096,"mappings":3,"digest":null,"file":"1.layer","key":null},{"id":"00000000-0000-0000-0000-000000000002","size":4096,"mappings":2,"digest":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","file":null,"key":"layers/2"}],"merged":"00000000-0000-0000-0000-000000000009","file":"merge-00000000-0000-0000-0000-000000000009.layer","under":null,"least_gain":{"run_mappings":5,"per_cent":20}}
 ```
 
-A request is refused for another version or an unknown field; a run of fewer than 2 or more than 254 layers; an id that is in the run twice; a merged id that is in the run or equal to `under`; an `under` that is in the run; a `file` that is not the merged file's name, `merge-<merged>.layer`; a source's `file` that is not a plain name of at most 255 bytes; a source's `file` or a `key` that an earlier layer of the run has; a source's `file` that is the merged file's name or its temporary name; a source with neither `file` nor `key`; a digest that is not 64 lower-case hex characters; and a `per_cent` outside 1 to 100. The helper renames onto `file` and removes it, so no other name is taken there. Two layers that read one file would give a wrong merged layer that the compare cannot find, as it reads the same sources.
+A request is refused for another version or an unknown field; a run of fewer than 2 or more than 254 layers; an id that is in the run twice; a merged id that is in the run or equal to `under`; an `under` that is in the run; a `file` that is not the merged file's name, `merge-<merged>.layer`; a source's `file` that is not a plain name of at most 255 bytes; a source's `file` or a `key` that an earlier layer of the run has; a source's `file` that is the merged file's name or its temporary name; a source with neither `file` nor `key`; mappings that sum past a `u64`; a digest that is not 64 lower-case hex characters; and a `per_cent` outside 1 to 100. The helper renames onto `file` and removes it, so no other name is taken there. Two layers that read one file would give a wrong merged layer that the compare cannot find, as it reads the same sources.
 
 The answer is one line of JSON, written last:
 

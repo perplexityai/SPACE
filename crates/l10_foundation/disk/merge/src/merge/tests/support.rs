@@ -287,6 +287,15 @@ impl Volume {
 
     /// Stops the process, then takes the volume up with a new object.
     pub(super) fn restart(&mut self) -> Result<TakeUp, Error> {
+        self.take_up(false)
+    }
+
+    /// The same for a volume that the caller's record marks as moved.
+    pub(super) fn restart_moved(&mut self) -> Result<TakeUp, Error> {
+        self.take_up(true)
+    }
+
+    fn take_up(&mut self, moved: bool) -> Result<TakeUp, Error> {
         self.merge = None;
         let (merge, found, status) = VolumeMerge::take_up(
             self.volume,
@@ -295,6 +304,7 @@ impl Volume {
             Arc::clone(&self.gate),
             self.world.clone(),
             &self.list,
+            moved,
         )?;
         assert_eq!(status, merge.status());
         self.merge = Some(merge);

@@ -1,14 +1,17 @@
 //! The proof and the mappings of the sources, the start by mappings, the stop
 //! rule, the key's form and a volume that moved.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs;
 
 use super::support::{Call, Volume, config, digest_of, id, layer, six};
 use crate::act::Outcome;
 use crate::{
     Act, ActKind, BuildOutcome, BuildRequest, Committed, Config, Decision, Error, JOB_FILE,
-    LeastGain, ListLayer, MappingsStart, PickError, RegistryOutcome, Stage, Status, UploadOutcome,
+    LeastGain, ListLayer, MappingsStart, PickError, RegistryOutcome, Stage, Status, TakeUp,
+    UploadOutcome,
 };
 
 /// Three layers with 60 mappings each and no point: the pick takes 1 and 2.
@@ -538,5 +541,46 @@ async fn the_result_of_an_act_in_flight_is_thrown_away_after_a_move() {
             assert_eq!(v.merge().job().unwrap().0, stage, "{context}");
             assert!(v.decide().is_some(), "{context}");
         }
+    }
+}
+
+/// Every file of the volume's directory, with its bytes.
+fn bytes_of(v: &Volume) -> BTreeMap<OsString, Vec<u8>> {
+    fs::read_dir(v.directory.path())
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), fs::read(entry.path()).unwrap())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_take_up_of_a_moved_volume_changes_no_file() {
+    for (offered, whole) in [(true, true), (true, false), (false, false)] {
+        let context = format!("offered {offered}, run whole {whole}");
+        let mut v = Volume::new(six());
+        if offered {
+            v.to(Stage::Stored).await;
+            assert!(v.merge().ready_merge().unwrap().is_some());
+        } else {
+            v.to(Stage::Built).await;
+        }
+        if !whole {
+            v.list.clear();
+        }
+        let before = bytes_of(&v);
+        let calls = v.world.seen().calls.clone();
+
+        let found = v.restart_moved().unwrap();
+
+        assert_eq!(bytes_of(&v), before, "{context}");
+        assert_eq!(found, TakeUp::Moved, "{context}");
+        assert_eq!(v.merge().status(), Status::NoJob, "{context}");
+        assert_eq!(*v.merge().watch_status().borrow(), Status::NoJob);
+        assert!(matches!(v.decision(), Decision::Moved), "{context}");
+        assert_eq!(v.merge().ready_merge().unwrap(), None, "{context}");
+        assert_eq!(bytes_of(&v), before, "{context}");
+        assert_eq!(v.world.seen().calls, calls, "{context}");
     }
 }
