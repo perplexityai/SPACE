@@ -517,6 +517,7 @@ class SmokeServices:
             fixture._reconcile_queue_gc_control = cast(Any, kind)
             fixture._unanswered_template_control = cast(Any, kind)
             fixture._forward_rules_label_control = cast(Any, kind)
+            fixture._guarded_policy_writes_control = cast(Any, kind)
             fixture._template_build_control = cast(Any, kind)
             fixture._template_builder = cast(Any, ecw)
             fixture._rate_limit_probe = cast(Any, ecw)

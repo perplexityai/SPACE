@@ -38,6 +38,7 @@ from space_smoke.capabilities import (
     ReconcileQueueGcControl,
     UnansweredTemplateEvictionControl,
     ForwardRulesLabelControl,
+    GuardedPolicyWritesControl,
     TemplateBuildControl,
     TemplateBuilder,
     RateLimiterControl,
@@ -124,6 +125,7 @@ from space_smoke.warm_pool_worker_readiness import WarmPoolWorkerReadinessAssert
 from space_smoke.orphaned_sandbox_lost import OrphanedSandboxLostAssertions
 from space_smoke.unanswered_template_eviction import UnansweredTemplateEvictionAssertions
 from space_smoke.forward_rules_label import ForwardRulesLabelAssertions
+from space_smoke.guarded_policy_writes import GuardedPolicyWritesAssertions
 from space_smoke.pending_backup import PendingBackupAssertions
 from space_smoke.retained_only_copy import RetainedOnlyCopyAssertions
 from space_smoke.teardown_restart import TeardownRestartAssertions
@@ -3616,6 +3618,23 @@ class KindEcw(Ecw, KindAdmin):
                 self, self._forward_rules_label_control, self._context.scope
             )
         return self._forward_rules_label_assertions
+
+    _guarded_policy_writes_control: GuardedPolicyWritesControl | None = None
+    _guarded_policy_writes_assertions: GuardedPolicyWritesAssertions | None = None
+
+    @property
+    def guarded_policy_writes(self) -> GuardedPolicyWritesAssertions:
+        """Privileged assertions for guarded cluster policy writes on a Kind restore."""
+
+        if self._guarded_policy_writes_control is None:
+            raise SmokeConfigurationError(
+                "guarded policy writes control is only available on the kind backend"
+            )
+        if self._guarded_policy_writes_assertions is None:
+            self._guarded_policy_writes_assertions = GuardedPolicyWritesAssertions(
+                self, self._guarded_policy_writes_control, self._context.scope
+            )
+        return self._guarded_policy_writes_assertions
 
     _rate_limiter_control: RateLimiterControl | None = None
     _rate_limit_probe: RateLimitProbe | None = None

@@ -88,6 +88,7 @@ _DURATION_SECONDS = {
         "local.rate_limiters_enforce_and_fail_open": 94,
         "local.reconcile_queue_gc_prunes_only_gone_nodes": 7,
         "local.restarted_btrfs_send_is_rejected_and_retried": 32,
+        "local.restore_after_policy_change_starts_on_earlier_reference": 240,
         "local.retention_claim_finish_forward": 71,
         "local.retention_restore_source_guard": 37,
         "local.sandbox_manager_restart_leaves_teardown_suspend_to_its_teardown": 52,
