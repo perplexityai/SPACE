@@ -8,7 +8,7 @@
 
 `with_served` calls back under the lock that guards the volume's list, and the driver takes its own lock inside that call. So a caller may hold its list lock while it calls a method of `Driver`. The driver puts the result of an act back inside that call too, so a serving cannot end between the check of its flag and the write. It takes no other order of the two.
 
-`Helper::build` and `Uploader::upload` must end their work when their future is dropped. The driver drops an act at its time limit, at a volume that moved, at a volume that left and at one that is served anew. A volume served anew is taken up again, and its alarm counts start again. A dropped act runs on until its task has really ended. Until then the driver takes up, decides and starts nothing for that volume, also for a next serving of it; other volumes go on.
+`Helper::build` and `Uploader::upload` must end their work when their future is dropped. The driver drops an act at its time limit, at a volume that moved, at a volume that left and at one that is served anew. A volume served anew is taken up again, and its alarm counts start again. A dropped act runs on until its task has really ended. Until then the driver takes up, decides and starts nothing for that volume, also for a next serving of it; other volumes go on. A dropped build that never ends keeps its place at the helper gate until it ends, so with one place no other volume builds.
 
 The driver also drops the act of a serving whose `ended` flag is set. Such a serving that stays in the list is driven no more: no act, no try, no call, no file write and no alarm. The next serving needs a new flag; one that is given a set flag is not driven either.
 

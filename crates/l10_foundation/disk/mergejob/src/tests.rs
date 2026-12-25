@@ -396,6 +396,46 @@ async fn after_a_random_walk_no_volume_is_left_with_a_run() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_change_between_two_calls_of_run_is_not_lost() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 64);
+    let process = world.start();
+    pass(MINUTE).await;
+    // The first call is dropped before it can see the save.
+    world.seal(one, 1);
+    let process = process.run_again().await;
+    pass(MINUTE).await;
+    process.stop().await;
+    assert!(!world.times(one, Call::Build).is_empty());
+}
+
+// No join tells the second call of the end, and here the act ends after the
+// pass found it going on and before the call decides when to look again.
+#[tokio::test(start_paused = true)]
+async fn an_old_act_that_ends_during_a_pass_still_wakes_the_next_call_of_run() {
+    let acts = ActsRuntime::new();
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Register, Mode::Hang);
+    let process = world.start_with_acts_on(Some(acts.handle()));
+    for _ in 0..2 {
+        pass(SECOND).await;
+        acts.turn();
+    }
+    world.serve_anew(one);
+    world.run_in_the_next_pass(one, move || acts.turn());
+    let process = process.run_again().await;
+    pass(SECOND).await;
+    assert_eq!(world.dropped(one, Call::Register).len(), 1);
+    assert!(world.files(one).is_empty());
+    pass(2 * SECOND).await;
+    assert!(!world.files(one).is_empty(), "nothing woke the driver");
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn one_stuck_volume_holds_no_other() {
     let world = World::new();
     let [hung, broken, healthy] = [volume(1), volume(2), volume(3)];
@@ -1036,6 +1076,7 @@ async fn a_serving_given_a_flag_that_is_set_is_not_driven() {
 
 /// A runtime for the acts that only the test turns, so that a stopped act ends
 /// when the test says so.
+#[derive(Clone, Copy)]
 struct ActsRuntime(&'static tokio::runtime::Runtime);
 
 impl ActsRuntime {

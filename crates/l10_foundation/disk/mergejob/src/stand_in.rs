@@ -125,12 +125,13 @@ struct Jump {
     then: Then,
 }
 
-#[derive(Clone, Copy)]
 enum Then {
     /// Moves the paused clock on.
     Advance(Duration),
     /// A save adds one layer to the volume.
     Seal,
+    /// Runs what the test gave.
+    Run(Box<dyn FnOnce() + Send>),
 }
 
 pub(crate) type TestDriver = Driver<World, World, World, World>;
@@ -370,6 +371,11 @@ impl World {
         self.arm(volume, Then::Seal);
     }
 
+    /// Runs `then` in the next pass, after the look at `volume`.
+    pub(crate) fn run_in_the_next_pass(&self, volume: Uuid, then: impl FnOnce() + Send + 'static) {
+        self.arm(volume, Then::Run(Box::new(then)));
+    }
+
     fn arm(&self, volume: Uuid, then: Then) {
         *self.jump.lock().unwrap() = Some(Jump {
             volume,
@@ -393,9 +399,10 @@ impl World {
             if armed.asked < 2 {
                 return;
             }
-            let then = armed.then;
-            *jump = None;
-            then
+            jump.take().map(|armed| armed.then)
+        };
+        let Some(then) = then else {
+            return;
         };
         match then {
             Then::Advance(by) => {
@@ -406,6 +413,7 @@ impl World {
                     .poll(&mut Context::from_waker(Waker::noop()));
             }
             Then::Seal => self.seal(volume, 1),
+            Then::Run(run) => run(),
         }
     }
 

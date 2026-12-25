@@ -387,6 +387,9 @@ where
         for running in self.running().values_mut() {
             running.orphan = true;
         }
+        // The new receiver counts the present value as seen, so a change that
+        // came between two calls of this method shows nowhere else.
+        self.rouse();
         loop {
             // A change that came while another wake was taken, or during a
             // pass, is not seen yet: marking it seen must not lose it.
@@ -895,7 +898,11 @@ where
                 // A stopped act that goes on: say so when its time is over.
                 let held = running
                     .get(id)
-                    .filter(|r| r.goes_on() && volume.flight.is_none() && !volume.has_ended())
+                    .filter(|r| {
+                        // No join tells of the end of an orphan, so its entry
+                        // is looked at until a pass has cleared it.
+                        (r.orphan || r.goes_on()) && volume.flight.is_none() && !volume.has_ended()
+                    })
                     .map(|r| {
                         if r.orphan {
                             now + Duration::from_secs(1)
