@@ -532,10 +532,24 @@ impl Suspend {
 
 #[tokio::test]
 async fn a_suspend_without_a_record_is_refused_before_the_pause() {
+    let bound = pplx_space_node_runtime_core::catalog::CompiledEnvironment::for_architecture(
+        pplx_space_cpu_arch::Arch::X86_64,
+    )
+    .unwrap()
+    .into_iter()
+    .find(|environment| environment.supports_memory_state())
+    .unwrap()
+    .definition()
+    .execution_requirements()
+    .unwrap();
     for state in [SandboxState::Started, SandboxState::Paused] {
-        for record in [None, Some(&b"{"[..])] {
-            let case = format!("{state:?}, {record:?}");
+        for (record, saved) in [(None, None), (Some(&b"{"[..]), None), (None, Some(&bound))] {
+            let case = format!("{state:?}, {record:?}, bound {}", saved.is_some());
             let suspend = Suspend::new(state, 2, record);
+            if let Some(saved) = saved {
+                let db = suspend.service.db_conn().unwrap();
+                crate::db::upsert_sandbox_execution_metadata(&db, &suspend.id, saved).unwrap();
+            }
             let before = snapshot(&suspend.service.db_conn().unwrap());
             let files = suspend.files();
 
@@ -559,10 +573,23 @@ async fn a_suspend_without_a_record_is_refused_before_the_pause() {
                 ),
                 "{case}: {status:?}"
             );
-            // What the refusal left done, and what its way out costs.
+            // What the refusal left done, and its way out. A stop and a start
+            // write the record again only where it is missing and the start
+            // can do without it.
+            let restartable = record.is_none() && saved.is_none();
+            let way_out = if restartable {
+                "fewer slots than it has now, and with none where the setting is 0"
+            } else {
+                "copy out the data you need, or have an operator repair the record"
+            };
+            assert_eq!(
+                status.message().contains("stop and start"),
+                restartable,
+                "{case}: {status:?}"
+            );
             for said in [
                 "; no snapshot was saved; ",
-                "can come back with fewer slots than it has now",
+                way_out,
                 "a guest update that was waiting, if any, was finished or cancelled",
             ] {
                 assert!(status.message().contains(said), "{case}: {status:?}");

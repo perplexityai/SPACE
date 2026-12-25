@@ -630,12 +630,22 @@ or cancelled a guest update that was waiting; a paused sandbox with one waiting
 is refused for that first, and a resume settles it. A node drain reports such a
 sandbox as one it cannot make durable.
 
-Stopping and starting the sandbox writes the record again with the node's
-setting as the count, so the sandbox can come back with fewer slots than it
-had. A stop ends the VM and what is in its memory is lost. On a draining node,
-undrain the node and let the cancel finish before the stop and the start: a
-drain doesn't move a stopped sandbox, and the node refuses to start one. Or
-delete the sandbox, and its disk with it. A pool donor is deleted.
+Where the record is missing and the sandbox's saved execution names no
+environment, stopping and starting the sandbox writes the record again with the
+node's setting as the count, so the sandbox can come back with fewer slots than
+it had, and with none where the setting is 0. A stop ends the VM and what is in
+its memory is lost. On a draining node, undrain the node and let the cancel
+finish before the stop and the start: a drain doesn't move a stopped sandbox,
+and the node refuses to start one. Or delete the sandbox, and its disk with it.
+
+Do not stop the sandbox where the record is there and cannot be read, or where
+it is missing and the saved execution names an environment. A stop may then
+leave it unable to start: over a root disk on the node, a start refuses a
+damaged record, and takes a missing one for an execution other than the saved
+one. The refusal itself leaves the VM as it is. Copy out the data you need, or
+have an operator repair the record.
+
+A pool donor is deleted.
 
 When the count is known and `runtime.json` cannot be written, the checkpoint
 fails and its directory is removed. With no slots, a checkpoint goes as before.

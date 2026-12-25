@@ -160,6 +160,10 @@ pub(crate) fn sandbox_metadata_path_in(cache_root: &Path, sandbox_id: &str) -> P
     cache_root.join(directory).join("metadata.json")
 }
 
+/// Starts the error of a record that is not there, as against one that is there
+/// and cannot be read.
+const NO_RECORD: &str = "no metadata.json at ";
+
 /// The empty disk slots the sandbox's record on this node holds. `Err` when
 /// there is no record or it cannot be read; neither is a count of zero. Each
 /// launch writes the record, so a sandbox without one has lost it.
@@ -167,7 +171,7 @@ pub(crate) fn recorded_empty_disk_slots(metadata_path: &Path) -> Result<EmptyDis
     let bytes = match std::fs::read(metadata_path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(format!("no metadata.json at {}", metadata_path.display()));
+            return Err(format!("{NO_RECORD}{}", metadata_path.display()));
         }
         Err(error) => return Err(format!("read {}: {error}", metadata_path.display())),
     };
@@ -176,11 +180,32 @@ pub(crate) fn recorded_empty_disk_slots(metadata_path: &Path) -> Result<EmptyDis
         .map_err(|error| format!("parse {}: {error}", metadata_path.display()))
 }
 
-/// The way out of a capture that is refused because a sandbox's slots cannot
-/// be counted. The start reads no count from a lost record, so it gives the
-/// node's setting. A draining node refuses that start until its drain is
-/// cancelled.
-pub(crate) const STOP_AND_START: &str = "a stop ends the VM and what is in its memory is lost, and the next start takes the slot count from this node's setting, so the sandbox can come back with fewer slots than it has now; to go on, delete the sandbox, or, after cancelling any drain of its node, stop and start the sandbox to write the record again";
+/// The way out of a capture that is refused over a missing record that the start
+/// can do without. It reads no count, so it gives the node's setting. A draining node
+/// refuses that start until its drain is cancelled.
+const STOP_AND_START: &str = "a stop ends the VM and what is in its memory is lost, and the next start takes the slot count from this node's setting, so the sandbox can come back with fewer slots than it has now, and with none where the setting is 0; to go on, delete the sandbox, or, after cancelling any drain of its node, stop and start the sandbox to write the record again";
+
+/// The way out where a stop can leave the sandbox unable to start: over a root
+/// disk on the node, a start refuses a damaged record, and takes a missing one
+/// for an execution that a saved environment does not match.
+const DO_NOT_STOP: &str = "this refusal leaves the VM as it is; do not stop the sandbox, because a stop may leave it unable to start; copy out the data you need, or have an operator repair the record";
+
+/// What to tell of a capture refused because the slots cannot be counted, from
+/// the error of the read of the record and the sandbox's saved execution.
+pub(crate) fn way_out_of_refused_capture(
+    error: &str,
+    sandbox: &crate::db::SandboxRow,
+) -> &'static str {
+    let names_an_environment = sandbox
+        .execution_metadata
+        .as_ref()
+        .is_some_and(|saved| saved.environment().is_some());
+    if error.starts_with(NO_RECORD) && !names_an_environment {
+        STOP_AND_START
+    } else {
+        DO_NOT_STOP
+    }
+}
 
 /// The jail root of the sandbox's Firecracker VM. A test with a cache root of
 /// its own keeps the jails beneath that root.
@@ -1140,8 +1165,9 @@ pub async fn do_checkpoint(
             &ctx.cache_root,
         )
         .map_err(|error| {
+            let way_out = way_out_of_refused_capture(&error, &sandbox);
             format!(
-                "checkpoint refused: cannot read the recorded empty disk slots of sandbox {sandbox_id}: {error}; no snapshot was saved; {STOP_AND_START}"
+                "checkpoint refused: cannot read the recorded empty disk slots of sandbox {sandbox_id}: {error}; no snapshot was saved; {way_out}"
             )
         })?;
 

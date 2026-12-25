@@ -1101,7 +1101,7 @@ impl SandboxManagerService {
         &self,
         sandbox: &crate::db::SandboxRow,
         refused: &str,
-        way_out: &str,
+        way_out: fn(&str, &crate::db::SandboxRow) -> &'static str,
     ) -> Result<pplx_space_execution_spec::EmptyDiskSlots, Status> {
         let id = &sandbox.id;
         let path = crate::snapshot_scheduler::sandbox_metadata_path_in(self.cache_root(), id);
@@ -1112,6 +1112,7 @@ impl SandboxManagerService {
             self.cache_root(),
         )
         .map_err(|error| {
+            let way_out = way_out(&error, sandbox);
             Status::failed_precondition(format!(
                 "{refused} {id}: {error}; no snapshot was saved; {way_out}"
             ))
@@ -1125,7 +1126,7 @@ impl SandboxManagerService {
         self.refuse_capture_without_slot_count(
             donor,
             "clone refused: cannot read the recorded empty disk slots of pool donor",
-            "delete the pool sandbox",
+            |_, _| "delete the pool sandbox",
         )
     }
 
@@ -1136,7 +1137,7 @@ impl SandboxManagerService {
         self.refuse_capture_without_slot_count(
             sandbox,
             "template base snapshot refused: cannot read the recorded empty disk slots of sandbox",
-            crate::snapshot_scheduler::STOP_AND_START,
+            crate::snapshot_scheduler::way_out_of_refused_capture,
         )
     }
 
@@ -1167,7 +1168,7 @@ impl SandboxManagerService {
         self.refuse_capture_without_slot_count(
             sandbox,
             "suspend refused: cannot read the recorded empty disk slots of sandbox",
-            crate::snapshot_scheduler::STOP_AND_START,
+            crate::snapshot_scheduler::way_out_of_refused_capture,
         )
     }
 
@@ -2107,12 +2108,12 @@ impl SandboxManagerService {
 /// memory.
 fn say_left_paused(refused: &Status) -> Status {
     const LEFT_PAUSED: &str = "the sandbox is left paused: Resume brings it back on the same VM, \
-        with its memory not lost (on a draining node, cancel the drain first); the record is still \
-        lost, so a next suspend is refused";
-    let stop = crate::snapshot_scheduler::STOP_AND_START;
+        with its memory not lost (on a draining node, cancel the drain first); the record still \
+        cannot be read, so a next suspend is refused";
+    const BEFORE_THE_WAY_OUT: &str = "; no snapshot was saved; ";
     Status::failed_precondition(refused.message().replacen(
-        stop,
-        &format!("{LEFT_PAUSED}; {stop}"),
+        BEFORE_THE_WAY_OUT,
+        &format!("{BEFORE_THE_WAY_OUT}{LEFT_PAUSED}; "),
         1,
     ))
 }
