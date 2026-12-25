@@ -110,7 +110,11 @@ fn compress_of_an_end_past_u64_max_acts_as_plain_addition_and_no_index_takes_tha
     assert_eq!(packed.ok(), want_packed);
     assert_eq!(predicted.ok(), want_predicted);
 
+    let past = IndexError::MappingEndPastMax {
+        offset: u64::MAX - 1,
+        length: 2,
+    };
+    assert_eq!(MutableIndex::new().insert(list[0]), Err(past));
     let refused = IndexError::InvalidMappingList { position: 0 };
-    assert_eq!(MutableIndex::new().insert(list[0]), Err(refused));
     assert_eq!(ReadOnlyIndex::new(list).unwrap_err(), refused);
 }

@@ -18,8 +18,15 @@
 /// there a region with no allocated extent is a hole, mechanically. Where the
 /// kernel's `generic_file_llseek` answers the seek (`fs/read_write.c`, Linux
 /// v6.18), `SEEK_DATA` returns the offset it is given and `SEEK_HOLE` the end of
-/// the file, so the *entire* range is reported as data. This function does not
-/// look at the file system: it returns true there too.
+/// the file, for an offset below the end of the file, so the *entire* range is
+/// reported as data. This function does not look at the file system: it returns
+/// true there too.
+///
+/// A caller that rebuilds mappings from the extent map must therefore check the
+/// file system of the file first. The unit matters as well: Linux reports data per
+/// file system block and the format counts 512-byte sectors, so sectors that were
+/// never written can read as data and hide a lower layer. This crate does not make
+/// that check; it comes with the recovery scan.
 ///
 /// # macOS / APFS
 ///

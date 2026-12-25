@@ -1,10 +1,11 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/format.rs L1-252 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
-// Differs from the ported source in two functions. `DiskSegmentMapping::to_memory` refuses a
+// Differs from the ported source in three functions. `DiskSegmentMapping::to_memory` refuses a
 // data record whose physical offset is `NO_PHYSICAL_OFFSET` or whose physical range reaches it.
 // `DiskSegmentMapping::from_memory` refuses a data mapping that `to_memory` refuses, and a
-// value that does not fit its field of the record.
+// value that does not fit its field of the record. `DiskSegmentMapping::check_fields` is not in
+// the source: it is that second check, and `MutableIndex::insert` calls it too.
 
 use crate::lsmt_index::index::{IndexError, SegmentMapping};
 use std::fmt;
@@ -31,14 +32,12 @@ impl DiskSegmentMapping {
     const ZEROED_MASK: u64 = 1;
     const TAG_MASK: u64 = 0xFF; // 8 bits
 
-    /// Not in the ported source, which cuts a value too large for its field to its
-    /// low bits: refuses, with [`IndexError::RecordFieldOverflow`], an offset that
-    /// needs more than 50 bits, a length that needs more than 14 or a physical offset
-    /// that needs more than 55. `NO_PHYSICAL_OFFSET` fits its field. It also refuses
-    /// a data mapping that [`Self::to_memory`] refuses, with the same error, so every
-    /// record it returns decodes to the mapping it was given. A mapping that it takes
-    /// gives the record that the source gives.
-    pub fn from_memory(m: &SegmentMapping) -> Result<Self, IndexError> {
+    /// Not in the ported source: refuses, with [`IndexError::RecordFieldOverflow`], an
+    /// offset that needs more than 50 bits, a length that needs more than 14 or a
+    /// physical offset that needs more than 55. `NO_PHYSICAL_OFFSET` fits its field.
+    /// [`Self::from_memory`] and `MutableIndex::insert` both call this one check, so
+    /// `insert` takes no mapping that a record cannot hold.
+    pub(crate) fn check_fields(m: &SegmentMapping) -> Result<(), IndexError> {
         if m.offset() > Self::OFFSET_MASK
             || u64::from(m.length()) > Self::LENGTH_MASK
             || m.moffset > Self::MOFFSET_MASK
@@ -49,6 +48,16 @@ impl DiskSegmentMapping {
                 moffset: m.moffset,
             });
         }
+        Ok(())
+    }
+
+    /// Not in the ported source, which cuts a value too large for its field to its
+    /// low bits: refuses a mapping that fails `check_fields`. It also refuses
+    /// a data mapping that [`Self::to_memory`] refuses, with the same error, so every
+    /// record it returns decodes to the mapping it was given. A mapping that it takes
+    /// gives the record that the source gives.
+    pub fn from_memory(m: &SegmentMapping) -> Result<Self, IndexError> {
+        Self::check_fields(m)?;
         if !m.zeroed {
             m.check_backing()?;
         }

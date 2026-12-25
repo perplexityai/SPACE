@@ -14,11 +14,11 @@ pub type Result<T, E = FileError> = std::result::Result<T, E>;
 /// What a [`FileError`] is, for a caller that must turn it into a reply code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileErrorKind {
-    /// An `io::Error` that carries an OS error number.
+    /// An OS error number: that of an `io::Error` that carries one, or a `nix` `Errno`.
     Os(i32),
     /// An `io::Error` without an OS error number.
     Io(std::io::ErrorKind),
-    /// An error that is not an `io::Error`.
+    /// An error that is neither an `io::Error` nor an `Errno`.
     Other,
 }
 
@@ -47,15 +47,21 @@ impl FileError {
     }
 
     /// The kind of the error. Only the error itself is looked at, not its causes.
+    ///
+    /// A `nix` `Errno` has the kind `Os` with its number, as an `io::Error` with that
+    /// number has, so a caller gets the same reply code for both forms of an OS error.
     pub fn kind(&self) -> FileErrorKind {
         let cause = match &self.0 {
             Repr::Message(_) => return FileErrorKind::Other,
             Repr::Wrapped(cause) => cause,
         };
-        match cause.downcast_ref::<std::io::Error>() {
-            Some(io) => io
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return io
                 .raw_os_error()
-                .map_or(FileErrorKind::Io(io.kind()), FileErrorKind::Os),
+                .map_or(FileErrorKind::Io(io.kind()), FileErrorKind::Os);
+        }
+        match cause.downcast_ref::<nix::errno::Errno>() {
+            Some(errno) => FileErrorKind::Os(*errno as i32),
             None => FileErrorKind::Other,
         }
     }
