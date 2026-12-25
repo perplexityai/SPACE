@@ -14,8 +14,6 @@ use crate::{Durability, Unreadable};
 pub const MAX_NAME_BYTES: usize = 255;
 /// The longest file name of a layer, in bytes, not characters.
 pub const MAX_FILE_NAME_BYTES: usize = 255;
-/// The longest order text of a checkpoint name, in bytes, not characters.
-pub const MAX_ORDER_BYTES: usize = 255;
 /// The most layers one call accepts.
 pub const MAX_LAYERS: usize = 255;
 /// The most checkpoint names and owed removals that can wait to be sent,
@@ -132,64 +130,36 @@ impl From<PointName> for String {
     }
 }
 
-/// Why a text cannot be the order of a checkpoint name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum OrderError {
-    /// The text has no characters.
-    #[error("the order is empty")]
-    Empty,
-    /// The text is longer than [`MAX_ORDER_BYTES`] bytes.
-    #[error("the order is longer than {MAX_ORDER_BYTES} bytes")]
-    TooLong,
-    /// The text holds a NUL byte.
-    #[error("the order holds a NUL byte")]
-    Nul,
-}
-
-/// The order of a checkpoint name among others, as the caller's text, passed
-/// through unread. It has 1 to [`MAX_ORDER_BYTES`] bytes and no NUL.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct PointOrder(String);
+/// The order of a checkpoint name's point among the points of one volume.
+/// Orders are compared as numbers.
+///
+/// Every number from 0 to `u64::MAX` is an order.
+///
+/// The caller keeps the counter and takes a number under the volume's lock, in
+/// the same hold as the call that gives it. Within one volume, whatever the
+/// sandbox or the name, each new point gets a number higher than every one given
+/// before, in the order the calls are made. A repeat of a call gives the number it gave
+/// the first time. A name whose [`note`](crate::note) was refused is given again
+/// with a new, higher number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PointOrder(u64);
 
 impl PointOrder {
-    /// Checks a text and keeps it as an order.
-    pub fn new(order: &str) -> Result<Self, OrderError> {
-        Self::try_from(order.to_owned())
+    /// Keeps a number as an order.
+    pub const fn new(order: u64) -> Self {
+        Self(order)
     }
 
-    /// The order as text.
-    pub fn as_str(&self) -> &str {
-        &self.0
+    /// The order as a number.
+    pub const fn get(self) -> u64 {
+        self.0
     }
 }
 
 impl fmt::Display for PointOrder {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl TryFrom<String> for PointOrder {
-    type Error = OrderError;
-
-    fn try_from(order: String) -> Result<Self, OrderError> {
-        if order.is_empty() {
-            return Err(OrderError::Empty);
-        }
-        if order.len() > MAX_ORDER_BYTES {
-            return Err(OrderError::TooLong);
-        }
-        if order.contains('\0') {
-            return Err(OrderError::Nul);
-        }
-        Ok(Self(order))
-    }
-}
-
-impl From<PointOrder> for String {
-    fn from(order: PointOrder) -> Self {
-        order.0
+        fmt::Display::fmt(&self.0, formatter)
     }
 }
 
@@ -200,7 +170,7 @@ pub struct NewPoint {
     pub sandbox: SandboxId,
     /// The name.
     pub name: PointName,
-    /// The order of the name, passed through unread.
+    /// The order of this point. See [`PointOrder`].
     pub order: PointOrder,
     /// The layer the name points at, if it points at one.
     pub layer: Option<LayerId>,
@@ -227,13 +197,17 @@ pub struct VolumeInput<'a> {
     pub volume: VolumeId,
     /// Goes up when the volume is bound anew. Progress written under
     /// a lower value is ignored. Under a higher value the call is refused with
-    /// [`InputError::NewerBindCounter`] and nothing is written.
+    /// [`InputError::NewerBindCounter`] and nothing is written. A holder with a
+    /// new value shuts out an older one only once it has written: a call with
+    /// nothing to write leaves the file as it was.
     pub bind_counter: u64,
     /// The caller's counter for this machine, passed on with each row.
     pub node_counter: u64,
     /// The version of the volume's layer list, passed on with each row.
     pub list_version: u64,
-    /// The layers that this volume's own seals made, oldest first.
+    /// The layers that this volume's own seals made, oldest first. A layer id
+    /// that was taken out of the list never comes back. Listing an older one
+    /// again, before newer ones, fails every call with [`InputError::Order`].
     pub layers: &'a [LocalLayer],
 }
 
@@ -345,6 +319,22 @@ pub enum InputError {
         /// The name given again.
         name: PointName,
     },
+    /// The point was not added: the removal of its name is owed, at its order
+    /// or a higher one.
+    #[error("a name was not added: its removal is owed")]
+    PointRemoved {
+        /// The name not added.
+        name: PointName,
+    },
+    /// The point was not added, and the progress file does not know it. Its
+    /// order is not above the highest one the file has taken. It may have been
+    /// sent, removed, or dropped and acknowledged, or it may never have been
+    /// kept, so the caller must not count it as kept.
+    #[error("a name was not added and is not known: its order is not above the highest taken")]
+    PointNotKnown {
+        /// The name not added.
+        name: PointName,
+    },
     /// The progress file was written under a higher
     /// [`bind_counter`](VolumeInput::bind_counter): the caller's view of the
     /// volume is out of date.
@@ -367,7 +357,8 @@ pub enum Error {
     /// The caller's input is wrong; nothing was written.
     #[error("bad input")]
     Input(#[from] InputError),
-    /// Reading or writing the progress file failed.
+    /// Reading or writing the progress file failed. The file may already hold
+    /// the change.
     #[error("read or write the progress file")]
     Io(#[from] io::Error),
     /// No room for another waiting name or removal; nothing was written.
@@ -454,7 +445,9 @@ pub enum Act {
         order: PointOrder,
     },
     /// Remove a checkpoint name from the caller's records. The name may never
-    /// have reached them.
+    /// have reached them. Whoever receives this must remove only a point of the
+    /// name whose order is not above `order`: a removal can be sent again after
+    /// a newer point of the name.
     DropPoint {
         /// The volume.
         volume: VolumeId,
@@ -466,6 +459,8 @@ pub enum Act {
         sandbox: SandboxId,
         /// The name.
         name: PointName,
+        /// The highest order the removal is for.
+        order: PointOrder,
     },
     /// Upload a layer and mark it stored.
     Store {
@@ -529,6 +524,8 @@ pub struct UnsentDrop {
     pub sandbox: SandboxId,
     /// The name.
     pub name: PointName,
+    /// The highest order the removal is for.
+    pub order: PointOrder,
 }
 
 /// A layer that still has something owed: a row, or an upload and its mark.
@@ -539,9 +536,9 @@ pub struct LeftLayer {
     /// The layer's row is in the caller's records.
     pub row_in: bool,
     /// When the progress file first saw the layer, on the caller's clock in
-    /// milliseconds. It never changes while the file lasts. If the file is
-    /// lost, unreadable or under a lower bind counter, it starts again at the
-    /// time of the next call that writes.
+    /// milliseconds. It stays while the layer stays listed and the file lasts.
+    /// If the file is lost, unreadable or under a lower bind counter, it starts
+    /// again at the time of the next call that writes.
     pub since_ms: u64,
 }
 

@@ -3,8 +3,7 @@ use uuid::Uuid;
 use crate::test_support::{NOW, VOLUME, id, input, job_dir, layer, name};
 use crate::{
     Durability, Error, InputError, JobDir, LayerId, MAX_FILE_NAME_BYTES, MAX_LAYERS,
-    MAX_NAME_BYTES, MAX_ORDER_BYTES, NameError, OrderError, PointName, PointOrder, SandboxId,
-    VolumeId, note,
+    MAX_NAME_BYTES, NameError, PointName, PointOrder, SandboxId, VolumeId, note,
 };
 
 fn refused(layers: &[crate::LocalLayer]) -> InputError {
@@ -119,22 +118,17 @@ fn ids_and_names_give_back_the_text_they_were_made_from() {
 }
 
 #[test]
-fn an_order_has_1_to_255_bytes_and_no_nul() {
-    assert_eq!(PointOrder::new(""), Err(OrderError::Empty));
-    assert_eq!(PointOrder::new("a\0b"), Err(OrderError::Nul));
-    PointOrder::new(&"o".repeat(MAX_ORDER_BYTES)).unwrap();
-    assert_eq!(PointOrder::new(&"o".repeat(256)), Err(OrderError::TooLong));
-    // 85 characters of 3 bytes are 255 bytes.
-    let mut text = "\u{20ac}".repeat(85);
-    assert_eq!(text.len(), MAX_ORDER_BYTES);
-    assert_eq!(PointOrder::new(&text).unwrap().to_string(), text);
-    assert_eq!(PointOrder::new(&text).unwrap().as_str(), text);
-    text.push('a');
-    assert_eq!(PointOrder::new(&text), Err(OrderError::TooLong));
+fn orders_compare_as_numbers() {
+    // As text, "9" would sort above "10".
+    assert!(PointOrder::new(9) < PointOrder::new(10));
+    assert_eq!(PointOrder::new(u64::MAX).get(), u64::MAX);
+    assert_eq!(PointOrder::new(0).to_string(), "0");
 }
 
 #[test]
-fn a_stored_order_is_checked_when_read() {
-    serde_json::from_str::<PointOrder>("\"7\"").unwrap();
-    serde_json::from_str::<PointOrder>("\"\"").unwrap_err();
+fn a_stored_order_is_a_number_and_never_text() {
+    let read = serde_json::from_str::<PointOrder>("7").unwrap();
+    assert_eq!(read, PointOrder::new(7));
+    serde_json::from_str::<PointOrder>("\"7\"").unwrap_err();
+    serde_json::from_str::<PointOrder>("-1").unwrap_err();
 }

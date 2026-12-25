@@ -3,8 +3,8 @@
 use crate::file::{self, Loaded};
 use crate::queue::{self, Job, Refused};
 use crate::{
-    Decision, Error, InputError, JobDir, LayerId, Left, NewPoint, PointName, Report, SandboxId,
-    Unsent, UnsentPoint, VolumeInput,
+    Decision, Error, InputError, JobDir, LayerId, Left, NewPoint, PointName, PointOrder, Report,
+    SandboxId, Unsent, UnsentPoint, VolumeInput,
 };
 
 struct Opened {
@@ -43,15 +43,23 @@ fn save(dir: &JobDir, input: &VolumeInput<'_>, job: Job) -> Result<(), Error> {
 
 /// Takes in the layers of a new seal and, if given, a checkpoint name with
 /// its sandbox, its order and the layer it points at. When this returns `Ok`,
-/// the file holds both.
+/// the file holds both, or has the name on record as dropped.
 ///
 /// A name is sent on its own, after the rows of the layers queued before it.
 /// It may point at the newest layer of the input, at a layer that is not in
-/// the input, or at no layer. A name is waiting for a sandbox and a layer: the
-/// same three with the same order are not queued twice, and giving them again
-/// is accepted even after newer layers. With another order the call fails with
-/// [`InputError::PointChanged`] and nothing is written. The same name of another
-/// sandbox is another name.
+/// the input, or at no layer. A new point needs an order higher than every one
+/// the volume has given before, see [`PointOrder`](crate::PointOrder).
+///
+/// A name is waiting for a sandbox and a layer: the same three with the same
+/// order are not queued twice, and giving them again is accepted even after
+/// newer layers. With a higher order the call fails with
+/// [`InputError::PointChanged`]. A name dropped and not yet acknowledged, given
+/// again with the same sandbox, order and layer, is not queued, and the call is
+/// `Ok` with the name among the [`Report`]'s dropped ones. Any other order that
+/// is not above the highest one taken adds nothing and fails:
+/// with [`InputError::PointRemoved`] when the removal of the name is owed, and
+/// with [`InputError::PointNotKnown`] otherwise. A call that fails writes
+/// nothing. The same name of another sandbox is another name.
 ///
 /// [`Error::Full`] means that nothing was written: neither the name nor the new
 /// layers of this call. The next call that writes takes those layers in.
@@ -65,10 +73,12 @@ pub fn note(
     let mut opened = open(dir, input, now_ms)?;
     if let Some(point) = point {
         opened.dirty |=
-            queue::note(&mut opened.job.queue, input, point).map_err(|refused| match refused {
+            queue::note(&mut opened.job, input, point).map_err(|refused| match refused {
                 Refused::Full => Error::Full,
                 Refused::NotNewest(layer) => InputError::PointNotNewest { layer }.into(),
                 Refused::Changed(name) => InputError::PointChanged { name }.into(),
+                Refused::Removed(name) => InputError::PointRemoved { name }.into(),
+                Refused::NotKnown(name) => InputError::PointNotKnown { name }.into(),
             })?;
     }
     if opened.dirty {
@@ -81,12 +91,15 @@ pub fn note(
 /// after the layers of the input are taken in as [`note`] does. When this
 /// returns `Ok`, the file holds all of it.
 ///
-/// Every waiting name of that sandbox equal to a given one is taken out,
-/// whatever layer it points at and whatever its order, so it is never sent.
-/// One removal per sandbox and name is queued behind everything already
-/// queued, also when no such name was waiting: the name may have been sent
-/// and the answer lost. A removal already waiting is not queued twice. No
-/// layer's loss, [`list_cut`] or later name takes a removal out.
+/// A removal names a sandbox, a name and the order of the point to remove.
+/// Every waiting name of that sandbox and name with an order not above it is
+/// taken out, whatever layer it points at, so it is never sent. A higher one
+/// stays. One removal per sandbox and name is owed, also when no such name was
+/// waiting: the name may have been sent and the answer lost. A new one is
+/// queued behind everything already queued; one already owed keeps its place
+/// and takes the higher order. No layer's loss, [`list_cut`] or later name
+/// takes a removal out. A repeat changes nothing while the removal is owed;
+/// see the crate's limits for a repeat after it has left the file.
 ///
 /// [`Error::Full`] means that nothing was written. Removals count with the
 /// waiting names, and with the dropped names not yet acknowledged, against
@@ -96,16 +109,18 @@ pub fn note(
 ///
 /// Owed removals live only in the progress file. If it is lost, unreadable or
 /// under a lower bind counter, they are lost with the waiting names. The
-/// [`Report`] says so for an unreadable file only.
+/// [`Report`] says so for an unreadable file only, and only in an answer: if
+/// the write that replaces the file lands and its directory sync then fails,
+/// the call is an error and a repeat no longer says why.
 pub fn drop_points(
     dir: &JobDir,
     input: &VolumeInput<'_>,
-    names: &[(SandboxId, PointName)],
+    names: &[(SandboxId, PointName, PointOrder)],
     now_ms: u64,
 ) -> Result<Report, Error> {
     let mut opened = open(dir, input, now_ms)?;
     opened.dirty |=
-        queue::drop_points(&mut opened.job.queue, names).map_err(|queue::Full| Error::Full)?;
+        queue::drop_points(&mut opened.job, names).map_err(|queue::Full| Error::Full)?;
     if opened.dirty {
         save(dir, input, opened.job)?;
     }
@@ -176,6 +191,9 @@ pub fn list_cut(
 /// [`Report`], so that they are no longer kept or reported. A name that is not
 /// on record is passed over, so the call is safe to repeat. The report holds
 /// the dropped names still on record.
+///
+/// A dropped name is never queued again, so the same sandbox, name, order and
+/// layer always mean the same record.
 ///
 /// The layers of the input are taken in as [`note`] does. A name this call
 /// finds to be dropped can be acknowledged by the same call.

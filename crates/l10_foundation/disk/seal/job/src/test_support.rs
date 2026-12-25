@@ -36,8 +36,8 @@ pub(crate) fn sandbox(number: u128) -> SandboxId {
     SandboxId::new(Uuid::from_u128(number))
 }
 
-pub(crate) fn order(text: &str) -> PointOrder {
-    PointOrder::new(text).unwrap()
+pub(crate) fn order(number: u64) -> PointOrder {
+    PointOrder::new(number)
 }
 
 /// A name of sandbox 1 with the order "1".
@@ -45,8 +45,16 @@ pub(crate) fn point(text: &str, layer: Option<LayerId>) -> NewPoint {
     NewPoint {
         sandbox: sandbox(1),
         name: name(text),
-        order: order("1"),
+        order: order(1),
         layer,
+    }
+}
+
+/// [`point`] with another order.
+pub(crate) fn point_at(number: u64, text: &str, layer: Option<LayerId>) -> NewPoint {
+    NewPoint {
+        order: order(number),
+        ..point(text, layer)
     }
 }
 

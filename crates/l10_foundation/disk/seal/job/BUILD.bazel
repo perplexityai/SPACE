@@ -32,6 +32,7 @@ space_rust_test(
     srcs = [
         "src/calls.rs",
         "src/calls/tests.rs",
+        "src/calls/tests/repeats.rs",
         "src/file.rs",
         "src/file/tests.rs",
         "src/lib.rs",

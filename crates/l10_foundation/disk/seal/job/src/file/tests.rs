@@ -6,13 +6,13 @@ use rustix::fs::FileType;
 use super::{FILE_NAME, TEMPORARY_NAME, Unreadable, failed_open};
 use crate::queue::{Entry, Job, LayerEntry, PointEntry, Row, Wait, over_limits};
 use crate::test_support::{
-    NOW, VOLUME, id, inode, input, job_dir, layer, name, order, point, sandbox, set_rows_in,
-    waiting_entry,
+    NOW, VOLUME, id, inode, input, job_dir, layer, name, order, point, point_at, sandbox,
+    set_rows_in, waiting_entry,
 };
 use crate::{
-    Durability, Error, InputError, JobDir, MAX_FILE_BYTES, MAX_NAME_BYTES, MAX_ORDER_BYTES,
-    MAX_POINT_BYTES, MAX_POINTS, NewPoint, Report, VolumeId, VolumeInput, acknowledge_dropped,
-    decide, drop_points, left, list_cut, note, unsent,
+    Durability, Error, InputError, JobDir, MAX_FILE_BYTES, MAX_NAME_BYTES, MAX_POINT_BYTES,
+    MAX_POINTS, NewPoint, Report, VolumeId, VolumeInput, acknowledge_dropped, decide, drop_points,
+    left, list_cut, note, unsent,
 };
 
 /// A file that says the row of layer 1 is in, so a reader that uses it shows
@@ -56,7 +56,7 @@ fn what_is_written_is_read_back() {
     note(&dir, &input(&one), Some(point("first", Some(id(1)))), NOW).unwrap();
     let layers = [layer(1), layer(2)];
     let input = input(&layers);
-    note(&dir, &input, Some(point("later", Some(id(2)))), NOW).unwrap();
+    note(&dir, &input, Some(point_at(2, "later", Some(id(2)))), NOW).unwrap();
     set_rows_in(&dir, &input, &[id(2)]);
     let reopened = JobDir::open(temporary.path(), Durability::Durable).unwrap();
     let answer = unsent(&reopened, &input, NOW).unwrap();
@@ -220,7 +220,7 @@ fn too_many_names_in_a_file_make_it_unreadable() {
     let queue = value["queue"].as_array_mut().unwrap();
     for number in 0..1025 {
         queue.push(json!({"point": {
-            "sandbox": sandbox(1), "name": format!("p{number}"), "order": "1",
+            "sandbox": sandbox(1), "name": format!("p{number}"), "order": 1,
             "layer": null, "own": false,
         }}));
     }
@@ -292,7 +292,7 @@ fn a_leftover_of_a_crashed_write_is_not_read_and_the_next_write_removes_it() {
     assert_eq!(answer.report, crate::Report::default());
     assert_eq!(answer.layers.len(), 1);
     assert_eq!(answer.points.len(), 1);
-    note(&dir, &input, Some(point("next", None)), NOW).unwrap();
+    note(&dir, &input, Some(point_at(2, "next", None)), NOW).unwrap();
     assert!(!leftover.exists());
     assert_eq!(unsent(&dir, &input, NOW).unwrap().points.len(), 2);
 }
@@ -309,12 +309,12 @@ fn the_fullest_job_still_fits_in_a_readable_file() {
     let largest = |number: u128| NewPoint {
         sandbox: sandbox(1),
         name: longest(number),
-        order: order(&"\u{1}".repeat(MAX_ORDER_BYTES)),
+        order: order(u64::MAX - 2000 + u64::try_from(number).unwrap()),
         layer: Some(id(255)),
     };
     let mut number = 0;
     let refused = loop {
-        match crate::queue::note(&mut job.queue, &input, largest(number)) {
+        match crate::queue::note(&mut job, &input, largest(number)) {
             Ok(_) => number += 1,
             Err(refused) => break refused,
         }
@@ -332,7 +332,7 @@ fn the_fullest_job_still_fits_in_a_readable_file() {
     assert_eq!(read.points.len() as u128, number);
     let last = read.points.last().unwrap();
     assert_eq!(last.name, longest(number - 1));
-    assert_eq!(last.order, largest(0).order);
+    assert_eq!(last.order, largest(number - 1).order);
 }
 
 #[test]
@@ -405,7 +405,7 @@ fn an_unknown_field_anywhere_makes_the_file_unreadable() {
         .as_array_mut()
         .unwrap()
         .push(json!({"point": {
-            "sandbox": sandbox(1), "name": "p", "order": "1", "layer": null, "own": false,
+            "sandbox": sandbox(1), "name": "p", "order": 1, "layer": null, "own": false,
             "extra": 0,
         }}));
     let mut in_wait = good();
@@ -441,7 +441,9 @@ fn too_many_removals_in_a_file_make_it_unreadable() {
     let mut value = good();
     let queue = value["queue"].as_array_mut().unwrap();
     for number in 0..1025 {
-        queue.push(json!({"drop": {"sandbox": sandbox(1), "name": format!("p{number}")}}));
+        queue.push(json!({"drop": {
+            "sandbox": sandbox(1), "name": format!("p{number}"), "order": 1,
+        }}));
     }
     reads_as(&bytes(&value), Some(Unreadable::TooManyPoints), 1);
 }
@@ -451,7 +453,7 @@ fn a_stored_name_without_its_sandbox_or_order_makes_the_file_unreadable() {
     for missing in ["sandbox", "order"] {
         let mut value = good();
         let mut stored = json!({"point": {
-            "sandbox": sandbox(1), "name": "p", "order": "1", "layer": null, "own": false,
+            "sandbox": sandbox(1), "name": "p", "order": 1, "layer": null, "own": false,
         }});
         stored["point"].as_object_mut().unwrap().remove(missing);
         value["queue"].as_array_mut().unwrap().push(stored);
@@ -459,18 +461,23 @@ fn a_stored_name_without_its_sandbox_or_order_makes_the_file_unreadable() {
     }
 }
 
-/// A waiting name of a given length once written, made up with plain letters.
+/// A waiting name of a given length once written, made up with plain letters
+/// and, past what they can fill, control characters, which take six bytes.
 fn entry_of_len(number: usize, len: usize) -> Entry {
-    let entry = |name_len: usize, order_len: usize| PointEntry {
+    let entry = |control: usize, plain: usize| PointEntry {
         sandbox: sandbox(1),
-        name: name(&format!("{number:04}{}", "n".repeat(name_len))),
-        order: order(&"o".repeat(order_len)),
+        name: name(&format!(
+            "{number:04}{}{}",
+            "\u{1}".repeat(control),
+            "n".repeat(plain)
+        )),
+        order: order(1),
         layer: Some(id(255)),
         own: false,
     };
-    let short = serde_json::to_vec(&entry(0, 1)).unwrap().len();
-    let name_len = (len - short).min(MAX_NAME_BYTES - 4);
-    let entry = entry(name_len, len - short - name_len + 1);
+    let more = len - serde_json::to_vec(&entry(0, 0)).unwrap().len();
+    let control = more.saturating_sub(MAX_NAME_BYTES - 4).div_ceil(5);
+    let entry = entry(control, more - 6 * control);
     assert_eq!(serde_json::to_vec(&entry).unwrap().len(), len);
     Entry::Point(entry)
 }
@@ -502,7 +509,14 @@ fn the_largest_job_the_limits_allow_is_written_and_read_back() {
         tries: u64::MAX,
         not_before_ms: u64::MAX,
     };
-    super::store(&dir, VOLUME, u64::MAX, Job { queue, wait }).unwrap();
+    // As long as an order gets, with one still left for the call below.
+    let highest = Some(order(u64::MAX - 1));
+    let job = Job {
+        queue,
+        wait,
+        highest,
+    };
+    super::store(&dir, VOLUME, u64::MAX, job).unwrap();
     let written = std::fs::read(temporary.path().join(FILE_NAME)).unwrap();
     assert!(written.len() <= MAX_FILE_BYTES, "{}", written.len());
     let read = unsent(&dir, &input, NOW).unwrap();
@@ -511,7 +525,8 @@ fn the_largest_job_the_limits_allow_is_written_and_read_back() {
         (read.layers.len(), read.points.len()),
         (layers.len(), MAX_POINTS)
     );
-    let more = note(&dir, &input, Some(point("q", None)), NOW);
+    let q = point_at(u64::MAX, "q", None);
+    let more = note(&dir, &input, Some(q), NOW);
     assert!(matches!(more, Err(Error::Full)), "{more:?}");
     let after = std::fs::read(temporary.path().join(FILE_NAME)).unwrap();
     assert_eq!(after, written);
@@ -596,7 +611,7 @@ fn a_file_that_was_read_is_never_written_back_too_large_to_read() {
     let waiting = |number| {
         let text = format!("{}{number:03}", "\u{1}".repeat(252));
         let mut new = point(&text, None);
-        new.order = order(&"\u{1}".repeat(255));
+        new.order = order(u64::MAX);
         waiting_entry(new)
     };
     let job = Job {
@@ -703,7 +718,7 @@ fn is_refused_by_every_call_and_left(value: &Value) {
     let input = input(&layers);
     let results = [
         note(&dir, &input, Some(point("n", None)), NOW).map(drop),
-        drop_points(&dir, &input, &[(sandbox(1), name("n"))], NOW).map(drop),
+        drop_points(&dir, &input, &[(sandbox(1), name("n"), order(1))], NOW).map(drop),
         decide(&dir, &input, NOW).map(drop),
         unsent(&dir, &input, NOW).map(drop),
         left(&dir, &input, NOW).map(drop),
@@ -753,4 +768,12 @@ fn a_newer_version_under_a_lower_bind_counter_is_refused_and_left_as_it_is() {
 #[test]
 fn a_newer_version_under_a_higher_bind_counter_is_refused_and_left_as_it_is() {
     is_refused_by_every_call_and_left(&version_2("bind_counter", json!(4)));
+}
+
+#[test]
+fn an_order_written_as_text_makes_the_file_unreadable() {
+    let mut value = good();
+    let stored = json!({"drop": {"sandbox": sandbox(1), "name": "p", "order": "1"}});
+    value["queue"].as_array_mut().unwrap().push(stored);
+    reads_as(&bytes(&value), Some(Unreadable::Malformed), 1);
 }

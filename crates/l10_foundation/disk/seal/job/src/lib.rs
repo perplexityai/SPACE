@@ -12,12 +12,34 @@
 //! starts no thread and no timer and keeps no global state.
 //!
 //! Every call here is safe to repeat with the layers the caller has now, after
-//! a crash or an error as well. In [`Durability::Durable`] mode, what a call
-//! that returns `Ok` took from the file or wrote to it is synced to disk.
+//! a crash or an error as well. While the progress file lasts, a repeat never
+//! brings back a name that was removed or dropped. It never removes a newer
+//! point, given the receiver's rule for removals below. In
+//! [`Durability::Durable`] mode, what a call that returns `Ok` took from the
+//! file or wrote to it is synced to disk.
 //!
 //! A name forgotten before it was sent, because its layer went, is kept in the
 //! file and named in every [`Report`] until [`acknowledge_dropped`] is told of
 //! it.
+//!
+//! Every point of a volume has a [`PointOrder`], a number the caller raises for
+//! each new point. The file keeps the highest one it has taken, and no list of
+//! finished points. So the caller must repeat a [`note`] until it answers `Ok`
+//! or [`InputError::PointNotKnown`] before it gives or removes a higher order
+//! of the same volume. `PointNotKnown` never means that the name was kept.
+//!
+//! Two limits follow from keeping one number:
+//!
+//! - A [`drop_points`] repeated after its removal has left the file queues the
+//!   removal again. No waiting name of a higher order is touched, but whoever
+//!   receives the removal must remove only points whose order is not above the
+//!   removal's.
+//! - A [`note`] repeated after its point has left the file, sent or removed,
+//!   answers [`InputError::PointNotKnown`], also when the first answer was lost.
+//!
+//! The number is part of the progress file. A file that is lost, unreadable or
+//! under a lower bind counter loses it with the rest, owed removals too, and a
+//! name given before is then taken as new.
 
 mod calls;
 mod file;
@@ -29,9 +51,9 @@ pub use file::Unreadable;
 pub use pplx_space_atomic_file::Durability;
 pub use types::{
     Act, Decision, Error, InputError, JobDir, LayerId, Left, LeftLayer, LocalLayer, MAX_FILE_BYTES,
-    MAX_FILE_NAME_BYTES, MAX_LAYERS, MAX_NAME_BYTES, MAX_ORDER_BYTES, MAX_POINT_BYTES, MAX_POINTS,
-    NameError, NewPoint, OrderError, PointName, PointOrder, Report, SandboxId, Step, Unsent,
-    UnsentDrop, UnsentLayer, UnsentPoint, VolumeId, VolumeInput,
+    MAX_FILE_NAME_BYTES, MAX_LAYERS, MAX_NAME_BYTES, MAX_POINT_BYTES, MAX_POINTS, NameError,
+    NewPoint, PointName, PointOrder, Report, SandboxId, Step, Unsent, UnsentDrop, UnsentLayer,
+    UnsentPoint, VolumeId, VolumeInput,
 };
 
 #[cfg(test)]

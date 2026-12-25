@@ -9,7 +9,7 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
 use serde::{Deserialize, Serialize};
 
 use crate::queue::{self, Entry, Job, Wait};
-use crate::{Durability, JobDir, MAX_FILE_BYTES, MAX_LAYERS, VolumeId};
+use crate::{Durability, JobDir, MAX_FILE_BYTES, MAX_LAYERS, PointOrder, VolumeId};
 
 pub(crate) const FILE_NAME: &str = "seal-job";
 pub(crate) const TEMPORARY_NAME: &str = ".seal-job.tmp";
@@ -88,6 +88,7 @@ struct Stored {
     version: u64,
     volume: VolumeId,
     bind_counter: u64,
+    highest: Option<PointOrder>,
     queue: Vec<Entry>,
     wait: Wait,
 }
@@ -254,6 +255,7 @@ fn parse(bytes: &[u8], volume: VolumeId, bind_counter: u64) -> Loaded {
     Loaded::Job(Job {
         queue: stored.queue,
         wait: stored.wait,
+        highest: stored.highest,
     })
 }
 
@@ -262,6 +264,7 @@ pub(crate) fn store(dir: &JobDir, volume: VolumeId, bind_counter: u64, job: Job)
         version: VERSION,
         volume,
         bind_counter,
+        highest: job.highest,
         queue: job.queue,
         wait: job.wait,
     })?;

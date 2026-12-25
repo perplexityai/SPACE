@@ -13,6 +13,8 @@ use crate::{
 pub(crate) struct Job {
     pub(crate) queue: Vec<Entry>,
     pub(crate) wait: Wait,
+    /// The highest order a queued name or a removal has had.
+    pub(crate) highest: Option<PointOrder>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,8 +58,8 @@ pub(crate) struct PointEntry {
     pub(crate) name: PointName,
     pub(crate) order: PointOrder,
     pub(crate) layer: Option<LayerId>,
-    /// The layer was in the input when the name was queued, so the name goes
-    /// when the layer does.
+    /// The layer has been in the input since the name was queued, so the name
+    /// goes when the layer does.
     pub(crate) own: bool,
 }
 
@@ -78,6 +80,7 @@ pub(crate) struct DroppedEntry {
 pub(crate) struct DropEntry {
     pub(crate) sandbox: SandboxId,
     pub(crate) name: PointName,
+    pub(crate) order: PointOrder,
 }
 
 #[derive(Debug, Default)]
@@ -99,6 +102,8 @@ pub(crate) enum Refused {
     Full,
     NotNewest(LayerId),
     Changed(PointName),
+    Removed(PointName),
+    NotKnown(PointName),
 }
 
 /// The waiting names, removals and records would pass their limits.
@@ -114,7 +119,7 @@ pub(crate) fn sync(
     let present: HashSet<LayerId> = input.layers.iter().map(|layer| layer.id).collect();
     let mut synced = Synced::default();
     let mut known = HashSet::new();
-    queue.retain(|entry| match entry {
+    queue.retain_mut(|entry| match entry {
         Entry::Layer(layer) if present.contains(&layer.id) => {
             known.insert(layer.id);
             true
@@ -124,7 +129,11 @@ pub(crate) fn sync(
             false
         }
         Entry::Point(point) => {
-            let gone = point.own && point.layer.is_some_and(|id| !present.contains(&id));
+            let listed = point.layer.map(|id| present.contains(&id));
+            // Also a name that was queued before its layer was listed. The
+            // layer is new to the file then, so this call writes the mark.
+            point.own |= listed == Some(true);
+            let gone = point.own && listed == Some(false);
             if gone {
                 synced.dropped_points.push(unsent_point(point));
             }
@@ -169,7 +178,7 @@ fn unsent_point(point: &PointEntry) -> UnsentPoint {
     UnsentPoint {
         sandbox: point.sandbox,
         name: point.name.clone(),
-        order: point.order.clone(),
+        order: point.order,
         layer: point.layer,
     }
 }
@@ -189,7 +198,7 @@ pub(crate) fn dropped(queue: &[Entry]) -> Vec<UnsentPoint> {
             Entry::Dropped(dropped) => Some(UnsentPoint {
                 sandbox: dropped.sandbox,
                 name: dropped.name.clone(),
-                order: dropped.order.clone(),
+                order: dropped.order,
                 layer: dropped.layer,
             }),
             Entry::Layer(_) | Entry::Point(_) | Entry::Drop(_) => None,
@@ -202,7 +211,7 @@ fn keep_record(queue: &mut Vec<Entry>, forgotten: &[UnsentPoint]) {
         Entry::Dropped(DroppedEntry {
             sandbox: point.sandbox,
             name: point.name.clone(),
-            order: point.order.clone(),
+            order: point.order,
             layer: point.layer,
         })
     }));
@@ -253,27 +262,40 @@ pub(crate) fn over_limits<'a>(entries: impl Iterator<Item = &'a Entry>) -> bool 
 /// file a repeat of a row call writes no name, and a refused name would hold
 /// the row back. A name already waiting for the same sandbox and layer is
 /// accepted again with the same order, also when its layer is no longer the
-/// newest, so that a repeated call stays good; with another order it is
-/// refused. Returns whether the queue changed.
-pub(crate) fn note(
-    queue: &mut Vec<Entry>,
-    input: &VolumeInput<'_>,
-    new: NewPoint,
-) -> Result<bool, Refused> {
+/// newest, so that a repeated call stays good. Anything else with an order not
+/// above the highest taken adds nothing. Returns whether the queue changed.
+pub(crate) fn note(job: &mut Job, input: &VolumeInput<'_>, new: NewPoint) -> Result<bool, Refused> {
     let NewPoint {
         sandbox,
         name,
         order,
         layer,
     } = new;
-    let waiting = points(queue)
+    let waiting = points(&job.queue)
         .find(|point| point.sandbox == sandbox && point.name == name && point.layer == layer);
-    if let Some(waiting) = waiting {
-        return if waiting.order == order {
-            Ok(false)
+    if waiting.is_some_and(|waiting| waiting.order == order) {
+        return Ok(false);
+    }
+    if job.highest.is_some_and(|highest| order <= highest) {
+        let on_record = job.queue.iter().any(|entry| {
+            matches!(entry, Entry::Dropped(dropped) if dropped.sandbox == sandbox
+                && dropped.name == name
+                && dropped.order == order
+                && dropped.layer == layer)
+        });
+        if on_record {
+            return Ok(false);
+        }
+        let owed = drops(&job.queue)
+            .any(|drop| drop.sandbox == sandbox && drop.name == name && drop.order >= order);
+        return Err(if owed {
+            Refused::Removed(name)
         } else {
-            Err(Refused::Changed(name))
-        };
+            Refused::NotKnown(name)
+        });
+    }
+    if waiting.is_some() {
+        return Err(Refused::Changed(name));
     }
     let older = input
         .layers
@@ -292,42 +314,60 @@ pub(crate) fn note(
         layer,
         own,
     });
-    if over_limits(queue.iter().chain([&point])) {
+    if over_limits(job.queue.iter().chain([&point])) {
         return Err(Refused::Full);
     }
-    queue.push(point);
+    job.queue.push(point);
+    job.highest = Some(order);
     Ok(true)
 }
 
-/// For each pair in order: takes every waiting name with that sandbox and
-/// name out of the queue, then queues one removal at the end unless an equal
-/// one waits. The removal is queued whether or not a name was waiting,
-/// because the file cannot tell a name never sent from one sent with the
-/// answer lost. Returns whether the queue changed. On [`Full`] the queue is
-/// partly changed and must not be written.
+/// For each name in order: takes every waiting name with that sandbox and name
+/// and an order not above the given one out of the queue, then sees that a
+/// removal of at least that order waits. An owed removal of the name keeps its
+/// place and takes the higher order; otherwise one goes to the end. The removal
+/// is owed whether or not a name was waiting, because the file cannot tell a
+/// name never sent from one sent with the answer lost. Returns whether the job
+/// changed. On [`Full`] the job is partly changed and must not be written.
 pub(crate) fn drop_points(
-    queue: &mut Vec<Entry>,
-    names: &[(SandboxId, PointName)],
+    job: &mut Job,
+    names: &[(SandboxId, PointName, PointOrder)],
 ) -> Result<bool, Full> {
     let mut changed = false;
-    for (sandbox, name) in names {
-        let before = queue.len();
-        queue.retain(|entry| {
-            !matches!(entry, Entry::Point(point) if point.sandbox == *sandbox && point.name == *name)
+    for (sandbox, name, order) in names {
+        let before = job.queue.len();
+        job.queue.retain(|entry| {
+            !matches!(entry, Entry::Point(point) if point.sandbox == *sandbox
+                && point.name == *name
+                && point.order <= *order)
         });
-        changed |= queue.len() != before;
-        let removal = DropEntry {
-            sandbox: *sandbox,
-            name: name.clone(),
-        };
-        let waiting = drops(queue).any(|drop| *drop == removal);
-        if !waiting {
-            queue.push(Entry::Drop(removal));
+        changed |= job.queue.len() != before;
+        let owed = job.queue.iter_mut().find_map(|entry| match entry {
+            Entry::Drop(drop) if drop.sandbox == *sandbox && drop.name == *name => Some(drop),
+            _ => None,
+        });
+        match owed {
+            Some(owed) if owed.order >= *order => {}
+            Some(owed) => {
+                owed.order = *order;
+                changed = true;
+            }
+            None => {
+                job.queue.push(Entry::Drop(DropEntry {
+                    sandbox: *sandbox,
+                    name: name.clone(),
+                    order: *order,
+                }));
+                changed = true;
+            }
+        }
+        if job.highest < Some(*order) {
+            job.highest = Some(*order);
             changed = true;
         }
     }
     // Only the end state counts, so that taking a name out makes room.
-    if changed && over_limits(queue.iter()) {
+    if changed && over_limits(job.queue.iter()) {
         return Err(Full);
     }
     Ok(changed)
@@ -348,7 +388,7 @@ pub(crate) fn decide(job: &Job, dir: &JobDir, input: &VolumeInput<'_>, now_ms: u
             layer: point.layer,
             sandbox: point.sandbox,
             name: point.name.clone(),
-            order: point.order.clone(),
+            order: point.order,
         }),
         Entry::Drop(drop) => Some(Act::DropPoint {
             volume: input.volume,
@@ -356,6 +396,7 @@ pub(crate) fn decide(job: &Job, dir: &JobDir, input: &VolumeInput<'_>, now_ms: u
             list_version: input.list_version,
             sandbox: drop.sandbox,
             name: drop.name.clone(),
+            order: drop.order,
         }),
         Entry::Layer(entry) if entry.row == Row::Unsent => {
             local(entry.id).map(|layer| Act::Commit {
@@ -401,6 +442,7 @@ pub(crate) fn unsent(
         .map(|drop| UnsentDrop {
             sandbox: drop.sandbox,
             name: drop.name.clone(),
+            order: drop.order,
         })
         .collect();
     (unsent_layers, unsent_points, unsent_drops)

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use super::{Entry, Job, Refused, Row, Wait, drop_points, note, sync};
 use crate::test_support::{
-    NOW, VOLUME, id, input, job_dir, layer, name, order, point, sandbox, waiting_entry,
+    NOW, VOLUME, id, input, job_dir, layer, name, order, point, point_at, sandbox, waiting_entry,
 };
 use crate::{Act, InputError, MAX_POINT_BYTES, MAX_POINTS, PointName, Step, UnsentPoint};
 
@@ -16,8 +16,10 @@ fn synced(layers: &[crate::LocalLayer]) -> Job {
     job
 }
 
+/// Notes a name with the next order.
 fn add(job: &mut Job, layers: &[crate::LocalLayer], text: &str, layer: Option<u128>) -> bool {
-    note(&mut job.queue, &input(layers), point(text, layer.map(id))).unwrap()
+    let next = job.highest.map_or(1, |highest| highest.get() + 1);
+    note(job, &input(layers), point_at(next, text, layer.map(id))).unwrap()
 }
 
 fn step(job: &Job, layers: &[crate::LocalLayer], now_ms: u64) -> Step {
@@ -59,7 +61,7 @@ fn a_layer_that_is_gone_takes_its_own_names_with_it() {
         [UnsentPoint {
             sandbox: sandbox(1),
             name: name("own"),
-            order: order("1"),
+            order: order(1),
             layer: Some(id(1)),
         }]
     );
@@ -146,7 +148,7 @@ fn a_name_goes_before_a_row_queued_after_it() {
             layer: Some(id(1)),
             sandbox: sandbox(1),
             name: name("between"),
-            order: order("1"),
+            order: order(1),
         })
     );
 }
@@ -211,7 +213,7 @@ fn a_name_over_the_count_limit_is_refused() {
     let waiting = |number| waiting_entry(point(&format!("p{number}"), None));
     job.queue = (0..MAX_POINTS).map(waiting).collect();
     let before = job.clone();
-    let result = note(&mut job.queue, &input(&[]), point("one more", None));
+    let result = note(&mut job, &input(&[]), point("one more", None));
     assert_eq!(result, Err(Refused::Full));
     assert_eq!(job, before);
 }
@@ -226,12 +228,7 @@ fn names_over_the_byte_budget_are_refused() {
     let each = super::waiting_len(&entry(0)).unwrap();
     let mut queued = MAX_POINT_BYTES / each - 2;
     job.queue = (0..queued).map(entry).collect();
-    while note(
-        &mut job.queue,
-        &input(&[]),
-        point(long(queued).as_str(), None),
-    ) == Ok(true)
-    {
+    while note(&mut job, &input(&[]), point(long(queued).as_str(), None)) == Ok(true) {
         queued += 1;
         assert!(queued < MAX_POINTS, "the byte budget never refused");
     }
@@ -240,7 +237,7 @@ fn names_over_the_byte_budget_are_refused() {
 }
 
 fn remove(job: &mut Job, text: &str) {
-    drop_points(&mut job.queue, &[(sandbox(1), name(text))]).unwrap();
+    drop_points(job, &[(sandbox(1), name(text), order(1))]).unwrap();
 }
 
 #[test]

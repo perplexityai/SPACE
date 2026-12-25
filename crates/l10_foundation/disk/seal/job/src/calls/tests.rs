@@ -1,12 +1,12 @@
 use crate::file::{FILE_NAME, TEMPORARY_NAME};
 use crate::test_support::{
-    NOW, fill_with_names, id, inode, input, job_dir, layer, name, order, point, sandbox,
+    NOW, fill_with_names, id, inode, input, job_dir, layer, name, order, point, point_at, sandbox,
     set_rows_in, take_synced,
 };
 use crate::{
-    Act, Durability, Error, InputError, JobDir, LeftLayer, MAX_POINTS, NewPoint, PointName, Report,
-    SandboxId, Step, UnsentDrop, UnsentPoint, VolumeInput, acknowledge_dropped, decide,
-    drop_points, left, list_cut, note, unsent,
+    Act, Durability, Error, InputError, JobDir, LeftLayer, MAX_POINTS, NewPoint, PointName,
+    PointOrder, Report, SandboxId, Step, UnsentDrop, UnsentPoint, VolumeInput, acknowledge_dropped,
+    decide, drop_points, left, list_cut, note, unsent,
 };
 
 #[test]
@@ -22,7 +22,7 @@ fn the_name_of_a_new_seal_is_a_point_of_its_own() {
         [UnsentPoint {
             sandbox: sandbox(1),
             name: name("seal"),
-            order: order("1"),
+            order: order(1),
             layer: Some(id(1)),
         }]
     );
@@ -40,8 +40,14 @@ fn a_name_must_point_at_the_newest_of_the_listed_layers() {
     ));
     assert!(!temporary.path().join(crate::file::FILE_NAME).exists());
     note(&dir, &input, Some(point("newest", Some(id(2)))), NOW).unwrap();
-    note(&dir, &input, Some(point("elsewhere", Some(id(40)))), NOW).unwrap();
-    note(&dir, &input, Some(point("bare", None)), NOW).unwrap();
+    note(
+        &dir,
+        &input,
+        Some(point_at(2, "elsewhere", Some(id(40)))),
+        NOW,
+    )
+    .unwrap();
+    note(&dir, &input, Some(point_at(3, "bare", None)), NOW).unwrap();
     assert_eq!(unsent(&dir, &input, NOW).unwrap().points.len(), 3);
 }
 
@@ -50,7 +56,7 @@ fn names_for_a_layer_elsewhere_or_for_no_layer_are_queued() {
     let (_temporary, dir) = job_dir();
     let input = input(&[]);
     note(&dir, &input, Some(point("elsewhere", Some(id(40)))), NOW).unwrap();
-    note(&dir, &input, Some(point("bare", None)), NOW).unwrap();
+    note(&dir, &input, Some(point_at(2, "bare", None)), NOW).unwrap();
     assert_eq!(unsent(&dir, &input, NOW).unwrap().points.len(), 2);
 }
 
@@ -126,7 +132,7 @@ fn list_cut_removes_layers_and_every_name_for_them_and_can_repeat() {
     note(
         &dir,
         &input(&[layer(1)]),
-        Some(point("own", Some(id(1)))),
+        Some(point_at(2, "own", Some(id(1)))),
         NOW,
     )
     .unwrap();
@@ -134,13 +140,13 @@ fn list_cut_removes_layers_and_every_name_for_them_and_can_repeat() {
     let after = [layer(2)];
     let report = list_cut(&dir, &input(&after), &[id(1)], NOW).unwrap();
     assert_eq!(report.dropped_layers, [id(1)]);
-    let taken = |text| UnsentPoint {
+    let taken = |text, at| UnsentPoint {
         sandbox: sandbox(1),
         name: name(text),
-        order: order("1"),
+        order: order(at),
         layer: Some(id(1)),
     };
-    assert_eq!(report.dropped_points, [taken("own"), taken("early")]);
+    assert_eq!(report.dropped_points, [taken("early", 1), taken("own", 2)]);
     let written = inode(&temporary);
     list_cut(&dir, &input(&after), &[id(1)], NOW).unwrap();
     assert_eq!(inode(&temporary), written);
@@ -233,12 +239,21 @@ fn a_waiting_name_given_again_after_a_newer_layer_is_accepted() {
     assert_eq!(unsent(&dir, &input(&two), NOW).unwrap().points.len(), 1);
 }
 
-fn removal(number: u128, text: &str) -> (SandboxId, PointName) {
-    (sandbox(number), name(text))
+fn removal(number: u128, text: &str) -> (SandboxId, PointName, PointOrder) {
+    removal_at(1, number, text)
+}
+
+fn removal_at(at: u64, number: u128, text: &str) -> (SandboxId, PointName, PointOrder) {
+    (sandbox(number), name(text), order(at))
 }
 
 fn owed(number: u128, text: &str) -> UnsentDrop {
+    owed_at(1, number, text)
+}
+
+fn owed_at(at: u64, number: u128, text: &str) -> UnsentDrop {
     UnsentDrop {
+        order: order(at),
         sandbox: sandbox(number),
         name: name(text),
     }
@@ -250,20 +265,20 @@ fn a_waiting_name_is_dropped_and_never_sent() {
     let layers = [layer(1)];
     let input = input(&layers);
     note(&dir, &input, Some(point("gone", Some(id(1)))), NOW).unwrap();
-    note(&dir, &input, Some(point("gone", None)), NOW).unwrap();
-    note(&dir, &input, Some(point("kept", None)), NOW).unwrap();
-    drop_points(&dir, &input, &[removal(1, "gone")], NOW).unwrap();
+    note(&dir, &input, Some(point_at(2, "gone", None)), NOW).unwrap();
+    note(&dir, &input, Some(point_at(3, "kept", None)), NOW).unwrap();
+    drop_points(&dir, &input, &[removal_at(2, 1, "gone")], NOW).unwrap();
     let answer = unsent(&dir, &input, NOW).unwrap();
     assert_eq!(
         answer.points,
         [UnsentPoint {
             sandbox: sandbox(1),
             name: name("kept"),
-            order: order("1"),
+            order: order(3),
             layer: None,
         }]
     );
-    assert_eq!(answer.drops, [owed(1, "gone")]);
+    assert_eq!(answer.drops, [owed_at(2, 1, "gone")]);
 }
 
 #[test]
@@ -279,6 +294,7 @@ fn a_name_never_noted_still_queues_a_removal() {
             list_version: 11,
             sandbox: sandbox(1),
             name: name("unknown"),
+            order: order(1),
         })
     );
 }
@@ -386,7 +402,7 @@ fn the_same_name_with_another_order_is_refused_and_nothing_is_written() {
     // A newer layer is there, which would otherwise be written.
     let two = [layer(1), layer(2)];
     let mut changed = point("n", Some(id(1)));
-    changed.order = order("2");
+    changed.order = order(2);
     let result = note(&dir, &input(&two), Some(changed), NOW);
     assert!(matches!(
         result,
@@ -402,6 +418,7 @@ fn the_same_name_of_another_sandbox_is_queued_and_outlives_the_drop_of_the_first
     note(&dir, &input, Some(point("n", None)), NOW).unwrap();
     let mut other = point("n", None);
     other.sandbox = sandbox(2);
+    other.order = order(2);
     note(&dir, &input, Some(other), NOW).unwrap();
     assert_eq!(unsent(&dir, &input, NOW).unwrap().points.len(), 2);
     drop_points(&dir, &input, &[removal(1, "n")], NOW).unwrap();
@@ -417,7 +434,7 @@ fn the_sandbox_and_order_of_a_name_arrive_unchanged() {
     let new = NewPoint {
         sandbox: sandbox(9),
         name: name("n"),
-        order: order("0007/b"),
+        order: order(u64::MAX),
         layer: Some(id(40)),
     };
     note(&dir, &input, Some(new), NOW).unwrap();
@@ -426,7 +443,7 @@ fn the_sandbox_and_order_of_a_name_arrive_unchanged() {
         [UnsentPoint {
             sandbox: sandbox(9),
             name: name("n"),
-            order: order("0007/b"),
+            order: order(u64::MAX),
             layer: Some(id(40)),
         }]
     );
@@ -439,7 +456,7 @@ fn the_sandbox_and_order_of_a_name_arrive_unchanged() {
             layer: Some(id(40)),
             sandbox: sandbox(9),
             name: name("n"),
-            order: order("0007/b"),
+            order: order(u64::MAX),
         })
     );
 }
@@ -448,7 +465,7 @@ fn the_sandbox_and_order_of_a_name_arrive_unchanged() {
 fn names_that_go_with_their_layer_are_reported_whole_and_in_queue_order() {
     let (_temporary, dir) = job_dir();
     let one = [layer(1)];
-    let went = [(3, "b", "20"), (2, "a", "10")];
+    let went = [(3, "b", 10), (2, "a", 20)];
     for (number, text, at) in went {
         let new = NewPoint {
             sandbox: sandbox(number),
@@ -536,7 +553,7 @@ fn list_cut_names_a_name_whose_layer_was_never_listed() {
         [UnsentPoint {
             sandbox: sandbox(1),
             name: name("early"),
-            order: order("1"),
+            order: order(1),
             layer: Some(id(40)),
         }]
     );
@@ -588,7 +605,7 @@ fn a_name_given_again_for_a_newer_layer_waits_beside_the_first() {
     let first = point("latest", Some(id(1)));
     note(&dir, &input(&one), Some(first), NOW).unwrap();
     let two = [layer(1), layer(2)];
-    let second = point("latest", Some(id(2)));
+    let second = point_at(2, "latest", Some(id(2)));
     note(&dir, &input(&two), Some(second), NOW).unwrap();
     let answer = unsent(&dir, &input(&two), NOW).unwrap();
     let layers: Vec<_> = answer.points.iter().map(|p| p.layer).collect();
@@ -596,16 +613,16 @@ fn a_name_given_again_for_a_newer_layer_waits_beside_the_first() {
 }
 
 #[test]
-fn a_name_given_again_after_its_removal_is_taken_out_by_the_next_drop() {
+fn a_newer_name_given_after_a_removal_is_taken_out_by_its_own_drop() {
     let (_temporary, dir) = job_dir();
     let input = input(&[]);
     drop_points(&dir, &input, &[removal(1, "n")], NOW).unwrap();
-    note(&dir, &input, Some(point("n", None)), NOW).unwrap();
-    // The removal already waits, so taking the name out is the only change.
-    drop_points(&dir, &input, &[removal(1, "n")], NOW).unwrap();
+    note(&dir, &input, Some(point_at(2, "n", None)), NOW).unwrap();
+    // The removal already waits, and now covers the newer point too.
+    drop_points(&dir, &input, &[removal_at(2, 1, "n")], NOW).unwrap();
     let answer = unsent(&dir, &input, NOW).unwrap();
     assert!(answer.points.is_empty());
-    assert_eq!(answer.drops, [owed(1, "n")]);
+    assert_eq!(answer.drops, [owed_at(2, 1, "n")]);
 }
 
 #[test]
@@ -704,12 +721,12 @@ fn a_caller_with_a_lower_bind_counter_does_not_replace_the_file() {
         ..older
     };
     drop_points(&dir, &newer, &[removal(1, "n")], NOW).unwrap();
-    note(&dir, &newer, Some(point("m", None)), NOW).unwrap();
+    note(&dir, &newer, Some(point_at(2, "m", None)), NOW).unwrap();
     let before = stat(&temporary);
     let kept = bytes(&temporary);
     // Whatever the older caller is answered, it must not write.
     let _answer = decide(&dir, &older, NOW);
-    let _answer = note(&dir, &older, Some(point("late", None)), NOW);
+    let _answer = note(&dir, &older, Some(point_at(3, "late", None)), NOW);
     let _answer = drop_points(&dir, &older, &[removal(1, "late")], NOW);
     let _answer = list_cut(&dir, &older, &[id(40)], NOW);
     assert_eq!(stat(&temporary), before);
@@ -732,7 +749,7 @@ fn every_call_of_a_caller_with_a_lower_bind_counter_is_refused_by_name_and_write
         ..older
     };
     drop_points(&dir, &newer, &[removal(1, "n")], NOW).unwrap();
-    note(&dir, &newer, Some(point("m", None)), NOW).unwrap();
+    note(&dir, &newer, Some(point_at(2, "m", None)), NOW).unwrap();
     let kept = bytes(&temporary);
     // Each of these names another thing than a lower bind counter.
     let named_today = |error: &Error| {
@@ -749,6 +766,8 @@ fn every_call_of_a_caller_with_a_lower_bind_counter_is_refused_by_name_and_write
                         | InputError::StillListed { .. }
                         | InputError::PointChanged { .. }
                         | InputError::PointNotNewest { .. }
+                        | InputError::PointRemoved { .. }
+                        | InputError::PointNotKnown { .. }
                 )
         )
     };
@@ -803,7 +822,7 @@ fn every_call_of_a_caller_with_a_lower_bind_counter_is_refused_by_name_and_write
 /// Each call, over the layer of the input.
 type Call = fn(&JobDir, &VolumeInput<'_>) -> Result<(), Error>;
 
-const CALLS: [(&str, Call); 6] = [
+const CALLS: [(&str, Call); 7] = [
     ("note", |dir, input| note(dir, input, None, NOW).map(drop)),
     ("drop_points", |dir, input| {
         drop_points(dir, input, &[], NOW).map(drop)
@@ -813,6 +832,9 @@ const CALLS: [(&str, Call); 6] = [
     ("left", |dir, input| left(dir, input, NOW).map(drop)),
     ("list_cut", |dir, input| {
         list_cut(dir, input, &[], NOW).map(drop)
+    }),
+    ("acknowledge_dropped", |dir, input| {
+        acknowledge_dropped(dir, input, &[], NOW).map(drop)
     }),
 ];
 
@@ -876,16 +898,22 @@ fn forgotten(text: &str, layer: u128) -> UnsentPoint {
     UnsentPoint {
         sandbox: sandbox(1),
         name: name(text),
-        order: order("1"),
+        order: order(if text == "own" { 2 } else { 1 }),
         layer: Some(id(layer)),
     }
 }
 
-/// Queues "own" and "early" for layer 1; only "own" goes in with it.
+/// Queues "early" for layer 1 before it is listed, and "own" once it is.
 fn two_names_for_layer_1(dir: &JobDir) {
     note(dir, &input(&[]), Some(point("early", Some(id(1)))), NOW).unwrap();
     let one = [layer(1)];
-    note(dir, &input(&one), Some(point("own", Some(id(1)))), NOW).unwrap();
+    note(
+        dir,
+        &input(&one),
+        Some(point_at(2, "own", Some(id(1)))),
+        NOW,
+    )
+    .unwrap();
 }
 
 /// What every call that reports says is dropped.
@@ -906,7 +934,10 @@ fn a_name_lost_with_its_layer_is_reported_until_acknowledged() {
     two_names_for_layer_1(&dir);
     note(&dir, &input(&[]), None, NOW).unwrap();
     for report in reports(&dir, &input(&[])) {
-        assert_eq!(report.dropped_points, [forgotten("own", 1)]);
+        assert_eq!(
+            report.dropped_points,
+            [forgotten("early", 1), forgotten("own", 1)]
+        );
     }
 }
 
@@ -916,7 +947,7 @@ fn a_cut_name_is_reported_until_acknowledged_and_never_sent() {
     two_names_for_layer_1(&dir);
     let none = input(&[]);
     list_cut(&dir, &none, &[id(1)], NOW).unwrap();
-    let both = [forgotten("own", 1), forgotten("early", 1)];
+    let both = [forgotten("early", 1), forgotten("own", 1)];
     for report in reports(&dir, &none) {
         assert_eq!(report.dropped_points, both);
     }
@@ -953,7 +984,7 @@ fn an_acknowledgement_takes_only_the_record_it_names_in_full() {
     let near = [
         other(|point| point.sandbox = sandbox(2)),
         other(|point| point.name = name("other")),
-        other(|point| point.order = order("2")),
+        other(|point| point.order = order(3)),
         other(|point| point.layer = None),
     ];
     let report = acknowledge_dropped(&dir, &none, &near, NOW).unwrap();
@@ -966,10 +997,11 @@ fn dropped_names_take_room_until_acknowledged() {
     fill_with_names(&dir, &input(&[]), MAX_POINTS - 1);
     note(&dir, &input(&[]), Some(point("cut", Some(id(1)))), NOW).unwrap();
     let report = list_cut(&dir, &input(&[]), &[id(1)], NOW).unwrap();
-    let refused = note(&dir, &input(&[]), Some(point("more", None)), NOW);
+    let more = || Some(point_at(2, "more", None));
+    let refused = note(&dir, &input(&[]), more(), NOW);
     assert!(matches!(refused, Err(Error::Full)));
     acknowledge_dropped(&dir, &input(&[]), &report.dropped_points, NOW).unwrap();
-    note(&dir, &input(&[]), Some(point("more", None)), NOW).unwrap();
+    note(&dir, &input(&[]), more(), NOW).unwrap();
 }
 
 #[test]
@@ -996,3 +1028,89 @@ fn a_directory_path_that_names_something_else_is_refused() {
         }
     }
 }
+
+#[test]
+fn a_cut_leaves_the_names_of_other_layers_and_of_no_layer_waiting() {
+    let (_temporary, dir) = job_dir();
+    let one = [layer(1)];
+    let both = [layer(1), layer(2)];
+    note(&dir, &input(&one), Some(point("gone", Some(id(1)))), NOW).unwrap();
+    let kept = Some(point_at(2, "kept", Some(id(2))));
+    note(&dir, &input(&both), kept, NOW).unwrap();
+    note(&dir, &input(&both), Some(point_at(3, "free", None)), NOW).unwrap();
+    let after = [layer(2)];
+    let report = list_cut(&dir, &input(&after), &[id(1)], NOW).unwrap();
+    let taken: Vec<_> = report.dropped_points.iter().map(|p| p.layer).collect();
+    assert_eq!(taken, [Some(id(1))]);
+    let points = unsent(&dir, &input(&after), NOW).unwrap().points;
+    let waiting: Vec<_> = points.iter().map(|p| p.layer).collect();
+    assert_eq!(waiting, [Some(id(2)), None]);
+}
+
+#[test]
+fn a_cut_that_takes_out_no_name_still_writes_that_the_layer_left() {
+    let (_temporary, dir) = job_dir();
+    let both = [layer(1), layer(2)];
+    note(&dir, &input(&both), None, NOW).unwrap();
+    let after = [layer(2)];
+    let report = list_cut(&dir, &input(&after), &[id(1)], NOW).unwrap();
+    assert_eq!(report.dropped_layers, [id(1)]);
+    let again = unsent(&dir, &input(&after), NOW).unwrap().report;
+    assert!(again.dropped_layers.is_empty());
+}
+
+#[test]
+fn a_repeated_name_still_takes_in_a_newer_layer() {
+    let (_temporary, dir) = job_dir();
+    let one = [layer(1)];
+    let seal = point("seal", Some(id(1)));
+    note(&dir, &input(&one), Some(seal.clone()), NOW).unwrap();
+    let two = [layer(1), layer(2)];
+    note(&dir, &input(&two), Some(seal), NOW + 10).unwrap();
+    let owed = left(&dir, &input(&two), NOW + 20).unwrap();
+    assert_eq!(owed.layers[1].since_ms, NOW + 10);
+}
+
+#[test]
+fn drop_points_reports_a_layer_that_left() {
+    let (_temporary, dir) = job_dir();
+    let both = [layer(1), layer(2)];
+    note(&dir, &input(&both), None, NOW).unwrap();
+    let after = [layer(2)];
+    let report = drop_points(&dir, &input(&after), &[], NOW).unwrap();
+    assert_eq!(report.dropped_layers, [id(1)]);
+}
+
+#[test]
+fn a_cut_that_takes_a_name_keeps_the_removal_that_waits() {
+    let one = [layer(1)];
+    // The layer leaves the input with this cut, or was never in it.
+    for before in [&one[..], &[]] {
+        let (_temporary, dir) = job_dir();
+        let named = Some(point("gone", Some(id(1))));
+        note(&dir, &input(before), named, NOW).unwrap();
+        drop_points(&dir, &input(before), &[removal(1, "n")], NOW).unwrap();
+        let waiting = unsent(&dir, &input(before), NOW).unwrap().drops;
+        assert_eq!(waiting.len(), 1);
+        let report = list_cut(&dir, &input(&[]), &[id(1)], NOW).unwrap();
+        assert_eq!(report.dropped_points.len(), 1);
+        let after = unsent(&dir, &input(&[]), NOW).unwrap();
+        assert_eq!(after.points, []);
+        assert_eq!(after.drops, waiting);
+    }
+}
+
+#[test]
+fn a_name_found_dropped_is_acknowledged_by_the_same_call() {
+    let (_temporary, dir) = job_dir();
+    let one = [layer(1)];
+    let own = Some(point_at(2, "own", Some(id(1))));
+    note(&dir, &input(&one), own, NOW).unwrap();
+    let none = input(&[]);
+    let report = acknowledge_dropped(&dir, &none, &[forgotten("own", 1)], NOW).unwrap();
+    assert!(report.dropped_points.is_empty());
+    // The call wrote it: the next one finds nothing dropped.
+    assert_eq!(unsent(&dir, &none, NOW).unwrap().report, Report::default());
+}
+
+mod repeats;
