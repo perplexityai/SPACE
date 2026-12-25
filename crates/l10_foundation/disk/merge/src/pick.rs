@@ -89,14 +89,15 @@ pub enum PickError {
 struct Candidate {
     first: usize,
     count: usize,
-    sum: u64,
+    /// Exact: `MAX_LAYERS` sizes of `u64::MAX` stay far below `u128::MAX`.
+    sum: u128,
 }
 
 /// Picks the run to merge from `layers`, the list of one disk, oldest first.
 ///
 /// The run with the most layers wins, then the smaller sum of sizes, then the
-/// newer run. `None` means that there is nothing to merge. A sum stops at
-/// `u64::MAX`, so runs of one length whose sums pass it tie on the sum.
+/// newer run. The sums are exact, so this holds for sizes of any `u64`. `None`
+/// means that there is nothing to merge.
 pub fn pick_run(layers: &[Layer], settings: &Settings) -> Result<Option<Run>, PickError> {
     settings.check()?;
     if layers.len() > MAX_LAYERS {
@@ -138,13 +139,15 @@ fn grow(layers: &[Layer], start: usize, size_factor: Option<u64>) -> Candidate {
     };
     for layer in layers.iter().take(start + 1).rev() {
         let too_large = run.count > 0
-            && size_factor.is_some_and(|factor| layer.size > factor.saturating_mul(run.sum));
+            && size_factor.is_some_and(|factor| {
+                u128::from(layer.size) > u128::from(factor).saturating_mul(run.sum)
+            });
         if layer.holds_point || too_large {
             break;
         }
         run.first -= 1;
         run.count += 1;
-        run.sum = run.sum.saturating_add(layer.size);
+        run.sum += u128::from(layer.size);
     }
     run
 }

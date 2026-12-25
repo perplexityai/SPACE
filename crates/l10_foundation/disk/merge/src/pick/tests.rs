@@ -152,22 +152,22 @@ fn huge_sizes_and_factors_saturate() {
 }
 
 #[test]
-fn a_sum_stops_at_the_top_of_u64() {
-    // 2 joins the layer of u64::MAX; 100 joins only if the sum stays at
-    // u64::MAX (a wrapped sum is 1, and 100 > 4 * 1).
-    let layers = list([100, 2, u64::MAX, 0]);
-    assert_eq!(span(&layers, &short_lists()), Some((0, 3)));
+fn the_smaller_sum_wins_a_tie_above_the_top_of_u64() {
+    const H: u64 = 1 << 63;
+    // The sums are 2^64 and 2^64 + 2, and the older run has the smaller one.
+    let layers = with_points(list([H, H, 0, H + 1, H + 1, 0]), &[2]);
+    assert_eq!(span(&layers, &short_lists()), Some((0, 2)));
 }
 
 #[test]
-fn sums_past_the_top_of_u64_tie_and_the_newer_run_wins() {
-    let layers = with_points(list([u64::MAX, 2, 0, u64::MAX, u64::MAX, 0]), &[2]);
-    // With the size rule off, so that both runs of two layers exist.
+fn a_factor_times_a_sum_past_u128_does_not_wrap() {
+    const H: u64 = 1 << 63;
+    // The four layers of H sum to 2^65, and 2^63 times that is 2^128.
     let settings = Settings {
-        size_rule_off_from: 6,
+        size_factor: H,
         ..short_lists()
     };
-    assert_eq!(span(&layers, &settings), Some((3, 2)));
+    assert_eq!(span(&list([1, H, H, H, H, 0]), &settings), Some((0, 5)));
 }
 
 #[test]

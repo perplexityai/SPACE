@@ -16,7 +16,7 @@ This crate holds two parts of that: `pick_run`, which picks the layers to merge,
 
 - R1. A run is 2 or more neighbors in the list. It never holds the newest layer. It never holds a layer that holds a point.
 - R2. A list of `start_above` layers or fewer gives no run.
-- R3. Below `size_rule_off_from` layers, the size rule is on. A run starts at its newest layer and grows toward older layers. The next older layer joins only if R1 allows it and its size is at most `size_factor` times the sum of the sizes already in the run. The run with the most layers wins. On a tie, the smaller sum of sizes wins, then the newer run. A sum stops at `u64::MAX`, so runs of one length whose sums pass it count as equal and the newer one wins. So a large old layer is not written again for each small layer above it.
+- R3. Below `size_rule_off_from` layers, the size rule is on. A run starts at its newest layer and grows toward older layers. The next older layer joins only if R1 allows it and its size is at most `size_factor` times the sum of the sizes already in the run. The run with the most layers wins. On a tie, the smaller sum of sizes wins, then the newer run. The sums are exact, so the tie holds for sizes of any `u64`. So a large old layer is not written again for each small layer above it.
 - R4. From `size_rule_off_from` layers on, the size rule is off. The longest run that R1 allows wins. Ties go as in R3.
 - R5. If no run of 2 or more layers exists, there is no run.
 
