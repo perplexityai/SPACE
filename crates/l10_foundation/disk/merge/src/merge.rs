@@ -151,8 +151,9 @@ pub enum Committed {
     /// The result was thrown away: its job was dropped meanwhile, it is of
     /// an act of another object (an older one of this directory, or another
     /// volume's), or it does not fit the stage of the job. When this ends a
-    /// dropped job of this object, its merged file is removed. A merged file
-    /// of an older object's job is not removed by it.
+    /// dropped job of this object, its merged file is removed, unless the job
+    /// was offered: then the file stays. A merged file of an older object's job
+    /// is not removed by it.
     Discarded,
     /// A register answered another list version than the job holds. The
     /// answer is refused: the saved number stays, and so does the job. The try
@@ -467,7 +468,7 @@ impl VolumeMerge {
     ///
     /// At a seal that the store answers with "moved", call this and not
     /// [`Self::refused`], which before this call ends the job and removes its
-    /// file.
+    /// job file.
     ///
     /// This is kept in memory only: after a start of the process the caller
     /// passes it to [`Self::take_up`] and [`discard`] for a volume that its
