@@ -634,7 +634,7 @@ async fn the_published_status_carries_the_s3_volume_ability() {
     for (parts, serves) in [(every_part, true), (one_part_unknown, false)] {
         worker.volume_parts = Arc::new(FixedVolumeParts(parts));
         let published = worker
-            .node_status_for_publish()
+            .node_status_for_publish(None)
             .await
             .and_then(|status| status.node_ctl)
             .expect("a node-ctl status");
@@ -690,6 +690,81 @@ async fn node_object_reconciles_are_given_the_s3_volume_ability() {
 
     shutdown.cancel();
     task.await.expect("worker task");
+}
+
+/// Every part says yes at the first read; node-api's answer is gone at any
+/// later one.
+#[derive(Default)]
+struct ChangingVolumeParts(std::sync::atomic::AtomicUsize);
+
+#[tonic::async_trait]
+impl volume_ability_report::VolumePartSources for ChangingVolumeParts {
+    async fn read(&self) -> volume_ability_report::VolumeParts {
+        let earlier = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        volume_ability_report::VolumeParts {
+            sandbox_manager: Some(true),
+            node_manager: Some(true),
+            node_api: (earlier == 0).then_some(true),
+            device_check: Some(true),
+        }
+    }
+}
+
+/// A cluster that takes every publish and keeps the S3 volume ability of each.
+#[derive(Default)]
+struct PublishedVolumeAbility(std::sync::Mutex<Vec<Option<bool>>>);
+
+#[tonic::async_trait]
+impl OutboundPublisher for PublishedVolumeAbility {
+    fn cluster_configured(&self) -> bool {
+        true
+    }
+
+    async fn publish(
+        &self,
+        _facet: facets::FacetKind,
+        _node_id: &str,
+        _node_role: Option<NodeRole>,
+        _scope: facets::FacetScope,
+        node_status: Option<PublishedNodeStatus>,
+    ) -> Result<ReconcileStats, facets::OutboundError> {
+        let node_ctl = node_status.and_then(|status| status.node_ctl);
+        self.0
+            .lock()
+            .expect("published lock")
+            .push(node_ctl.and_then(|node_ctl| node_ctl.serves_s3_volumes));
+        Ok(ReconcileStats::default())
+    }
+}
+
+/// The Node label and the published status of one pass come from one read of
+/// the volume parts, so an answer that changes during the pass cannot split
+/// them.
+#[tokio::test]
+async fn one_pass_gives_the_node_label_and_the_published_status_the_same_ability() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cluster = Arc::new(PublishedVolumeAbility::default());
+    let (mut worker, _tx, _db, passes) =
+        worker_publishing_to(dir.path(), cluster.clone(), Box::new(NoOrphanInventory)).await;
+    let parts = Arc::new(ChangingVolumeParts::default());
+    worker.volume_parts = parts.clone();
+
+    worker
+        .run_outbound_sync(
+            facets::periodic_outbound_refs(),
+            OutboundPass::Scheduled,
+            CancellationToken::new(),
+        )
+        .await;
+
+    let labelled = passes.lock().expect("node-object passes lock")[0].1;
+    let published = cluster.0.lock().expect("published lock").clone();
+    assert!(!published.is_empty(), "the pass published nothing");
+    assert!(
+        published.iter().all(|serves| *serves == Some(labelled)),
+        "labelled {labelled}, published {published:?}"
+    );
+    assert_eq!(parts.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// One poll-loop tick, through the worker's real loop, publishes the periodic
