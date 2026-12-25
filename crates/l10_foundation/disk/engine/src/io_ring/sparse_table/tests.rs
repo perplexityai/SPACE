@@ -129,8 +129,9 @@ fn no_table_fails_before_any_id_is_taken() {
 }
 
 /// The twelve texts of upstream's six registration functions, in the order of
-/// the calls that make them. Two of them (a refused unregister) cannot be
-/// reached through a healthy ring, so they are held here.
+/// the calls that make them: 13 cases, since two calls give the first text.
+/// Two of them (a refused unregister) cannot be reached through a healthy
+/// ring, so they are held here.
 #[test]
 fn each_registration_error_keeps_upstream_text() {
     let (no_buffers, no_files) = (

@@ -7,7 +7,7 @@ use io_uring::{IoUring, squeue::EntryMarker as SQEMarker};
 use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::ops::Deref;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::rc::Rc;
 
 use crate::io_ring::error::Error;
@@ -33,7 +33,7 @@ impl AsyncIoRingSQE for io_uring::squeue::Entry128 {
 pub struct AsyncIoRingBuilder<'a, S> {
     nr_sparse_buffer: Option<usize>,
     nr_sparse_file: Option<usize>,
-    fds: Option<&'a [RawFd]>,
+    fds: Option<&'a [BorrowedFd<'a>]>,
     sqe_entries: usize,
     cqe_entries: usize,
     _marker: PhantomData<S>,
@@ -81,13 +81,22 @@ impl<'a, S: AsyncIoRingSQE> AsyncIoRingBuilder<'a, S> {
     ///
     /// This is conflict with [nr_sparse_file](Self::nr_sparse_file). If you
     /// set both, during build, it will failed.
-    pub fn set_fds(mut self, fds: &'a [RawFd]) -> Self {
+    ///
+    /// The fds are borrowed, so each of them is open: the kernel takes an fd
+    /// of -1 as an empty slot, and a raw number could not tell the two apart.
+    /// The ring keeps a reference of its own to each file, so the caller may
+    /// close the fds after [build()](Self::build).
+    pub fn set_fds(mut self, fds: &'a [BorrowedFd<'a>]) -> Self {
         self.fds = Some(fds);
         self
     }
 
     /// [build()](Self::build) accepts at most 4096. Linux v6.12 has a bound of
-    /// its own, 32768 (IORING_MAX_ENTRIES, io_uring/io_uring.c:107).
+    /// its own, 32768 (IORING_MAX_ENTRIES, io_uring/io_uring.c:107). It also
+    /// refuses, with EINVAL, a completion queue that is smaller than the
+    /// submission queue, each rounded up to a power of two
+    /// (io_uring/io_uring.c:3549): with the default of 128
+    /// [cqe_entries](Self::cqe_entries), a value over 128 builds no ring.
     pub fn sqe_entries(mut self, num: usize) -> Self {
         self.sqe_entries = num;
         self
@@ -136,8 +145,9 @@ impl<'a, S: AsyncIoRingSQE> AsyncIoRingBuilder<'a, S> {
             .map_err(Error::kernel("create io uring"))?;
         let submitter = ring.submitter();
         if let Some(fds) = self.fds {
+            let fds: Vec<RawFd> = fds.iter().map(AsRawFd::as_raw_fd).collect();
             submitter
-                .register_files(fds)
+                .register_files(&fds)
                 .map_err(Error::kernel("register_files"))?;
         }
         if let Some(nr) = buffers {
@@ -163,6 +173,14 @@ impl<'a, S: AsyncIoRingSQE> AsyncIoRingBuilder<'a, S> {
 ///
 /// It implements `Deref<Target=RefCell<IoUring>>`, so you can use it like
 /// a refcell-based IoUring.
+///
+/// The indexes that [register_buffer](Self::register_buffer) and
+/// [register_fd](Self::register_fd) give are kept in a table of this value, not
+/// read from the kernel. A call that changes the kernel's tables through the
+/// field `ring` or through the `Deref` (for example `unregister_buffers`,
+/// `unregister_files`, `register_files_update` or `register_buffers_clone` of
+/// the submitter) is not seen by that table: after it, an index of this value
+/// and the kernel's slot of the same number can differ.
 #[derive(Clone)]
 pub struct AsyncIoRing<S: AsyncIoRingSQE = io_uring::squeue::Entry> {
     pub ring: Rc<RefCell<IoUring<S>>>,
@@ -186,6 +204,21 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// or until the ring is destroyed. Dropping this value does not destroy the ring
     /// while a clone of it, or a clone of its field `ring`, is alive. A call that
     /// returns an error registers nothing, and asks nothing of the caller.
+    ///
+    /// Three cases make that time longer. A request that names the index and is
+    /// not complete keeps the buffer in the kernel after the unregister: the
+    /// memory must stay valid until each such request has completed. A ring that
+    /// got the buffers of this one (`register_buffers_clone` of the submitter)
+    /// keeps them until they are removed from it too, or until it is destroyed.
+    /// A copy of the ring's fd (`dup`, `fork`, an fd sent to another process)
+    /// keeps the ring, so the ring is not destroyed while a copy is open.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the ring is mutably borrowed (`borrow_mut` through the field
+    /// `ring` or the `Deref`) when the call gets to its kernel call. The index
+    /// that the call took is then not given back. A call that the index table
+    /// refuses does not get there, and does not panic.
     pub unsafe fn register_buffer(&self, buf: &mut [u8]) -> Result<u32, Error> {
         let bufs = [libc::iovec {
             iov_base: buf.as_mut_ptr().cast(),
@@ -209,6 +242,15 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
         self.inner.buffers.occupy()
     }
 
+    /// Give back an index that
+    /// [occupy_sparse_buffer_index](Self::occupy_sparse_buffer_index) returned.
+    /// It makes no kernel call.
+    ///
+    /// It does not tell an occupied index from a registered one. With the index
+    /// of a buffer that [register_buffer](Self::register_buffer) registered, it
+    /// frees the index and the kernel keeps the buffer: the next registration
+    /// gets the same index and replaces the buffer in the kernel. Use
+    /// [unregister_buffer](Self::unregister_buffer) for a registered buffer.
     pub fn release_sparse_buffer_index(&self, idx: u32) -> Result<(), Error> {
         self.inner.buffers.release(idx)
     }
@@ -216,6 +258,12 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// Unregister a single buffer registered by [register_buffer][Self::register_buffer].
     ///
     /// The arguments is the index returned by [register_buffer][Self::register_buffer].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the ring is mutably borrowed when the call gets to its kernel
+    /// call. The index stays in use. A call that the index table refuses does
+    /// not get there, and does not panic.
     pub fn unregister_buffer(&self, idx: u32) -> Result<(), Error> {
         let bufs = [libc::iovec {
             iov_base: std::ptr::null_mut(),
@@ -232,15 +280,26 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// Register a fd into the ring at runtime, returned the correspdoning index.
     ///
     /// You should set [nr_sparse_file](AsyncIoRingBuilder::nr_sparse_file) when build io uring.
+    ///
+    /// The fd is borrowed, so it is open: the kernel takes an fd of -1 as "empty
+    /// this slot" and an fd of -2 as "leave this slot", and answers success for
+    /// both, so a raw number could give an index with no file behind it. The
+    /// ring keeps a reference of its own to the file: the caller may close the
+    /// fd after the call.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the ring is mutably borrowed when the call gets to its kernel
+    /// call. The index that the call took is then not given back. A call that
+    /// the index table refuses does not get there, and does not panic.
     pub fn register_fd<R>(&self, fd: R) -> Result<u32, Error>
     where
-        R: AsRawFd,
+        R: AsFd,
     {
+        let raw = fd.as_fd().as_raw_fd();
         self.inner.files.register(|idx| {
             let ring = self.ring.borrow();
-            let updated = ring
-                .submitter()
-                .register_files_update(idx, &[fd.as_raw_fd()]);
+            let updated = ring.submitter().register_files_update(idx, &[raw]);
             updated.map(drop)
         })
     }
@@ -248,6 +307,12 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// Unregister a single fd registered by [register_fd][Self::register_fd].
     ///
     /// The arguments is the index returned by [register_fd][Self::register_fd].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the ring is mutably borrowed when the call gets to its kernel
+    /// call. The index stays in use. A call that the index table refuses does
+    /// not get there, and does not panic.
     pub fn unregister_fd_sync(&self, idx: u32) -> Result<(), Error> {
         self.inner.files.unregister(idx, || {
             let ring = self.ring.borrow();

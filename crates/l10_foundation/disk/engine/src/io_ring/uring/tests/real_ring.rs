@@ -3,12 +3,17 @@
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 // The ported test is real_ring_failed_buffer_registration_releases_its_index; the other
 // tests of this file are new.
-//! Tests that ask the kernel for a real io_uring. Where the kernel or the
-//! sandbox refuses a ring they fail with the text of `REFUSED`: they do not skip.
+//! Tests that ask the kernel for a real io_uring. None of them skips where
+//! the kernel or the sandbox refuses a ring. The tests that need a ring fail
+//! there with the text of `REFUSED`. The tests that want a refusal by the
+//! kernel fail there too: they compare the name of the refused call and its
+//! errno, and the failure prints the errno that came. The two that want the
+//! kernel to refuse the making of a ring make a default ring first, so that
+//! a host which refuses every ring with the same errno does not pass them.
 
 use std::fs::File;
 use std::io::{self, ErrorKind};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 
 use crate::io_ring::{AsyncIoRing, AsyncIoRingBuilder, Error};
 
@@ -33,9 +38,23 @@ fn dev_null() -> File {
     File::open("/dev/null").expect("open /dev/null")
 }
 
+/// The fd of a ring: an open fd that the kernel refuses to put into a file
+/// table, with EBADF (9). An fd that is not open cannot be given to the
+/// crate, which takes borrowed fds only.
+/// Read: io_uring/rsrc.c v6.1:492 and :994, v6.12:383 and :736, v6.18:268 and :586.
+fn ring_fd(ring: &AsyncIoRing) -> BorrowedFd<'_> {
+    let raw = ring.borrow().as_raw_fd();
+    // SAFETY: the ring owns this fd and closes it only when the ring is
+    // destroyed. Each test that calls this keeps the ring to its last line
+    // and does not put another ring in its place.
+    unsafe { BorrowedFd::borrow_raw(raw) }
+}
+
 /// A buffer of 4096 bytes from a Vec is not page-aligned, so it can lie on
-/// two pages. The kernel counts pinned pages for the user, so the three tests
-/// that register one can need six pages of locked memory at the same time.
+/// two pages. The kernel counts pinned pages for the user, so the four tests
+/// that register buffers can need ten pages of locked memory at the same
+/// time: three of them register one such buffer, and one registers this
+/// buffer and a smaller one.
 fn page_buffer() -> Vec<u8> {
     vec![0; 4096]
 }
@@ -58,14 +77,15 @@ fn real_ring_builder_accepts_every_limit() {
     assert_eq!(entries(&ring), (4096, 8192));
 
     let files: Vec<File> = (0..64).map(|_| dev_null()).collect();
-    let fds: Vec<_> = files.iter().map(AsRawFd::as_raw_fd).collect();
+    let fds: Vec<_> = files.iter().map(AsFd::as_fd).collect();
     {
         // The kernel has both tables: the file table takes an fd in its last
         // slot and in no slot after it, and there is a buffer table to remove.
         let ring = ring.borrow();
         let submitter = ring.submitter();
-        assert_eq!(submitter.register_files_update(15, &fds[..1]).ok(), Some(1));
-        let past_the_end = submitter.register_files_update(16, &fds[..1]);
+        let raw = [fds[0].as_raw_fd()];
+        assert_eq!(submitter.register_files_update(15, &raw).ok(), Some(1));
+        let past_the_end = submitter.register_files_update(16, &raw);
         assert_eq!(
             past_the_end.err().map(|err| err.kind()),
             Some(ErrorKind::InvalidInput)
@@ -93,10 +113,12 @@ fn build_refusal(built: Result<AsyncIoRing, impl std::error::Error>) -> (String,
 }
 
 /// A refusal by the kernel keeps the text of the refused call and the errno:
-/// an fd that is not open is refused with EBADF (9).
+/// the fd of a ring is refused with EBADF (9).
 #[test]
 fn real_ring_kernel_refusal_keeps_the_call_and_the_errno() {
-    let built = AsyncIoRingBuilder::new().set_fds(&[i32::MAX]).build();
+    let other: AsyncIoRing = AsyncIoRingBuilder::new().build().expect(REFUSED);
+    let fds = [ring_fd(&other)];
+    let built = AsyncIoRingBuilder::new().set_fds(&fds).build();
     assert_eq!(build_refusal(built), ("register_files".to_owned(), Some(9)));
 }
 
@@ -104,7 +126,20 @@ fn real_ring_kernel_refusal_keeps_the_call_and_the_errno() {
 /// Read: io_uring/io_uring.c v6.1:3431, v6.12:3541, v6.18:3749.
 #[test]
 fn real_ring_create_io_uring_refuses_zero_cqe_entries() {
+    let _ring: AsyncIoRing = AsyncIoRingBuilder::new().build().expect(REFUSED);
     let built = AsyncIoRingBuilder::new().cqe_entries(0).build();
+    let want = ("create io uring".to_owned(), Some(22));
+    assert_eq!(build_refusal(built), want);
+}
+
+/// Linux refuses a completion queue that is smaller than the submission
+/// queue with EINVAL (22): the default is 128 completion entries, and 129
+/// submission entries are 256 after the kernel has rounded them up.
+/// Read: io_uring/io_uring.c v6.1:3439, v6.12:3549, v6.18:3757.
+#[test]
+fn real_ring_create_io_uring_refuses_fewer_cqe_than_sqe_entries() {
+    let _ring: AsyncIoRing = AsyncIoRingBuilder::new().build().expect(REFUSED);
+    let built = AsyncIoRingBuilder::new().sqe_entries(129).build();
     let want = ("create io uring".to_owned(), Some(22));
     assert_eq!(build_refusal(built), want);
 }
@@ -126,11 +161,13 @@ fn real_ring_register_files_sparse_refuses_zero_files() {
     assert_eq!(build_refusal(built), want);
 }
 
-/// `build()` registers the files before the sparse buffer table: the fd that
-/// is not open is refused, and the buffer table of 0 is not reached.
+/// `build()` registers the files before the sparse buffer table: the fd of a
+/// ring is refused, and the buffer table of 0 is not reached.
 #[test]
 fn real_ring_files_are_registered_before_sparse_buffers() {
-    let builder = AsyncIoRingBuilder::new().set_fds(&[i32::MAX]);
+    let other: AsyncIoRing = AsyncIoRingBuilder::new().build().expect(REFUSED);
+    let fds = [ring_fd(&other)];
+    let builder = AsyncIoRingBuilder::new().set_fds(&fds);
     let built = builder.nr_sparse_buffer(0).build();
     assert_eq!(build_refusal(built), ("register_files".to_owned(), Some(9)));
 }
@@ -202,8 +239,8 @@ fn real_ring_failed_fd_registration_releases_its_index() {
         .build()
         .expect(REFUSED);
 
-    // No process has an open fd with this number.
-    let bad_fd = refusal(ring.register_fd(i32::MAX));
+    // The kernel puts no ring into a file table, also not into its own.
+    let bad_fd = refusal(ring.register_fd(ring_fd(&ring)));
     assert_eq!(bad_fd, refused("register fds", Some(libc::EBADF)));
 
     // The only slot is free again.
@@ -219,7 +256,7 @@ fn real_ring_full_file_table_fails_until_a_slot_is_released() {
         .expect(REFUSED);
     let full = refused("try to register too many files for io uring", None);
     let null = dev_null();
-    let fd = null.as_raw_fd();
+    let fd = null.as_fd();
 
     assert_eq!(ring.register_fd(fd).expect("register fd"), 0);
     assert_eq!(ring.register_fd(fd).expect("register fd"), 1);
@@ -322,4 +359,105 @@ fn real_ring_unregister_empties_the_slot_in_the_kernel() {
     // is dropped with this registration in it.
     let registered = unsafe { ring.register_buffer(&mut buf) };
     assert_eq!(registered.expect("register buffer"), 0);
+}
+
+/// The lines of one table in the fdinfo of the ring, without the line that
+/// names the table. A table line starts with a space; the next name does not.
+fn kernel_table(ring: &AsyncIoRing, name: &str) -> Vec<String> {
+    let all = kernel_tables(ring);
+    let after = all.lines().skip_while(|line| !line.starts_with(name));
+    let lines = after.skip(1).take_while(|line| line.starts_with(' '));
+    lines.map(str::to_owned).collect()
+}
+
+/// True if the table has a line for `slot` that ends with `end`. The kernel
+/// prints the slot number in five columns, then a colon and a space.
+fn slot_ends_with(table: &[String], slot: u32, end: &str) -> bool {
+    let start = format!("{slot:5}: ");
+    let mut lines = table.iter();
+    lines.any(|line| line.starts_with(&start) && line.ends_with(end))
+}
+
+/// An index of the crate is the slot of the same number in the kernel, also
+/// above 0. A file is registered at index 1 while index 0 holds another
+/// file, and the kernel's own list is read for both slots: a file line ends
+/// with the name of the file. Then index 1 is unregistered alone, and then
+/// index 0 alone. Like the test above, this one fails where the kernel
+/// prints no table lines.
+#[test]
+fn real_ring_file_index_1_is_slot_1_in_the_kernel() {
+    let builder = AsyncIoRingBuilder::new().nr_sparse_file(2);
+    let ring: AsyncIoRing = builder.build().expect(REFUSED);
+    let zero = File::open("/dev/zero").expect("open /dev/zero");
+
+    assert_eq!(ring.register_fd(dev_null()).expect("register fd"), 0);
+    assert_eq!(ring.register_fd(zero.as_fd()).expect("register fd"), 1);
+    let files = kernel_table(&ring, "UserFiles");
+    assert!(slot_ends_with(&files, 0, "null"), "slot 0: {files:?}");
+    assert!(slot_ends_with(&files, 1, "zero"), "slot 1: {files:?}");
+
+    ring.unregister_fd_sync(1).expect("unregister index 1");
+    let files = kernel_table(&ring, "UserFiles");
+    assert!(slot_ends_with(&files, 0, "null"), "slot 0 stays: {files:?}");
+    assert!(
+        !slot_ends_with(&files, 1, "zero"),
+        "slot 1 is empty: {files:?}"
+    );
+
+    // The free index is 1 again. Now index 0 is the one that goes.
+    assert_eq!(ring.register_fd(zero.as_fd()).expect("register fd"), 1);
+    ring.unregister_fd_sync(0).expect("unregister index 0");
+    let files = kernel_table(&ring, "UserFiles");
+    assert!(
+        !slot_ends_with(&files, 0, "null"),
+        "slot 0 is empty: {files:?}"
+    );
+    assert!(slot_ends_with(&files, 1, "zero"), "slot 1 stays: {files:?}");
+}
+
+/// The same for the buffer table: a buffer line of the kernel's list ends
+/// with the length of the buffer, and the two buffers differ in length.
+#[test]
+fn real_ring_buffer_index_1_is_slot_1_in_the_kernel() {
+    // Declared before the ring, so that they outlive the ring on every path:
+    // the last line of the test leaves the second one registered.
+    let (mut first, mut second) = (page_buffer(), vec![0u8; 2048]);
+    let builder = AsyncIoRingBuilder::new().nr_sparse_buffer(2);
+    let ring: AsyncIoRing = builder.build().expect(REFUSED);
+
+    // SAFETY: `first` is declared before `ring`, so it outlives the ring.
+    let registered = unsafe { ring.register_buffer(&mut first) };
+    assert_eq!(registered.expect("register buffer"), 0);
+    // SAFETY: `second` is declared before `ring`, so it outlives the ring.
+    let registered = unsafe { ring.register_buffer(&mut second) };
+    assert_eq!(registered.expect("register buffer"), 1);
+    let buffers = kernel_table(&ring, "UserBufs");
+    assert!(slot_ends_with(&buffers, 0, "/4096"), "slot 0: {buffers:?}");
+    assert!(slot_ends_with(&buffers, 1, "/2048"), "slot 1: {buffers:?}");
+
+    ring.unregister_buffer(1).expect("unregister index 1");
+    let buffers = kernel_table(&ring, "UserBufs");
+    assert!(
+        slot_ends_with(&buffers, 0, "/4096"),
+        "slot 0 stays: {buffers:?}"
+    );
+    assert!(
+        !slot_ends_with(&buffers, 1, "/2048"),
+        "slot 1 is empty: {buffers:?}"
+    );
+
+    // The free index is 1 again. Now index 0 is the one that goes.
+    // SAFETY: `second` is declared before `ring`, so it outlives the ring.
+    let registered = unsafe { ring.register_buffer(&mut second) };
+    assert_eq!(registered.expect("register buffer"), 1);
+    ring.unregister_buffer(0).expect("unregister index 0");
+    let buffers = kernel_table(&ring, "UserBufs");
+    assert!(
+        !slot_ends_with(&buffers, 0, "/4096"),
+        "slot 0 is empty: {buffers:?}"
+    );
+    assert!(
+        slot_ends_with(&buffers, 1, "/2048"),
+        "slot 1 stays: {buffers:?}"
+    );
 }

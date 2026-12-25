@@ -4,6 +4,9 @@
 
 mod real_ring;
 
+use std::fs::File;
+use std::os::fd::AsFd;
+
 use io_uring::opcode::Nop;
 use io_uring::squeue::{Entry, Entry128};
 
@@ -12,7 +15,8 @@ use super::{AsyncIoRingBuilder, AsyncIoRingSQE, Error};
 #[test]
 fn the_builder_rejects_each_value_over_its_limit() {
     let new = AsyncIoRingBuilder::<Entry>::new;
-    let fds = [0; 65];
+    let null = File::open("/dev/null").expect("open /dev/null");
+    let fds = [null.as_fd(); 65];
     let cases = [
         (new().sqe_entries(4097), "too much sqe entries"),
         (new().cqe_entries(8193), "too much cqe entries"),
@@ -50,7 +54,8 @@ fn both_queues_over_their_limits_give_the_sqe_entries_refusal() {
 /// open-files limit of 8192 or more, which a test runner may not have.
 #[test]
 fn the_builder_accepts_each_value_at_its_limit() {
-    let fds = [0; 64];
+    let null = File::open("/dev/null").expect("open /dev/null");
+    let fds = [null.as_fd(); 64];
     let new = || {
         AsyncIoRingBuilder::<Entry>::new()
             .sqe_entries(4096)

@@ -788,6 +788,7 @@ criteria = "safe-to-run"
 [[exemptions.io-uring]]
 version = "0.7.17"
 criteria = "safe-to-deploy"
+notes = "Linux io_uring bindings for the io_ring module of the disk engine crate, a Linux-only dependency of that crate alone, with no feature on. No imported audit covers this version. Source looked at for the exemption, not certified as an audit: build.rs only prints two check-cfg lines unless the bindgen feature is on, there is no proc macro, and bitflags, cfg-if and libc were already in the graph. The unsafe code is the three io_uring system calls through libc, the mapping of the two rings, the atomics of their heads and tails, and prebuilt bindings of the kernel's structs; the layout of those bindings was not compared with the kernel's headers."
 
 [[exemptions.ipnet]]
 version = "2.12.2"
