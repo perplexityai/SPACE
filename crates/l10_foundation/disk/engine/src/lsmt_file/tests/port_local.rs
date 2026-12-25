@@ -15,7 +15,9 @@
 //! and btrfs have both, and on a filesystem that refuses one the test fails with a message that
 //! names the call.
 
-use crate::lsmt_file::backend::local::{LocalFile, LocalFileBuilder};
+use crate::lsmt_file::backend::local::{
+    LocalFile, LocalFileBuilder, truncate_after_direct_io_setup,
+};
 use crate::lsmt_file::error::{FileError, FileErrorKind};
 use crate::lsmt_file::io::virtual_file::{BlockingRead, VirtualFile};
 use crate::lsmt_file::tests::probe::{
@@ -228,6 +230,99 @@ fn direct_io_opens_the_file_with_the_direct_flag() {
     let flags = open_flags_of(&direct);
     assert_eq!(flags.len(), 1, "{flags:?}");
     assert!(flags.iter().all(|flags| flags & libc::O_DIRECT != 0));
+}
+
+/// The cut to length 0 comes after the setup of direct I/O only where the caller asks for
+/// `truncate` and for `direct_io` and the platform has no open flag for direct I/O. Linux
+/// has the flag, so no open of these tests takes that way: this test gives the decision
+/// each of its eight rows.
+#[test]
+fn the_truncate_comes_after_the_direct_io_setup_only_without_an_open_flag() {
+    let after_setup = truncate_after_direct_io_setup;
+    assert!(
+        !after_setup(false, false, false),
+        "no truncate, buffered, no open flag"
+    );
+    assert!(
+        !after_setup(false, false, true),
+        "no truncate, buffered, an open flag"
+    );
+    assert!(
+        !after_setup(false, true, false),
+        "no truncate, direct I/O, no open flag"
+    );
+    assert!(
+        !after_setup(false, true, true),
+        "no truncate, direct I/O, an open flag"
+    );
+    assert!(
+        !after_setup(true, false, false),
+        "truncate, buffered, no open flag"
+    );
+    assert!(
+        !after_setup(true, false, true),
+        "truncate, buffered, an open flag"
+    );
+    assert!(
+        after_setup(true, true, false),
+        "truncate, direct I/O, no open flag"
+    );
+    assert!(
+        !after_setup(true, true, true),
+        "truncate, direct I/O, an open flag"
+    );
+}
+
+/// `truncate(true)` empties a file that has bytes, buffered and with direct I/O, and
+/// without it the open keeps the bytes in both modes.
+#[test]
+fn an_open_with_truncate_empties_a_file_that_has_bytes_buffered_and_with_direct_io() {
+    let dir = disk_tempdir().unwrap();
+
+    let buffered = dir.path().join("buffered.bin");
+    fs::write(&buffered, DIGITS).unwrap();
+    drop(LocalFile::builder().open(&buffered).unwrap());
+    assert_eq!(fs::read(&buffered).unwrap(), DIGITS);
+    let _buffered_file = LocalFile::builder().truncate(true).open(&buffered).unwrap();
+    assert_eq!(fs::metadata(&buffered).unwrap().len(), 0);
+
+    if direct_io_is_refused(
+        "an_open_with_truncate_empties_a_file_that_has_bytes_buffered_and_with_direct_io",
+        dir.path(),
+    ) {
+        return;
+    }
+    let direct = dir.path().join("direct.bin");
+    fs::write(&direct, DIGITS).unwrap();
+    drop(open_direct(&direct));
+    assert_eq!(fs::read(&direct).unwrap(), DIGITS);
+    let _direct_file = LocalFile::builder()
+        .truncate(true)
+        .direct_io(true)
+        .open(&direct)
+        .unwrap();
+    assert_eq!(fs::metadata(&direct).unwrap().len(), 0);
+    let flags = open_flags_of(&direct);
+    assert_eq!(flags.len(), 1, "{flags:?}");
+    assert!(flags.iter().all(|flags| flags & libc::O_DIRECT != 0));
+}
+
+/// An open with `truncate(true)` and `direct_io(true)` of a path that cannot be opened
+/// returns the error of the open call and makes no file.
+#[test]
+fn a_failed_open_with_truncate_and_direct_io_returns_the_error_and_makes_no_file() {
+    let dir = tempdir();
+    let missing_dir = dir.path().join("missing");
+    let path = missing_dir.join("file.bin");
+
+    let err = LocalFile::builder()
+        .truncate(true)
+        .direct_io(true)
+        .open(&path)
+        .unwrap_err();
+    assert_eq!(err.kind(), os(Errno::ENOENT), "{err}");
+    assert!(!missing_dir.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 #[tokio::test]
