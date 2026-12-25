@@ -53,6 +53,15 @@ impl FileError {
         Self(Repr::Message(message.into()))
     }
 
+    /// The error that this one holds, without a message in front of it; an error that is
+    /// only a message is held as it is.
+    pub(crate) fn into_cause(self) -> Cause {
+        match self.0 {
+            Repr::Wrapped(cause) | Repr::Context { source: cause, .. } => cause,
+            message @ Repr::Message(_) => Box::new(Self(message)),
+        }
+    }
+
     /// The kind of the error. Only the error itself is looked at, not its causes. A message
     /// in front of an error (`context` on a `Result`) does not change the kind: it is the
     /// kind of the error under the message.

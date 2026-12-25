@@ -346,9 +346,25 @@ impl Drop for SyncMark<'_> {
 
 /// A refusal of [`undo_unfinished_seal`] that a second call does not change. Every other
 /// error of it is that of a call on a file. After most of them the call can be made again;
-/// after a failed sync a second call proves nothing, as the comment on that function says.
+/// after a failed sync ([`UndoSyncError`]) a second call proves nothing, as the comment on
+/// that function says.
 fn undo_refusal(what: impl std::fmt::Display) -> FileError {
     FileError::msg(format!("undo_unfinished_seal refused: {what}"))
+}
+
+/// Not in the ported source: the `sync` at the end of [`undo_unfinished_seal`] failed, so
+/// the change of the call may not be on the disk. A second call proves nothing about that.
+///
+/// It is not the top error of the call but its cause, so a caller looks through the cause
+/// chain. An `anyhow` error that was made from the error of the call has it in `chain()`:
+/// `error.chain().find_map(|cause| cause.downcast_ref::<UndoSyncError>())`. Its own
+/// `downcast_ref` does not find it. With the standard library alone, `source()` is followed
+/// in the same way. `source()` of this error is the error of the `sync`: an `io::Error`
+/// for a `LocalFile`.
+#[derive(Debug, thiserror::Error)]
+#[error("the sync at the end of undo_unfinished_seal failed: the change may not be on the disk")]
+pub struct UndoSyncError {
+    source: Box<dyn std::error::Error + Send + Sync + 'static>,
 }
 
 /// The header block of a file of [`undo_unfinished_seal`], where a failed read and a
@@ -381,7 +397,8 @@ async fn undo_header(file: &Arc<dyn VirtualFile>, name: &str) -> Result<HeaderTr
 ///
 /// A failed sync is not mended by a second call. That call can find nothing to change and
 /// answer `Ok(false)` while the change of the first one is not on the disk. Do not open the
-/// upper for write on that answer.
+/// upper for write on that answer. The error of a failed sync has [`UndoSyncError`] in its
+/// cause chain, not as the top error; the comment on that type says how a caller finds it.
 pub async fn undo_unfinished_seal(
     data_file: Arc<dyn VirtualFile>,
     index_file: Option<Arc<dyn VirtualFile>>,
@@ -505,7 +522,12 @@ pub async fn undo_unfinished_seal(
         write_whole(&data_file, data_len - HEADER_SIZE, &zeros).await?;
         changed = true;
     }
-    data_file.sync().await?;
+    if let Err(error) = data_file.sync().await {
+        // The message stays that of the failed call; the type is its cause.
+        let message = error.to_string();
+        let source = error.into_cause();
+        return Err(UndoSyncError { source }).context(message);
+    }
     Ok(changed)
 }
 
@@ -567,7 +589,9 @@ pub async fn write_sparse_upper(
     );
     let at = HEADER_SIZE.checked_add(offset);
     let at = at.context("sparse RW data offset overflow")?;
-    file.write_at(at, data).await
+    let written = file.write_at(at, data).await?;
+    ensure_written(at, written, data.len())?;
+    Ok(written)
 }
 
 /// Not in the ported source, where the fields are those of [`Self`]'s owner: they are
@@ -598,6 +622,8 @@ pub struct LsmtState {
     sealed: AtomicBool,
     /// A write call passed its checks on this object.
     wrote: AtomicBool,
+    /// [`LSMTFile::took_write`]: unlike `wrote` it counts what the files held at the open.
+    pub(super) took_write: AtomicBool,
     /// [`Self::stop_writes_if_unwritten`] found the write file empty; `sealed` is set too.
     stopped_unwritten: AtomicBool,
     /// Set when a sync of this file fails or is dropped; never cleared. `sync` says why.
@@ -844,6 +870,11 @@ impl LSMTFile {
                 format!("initialize append digest tracker for rw data size {data_file_size}")
             })?;
 
+        // A sparse upper writes in place and has no record of it until a seal.
+        let took_write = rw_layout == RwLayout::Sparse
+            || rw_index_append_offset > HEADER_SIZE
+            || data_file_size > HEADER_SIZE;
+
         Ok(Self::holding(LsmtState {
             index: Arc::new(RwLock::new(combo_index)),
             layers: lower_layers,
@@ -853,6 +884,7 @@ impl LSMTFile {
             rw_tag,
             sealed: AtomicBool::new(false),
             wrote: AtomicBool::new(false),
+            took_write: AtomicBool::new(took_write),
             stopped_unwritten: AtomicBool::new(false),
             sync_failed: AtomicBool::new(false),
             sync_lock: Mutex::new(()),
@@ -974,6 +1006,7 @@ impl LSMTFile {
             rw_tag,
             sealed: AtomicBool::new(false),
             wrote: AtomicBool::new(false),
+            took_write: AtomicBool::new(false),
             stopped_unwritten: AtomicBool::new(false),
             sync_failed: AtomicBool::new(false),
             sync_lock: Mutex::new(()),
@@ -1210,7 +1243,11 @@ impl LSMTFile {
             // while this one wrote its data.
             self.check_index_appends()?;
             let offset = self.index_append_offset(idx)?;
-            if let Err(err) = writer.write(idx_file.as_ref(), offset, bytes).await {
+            let appended = writer
+                .write(idx_file.as_ref(), offset, bytes)
+                .await
+                .and_then(|written| ensure_written(offset, written, bytes.len()));
+            if let Err(err) = appended {
                 self.index_append_failed.store(true, Ordering::Release);
                 return Err(err);
             }
@@ -1562,13 +1599,14 @@ impl LSMTFile {
                         end <= chunk.len(),
                         "hybrid write fragment is outside its chunk"
                     );
-                    writer
+                    let written = writer
                         .write_bytes(
                             self.rw_data_file.as_ref(),
                             op.phys_offset,
                             chunk.slice(op.data_offset..end),
                         )
                         .await?;
+                    ensure_written(op.phys_offset, written, op.len)?;
                 }
                 if max_append_end > 0 && self.prealloc_chunk_size.load(Ordering::Relaxed) == 0 {
                     self.writeback
@@ -1610,9 +1648,10 @@ impl LSMTFile {
 
             if self.file_type == LSMTFileType::SparseReadWrite {
                 let phys_offset = HEADER_SIZE + current_offset;
-                writer
+                let written = writer
                     .write_bytes(self.rw_data_file.as_ref(), phys_offset, chunk)
                     .await?;
+                ensure_written(phys_offset, written, chunk_len)?;
                 let m_mem = SegmentMapping::new(
                     start_blk,
                     (chunk_len / ALIGNMENT_USIZE) as u32,
@@ -1640,9 +1679,10 @@ impl LSMTFile {
             // Not in the ported source, which moves the cursor after the write: a place
             // is taken before anything is written to it, and never given back.
             self.advance_data_append_offset(phys_offset, chunk_len)?;
-            writer
+            let written = writer
                 .write_bytes(self.rw_data_file.as_ref(), phys_offset, chunk.clone())
                 .await?;
+            ensure_written(phys_offset, written, chunk_len)?;
             let mut tracker = self.append_digest.lock().await;
             if let Some(state) = tracker.as_mut()
                 && state.absorb(phys_offset, &chunk).is_err()
@@ -1698,6 +1738,7 @@ impl LSMTFile {
         // and a write in place adds no mapping that would be refused.
         self.check_index_appends()?;
         self.wrote.store(true, Ordering::SeqCst);
+        self.took_write.store(true, Ordering::SeqCst);
         let file = Self {
             state: Arc::clone(&self.state),
         };
@@ -1921,6 +1962,22 @@ impl LSMTFile {
             .context("the sealed file does not open as a layer")?;
 
         Ok(tracker.as_ref().map(AppendDigestTracker::descriptor))
+    }
+
+    /// Not in the ported source. Whether this write file has taken a write, also before it
+    /// was opened. A write counts from when it is accepted, before any call on a file, so
+    /// one that fails or whose future is dropped counts too; a refused or an empty call
+    /// does not. Today [`VirtualFile::write_at`], and `write_bytes_at` through it, are the
+    /// calls that change the content; `discard` and `truncate` are refused.
+    ///
+    /// A new file answers `false` until its first write. An opened file answers from its
+    /// files: `true` when the index file has a record, when the data file of a
+    /// log-structured or hybrid upper is longer than its header block, and for every
+    /// sparse upper, whose files cannot tell. `stack_files` keeps a `true`. The limit:
+    /// after a new open, a write that left nothing in the files, because it failed, or was
+    /// not synced before the power was cut, can read `false`.
+    pub fn took_write(&self) -> bool {
+        self.took_write.load(Ordering::SeqCst)
     }
 
     /// Stops the file from taking writes if it took none: no write call was let in by
@@ -2217,6 +2274,16 @@ fn ensure_index_fits(count: usize, limit: u64) -> Result<()> {
     ensure!(
         u64::try_from(count).is_ok_and(|count| count <= limit),
         "the index of the seal has {count} records, more than {limit}"
+    );
+    Ok(())
+}
+
+/// Not in the ported source, which does not look at the count of a write of data or of
+/// the index: a write that a file took only part of is an error.
+fn ensure_written(offset: u64, written: usize, len: usize) -> Result<()> {
+    ensure!(
+        written == len,
+        "short write at offset {offset}: {written} of {len} bytes"
     );
     Ok(())
 }

@@ -3,13 +3,15 @@
 use super::port_readwrite_open::{MIB, Upper, assert_message, refused};
 use super::port_readwrite_write::{LAYOUTS, pattern};
 use crate::lsmt_file::backend::local::LocalFile;
-use crate::lsmt_file::error::{Result, bail};
+use crate::lsmt_file::error::{FileError, Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::{LSMTFile, RwLayout, open_file_ro, undo_unfinished_seal};
+use crate::lsmt_file::{LSMTFile, RwLayout, UndoSyncError, open_file_ro, undo_unfinished_seal};
 use crate::lsmt_index::format::HeaderTrailer;
 use async_trait::async_trait;
 use bytes::Bytes;
+use std::error::Error;
 use std::fs;
+use std::io;
 use std::mem::size_of;
 use std::pin::pin;
 use std::sync::Arc;
@@ -956,4 +958,101 @@ async fn sync_for_undo_gives_no_lengths_after_its_time_limit() {
             "sync_for_undo: the file is sealed",
         );
     }
+}
+
+/// The walk of the cause chain that a caller makes.
+fn undo_sync_error(error: &FileError) -> Option<&UndoSyncError> {
+    let top: &(dyn Error + 'static) = error;
+    std::iter::successors(Some(top), |&cause| cause.source())
+        .find_map(|cause| cause.downcast_ref::<UndoSyncError>())
+}
+
+#[tokio::test]
+async fn only_the_failed_sync_of_an_undo_has_the_undo_sync_error() {
+    let w = written(LOG).await;
+    w.file.close_seal().await.unwrap();
+    drop(w.file);
+    let index = Some(w.upper.index.clone() as Arc<dyn VirtualFile>);
+    let refusal = undo_unfinished_seal(w.upper.data.clone(), index, w.data_len, None).await;
+    assert!(undo_sync_error(&refused(refusal)).is_none());
+
+    let mut found = Vec::new();
+    for fail_at in 0.. {
+        let w = written(LOG).await;
+        w.file.close_seal().await.unwrap();
+        drop(w.file);
+        let data = Gate::new(w.upper.data.clone());
+        data.io_fail_at.store(fail_at, Ordering::SeqCst);
+        let index = Some(w.upper.index.clone() as Arc<dyn VirtualFile>);
+        let undone = undo_unfinished_seal(data, index, w.data_len, w.index_len).await;
+        let Err(error) = undone else { break };
+        found.push(undo_sync_error(&error).is_some());
+    }
+    // The sync is the last call on the data file.
+    let last = found.pop();
+    assert_eq!(last, Some(true));
+    assert!(found.len() >= 3 && !found.contains(&true), "{found:?}");
+}
+
+/// A file whose first `sync` fails with an error of the OS.
+struct FirstSyncFails {
+    inner: Arc<LocalFile>,
+    failed: AtomicBool,
+}
+
+#[async_trait]
+impl VirtualFile for FirstSyncFails {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        self.inner.read_at(offset, len).await
+    }
+
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.inner.write_at(offset, data).await
+    }
+
+    async fn size(&self) -> Result<u64> {
+        self.inner.size().await
+    }
+
+    async fn truncate(&self, size: u64) -> Result<()> {
+        self.inner.truncate(size).await
+    }
+
+    async fn sync(&self) -> Result<()> {
+        if !self.failed.swap(true, Ordering::SeqCst) {
+            return Err(io::Error::from_raw_os_error(5).into());
+        }
+        self.inner.sync().await
+    }
+}
+
+#[tokio::test]
+async fn the_undo_sync_error_has_the_io_error_of_the_sync_as_its_source() {
+    let w = written(LOG).await;
+    w.file.close_seal().await.unwrap();
+    drop(w.file);
+    let data = Arc::new(FirstSyncFails {
+        inner: w.upper.data.clone(),
+        failed: AtomicBool::new(false),
+    });
+    let index = Some(w.upper.index.clone() as Arc<dyn VirtualFile>);
+    let first = undo_unfinished_seal(data.clone(), index.clone(), w.data_len, w.index_len).await;
+    let error = refused(first);
+    let failed = undo_sync_error(&error).unwrap();
+    assert_eq!(
+        failed.to_string(),
+        "the sync at the end of undo_unfinished_seal failed: the change may not be on the disk"
+    );
+    let of_sync = failed
+        .source()
+        .and_then(|cause| cause.downcast_ref::<io::Error>());
+    assert_eq!(of_sync.and_then(io::Error::raw_os_error), Some(5));
+    assert_eq!(
+        error.to_string(),
+        io::Error::from_raw_os_error(5).to_string()
+    );
+
+    // The second call finds nothing to change, which says nothing about the disk.
+    let second = undo_unfinished_seal(data, index, w.data_len, w.index_len).await;
+    assert!(!second.unwrap());
 }
