@@ -11,7 +11,8 @@ use crate::test_support::{
 };
 use crate::{
     Durability, Error, InputError, JobDir, MAX_FILE_BYTES, MAX_NAME_BYTES, MAX_ORDER_BYTES,
-    MAX_POINT_BYTES, MAX_POINTS, NewPoint, Report, VolumeId, VolumeInput, decide, note, unsent,
+    MAX_POINT_BYTES, MAX_POINTS, NewPoint, Report, VolumeId, VolumeInput, acknowledge_dropped,
+    decide, drop_points, left, list_cut, note, unsent,
 };
 
 /// A file that says the row of layer 1 is in, so a reader that uses it shows
@@ -86,12 +87,12 @@ fn a_file_that_is_not_json_or_is_cut_short_is_unreadable() {
 }
 
 #[test]
-fn an_unknown_version_is_unreadable() {
+fn a_lower_version_is_unreadable() {
     let mut value = good();
-    value["version"] = json!(2);
+    value["version"] = json!(0);
     reads_as(
         &bytes(&value),
-        Some(Unreadable::UnknownVersion { found: 2 }),
+        Some(Unreadable::UnknownVersion { found: 0 }),
         1,
     );
 }
@@ -118,6 +119,16 @@ fn is_refused_as_newer(bytes: &[u8], counter: u64) {
     ));
 }
 
+fn is_refused_as_newer_version(bytes: &[u8], version: u64) {
+    let (temporary, dir) = job_dir();
+    std::fs::write(temporary.path().join(FILE_NAME), bytes).unwrap();
+    let result = unsent(&dir, &input(&[layer(1)]), NOW);
+    assert!(
+        matches!(result, Err(Error::NewerVersion { found }) if found == version),
+        "{result:?}"
+    );
+}
+
 /// A writing call under bind counter 3 on `value`: it is refused as lower than the
 /// file, and the file is not touched.
 fn is_left_to_bind_counter_4(value: &Value) {
@@ -137,20 +148,20 @@ fn is_left_to_bind_counter_4(value: &Value) {
 }
 
 #[test]
-fn a_higher_bind_counter_of_an_unknown_version_is_left_alone() {
+fn a_higher_bind_counter_of_a_lower_version_is_left_alone() {
     let mut value = good();
-    value["version"] = json!(2);
+    value["version"] = json!(0);
     value["bind_counter"] = json!(4);
     is_left_to_bind_counter_4(&value);
 }
 
 #[test]
-fn an_unknown_version_of_no_higher_bind_counter_is_unreadable() {
+fn a_lower_version_of_no_higher_bind_counter_is_unreadable() {
     for counter in [2, 3] {
         let mut value = good();
-        value["version"] = json!(2);
+        value["version"] = json!(0);
         value["bind_counter"] = json!(counter);
-        let reason = Some(Unreadable::UnknownVersion { found: 2 });
+        let reason = Some(Unreadable::UnknownVersion { found: 0 });
         reads_as(&bytes(&value), reason, 1);
     }
 }
@@ -180,17 +191,17 @@ fn another_volume_counts_before_a_higher_bind_counter() {
 }
 
 #[test]
-fn an_unknown_version_of_another_volume_is_unreadable_whatever_its_counter() {
+fn a_lower_version_of_another_volume_is_unreadable_whatever_its_counter() {
     let (mut value, _) = of_another_volume_and_bind_counter_4();
-    value["version"] = json!(2);
-    let reason = Some(Unreadable::UnknownVersion { found: 2 });
+    value["version"] = json!(0);
+    let reason = Some(Unreadable::UnknownVersion { found: 0 });
     reads_as(&bytes(&value), reason, 1);
 }
 
 #[test]
 fn a_higher_bind_counter_whose_volume_cannot_be_read_is_left_alone() {
     let mut value = good();
-    value["version"] = json!(2);
+    value["version"] = json!(0);
     value["volume"] = json!("elsewhere");
     value["bind_counter"] = json!(4);
     is_left_to_bind_counter_4(&value);
@@ -375,11 +386,7 @@ fn numbers_in_the_file_must_be_whole_and_fit_in_64_bits() {
         }
         let file = with_number(parent, key, Some("18446744073709551615"));
         match key {
-            "version" => reads_as(
-                &file,
-                Some(Unreadable::UnknownVersion { found: u64::MAX }),
-                1,
-            ),
+            "version" => is_refused_as_newer_version(&file, u64::MAX),
             // Read, and then refused as progress under a higher bind counter.
             "bind_counter" => is_refused_as_newer(&file, u64::MAX),
             _ => reads_as(&file, None, 0),
@@ -684,4 +691,66 @@ fn a_link_to_nowhere_is_not_read_as_no_file() {
     let _report = note(&dir, &input(&[]), Some(point("next", None)), NOW).unwrap();
     assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
     assert!(!target.exists());
+}
+
+/// Every call, under bind counter 3, on a file of version 2.
+fn is_refused_by_every_call_and_left(value: &Value) {
+    let (temporary, dir) = job_dir();
+    let path = temporary.path().join(FILE_NAME);
+    std::fs::write(&path, bytes(value)).unwrap();
+    let written = (bytes(value), inode(&temporary));
+    let layers = [layer(1)];
+    let input = input(&layers);
+    let results = [
+        note(&dir, &input, Some(point("n", None)), NOW).map(drop),
+        drop_points(&dir, &input, &[(sandbox(1), name("n"))], NOW).map(drop),
+        decide(&dir, &input, NOW).map(drop),
+        unsent(&dir, &input, NOW).map(drop),
+        left(&dir, &input, NOW).map(drop),
+        list_cut(&dir, &input, &[id(2)], NOW).map(drop),
+        acknowledge_dropped(&dir, &input, &[], NOW).map(drop),
+    ];
+    for result in results {
+        let error = result.expect_err("a newer file was accepted");
+        assert!(
+            matches!(error, Error::NewerVersion { found: 2 }),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "the progress file is of a newer version (2); nothing was written"
+        );
+    }
+    assert_eq!((std::fs::read(&path).unwrap(), inode(&temporary)), written);
+    assert!(!temporary.path().join(TEMPORARY_NAME).exists());
+}
+
+fn version_2(key: &str, field: Value) -> Value {
+    let mut value = good();
+    value["version"] = json!(2);
+    value[key] = field;
+    value
+}
+
+#[test]
+fn a_newer_version_is_refused_by_every_call_and_left_as_it_is() {
+    is_refused_by_every_call_and_left(&version_2("bind_counter", json!(3)));
+    // A later format need not have any of today's other fields.
+    is_refused_by_every_call_and_left(&json!({"version": 2, "steps": []}));
+}
+
+#[test]
+fn a_newer_version_of_another_volume_is_refused_and_left_as_it_is() {
+    let other = VolumeId::new(Uuid::from_u128(0xbad));
+    is_refused_by_every_call_and_left(&version_2("volume", json!(other)));
+}
+
+#[test]
+fn a_newer_version_under_a_lower_bind_counter_is_refused_and_left_as_it_is() {
+    is_refused_by_every_call_and_left(&version_2("bind_counter", json!(2)));
+}
+
+#[test]
+fn a_newer_version_under_a_higher_bind_counter_is_refused_and_left_as_it_is() {
+    is_refused_by_every_call_and_left(&version_2("bind_counter", json!(4)));
 }

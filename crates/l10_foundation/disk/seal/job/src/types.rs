@@ -26,6 +26,9 @@ pub const MAX_POINTS: usize = 1024;
 /// the file under [`MAX_FILE_BYTES`].
 pub const MAX_POINT_BYTES: usize = 512 * 1024;
 /// The largest progress file that is read.
+///
+/// The limit is part of the file's form: to raise it, first ship a reader that
+/// takes the larger file.
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 
 /// Which volume a layer or a progress file belongs to.
@@ -378,6 +381,23 @@ pub enum Error {
     /// [`Act::Store`] may carry a path that now names another place.
     #[error("the directory's path no longer names the opened directory")]
     Moved,
+    /// The progress file is in a newer format than this code writes. Every call,
+    /// one that only reads included, is refused, whatever volume or bind counter
+    /// the file names, and nothing is written. So the volume gets no seal step
+    /// until a newer program or a person comes: a volume bound anew (higher
+    /// counter) whose directory still holds a newer build's file gets no
+    /// progress on that node until a build that knows the version runs or
+    /// something outside takes the file away.
+    ///
+    /// A file over [`MAX_FILE_BYTES`] is not read as far as its version: it is
+    /// reported as [`Unreadable::TooLarge`] and the next write replaces it.
+    ///
+    /// [`Unreadable::TooLarge`]: crate::Unreadable::TooLarge
+    #[error("the progress file is of a newer version ({found}); nothing was written")]
+    NewerVersion {
+        /// The version the file names.
+        found: u64,
+    },
 }
 
 /// What a call found out that the caller may want to record.

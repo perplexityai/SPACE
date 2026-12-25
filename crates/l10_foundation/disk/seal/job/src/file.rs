@@ -28,7 +28,10 @@ pub enum Unreadable {
     /// The file is cut short, is not JSON, or does not hold what is expected.
     #[error("the file does not have the expected content")]
     Malformed,
-    /// The file was written in a format this code does not know.
+    /// The file names a format version below the one this code writes. A
+    /// higher one is refused instead: [`Error::NewerVersion`].
+    ///
+    /// [`Error::NewerVersion`]: crate::Error::NewerVersion
     #[error("unknown format version {found}")]
     UnknownVersion {
         /// The version the file names.
@@ -64,6 +67,10 @@ pub(crate) enum Loaded {
     },
     /// The directory's path no longer names the directory that was opened.
     Moved,
+    /// The file is in a newer format than this code writes.
+    NewerVersion {
+        found: u64,
+    },
 }
 
 #[derive(Deserialize)]
@@ -86,9 +93,10 @@ struct Stored {
 }
 
 /// A missing file, or one under a lower bind counter than the caller's, is an
-/// empty job. A file under a higher one, whatever its format version, is told
-/// apart, so that the caller does not write over it, unless the file names
-/// another volume: its counter says nothing about this one. A failed read is an
+/// empty job. A file under a higher one is told apart, so that the caller does
+/// not write over it, unless the file names another volume: its counter says
+/// nothing about this one. A file of a newer format version is told apart
+/// before either is looked at, so that it is never written over. A failed read is an
 /// error, so that a passing fault loses no progress. In
 /// [`Durability::Durable`] mode, a file that is read is synced, with its
 /// directory, before it is used.
@@ -192,6 +200,11 @@ fn parse(bytes: &[u8], volume: VolumeId, bind_counter: u64) -> Loaded {
     let Ok(header) = serde_json::from_slice::<Header>(bytes) else {
         return Loaded::Unreadable(Unreadable::Malformed);
     };
+    if header.version > VERSION {
+        return Loaded::NewerVersion {
+            found: header.version,
+        };
+    }
     let other_volume = header
         .volume
         .as_ref()
@@ -204,7 +217,7 @@ fn parse(bytes: &[u8], volume: VolumeId, bind_counter: u64) -> Loaded {
     if let Some(found) = newer.filter(|&found| !other_volume && found > bind_counter) {
         return Loaded::Newer { found };
     }
-    if header.version != VERSION {
+    if header.version < VERSION {
         return Loaded::Unreadable(Unreadable::UnknownVersion {
             found: header.version,
         });

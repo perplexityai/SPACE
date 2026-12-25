@@ -21,6 +21,7 @@ fn open(dir: &JobDir, input: &VolumeInput<'_>, now_ms: u64) -> Result<Opened, Er
         Loaded::Unreadable(reason) => (Job::default(), Some(reason)),
         Loaded::Newer { found } => return Err(InputError::NewerBindCounter { found }.into()),
         Loaded::Moved => return Err(Error::Moved),
+        Loaded::NewerVersion { found } => return Err(Error::NewerVersion { found }),
     };
     let synced = queue::sync(&mut job.queue, input, now_ms)?;
     let dirty = unreadable.is_some() || synced.changed();
