@@ -6,7 +6,7 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 use crate::file::{self, Loaded};
-use crate::queue::{Entry, Row};
+use crate::queue::{Entry, Job, PointEntry, Row};
 use crate::{
     Durability, JobDir, LayerId, LocalLayer, NewPoint, PointName, PointOrder, SandboxId, VolumeId,
     VolumeInput,
@@ -45,6 +45,30 @@ pub(crate) fn point(text: &str, layer: Option<LayerId>) -> NewPoint {
         order: order("1"),
         layer,
     }
+}
+
+/// The entry `note` queues for a name that belongs to no layer. Tests that need
+/// a long queue build it from these: each call of `note` measures the whole
+/// queue, so a thousand calls are slow.
+pub(crate) fn waiting_entry(new: NewPoint) -> Entry {
+    Entry::Point(PointEntry {
+        sandbox: new.sandbox,
+        name: new.name,
+        order: new.order,
+        layer: new.layer,
+        own: false,
+    })
+}
+
+/// Writes a job with `count` names "p0", "p1" and so on waiting, as that many
+/// calls of `note` would leave it, in one write.
+pub(crate) fn fill_with_names(dir: &JobDir, input: &VolumeInput<'_>, count: usize) {
+    let waiting = |number: usize| waiting_entry(point(&format!("p{number}"), None));
+    let job = Job {
+        queue: (0..count).map(waiting).collect(),
+        ..Job::default()
+    };
+    file::store(dir, input.volume, input.bind_counter, job).unwrap();
 }
 
 pub(crate) fn input(layers: &[LocalLayer]) -> VolumeInput<'_> {

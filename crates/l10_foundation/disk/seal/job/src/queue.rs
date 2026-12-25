@@ -180,7 +180,7 @@ fn waiting_len(entry: &Entry) -> Option<usize> {
     }
 }
 
-fn over_limits<'a>(entries: impl Iterator<Item = &'a Entry>) -> bool {
+pub(crate) fn over_limits<'a>(entries: impl Iterator<Item = &'a Entry>) -> bool {
     let (count, bytes) = entries
         .filter_map(waiting_len)
         .fold((0_usize, 0_usize), |(count, bytes), len| {
@@ -360,14 +360,20 @@ pub(crate) fn left(queue: &[Entry]) -> Vec<LeftLayer> {
 
 /// Removes the names that point at layers cut from the list. The entries of
 /// those layers are already gone: [`sync`] drops what the input lacks.
-pub(crate) fn list_cut(queue: &mut Vec<Entry>, removed: &[LayerId]) -> bool {
-    let before = queue.len();
+pub(crate) fn list_cut(queue: &mut Vec<Entry>, removed: &[LayerId]) -> Vec<UnsentPoint> {
+    let mut taken = Vec::new();
     queue.retain(|entry| match entry {
         Entry::Layer(_) => true,
-        Entry::Point(point) => !point.layer.is_some_and(|id| removed.contains(&id)),
+        Entry::Point(point) => {
+            let cut = point.layer.is_some_and(|id| removed.contains(&id));
+            if cut {
+                taken.push(unsent_point(point));
+            }
+            !cut
+        }
         Entry::Drop(_) => true,
     });
-    queue.len() != before
+    taken
 }
 
 #[cfg(test)]

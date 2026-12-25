@@ -1,21 +1,33 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 
 use pplx_space_atomic_file::{WriteOptions, write_at_with};
 use serde::{Deserialize, Serialize};
 
-use crate::queue::{Entry, Job, Wait};
-use crate::{JobDir, MAX_FILE_BYTES, MAX_LAYERS, MAX_POINTS, VolumeId};
+use crate::queue::{self, Entry, Job, Wait};
+use crate::{JobDir, MAX_FILE_BYTES, MAX_LAYERS, VolumeId};
 
 pub(crate) const FILE_NAME: &str = "seal-job";
 pub(crate) const TEMPORARY_NAME: &str = ".seal-job.tmp";
 const VERSION: u64 = 1;
 
+/// The open flag with which opening a FIFO does not wait for a writer. The
+/// crate has no dependency that names it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const O_NONBLOCK: i32 = 0x0004;
+
 /// Why a progress file could not be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Unreadable {
+    /// What is at the file's name, after following a link, is a FIFO, a socket
+    /// or a device. Nothing is read from it. The next write replaces it.
+    #[error("the file is not a regular file")]
+    NotAFile,
     /// The file is larger than [`MAX_FILE_BYTES`].
     #[error("the file is too large")]
     TooLarge,
@@ -34,7 +46,11 @@ pub enum Unreadable {
         /// The volume the file names.
         found: VolumeId,
     },
-    /// The file holds more than [`MAX_POINTS`] waiting names and removals.
+    /// The file holds more waiting names and removals than [`MAX_POINTS`] in
+    /// count or [`MAX_POINT_BYTES`] in bytes.
+    ///
+    /// [`MAX_POINTS`]: crate::MAX_POINTS
+    /// [`MAX_POINT_BYTES`]: crate::MAX_POINT_BYTES
     #[error("the file holds too many names and removals")]
     TooManyPoints,
     /// The file holds more than [`MAX_LAYERS`] layers.
@@ -48,11 +64,19 @@ pub enum Unreadable {
 pub(crate) enum Loaded {
     Job(Job),
     Unreadable(Unreadable),
+    /// The file was written under a higher bind counter than the caller's.
+    Newer {
+        found: u64,
+    },
 }
 
 #[derive(Deserialize)]
 struct Header {
     version: u64,
+    // Any values, so that a later format that keeps something else here still
+    // reads as an unknown version.
+    volume: Option<serde_json::Value>,
+    bind_counter: Option<serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,20 +89,47 @@ struct Stored {
     wait: Wait,
 }
 
-/// A missing file, or one from another attachment of the volume, is an empty
-/// job. A failed read is an error, so that a passing fault loses no progress.
+/// A missing file, or one under a lower bind counter than the caller's, is an
+/// empty job. A file under a higher one, whatever its format version, is told
+/// apart, so that the caller does not write over it, unless the file names
+/// another volume: its counter says nothing about this one. A failed read is an
+/// error, so that a passing fault loses no progress.
 pub(crate) fn load(dir: &JobDir, volume: VolumeId, bind_counter: u64) -> io::Result<Loaded> {
-    let file = match File::open(dir.path.join(FILE_NAME)) {
-        Ok(file) => file,
+    let path = dir.path.join(FILE_NAME);
+    // Opening a FIFO without the flag waits for a writer that may never come.
+    // What was opened is then looked at, so that nothing can take its place in
+    // between. A directory is left to the read, which fails.
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(&path);
+    let file = match opened {
+        Ok(file) => {
+            if is_special(&file.metadata()?) {
+                return Ok(Loaded::Unreadable(Unreadable::NotAFile));
+            }
+            file
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(Loaded::Job(Job::default()));
         }
-        Err(error) => return Err(error),
+        // A socket cannot be opened at all.
+        Err(error) => {
+            return match std::fs::metadata(&path) {
+                Ok(found) if is_special(&found) => Ok(Loaded::Unreadable(Unreadable::NotAFile)),
+                _ => Err(error),
+            };
+        }
     };
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     Ok(parse(&bytes, volume, bind_counter))
+}
+
+/// A FIFO, a socket or a device.
+fn is_special(found: &std::fs::Metadata) -> bool {
+    !found.is_file() && !found.is_dir()
 }
 
 fn parse(bytes: &[u8], volume: VolumeId, bind_counter: u64) -> Loaded {
@@ -93,6 +144,18 @@ fn parse(bytes: &[u8], volume: VolumeId, bind_counter: u64) -> Loaded {
     let Ok(header) = serde_json::from_slice::<Header>(bytes) else {
         return Loaded::Unreadable(Unreadable::Malformed);
     };
+    let other_volume = header
+        .volume
+        .as_ref()
+        .and_then(|value| VolumeId::deserialize(value).ok())
+        .is_some_and(|found| found != volume);
+    let newer = header
+        .bind_counter
+        .as_ref()
+        .and_then(serde_json::Value::as_u64);
+    if let Some(found) = newer.filter(|&found| !other_volume && found > bind_counter) {
+        return Loaded::Newer { found };
+    }
     if header.version != VERSION {
         return Loaded::Unreadable(Unreadable::UnknownVersion {
             found: header.version,
@@ -106,22 +169,18 @@ fn parse(bytes: &[u8], volume: VolumeId, bind_counter: u64) -> Loaded {
             found: stored.volume,
         });
     }
-    if stored.bind_counter != bind_counter {
+    if stored.bind_counter < bind_counter {
         return Loaded::Job(Job::default());
     }
     let mut layers = HashSet::new();
     let mut layer_count = 0_usize;
-    let mut point_count = 0_usize;
     for entry in &stored.queue {
-        match entry {
-            Entry::Layer(layer) => {
-                layer_count += 1;
-                layers.insert(layer.id);
-            }
-            Entry::Point(_) | Entry::Drop(_) => point_count += 1,
+        if let Entry::Layer(layer) = entry {
+            layer_count += 1;
+            layers.insert(layer.id);
         }
     }
-    if point_count > MAX_POINTS {
+    if queue::over_limits(stored.queue.iter()) {
         return Loaded::Unreadable(Unreadable::TooManyPoints);
     }
     if layer_count > MAX_LAYERS {
@@ -145,6 +204,14 @@ pub(crate) fn store(dir: &JobDir, volume: VolumeId, bind_counter: u64, job: Job)
         queue: job.queue,
         wait: job.wait,
     })?;
+    // What the limits allow always fits; this keeps a mistake from writing a
+    // file the next call would throw away.
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "the progress file would pass its size limit",
+        ));
+    }
     // One fixed temporary name, so that the next write removes what a crashed
     // one left. The caller's lock keeps two writes from running at once.
     write_at_with(

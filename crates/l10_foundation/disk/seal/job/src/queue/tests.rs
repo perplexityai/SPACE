@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 
 use super::{Entry, Job, Refused, Row, Wait, drop_points, note, sync};
-use crate::test_support::{NOW, VOLUME, id, input, job_dir, layer, name, order, point, sandbox};
+use crate::test_support::{
+    NOW, VOLUME, id, input, job_dir, layer, name, order, point, sandbox, waiting_entry,
+};
 use crate::{Act, InputError, MAX_POINT_BYTES, MAX_POINTS, PointName, Step, UnsentPoint};
 
 fn ids(queue: &[Entry]) -> Vec<crate::LayerId> {
@@ -206,9 +208,8 @@ fn nothing_is_done_before_the_wait_ends() {
 #[test]
 fn a_name_over_the_count_limit_is_refused() {
     let mut job = Job::default();
-    for number in 0..MAX_POINTS {
-        add(&mut job, &[], &format!("p{number}"), None);
-    }
+    let waiting = |number| waiting_entry(point(&format!("p{number}"), None));
+    job.queue = (0..MAX_POINTS).map(waiting).collect();
     let before = job.clone();
     let result = note(&mut job.queue, &input(&[]), point("one more", None));
     assert_eq!(result, Err(Refused::Full));
@@ -220,7 +221,11 @@ fn names_over_the_byte_budget_are_refused() {
     let mut job = Job::default();
     let long =
         |number: usize| -> PointName { name(&format!("{}{number:05}", "\u{1}".repeat(250))) };
-    let mut queued = 0;
+    // All but the last few names are put in the queue at once.
+    let entry = |number: usize| waiting_entry(point(long(number).as_str(), None));
+    let each = super::waiting_len(&entry(0)).unwrap();
+    let mut queued = MAX_POINT_BYTES / each - 2;
+    job.queue = (0..queued).map(entry).collect();
     while note(
         &mut job.queue,
         &input(&[]),

@@ -19,6 +19,7 @@ fn open(dir: &JobDir, input: &VolumeInput<'_>, now_ms: u64) -> Result<Opened, Er
     let (mut job, unreadable) = match file::load(dir, input.volume, input.bind_counter)? {
         Loaded::Job(job) => (job, None),
         Loaded::Unreadable(reason) => (Job::default(), Some(reason)),
+        Loaded::Newer { found } => return Err(InputError::NewerBindCounter { found }.into()),
     };
     let synced = queue::sync(&mut job.queue, input, now_ms)?;
     let dirty = unreadable.is_some() || synced.changed();
@@ -90,7 +91,7 @@ pub fn note(
 /// whole call.
 ///
 /// Owed removals live only in the progress file. If it is lost, unreadable or
-/// from another attachment, they are lost with the waiting names. The
+/// under a lower bind counter, they are lost with the waiting names. The
 /// [`Report`] says so for an unreadable file only.
 pub fn drop_points(
     dir: &JobDir,
@@ -145,7 +146,8 @@ pub fn left(dir: &JobDir, input: &VolumeInput<'_>, now_ms: u64) -> Result<Left, 
 }
 
 /// Forgets layers that were taken out of the volume's layer list, and every
-/// name that points at them. The input must no longer hold those layers.
+/// name that points at them. The input must no longer hold those layers. The
+/// report names each name taken out.
 pub fn list_cut(
     dir: &JobDir,
     input: &VolumeInput<'_>,
@@ -157,10 +159,12 @@ pub fn list_cut(
     if let Some(&layer) = removed.iter().find(listed) {
         return Err(InputError::StillListed { layer }.into());
     }
-    opened.dirty |= queue::list_cut(&mut opened.job.queue, removed);
+    let taken = queue::list_cut(&mut opened.job.queue, removed);
+    opened.dirty |= !taken.is_empty();
     if opened.dirty {
         save(dir, input, opened.job)?;
     }
+    opened.report.dropped_points.extend(taken);
     Ok(opened.report)
 }
 

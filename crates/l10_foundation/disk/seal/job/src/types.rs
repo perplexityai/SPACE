@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::file::{FILE_NAME, TEMPORARY_NAME};
 use crate::{Durability, Unreadable};
 
 /// The longest checkpoint name, in bytes, not characters.
@@ -221,8 +222,9 @@ pub struct LocalLayer {
 pub struct VolumeInput<'a> {
     /// The volume.
     pub volume: VolumeId,
-    /// Goes up each time the volume is attached anew. Progress written under
-    /// another value is ignored.
+    /// Goes up when the volume is bound anew. Progress written under
+    /// a lower value is ignored. Under a higher value the call is refused with
+    /// [`InputError::NewerBindCounter`] and nothing is written.
     pub bind_counter: u64,
     /// The caller's counter for this machine, passed on with each row.
     pub node_counter: u64,
@@ -259,6 +261,8 @@ fn is_plain_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_FILE_NAME_BYTES
         && name != "."
+        && name != FILE_NAME
+        && name != TEMPORARY_NAME
         && name != ".."
         && !name.contains(['/', '\0'])
 }
@@ -314,8 +318,9 @@ pub enum InputError {
         /// The layer from elsewhere.
         layer: LayerId,
     },
-    /// A layer's file name is not a plain name, or is longer than
-    /// [`MAX_FILE_NAME_BYTES`] bytes.
+    /// A layer's file name is not a plain name, is longer than
+    /// [`MAX_FILE_NAME_BYTES`] bytes, or is the name of the progress file or
+    /// of its temporary.
     #[error("layer {layer} has a file name that is not a plain name")]
     FileName {
         /// The layer with the bad name.
@@ -336,6 +341,14 @@ pub enum InputError {
     PointChanged {
         /// The name given again.
         name: PointName,
+    },
+    /// The progress file was written under a higher
+    /// [`bind_counter`](VolumeInput::bind_counter): the caller's view of the
+    /// volume is out of date.
+    #[error("the progress file is under bind counter {found}, higher than the caller's")]
+    NewerBindCounter {
+        /// The bind counter the file names.
+        found: u64,
     },
     /// A name points at a listed layer that is not the newest one.
     #[error("a name points at layer {layer}, which is not the newest")]
@@ -368,8 +381,10 @@ pub struct Report {
     pub unreadable: Option<Unreadable>,
     /// Layers that left the input and were forgotten.
     pub dropped_layers: Vec<LayerId>,
-    /// Unsent names that were forgotten because their layer left the input,
-    /// in the order they were waiting.
+    /// Unsent names that were forgotten because their layer left the input or
+    /// was given to [`list_cut`](crate::list_cut). Those that went in with a
+    /// layer of the input come first, then the others that call took out; each
+    /// group is in the order it was waiting.
     pub dropped_points: Vec<UnsentPoint>,
 }
 
@@ -493,7 +508,7 @@ pub struct LeftLayer {
     pub row_in: bool,
     /// When the progress file first saw the layer, on the caller's clock in
     /// milliseconds. It never changes while the file lasts. If the file is
-    /// lost, unreadable or from another attachment, it starts again at the
+    /// lost, unreadable or under a lower bind counter, it starts again at the
     /// time of the next call that writes.
     pub since_ms: u64,
 }

@@ -2,12 +2,14 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{FILE_NAME, TEMPORARY_NAME, Unreadable};
+use crate::queue::{Entry, Job, LayerEntry, PointEntry, Row, Wait, over_limits};
 use crate::test_support::{
-    NOW, VOLUME, id, input, job_dir, layer, name, order, point, sandbox, set_rows_in,
+    NOW, VOLUME, id, inode, input, job_dir, layer, name, order, point, sandbox, set_rows_in,
+    waiting_entry,
 };
 use crate::{
-    Durability, JobDir, MAX_FILE_BYTES, MAX_ORDER_BYTES, MAX_POINT_BYTES, MAX_POINTS, NewPoint,
-    VolumeId, decide, note, unsent,
+    Durability, Error, InputError, JobDir, MAX_FILE_BYTES, MAX_NAME_BYTES, MAX_ORDER_BYTES,
+    MAX_POINT_BYTES, MAX_POINTS, NewPoint, Report, VolumeId, VolumeInput, decide, note, unsent,
 };
 
 /// A file that says the row of layer 1 is in, so a reader that uses it shows
@@ -104,8 +106,96 @@ fn a_file_of_another_volume_is_unreadable() {
     );
 }
 
+fn is_refused_as_newer(bytes: &[u8], counter: u64) {
+    let (temporary, dir) = job_dir();
+    std::fs::write(temporary.path().join(FILE_NAME), bytes).unwrap();
+    let result = unsent(&dir, &input(&[layer(1)]), NOW);
+    assert!(matches!(
+        result,
+        Err(Error::Input(InputError::NewerBindCounter { found })) if found == counter
+    ));
+}
+
+/// A writing call under bind counter 3 on `value`: it is refused as lower than the
+/// file, and the file is not touched.
+fn is_left_to_bind_counter_4(value: &Value) {
+    let (temporary, dir) = job_dir();
+    let path = temporary.path().join(FILE_NAME);
+    std::fs::write(&path, bytes(value)).unwrap();
+    let written = (bytes(value), inode(&temporary));
+    let result = note(&dir, &input(&[layer(1)]), Some(point("n", None)), NOW);
+    assert!(
+        matches!(
+            result,
+            Err(Error::Input(InputError::NewerBindCounter { found: 4 }))
+        ),
+        "{result:?}"
+    );
+    assert_eq!((std::fs::read(&path).unwrap(), inode(&temporary)), written);
+}
+
 #[test]
-fn a_file_from_another_attachment_is_ignored() {
+fn a_higher_bind_counter_of_an_unknown_version_is_left_alone() {
+    let mut value = good();
+    value["version"] = json!(2);
+    value["bind_counter"] = json!(4);
+    is_left_to_bind_counter_4(&value);
+}
+
+#[test]
+fn an_unknown_version_of_no_higher_bind_counter_is_unreadable() {
+    for counter in [2, 3] {
+        let mut value = good();
+        value["version"] = json!(2);
+        value["bind_counter"] = json!(counter);
+        let reason = Some(Unreadable::UnknownVersion { found: 2 });
+        reads_as(&bytes(&value), reason, 1);
+    }
+}
+
+#[test]
+fn a_higher_bind_counter_with_an_unknown_field_is_left_alone() {
+    let mut value = good();
+    value["extra"] = json!(0);
+    value["bind_counter"] = json!(4);
+    is_left_to_bind_counter_4(&value);
+}
+
+/// A file under bind counter 4 that names another volume.
+fn of_another_volume_and_bind_counter_4() -> (Value, VolumeId) {
+    let other = VolumeId::new(uuid::Uuid::from_u128(1));
+    let mut value = good();
+    value["volume"] = json!(other);
+    value["bind_counter"] = json!(4);
+    (value, other)
+}
+
+#[test]
+fn another_volume_counts_before_a_higher_bind_counter() {
+    let (value, other) = of_another_volume_and_bind_counter_4();
+    let reason = Some(Unreadable::OtherVolume { found: other });
+    reads_as(&bytes(&value), reason, 1);
+}
+
+#[test]
+fn an_unknown_version_of_another_volume_is_unreadable_whatever_its_counter() {
+    let (mut value, _) = of_another_volume_and_bind_counter_4();
+    value["version"] = json!(2);
+    let reason = Some(Unreadable::UnknownVersion { found: 2 });
+    reads_as(&bytes(&value), reason, 1);
+}
+
+#[test]
+fn a_higher_bind_counter_whose_volume_cannot_be_read_is_left_alone() {
+    let mut value = good();
+    value["version"] = json!(2);
+    value["volume"] = json!("elsewhere");
+    value["bind_counter"] = json!(4);
+    is_left_to_bind_counter_4(&value);
+}
+
+#[test]
+fn a_file_under_a_lower_bind_counter_is_ignored() {
     let mut value = good();
     value["bind_counter"] = json!(2);
     reads_as(&bytes(&value), None, 1);
@@ -156,12 +246,20 @@ fn the_first_write_replaces_an_unreadable_file() {
 
 #[test]
 fn a_read_that_fails_is_an_error_and_not_an_empty_job() {
-    let (temporary, dir) = job_dir();
-    std::fs::create_dir(temporary.path().join(FILE_NAME)).unwrap();
-    assert!(matches!(
-        unsent(&dir, &input(&[]), NOW),
-        Err(crate::Error::Io(_))
-    ));
+    for linked in [false, true] {
+        let (temporary, dir) = job_dir();
+        let path = temporary.path().join(FILE_NAME);
+        if linked {
+            // A link to itself: neither the look nor the open can follow it.
+            std::os::unix::fs::symlink(&path, &path).unwrap();
+        } else {
+            std::fs::create_dir(&path).unwrap();
+        }
+        let seen = unsent(&dir, &input(&[]), NOW);
+        assert!(matches!(seen, Err(crate::Error::Io(_))), "{seen:?}");
+        let written = note(&dir, &input(&[]), Some(point("next", None)), NOW);
+        assert!(matches!(written, Err(crate::Error::Io(_))), "{written:?}");
+    }
 }
 
 #[test]
@@ -274,8 +372,8 @@ fn numbers_in_the_file_must_be_whole_and_fit_in_64_bits() {
                 Some(Unreadable::UnknownVersion { found: u64::MAX }),
                 1,
             ),
-            // Read, and then ignored as progress of another attachment.
-            "bind_counter" => reads_as(&file, None, 1),
+            // Read, and then refused as progress under a higher bind counter.
+            "bind_counter" => is_refused_as_newer(&file, u64::MAX),
             _ => reads_as(&file, None, 0),
         }
     }
@@ -319,8 +417,8 @@ fn a_repeated_field_makes_the_file_unreadable() {
 fn a_file_that_is_a_list_is_unreadable() {
     let fields = json!([1, VOLUME, 3, [], {"tries": 0, "not_before_ms": 0}]);
     reads_as(&bytes(&fields), Some(Unreadable::Malformed), 1);
-    // A list holding only a version must not count as a later format.
-    reads_as(b" [2]", Some(Unreadable::Malformed), 1);
+    // A list that starts like the header must not count as a later format.
+    reads_as(b" [2, null, null]", Some(Unreadable::Malformed), 1);
 }
 
 #[test]
@@ -344,4 +442,219 @@ fn a_stored_name_without_its_sandbox_or_order_makes_the_file_unreadable() {
         value["queue"].as_array_mut().unwrap().push(stored);
         reads_as(&bytes(&value), Some(Unreadable::Malformed), 1);
     }
+}
+
+/// A waiting name of a given length once written, made up with plain letters.
+fn entry_of_len(number: usize, len: usize) -> Entry {
+    let entry = |name_len: usize, order_len: usize| PointEntry {
+        sandbox: sandbox(1),
+        name: name(&format!("{number:04}{}", "n".repeat(name_len))),
+        order: order(&"o".repeat(order_len)),
+        layer: Some(id(255)),
+        own: false,
+    };
+    let short = serde_json::to_vec(&entry(0, 1)).unwrap().len();
+    let name_len = (len - short).min(MAX_NAME_BYTES - 4);
+    let entry = entry(name_len, len - short - name_len + 1);
+    assert_eq!(serde_json::to_vec(&entry).unwrap().len(), len);
+    Entry::Point(entry)
+}
+
+#[test]
+fn the_largest_job_the_limits_allow_is_written_and_read_back() {
+    let (temporary, dir) = job_dir();
+    let layers: Vec<_> = (1..=255).map(layer).collect();
+    let input = VolumeInput {
+        bind_counter: u64::MAX,
+        ..input(&layers)
+    };
+    let mut queue: Vec<_> = layers
+        .iter()
+        .map(|layer| {
+            Entry::Layer(LayerEntry {
+                id: layer.id,
+                row: Row::Unsent,
+                stored: false,
+                since_ms: u64::MAX,
+            })
+        })
+        .collect();
+    let each = MAX_POINT_BYTES / MAX_POINTS;
+    assert_eq!(each * MAX_POINTS, MAX_POINT_BYTES);
+    queue.extend((0..MAX_POINTS).map(|number| entry_of_len(number, each)));
+    assert!(!over_limits(queue.iter()));
+    let wait = Wait {
+        tries: u64::MAX,
+        not_before_ms: u64::MAX,
+    };
+    super::store(&dir, VOLUME, u64::MAX, Job { queue, wait }).unwrap();
+    let written = std::fs::read(temporary.path().join(FILE_NAME)).unwrap();
+    assert!(written.len() <= MAX_FILE_BYTES, "{}", written.len());
+    let read = unsent(&dir, &input, NOW).unwrap();
+    assert_eq!(read.report, Report::default());
+    assert_eq!(
+        (read.layers.len(), read.points.len()),
+        (layers.len(), MAX_POINTS)
+    );
+    let more = note(&dir, &input, Some(point("q", None)), NOW);
+    assert!(matches!(more, Err(Error::Full)), "{more:?}");
+    let after = std::fs::read(temporary.path().join(FILE_NAME)).unwrap();
+    assert_eq!(after, written);
+}
+
+/// Stores `count` long names with `pad` more bytes spread over them.
+fn store_padded(dir: &JobDir, count: usize, pad: usize) -> std::io::Result<()> {
+    let queue = (0..count)
+        .map(|number| {
+            let more = (pad.saturating_sub(number * 100)).min(100);
+            entry_of_len(number, 450 + more)
+        })
+        .collect();
+    let job = Job {
+        queue,
+        ..Job::default()
+    };
+    super::store(dir, VOLUME, 3, job)
+}
+
+#[test]
+fn store_refuses_a_job_that_would_not_be_read_back() {
+    let (temporary, dir) = job_dir();
+    let path = temporary.path().join(FILE_NAME);
+    let count = 2000;
+    store_padded(&dir, count, 0).unwrap();
+    let short = std::fs::metadata(&path).unwrap().len();
+    let room = MAX_FILE_BYTES - usize::try_from(short).unwrap();
+    // Exactly at the limit is written.
+    store_padded(&dir, count, room).unwrap();
+    let kept = std::fs::read(&path).unwrap();
+    assert_eq!(kept.len(), MAX_FILE_BYTES);
+    let refused = store_padded(&dir, count, room + 1).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::FileTooLarge);
+    assert_eq!(std::fs::read(&path).unwrap(), kept);
+    assert!(!temporary.path().join(TEMPORARY_NAME).exists());
+}
+
+/// 400 of the longest names: under the size limit, over the byte budget.
+fn over_the_budget() -> Job {
+    let waiting = |number| {
+        let text = format!("{}{number:03}", "\u{1}".repeat(252));
+        waiting_entry(point(&text, None))
+    };
+    let job = Job {
+        queue: (0..400).map(waiting).collect(),
+        ..Job::default()
+    };
+    let used: usize = job.queue.iter().map(written_len).sum();
+    assert!(used > MAX_POINT_BYTES);
+    job
+}
+
+/// The bytes a waiting name counts for.
+fn written_len(entry: &Entry) -> usize {
+    let Entry::Point(point) = entry else {
+        panic!("not a name");
+    };
+    serde_json::to_vec(point).unwrap().len()
+}
+
+#[test]
+fn a_file_over_the_byte_budget_is_unreadable() {
+    let (_temporary, dir) = job_dir();
+    let none = input(&[]);
+    super::store(&dir, none.volume, none.bind_counter, over_the_budget()).unwrap();
+    let seen = unsent(&dir, &none, NOW).unwrap();
+    assert!(
+        seen.report.unreadable.is_some(),
+        "{} names read",
+        seen.points.len()
+    );
+    assert_eq!(seen.report.unreadable, Some(Unreadable::TooManyPoints));
+    assert!(seen.points.is_empty());
+}
+
+#[test]
+fn a_file_that_was_read_is_never_written_back_too_large_to_read() {
+    let (temporary, dir) = job_dir();
+    let none = input(&[]);
+    // 330 of the longest names: under the size limit, far over the budget.
+    let waiting = |number| {
+        let text = format!("{}{number:03}", "\u{1}".repeat(252));
+        let mut new = point(&text, None);
+        new.order = order(&"\u{1}".repeat(255));
+        waiting_entry(new)
+    };
+    let job = Job {
+        queue: (0..330).map(waiting).collect(),
+        ..Job::default()
+    };
+    super::store(&dir, none.volume, none.bind_counter, job).unwrap();
+    let size = || {
+        std::fs::metadata(temporary.path().join(FILE_NAME))
+            .unwrap()
+            .len()
+    };
+    assert!(size() <= MAX_FILE_BYTES as u64);
+    // The read refuses such a file, so no call can carry its names on. That the
+    // write itself refuses a file over the size limit is the store's own test.
+    let first = unsent(&dir, &none, NOW).unwrap();
+    assert_eq!(first.report.unreadable, Some(Unreadable::TooManyPoints));
+    assert!(first.points.is_empty());
+    // 255 new layers took such a file over the size limit.
+    let layers: Vec<_> = (1..=255).map(layer).collect();
+    let _answer = note(&dir, &input(&layers), None, NOW);
+    assert!(size() <= MAX_FILE_BYTES as u64);
+    let seen = unsent(&dir, &input(&layers), NOW).unwrap();
+    assert_eq!(seen.report.unreadable, None);
+}
+
+fn make_fifo(path: &std::path::Path) {
+    let made = std::process::Command::new("mkfifo").arg(path).status();
+    assert!(made.unwrap().success());
+}
+
+#[test]
+fn a_fifo_at_the_file_name_is_not_opened_and_the_next_write_replaces_it() {
+    for linked in [false, true] {
+        let (temporary, dir) = job_dir();
+        let path = temporary.path().join(FILE_NAME);
+        if linked {
+            let target = temporary.path().join("fifo");
+            make_fifo(&target);
+            std::os::unix::fs::symlink(target, &path).unwrap();
+        } else {
+            make_fifo(&path);
+        }
+        // On a thread, so that an open that waits fails the test and no more.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let none = input(&[]);
+            let seen = unsent(&dir, &none, NOW).map(|answer| answer.report.unreadable);
+            let written = note(&dir, &none, Some(point("next", None)), NOW);
+            let _gone = sender.send((seen, written, unsent(&dir, &none, NOW)));
+        });
+        // Long for a slow machine; a passing run takes the answer as it comes.
+        let (seen, written, after) = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a call waited on the FIFO");
+        assert_eq!(seen.unwrap(), Some(Unreadable::NotAFile));
+        assert_eq!(written.unwrap().unreadable, Some(Unreadable::NotAFile));
+        let after = after.unwrap();
+        assert_eq!(after.report.unreadable, None);
+        assert_eq!(after.points.len(), 1);
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+    }
+}
+
+#[test]
+fn a_link_to_a_progress_file_is_read_through() {
+    let (temporary, dir) = job_dir();
+    let target = temporary.path().join("elsewhere");
+    std::fs::write(&target, bytes(&good())).unwrap();
+    std::os::unix::fs::symlink(target, temporary.path().join(FILE_NAME)).unwrap();
+    let layers = [layer(1)];
+    let answer = unsent(&dir, &input(&layers), NOW).unwrap();
+    assert_eq!(answer.report.unreadable, None);
+    // The file says the row of layer 1 is in.
+    assert!(answer.layers.is_empty());
 }

@@ -1,9 +1,12 @@
+use crate::file::{FILE_NAME, TEMPORARY_NAME};
 use crate::test_support::{
-    NOW, id, inode, input, job_dir, layer, name, order, point, sandbox, set_rows_in,
+    NOW, fill_with_names, id, inode, input, job_dir, layer, name, order, point, sandbox,
+    set_rows_in,
 };
 use crate::{
     Act, Durability, Error, InputError, JobDir, LeftLayer, MAX_POINTS, NewPoint, PointName,
-    SandboxId, Step, UnsentDrop, UnsentPoint, decide, drop_points, left, list_cut, note, unsent,
+    SandboxId, Step, UnsentDrop, UnsentPoint, VolumeInput, decide, drop_points, left, list_cut,
+    note, unsent,
 };
 
 #[test]
@@ -66,9 +69,7 @@ fn the_same_name_twice_is_queued_once() {
 fn a_full_queue_is_an_error_and_nothing_is_written() {
     let (temporary, dir) = job_dir();
     let empty = input(&[]);
-    for number in 0..MAX_POINTS {
-        note(&dir, &empty, Some(point(&format!("p{number}"), None)), NOW).unwrap();
-    }
+    fill_with_names(&dir, &empty, MAX_POINTS);
     let written = inode(&temporary);
     let layers = [layer(1)];
     let result = note(&dir, &input(&layers), Some(point("one more", None)), NOW);
@@ -133,15 +134,13 @@ fn list_cut_removes_layers_and_every_name_for_them_and_can_repeat() {
     let after = [layer(2)];
     let report = list_cut(&dir, &input(&after), &[id(1)], NOW).unwrap();
     assert_eq!(report.dropped_layers, [id(1)]);
-    assert_eq!(
-        report.dropped_points,
-        [UnsentPoint {
-            sandbox: sandbox(1),
-            name: name("own"),
-            order: order("1"),
-            layer: Some(id(1)),
-        }]
-    );
+    let taken = |text| UnsentPoint {
+        sandbox: sandbox(1),
+        name: name(text),
+        order: order("1"),
+        layer: Some(id(1)),
+    };
+    assert_eq!(report.dropped_points, [taken("own"), taken("early")]);
     let written = inode(&temporary);
     list_cut(&dir, &input(&after), &[id(1)], NOW).unwrap();
     assert_eq!(inode(&temporary), written);
@@ -322,10 +321,7 @@ fn removals_outlive_a_lost_layer_and_a_cut_of_the_list() {
 }
 
 fn filled_with_names(dir: &JobDir) {
-    for number in 0..MAX_POINTS {
-        let new = Some(point(&format!("p{number}"), None));
-        note(dir, &input(&[]), new, NOW).unwrap();
-    }
+    fill_with_names(dir, &input(&[]), MAX_POINTS);
 }
 
 #[test]
@@ -466,4 +462,336 @@ fn names_that_go_with_their_layer_are_reported_whole_and_in_queue_order() {
         layer: Some(id(1)),
     });
     assert_eq!(report.dropped_points, expected);
+}
+
+/// A call finds the file of a higher bind counter, with a waiting
+/// name and a removal in it: it is refused and the file is not touched.
+fn is_refused_over_a_newer_file<T: std::fmt::Debug>(
+    call: impl FnOnce(&JobDir, &VolumeInput<'_>) -> Result<T, Error>,
+) {
+    let (temporary, dir) = job_dir();
+    let newer = VolumeInput {
+        bind_counter: 4,
+        ..input(&[])
+    };
+    note(&dir, &newer, Some(point("waiting", None)), NOW).unwrap();
+    drop_points(&dir, &newer, &[removal(1, "removed")], NOW).unwrap();
+    let path = temporary.path().join(FILE_NAME);
+    let written = (std::fs::read(&path).unwrap(), inode(&temporary));
+    // A call that went on would have this layer to write.
+    let layers = [layer(1)];
+    let result = call(&dir, &input(&layers));
+    assert!(
+        matches!(
+            result,
+            Err(Error::Input(InputError::NewerBindCounter { found: 4 }))
+        ),
+        "{result:?}"
+    );
+    assert_eq!((std::fs::read(&path).unwrap(), inode(&temporary)), written);
+}
+
+#[test]
+fn note_leaves_the_file_of_a_higher_bind_counter() {
+    is_refused_over_a_newer_file(|dir, input| note(dir, input, Some(point("n", None)), NOW));
+}
+
+#[test]
+fn drop_points_leaves_the_file_of_a_higher_bind_counter() {
+    is_refused_over_a_newer_file(|dir, input| drop_points(dir, input, &[removal(1, "n")], NOW));
+}
+
+#[test]
+fn decide_leaves_the_file_of_a_higher_bind_counter() {
+    is_refused_over_a_newer_file(|dir, input| decide(dir, input, NOW));
+}
+
+#[test]
+fn list_cut_leaves_the_file_of_a_higher_bind_counter() {
+    is_refused_over_a_newer_file(|dir, input| list_cut(dir, input, &[id(40)], NOW));
+}
+
+#[test]
+fn unsent_refuses_the_file_of_a_higher_bind_counter() {
+    is_refused_over_a_newer_file(|dir, input| unsent(dir, input, NOW));
+}
+
+#[test]
+fn left_refuses_the_file_of_a_higher_bind_counter() {
+    is_refused_over_a_newer_file(|dir, input| left(dir, input, NOW));
+}
+
+#[test]
+fn list_cut_names_a_name_whose_layer_was_never_listed() {
+    let (_temporary, dir) = job_dir();
+    note(&dir, &input(&[]), Some(point("early", Some(id(40)))), NOW).unwrap();
+    let report = list_cut(&dir, &input(&[]), &[id(40)], NOW).unwrap();
+    assert_eq!(report.dropped_layers, []);
+    assert_eq!(
+        report.dropped_points,
+        [UnsentPoint {
+            sandbox: sandbox(1),
+            name: name("early"),
+            order: order("1"),
+            layer: Some(id(40)),
+        }]
+    );
+    assert_eq!(unsent(&dir, &input(&[]), NOW).unwrap().points, []);
+}
+
+#[test]
+fn a_layer_file_may_not_take_the_progress_file_s_name_or_its_temporary_s() {
+    for taken in [FILE_NAME, TEMPORARY_NAME] {
+        let (temporary, dir) = job_dir();
+        let mut odd = layer(1);
+        odd.file_name = taken.to_owned();
+        let layers = [odd];
+        let input = input(&layers);
+        let refused = [
+            note(&dir, &input, None, NOW).err(),
+            decide(&dir, &input, NOW).err(),
+            unsent(&dir, &input, NOW).err(),
+        ];
+        for error in refused {
+            assert!(
+                matches!(
+                    error,
+                    Some(Error::Input(InputError::FileName { layer })) if layer == id(1)
+                ),
+                "{taken}: {error:?}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(temporary.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn a_cut_takes_out_a_name_of_a_layer_that_was_never_listed() {
+    let (_temporary, dir) = job_dir();
+    let input = input(&[]);
+    let new = point("elsewhere", Some(id(40)));
+    note(&dir, &input, Some(new), NOW).unwrap();
+    // The layers did not change, so the name alone makes this call write.
+    list_cut(&dir, &input, &[id(40)], NOW).unwrap();
+    assert!(unsent(&dir, &input, NOW).unwrap().points.is_empty());
+    assert_eq!(decide(&dir, &input, NOW).unwrap().step, Step::Nothing);
+}
+
+#[test]
+fn a_name_given_again_for_a_newer_layer_waits_beside_the_first() {
+    let (_temporary, dir) = job_dir();
+    let one = [layer(1)];
+    let first = point("latest", Some(id(1)));
+    note(&dir, &input(&one), Some(first), NOW).unwrap();
+    let two = [layer(1), layer(2)];
+    let second = point("latest", Some(id(2)));
+    note(&dir, &input(&two), Some(second), NOW).unwrap();
+    let answer = unsent(&dir, &input(&two), NOW).unwrap();
+    let layers: Vec<_> = answer.points.iter().map(|p| p.layer).collect();
+    assert_eq!(layers, [Some(id(1)), Some(id(2))]);
+}
+
+#[test]
+fn a_name_given_again_after_its_removal_is_taken_out_by_the_next_drop() {
+    let (_temporary, dir) = job_dir();
+    let input = input(&[]);
+    drop_points(&dir, &input, &[removal(1, "n")], NOW).unwrap();
+    note(&dir, &input, Some(point("n", None)), NOW).unwrap();
+    // The removal already waits, so taking the name out is the only change.
+    drop_points(&dir, &input, &[removal(1, "n")], NOW).unwrap();
+    let answer = unsent(&dir, &input, NOW).unwrap();
+    assert!(answer.points.is_empty());
+    assert_eq!(answer.drops, [owed(1, "n")]);
+}
+
+#[test]
+fn unsent_lists_the_rows_oldest_first() {
+    let (_temporary, dir) = job_dir();
+    let layers = [layer(2), layer(1)];
+    let answer = unsent(&dir, &input(&layers), NOW).unwrap();
+    let ids: Vec<_> = answer.layers.iter().map(|l| l.id).collect();
+    assert_eq!(ids, [id(2), id(1)]);
+}
+
+/// A descriptor opened with this flag can name files but cannot be synced, so
+/// a write through it fails if, and only if, the directory is synced.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_durable_write_syncs_the_directory_and_an_ephemeral_one_does_not() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    const O_PATH: i32 = 0o10_000_000;
+    let synced = |durability| {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut dir = JobDir::open(temporary.path(), durability).unwrap();
+        dir.directory = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH)
+            .open(temporary.path())
+            .unwrap();
+        match note(&dir, &input(&[layer(1)]), None, NOW) {
+            Ok(_) => false,
+            Err(Error::Io(_)) => true,
+            Err(other) => panic!("{other}"),
+        }
+    };
+    assert!(synced(Durability::Durable));
+    assert!(!synced(Durability::Ephemeral));
+}
+
+#[test]
+fn a_write_that_fails_is_an_error_of_every_call_that_writes() {
+    let (temporary, dir) = job_dir();
+    // A directory in the place of the temporary file cannot be unlinked.
+    let blocked = temporary.path().join(crate::file::TEMPORARY_NAME);
+    std::fs::create_dir(blocked).unwrap();
+    let layers = [layer(1)];
+    let input = input(&layers);
+    let failed = note(&dir, &input, None, NOW).unwrap_err();
+    assert!(matches!(failed, Error::Io(_)), "note");
+    let failed = drop_points(&dir, &input, &[], NOW).unwrap_err();
+    assert!(matches!(failed, Error::Io(_)), "drop_points");
+    let failed = decide(&dir, &input, NOW).unwrap_err();
+    assert!(matches!(failed, Error::Io(_)), "decide");
+    let failed = list_cut(&dir, &input, &[], NOW).unwrap_err();
+    assert!(matches!(failed, Error::Io(_)), "list_cut");
+}
+
+#[test]
+fn list_cut_reports_every_name_it_forgets() {
+    let (_temporary, dir) = job_dir();
+    // Queued before layer 1 is in the input, so the name is not its own.
+    note(&dir, &input(&[]), Some(point("early", Some(id(1)))), NOW).unwrap();
+    let one = [layer(1)];
+    note(&dir, &input(&one), None, NOW).unwrap();
+    let report = list_cut(&dir, &input(&[]), &[id(1)], NOW).unwrap();
+    assert_eq!(report.dropped_layers, [id(1)]);
+    let layers: Vec<_> = report.dropped_points.iter().map(|p| p.layer).collect();
+    assert_eq!(layers, [Some(id(1))]);
+}
+
+/// The bytes of the progress file.
+fn bytes(temporary: &tempfile::TempDir) -> Vec<u8> {
+    std::fs::read(temporary.path().join(FILE_NAME)).unwrap()
+}
+
+/// What a write of the progress file changes besides its bytes.
+fn stat(temporary: &tempfile::TempDir) -> (u64, u64, i64, i64, i64, i64) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let found = std::fs::metadata(temporary.path().join(FILE_NAME)).unwrap();
+    (
+        found.ino(),
+        found.size(),
+        found.mtime(),
+        found.mtime_nsec(),
+        found.ctime(),
+        found.ctime_nsec(),
+    )
+}
+
+#[test]
+fn a_caller_with_a_lower_bind_counter_does_not_replace_the_file() {
+    let (temporary, dir) = job_dir();
+    let layers = [layer(1)];
+    let older = input(&layers);
+    let newer = VolumeInput {
+        bind_counter: 5,
+        ..older
+    };
+    drop_points(&dir, &newer, &[removal(1, "n")], NOW).unwrap();
+    note(&dir, &newer, Some(point("m", None)), NOW).unwrap();
+    let before = stat(&temporary);
+    let kept = bytes(&temporary);
+    // Whatever the older caller is answered, it must not write.
+    let _answer = decide(&dir, &older, NOW);
+    let _answer = note(&dir, &older, Some(point("late", None)), NOW);
+    let _answer = drop_points(&dir, &older, &[removal(1, "late")], NOW);
+    let _answer = list_cut(&dir, &older, &[id(40)], NOW);
+    assert_eq!(stat(&temporary), before);
+    assert_eq!(bytes(&temporary), kept);
+    let owed = unsent(&dir, &newer, NOW).unwrap();
+    assert_eq!(owed.drops.len(), 1);
+    assert_eq!(owed.points.len(), 1);
+}
+
+#[test]
+fn every_call_of_a_caller_with_a_lower_bind_counter_is_refused_by_name_and_writes_nothing() {
+    let (temporary, dir) = job_dir();
+    let layers = [layer(1)];
+    let older = VolumeInput {
+        bind_counter: 3,
+        ..input(&layers)
+    };
+    let newer = VolumeInput {
+        bind_counter: 5,
+        ..older
+    };
+    drop_points(&dir, &newer, &[removal(1, "n")], NOW).unwrap();
+    note(&dir, &newer, Some(point("m", None)), NOW).unwrap();
+    let kept = bytes(&temporary);
+    // Each of these names another thing than a lower bind counter.
+    let named_today = |error: &Error| {
+        matches!(
+            error,
+            Error::Io(_)
+                | Error::Full
+                | Error::Input(
+                    InputError::DuplicateLayer { .. }
+                        | InputError::TooManyLayers { .. }
+                        | InputError::OtherHome { .. }
+                        | InputError::FileName { .. }
+                        | InputError::Order
+                        | InputError::StillListed { .. }
+                        | InputError::PointChanged { .. }
+                        | InputError::PointNotNewest { .. }
+                )
+        )
+    };
+    // The six calls of `refusals`, in its order, one at a time.
+    let calls = [
+        "note",
+        "drop_points",
+        "decide",
+        "unsent",
+        "left",
+        "list_cut",
+    ];
+    let mut wrong = Vec::new();
+    let mut names = Vec::new();
+    for (number, call) in calls.into_iter().enumerate() {
+        // Every call meets the newer file, also after an earlier call replaced it.
+        if bytes(&temporary) != kept {
+            std::fs::write(temporary.path().join(FILE_NAME), &kept).unwrap();
+        }
+        let before = stat(&temporary);
+        let refusal = match number {
+            0 => note(&dir, &older, None, NOW).err(),
+            1 => drop_points(&dir, &older, &[removal(1, "x")], NOW).err(),
+            2 => decide(&dir, &older, NOW).err(),
+            3 => unsent(&dir, &older, NOW).err(),
+            4 => left(&dir, &older, NOW).err(),
+            _ => list_cut(&dir, &older, &[id(40)], NOW).err(),
+        };
+        match refusal {
+            None => wrong.push(format!("{call} answers")),
+            Some(error) if named_today(&error) => {
+                wrong.push(format!("{call} is refused as {error:?}"));
+            }
+            Some(error) => names.push(format!("{error:?}")),
+        }
+        if stat(&temporary) != before || bytes(&temporary) != kept {
+            wrong.push(format!("{call} wrote the file"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // One name for all six.
+    assert!(
+        names.iter().all(|text| Some(text) == names.first()),
+        "{names:#?}"
+    );
+    // The newer caller still has what it is owed.
+    let owed = unsent(&dir, &newer, NOW).unwrap();
+    assert_eq!(owed.drops.len(), 1);
+    assert_eq!(owed.points.len(), 1);
 }
