@@ -3,6 +3,16 @@ use crate::proto::ExecutionFence;
 
 const SANDBOX: &str = "019d84bd-280d-7331-99c6-b63377f3a3a2";
 const VOLUME: &str = "00000000-0000-4000-8000-000000000001";
+const OTHER_VOLUME: &str = "00000000-0000-4000-8000-000000000002";
+
+fn entry(volume_id: &str, slot: u32, point_names: &[&str]) -> SandboxVolume {
+    SandboxVolume {
+        volume_id: volume_id.into(),
+        slot,
+        point_names: point_names.iter().map(|&name| name.to_owned()).collect(),
+        ..Default::default()
+    }
+}
 
 fn point_request() -> PointVolumeRequest {
     PointVolumeRequest {
@@ -35,7 +45,7 @@ fn drop_request(names: &[String]) -> DropVolumePointsRequest {
 }
 
 fn names(count: usize) -> Vec<String> {
-    (0..count).map(|index| format!("name-{index}")).collect()
+    (0..count).map(|index| format!("name-{index:03}")).collect()
 }
 
 type Change = fn(&mut PointVolumeRequest);
@@ -246,10 +256,10 @@ fn only_a_listed_answer_within_its_bounds_is_a_list() {
     let answer = |outcome: i32, point_names: usize| ListSandboxVolumesResponse {
         outcome,
         volumes: vec![
-            SandboxVolume::default(),
+            entry(VOLUME, 0, &[]),
             SandboxVolume {
                 point_names: names(point_names),
-                ..Default::default()
+                ..entry(OTHER_VOLUME, 1, &[])
             },
         ],
     };
@@ -264,4 +274,63 @@ fn only_a_listed_answer_within_its_bounds_is_a_list() {
         volumes: Vec::new(),
     };
     assert_eq!(empty.listed(), Some(&[][..]));
+}
+
+#[test]
+fn a_listed_answer_that_breaks_a_rule_of_the_wire_is_no_list() {
+    use VolumeListFault as F;
+
+    let listed = |volumes| ListSandboxVolumesResponse {
+        outcome: list_sandbox_volumes_response::Outcome::Listed.into(),
+        volumes,
+    };
+    let good = listed(vec![
+        entry(VOLUME, 0, &["A", "a", "b"]),
+        entry(OTHER_VOLUME, 1, &["a"]),
+    ]);
+    assert_eq!(good.check_list(), Ok(()));
+    assert_eq!(good.listed().map(<[_]>::len), Some(2));
+
+    let upper = "00000000-0000-4000-8000-00000000000A";
+    let longest = "a".repeat(MAX_POINT_CHECKPOINT_NAME_BYTES);
+    let too_long = "a".repeat(MAX_POINT_CHECKPOINT_NAME_BYTES + 1);
+    let fits = listed(vec![entry(VOLUME, 0, &[&longest])]);
+    assert_eq!(fits.check_list(), Ok(()));
+
+    let one = |names: &[&str]| vec![entry(VOLUME, 0, names)];
+    let cases = [
+        (vec![entry("", 0, &[])], F::MissingVolumeId),
+        (vec![entry(upper, 0, &[])], F::VolumeId),
+        (
+            vec![entry(VOLUME, 0, &[]), entry(VOLUME, 1, &[])],
+            F::DuplicateVolume,
+        ),
+        (
+            vec![entry(VOLUME, 0, &[]), entry(OTHER_VOLUME, 0, &[])],
+            F::DuplicateSlot,
+        ),
+        (
+            vec![SandboxVolume {
+                point_names: names(MAX_LISTED_POINT_NAMES + 1),
+                ..entry(VOLUME, 0, &[])
+            }],
+            F::PointNameCount,
+        ),
+        (one(&["b", "a"]), F::PointNameOrder),
+        (one(&["a", "a"]), F::DuplicatePointName),
+        (one(&[&too_long]), F::PointNameLength),
+        (one(&["a/b"]), F::PointName),
+    ];
+    for (volumes, fault) in cases {
+        let answer = listed(volumes);
+        assert_eq!(answer.check_list(), Err(fault));
+        assert_eq!(answer.listed(), None, "{fault:?}");
+    }
+
+    // Only a LISTED answer has entries to check.
+    let unreadable = ListSandboxVolumesResponse {
+        outcome: list_sandbox_volumes_response::Outcome::ListUnreadable.into(),
+        volumes: vec![entry("", 0, &[])],
+    };
+    assert_eq!(unreadable.check_list(), Ok(()));
 }

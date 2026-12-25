@@ -148,7 +148,7 @@ async fn send(
     call: Call,
     good: bool,
     time_left: Duration,
-) -> Result<Reply, VolumePointCallError> {
+) -> Result<Reply, VolumeListError> {
     let point = point_request();
     let sandbox_id = if good {
         point.sandbox_id.clone()
@@ -209,6 +209,8 @@ enum Answer {
     Silent,
     /// Starts the reply and never sends its message.
     Stalls,
+    /// The reply, marked with an encoding that the client did not offer.
+    Encoded(Reply),
 }
 
 /// The method and the `grpc-timeout` of each request the node got, in order.
@@ -245,6 +247,12 @@ impl Service<http::Request<Body>> for FakeNode {
             let mut grpc = tonic::server::Grpc::new(ReplyCodec);
             Ok(match answer {
                 Answer::Stalls => grpc.server_streaming(Stall, request).await,
+                Answer::Encoded(reply) => {
+                    let mut response = grpc.unary(Once(Answer::Reply(reply)), request).await;
+                    let gzip = http::HeaderValue::from_static("gzip");
+                    response.headers_mut().insert("grpc-encoding", gzip);
+                    response
+                }
                 answer => grpc.unary(Once(answer), request).await,
             })
         })
@@ -266,6 +274,7 @@ impl tonic::server::UnaryService<ListSandboxVolumesRequest> for Once {
                 Answer::Status(code) => Err(Status::new(code, "injected")),
                 Answer::Reply(reply) => Ok(tonic::Response::new(reply)),
                 Answer::Silent | Answer::Stalls => std::future::pending().await,
+                Answer::Encoded(_) => unreachable!("answered as a reply"),
             }
         })
     }
@@ -390,6 +399,24 @@ async fn expect(call: Call, answer: Answer, expected: Reply) {
     assert_eq!(methods(&received), [call.method()]);
 }
 
+fn entry(volume_id: &str, slot: u32, point_names: &[&str]) -> SandboxVolume {
+    SandboxVolume {
+        volume_id: volume_id.into(),
+        slot,
+        point_names: point_names.iter().map(|&name| name.to_owned()).collect(),
+        ..Default::default()
+    }
+}
+
+async fn expect_fault(answer: Answer, fault: VolumeListFault) {
+    let (mut client, received) = client_of(answer);
+    assert_eq!(
+        send(&mut client, Call::List, true, AMPLE).await,
+        Err(VolumeListError::BrokenList(fault))
+    );
+    assert_eq!(methods(&received), [Call::List.method()]);
+}
+
 #[test]
 fn an_old_node_is_unsupported_not_unknown() {
     run(async {
@@ -474,13 +501,13 @@ fn a_bad_request_and_no_time_left_send_nothing() {
             let (mut client, received) = client_of(Answer::Status(Code::Unimplemented));
             assert_eq!(
                 send(&mut client, call, false, AMPLE).await,
-                Err(VolumePointCallError::Request(
+                Err(VolumeListError::NotSent(VolumePointCallError::Request(
                     VolumePointRequestError::SandboxId
-                ))
+                )))
             );
             assert_eq!(
                 send(&mut client, call, true, Duration::ZERO).await,
-                Err(VolumePointCallError::NoTimeLeft)
+                Err(VolumeListError::NotSent(VolumePointCallError::NoTimeLeft))
             );
             assert_eq!(methods(&received), Vec::<String>::new());
             // The same client does send a good request.
@@ -628,17 +655,68 @@ fn an_entry_with_too_many_point_names_makes_the_list_unreadable() {
     run(async {
         let list = |names: usize| ListSandboxVolumesResponse {
             outcome: ListOutcome::Listed.into(),
-            volumes: vec![
-                SandboxVolume::default(),
-                SandboxVolume {
-                    point_names: (0..names).map(|index| index.to_string()).collect(),
-                    ..Default::default()
-                },
-            ],
+            volumes: vec![SandboxVolume {
+                point_names: (0..names).map(|index| format!("{index:03}")).collect(),
+                ..entry(VOLUME, 0, &[])
+            }],
         };
         let full = Reply::List(list(256));
         expect(Call::List, Answer::Reply(full.clone()), full).await;
         let over = Answer::Reply(Reply::List(list(257)));
-        expect(Call::List, over, bare(Call::List, false)).await;
+        expect_fault(over, VolumeListFault::PointNameCount).await;
+    });
+}
+
+#[test]
+fn a_listed_answer_that_breaks_a_rule_of_the_wire_is_refused_by_name() {
+    use VolumeListFault as F;
+
+    run(async {
+        let listed = |volumes| {
+            Answer::Reply(Reply::List(ListSandboxVolumesResponse {
+                outcome: ListOutcome::Listed.into(),
+                volumes,
+            }))
+        };
+        let other = "00000000-0000-4000-8000-000000000002";
+        let upper = "00000000-0000-4000-8000-00000000000A";
+        let too_long = "a".repeat(209);
+        let one = |names: &[&str]| vec![entry(VOLUME, 0, names)];
+        let cases = [
+            (vec![entry("", 0, &[])], F::MissingVolumeId),
+            (vec![entry(upper, 0, &[])], F::VolumeId),
+            (
+                vec![entry(VOLUME, 0, &[]), entry(VOLUME, 1, &[])],
+                F::DuplicateVolume,
+            ),
+            (
+                vec![entry(VOLUME, 0, &[]), entry(other, 0, &[])],
+                F::DuplicateSlot,
+            ),
+            (one(&["b", "a"]), F::PointNameOrder),
+            (one(&["a", "a"]), F::DuplicatePointName),
+            (one(&[&too_long]), F::PointNameLength),
+            (one(&["a/b"]), F::PointName),
+        ];
+        for (volumes, fault) in cases {
+            expect_fault(listed(volumes), fault).await;
+        }
+
+        let good = vec![entry(VOLUME, 0, &["a", "b"]), entry(other, 1, &["a"])];
+        let Answer::Reply(expected) = listed(good) else {
+            unreachable!("a reply");
+        };
+        expect(Call::List, Answer::Reply(expected.clone()), expected).await;
+    });
+}
+
+#[test]
+fn a_reply_the_client_cannot_decode_is_unknown_never_unsupported() {
+    run(async {
+        for call in CALLS {
+            // Outcome 1 is the success of each call: the node did the work.
+            let answer = Answer::Encoded(reply(call, 1));
+            expect(call, answer, bare(call, false)).await;
+        }
     });
 }

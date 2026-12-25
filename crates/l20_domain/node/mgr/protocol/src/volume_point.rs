@@ -2,6 +2,9 @@
 //! passes before it is sent, and what an answer proves. A point is the state of
 //! one volume's disk, kept under a sandbox and a checkpoint name.
 
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::SnapshotName;
 
@@ -42,6 +45,31 @@ pub enum VolumePointRequestError {
     DuplicateCheckpointName,
 }
 
+/// Why the entries of a LISTED answer are not a list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum VolumeListFault {
+    #[error("a listed volume has no volume_id")]
+    MissingVolumeId,
+    #[error("a listed volume_id is not a UUID in lower case with hyphens")]
+    VolumeId,
+    #[error("a volume is listed twice")]
+    DuplicateVolume,
+    #[error("two listed volumes are in one slot")]
+    DuplicateSlot,
+    /// An entry has more than [`MAX_LISTED_POINT_NAMES`].
+    #[error("a listed volume has more than 256 point names")]
+    PointNameCount,
+    #[error("the point names of a listed volume are not in byte order")]
+    PointNameOrder,
+    #[error("a point name of a listed volume is given twice")]
+    DuplicatePointName,
+    /// A name is longer than [`MAX_POINT_CHECKPOINT_NAME_BYTES`].
+    #[error("a listed point name is too long for a point")]
+    PointNameLength,
+    #[error("a listed point name is not one that can have a point")]
+    PointName,
+}
+
 // A sandbox ID has one text form: the one `SandboxId` prints.
 fn check_sandbox_id(value: &str) -> Result<(), VolumePointRequestError> {
     match value.parse::<SandboxId>() {
@@ -68,6 +96,26 @@ fn check_volume_id(value: &str) -> Result<(), VolumePointRequestError> {
 fn check_checkpoint_name(value: &str) -> Result<(), VolumePointRequestError> {
     if value.len() > MAX_POINT_CHECKPOINT_NAME_BYTES || SnapshotName::parse(value).is_err() {
         return Err(VolumePointRequestError::CheckpointName);
+    }
+    Ok(())
+}
+
+// The point names of one entry of a list.
+fn check_point_names(names: &[String]) -> Result<(), VolumeListFault> {
+    if names.len() > MAX_LISTED_POINT_NAMES {
+        return Err(VolumeListFault::PointNameCount);
+    }
+    let mut previous: Option<&str> = None;
+    for name in names {
+        if name.len() > MAX_POINT_CHECKPOINT_NAME_BYTES {
+            return Err(VolumeListFault::PointNameLength);
+        }
+        check_checkpoint_name(name).map_err(|_| VolumeListFault::PointName)?;
+        match previous.map(|previous| previous.cmp(name)) {
+            Some(Ordering::Equal) => return Err(VolumeListFault::DuplicatePointName),
+            Some(Ordering::Greater) => return Err(VolumeListFault::PointNameOrder),
+            Some(Ordering::Less) | None => previous = Some(name),
+        }
     }
     Ok(())
 }
@@ -126,7 +174,7 @@ impl DropVolumePointsRequest {
         if !(1..=MAX_DROP_CHECKPOINT_NAMES).contains(&self.checkpoint_names.len()) {
             return Err(VolumePointRequestError::CheckpointNameCount);
         }
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for name in &self.checkpoint_names {
             check_checkpoint_name(name)?;
             if !seen.insert(name.as_str()) {
@@ -192,13 +240,38 @@ impl DropVolumePointsResponse {
 impl ListSandboxVolumesResponse {
     /// The sandbox's volumes. `None` is an answer that must not be read as a
     /// list: an empty slice is a sandbox without volumes, `None` is not.
+    /// An entry with `point_names_complete` false is lawful: the volumes of the
+    /// list are still all of them, and only the point names of that entry may not
+    /// be.
     pub fn listed(&self) -> Option<&[SandboxVolume]> {
         let readable = self.outcome() == list_sandbox_volumes_response::Outcome::Listed
-            && self
-                .volumes
-                .iter()
-                .all(|volume| volume.point_names.len() <= MAX_LISTED_POINT_NAMES);
+            && self.check_list().is_ok();
         readable.then_some(self.volumes.as_slice())
+    }
+
+    /// Checks the entries of a LISTED answer against the rules of the wire and
+    /// names the first rule they break. An answer with another outcome holds no
+    /// list to check and passes; [`Self::listed`] still gives `None` for it.
+    pub fn check_list(&self) -> Result<(), VolumeListFault> {
+        if self.outcome() != list_sandbox_volumes_response::Outcome::Listed {
+            return Ok(());
+        }
+        let mut volume_ids = BTreeSet::new();
+        let mut slots = BTreeSet::new();
+        for volume in &self.volumes {
+            if volume.volume_id.is_empty() {
+                return Err(VolumeListFault::MissingVolumeId);
+            }
+            check_volume_id(&volume.volume_id).map_err(|_| VolumeListFault::VolumeId)?;
+            if !volume_ids.insert(volume.volume_id.as_str()) {
+                return Err(VolumeListFault::DuplicateVolume);
+            }
+            if !slots.insert(volume.slot) {
+                return Err(VolumeListFault::DuplicateSlot);
+            }
+            check_point_names(&volume.point_names)?;
+        }
+        Ok(())
     }
 }
 

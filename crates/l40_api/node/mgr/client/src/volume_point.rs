@@ -6,7 +6,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use pplx_space_node_mgr_protocol::volume_point::{MAX_LISTED_POINT_NAMES, VolumePointRequestError};
+use pplx_space_node_mgr_protocol::volume_point::{VolumeListFault, VolumePointRequestError};
 use tonic::{Code, Request, Response, Status};
 
 use crate::NodeManagerGrpcClient;
@@ -30,6 +30,17 @@ pub enum VolumePointCallError {
     Request(#[from] VolumePointRequestError),
     #[error("no time is left for the call")]
     NoTimeLeft,
+}
+
+/// Why [`list_sandbox_volumes_once`] gives no answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum VolumeListError {
+    /// Nothing was sent.
+    #[error(transparent)]
+    NotSent(#[from] VolumePointCallError),
+    /// The node answered, and its answer is not a list.
+    #[error(transparent)]
+    BrokenList(#[from] VolumeListFault),
 }
 
 fn call_time(time_left: Duration) -> Result<Duration, VolumePointCallError> {
@@ -102,20 +113,29 @@ pub async fn drop_volume_points_once(
     ))
 }
 
-/// As [`point_volume_once`]: a failed read is never an empty list.
+/// As [`point_volume_once`]: a failed read is never an empty list. A LISTED
+/// answer whose entries break the rules of the wire is refused as
+/// [`VolumeListError::BrokenList`].
 pub async fn list_sandbox_volumes_once(
     client: &mut NodeManagerGrpcClient,
     request: ListSandboxVolumesRequest,
     time_left: Duration,
-) -> Result<ListSandboxVolumesResponse, VolumePointCallError> {
-    request.validate()?;
+) -> Result<ListSandboxVolumesResponse, VolumeListError> {
+    request.validate().map_err(VolumePointCallError::from)?;
     let time = call_time(time_left)?;
     Ok(list_reply(
         send_once(request, time, |request| {
             client.list_sandbox_volumes(request)
         })
         .await,
-    ))
+    )?)
+}
+
+// The client library makes an UNIMPLEMENTED of its own for a reply whose
+// compression it cannot read, and marks it with the encodings it accepts. That
+// reply may follow work, so it is not the node's refusal.
+fn is_refusal(status: &Status) -> bool {
+    status.code() == Code::Unimplemented && !status.metadata().contains_key("grpc-accept-encoding")
 }
 
 // In the four reply rules a node that predates the call is a refusal. Every
@@ -133,7 +153,7 @@ fn point_reply(result: Result<Response<PointVolumeResponse>, Status>) -> PointVo
                 _ => return reply,
             }
         }
-        Err(status) if status.code() == Code::Unimplemented => PointOutcome::PointsUnsupported,
+        Err(status) if is_refusal(&status) => PointOutcome::PointsUnsupported,
         Err(_) => PointOutcome::PointOutcomeUnknown,
     };
     PointVolumeResponse {
@@ -157,7 +177,7 @@ fn restore_reply(
                 _ => return reply,
             }
         }
-        Err(status) if status.code() == Code::Unimplemented => RestoreOutcome::PointsUnsupported,
+        Err(status) if is_refusal(&status) => RestoreOutcome::PointsUnsupported,
         Err(_) => RestoreOutcome::RestoreOutcomeUnknown,
     };
     RestoreVolumePointResponse {
@@ -174,7 +194,7 @@ fn drop_reply(
         Ok(reply) if reply.get_ref().outcome() != DropOutcome::Unspecified => {
             return reply.into_inner();
         }
-        Err(status) if status.code() == Code::Unimplemented => DropOutcome::PointsUnsupported,
+        Err(status) if is_refusal(&status) => DropOutcome::PointsUnsupported,
         _ => DropOutcome::DropOutcomeUnknown,
     };
     DropVolumePointsResponse {
@@ -184,29 +204,24 @@ fn drop_reply(
 
 fn list_reply(
     result: Result<Response<ListSandboxVolumesResponse>, Status>,
-) -> ListSandboxVolumesResponse {
+) -> Result<ListSandboxVolumesResponse, VolumeListFault> {
     let outcome = match result {
         Ok(reply) => {
             let reply = reply.into_inner();
-            let too_long = reply
-                .volumes
-                .iter()
-                .any(|volume| volume.point_names.len() > MAX_LISTED_POINT_NAMES);
             match reply.outcome() {
                 ListOutcome::Unspecified => ListOutcome::ListUnreadable,
-                ListOutcome::Listed if too_long => ListOutcome::ListUnreadable,
-                ListOutcome::Listed => return reply,
+                ListOutcome::Listed => return reply.check_list().map(|()| reply),
                 // Entries that come with any other outcome are dropped.
                 other => other,
             }
         }
-        Err(status) if status.code() == Code::Unimplemented => ListOutcome::ListUnsupported,
+        Err(status) if is_refusal(&status) => ListOutcome::ListUnsupported,
         Err(_) => ListOutcome::ListUnreadable,
     };
-    ListSandboxVolumesResponse {
+    Ok(ListSandboxVolumesResponse {
         outcome: outcome.into(),
         volumes: Vec::new(),
-    }
+    })
 }
 
 #[cfg(test)]
