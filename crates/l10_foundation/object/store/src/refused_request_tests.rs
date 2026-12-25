@@ -481,16 +481,19 @@ async fn an_upload_id_of_another_form_is_not_logged_and_is_sent_back_as_it_came(
     );
 }
 
-/// The address of a port that nothing listens on.
-fn closed() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    listener.local_addr().expect("address").to_string()
+/// The address of a port that refuses connections. The socket holds the port
+/// without listening on it, so no other test can take it while this one runs.
+fn closed() -> (tokio::net::TcpSocket, String) {
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    socket.bind(([127, 0, 0, 1], 0).into()).expect("bind");
+    let address = socket.local_addr().expect("address").to_string();
+    (socket, address)
 }
 
 #[tokio::test]
 async fn no_log_line_and_no_error_holds_the_user_info_or_the_query_of_an_endpoint() {
     let files = files();
-    let closed = closed();
+    let (_held, closed) = closed();
     for endpoint in [
         format!("http://made-up-user:{PASSWORD}@{closed}"),
         format!("http://{closed}/?X-Amz-Signature={SIGNATURE}"),
@@ -533,7 +536,8 @@ fn carried(outcome: &Outcome) -> Vec<String> {
 #[tokio::test]
 async fn a_refused_connection_is_named_and_carries_no_header_and_no_credential() {
     let files = files();
-    let endpoint = format!("http://{}", closed());
+    let (_held, address) = closed();
+    let endpoint = format!("http://{address}");
     for call in [
         Call::Head,
         Call::GetBytes,

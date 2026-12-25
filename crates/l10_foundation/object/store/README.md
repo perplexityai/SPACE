@@ -83,7 +83,10 @@ S3 get_object failed: status 403, code AccessDenied, request id 0A1B2C3D4E5F6071
 
 - The HTTP status, the error code and the `x-amz-request-id` of the answer are
   in the `ObjectStoreError` and in the log line of the failure. The message,
-  the rest of the body and the other headers are in neither.
+  the rest of the body and the other headers are in neither. Two errors of a
+  refused request are exceptions: `NotFound` names only the key, and
+  `ObjectChanged` only the key and the entity tag. The log line of the refusal
+  has all three.
 - A code is shown only when it is on the fixed list in `src/metrics.rs`. Any
   other code reads `other` with its length, as in
   `status 400, code other (20 bytes), request id 0A1B2C3D4E5F6071`. The code

@@ -163,10 +163,13 @@ pub enum PutIfAbsent {
 
 /// Errors raised by [`ObjectStore`] implementations.
 ///
-/// An error of a request that the store answered says of the answer its
+/// An error of a request that the store refused says of the answer its
 /// HTTP status, its error code and its request id, as [`StoreFailure`]
 /// writes them. It repeats no other text of the answer: not its message,
-/// not its body and not its other headers. An error of a request that
+/// not its body and not its other headers. Two variants of a refused request
+/// are exceptions: [`Self::NotFound`] names only the key, and
+/// [`Self::ObjectChanged`] only the key and the entity tag. The log line of
+/// the refusal has all three. An error of a request that
 /// failed with no answer, or of a body that was cut, says its cause in the
 /// form that [`StoreFailure`] describes.
 #[derive(Debug, thiserror::Error)]

@@ -121,11 +121,12 @@ impl S3ObjectStore {
     /// unspecified bytes.
     ///
     /// The text of an error names the key and the range that the caller
-    /// gave. Of an answer of the store it says the HTTP status, the error
-    /// code and the request id, as [`crate::StoreFailure`] writes them, and
-    /// repeats nothing else: not the message, not the body, and not the
-    /// `Content-Range` of an answer for other bytes. The log lines of a
-    /// failed read hold the same text.
+    /// gave. The text of an error repeats no message, no body and no
+    /// `Content-Range` of an answer. For a request that the store refused it
+    /// says the HTTP status, the error code and the request id, as
+    /// [`crate::StoreFailure`] writes them; [`ObjectStoreError::NotFound`] and
+    /// [`ObjectStoreError::ObjectChanged`] leave them out, and the log line of
+    /// the refusal has them.
     ///
     /// A response body that fails mid-read is fetched again, up to three
     /// tries in all with a short pause between them, like one chunk of a
