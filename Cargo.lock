@@ -8316,6 +8316,7 @@ dependencies = [
  "pplx-space-tokio-runtime",
  "prost",
  "thiserror 2.0.20",
+ "tokio",
  "tonic",
 ]
 
@@ -8329,6 +8330,7 @@ dependencies = [
  "pplx-space-sandbox-model",
  "pplx-space-snapshot-model",
  "prost",
+ "thiserror 2.0.20",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",

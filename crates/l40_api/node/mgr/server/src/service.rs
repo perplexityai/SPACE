@@ -938,6 +938,7 @@ mod tests;
 pub(crate) mod trusted_paths;
 mod usage;
 pub(crate) mod validation;
+mod volume_points;
 
 pub(crate) use cleanup_helpers::RetainedCacheCleanupError;
 pub(crate) use cleanup_helpers::neutralize_retained_cache_owned_by_uid;

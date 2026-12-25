@@ -25,6 +25,7 @@ pub mod proto {
 
 pub mod capture_receipt;
 pub mod execution_fence;
+pub mod volume_point;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheDiskSchedulingEffect {

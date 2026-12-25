@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
 tonic = { workspace = true }
 
 # internal

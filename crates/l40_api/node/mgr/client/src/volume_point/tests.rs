@@ -1,0 +1,530 @@
+use std::convert::Infallible;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use pplx_space_node_mgr_protocol::volume_point::VolumePointRequestError;
+use prost::Message;
+use tonic::body::Body;
+use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
+use tonic::codegen::{BoxFuture, BoxStream, Context, Poll, Service, http, tokio_stream};
+use tonic::transport::Channel;
+use tonic::transport::server::TcpIncoming;
+
+use super::*;
+use crate::proto::{SandboxVolume, VolumePointEvidence};
+use crate::wrap_grpc_client_channel;
+
+const SANDBOX: &str = "019d84bd-280d-7331-99c6-b63377f3a3a2";
+const VOLUME: &str = "00000000-0000-4000-8000-000000000001";
+const NAME: &str = "f-1m-20260101T000000Z";
+/// Longer than any answer of the fake on this host takes.
+const AMPLE: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Call {
+    Point,
+    Restore,
+    Drop,
+    List,
+}
+
+const CALLS: [Call; 4] = [Call::Point, Call::Restore, Call::Drop, Call::List];
+
+impl Call {
+    fn method(self) -> &'static str {
+        match self {
+            Self::Point => "PointVolume",
+            Self::Restore => "RestoreVolumePoint",
+            Self::Drop => "DropVolumePoints",
+            Self::List => "ListSandboxVolumes",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Reply {
+    Point(PointVolumeResponse),
+    Restore(RestoreVolumePointResponse),
+    Drop(DropVolumePointsResponse),
+    List(ListSandboxVolumesResponse),
+}
+
+/// A reply of the call with this outcome, a number and full evidence.
+fn reply(call: Call, outcome: i32) -> Reply {
+    let save_counter = Some(7);
+    let evidence = Some(VolumePointEvidence {
+        no_point: true,
+        disk_not_replaced: true,
+    });
+    match call {
+        Call::Point => Reply::Point(PointVolumeResponse {
+            outcome,
+            save_counter,
+            evidence,
+        }),
+        Call::Restore => Reply::Restore(RestoreVolumePointResponse {
+            outcome,
+            save_counter,
+            evidence,
+        }),
+        Call::Drop => Reply::Drop(DropVolumePointsResponse { outcome }),
+        Call::List => Reply::List(ListSandboxVolumesResponse {
+            outcome,
+            volumes: vec![SandboxVolume {
+                volume_id: VOLUME.into(),
+                ..Default::default()
+            }],
+        }),
+    }
+}
+
+/// An answer that carries its outcome and nothing else.
+fn bare(call: Call, unsupported: bool) -> Reply {
+    match call {
+        Call::Point => Reply::Point(PointVolumeResponse {
+            outcome: if unsupported {
+                PointOutcome::PointsUnsupported
+            } else {
+                PointOutcome::PointOutcomeUnknown
+            }
+            .into(),
+            save_counter: None,
+            evidence: None,
+        }),
+        Call::Restore => Reply::Restore(RestoreVolumePointResponse {
+            outcome: if unsupported {
+                RestoreOutcome::PointsUnsupported
+            } else {
+                RestoreOutcome::RestoreOutcomeUnknown
+            }
+            .into(),
+            save_counter: None,
+            evidence: None,
+        }),
+        Call::Drop => Reply::Drop(DropVolumePointsResponse {
+            outcome: if unsupported {
+                DropOutcome::PointsUnsupported
+            } else {
+                DropOutcome::DropOutcomeUnknown
+            }
+            .into(),
+        }),
+        Call::List => Reply::List(ListSandboxVolumesResponse {
+            outcome: if unsupported {
+                ListOutcome::ListUnsupported
+            } else {
+                ListOutcome::ListUnreadable
+            }
+            .into(),
+            volumes: Vec::new(),
+        }),
+    }
+}
+
+fn point_request() -> PointVolumeRequest {
+    PointVolumeRequest {
+        sandbox_id: SANDBOX.into(),
+        volume_id: VOLUME.into(),
+        checkpoint_name: NAME.into(),
+        attach_operation_id: "op-attach".into(),
+        attach_counter: 3,
+        execution_fence: Some(Default::default()),
+    }
+}
+
+/// Sends a good request of the call, or one with a sandbox ID that fails its
+/// check.
+async fn send(
+    client: &mut NodeManagerGrpcClient,
+    call: Call,
+    good: bool,
+    time_left: Duration,
+) -> Result<Reply, VolumePointCallError> {
+    let point = point_request();
+    let sandbox_id = if good {
+        point.sandbox_id.clone()
+    } else {
+        "sandbox".into()
+    };
+    Ok(match call {
+        Call::Point => Reply::Point(
+            point_volume_once(
+                client,
+                PointVolumeRequest {
+                    sandbox_id,
+                    ..point
+                },
+                time_left,
+            )
+            .await?,
+        ),
+        Call::Restore => Reply::Restore(
+            restore_volume_point_once(
+                client,
+                RestoreVolumePointRequest {
+                    sandbox_id,
+                    volume_id: point.volume_id,
+                    checkpoint_name: point.checkpoint_name,
+                    attach_operation_id: point.attach_operation_id,
+                    attach_counter: point.attach_counter,
+                    execution_fence: point.execution_fence,
+                },
+                time_left,
+            )
+            .await?,
+        ),
+        Call::Drop => Reply::Drop(
+            drop_volume_points_once(
+                client,
+                DropVolumePointsRequest {
+                    sandbox_id,
+                    volume_id: point.volume_id,
+                    checkpoint_names: vec![point.checkpoint_name],
+                },
+                time_left,
+            )
+            .await?,
+        ),
+        Call::List => Reply::List(
+            list_sandbox_volumes_once(client, ListSandboxVolumesRequest { sandbox_id }, time_left)
+                .await?,
+        ),
+    })
+}
+
+#[derive(Clone)]
+enum Answer {
+    Status(Code),
+    Reply(Reply),
+    /// Sends nothing.
+    Silent,
+    /// Starts the reply and never sends its message.
+    Stalls,
+}
+
+/// The method and the `grpc-timeout` of each request the node got, in order.
+type Received = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+#[derive(Clone)]
+struct FakeNode {
+    answer: Answer,
+    received: Received,
+}
+
+impl Service<http::Request<Body>> for FakeNode {
+    type Response = http::Response<Body>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        let method = request.uri().path().rsplit('/').next().unwrap_or_default();
+        let timeout = request
+            .headers()
+            .get("grpc-timeout")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        self.received
+            .lock()
+            .unwrap()
+            .push((method.to_owned(), timeout));
+        let answer = self.answer.clone();
+        Box::pin(async move {
+            let mut grpc = tonic::server::Grpc::new(ReplyCodec);
+            Ok(match answer {
+                Answer::Stalls => grpc.server_streaming(Stall, request).await,
+                answer => grpc.unary(Once(answer), request).await,
+            })
+        })
+    }
+}
+
+struct Once(Answer);
+
+// Every request starts with the sandbox ID, so the list's request type reads
+// all four.
+impl tonic::server::UnaryService<ListSandboxVolumesRequest> for Once {
+    type Response = Reply;
+    type Future = BoxFuture<tonic::Response<Reply>, Status>;
+
+    fn call(&mut self, _request: Request<ListSandboxVolumesRequest>) -> Self::Future {
+        let answer = self.0.clone();
+        Box::pin(async move {
+            match answer {
+                Answer::Status(code) => Err(Status::new(code, "injected")),
+                Answer::Reply(reply) => Ok(tonic::Response::new(reply)),
+                Answer::Silent | Answer::Stalls => std::future::pending().await,
+            }
+        })
+    }
+}
+
+struct Stall;
+
+impl tonic::server::ServerStreamingService<ListSandboxVolumesRequest> for Stall {
+    type Response = Reply;
+    type ResponseStream = BoxStream<Reply>;
+    type Future = BoxFuture<tonic::Response<Self::ResponseStream>, Status>;
+
+    fn call(&mut self, _request: Request<ListSandboxVolumesRequest>) -> Self::Future {
+        Box::pin(async {
+            let never: Self::ResponseStream = Box::pin(tokio_stream::pending());
+            Ok(tonic::Response::new(never))
+        })
+    }
+}
+
+struct ReplyCodec;
+
+impl Codec for ReplyCodec {
+    type Encode = Reply;
+    type Decode = ListSandboxVolumesRequest;
+    type Encoder = ReplyCodec;
+    type Decoder = ReplyCodec;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        ReplyCodec
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        ReplyCodec
+    }
+}
+
+impl Encoder for ReplyCodec {
+    type Item = Reply;
+    type Error = Status;
+
+    fn encode(&mut self, item: Reply, dst: &mut EncodeBuf<'_>) -> Result<(), Status> {
+        match item {
+            Reply::Point(message) => message.encode(dst),
+            Reply::Restore(message) => message.encode(dst),
+            Reply::Drop(message) => message.encode(dst),
+            Reply::List(message) => message.encode(dst),
+        }
+        .map_err(|error| Status::internal(error.to_string()))
+    }
+}
+
+impl Decoder for ReplyCodec {
+    type Item = ListSandboxVolumesRequest;
+    type Error = Status;
+
+    fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Status> {
+        ListSandboxVolumesRequest::decode(src)
+            .map(Some)
+            .map_err(|error| Status::internal(error.to_string()))
+    }
+}
+
+fn client_of(answer: Answer) -> (NodeManagerGrpcClient, Received) {
+    let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = incoming.local_addr().unwrap();
+    let received = Received::default();
+    let node = FakeNode {
+        answer,
+        received: received.clone(),
+    };
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .serve_with_incoming_shutdown(node, incoming, std::future::pending())
+            .await
+            .expect("serve the fake node");
+    });
+    let channel = Channel::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect_lazy();
+    let client = NodeManagerGrpcClient::new(wrap_grpc_client_channel(channel));
+    (client, received)
+}
+
+fn run(test: impl Future<Output = ()>) {
+    pplx_space_tokio_runtime::build_multi_thread_runtime()
+        .unwrap()
+        .block_on(test);
+}
+
+fn methods(received: &Received) -> Vec<String> {
+    let received = received.lock().unwrap();
+    received.iter().map(|(method, _)| method.clone()).collect()
+}
+
+// The `grpc-timeout` header: up to 8 digits and a unit.
+fn header_time(value: &str) -> Duration {
+    let (digits, unit) = value.split_at(value.len() - 1);
+    let count: u64 = digits.parse().unwrap();
+    match unit {
+        "H" => Duration::from_secs(count * 3600),
+        "M" => Duration::from_secs(count * 60),
+        "S" => Duration::from_secs(count),
+        "m" => Duration::from_millis(count),
+        "u" => Duration::from_micros(count),
+        "n" => Duration::from_nanos(count),
+        other => panic!("unknown unit {other}"),
+    }
+}
+
+async fn expect(call: Call, answer: Answer, expected: Reply) {
+    let (mut client, received) = client_of(answer);
+    assert_eq!(send(&mut client, call, true, AMPLE).await, Ok(expected));
+    assert_eq!(methods(&received), [call.method()]);
+}
+
+#[test]
+fn an_old_node_is_unsupported_not_unknown() {
+    run(async {
+        for call in CALLS {
+            expect(call, Answer::Status(Code::Unimplemented), bare(call, true)).await;
+        }
+    });
+}
+
+#[test]
+fn a_lost_reply_is_outcome_unknown_never_a_refusal() {
+    run(async {
+        for call in CALLS {
+            for code in [
+                Code::Unavailable,
+                Code::DeadlineExceeded,
+                Code::Cancelled,
+                Code::Internal,
+                Code::Unknown,
+                Code::InvalidArgument,
+                Code::PermissionDenied,
+                Code::ResourceExhausted,
+            ] {
+                expect(call, Answer::Status(code), bare(call, false)).await;
+            }
+            // 0 is a reply with no outcome; 99 is one from a newer node. A
+            // number, evidence or entries that come with either are dropped.
+            for outcome in [0, 99] {
+                expect(call, Answer::Reply(reply(call, outcome)), bare(call, false)).await;
+            }
+        }
+    });
+}
+
+#[test]
+fn a_taken_or_restored_reply_without_a_number_is_unknown() {
+    run(async {
+        let taken = PointVolumeResponse {
+            outcome: PointOutcome::PointTaken.into(),
+            save_counter: None,
+            evidence: None,
+        };
+        let answer = Answer::Reply(Reply::Point(taken));
+        expect(Call::Point, answer, bare(Call::Point, false)).await;
+        let restored = RestoreVolumePointResponse {
+            outcome: RestoreOutcome::PointRestored.into(),
+            save_counter: None,
+            evidence: None,
+        };
+        let answer = Answer::Reply(Reply::Restore(restored));
+        expect(Call::Restore, answer, bare(Call::Restore, false)).await;
+    });
+}
+
+#[test]
+fn a_known_answer_passes_unchanged() {
+    run(async {
+        // Every outcome this build knows, with its number and evidence.
+        for (call, last) in [
+            (Call::Point, 8),
+            (Call::Restore, 8),
+            (Call::Drop, 4),
+            (Call::List, 1),
+        ] {
+            for outcome in 1..=last {
+                let known = reply(call, outcome);
+                expect(call, Answer::Reply(known.clone()), known).await;
+            }
+        }
+        // A node's own "no list" answer keeps its outcome and no entry.
+        for (outcome, unsupported) in [(2, false), (3, true)] {
+            let answer = Answer::Reply(reply(Call::List, outcome));
+            expect(Call::List, answer, bare(Call::List, unsupported)).await;
+        }
+    });
+}
+
+#[test]
+fn a_bad_request_and_no_time_left_send_nothing() {
+    run(async {
+        for call in CALLS {
+            let (mut client, received) = client_of(Answer::Status(Code::Unimplemented));
+            assert_eq!(
+                send(&mut client, call, false, AMPLE).await,
+                Err(VolumePointCallError::Request(
+                    VolumePointRequestError::SandboxId
+                ))
+            );
+            assert_eq!(
+                send(&mut client, call, true, Duration::ZERO).await,
+                Err(VolumePointCallError::NoTimeLeft)
+            );
+            assert_eq!(methods(&received), Vec::<String>::new());
+            // The same client does send a good request.
+            send(&mut client, call, true, AMPLE).await.unwrap();
+            assert_eq!(methods(&received), [call.method()]);
+        }
+    });
+}
+
+#[test]
+fn a_call_with_no_answer_ends_at_its_time_limit_and_is_sent_once() {
+    run(async {
+        let limit = Duration::from_millis(500);
+        for call in CALLS {
+            for answer in [Answer::Silent, Answer::Stalls] {
+                let (mut client, received) = client_of(answer);
+                let started = Instant::now();
+                let answered =
+                    tokio::time::timeout(AMPLE, send(&mut client, call, true, limit)).await;
+                assert_eq!(answered, Ok(Ok(bare(call, false))));
+                assert!(started.elapsed() >= limit, "{:?}", started.elapsed());
+                let received = received.lock().unwrap();
+                assert_eq!(received.len(), 1);
+                let told = received[0].1.as_deref().map(header_time);
+                assert_eq!(told, Some(limit));
+            }
+        }
+    });
+}
+
+#[test]
+fn a_time_above_one_hour_is_told_as_one_hour() {
+    run(async {
+        for call in CALLS {
+            let (mut client, received) = client_of(Answer::Status(Code::Unimplemented));
+            let sent = send(&mut client, call, true, Duration::MAX).await;
+            assert_eq!(sent, Ok(bare(call, true)));
+            let received = received.lock().unwrap();
+            let told = received[0].1.as_deref().map(header_time);
+            assert_eq!(told, Some(Duration::from_secs(3600)));
+        }
+    });
+}
+
+#[test]
+fn an_entry_with_too_many_point_names_makes_the_list_unreadable() {
+    run(async {
+        let list = |names: usize| ListSandboxVolumesResponse {
+            outcome: ListOutcome::Listed.into(),
+            volumes: vec![
+                SandboxVolume::default(),
+                SandboxVolume {
+                    point_names: (0..names).map(|index| index.to_string()).collect(),
+                    ..Default::default()
+                },
+            ],
+        };
+        let full = Reply::List(list(256));
+        expect(Call::List, Answer::Reply(full.clone()), full).await;
+        let over = Answer::Reply(Reply::List(list(257)));
+        expect(Call::List, over, bare(Call::List, false)).await;
+    });
+}
