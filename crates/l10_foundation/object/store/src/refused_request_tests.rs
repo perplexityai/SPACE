@@ -5,6 +5,7 @@
 //! in are the ones of [`crate::refused_read_tests`].
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -74,6 +75,9 @@ struct StandIn {
     refused: Option<(Stage, Answer)>,
     /// The answer to an abort, when the abort is refused too.
     abort_refused: Option<Answer>,
+    /// Only the first request of the refused stage gets the refusal.
+    once: bool,
+    refused_once: Arc<AtomicBool>,
     upload_id: String,
     asked: Arc<Mutex<Vec<String>>>,
 }
@@ -84,9 +88,18 @@ impl StandIn {
         Self {
             refused: Some((stage, answer)),
             abort_refused: None,
+            once: false,
+            refused_once: Arc::default(),
             upload_id: "made-up-upload".to_string(),
             asked: Arc::default(),
         }
+    }
+
+    /// Refuses the first such request only, and takes it when it is tried
+    /// again.
+    fn once(mut self) -> Self {
+        self.once = true;
+        self
     }
 
     /// Refuses an abort too, with `answer`.
@@ -111,6 +124,7 @@ impl StandIn {
         let stage = stage(method, uri);
         if let Some((refused, answer)) = &self.refused
             && *refused == stage
+            && !(self.once && self.refused_once.swap(true, Ordering::SeqCst))
         {
             return answer.response();
         }
@@ -479,6 +493,106 @@ async fn an_upload_id_of_another_form_is_not_logged_and_is_sent_back_as_it_came(
         "{call:?}: {:#?}",
         outcome.lines
     );
+}
+
+/// An upload id of another form than the one that is logged. No part of it
+/// is a word that the crate writes.
+const ODD_UPLOAD_ID: &str = "Qz7Kv2/Jm9Xw4+Hb3Nt8=&Rd6Ly1";
+
+/// A part that fails and then goes through has a line for the failed attempt
+/// and a line for the recovery, and both name the upload.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_upload_id_of_another_form_is_in_no_line_of_a_retried_part(
+    #[values(Call::PutFileOfParts, Call::PutStreamOfParts, Call::CopyOfParts)] call: Call,
+) {
+    let files = files();
+    let body = error_document("InternalError", "made-up", "");
+    let answer = Answer::new(StatusCode::INTERNAL_SERVER_ERROR, body);
+    let stand_in = StandIn::refusing(Stage::Part, answer)
+        .once()
+        .with_upload_id(ODD_UPLOAD_ID);
+    let endpoint = stand_in.serve().await;
+    let (result, lines) = made(call, &endpoint, patient(), &files).await;
+    result.expect("the part goes through when it is tried again");
+
+    for message in [
+        "S3 request attempt failed",
+        "S3 operation succeeded after retrying failed attempts",
+    ] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(message) && line.contains(" upload_id=not-shown")),
+            "{call:?} {message}: {lines:#?}"
+        );
+    }
+    // Any four letters or digits in a row of the id. An id that is cut,
+    // quoted, escaped or percent-encoded still has some of them.
+    for run in ODD_UPLOAD_ID.split(|c: char| !c.is_ascii_alphanumeric()) {
+        for part in run.as_bytes().windows(4) {
+            let part = std::str::from_utf8(part).expect("ASCII");
+            let found: Vec<&String> = lines.iter().filter(|line| line.contains(part)).collect();
+            assert!(found.is_empty(), "{call:?} {part}: {found:#?}");
+        }
+    }
+}
+
+/// An abort that names another id leaves the parts of the upload in the
+/// store.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_abort_sends_an_upload_id_of_another_form_back_as_it_came(
+    #[values(Call::PutFileOfParts, Call::PutStreamOfParts, Call::CopyOfParts)] call: Call,
+) {
+    let files = files();
+    let body = error_document("InvalidPart", "made-up", "");
+    let answer = Answer::new(StatusCode::BAD_REQUEST, body);
+    let stand_in = StandIn::refusing(Stage::Part, answer).with_upload_id(ODD_UPLOAD_ID);
+    let endpoint = stand_in.serve().await;
+    failed(call, &endpoint, patient(), &files).await;
+
+    // Not every call waits for its abort.
+    let abort = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let asked = stand_in.asked();
+            if let Some(abort) = asked.into_iter().find(|one| one.starts_with("DELETE ")) {
+                break abort;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the upload is aborted");
+    let sent = abort
+        .split(['?', '&', ' '])
+        .find_map(|part| part.strip_prefix("uploadId="))
+        .map(|sent| percent_encoding::percent_decode_str(sent).decode_utf8_lossy());
+    assert_eq!(sent.as_deref(), Some(ODD_UPLOAD_ID), "{call:?}: {abort}");
+}
+
+/// The store can name a throttled request by its code alone, on a status that
+/// does not say so.
+#[tokio::test]
+async fn a_retried_attempt_is_counted_as_throttled_by_its_code() {
+    let files = files();
+    let body = error_document("SlowDown", "made-up", "");
+    let answer = Answer::new(StatusCode::BAD_REQUEST, body);
+    let stand_in = StandIn::refusing(Stage::Put, answer).once();
+    let endpoint = stand_in.serve().await;
+
+    let capture = capture_counters_guard();
+    let (result, lines) = made(Call::PutBytes, &endpoint, patient(), &files).await;
+    let counters = capture.finish();
+    result.expect("the put goes through when it is tried again");
+
+    let kinds: Vec<&String> = counters
+        .iter()
+        .filter(|counter| counter.name == "object_store.s3.attempt_failed")
+        .flat_map(|counter| &counter.tags)
+        .filter(|tag| tag.starts_with("failure_kind:"))
+        .collect();
+    assert_eq!(kinds, ["failure_kind:throttled"], "{lines:#?}");
 }
 
 /// The address of a port that refuses connections. The socket holds the port
