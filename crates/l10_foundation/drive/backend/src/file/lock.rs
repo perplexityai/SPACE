@@ -227,7 +227,7 @@ pub(super) fn in_attempts<T>(
 /// Takes the lock on `file`, or fails with an error of the kind `TimedOut`
 /// when another holds it at `deadline`. The last request comes at the
 /// deadline or after it.
-fn lock_before(file: &File, deadline: Instant) -> Result<(), DriveError> {
+pub(super) fn lock_before(file: &File, deadline: Instant) -> Result<(), DriveError> {
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(()),

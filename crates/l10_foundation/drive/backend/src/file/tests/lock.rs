@@ -7,6 +7,13 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::file::lock::{BEFORE_LOCK_WAITS, LOCK_ATTEMPTS, in_attempts};
 
+/// How long after the event that ends its wait a call of `lock_until` can
+/// take to be back: after the lock it waits for is let go, or after its
+/// deadline. It is wide for a slow host. A wait of a second or more between
+/// two requests, or a deadline that is read as seconds later than it is,
+/// goes over it.
+const LATE_BOUND: Duration = Duration::from_secs(1);
+
 fn kept_directories(host: &Host) -> PathBuf {
     host.root.join(KEPT_DIRECTORY_NAME)
 }
@@ -429,7 +436,8 @@ fn with_a_lock_until_that_met(
 }
 
 /// The wait of `lock_until` has an end, the deadline, and the call is not
-/// back before it: a caller with 30 seconds gets all of them.
+/// back before it: a caller with 30 seconds gets all of them. Nor is it
+/// back long after it.
 #[test]
 fn lock_until_gives_up_at_its_deadline_and_not_before_while_another_holds_the_lock() {
     let host = Host::empty();
@@ -439,6 +447,10 @@ fn lock_until_gives_up_at_its_deadline_and_not_before_while_another_holds_the_lo
         let error = answer.expect_err("a lock was given while another held it");
         assert!(is_timed_out(&error), "{error:?}");
         assert!(took >= wait, "gave up after {took:?}, before its deadline");
+        assert!(
+            took <= wait + LATE_BOUND,
+            "gave up after {took:?}, long after its deadline"
+        );
         assert!(is_held(&host), "the first lock was let go");
     });
     assert!(!is_held(&host), "the call that gave up holds the lock");
@@ -480,8 +492,8 @@ fn lock_until_waits_for_the_first_lock_and_takes_it_when_it_is_let_go_in_time() 
 /// A lock that is let go long before the deadline is taken soon after,
 /// and not at the deadline: the call asks again every short while. So a
 /// caller with 30 seconds does not wait them out behind a holder that was
-/// done at once. The bound is wide for a slow host and far under the
-/// deadline.
+/// done at once. The bound, `LATE_BOUND`, is wide for a slow host and far
+/// under the deadline.
 #[test]
 fn lock_until_takes_a_lock_that_is_let_go_soon_and_not_at_its_deadline() {
     let host = Host::empty();
@@ -495,9 +507,104 @@ fn lock_until_takes_a_lock_that_is_let_go_soon_and_not_at_its_deadline() {
         .elapsed();
     answer.expect("the lock that was let go was not taken");
     assert!(
-        after < START_BOUND / 6,
+        after < LATE_BOUND,
         "taken {after:?} after the first lock was let go"
     );
+}
+
+/// The last request comes at the deadline or after it: a lock that is let
+/// go before the deadline is taken, also when that is after the request
+/// before the last one.
+///
+/// In a round, the first lock is held, a second call waits for it, and the
+/// first is dropped a few milliseconds before the deadline of the second.
+/// The round is valid when the drop was over before the deadline, and then
+/// the second call must have the lock. A round in which this thread was too
+/// late says nothing. The deadline moves by a millisecond from round to
+/// round, so the requests of the second call do not stay in one place
+/// before it.
+#[test]
+fn lock_until_takes_a_lock_that_is_let_go_just_before_its_deadline() {
+    const VALID_ROUNDS: usize = 20;
+    const MOST_ROUNDS: u64 = 400;
+
+    let host = Host::empty();
+    let mut valid = 0;
+    for round in 0..MOST_ROUNDS {
+        let first = host.lock();
+        let wait = Duration::from_millis(50 + round % 10);
+        let (opened, opens) = mpsc::channel();
+        let (answer, deadline, let_go_in_time) = std::thread::scope(|scope| {
+            let (told, deadlines) = mpsc::channel();
+            let host = &host;
+            let second = scope.spawn(move || {
+                BEFORE_LOCK_WAITS.set(Some(Box::new(move || opened.send(()).unwrap())));
+                let drive = host.drive();
+                let deadline = Instant::now() + wait;
+                told.send(deadline).unwrap();
+                drive.lock_until(deadline)
+            });
+            let deadline: Instant = deadlines.recv().unwrap();
+            if opens.recv_timeout(START_BOUND).is_err() {
+                drop(first);
+                panic!("the second call did not say that its files are open");
+            }
+            let let_go_at = deadline - Duration::from_millis(3);
+            let sleep_until = let_go_at - Duration::from_millis(2);
+            std::thread::sleep(sleep_until.saturating_duration_since(Instant::now()));
+            while Instant::now() < let_go_at {
+                std::hint::spin_loop();
+            }
+            drop(first);
+            let let_go_in_time = Instant::now() < deadline;
+            (second.join().unwrap(), deadline, let_go_in_time)
+        });
+        if let_go_in_time {
+            if let Err(error) = answer {
+                panic!(
+                    "round {round}, after {valid} valid rounds that passed: the lock was let \
+                     go before the deadline {deadline:?} and the call did not take it: {error:?}"
+                );
+            }
+            valid += 1;
+            if valid == VALID_ROUNDS {
+                return;
+            }
+        }
+    }
+    panic!("only {valid} valid rounds of {VALID_ROUNDS} in {MOST_ROUNDS} rounds");
+}
+
+/// An error of the request that does not say "held" is given back at once,
+/// as itself: it is not waited through as if another held the lock. A file
+/// that was opened only as a path takes no lock, and the request for one
+/// fails with `EBADF`.
+#[cfg(target_os = "linux")]
+#[test]
+fn lock_before_gives_back_at_once_an_error_of_the_request_that_is_not_held() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    use crate::file::lock::lock_before;
+
+    let host = Host::empty();
+    let path_only = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_PATH.bits())
+        .open(lock_file(&host))
+        .unwrap();
+    let start = Instant::now();
+    let answer = lock_before(&path_only, start + Duration::from_secs(2));
+    let took = start.elapsed();
+    let error = answer.expect_err("a lock on a file that was opened only as a path");
+    let DriveError::Io(cause) = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        cause.raw_os_error(),
+        Some(nix::errno::Errno::EBADF as i32),
+        "{error:?}"
+    );
+    assert!(took < LATE_BOUND, "the error was given after {took:?}");
 }
 
 /// The lock that `lock_until` gives keeps a second `lock_until` out, as
