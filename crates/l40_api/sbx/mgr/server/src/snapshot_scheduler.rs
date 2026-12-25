@@ -152,7 +152,7 @@ fn checkpoint_sidecar_execution_metadata(
 /// The sandbox's `metadata.json` under `cache_root`. The directory name is
 /// the one the host layout gives the sandbox, so every spelling of its ID
 /// names the file the layout names.
-fn sandbox_metadata_path_in(cache_root: &Path, sandbox_id: &str) -> PathBuf {
+pub(crate) fn sandbox_metadata_path_in(cache_root: &Path, sandbox_id: &str) -> PathBuf {
     let layout_dir = pplx_space_host_layout::paths::sandbox_cache_dir(sandbox_id);
     let directory = Path::new(&layout_dir)
         .file_name()
@@ -160,20 +160,51 @@ fn sandbox_metadata_path_in(cache_root: &Path, sandbox_id: &str) -> PathBuf {
     cache_root.join(directory).join("metadata.json")
 }
 
-/// The empty disk slots the sandbox's record on this node holds: none when
-/// it has no record. `Err` when the record is there and cannot be read, which
-/// is not a count of zero.
-fn recorded_empty_disk_slots(metadata_path: &Path) -> Result<EmptyDiskSlots, String> {
+/// The empty disk slots the sandbox's record on this node holds. `Err` when
+/// there is no record or it cannot be read; neither is a count of zero. Each
+/// launch writes the record, so a sandbox without one has lost it.
+pub(crate) fn recorded_empty_disk_slots(metadata_path: &Path) -> Result<EmptyDiskSlots, String> {
     let bytes = match std::fs::read(metadata_path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(EmptyDiskSlots::default());
+            return Err(format!("no metadata.json at {}", metadata_path.display()));
         }
         Err(error) => return Err(format!("read {}: {error}", metadata_path.display())),
     };
     serde_json::from_slice::<SandboxArtifactMetadata>(&bytes)
         .map(|metadata| metadata.empty_disk_slots)
         .map_err(|error| format!("parse {}: {error}", metadata_path.display()))
+}
+
+/// The empty disk slots the sandbox has, from `recorded`, the read of its
+/// record. A record that cannot be read is not a count of zero: where this
+/// node gives the sandbox slots, the VM may have them, and the read's error
+/// is returned for the caller to refuse with. Where the node gives the
+/// sandbox none, the count is zero.
+pub(crate) fn empty_disk_slots_of_sandbox(
+    recorded: Result<EmptyDiskSlots, String>,
+    config: &crate::config::SandboxConfig,
+    sandbox: &crate::db::SandboxRow,
+) -> Result<EmptyDiskSlots, String> {
+    recorded.or_else(|error| {
+        // An unknown runtime is taken as the one that boots slots.
+        let runtime = sandbox
+            .execution_metadata
+            .as_ref()
+            .map_or(RuntimeKind::Firecracker, |execution| {
+                execution.runtime().kind
+            });
+        let setting = config.cold_boot_empty_disk_slots(
+            runtime,
+            &sandbox.user.kind(),
+            EmptyDiskSlots::default(),
+        );
+        if setting.count() > 0 {
+            Err(error)
+        } else {
+            Ok(EmptyDiskSlots::default())
+        }
+    })
 }
 
 /// A checkpoint's `runtime.json` was not written. Holds the empty disk slots
@@ -1036,32 +1067,14 @@ pub async fn do_checkpoint(
         // The check above admits only an unowned started or paused row.
         let previous_state = sandbox.state.lifecycle();
 
-        // A record that cannot be read is not a count of zero. Where this
-        // node gives the sandbox slots, the VM may have them, and a
-        // checkpoint without their count restores without the drives.
-        let slots_before_the_pause = match recorded_slots {
-            Ok(slots) => slots,
-            Err(error) => {
-                // An unknown runtime is taken as the one that boots slots.
-                let runtime = sandbox
-                    .execution_metadata
-                    .as_ref()
-                    .map_or(RuntimeKind::Firecracker, |execution| {
-                        execution.runtime().kind
-                    });
-                let setting = ctx.config.cold_boot_empty_disk_slots(
-                    runtime,
-                    &sandbox.user.kind(),
-                    EmptyDiskSlots::default(),
-                );
-                if setting.count() > 0 {
-                    return Err(format!(
-                        "checkpoint refused: cannot read the recorded empty disk slots of sandbox {sandbox_id}: {error}"
-                    ));
-                }
-                EmptyDiskSlots::default()
-            }
-        };
+        // A VM may have slots that its record cannot count, and a checkpoint
+        // without their count restores without the drives.
+        let slots_before_the_pause =
+            empty_disk_slots_of_sandbox(recorded_slots, &ctx.config, &sandbox).map_err(|error| {
+                format!(
+                    "checkpoint refused: cannot read the recorded empty disk slots of sandbox {sandbox_id}: {error}; nothing was changed; stop and start the sandbox to write the record again"
+                )
+            })?;
 
         // Transition to Checkpointing while still holding the lock
         begin_checkpoint_state(&db, sandbox_id)?;

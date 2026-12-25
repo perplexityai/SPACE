@@ -237,6 +237,70 @@ async fn template_snapshot_refuses_its_partition_before_checkpointing() {
     );
 }
 
+/// A sandbox restored from a base snapshot boots the drives the snapshot
+/// records, so one whose count is not known is refused before the row is
+/// written.
+#[tokio::test]
+async fn template_snapshot_without_a_slot_record_is_refused_before_checkpointing() {
+    use crate::service::tests::service_tests::insert_test_sandbox;
+    use pplx_space_accounts::SandboxOwnerKind;
+
+    for record in [None, Some("{")] {
+        let scratch = tempfile::tempdir().unwrap();
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, &id, SandboxState::Paused);
+        crate::db::update_user(
+            &conn,
+            &id,
+            SandboxOwnerKind::TemplateManager.reserved_owner().unwrap(),
+        )
+        .unwrap();
+        // A regression must stop before filesystem staging or dialing a host service.
+        conn.execute_batch("CREATE TEMP TRIGGER refuse_checkpoint BEFORE UPDATE OF state ON sandboxes WHEN NEW.state = 'checkpointing' BEGIN SELECT RAISE(ABORT, 'test checkpoint fence'); END;").unwrap();
+        let sandbox_dir = scratch.path().join("cache").join(&id);
+        std::fs::create_dir_all(&sandbox_dir).unwrap();
+        if let Some(record) = record {
+            std::fs::write(sandbox_dir.join("metadata.json"), record).unwrap();
+        }
+        let service = SandboxManagerService::new_with_config(
+            conn,
+            crate::service::SandboxManagerServiceOptions::for_test_in(scratch.path()),
+            crate::config::SandboxConfig {
+                empty_disk_slots: pplx_space_execution_spec::EmptyDiskSlots::new(2).unwrap(),
+                ..Default::default()
+            },
+        );
+
+        let error = service
+            .create_template_base_snapshot(internal_request(CreateTemplateBaseSnapshotRequest {
+                sandbox_id: id.clone(),
+                vcpu: 1,
+                memory_mib: 128,
+                cache_partition: None,
+            }))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.code(),
+            tonic::Code::FailedPrecondition,
+            "{record:?}: {error:?}"
+        );
+        assert!(
+            error.message().starts_with(&format!(
+                "template base snapshot refused: cannot read the recorded empty disk slots of sandbox {id}: "
+            )),
+            "{record:?}: {error:?}"
+        );
+        assert_eq!(
+            service.lookup_sandbox(&id).unwrap().state,
+            SandboxStatus::from(SandboxState::Paused),
+            "{record:?}"
+        );
+    }
+}
+
 fn sandbox_state(conn: &crate::db::Connection, id: &str) -> SandboxStatus {
     crate::db::get_sandbox(conn, id).unwrap().unwrap().state
 }

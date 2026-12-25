@@ -998,6 +998,11 @@ impl SandboxManagerService {
         let (donor, _wake, _donor_fence) = self.lock_pool_clone_donor(&peer, donor_id)?;
         let template_ref = pool_clone_template_ref(&donor, template)?;
         self.ensure_memory_state_supported(&donor, "clone pool donor")?;
+        self.refuse_capture_without_slot_count(
+            &donor,
+            "clone refused: cannot read the recorded empty disk slots of pool donor",
+            "delete the pool sandbox",
+        )?;
 
         // Generate new sandbox ID
         let new_id = uuid::Uuid::now_v7().to_string();

@@ -618,15 +618,17 @@ is for the whole cluster.
 
 A checkpoint of a VM with slots is complete only when its `runtime.json` holds
 the count. When the node's setting gives the sandbox a count above 0 and the
-sandbox's `metadata.json` cannot be read, the checkpoint is refused before the
-VM is paused. When the count is known and `runtime.json` cannot be written, the
-checkpoint fails and its directory is removed. With no slots, a checkpoint goes
-as before.
+sandbox's `metadata.json` is missing or cannot be read, a checkpoint, a suspend,
+a clone of a pool donor and a template's base snapshot are refused before the
+capture changes anything. Stopping and starting the sandbox writes the record
+again; a pool donor is deleted. When the count is known and `runtime.json`
+cannot be written, the checkpoint fails and its directory is removed. With no
+slots, a checkpoint goes as before.
 
 One case is not covered: the setting is 0, the VM has slots from an earlier boot
-or restore, and its `metadata.json` cannot be read. The checkpoint then
-completes without a count. What a restore of that checkpoint does is not proven:
-no test restores it.
+or restore, and its `metadata.json` is missing or cannot be read. The capture is
+then not refused and takes no count. What a restore of it does is not proven: no
+test restores one.
 
 
 ## Object storage and snapshots

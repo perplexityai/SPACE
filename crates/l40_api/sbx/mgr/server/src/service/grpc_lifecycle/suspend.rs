@@ -400,6 +400,17 @@ impl SandboxManagerService {
         self.ensure_memory_state_supported(&sandbox, "suspend")?;
         self.ensure_not_pool_sandbox_for_snapshots(&sandbox, "suspend")?;
         self.ensure_no_plaintext_pool_cow_for_snapshots(&sandbox, "suspend")?;
+        // Any other state is refused below in its own words, which the node
+        // drain reads.
+        if sandbox.state.is_unowned(SandboxState::Started)
+            || sandbox.state.is_unowned(SandboxState::Paused)
+        {
+            self.refuse_capture_without_slot_count(
+                &sandbox,
+                "suspend refused: cannot read the recorded empty disk slots of sandbox",
+                "stop and start the sandbox to write the record again",
+            )?;
+        }
         let local_artifact_id = LocalArtifactId::new();
         // Stamp encryption on every event this suspend emits: it selects the
         // suspend and restore code path and is immutable, so a timeline that

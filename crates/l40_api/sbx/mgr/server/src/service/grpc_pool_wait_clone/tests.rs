@@ -1123,3 +1123,170 @@ async fn a_hung_node_is_refused_at_the_liveness_bound_before_the_donor_lock() {
         1
     );
 }
+
+/// A paused pool donor whose cache directory, under the test's own root, holds
+/// `record` as its `metadata.json`, on a node whose setting is `setting` empty
+/// disk slots. The template resolves and node-manager's capture fails, so a
+/// clone that is not refused before its capture stops there.
+struct PausedDonor {
+    service: SandboxManagerService,
+    donor: String,
+    node: crate::node_manager_transport::fake::ServedNodeManager,
+    cache: tempfile::TempDir,
+    _template: tempfile::TempDir,
+}
+
+impl PausedDonor {
+    fn new(setting: u8, record: Option<&[u8]>) -> Self {
+        use crate::node_manager_transport::fake::FakeNodeManager;
+        use crate::template_resolver::fake::FakeTemplateResolver;
+        use pplx_space_node_mgr_client::proto::{
+            CaptureVmStateRequest, CaptureVmStateResponse, CloneCapabilitiesRequest,
+            CloneCapabilitiesResponse,
+        };
+        use pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope;
+        use pplx_space_template_mgr_client::proto::{GetTemplateResponse, TemplateRef};
+
+        let (mut service, donor, episode) = armed_clone();
+        let donor = donor.to_string();
+        {
+            let db = service.db.lock().unwrap();
+            assert!(crate::db::complete_pool_clone(&db, &donor, episode).unwrap());
+            crate::db::update_user(&db, &donor, &TEMPLATE_MANAGER_SANDBOX_OWNER).unwrap();
+            crate::db::set_pool_template(&db, &donor, Some("seed")).unwrap();
+            crate::db::test_fixtures::state_write_fixtures::force_state(
+                &db,
+                &donor,
+                SandboxState::Paused,
+            );
+        }
+        service.config.empty_disk_slots =
+            pplx_space_execution_spec::EmptyDiskSlots::new(setting).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        service.create_cache_dir = Some(cache.path().to_owned());
+        std::fs::create_dir(cache.path().join(&donor)).unwrap();
+        if let Some(record) = record {
+            std::fs::write(cache.path().join(&donor).join("metadata.json"), record).unwrap();
+        }
+        let template = tempfile::tempdir().unwrap();
+        std::fs::write(template.path().join("metadata.json"), serde_json::json!({
+            "arch": std::env::consts::ARCH,
+            "spaced_version": pplx_space_spaced_protocol::spaced_version(),
+            "spaced_compatibility_family": pplx_space_spaced_guest_protocol::spaced_compatibility_family(),
+        }).to_string()).unwrap();
+        let directory = template.path().to_str().unwrap().to_string();
+        service.template_resolver = Arc::new(FakeTemplateResolver::new(move || {
+            let mut response = Response::new(GetTemplateResponse {
+                template: Some(TemplateRef {
+                    name: "seed".into(),
+                    content_hash: Some("sha256:test".into()),
+                    tag: None,
+                    environment: None,
+                }),
+                template_dir: directory.clone(),
+                arch: std::env::consts::ARCH.into(),
+                network_policy_authority: crate::db::PolicyAuthority::Local.as_proto_i32(),
+                auto_lifecycle_authority: crate::db::PolicyAuthority::Local.as_proto_i32(),
+                ..Default::default()
+            });
+            TemplateLookupScope::LocalExecution.receipt(&mut response);
+            Ok(response)
+        }));
+        let node = FakeNodeManager::default()
+            .unary("GetCloneCapabilities", |_: CloneCapabilitiesRequest| {
+                Ok(CloneCapabilitiesResponse::default())
+            })
+            .unary("CaptureVmState", |_: CaptureVmStateRequest| {
+                Err::<CaptureVmStateResponse, _>(Status::unavailable("capture failed"))
+            })
+            .serve();
+        service.node_manager = node.connector();
+        Self {
+            service,
+            donor,
+            node,
+            cache,
+            _template: template,
+        }
+    }
+
+    async fn clone_from(&self) -> Status {
+        use pplx_space_host_layout::identities::users;
+
+        let mut request = Request::new(CloneFromDonorRequest {
+            donor_sandbox_id: self.donor.clone(),
+            template: "seed".into(),
+            owner: TEMPLATE_MANAGER_SANDBOX_OWNER.to_string(),
+            pool_template: Some("seed".into()),
+        });
+        request.extensions_mut().insert(PeerIdentity::new(
+            users::SPACE_TMPLMGR.uid,
+            users::SPACE_TMPLMGR.primary_group.gid,
+            None,
+        ));
+        self.service.clone_from_donor(request).await.unwrap_err()
+    }
+
+    fn captured(&self) -> bool {
+        self.node
+            .calls()
+            .iter()
+            .any(|method| method == "CaptureVmState")
+    }
+}
+
+#[tokio::test]
+async fn a_donor_without_a_record_is_refused_before_its_capture() {
+    use crate::db::test_fixtures::state_write_fixtures::{assert_unchanged, snapshot};
+
+    for record in [None, Some(&b"{"[..])] {
+        let case = format!("{record:?}");
+        let donor = PausedDonor::new(2, record);
+        let before = snapshot(&donor.service.db.lock().unwrap());
+
+        let status = donor.clone_from().await;
+
+        assert_eq!(
+            status.code(),
+            tonic::Code::FailedPrecondition,
+            "{case}: {status:?}"
+        );
+        assert!(
+            status.message().starts_with(&format!(
+                "clone refused: cannot read the recorded empty disk slots of pool donor {}: ",
+                donor.donor
+            )),
+            "{case}: {status:?}"
+        );
+        assert!(
+            status.message().ends_with("delete the pool sandbox"),
+            "{case}: {status:?}"
+        );
+        assert!(!donor.captured(), "{case}: {:?}", donor.node.calls());
+        assert_unchanged(&case, &before, &donor.service.db.lock().unwrap());
+        assert!(
+            !donor
+                .cache
+                .path()
+                .join(&donor.donor)
+                .join("snapshot")
+                .exists(),
+            "{case}"
+        );
+        assert_eq!(
+            std::fs::read_dir(donor.cache.path()).unwrap().count(),
+            1,
+            "{case}: a child directory was made"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_donor_without_a_record_is_captured_where_the_node_gives_no_slot() {
+    let donor = PausedDonor::new(0, None);
+
+    let status = donor.clone_from().await;
+
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert!(donor.captured(), "{:?}", donor.node.calls());
+}

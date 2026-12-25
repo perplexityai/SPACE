@@ -287,50 +287,65 @@ async fn a_record_that_cannot_be_read_refuses_the_checkpoint_where_the_node_give
 }
 
 /// Where the node gives the sandbox no slot, by its setting or because the
-/// sandbox is a template build, the record that cannot be read stops nothing:
-/// the checkpoint completes without `runtime.json`, as it did before.
+/// sandbox is a template build, a record that is missing or cannot be read
+/// stops nothing: the checkpoint completes without `runtime.json`, as it did
+/// before.
 #[tokio::test]
 async fn a_record_that_cannot_be_read_does_not_stop_a_checkpoint_where_the_node_gives_none() {
     for (setting, builder) in [(0, false), (2, true)] {
-        let outcome = checkpoint(Case {
-            setting,
-            builder,
-            ..Case::paused(Record::Unreadable)
-        })
-        .await;
+        for record in [Record::Unreadable, Record::Absent] {
+            let outcome = checkpoint(Case {
+                setting,
+                builder,
+                ..Case::paused(record)
+            })
+            .await;
 
-        assert_eq!(
-            outcome.result,
-            Ok(CheckpointCompletion::Complete),
-            "setting {setting}"
-        );
-        let mut names: Vec<_> = std::fs::read_dir(&outcome.snapshot_dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        names.sort();
-        assert_eq!(names, ["snapshot.json"], "setting {setting}");
-        assert!(outcome.deleted.is_empty(), "{:?}", outcome.deleted);
+            assert_eq!(
+                outcome.result,
+                Ok(CheckpointCompletion::Complete),
+                "setting {setting}"
+            );
+            let mut names: Vec<_> = std::fs::read_dir(&outcome.snapshot_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["snapshot.json"], "setting {setting}");
+            assert!(outcome.deleted.is_empty(), "{:?}", outcome.deleted);
+        }
     }
 }
 
-/// A sandbox with no record on this node has no slots. Where the node gives
-/// slots its checkpoint is not refused: it completes without `runtime.json`,
-/// as it did before the count existed.
+/// Each launch writes the record, so a sandbox without one has lost it, and
+/// the count of a VM with slots is not known. Where the node gives slots its
+/// checkpoint is refused before the row is written and before node-manager is
+/// reached.
 #[tokio::test]
-async fn a_sandbox_without_a_record_is_checkpointed_where_the_node_gives_slots() {
-    let outcome = checkpoint(Case {
-        setting: 2,
-        ..Case::paused(Record::Absent)
-    })
-    .await;
+async fn a_sandbox_without_a_record_is_refused_a_checkpoint_where_the_node_gives_slots() {
+    for state in [SandboxState::Paused, SandboxState::Started] {
+        let outcome = checkpoint(Case {
+            state,
+            setting: 2,
+            scheduled: true,
+            ..Case::paused(Record::Absent)
+        })
+        .await;
 
-    assert_eq!(outcome.result, Ok(CheckpointCompletion::Complete));
-    assert!(
-        !outcome.snapshot_dir.join("runtime.json").exists(),
-        "a runtime.json was written with no record to write it from"
-    );
-    assert!(outcome.deleted.is_empty(), "{:?}", outcome.deleted);
+        let error = outcome.result.unwrap_err();
+        assert!(error.contains("no metadata.json at "), "{state:?}: {error}");
+        assert!(
+            error.ends_with("stop and start the sandbox to write the record again"),
+            "{state:?}: {error}"
+        );
+        assert_eq!(outcome.calls, Vec::<String>::new(), "{state:?}");
+        assert_eq!(outcome.state, SandboxStatus::Unowned(state));
+        assert_eq!(outcome.artifacts, 0, "{state:?}");
+        assert!(
+            !outcome.snapshot_dir.parent().unwrap().exists(),
+            "{state:?}"
+        );
+    }
 }
 
 /// A record that is there and cannot be read is not an absent record. Where

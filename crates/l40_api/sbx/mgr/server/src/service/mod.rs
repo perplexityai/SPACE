@@ -1091,6 +1091,31 @@ impl SandboxManagerService {
         Path::new(CACHE_DIR)
     }
 
+    /// Refuses a full capture of `sandbox` where this node gives it empty
+    /// disk slots and its record cannot say how many it has: a snapshot
+    /// without the count restores without those drives. To be called before
+    /// the capture changes anything.
+    fn refuse_capture_without_slot_count(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+        refused: &str,
+        way_out: &str,
+    ) -> Result<(), Status> {
+        let id = &sandbox.id;
+        let path = crate::snapshot_scheduler::sandbox_metadata_path_in(self.cache_root(), id);
+        crate::snapshot_scheduler::empty_disk_slots_of_sandbox(
+            crate::snapshot_scheduler::recorded_empty_disk_slots(&path),
+            &self.config,
+            sandbox,
+        )
+        .map_err(|error| {
+            Status::failed_precondition(format!(
+                "{refused} {id}: {error}; nothing was changed; {way_out}"
+            ))
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn db_conn(&self) -> Result<crate::db::ConnectionGuard<'_>, Status> {
         self.db.lock().map_err(|_| {
             // Poison is not recoverable connection health. Keep ownership

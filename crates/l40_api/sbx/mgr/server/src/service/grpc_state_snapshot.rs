@@ -1958,6 +1958,11 @@ impl SandboxManagerService {
                 req.cache_partition.as_deref(),
                 sandbox.execution_metadata.as_ref(),
             )?;
+            self.refuse_capture_without_slot_count(
+                &sandbox,
+                "template base snapshot refused: cannot read the recorded empty disk slots of sandbox",
+                "stop and start the sandbox to write the record again",
+            )?;
             sandbox
                 .state
                 .transition(SandboxState::Checkpointing)
