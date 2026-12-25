@@ -3,15 +3,23 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L200-272 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L570-583 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L585-637 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L638-662 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L665-681 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L682-697 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L794-862 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L1125-1205 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L1336-1360 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L1361-1418 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L1475-1492 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L1494-1538 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L1540-1607 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L1608-1641 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L1676-1702 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L1739-1767 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L2391-2408 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L2537-2627 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L2673-2685 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L2702-2789 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L2859-2876 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L2961-3033 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L3184-3202 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
@@ -33,9 +41,11 @@ use crate::lsmt_file::helper::*;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::readwrite::LSMTFile;
 use crate::lsmt_file::stack::{create_file_rw, open_file_rw};
+#[cfg(target_os = "linux")]
+use crate::lsmt_file::tests::port_sync::buffer_records;
 use crate::lsmt_file::tests::probe::direct_io_is_refused;
 use crate::lsmt_file::types::*;
-use crate::lsmt_index::format::HeaderTrailer;
+use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::ReadOnlyIndex;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -245,6 +255,32 @@ async fn create_blocking_hybrid_lsmt_env(
     (data_file, index_file, lsmt)
 }
 
+async fn create_sealed_layer(
+    dir: &TempDir,
+    name: &str,
+    vsize: u64,
+    writes: &[(u64, u8)],
+) -> Arc<LocalFile> {
+    let data = Arc::new(
+        LocalFile::new(dir.path().join(format!("{name}.data"))).expect("create layer data"),
+    );
+    let index = Arc::new(
+        LocalFile::new(dir.path().join(format!("{name}.index"))).expect("create layer index"),
+    );
+    let layer = LSMTFile::create(data.clone(), Some(index), vsize, false)
+        .await
+        .expect("create layer");
+    for (offset, byte) in writes {
+        layer
+            .write_at(*offset, &[*byte; 4096])
+            .await
+            .expect("write layer data");
+    }
+    layer.close_seal().await.expect("seal layer");
+    drop(layer);
+    data
+}
+
 #[cfg(target_os = "linux")]
 async fn open_sparse_lsmt_env(
     data_file: Arc<LocalFile>,
@@ -439,6 +475,83 @@ async fn test_open_rejects_sparse_and_hybrid_header() {
 }
 
 #[tokio::test]
+async fn test_hybrid_overwrite_existing_upper_block_in_place() {
+    let temp_dir = TempDir::new().unwrap();
+    let (f_data, f_index, lsmt) = create_hybrid_lsmt_env(&temp_dir, 1024 * 1024).await;
+
+    let first = vec![0x11; 4096];
+    let second = vec![0x22; 4096];
+    lsmt.write_at(0, &first).await.unwrap();
+    lsmt.sync().await.unwrap();
+    let data_size_after_first = f_data.size().await.unwrap();
+    let index_size_after_first = f_index.size().await.unwrap();
+
+    lsmt.write_at(0, &second).await.unwrap();
+    lsmt.sync().await.unwrap();
+
+    assert_eq!(
+        f_data.size().await.unwrap(),
+        data_size_after_first,
+        "hybrid overwrite should not append data"
+    );
+    assert_eq!(
+        f_index.size().await.unwrap(),
+        index_size_after_first,
+        "hybrid overwrite should not append index mappings"
+    );
+    let got = lsmt.read_at(0, 4096).await.unwrap();
+    assert_eq!(got.as_ref(), second.as_slice());
+}
+
+#[tokio::test]
+async fn test_hybrid_mixed_write_in_place_and_append() {
+    let temp_dir = TempDir::new().unwrap();
+    let (f_data, f_index, lsmt) = create_hybrid_lsmt_env(&temp_dir, 1024 * 1024).await;
+
+    let initial = vec![0x10; 4096];
+    lsmt.write_at(0, &initial).await.unwrap();
+    lsmt.sync().await.unwrap();
+    let data_size_after_first = f_data.size().await.unwrap();
+    let index_size_after_first = f_index.size().await.unwrap();
+
+    let mixed = vec![0x33; 8192];
+    lsmt.write_at(0, &mixed).await.unwrap();
+    lsmt.sync().await.unwrap();
+
+    assert_eq!(
+        f_data.size().await.unwrap(),
+        data_size_after_first + 4096,
+        "only the new upper gap should be appended"
+    );
+    assert_eq!(
+        f_index.size().await.unwrap(),
+        index_size_after_first + size_of::<DiskSegmentMapping>() as u64,
+        "only the appended gap should add an index mapping"
+    );
+    let got = lsmt.read_at(0, 8192).await.unwrap();
+    assert_eq!(got.as_ref(), mixed.as_slice());
+}
+
+#[tokio::test]
+async fn test_hybrid_reopen_preserves_in_place_update() {
+    let temp_dir = TempDir::new().unwrap();
+    let (f_data, f_index, lsmt) = create_hybrid_lsmt_env(&temp_dir, 1024 * 1024).await;
+
+    let first = vec![0x44; 4096];
+    let second = vec![0x55; 4096];
+    lsmt.write_at(4096, &first).await.unwrap();
+    lsmt.write_at(4096, &second).await.unwrap();
+    lsmt.sync().await.unwrap();
+    drop(lsmt);
+
+    let reopened = open_hybrid_lsmt_env(f_data, f_index, None, vec![])
+        .await
+        .unwrap();
+    let got = reopened.read_at(4096, 4096).await.unwrap();
+    assert_eq!(got.as_ref(), second.as_slice());
+}
+
+#[tokio::test]
 async fn test_upper_reopen_repairs_a_torn_index_tail_before_appending() {
     for hybrid in [false, true] {
         let temp_dir = TempDir::new().unwrap();
@@ -611,6 +724,99 @@ fn assert_no_size_calls(data: &CountingSizeFile, index: &CountingSizeFile) {
 }
 
 #[tokio::test]
+async fn test_hybrid_concurrent_append_writes_are_serialized_and_persist() {
+    let temp_dir = TempDir::new().unwrap();
+    let (f_data, f_index, lsmt) = create_hybrid_lsmt_env(&temp_dir, 1024 * 1024).await;
+    let lsmt = Arc::new(lsmt);
+    let data_size_before = f_data.size().await.unwrap();
+    let index_size_before = f_index.size().await.unwrap();
+
+    let mut tasks = Vec::new();
+    for i in 0..8u64 {
+        let writer = lsmt.clone();
+        tasks.push(tokio::spawn(async move {
+            let byte = 0x40 + i as u8;
+            writer
+                .write_at(i * 4096, &[byte; 4096])
+                .await
+                .expect("hybrid append write");
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    lsmt.sync().await.unwrap();
+
+    assert_eq!(f_data.size().await.unwrap(), data_size_before + 8 * 4096);
+    assert_eq!(
+        f_index.size().await.unwrap(),
+        index_size_before + 8 * size_of::<DiskSegmentMapping>() as u64
+    );
+    for i in 0..8u64 {
+        let got = lsmt.read_at(i * 4096, 4096).await.unwrap();
+        assert_eq!(got.as_ref(), &[0x40 + i as u8; 4096]);
+    }
+}
+
+#[tokio::test]
+async fn test_hybrid_lower_cow_first_write_appends() {
+    let temp_dir = TempDir::new().unwrap();
+    let vsize = 1024 * 1024;
+    let base_data = create_sealed_layer(&temp_dir, "hybrid-base", vsize, &[(0, 0x66)]).await;
+    let base_ro_index = load_base_index(base_data.clone()).await;
+    let (f_data, f_index, upper) = create_hybrid_lsmt_env(&temp_dir, vsize).await;
+    let stacked = LSMTFile::open(
+        f_data.clone(),
+        Some(f_index.clone()),
+        Some(Arc::new(base_ro_index)),
+        vec![base_data.clone() as Arc<dyn VirtualFile>],
+    )
+    .await
+    .unwrap();
+
+    let before = f_data.size().await.unwrap();
+    let update = vec![0x77; 4096];
+    stacked.write_at(0, &update).await.unwrap();
+    stacked.sync().await.unwrap();
+    assert_eq!(f_data.size().await.unwrap(), before + 4096);
+    let got = stacked.read_at(0, 4096).await.unwrap();
+    assert_eq!(got.as_ref(), update.as_slice());
+    let base_got = base_data.read_at(HEADER_SIZE, 4096).await.unwrap();
+    assert_eq!(base_got.as_ref(), &[0x66; 4096]);
+    drop(upper);
+}
+
+#[tokio::test]
+async fn test_hybrid_lower_cow_write_survives_reopen() {
+    let temp_dir = TempDir::new().unwrap();
+    let vsize = 1024 * 1024;
+    let base_data = create_sealed_layer(&temp_dir, "hybrid-reopen-base", vsize, &[(0, 0x66)]).await;
+    let base_ro_index = load_base_index(base_data.clone()).await;
+    let (f_data, f_index, _upper) = create_hybrid_lsmt_env(&temp_dir, vsize).await;
+    let stacked = LSMTFile::open(
+        f_data.clone(),
+        Some(f_index.clone()),
+        Some(Arc::new(base_ro_index)),
+        vec![base_data.clone() as Arc<dyn VirtualFile>],
+    )
+    .await
+    .unwrap();
+
+    let update = vec![0x77; 4096];
+    stacked.write_at(0, &update).await.unwrap();
+    stacked.sync().await.unwrap();
+    drop(stacked);
+
+    let reopened = open_hybrid_lsmt_env(f_data, f_index, None, vec![])
+        .await
+        .unwrap();
+    let got = reopened.read_at(0, 4096).await.unwrap();
+    assert_eq!(got.as_ref(), update.as_slice());
+    let base_got = base_data.read_at(HEADER_SIZE, 4096).await.unwrap();
+    assert_eq!(base_got.as_ref(), &[0x66; 4096]);
+}
+
+#[tokio::test]
 async fn test_log_write_hot_path_avoids_size_calls() {
     let temp_dir = TempDir::new().unwrap();
     let (data, index, lsmt) = create_counting_log_lsmt_env(&temp_dir, 1024 * 1024).await;
@@ -641,6 +847,109 @@ async fn test_hybrid_mixed_write_hot_path_avoids_size_calls() {
     lsmt.write_at(0, &[0xD8; 8192]).await.unwrap();
 
     assert_no_size_calls(&data, &index);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_log_index_group_commit_flush_avoids_size_calls() {
+    let temp_dir = TempDir::new().unwrap();
+    let (data, index, lsmt) = create_counting_log_lsmt_env(&temp_dir, 1024 * 1024).await;
+    buffer_records(&lsmt, size_of::<DiskSegmentMapping>() * 4);
+
+    lsmt.write_at(0, &[0xE9; 4096]).await.unwrap();
+    lsmt.write_at(4096, &[0xEA; 4096]).await.unwrap();
+    lsmt.sync().await.unwrap();
+
+    assert_no_size_calls(&data, &index);
+}
+
+#[tokio::test]
+async fn test_log_append_cursor_survives_reopen() {
+    let temp_dir = TempDir::new().unwrap();
+    let data_path = temp_dir.path().join("reopen-count-log-data.lsmt");
+    let index_path = temp_dir.path().join("reopen-count-log-index.lsmt");
+
+    {
+        let data_file = Arc::new(LocalFile::new(&data_path).expect("create log data file"));
+        let index_file = Arc::new(LocalFile::new(&index_path).expect("create log index file"));
+        let lsmt = LSMTFile::create(data_file, Some(index_file), 1024 * 1024, false)
+            .await
+            .expect("create log LSMTFile");
+
+        lsmt.write_at(0, &[0xA1; 4096]).await.unwrap();
+        lsmt.write_at(4096, &[0xA2; 4096]).await.unwrap();
+        lsmt.sync().await.unwrap();
+    }
+
+    let data_file: Arc<dyn VirtualFile> =
+        Arc::new(LocalFile::open_rw(&data_path, false).expect("reopen log data file"));
+    let index_file: Arc<dyn VirtualFile> =
+        Arc::new(LocalFile::open_rw(&index_path, false).expect("reopen log index file"));
+    let counted_data = CountingSizeFile::new(data_file);
+    let counted_index = CountingSizeFile::new(index_file);
+    let lsmt = LSMTFile::open(
+        counted_data.clone() as Arc<dyn VirtualFile>,
+        Some(counted_index.clone() as Arc<dyn VirtualFile>),
+        None,
+        vec![],
+    )
+    .await
+    .expect("open log LSMTFile");
+
+    counted_data.reset_size_calls();
+    counted_index.reset_size_calls();
+
+    lsmt.write_at(8192, &[0xA3; 4096]).await.unwrap();
+
+    assert_no_size_calls(&counted_data, &counted_index);
+    assert_eq!(lsmt.read_at(0, 4096).await.unwrap()[0], 0xA1);
+    assert_eq!(lsmt.read_at(4096, 4096).await.unwrap()[0], 0xA2);
+    assert_eq!(lsmt.read_at(8192, 4096).await.unwrap()[0], 0xA3);
+}
+
+#[tokio::test]
+async fn test_hybrid_append_cursor_survives_reopen() {
+    let temp_dir = TempDir::new().unwrap();
+    let data_path = temp_dir.path().join("reopen-count-hybrid-data.lsmt");
+    let index_path = temp_dir.path().join("reopen-count-hybrid-index.lsmt");
+
+    {
+        let data_file = Arc::new(LocalFile::new(&data_path).expect("create hybrid data file"));
+        let index_file = Arc::new(LocalFile::new(&index_path).expect("create hybrid index file"));
+        let mut args = LayerInfo::new(data_file, Some(index_file), 1024 * 1024);
+        args.rw_layout = RwLayout::HybridLogStructured;
+        let lsmt = create_file_rw(args).await.expect("create hybrid LSMTFile");
+
+        lsmt.write_at(0, &[0xB1; 4096]).await.unwrap();
+        lsmt.write_at(4096, &[0xB2; 4096]).await.unwrap();
+        lsmt.write_at(0, &[0xB3; 4096]).await.unwrap();
+        lsmt.sync().await.unwrap();
+    }
+
+    let data_file: Arc<dyn VirtualFile> =
+        Arc::new(LocalFile::open_rw(&data_path, false).expect("reopen hybrid data file"));
+    let index_file: Arc<dyn VirtualFile> =
+        Arc::new(LocalFile::open_rw(&index_path, false).expect("reopen hybrid index file"));
+    let counted_data = CountingSizeFile::new(data_file);
+    let counted_index = CountingSizeFile::new(index_file);
+    let lsmt = LSMTFile::open(
+        counted_data.clone() as Arc<dyn VirtualFile>,
+        Some(counted_index.clone() as Arc<dyn VirtualFile>),
+        None,
+        vec![],
+    )
+    .await
+    .expect("open hybrid LSMTFile");
+
+    counted_data.reset_size_calls();
+    counted_index.reset_size_calls();
+
+    lsmt.write_at(8192, &[0xB4; 4096]).await.unwrap();
+
+    assert_no_size_calls(&counted_data, &counted_index);
+    assert_eq!(lsmt.read_at(0, 4096).await.unwrap()[0], 0xB3);
+    assert_eq!(lsmt.read_at(4096, 4096).await.unwrap()[0], 0xB2);
+    assert_eq!(lsmt.read_at(8192, 4096).await.unwrap()[0], 0xB4);
 }
 
 #[tokio::test]

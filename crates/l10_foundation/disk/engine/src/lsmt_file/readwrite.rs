@@ -9,6 +9,7 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1637-1798 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1809-1839 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1844-1846 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1853-1861 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1909-1909 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
@@ -1941,5 +1942,16 @@ impl VirtualFile for LSMTFile {
 
     async fn size(&self) -> Result<u64> {
         Ok(self.virtual_size.load(Ordering::Acquire))
+    }
+
+    /// It does not wait for the writes in flight: a write that returns while this call
+    /// runs is not promised to be on the disk after it.
+    async fn sync(&self) -> Result<()> {
+        self.flush_group_commit().await?;
+        self.rw_data_file.sync().await?;
+        if let Some(ref idx_file) = self.rw_index_file {
+            idx_file.sync().await?;
+        }
+        Ok(())
     }
 }

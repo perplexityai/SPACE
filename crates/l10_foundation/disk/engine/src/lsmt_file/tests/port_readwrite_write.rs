@@ -544,7 +544,7 @@ async fn a_log_write_refuses_a_data_file_whose_length_is_not_a_multiple_of_512()
 }
 
 #[tokio::test]
-async fn truncate_sync_and_discard_of_the_file_are_not_supported_yet() {
+async fn truncate_and_discard_of_the_file_are_not_supported_yet() {
     for layout in LAYOUTS {
         let upper = Upper::created(layout, MIB).await;
         let file = upper.open(vec![]).await.unwrap();
@@ -555,7 +555,6 @@ async fn truncate_sync_and_discard_of_the_file_are_not_supported_yet() {
             &refused(file.truncate(MIB).await),
             "truncate is not supported",
         );
-        assert_message(&refused(file.sync().await), "sync is not supported");
         assert_message(
             &refused(file.discard(0, 4096).await),
             "discard is not supported",
