@@ -5563,6 +5563,7 @@ class KindHarness:
             if name is None:
                 raise SmokeConfigurationError(f"refusing a {workload} env write on a bench that runs none")
             with self._fast_rollout(name, ownership):
+                self._renew_lease(ownership, f"a guarded policy writes write on {workload}")
                 if self._set_deployment_env_only(name, assignments):
                     self._await_deployment_rollout(name, timeout=300)
             if workload == "api":
@@ -7450,6 +7451,7 @@ class KindHarness:
             TEMPLATE_CAMPAIGN_ENV_ANNOTATION,
             NETWORK_POOL_MAX_SLOTS_ANNOTATION,
             FIREWALL_RULES_ENV_ANNOTATION,
+            GUARDED_POLICY_WRITES_ENV_ANNOTATION,
         )
         if not any(annotations.get(key) for key in recorded_keys):
             return False
@@ -7460,7 +7462,7 @@ class KindHarness:
             raise SmokeConfigurationError(
                 "refusing to run while the public API mutation Lease records a limiter fault, "
                 "worker network-slot setting, environment placement gate, activation-upgrade runtime policy, "
-                "template campaign or firewall rules settings "
+                "template campaign, firewall rules or guarded policy write settings "
                 f"(holder {spec.get('holderIdentity') or '<none>'}): {error}"
             ) from error
         release()

@@ -266,19 +266,41 @@ class GuardedPolicyWritesAssertions:
         return [pod for pod in self._control.sandbox_pod_policy_refs(sandbox_id) if not pod["deleting"]]
 
     def wait_for(
-        self, read: Callable[[], Any], done: Callable[[Any], bool], *, within: float, what: str, **details: Any
+        self,
+        read: Callable[[], Any],
+        done: Callable[[Any], bool],
+        *,
+        within: float,
+        what: str,
+        started: float | None = None,
+        **details: Any,
     ) -> Any:
-        """Read until `done` holds, at most `within` s; fails naming `what` with the last read."""
+        """Read until `done` holds, by `within` s after `started` (default now).
 
-        deadline = time.monotonic() + within
+        A read that ends after that deadline fails the wait whatever it
+        returned; the failure names `what` and the last read.
+        """
+
+        deadline = (time.monotonic() if started is None else started) + within
         while True:
             value = read()
+            remaining = deadline - time.monotonic()
+            if remaining < 0:
+                self._fixture.verify(False, f"{what} within {within:g} s", last=value, **details)
             if done(value):
                 return value
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                self._fixture.verify(False, f"{what} within {within:g} s", last=value, **details)
             self._fixture.wait(min(POLL_SECONDS, remaining))
+
+    def wait_until_restore_portable(self, sandbox_id: str, *, within: float) -> None:
+        """Wait until a restore of `sandbox_id` can load its snapshot on any worker."""
+
+        self.wait_for(
+            lambda: self._control.restore_portable(sandbox_id),
+            bool,
+            within=within,
+            what="the suspend snapshot did not become restorable on any worker",
+            sandbox_id=sandbox_id,
+        )
 
     def expect_installed(self, sandbox_id: str, ref: str, *, within: float, reads: int, why: str) -> None:
         """Sandbox Manager reports `ref` installed within `within` s, then on `reads` more reads a second apart."""
