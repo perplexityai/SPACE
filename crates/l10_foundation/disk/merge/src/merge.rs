@@ -208,6 +208,8 @@ pub enum Error {
     CutWhileOffered,
     #[error("a drop while the merged layer is offered")]
     DropWhileOffered,
+    #[error("a drop after the volume moved")]
+    DropAfterMove,
     #[error("layer {merged} is not the offered one")]
     NotOffered { merged: Uuid },
     #[error("the list holds neither the offered layer {merged} nor its whole run")]
@@ -709,7 +711,8 @@ impl VolumeMerge {
     }
 
     /// Tells the job that these layers left the list. A cut that takes a layer
-    /// of the run drops the job.
+    /// of the run drops the job, so after [`Self::moved`] such a cut is
+    /// refused as [`Self::drop_job`] is.
     pub fn list_cut(&mut self, removed: &[Uuid]) -> Result<Status, Error> {
         match &self.job {
             Some(job) if matches!(job.state, State::Offered { .. }) => Err(Error::CutWhileOffered),
@@ -720,7 +723,13 @@ impl VolumeMerge {
 
     /// Drops the job, at a detach or when the volume failed. If a row may
     /// exist, the steps must go on until its clear is done.
+    ///
+    /// After [`Self::moved`] it is refused with [`Error::DropAfterMove`], and
+    /// no file and no job changes.
     pub fn drop_job(&mut self) -> Result<Status, Error> {
+        if self.moved {
+            return Err(Error::DropAfterMove);
+        }
         let Some(job) = self.job.clone() else {
             return Ok(Status::NoJob);
         };

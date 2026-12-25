@@ -337,7 +337,7 @@ fn each_end_has_the_exit_code_that_the_readme_gives() {
     assert_eq!(mismatch.run().0, 10);
     let mut low_gain = Case::new();
     low_gain.request.least_gain = Some(LeastGain {
-        run_mappings: 1,
+        run_mappings: 100,
         per_cent: 100,
     });
     assert_eq!(low_gain.run().0, 11);
@@ -593,6 +593,41 @@ fn mappings_that_sum_past_a_u64_are_refused_before_any_file_is_touched() {
     let mut wire = Vec::new();
     write_request(&case.request, &mut wire).unwrap();
     assert!(refused(&wire).contains("run.mappings:"));
+}
+
+#[test]
+fn a_gain_with_another_sum_than_the_run_is_refused_before_any_file_is_touched() {
+    let mut case = Case::new();
+    fs::write(case.path(MERGED_TMP), b"left over").unwrap();
+    assert_eq!(case.request.run[0].mappings, 50);
+    assert_eq!(case.request.run[1].mappings, 50);
+    case.request.least_gain = Some(LeastGain {
+        run_mappings: 1000,
+        per_cent: 10,
+    });
+
+    let (code, answer) = case.run();
+
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    assert_eq!(code, EXIT_BAD_REQUEST, "{answer}");
+    assert!(answer.contains("least_gain.run_mappings:"), "{answer}");
+    assert_eq!(fs::read(case.path(MERGED_TMP)).unwrap(), b"left over");
+    assert_eq!(case.files.builds.get(), 0);
+    let mut wire = Vec::new();
+    write_request(&case.request, &mut wire).unwrap();
+    assert!(refused(&wire).contains("least_gain.run_mappings:"));
+}
+
+#[test]
+fn mappings_that_sum_to_the_largest_u64_are_accepted() {
+    let mut case = Case::new();
+    case.request.run[0].mappings = u64::MAX - 1;
+    case.request.run[1].mappings = 1;
+    case.request.least_gain = Some(LeastGain {
+        run_mappings: u64::MAX,
+        per_cent: 10,
+    });
+    case.assert_built();
 }
 
 #[test]

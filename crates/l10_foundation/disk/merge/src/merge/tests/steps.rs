@@ -350,6 +350,25 @@ async fn the_clear_is_tried_until_it_gets_through() {
 }
 
 #[tokio::test]
+async fn the_clear_of_a_job_that_was_given_up_counts_its_tries_from_zero() {
+    let mut v = Volume::new(six());
+    v.to(Stage::Built).await;
+    for _ in 1..3 {
+        v.world.fail_next(Fault::Fail);
+        v.step().await;
+    }
+    v.world.fail_next(Fault::Fail);
+    assert!(matches!(v.step().await, Some(Committed::Dropped { .. })));
+
+    v.world.fail_next(Fault::Fail);
+    let cleared = v.step().await;
+    assert!(
+        matches!(cleared, Some(Committed::Retry { tries: 1, .. })),
+        "{cleared:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_refused_clear_ends_the_job() {
     let mut v = Volume::new(six());
     v.to(Stage::Registered).await;
