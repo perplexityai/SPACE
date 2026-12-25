@@ -12,10 +12,16 @@ workspace = true
 
 [dependencies]
 pplx-space-btrfs = { workspace = true }
+pplx-space-drive-backend = { workspace = true }
 pplx-space-host-layout = { workspace = true }
 pplx-space-host-linux = { workspace = true }
+pplx-space-public-api = { workspace = true }
 pplx-space-test-hooks = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [features]
 default = []

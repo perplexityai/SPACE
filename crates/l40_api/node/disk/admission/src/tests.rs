@@ -1,4 +1,5 @@
 use super::*;
+use std::io::Write as _;
 
 /// node-manager refreshes the cached measurement on this cadence.
 const CACHE_REFRESH_CADENCE: Duration = Duration::from_secs(10);
@@ -61,6 +62,8 @@ fn scheduling_effect_is_the_single_admission_policy_mapping() {
         measurement: None,
         effective_available_bytes: 0,
         pending_reservation_bytes: 0,
+        volume_unwritten_bytes: 0,
+        unreadable_volume_entries: 0,
         hard_floor_bytes: 0,
         stale_measurement: true,
     };
@@ -478,4 +481,383 @@ fn disabled_config_keeps_admission_open() {
 
     assert_eq!(decision.state, CacheDiskAdmissionState::Ready);
     assert_eq!(decision.reason, CacheDiskAdmissionReason::Disabled);
+}
+
+/// The decision as it was made before volume files were counted, written out
+/// here so that a change to the rules for a node with no volume fails.
+fn without_volumes(
+    config: CacheDiskAdmissionConfig,
+    measurement: CacheDiskMeasurement,
+    pending: u64,
+) -> (CacheDiskAdmissionState, CacheDiskAdmissionReason, u64) {
+    use CacheDiskAdmissionReason as Reason;
+    use CacheDiskAdmissionState as State;
+    if !config.enabled {
+        return (State::Ready, Reason::Disabled, u64::MAX);
+    }
+    let total = measurement.status.total_bytes;
+    // The test config keeps 5%: a twentieth.
+    let fraction_floor = total.div_ceil(20);
+    let floor = match measurement.btrfs {
+        Some(_) => fraction_floor.max(config.min_available_bytes),
+        None => fraction_floor,
+    };
+    let effective = measurement.status.available_bytes.saturating_sub(pending);
+    let pressure = measurement.btrfs.is_some_and(|btrfs| {
+        btrfs.metadata_available_bytes() < 512 * 1024 * 1024
+            && btrfs.device_unallocated_bytes < GIB.min(floor)
+    });
+    if pressure {
+        (State::Full, Reason::BtrfsAllocationPressure, effective)
+    } else if effective < floor {
+        (State::Full, Reason::DiskAvailableBelowThreshold, effective)
+    } else if measurement.status.available_fraction() < config.warning_available_fraction {
+        (State::Warning, Reason::WarningAvailable, effective)
+    } else {
+        (State::Ready, Reason::Open, effective)
+    }
+}
+
+/// A monitor that lists `root` for volume files.
+fn monitor_over(root: &Path) -> CacheDiskAdmissionMonitor {
+    CacheDiskAdmissionMonitor {
+        volume_root: root.to_path_buf(),
+        ..CacheDiskAdmissionMonitor::default()
+    }
+}
+
+fn refresh(
+    monitor: &CacheDiskAdmissionMonitor,
+    kind: CacheDiskRefreshKind,
+    measurement: CacheDiskMeasurement,
+) -> CacheDiskAdmissionDecision {
+    monitor.refresh_volume_files();
+    monitor
+        .refresh_with(kind, Instant::now, || Ok(measurement))
+        .unwrap();
+    monitor.evaluate_cached(config(), 0)
+}
+
+/// A volume file of `len` bytes with nothing written.
+fn sparse_volume(root: &Path, name: &str, len: u64) {
+    std::fs::create_dir(root.join(name)).unwrap();
+    std::fs::File::create(root.join(name).join("disk.img"))
+        .unwrap()
+        .set_len(len)
+        .unwrap();
+}
+
+#[test]
+fn a_node_with_no_volume_file_decides_as_before() {
+    let no_root = tempfile::tempdir().unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    // Directories that hold no volume file, and a stray file.
+    let no_file = tempfile::tempdir().unwrap();
+    std::fs::create_dir(no_file.path().join(".kept")).unwrap();
+    std::fs::create_dir(no_file.path().join("volume-being-made")).unwrap();
+    std::fs::write(no_file.path().join("stray"), b"x").unwrap();
+    let monitors = [
+        monitor_over(&no_root.path().join("absent")),
+        monitor_over(empty.path()),
+        monitor_over(no_file.path()),
+    ];
+
+    let amounts = [0, 1, 29, 30, 31, 49, 50, 99, 100, 101, 500, 999, 1_000];
+    let mut cases = 0_u32;
+    for total in [0, 100, 600, 1_000, 100_000] {
+        for available in amounts {
+            for with_btrfs in [true, false] {
+                let mut sample = measurement(available, total);
+                if !with_btrfs {
+                    sample.btrfs = None;
+                }
+                for monitor in &monitors {
+                    refresh(monitor, CacheDiskRefreshKind::Periodic, sample);
+                }
+                for pending in amounts {
+                    for enabled in [true, false] {
+                        let config = CacheDiskAdmissionConfig {
+                            enabled,
+                            ..config()
+                        };
+                        let expected = without_volumes(config, sample, pending);
+                        let mut decisions =
+                            vec![evaluate_cache_disk_measurement(config, sample, pending)];
+                        decisions.extend(
+                            monitors
+                                .iter()
+                                .map(|monitor| monitor.evaluate_cached(config, pending)),
+                        );
+                        for decision in decisions {
+                            assert_eq!(
+                                (
+                                    decision.state,
+                                    decision.reason,
+                                    decision.effective_available_bytes
+                                ),
+                                expected,
+                                "{sample:?} pending {pending} enabled {enabled}"
+                            );
+                            assert_eq!(decision.volume_unwritten_bytes, 0);
+                            assert_eq!(
+                                decision.admits(CacheDiskAllocationClass::NewSandbox),
+                                expected.0 == CacheDiskAdmissionState::Ready
+                            );
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 5 * 13 * 2 * 13 * 2 * 4);
+}
+
+fn admitted(decision: &CacheDiskAdmissionDecision) -> [bool; 3] {
+    use CacheDiskAllocationClass::{NewSandbox, Standard, VolumeAttach};
+    [NewSandbox, Standard, VolumeAttach].map(|class| decision.admits(class))
+}
+
+#[test]
+fn volume_bytes_refuse_new_work_and_leave_the_state_of_real_space() {
+    let root = tempfile::tempdir().unwrap();
+    let monitor = monitor_over(root.path());
+    let node = measurement(500 * GIB, 1024 * GIB);
+    let config = CacheDiskAdmissionConfig {
+        min_available_bytes: 50 * GIB,
+        ..config()
+    };
+    let decide = || {
+        refresh(&monitor, CacheDiskRefreshKind::Periodic, node);
+        monitor.evaluate_cached(config, 0)
+    };
+    // The floor is 51.2 GiB: 60 GiB beside the volume is room enough, and the
+    // warning band does not look at volumes.
+    sparse_volume(root.path(), "a", 440 * GIB);
+    let decision = decide();
+    assert_eq!(admitted(&decision), [true, true, true]);
+    assert_eq!(decision.state, CacheDiskAdmissionState::Ready);
+
+    sparse_volume(root.path(), "b", 72 * GIB);
+    let decision = decide();
+    assert_eq!(decision.volume_unwritten_bytes, 512 * GIB);
+    assert_eq!(admitted(&decision), [false, true, false]);
+    assert_eq!(decision.state, CacheDiskAdmissionState::Ready);
+    assert_eq!(decision.reason, CacheDiskAdmissionReason::Open);
+    assert_eq!(decision.effective_available_bytes, 500 * GIB);
+}
+
+#[test]
+fn only_the_blocks_not_yet_allocated_are_counted() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("a")).unwrap();
+    let mut file = std::fs::File::create(root.path().join("a").join("disk.img")).unwrap();
+    file.write_all(&vec![7_u8; 4 * 1024 * 1024]).unwrap();
+    file.set_len(GIB).unwrap();
+    file.sync_all().unwrap();
+
+    let decision = refresh(
+        &monitor_over(root.path()),
+        CacheDiskRefreshKind::Periodic,
+        measurement(500 * GIB, 1024 * GIB),
+    );
+
+    // A file system may allocate a little more than was written.
+    let counted = decision.volume_unwritten_bytes;
+    let mib = 1024 * 1024;
+    assert!(
+        (GIB - 8 * mib..=GIB - 4 * mib).contains(&counted),
+        "{counted}"
+    );
+}
+
+#[test]
+fn a_volume_that_cannot_be_read_counts_the_largest_size_and_is_counted() {
+    let largest = 512 * GIB;
+    let node = measurement(500 * GIB, 1024 * GIB);
+    let counted = |root: &Path| {
+        let decision = refresh(&monitor_over(root), CacheDiskRefreshKind::Periodic, node);
+        (
+            decision.volume_unwritten_bytes,
+            decision.unreadable_volume_entries,
+        )
+    };
+
+    // Not even the length can be read: a link that leads back to itself.
+    let looped = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("a", looped.path().join("a")).unwrap();
+    assert_eq!(counted(looped.path()), (largest, 1));
+
+    let not_a_file = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(not_a_file.path().join("a").join("disk.img")).unwrap();
+    std::fs::create_dir_all(not_a_file.path().join("b").join("disk.img")).unwrap();
+    sparse_volume(not_a_file.path(), "c", GIB);
+    assert_eq!(counted(not_a_file.path()), (2 * largest + GIB, 2));
+
+    // The root itself cannot be listed.
+    let parent = tempfile::tempdir().unwrap();
+    std::fs::write(parent.path().join("files"), b"x").unwrap();
+    assert_eq!(counted(&parent.path().join("files")), (largest, 1));
+}
+
+#[test]
+fn a_root_that_stops_being_listable_keeps_the_larger_count() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("files");
+    std::fs::create_dir(&root).unwrap();
+    sparse_volume(&root, "a", 512 * GIB);
+    sparse_volume(&root, "b", 512 * GIB);
+    let monitor = monitor_over(&root);
+    let node = measurement(500 * GIB, 1024 * GIB);
+    refresh(&monitor, CacheDiskRefreshKind::Periodic, node);
+
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::write(&root, b"x").unwrap();
+
+    let decision = refresh(&monitor, CacheDiskRefreshKind::Periodic, node);
+    assert_eq!(decision.volume_unwritten_bytes, 1024 * GIB);
+    assert_eq!(decision.unreadable_volume_entries, 1);
+}
+
+/// A listing that never returns must not stop the disk probe, age its
+/// measurement, or change what the node does for a sandbox it already holds.
+#[test]
+fn a_stalled_volume_listing_leaves_the_disk_measurement_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let monitor = std::sync::Arc::new(monitor_over(root.path()));
+    let (entered, has_entered) = std::sync::mpsc::channel();
+    let (finish, may_finish) = std::sync::mpsc::channel::<()>();
+    let stalled = std::thread::spawn({
+        let monitor = std::sync::Arc::clone(&monitor);
+        move || {
+            monitor.refresh_volume_files_with(|_, listed| {
+                entered.send(()).unwrap();
+                may_finish.recv().unwrap();
+                listed
+            });
+        }
+    });
+    has_entered.recv().unwrap();
+
+    let (probed, has_probed) = std::sync::mpsc::channel();
+    let start = Instant::now();
+    let later = start + 2 * DEFAULT_MEASUREMENT_TTL;
+    let prober = std::thread::spawn({
+        let monitor = std::sync::Arc::clone(&monitor);
+        move || {
+            for at in [start, later] {
+                monitor
+                    .refresh_with(
+                        CacheDiskRefreshKind::Periodic,
+                        move || at,
+                        || Ok(measurement(500 * GIB, 1024 * GIB)),
+                    )
+                    .unwrap();
+            }
+            probed.send(()).unwrap();
+        }
+    });
+    has_probed
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the probe waited for the volume listing");
+
+    let decision = monitor.evaluate_cached_at(later, config(), 0);
+    assert_eq!(decision.state, CacheDiskAdmissionState::Ready);
+    // Nothing has been listed yet, so the volumes are unknown: no new work.
+    assert_eq!(decision.unreadable_volume_entries, 1);
+    assert_eq!(admitted(&decision), [false, true, false]);
+
+    finish.send(()).unwrap();
+    stalled.join().unwrap();
+    prober.join().unwrap();
+}
+
+#[test]
+fn a_failed_disk_probe_keeps_what_the_volumes_last_listed() {
+    let root = tempfile::tempdir().unwrap();
+    let monitor = monitor_over(root.path());
+    refresh(
+        &monitor,
+        CacheDiskRefreshKind::Periodic,
+        measurement(500 * GIB, 1024 * GIB),
+    );
+    sparse_volume(root.path(), "a", GIB);
+    monitor.refresh_volume_files();
+
+    monitor
+        .refresh_with(CacheDiskRefreshKind::Periodic, Instant::now, || {
+            Err(CacheDiskProbeError::Statvfs)
+        })
+        .unwrap_err();
+
+    assert_eq!(
+        monitor.evaluate_cached(config(), 0).volume_unwritten_bytes,
+        GIB
+    );
+}
+
+/// A disk too small to hold one volume of the largest size beside its floor, so
+/// that volumes counted as unknown refuse what main admits.
+fn small_disk() -> CacheDiskMeasurement {
+    measurement(100 * GIB, 200 * GIB)
+}
+
+#[test]
+fn a_node_with_no_volume_folder_decides_as_main_from_its_first_answer() {
+    let parent = tempfile::tempdir().unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    for root in [parent.path().join("absent"), empty.path().to_path_buf()] {
+        let monitor = Arc::new(monitor_over(&root));
+        monitor
+            .refresh_first_with(
+                Duration::from_secs(10),
+                |root, previous| {
+                    // Long enough that a probe that does not wait answers first.
+                    std::thread::sleep(Duration::from_millis(200));
+                    volumes::list_volume_files(root, previous)
+                },
+                || Ok(small_disk()),
+            )
+            .unwrap();
+
+        let decision = monitor.evaluate_cached(config(), 0);
+        let main = evaluate_cache_disk_measurement(config(), small_disk(), 0);
+        assert_eq!(format!("{decision:?}"), format!("{main:?}"), "{root:?}");
+        assert_eq!(admitted(&decision), [true, true, true], "{root:?}");
+    }
+}
+
+#[test]
+fn a_hanging_first_listing_counts_unknown_and_the_measurement_still_comes() {
+    let root = tempfile::tempdir().unwrap();
+    let monitor = Arc::new(monitor_over(root.path()));
+    let (finish, may_finish) = std::sync::mpsc::channel::<()>();
+    let (refreshed, has_refreshed) = std::sync::mpsc::channel();
+    let first = std::thread::spawn({
+        let monitor = Arc::clone(&monitor);
+        move || {
+            let result = monitor.refresh_first_with(
+                Duration::from_millis(50),
+                move |_, previous| {
+                    may_finish.recv().unwrap();
+                    previous
+                },
+                || Ok(small_disk()),
+            );
+            refreshed.send(result.is_ok()).unwrap();
+        }
+    });
+    assert_eq!(
+        has_refreshed.recv_timeout(Duration::from_secs(10)),
+        Ok(true),
+        "the first measurement waited for the listing"
+    );
+
+    let decision = monitor.evaluate_cached(config(), 0);
+    assert_eq!(decision.state, CacheDiskAdmissionState::Ready);
+    assert_eq!(decision.unreadable_volume_entries, 1);
+    assert_eq!(admitted(&decision), [false, true, false]);
+
+    finish.send(()).unwrap();
+    first.join().unwrap();
 }

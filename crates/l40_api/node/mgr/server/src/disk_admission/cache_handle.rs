@@ -10,11 +10,21 @@ use pplx_space_node_disk_admission::{
 use tokio_util::sync::CancellationToken;
 
 pub const CACHE_DISK_ADMISSION_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+/// How long startup waits for the first listing of the volume files before it
+/// serves with them counted as unreadable.
+const FIRST_VOLUME_LISTING_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
 pub struct CacheDiskAdmissionHandle {
     config: CacheDiskAdmissionConfig,
     monitor: Arc<CacheDiskAdmissionMonitor>,
+    /// A test's measurement and volume byte count, used instead of the disk's.
+    #[cfg(test)]
+    pub(super) scripted: Option<(pplx_space_node_disk_admission::CacheDiskMeasurement, u64)>,
+    /// The blocking job receives from this ahead of a listing, so a test can
+    /// stall it.
+    #[cfg(test)]
+    pub(super) before_listing: Option<Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>>,
 }
 
 impl CacheDiskAdmissionHandle {
@@ -22,6 +32,10 @@ impl CacheDiskAdmissionHandle {
         Self {
             config,
             monitor: Arc::new(CacheDiskAdmissionMonitor::new()),
+            #[cfg(test)]
+            scripted: None,
+            #[cfg(test)]
+            before_listing: None,
         }
     }
 
@@ -30,7 +44,7 @@ impl CacheDiskAdmissionHandle {
     ) -> (Self, Result<(), String>) {
         let handle = Self::new(config);
         let refresh_result = if config.enabled {
-            refresh_cache_disk_admission_once(&handle, CacheDiskRefreshKind::Periodic).await
+            handle.first_refresh().await
         } else {
             Ok(())
         };
@@ -41,7 +55,52 @@ impl CacheDiskAdmissionHandle {
         self.config
     }
 
+    /// Lists the volume files on a blocking thread, then drops `held`. The job
+    /// owns `held`, so it lasts until the listing is published even when the
+    /// caller stops waiting.
+    pub(super) fn list_volume_files_then_drop<T: Send + 'static>(
+        &self,
+        held: T,
+    ) -> tokio::task::JoinHandle<()> {
+        let monitor = Arc::clone(&self.monitor);
+        #[cfg(test)]
+        let before_listing = self.before_listing.clone();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(stall) = before_listing {
+                let _ = stall.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            }
+            monitor.refresh_volume_files();
+            drop(held);
+        })
+    }
+
+    async fn first_refresh(&self) -> Result<(), String> {
+        let monitor = Arc::clone(&self.monitor);
+        tokio::task::spawn_blocking(move || monitor.refresh_first(FIRST_VOLUME_LISTING_WAIT))
+            .await
+            .map_err(|error| format!("disk admission refresh task failed: {error}"))?
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    async fn list_volume_files(&self) {
+        if let Err(error) = self.list_volume_files_then_drop(()).await {
+            tracing::warn!(%error, "volume file listing task failed");
+        }
+    }
+
     pub fn evaluate(&self, pending_reservation_bytes: u64) -> CacheDiskAdmissionDecision {
+        #[cfg(test)]
+        if let Some((measurement, volume_unwritten_bytes)) = self.scripted {
+            let mut decision = pplx_space_node_disk_admission::evaluate_cache_disk_measurement(
+                self.config,
+                measurement,
+                pending_reservation_bytes,
+            );
+            decision.volume_unwritten_bytes = volume_unwritten_bytes;
+            return decision;
+        }
         self.monitor
             .evaluate_cached(self.config, pending_reservation_bytes)
     }
@@ -107,19 +166,35 @@ async fn run_cache_disk_admission_refresh_loop<F>(
 ) where
     F: Fn(&CacheDiskAdmissionHandle) + Send + Sync + 'static,
 {
-    loop {
-        if let Err(error) =
-            refresh_cache_disk_admission_once(&handle, CacheDiskRefreshKind::Periodic).await
-        {
-            tracing::warn!(%error, "cache disk admission refresh failed");
-        }
-        on_refresh(&handle);
+    let probes = async {
+        loop {
+            if let Err(error) =
+                refresh_cache_disk_admission_once(&handle, CacheDiskRefreshKind::Periodic).await
+            {
+                tracing::warn!(%error, "cache disk admission refresh failed");
+            }
+            on_refresh(&handle);
 
-        tokio::select! {
-            () = shutdown_token.cancelled() => break,
-            () = tokio::time::sleep(CACHE_DISK_ADMISSION_REFRESH_INTERVAL) => {}
+            tokio::select! {
+                () = shutdown_token.cancelled() => break,
+                () = tokio::time::sleep(CACHE_DISK_ADMISSION_REFRESH_INTERVAL) => {}
+            }
         }
-    }
+    };
+    // Its own loop: a slow listing must not hold up the disk probe.
+    let listings = async {
+        loop {
+            tokio::select! {
+                () = shutdown_token.cancelled() => break,
+                () = handle.list_volume_files() => {}
+            }
+            tokio::select! {
+                () = shutdown_token.cancelled() => break,
+                () = tokio::time::sleep(CACHE_DISK_ADMISSION_REFRESH_INTERVAL) => {}
+            }
+        }
+    };
+    tokio::join!(probes, listings);
     tracing::debug!(name, "cache disk admission refresh loop stopped");
 }
 
@@ -130,6 +205,12 @@ pub fn emit_cache_disk_admission_metrics(decision: &CacheDiskAdmissionDecision) 
         );
         crate::disk_admission::metrics::sandbox_admission_available_bytes(
             measurement.status.available_bytes,
+        );
+        crate::disk_admission::metrics::sandbox_admission_volume_unwritten_bytes(
+            decision.volume_unwritten_bytes,
+        );
+        crate::disk_admission::metrics::sandbox_admission_volume_unreadable_entries(
+            decision.unreadable_volume_entries,
         );
         let metadata_pressure = matches!(
             decision.reason,
@@ -155,6 +236,7 @@ pub fn emit_cache_disk_admission_metrics(decision: &CacheDiskAdmissionDecision) 
             reason = %decision.reason,
             effective_available_bytes = decision.effective_available_bytes,
             pending_reservation_bytes = decision.pending_reservation_bytes,
+            volume_unwritten_bytes = decision.volume_unwritten_bytes,
             hard_floor_bytes = decision.hard_floor_bytes,
             "node disk admission threshold crossed"
         );
