@@ -585,17 +585,17 @@ impl NodeManagerService {
             }
             cleanup_errors.extend(fs_errors);
             actions.extend(fs_actions);
-        } else if return_after_slot_release {
-            actions.push(
-                "Deferred retained cache ownership cleanup until after slot release".to_string(),
-            );
         } else {
-            cleanup_action(
-                neutralize_retained_cache_blocking(roots, sandbox_id, &_lifecycle_permit).await,
-                || format!("Neutralized retained cache ownership for {sandbox_id}"),
+            keep_retained_cache(
+                roots,
+                sandbox_id,
+                return_after_slot_release,
+                &_lifecycle_permit,
+                SystemCleanupCommandRunner,
                 &mut cleanup_errors,
                 &mut actions,
-            );
+            )
+            .await;
         }
         tracing::info!(
             sandbox_id,
@@ -611,6 +611,7 @@ impl NodeManagerService {
             if !return_after_slot_release
                 && let Some(info) = info.as_ref()
                 && let Err(error) = verify_retained_cache_not_owned_by_uid_blocking(
+                    roots,
                     sandbox_id,
                     info.sandbox_uid,
                     &_lifecycle_permit,

@@ -1001,22 +1001,46 @@ pub(super) async fn neutralize_retained_cache_blocking(
     roots: &'static SandboxRoots<'static>,
     sandbox_id: &str,
     permit: &crate::lifecycle_limiter::LifecyclePermit,
+    mut runner: impl CleanupCommandRunner + Send + 'static,
 ) -> Result<bool, String> {
     let sandbox_id = sandbox_id.to_string();
-    let neutralize =
-        move || neutralize_retained_cache(roots, &sandbox_id, &mut SystemCleanupCommandRunner);
+    let neutralize = move || neutralize_retained_cache(roots, &sandbox_id, &mut runner);
     spawn_lifecycle_blocking(permit, neutralize)
         .await
         .map_err(|error| format!("retained cache ownership cleanup task failed: {error}"))?
 }
 
+/// The cache step of a cleanup that keeps the sandbox's files. A cleanup that
+/// returns once the slot is released leaves the rewrite to the slot's reset.
+pub(super) async fn keep_retained_cache(
+    roots: &'static SandboxRoots<'static>,
+    sandbox_id: &str,
+    after_slot_release: bool,
+    permit: &crate::lifecycle_limiter::LifecyclePermit,
+    runner: impl CleanupCommandRunner + Send + 'static,
+    errors: &mut Vec<String>,
+    actions: &mut Vec<String>,
+) {
+    if after_slot_release {
+        actions.push("Deferred retained cache ownership cleanup until after slot release".into());
+        return;
+    }
+    cleanup_action(
+        neutralize_retained_cache_blocking(roots, sandbox_id, permit, runner).await,
+        || format!("Neutralized retained cache ownership for {sandbox_id}"),
+        errors,
+        actions,
+    );
+}
+
 pub(super) use crate::cache_ownership::first_path_owned_by_uid;
 
 pub(super) fn verify_retained_cache_not_owned_by_uid(
+    roots: &SandboxRoots<'_>,
     sandbox_id: &str,
     uid: u32,
 ) -> Result<(), String> {
-    let cache_dir = PathBuf::from(format!("{CACHE_DIR}/{sandbox_id}"));
+    let cache_dir = PathBuf::from(format!("{}/{sandbox_id}", roots.cache));
     if let Some(path) = first_path_owned_by_uid(&cache_dir, uid)? {
         return Err(format!(
             "retained cache artifact is still owned by sandbox uid {uid}: {}",
@@ -1027,13 +1051,14 @@ pub(super) fn verify_retained_cache_not_owned_by_uid(
 }
 
 pub(super) async fn verify_retained_cache_not_owned_by_uid_blocking(
+    roots: &'static SandboxRoots<'static>,
     sandbox_id: &str,
     uid: u32,
     permit: &crate::lifecycle_limiter::LifecyclePermit,
 ) -> Result<(), String> {
     let sandbox_id = sandbox_id.to_string();
     spawn_lifecycle_blocking(permit, move || {
-        verify_retained_cache_not_owned_by_uid(&sandbox_id, uid)
+        verify_retained_cache_not_owned_by_uid(roots, &sandbox_id, uid)
     })
     .await
     .map_err(|error| format!("retained cache ownership verification task failed: {error}"))?
@@ -1220,6 +1245,18 @@ fn cleanup_runtime_artifacts(
     roots: &SandboxRoots<'_>,
     sandbox_id: &str,
 ) -> Result<Vec<String>, JailCleanupError> {
+    cleanup_runtime_artifacts_with(roots, sandbox_id, || {
+        teardown_encrypted_volumes_blocking(roots.cache, sandbox_id)
+    })
+}
+
+/// `cleanup_runtime_artifacts` with the teardown of the sandbox's devices
+/// handed in: a test hands in one that runs no host command.
+fn cleanup_runtime_artifacts_with(
+    roots: &SandboxRoots<'_>,
+    sandbox_id: &str,
+    teardown: impl FnOnce() -> (Vec<String>, Vec<String>),
+) -> Result<Vec<String>, JailCleanupError> {
     // All adapter roots must release their binds before shared device teardown.
     // Inspect by sandbox identity even if artifact metadata is missing or corrupt.
     let alternate = format!("{}/cloud-hypervisor/{sandbox_id}", roots.jail);
@@ -1240,9 +1277,10 @@ fn cleanup_runtime_artifacts(
         &paths::isolated_net_gateway_run_dir_in(roots.net_gateway, sandbox_id),
         &format!("{}/{sandbox_id}", roots.run),
         &format!("{}/firecracker/{sandbox_id}", roots.jail),
+        Path::new(roots.cache),
         &PathBuf::from(format!("{}/{sandbox_id}/instance", roots.cache)),
         |path| unmount_if_present(path),
-        || teardown_encrypted_volumes_blocking(sandbox_id),
+        teardown,
     )?);
     Ok(actions)
 }
@@ -1319,12 +1357,13 @@ fn cleanup_runtime_artifacts_at(
     gateway_dir: &str,
     run_dir: &str,
     jail_dir: &str,
+    cache_root: &Path,
     instance: &Path,
     mut unmount: impl FnMut(&Path) -> Result<bool, String>,
     teardown: impl FnOnce() -> (Vec<String>, Vec<String>),
 ) -> Result<Vec<String>, JailCleanupError> {
     let mut actions = cleanup_jail_root(&format!("{jail_dir}/root"), &mut unmount, || {
-        cleanup_device_backings_with(instance, teardown)
+        cleanup_device_backings_with(cache_root, instance, teardown)
     })?;
     for path in [gateway_dir, run_dir, jail_dir] {
         if remove_dir_all_if_exists(path).map_err(JailCleanupError::Remove)? {
@@ -1335,10 +1374,11 @@ fn cleanup_runtime_artifacts_at(
 }
 
 fn cleanup_device_backings_with(
+    cache_root: &Path,
     instance: &Path,
     teardown: impl FnOnce() -> (Vec<String>, Vec<String>),
 ) -> Result<Vec<String>, RuntimeArtifactCleanupError> {
-    if !device_teardown_needed(instance)
+    if !device_teardown_needed(cache_root, instance)
         .map_err(|error| RuntimeArtifactCleanupError(vec![error.to_string()]))?
     {
         return Ok(Vec::new());
@@ -1397,8 +1437,12 @@ fn record_device_release(
 /// sit on, then detach the loop devices backing the sandbox's cache files.
 /// Reconcile mapper nodes even when a prior attempt already removed the kernel
 /// devices. Returns (errors, actions).
-fn teardown_encrypted_volumes_blocking(sandbox_id: &str) -> (Vec<String>, Vec<String>) {
+fn teardown_encrypted_volumes_blocking(
+    cache_root: &str,
+    sandbox_id: &str,
+) -> (Vec<String>, Vec<String>) {
     teardown_encrypted_volumes_with(
+        Path::new(cache_root),
         sandbox_id,
         crate::host_command::output,
         mountpoints_of_device,
@@ -1406,6 +1450,7 @@ fn teardown_encrypted_volumes_blocking(sandbox_id: &str) -> (Vec<String>, Vec<St
 }
 
 fn teardown_encrypted_volumes_with(
+    cache_root: &Path,
     sandbox_id: &str,
     mut output: impl FnMut(
         &mut crate::host_command::Command,
@@ -1536,7 +1581,7 @@ fn teardown_encrypted_volumes_with(
     // origin loop). `losetup -a` lines: `/dev/loopN: [..]:.. (/path)`.
     // The installation root may be a symlink; accept its resolved spelling,
     // not an arbitrary backing path that happens to contain the sandbox UUID.
-    let cache_roots = match sandbox_backing_roots(Path::new(CACHE_DIR), sandbox_id) {
+    let cache_roots = match sandbox_backing_roots(cache_root, sandbox_id) {
         Ok(roots) => roots,
         Err(error) => {
             errors.push(format!("resolve sandbox loop backing root: {error}"));
@@ -1580,7 +1625,7 @@ fn teardown_encrypted_volumes_with(
 /// entry is skipped on the scans where it fails, and is an error only if the
 /// same entry fails that way on every scan. Errors name the inventory path
 /// that failed, which is usually not the sandbox's own.
-fn device_teardown_needed(instance_dir: &Path) -> std::io::Result<bool> {
+fn device_teardown_needed(cache_root: &Path, instance_dir: &Path) -> std::io::Result<bool> {
     let entries = match std::fs::read_dir(instance_dir) {
         Ok(entries) => Some(entries),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -1612,12 +1657,15 @@ fn device_teardown_needed(instance_dir: &Path) -> std::io::Result<bool> {
         host_device_stack_exists(
             Path::new("/sys/block"),
             Path::new("/dev/mapper"),
-            Path::new(CACHE_DIR),
+            cache_root,
             id,
         )
     }
     #[cfg(not(target_os = "linux"))]
-    Ok(false)
+    {
+        let _ = cache_root;
+        Ok(false)
+    }
 }
 
 /// Pauses between rescans of /sys/block while devices are being removed. A
