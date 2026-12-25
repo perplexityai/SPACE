@@ -731,14 +731,12 @@ mod ended_by_the_execution {
     -> TestDbResult<()> {
         let db = pg_test_db().await?;
         let store = PublicOperationStore::new(db.pool.clone());
-        let config = OperationExecutionConfig {
-            claim_stale_after: Duration::from_millis(30),
-            ..OperationExecutionConfig::default()
-        };
         for how in [How::Succeeds, How::Fails] {
             let sandbox = format!("sbx_renewed_while_it_ends_{how:?}");
             let (claim_token, operation) =
                 claimed(&store, OperationKind::WakeSandbox, &sandbox).await?;
+            let (fall_due, due) = tokio::sync::mpsc::unbounded_channel();
+            let (asked, _asks) = tokio::sync::watch::channel(0_usize);
             let execution = {
                 let store = store.clone();
                 let claim_token = claim_token.clone();
@@ -750,6 +748,9 @@ mod ended_by_the_execution {
                         .expect("the store answers")
                         .expect("the claim holds the operation");
                     // The commit comes only once a renewal waits for the row.
+                    // No other renewal falls due, so the driver waits for
+                    // the answer however long the commit takes.
+                    fall_due.send(()).expect("the driver holds the renewals");
                     crate::test_support::wait_until_blocked_by(&mut tx)
                         .await
                         .expect("a renewal waits for the row");
@@ -758,22 +759,30 @@ mod ended_by_the_execution {
                 }
             };
 
-            let ended = tokio::time::timeout(
+            let executed = tokio::time::timeout(
                 Duration::from_secs(30),
-                execute_and_count(
-                    store.clone(),
-                    claim_token,
-                    config,
-                    operation.clone(),
-                    OperationExecutor::Dispatcher,
+                run_under_renewed_claim(
+                    &store,
+                    &claim_token,
+                    &operation,
                     RefusedRenewal::LostUnlessEnded,
+                    RenewalsByHand {
+                        due,
+                        asked,
+                        calls: std::sync::Arc::default(),
+                    },
                     execution,
                 ),
             )
             .await
             .map_err(|_| format!("{how:?}: the execution and the renewal wait for each other"))??;
 
-            assert_eq!(ended, counted(how), "{how:?}");
+            let ended = match executed {
+                Some(OperationExecution::Ended(OperationEnd::Succeeded { .. })) => "completed",
+                Some(OperationExecution::Ended(OperationEnd::Failed { .. })) => "failed",
+                other => panic!("{how:?}: {other:?}"),
+            };
+            assert_eq!(ended, how.event());
             assert_eq!(state(&store, &operation).await?, how.state());
             assert_eq!(end_events(&store, &operation).await?, vec![how.event()]);
         }
@@ -827,33 +836,39 @@ mod ended_by_the_execution {
     {
         let db = pg_test_db().await?;
         let store = PublicOperationStore::new(db.pool.clone());
-        // A renewal runs every 200 ms. The execution answers after 300 ms:
-        // after the first renewal, and inside the wait that follows a
-        // refused renewal of an operation that has ended.
-        let config = OperationExecutionConfig {
-            claim_stale_after: Duration::from_millis(600),
-            ..OperationExecutionConfig::default()
-        };
         let (_, operation) = claimed(
             &store,
             OperationKind::WakeSandbox,
             "sbx_runs_under_another_claim",
         )
         .await?;
-        let ended = execute_and_count(
-            store.clone(),
-            "taken".to_owned(),
-            config,
-            operation.clone(),
-            OperationExecutor::Dispatcher,
+        let (fall_due, due) = tokio::sync::mpsc::unbounded_channel();
+        let (asked, mut asks) = tokio::sync::watch::channel(0_usize);
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // No clock sets the order: the renewal that falls due, its refusal,
+        // then the answer, which comes only if the driver waits for it.
+        let execution = async move {
+            fall_due.send(()).expect("the driver holds the renewals");
+            asks.wait_for(|asked| *asked >= 2)
+                .await
+                .expect("the driver holds the renewals");
+            OperationExecution::Ended(OperationEnd::Succeeded { duration_ms: 1.0 })
+        };
+        let answer = run_under_renewed_claim(
+            &store,
+            "taken",
+            &operation,
             RefusedRenewal::LostUnlessEnded,
-            async {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                OperationExecution::Ended(OperationEnd::Succeeded { duration_ms: 1.0 })
+            RenewalsByHand {
+                due,
+                asked,
+                calls: calls.clone(),
             },
+            execution,
         )
         .await?;
-        assert_eq!(ended, (TickReport::default(), ExecutionOutcome::Lost));
+        assert!(answer.is_none(), "{answer:?}");
+        assert_eq!(*calls.lock().expect("calls"), ["due"]);
         assert_eq!(state(&store, &operation).await?, OperationState::Running);
         assert_eq!(end_events(&store, &operation).await?, Vec::<&str>::new());
         Ok(())
