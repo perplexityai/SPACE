@@ -4416,6 +4416,91 @@ fn an_unmount_that_is_done_stays_done_beside_a_mount_of_a_disk_off_the_bus() {
     }
 }
 
+/// A call that saw the slot's disk at the base can take all off and then
+/// fail. Its repeat finds no base, and ends "all off" also while the mount of
+/// a disk off the bus stays.
+#[test]
+fn an_unmount_that_failed_after_it_saw_its_base_is_done_by_its_repeat() {
+    // The first call reads the table twice: before and after its unmounts.
+    let last_read = |fake: &Fake| Fault::MountsRead(fake.state().table_reads + 2);
+    let rows = [
+        ("the device is held", Some(Fault::DeviceHeld)),
+        ("the device cannot be opened", Some(Fault::DeviceOpen)),
+        ("the last read of the table fails", None),
+    ];
+
+    for (name, fault) in rows {
+        let (volumes, fake) = guest();
+        assert_eq!(volumes.mount(&write_first()), Ok(()), "{name}");
+        fake.mounted("/mnt/two", "vdc", "/", false);
+        fake.state().disks.retain(|disk| disk.name != "vdc");
+        let fault = fault.unwrap_or_else(|| last_read(&fake));
+        fake.fault(fault);
+
+        assert!(volumes.unmount(&unmount_request(0)).is_err(), "{name}");
+        fake.state().faults.clear();
+
+        assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()), "{name}");
+        assert_eq!(
+            fake.mount_table(),
+            [entry_of("/mnt/two", 32, "/", false)],
+            "{name}"
+        );
+    }
+}
+
+/// What a failed call saw at the base does not outlive a later mount. Here
+/// the same claim is mounted again while the bus gives the slot another disk,
+/// whose base is then taken off and which leaves the bus, and the first disk
+/// is the slot's again.
+#[test]
+fn a_mount_drops_what_a_failed_unmount_saw_at_the_base() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+    fake.fault(Fault::DeviceHeld);
+    assert!(volumes.unmount(&unmount_request(0)).is_err());
+    fake.state().faults.clear();
+
+    fake.state().disks.retain(|disk| disk.name != "vdb");
+    let again = mount_of(0, SECOND, vec![root_at(PATH)]);
+    assert_eq!(volumes.mount(&again), Ok(()));
+    take_off_each_base(&fake);
+    let left = fake.mount_table();
+    fake.state().disks.retain(|disk| disk.name != "vdc");
+    fake.state().disks.push(disk("vdb", 16, "virtio-mmio.1"));
+
+    assert_eq!(
+        volumes
+            .unmount(&unmount_request(0))
+            .map_err(|error| (error.failure(), error.message())),
+        Err((VolumeFailure::UnmountFailed, OFF_THE_BUS))
+    );
+    assert_eq!(fake.mount_table(), left);
+}
+
+/// What a failed call saw at the base counts only for the same disk. Here
+/// the slot's disk leaves the bus after that call with a mount of it left.
+#[test]
+fn a_repeat_of_a_failed_unmount_is_not_done_for_another_disk_at_the_slot() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+    fake.fault(Fault::DeviceHeld);
+    assert!(volumes.unmount(&unmount_request(0)).is_err());
+    fake.state().faults.clear();
+
+    fake.mounted(PATH, "vdb", "/", false);
+    let left = fake.mount_table();
+    fake.state().disks.retain(|disk| disk.name != "vdb");
+
+    assert_eq!(
+        volumes
+            .unmount(&unmount_request(0))
+            .map_err(|error| (error.failure(), error.message())),
+        Err((VolumeFailure::UnmountFailed, OFF_THE_BUS))
+    );
+    assert_eq!(fake.mount_table(), left);
+}
+
 /// A mount acts on the disk that the bus gives for the slot now. Here the
 /// volume of slot 0 is mounted at a path, and then the bus gives slot 0 the
 /// disk of slot 1, which carries the file system that the request names. A

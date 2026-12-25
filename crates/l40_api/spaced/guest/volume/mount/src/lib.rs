@@ -569,6 +569,11 @@ pub struct Volumes<S> {
     /// disks.
     unmounted: Mutex<BTreeMap<u32, VolumeClaim>>,
     clock: Arc<dyn Clock>,
+    /// For each slot, the claim of an unmount that found the slot's device,
+    /// and no other, at the base, and that device. It is kept for the repeat
+    /// of a call that failed later, when its base may be gone. A mount that
+    /// changes the guest drops it.
+    at_base: Mutex<BTreeMap<u32, (VolumeClaim, DeviceNumber)>>,
 }
 
 impl<S: VolumeSystem> Volumes<S> {
@@ -579,6 +584,7 @@ impl<S: VolumeSystem> Volumes<S> {
             serial: Locks::default(),
             unmounted: Mutex::new(BTreeMap::new()),
             clock: Arc::new(SystemClock),
+            at_base: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -844,6 +850,7 @@ impl<S: VolumeSystem> Volumes<S> {
             )));
         }
         // Every test passed. From here the call changes the guest.
+        self.at_base().remove(&slot);
         let held = self
             .hold_targets(request.places(), targets, slot)
             .map_err(as_found)?;
@@ -855,7 +862,7 @@ impl<S: VolumeSystem> Volumes<S> {
         let Err(error) = self.bind_all(&disk, &base, &held, &mut facts, slot) else {
             return Ok(());
         };
-        let undone = self.release(&disk, slot, None);
+        let undone = self.release(&disk, slot, None, &mut false);
         if let Err(left) = &undone {
             tracing::warn!(
                 slot,
@@ -1079,8 +1086,9 @@ impl<S: VolumeSystem> Volumes<S> {
     /// paths are still taken off; the mount at the base stays with each
     /// mount that stays.
     ///
-    /// The answer of an `Ok` says whether the base of the slot showed the
-    /// device, and no other device, before the first unmount.
+    /// `alone_at_base` is set when the base of the slot shows the device, and
+    /// no other device, before the first unmount: also in a call that fails
+    /// after that.
     ///
     /// Nothing is taken off when the table does not show that the device is
     /// the disk of the slot's volume. The device is at the base of another
@@ -1093,14 +1101,15 @@ impl<S: VolumeSystem> Volumes<S> {
         device: DeviceNumber,
         slot: u32,
         of_slots: Option<&[DeviceNumber]>,
-    ) -> Result<bool, VolumeError> {
+        alone_at_base: &mut bool,
+    ) -> Result<(), VolumeError> {
         let unread = |error: io::Error| unread_at_unmount(slot, &error);
         let mounts = self.system.mounts().map_err(unread)?;
         let base = base_path(slot);
         let mut at_base = mounts.iter().filter(|mount| mount.path == base).peekable();
         let base_is_used = at_base.peek().is_some();
         let at_own_base = at_base.any(|mount| mount.device == device);
-        let named_by_base = at_own_base
+        *alone_at_base = at_own_base
             && mounts
                 .iter()
                 .all(|mount| mount.path != base || mount.device == device);
@@ -1165,7 +1174,7 @@ impl<S: VolumeSystem> Volumes<S> {
         // The table decides, not the answers of the unmount calls.
         let left = self.system.mounts().map_err(unread)?;
         if !left.iter().any(|mount| mount.device == device) {
-            return Ok(named_by_base);
+            return Ok(());
         }
         Err(if in_use {
             VolumeError::new(
@@ -1240,7 +1249,10 @@ impl<S: VolumeSystem> Volumes<S> {
     /// mount can show the volume of the call. The call takes off the mounts
     /// of the slot's device as above, then fails and notes nothing. Nothing
     /// in this crate takes the other mount off. The repeat of a call that
-    /// ended "all off" still succeeds: the guest noted its claim.
+    /// ended "all off" still succeeds: the guest noted its claim. So does
+    /// the repeat of a call that found the slot's device alone at the base
+    /// and then failed, while the bus gives the slot that device: the guest
+    /// keeps both until a mount of the slot changes the guest, or restarts.
     ///
     /// Before all of that the call asks `host` what the slot holds, as a
     /// mount does. A call that is not taken leaves every mount as it is. An
@@ -1282,8 +1294,15 @@ impl<S: VolumeSystem> Volumes<S> {
             .ok_or_else(out_of_time)?;
         let (disk, of_slots, on_bus) = self.disk(slot, VolumeFailure::UnmountFailed)?;
         let done_before = self.unmounted().get(&slot) == Some(request.claim());
-        let named_by_base = self.release(&disk, slot, Some(&of_slots))?;
-        if !named_by_base && !done_before {
+        let of_this_call = (request.claim().clone(), disk.number);
+        let seen_before = self.at_base().get(&slot) == Some(&of_this_call);
+        let mut alone_at_base = false;
+        let released = self.release(&disk, slot, Some(&of_slots), &mut alone_at_base);
+        if alone_at_base {
+            self.at_base().insert(slot, of_this_call);
+        }
+        released?;
+        if !alone_at_base && !seen_before && !done_before {
             self.refuse_beside_a_left_mount(disk.number, &on_bus, slot)?;
         }
         self.unmounted().insert(slot, request.claim().clone());
@@ -1316,23 +1335,28 @@ impl<S: VolumeSystem> Volumes<S> {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn at_base(&self) -> MutexGuard<'_, BTreeMap<u32, (VolumeClaim, DeviceNumber)>> {
+        // A panic of another call cannot leave a note half written.
+        self.at_base.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Takes every mount of the device off and asks whether the guest still
     /// holds the device. An unmount and the undo of a failed mount are done
     /// only when both are so: a device that something holds open with no
     /// mount of it is still a way to the disk. `of_slots` is as
-    /// [`Self::unmount_device`] takes it, and the answer of an `Ok` is the
-    /// one of that call.
+    /// [`Self::unmount_device`] takes it, and so is `alone_at_base`.
     fn release(
         &self,
         disk: &VirtioDisk,
         slot: u32,
         of_slots: Option<&[DeviceNumber]>,
-    ) -> Result<bool, VolumeError> {
-        let named_by_base = self.unmount_device(disk.number, slot, of_slots)?;
+        alone_at_base: &mut bool,
+    ) -> Result<(), VolumeError> {
+        self.unmount_device(disk.number, slot, of_slots, alone_at_base)?;
         // No mount is left. The exclusive open says whether the kernel still
         // has a mount or an exclusive holder of the device.
         match self.system.device_free(disk) {
-            Ok(true) => Ok(named_by_base),
+            Ok(true) => Ok(()),
             Ok(false) => Err(VolumeError::new(
                 VolumeFailure::UnmountBusy,
                 "the device of the slot is still in use",
