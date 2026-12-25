@@ -333,32 +333,6 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
         Ok(())
     }
 
-    /// UBLK_U_CMD_GET_DEV_INFO
-    ///
-    /// When the command completes, the handle stores the device info that
-    /// the kernel wrote. A call that is dropped while the command is in
-    /// flight leaves the handle with the device info that it had.
-    pub async fn get_dev_info(&mut self) -> Result<(), CtrlError> {
-        let cmd = ublk_sys::ublksrv_ctrl_cmd {
-            dev_id: self.dev_info.dev_id,
-            ..Default::default()
-        };
-        let (res, dev_info) = Self::send(
-            &self.port,
-            ublk_sys::UBLK_U_CMD_GET_DEV_INFO,
-            cmd,
-            Box::new(self.dev_info),
-        )
-        .await;
-        // The kernel can write the device info and then fail the command.
-        self.dev_info = *dev_info;
-        let res = res.map_err(|source| CtrlOp::GetDevInfo.not_sent(source))?;
-        if res != 0 {
-            return Err(CtrlOp::GetDevInfo.refused(res));
-        }
-        Ok(())
-    }
-
     pub async fn set_params(&mut self, param: ublk_sys::ublk_params) -> Result<(), CtrlError> {
         let cmd = ublk_sys::ublksrv_ctrl_cmd {
             dev_id: self.dev_info.dev_id,
@@ -456,6 +430,32 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
                 errno => return Err(CtrlOp::EndUserRecovery.refused(errno)),
             }
         }
+    }
+
+    /// UBLK_U_CMD_GET_DEV_INFO
+    ///
+    /// When the command completes, the handle stores the device info that
+    /// the kernel wrote. A call that is dropped while the command is in
+    /// flight leaves the handle with the device info that it had.
+    pub async fn get_dev_info(&mut self) -> Result<(), CtrlError> {
+        let cmd = ublk_sys::ublksrv_ctrl_cmd {
+            dev_id: self.dev_info.dev_id,
+            ..Default::default()
+        };
+        let (res, dev_info) = Self::send(
+            &self.port,
+            ublk_sys::UBLK_U_CMD_GET_DEV_INFO,
+            cmd,
+            Box::new(self.dev_info),
+        )
+        .await;
+        // The kernel can write the device info and then fail the command.
+        self.dev_info = *dev_info;
+        let res = res.map_err(|source| CtrlOp::GetDevInfo.not_sent(source))?;
+        if res != 0 {
+            return Err(CtrlOp::GetDevInfo.refused(res));
+        }
+        Ok(())
     }
 
     pub fn get_cdev_path(&self) -> PathBuf {

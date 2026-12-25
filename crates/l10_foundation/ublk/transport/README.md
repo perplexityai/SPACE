@@ -78,7 +78,11 @@ Test names are module paths in this crate.
 1. A control command goes to the kernel through a `CtrlPort`. The handle has
    the port as a type parameter and keeps it in a private field, in place of
    upstream's public fields `ctrl_file` and `ring`. The function `encode` makes
-   the command bytes and `send` gives them, with the payload, to the port.
+   the command bytes and `send` gives them, with the payload, to the port. The
+   builder's `with_port` takes the place of upstream's `build`: it takes a port,
+   not a ring, loads no module, opens no control device and cannot fail. A
+   command with no payload gives the port an empty payload, and `addr` and `len`
+   of its command area are 0, as upstream leaves them.
    Test: `ctrl::added_tests::get_features_sends_one_command_and_returns_the_word_the_kernel_wrote`.
 2. The port owns the memory that the kernel writes, as a heap buffer, until the
    completion. Upstream passes the address of a variable of the call, or of a
@@ -129,11 +133,17 @@ Test names are module paths in this crate.
 12. `ublk_caps.rs` takes upstream's `ublk_sys` names from
     `pplx-space-ublk-uapi`.
     Test: `ublk_caps::added_tests::local_definitions_equal_the_uapi_constants`.
-13. Comments and layout, with no test because no behaviour changes: two doc
-    comments of `linux_cap.rs` say that dropping a capability is not a security
-    boundary and that configuring the capabilities changes the calling thread
-    only; `rustfmt` puts one `prctl` call on one line; the tests are in sibling
-    files, by the test placement rule of this repository.
+13. Comments and layout, with no test because no behaviour changes. Each ported
+    file starts with lines that name its source and license. `ctrl.rs` and
+    `wait.rs` gain module docs. `ctrl.rs` gains or extends comments on the port
+    field, `with_port`, the size assertion, `encode`, `send`, `update_size`,
+    `add_dev` and `get_dev_info`; `wait.rs` gains the doc comments of
+    `WaitForDevError`. Two doc comments of `linux_cap.rs` say that dropping a
+    capability is not a security boundary and that configuring the capabilities
+    changes the calling thread only. The `use` and `mod` lines are those of the
+    files as they are here, `rustfmt` lays out the changed code (one `prctl`
+    call is on one line), and the tests are in sibling files, by the test
+    placement rule of this repository.
 14. The builder has no `zero_copy` method (upstream's lines 164 to 172). The
     method only sets `UBLK_F_AUTO_BUF_REG`, and this crate has no server code
     for the buffers of that flag, so a device made with it could not do I/O. The
