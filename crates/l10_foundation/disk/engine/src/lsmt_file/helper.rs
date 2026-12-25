@@ -3,11 +3,13 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L180-209 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L787-796 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L912-1067 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L1068-1120 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L1121-1177 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 use super::types::*;
 use crate::lsmt_file::error::{Context, FileError, Result, bail, ensure};
+use futures_util::stream::{self, StreamExt};
 use std::fs::File;
 use std::mem::size_of;
 use std::os::unix::fs::FileExt;
@@ -373,6 +375,110 @@ pub(super) async fn verify_ht(
     }
 }
 
+impl ReadOnlyLayerMetadata {
+    pub(super) fn new(trailer: &HeaderTrailer) -> Self {
+        Self {
+            uuid: parse_uuid_field(&trailer.uuid).unwrap_or_else(Uuid::nil),
+            virtual_size: trailer.virtual_size.get(),
+            index_offset: trailer.index_offset.get(),
+            index_size: trailer.index_size.get(),
+        }
+    }
+}
+
+async fn load_readonly_layer_metadata(file: Arc<dyn VirtualFile>) -> Result<ReadOnlyLayerMetadata> {
+    let file_size = file.size().await?;
+    verify_ht(&file, false, file_size).await?;
+    let trailer = verify_ht(&file, true, file_size).await?;
+    Ok(ReadOnlyLayerMetadata::new(&trailer))
+}
+
+pub(super) async fn load_readonly_layers_metadata(
+    files: &[Arc<dyn VirtualFile>],
+) -> Result<Vec<ReadOnlyLayerMetadata>> {
+    let s = stream::iter(files.iter().cloned().enumerate())
+        .map(|(layer_index, file)| async move {
+            (layer_index, load_readonly_layer_metadata(file).await)
+        })
+        .buffer_unordered(files.len().min(PARALLEL_LOAD_INDEX))
+        // Boxed: without it the compiler cannot prove that a caller's future is `Send`.
+        .boxed()
+        .collect::<Vec<_>>();
+    let results = s.await;
+
+    let mut ordered: Vec<Option<ReadOnlyLayerMetadata>> =
+        std::iter::repeat_with(|| None).take(files.len()).collect();
+    for (layer_index, result) in results {
+        let slot = ordered
+            .get_mut(layer_index)
+            .context("readonly layer slot out of range")?;
+        *slot = Some(result.context(format!(
+            "failed to read readonly layer {layer_index} metadata"
+        ))?);
+    }
+
+    ordered
+        .into_iter()
+        .enumerate()
+        .map(|(layer_index, entry)| {
+            entry.ok_or_else(|| {
+                FileError::msg(format!(
+                    "parallel readonly metadata read returned missing layer slot {layer_index}"
+                ))
+            })
+        })
+        .collect()
+}
+
+/// Loads the index of a sealed layer. Its place and count are the words of the layer file,
+/// so they are checked before memory is taken for them: the count must be at most
+/// `MAX_SEALED_INDEX_MAPPINGS`, and the index must lie between the header block and the
+/// trailer block.
+pub(super) async fn load_sealed_layer_index(
+    file: &Arc<dyn VirtualFile>,
+    index_offset: u64,
+    index_size: u64,
+) -> Result<Vec<SegmentMapping>> {
+    let file_size = file.size().await?;
+    let trailer_offset = file_size
+        .checked_sub(HEADER_SIZE)
+        .filter(|&offset| offset >= HEADER_SIZE)
+        .with_context(|| {
+            format!("sealed layer file of {file_size} bytes is shorter than a header and a trailer")
+        })?;
+    ensure!(
+        index_size <= MAX_SEALED_INDEX_MAPPINGS,
+        "index size overflow: sealed layer index has {index_size} mappings, more than the \
+         limit {MAX_SEALED_INDEX_MAPPINGS}"
+    );
+    ensure!(
+        index_offset >= HEADER_SIZE,
+        "sealed layer index starts at {index_offset}, inside the header block"
+    );
+    let index_end = index_size
+        .saturating_mul(size_of::<DiskSegmentMapping>() as u64)
+        .saturating_add(index_offset);
+    ensure!(
+        index_end <= trailer_offset,
+        "sealed layer index ends at {index_end}, past the start of the trailer block \
+         {trailer_offset}"
+    );
+    let count =
+        usize::try_from(index_size).context("readonly layer index size does not fit usize")?;
+    load_index_and_reset_tags(file, index_offset, count).await
+}
+
+/// An empty vector with room for `count` items. Where the memory cannot be taken, the
+/// error has the message of `what`.
+pub(super) fn try_vec_with_capacity<T>(
+    count: usize,
+    what: impl FnOnce() -> String,
+) -> Result<Vec<T>> {
+    let mut items = Vec::new();
+    items.try_reserve_exact(count).with_context(what)?;
+    Ok(items)
+}
+
 async fn load_index(
     file: &Arc<dyn VirtualFile>,
     offset: u64,
@@ -393,11 +499,16 @@ async fn load_index(
             .is_some_and(|end| end <= file_size),
         "index range exceeds file size"
     );
-    let mut raw_bytes = vec![0u8; size_bytes];
+    let mut raw_bytes = try_vec_with_capacity::<u8>(size_bytes, || {
+        format!("cannot take {size_bytes} bytes of memory for the index")
+    })?;
+    raw_bytes.resize(size_bytes, 0);
     let read = file.read_at_into(offset, &mut raw_bytes).await?;
     ensure!(read >= size_bytes, "Index file too short");
 
-    let mut mappings = Vec::with_capacity(count);
+    let mut mappings = try_vec_with_capacity::<SegmentMapping>(count, || {
+        format!("cannot take memory for {count} index mappings")
+    })?;
     let stride = size_of::<DiskSegmentMapping>();
 
     for bytes in raw_bytes.chunks_exact(stride) {

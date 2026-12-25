@@ -5,7 +5,11 @@
 //! direct I/O and of the page cache call, those of the source too, and the tests of the
 //! probes themselves. The upstream tests of the file helpers are in `tests/carried_file.rs`.
 
+#[cfg(target_os = "linux")]
+mod break_readonly;
 mod carried_file;
+#[cfg(target_os = "linux")]
+mod carried_readonly;
 mod carried_readwrite;
 mod port_digest;
 mod port_file;
@@ -16,6 +20,8 @@ mod port_local;
 #[cfg(target_os = "linux")]
 mod port_local_offload;
 #[cfg(target_os = "linux")]
+mod port_readonly;
+#[cfg(target_os = "linux")]
 mod port_readwrite_open;
 #[cfg(target_os = "linux")]
 mod port_readwrite_read;
@@ -25,6 +31,8 @@ mod port_readwrite_write;
 mod port_release_space;
 #[cfg(target_os = "linux")]
 mod port_reserve_space;
+#[cfg(target_os = "linux")]
+mod port_sealed_index;
 #[cfg(target_os = "linux")]
 mod port_sys;
 pub(crate) mod probe;

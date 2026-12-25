@@ -1,4 +1,5 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L1-22 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L77-88 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L108-155 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L166-227 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L235-242 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
@@ -18,8 +19,24 @@ pub(super) const ALIGNMENT_USIZE: usize = 512;
 pub(super) const HEADER_SIZE: u64 = 4096;
 pub(super) const MAX_IO_SIZE: usize = 4 * 1024 * 1024; // 4MB
 pub(super) const ALIGNMENT_4K: usize = 4096;
+pub(super) const PARALLEL_LOAD_INDEX: usize = 32;
 
 pub const MAX_STACK_LAYERS: usize = 255;
+
+/// The most mappings that the index of a sealed layer can have. The load of a sealed layer
+/// refuses a count above it, so a seal must never write more. The count is read from the
+/// layer file itself. A layer of 1 TiB that was written in pieces of 4 KiB that did not
+/// merge has this many mappings: its virtual size / 4096. It bounds one load, not the sum
+/// of the loads.
+pub(super) const MAX_SEALED_INDEX_MAPPINGS: u64 = 268_435_456;
+
+#[derive(Clone, Debug)]
+pub(super) struct ReadOnlyLayerMetadata {
+    pub(super) uuid: Uuid,
+    pub(super) virtual_size: u64,
+    pub(super) index_offset: u64,
+    pub(super) index_size: u64,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LSMTFileType {
