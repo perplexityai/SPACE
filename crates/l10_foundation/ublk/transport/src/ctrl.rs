@@ -291,7 +291,9 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
         let res = res.map_err(|source| CtrlOp::AddDev.not_sent(source))?;
         if res != 0 {
             // The kernel can write the device info and then fail the command.
-            // No device is left, so the handle must not name one.
+            // This call made no device, so the handle must not keep the id
+            // that was written. A device that the handle held before this call
+            // is not deleted.
             self.dev_info.dev_id = u32::MAX;
             self.started = false;
             return Err(CtrlOp::AddDev.refused(res));
