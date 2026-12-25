@@ -1388,8 +1388,9 @@ message GetVolumeSlotResponse {
   // Set only when file_read: the file the slot's path shows. Unset with
   // file_read: the slot shows its placeholder.
   VolumeSlotFile bound = 1;
-  // False: the sandbox's lock was held by another call, so the jail was not
-  // looked at and "bound" says nothing.
+  // False: the jail was not looked at and "bound" says nothing. Every place
+  // the node has for a look was taken, as when looks hang, or the process
+  // held under the hypervisor's number was not the registered one.
   bool file_read = 2;
   VolumeSlotHeld held = 3;
   // Set with MOUNTABLE and LEAVING: the volume, and the counter of the

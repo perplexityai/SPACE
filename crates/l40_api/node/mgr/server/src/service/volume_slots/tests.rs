@@ -3,12 +3,13 @@ use std::collections::VecDeque;
 use std::io;
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use pplx_space_node_mgr_client::volume_slot_refusal::{CAUSE_METADATA, CauseClass};
 use pplx_space_node_runtime_core::volume_slot::volumes::{
-    GuestError, GuestMount, GuestUnmount, GuestVolumes, SandboxVolumes, SlotAnswer,
+    GuestError, GuestMount, GuestUnmount, GuestVolumes, SandboxVolumes, SlotAnswer, SlotHolder,
 };
 use pplx_space_node_runtime_core::volume_slot::{
     DiskFile, SlotHost, SlotHypervisor, SlotNames, VolumeSlots,
@@ -17,14 +18,23 @@ use pplx_space_sandbox_model::SandboxId;
 use tonic::{Code, Request};
 
 use super::super::NodeManagerService;
+use super::super::cleanup_helpers::{cleanup_jail_root, unmount_if_present};
 use super::super::tests::service_tests::{
     allocate_test_lease, bind_test_execution, root_request, service_for_unit_tests,
     stale_test_fence,
 };
+use super::handlers::Look;
 use super::*;
 use crate::fc_api::FcApiError;
 use crate::proto::node_manager_server::NodeManager;
-use crate::proto::{ExecutionFence, GetVolumeSlotRequest, GetVolumeSlotResponse, VolumeSlotHeld};
+use crate::proto::{
+    CleanupSandboxRequest, ExecutionFence, GetVolumeSlotRequest, GetVolumeSlotResponse,
+    ReleaseRequest, StopProcessRequest, VolumeSlotHeld,
+};
+use crate::runtime_supervisor_client::tests::{
+    SupervisorScript, scripted_client, stop_supervisor_server,
+};
+use pplx_space_uds_peer_auth::PeerIdentity;
 
 /// The cause of a refusal, or nothing for an error that is no refusal.
 fn cause(status: &Status) -> String {
@@ -234,6 +244,10 @@ struct Process {
     registered: Cell<u32>,
     /// The registration names this number after the pin.
     registered_after_pin: Option<u32>,
+    /// The registered number is in the sandbox's cgroup no more after the pin.
+    unregistered_after_pin: bool,
+    /// The answer of the pin, when it is not a hold on the process.
+    pin_answer: Option<Status>,
     /// The answer of the open of the process root. It is opened one time.
     root: RefCell<Option<io::Result<File>>>,
     /// Whether the process runs, for each time it is asked. Then it runs.
@@ -246,6 +260,8 @@ impl Process {
         Self {
             registered: Cell::new(41),
             registered_after_pin: None,
+            unregistered_after_pin: false,
+            pin_answer: None,
             root: RefCell::new(Some(root)),
             runs: RefCell::default(),
             calls: RefCell::default(),
@@ -257,7 +273,11 @@ impl JailedProcess for Process {
     type Pin = u32;
 
     fn registered(&self) -> Result<u32, Status> {
+        let pinned = self.calls.borrow().contains(&"pin");
         self.calls.borrow_mut().push("registered");
+        if pinned && self.unregistered_after_pin {
+            return Err(Refusal::NotRunning.status());
+        }
         Ok(self.registered.get())
     }
 
@@ -266,7 +286,10 @@ impl JailedProcess for Process {
         if let Some(next) = self.registered_after_pin {
             self.registered.set(next);
         }
-        Ok(pid)
+        match &self.pin_answer {
+            Some(refused) => Err(refused.clone()),
+            None => Ok(pid),
+        }
     }
 
     fn open_root(&self, _pin: &u32) -> io::Result<File> {
@@ -297,7 +320,7 @@ fn the_view_is_the_root_of_the_registered_process_and_each_call_ends_with_the_pr
     let process = Process::with_root(open_jail_root(root.path()));
 
     let jail = KernelJail::open(&process, open_jail_root(root.path()))
-        .ok()
+        .unwrap()
         .unwrap();
 
     assert_eq!(
@@ -367,46 +390,67 @@ fn a_process_whose_root_is_another_directory_is_not_in_the_sandbox_jail() {
     assert_eq!(refused(answer), "not-the-sandbox-jail");
 }
 
+// A process number can be another process's by the time it is pinned. Then
+// nothing is looked at, and no root is opened.
 #[test]
-fn a_registration_that_names_another_process_after_the_pin_is_refused_before_any_open() {
+fn a_number_that_is_not_the_registered_process_after_the_pin_gives_no_view() {
     let root = jail_root();
-    let process = Process {
-        registered_after_pin: Some(42),
-        ..Process::with_root(open_jail_root(root.path()))
+    let process = |change: fn(&mut Process)| {
+        let mut process = Process::with_root(open_jail_root(root.path()));
+        change(&mut process);
+        process
     };
+    for (what, process, calls) in [
+        (
+            "the pinned process is not the sandbox's hypervisor",
+            process(|p| p.pin_answer = Some(Refusal::NotRunning.status())),
+            vec!["registered", "pin"],
+        ),
+        (
+            "the registration names another number",
+            process(|p| p.registered_after_pin = Some(42)),
+            vec!["registered", "pin", "registered"],
+        ),
+        (
+            "the number is not in the sandbox's cgroup",
+            process(|p| p.unregistered_after_pin = true),
+            vec!["registered", "pin", "registered"],
+        ),
+    ] {
+        let view = KernelJail::open(&process, open_jail_root(root.path())).unwrap();
 
+        assert!(view.is_none(), "{what}");
+        assert_eq!(process.calls.take(), calls, "{what}");
+    }
+
+    // A pin that could not inspect the process is an error, and no answer.
+    let process = process(|p| p.pin_answer = Some(Status::unavailable("no inspection")));
     let answer = KernelJail::open(&process, open_jail_root(root.path()));
-
-    assert_eq!(refused(answer), "not-running");
-    assert_eq!(process.calls.take(), ["registered", "pin", "registered"]);
+    assert_eq!(answer.map(drop).unwrap_err().code(), Code::Unavailable);
 }
 
 #[test]
-fn only_the_check_of_the_pinned_process_says_that_the_process_is_gone() {
+fn a_process_that_does_not_run_after_the_open_of_its_root_gives_no_view() {
     let root = jail_root();
+    for opened in [open_jail_root(root.path()), Err(error(libc::ENOENT))] {
+        let process = Process::with_root(opened);
+        process.runs.borrow_mut().push_back(false);
 
-    // The process ended by the time its root was opened.
-    let process = Process::with_root(open_jail_root(root.path()));
-    process.runs.borrow_mut().push_back(false);
-    let answer = KernelJail::open(&process, open_jail_root(root.path()));
-    assert_eq!(refused(answer), "vm-gone");
+        let view = KernelJail::open(&process, open_jail_root(root.path())).unwrap();
 
-    // The process ended after the slot was read: the last check of a call.
+        assert!(view.is_none());
+    }
+}
+
+#[test]
+fn only_the_check_after_the_read_says_that_the_process_is_gone() {
+    let root = jail_root();
     let process = Process::with_root(open_jail_root(root.path()));
     let jail = KernelJail::open(&process, open_jail_root(root.path()))
-        .ok()
+        .unwrap()
         .unwrap();
     process.runs.borrow_mut().push_back(false);
     assert_eq!(refused(read(&jail, 0)), "vm-gone");
-
-    // A registration that names another process says nothing of the one
-    // that was pinned.
-    let process = Process {
-        registered_after_pin: Some(42),
-        ..Process::with_root(open_jail_root(root.path()))
-    };
-    let answer = KernelJail::open(&process, open_jail_root(root.path()));
-    assert_eq!(refused(answer), "not-running");
 }
 
 #[test]
@@ -418,7 +462,7 @@ fn a_link_at_the_slot_name_in_the_jail_ends_the_read_in_a_refusal() {
     std::os::unix::fs::symlink("target", root.path().join("slot_0.img")).unwrap();
     let process = Process::with_root(open_jail_root(root.path()));
     let jail = KernelJail::open(&process, open_jail_root(root.path()))
-        .ok()
+        .unwrap()
         .unwrap();
 
     assert_eq!(refused(read(&jail, 0)), "unsafe-slot");
@@ -462,7 +506,7 @@ fn the_root_of_a_running_process_is_opened_and_read_as_a_view() {
 
     // The child has the root directory of this process.
     let jail = KernelJail::open(&child, open_jail_root(Path::new("/")));
-    let read_through_the_root = jail.and_then(|jail| read(&jail, 0));
+    let read_through_the_root = jail.and_then(|jail| read(&jail.unwrap(), 0));
     let another = jail_root();
     let another_root = KernelJail::open(&child, open_jail_root(another.path())).map(drop);
     child.0.kill().unwrap();
@@ -492,66 +536,11 @@ fn the_root_of_a_process_is_opened_as_a_directory_that_only_names_a_place() {
     );
 }
 
-// The sandbox's lock.
-
-/// What another task holds while a call waits.
-#[derive(Clone, Copy, Debug)]
-enum Holder {
-    /// The exclusive work claim, as a cleanup or a reset holds it.
-    Claim,
-    /// The exclusive side of the sandbox's gate, as a cleanup holds it.
-    Gate,
-    /// The VM lock alone. The gate is free.
-    VmLock,
-}
+// No lock of the sandbox.
 
 async fn vm_lock(service: &NodeManagerService, sandbox_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     NodeManagerService::sandbox_cgroup_family_lock(&service.sandbox_vm_cgroup_locks, sandbox_id)
         .await
-}
-
-/// Takes what `holder` holds. It is held until the answer is dropped.
-async fn hold(
-    service: &NodeManagerService,
-    sandbox_id: &str,
-    holder: Holder,
-) -> Box<dyn std::any::Any> {
-    match holder {
-        Holder::Claim => Box::new(service.claim_sandbox_mutation(sandbox_id).unwrap()),
-        Holder::Gate => Box::new(service.lock_sandbox_cgroups(sandbox_id).await),
-        Holder::VmLock => Box::new(vm_lock(service, sandbox_id).await.lock_owned().await),
-    }
-}
-
-/// Fails unless each part that `holder` does not hold can be taken at once:
-/// the call that waited holds none of them.
-async fn nothing_is_held_beside(service: &NodeManagerService, sandbox_id: &str, holder: Holder) {
-    if !matches!(holder, Holder::Gate) {
-        let gate = service.sandbox_cgroup_gate_lock(sandbox_id).await;
-        drop(gate.try_write_owned().expect("the gate is free"));
-    }
-    if !matches!(holder, Holder::VmLock) {
-        let lock = vm_lock(service, sandbox_id).await;
-        drop(lock.try_lock_owned().expect("the VM lock is free"));
-    }
-    if !matches!(holder, Holder::Claim) {
-        drop(service.claim_sandbox_mutation(sandbox_id).unwrap());
-    }
-}
-
-/// The longest time a test waits for an answer. A call that waits for a
-/// lock without a bound fails its test here and does not hang the run.
-const ANSWER_LIMIT: Duration = LOCK_WAIT_LIMIT
-    .saturating_add(WORK_LIMIT)
-    .saturating_add(Duration::from_secs(1));
-
-/// The answer of `call`, and how long it took.
-async fn answer_of<T>(what: &str, call: impl Future<Output = T>) -> (T, Duration) {
-    let start = tokio::time::Instant::now();
-    let Ok(answer) = tokio::time::timeout(ANSWER_LIMIT, call).await else {
-        panic!("{what}: no answer within {ANSWER_LIMIT:?}");
-    };
-    (answer, start.elapsed())
 }
 
 /// The read call of the slot `slot_index`, as a request of the sandbox
@@ -642,68 +631,20 @@ fn an_answer_that_says_nothing_of_the_holder_says_not_known() {
     );
 }
 
-/// While `holder` holds the sandbox the call does not look at the jail and
-/// says so. The node manager's memory says that the slot is empty, and with no
-/// look the answer does not. The call holds nothing then.
-async fn the_call_answers_without_the_file_behind(holder: Holder) {
-    let what = format!("behind {holder:?}");
-    let service = service_for_unit_tests().await;
-    let sandbox_id = SandboxId::new().to_string();
-    let fence = bind_test_execution(&service, &sandbox_id);
-    remember(&service, &sandbox_id);
-    let held = hold(&service, &sandbox_id, holder).await;
+// An attach holds these while the guest mounts, and the guest asks then.
+#[tokio::test]
+async fn a_read_behind_every_held_lock_of_the_sandbox_looks_all_the_same() {
+    let (service, sandbox_id, fence) = leased_node().await;
+    let _claim = service.claim_sandbox_mutation(&sandbox_id).unwrap();
+    let _gate = service.lock_sandbox_cgroups(&sandbox_id).await;
+    let lock = vm_lock(&service, &sandbox_id).await;
+    let _vm = lock.try_lock().unwrap();
 
     let call = read_slot(&service, &sandbox_id, Some(&fence), 0);
-    let (answer, waited) = answer_of(&what, call).await;
+    let answer = tokio::time::timeout(NORMAL_TIME, call).await.unwrap();
 
-    assert_eq!(answer.unwrap(), without_the_file(&sandbox_id, &fence));
-    // One bound for all the waits, not one bound for each.
-    assert!(
-        waited >= LOCK_WAIT_LIMIT && waited < LOCK_WAIT_LIMIT * 2,
-        "{what}: {waited:?}"
-    );
-    nothing_is_held_beside(&service, &sandbox_id, holder).await;
-
-    // The fence is checked also then.
-    for other in [Some(stale_test_fence()), None] {
-        let call = read_slot(&service, &sandbox_id, other.as_ref(), 0);
-        let (answer, _) = answer_of(&what, call).await;
-        assert_eq!(refused(answer), "stale-fence", "{what}: {other:?}");
-    }
-
-    drop(held);
-    // The call gets past the lock now, to the lease that is not there.
-    let call = read_slot(&service, &sandbox_id, Some(&fence), 0);
-    let (answer, _) = answer_of(&what, call).await;
-    assert_eq!(refused(answer), "not-running", "{what}");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_call_behind_a_held_work_claim_answers_without_the_file_and_holds_nothing() {
-    the_call_answers_without_the_file_behind(Holder::Claim).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_call_behind_the_held_gate_answers_without_the_file_and_holds_nothing() {
-    the_call_answers_without_the_file_behind(Holder::Gate).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_call_behind_the_held_vm_lock_answers_without_the_file_and_lets_the_gate_go() {
-    the_call_answers_without_the_file_behind(Holder::VmLock).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_busy_call_after_a_restart_says_neither_empty_nor_mountable() {
-    let service = service_for_unit_tests().await;
-    let sandbox_id = SandboxId::new().to_string();
-    let fence = bind_test_execution(&service, &sandbox_id);
-    let _claim = hold(&service, &sandbox_id, Holder::Claim).await;
-
-    // As after a start of the node manager: it remembers no sandbox.
-    let answer = read_slot(&service, &sandbox_id, Some(&fence), 0).await;
-
-    assert_eq!(answer.unwrap(), without_the_file(&sandbox_id, &fence));
+    // The call got to the jail, where no hypervisor is registered here.
+    assert_eq!(refused(answer), "not-running");
 }
 
 #[tokio::test]
@@ -762,87 +703,441 @@ async fn a_sandbox_name_or_a_fence_that_cannot_be_read_is_not_a_stale_fence() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_node_manager_that_shuts_down_answers_with_no_cause() {
+// A look that hangs.
+
+/// Well under any wait for a lock of the sandbox, and far over what a call
+/// takes that waits for none.
+const NORMAL_TIME: Duration = Duration::from_secs(10);
+
+/// A node with one sandbox: its lease and its execution.
+async fn leased_node() -> (NodeManagerService, String, ExecutionFence) {
     let service = service_for_unit_tests().await;
     let sandbox_id = SandboxId::new().to_string();
+    allocate_test_lease(&service, &sandbox_id);
     let fence = bind_test_execution(&service, &sandbox_id);
-    service.pool.shutdown_token.cancel();
+    (service, sandbox_id, fence)
+}
 
-    let call = read_slot(&service, &sandbox_id, Some(&fence), 0);
-    let (answer, waited) = answer_of("shutdown", call).await;
+/// Looks that do not end, as looks at a file system that does not answer.
+/// They end when this value is dropped, or one at a time by [`Hung::end_one`].
+struct Hung {
+    started: Arc<AtomicUsize>,
+    ends: mpsc::Sender<()>,
+    ended: Arc<Mutex<mpsc::Receiver<()>>>,
+}
 
-    // The tree's own answer, as it is: it says nothing of the slot.
-    let status = answer.unwrap_err();
-    assert!(status.metadata().get(CAUSE_METADATA).is_none());
-    assert_eq!(CauseClass::of(&status), CauseClass::Unknown);
-    assert_eq!(status.code(), Code::Unavailable);
-    assert!(waited < LOCK_WAIT_LIMIT, "{waited:?}");
+impl Hung {
+    fn new() -> Self {
+        let (ends, ended) = mpsc::channel();
+        Self {
+            started: Arc::default(),
+            ends,
+            ended: Arc::new(Mutex::new(ended)),
+        }
+    }
+
+    fn look(&self) -> impl FnOnce(u32) -> Result<Look, Status> + Send + 'static {
+        let (started, ended) = (self.started.clone(), self.ended.clone());
+        move |_user| {
+            started.fetch_add(1, Ordering::SeqCst);
+            let _ = ended.lock().unwrap().recv();
+            Ok(Look::Made(None))
+        }
+    }
+
+    fn end_one(&self) {
+        self.ends.send(()).unwrap();
+    }
+
+    /// Starts a read whose look hangs, and returns when `looks` looks run.
+    async fn read(
+        &self,
+        service: &NodeManagerService,
+        sandbox_id: &str,
+        fence: &ExecutionFence,
+        looks: usize,
+    ) -> tokio::task::JoinHandle<Result<GetVolumeSlotResponse, Status>> {
+        let (service, sandbox_id, fence) = (service.clone(), sandbox_id.to_owned(), fence.clone());
+        let look = self.look();
+        let call = tokio::spawn(async move {
+            service
+                .read_volume_slot(sandbox_id, Some(fence), look, || None)
+                .await
+        });
+        let deadline = Instant::now() + NORMAL_TIME;
+        while self.started.load(Ordering::SeqCst) < looks {
+            assert!(Instant::now() < deadline, "the look did not start");
+            tokio::task::yield_now().await;
+        }
+        call
+    }
+}
+
+// An allocate waits for the gate, a delete and a release for the claim.
+#[tokio::test]
+async fn a_look_that_hangs_holds_nothing_of_the_sandbox() {
+    let (service, sandbox_id, fence) = leased_node().await;
+    let hung = Hung::new();
+    let _call = hung.read(&service, &sandbox_id, &fence, 1).await;
+
+    drop(service.claim_sandbox_mutation(&sandbox_id).unwrap());
+    let gate = service.lock_sandbox_cgroups(&sandbox_id);
+    drop(tokio::time::timeout(NORMAL_TIME, gate).await.unwrap());
+    drop(vm_lock(&service, &sandbox_id).await.try_lock().unwrap());
+    let artifacts = service.lock_sandbox_artifacts(&sandbox_id);
+    drop(
+        tokio::time::timeout(NORMAL_TIME, artifacts)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let typed: SandboxId = sandbox_id.parse().unwrap();
+    let devices = service.sandbox_device_stack_lock(&typed).await;
+    drop(devices.try_lock().unwrap());
+}
+
+/// What a call that ends or changes a sandbox answers.
+#[derive(Clone, Copy, Debug)]
+enum Ends {
+    Delete,
+    Kill,
+    KillProcess,
+    Release,
+}
+
+/// A request of a caller with a process of its own, which a delete and a kill
+/// pin before they change anything.
+fn caller_request<T>(caller: &std::process::Child, message: T) -> Request<T> {
+    let mut request = Request::new(message);
+    let pid = i32::try_from(caller.id()).unwrap();
+    request
+        .extensions_mut()
+        .insert(PeerIdentity::new(0, 0, Some(pid)));
+    request
+}
+
+/// The answer of `ends` on a node of its own, with every place for a look hung
+/// or with no look, and how often the runtime supervisor was asked to stop.
+async fn ended(ends: Ends, look_hangs: bool) -> (String, usize) {
+    let (mut service, sandbox_id, fence) = leased_node().await;
+    let stops = Arc::new(AtomicUsize::new(0));
+    let counted = stops.clone();
+    // A delete and a kill end at the stop of the runtime, which this
+    // supervisor refuses, so that they touch nothing of the host.
+    let refuses = matches!(ends, Ends::Delete | Ends::Kill);
+    let (_socket, client, server) = scripted_client(SupervisorScript {
+        stop_runtime: Some(Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            if refuses {
+                Err(Status::unimplemented("no stop in this test"))
+            } else {
+                Ok(Default::default())
+            }
+        })),
+        ..SupervisorScript::default()
+    })
+    .await;
+    service.runtime_supervisor = client;
+    let hung = Hung::new();
+    let mut calls = Vec::new();
+    let hung_looks = if look_hangs { MAX_LOOKS } else { 0 };
+    for looks in 1..=hung_looks {
+        calls.push(hung.read(&service, &sandbox_id, &fence, looks).await);
+    }
+
+    // A handle on the test's own process is refused.
+    let mut caller = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+
+    let answer = async {
+        match ends {
+            Ends::Delete | Ends::Kill => service
+                .cleanup_sandbox(caller_request(
+                    &caller,
+                    CleanupSandboxRequest {
+                        sandbox_id: sandbox_id.clone(),
+                        execution_fence: Some(fence.clone()),
+                        force: true,
+                        keep_filesystem: matches!(ends, Ends::Kill),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .map(drop),
+            Ends::KillProcess => service
+                .stop_process(caller_request(
+                    &caller,
+                    StopProcessRequest {
+                        sandbox_id: sandbox_id.clone(),
+                        signal: libc::SIGKILL as u32,
+                        execution_fence: Some(fence.clone()),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .map(drop),
+            Ends::Release => service
+                .release(caller_request(
+                    &caller,
+                    ReleaseRequest {
+                        sandbox_id: sandbox_id.clone(),
+                        execution_fence: Some(fence.clone()),
+                        force: true,
+                    },
+                ))
+                .await
+                .map(drop),
+        }
+    };
+    let answer = tokio::time::timeout(NORMAL_TIME, answer)
+        .await
+        .unwrap_or_else(|_| panic!("{ends:?} waited for the look"));
+    caller.kill().unwrap();
+    caller.wait().unwrap();
+    assert_eq!(hung.started.load(Ordering::SeqCst), hung_looks);
+    for call in calls {
+        call.abort();
+    }
+    stop_supervisor_server(server).await;
+    let answer = match answer {
+        Ok(()) => "done".to_owned(),
+        Err(status) => format!("{:?}: {}", status.code(), status.message()),
+    };
+    (answer, stops.load(Ordering::SeqCst))
+}
+
+// Each call gets past every lock that it takes: a delete and a kill to the
+// stop of the runtime, a kill of the process to the look for the process.
+#[rstest::rstest]
+#[case::delete(Ends::Delete, "no stop in this test", 1)]
+#[case::kill(Ends::Kill, "no stop in this test", 1)]
+#[case::kill_process(Ends::KillProcess, "sandbox has no launched process", 0)]
+#[case::release(Ends::Release, "done", 1)]
+#[tokio::test]
+async fn a_look_that_hangs_changes_nothing_of_what_ends_the_sandbox(
+    #[case] ends: Ends,
+    #[case] answer: &str,
+    #[case] stops: usize,
+) {
+    let without = ended(ends, false).await;
+    assert!(without.0.contains(answer), "{without:?}");
+    assert_eq!(without.1, stops);
+
+    let with = ended(ends, true).await;
+
+    assert_eq!(with, without);
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_look_that_does_not_end_is_a_timeout_and_the_next_call_is_not_held_by_it() {
-    let service = service_for_unit_tests().await;
-    let sandbox_id = SandboxId::new().to_string();
-    let fence = bind_test_execution(&service, &sandbox_id);
-    let (go, gate) = tokio::sync::oneshot::channel::<()>();
-    let work = service.locked_slot_work(
-        sandbox_id.clone(),
-        Some(fence.clone()),
-        async move |_service, _sandbox_id, lock| {
-            let _lock = lock;
-            gate.await
-                .map_err(|_| Status::internal("the step was dropped"))
-        },
-    );
+async fn a_look_that_does_not_end_is_a_timeout_and_keeps_its_place() {
+    let (service, sandbox_id, fence) = leased_node().await;
+    let hung = Hung::new();
+    let start = tokio::time::Instant::now();
 
-    let (answer, waited) = answer_of("a step that waits", work).await;
+    let call = service.read_volume_slot(sandbox_id, Some(fence), hung.look(), || None);
+    let status = call.await.unwrap_err();
 
-    let status = answer.unwrap_err();
+    let waited = start.elapsed();
     assert_eq!(cause(&status), "step-timeout");
     assert_eq!(status.code(), Code::DeadlineExceeded);
     assert_eq!(CauseClass::of(&status), CauseClass::Unknown);
     assert!(
-        waited >= WORK_LIMIT && waited < WORK_LIMIT + Duration::from_secs(1),
+        waited >= LOOK_LIMIT && waited < LOOK_LIMIT + Duration::from_secs(1),
         "{waited:?}"
     );
-    // The step runs on with the lock.
-    let call = read_slot(&service, &sandbox_id, Some(&fence), 0);
-    let (answer, _) = answer_of("behind the step", call).await;
-    assert!(!answer.unwrap().file_read);
-    go.send(()).unwrap();
+    assert_eq!(service.volume_slot_looks.available_permits(), MAX_LOOKS - 1);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_call_that_waits_for_the_lock_and_works_within_the_limit_has_its_own_answer() {
-    let edge = Duration::from_millis(1);
-    let service = service_for_unit_tests().await;
-    let sandbox_id = SandboxId::new().to_string();
-    let fence = bind_test_execution(&service, &sandbox_id);
-    // Another holder lets the sandbox go right before the bound of the wait,
-    // and the step takes all of the limit of the work but the edge: the
-    // limit of the work starts when the wait ends.
-    let held = hold(&service, &sandbox_id, Holder::VmLock).await;
-    let let_go = async {
-        tokio::time::sleep(LOCK_WAIT_LIMIT - edge).await;
-        drop(held);
-    };
-    let work = service.locked_slot_work(
-        sandbox_id.clone(),
+#[tokio::test]
+async fn looks_that_hang_are_never_more_than_the_places_of_the_node() {
+    let (service, sandbox_id, fence) = leased_node().await;
+    let hung = Hung::new();
+    let mut calls = Vec::new();
+    for looks in 1..=MAX_LOOKS {
+        calls.push(hung.read(&service, &sandbox_id, &fence, looks).await);
+    }
+
+    // Each later call answers at once and starts no look.
+    let start = Instant::now();
+    for _ in 0..50 {
+        let call =
+            service.read_volume_slot(sandbox_id.clone(), Some(fence.clone()), hung.look(), || {
+                Some(SlotAnswer::Empty)
+            });
+        assert_eq!(call.await.unwrap(), without_the_file(&sandbox_id, &fence));
+    }
+    assert!(start.elapsed() < LOOK_LIMIT, "{:?}", start.elapsed());
+    assert_eq!(hung.started.load(Ordering::SeqCst), MAX_LOOKS);
+
+    // A look that ends frees its place.
+    hung.end_one();
+    while service.volume_slot_looks.available_permits() == 0 {
+        tokio::task::yield_now().await;
+    }
+    calls.push(
+        hung.read(&service, &sandbox_id, &fence, MAX_LOOKS + 1)
+            .await,
+    );
+}
+
+/// The answer of a read whose look shows `shown`, while the node's memory of
+/// the slot goes from `before` to `after` in the middle of the look.
+async fn read_while_memory_changes(
+    before: Option<SlotAnswer>,
+    after: Option<SlotAnswer>,
+    shown: Option<FileNumbers>,
+) -> GetVolumeSlotResponse {
+    let (service, sandbox_id, fence) = leased_node().await;
+    let memory = Arc::new(Mutex::new(before));
+    let changed = memory.clone();
+    service
+        .read_volume_slot(
+            sandbox_id,
+            Some(fence),
+            move |_user| {
+                *changed.lock().unwrap() = after;
+                Ok(Look::Made(shown))
+            },
+            || memory.lock().unwrap().clone(),
+        )
+        .await
+        .unwrap()
+}
+
+fn holds(counter: u64, leaving: bool) -> Option<SlotAnswer> {
+    Some(SlotAnswer::Held(SlotHolder {
+        volume_id: "data".to_owned(),
+        counter,
+        leaving,
+    }))
+}
+
+#[rstest::rstest]
+#[case::the_node_learns_of_the_sandbox(None, Some(SlotAnswer::Empty))]
+#[case::an_attach_keeps_the_slot(Some(SlotAnswer::Empty), Some(SlotAnswer::NotKnown))]
+#[case::an_attach_asks_for_its_mount(Some(SlotAnswer::Empty), holds(3, false))]
+#[case::a_detach_starts(holds(3, false), holds(5, true))]
+#[case::a_detach_ends(holds(5, true), Some(SlotAnswer::Empty))]
+#[case::another_command_of_the_same_state(holds(5, true), holds(6, true))]
+#[tokio::test]
+async fn what_changes_in_the_middle_of_a_look_is_not_known(
+    #[case] before: Option<SlotAnswer>,
+    #[case] after: Option<SlotAnswer>,
+) {
+    for shown in [None, Some(ANOTHER_FILE)] {
+        let answer = read_while_memory_changes(before.clone(), after.clone(), shown).await;
+
+        assert_eq!(answer.held(), VolumeSlotHeld::NotKnown, "{shown:?}");
+        assert_eq!((answer.volume_id.as_str(), answer.counter), ("", 0));
+        assert!(answer.file_read);
+    }
+}
+
+#[tokio::test]
+async fn what_stays_over_a_look_is_answered() {
+    let empty = Some(SlotAnswer::Empty);
+    let answer = read_while_memory_changes(empty.clone(), empty, None).await;
+    assert_eq!(answer.held(), VolumeSlotHeld::None);
+
+    let answer = read_while_memory_changes(holds(3, false), holds(3, false), None).await;
+    assert_eq!(answer.held(), VolumeSlotHeld::Mountable);
+    assert_eq!(answer.counter, 3);
+}
+
+#[rstest::rstest]
+#[case::a_new_execution(false, "stale-fence")]
+#[case::the_lease_is_released(true, "")]
+#[tokio::test]
+async fn a_sandbox_that_ends_in_the_middle_of_a_look_gets_no_answer(
+    #[case] released: bool,
+    #[case] word: &str,
+) {
+    let (service, sandbox_id, fence) = leased_node().await;
+    let (changed, name) = (service.clone(), sandbox_id.clone());
+
+    let call = service.read_volume_slot(
+        sandbox_id,
         Some(fence),
-        async move |_service, _sandbox_id, lock| {
-            let _lock = lock;
-            tokio::time::sleep(WORK_LIMIT - edge).await;
-            Ok(())
+        move |_user| {
+            if released {
+                changed.pool.release(&name).unwrap();
+            } else {
+                bind_test_execution(&changed, &name);
+            }
+            Ok(Look::Made(None))
         },
+        || Some(SlotAnswer::Empty),
     );
 
-    let ((answer, waited), ()) = tokio::join!(answer_of("within both limits", work), let_go);
+    let status = call.await.unwrap_err();
+    if word.is_empty() {
+        assert!(
+            matches!(cause(&status).as_str(), "stale-fence" | "not-running"),
+            "{status:?}"
+        );
+    } else {
+        assert_eq!(cause(&status), word);
+    }
+}
 
-    answer.unwrap();
+// What a look holds while it hangs: the hypervisor process, its root, and its
+// view of the jail, which has the mounts of the jail in a namespace of its own.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root, or a user namespace that maps this user to root, with a mount namespace of its own"]
+fn a_view_held_by_a_look_does_not_stop_the_cleanup_of_the_jail() {
+    use nix::mount::{MsFlags, mount};
+
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("slot_0.img"), []).unwrap();
+    std::fs::write(root.join("rootfs.ext4"), []).unwrap();
+    let input = base.path().join("input");
+    std::fs::write(&input, b"input").unwrap();
+    mount(
+        Some(&input),
+        &root.join("rootfs.ext4"),
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .unwrap();
+    let mut jailed = std::process::Command::new("unshare")
+        .args(["--mount", "--propagation", "slave", "sleep", "60"])
+        .spawn()
+        .unwrap();
+    let namespace = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/mnt")).unwrap();
+    let pid = jailed.id().to_string();
+    let deadline = Instant::now() + NORMAL_TIME;
+    while namespace(&pid) == namespace("self") {
+        assert!(Instant::now() < deadline, "no mount namespace of its own");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let process = open_process_root(jailed.id()).unwrap();
+    let view = open_jail_root(Path::new(&format!("/proc/{pid}/root{}", root.display()))).unwrap();
+    let seen = slot_file(&view, "rootfs.ext4").unwrap();
+    assert!(seen.is_some(), "the view has the mount of the jail");
+
+    let actions = cleanup_jail_root(
+        root.to_str().unwrap(),
+        |path| unmount_if_present(path),
+        || Ok(Vec::new()),
+    );
+
+    let left = root.exists();
+    jailed.kill().unwrap();
+    jailed.wait().unwrap();
+    drop((process, view));
+    let actions = actions.unwrap();
+    assert!(!left, "{actions:?}");
     assert!(
-        waited >= LOCK_WAIT_LIMIT + WORK_LIMIT - edge * 2 && waited < LOCK_WAIT_LIMIT + WORK_LIMIT,
-        "{waited:?}"
+        actions
+            .iter()
+            .any(|action| action.starts_with("Unmounted ")),
+        "{actions:?}"
     );
 }
 

@@ -10,12 +10,11 @@ use super::super::runtime::registered_firecracker_pid;
 use super::super::trusted_paths::canonical_sandbox_id;
 use super::super::validation::validate_sandbox_id;
 use super::super::{
-    ALLOW_NODE_ADMIN_OR_SBXMGR, JAIL_DIR, NodeManagerService, RUN_DIR, SandboxCgroupLaunchGuards,
-    slot_store_status,
+    ALLOW_NODE_ADMIN_OR_SBXMGR, JAIL_DIR, NodeManagerService, RUN_DIR, slot_store_status,
 };
 use super::{
-    FileNumbers, JailedProcess, KernelJail, LOCK_WAIT_LIMIT, Refusal, WORK_LIMIT, open_jail_root,
-    open_process_root, read,
+    FileNumbers, JailedProcess, KernelJail, LOOK_LIMIT, Refusal, open_jail_root, open_process_root,
+    read,
 };
 use crate::launch::ProcessHandle;
 use crate::proto::{
@@ -90,8 +89,9 @@ fn shown_file(numbers: FileNumbers) -> VolumeSlotFile {
 
 /// Whether the look at the slot in the jail was made.
 #[derive(Clone, Copy)]
-enum Look {
-    /// Another call held the sandbox.
+pub(super) enum Look {
+    /// No place for a look was free, or the process pinned under the
+    /// registered number was not shown to be the registered one.
     NotMade,
     /// The mounted file, or `None` for the placeholder.
     Made(Option<FileNumbers>),
@@ -141,34 +141,29 @@ fn slot_answer(
     }
 }
 
-/// What a call holds before its first read: the sandbox's work claim and
-/// its launch lock.
-type SandboxHold = (
-    std::sync::Arc<crate::slot_pool::SandboxMutationClaim>,
-    SandboxCgroupLaunchGuards,
-);
+/// Looks at slot `index` in the jail of the sandbox's running hypervisor,
+/// which runs as `user`.
+fn kernel_look(sandbox_id: &str, user: u32, index: u8) -> Result<Look, Status> {
+    let process = HypervisorProcess { sandbox_id, user };
+    let jail_root = format!("{JAIL_DIR}/firecracker/{sandbox_id}/root");
+    let jail = KernelJail::open(&process, open_jail_root(Path::new(&jail_root)))?;
+    let Some(jail) = jail else {
+        return Ok(Look::NotMade);
+    };
+    Ok(Look::Made(read(&jail, index)?))
+}
+
+/// What the node held of a slot over a whole look. What changed while the
+/// jail was looked at need not fit what the look saw, so it is not known.
+fn held_throughout(before: Option<SlotAnswer>, after: Option<SlotAnswer>) -> Option<SlotAnswer> {
+    if before == after {
+        after
+    } else {
+        Some(SlotAnswer::NotKnown)
+    }
+}
 
 impl NodeManagerService {
-    /// Takes the sandbox's work claim and its launch lock.
-    ///
-    /// One bound covers every wait: for the claim, for the shared side of
-    /// the sandbox's gate and for the VM lock. A wait that the bound ends
-    /// is dropped, so the call holds no part of them, and it answers
-    /// [`Refusal::SandboxBusy`]. The call has read nothing by then.
-    ///
-    /// A node manager that shuts down ends the wait with its own answer,
-    /// which names no cause: the caller learns nothing of the slot from it.
-    async fn hold_sandbox(&self, sandbox_id: &str) -> Result<SandboxHold, Status> {
-        let waits = async {
-            let claim = self.wait_for_sandbox_work(sandbox_id).await?;
-            let lock = self.lock_sandbox_vm_cgroup_launch(sandbox_id).await;
-            Ok((claim, lock))
-        };
-        tokio::time::timeout(LOCK_WAIT_LIMIT, waits)
-            .await
-            .unwrap_or_else(|_| Err(Refusal::SandboxBusy.status()))
-    }
-
     /// Refuses a `fence` that does not name the sandbox's current execution,
     /// and otherwise gives the identifier of that execution.
     fn check_slot_fence(
@@ -198,37 +193,6 @@ impl NodeManagerService {
             })
     }
 
-    /// Runs `work` as the one holder of the sandbox's launch lock, when
-    /// `fence` names the sandbox's current execution. The lock is taken
-    /// before the fence is checked and is given to `work`, which holds it
-    /// to its end.
-    ///
-    /// The call waits for `work` no longer than [`WORK_LIMIT`] and then
-    /// answers [`Refusal::StepTimeout`]. Only the wait ends: the task of
-    /// `work` keeps the claim and the lock and runs to its end, so a later
-    /// call finds the sandbox busy until then.
-    pub(super) async fn locked_slot_work<T, F>(
-        &self,
-        sandbox_id: String,
-        fence: Option<ExecutionFence>,
-        work: impl FnOnce(Self, String, SandboxCgroupLaunchGuards) -> F + Send + 'static,
-    ) -> Result<T, Status>
-    where
-        T: Send + 'static,
-        F: Future<Output = Result<T, Status>> + Send + 'static,
-    {
-        validate_sandbox_id(&sandbox_id)?;
-        let (claim, lock) = self.hold_sandbox(&sandbox_id).await?;
-        let service = self.clone();
-        let work = self.run_claimed_sandbox_work(claim, async move {
-            service.check_slot_fence(&sandbox_id, fence.as_ref())?;
-            work(service, sandbox_id, lock).await
-        });
-        tokio::time::timeout(WORK_LIMIT, work)
-            .await
-            .unwrap_or_else(|_| Err(Refusal::StepTimeout.status()))
-    }
-
     /// The lease of the sandbox that a call works for: the lease that is
     /// stored under the sandbox identifier of the request, equal to it byte
     /// for byte. Without that lease the call answers
@@ -242,32 +206,63 @@ impl NodeManagerService {
             .ok_or_else(|| Refusal::NotRunning.status())
     }
 
-    /// Runs `step` on the jail of the sandbox's running hypervisor.
-    async fn slot_step<T: Send + 'static>(
+    /// Runs `look` on a thread of its own when one of the node's places for a
+    /// look is free, and waits for it no longer than [`LOOK_LIMIT`].
+    ///
+    /// The thread keeps its place until the look ends, so looks that hang are
+    /// never more than the places. It is none of the runtime's blocking
+    /// threads and the shutdown drain does not count it.
+    async fn bounded_look(
+        &self,
+        look: impl FnOnce() -> Result<Look, Status> + Send + 'static,
+    ) -> Result<Look, Status> {
+        let Ok(place) = self.volume_slot_looks.clone().try_acquire_owned() else {
+            return Ok(Look::NotMade);
+        };
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let span = tracing::Span::current();
+        std::thread::Builder::new()
+            .name("disk-slot-look".to_owned())
+            .spawn(move || {
+                let looked = span.in_scope(look);
+                drop(place);
+                // Nobody takes the answer after the limit.
+                let _ = answer.send(looked);
+            })
+            .map_err(|error| {
+                Status::unavailable(format!("no thread for the look at a disk slot: {error}"))
+            })?;
+        match tokio::time::timeout(LOOK_LIMIT, answered).await {
+            Ok(Ok(looked)) => looked,
+            Ok(Err(_)) => Err(Status::internal("the look at a disk slot did not finish")),
+            Err(_) => Err(Refusal::StepTimeout.status()),
+        }
+    }
+
+    /// Reads one slot, with `look` for the jail and `held` for the node's
+    /// memory of the slot.
+    ///
+    /// It takes no lock of the sandbox, so nothing that ends or changes the
+    /// sandbox waits for a look. The sandbox's execution and lease are
+    /// checked before the look and again after both reads.
+    pub(super) async fn read_volume_slot(
         &self,
         sandbox_id: String,
         fence: Option<ExecutionFence>,
-        step: impl FnOnce(&KernelJail<'_, HypervisorProcess<'_>>) -> Result<T, Status> + Send + 'static,
-    ) -> Result<T, Status> {
-        self.locked_slot_work(sandbox_id, fence, async move |service, sandbox_id, lock| {
-            let (user, _) = user_and_group(&service.slot_lease(&sandbox_id)?);
-            service
-                .off_runtime("disk slot step", move || {
-                    // The lock is held until the step has ended.
-                    let _lock = lock;
-                    let process = HypervisorProcess {
-                        sandbox_id: &sandbox_id,
-                        user,
-                    };
-                    let jail_root = format!("{JAIL_DIR}/firecracker/{sandbox_id}/root");
-                    step(&KernelJail::open(
-                        &process,
-                        open_jail_root(Path::new(&jail_root)),
-                    )?)
-                })
-                .await
-        })
-        .await
+        look: impl FnOnce(u32) -> Result<Look, Status> + Send + 'static,
+        held: impl Fn() -> Option<SlotAnswer>,
+    ) -> Result<GetVolumeSlotResponse, Status> {
+        validate_sandbox_id(&sandbox_id)?;
+        self.check_slot_fence(&sandbox_id, fence.as_ref())?;
+        let (user, _) = user_and_group(&self.slot_lease(&sandbox_id)?);
+        let before = held();
+        let looked = self.bounded_look(move || look(user)).await;
+        let held = held_throughout(before, held());
+        // The sandbox can have a new execution by now, or no lease. A caller
+        // of an execution that ended gets no answer and no other refusal.
+        let execution_id = self.check_slot_fence(&sandbox_id, fence.as_ref())?;
+        self.slot_lease(&sandbox_id)?;
+        Ok(slot_answer(sandbox_id, execution_id, looked?, held))
     }
 
     /// What the node manager holds in memory for the slot, `None` when it
@@ -288,30 +283,16 @@ impl NodeManagerService {
         self.authorize_peer(&request, "GetVolumeSlot", ALLOW_NODE_ADMIN_OR_SBXMGR)?;
         let req = request.into_inner();
         let index = slot_index(req.slot_index)?;
-        let file = self
-            .slot_step(
-                req.sandbox_id.clone(),
-                req.execution_fence.clone(),
-                move |jail| read(jail, index),
-            )
-            .await;
-        let look = match file {
-            Ok(shown) => Look::Made(shown),
-            // Another call holds the sandbox, so its jail is not looked at.
-            Err(refused) if Refusal::of(&refused) == Some(Refusal::SandboxBusy) => Look::NotMade,
-            Err(refused) => return Err(refused),
-        };
-        let memory = self.held_in_slot(&req.sandbox_id, index);
-        // Checked after both reads, so that both speak for one execution. A
-        // busy call has had no other check: a caller of another execution
-        // gets no answer.
-        let execution_id = self.check_slot_fence(&req.sandbox_id, req.execution_fence.as_ref())?;
-        Ok(Response::new(slot_answer(
+        let looked_at = req.sandbox_id.clone();
+        let asked_of = req.sandbox_id.clone();
+        self.read_volume_slot(
             req.sandbox_id,
-            execution_id,
-            look,
-            memory,
-        )))
+            req.execution_fence,
+            move |user| kernel_look(&looked_at, user, index),
+            || self.held_in_slot(&asked_of, index),
+        )
+        .await
+        .map(Response::new)
     }
 }
 

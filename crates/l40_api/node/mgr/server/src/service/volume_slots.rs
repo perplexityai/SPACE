@@ -11,6 +11,12 @@
 //!
 //! A refused call names its cause with a word of [`Refusal`].
 //!
+//! A look at a slot can hang in the kernel, and a delete or a kill of the
+//! sandbox must not wait for it. So the read takes no lock of the sandbox. It
+//! checks the sandbox's execution and lease before the look and again after
+//! it, reads the node's memory of the slot on both sides of the look, and
+//! looks on one of [`MAX_LOOKS`] threads of its own.
+//!
 //! A look at a slot needs a kernel that says whether a name is a mount point
 //! (`STATX_ATTR_MOUNT_ROOT`, Linux 5.8). On an older kernel the look is
 //! refused with [`Refusal::HostMountUnsupported`].
@@ -36,14 +42,13 @@ mod tests;
 /// identifier. Nothing adds a reader yet, so every slot reads as not known.
 pub(super) type SlotReaders = Arc<Mutex<HashMap<String, SlotReader>>>;
 
-/// The longest time the look at a slot waits for the sandbox's lock, before
-/// its first step. It is not part of [`WORK_LIMIT`]: a call can take both.
-const LOCK_WAIT_LIMIT: Duration = Duration::from_secs(2);
+/// The most looks at a jail that a node runs at a time. A look that hangs
+/// keeps its place until it ends.
+pub(super) const MAX_LOOKS: usize = 4;
 
-/// The longest time a call waits for its work under the lock, from the end of
-/// its wait for the lock. A call that it ends answers
-/// [`Refusal::StepTimeout`], and the work runs on to its end with the lock.
-const WORK_LIMIT: Duration = Duration::from_secs(4);
+/// The longest time a call waits for its look at the jail. A call that it
+/// ends answers [`Refusal::StepTimeout`], and the look runs on to its end.
+const LOOK_LIMIT: Duration = Duration::from_secs(4);
 
 /// The device and inode numbers of a file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -263,24 +268,33 @@ impl<'a, P: JailedProcess> KernelJail<'a, P> {
     /// manager can start again while the hypervisor runs. So each call
     /// makes the view from the registered process number, and does not
     /// trust the number.
-    fn open(process: &'a P, host: io::Result<File>) -> Result<Self, Status> {
+    ///
+    /// `None` when the process that the call pinned under that number is not
+    /// shown to be the registered one, alive: there is then no view.
+    fn open(process: &'a P, host: io::Result<File>) -> Result<Option<Self>, Status> {
         let pid = process.registered()?;
-        let pin = process.pin(pid)?;
+        let pin = match process.pin(pid) {
+            Ok(pin) => pin,
+            Err(refused) if Refusal::of(&refused) == Some(Refusal::NotRunning) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         // The number was read before the pin, and the process of that number
-        // could have been another one by then.
-        if process.registered()? != pid {
-            return Err(Refusal::NotRunning.status());
+        // could have been another one by then. The registration is the number
+        // the node manager wrote and its place in the sandbox's cgroup.
+        if !matches!(process.registered(), Ok(now) if now == pid) {
+            return Ok(None);
+        }
+        let view = process.open_root(&pin);
+        // The root was opened by the process number. It is the root of the
+        // pinned process only when that process still ran after the open.
+        if !process.runs(&pin)? {
+            return Ok(None);
         }
         let unreadable = |error: io::Error| match error.kind() {
             io::ErrorKind::PermissionDenied => Refusal::JailViewDenied.status(),
             _ => Refusal::JailViewUnreadable.status(),
         };
-        let view = process.open_root(&pin).map_err(unreadable)?;
-        // The root was opened by the process number. It is the root of the
-        // pinned process only when that process still ran after the open.
-        if !process.runs(&pin)? {
-            return Err(Refusal::VmGone.status());
-        }
+        let view = view.map_err(unreadable)?;
         let host = host.map_err(unreadable)?;
         // A check that needs no process number: the jailed process has the
         // sandbox's jail root as its root directory. A root that cannot be
@@ -290,7 +304,7 @@ impl<'a, P: JailedProcess> KernelJail<'a, P> {
         if seen != own {
             return Err(Refusal::NotTheSandboxJail.status());
         }
-        Ok(Self { process, pin, view })
+        Ok(Some(Self { process, pin, view }))
     }
 }
 

@@ -561,15 +561,16 @@ struct GuestCall {
     leaving: bool,
 }
 
-/// The volume in a slot, as the guest's calls for the slot name it.
+/// The volume that a call to the guest is about, the counter of the command
+/// that makes the call, and the state the call puts the slot in.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SlotHolder {
     pub volume_id: String,
-    /// The counter of the attach, and from the start of the guest's unmount
-    /// for a detach on that of the detach.
+    /// The counter of the command that makes the call: of an attach, also
+    /// for the unmount after its mount failed, and of a detach for its own.
     pub counter: u64,
-    /// The node asked the guest to unmount the slot, or is about to. The
-    /// guest takes no call to mount for such a slot.
+    /// The call is one to unmount: the node asked the guest to unmount the
+    /// slot, or is about to. The guest takes no call to mount for such a slot.
     pub leaving: bool,
 }
 
