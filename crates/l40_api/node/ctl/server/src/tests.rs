@@ -888,11 +888,10 @@ async fn kubernetes_node_reconciles_give_no_s3_volume_label_when_told_no() {
         shutdown.cancel();
 
         let volume = patch_bodies(&patches, "space-node-ctl-volumes");
+        let removal = r#"{"metadata":{"labels":{"space.pplx.net/s3-volumes":null}}}"#;
         assert!(
-            volume
-                .iter()
-                .all(|body| !body.contains("space.pplx.net/s3-volumes")),
-            "the Node was labelled: {volume:?}"
+            volume.iter().all(|body| body == removal),
+            "a patch did more than remove the label: {volume:?}"
         );
         assert_eq!(
             volume.is_empty(),
