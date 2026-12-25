@@ -5,6 +5,9 @@ exports_files(
     visibility = ["//bazel:__pkg__"],
 )
 
+# No crate depends on this crate. The visibility of lib, unit_test and integration_capability names this package; Bazel also lets //bazel see them, because the macros _space_rust_library and _space_rust_test of bazel/rust.bzl make them. A target in the package of another crate that names the library does not build.
+# gazelle:rust_visibility //crates/l10_foundation/ublk/transport:__pkg__
+
 space_rust_library(
     name = "lib",
     srcs = [
@@ -22,7 +25,7 @@ space_rust_library(
     crate_name = "pplx_space_ublk_transport",
     crate_root = "src/lib.rs",
     edition = "2024",
-    visibility = ["//visibility:public"],
+    visibility = ["//crates/l10_foundation/ublk/transport:__pkg__"],
     deps = [
         "//crates/l10_foundation/ublk/uapi:lib",
     ] + select({
@@ -42,9 +45,9 @@ space_rust_test(
     srcs = [
         "src/ctrl.rs",
         "src/ctrl/added_tests.rs",
-        "src/ctrl/tests.rs",
         "src/ctrl/port.rs",
         "src/ctrl/scripted_port.rs",
+        "src/ctrl/tests.rs",
         "src/lib.rs",
         "src/linux_cap.rs",
         "src/linux_cap/added_tests.rs",
@@ -63,7 +66,7 @@ space_rust_test(
     crate_name = "pplx_space_ublk_transport",
     crate_root = "src/lib.rs",
     edition = "2024",
-    visibility = ["//visibility:public"],
+    visibility = ["//crates/l10_foundation/ublk/transport:__pkg__"],
     deps = [
         "//crates/l10_foundation/ublk/uapi:lib",
     ] + select({
@@ -88,7 +91,7 @@ space_rust_test(
     crate_root = "tests/capability.rs",
     edition = "2024",
     tags = ["privileged-rbe"],
-    visibility = ["//visibility:public"],
+    visibility = ["//crates/l10_foundation/ublk/transport:__pkg__"],
     deps = [
         ":lib",
     ] + select({

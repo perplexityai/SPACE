@@ -1,4 +1,5 @@
-// Ported from AgentENV storage/ublk/src/ctrl.rs L109-198 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/ublk/src/ctrl.rs L109-163 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/ublk/src/ctrl.rs L173-198 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/ublk/src/ctrl.rs L202-214 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/ublk/src/ctrl.rs L225-595 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
@@ -74,15 +75,6 @@ impl<'a> UVMUblkCtrlBuilder<'a> {
 
     pub fn max_io_buf_bytes(mut self, io_buf_bytes: u32) -> Self {
         self.io_buf_bytes = io_buf_bytes;
-        self
-    }
-
-    pub fn zero_copy(mut self, zc: bool) -> Self {
-        if zc {
-            self.ctrl_flags |= ublk_sys::UBLK_F_AUTO_BUF_REG as u64;
-        } else {
-            self.ctrl_flags &= !(ublk_sys::UBLK_F_AUTO_BUF_REG as u64);
-        }
         self
     }
 

@@ -1,6 +1,11 @@
 # pplx-space-ublk-transport
 
-Pieces of a ublk server. No test of this crate needs a ublk device.
+Pieces of a ublk server. No test of this crate needs a ublk device. No crate
+of this repository depends on this crate and nothing calls it. In `BUILD.bazel`
+the `visibility` of `lib`, `unit_test` and `integration_capability` names this
+package. Bazel also lets the package `//bazel` see them, because the macros
+`_space_rust_library` and `_space_rust_test` of `bazel/rust.bzl` make them. A
+target in the package of another crate that names the library does not build.
 
 - `linux_cap`: read the capability sets of a process, take one capability
   out of the effective set of the calling thread, and set the sets and the
@@ -28,11 +33,7 @@ Pieces of a ublk server. No test of this crate needs a ublk device.
   the payload until the completion arrives and then frees it. A port leaks a
   payload only when the completion can never arrive, because the port itself
   is gone. No port in this crate reaches a kernel yet; the tests answer the
-  commands from a script. Plan for the port that reaches the kernel: the
-  send of the ring takes the box and calls a closure with the pointer that
-  the ring owns; the port builds the io_uring entry there, and does not
-  send a command whose `addr` differs from that pointer: it checks, or it
-  writes `addr` again from the pointer of the ring. Linux only.
+  commands from a script. Linux only.
 - `wait_for_ublk_dev`: wait until the block node of a device opens for
   reading. Linux only.
 
@@ -45,7 +46,7 @@ unchanged.
 
 | File here | Upstream file | sha256 of the upstream file |
 |---|---|---|
-| `src/ctrl.rs` | `storage/ublk/src/ctrl.rs`, lines 109 to 198, 202 to 214, 225 to 595 and 599 to 614 | `afde76a8174f67c5a83e14982325aae4b56af554be0fbfa44ce66161a099a231` |
+| `src/ctrl.rs` | `storage/ublk/src/ctrl.rs`, lines 109 to 163, 173 to 198, 202 to 214, 225 to 595 and 599 to 614 | `afde76a8174f67c5a83e14982325aae4b56af554be0fbfa44ce66161a099a231` |
 | `src/linux_cap.rs` | `crates/linux-cap/src/lib.rs` | `0e4d50d43383755a62b1a7509d3d1f8ab987aaac4916dcd78f69b68dfba1e599` |
 | `src/ublk_caps.rs` | `storage/ublk/src/ublk_caps.rs` | `39be28f8e6be4ca9640dc652d4d10de1b20fc5e9f0fb969236b2386af80a32e4` |
 | `src/wait.rs` | `storage/ublk/src/lib.rs`, lines 58 to 93 | `89a504fc7d683e1ee53afce4f9f18ecf5d718d1ce4ab3d749eb1f34d1ddc309f` |
@@ -133,15 +134,22 @@ Test names are module paths in this crate.
     boundary and that configuring the capabilities changes the calling thread
     only; `rustfmt` puts one `prctl` call on one line; the tests are in sibling
     files, by the test placement rule of this repository.
+14. The builder has no `zero_copy` method (upstream's lines 164 to 172). The
+    method only sets `UBLK_F_AUTO_BUF_REG`, and this crate has no server code
+    for the buffers of that flag, so a device made with it could not do I/O. The
+    carried test `ctrl::tests::user_recovery_toggles_recovery_and_reissue_flags`
+    sets another flag bit, `UBLK_F_UPDATE_SIZE`, in the private field
+    `ctrl_flags` in place of the call.
+    Test: `ctrl::added_tests::every_switch_on_gives_the_user_recovery_flags_and_no_zero_copy_flag`.
 
 ## Not ported
 
-T1 of the port has the capability functions and the control commands. It leaves
+This crate has the capability functions and the control commands. It leaves
 out of these files:
 
 - Zero copy (auto-registered buffers): no code here registers or uses such a
-  buffer, because nothing here does I/O. The builder keeps upstream's
-  `zero_copy` switch, which only sets the feature flag, and is off by default.
+  buffer, because nothing here does I/O. The builder's `zero_copy` switch is not
+  here (difference 14).
 - The startup recorder: it records the reads of a start for prefetch, and this
   crate has no read path.
 - Hot swap of the image: this crate has no target that holds an image.

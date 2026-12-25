@@ -92,7 +92,7 @@ fn the_handle_holds_the_builders_values_or_defaults_the_pid_and_the_cdev_path() 
         .nr_queues(3)
         .depth(64)
         .max_io_buf_bytes(4096)
-        .zero_copy(true)
+        .user_recovery(true)
         .owner_tag(0xfeed)
         .dev_id(7)
         .with_port(ScriptedCtrlPort::new([]));
@@ -104,7 +104,7 @@ fn the_handle_holds_the_builders_values_or_defaults_the_pid_and_the_cdev_path() 
     );
     assert_eq!(
         (info.dev_id, info.flags, info.ublksrv_flags),
-        (7, 1 << 11, 0xfeed)
+        (7, (1 << 3) | (1 << 4), 0xfeed)
     );
     assert_eq!(u32::try_from(info.ublksrv_pid).unwrap(), std::process::id());
     // The kernel fills the other fields; the handle starts with them at 0.
@@ -115,12 +115,17 @@ fn the_handle_holds_the_builders_values_or_defaults_the_pid_and_the_cdev_path() 
 }
 
 #[test]
-fn zero_copy_off_clears_its_bit_and_no_other() {
-    let both = UVMUblkCtrlBuilder::new()
-        .user_recovery(true)
-        .zero_copy(true);
-    assert_eq!(both.ctrl_flags, (1 << 3) | (1 << 4) | (1 << 11));
-    assert_eq!(both.zero_copy(false).ctrl_flags, (1 << 3) | (1 << 4));
+fn every_switch_on_gives_the_user_recovery_flags_and_no_zero_copy_flag() {
+    let flags = |builder: UVMUblkCtrlBuilder<'_>| {
+        builder.with_port(ScriptedCtrlPort::new([])).dev_info.flags
+    };
+    assert_eq!(flags(UVMUblkCtrlBuilder::new()), 0);
+
+    let every_switch = flags(UVMUblkCtrlBuilder::new().user_recovery(true));
+    assert_eq!(every_switch, ublk_caps::USER_RECOVERY_FLAGS);
+    let zero_copy =
+        u64::from(ublk_sys::UBLK_F_SUPPORT_ZERO_COPY) | u64::from(ublk_sys::UBLK_F_AUTO_BUF_REG);
+    assert_eq!(every_switch & zero_copy, 0);
 }
 
 #[tokio::test]
