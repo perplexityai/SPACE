@@ -138,9 +138,10 @@ impl From<PointName> for String {
 /// The caller keeps the counter and takes a number under the volume's lock, in
 /// the same hold as the call that gives it. Within one volume, whatever the
 /// sandbox or the name, each new point gets a number higher than every one given
-/// before, in the order the calls are made. A repeat of a call gives the number it gave
-/// the first time. A name whose [`note`](crate::note) was refused is given again
-/// with a new, higher number.
+/// before, in the order the calls are made. A repeat of a call gives the number
+/// it gave the first time. A name that [`note`](crate::note) refused as changed,
+/// not newest or for lack of room is given again with a new, higher number, if
+/// it is still wanted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PointOrder(u64);
@@ -320,8 +321,10 @@ pub enum InputError {
         name: PointName,
     },
     /// The point was not added: the removal of its name is owed, at its order
-    /// or a higher one.
-    #[error("a name was not added: its removal is owed")]
+    /// or a higher one, or the point was dropped and is not yet acknowledged.
+    /// Nothing of the call was written, its layers neither: the caller may
+    /// repeat it without the name.
+    #[error("a name was not added: it is removed or dropped")]
     PointRemoved {
         /// The name not added.
         name: PointName,

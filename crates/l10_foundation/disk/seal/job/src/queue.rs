@@ -277,18 +277,19 @@ pub(crate) fn note(job: &mut Job, input: &VolumeInput<'_>, new: NewPoint) -> Res
         return Ok(false);
     }
     if job.highest.is_some_and(|highest| order <= highest) {
-        let on_record = job.queue.iter().any(|entry| {
-            matches!(entry, Entry::Dropped(dropped) if dropped.sandbox == sandbox
-                && dropped.name == name
-                && dropped.order == order
-                && dropped.layer == layer)
+        let removed = job.queue.iter().any(|entry| match entry {
+            Entry::Drop(drop) => {
+                drop.sandbox == sandbox && drop.name == name && drop.order >= order
+            }
+            Entry::Dropped(dropped) => {
+                dropped.sandbox == sandbox
+                    && dropped.name == name
+                    && dropped.order == order
+                    && dropped.layer == layer
+            }
+            Entry::Layer(_) | Entry::Point(_) => false,
         });
-        if on_record {
-            return Ok(false);
-        }
-        let owed = drops(&job.queue)
-            .any(|drop| drop.sandbox == sandbox && drop.name == name && drop.order >= order);
-        return Err(if owed {
+        return Err(if removed {
             Refused::Removed(name)
         } else {
             Refused::NotKnown(name)

@@ -24,9 +24,13 @@
 //!
 //! Every point of a volume has a [`PointOrder`], a number the caller raises for
 //! each new point. The file keeps the highest one it has taken, and no list of
-//! finished points. So the caller must repeat a [`note`] until it answers `Ok`
-//! or [`InputError::PointNotKnown`] before it gives or removes a higher order
-//! of the same volume. `PointNotKnown` never means that the name was kept.
+//! finished points. So the caller must repeat a [`note`] until it answers `Ok`,
+//! [`InputError::PointRemoved`] or [`InputError::PointNotKnown`] before it gives
+//! or removes a higher order of the same volume. Neither of the two errors
+//! means that the name was kept, and neither call wrote anything: the caller
+//! may repeat it without the name to have its layers taken in. `PointRemoved`
+//! is the answer for a name whose removal is owed, or that was dropped and not
+//! yet acknowledged.
 //!
 //! Two limits follow from keeping one number:
 //!

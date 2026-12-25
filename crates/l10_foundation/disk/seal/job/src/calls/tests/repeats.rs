@@ -7,7 +7,7 @@ use super::removal_at;
 use crate::file::{self, Loaded, TEMPORARY_NAME};
 use crate::queue::Entry;
 use crate::test_support::{
-    NOW, fill_with_names, id, inode, input, job_dir, layer, name, order, point, point_at, sandbox,
+    NOW, fill_with_names, id, inode, input, job_dir, layer, name, order, point_at, sandbox,
     take_synced,
 };
 use crate::{
@@ -212,9 +212,11 @@ fn a_dropped_name_given_again_stays_dropped() {
         }];
         let reopened = JobDir::open(temporary.path(), Durability::Ephemeral).unwrap();
         let written = inode(&temporary);
-        let again = note(&reopened, &none, Some(point("k", Some(id(number)))), NOW).unwrap();
-        assert_eq!(again.dropped_points, record, "cut: {cut}");
+        let again = give(&reopened, &none, 1, "k", Some(number));
+        assert_eq!(again, "owed", "cut: {cut}");
         assert_eq!(inode(&temporary), written, "cut: {cut}");
+        let report = unsent(&dir, &none, NOW).unwrap().report;
+        assert_eq!(report.dropped_points, record, "cut: {cut}");
         assert_eq!(owing(&dir, &none).0, [] as [String; 0], "cut: {cut}");
         // Only the same four values are the record.
         assert_eq!(give(&dir, &none, 1, "k", Some(41)), "not known");
@@ -226,6 +228,24 @@ fn a_dropped_name_given_again_stays_dropped() {
         let report = acknowledge_dropped(&dir, &none, &record, NOW).unwrap();
         assert_eq!(report.dropped_points, [], "cut: {cut}");
     }
+}
+
+#[test]
+fn a_name_dropped_by_the_call_that_repeats_it_refuses_the_whole_call() {
+    let (temporary, dir) = job_dir();
+    let one = [layer(1)];
+    assert_eq!(give(&dir, &input(&one), 1, "k", Some(1)), "ok");
+    let written = inode(&temporary);
+    // Layer 1 has left and layer 2 is new.
+    let two = [layer(2)];
+    assert_eq!(give(&dir, &input(&two), 1, "k", Some(1)), "owed");
+    assert_eq!(inode(&temporary), written);
+    let report = note(&dir, &input(&two), None, NOW).unwrap();
+    assert_eq!(report.dropped_points.len(), 1);
+    assert_eq!(report.dropped_layers, [id(1)]);
+    let answer = unsent(&dir, &input(&two), NOW).unwrap();
+    assert_eq!(answer.points, []);
+    assert_eq!(answer.layers.len(), 1);
 }
 
 #[test]

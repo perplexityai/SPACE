@@ -43,7 +43,7 @@ fn save(dir: &JobDir, input: &VolumeInput<'_>, job: Job) -> Result<(), Error> {
 
 /// Takes in the layers of a new seal and, if given, a checkpoint name with
 /// its sandbox, its order and the layer it points at. When this returns `Ok`,
-/// the file holds both, or has the name on record as dropped.
+/// the file holds both.
 ///
 /// A name is sent on its own, after the rows of the layers queued before it.
 /// It may point at the newest layer of the input, at a layer that is not in
@@ -53,13 +53,14 @@ fn save(dir: &JobDir, input: &VolumeInput<'_>, job: Job) -> Result<(), Error> {
 /// A name is waiting for a sandbox and a layer: the same three with the same
 /// order are not queued twice, and giving them again is accepted even after
 /// newer layers. With a higher order the call fails with
-/// [`InputError::PointChanged`]. A name dropped and not yet acknowledged, given
-/// again with the same sandbox, order and layer, is not queued, and the call is
-/// `Ok` with the name among the [`Report`]'s dropped ones. Any other order that
-/// is not above the highest one taken adds nothing and fails:
-/// with [`InputError::PointRemoved`] when the removal of the name is owed, and
-/// with [`InputError::PointNotKnown`] otherwise. A call that fails writes
-/// nothing. The same name of another sandbox is another name.
+/// [`InputError::PointChanged`]. Any other order that is not above the highest
+/// one taken adds nothing and fails: with [`InputError::PointRemoved`] when the
+/// removal of the name is owed, or the name is dropped and not yet acknowledged
+/// (the same sandbox, order and layer), and with
+/// [`InputError::PointNotKnown`] otherwise. That holds too for a name that this
+/// very call finds dropped. A call that fails writes nothing, its layers
+/// included: the caller may repeat it without the name. The same name of
+/// another sandbox is another name.
 ///
 /// [`Error::Full`] means that nothing was written: neither the name nor the new
 /// layers of this call. The next call that writes takes those layers in.
