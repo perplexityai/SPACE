@@ -2,6 +2,12 @@
 //! sent, what a reply means for the volume, and the calls themselves. Each
 //! call is sent once. A caller that gets no clear answer is told that the
 //! outcome is unknown; it never learns that from a second send.
+//!
+//! Each call has a time limit, which its caller gives. The worker is told the
+//! limit as the deadline of the call, and the client waits no longer than the
+//! limit itself. No answer inside the limit is an unknown outcome too.
+use std::time::Duration;
+
 use pplx_space_guest_process::{normalize_volume_mount_subpath, validate_volume_mount_paths};
 
 use crate::connected::RuntimeClient;
@@ -11,8 +17,8 @@ use crate::proto::{
     detach_volume_response::Outcome as DetachOutcome,
 };
 
-/// Why a volume request is not sent. It names the field and never carries the
-/// text of a guest path.
+/// Why a volume request is not sent. It names the field, or says that the
+/// time limit is zero, and never carries the text of a guest path.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
 pub enum VolumeRequestError {
     #[error("missing {0}")]
@@ -25,7 +31,13 @@ pub enum VolumeRequestError {
     InvalidSubpath,
     #[error("{0} is not a UUID in lower case with hyphens")]
     NotAUuid(&'static str),
+    #[error("the time limit is zero")]
+    ZeroTimeLimit,
 }
+
+/// The longest time limit of a volume call. A longer one is cut to this: the
+/// deadline header of a call cannot carry every duration.
+const MAX_CALL_TIME: Duration = Duration::from_secs(60 * 60);
 
 /// The reason a failed attach leaves on its volume. [`Self::as_str`] is stable.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -209,26 +221,69 @@ fn detach_reply(
     }
 }
 
+/// Sends one request once, with `time_left` as the deadline of the call and as
+/// the longest wait for its answer. `send` is the call of `client` that takes
+/// the request.
+///
+/// A `time_left` of zero is an error, and nothing is sent. A `time_left` above
+/// [`MAX_CALL_TIME`] is cut to it. No answer in time gives the status
+/// DEADLINE_EXCEEDED, which each call reads as it reads a lost reply.
+async fn send_once<'c, Client, Request, Reply, Call>(
+    client: &'c mut Client,
+    request: Request,
+    time_left: Duration,
+    send: impl FnOnce(&'c mut Client, tonic::Request<Request>) -> Call,
+) -> Result<Result<tonic::Response<Reply>, tonic::Status>, VolumeRequestError>
+where
+    Call: Future<Output = Result<tonic::Response<Reply>, tonic::Status>>,
+{
+    if time_left.is_zero() {
+        return Err(VolumeRequestError::ZeroTimeLimit);
+    }
+    let time_left = time_left.min(MAX_CALL_TIME);
+    let mut call = tonic::Request::new(request);
+    call.set_timeout(time_left);
+    Ok(tokio::time::timeout(time_left, send(client, call))
+        .await
+        .unwrap_or_else(|_| {
+            Err(tonic::Status::deadline_exceeded(
+                "no answer inside the time limit",
+            ))
+        }))
+}
+
 impl RuntimeClient {
-    /// Checks the request and sends it once. An error means that nothing was
-    /// sent. A worker that predates the call answers LIVE_ATTACH_UNSUPPORTED;
-    /// a lost or unreadable reply answers ATTACH_OUTCOME_UNKNOWN, after which
-    /// only the same request to the same worker can tell what happened.
+    /// Checks the request and sends it once, with `time_left` as the deadline
+    /// of the call and as the longest this function waits. An error means
+    /// that nothing was sent: the request failed its check, or `time_left` is
+    /// zero. A worker that predates the call answers LIVE_ATTACH_UNSUPPORTED.
+    /// No answer in time and a lost or unreadable reply answer
+    /// ATTACH_OUTCOME_UNKNOWN, after which only the same request to the same
+    /// worker can tell what happened.
     pub async fn attach_volume_once(
         &mut self,
         request: AttachVolumeRequest,
+        time_left: Duration,
     ) -> Result<AttachVolumeResponse, VolumeRequestError> {
         request.validate()?;
-        Ok(attach_reply(self.attach_volume(request).await))
+        let sent = send_once(&mut self.worker, request, time_left, |worker, call| {
+            worker.attach_volume(call)
+        });
+        Ok(attach_reply(sent.await?))
     }
 
-    /// As [`Self::attach_volume_once`]: a lost reply never means "detached".
+    /// As [`Self::attach_volume_once`]: no answer in time and a lost reply
+    /// never mean "detached".
     pub async fn detach_volume_once(
         &mut self,
         request: DetachVolumeRequest,
+        time_left: Duration,
     ) -> Result<DetachVolumeResponse, VolumeRequestError> {
         request.validate()?;
-        Ok(detach_reply(self.detach_volume(request).await))
+        let sent = send_once(&mut self.worker, request, time_left, |worker, call| {
+            worker.detach_volume(call)
+        });
+        Ok(detach_reply(sent.await?))
     }
 }
 
