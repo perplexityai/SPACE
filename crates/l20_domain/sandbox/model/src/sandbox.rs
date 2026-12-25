@@ -2347,6 +2347,7 @@ pub enum SandboxQuarantineReasonCode {
     Unspecified,
     RuntimeProbeInconsistent,
     SuspendSnapshotPublicationFailed,
+    VolumeSealFailed,
     OrphanedSandboxRowMissing,
     CreateInterrupted,
     ColdActivationInterrupted,
@@ -2436,6 +2437,7 @@ impl SandboxQuarantineReasonCode {
             Self::Unspecified => "unspecified",
             Self::RuntimeProbeInconsistent => "runtime_probe_inconsistent",
             Self::SuspendSnapshotPublicationFailed => "suspend_snapshot_publication_failed",
+            Self::VolumeSealFailed => "volume_seal_failed",
             Self::OrphanedSandboxRowMissing => "orphaned_sandbox_row_missing",
             Self::CreateInterrupted => "create_interrupted",
             Self::ColdActivationInterrupted => "cold_activation_interrupted",
@@ -2487,6 +2489,7 @@ impl SandboxQuarantineReasonCode {
             Self::Unspecified
             | Self::RuntimeProbeInconsistent
             | Self::SuspendSnapshotPublicationFailed
+            | Self::VolumeSealFailed
             | Self::CreateInterrupted
             | Self::ColdActivationInterrupted
             | Self::RestoreActivationInterrupted
@@ -2525,6 +2528,7 @@ impl FromStr for SandboxQuarantineReasonCode {
             "unspecified" => Ok(Self::Unspecified),
             "runtime_probe_inconsistent" => Ok(Self::RuntimeProbeInconsistent),
             "suspend_snapshot_publication_failed" => Ok(Self::SuspendSnapshotPublicationFailed),
+            "volume_seal_failed" => Ok(Self::VolumeSealFailed),
             "orphaned_sandbox_row_missing" => Ok(Self::OrphanedSandboxRowMissing),
             "create_interrupted" => Ok(Self::CreateInterrupted),
             "cold_activation_interrupted" => Ok(Self::ColdActivationInterrupted),

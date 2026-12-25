@@ -3226,6 +3226,7 @@ fn _all_reasons_listed(reason: pplx_space_sandbox_model::SandboxQuarantineReason
         Reason::Unspecified
         | Reason::RuntimeProbeInconsistent
         | Reason::SuspendSnapshotPublicationFailed
+        | Reason::VolumeSealFailed
         | Reason::OrphanedSandboxRowMissing
         | Reason::CreateInterrupted
         | Reason::ColdActivationInterrupted
@@ -3270,6 +3271,7 @@ async fn orphan_restore_declines_a_plan_for_a_different_quarantine_reason() {
         Reason::Unspecified,
         Reason::RuntimeProbeInconsistent,
         Reason::SuspendSnapshotPublicationFailed,
+        Reason::VolumeSealFailed,
         Reason::CreateInterrupted,
         Reason::ColdActivationInterrupted,
         Reason::RestoreActivationInterrupted,
