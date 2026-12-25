@@ -32,9 +32,12 @@ fn a_boot_id_that_is_not_a_uuid_or_cannot_be_read_is_absent() {
     }
 }
 
-/// The path the kernel serves the boot id at.
+/// The path the kernel serves the boot id at. The kernel also serves a UUID
+/// that is new at every read, so reading a UUID once is not enough.
 #[cfg(target_os = "linux")]
 #[test]
-fn the_kernel_boot_id_can_be_read() {
-    assert!(read(&KernelBootId).is_some());
+fn the_kernel_boot_id_can_be_read_and_stays_the_same() {
+    let first = read(&KernelBootId);
+    assert!(first.is_some());
+    assert_eq!(read(&KernelBootId), first);
 }
