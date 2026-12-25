@@ -1699,7 +1699,6 @@ async fn editor_keys_match_the_rate_limiter_on_the_shared_router() -> TestResult
             request.uri().path(),
             Some(matched.as_str()),
         )
-        .unwrap()
     }
 
     let state = test_state().await;
@@ -1802,6 +1801,62 @@ async fn an_enforced_spent_rate_limit_refuses_its_routes_before_auth() -> TestRe
         assert_ne!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{uri}");
     }
     // Health checks are never limited.
+    let health = send_unauthenticated(&app, Method::GET, "/healthz".to_string()).await?;
+    assert_eq!(health.status(), StatusCode::OK);
+    Ok(())
+}
+
+/// Requests that match no route share the `_UNMATCHED` bucket across paths,
+/// mounts, methods and credentials, and matched routes don't draw on it.
+#[tokio::test]
+async fn unmatched_routes_share_one_rate_limit_bucket() -> TestResult {
+    use pplx_space_request_rate_limits::RateLimitMode;
+
+    let Some((_redis, limiter)) =
+        one_token_limiter(RateLimitMode::Enforce, &["_UNMATCHED"]).await?
+    else {
+        return Ok(());
+    };
+    let mut state = test_state().await;
+    state.request_rate_limiter = limiter;
+    let app = rate_limited_test_router(state);
+
+    let first = send_with_credential(
+        &app,
+        Method::GET,
+        "/v1/unknown-a".to_string(),
+        RATE_LIMIT_TEST_KEY,
+    )
+    .await?;
+    assert_ne!(first.status(), StatusCode::TOO_MANY_REQUESTS);
+    for (method, uri, native) in [
+        (Method::GET, "/v1/unknown-b", true),
+        (Method::POST, "/api/v1/unknown-c", true),
+        (Method::GET, "/e2b/api/unknown-d", false),
+        (Method::from_bytes(b"ZZZ")?, "/v1/unknown-e", true),
+    ] {
+        let response = send_with_credential(&app, method, uri.to_string(), "e2b_rl_other").await?;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{uri}");
+        assert!(
+            response.headers().contains_key(header::RETRY_AFTER),
+            "{uri}"
+        );
+        // Only a native refusal carries a request id.
+        assert_eq!(
+            response.headers().contains_key("x-request-id"),
+            native,
+            "{uri}"
+        );
+    }
+
+    let matched = send_with_credential(
+        &app,
+        Method::GET,
+        "/v1/sandboxes".to_string(),
+        RATE_LIMIT_TEST_KEY,
+    )
+    .await?;
+    assert_ne!(matched.status(), StatusCode::TOO_MANY_REQUESTS);
     let health = send_unauthenticated(&app, Method::GET, "/healthz".to_string()).await?;
     assert_eq!(health.status(), StatusCode::OK);
     Ok(())

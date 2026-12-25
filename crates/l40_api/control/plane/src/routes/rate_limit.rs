@@ -30,6 +30,9 @@ use super::{ApiHttpSpanMetadata, session_auth};
 use crate::e2b::errors::E2bApiError;
 
 const KEY_PREFIX: &str = "space:rate_limit";
+/// The route key of every request that matched no route, whatever its path
+/// and method.
+pub(super) const UNMATCHED_ROUTE_KEY: &str = "_UNMATCHED";
 /// A take slower than this fails open.
 const TAKE_TIMEOUT: Duration = Duration::from_millis(50);
 
@@ -146,12 +149,7 @@ pub(super) async fn limit_request_rate(
         .extensions()
         .get::<MatchedPath>()
         .map(MatchedPath::as_str);
-    // A request no route matched is never limited: it reaches only the
-    // fallback, which does no work, and keying it by its raw path would let
-    // a caller mint keys.
-    let Some(route) = request_route(request.method(), request.uri().path(), matched) else {
-        return next.run(request).await;
-    };
+    let route = request_route(request.method(), request.uri().path(), matched);
     let (key, quota) = inner.limits.bucket(&inner.key_prefix, &route);
     // Fails open: a store error admits.
     let (decision, wait) = match charge(&inner.bucket, &[(&key, quota)]).await {
@@ -191,17 +189,18 @@ pub(super) fn retry_after(wait: Duration) -> Duration {
 /// The request's route key: its method and the route template the
 /// `http.server` span records as `http.route`, such as
 /// `POST /v2/sandboxes/{sandboxID}/connect` or, for a native action route,
-/// `POST /v1/sandboxes/{sandbox_id}:wake`. `None` when no route matched.
+/// `POST /v1/sandboxes/{sandbox_id}:wake`.
+/// Requests that match no route share [`UNMATCHED_ROUTE_KEY`], so their raw
+/// paths never become keys or metric tags.
+///
 /// A matched path still takes any method and an extension method still
 /// reaches auth, so every extension method shares one `_OTHER` key per route
 /// (OpenTelemetry's spelling): limited, without letting a caller mint keys
 /// and metric tags.
-pub(super) fn request_route(
-    method: &Method,
-    raw_path: &str,
-    matched: Option<&str>,
-) -> Option<String> {
-    let matched = matched?;
+pub(super) fn request_route(method: &Method, raw_path: &str, matched: Option<&str>) -> String {
+    let Some(matched) = matched else {
+        return UNMATCHED_ROUTE_KEY.to_owned();
+    };
     let label = match *method {
         Method::GET
         | Method::HEAD
@@ -216,7 +215,7 @@ pub(super) fn request_route(
     };
     let (_, route) =
         ApiHttpSpanMetadata.span_path_and_route(method, &HeaderMap::new(), raw_path, Some(matched));
-    Some(format!("{label} {route}"))
+    format!("{label} {route}")
 }
 
 /// A refusal in the error shape of the API the path belongs to: native under

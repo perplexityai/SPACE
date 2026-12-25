@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::{ApiRateLimiter, refused_response, request_route, retry_after};
+use super::{ApiRateLimiter, UNMATCHED_ROUTE_KEY, refused_response, request_route, retry_after};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt as _;
 use pplx_space_request_rate_limits::{RateLimitMode, RequestRateLimitConfig};
@@ -68,19 +68,28 @@ fn requests_are_keyed_by_their_span_http_route() {
         ),
     ] {
         assert_eq!(
-            request_route(&method, raw, Some(matched)).as_deref(),
-            Some(expected),
+            request_route(&method, raw, Some(matched)),
+            expected,
             "{raw}"
         );
     }
 }
 
 #[test]
-fn an_unmatched_request_has_no_route_key() {
-    assert_eq!(
-        request_route(&Method::GET, "/no/such/route/123", None),
-        None
-    );
+fn unmatched_requests_share_one_route_key() {
+    let ext = Method::from_bytes(b"ZZZ").expect("method");
+    for (method, raw) in [
+        (Method::GET, "/no/such/route/123"),
+        (Method::POST, "/v1/does-not-exist"),
+        (Method::DELETE, "/e2b/api/unknown"),
+        (ext, "/api/v1/random-path"),
+    ] {
+        assert_eq!(
+            request_route(&method, raw, None),
+            UNMATCHED_ROUTE_KEY,
+            "{method} {raw}"
+        );
+    }
 }
 
 /// A native refusal never reaches the native routes' request-id layer, yet
