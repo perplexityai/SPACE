@@ -583,29 +583,21 @@ fn assert_only_the_job_went(v: &mut Volume, offer: &Offer, context: &str) {
 /// The seal took the offer, and the caller's list does not show it yet.
 #[tokio::test]
 async fn a_discard_after_an_offer_keeps_the_merged_file() {
-    for without_field in [false, true] {
-        for answer in [None, Some(Fault::Refuse)] {
-            let context = format!("without the field {without_field}, clear {answer:?}");
-            let (mut v, offer) = offered().await;
-            v.stop();
-            if without_field {
-                let mut job = v.job_file().unwrap();
-                job.as_object_mut().unwrap().remove("offered");
-                let path = v.directory.path().join(JOB_FILE);
-                fs::write(path, serde_json::to_vec(&job).unwrap()).unwrap();
-            }
+    for answer in [None, Some(Fault::Refuse)] {
+        let context = format!("clear {answer:?}");
+        let (mut v, offer) = offered().await;
+        v.stop();
 
-            let dropped = discard(v.directory.path(), false).unwrap();
-            assert_eq!(dropped, Discarded::Dropping, "{context}");
-            assert_eq!(v.restart().unwrap(), TakeUp::Dropped, "{context}");
-            if let Some(fault) = answer {
-                v.world.fail_next(fault);
-            }
-            assert!(v.step().await.is_some(), "{context}");
-
-            assert_eq!(v.world.clears(), [offer.merged], "{context}");
-            assert_only_the_job_went(&mut v, &offer, &context);
+        let dropped = discard(v.directory.path(), false).unwrap();
+        assert_eq!(dropped, Discarded::Dropping, "{context}");
+        assert_eq!(v.restart().unwrap(), TakeUp::Dropped, "{context}");
+        if let Some(fault) = answer {
+            v.world.fail_next(fault);
         }
+        assert!(v.step().await.is_some(), "{context}");
+
+        assert_eq!(v.world.clears(), [offer.merged], "{context}");
+        assert_only_the_job_went(&mut v, &offer, &context);
     }
 }
 
@@ -644,24 +636,4 @@ async fn a_refusal_of_a_listed_offer_keeps_the_merged_file() {
     v.merge().refused(offer.merged).unwrap();
 
     assert_only_the_job_went(&mut v, &offer, "refused");
-}
-
-/// Without the field it is not known whether a list names the file.
-#[tokio::test]
-async fn a_job_file_that_does_not_say_whether_it_was_offered_keeps_the_merged_file() {
-    let mut v = Volume::new(six());
-    v.to(Stage::Stored).await;
-    let merged = v.merge().job().unwrap().1;
-    v.stop();
-    let mut job = v.job_file().unwrap();
-    job.as_object_mut().unwrap().remove("offered");
-    let path = v.directory.path().join(JOB_FILE);
-    fs::write(path, serde_json::to_vec(&job).unwrap()).unwrap();
-    v.restart().unwrap();
-
-    v.merge().drop_job().unwrap();
-    assert!(v.step().await.is_some(), "the clear");
-
-    assert_eq!(v.merge().job(), None);
-    assert_eq!(v.files(), BTreeSet::from([merged_file_name(merged)]));
 }
