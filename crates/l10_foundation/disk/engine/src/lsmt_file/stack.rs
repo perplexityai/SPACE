@@ -30,8 +30,9 @@ pub async fn create_file_rw(args: LayerInfo) -> Result<LSMTFile> {
     .await
 }
 
-/// Do not write an older file object of the same two files after this call, and have no write of
-/// it waiting: a write that this file has acknowledged could be lost.
+/// One open for write at a time; the caller holds the lock. Do not write an older file object
+/// of the same two files after this call, and have no write of it waiting: a write that this
+/// file has acknowledged could be lost.
 pub async fn open_file_rw(
     fdata: Arc<dyn VirtualFile>,
     findex: Option<Arc<dyn VirtualFile>>,
@@ -190,9 +191,22 @@ async fn verify_layer_order(
 // NOTE: the lower_layers.layers order is as following:
 // [top layer, top - 1 layer, ... , bottom layer].
 // Top means the newest (the direct parent of upper) and the bottom means the oldest (base layer).
-/// The returned file opens the files of `upper_layer` again, after its write tasks have
-/// ended. Do not write `upper_layer` after this call: the two would give out the same
-/// places of the files.
+/// The returned file opens the files of `upper_layer` again. The call waits for the writes,
+/// seals and syncs of `upper_layer` that are in flight, and for an undo of its files, and
+/// holds back the writes, seals and syncs that come while it runs. It also holds back the
+/// reads of a hybrid or sparse upper; a read of a log-structured upper does not wait. The
+/// call has no time limit: it waits as long as a write, a seal, a sync or an undo that
+/// hangs. When it succeeds, every later write, seal and sync of `upper_layer` is an error,
+/// also one that was waiting. When it fails or its future is dropped, `upper_layer` goes
+/// on as before. The mark is in that object only: it does not stop another open of the
+/// same files.
+///
+/// `upper_layer` still answers reads, from its index as it was at the call, and with no
+/// lower layers, since it has none: a block that it did not hold reads as zeros. A block
+/// that it held reads, for a log-structured upper, as it was at the call. A hybrid or
+/// sparse upper writes such a block in place, so the read gives what the returned file
+/// wrote there, and while that write runs it can give a mix of old and new bytes. One read
+/// can so give new bytes, old bytes and zeros together. Move reads to the returned file.
 pub async fn stack_files(
     upper_layer: &LSMTFile,
     lower_layers: &LSMTReadOnlyFile,
@@ -215,6 +229,9 @@ pub async fn stack_files(
         upper_layer.lower_count() == 0,
         "stack_files: the write file has lower layers already"
     );
+    // Not in the ported source: held to the end, so that no call of the first object runs
+    // beside the open of the second one.
+    let _held = upper_layer.hold_for_stack().await;
     // Not in the ported source: the second object over the files would not know that the
     // first one is sealed.
     upper_layer.ensure_can_be_stacked()?;
@@ -246,6 +263,8 @@ pub async fn stack_files(
     if upper_layer.took_write() {
         stacked.took_write.store(true, Ordering::SeqCst);
     }
+    // After the last call that can fail: a refused or dropped stack changes nothing.
+    upper_layer.mark_replaced();
     Ok(stacked)
 }
 

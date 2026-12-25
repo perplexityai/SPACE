@@ -24,7 +24,7 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
-use tokio::sync::{Mutex, Notify, RwLock, RwLockWriteGuard, watch};
+use tokio::sync::{Mutex, MutexGuard, Notify, RwLock, RwLockWriteGuard, watch};
 use uuid::Uuid;
 use zerocopy::little_endian::U64;
 use zerocopy::{FromBytes, IntoBytes};
@@ -671,6 +671,12 @@ impl std::ops::Deref for LSMTFile {
     }
 }
 
+/// What `LSMTFile::hold_for_stack` holds.
+pub(super) struct StackHold<'a> {
+    _ranges: InflightExclusiveGuard,
+    _sync: MutexGuard<'a, ()>,
+}
+
 /// The fields of an [`LSMTFile`].
 pub struct LsmtState {
     pub(super) index: Arc<RwLock<ComboIndex>>,
@@ -691,7 +697,10 @@ pub struct LsmtState {
     stopped_unwritten: AtomicBool,
     /// Set when a sync of this file fails or is dropped; never cleared. `sync` says why.
     sync_failed: AtomicBool,
-    /// Held over a `sync`, and by `close_seal` while it decides whether it may seal.
+    /// Set by `stack_files` when a second object has the files; never cleared.
+    replaced: AtomicBool,
+    /// Held over a `sync` and over `stack_files`, and by `close_seal` while it decides
+    /// whether it may seal.
     sync_lock: Mutex<()>,
     pub(super) max_io_size: AtomicUsize,
     /// The order of uuids is similar to [layers][Self::layers]
@@ -961,6 +970,7 @@ impl LSMTFile {
             took_write: AtomicBool::new(took_write),
             stopped_unwritten: AtomicBool::new(false),
             sync_failed: AtomicBool::new(false),
+            replaced: AtomicBool::new(false),
             sync_lock: Mutex::new(()),
             max_io_size: AtomicUsize::new(MAX_IO_SIZE),
             uuids,
@@ -1083,6 +1093,7 @@ impl LSMTFile {
             took_write: AtomicBool::new(false),
             stopped_unwritten: AtomicBool::new(false),
             sync_failed: AtomicBool::new(false),
+            replaced: AtomicBool::new(false),
             sync_lock: Mutex::new(()),
             max_io_size: AtomicUsize::new(MAX_IO_SIZE),
             uuids: vec![uuid],
@@ -1526,6 +1537,7 @@ impl LSMTFile {
     /// Not in the ported source, which looks at this in the write itself: the refusals
     /// of a write, before a byte is copied.
     fn check_write(&self, offset: u64, total_len: usize) -> Result<()> {
+        self.ensure_not_replaced()?;
         self.ensure_not_stopped()?;
         ensure!(!self.sealed.load(Ordering::Acquire), "File is sealed.");
         ensure!(
@@ -1802,6 +1814,7 @@ impl LSMTFile {
         let start_blk = offset / ALIGNMENT;
         let end_blk = start_blk + data.len() as u64 / ALIGNMENT;
         let range = self.inflight.acquire_write(start_blk, end_blk).await;
+        self.ensure_not_replaced()?;
         self.ensure_not_stopped()?;
         ensure!(!self.sealed.load(Ordering::Acquire), "File is sealed.");
         ensure!(
@@ -1921,6 +1934,7 @@ impl LSMTFile {
         // The lock is taken first, so that no await is between the checks and the flag.
         {
             let _no_sync = self.sync_lock.lock().await;
+            self.ensure_not_replaced()?;
             ensure!(
                 !self.stopped_unwritten.load(Ordering::SeqCst),
                 "the file was stopped while it held nothing: it must not become a layer"
@@ -2061,6 +2075,7 @@ impl LSMTFile {
     /// The call waits for every write in flight. The flag is in memory, in this object.
     pub async fn stop_writes_if_unwritten(&self) -> Result<bool> {
         let _exclusive = self.inflight.acquire_exclusive().await;
+        self.ensure_not_replaced()?;
         self.rw_data_file.wait_for_pool_writes().await;
 
         let created_end = if self.file_type == LSMTFileType::SparseReadWrite {
@@ -2088,9 +2103,36 @@ impl LSMTFile {
         Ok(())
     }
 
+    /// Not in the ported source: holds back the writes, seals and syncs of this object,
+    /// and the reads of a hybrid or sparse upper, after those in flight have ended, while
+    /// `stack_files` opens its files again. A drop of the answer lets them go on.
+    pub(super) async fn hold_for_stack(&self) -> StackHold<'_> {
+        // The ranges first, as `sync_for_undo`, which syncs while it holds them.
+        let ranges = self.inflight.acquire_exclusive().await;
+        let sync = self.sync_lock.lock().await;
+        StackHold {
+            _ranges: ranges,
+            _sync: sync,
+        }
+    }
+
+    /// For `stack_files`, once the second object is open and while it holds this one.
+    pub(super) fn mark_replaced(&self) {
+        self.replaced.store(true, Ordering::SeqCst);
+    }
+
+    fn ensure_not_replaced(&self) -> Result<()> {
+        ensure!(
+            !self.replaced.load(Ordering::SeqCst),
+            "the file was stacked: the object that stack_files returned has its files"
+        );
+        Ok(())
+    }
+
     /// Not in the ported source: what this object refuses and a second object over its
     /// files would not know.
     pub(super) fn ensure_can_be_stacked(&self) -> Result<()> {
+        self.ensure_not_replaced()?;
         ensure!(
             !self.sync_failed.load(Ordering::Acquire),
             "stack_files: a sync of the write file has failed"
@@ -2421,6 +2463,7 @@ impl VirtualFile for LSMTFile {
     /// file that is opened again does not know of it.
     async fn sync(&self) -> Result<()> {
         let _one_at_a_time = self.sync_lock.lock().await;
+        self.ensure_not_replaced()?;
         ensure!(
             !self.sync_failed.load(Ordering::Acquire),
             "An earlier sync of this file failed."

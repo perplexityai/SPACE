@@ -32,7 +32,7 @@ const SHORT: Duration = Duration::from_millis(50);
 const TAIL_END: u64 = 20480;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Call {
+pub(super) enum Call {
     Write,
     Truncate,
     Size,
@@ -40,7 +40,7 @@ enum Call {
 }
 
 /// A file that can hold one call until it is released, and can fail a call.
-struct Gate {
+pub(super) struct Gate {
     inner: Arc<LocalFile>,
     held: parking_lot::Mutex<Option<Call>>,
     reached: Notify,
@@ -57,7 +57,7 @@ struct Gate {
 }
 
 impl Gate {
-    fn new(inner: Arc<LocalFile>) -> Arc<Self> {
+    pub(super) fn new(inner: Arc<LocalFile>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             held: parking_lot::Mutex::new(None),
@@ -81,8 +81,26 @@ impl Gate {
         self.calls.fetch_add(1, Ordering::SeqCst) == self.fail_at.load(Ordering::SeqCst)
     }
 
-    fn hold(&self, call: Call) {
+    pub(super) fn hold(&self, call: Call) {
         *self.held.lock() = Some(call);
+    }
+
+    /// Returns when the held call has come.
+    pub(super) async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    pub(super) fn release(&self) {
+        self.release.notify_one();
+    }
+
+    pub(super) fn fail_syncs(&self) {
+        self.fail_sync.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn fail_next_call(&self) {
+        let next = self.io_calls.load(Ordering::SeqCst);
+        self.io_fail_at.store(next, Ordering::SeqCst);
     }
 
     fn io(&self) -> Result<()> {
@@ -972,7 +990,7 @@ async fn sync_for_undo_gives_no_lengths_after_its_time_limit() {
 }
 
 /// The walk of the cause chain that a caller makes.
-fn undo_sync_error(error: &FileError) -> Option<&UndoSyncError> {
+pub(super) fn undo_sync_error(error: &FileError) -> Option<&UndoSyncError> {
     let top: &(dyn Error + 'static) = error;
     std::iter::successors(Some(top), |&cause| cause.source())
         .find_map(|cause| cause.downcast_ref::<UndoSyncError>())
