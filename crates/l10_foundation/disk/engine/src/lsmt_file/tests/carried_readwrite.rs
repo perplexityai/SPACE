@@ -4,22 +4,27 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L570-583 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L585-637 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L665-681 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L682-697 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L794-862 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L1125-1205 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L1336-1360 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L1494-1538 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L1540-1607 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L2391-2408 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L2537-2627 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L2859-2876 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L2961-3033 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L3184-3202 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L3610-3706 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L3707-3749 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L3848-3904 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L3952-4012 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L4013-4046 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L5048-5077 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 //! Upstream tests of the read-write file that call only what is in this crate, with the
-//! helpers of the source that they call. The two tests of direct I/O take their directory
+//! helpers of the source that they call. The three tests of direct I/O take their directory
 //! from `disk_tempdir` and call the probe `direct_io_is_refused` first.
 
 use crate::lsmt_file::backend::local::LocalFile;
@@ -979,4 +984,141 @@ async fn test_hybrid_disjoint_writes_run_concurrently_without_index_lock() {
         lsmt.read_at(4096, 4096).await.unwrap().as_ref(),
         &[0xB2; 4096]
     );
+}
+
+async fn load_base_index(data_file: Arc<LocalFile>) -> ReadOnlyIndex {
+    let size = data_file.size().await.unwrap();
+    let trailer = verify_ht(&(data_file.clone() as Arc<dyn VirtualFile>), true, size)
+        .await
+        .unwrap();
+
+    let mappings = load_index_and_reset_tags(
+        &(data_file as Arc<dyn VirtualFile>),
+        trailer.index_offset.get(),
+        trailer.index_size.get() as usize,
+    )
+    .await
+    .expect("Failed to load mappings");
+
+    ReadOnlyIndex::new(mappings).unwrap()
+}
+
+#[tokio::test]
+async fn test_close_seal() {
+    let temp_dir = TempDir::new().unwrap();
+    let (f_data, f_index, lsmt) = create_lsmt_env(&temp_dir, 1024 * 1024).await;
+
+    lsmt.write_at(0, &[1u8; 512]).await.unwrap();
+
+    lsmt.close_seal().await.unwrap();
+
+    let data_size = f_data.size().await.unwrap();
+    assert!(data_size > 4096);
+
+    let result = open_lsmt_env(f_data, f_index, vec![]).await;
+    assert!(
+        result.is_err(),
+        "Should forbid opening sealed file in RW mode"
+    );
+}
+
+#[tokio::test]
+async fn test_prevent_rw_open_on_sealed() {
+    let temp_dir = TempDir::new().unwrap();
+    let vsize = 1024 * 1024;
+    let (f_data, f_index, lsmt) = create_lsmt_env(&temp_dir, vsize).await;
+
+    lsmt.write_at(0, &[0xCC; 512]).await.unwrap();
+
+    lsmt.close_seal().await.unwrap();
+
+    let rw_reopen_result =
+        LSMTFile::open(f_data.clone(), Some(f_index.clone()), None, vec![]).await;
+
+    assert!(
+        rw_reopen_result.is_err(),
+        "Should forbid opening a sealed file in RW mode"
+    );
+}
+
+#[tokio::test]
+async fn test_lsmt_readonly_read_at_into() {
+    // Create and seal a base layer with some data
+    let base_dir = TempDir::new().unwrap();
+    let vsize = 64 * 1024u64;
+    let (f_data, _f_index, lsmt) = create_lsmt_env(&base_dir, vsize).await;
+
+    let data_a = vec![0xAA; 4096];
+    let data_b = vec![0xBB; 512];
+    lsmt.write_at(0, &data_a).await.unwrap();
+    lsmt.write_at(8192, &data_b).await.unwrap();
+    lsmt.close_seal().await.unwrap();
+    drop(lsmt);
+
+    let base_ro_index = load_base_index(f_data.clone()).await;
+
+    // Create a raw file that serves as the base layer's data
+    let raw_base_path = base_dir.path().join("base.raw");
+    let raw_base_file = Arc::new(LocalFile::new(&raw_base_path).unwrap());
+    raw_base_file.write_at(0, &data_a).await.unwrap();
+    raw_base_file.write_at(8192, &data_b).await.unwrap();
+
+    // Create a proper upper LSMT layer (in a separate dir to avoid name collision)
+    let upper_dir = TempDir::new().unwrap();
+    let (upper_data, upper_index, upper_lsmt) = create_lsmt_env(&upper_dir, vsize).await;
+    drop(upper_lsmt);
+
+    let stacked = LSMTFile::open(
+        upper_data,
+        Some(upper_index),
+        Some(Arc::new(base_ro_index)),
+        vec![raw_base_file],
+    )
+    .await
+    .unwrap();
+
+    // Reads go through the base (LSMTReadOnlyFile) layer
+    assert_read_at_into_matches(&stacked, 0, 4096).await;
+    assert_read_at_into_matches(&stacked, 8192, 512).await;
+    assert_read_at_into_matches(&stacked, 0, 16384).await;
+    // Hole
+    assert_read_at_into_matches(&stacked, 4096, 4096).await;
+}
+
+/// Write several blocks, then call `close_seal`.  The seal writes the index
+/// and a 4096-byte trailer to the O_DIRECT data file — both already
+/// 512-aligned — and must succeed.  Afterwards, attempting to re-open the
+/// sealed file in RW mode must fail (sealed guard), confirming the trailer
+/// was written and readable via the direct-IO path.
+#[tokio::test]
+async fn test_direct_io_close_seal() {
+    let temp = disk_tempdir().unwrap();
+    if direct_io_is_refused("test_direct_io_close_seal", temp.path()) {
+        return;
+    }
+    let vsize = 64 * 1024 * 1024u64;
+
+    let (f_data, f_index, lsmt) = create_lsmt_env_direct_io(&temp, vsize).await;
+
+    // Write a few 512-byte blocks at different offsets.
+    lsmt.write_at(0, &vec![0x11_u8; 512])
+        .await
+        .expect("write block 0");
+    lsmt.write_at(512, &vec![0x22_u8; 512])
+        .await
+        .expect("write block 1");
+    lsmt.write_at(4096, &vec![0x33_u8; 512])
+        .await
+        .expect("write block 2");
+
+    lsmt.close_seal()
+        .await
+        .expect("close_seal on direct-io file");
+    drop(lsmt);
+
+    // The sealed file must be rejected when re-opened in RW mode.
+    match LSMTFile::open(f_data, Some(f_index), None, vec![]).await {
+        Err(e) => assert_err_contains(&e, "Cannot open a Sealed LSMT file in RW mode"),
+        Ok(_) => panic!("sealed file must not open in RW mode"),
+    }
 }

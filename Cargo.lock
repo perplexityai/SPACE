@@ -6816,6 +6816,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures-util",
+ "hex",
  "libc",
  "nix 0.31.3",
  "parking_lot",

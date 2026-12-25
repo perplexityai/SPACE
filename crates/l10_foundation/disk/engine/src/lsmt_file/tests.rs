@@ -42,6 +42,9 @@ mod port_release_space;
 #[cfg(target_os = "linux")]
 mod port_reserve_space;
 #[cfg(target_os = "linux")]
+mod port_seal;
+#[cfg(target_os = "linux")]
+mod port_seal_mends;
 mod port_sealed_index;
 #[cfg(target_os = "linux")]
 mod port_sys;

@@ -1,0 +1,116 @@
+//! Tests of what a seal that was dropped or that failed leaves to a later open, and of
+//! the refusals of a seal and of `stack_files`. They are not in the ported source.
+
+use super::port_readonly::write_layer;
+use super::port_readwrite_dropped::Held;
+use super::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused};
+use super::port_readwrite_write::LAYOUTS;
+use crate::lsmt_file::io::virtual_file::VirtualFile;
+use crate::lsmt_file::{LSMTFile, RwLayout, open_file_ro, stack_files};
+use bytes::Bytes;
+use std::time::Duration;
+use uuid::Uuid;
+
+#[tokio::test]
+async fn an_open_waits_for_a_seal_whose_future_was_dropped() {
+    for layout in [RwLayout::LogStructured, RwLayout::HybridLogStructured] {
+        let upper = Upper::created(layout, MIB).await;
+        let data = Held::new(upper.data.clone());
+        let file = LSMTFile::open(data.clone(), Some(upper.index.clone()), None, vec![])
+            .await
+            .unwrap();
+        file.write_at(0, &[1; 4096]).await.unwrap();
+
+        // The first write of the seal is held on the pool and its caller goes away.
+        data.hold_next_write();
+        {
+            let mut seal = Box::pin(file.close_seal());
+            tokio::select! {
+                _ = &mut seal => panic!("the seal did not reach its write"),
+                () = data.reached.notified() => {}
+            }
+        }
+        drop(file);
+
+        let mut open = Box::pin(upper.open(vec![]));
+        match tokio::time::timeout(Duration::from_millis(500), &mut open).await {
+            // An open that does not wait: its write goes where the tail of the seal is
+            // still to be written.
+            Ok(opened) => {
+                let second = opened.unwrap();
+                second.write_at(8 * 4096, &[2; 4096]).await.unwrap();
+                data.release.notify_one();
+                data.landed.notified().await;
+                assert!(
+                    second.read_at(8 * 4096, 4096).await.unwrap()[..] == [2; 4096],
+                    "{layout:?}: the seal was written over an acknowledged write"
+                );
+                panic!("{layout:?}: the open did not wait for the seal");
+            }
+            Err(_) => {
+                data.release.notify_one();
+                assert_message(
+                    &refused(open.await),
+                    "Cannot open a Sealed LSMT file in RW mode.",
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_seal_after_a_failed_append_is_refused_and_writes_nothing() {
+    for layout in LAYOUTS {
+        let upper = Upper::created(layout, MIB).await;
+        let index = Held::new(upper.index.clone());
+        let file = LSMTFile::open(upper.data.clone(), Some(index.clone()), None, vec![])
+            .await
+            .unwrap();
+        file.write_at(0, &[1; 4096]).await.unwrap();
+        index.fail_next_write(0);
+        refused(file.write_at(8 * 4096, &[2; 4096]).await);
+        let before = contents_of_data(&upper).await;
+
+        assert_message(
+            &refused(file.close_seal().await),
+            "an earlier append to the index file failed: no write is taken until the file \
+             is opened again",
+        );
+        assert!(contents_of_data(&upper).await == before, "{layout:?}");
+
+        drop(file);
+        upper
+            .open(vec![])
+            .await
+            .unwrap()
+            .close_seal()
+            .await
+            .unwrap();
+    }
+}
+
+async fn contents_of_data(upper: &Upper) -> Bytes {
+    let size = upper.data.size().await.unwrap();
+    let size = usize::try_from(size).unwrap();
+    upper.data.read_at(0, size).await.unwrap()
+}
+
+/// A seal that failed leaves no trailer, so an open of the files would take writes.
+#[tokio::test]
+async fn stack_files_refuses_a_write_file_whose_seal_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let layer = write_layer(&dir, "layer", MIB, &[(BLOCK, 1)], Uuid::now_v7(), None);
+    let lower = open_file_ro(layer).await.unwrap();
+    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    let data = Held::new(upper.data.clone());
+    let file = LSMTFile::open(data.clone(), Some(upper.index.clone()), None, vec![])
+        .await
+        .unwrap();
+    data.fail_next_write(0);
+    refused(file.close_seal().await);
+
+    assert_message(
+        &refused(stack_files(&file, &lower, false).await),
+        "stack_files: the write file is sealed",
+    );
+}

@@ -1,9 +1,9 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L1-22 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L77-88 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L108-155 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L166-227 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L235-242 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L166-242 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L279-306 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/util/src/compact_writer.rs L5-10 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 use crate::lsmt_file::error::{Context, Result, ensure};
@@ -149,6 +149,13 @@ impl AppendDigestTracker {
         Ok(())
     }
 
+    pub(super) fn descriptor(&self) -> LayerDescriptor {
+        LayerDescriptor {
+            digest: format!("sha256:{}", hex::encode(self.hasher.clone().finalize())),
+            size: self.offset,
+        }
+    }
+
     /// SHA-256 of all bytes absorbed so far. The call clones the hasher and does not change
     /// the tracker.
     #[cfg(test)]
@@ -190,4 +197,10 @@ impl LayerInfo {
             rw_layout: RwLayout::LogStructured,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerDescriptor {
+    pub digest: String,
+    pub size: u64,
 }

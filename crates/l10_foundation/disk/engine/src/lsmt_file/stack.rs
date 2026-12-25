@@ -215,6 +215,9 @@ pub async fn stack_files(
         upper_layer.lower_count() == 0,
         "stack_files: the write file has lower layers already"
     );
+    // Not in the ported source: the second object over the files would not know that the
+    // first one is sealed.
+    upper_layer.ensure_can_be_stacked()?;
     let lower_index = lower_layers
         .index_view
         .clone()
