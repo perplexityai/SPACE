@@ -103,6 +103,7 @@ PRIVILEGED_RBE_RUST_TESTS = [
 # btrfs) or host loopback ext4 mounts (`build/mgr/engine:unit_test`).
 PRIVILEGED_BTRFS_RUST_TESTS = [
     "//crates/l10_foundation/btrfs:unit_test",
+    "//crates/l10_foundation/drive/backend:unit_test",
     "//crates/l10_foundation/fs/verity:unit_test",
     "//crates/l10_foundation/nofollow/fs:unit_test",
     "//crates/l10_foundation/reflink:unit_test",

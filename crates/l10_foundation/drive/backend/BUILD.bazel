@@ -1,5 +1,10 @@
 load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 
+exports_files(
+    ["Cargo.toml"],
+    visibility = ["//bazel:__pkg__"],
+)
+
 space_rust_library(
     name = "lib",
     srcs = [
@@ -7,6 +12,7 @@ space_rust_library(
         "src/file/counter.rs",
         "src/file/discard.rs",
         "src/file/lock.rs",
+        "src/file/point.rs",
         "src/file/retired.rs",
         "src/lib.rs",
     ],
@@ -14,6 +20,7 @@ space_rust_library(
         "//crates/l10_foundation/atomic/file:lib": "pplx_space_atomic_file",
         "//crates/l10_foundation/byte/size:lib": "pplx_space_byte_size",
         "//crates/l10_foundation/nofollow/fs:lib": "pplx_space_nofollow_fs",
+        "//crates/l10_foundation/reflink:lib": "pplx_space_reflink",
     },
     crate_features = ["default"],
     crate_name = "pplx_space_drive_backend",
@@ -24,7 +31,9 @@ space_rust_library(
         "//crates/l10_foundation/atomic/file:lib",
         "//crates/l10_foundation/byte/size:lib",
         "//crates/l10_foundation/nofollow/fs:lib",
+        "//crates/l10_foundation/reflink:lib",
         "@crates//:nix-0.31.3",
+        "@crates//:rustix-1.1.6",
         "@crates//:thiserror-2.0.20",
     ],
 )
@@ -36,11 +45,13 @@ space_rust_test(
         "src/file/counter.rs",
         "src/file/discard.rs",
         "src/file/lock.rs",
+        "src/file/point.rs",
         "src/file/retired.rs",
         "src/file/tests.rs",
         "src/file/tests/counter.rs",
         "src/file/tests/discard.rs",
         "src/file/tests/lock.rs",
+        "src/file/tests/point.rs",
         "src/file/tests/retire.rs",
         "src/lib.rs",
         "src/tests.rs",
@@ -50,19 +61,26 @@ space_rust_test(
         "//crates/l10_foundation/atomic/file:lib": "pplx_space_atomic_file",
         "//crates/l10_foundation/byte/size:lib": "pplx_space_byte_size",
         "//crates/l10_foundation/nofollow/fs:lib": "pplx_space_nofollow_fs",
+        "//crates/l10_foundation/reflink:lib": "pplx_space_reflink",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
     crate_features = ["default"],
     crate_name = "pplx_space_drive_backend",
     crate_root = "src/lib.rs",
     edition = "2024",
+    tags = [
+        "no-remote-exec",
+        "privileged-btrfs",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/atomic/file:lib",
         "//crates/l10_foundation/byte/size:lib",
         "//crates/l10_foundation/nofollow/fs:lib",
+        "//crates/l10_foundation/reflink:lib",
         "//crates/test_support/test/env:lib",
         "@crates//:nix-0.31.3",
+        "@crates//:rustix-1.1.6",
         "@crates//:tempfile-3.27.0",
         "@crates//:thiserror-2.0.20",
     ],

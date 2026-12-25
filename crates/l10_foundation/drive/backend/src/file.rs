@@ -16,6 +16,14 @@
 //! The file is on this host only. When the host is lost, the drive's data
 //! is lost with it, and only this host can attach the drive again.
 //!
+//! A drive can have points: clones of its file, each kept beside it under
+//! a name of the caller. [`FileDrive::take_point`] takes one,
+//! [`FileDrive::put_point_back`] makes the drive's file a clone of one,
+//! [`FileDrive::drop_point`] removes one and [`FileDrive::points`] lists
+//! them. A clone is made at [`POINT_TEMPORARY_NAME`] first. The file
+//! system of the root must be one that can clone a file: on another, a
+//! take and a put back fail, and no bytes are copied in their place.
+//!
 //! The caller's duties, besides those of [`DriveBackend`]:
 //!
 //! - Make the root, and keep it out of the reach of a guest.
@@ -23,16 +31,21 @@
 //!   [`SAVE_COUNTER_FILE_NAME`] or at [`SAVE_COUNTER_TEMPORARY_NAME`] in
 //!   the drive's directory: the three names are the backend's. Each write
 //!   of the counter removes a file that is at the last one.
+//! - Keep nothing of its own at [`POINT_TEMPORARY_NAME`] or at a name of
+//!   the form `point-<name>.img` there either: those are the backend's
+//!   too. Each take and each put back of a point removes a file that is
+//!   at the first one.
 //! - Compare [`Attachment::size`] with the size it expects. The size of a
 //!   drive is the length of its file, as the size of a block device is the
 //!   device's.
 //! - Give the hypervisor's user access to the file: `create` makes it for
 //!   its own user only.
 //! - Hold the drive's lock for each `create`, raise of the counter,
-//!   `retire` and `discard`. They take none of their own.
+//!   `retire` and `discard`, and for each call on a point. They take none
+//!   of their own.
 //! - Leave the root and the drive's kept directory in their places while
-//!   a lock is held: put neither aside and replace neither. Each of the
-//!   four calls refuses a lock whose directory is not at its path when the
+//!   a lock is held: put neither aside and replace neither. Each of those
+//!   calls refuses a lock whose directory is not at its path when the
 //!   call starts. A swap after that look is the host's own act, and is not
 //!   seen.
 //! - Use no directory inside a root as a root of its own: the names of
@@ -43,6 +56,12 @@
 //!   made again after a `discard` starts its counter at zero.
 //! - Let no guest run on the file while it retires the drive, and attach
 //!   the file to one guest at a time. Nothing here knows of a guest.
+//! - For the points: take one while no guest writes to the file. Let no
+//!   guest run on the file while it puts one back, and attach the file
+//!   again from its path after that. Write the number that the put back
+//!   returns into its record of the save, durably, before it loads the
+//!   save. Give the hypervisor's user access to the file again then. Drop
+//!   the points of a drive before it retires the drive.
 //! - Use a directory name for one drive that a guest ran on, ever. A
 //!   retired name is refused. A name is free again after a `discard`,
 //!   which is for a drive that no guest ran on. A name whose directory was
@@ -71,6 +90,7 @@ use crate::{Attachment, DriveBackend, DriveError, SECTOR_BYTES};
 mod counter;
 mod discard;
 mod lock;
+mod point;
 mod retired;
 
 use counter::write_counter;
@@ -78,6 +98,7 @@ pub use counter::{SAVE_COUNTER_FILE_NAME, SAVE_COUNTER_TEMPORARY_NAME};
 pub use discard::{ATTACHED_ONCE_FILE_NAME, DISCARDED_DIRECTORY_NAME};
 use discard::{hold_the_name, refuse_discarded, remove_discarded};
 pub use lock::{DriveLock, KEPT_DIRECTORY_NAME, LOCK_FILE_NAME};
+pub use point::{POINT_NAME_MAX_BYTES, POINT_TEMPORARY_NAME};
 pub use retired::RETIRED_DIRECTORY_NAME;
 
 /// The name of a drive's file in the drive's directory.
@@ -320,7 +341,9 @@ impl FileDrive {
     /// one of the `others` is not one name, and with [`DriveError::Io`]
     /// when `lock` is not this drive's or the directory holds a name that
     /// is not the drive's and not one of the `others`. Nothing is written
-    /// or removed then.
+    /// or removed then. A point is such a name: the caller drops the
+    /// points of a drive before it retires the drive. The name
+    /// [`POINT_TEMPORARY_NAME`] is the drive's, and goes with its file.
     ///
     /// Fails with [`DriveError::Unsafe`] when what is at
     /// [`DISCARDED_DIRECTORY_NAME`] in the kept directory is not a
@@ -364,6 +387,7 @@ impl FileDrive {
         remove_name(&directory, SAVE_COUNTER_TEMPORARY_NAME)?;
         sync_directory(&directory).map_err(DriveError::Io)?;
         remove_name(&directory, DISK_FILE_NAME)?;
+        remove_name(&directory, POINT_TEMPORARY_NAME)?;
         for other in others {
             remove_name(&directory, other)?;
         }
@@ -401,6 +425,7 @@ impl FileDrive {
                 SAVE_COUNTER_FILE_NAME,
                 SAVE_COUNTER_TEMPORARY_NAME,
                 DISK_FILE_NAME,
+                POINT_TEMPORARY_NAME,
             ];
             if !own.iter().chain(others).any(|known| name == *known) {
                 return Err(DriveError::Io(io::ErrorKind::DirectoryNotEmpty.into()));

@@ -6849,7 +6849,9 @@ dependencies = [
  "pplx-space-atomic-file",
  "pplx-space-byte-size",
  "pplx-space-nofollow-fs",
+ "pplx-space-reflink",
  "pplx-space-test-env",
+ "rustix",
  "tempfile",
  "thiserror 2.0.20",
 ]

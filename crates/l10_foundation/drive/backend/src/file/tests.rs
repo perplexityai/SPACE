@@ -1476,4 +1476,5 @@ mod linux {
 mod counter;
 mod discard;
 mod lock;
+mod point;
 mod retire;
