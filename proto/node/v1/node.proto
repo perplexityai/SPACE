@@ -1712,6 +1712,18 @@ enum VolumeSealCode {
   // other of the call. So a seal that was asked before a suspend and arrives
   // after the wake does not cut the disk of the new run.
   VOLUME_SEAL_CODE_SERVE_MISMATCH = 13;
+  // The node began to seal the volume and has taken the seal back. It proves
+  // that this call sealed no layer of the volume, stored nothing of one and
+  // made no point of the volume, and that the volume takes writes again: the
+  // guest may go on. An entry with it has sealed false and no
+  // sealed_size_bytes; one that does not is no proof. The caller writes nothing
+  // down for the volume and does not count it as sealed: what was not sealed
+  // before the call is still not sealed, and it asks for a seal again if it
+  // needs one. It says nothing of the other volumes of the call. Only a seal
+  // answers it. It is not the answer for a volume that failed: when the node
+  // cannot take a seal back, it answers VOLUME_SEAL_CODE_UBLK_MGR_FAILED, the
+  // volume is failed and its files are kept.
+  VOLUME_SEAL_CODE_UNDONE = 14;
 }
 
 message TestSandboxVolumeSealRequest {

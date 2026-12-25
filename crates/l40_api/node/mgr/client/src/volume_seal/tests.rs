@@ -518,7 +518,7 @@ fn an_answer_that_cannot_be_read_whole_is_unknown() {
         for call in CHECKED {
             let full = reply_of(call, 1, &eight, 12);
             expect(call, Answer::Reply(full.clone()), full).await;
-            for (volume_ids, code) in [(&nine, 1), (&twice, 1), (&eight, 0), (&eight, 14)] {
+            for (volume_ids, code) in [(&nine, 1), (&twice, 1), (&eight, 0), (&eight, 15)] {
                 let answer = Answer::Reply(reply_of(call, 1, volume_ids, code));
                 expect(call, answer, bare(call, false)).await;
             }
