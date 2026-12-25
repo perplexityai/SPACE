@@ -1,31 +1,45 @@
 //! The capability functions on threads that hold `CAP_SYS_ADMIN`.
 //!
-//! Each test runs itself again in a child process that holds the capability:
-//! directly when the test thread has it, otherwise inside a new user
-//! namespace. A test fails, and never skips, when no such child can be made.
-//! The expected values are read from `/proc/thread-self/status`, and the
-//! operation that needs the capability is `unshare(CLONE_NEWUTS)`.
-#![cfg(target_os = "linux")]
+//! The binary is one test with four cases. It has no libtest harness, because
+//! the suite check of this repository takes a whole privileged binary only
+//! without one. Each case runs the executable again in a child process that
+//! holds the capability: directly when the test thread has it, otherwise inside
+//! a new user namespace. The test fails, and never skips, when no such child can
+//! be made. The expected values are read from `/proc/thread-self/status`, and
+//! the operation that needs the capability is `unshare(CLONE_NEWUTS)`. The
+//! binary prints one line for each case and one line with the counts.
 
+#![cfg(test)]
+
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Output};
+#[cfg(target_os = "linux")]
+use std::process::{Command, ExitCode, Output};
+#[cfg(target_os = "linux")]
 use std::sync::mpsc;
-use std::{env, fs, io, thread};
+#[cfg(target_os = "linux")]
+use std::{env, fs, io, panic, thread};
 
+#[cfg(target_os = "linux")]
 use pplx_space_ublk_transport::linux_cap::{
     CAP_SYS_ADMIN, clear_ambient_capabilities, configure_current_process_capabilities,
     drop_effective_capability_for_current_thread, has_effective_capabilities,
 };
 
+#[cfg(target_os = "linux")]
 const CHILD_MARKER: &str = "PPLX_SPACE_UBLK_TRANSPORT_CAPABILITY_CHILD";
+#[cfg(target_os = "linux")]
 const SYS_ADMIN: u64 = 1 << CAP_SYS_ADMIN;
 /// `#define CAP_WAKE_ALARM 35` in the kernel's `include/uapi/linux/capability.h`:
 /// a capability of the second word of each set. It lets a thread set a timer
 /// that wakes the system; no test sets one, so to hold it changes nothing.
+#[cfg(target_os = "linux")]
 const CAP_WAKE_ALARM: i32 = 35;
+#[cfg(target_os = "linux")]
 const WAKE_ALARM: u64 = 1 << CAP_WAKE_ALARM;
 
 /// The five capability sets of the calling thread, parsed here and not by the crate.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ThreadCaps {
     inheritable: u64,
@@ -35,6 +49,7 @@ struct ThreadCaps {
     ambient: u64,
 }
 
+#[cfg(target_os = "linux")]
 fn thread_caps() -> io::Result<ThreadCaps> {
     let status = fs::read_to_string("/proc/thread-self/status")?;
     let field = |name: &str| {
@@ -54,6 +69,7 @@ fn thread_caps() -> io::Result<ThreadCaps> {
 }
 
 /// The operation that needs `CAP_SYS_ADMIN`: a new UTS namespace for the calling thread.
+#[cfg(target_os = "linux")]
 fn unshare_uts() -> io::Result<()> {
     // SAFETY: unshare takes one flag word and no pointer.
     if unsafe { libc::unshare(libc::CLONE_NEWUTS) } == 0 {
@@ -63,14 +79,84 @@ fn unshare_uts() -> io::Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn mask_of(capabilities: &[i32]) -> u64 {
     capabilities
         .iter()
         .fold(0, |mask, capability| mask | (1 << capability))
 }
 
+/// The cases, in the order in which they run.
+#[cfg(target_os = "linux")]
+const CASES: [(&str, fn()); 4] = [
+    (
+        "drop_takes_the_capability_from_the_effective_set_of_the_calling_thread_only",
+        drop_takes_the_capability_from_the_effective_set_of_the_calling_thread_only,
+    ),
+    (
+        "a_dropped_capability_is_raised_again_by_capset",
+        a_dropped_capability_is_raised_again_by_capset,
+    ),
+    (
+        "a_refused_request_changes_nothing_and_a_request_reaches_the_calling_thread_only",
+        a_refused_request_changes_nothing_and_a_request_reaches_the_calling_thread_only,
+    ),
+    (
+        "a_drop_takes_one_capability_from_either_word_of_the_effective_set",
+        a_drop_takes_one_capability_from_either_word_of_the_effective_set,
+    ),
+];
+
+/// The line that a child prints as its last act.
+#[cfg(target_os = "linux")]
+fn done_line(case: &str) -> String {
+    format!("capability case {case}: ok")
+}
+
+#[cfg(target_os = "linux")]
+fn main() -> ExitCode {
+    // nextest lists the tests of a binary before it runs them.
+    if env::args().any(|argument| argument == "--list") {
+        if !env::args().any(|argument| argument == "--ignored") {
+            println!("capability: test");
+        }
+        return ExitCode::SUCCESS;
+    }
+    let Some(wanted) = env::var_os(CHILD_MARKER) else {
+        // A case that fails does not stop the ones after it.
+        let mut failed = 0;
+        for (name, case) in CASES {
+            if panic::catch_unwind(case).is_err() {
+                println!("capability case {name}: FAILED");
+                failed += 1;
+            }
+        }
+        println!(
+            "capability: {} cases run, {} passed, {failed} failed",
+            CASES.len(),
+            CASES.len() - failed
+        );
+        return if failed > 0 {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
+    };
+    let (name, case) = CASES
+        .into_iter()
+        .find(|(name, _)| wanted == *name)
+        .unwrap_or_else(|| panic!("no case {wanted:?}"));
+    case();
+    println!("{}", done_line(name));
+    ExitCode::SUCCESS
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() {}
+
 /// The child is made directly only when the test thread holds every one of
 /// `capabilities`: a thread that lacks one cannot give it to a child.
+#[cfg(target_os = "linux")]
 fn run_child(test: &str, capabilities: &'static [i32]) -> io::Result<Output> {
     let wanted = mask_of(capabilities);
     let needs_user_namespace = thread_caps()?.effective & wanted != wanted;
@@ -82,21 +168,21 @@ fn run_child(test: &str, capabilities: &'static [i32]) -> io::Result<Output> {
         configure_current_process_capabilities(capabilities)
     };
     let mut command = Command::new(env::current_exe()?);
-    command
-        .args([test, "--exact", "--nocapture"])
-        .env(CHILD_MARKER, "1");
+    command.env(CHILD_MARKER, test);
     // SAFETY: the closure runs in the forked child before exec. It makes
     // system calls only (unshare, prctl, capset): no allocation and no lock.
     unsafe { command.pre_exec(enter) };
     command.output()
 }
 
+#[cfg(target_os = "linux")]
 fn in_child_with_capability(test: &str) -> bool {
     in_child_with_capabilities(test, &[CAP_SYS_ADMIN])
 }
 
-/// True in the child. In the parent: runs `test` in a child that holds
-/// `capabilities` and fails unless the child ran that one test and passed.
+/// True in the child. In the parent: runs the case `test` in a child that holds
+/// `capabilities` and fails unless the child ran that case and passed.
+#[cfg(target_os = "linux")]
 fn in_child_with_capabilities(test: &str, capabilities: &'static [i32]) -> bool {
     if env::var_os(CHILD_MARKER).is_some() {
         return true;
@@ -105,8 +191,11 @@ fn in_child_with_capabilities(test: &str, capabilities: &'static [i32]) -> bool 
         Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let passed = output.status.success()
-                && stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;");
+            let done = done_line(test);
+            let passed = output.status.success() && stdout.lines().any(|line| line == done);
+            if passed {
+                println!("{done}");
+            }
             (
                 passed,
                 format!(
@@ -127,11 +216,13 @@ fn in_child_with_capabilities(test: &str, capabilities: &'static [i32]) -> bool 
     false
 }
 
+#[cfg(target_os = "linux")]
 fn held() -> ThreadCaps {
     held_all(&[CAP_SYS_ADMIN])
 }
 
 /// The sets of the test thread in the child, after a check that the child holds `capabilities`.
+#[cfg(target_os = "linux")]
 fn held_all(capabilities: &[i32]) -> ThreadCaps {
     let wanted = mask_of(capabilities);
     let caps = thread_caps().expect("the capability sets of the test thread");
@@ -149,7 +240,7 @@ fn held_all(capabilities: &[i32]) -> ThreadCaps {
     caps
 }
 
-#[test]
+#[cfg(target_os = "linux")]
 fn drop_takes_the_capability_from_the_effective_set_of_the_calling_thread_only() {
     if !in_child_with_capability(
         "drop_takes_the_capability_from_the_effective_set_of_the_calling_thread_only",
@@ -182,7 +273,7 @@ fn drop_takes_the_capability_from_the_effective_set_of_the_calling_thread_only()
     });
 }
 
-#[test]
+#[cfg(target_os = "linux")]
 fn a_dropped_capability_is_raised_again_by_capset() {
     if !in_child_with_capability("a_dropped_capability_is_raised_again_by_capset") {
         return;
@@ -207,7 +298,7 @@ fn a_dropped_capability_is_raised_again_by_capset() {
     unshare_uts().expect("the capability is effective again");
 }
 
-#[test]
+#[cfg(target_os = "linux")]
 fn a_refused_request_changes_nothing_and_a_request_reaches_the_calling_thread_only() {
     if !in_child_with_capability(
         "a_refused_request_changes_nothing_and_a_request_reaches_the_calling_thread_only",
@@ -247,7 +338,7 @@ fn a_refused_request_changes_nothing_and_a_request_reaches_the_calling_thread_on
 /// the second. Each drop runs on its own thread, which starts with the sets
 /// of this one, and all five sets are compared, so that a drop that takes
 /// another bit, or none, fails.
-#[test]
+#[cfg(target_os = "linux")]
 fn a_drop_takes_one_capability_from_either_word_of_the_effective_set() {
     const BOTH: &[i32] = &[CAP_SYS_ADMIN, CAP_WAKE_ALARM];
     if !in_child_with_capabilities(

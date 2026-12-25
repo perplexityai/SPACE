@@ -91,6 +91,7 @@ space_rust_test(
     crate_root = "tests/capability.rs",
     edition = "2024",
     tags = ["privileged-rbe"],
+    use_libtest_harness = False,
     visibility = ["//crates/l10_foundation/ublk/transport:__pkg__"],
     deps = [
         ":lib",

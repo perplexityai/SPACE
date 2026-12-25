@@ -13,6 +13,11 @@ workspace = true
 [dependencies]
 pplx-space-ublk-uapi = { workspace = true }
 
+[[test]]
+name = "capability"
+path = "tests/capability.rs"
+harness = false
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }
 nix = { workspace = true, features = ["process"] }

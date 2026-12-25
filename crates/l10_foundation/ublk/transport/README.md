@@ -194,6 +194,11 @@ upstream. The drop of a capability of 32 or more, which is in the second
 word of each set, is tested in `tests/capability.rs` with `CAP_WAKE_ALARM`
 (35).
 
+The four capability tests of `tests/capability.rs` are the four cases of the
+one test `capability` of a binary without the libtest harness, because the
+suite check of this repository takes a whole privileged binary only without
+that harness.
+
 The doc comments of `src/ublk_caps.rs` are carried unchanged from upstream.
 Three of them (lines 7, 25 and 33) name `UVMUblkCtrl::get_features`. That
 method is in `src/ctrl.rs`.
