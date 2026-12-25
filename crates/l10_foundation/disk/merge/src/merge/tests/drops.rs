@@ -6,7 +6,7 @@ use super::support::{Call, FENCE, Fault, Volume, id, layer, six};
 use crate::act::Outcome;
 use crate::job::WRITES_LEFT;
 use crate::{
-    ActKind, Committed, Decision, Discarded, Done, Error, HelperGate, JOB_FILE, RegistryOutcome,
+    ActKind, Committed, Decision, Discarded, Done, Error, HelperGate, JOB_FILE, RegisterOutcome,
     Stage, Status, TakeUp, UploadOutcome, discard, merged_file_name,
 };
 
@@ -393,7 +393,9 @@ async fn a_result_that_does_not_fit_the_stage_is_thrown_away() {
     let mut v = Volume::new(six());
     let act = v.decide().unwrap();
     let mut done = v.run(act).await;
-    done.outcome = Outcome::Register(RegistryOutcome::Done);
+    done.outcome = Outcome::Register(RegisterOutcome::Done {
+        list_version: Some(1),
+    });
     let before = v.job_file();
     assert_eq!(
         v.merge().commit(done).unwrap(),

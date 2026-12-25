@@ -70,6 +70,10 @@ pub(crate) struct Job {
     pub(crate) register_asked: bool,
     /// Tries of the step the job is at, written before each act starts.
     pub(crate) tries: u32,
+    /// The list version of the register's answer. A job file written before
+    /// this field has none, also after the register.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) list_version: Option<u64>,
 }
 
 impl Job {
@@ -82,7 +86,24 @@ impl Job {
             state: State::Planned,
             register_asked: false,
             tries: 0,
+            list_version: None,
         }
+    }
+
+    /// Puts a registered or stored job that has no list version back to
+    /// built, so that the register is sent again. Says whether it did.
+    pub(crate) fn register_again_without_version(&mut self) -> bool {
+        if self.list_version.is_some() {
+            return false;
+        }
+        let (State::Registered { built } | State::Stored { built, .. }) = &self.state else {
+            return false;
+        };
+        self.state = State::Built {
+            built: built.clone(),
+        };
+        self.tries = 0;
+        true
     }
 
     pub(crate) fn stage(&self) -> Stage {

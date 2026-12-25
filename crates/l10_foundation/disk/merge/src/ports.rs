@@ -100,13 +100,30 @@ pub enum RegistryOutcome {
     Unreachable { reason: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegisterOutcome {
+    Done {
+        /// The new version of the volume's list of layers, as the control
+        /// plane's answer carries it. `None` if the answer carries none: never
+        /// fill one in. Without it the call counts as a failed try.
+        list_version: Option<u64>,
+    },
+    Refused {
+        reason: String,
+    },
+    Unreachable {
+        reason: String,
+    },
+}
+
 pub trait Registry: Send + Sync {
     /// Makes the row of the merged layer, as prepared. Done if the row is
-    /// there already. Refused means that there is no row.
+    /// there already, with the same list version as the first time. Refused
+    /// means that there is no row.
     fn register(
         &self,
         request: RegistryRequest<'_>,
-    ) -> impl Future<Output = RegistryOutcome> + Send;
+    ) -> impl Future<Output = RegisterOutcome> + Send;
 
     /// Removes the prepared row. Done if there is none.
     fn clear(&self, request: ClearRequest<'_>) -> impl Future<Output = RegistryOutcome> + Send;

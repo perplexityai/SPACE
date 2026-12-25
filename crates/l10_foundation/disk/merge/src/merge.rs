@@ -13,8 +13,8 @@ use crate::act::{Act, ActKind, ClearCall, Done, HelperGate, Outcome, RegistryCal
 use crate::job::{self, Built, Job, Stage, State, merged_file_name};
 use crate::pick::{Layer, PickError, Settings, pick_run};
 use crate::ports::{
-    BuildOutcome, BuildRequest, LayerIds, LeastGain, RegistryOutcome, SourceLayer, UploadOutcome,
-    UploadRequest,
+    BuildOutcome, BuildRequest, LayerIds, LeastGain, RegisterOutcome, RegistryOutcome, SourceLayer,
+    UploadOutcome, UploadRequest,
 };
 
 /// One layer of the caller's list, which is oldest first. The last one is the
@@ -81,6 +81,9 @@ pub struct Offer {
     /// the helper gave it. This crate checks its form, not its value.
     pub digest: String,
     pub key: String,
+    /// The new version of the volume's list of layers, from the answer to the
+    /// register. The caller's record needs it to adopt the layer.
+    pub list_version: u64,
 }
 
 /// What a caller that waits for a merged layer needs to know.
@@ -166,7 +169,8 @@ pub enum Committed {
 pub enum TakeUp {
     NoJob,
     /// The job goes on from this stage. An offered job whose run is still in
-    /// the list is stored again.
+    /// the list is stored again. A job past its register with no list version
+    /// is built again, to ask for it.
     Goes(Stage),
     /// The offered layer is in the list: the job is over.
     Adopted(Uuid),
@@ -380,8 +384,10 @@ impl VolumeMerge {
                     return Err(Error::OfferLost { merged });
                 }
                 job.state = State::Stored { built, key };
+                job.register_again_without_version();
+                let stage = job.stage();
                 self.store(job)?;
-                Ok(TakeUp::Goes(Stage::Stored))
+                Ok(TakeUp::Goes(stage))
             }
             State::Dropping => {
                 self.settle()?;
@@ -391,7 +397,12 @@ impl VolumeMerge {
                 self.drop_job()?;
                 Ok(TakeUp::Dropped)
             }
-            _ => Ok(TakeUp::Goes(job.stage())),
+            _ => {
+                if job.register_again_without_version() {
+                    self.store(job.clone())?;
+                }
+                Ok(TakeUp::Goes(job.stage()))
+            }
         }
     }
 
@@ -579,7 +590,7 @@ impl VolumeMerge {
             return self.commit_clear(job, answer);
         }
         if job.state == State::Dropping {
-            if matches!(outcome, Outcome::Register(RegistryOutcome::Refused { .. })) {
+            if matches!(outcome, Outcome::Register(RegisterOutcome::Refused { .. })) {
                 job.register_asked = false;
                 self.store(job)?;
             }
@@ -614,14 +625,19 @@ impl VolumeMerge {
                 return Ok(Committed::HeldBack { mappings });
             }
             (State::Planned, Outcome::Build(BuildOutcome::Failed { reason }))
-            | (State::Built { .. }, Outcome::Register(RegistryOutcome::Unreachable { reason }))
+            | (State::Built { .. }, Outcome::Register(RegisterOutcome::Unreachable { reason }))
             | (State::Registered { .. }, Outcome::Upload(UploadOutcome::Unreachable { reason })) => {
                 return self.failed_try(job, reason);
             }
-            (State::Built { built }, Outcome::Register(RegistryOutcome::Done)) => {
+            (State::Built { built }, Outcome::Register(RegisterOutcome::Done { list_version })) => {
+                let Some(version) = list_version else {
+                    let reason = "the answer has no list version".to_owned();
+                    return self.failed_try(job, reason);
+                };
+                job.list_version = Some(version);
                 State::Registered { built }
             }
-            (State::Built { .. }, Outcome::Register(RegistryOutcome::Refused { reason })) => {
+            (State::Built { .. }, Outcome::Register(RegisterOutcome::Refused { reason })) => {
                 // There is no row, so the job goes with no clear.
                 job.register_asked = false;
                 self.give_up(job)?;
@@ -662,6 +678,10 @@ impl VolumeMerge {
         else {
             return Ok(None);
         };
+        // Take-up leaves no stored job without one.
+        let Some(list_version) = job.list_version else {
+            return Ok(None);
+        };
         let offer = Offer {
             run: job.run.clone(),
             merged: job.merged,
@@ -669,6 +689,7 @@ impl VolumeMerge {
             file: merged_file_name(job.merged),
             digest: built.digest.clone(),
             key: key.clone(),
+            list_version,
         };
         // Written before the caller hears of it: after a stop, only the list
         // can say whether the adopt happened.

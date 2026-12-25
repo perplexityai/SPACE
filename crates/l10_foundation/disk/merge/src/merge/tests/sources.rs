@@ -10,8 +10,8 @@ use super::support::{Call, Volume, config, digest_of, id, layer, six};
 use crate::act::Outcome;
 use crate::{
     Act, ActKind, BuildOutcome, BuildRequest, Committed, Config, Decision, Error, JOB_FILE,
-    LeastGain, ListLayer, MappingsStart, PickError, RegistryOutcome, Stage, Status, TakeUp,
-    UploadOutcome,
+    LeastGain, ListLayer, MappingsStart, PickError, RegisterOutcome, RegistryOutcome, Stage,
+    Status, TakeUp, UploadOutcome,
 };
 
 /// Three layers with 60 mappings each and no point: the pick takes 1 and 2.
@@ -459,7 +459,7 @@ async fn the_result_of_an_act_in_flight_is_thrown_away_after_a_move() {
             digest: digest_of(merged),
         })
     };
-    let refused = RegistryOutcome::Refused {
+    let refused = RegisterOutcome::Refused {
         reason: "a point".to_owned(),
     };
     let differs = UploadOutcome::Differs {
@@ -474,7 +474,12 @@ async fn the_result_of_an_act_in_flight_is_thrown_away_after_a_move() {
         // The last try.
         (InFlight::Build, failed()),
         (InFlight::DroppedBuild, built(id(1_000_001))),
-        (InFlight::Register, Outcome::Register(RegistryOutcome::Done)),
+        (
+            InFlight::Register,
+            Outcome::Register(RegisterOutcome::Done {
+                list_version: Some(1),
+            }),
+        ),
         (InFlight::Register, Outcome::Register(refused)),
         (InFlight::Upload, Outcome::Upload(stored)),
         (InFlight::Upload, Outcome::Upload(differs)),

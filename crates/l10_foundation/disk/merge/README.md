@@ -51,11 +51,13 @@ The caller holds its lock for the volume around every method of `VolumeMerge`, a
 | Stage | `status()` | What is done | Next | After a stop |
 |---|---|---|---|---|
 | planned | working, planned | The job is written. | The helper builds the merged file. | The build runs again. |
-| built | working, built | The file is in place, with its size and digest. | The control plane makes a prepared row. | The register runs again. |
+| built | working, built | The file is in place, with its size and digest. | The control plane makes a prepared row and answers the list version. | The register runs again. |
 | registered | working, registered | The row exists. | The merged file is uploaded. | The upload runs again. |
 | stored | ready | The store has the file. | `ready_merge` offers it to a seal. | It can be offered. |
 | offered | ready | The caller has the offer. | `adopted`, `refused` or `not_taken`. | The list decides: the merged layer is in it (the job ends), or the run is whole (stored again), or else an error. |
 | dropping | no job | The job is given up. | A clear if a row may exist, then the files go. | It goes on. |
+
+The answer to a register carries the new version of the volume's list of layers. The job file keeps that number, and the offer carries it, because the caller's record needs it to adopt the merged layer. The number is only ever the one in the answer. An answer without it counts as a failed try; the row may exist, so a job that is dropped after it is still cleared. A repeat of the register gets the same number. A job file that was written before the number was kept has none: when `take_up` finds such a job past its register, and the merged layer is not in the list, it puts the job back to built. The register then runs again, and the upload after it.
 
 The key that the upload answers must be 1 to 1,024 bytes without a control character, the form that a record takes. Another key counts as a failed try.
 
@@ -137,7 +139,7 @@ Not here: the three steps on layer files (plan, build and compare) and the code 
 
 ## What the crate relies on
 
-- The register and the clear can be sent again. A register that answers no means that there is no row.
+- The register and the clear can be sent again. A repeat of a register gets the same list version. A register that answers no means that there is no row.
 - A clear is final. The control plane keeps the merged layer's id as cleared, also when it had no row for it, and refuses a register of that id that arrives later.
 - The build replaces what an earlier try left, and it does not go on after the process that started it has stopped.
 - Every act is run or dropped. A build, a register or an upload that is dropped counts as a try.
