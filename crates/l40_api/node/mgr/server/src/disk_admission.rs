@@ -5,7 +5,7 @@ use crate::disk_admission::cache_handle::CacheDiskAdmissionHandle;
 use pplx_space_node_disk_admission::{
     CacheDiskAdmissionConfig, CacheDiskAdmissionDecision, CacheDiskAdmissionReason,
     CacheDiskAdmissionState as CoreCacheDiskAdmissionState, CacheDiskAllocationClass,
-    CacheDiskRefreshKind,
+    CacheDiskRefreshKind, layered_volume_bound,
 };
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -195,6 +195,16 @@ impl DiskAdmission {
         size_bytes: u64,
     ) -> Result<DiskAdmissionReservation, Status> {
         self.reserve_bytes(DiskAllocationOperation::VolumeAttach, size_bytes)
+    }
+
+    /// [`Self::reserve_volume_attach`] for a layered volume of `size_bytes`:
+    /// holds all that its write files may take. Nothing is written yet at an
+    /// attach, so the same release applies once its record is there.
+    pub fn reserve_layered_volume_attach(
+        &self,
+        size_bytes: u64,
+    ) -> Result<DiskAdmissionReservation, Status> {
+        self.reserve_volume_attach(layered_volume_bound(size_bytes))
     }
 
     fn reserve_bytes(
