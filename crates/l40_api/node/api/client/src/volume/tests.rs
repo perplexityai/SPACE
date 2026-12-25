@@ -28,6 +28,7 @@ fn attach_request() -> AttachVolumeRequest {
         access: VolumeAccess::Write.into(),
         subpath: None,
         filesystem_uuid: "11111111-2222-4333-8444-555555555555".into(),
+        serve_counter: 0,
     }
 }
 
@@ -315,12 +316,16 @@ enum Authorization {
 /// The method and the authorization of each request, in order.
 type Received = Arc<Mutex<Vec<(String, Authorization)>>>;
 
+/// The body of each request, in order.
+type Bodies = Arc<Mutex<Vec<Vec<u8>>>>;
+
 /// A worker that knows no method: it keeps what each request carried and
 /// answers every path with `code`, as a worker built before the volume calls
 /// does with UNIMPLEMENTED.
 #[derive(Clone)]
 struct CountingWorker {
     received: Received,
+    bodies: Bodies,
     code: Code,
 }
 
@@ -351,18 +356,28 @@ impl tower::Service<http::Request<Body>> for CountingWorker {
             .header("grpc-status", (self.code as i32).to_string())
             .body(Body::empty())
             .expect("build gRPC status response");
-        Box::pin(async move { Ok(response) })
+        let bodies = self.bodies.clone();
+        Box::pin(async move {
+            let body = request.into_body().collect().await.expect("a body");
+            bodies.lock().unwrap().push(body.to_bytes().to_vec());
+            Ok(response)
+        })
     }
 }
 
 async fn client_of(code: Code) -> (RuntimeClient, Received) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
     let received = Received::default();
     let worker = CountingWorker {
         received: received.clone(),
+        bodies: Bodies::default(),
         code,
     };
+    (client_to(worker).await, received)
+}
+
+async fn client_to(worker: CountingWorker) -> RuntimeClient {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
     tokio::spawn(async move {
         tonic::transport::Server::builder()
             .serve_with_incoming_shutdown(
@@ -378,7 +393,7 @@ async fn client_of(code: Code) -> (RuntimeClient, Received) {
         .connect()
         .await
         .unwrap();
-    (RuntimeClient::new(channel, addr), received)
+    RuntimeClient::new(channel, addr)
 }
 
 const OWNED_TOKEN: &str = "volume-test-token-of-a-file";
@@ -758,4 +773,33 @@ async fn an_answer_inside_the_time_limit_passes_unchanged() {
         worker.deadlines(),
         [Some("5000000u".to_owned()), Some("5000000u".to_owned())]
     );
+}
+
+#[tokio::test]
+async fn an_attach_sends_the_serve_counter_it_is_given() {
+    if !enter_client_process() {
+        return;
+    }
+    let bodies = Bodies::default();
+    let mut client = client_to(CountingWorker {
+        received: Received::default(),
+        bodies: bodies.clone(),
+        code: Code::Unimplemented,
+    })
+    .await;
+    let request = AttachVolumeRequest {
+        serve_counter: 7,
+        ..attach_request()
+    };
+    client
+        .attach_volume_once(request.clone(), AMPLE_TIME)
+        .await
+        .unwrap();
+
+    let bodies = bodies.lock().unwrap();
+    // Field 13 as a varint is the byte 13 * 8, then the value. It comes last.
+    assert!(bodies[0].ends_with(&[13 << 3, 7]));
+    // The five bytes before a gRPC message are its frame.
+    let sent = AttachVolumeRequest::decode(&bodies[0][5..]).expect("a request");
+    assert_eq!(sent, request);
 }
