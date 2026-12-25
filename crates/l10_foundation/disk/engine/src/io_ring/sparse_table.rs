@@ -57,18 +57,26 @@ impl SparseTable {
         self.ids.allocate_below(slots).ok_or(Error::TableFull(full))
     }
 
-    /// Takes an index and gives it to `update`. If `update` fails, the index
-    /// is free again; upstream did this for buffers and not for files.
+    /// Takes an index and gives it to `update`. If `update` returns an error
+    /// or panics, the index is free again. Upstream freed it on an error for
+    /// buffers and not for files, and on a panic for neither.
+    ///
+    /// `update` makes a kernel call of one entry. On an error the kernel took
+    /// no entry. A panic frees the index too, so `update` must not panic once
+    /// the kernel may have taken the entry. In `uring.rs` the one panic is the
+    /// borrow of the ring, which comes before the kernel call.
     pub(crate) fn register(
         &self,
         update: impl FnOnce(u32) -> io::Result<()>,
     ) -> Result<u32, Error> {
-        let idx = self.take(self.texts.full)?;
-        if let Err(err) = update(idx) {
-            self.ids.recycle(idx);
-            return Err(Error::Kernel(self.texts.register, err));
-        }
-        Ok(idx)
+        let mut reserved = Reserved {
+            ids: &self.ids,
+            idx: self.take(self.texts.full)?,
+            registered: false,
+        };
+        update(reserved.idx).map_err(Error::kernel(self.texts.register))?;
+        reserved.registered = true;
+        Ok(reserved.idx)
     }
 
     /// Takes an index and makes no kernel call. Upstream has it for buffers only.
@@ -101,6 +109,22 @@ impl SparseTable {
         update().map_err(Error::kernel(self.texts.unregister))?;
         self.ids.recycle(idx);
         Ok(())
+    }
+}
+
+/// An index that is taken and not yet registered: a drop frees it, also the
+/// drop of a panic.
+struct Reserved<'a> {
+    ids: &'a ReloadableIDAllocator,
+    idx: u32,
+    registered: bool,
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        if !self.registered {
+            self.ids.recycle(self.idx);
+        }
     }
 }
 

@@ -4,9 +4,8 @@
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 
 use io_uring::{IoUring, squeue::EntryMarker as SQEMarker};
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell};
 use std::marker::PhantomData;
-use std::ops::Deref;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::rc::Rc;
 
@@ -171,19 +170,50 @@ impl<'a, S: AsyncIoRingSQE> AsyncIoRingBuilder<'a, S> {
 /// A wrapper for io uring, to be used in tokio async runtime.
 /// Currently, only one thread can hold this io uring.
 ///
-/// It implements `Deref<Target=RefCell<IoUring>>`, so you can use it like
-/// a refcell-based IoUring.
+/// [borrow](Self::borrow) gives a shared borrow of the ring, for the calls of
+/// `IoUring` that take `&self`.
 ///
 /// The indexes that [register_buffer](Self::register_buffer) and
 /// [register_fd](Self::register_fd) give are kept in a table of this value, not
 /// read from the kernel. A call that changes the kernel's tables through the
-/// field `ring` or through the `Deref` (for example `unregister_buffers`,
-/// `unregister_files`, `register_files_update` or `register_buffers_clone` of
-/// the submitter) is not seen by that table: after it, an index of this value
-/// and the kernel's slot of the same number can differ.
+/// submitter of that borrow (for example `unregister_buffers`,
+/// `unregister_files`, `register_files_update` or `register_buffers_clone`) is
+/// not seen by that table: after it, an index of this value and the kernel's
+/// slot of the same number can differ.
+///
+/// The ring belongs to its index tables: no code outside this crate can take
+/// it out or put another ring in its place.
+///
+/// ```
+/// use pplx_space_disk_engine::io_ring::AsyncIoRing;
+/// fn read(a: &AsyncIoRing) -> u32 {
+///     a.borrow().params().sq_entries()
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use pplx_space_disk_engine::io_ring::AsyncIoRing;
+/// fn swap(a: &AsyncIoRing, b: &AsyncIoRing) {
+///     std::mem::swap(&mut *a.borrow_mut(), &mut *b.borrow_mut());
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use pplx_space_disk_engine::io_ring::AsyncIoRing;
+/// fn swap(a: &AsyncIoRing, b: &AsyncIoRing) {
+///     std::mem::swap(&mut *a.borrow(), &mut *b.borrow());
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use pplx_space_disk_engine::io_ring::AsyncIoRing;
+/// fn replace(a: &mut AsyncIoRing, b: &AsyncIoRing) {
+///     a.ring = b.ring.clone();
+/// }
+/// ```
 #[derive(Clone)]
 pub struct AsyncIoRing<S: AsyncIoRingSQE = io_uring::squeue::Entry> {
-    pub ring: Rc<RefCell<IoUring<S>>>,
+    ring: Rc<RefCell<IoUring<S>>>,
     inner: Rc<AsyncIoRingInner>,
 }
 
@@ -193,6 +223,17 @@ struct AsyncIoRingInner {
 }
 
 impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
+    /// A shared borrow of the ring. It gives `&IoUring` and no `&mut IoUring`,
+    /// so the ring stays the one that the index tables belong to.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the ring is mutably borrowed, which no code outside this
+    /// crate can do.
+    pub fn borrow(&self) -> Ref<'_, IoUring<S>> {
+        self.ring.borrow()
+    }
+
     /// Register a buffer into the ring at runtime, returned the corresponding index.
     ///
     /// # Safety
@@ -202,7 +243,7 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// keep the memory of `buf` valid, and must not move or free it, until
     /// [unregister_buffer](Self::unregister_buffer) succeeds for the returned index,
     /// or until the ring is destroyed. Dropping this value does not destroy the ring
-    /// while a clone of it, or a clone of its field `ring`, is alive. A call that
+    /// while a clone of it is alive. A call that
     /// returns an error registers nothing, and asks nothing of the caller.
     ///
     /// Three cases make that time longer. A request that names the index and is
@@ -215,10 +256,10 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     ///
     /// # Panics
     ///
-    /// Panics if the ring is mutably borrowed (`borrow_mut` through the field
-    /// `ring` or the `Deref`) when the call gets to its kernel call. The index
-    /// that the call took is then not given back. A call that the index table
-    /// refuses does not get there, and does not panic.
+    /// Panics if the ring is mutably borrowed when the call gets to its kernel
+    /// call, which no code outside this crate can do. The index that the call
+    /// took is then free again. A call that the index table refuses does not
+    /// get there, and does not panic.
     pub unsafe fn register_buffer(&self, buf: &mut [u8]) -> Result<u32, Error> {
         let bufs = [libc::iovec {
             iov_base: buf.as_mut_ptr().cast(),
@@ -290,8 +331,9 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// # Panics
     ///
     /// Panics if the ring is mutably borrowed when the call gets to its kernel
-    /// call. The index that the call took is then not given back. A call that
-    /// the index table refuses does not get there, and does not panic.
+    /// call, which no code outside this crate can do. The index that the call
+    /// took is then free again. A call that the index table refuses does not
+    /// get there, and does not panic.
     pub fn register_fd<R>(&self, fd: R) -> Result<u32, Error>
     where
         R: AsFd,
@@ -318,14 +360,6 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
             let ring = self.ring.borrow();
             ring.submitter().register_files_update(idx, &[-1]).map(drop)
         })
-    }
-}
-
-impl<S: AsyncIoRingSQE> Deref for AsyncIoRing<S> {
-    type Target = RefCell<IoUring<S>>;
-
-    fn deref(&self) -> &Self::Target {
-        self.ring.as_ref()
     }
 }
 

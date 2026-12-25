@@ -67,6 +67,16 @@ fn a_failed_update_gives_the_index_back() {
     assert_eq!(table.register(ok).ok(), Some(0));
 }
 
+/// A panic of the update comes before the kernel call, so nothing holds the
+/// slot. The table has one slot: a lost index would make it full.
+#[test]
+fn a_panic_in_the_update_gives_the_index_back() {
+    let table = SparseTable::new(Some(1), &FILES);
+    let call = std::panic::AssertUnwindSafe(|| table.register(|_| panic!("before the call")).ok());
+    std::panic::catch_unwind(call).unwrap_err();
+    assert_eq!(table.register(ok).ok(), Some(0));
+}
+
 #[test]
 fn the_update_sees_the_index_it_will_get() {
     let table = SparseTable::new(Some(4), &BUFFERS);

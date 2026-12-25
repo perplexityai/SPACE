@@ -489,10 +489,10 @@ fn real_ring_set_fds_puts_fd_n_into_slot_n() {
 
 /// Each of the four registration calls panics if it gets to its kernel call
 /// while the ring is mutably borrowed. A call that the index table refuses
-/// does not get there, and does not panic. The index of a registration or of
-/// an unregistration that panicked stays in use.
+/// does not get there, and does not panic. A registration that panicked gives
+/// its index back; an unregistration that panicked keeps it in use.
 #[test]
-fn real_ring_a_held_borrow_mut_panics_and_keeps_the_index() {
+fn real_ring_a_held_borrow_mut_panics_and_frees_only_a_new_index() {
     // Declared before the ring, so that it outlives the ring on every path.
     let mut buf = [0u8; 8];
     let builder = AsyncIoRingBuilder::new().nr_sparse_file(1);
@@ -500,7 +500,9 @@ fn real_ring_a_held_borrow_mut_panics_and_keeps_the_index() {
     let files_full = refused("try to register too many files for io uring", None);
     let buffers_full = refused("io uring try to register too many buffers", None);
 
-    let held = ring.borrow_mut();
+    // Each table has one slot. A registration that panics leaves it free: the
+    // two after the panics get index 0.
+    let held = ring.ring.borrow_mut();
     let call = std::panic::AssertUnwindSafe(|| ring.register_fd(dev_null()).ok());
     let panicked = std::panic::catch_unwind(call).is_err();
     assert!(panicked, "register_fd under a held borrow_mut: no panic");
@@ -511,6 +513,11 @@ fn real_ring_a_held_borrow_mut_panics_and_keeps_the_index() {
         panicked,
         "register_buffer under a held borrow_mut: no panic"
     );
+    drop(held);
+    assert_eq!(ring.register_fd(dev_null()).ok(), Some(0));
+    // SAFETY: `buf` is declared before `ring`, so it outlives the ring.
+    assert_eq!(unsafe { ring.register_buffer(&mut buf) }.ok(), Some(0));
+    let held = ring.ring.borrow_mut();
 
     // Each table has one slot and its index is in use, so these calls are
     // refused by the index tables, with the ring still mutably borrowed.
