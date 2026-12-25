@@ -95,7 +95,8 @@ struct Candidate {
 /// Picks the run to merge from `layers`, the list of one disk, oldest first.
 ///
 /// The run with the most layers wins, then the smaller sum of sizes, then the
-/// newer run. `None` means that there is nothing to merge.
+/// newer run. `None` means that there is nothing to merge. A sum stops at
+/// `u64::MAX`, so runs of one length whose sums pass it tie on the sum.
 pub fn pick_run(layers: &[Layer], settings: &Settings) -> Result<Option<Run>, PickError> {
     settings.check()?;
     if layers.len() > MAX_LAYERS {
@@ -110,18 +111,15 @@ pub fn pick_run(layers: &[Layer], settings: &Settings) -> Result<Option<Run>, Pi
     if layers.len() <= settings.start_above {
         return Ok(None);
     }
-    // The newest layer is never part of a run.
-    let Some((_newest, older)) = layers.split_last() else {
-        return Ok(None);
-    };
     let size_factor = (layers.len() < settings.size_rule_off_from).then_some(settings.size_factor);
-    let best = (0..older.len())
-        .map(|start| grow(older, start, size_factor))
+    // The newest layer is never part of a run, so no run starts there.
+    let best = (0..layers.len().saturating_sub(1))
+        .map(|start| grow(layers, start, size_factor))
         .filter(|candidate| candidate.count >= 2)
         .max_by_key(|candidate| (candidate.count, Reverse(candidate.sum), candidate.first));
     Ok(best.map(|run| Run {
         first: run.first,
-        ids: older
+        ids: layers
             .iter()
             .skip(run.first)
             .take(run.count)
@@ -132,13 +130,13 @@ pub fn pick_run(layers: &[Layer], settings: &Settings) -> Result<Option<Run>, Pi
 
 /// Grows a run from the layer at `start` toward older layers, up to a layer
 /// with a point or, when `size_factor` is set, one that is too large.
-fn grow(older: &[Layer], start: usize, size_factor: Option<u64>) -> Candidate {
+fn grow(layers: &[Layer], start: usize, size_factor: Option<u64>) -> Candidate {
     let mut run = Candidate {
         first: start + 1,
         count: 0,
         sum: 0,
     };
-    for layer in older.iter().take(start + 1).rev() {
+    for layer in layers.iter().take(start + 1).rev() {
         let too_large = run.count > 0
             && size_factor.is_some_and(|factor| layer.size > factor.saturating_mul(run.sum));
         if layer.holds_point || too_large {

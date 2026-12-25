@@ -152,6 +152,25 @@ fn huge_sizes_and_factors_saturate() {
 }
 
 #[test]
+fn a_sum_stops_at_the_top_of_u64() {
+    // 2 joins the layer of u64::MAX; 100 joins only if the sum stays at
+    // u64::MAX (a wrapped sum is 1, and 100 > 4 * 1).
+    let layers = list([100, 2, u64::MAX, 0]);
+    assert_eq!(span(&layers, &short_lists()), Some((0, 3)));
+}
+
+#[test]
+fn sums_past_the_top_of_u64_tie_and_the_newer_run_wins() {
+    let layers = with_points(list([u64::MAX, 2, 0, u64::MAX, u64::MAX, 0]), &[2]);
+    // With the size rule off, so that both runs of two layers exist.
+    let settings = Settings {
+        size_rule_off_from: 6,
+        ..short_lists()
+    };
+    assert_eq!(span(&layers, &settings), Some((3, 2)));
+}
+
+#[test]
 fn the_newest_layer_and_short_lists() {
     let settings = Settings {
         start_above: 0,
@@ -197,6 +216,33 @@ fn errors() {
                 size_rule_off_from: 200,
             })
         );
+    }
+}
+
+#[test]
+fn each_error_says_what_was_wrong() {
+    let cases = [
+        (
+            PickError::TooManyLayers { count: 256 },
+            "256 layers, and a list holds at most 255",
+        ),
+        (
+            PickError::DuplicateId {
+                id: Uuid::from_u128(7),
+            },
+            "layer 00000000-0000-0000-0000-000000000007 is in the list twice",
+        ),
+        (PickError::SizeFactorZero, "size_factor must be at least 1"),
+        (
+            PickError::StartNotBelowSizeRuleOff {
+                start_above: 201,
+                size_rule_off_from: 200,
+            },
+            "start_above 201 must be below size_rule_off_from 200",
+        ),
+    ];
+    for (error, text) in cases {
+        assert_eq!(error.to_string(), text);
     }
 }
 

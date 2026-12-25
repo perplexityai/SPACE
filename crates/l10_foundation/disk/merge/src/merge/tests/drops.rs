@@ -1,0 +1,403 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::num::NonZeroUsize;
+
+use super::support::{FENCE, Volume, id, layer, six};
+use crate::act::Outcome;
+use crate::{
+    ActKind, Committed, Decision, Discarded, Error, HelperGate, JOB_FILE, RegistryOutcome, Stage,
+    Status, TakeUp, UploadOutcome, discard, merged_file_name,
+};
+
+#[tokio::test]
+async fn a_cut_into_the_run_or_a_drop_ends_the_job_in_every_state() {
+    for (stage, clears) in [
+        (Stage::Planned, 0),
+        (Stage::Built, 0),
+        (Stage::Registered, 1),
+        (Stage::Stored, 1),
+    ] {
+        for by_cut in [true, false] {
+            let mut v = Volume::new(six());
+            v.to(stage).await;
+            let merged = v.merge().job().unwrap().1;
+            if by_cut {
+                v.list.truncate(4);
+                v.merge().list_cut(&[id(5), id(6)]).unwrap();
+            } else {
+                v.merge().drop_job().unwrap();
+            }
+            assert!(v.merge().pinned_layers().is_empty(), "{stage:?}");
+            assert_eq!(v.merge().ready_merge().unwrap(), None);
+            // A new job may follow the dropped one; look before it can.
+            if clears == 1 {
+                assert_eq!(v.step().await, Some(Committed::Cleared { refused: None }));
+            }
+            assert_eq!(v.merge().job(), None, "{stage:?}");
+            assert_eq!(v.world.clears(), vec![merged; clears], "{stage:?}");
+            assert!(v.files().is_empty(), "{stage:?}");
+            assert!(v.world.seen().rows.is_empty(), "{stage:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cut_above_or_below_the_run_keeps_the_job() {
+    let mut v = Volume::new(six());
+    v.to(Stage::Built).await;
+    let job = v.merge().job();
+    for removed in [6, 1] {
+        v.list.retain(|l| l.id != id(removed));
+        v.merge().list_cut(&[id(removed)]).unwrap();
+        assert_eq!(v.merge().job(), job);
+    }
+    v.to(Stage::Stored).await;
+}
+
+#[tokio::test]
+async fn no_cut_or_drop_while_the_layer_is_offered() {
+    let mut v = Volume::new(six());
+    v.to(Stage::Stored).await;
+    v.merge().ready_merge().unwrap().unwrap();
+    for removed in [3, 6] {
+        assert!(matches!(
+            v.merge().list_cut(&[id(removed)]),
+            Err(Error::CutWhileOffered)
+        ));
+    }
+    assert!(matches!(v.merge().drop_job(), Err(Error::DropWhileOffered)));
+    assert_eq!(v.merge().job().unwrap().0, Stage::Offered);
+}
+
+#[tokio::test]
+async fn an_offer_that_was_not_taken_lets_a_cut_end_the_job() {
+    let mut v = Volume::new(six());
+    v.to(Stage::Stored).await;
+    let merged = v.merge().ready_merge().unwrap().unwrap().merged;
+    assert_eq!(v.merge().not_taken(merged).unwrap(), Status::Ready);
+    v.list.truncate(4);
+    v.merge().list_cut(&[id(5), id(6)]).unwrap();
+    assert_eq!(v.step().await, Some(Committed::Cleared { refused: None }));
+    assert_eq!(v.world.clears(), [merged]);
+    assert!(v.files().is_empty());
+}
+
+#[tokio::test]
+async fn an_offer_that_was_not_taken_is_given_again() {
+    let mut v = Volume::new(six());
+    v.to(Stage::Stored).await;
+    let offer = v.merge().ready_merge().unwrap().unwrap();
+    v.merge().not_taken(offer.merged).unwrap();
+    assert_eq!(v.merge().ready_merge().unwrap(), Some(offer));
+}
+
+#[tokio::test]
+async fn not_taken_with_no_such_offer_is_an_error() {
+    let mut v = Volume::new(six());
+    v.to(Stage::Stored).await;
+    let merged = v.merge().job().unwrap().1;
+    assert!(matches!(
+        v.merge().not_taken(merged),
+        Err(Error::NotOffered { .. })
+    ));
+    v.merge().ready_merge().unwrap().unwrap();
+    assert!(matches!(
+        v.merge().not_taken(id(2)),
+        Err(Error::NotOffered { .. })
+    ));
+    assert_eq!(v.merge().job(), Some((Stage::Offered, merged)));
+}
+
+#[tokio::test]
+async fn a_stop_after_not_taken_takes_up_as_stored() {
+    for cut in [false, true] {
+        let mut v = Volume::new(six());
+        v.to(Stage::Stored).await;
+        let merged = v.merge().ready_merge().unwrap().unwrap().merged;
+        v.merge().not_taken(merged).unwrap();
+        assert_eq!(v.job_file().unwrap()["state"]["name"], "stored");
+        // With the offer still in the file, a cut here would be a lost offer.
+        let expected = if cut {
+            v.list.truncate(3);
+            TakeUp::Dropped
+        } else {
+            TakeUp::Goes(Stage::Stored)
+        };
+        assert_eq!(v.restart().unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn decide_drops_a_stored_job_after_a_cut_that_was_not_told() {
+    let mut v = Volume::new(six());
+    v.to(Stage::Stored).await;
+    let merged = v.merge().job().unwrap().1;
+    v.list.truncate(3);
+    let act = v.decide().unwrap();
+    assert!(matches!(
+        act.kind(),
+        ActKind::Clear(call) if call.merged == merged && call.fence == FENCE
+    ));
+    assert_eq!(v.merge().ready_merge().unwrap(), None);
+    let done = v.run(act).await;
+    v.merge().commit(done).unwrap();
+    assert!(v.files().is_empty());
+    assert!(v.world.seen().rows.is_empty());
+}
+
+#[tokio::test]
+async fn a_result_that_comes_after_a_drop_is_thrown_away() {
+    for (stage, clears) in [
+        (Stage::Planned, 0),
+        (Stage::Built, 1),
+        (Stage::Registered, 1),
+    ] {
+        for by_cut in [true, false] {
+            let mut v = Volume::new(six());
+            v.to(stage).await;
+            let act = v.decide().unwrap();
+            if by_cut {
+                v.list.truncate(3);
+                v.merge().list_cut(&[id(4), id(5), id(6)]).unwrap();
+            } else {
+                v.merge().drop_job().unwrap();
+            }
+            assert!(v.decide().is_none(), "one act at a time");
+            assert!(v.merge().pinned_layers().is_empty());
+            let done = v.run(act).await;
+            assert_eq!(
+                v.merge().commit(done).unwrap(),
+                (Committed::Discarded, Status::NoJob)
+            );
+            // A new job may follow the dropped one; look before it can.
+            if clears == 1 {
+                assert_eq!(v.step().await, Some(Committed::Cleared { refused: None }));
+            }
+            assert_eq!(v.world.clears().len(), clears, "{stage:?}");
+            assert!(v.world.seen().rows.is_empty(), "{stage:?}");
+            assert_eq!(v.merge().job(), None, "{stage:?}");
+            assert!(v.files().is_empty(), "{stage:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_adopt_removes_the_files_and_calls_nothing() {
+    let mut v = Volume::new(six());
+    v.to(Stage::Stored).await;
+    let merged = v.merge().ready_merge().unwrap().unwrap().merged;
+    let calls = v.world.seen().calls.len();
+    v.merge().refused(merged).unwrap();
+    assert!(v.files().is_empty());
+    assert_eq!(v.merge().job(), None);
+    assert_eq!(v.world.seen().calls.len(), calls);
+}
+
+#[tokio::test]
+async fn an_offer_with_neither_the_layer_nor_its_run_is_an_error() {
+    let mut v = Volume::new(six());
+    v.to(Stage::Stored).await;
+    let merged = v.merge().ready_merge().unwrap().unwrap().merged;
+    v.list = vec![layer(1, 10, true), layer(2, 10, false), layer(9, 10, false)];
+    let before = v.job_file();
+    assert!(matches!(v.restart(), Err(Error::OfferLost { merged: m }) if m == merged));
+    assert_eq!(v.job_file(), before);
+    assert!(v.files().contains(&merged_file_name(merged)));
+
+    assert_eq!(discard(v.directory.path()).unwrap(), Discarded::Dropping);
+    assert_eq!(v.restart().unwrap(), TakeUp::Dropped);
+    v.drain().await;
+    assert_eq!(v.world.clears(), [merged]);
+    assert!(v.files().is_empty());
+}
+
+#[tokio::test]
+async fn a_take_up_after_a_cut_that_was_not_told_drops_the_job() {
+    for stage in [
+        Stage::Planned,
+        Stage::Built,
+        Stage::Registered,
+        Stage::Stored,
+    ] {
+        let mut v = Volume::new(six());
+        v.to(stage).await;
+        v.list.truncate(3);
+        assert_eq!(v.restart().unwrap(), TakeUp::Dropped, "{stage:?}");
+        v.drain().await;
+        assert!(v.files().is_empty(), "{stage:?}");
+        assert!(v.world.seen().rows.is_empty(), "{stage:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_take_up_never_removes_a_file_that_is_a_layer() {
+    for stage in [Stage::Built, Stage::Stored] {
+        let mut v = Volume::new(six());
+        v.to(stage).await;
+        let merged = v.merge().job().unwrap().1;
+        v.swap_in(&[id(2), id(3), id(4), id(5)], merged);
+        let list = v.list.clone();
+        assert!(matches!(
+            v.merge().decide(&list, 1),
+            Err(Error::MergedNotOffered { .. })
+        ));
+        assert_eq!(v.restart().unwrap(), TakeUp::Adopted(merged));
+        assert_eq!(v.files(), BTreeSet::from([merged_file_name(merged)]));
+    }
+}
+
+/// Stages before the offer, and whether a row has to be cleared at each.
+const BEFORE_THE_OFFER: [(Stage, bool); 4] = [
+    (Stage::Planned, false),
+    (Stage::Built, false),
+    (Stage::Registered, true),
+    (Stage::Stored, true),
+];
+
+/// Puts a new layer in the place of the second layer of the run, and does not
+/// tell the job.
+fn replace_in_the_run(v: &mut Volume) {
+    v.list[2] = layer(99, 10, false);
+}
+
+#[tokio::test]
+async fn another_layer_in_the_middle_of_the_run_drops_the_job_at_take_up() {
+    for (stage, row) in BEFORE_THE_OFFER {
+        let mut v = Volume::new(six());
+        v.to(stage).await;
+        let merged = v.merge().job().unwrap().1;
+        replace_in_the_run(&mut v);
+        assert_eq!(v.restart().unwrap(), TakeUp::Dropped, "{stage:?}");
+        if row {
+            assert_eq!(v.merge().job(), Some((Stage::Dropping, merged)));
+            assert_eq!(v.step().await, Some(Committed::Cleared { refused: None }));
+        }
+        assert_eq!(v.merge().job(), None, "{stage:?}");
+        assert!(v.files().is_empty(), "{stage:?}");
+        assert!(v.world.seen().rows.is_empty(), "{stage:?}");
+    }
+}
+
+#[tokio::test]
+async fn another_layer_in_the_middle_of_the_run_drops_the_job_at_decide() {
+    for (stage, row) in BEFORE_THE_OFFER {
+        let mut v = Volume::new(six());
+        v.to(stage).await;
+        let merged = v.merge().job().unwrap().1;
+        replace_in_the_run(&mut v);
+        match v.decision() {
+            Decision::Act(act) if row => {
+                assert!(
+                    matches!(act.kind(), ActKind::Clear(call) if call.merged == merged),
+                    "{stage:?}: {act:?}"
+                );
+            }
+            Decision::Dropped if !row => assert!(v.files().is_empty(), "{stage:?}"),
+            other => panic!("{stage:?}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_restart_of_an_offered_job_writes_it_back_as_stored() {
+    for by_drop in [false, true] {
+        let mut v = Volume::new(six());
+        v.to(Stage::Stored).await;
+        let merged = v.merge().ready_merge().unwrap().unwrap().merged;
+        assert_eq!(v.restart().unwrap(), TakeUp::Goes(Stage::Stored));
+        assert_eq!(v.merge().job(), Some((Stage::Stored, merged)));
+        assert_eq!(v.job_file().unwrap()["state"]["name"], "stored");
+        if by_drop {
+            v.merge().drop_job().unwrap();
+        } else {
+            v.list.truncate(5);
+            v.merge().list_cut(&[id(6)]).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_result_of_another_object_never_reaches_the_job() {
+    for stage in [Stage::Planned, Stage::Registered] {
+        for another_volume in [false, true] {
+            let context = format!("{stage:?}, another volume: {another_volume}");
+            let mut v = Volume::new(six());
+            v.to(stage).await;
+            let mut done = if another_volume {
+                let gate = HelperGate::new(NonZeroUsize::MIN);
+                let mut other = Volume::with(six(), gate, v.world.clone(), 901);
+                other.to(stage).await;
+                let act = other.decide().unwrap();
+                other.run(act).await
+            } else {
+                let act = v.decide().unwrap();
+                v.restart().unwrap();
+                v.run(act).await
+            };
+            if stage == Stage::Registered {
+                done.outcome = Outcome::Upload(UploadOutcome::Stored {
+                    key: "of-another-object".to_owned(),
+                });
+            }
+            let path = v.directory.path().join(JOB_FILE);
+            let before = (fs::read(&path).unwrap(), v.merge().job());
+            assert_eq!(
+                v.merge().commit(done).unwrap().0,
+                Committed::Discarded,
+                "{context}"
+            );
+            assert_eq!(
+                (fs::read(&path).unwrap(), v.merge().job()),
+                before,
+                "{context}"
+            );
+            // The job goes on, and its offer has its own key.
+            v.drain().await;
+            let offer = v.merge().ready_merge().unwrap().unwrap();
+            assert_eq!(offer.key, format!("stored/{}", offer.merged), "{context}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn discard_drops_the_job_of_another_volume_which_alone_can_end_it() {
+    let mut v = Volume::new(six());
+    v.to(Stage::Built).await;
+    v.stop();
+    assert_eq!(discard(v.directory.path()).unwrap(), Discarded::Dropping);
+
+    let owner = v.volume;
+    v.volume = id(901);
+    assert!(matches!(v.restart(), Err(Error::OtherVolume { found }) if found == owner));
+    v.volume = owner;
+    assert_eq!(v.restart().unwrap(), TakeUp::Dropped);
+    assert!(v.files().is_empty());
+}
+
+#[tokio::test]
+async fn a_dropped_job_whose_act_is_lost_ends_at_the_next_decide() {
+    let mut v = Volume::new(six());
+    let act = v.decide().unwrap();
+    v.merge().drop_job().unwrap();
+    // The helper wrote its file, and the result is never committed.
+    drop(v.run(act).await);
+    assert_eq!(v.merge().job().unwrap().0, Stage::Dropping);
+    assert!(matches!(v.decision(), Decision::Dropped));
+    assert_eq!(v.merge().job(), None);
+    assert!(v.files().is_empty());
+}
+
+#[tokio::test]
+async fn a_result_that_does_not_fit_the_stage_is_thrown_away() {
+    let mut v = Volume::new(six());
+    let act = v.decide().unwrap();
+    let mut done = v.run(act).await;
+    done.outcome = Outcome::Register(RegistryOutcome::Done);
+    let before = v.job_file();
+    assert_eq!(
+        v.merge().commit(done).unwrap(),
+        (Committed::Discarded, Status::Working(crate::Step::Planned))
+    );
+    assert_eq!(v.job_file(), before);
+    assert!(v.decide().is_some());
+}
