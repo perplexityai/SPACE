@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pplx_space_disk_merge::{
-    BuildOutcome, BuildRequest, Config, Helper, HelperGate, JOB_FILE, MAX_LAYERS,
+    BuildOutcome, BuildRequest, Config, Helper, HelperGate, JOB_FILE, MAX_LAYERS, Settings,
+    pick_run,
 };
 use tokio::sync::Notify;
 use tokio::time::sleep;
@@ -272,6 +273,125 @@ async fn a_change_that_comes_with_a_call_is_not_lost() {
         pass(MINUTE).await;
         process.stop().await;
         assert!(!world.times(one, Call::Build).is_empty(), "round {round}");
+    }
+}
+
+// An act ends and a save comes before the task runs again. Which of the two
+// it takes first is left to chance, so it is tried many times.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_comes_with_the_end_of_an_act_is_not_lost() {
+    let acts = ActsRuntime::new();
+    for round in 0..64 {
+        let world = World::new();
+        let (one, two) = (volume(1), volume(2));
+        world.serve(one, 70);
+        world.serve(two, 64);
+        world.set(one, Call::Register, Mode::Held);
+        let process = world.start_with_acts_on(Some(acts.handle()));
+        for _ in 0..2 {
+            pass(SECOND).await;
+            acts.turn();
+        }
+        assert_eq!(world.times(one, Call::Register).len(), 1);
+        world.release();
+        acts.turn();
+        world.seal(two, 1);
+        pass(SECOND).await;
+        acts.turn();
+        process.stop().await;
+        assert!(!world.times(two, Call::Build).is_empty(), "round {round}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn saves_inside_a_pass_and_in_one_turn_are_all_seen() {
+    let world = World::new();
+    let (one, two, three) = (volume(1), volume(2), volume(3));
+    for id in [one, two, three] {
+        world.serve(id, 63);
+    }
+    let process = world.start();
+    pass(MINUTE).await;
+    // The pass that this save wakes has looked at `one` when the next comes.
+    world.seal(one, 1);
+    world.seal_in_the_next_pass(one);
+    pass(MINUTE).await;
+    assert_eq!(world.times(one, Call::Build).len(), 1);
+
+    world.seal(two, 2);
+    world.seal(three, 2);
+    let passes = world.passes();
+    pass(MINUTE).await;
+    assert_eq!(world.times(two, Call::Build).len(), 1);
+    assert_eq!(world.times(three, Call::Build).len(), 1);
+    // Three acts for each of two volumes, and the two saves.
+    assert!(world.passes() - passes <= 12, "{}", world.passes() - passes);
+    let passes = world.passes();
+    pass(60 * MINUTE).await;
+    assert_eq!(world.passes(), passes);
+    process.stop().await;
+}
+
+// Saves, adoptions, cuts, new servings and failing calls in a random order.
+// Once they stop, no volume may be left with a run that nothing works on.
+#[tokio::test(start_paused = true)]
+async fn after_a_random_walk_no_volume_is_left_with_a_run() {
+    for seed in 1..=40_u64 {
+        let mut state = seed;
+        let mut below = move |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        let world = World::new();
+        let ids = [volume(1), volume(2), volume(3)];
+        for id in ids {
+            world.serve(id, 60);
+        }
+        let process = world.start();
+        let calls = [Call::Build, Call::Register, Call::Upload, Call::Clear];
+        for _ in 0..200 {
+            let id = ids[below(3) as usize];
+            match below(10) {
+                0..=3 if world.layers(id) < 200 => world.seal(id, 1 + below(5) as usize),
+                4 | 5 => {
+                    world.adopt(&process, id);
+                }
+                // A cut, told to the driver as a caller does.
+                6 => {
+                    let keep = world.layers(id).saturating_sub(below(8) as usize);
+                    let removed = world.ids(id).split_off(keep);
+                    world.cut(id, keep);
+                    // Refused for a serving that the driver has not taken up.
+                    let _ = process.list_cut(id, world.epoch(id), &removed);
+                }
+                7 if below(4) == 0 => world.serve_anew(id),
+                8 => {
+                    let mode = [Mode::Answer, Mode::Fail, Mode::Hang][below(3) as usize];
+                    world.set(id, calls[below(4) as usize], mode);
+                }
+                _ => {}
+            }
+            if below(2) == 0 {
+                pass(Duration::from_secs(below(90))).await;
+            }
+        }
+        for id in ids {
+            for call in calls {
+                world.set(id, call, Mode::Answer);
+            }
+        }
+        pass(6 * 60 * MINUTE).await;
+        for id in ids {
+            let run = pick_run(&world.pick_layers(id), &Settings::default()).unwrap();
+            assert!(
+                process.offer(id, world.epoch(id)).is_some() || run.is_none(),
+                "seed {seed}, {} layers",
+                world.layers(id)
+            );
+        }
+        process.stop().await;
     }
 }
 

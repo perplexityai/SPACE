@@ -12,9 +12,9 @@ use std::task::{Context, Waker};
 use std::time::Duration;
 
 use pplx_space_disk_merge::{
-    BuildOutcome, BuildRequest, ClearRequest, Config, Helper, HelperGate, JOB_FILE, LayerIds,
-    ListLayer, Offer, RegisterOutcome, Registry, RegistryOutcome, RegistryRequest, UploadOutcome,
-    UploadRequest, Uploader, merged_file_name,
+    BuildOutcome, BuildRequest, ClearRequest, Config, Helper, HelperGate, JOB_FILE, Layer,
+    LayerIds, ListLayer, Offer, RegisterOutcome, Registry, RegistryOutcome, RegistryRequest,
+    UploadOutcome, UploadRequest, Uploader, merged_file_name,
 };
 use tempfile::TempDir;
 use tokio::runtime::Handle;
@@ -117,12 +117,20 @@ pub(crate) struct World {
     jump: Mutex<Option<Jump>>,
 }
 
-/// Moves the paused clock on, inside a pass, after the look at one volume.
+/// Does something inside a pass, after the look at one volume.
 struct Jump {
     volume: Uuid,
     /// A pass asks for a volume twice: to order it, then to look at it.
     asked: u8,
-    by: Duration,
+    then: Then,
+}
+
+#[derive(Clone, Copy)]
+enum Then {
+    /// Moves the paused clock on.
+    Advance(Duration),
+    /// A save adds one layer to the volume.
+    Seal,
 }
 
 pub(crate) type TestDriver = Driver<World, World, World, World>;
@@ -353,10 +361,20 @@ impl World {
     /// Call it while the driver waits: its next pass takes this long more
     /// from the look at `volume` on.
     pub(crate) fn jump_in_the_next_pass(&self, volume: Uuid, by: Duration) {
+        self.arm(volume, Then::Advance(by));
+    }
+
+    /// Call it while the driver waits: its next pass finds one layer more in
+    /// `volume` only after it has looked at it.
+    pub(crate) fn seal_in_the_next_pass(&self, volume: Uuid) {
+        self.arm(volume, Then::Seal);
+    }
+
+    fn arm(&self, volume: Uuid, then: Then) {
         *self.jump.lock().unwrap() = Some(Jump {
             volume,
             asked: 0,
-            by,
+            then,
         });
         self.changed();
     }
@@ -366,18 +384,28 @@ impl World {
     }
 
     fn jump_if_looked(&self, volume: Uuid) {
-        let mut jump = self.jump.lock().unwrap();
-        let Some(armed) = jump.as_mut().filter(|j| j.volume == volume) else {
-            return;
-        };
-        armed.asked += 1;
-        if armed.asked == 2 {
-            // The first poll moves the clock; the rest only yields.
-            let mut advance = pin!(tokio::time::advance(armed.by));
-            let _ = advance
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()));
+        let then = {
+            let mut jump = self.jump.lock().unwrap();
+            let Some(armed) = jump.as_mut().filter(|j| j.volume == volume) else {
+                return;
+            };
+            armed.asked += 1;
+            if armed.asked < 2 {
+                return;
+            }
+            let then = armed.then;
             *jump = None;
+            then
+        };
+        match then {
+            Then::Advance(by) => {
+                // The first poll moves the clock; the rest only yields.
+                let mut advance = pin!(tokio::time::advance(by));
+                let _ = advance
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()));
+            }
+            Then::Seal => self.seal(volume, 1),
         }
     }
 
@@ -396,6 +424,21 @@ impl World {
 
     pub(crate) fn job_path(&self, volume: Uuid) -> PathBuf {
         self.lists()[&volume].directory.path().join(JOB_FILE)
+    }
+
+    /// The list of `volume` as the pick sees it.
+    pub(crate) fn pick_layers(&self, volume: Uuid) -> Vec<Layer> {
+        self.lists()[&volume]
+            .list
+            .iter()
+            .map(|layer| Layer {
+                id: layer.id,
+                size: layer.size,
+                holds_point: layer.holds_point,
+                mappings: layer.mappings,
+                unproven: layer.digest.is_none(),
+            })
+            .collect()
     }
 
     /// How often a driver looked over the served volumes.
