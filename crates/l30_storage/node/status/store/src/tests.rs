@@ -1,5 +1,5 @@
 use pplx_space_accounts::NodeId;
-use pplx_space_db_test_fixtures::{insert_ready_worker_node, try_pg_test_db};
+use pplx_space_db_test_fixtures::{insert_ready_worker_node, pg_test_db, try_pg_test_db};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
@@ -7,7 +7,8 @@ use sqlx::PgPool;
 use super::test_support::{SnapshotSeed, SnapshotStamps, snapshot_stamps, upsert_snapshot};
 use super::{
     EnvironmentRefsWrite, EnvironmentRefusal, LocalBackupReportedAt, NodeStatusPublication,
-    environment_evidence, environment_refusal, reads_twin_metadata, upsert_from_publish,
+    environment_evidence, environment_refusal, fresh_serves_s3_volumes, reads_twin_metadata,
+    serves_s3_volumes, upsert_from_publish,
 };
 
 async fn evidence(pool: &PgPool, node: NodeId) -> TestResult<bool> {
@@ -382,6 +383,57 @@ async fn only_a_true_flag_reads_twin_metadata() -> TestResult {
             .fetch_one(&db.pool)
             .await?;
         assert_eq!(reads, Some(expected), "{document:?}");
+    }
+    Ok(())
+}
+
+/// Only a `node_ctl` document whose `serves_s3_volumes` is JSON `true` says
+/// the node serves S3-backed volumes, and only while the snapshot is fresh
+/// does the fresh predicate accept it. Neither is ever NULL.
+#[tokio::test(flavor = "current_thread")]
+async fn only_a_fresh_true_flag_serves_s3_volumes() -> TestResult {
+    let db = pg_test_db().await?;
+    let node = NodeId::new();
+    insert_ready_worker_node(&db.pool, node).await?;
+    upsert_snapshot(&db.pool, node, SnapshotSeed::default()).await?;
+    let statement = sql!(format!(
+        "SELECT {}, {} FROM node_status_snapshots nss WHERE nss.node_id = $1",
+        serves_s3_volumes("nss"),
+        fresh_serves_s3_volumes("nss")
+    ));
+    for (document, says_so) in [
+        (None, false),
+        (Some(r#"{"reachable": true, "reconciliations": []}"#), false),
+        (Some(r#"{"serves_s3_volumes": null}"#), false),
+        (Some(r#"{"serves_s3_volumes": false}"#), false),
+        (Some(r#"{"serves_s3_volumes": "true"}"#), false),
+        (Some(r#"{"serves_s3_volumes": 1}"#), false),
+        (Some(r#"{"serves_s3_volumes": true}"#), true),
+    ] {
+        for (stale_in_secs, fresh) in [(60.0, true), (-1.0, false)] {
+            sqlx::query(
+                "UPDATE node_status_snapshots
+                 SET node_ctl = $2::jsonb,
+                     stale_after = clock_timestamp() + make_interval(secs => $3)
+                 WHERE node_id = $1",
+            )
+            .bind(node)
+            .bind(document)
+            .bind(stale_in_secs)
+            .execute(&db.pool)
+            .await?;
+            let answers = sqlx::query_as::<_, (Option<bool>, Option<bool>)>(sqlx::AssertSqlSafe(
+                statement.as_str(),
+            ))
+            .bind(node)
+            .fetch_one(&db.pool)
+            .await?;
+            assert_eq!(
+                answers,
+                (Some(says_so), Some(says_so && fresh)),
+                "{document:?} fresh={fresh}"
+            );
+        }
     }
     Ok(())
 }
