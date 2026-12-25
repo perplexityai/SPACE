@@ -22,11 +22,11 @@ pub enum VolumeAbilityReconcileError {
 /// Publish whether this node serves S3-backed volumes as [`S3_VOLUMES_LABEL`]
 /// on the Node.
 ///
-/// A node that doesn't carries no label, including one left by an earlier run:
-/// an apply that omits the key removes it, because server-side apply drops
-/// fields its field manager owned and no longer sends. The label is written
-/// with a dedicated field manager, and only when it differs from the cached
-/// Node.
+/// A node that doesn't carries no label, whoever set it: an earlier run, or
+/// another field manager such as an operator by hand. Removing it is a merge
+/// patch that names only this key, because an apply that omits a key leaves it
+/// on the Node while another manager owns it. The label is written with a
+/// dedicated field manager, and only when it differs from the cached Node.
 pub async fn reconcile_s3_volumes_label(
     kube: &Client,
     node_cache: &node_watch::NodeMetadataCache,
@@ -39,7 +39,7 @@ pub async fn reconcile_s3_volumes_label(
             .ok_or_else(|| VolumeAbilityReconcileError::NodeCacheNotReady {
                 node_name: node_name.to_owned(),
             })?;
-    let Some(apply) = s3_volumes_label_apply(node_name, &current_metadata, serves_s3_volumes)
+    let Some(patch) = s3_volumes_label_patch(node_name, &current_metadata, serves_s3_volumes)
     else {
         tracing::debug!(%node_name, serves_s3_volumes, "S3 volume label already current");
         return Ok(());
@@ -47,11 +47,7 @@ pub async fn reconcile_s3_volumes_label(
 
     let nodes: Api<Node> = Api::all(kube.clone());
     nodes
-        .patch(
-            node_name,
-            &volume_ability_patch_params(),
-            &Patch::Apply(apply),
-        )
+        .patch(node_name, &volume_ability_patch_params(&patch), &patch)
         .await
         .map_err(|source| VolumeAbilityReconcileError::PatchNode {
             node_name: node_name.to_owned(),
@@ -62,14 +58,14 @@ pub async fn reconcile_s3_volumes_label(
     Ok(())
 }
 
-/// The apply that gives the Node the wanted label, or `None` when it already
-/// has it: the label when the node serves S3-backed volumes, none when it
-/// doesn't.
-fn s3_volumes_label_apply(
+/// The patch that gives the Node the wanted label, or `None` when it already
+/// has it: an apply when the node serves S3-backed volumes, a merge patch that
+/// sets the key to null when it doesn't.
+fn s3_volumes_label_patch(
     node_name: &str,
     current_metadata: &node_watch::NodeMetadata,
     serves_s3_volumes: bool,
-) -> Option<serde_json::Value> {
+) -> Option<Patch<serde_json::Value>> {
     let wanted = serves_s3_volumes.then_some(S3_VOLUMES_LABEL_VALUE);
     let current = current_metadata
         .labels
@@ -78,22 +74,28 @@ fn s3_volumes_label_apply(
     if current == wanted {
         return None;
     }
-    let labels: serde_json::Map<String, serde_json::Value> = wanted
-        .map(|value| (S3_VOLUMES_LABEL.to_owned(), value.into()))
-        .into_iter()
-        .collect();
-    Some(serde_json::json!({
-        "apiVersion": "v1",
-        "kind": "Node",
-        "metadata": {
-            "name": node_name,
-            "labels": labels,
-        }
-    }))
+    Some(match wanted {
+        Some(value) => Patch::Apply(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {
+                "name": node_name,
+                "labels": {S3_VOLUMES_LABEL: value},
+            }
+        })),
+        None => Patch::Merge(serde_json::json!({
+            "metadata": {"labels": {S3_VOLUMES_LABEL: null}}
+        })),
+    })
 }
 
-fn volume_ability_patch_params() -> PatchParams {
-    PatchParams::apply(VOLUME_ABILITY_FIELD_MANAGER).force()
+/// Both patches name the same field manager; only an apply may be forced.
+fn volume_ability_patch_params(patch: &Patch<serde_json::Value>) -> PatchParams {
+    let params = PatchParams::apply(VOLUME_ABILITY_FIELD_MANAGER);
+    match patch {
+        Patch::Apply(_) => params.force(),
+        _ => params,
+    }
 }
 
 #[cfg(test)]

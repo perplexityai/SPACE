@@ -529,9 +529,21 @@ async fn timer_test_worker(
     worker_publishing_to(
         dir,
         Arc::new(ClusterApiPublisher),
-        Box::new(orphan_inventory::Observer::default()),
+        Box::new(NoOrphanInventory),
     )
     .await
+}
+
+/// A template-manager client dialing `socket_path`. The client crate's own lazy
+/// client is process-wide and dials the host's template-manager.
+fn template_manager_at(socket_path: &Path) -> TemplateManagerGrpcClient {
+    let channel = pplx_space_common_grpc::connect_uds_channel_lazy(
+        socket_path,
+        tonic::transport::Endpoint::from_static("http://[::]:50051"),
+    );
+    pplx_space_template_mgr_client::proto::template_manager_client::TemplateManagerClient::new(
+        pplx_space_common_grpc::trace_grpc_client_transport(channel),
+    )
 }
 
 async fn worker_publishing_to(
@@ -561,11 +573,13 @@ async fn worker_publishing_to(
         cluster_reconcile_trigger: ClusterReconcileTrigger::new(tx.clone(), "node-under-test"),
         resource_status_reader: NodeResourceStatusReader::new(),
         network_pool_status_reader: NetworkPoolStatusReader::new(),
-        // Not the process-wide client: its connection task would run on
-        // whichever test's runtime made it first. A paused-clock test waiting
-        // on another runtime sees its own runtime idle and auto-advances past
-        // its ticks.
-        node_manager: pplx_space_node_mgr_client::lazy_unshared(),
+        // Neither the process-wide clients nor the host's sockets: these dial
+        // the test's own directory, where nothing listens. A process-wide
+        // client's connection task would also run on whichever test's runtime
+        // made it first, and a paused-clock test waiting on another runtime
+        // sees its own runtime idle and auto-advances past its ticks.
+        node_manager: pplx_space_node_mgr_client::lazy_at(&dir.join("node-manager.sock")),
+        template_manager: template_manager_at(&dir.join("template-manager.sock")),
         orphan_inventory,
         boot_id: None,
         volume_parts: Arc::new(FixedVolumeParts(Default::default())),
@@ -926,8 +940,8 @@ const PERIODIC_OUTBOUND: [facets::FacetKind; 3] = [
     facets::FacetKind::NodeStatus,
 ];
 
-/// Stands in for node-manager's orphan inventory. The real observer, with no
-/// node-manager to reach, retries its connect for 10 s of every tick.
+/// Stands in for node-manager's orphan inventory. The real observer dials the
+/// host's node-manager, and retries for 10 s of every tick when none listens.
 struct NoOrphanInventory;
 
 #[tonic::async_trait]
