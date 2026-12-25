@@ -241,6 +241,7 @@ or (package(pplx-space-spaced-guest-update) and test(streaming_stage_enforces_tw
 or (package(pplx-space-spaced-guest-server) and test(=platform::unix::update::tests::transfer_error_after_complete_payload_does_not_publish_staged_authority))
 or (package(pplx-space-spaced-guest-server) and test(=platform::unix::ssh::tests::turning_root_login_off_disconnects_root))
 or binary_id(pplx-space-spaced-guest-worker::embedding)
+or binary_id(pplx-space-ublk-transport::capability)
 or binary_id(pplx-space-spaced-guest-server::worker_telemetry)
 or (package(pplx-space-spaced-guest-execution) and test(=attached::tests::attached_worker_executes_the_pinned_file_without_root_credentials))
 or (package(pplx-space-spaced-guest-execution) and test(=filesystem::router::tests::a_read_streams_from_the_workers_descriptor_without_relaying_through_it))
