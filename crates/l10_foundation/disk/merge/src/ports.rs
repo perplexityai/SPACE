@@ -149,7 +149,8 @@ pub trait Uploader: Send + Sync {
     fn upload(&self, request: &UploadRequest) -> impl Future<Output = UploadOutcome> + Send;
 }
 
-/// Where the ids of new layers come from.
+/// Where the ids of new layers come from. An id must never be given twice: a
+/// merged file is named by it, and a kept one could be overwritten.
 pub trait LayerIds: Send + Sync {
     fn new_layer_id(&self) -> Uuid;
 }
