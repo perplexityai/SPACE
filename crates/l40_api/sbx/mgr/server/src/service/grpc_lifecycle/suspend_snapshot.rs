@@ -673,15 +673,20 @@ impl SandboxManagerService {
         // Read the record again for the count this snapshot records: one lost
         // since the first look must not become a count of zero. Refused here,
         // before the capture, the VM can stay paused.
-        let empty_disk_slots = self
-            .refuse_suspend_without_slot_count(&sandbox)
-            .inspect_err(|status| {
-                self.record_suspend_snapshot_publication_failure_without_capture(
-                    &sandbox.id,
-                    status.message(),
-                );
-                record_artifact_stage_failure(status.message());
-            })?;
+        let empty_disk_slots = self.suspend_slot_count(&sandbox).map_err(|refused| {
+            let recorded = self.record_suspend_snapshot_publication_failure_without_capture(
+                &sandbox.id,
+                refused.message(),
+            );
+            let refused = match recorded {
+                SuspendSnapshotPublicationFailurePersistence::RolledBackToPaused => {
+                    say_left_paused(&refused)
+                }
+                _ => refused,
+            };
+            record_artifact_stage_failure(refused.message());
+            refused
+        })?;
         if let Err(e) = node_client
             .prepare_sandbox_artifact_dir(PrepareSandboxArtifactDirRequest {
                 sandbox_id: sandbox.id.clone(),

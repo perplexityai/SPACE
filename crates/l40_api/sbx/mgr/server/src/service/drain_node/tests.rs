@@ -26,6 +26,14 @@ impl SandboxManagerService {
             .unwrap_err()
     }
 
+    /// What the drain's report says of `id`, which its plan refuses.
+    pub(in crate::service) fn drain_report_reason(&self, id: &str) -> String {
+        self.begin_drain(1, EVACUATE).unwrap();
+        let reads = self.read_plan_reads().unwrap();
+        let pass = plan(&reads.rows, &reads.inputs);
+        reason_of(&pass, id, "refused").unwrap()
+    }
+
     pub(in crate::service) async fn run_retained_upload_pass(&self) {
         let reads = self.read_plan_reads().unwrap();
         let mut pass = plan(&reads.rows, &reads.inputs);

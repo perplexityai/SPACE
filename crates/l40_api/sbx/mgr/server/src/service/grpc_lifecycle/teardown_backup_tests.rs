@@ -1083,6 +1083,80 @@ fn due_capture_service_on(
     (service, node, sandbox_id)
 }
 
+/// A suspend of a sandbox that was already paused is refused at the first look
+/// and leaves it paused, so the refusal says that Resume takes it back. Of a
+/// running sandbox, or a paused one whose VM is gone, it does not say that.
+#[rstest::rstest]
+#[case::paused(SandboxState::Paused, true)]
+#[case::running(SandboxState::Started, true)]
+#[case::paused_vm_gone(SandboxState::Paused, false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_look_refusal_says_resume_only_of_a_paused_vm(
+    #[case] state: SandboxState,
+    #[case] vm_live: bool,
+) {
+    use super::retired_teardown_tests::{drain, with_cluster_api};
+    use crate::service::activation_support::internal_request;
+    use crate::service::auth_lookup::RESUME_HOST_ANSWERS;
+    use pplx_space_execution_spec::EmptyDiskSlots;
+    use pplx_space_node_mgr_client::proto as node;
+
+    let cluster = with_cluster_api(BackupControlPlane::default(), async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let fake = capture_node().unary("ResumeSandbox", |_: node::ResumeSandboxRequest| {
+            Ok(node::ResumeSandboxResponse {})
+        });
+        let (mut service, node, sandbox) =
+            due_capture_service_on(fake, scratch.path(), &volume, state);
+        service.config.empty_disk_slots = EmptyDiskSlots::new(2).unwrap();
+        service.sandbox_runtime_live = Arc::new(move |_| vm_live);
+        let id = sandbox.to_string();
+
+        let refused = service
+            .suspend(internal_request(crate::proto::SuspendRequest {
+                sandbox_id: id.clone(),
+                blocking: true,
+                format: 0,
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .message()
+                .contains("cannot read the recorded empty disk slots"),
+            "{refused:?}"
+        );
+        assert!(node.calls().is_empty(), "{:?}", node.calls());
+        if state == SandboxState::Paused && vm_live {
+            assert_says_resume_first(refused.message());
+            assert_says_resume_first(&service.drain_report_reason(&id));
+            // The drain's report sealed nothing by itself; the drain did.
+            service.activation_seal.unseal(&service.db, 1).unwrap();
+            service
+                .resume(internal_request(crate::proto::ResumeRequest {
+                    sandbox_id: id.clone(),
+                    blocking: true,
+                    ready_timeout_secs: Some(1),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            let row = service.lookup_sandbox(&id).unwrap();
+            assert!(
+                row.state.is_unowned(SandboxState::Started),
+                "{:?}",
+                row.state
+            );
+            assert_eq!(node.calls().last().unwrap(), "ResumeSandbox");
+        } else {
+            assert!(!refused.message().contains("Resume"), "{refused:?}");
+        }
+        drain(&service).await;
+    });
+    RESUME_HOST_ANSWERS.scope((), Box::pin(cluster)).await;
+}
+
 /// Restore publishes an unstamped pin. A due idle suspend must be able to
 /// confirm that exact backup without a node drain or a local upload job.
 #[rstest::rstest]
@@ -3734,6 +3808,52 @@ async fn a_suspend_never_records_no_slots_for_a_lost_record(
     .await;
 }
 
+/// The text says that the sandbox is paused and that Resume takes it back, and
+/// says it before the way out that loses its memory.
+#[track_caller]
+fn assert_says_resume_first(text: &str) {
+    let paused = text.find("the sandbox is left paused: Resume brings it back on the same VM");
+    let stop = text.find("a stop ends the VM");
+    assert!(
+        matches!((paused, stop), (Some(paused), Some(stop)) if paused < stop),
+        "{text}"
+    );
+    assert_eq!(text.matches("left paused").count(), 1, "{text}");
+    assert!(
+        text.contains("on a draining node, cancel the drain first"),
+        "{text}"
+    );
+    assert!(text.contains("a next suspend is refused"), "{text}");
+}
+
+/// One due pass as the scheduler runs it: the pass is refused and the refusal
+/// recorded.
+async fn idle_pass(service: &SandboxManagerService, sandbox: SandboxId) {
+    let id = sandbox.to_string();
+    let refused = Box::pin(service.run_due_auto_lifecycle(&id))
+        .await
+        .unwrap_err();
+    service
+        .handle_auto_lifecycle_error(&id, sandbox, &refused)
+        .await;
+}
+
+fn idle_suspend_error(service: &SandboxManagerService, id: &str) -> String {
+    let row = service.lookup_sandbox(id).unwrap();
+    row.auto_lifecycle_state.last_auto_error.unwrap()
+}
+
+/// What the pod-end suspend's job keeps of its last failure.
+fn teardown_job_error(service: &SandboxManagerService, id: &str) -> String {
+    let db = service.db.lock().unwrap();
+    db.query_row(
+        "SELECT error FROM jobs WHERE kind = 'teardown_suspend' AND subject_id = ?1",
+        [id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
 /// The record can go between a suspend's two looks, after the pause. The
 /// refusal then leaves the sandbox paused, whichever road asked, and Resume
 /// takes it back: no node-manager call ends or replaces its VM. The host's
@@ -3818,8 +3938,7 @@ async fn a_suspend_refused_after_the_pause_leaves_a_sandbox_resume_takes_back(
         let refused = match road {
             "rpc" => Some(suspend().await.unwrap_err()),
             "idle" => {
-                // The pass records the refusal; the row below is what it left.
-                let _ = Box::pin(service.run_due_auto_lifecycle(&id)).await;
+                idle_pass(&service, sandbox).await;
                 None
             }
             "pod_end" => {
@@ -3848,6 +3967,38 @@ async fn a_suspend_refused_after_the_pause_leaves_a_sandbox_resume_takes_back(
                     .contains("cannot read the recorded empty disk slots"),
                 "{refused:?}"
             );
+            assert_says_resume_first(refused.message());
+        }
+        // What a later look shows, of a sandbox that is by now paused: the
+        // drain report, and the record a retry writes over the first one.
+        match road {
+            "idle" => {
+                assert_says_resume_first(&idle_suspend_error(&service, &id));
+                let db = service.db.lock().unwrap();
+                let mut state = crate::db::read::sandbox(&db, &id)
+                    .unwrap()
+                    .unwrap()
+                    .auto_lifecycle_state;
+                state.last_auto_error = None;
+                state.next_auto_event_at = Some(0);
+                crate::db::update_auto_lifecycle_state(&db, &id, &state).unwrap();
+                drop(db);
+                idle_pass(&service, sandbox).await;
+                assert_says_resume_first(&idle_suspend_error(&service, &id));
+            }
+            "pod_end" => {
+                assert_says_resume_first(&teardown_job_error(&service, &id));
+                let generation =
+                    pplx_space_sandbox_model::ExecutionGeneration::new(GENERATION).unwrap();
+                let again = service
+                    .drive_teardown_suspend(sandbox, generation, SandboxEventTrigger::System)
+                    .await
+                    .unwrap_err();
+                assert_says_resume_first(again.message());
+                assert_says_resume_first(&teardown_job_error(&service, &id));
+            }
+            "drain" => assert_says_resume_first(&service.drain_report_reason(&id)),
+            _ => {}
         }
         let row = service.lookup_sandbox(&id).unwrap();
         assert!(

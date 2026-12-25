@@ -1140,7 +1140,25 @@ impl SandboxManagerService {
 
     /// [`Self::refuse_capture_without_slot_count`] for a suspend: the Suspend
     /// RPC refuses with it, and the node drain asks it what the RPC would say.
+    /// Of a sandbox that is paused with its VM live, it says so first.
     fn refuse_suspend_without_slot_count(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+    ) -> Result<pplx_space_execution_spec::EmptyDiskSlots, Status> {
+        self.suspend_slot_count(sandbox).map_err(|refused| {
+            if sandbox.state.is_unowned(SandboxState::Paused)
+                && (self.sandbox_runtime_live)(&sandbox.id)
+            {
+                say_left_paused(&refused)
+            } else {
+                refused
+            }
+        })
+    }
+
+    /// The same without a word on where the sandbox is left: the suspend's
+    /// second read knows that only once the failure is recorded.
+    fn suspend_slot_count(
         &self,
         sandbox: &crate::db::SandboxRow,
     ) -> Result<pplx_space_execution_spec::EmptyDiskSlots, Status> {
@@ -2081,6 +2099,20 @@ impl SandboxManagerService {
             shutdown_token,
         ));
     }
+}
+
+/// What a paused sandbox can still do, told before the ways out that lose its
+/// memory.
+fn say_left_paused(refused: &Status) -> Status {
+    const LEFT_PAUSED: &str = "the sandbox is left paused: Resume brings it back on the same VM, \
+        with its memory not lost (on a draining node, cancel the drain first); the record is still \
+        lost, so a next suspend is refused";
+    let stop = crate::snapshot_scheduler::STOP_AND_START;
+    Status::failed_precondition(refused.message().replacen(
+        stop,
+        &format!("{LEFT_PAUSED}; {stop}"),
+        1,
+    ))
 }
 
 #[derive(Debug, Clone, Copy)]
