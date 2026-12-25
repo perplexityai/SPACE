@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{FILE_NAME, TEMPORARY_NAME, Unreadable};
+use super::{FILE_NAME, TEMPORARY_NAME, Unreadable, failed_open};
 use crate::queue::{Entry, Job, LayerEntry, PointEntry, Row, Wait, over_limits};
 use crate::test_support::{
     NOW, VOLUME, id, inode, input, job_dir, layer, name, order, point, sandbox, set_rows_in,
@@ -242,6 +242,17 @@ fn the_first_write_replaces_an_unreadable_file() {
     assert_eq!(first.report.unreadable, Some(Unreadable::Malformed));
     let second = decide(&dir, &input(&[]), 1).unwrap();
     assert_eq!(second.report.unreadable, None);
+}
+
+#[test]
+fn a_failed_open_of_a_regular_file_is_an_error_and_keeps_the_file() {
+    let (temporary, _dir) = job_dir();
+    let path = temporary.path().join(FILE_NAME);
+    std::fs::write(&path, bytes(&good())).unwrap();
+    let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let seen = failed_open(denied, std::fs::symlink_metadata(&path));
+    assert!(matches!(seen, Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes(&good()));
 }
 
 #[test]

@@ -108,18 +108,21 @@ pub(crate) fn load(dir: &JobDir, volume: VolumeId, bind_counter: u64) -> io::Res
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(Loaded::Job(Job::default()));
         }
-        // Neither a link nor a socket can be opened this way.
-        Err(error) => {
-            return match std::fs::symlink_metadata(&path) {
-                Ok(found) if is_special(&found) => Ok(Loaded::Unreadable(Unreadable::NotAFile)),
-                _ => Err(error),
-            };
-        }
+        Err(error) => return failed_open(error, std::fs::symlink_metadata(&path)),
     };
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     Ok(parse(&bytes, volume, bind_counter))
+}
+
+/// Neither a link nor a socket can be opened by `load`, so a look at the name
+/// tells them apart. A regular file that could not be opened stays an error.
+fn failed_open(error: io::Error, look: io::Result<std::fs::Metadata>) -> io::Result<Loaded> {
+    match look {
+        Ok(found) if is_special(&found) => Ok(Loaded::Unreadable(Unreadable::NotAFile)),
+        _ => Err(error),
+    }
 }
 
 /// A link, a FIFO, a socket or a device.
