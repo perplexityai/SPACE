@@ -490,6 +490,7 @@ fn unmount_request() -> UnmountVolumeRequest {
         slot: 0,
         volume_id: VOLUME_ID.into(),
         counter: 1,
+        time_left: None,
     }
 }
 
@@ -851,6 +852,58 @@ async fn a_mount_whose_time_ends_before_its_turn_is_answered_and_mounts_nothing(
     first.expect("the first mount answers");
     assert_eq!(system.calls("mount"), 1, "the first mount alone");
     assert_eq!(system.mounts().len(), 2, "the first mount alone");
+    guest.stop().await;
+}
+
+/// A check and an unmount say how long they may wait for their turn, as a
+/// mount does. Here a mount is held inside the system, so it holds its slot
+/// and the guest, and a check and an unmount of that slot come with a short
+/// time. Each is answered while the mount is still held, with the reason
+/// that says it did nothing: the system saw no call of either, and the
+/// unmount did not ask the host.
+#[tokio::test]
+async fn a_check_and_an_unmount_whose_time_ends_before_their_turn_are_answered() {
+    let system = FakeSystem::default();
+    system.hold_calls_of("mount");
+    let guest = Guest::start(Some(GuestVolumes::new(system.clone()))).await;
+
+    let mut client = guest.volumes();
+    let mount = tokio::spawn(async move {
+        client
+            .mount(mount_request("/data", VolumeAccess::Write))
+            .await
+    });
+    let mount_is_held = came_true(|| system.a_call_is_held()).await;
+    let calls = system.all_calls();
+    let check = refusal(guest.volumes().check_mount(CheckVolumeMountRequest {
+        time_left: Some(duration_from_millis(50)),
+        ..check_request("/late")
+    }))
+    .await;
+    let unmount = refusal(guest.volumes().unmount(UnmountVolumeRequest {
+        time_left: Some(duration_from_millis(50)),
+        ..unmount_request()
+    }))
+    .await;
+    let asked_meanwhile = guest.asked_slots();
+    let calls_meanwhile = system.all_calls();
+    system.release_calls();
+    let mount = mount.await.expect("the mount call ended");
+
+    assert!(mount_is_held, "the mount is not in its mount call");
+    for (call, late) in [("check", check), ("unmount", unmount)] {
+        let status = late.expect(call);
+        assert_eq!(
+            VolumeFailure::from_status(&status),
+            Some(VolumeFailure::DeadlineExceeded),
+            "{call}"
+        );
+        assert_eq!(status.code(), Code::DeadlineExceeded, "{call}");
+    }
+    assert_eq!(asked_meanwhile, [0], "the mount alone asked the host");
+    assert_eq!(calls_meanwhile, calls, "a call of the check or the unmount");
+    mount.expect("the mount answers");
+    assert_eq!(system.mounts().len(), 2, "the mount alone");
     guest.stop().await;
 }
 
@@ -1328,6 +1381,7 @@ fn check_request(path: &str) -> CheckVolumeMountRequest {
             subpath: None,
             access: VolumeAccess::Write as i32,
         }],
+        time_left: None,
     }
 }
 

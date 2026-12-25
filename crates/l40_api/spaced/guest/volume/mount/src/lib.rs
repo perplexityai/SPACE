@@ -391,6 +391,15 @@ struct WaitLimit {
 }
 
 impl WaitLimit {
+    /// The limit of a call that starts now. `None` is a caller that set no
+    /// time: its call waits with no limit.
+    fn from_now(time: Option<Duration>) -> Option<Self> {
+        time.map(|time| Self {
+            from: Instant::now(),
+            time,
+        })
+    }
+
     /// What is left of the time: zero when it has ended.
     fn left(self) -> Duration {
         self.time.saturating_sub(self.from.elapsed())
@@ -546,11 +555,22 @@ impl<S: VolumeSystem> Volumes<S> {
     /// that is refused here would be refused by the mount too. A path that
     /// holds a mount is refused whatever is mounted there, since the check
     /// names no slot.
+    ///
+    /// A request can say how long the call may wait for its turn, as a
+    /// mount request does. A check whose time ends before its turn fails
+    /// with [`VolumeFailure::DeadlineExceeded`] and has read nothing of the
+    /// guest. A check that has its turn is not cut.
     pub fn check(&self, request: &VolumeMountCheck) -> Result<(), VolumeError> {
         for_writing(request.places())?;
+        let limit = WaitLimit::from_now(request.time_left());
         // A check waits for a mount in progress, so it never answers for a
         // path between the making of its directory and the bind.
-        let _serial = self.serial.hold(());
+        let _serial = self.serial.hold_within((), limit).ok_or_else(|| {
+            VolumeError::new(
+                VolumeFailure::DeadlineExceeded,
+                "the time of the check ended before its turn; it read nothing",
+            )
+        })?;
         let unread = |message: &'static str| {
             move |error: io::Error| {
                 tracing::warn!(%error, "{message}");
@@ -635,10 +655,7 @@ impl<S: VolumeSystem> Volumes<S> {
             },
         };
         for_writing(request.places()).map_err(unknown)?;
-        let limit = request.time_left().map(|time| WaitLimit {
-            from: Instant::now(),
-            time,
-        });
+        let limit = WaitLimit::from_now(request.time_left());
         let out_of_time = || {
             unknown(VolumeError::new(
                 VolumeFailure::DeadlineExceeded,
@@ -1155,12 +1172,29 @@ impl<S: VolumeSystem> Volumes<S> {
     ///
     /// A call that ends "all off" notes its volume and counter for the slot.
     /// From then on a mount that names them is refused.
+    ///
+    /// A request can say how long the call may wait for its turn, as a
+    /// mount request does: the time runs through the same waits. An unmount
+    /// whose time ends before its turn fails with
+    /// [`VolumeFailure::DeadlineExceeded`], and has read nothing of the
+    /// guest and taken nothing off. An unmount that has its turn is not cut:
+    /// it runs to its end, also past that time, and answers what it did.
     pub fn unmount(&self, request: &VolumeUnmount, host: &dyn SlotHost) -> Result<(), VolumeError> {
+        let limit = WaitLimit::from_now(request.time_left());
+        let out_of_time = || {
+            VolumeError::new(
+                VolumeFailure::DeadlineExceeded,
+                "the time of the unmount ended before its turn; it took nothing off",
+            )
+        };
         let slot = request.slot();
-        let _slot = self.slots.hold(slot);
+        let _slot = self
+            .slots
+            .hold_within(slot, limit)
+            .ok_or_else(out_of_time)?;
         // Taken in each state of the volume.
         taken(slot, request.claim(), host)?;
-        let _serial = self.serial.hold(());
+        let _serial = self.serial.hold_within((), limit).ok_or_else(out_of_time)?;
         let (disk, of_slots, _) = self.disk(slot, VolumeFailure::UnmountFailed)?;
         self.release(&disk, slot, Some(&of_slots))?;
         self.unmounted().insert(slot, request.claim().clone());

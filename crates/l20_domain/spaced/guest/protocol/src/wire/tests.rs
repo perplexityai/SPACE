@@ -329,11 +329,20 @@ fn volume_calls_keep_their_wire_form() {
         slot: 1,
         volume_id: "v".to_string(),
         counter: 3,
+        time_left: Some(prost_types::Duration {
+            seconds: 30,
+            nanos: 5,
+        }),
     };
-    assert_eq!(unmount.encode_to_vec(), [0x08, 1, 0x1a, 1, b'v', 0x20, 3]);
+    assert_eq!(
+        unmount.encode_to_vec(),
+        [0x08, 1, 0x1a, 1, b'v', 0x20, 3, 0x2a, 4, 0x08, 30, 0x10, 5]
+    );
     // A caller of the older form still sends a path. The guest does not read
     // it and does not refuse the call.
-    let with_a_path = [0x08, 1, 0x12, 2, b'/', b'd', 0x1a, 1, b'v', 0x20, 3];
+    let with_a_path = [
+        0x08, 1, 0x12, 2, b'/', b'd', 0x1a, 1, b'v', 0x20, 3, 0x2a, 4, 0x08, 30, 0x10, 5,
+    ];
     assert_eq!(UnmountVolumeRequest::decode(&with_a_path[..]), Ok(unmount));
     assert_eq!(VolumeAccess::Read as i32, 1);
     assert_eq!(
@@ -394,10 +403,16 @@ fn the_mount_check_keeps_its_wire_form() {
             subpath: Some("s".to_string()),
             access: VolumeAccess::Write as i32,
         }],
+        time_left: Some(prost_types::Duration {
+            seconds: 30,
+            nanos: 5,
+        }),
     };
     assert_eq!(
         check.encode_to_vec(),
-        [0x1a, 9, 0x0a, 2, b'/', b'd', 0x12, 1, b's', 0x18, 2]
+        [
+            0x1a, 9, 0x0a, 2, b'/', b'd', 0x12, 1, b's', 0x18, 2, 0x22, 4, 0x08, 30, 0x10, 5
+        ]
     );
 }
 
@@ -476,12 +491,11 @@ fn a_field_of_the_single_path_form_beside_an_entry_is_dropped() {
         .as_slice(),
     )
     .unwrap();
-    assert_eq!(
-        check,
-        CheckVolumeMountRequest {
-            entries: vec![entry]
-        }
-    );
+    let expected = CheckVolumeMountRequest {
+        entries: vec![entry],
+        time_left: None,
+    };
+    assert_eq!(check, expected);
 }
 
 /// Each fact is written as one word under its own key, and read back.

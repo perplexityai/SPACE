@@ -143,7 +143,7 @@ pub enum VolumeFailure {
     VolumeIdInvalid,
     /// The counter is missing or zero.
     CounterInvalid,
-    /// The time a mount may wait for its turn is zero, negative or no
+    /// The time a call may wait for its turn is zero, negative or no
     /// duration.
     TimeLeftInvalid,
     /// The host did not say what is in the slot. Nothing changed in the
@@ -176,10 +176,11 @@ pub enum VolumeFailure {
     DeviceNotFound,
     /// The slot's device does not carry the file system the request names.
     FilesystemMismatch,
-    /// The time the caller gave a mount ended before the mount had its turn:
+    /// The time the caller gave a call ended before the call had its turn:
     /// it waited for the call in progress of its slot, for the host's answer
-    /// or for the call that changed the guest. This call mounted nothing and
-    /// changed nothing in the guest.
+    /// or for the call that changed the guest. This call read nothing of the
+    /// guest and changed nothing in it: it mounted nothing and took nothing
+    /// off.
     DeadlineExceeded,
     /// The mount itself failed. What is left in the guest is in
     /// [`VolumeMountAftermath`].

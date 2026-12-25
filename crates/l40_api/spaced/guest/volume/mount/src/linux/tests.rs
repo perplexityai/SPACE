@@ -1395,6 +1395,7 @@ fn an_unmount_reads_past_a_path_of_another_device_that_is_not_text_and_leaves_it
         slot: 0,
         volume_id: "volume-a".to_owned(),
         counter: 1,
+        time_left: None,
     })
     .unwrap();
 

@@ -200,12 +200,18 @@ impl VolumeMount {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VolumeMountCheck {
     places: Vec<VolumeMountPlace>,
+    time_left: Option<Duration>,
 }
 
 impl VolumeMountCheck {
     /// The places of the request, under the rules of a mount request.
     pub fn places(&self) -> &[VolumeMountPlace] {
         &self.places
+    }
+
+    /// How long the check may wait for its turn, as that of a mount.
+    pub fn time_left(&self) -> Option<Duration> {
+        self.time_left
     }
 }
 
@@ -216,6 +222,7 @@ impl VolumeMountCheck {
 pub struct VolumeUnmount {
     slot: u32,
     claim: VolumeClaim,
+    time_left: Option<Duration>,
 }
 
 impl VolumeUnmount {
@@ -226,6 +233,11 @@ impl VolumeUnmount {
     /// The volume and counter value the caller names for the slot.
     pub fn claim(&self) -> &VolumeClaim {
         &self.claim
+    }
+
+    /// How long the unmount may wait for its turn, as that of a mount.
+    pub fn time_left(&self) -> Option<Duration> {
+        self.time_left
     }
 }
 
@@ -242,16 +254,24 @@ pub fn validate_mount_volume(request: MountVolumeRequest) -> Result<VolumeMount,
             )
         })?;
     let claim = validate_volume_claim(request.volume_id, request.counter)?;
-    let time_left = validate_optional_duration("time_left", request.time_left).map_err(|_| {
-        VolumeFailure::TimeLeftInvalid
-            .status("the time left of a volume mount must be a duration greater than 0")
-    })?;
+    let time_left = validate_time_left(request.time_left)?;
     Ok(VolumeMount {
         slot: request.slot,
         places,
         filesystem,
         claim,
         time_left,
+    })
+}
+
+/// The time a volume call may wait for its turn. The three calls refuse the
+/// same times with the same words.
+fn validate_time_left(
+    time_left: Option<prost_types::Duration>,
+) -> Result<Option<Duration>, Status> {
+    validate_optional_duration("time_left", time_left).map_err(|_| {
+        VolumeFailure::TimeLeftInvalid
+            .status("the time left of a volume call must be a duration greater than 0")
     })
 }
 
@@ -270,6 +290,7 @@ pub fn validate_check_volume_mount(
 ) -> Result<VolumeMountCheck, Status> {
     Ok(VolumeMountCheck {
         places: validate_volume_mount_entries(&request.entries)?,
+        time_left: validate_time_left(request.time_left)?,
     })
 }
 
@@ -279,6 +300,7 @@ pub fn validate_unmount_volume(request: UnmountVolumeRequest) -> Result<VolumeUn
     Ok(VolumeUnmount {
         slot: request.slot,
         claim: validate_volume_claim(request.volume_id, request.counter)?,
+        time_left: validate_time_left(request.time_left)?,
     })
 }
 
