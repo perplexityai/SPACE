@@ -4,12 +4,22 @@ use pplx_space_node_api_client::proto::{
 };
 use tonic::{Request, Status};
 
+#[cfg(test)]
+tokio::task_local! {
+    /// What node-ctl answers in a test: the client dials one fixed socket path.
+    static TEST_ANSWER: Result<(Vec<ReconciliationStatus>, Vec<FacetSyncOverride>), Status>;
+}
+
 async fn client() -> Result<pplx_space_node_api_client::NodeCtlLazyClient, Status> {
     Ok(pplx_space_node_api_client::node_ctl_lazy())
 }
 
 pub async fn reconciliation_status()
 -> Result<(Vec<ReconciliationStatus>, Vec<FacetSyncOverride>), Status> {
+    #[cfg(test)]
+    if let Ok(answer) = TEST_ANSWER.try_with(Clone::clone) {
+        return answer;
+    }
     let mut client = client().await?;
     let response = client
         .get_reconciliation_status(Request::new(GetReconciliationStatusRequest {}))
@@ -55,3 +65,6 @@ pub async fn trigger_state_reconciliation(
         .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
