@@ -70,7 +70,12 @@ async fn volume_capabilities_go_to_the_node_status_readers() {
         }
         assert_eq!(answer.is_ok(), admitted, "{}", user.name);
         if let Err(status) = answer {
-            assert_eq!(status.code(), tonic::Code::PermissionDenied, "{}", user.name);
+            assert_eq!(
+                status.code(),
+                tonic::Code::PermissionDenied,
+                "{}",
+                user.name
+            );
             refused.push(user.name);
         }
     }
