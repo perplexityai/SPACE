@@ -5,6 +5,7 @@ space_rust_library(
     srcs = [
         "src/adapter.rs",
         "src/adapter/create_execution.rs",
+        "src/adapter/kill.rs",
         "src/adapter/node_eligibility.rs",
         "src/adapter/pooled.rs",
         "src/adapter/pooled_claim.rs",
@@ -215,6 +216,7 @@ space_rust_test(
         "src/adapter.rs",
         "src/adapter/create_execution.rs",
         "src/adapter/create_execution/tests.rs",
+        "src/adapter/kill.rs",
         "src/adapter/node_eligibility.rs",
         "src/adapter/node_eligibility/tests.rs",
         "src/adapter/pooled.rs",

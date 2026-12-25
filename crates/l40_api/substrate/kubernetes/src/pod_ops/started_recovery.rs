@@ -113,6 +113,42 @@ impl KubernetesSubstrate {
         None
     }
 
+    /// The node a replacement pod is pinned to, or `None` when its source is
+    /// remote; or what recovery answers when it has nothing to restore from
+    /// now.
+    pub(crate) async fn started_recovery_pin_or_refusal(
+        &self,
+        sandbox_id: SandboxId,
+        generation: ExecutionGeneration,
+        restore_context: StartedRecoveryRestoreContext,
+    ) -> Result<Option<String>, SubstrateError> {
+        match restore_context {
+            StartedRecoveryRestoreContext::Ready(StartedRecoveryRestoreSource::Local {
+                source_node_name,
+            }) if self.local_source_node_available(&source_node_name) => Ok(Some(source_node_name)),
+            StartedRecoveryRestoreContext::Ready(StartedRecoveryRestoreSource::Local {
+                ..
+            })
+            | StartedRecoveryRestoreContext::Pending => {
+                Err(SubstrateError::restore_source_pending(sandbox_id))
+            }
+            StartedRecoveryRestoreContext::Ready(StartedRecoveryRestoreSource::Remote {
+                ..
+            }) => Ok(None),
+            StartedRecoveryRestoreContext::Unavailable => Err(self
+                .started_recovery_unavailable_error(
+                    sandbox_id,
+                    SubstrateError::RestoreContextUnavailable {
+                        message: format!(
+                            "sandbox {sandbox_id} generation {generation} has no verified \
+                                 local or remote restore source; leaving the execution unchanged"
+                        ),
+                    },
+                )
+                .await),
+        }
+    }
+
     pub(crate) async fn handoff_started_recovery_execution(
         &self,
         sandbox_id: SandboxId,
@@ -127,33 +163,9 @@ impl KubernetesSubstrate {
                     .await?
             }
         };
-        let allowed_local_source = match restore_context {
-            StartedRecoveryRestoreContext::Ready(StartedRecoveryRestoreSource::Local {
-                source_node_name,
-            }) if self.local_source_node_available(&source_node_name) => Some(source_node_name),
-            StartedRecoveryRestoreContext::Ready(StartedRecoveryRestoreSource::Local {
-                ..
-            })
-            | StartedRecoveryRestoreContext::Pending => {
-                return Err(SubstrateError::restore_source_pending(sandbox_id));
-            }
-            StartedRecoveryRestoreContext::Ready(StartedRecoveryRestoreSource::Remote {
-                ..
-            }) => None,
-            StartedRecoveryRestoreContext::Unavailable => {
-                return Err(self
-                    .started_recovery_unavailable_error(
-                        sandbox_id,
-                        SubstrateError::RestoreContextUnavailable {
-                            message: format!(
-                                "sandbox {sandbox_id} generation {generation} has no verified \
-                                 local or remote restore source; leaving the execution unchanged"
-                            ),
-                        },
-                    )
-                    .await);
-            }
-        };
+        let allowed_local_source = self
+            .started_recovery_pin_or_refusal(sandbox_id, generation, restore_context)
+            .await?;
 
         match self
             .store

@@ -43,58 +43,83 @@ pub async fn started_recovery_restore_candidate(
     generation: ExecutionGeneration,
 ) -> Result<Option<StartedRecoveryRestoreCandidate>, DbError> {
     static QUERY: LazyLock<String> = LazyLock::new(|| {
-        let no_newer = no_newer_full_snapshot("s", "sn");
-        sql!(format!(
-            "SELECT sn.state,
-                    nk.k8s_node_name,
-                    (
-                        SELECT ssl.storage_connection_string
-                          FROM snapshot_storage_locations ssl
-                         WHERE ssl.snapshot_id = sn.id
-                           AND ssl.orphaned_at IS NULL
-                         ORDER BY ssl.created_at DESC
-                         LIMIT 1
-                    ) AS storage_uri
-               FROM sandboxes s
-               JOIN sandbox_k8s_executions e
+        restore_candidate_query(
+            "JOIN sandbox_k8s_executions e
                  ON e.sandbox_id = s.id
                 AND e.generation = $2
                 AND e.active
-                AND e.state = 'recovering'
-               JOIN snapshots sn
-                 ON sn.sandbox_id = s.id
-                AND sn.local_artifact_id = s.current_local_artifact_id
-                AND sn.artifact_kind = s.current_local_artifact_kind
-                AND sn.type = 'full'
-                AND (sn.artifact_origin IS NULL OR sn.artifact_origin = 'suspend')
-               LEFT JOIN nodes n
-                 ON n.id = sn.source_node_id
-                AND n.role = 'worker'
-                AND n.state = 'ready'
-                AND n.drain_phase IS NULL
-               LEFT JOIN node_k8s nk ON nk.node_id = n.id
-              WHERE s.id = $1
-                AND s.lifecycle = 'started'
-                AND s.current_local_artifact_origin = 'suspend'
-                AND (s.last_command_at IS NULL OR sn.timestamp >= s.last_command_at)
-                AND (s.last_access_at IS NULL OR sn.timestamp >= s.last_access_at)
-                AND {no_newer}
-              ORDER BY sn.timestamp DESC, sn.id DESC
-              LIMIT 1"
-        ))
+                AND e.state = 'recovering'",
+        )
     });
-    let row: Option<(String, Option<String>, Option<String>)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))
-            .bind(sandbox_id.as_uuid())
-            .bind(generation.get())
-            .fetch_optional(executor.into_sqlx())
-            .await?;
-    Ok(row.map(
-        |(state, source_node_name, storage_uri)| StartedRecoveryRestoreCandidate {
-            state,
-            source_node_name,
-            storage_uri,
-        },
+    let row: Option<CandidateRow> = sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))
+        .bind(sandbox_id.as_uuid())
+        .bind(generation.get())
+        .fetch_optional(executor.into_sqlx())
+        .await?;
+    Ok(row.map(restore_candidate))
+}
+
+/// [`started_recovery_restore_candidate`] without the execution it asks for:
+/// what a recovery of `sandbox_id` would select, for a caller that claims none.
+pub async fn unclaimed_restore_candidate(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Option<StartedRecoveryRestoreCandidate>, DbError> {
+    static QUERY: LazyLock<String> = LazyLock::new(|| restore_candidate_query(""));
+    let row: Option<CandidateRow> = sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))
+        .bind(sandbox_id.as_uuid())
+        .fetch_optional(executor.into_sqlx())
+        .await?;
+    Ok(row.map(restore_candidate))
+}
+
+/// A candidate's state, source node and storage location, as selected.
+type CandidateRow = (String, Option<String>, Option<String>);
+
+fn restore_candidate(row: CandidateRow) -> StartedRecoveryRestoreCandidate {
+    let (state, source_node_name, storage_uri) = row;
+    StartedRecoveryRestoreCandidate {
+        state,
+        source_node_name,
+        storage_uri,
+    }
+}
+
+fn restore_candidate_query(execution_join: &str) -> String {
+    let no_newer = no_newer_full_snapshot("s", "sn");
+    sql!(format!(
+        "SELECT sn.state,
+                nk.k8s_node_name,
+                (
+                    SELECT ssl.storage_connection_string
+                      FROM snapshot_storage_locations ssl
+                     WHERE ssl.snapshot_id = sn.id
+                       AND ssl.orphaned_at IS NULL
+                     ORDER BY ssl.created_at DESC
+                     LIMIT 1
+                ) AS storage_uri
+           FROM sandboxes s
+{execution_join}
+           JOIN snapshots sn
+             ON sn.sandbox_id = s.id
+            AND sn.local_artifact_id = s.current_local_artifact_id
+            AND sn.artifact_kind = s.current_local_artifact_kind
+            AND sn.type = 'full'
+            AND (sn.artifact_origin IS NULL OR sn.artifact_origin = 'suspend')
+           LEFT JOIN nodes n
+             ON n.id = sn.source_node_id
+            AND n.role = 'worker'
+            AND n.state = 'ready'
+            AND n.drain_phase IS NULL
+           LEFT JOIN node_k8s nk ON nk.node_id = n.id
+          WHERE s.id = $1
+            AND s.lifecycle = 'started'
+            AND s.current_local_artifact_origin = 'suspend'
+            AND (s.last_command_at IS NULL OR sn.timestamp >= s.last_command_at)
+            AND (s.last_access_at IS NULL OR sn.timestamp >= s.last_access_at)
+            AND {no_newer}
+          ORDER BY sn.timestamp DESC, sn.id DESC
+          LIMIT 1"
     ))
 }
 

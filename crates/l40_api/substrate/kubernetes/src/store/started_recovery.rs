@@ -4,7 +4,7 @@
 use super::*;
 use pplx_space_sandbox_store::started_recovery_source::{
     StartedRecoveryRestoreCandidate, started_recovery_restore_candidate,
-    started_recovery_source_publishing,
+    started_recovery_source_publishing, unclaimed_restore_candidate,
 };
 
 impl K8sStore {
@@ -161,6 +161,51 @@ impl K8sStore {
         let candidate = started_recovery_restore_candidate(executor, sandbox_id, generation)
             .await
             .db_context("failed to select started recovery restore context")?;
+        Self::restore_context_of(sandbox_id, candidate)
+    }
+
+    /// [`Self::started_recovery_restore_context`] for a caller that has
+    /// claimed no recovery.
+    pub(crate) async fn unclaimed_restore_context(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<StartedRecoveryRestoreContext, SubstrateError> {
+        let candidate = unclaimed_restore_candidate(&self.pool, sandbox_id)
+            .await
+            .db_context("failed to read the sandbox's restore source")?;
+        Self::restore_context_of(sandbox_id, candidate)
+    }
+
+    pub(crate) async fn retirement_would_suspend(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<bool, SubstrateError> {
+        pplx_space_sandbox_store::pod_tracking::retirement_would_suspend(&self.pool, sandbox_id)
+            .await
+            .db_context("failed to read the sandbox's suspend snapshot")
+    }
+
+    /// Whether a suspend upload holds the execution at `generation`, which a
+    /// recovery claim refuses to take over.
+    pub(crate) async fn suspend_upload_holds(
+        &self,
+        sandbox_id: SandboxId,
+        generation: i64,
+    ) -> Result<bool, SubstrateError> {
+        let upload = pplx_space_snapshot_store::upload::reconnect_upload(
+            &self.pool,
+            sandbox_id,
+            Some(generation),
+        )
+        .await
+        .db_context("failed to check suspend ownership")?;
+        Ok(upload.is_some())
+    }
+
+    fn restore_context_of(
+        sandbox_id: SandboxId,
+        candidate: Option<StartedRecoveryRestoreCandidate>,
+    ) -> Result<StartedRecoveryRestoreContext, SubstrateError> {
         let Some(StartedRecoveryRestoreCandidate {
             state,
             source_node_name,

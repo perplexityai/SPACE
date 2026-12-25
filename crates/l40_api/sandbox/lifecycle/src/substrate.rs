@@ -1268,6 +1268,18 @@ impl SubstrateAdapter for Substrate {
         }
     }
 
+    async fn kill_client(
+        &self,
+        sandbox_id: SandboxId,
+        charge: RecoveryCharge,
+    ) -> Result<Option<RuntimeClient>, ControllerError> {
+        match &self.inner {
+            Inner::Direct(substrate) => substrate.kill_client(sandbox_id, charge).await,
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(substrate) => substrate.kill_client(sandbox_id, charge).await,
+        }
+    }
+
     async fn probe_runtime_client(
         &self,
         sandbox_id: SandboxId,

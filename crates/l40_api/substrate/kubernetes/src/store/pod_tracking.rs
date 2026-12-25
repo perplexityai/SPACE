@@ -3,7 +3,9 @@
 
 use super::*;
 use pplx_space_accounts::NodeId;
+use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
 use pplx_space_sandbox_store::k8s_executions::pod_tracking as k8s_execution_pod_tracking;
+use pplx_space_sandbox_store::k8s_executions::{NewestLaunch, newest_launch};
 use pplx_space_sandbox_store::pod_tracking;
 
 use tracing::Instrument;
@@ -80,6 +82,59 @@ fn is_lease_fenced_lc(lc: &str) -> bool {
 }
 
 impl K8sStore {
+    pub(crate) async fn newest_launch(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<Option<NewestLaunch>, SubstrateError> {
+        newest_launch(&self.pool, sandbox_id)
+            .await
+            .db_context("failed to read the sandbox's newest launch")
+    }
+
+    /// Records that a kill found the pod of `seen` gone: under the sandbox's
+    /// lock, and only while the newest launch still reads as it did before
+    /// the apiserver was asked, stamps the row `stopped`. A quarantined or
+    /// failed row keeps its lifecycle. `false` when anything had moved.
+    pub(crate) async fn stop_for_gone_launch(
+        &self,
+        sandbox_id: SandboxId,
+        seen: &NewestLaunch,
+    ) -> Result<bool, SubstrateError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .db_context("failed to start the gone-launch transaction")?;
+        // The lock the execution cleanup takes.
+        if Self::lock_sandbox_for_pod_teardown_in(&mut tx, sandbox_id)
+            .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let now = newest_launch(&mut tx, sandbox_id)
+            .await
+            .db_context("failed to re-read the sandbox's newest launch")?;
+        if now.as_ref() != Some(seen) {
+            return Ok(false);
+        }
+        let kept = matches!(
+            seen.lifecycle.parse::<SandboxLifecycle>(),
+            Ok(SandboxLifecycle::Quarantined | SandboxLifecycle::Failed)
+        );
+        if !kept
+            && !stamp_action_lifecycle(&mut tx, sandbox_id, ActionStamp::Stop)
+                .await
+                .db_context("failed to record a killed sandbox as stopped")?
+        {
+            return Ok(false);
+        }
+        tx.commit()
+            .await
+            .db_context("failed to commit the gone launch")?;
+        Ok(true)
+    }
+
     pub(crate) async fn forget_pod_tracking(
         &self,
         sandbox_id: SandboxId,

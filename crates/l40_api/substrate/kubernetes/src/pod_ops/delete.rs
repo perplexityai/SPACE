@@ -820,7 +820,7 @@ impl KubernetesSubstrate {
         }
     }
 
-    pub(super) async fn retire_authoritatively_missing_pod(
+    pub(crate) async fn retire_authoritatively_missing_pod(
         &self,
         sandbox_id: SandboxId,
         row: &ActiveExecutionStatusRow,

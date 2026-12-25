@@ -246,6 +246,43 @@ where
     .await
 }
 
+/// Whether retiring every execution of a `started` sandbox would move it to
+/// `suspended`: what [`recover_started_after_execution_retired`] asks of the
+/// row and its snapshots, less what that retirement itself brings about. A
+/// plain read.
+pub async fn retirement_would_suspend(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<bool, DbError> {
+    static QUERY: LazyLock<String> = LazyLock::new(|| {
+        let eligibility = started_suspend_capture_revert_eligibility("s");
+        let k8s_current = newest_suspend_capture_agreed("s", false);
+        sql!(format!(
+            "WITH pre AS (
+                 SELECT id,
+                        {clear_marker} AS clear_marker
+                   FROM sandboxes s
+                  WHERE s.id = $1
+             )
+             SELECT EXISTS (
+                 SELECT 1
+                   FROM sandboxes s
+                   JOIN pre ON pre.id = s.id
+                  WHERE s.lifecycle = 'started'
+                    AND {eligible}
+                    AND (NOT (pre.clear_marker OR s.current_local_artifact_id IS NULL)
+                         OR {k8s_current})
+             )",
+            clear_marker = eligibility.clear_marker,
+            eligible = eligibility.eligible,
+        ))
+    });
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(QUERY.as_str()))
+        .bind(sandbox_id.as_uuid())
+        .fetch_one(executor.into_sqlx())
+        .await?)
+}
+
 /// Revert an unplaced `started` row to `suspended` when its active execution
 /// at `generation` is a `recovery_failed` one that tracks no pod and no newer
 /// execution is active, and its snapshot passes

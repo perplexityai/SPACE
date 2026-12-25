@@ -22,10 +22,12 @@ use crate::controllers::substrate::kubernetes::test_fixtures::{
     substrate_with_store, substrate_with_store_and_client,
 };
 use crate::test_support::kubernetes::{
-    LiveExecution, RouteIdentity, insert_kubernetes_resident, insert_live_execution, kubernetes,
-    pod_creates, start_kubernetes_sim_worker, substrate_over_pods, unavailable_apiserver,
+    LiveExecution, RouteIdentity, insert_kubernetes_resident, insert_kubernetes_worker_node,
+    insert_live_execution, kubernetes, pod_creates, start_kubernetes_sim_worker,
+    substrate_over_pods, unavailable_apiserver,
 };
 
+mod kill_gone_tests;
 mod lost_lock_race_tests;
 
 /// Bounds every action a test drives, so a regression that waits fails
@@ -362,9 +364,9 @@ async fn wake_refuses_teardown_and_terminal_lifecycles_before_admission(
 }
 
 /// No action writes the lifecycle it would have reached, as on direct, but
-/// three of them fail differently. On direct every action is a 503 because
+/// two of them fail differently. On direct every action is a 503 because
 /// no worker is placed. Here the [`unavailable_apiserver`] has no pod and
-/// refuses creates with a 503. Wake, stop and kill take the recovering
+/// refuses creates with a 503. Wake and stop take the recovering
 /// runtime path, which tries to recreate the pod. After the refused create,
 /// `ensure_pod_exists` reads the pod back uncached; this double answers 404,
 /// so the create fails as a 500 (`failed to create sandbox pod`). An
@@ -410,8 +412,8 @@ async fn unreachable_runtime_fails_actions_without_writing_lifecycle() -> TestRe
         (
             SandboxAction::Kill,
             "started",
-            StatusCode::INTERNAL_SERVER_ERROR,
-            true,
+            StatusCode::SERVICE_UNAVAILABLE,
+            false,
         ),
         (
             SandboxAction::Pause,
@@ -456,6 +458,40 @@ async fn unreachable_runtime_fails_actions_without_writing_lifecycle() -> TestRe
             "{action:?}"
         );
     }
+    Ok(())
+}
+
+/// The kill of the case above, for a sandbox whose launch is recorded and
+/// whose pod the same apiserver says is not there. A repeat answers alike.
+#[tokio::test(flavor = "current_thread")]
+async fn a_kill_of_an_absent_pod_succeeds_without_a_create() -> TestResult {
+    let db = pg_test_db_with_max_connections(3).await?;
+    let pool = &db.pool;
+    let (client, log) = unavailable_apiserver();
+    let controller = kubernetes_controller(substrate_with_store_and_client(pool.clone(), client));
+    let node_id = insert_kubernetes_worker_node(pool).await?;
+    let sandbox_id = SandboxId::new();
+    seed_sandbox(pool, sandbox_id, "k8s", "started", Placed::OnNode(node_id)).await?;
+    insert_live_execution(pool, sandbox_id, RouteIdentity::Published).await?;
+
+    let mut answers = Vec::new();
+    for attempt in ["first kill", "repeated kill"] {
+        let sandbox = tracked(pool, sandbox_id).await?;
+        let kill = run_action(
+            &controller,
+            pool,
+            sandbox_id,
+            Some(&sandbox),
+            SandboxAction::Kill,
+            None,
+        );
+        answers.push(bounded(attempt, kill).await??);
+        let lifecycle = row(pool, sandbox_id).await?.map(|row| row.lifecycle);
+        assert_eq!(lifecycle.as_deref(), Some("stopped"), "{attempt}");
+    }
+
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(pod_creates(&log), 0);
     Ok(())
 }
 
@@ -1209,7 +1245,8 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
         assert_eq!(body["ok"], true, "{case}");
         assert_eq!(
             pod_creates(&log),
-            usize::from(pod_seed == SandboxPod::Missing),
+            // A kill must not start a pod, even where the pod is missing.
+            usize::from(pod_seed == SandboxPod::Missing && action != SandboxAction::Kill),
             "{case}: only a missing pod is recreated"
         );
         assert_eq!(

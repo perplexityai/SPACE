@@ -382,6 +382,47 @@ pub async fn newest_first(
     .await?)
 }
 
+/// The newest execution a sandbox has had, retired or not, with the row state
+/// that decides whether its pod being gone settles a kill.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct NewestLaunch {
+    pub lifecycle: String,
+    pub generation: i64,
+    pub pod_namespace: String,
+    pub pod_name: String,
+    pub pod_uid: Option<String>,
+    pub updated_at: time::OffsetDateTime,
+    pub active: bool,
+    /// An activation holds the execution and may still create its pod.
+    pub attempt_live: bool,
+    /// A runtime upgrade dispatch for the sandbox has not settled.
+    pub upgrade_unsettled: bool,
+}
+
+/// The [`NewestLaunch`] of `sandbox_id`; `None` when it has had no execution.
+pub async fn newest_launch(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Option<NewestLaunch>, DbError> {
+    Ok(sqlx::query_as::<_, NewestLaunch>(sql!(
+        "SELECT s.lifecycle, e.generation, e.pod_namespace, e.pod_name, e.pod_uid,
+                e.updated_at, e.active,
+                (e.active AND e.activation_attempt_id IS NOT NULL
+                 AND COALESCE(e.activation_attempt_expires_at
+                              > GREATEST(NOW(), clock_timestamp()), TRUE)) AS attempt_live,
+                EXISTS (SELECT 1 FROM sandbox_runtime_upgrade_dispatches d
+                         WHERE d.sandbox_id = s.id AND d.settled_at IS NULL) AS upgrade_unsettled
+           FROM sandbox_k8s_executions e
+           JOIN sandboxes s ON s.id = e.sandbox_id
+          WHERE e.sandbox_id = $1
+          ORDER BY e.generation DESC
+          LIMIT 1"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(executor.into_sqlx())
+    .await?)
+}
+
 /// The Kubernetes node the newest execution of `sandbox_id` that recorded one
 /// ran on; `None` when none did. The unique index on
 /// `(sandbox_id, generation)` makes the pick deterministic.

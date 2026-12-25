@@ -1921,22 +1921,22 @@ impl super::lifecycle_controller::LifecycleController {
                         run_stop_or_kill(&mut client, action, typed_id).await?;
                         Ok((Some(SandboxLifecycleStatus::Stopped), body))
                     } else {
-                        let mut client = self
-                            .substrate
-                            .runtime_client(
-                                typed_id,
-                                // A rebuild as a side effect of a stop acts
-                                // for the sandbox's recorded client.
-                                RecoveryCharge::exempt(
-                                    self.cluster_admission.as_ref(),
-                                    CapPolicy::Skip,
-                                    ActivationAttribution::inherit(
-                                        sandbox.activating_client_id.as_ref(),
-                                    ),
-                                ),
-                            )
-                            .await?;
-                        run_stop_or_kill(&mut client, action, typed_id).await?;
+                        // A rebuild as a side effect of a stop acts for the
+                        // sandbox's recorded client.
+                        let charge = RecoveryCharge::exempt(
+                            self.cluster_admission.as_ref(),
+                            CapPolicy::Skip,
+                            ActivationAttribution::inherit(sandbox.activating_client_id.as_ref()),
+                        );
+                        // A kill has no one to ask once its runtime is gone.
+                        let client = if action == SandboxAction::Kill {
+                            self.substrate.kill_client(typed_id, charge).await?
+                        } else {
+                            Some(self.substrate.runtime_client(typed_id, charge).await?)
+                        };
+                        if let Some(mut client) = client {
+                            run_stop_or_kill(&mut client, action, typed_id).await?;
+                        }
                         Ok((Some(SandboxLifecycleStatus::Stopped), body))
                     }
                 }
@@ -2263,9 +2263,9 @@ impl super::lifecycle_controller::LifecycleController {
                 SandboxLifecycleStatus::Started
             }
             SandboxAction::Kill => {
-                let mut client = self
+                let client = self
                     .substrate
-                    .runtime_client(
+                    .kill_client(
                         typed_id,
                         RecoveryCharge::exempt(
                             self.cluster_admission.as_ref(),
@@ -2274,13 +2274,15 @@ impl super::lifecycle_controller::LifecycleController {
                         ),
                     )
                     .await?;
-                client
-                    .kill_sandbox(KillRequest {
-                        sandbox_id: id_str.clone(),
-                        signal: 9,
-                        blocking: true,
-                    })
-                    .await?;
+                if let Some(mut client) = client {
+                    client
+                        .kill_sandbox(KillRequest {
+                            sandbox_id: id_str.clone(),
+                            signal: 9,
+                            blocking: true,
+                        })
+                        .await?;
+                }
                 SandboxLifecycleStatus::Stopped
             }
             SandboxAction::Checkpoint => {

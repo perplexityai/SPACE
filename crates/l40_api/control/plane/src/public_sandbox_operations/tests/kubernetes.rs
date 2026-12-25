@@ -3,7 +3,14 @@
 
 use super::*;
 use crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store_and_client;
-use crate::test_support::kubernetes::{kubernetes, pod_creates, unavailable_apiserver};
+use crate::public_operations::{
+    ClaimLimits, ClaimPublicOperations, CompleteClaimedPublicOperation, CreatePublicOperation,
+    CreatePublicOperationResult, PublicOperationClaim, PublicOperationStore,
+};
+use crate::test_support::kubernetes::{
+    RouteIdentity, insert_kubernetes_worker_node, insert_live_execution, kubernetes, pod_creates,
+    pod_store_apiserver, unavailable_apiserver,
+};
 
 /// Same outcome as on direct, from a different failure. Direct finds no
 /// worker, a 503. Kubernetes reaches the apiserver, whose 503 on the pod
@@ -388,5 +395,170 @@ async fn native_delete_of_a_pinned_suspended_row_whose_stale_execution_has_no_po
     )
     .await?;
     assert!(after.is_empty(), "{after}");
+    Ok(())
+}
+
+/// A `stopped` sandbox with a recorded launch, with a start of it queued and
+/// then a kill.
+async fn queue_start_then_kill(pool: &PgPool) -> TestResult<(PublicOperationStore, SandboxId)> {
+    let org_id = seed_org(pool).await?;
+    let user_id = seed_user(pool, org_id).await?;
+    let node_id = insert_kubernetes_worker_node(pool).await?;
+    let sandbox_id = seed_sandbox(
+        pool,
+        SandboxSeed {
+            org_id,
+            user_id,
+            lifecycle: SandboxLifecycle::Stopped,
+            placement: SeedSandboxPlacement::OnNode(node_id),
+        },
+    )
+    .await?;
+    insert_live_execution(pool, sandbox_id, RouteIdentity::Published).await?;
+
+    let store = PublicOperationStore::new(pool.clone());
+    let public_sandbox_id = PublicSandboxId::from(sandbox_id);
+    for action in [SandboxLifecycleAction::Start, SandboxLifecycleAction::Kill] {
+        let created = store
+            .create_operation(CreatePublicOperation {
+                org_id,
+                actor_user_id: Some(user_id),
+                api_product: ApiProduct::Native,
+                kind: action.operation_kind(),
+                target_type: Some(OperationTargetType::Sandbox),
+                target_id: Some(&public_sandbox_id.to_string()),
+                payload_json: serde_json::to_value(SandboxLifecycleOperationPayload {
+                    sandbox_id: public_sandbox_id,
+                    action,
+                    rollback: None,
+                    wake_activity: None,
+                    delete_if_idle: None,
+                })?,
+                idempotency: None,
+                traceparent: None,
+            })
+            .await?;
+        assert!(
+            matches!(created, CreatePublicOperationResult::Created(_)),
+            "{created:?}"
+        );
+    }
+    Ok((store, sandbox_id))
+}
+
+/// One pass of the dispatcher's claim, ordered by sandbox as by default.
+async fn claim_next(store: &PublicOperationStore) -> TestResult<PublicOperationClaim> {
+    Ok(store
+        .claim_operations(ClaimPublicOperations {
+            limits: ClaimLimits::any(8),
+            claim_stale_after: std::time::Duration::from_secs(60),
+            claimable_kinds: &[OperationKind::StartSandbox, OperationKind::KillSandbox],
+        })
+        .await?)
+}
+
+fn kinds(claim: &PublicOperationClaim) -> Vec<OperationKind> {
+    claim
+        .operations
+        .iter()
+        .map(|operation| operation.kind)
+        .collect()
+}
+
+async fn complete(
+    store: &PublicOperationStore,
+    claim: &PublicOperationClaim,
+    operation: &ClaimedPublicOperation,
+) -> TestResult {
+    let completed = store
+        .complete_claimed_operation(CompleteClaimedPublicOperation {
+            claim_token: claim.claim_token.clone(),
+            operation_id: operation.id,
+            progress_message: "done".to_owned(),
+            result_json: serde_json::json!({}),
+        })
+        .await?;
+    assert!(completed, "the claim was lost");
+    Ok(())
+}
+
+/// Ends the start `claim` holds, leaving the sandbox `started` with its pod
+/// gone. The kill is then claimed, succeeds, and leaves nothing to boot it.
+async fn kill_after_the_start(
+    pool: &PgPool,
+    store: &PublicOperationStore,
+    sandbox_id: SandboxId,
+    claim: PublicOperationClaim,
+) -> TestResult {
+    pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle(pool, sandbox_id, "started").await?;
+    let start = claim.operations.first().ok_or("the start")?;
+    complete(store, &claim, start).await?;
+
+    let next = claim_next(store).await?;
+    assert_eq!(kinds(&next), [OperationKind::KillSandbox]);
+    let kill = next.operations.first().ok_or("the kill")?;
+    let (client, log) = pod_store_apiserver(&[])?;
+    let controller = SandboxController::new(kubernetes(substrate_with_store_and_client(
+        pool.clone(),
+        client,
+    )));
+    let executor = SandboxLifecycleOperationExecutor::new(pool.clone(), controller);
+    let result = executor.execute(kill).await;
+
+    assert_eq!(result.state, OperationState::Succeeded, "{result:?}");
+    complete(store, &next, kill).await?;
+    assert_eq!(kinds(&claim_next(store).await?), []);
+    assert_eq!(pod_creates(&log), 0);
+    let sandbox = fetch_sandbox(pool, sandbox_id).await?.ok_or("the row")?;
+    assert_eq!(sandbox.lifecycle, "stopped");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_kill_waits_for_a_start_held_before_its_claim() -> TestResult {
+    let db = pg_test_db().await?;
+    let (store, sandbox_id) = queue_start_then_kill(&db.pool).await?;
+
+    let held = claim_next(&store).await?;
+    assert_eq!(kinds(&held), [OperationKind::StartSandbox]);
+    assert_eq!(kinds(&claim_next(&store).await?), []);
+
+    kill_after_the_start(&db.pool, &store, sandbox_id, held).await
+}
+
+/// A start whose claim has gone stale is taken back ahead of the kill queued
+/// behind it, and its first claimant can no longer renew. Not covered: a
+/// process that stalls past its claim and then wakes can still start a
+/// sandbox after a stop or a kill.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stale_start_is_taken_back_ahead_of_a_kill() -> TestResult {
+    let db = pg_test_db().await?;
+    let (store, sandbox_id) = queue_start_then_kill(&db.pool).await?;
+    let first = claim_next(&store).await?;
+    let start = first.operations.first().ok_or("the start")?;
+    sqlx::query(sql!(
+        "UPDATE public_operations
+            SET claimed_at = NOW() - INTERVAL '10 minutes'
+          WHERE operation_id = $1"
+    ))
+    .bind(start.id.as_uuid())
+    .execute(&db.pool)
+    .await?;
+
+    let again = claim_next(&store).await?;
+    assert_eq!(kinds(&again), [OperationKind::StartSandbox]);
+    assert_eq!(kinds(&claim_next(&store).await?), []);
+    assert!(
+        !store
+            .renew_claimed_operation(&first.claim_token, start)
+            .await?
+    );
+
+    kill_after_the_start(&db.pool, &store, sandbox_id, again).await?;
+    assert!(
+        !store
+            .renew_claimed_operation(&first.claim_token, start)
+            .await?
+    );
     Ok(())
 }

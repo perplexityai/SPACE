@@ -41,6 +41,7 @@ use pplx_space_substrate_placement::node_group_placement::{
 use rand::RngExt;
 
 mod create_execution;
+mod kill;
 mod node_eligibility;
 mod pooled;
 mod pooled_claim;

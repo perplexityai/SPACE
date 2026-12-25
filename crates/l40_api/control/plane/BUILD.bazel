@@ -388,6 +388,7 @@ space_rust_test(
         "src/controllers/sandbox/lifecycle.rs",
         "src/controllers/sandbox/lifecycle/characterization_tests.rs",
         "src/controllers/sandbox/lifecycle/characterization_tests/kubernetes.rs",
+        "src/controllers/sandbox/lifecycle/characterization_tests/kubernetes/kill_gone_tests.rs",
         "src/controllers/sandbox/lifecycle/characterization_tests/kubernetes/lost_lock_race_tests.rs",
         "src/controllers/sandbox/lifecycle/control_runtime.rs",
         "src/controllers/sandbox/lifecycle/control_runtime/tests.rs",
