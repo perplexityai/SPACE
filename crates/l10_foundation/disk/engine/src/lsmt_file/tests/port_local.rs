@@ -20,17 +20,20 @@ use crate::lsmt_file::backend::local::{
 };
 use crate::lsmt_file::error::{FileError, FileErrorKind};
 use crate::lsmt_file::io::virtual_file::{BlockingRead, VirtualFile};
+use crate::lsmt_file::sys;
 use crate::lsmt_file::tests::probe::{
     direct_io_is_refused, filesystem_type, pages_stay_in_the_page_cache, resident_pages,
 };
 use bytes::Bytes;
 use nix::errno::Errno;
+use nix::fcntl::{OFlag, openat};
+use nix::sys::stat::Mode;
 use pplx_space_test_env::{disk_tempdir, enter_test_process};
 use std::error::Error;
 use std::fs;
 use std::io::{self, PipeReader, PipeWriter};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -1050,4 +1053,94 @@ async fn the_four_xattr_calls_give_the_error_of_the_default_of_the_trait() {
         assert_eq!(err.kind(), FileErrorKind::Other, "{text}");
         assert!(err.source().is_none(), "{text}");
     }
+}
+
+/// A descriptor of `path` for reads and writes, with `flags`, made without `LocalFile`.
+fn descriptor(path: &Path, flags: i32) -> fs::File {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(flags)
+        .open(path)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_file_from_a_descriptor_is_the_file_of_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    let by_path = LocalFile::new(&path).unwrap();
+    by_path.write_at(0, DIGITS).await.unwrap();
+    let label = dir.path().join("a name that no file has");
+    let by_file = LocalFile::from_file(descriptor(&path, 0), label.clone()).unwrap();
+    assert_eq!(by_file.path(), label);
+    assert!(!label.exists());
+    assert_eq!(by_file.size().await.unwrap(), 10);
+    assert_eq!(by_file.read_at(0, 10).await.unwrap(), DIGITS);
+    // Neither an offset nor a length of whole sectors: the file is buffered.
+    by_file.write_at(3, b"ab").await.unwrap();
+    by_file.sync().await.unwrap();
+    assert_eq!(by_path.read_at(0, 10).await.unwrap(), &b"012ab56789"[..]);
+}
+
+#[tokio::test]
+async fn a_descriptor_with_o_direct_has_the_rules_of_direct_io() {
+    let dir = disk_tempdir().unwrap();
+    if direct_io_is_refused("a_descriptor_with_o_direct", dir.path()) {
+        return;
+    }
+    let path = dir.path().join("data");
+    let by_path = open_direct(&path);
+    let flag = sys::direct_io_open_flag().unwrap();
+    let by_file = LocalFile::from_file(descriptor(&path, flag), path.clone()).unwrap();
+    for (offset, len) in [(1, SECTOR), (0, 1)] {
+        let data = vec![7u8; len];
+        let want = by_path.write_at(offset, &data).await.unwrap_err();
+        let got = by_file.write_at(offset, &data).await.unwrap_err();
+        assert_eq!(got.to_string(), want.to_string());
+    }
+    by_file.write_at(0, &[7; SECTOR]).await.unwrap();
+    by_file.sync().await.unwrap();
+    assert_eq!(by_file.size().await.unwrap(), SECTOR as u64);
+    assert_eq!(by_file.read_at(1, 3).await.unwrap(), &[7u8; 3][..]);
+    assert_eq!(by_path.read_at(1, 3).await.unwrap(), &[7u8; 3][..]);
+}
+
+#[tokio::test]
+async fn a_file_opened_under_a_folder_works_after_the_folder_is_renamed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+    fs::create_dir(&old).unwrap();
+    let folder = fs::File::open(&old).unwrap();
+    let fd = openat(
+        &folder,
+        "data",
+        OFlag::O_RDWR | OFlag::O_CREAT,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    )
+    .unwrap();
+    let file = LocalFile::from_file(fd.into(), old.join("data")).unwrap();
+    fs::rename(&old, &new).unwrap();
+    file.write_at(0, DIGITS).await.unwrap();
+    file.sync().await.unwrap();
+    assert_eq!(file.read_at(0, 10).await.unwrap(), DIGITS);
+    assert_eq!(fs::read(new.join("data")).unwrap(), DIGITS);
+    assert!(!old.exists());
+}
+
+#[test]
+fn a_descriptor_that_is_open_for_append_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    fs::write(&path, DIGITS).unwrap();
+    let file = descriptor(&path, OFlag::O_APPEND.bits());
+    let err = LocalFile::from_file(file, path.clone()).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "{} is open for append: a write would not go to its offset",
+            path.display()
+        )
+    );
+    assert_eq!(fs::read(&path).unwrap(), DIGITS);
 }
