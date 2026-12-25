@@ -35,6 +35,10 @@ Compare each ported file with its source at the pin. Run this from this director
 
 Replace `--shortstat` with `-p` to print the full difference.
 
+## `ranged_read`
+
+One read of a file that is far away, for example an object of an object store, as several ranges at a time. The module is not a port: nothing of it comes from the source above. `RangedReadSettings` holds the size of a range (a power of two from 256 KiB to 64 MiB, 4 MiB by default) and the count of ranges in flight (1 to 64, 8 by default; the two together at most 256 MiB). `RangePlan` cuts one read at the end of the file and splits it at the multiples of the range size. `RangePlan::read` and `read_at` read the ranges through the trait `RangeSource`, which the side that owns a store implements, each range straight into its part of the caller's buffer. The module keeps no byte, reads nothing ahead, spawns no task and has no time limit of its own; when a call fails, no further call of the source starts and the read returns the first error after the calls that had begun end. Nothing in this repository calls it yet.
+
 ## `lsmt_index`
 
 The on-disk layer file format and the in-memory segment index of an LSMT (log-structured merge tree) block image. The module does no I/O.

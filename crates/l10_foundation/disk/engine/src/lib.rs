@@ -2,3 +2,4 @@
 
 pub mod lsmt_file;
 pub mod lsmt_index;
+pub mod ranged_read;

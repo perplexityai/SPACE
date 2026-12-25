@@ -22,6 +22,7 @@ space_rust_library(
         "src/lsmt_index.rs",
         "src/lsmt_index/format.rs",
         "src/lsmt_index/index.rs",
+        "src/ranged_read.rs",
     ],
     crate_features = ["default"],
     crate_name = "pplx_space_disk_engine",
@@ -31,6 +32,7 @@ space_rust_library(
     visibility = ["//crates/l10_foundation/disk/engine:__pkg__"],
     deps = [
         "@crates//:bytes-1.12.1",
+        "@crates//:futures-util-0.3.34",
         "@crates//:libc-0.2.189",
         "@crates//:nix-0.31.3",
         "@crates//:thiserror-2.0.20",
@@ -79,6 +81,8 @@ space_rust_test(
         "src/lsmt_index/index/tests/port_index.rs",
         "src/lsmt_index/index/tests/port_segment.rs",
         "src/lsmt_index/index/tests/reference.rs",
+        "src/ranged_read.rs",
+        "src/ranged_read/tests.rs",
     ],
     crate_features = ["default"],
     crate_name = "pplx_space_disk_engine",
@@ -88,6 +92,7 @@ space_rust_test(
     visibility = ["//crates/l10_foundation/disk/engine:__pkg__"],
     deps = [
         "@crates//:bytes-1.12.1",
+        "@crates//:futures-util-0.3.34",
         "@crates//:libc-0.2.189",
         "@crates//:nix-0.31.3",
         "@crates//:tempfile-3.27.0",
