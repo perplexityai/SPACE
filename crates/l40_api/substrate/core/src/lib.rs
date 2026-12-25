@@ -2442,3 +2442,25 @@ pub async fn fetch_sandbox(
 ) -> Result<Option<Sandbox>, pplx_space_postgres_pool::DbError> {
     pplx_space_sandbox_store::direct::sandbox_listing::by_id(executor, id).await
 }
+
+#[cfg(test)]
+mod actor_ref_tests {
+    use pplx_space_accounts::{Email, OrgId, SandboxOwnerKind, UserId};
+
+    use super::ActorRef;
+
+    /// The control plane names a user's sandbox through `ActorRef::new`. Its
+    /// owner label must read as a platform user, or that sandbox could never
+    /// hold a volume. This does not cover a warm pool member before a user
+    /// adopts it, or a caller of the node API from outside this repository.
+    #[test]
+    fn an_actor_sandbox_owner_reads_as_a_platform_user() {
+        let user_id = UserId::new();
+        let email = Email::parse("user@example.com").unwrap();
+        let actor = ActorRef::new(user_id, OrgId::new(), email);
+        assert_eq!(
+            actor.sandbox_owner.kind(),
+            SandboxOwnerKind::PlatformUser(user_id)
+        );
+    }
+}
