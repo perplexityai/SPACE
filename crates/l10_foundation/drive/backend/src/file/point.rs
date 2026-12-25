@@ -49,8 +49,12 @@ use std::io;
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, openat, renameat};
 use nix::sys::stat::{Mode, fstatat};
+#[cfg(target_os = "linux")]
+use nix::sys::statfs::{BTRFS_SUPER_MAGIC, fstatfs};
 use pplx_space_nofollow_fs::contained_copy::require_single_link_regular_file;
 use rustix::fs::Dir;
+#[cfg(target_os = "linux")]
+use rustix::fs::{IFlags, ioctl_getflags, ioctl_setflags};
 
 use super::counter::write_counter;
 use super::{
@@ -371,8 +375,11 @@ fn put_clone(directory: &File, source: &File, name: &str) -> Result<(), DriveErr
     let placed = fill_and_name(directory, source, &clone, name);
     if placed.is_err() {
         // The failure of the step is the answer, and not that of this
-        // removal: a name that stays goes with the next take or put back.
-        let _ = remove_name(directory, POINT_TEMPORARY_NAME);
+        // removal, which is logged: a file that stays goes with the next
+        // take or put back.
+        if let Err(error) = remove_name(directory, POINT_TEMPORARY_NAME) {
+            tracing::warn!(error = %error, "failed to remove the temporary file of a clone");
+        }
     }
     placed?;
     sync_directory(directory).map_err(DriveError::Io)
@@ -419,10 +426,44 @@ fn clone_file(source: &File, clone: &File) -> io::Result<()> {
             return stand_in(source, clone);
         }
     }
-    // A file that is not copied on write is cloned only into a file of
-    // the same kind.
+    // A file is cloned only into a file of the same kind: copied on
+    // write, or not. The empty file has the kind that its directory gave
+    // it, so it is first given the kind of the source, in both ways.
     pplx_space_reflink::preserve_nocow(source, clone)?;
+    #[cfg(target_os = "linux")]
+    copy_on_write_as_the_source(source, clone)?;
     share_blocks(source, clone)
+}
+
+/// Makes `clone`, an empty file, copied on write when `source` is: a
+/// directory that gives new files the other kind would otherwise make each
+/// clone of the source fail. Only on btrfs, where the two kinds are. On
+/// another file system nothing is asked of the files.
+#[cfg(target_os = "linux")]
+fn copy_on_write_as_the_source(source: &File, clone: &File) -> io::Result<()> {
+    if fstatfs(source)?.filesystem_type() != BTRFS_SUPER_MAGIC
+        || fstatfs(clone)?.filesystem_type() != BTRFS_SUPER_MAGIC
+    {
+        return Ok(());
+    }
+    let Some(flags) = flags_for_the_clone(ioctl_getflags(source)?, ioctl_getflags(clone)?) else {
+        return Ok(());
+    };
+    ioctl_setflags(clone, flags)?;
+    if ioctl_getflags(clone)?.contains(IFlags::NOCOW) {
+        return Err(io::Error::other("btrfs kept the nocow flag"));
+    }
+    Ok(())
+}
+
+/// The flags that the empty clone must get, from the flags of the source
+/// and its own: its own without the no copy-on-write flag, when it has it
+/// and the source has not. `None` when nothing is to do. A source that has
+/// the flag is matched by `preserve_nocow`.
+#[cfg(target_os = "linux")]
+pub(super) fn flags_for_the_clone(source: IFlags, clone: IFlags) -> Option<IFlags> {
+    (!source.contains(IFlags::NOCOW) && clone.contains(IFlags::NOCOW))
+        .then(|| clone.difference(IFlags::NOCOW))
 }
 
 /// The clone itself: one call of the OS, which copies nothing.

@@ -6,6 +6,8 @@ use super::discard::is_not_empty;
 use super::retire::write_record;
 use super::*;
 use crate::file::counter::SAVE_COUNTER_TEMPORARY_NAME;
+#[cfg(target_os = "linux")]
+use crate::file::point::flags_for_the_clone;
 use crate::file::point::{CLONE_IN_A_TEST, CloneInATest};
 use crate::file::{FAIL_NEXT_DIRECTORY_SYNC, POINT_NAME_MAX_BYTES, POINT_TEMPORARY_NAME};
 
@@ -1091,6 +1093,68 @@ fn discard_takes_away_a_temporary_file_of_a_point() {
     assert_eq!(names_in(&host.kept()), [LOCK_FILE_NAME]);
 }
 
+/// Which flags the empty clone gets, for each pair of kinds. Every flag
+/// but the one of no copy on write stays as it is.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_empty_clone_loses_the_no_copy_on_write_flag_when_its_source_has_none() {
+    use rustix::fs::IFlags;
+
+    let copied = IFlags::NODUMP;
+    let not_copied = IFlags::NODUMP | IFlags::NOCOW;
+    assert_eq!(flags_for_the_clone(copied, not_copied), Some(copied));
+    assert_eq!(flags_for_the_clone(copied, copied), None);
+    assert_eq!(flags_for_the_clone(not_copied, not_copied), None);
+    assert_eq!(flags_for_the_clone(not_copied, copied), None);
+}
+
+thread_local! {
+    /// The path that [`take_the_temporary_name`] puts a directory at.
+    static TEMPORARY_PATH: std::cell::RefCell<PathBuf> = std::cell::RefCell::default();
+}
+
+/// A clone that is refused, after which the temporary name cannot be
+/// removed: the empty file at it is replaced by a directory.
+fn take_the_temporary_name(source: &File, clone: &File) -> io::Result<()> {
+    TEMPORARY_PATH.with_borrow(|path| {
+        fs::remove_file(path)?;
+        fs::create_dir(path)
+    })?;
+    refuse_the_clone(source, clone)
+}
+
+/// The answer is the failure of the step, and not that of the removal of
+/// the temporary name after it.
+#[test]
+fn a_put_back_that_cannot_remove_the_temporary_name_answers_the_failure_of_its_step() {
+    let host = with_point();
+    write_later(&host);
+    let old = id_of(&host.file());
+    let bytes = fs::read(host.file()).unwrap();
+    let point = fs::read(point_file(&host, POINT)).unwrap();
+    let mut drive = host.drive();
+    drive.prepare().unwrap();
+    let mut lock = host.lock();
+    TEMPORARY_PATH.set(temporary(&host));
+    let stand_in: CloneInATest = take_the_temporary_name;
+    CLONE_IN_A_TEST.set(Some(stand_in));
+
+    let answer = drive.put_point_back(&mut lock, POINT);
+    assert!(
+        matches!(&answer, Err(error) if is_the_refusal(error)),
+        "{answer:?}"
+    );
+    assert!(temporary(&host).is_dir(), "the directory is gone");
+    assert_eq!(id_of(&host.file()), old, "the file is another");
+    assert_eq!(fs::read(host.file()).unwrap(), bytes);
+    assert_eq!(fs::read(point_file(&host, POINT)).unwrap(), point);
+    let mut names = names_with(&[POINT]);
+    names.push(POINT_TEMPORARY_NAME.to_owned());
+    names.sort();
+    assert_eq!(host.names(), names);
+    assert!(matches!(drive.pinned(), Err(DriveError::NotPrepared)));
+}
+
 /// The calls with the clone of the OS, on a file system that clones.
 /// They need the directory that the variable names, and CI gives it.
 #[cfg(target_os = "linux")]
@@ -1238,6 +1302,38 @@ mod cloning {
         let answer = put_back(&host, POINT);
         assert!(matches!(answer, Ok(2)), "the put back: {answer:?}");
         assert!(is_not_copied_on_write(&host.file()));
+        assert_eq!(fs::read(host.file()).unwrap(), taken);
+        assert_eq!(fs::read(point_file(&host, POINT)).unwrap(), taken);
+    }
+
+    /// The other way round: a file that is copied on write, in a directory
+    /// that was made to give new files the other kind after the file.
+    #[test]
+    fn a_file_that_is_copied_on_write_gets_a_point_in_a_directory_that_gives_the_other_kind() {
+        let Some(host) = host_that_clones() else {
+            return;
+        };
+        drop(host.lock());
+        fs::create_dir(host.directory()).unwrap();
+        let directory = File::open(host.directory()).unwrap();
+        let flags = ioctl_getflags(&directory).unwrap();
+        ioctl_setflags(&directory, flags & !IFlags::NOCOW).unwrap();
+        host.create(size()).unwrap();
+        write_at(&host, DATA);
+        ioctl_setflags(&directory, flags | IFlags::NOCOW).unwrap();
+        assert!(is_not_copied_on_write(&host.directory()));
+        assert!(!is_not_copied_on_write(&host.file()));
+        let taken = fs::read(host.file()).unwrap();
+
+        let answer = take(&host, POINT);
+        assert!(matches!(answer, Ok(0)), "the take: {answer:?}");
+        assert!(!is_not_copied_on_write(&point_file(&host, POINT)));
+        assert_eq!(fs::read(point_file(&host, POINT)).unwrap(), taken);
+
+        write_at(&host, LATER);
+        let answer = put_back(&host, POINT);
+        assert!(matches!(answer, Ok(2)), "the put back: {answer:?}");
+        assert!(!is_not_copied_on_write(&host.file()));
         assert_eq!(fs::read(host.file()).unwrap(), taken);
         assert_eq!(fs::read(point_file(&host, POINT)).unwrap(), taken);
     }

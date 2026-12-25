@@ -35,6 +35,7 @@ space_rust_library(
         "@crates//:nix-0.31.3",
         "@crates//:rustix-1.1.6",
         "@crates//:thiserror-2.0.20",
+        "@crates//:tracing-0.1.44",
     ],
 )
 
@@ -83,5 +84,6 @@ space_rust_test(
         "@crates//:rustix-1.1.6",
         "@crates//:tempfile-3.27.0",
         "@crates//:thiserror-2.0.20",
+        "@crates//:tracing-0.1.44",
     ],
 )
