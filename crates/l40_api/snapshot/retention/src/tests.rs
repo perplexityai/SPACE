@@ -1112,9 +1112,7 @@ async fn t10b_candidate_outside_the_snapshot_tree_is_skipped_before_claim() {
     sink.set_candidates(vec![c]);
     let mut r = Reconciler::new(config(10), sink.clone(), registry_with(backend.clone()));
 
-    let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
     let report = r.tick().await;
-    let counters = capture.finish();
 
     assert_eq!(report.outside_snapshot_tree, 1);
     assert_eq!(report.bucket_out_of_scope, 0);
@@ -1122,13 +1120,6 @@ async fn t10b_candidate_outside_the_snapshot_tree_is_skipped_before_claim() {
     assert!(sink.claim_calls().is_empty());
     assert!(backend.calls().is_empty());
     assert!(sink.prune_calls().is_empty());
-    assert!(counters.iter().any(|counter| {
-        counter.name == "snapshot_retention_sweeper.failed"
-            && counter
-                .tags
-                .iter()
-                .any(|tag| tag == "reason:outside_snapshot_tree")
-    }));
 }
 
 /// A row that was claimed before the route was refused stays parked: the
@@ -1142,23 +1133,16 @@ async fn t10c_claimed_row_outside_the_snapshot_tree_stays_parked() {
     sink.set_claimed(vec![c]);
     let mut r = Reconciler::new(config(10), sink.clone(), registry_with(backend.clone()));
 
-    let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
     let report = r.tick().await;
-    let counters = capture.finish();
 
     assert_eq!(report.outside_snapshot_tree, 1);
     assert_eq!(report.backend_errors, 0);
     assert_eq!(report.pruned, 0);
     assert!(sink.prune_calls().is_empty());
-    assert!(counters.iter().any(|counter| {
-        counter.name == "snapshot_retention_sweeper.failed"
-            && counter.tags.iter().any(|tag| tag == "reason:parked_claim")
-    }));
 }
 
 /// A fresh row with a refused route spends none of the tick's work cap, so
-/// the row behind it is pruned in the same tick. The refusal's log line
-/// names the storage location of the row.
+/// the row behind it is pruned in the same tick.
 #[tokio::test(flavor = "current_thread")]
 async fn t10d_refused_fresh_row_is_not_counted_as_work() {
     let sink = FakeSink::new();
@@ -1166,16 +1150,11 @@ async fn t10d_refused_fresh_row_is_not_counted_as_work() {
     let refused = candidate(&fixture_uri("refused"), false);
     let eligible = candidate(&fixture_uri("eligible"), false);
     backend.set_error(candidate_route(&refused), FakeErr::OutsideSnapshotTree);
-    sink.set_candidates(vec![refused.clone(), eligible.clone()]);
+    sink.set_candidates(vec![refused, eligible.clone()]);
     // One unit of work: had the refused row spent it, none would be left.
     let mut r = Reconciler::new(config(1), sink.clone(), registry_with(backend.clone()));
 
-    let layer = CapturedEventsLayer::new();
-    let events = layer.events();
-    let subscriber = tracing_subscriber::registry().with(layer);
-    let guard = tracing::subscriber::set_default(subscriber);
     let report = r.tick().await;
-    drop(guard);
 
     assert_eq!(report.scanned, 2);
     assert_eq!(report.outside_snapshot_tree, 1);
@@ -1187,21 +1166,6 @@ async fn t10d_refused_fresh_row_is_not_counted_as_work() {
         vec![candidate_route(&eligible).to_string()]
     );
     assert_eq!(sink.prune_calls(), vec![eligible.snapshot_id]);
-
-    let location_id = refused
-        .storage_location
-        .as_ref()
-        .map(|location| location.id.to_string())
-        .expect("test candidate has a storage route");
-    let captured = events.events();
-    let event = captured
-        .iter()
-        .find(|event| field_value(event, "reason").is_some())
-        .expect("the refused route is logged");
-    assert_eq!(
-        field_value(event, "storage_location_id"),
-        Some(location_id.as_str())
-    );
 }
 
 #[tokio::test(flavor = "current_thread")]

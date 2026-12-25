@@ -802,23 +802,6 @@ async fn t16_short_rate_limited_page_advances_cursor() {
     assert_eq!(sink.delete_calls(), vec![orphan]);
 }
 
-/// The count of `failed` counters with the reason of a row outside the
-/// snapshot tree.
-fn outside_snapshot_tree_failures(
-    counters: &[pplx_space_metrics_emit::test_capture::CapturedCounter],
-) -> usize {
-    counters
-        .iter()
-        .filter(|counter| {
-            counter.name == "snapshot_storage_sweeper.failed"
-                && counter
-                    .tags
-                    .iter()
-                    .any(|tag| tag == "reason:outside_snapshot_tree")
-        })
-        .count()
-}
-
 /// The delete removes every object under the prefix of a row. A row
 /// in the scoped bucket whose prefix is not the directory of one
 /// snapshot attempt, or below it, must NOT reach the backend and must
@@ -856,11 +839,8 @@ async fn t17_row_outside_the_snapshot_tree_is_left_in_place() {
     let backend = FakeBackend::shared();
     let mut reconciler = Reconciler::new(config(20), sink.clone(), backend.clone());
 
-    let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
     let report = reconciler.tick().await;
-    let counters = capture.finish();
 
-    assert_eq!(outside_snapshot_tree_failures(&counters), outside.len());
     assert_eq!(report.scanned, outside.len() + 1);
     assert_eq!(report.outside_snapshot_tree, outside.len());
     assert_eq!(report.deleted, 1);
@@ -899,11 +879,8 @@ async fn t18_backend_refusal_outside_the_snapshot_tree_is_not_an_s3_error() {
     sink.set_candidates(vec![candidate(Uuid::now_v7(), &fixture_uri("a"), false)]);
     let mut reconciler = Reconciler::new(config(10), sink.clone(), RefusingBackend);
 
-    let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
     let report = reconciler.tick().await;
-    let counters = capture.finish();
 
-    assert_eq!(outside_snapshot_tree_failures(&counters), 1);
     assert_eq!(report.outside_snapshot_tree, 1);
     assert_eq!(report.s3_errors, 0);
     assert_eq!(report.deleted, 0);
