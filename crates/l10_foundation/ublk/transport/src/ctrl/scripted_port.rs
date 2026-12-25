@@ -47,12 +47,15 @@ impl Header {
 }
 
 /// One command as the port got it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sent {
     pub(crate) op: u32,
     pub(crate) header: Header,
     /// The 48 bytes after the header.
     pub(crate) tail: [u8; 48],
+    /// The bytes of the payload at the call of `submit`: what the kernel
+    /// reads.
+    pub(crate) payload: Vec<u8>,
 }
 
 /// The answer to one command.
@@ -78,6 +81,14 @@ impl Reply {
         Self {
             kernel_writes: bytes.to_vec(),
             ..Self::completes(0)
+        }
+    }
+
+    /// The command completes with `res` and not with 0.
+    pub(crate) fn and_completes(self, res: i32) -> Self {
+        Self {
+            result: Ok(res),
+            ..self
         }
     }
 
@@ -172,9 +183,11 @@ impl ScriptedCtrlPort {
         let payload = owned.payload.as_mut().expect("the port holds the payload");
         let size = size_of_val::<dyn Any + Send>(&**payload);
         let start = (&raw mut **payload).cast::<u8>();
+        // A payload of size 0 has no memory: its address in the header is 0.
+        let addr = if size == 0 { 0 } else { start as u64 };
         assert_eq!(
             (header.addr, usize::from(header.len)),
-            (start as u64, size),
+            (addr, size),
             "the header names the payload that the port holds"
         );
         assert!(reply.kernel_writes.len() <= size);
@@ -211,10 +224,16 @@ impl CtrlPort for ScriptedCtrlPort {
         payload: Box<T>,
     ) -> impl Future<Output = (io::Result<i32>, Box<T>)> + Send {
         let header = Header::parse(&cmd);
+        let start = (&raw const *payload).cast::<u8>();
+        // SAFETY: `start` is the address of the `size_of::<T>()` bytes of
+        // the payload, which this call owns. A `Payload` has no padding, so
+        // each byte is set.
+        let read = unsafe { std::slice::from_raw_parts(start, size_of::<T>()) }.to_vec();
         self.sent.lock().unwrap().push(Sent {
             op,
             header,
             tail: cmd[32..].try_into().unwrap(),
+            payload: read,
         });
         let reply = self.script.lock().unwrap().pop_front();
         let reply = reply.expect("the script holds a reply for each command");

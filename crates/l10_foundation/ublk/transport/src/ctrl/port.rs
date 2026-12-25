@@ -5,6 +5,8 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 
+use pplx_space_ublk_uapi as ublk_sys;
+
 /// Sends one ublk control command to the kernel.
 ///
 /// `op` is a `UBLK_U_CMD_*` value. `cmd` is the 80-byte command area of a
@@ -29,7 +31,8 @@ pub trait CtrlPort: sealed::Sealed {
     /// # Safety
     ///
     /// `addr` and `len` in the header of `cmd` are the address and the size
-    /// of `*payload`: the kernel reads or writes that memory.
+    /// of `*payload`: the kernel reads or writes that memory. For a payload
+    /// of `()`, which has size 0, both are 0.
     unsafe fn submit<T: Payload>(
         &self,
         op: u32,
@@ -60,6 +63,20 @@ impl sealed::Sealed for u64 {}
 // SAFETY: an integer. Every byte pattern is a value, and it has no padding.
 unsafe impl Payload for u64 {}
 
+impl sealed::Sealed for () {}
+// SAFETY: the size is 0. The type has no byte, so the kernel reads none and
+// writes none.
+unsafe impl Payload for () {}
+
+// The device info has no padding: its size is the sum of the sizes of its
+// fields.
+const _: () =
+    assert!(size_of::<ublk_sys::ublksrv_ctrl_dev_info>() == 4 * 2 + 4 * 4 + 2 * 8 + 2 * 4 + 2 * 8);
+impl sealed::Sealed for ublk_sys::ublksrv_ctrl_dev_info {}
+// SAFETY: every field is an integer, so every byte pattern is a value. The
+// type has no padding (the assertion above).
+unsafe impl Payload for ublk_sys::ublksrv_ctrl_dev_info {}
+
 pub(crate) mod sealed {
     pub trait Sealed {}
 }
@@ -68,6 +85,11 @@ pub(crate) mod sealed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CtrlOp {
     GetFeatures,
+    AddDev,
+    DelDev,
+    StartDev,
+    StopDev,
+    GetDevInfo,
 }
 
 impl CtrlOp {
@@ -88,6 +110,11 @@ impl fmt::Display for CtrlOp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::GetFeatures => "get_features",
+            Self::AddDev => "add_dev",
+            Self::DelDev => "del_dev",
+            Self::StartDev => "start_dev",
+            Self::StopDev => "stop_dev",
+            Self::GetDevInfo => "get_dev_info",
         })
     }
 }

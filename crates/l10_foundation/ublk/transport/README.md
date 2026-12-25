@@ -12,7 +12,10 @@ Pieces of a ublk server. No test of this crate needs a ublk device.
 - `UVMUblkCtrlBuilder` and `UVMUblkCtrl`: the control handle of a device.
   The builder holds the number of queues, the depth of a queue, the size of
   an I/O buffer, the device flags, the device id and an owner tag. The
-  handle has one control command so far, `get_features`. A command goes to
+  handle has six control commands so far: `get_features`, `add_dev`,
+  `del_dev`, `start_dev`, `stop_dev` and `get_dev_info`. `add_dev` and
+  `get_dev_info` store the device info that the kernel wrote in the handle
+  when the command completes. A command goes to
   the kernel through a `CtrlPort`: one method that takes the command number,
   the 80-byte command area and the payload, which is the memory that the
   kernel reads or writes for the command and that the command area names,
@@ -38,7 +41,7 @@ unchanged.
 
 | File here | Upstream file | sha256 of the upstream file |
 |---|---|---|
-| `src/ctrl.rs` | `storage/ublk/src/ctrl.rs`, lines 109 to 198, 202 to 214, 225 to 267 and 592 to 615 | `afde76a8174f67c5a83e14982325aae4b56af554be0fbfa44ce66161a099a231` |
+| `src/ctrl.rs` | `storage/ublk/src/ctrl.rs`, lines 109 to 198, 202 to 214, 225 to 267, 303 to 430 and 565 to 615 | `afde76a8174f67c5a83e14982325aae4b56af554be0fbfa44ce66161a099a231` |
 | `src/linux_cap.rs` | `crates/linux-cap/src/lib.rs` | `0e4d50d43383755a62b1a7509d3d1f8ab987aaac4916dcd78f69b68dfba1e599` |
 | `src/ublk_caps.rs` | `storage/ublk/src/ublk_caps.rs` | `39be28f8e6be4ca9640dc652d4d10de1b20fc5e9f0fb969236b2386af80a32e4` |
 | `src/wait.rs` | `storage/ublk/src/lib.rs`, lines 58 to 93 | `89a504fc7d683e1ee53afce4f9f18ecf5d718d1ce4ab3d749eb1f34d1ddc309f` |
@@ -56,7 +59,17 @@ Each file starts with a three-line notice. The changes to upstream lines:
   completion, upstream passes the address of a variable of the call, which
   is freed when the call is dropped; the private function `send` writes the
   address and the length of the buffer into the header and gives both to
-  the port; the error is `CtrlError` and not
+  the port; `add_dev` and `get_dev_info` give the port a heap copy of the
+  device info and store the copy that comes back in the handle, where
+  upstream passes the address of the field of the handle; after a call of
+  `add_dev` or `get_dev_info` that is dropped while its command is in
+  flight, the handle keeps the device info that it had, so after a dropped
+  `add_dev` the handle does not hold the id the kernel chose, where
+  upstream's kernel writes to the field of the handle at the completion;
+  in `start_dev`, the pid in data[0] is written with
+  u64::from(std::process::id()); upstream casts nix's i32 with as; the value is
+  the same; the commands with no payload give the port an empty
+  payload, with `addr` and `len` 0 as upstream; the error is `CtrlError` and not
   `anyhow::Error`, with upstream's two texts; the function `encode` makes
   the command bytes; the control command tail bytes 32-79 are zero, upstream
   leaves them unset; an assertion holds that the header has no padding; the

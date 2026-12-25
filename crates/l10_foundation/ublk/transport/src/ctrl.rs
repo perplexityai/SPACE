@@ -149,9 +149,14 @@ const _: () =
 
 /// The 80-byte command area of a control command: the header, then zeros.
 ///
-/// `addr` and `len` of the header name `payload`.
+/// `addr` and `len` of the header name `payload`. A payload of size 0 has no
+/// memory: its `addr` is 0.
 fn encode<T: Payload>(mut cmd: ublk_sys::ublksrv_ctrl_cmd, payload: &mut T) -> [u8; 80] {
-    cmd.addr = (&raw mut *payload) as u64;
+    cmd.addr = if T::LEN == 0 {
+        0
+    } else {
+        (&raw mut *payload) as u64
+    };
     cmd.len = T::LEN;
     let mut bytes = CtrlCmd { data: [0; 80] };
     bytes.cmd = cmd;
@@ -192,6 +197,125 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             return Err(CtrlOp::GetFeatures.refused(res));
         }
         Ok(*features)
+    }
+
+    /// UBLK_U_CMD_ADD_DEV
+    ///
+    /// When the command completes, the handle stores the device info that
+    /// the kernel wrote. A call that is dropped while the command is in
+    /// flight leaves the handle with the device info that it had. When the
+    /// kernel chose the device id, the kernel then has a device that this
+    /// handle does not know.
+    pub async fn add_dev(&mut self) -> Result<(), CtrlError> {
+        // The ADD_DEV command needs: dev_info.dev_id == ublksrv_ctrl_cmd.dev_id.
+        // The builder defaults to u32::MAX, which asks the kernel to assign an ID.
+        let cmd = ublk_sys::ublksrv_ctrl_cmd {
+            dev_id: self.dev_info.dev_id,
+            // NOTE: the ADD_DEV command will check queue_id == (u16)-1
+            queue_id: u16::MAX,
+            ..Default::default()
+        };
+        let (res, dev_info) = self
+            .send(ublk_sys::UBLK_U_CMD_ADD_DEV, cmd, Box::new(self.dev_info))
+            .await;
+        // The kernel can write the device info and then fail the command.
+        self.dev_info = *dev_info;
+        let res = res.map_err(|source| CtrlOp::AddDev.not_sent(source))?;
+        if res != 0 {
+            return Err(CtrlOp::AddDev.refused(res));
+        }
+        Ok(())
+    }
+
+    #[tracing::instrument(skip_all, fields(dev_id=self.dev_info.dev_id), err(Debug))]
+    pub async fn del_dev(&mut self) -> Result<(), CtrlError> {
+        let cmd = ublk_sys::ublksrv_ctrl_cmd {
+            dev_id: self.dev_info.dev_id,
+            queue_id: u16::MAX,
+            ..Default::default()
+        };
+        loop {
+            let (res, _) = self
+                .send(ublk_sys::UBLK_U_CMD_DEL_DEV, cmd, Box::new(()))
+                .await;
+            let res = res.map_err(|source| CtrlOp::DelDev.not_sent(source))?;
+            match res {
+                0 => break,
+                errno if errno == -libc::EINTR => {
+                    tracing::info!("del_dev encounter EINTR, just retry");
+                    continue;
+                }
+                errno => return Err(CtrlOp::DelDev.refused(errno)),
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn start_dev(&mut self) -> Result<(), CtrlError> {
+        let cmd = ublk_sys::ublksrv_ctrl_cmd {
+            data: [u64::from(std::process::id())],
+            dev_id: self.dev_info.dev_id,
+            queue_id: u16::MAX,
+            ..Default::default()
+        };
+        loop {
+            let (res, _) = self
+                .send(ublk_sys::UBLK_U_CMD_START_DEV, cmd, Box::new(()))
+                .await;
+            let res = res.map_err(|source| CtrlOp::StartDev.not_sent(source))?;
+            match res {
+                0 => break,
+                // if encounter EINTR, just retry
+                errno if errno == -libc::EINTR => continue,
+                errno => return Err(CtrlOp::StartDev.refused(errno)),
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn stop_dev(&mut self) -> Result<(), CtrlError> {
+        let dev_id = self.dev_info.dev_id;
+        tracing::debug!(dev_id, "begin to stop_dev");
+        let cmd = ublk_sys::ublksrv_ctrl_cmd {
+            dev_id,
+            queue_id: u16::MAX,
+            ..Default::default()
+        };
+        let (res, _) = self
+            .send(ublk_sys::UBLK_U_CMD_STOP_DEV, cmd, Box::new(()))
+            .await;
+        let res = res.map_err(|source| CtrlOp::StopDev.not_sent(source))?;
+        tracing::info!(dev_id, res, "stop_dev ctrl cmd completed");
+        if res != 0 {
+            return Err(CtrlOp::StopDev.refused(res));
+        }
+        Ok(())
+    }
+
+    /// UBLK_U_CMD_GET_DEV_INFO
+    ///
+    /// When the command completes, the handle stores the device info that
+    /// the kernel wrote. A call that is dropped while the command is in
+    /// flight leaves the handle with the device info that it had.
+    pub async fn get_dev_info(&mut self) -> Result<(), CtrlError> {
+        let cmd = ublk_sys::ublksrv_ctrl_cmd {
+            dev_id: self.dev_info.dev_id,
+            ..Default::default()
+        };
+        let (res, dev_info) = self
+            .send(
+                ublk_sys::UBLK_U_CMD_GET_DEV_INFO,
+                cmd,
+                Box::new(self.dev_info),
+            )
+            .await;
+        // The kernel can write the device info and then fail the command.
+        self.dev_info = *dev_info;
+        let res = res.map_err(|source| CtrlOp::GetDevInfo.not_sent(source))?;
+        if res != 0 {
+            return Err(CtrlOp::GetDevInfo.refused(res));
+        }
+        Ok(())
     }
 
     pub fn get_cdev_path(&self) -> PathBuf {
