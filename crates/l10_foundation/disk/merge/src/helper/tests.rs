@@ -5,7 +5,10 @@
 use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
@@ -50,6 +53,8 @@ struct Files {
     mappings: u64,
     differs: bool,
     wrong_byte: bool,
+    /// The build makes its target a link to `/dev/null`, which takes no sync.
+    unsyncable: bool,
     digests: Cell<u32>,
     builds: Cell<u32>,
 }
@@ -108,6 +113,9 @@ impl LayerFiles for Files {
         _under: Option<Uuid>,
     ) -> Result<(), String> {
         self.builds.set(self.builds.get() + 1);
+        if self.unsyncable {
+            return symlink("/dev/null", target).map_err(|error| error.to_string());
+        }
         let mut bytes = joined(run)?;
         if self.wrong_byte
             && let Some(first) = bytes.first_mut()
@@ -123,6 +131,10 @@ impl LayerFiles for Files {
 
     fn equals_run(&self, run: &[PathBuf], target: &Path) -> Result<bool, String> {
         self.check(At::Compare)?;
+        if self.unsyncable {
+            // Nothing to read back: the case is about the step after this one.
+            return Ok(true);
+        }
         let built = fs::read(target).map_err(|error| error.to_string())?;
         Ok(!self.differs && built == joined(run)?)
     }
@@ -171,6 +183,7 @@ impl Case {
             mappings: 1,
             differs: false,
             wrong_byte: false,
+            unsyncable: false,
             digests: Cell::new(0),
             builds: Cell::new(0),
         };
@@ -262,6 +275,98 @@ fn a_rename_that_fails_leaves_no_temporary_file() {
     assert!(blocker.join("inside").exists());
     fs::remove_dir_all(&blocker).unwrap();
     case.assert_built();
+}
+
+#[test]
+fn a_file_that_cannot_be_synced_is_not_put_in_place() {
+    // If this sync worked, the case would show nothing.
+    File::open("/dev/null").unwrap().sync_all().unwrap_err();
+    let mut case = Case::new();
+    case.files.unsyncable = true;
+    let reason = case.reason();
+    assert!(
+        reason.contains("cannot read the merged file back"),
+        "{reason}"
+    );
+}
+
+/// Runs the calling test again, alone, as the user and group 65534.
+fn run_this_test_as_nobody() {
+    const NOBODY: u32 = 65534;
+    // The child makes its files under a directory that it owns.
+    let temporary = tempfile::tempdir_in("/tmp").unwrap();
+    chown(temporary.path(), Some(NOBODY), Some(NOBODY)).unwrap();
+    let test = std::thread::current().name().unwrap().to_owned();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test, "--nocapture"])
+        .env("TMPDIR", temporary.path())
+        .uid(NOBODY)
+        .gid(NOBODY)
+        .output()
+        .unwrap();
+    let output = String::from_utf8_lossy(&child.stdout);
+    let errors = String::from_utf8_lossy(&child.stderr);
+    // A name that matches no test also ends with success.
+    assert!(
+        child.status.success() && output.contains("test result: ok. 1 passed"),
+        "{output}{errors}"
+    );
+}
+
+#[test]
+fn a_directory_that_cannot_be_synced_fails_after_the_rename() {
+    let case = Case::new();
+    // Root opens a directory whatever its mode says.
+    if case.directory.path().metadata().unwrap().uid() == 0 {
+        run_this_test_as_nobody();
+        return;
+    }
+    let set_mode = |mode| {
+        let permissions = fs::Permissions::from_mode(mode);
+        fs::set_permissions(case.directory.path(), permissions).unwrap();
+    };
+    // Files can still be made and renamed there, but the directory cannot be
+    // opened to sync it.
+    set_mode(0o333);
+    let blocked = File::open(case.directory.path()).is_err();
+    let (code, answer) = case.run();
+    set_mode(0o700);
+    assert!(blocked, "the directory can still be opened");
+    assert_eq!(code, EXIT_FAILED, "{}", String::from_utf8_lossy(&answer));
+    assert_eq!(case.leftovers(), (Some(JOINED.to_vec()), false));
+    // The next try replaces the file.
+    case.assert_built();
+}
+
+#[test]
+fn each_end_has_the_exit_code_that_the_readme_gives() {
+    assert_eq!(
+        [
+            EXIT_BUILT,
+            EXIT_FAILED,
+            EXIT_BAD_REQUEST,
+            EXIT_MISMATCH,
+            EXIT_LOW_GAIN
+        ],
+        [0, 1, 2, 10, 11]
+    );
+
+    assert_eq!(Case::new().run().0, 0);
+    let mut failed = Case::new();
+    failed.files.fail = Some(At::Build);
+    assert_eq!(failed.run().0, 1);
+    let mut bad_request = Case::new();
+    bad_request.request.run.truncate(1);
+    assert_eq!(bad_request.run().0, 2);
+    let mut mismatch = Case::new();
+    mismatch.files.differs = true;
+    assert_eq!(mismatch.run().0, 10);
+    let mut low_gain = Case::new();
+    low_gain.request.least_gain = Some(LeastGain {
+        run_mappings: 1,
+        per_cent: 100,
+    });
+    assert_eq!(low_gain.run().0, 11);
 }
 
 #[test]

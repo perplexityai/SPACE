@@ -219,6 +219,17 @@ async fn a_planned_job_whose_run_lost_its_proof_is_dropped() {
     assert!(v.world.seen().calls.is_empty());
 }
 
+#[tokio::test]
+async fn a_planned_job_whose_first_layer_lost_its_proof_is_dropped() {
+    let mut v = Volume::new(six());
+    // Layer 1 holds a point, so the run starts at layer 2.
+    drop(v.decide().unwrap());
+    unprove(&mut v.list, &[2]);
+    assert!(matches!(v.decision(), Decision::Dropped));
+    assert!(v.files().is_empty());
+    assert!(v.world.seen().calls.is_empty());
+}
+
 #[test]
 fn a_least_gain_is_asked_of_a_short_list_only() {
     // Three layers, at most `start_above`: started by the mappings.
