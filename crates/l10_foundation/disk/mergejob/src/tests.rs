@@ -914,37 +914,50 @@ async fn a_serving_given_a_flag_that_is_set_is_not_driven() {
     process.stop().await;
 }
 
-// The acts run on a runtime that only this test turns, so a stopped act ends
-// when the test says so.
-#[tokio::test(start_paused = true)]
-async fn nothing_starts_for_a_volume_until_its_stopped_act_has_ended() {
-    // Leaked: a failed assert must not drop a runtime inside this one.
-    let acts: &'static _ = Box::leak(Box::new(
-        tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap(),
-    ));
-    let turn = || {
+/// A runtime for the acts that only the test turns, so that a stopped act ends
+/// when the test says so.
+struct ActsRuntime(&'static tokio::runtime::Runtime);
+
+impl ActsRuntime {
+    fn new() -> Self {
+        // Leaked: a failed assert must not drop a runtime inside another.
+        Self(Box::leak(Box::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap(),
+        )))
+    }
+
+    fn handle(&self) -> tokio::runtime::Handle {
+        self.0.handle().clone()
+    }
+
+    fn turn(&self) {
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                acts.block_on(async {
+                self.0.block_on(async {
                     for _ in 0..10 {
                         tokio::task::yield_now().await;
                     }
                 });
             });
         });
-    };
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_starts_for_a_volume_until_its_stopped_act_has_ended() {
+    let acts = ActsRuntime::new();
     let world = World::new();
     let (one, two) = (volume(1), volume(2));
     world.serve(one, 70);
     world.set(one, Call::Register, Mode::Hang);
-    let process = world.start_with_acts_on(Some(acts.handle().clone()));
+    let process = world.start_with_acts_on(Some(acts.handle()));
     // The build, then the register that hangs.
     for _ in 0..2 {
         pass(SECOND).await;
-        turn();
+        acts.turn();
     }
     assert_eq!(world.times(one, Call::Register).len(), 1);
 
@@ -961,13 +974,47 @@ async fn nothing_starts_for_a_volume_until_its_stopped_act_has_ended() {
     assert!(world.files(one).is_empty());
 
     for _ in 0..2 {
-        turn();
+        acts.turn();
         pass(SECOND).await;
     }
-    turn();
+    acts.turn();
     assert_eq!(world.dropped(one, Call::Register).len(), 1);
     assert_eq!(world.times(one, Call::Build).len(), 2);
     assert_eq!(process.driver.stuck(one), None);
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_call_of_run_waits_for_the_acts_of_the_first() {
+    let acts = ActsRuntime::new();
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Register, Mode::Hang);
+    let process = world.start_with_acts_on(Some(acts.handle()));
+    for _ in 0..2 {
+        pass(SECOND).await;
+        acts.turn();
+    }
+    assert_eq!(world.times(one, Call::Register).len(), 1);
+
+    // The same serving: no second register while the first goes on.
+    let process = process.run_again().await;
+    pass(SECOND).await;
+    assert!(world.dropped(one, Call::Register).is_empty());
+    assert_eq!(world.job(one).1, 1);
+    // The next serving, after a third call of `run`: no job yet.
+    world.serve_anew(one);
+    let process = process.run_again().await;
+    pass(SECOND).await;
+    assert!(world.files(one).is_empty(), "started beside the old act");
+
+    // No join tells this call of the end; it looks again by itself.
+    acts.turn();
+    assert_eq!(world.dropped(one, Call::Register).len(), 1);
+    pass(2 * SECOND).await;
+    acts.turn();
+    assert_eq!(world.times(one, Call::Build).len(), 2);
     process.stop().await;
 }
 

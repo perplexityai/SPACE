@@ -139,6 +139,16 @@ impl Process {
         assert!(self.task.await.unwrap_err().is_cancelled());
     }
 
+    /// Drops the call of `run` and makes another on the same driver.
+    pub(crate) async fn run_again(self) -> Process {
+        let Process { driver, task } = self;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let running = Arc::clone(&driver);
+        let task = tokio::spawn(async move { running.run().await });
+        Process { driver, task }
+    }
+
     pub(crate) fn offer(&self, volume: Uuid, epoch: u64) -> Option<Uuid> {
         let offer = self.driver.ready_merge(volume, epoch).unwrap();
         offer.map(|offer| offer.merged)
