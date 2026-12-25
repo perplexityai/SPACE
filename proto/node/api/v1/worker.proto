@@ -146,6 +146,9 @@ message AttachVolumeRequest {
   // The guest mounts the device of the slot only when it carries this UUID.
   // No worker makes a file system in this call.
   string filesystem_uuid = 8;
+  // The layers of the volume. Absent: the volume has no layers and is one
+  // file on the worker. A worker that does not know the field ignores it.
+  optional space.node.v1.VolumeLayerList layer_list = 12;
   // The number of this serve of the volume. It goes up at each attach and at
   // each start or wake. It differs from the number of the attach command, which
   // does not move on a wake. 0 or absent: not given. A node that records the
