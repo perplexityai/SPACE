@@ -1,22 +1,20 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L1-29 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L33-144 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L808-822 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L865-1017 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L912-1017 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 use super::types::*;
 use crate::lsmt_file::error::{Context, FileError, Result, bail, ensure};
-use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind};
+use std::fs::File;
 use std::mem::size_of;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
-use zerocopy::{FromBytes, IntoBytes};
+use zerocopy::FromBytes;
 
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
-use crate::lsmt_index::index::{MutableIndex, Segment, SegmentMapping};
+use crate::lsmt_index::index::{Segment, SegmentMapping};
 
 /// Validate the headers and physical layout of an unsealed RW layer pair.
 ///
@@ -131,71 +129,6 @@ pub fn validate_rw_header_pair_paths(
         );
     }
     Ok(())
-}
-
-fn write_all_at(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
-    while !buf.is_empty() {
-        match file.write_at(buf, offset) {
-            Ok(0) => return Err(ErrorKind::WriteZero.into()),
-            Ok(n) => {
-                offset += n as u64;
-                (_, buf) = buf.split_at(n);
-            }
-            Err(err) if err.kind() == ErrorKind::Interrupted => {}
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
-}
-
-/// Record externally-written sparse ranges after the owning VM has stopped writing.
-/// Small indexes use buffered local I/O; large mapping merges run off the async workers.
-pub async fn checkpoint_sparse_index(path: &Path, ranges: Vec<Segment>) -> Result<()> {
-    let file = OpenOptions::new().read(true).write(true).open(path)?;
-    let size = file.metadata()?.len();
-    let stride = size_of::<DiskSegmentMapping>();
-    ensure!(
-        size >= HEADER_SIZE && (size - HEADER_SIZE).is_multiple_of(stride as u64),
-        "invalid sparse index size"
-    );
-    let inline = size <= 64 * 1024 && ranges.len() <= 4096;
-    let checkpoint = move || {
-        let mut raw = vec![0u8; (size - HEADER_SIZE) as usize];
-        file.read_exact_at(&mut raw, HEADER_SIZE)?;
-        let mut index = MutableIndex::new();
-        for bytes in raw.chunks_exact(stride) {
-            let mapping = DiskSegmentMapping::read_from_bytes(bytes)
-                .map_err(|_| FileError::msg("invalid sparse index mapping"))?
-                .to_memory()?;
-            index.insert(mapping)?;
-        }
-        for range in ranges {
-            index.insert(SegmentMapping::new(
-                range.offset,
-                range.length,
-                range
-                    .offset
-                    .checked_add(HEADER_SIZE / ALIGNMENT)
-                    .context("sparse range offset overflow")?,
-                false,
-                0,
-            ))?;
-        }
-        raw.clear();
-        for mapping in index.dump() {
-            raw.extend_from_slice(DiskSegmentMapping::from_memory(&mapping)?.as_bytes());
-        }
-        write_all_at(&file, HEADER_SIZE, &raw)?;
-        file.set_len(HEADER_SIZE + raw.len() as u64)?;
-        Ok(())
-    };
-    if inline {
-        checkpoint()
-    } else {
-        tokio::task::spawn_blocking(checkpoint)
-            .await
-            .context("join sparse index checkpoint")?
-    }
 }
 
 /// Scan the `file` via seek_data and seek_hole, and creating the [SegmentMapping]s

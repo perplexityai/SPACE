@@ -37,8 +37,7 @@ const BUFFERED_PWRITE_FAST_PATH_MAX: usize = 4096;
 ///     .read(true)
 ///     .write(true)
 ///     .create(true)
-///     .open(path)
-///     .await?;
+///     .open(path)?;
 /// ```
 pub struct LocalFileBuilder {
     read: bool,
@@ -120,6 +119,18 @@ impl LocalFileBuilder {
             options.custom_flags(flag);
         }
 
+        // Where direct I/O is set up after the open, the setup can fail. A file must not
+        // be emptied by an open that then returns an error, so there the open call does
+        // not truncate and the cut to length 0 comes after the setup.
+        let truncate_after_setup = truncate_after_direct_io_setup(
+            self.truncate,
+            self.direct_io,
+            sys::direct_io_open_flag().is_some(),
+        );
+        if truncate_after_setup {
+            options.truncate(false);
+        }
+
         let file = options.open(&path)?;
         if self.direct_io {
             // Platforms with no open-time flag finish the job here (macOS
@@ -129,6 +140,10 @@ impl LocalFileBuilder {
             // `write_at_sync`.
             sys::enable_direct_io(&file)
                 .with_context(|| format!("enable direct io on {}", path.display()))?;
+        }
+        if truncate_after_setup {
+            file.set_len(0)
+                .with_context(|| format!("truncate {} after direct io setup", path.display()))?;
         }
 
         Ok(LocalFile {
@@ -141,6 +156,19 @@ impl LocalFileBuilder {
             }),
         })
     }
+}
+
+/// Whether [`LocalFileBuilder::open`] cuts the file to length 0 after the setup of direct
+/// I/O, and not in the open call.
+///
+/// It does so only where the caller asks for `truncate` and for `direct_io` and the
+/// platform has no open flag for direct I/O. In every other case the open call truncates.
+pub(crate) fn truncate_after_direct_io_setup(
+    truncate: bool,
+    direct_io: bool,
+    has_direct_io_open_flag: bool,
+) -> bool {
+    truncate && direct_io && !has_direct_io_open_flag
 }
 
 /// Shared state of a [`LocalFile`], held behind an `Arc`.
