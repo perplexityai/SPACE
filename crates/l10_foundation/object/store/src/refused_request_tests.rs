@@ -14,6 +14,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::Response;
 use bytes::Bytes;
+use pplx_space_metrics_emit::test_capture::{CapturedCounter, capture_counters_guard};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
@@ -71,6 +72,8 @@ fn stage(method: Method, uri: &Uri) -> Stage {
 #[derive(Clone)]
 struct StandIn {
     refused: Option<(Stage, Answer)>,
+    /// The answer to an abort, when the abort is refused too.
+    abort_refused: Option<Answer>,
     upload_id: String,
     asked: Arc<Mutex<Vec<String>>>,
 }
@@ -80,9 +83,16 @@ impl StandIn {
     fn refusing(stage: Stage, answer: Answer) -> Self {
         Self {
             refused: Some((stage, answer)),
+            abort_refused: None,
             upload_id: "made-up-upload".to_string(),
             asked: Arc::default(),
         }
+    }
+
+    /// Refuses an abort too, with `answer`.
+    fn refusing_abort(mut self, answer: Answer) -> Self {
+        self.abort_refused = Some(answer);
+        self
     }
 
     /// Starts every upload in parts with `upload_id`.
@@ -101,6 +111,11 @@ impl StandIn {
         let stage = stage(method, uri);
         if let Some((refused, answer)) = &self.refused
             && *refused == stage
+        {
+            return answer.response();
+        }
+        if stage == Stage::Abort
+            && let Some(answer) = &self.abort_refused
         {
             return answer.response();
         }
@@ -616,4 +631,125 @@ async fn a_cut_body_is_named_and_carries_no_header_and_no_credential() {
 fn the_debug_text_of_the_credentials_shows_none_of_them() {
     let found = repeated(&[format!("{:?}", creds()), format!("{:#?}", creds())]);
     assert!(found.is_empty(), "{found:#?}");
+}
+
+/// Fails when a tag holds the made-up code, or when no error was counted as
+/// `other`.
+fn assert_counted_as_other(counters: &[CapturedCounter]) {
+    let tags: Vec<&String> = counters.iter().flat_map(|counter| &counter.tags).collect();
+    assert!(!tags.iter().any(|tag| tag.contains(KEY_ID)), "{tags:?}");
+    assert!(
+        tags.iter().any(|tag| *tag == "error_code:other"),
+        "{tags:?}"
+    );
+}
+
+/// A store can put any text in the place of an error code. The access key id
+/// of the request has the form of a code. It leaves the crate in no error, in
+/// no log line and in no metric tag.
+#[tokio::test]
+async fn a_made_up_code_leaves_the_crate_nowhere() {
+    let files = files();
+    let body = error_document(KEY_ID, "made-up", "");
+    let code = format!("code other ({} bytes)", KEY_ID.len());
+    let reads = [(Call::GetBytes, Stage::Get), (Call::GetRange, Stage::Get)];
+    for (call, stage) in REFUSED.into_iter().chain(reads) {
+        let answer = Answer::new(StatusCode::BAD_REQUEST, body.clone());
+        let capture = capture_counters_guard();
+        let outcome = refused(call, stage, answer, &files).await;
+        let counters = capture.finish();
+
+        let found = repeated(&outcome.texts());
+        assert!(found.is_empty(), "{call:?} {stage:?}: {found:#?}");
+        // The answer to a HEAD has no body, and so no code.
+        if stage == Stage::Head {
+            continue;
+        }
+        let said = format!("status 400, {code}, request id {REQUEST_ID}");
+        let text = outcome.error.to_string();
+        assert!(text.ends_with(&said), "{call:?} {stage:?}: {text}");
+        let line = outcome.line("S3 object-store operation failed");
+        for field in [" http_status=400", " error_code=other", said.as_str()] {
+            assert!(line.contains(field), "{call:?} {stage:?} {field}: {line}");
+        }
+        assert_counted_as_other(&counters);
+    }
+
+    // An answer that is tried again has a log line for each attempt.
+    for (call, stage) in [
+        (Call::GetBytes, Stage::Get),
+        (Call::PutBytes, Stage::Put),
+        (Call::CopyOfParts, Stage::Part),
+    ] {
+        let answer = Answer::new(StatusCode::INTERNAL_SERVER_ERROR, body.clone());
+        let outcome = refused(call, stage, answer, &files).await;
+        let found = repeated(&outcome.texts());
+        assert!(found.is_empty(), "{call:?}: {found:#?}");
+        let line = outcome.line("S3 request attempt failed");
+        let said = format!("status 500, {code}, request id {REQUEST_ID}");
+        for field in [" http_status=500", " error_code=other", said.as_str()] {
+            assert!(line.contains(field), "{call:?} {field}: {line}");
+        }
+    }
+}
+
+/// An upload in parts fails and the store refuses its abort too. The caller
+/// gets the failure of the part, and the refusal of the abort is logged and
+/// counted under the same rules.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_refused_abort_is_logged_and_repeats_no_text_of_the_answer(
+    #[values(Call::PutFileOfParts, Call::PutStreamOfParts, Call::CopyOfParts)] call: Call,
+) {
+    let files = files();
+    let part = error_document("InvalidPart", "made-up", "");
+    let abort = error_document(KEY_ID, "made-up", "");
+    let stand_in = StandIn::refusing(Stage::Part, Answer::new(StatusCode::BAD_REQUEST, part))
+        .refusing_abort(Answer::new(StatusCode::FORBIDDEN, abort));
+    let endpoint = stand_in.serve().await;
+    let store = store_that_logs(patient());
+    let creds = creds();
+    let at = target(&endpoint);
+
+    let capture = capture_counters_guard();
+    let (result, lines) = logged(async {
+        let result = match call {
+            Call::PutFileOfParts => store.put_file(&creds, at, &files.large).await.map(|_| ()),
+            Call::PutStreamOfParts => put_stream(&store, at, STREAM_PART + 19).await,
+            _ => copy(&store, &endpoint, MULTIPART_PART_SIZE_MIN as u64 + 1).await,
+        };
+        // Not every call waits for its abort. Keep the log open until the
+        // abort has reached the stand-in and its answer has been read.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !stand_in
+                .asked()
+                .iter()
+                .any(|request| request.starts_with("DELETE "))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the upload is aborted");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        result
+    })
+    .await;
+    let counters = capture.finish();
+    let outcome = Outcome {
+        error: result.expect_err("the stand-in refuses a part"),
+        lines,
+    };
+
+    let text = outcome.error.to_string();
+    assert!(text.contains("code InvalidPart,"), "{call:?}: {text}");
+    let found = repeated(&outcome.texts());
+    assert!(found.is_empty(), "{call:?}: {found:#?}");
+    let said = format!(
+        "status 403, code other ({} bytes), request id {REQUEST_ID}",
+        KEY_ID.len()
+    );
+    let line = outcome.line("failed to abort multipart upload");
+    assert!(line.contains(&said), "{call:?}: {line}");
+    assert_counted_as_other(&counters);
 }

@@ -1,12 +1,15 @@
 use pplx_space_metrics_emit::{counter, metric_vocabulary, tag};
 
-/// The values of the `error_code` tag, apart from [`OTHER_ERROR_CODE`].
+/// The error codes that this crate repeats: in an error, in a log line and
+/// as a value of the `error_code` tag. Any other code reads
+/// [`OTHER_ERROR_CODE`].
 ///
-/// An error code is text of the store, and a tag value that the store
-/// chooses is a new time series for each value. So the tag takes a code only
-/// from this list: the codes that this crate decides on, the codes of S3
-/// that tell an operator what failed, and the names this crate gives a
-/// failure that has no code.
+/// An error code is text of the store. A store can put a secret of the
+/// request there, in a form that looks like a code, and a tag value that the
+/// store chooses is a new time series for each value. So a code is repeated
+/// only when it is on this list: the codes that this crate decides on, the
+/// codes of S3 that tell an operator what failed, and the names this crate
+/// gives a failure that has no code. A code is added here by its name.
 const ERROR_CODE_TAGS: &[&str] = &[
     // What the crate reads as a missing object, a refused credential, a
     // failed condition or a throttled request.
@@ -26,29 +29,55 @@ const ERROR_CODE_TAGS: &[&str] = &[
     "TooManyRequestsError",
     "TooManyRequestsException",
     // Other codes of S3.
+    "AccountProblem",
+    "AllAccessDisabled",
+    "AuthorizationHeaderMalformed",
+    "AuthorizationQueryParametersError",
     "BadDigest",
+    "ConditionalRequestConflict",
     "EntityTooLarge",
     "EntityTooSmall",
     "ExpiredToken",
+    "IncompleteBody",
     "InternalError",
     "InvalidArgument",
+    "InvalidBucketName",
+    "InvalidBucketState",
     "InvalidDigest",
     "InvalidObjectState",
     "InvalidPart",
     "InvalidPartOrder",
+    "InvalidPayer",
     "InvalidRange",
     "InvalidRequest",
+    "InvalidSecurity",
+    "InvalidStorageClass",
     "InvalidToken",
+    "InvalidURI",
+    "KMS.DisabledException",
+    "KMS.KMSInvalidStateException",
+    "KMS.NotFoundException",
+    "KeyTooLongError",
     "MalformedXML",
+    "MaxMessageLengthExceeded",
+    "MetadataTooLarge",
     "MethodNotAllowed",
     "MissingContentLength",
+    "MissingSecurityHeader",
     "NoSuchUpload",
+    "NoSuchVersion",
+    // The SDK gives this code to a HEAD that found nothing.
+    "NotFound",
     "NotImplemented",
+    "NotSignedUp",
+    "ObjectNotInActiveTierError",
     "OperationAborted",
+    "PermanentRedirect",
     "RequestTimeTooSkewed",
     "RequestTimeout",
     "ServiceUnavailable",
     "SignatureDoesNotMatch",
+    "TemporaryRedirect",
     "TokenRefreshRequired",
     "XAmzContentSHA256Mismatch",
     // A failure with no code of the store.
@@ -63,12 +92,12 @@ const ERROR_CODE_TAGS: &[&str] = &[
     "unknown",
 ];
 
-/// The `error_code` tag of a code that is not in [`ERROR_CODE_TAGS`].
-const OTHER_ERROR_CODE: &str = "other";
+/// What stands for a code that is not in [`ERROR_CODE_TAGS`].
+pub(crate) const OTHER_ERROR_CODE: &str = "other";
 
-/// The value of the `error_code` tag for `code`: the code when it is one of
+/// What is repeated of `code`: the code when it is one of
 /// [`ERROR_CODE_TAGS`], and `other` when it is not.
-fn error_code_tag(code: &str) -> &'static str {
+pub(crate) fn error_code_tag(code: &str) -> &'static str {
     ERROR_CODE_TAGS
         .iter()
         .copied()

@@ -490,13 +490,7 @@ async fn a_content_range_for_other_bytes_is_not_repeated() {
 }
 
 #[tokio::test]
-async fn a_code_of_another_form_is_not_repeated() {
-    let longest = "C".repeat(64);
-    let shown = error_document(&longest, "made-up", "");
-    let outcome = failed_read(Read::Whole, Answer::new(StatusCode::BAD_REQUEST, shown)).await;
-    let text = outcome.error.to_string();
-    assert!(text.contains(&format!("code {longest},")), "{text}");
-
+async fn a_code_that_is_not_listed_is_not_repeated() {
     let too_long = "C".repeat(65);
     for (name, code) in [
         ("one character too long", too_long.clone()),
@@ -509,7 +503,11 @@ async fn a_code_of_another_form_is_not_repeated() {
         for read in [Read::Whole, Read::Range] {
             let outcome = failed_read(read, answer.clone()).await;
             let text = outcome.error.to_string();
-            let said = format!("status 400, code not-shown, request id {REQUEST_ID}");
+            assert!(
+                text.contains("status 400, code other ("),
+                "{name} {read:?}: {text}"
+            );
+            let said = format!(" bytes), request id {REQUEST_ID}");
             assert!(text.ends_with(&said), "{name} {read:?}: {text}");
             let texts = outcome.texts();
             let found = repeated(&texts);

@@ -114,7 +114,8 @@ pub(crate) struct FailedAttempt {
     pub(crate) will_retry: bool,
     pub(crate) elapsed: Duration,
     pub(crate) http_status: Option<u16>,
-    /// Error code of the answer, in the form that is shown.
+    /// Error code of the answer when it is on the list of codes that are
+    /// shown, and `other` when it is not.
     pub(crate) error_code: Option<String>,
     /// For an attempt that the store answered: its status, code and request
     /// id. For one with no answer: its cause.

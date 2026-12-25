@@ -9,10 +9,12 @@
 //!
 //! Of an answer it says three things only: the HTTP status, the error code
 //! and the request id. The code and the request id are text of the store
-//! too, so each is shown only when it has the form and the length of such a
-//! value. A value with another form is replaced as a whole by a fixed word.
-//! It is not shortened, because the start of a secret is still a part of
-//! the secret.
+//! too. A code is shown only when it is on the fixed list of
+//! `metrics.rs`; any other code reads `other`, with its length in bytes. A
+//! secret can have the form of a code, so the form is not enough. A request
+//! id has no such list: it is shown when it has the form and the length of
+//! a request id. A value that is not shown is replaced as a whole. It is not
+//! shortened, because the start of a secret is still a part of the secret.
 //!
 //! A call that failed with no answer has no status to show: the connection
 //! failed, the request timed out, or the body of an answer was cut. For such
@@ -30,8 +32,7 @@ use std::fmt;
 use aws_sdk_s3::error::SdkError;
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 
-/// Longest error code that is shown.
-const ERROR_CODE_MAX_LEN: usize = 64;
+use crate::metrics::{OTHER_ERROR_CODE, error_code_tag};
 
 /// Longest request id that is shown.
 const REQUEST_ID_MAX_LEN: usize = 128;
@@ -81,10 +82,11 @@ pub(crate) const NO_ANSWER: &str = "the call failed with no answer";
 ///
 /// For a call that the store answered: the HTTP status, the error code and
 /// the request id of the answer, and nothing else of it. The code is shown
-/// when it is 1 to 64 characters of ASCII letters, digits, `.`, `_` and
-/// `-`; the request id when it is 1 to 128 of the same characters. A code or
-/// a request id with another form reads `not-shown`, and one that the answer
-/// did not have reads `none`.
+/// when it is on the fixed list of codes that this crate repeats; any other
+/// code reads `other`, followed by its length, such as `other (20 bytes)`.
+/// The request id is shown when it is 1 to 128 characters of ASCII letters,
+/// digits, `.`, `_` and `-`, and reads `not-shown` when it has another form.
+/// A value that the answer did not have reads `none`.
 ///
 /// For a call that failed with no answer: its cause, as up to 8 short texts
 /// of plain words. A text of the cause with another form, such as one that
@@ -96,7 +98,9 @@ pub(crate) const NO_ANSWER: &str = "the call failed with no answer";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoreFailure {
     http_status: Option<u16>,
-    error_code: Option<String>,
+    error_code: Option<&'static str>,
+    /// Length of a code that reads `other`.
+    unlisted_code_len: Option<usize>,
     request_id: Option<String>,
     cause: Option<String>,
 }
@@ -129,7 +133,10 @@ impl StoreFailure {
     pub(crate) fn answered(status: u16, code: Option<&str>, request_id: Option<&str>) -> Self {
         Self {
             http_status: Some(status),
-            error_code: code.map(|code| shown_error_code(code).to_string()),
+            error_code: code.map(shown_error_code),
+            unlisted_code_len: code
+                .filter(|code| shown_error_code(code) == OTHER_ERROR_CODE)
+                .map(str::len),
             request_id: request_id.map(|id| shown_request_id(id).to_string()),
             cause: None,
         }
@@ -140,6 +147,7 @@ impl StoreFailure {
         Self {
             http_status: None,
             error_code: None,
+            unlisted_code_len: None,
             request_id: None,
             cause: Some(cause),
         }
@@ -150,10 +158,10 @@ impl StoreFailure {
         self.http_status
     }
 
-    /// Error code of the answer, or `not-shown` for a code with another
-    /// form; `None` when the answer had no code.
+    /// Error code of the answer, or `other` for a code that is not on the
+    /// fixed list; `None` when the answer had no code.
     pub fn error_code(&self) -> Option<&str> {
-        self.error_code.as_deref()
+        self.error_code
     }
 
     /// Request id of the answer, or `not-shown` for an id with another
@@ -170,22 +178,25 @@ impl fmt::Display for StoreFailure {
         };
         write!(
             f,
-            "status {status}, code {}, request id {}",
-            self.error_code.as_deref().unwrap_or(ABSENT),
-            self.request_id.as_deref().unwrap_or(ABSENT),
+            "status {status}, code {}",
+            self.error_code.unwrap_or(ABSENT)
+        )?;
+        if let Some(len) = self.unlisted_code_len {
+            write!(f, " ({len} bytes)")?;
+        }
+        write!(
+            f,
+            ", request id {}",
+            self.request_id.as_deref().unwrap_or(ABSENT)
         )
     }
 }
 
-/// `code` when it has the form of an error code, and a fixed word when it
-/// does not. For logs and error text only: what the crate decides on a code
-/// reads the raw code.
-pub(crate) fn shown_error_code(code: &str) -> &str {
-    if is_plain_name(code, ERROR_CODE_MAX_LEN, b"._-") {
-        code
-    } else {
-        NOT_SHOWN
-    }
+/// `code` when it is on the list of codes that this crate repeats, and
+/// `other` when it is not. For logs and error text only: what the crate
+/// decides on a code reads the raw code.
+pub(crate) fn shown_error_code(code: &str) -> &'static str {
+    error_code_tag(code)
 }
 
 /// `id` when it has the form of a request id, and a fixed word when it does

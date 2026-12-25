@@ -94,6 +94,6 @@ fn the_list_of_tags_is_short_and_has_no_tag_twice() {
     tags.sort_unstable();
     tags.dedup();
     assert_eq!(tags.len(), ERROR_CODE_TAGS.len());
-    assert!(tags.len() < 64, "{} tags", tags.len());
+    assert!(tags.len() < 96, "{} tags", tags.len());
     assert!(!tags.contains(&OTHER_ERROR_CODE));
 }

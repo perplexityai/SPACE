@@ -36,25 +36,21 @@ fn chain(texts: &[&str]) -> Link {
 }
 
 #[test]
-fn a_code_is_shown_only_in_the_form_of_a_code() {
-    let longest = "C".repeat(64);
-    for code in ["AccessDenied", "http_4xx", "Made-Up.C_7", longest.as_str()] {
+fn only_a_listed_code_is_shown() {
+    for code in ["AccessDenied", "http_4xx", "KMS.DisabledException"] {
         assert_eq!(shown_error_code(code), code);
     }
-    let too_long = "C".repeat(65);
+    let long = "C".repeat(65);
     for code in [
         "",
-        too_long.as_str(),
+        "Made-Up.C_7",
+        "MADEUPKEYID7731QXZ4",
+        "accessdenied",
+        long.as_str(),
         "Invalid Token",
-        "Invalid\nToken",
-        "Invalid\u{1b}[31mToken",
         "made+up/secret=",
-        "a&b",
-        "a<b",
-        "a%2Fb",
-        "Cod\u{e9}",
     ] {
-        assert_eq!(shown_error_code(code), "not-shown", "{code:?}");
+        assert_eq!(shown_error_code(code), "other", "{code:?}");
     }
 }
 
@@ -131,16 +127,19 @@ fn an_answer_with_no_code_and_no_request_id_says_so() {
 }
 
 #[test]
-fn a_value_with_another_form_is_replaced_as_a_whole() {
+fn a_value_that_is_not_shown_is_replaced_as_a_whole() {
     let token = "made+up/session=token/Zm9vYmFyYmF6cXV4==";
     let failure = StoreFailure::answered(400, Some(token), Some(token));
     assert_eq!(
         failure.to_string(),
-        "status 400, code not-shown, request id not-shown"
+        format!(
+            "status 400, code other ({} bytes), request id not-shown",
+            token.len()
+        )
     );
     let debug = format!("{failure:?}");
     assert!(!debug.contains("made+up"), "{debug}");
-    assert_eq!(failure.error_code(), Some("not-shown"));
+    assert_eq!(failure.error_code(), Some("other"));
     assert_eq!(failure.request_id(), Some("not-shown"));
 }
 

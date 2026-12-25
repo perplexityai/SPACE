@@ -74,8 +74,8 @@ This API adds no persisted state, protobuf fields or database migration.
 ## What errors and logs say of a failed call
 
 An answer of the store to a failed request has a status, an error code, a
-request id and a message. This crate repeats the first three and not the
-message:
+request id and a message. This crate repeats the status, a listed error code
+and the request id, and not the message:
 
 ```text
 S3 get_object failed: status 403, code AccessDenied, request id 0A1B2C3D4E5F6071
@@ -84,16 +84,20 @@ S3 get_object failed: status 403, code AccessDenied, request id 0A1B2C3D4E5F6071
 - The HTTP status, the error code and the `x-amz-request-id` of the answer are
   in the `ObjectStoreError` and in the log line of the failure. The message,
   the rest of the body and the other headers are in neither.
-- A code is shown when it is 1 to 64 characters and a request id when it is 1
-  to 128, each of ASCII letters, digits, `.`, `_` and `-`. A value with another
-  form reads `not-shown`. A value that the answer did not have reads `none`.
+- A code is shown only when it is on the fixed list in `src/metrics.rs`. Any
+  other code reads `other` with its length, as in
+  `status 400, code other (20 bytes), request id 0A1B2C3D4E5F6071`. The code
+  itself is in no error, log line or metric tag. A code that the list misses
+  is added there by name.
+- A request id is shown when it is 1 to 128 characters of ASCII letters,
+  digits, `.`, `_` and `-`. A request id with another form reads `not-shown`.
+  A code or a request id that the answer did not have reads `none`.
 - A call that failed with no answer (a refused connection, a timeout, a body
   that was cut) says its cause: up to 8 short texts of plain words. A text of
   the cause with another form, such as one that holds a URL, reads
   `(not shown)`.
-- The `error_code` tag of `object_store.s3.error` takes a code only from a fixed
-  list. Any other code is counted as `other`, so a code that the store makes up
-  adds no time series.
+- The `error_code` tag of `object_store.s3.error` takes its value from the same
+  list, so a code that the store makes up adds no time series.
 - A log line names the endpoint as its host and port. A multipart upload id and
   an entity tag from the store are logged only in the form of such a value;
   requests still carry them as the store gave them.
@@ -104,9 +108,11 @@ S3 get_object failed: status 403, code AccessDenied, request id 0A1B2C3D4E5F6071
 `StoreFailure::of` reads the same three values from an SDK error for a caller
 that reports a failed S3 call of its own.
 
-The check of a code and of a request id is a check of form. It does not know
-the credentials of the call, so it cannot tell a short value of letters and
-digits from a code.
+A request id, a multipart upload id and an entity tag are checked by form
+only. The check does not know the credentials of the call, so a short secret
+of letters and digits that a store puts in one of them is repeated. These
+rules cover the errors and log lines of this crate, not the log lines of the
+AWS SDK or of the HTTP client.
 
 ## Validation
 
