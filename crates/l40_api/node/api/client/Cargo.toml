@@ -18,7 +18,7 @@ kubernetes = ["dep:pplx-space-grpc-lb", "pplx-space-grpc-lb/k8s"]
 prost = { workspace = true }
 prost-types = { workspace = true }
 regex = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 thiserror = { workspace = true }
 tonic = { workspace = true }
 tonic-health = { workspace = true }

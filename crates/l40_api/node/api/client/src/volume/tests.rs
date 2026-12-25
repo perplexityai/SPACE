@@ -3,11 +3,13 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use http_body_util::BodyExt;
 use pplx_space_bearer_token::{
     SPACE_INTERNAL_TOKEN_ENV, SPACE_NODE_API_TOKEN_PATH_ENV, SpaceBearerToken, space_bearer_token,
 };
+use prost::Message;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::body::Body;
 use tonic::codegen::http;
@@ -381,6 +383,10 @@ async fn client_of(code: Code) -> (RuntimeClient, Received) {
 
 const OWNED_TOKEN: &str = "volume-test-token-of-a-file";
 
+/// The time limit of a call whose worker answers at once. It is far above
+/// the time of an answer, and below the limits of each channel of these tests.
+const AMPLE_TIME: Duration = Duration::from_secs(5);
+
 // The token path names a file of this test, as the simulator's test process
 // does: with none, the client reads the token file of the host when it has
 // one. The fallback variable is removed, so no token of the host is left to
@@ -430,10 +436,16 @@ async fn each_volume_call_is_sent_once_and_an_invalid_one_is_not_sent() {
 
     // An old worker: one request each, a refusal that proves nothing.
     let (mut client, received) = client_of(Code::Unimplemented).await;
-    let attach = client.attach_volume_once(attach_request()).await.unwrap();
+    let attach = client
+        .attach_volume_once(attach_request(), AMPLE_TIME)
+        .await
+        .unwrap();
     assert_eq!(attach.outcome(), AttachOutcome::LiveAttachUnsupported);
     assert_eq!(received.lock().unwrap().len(), 1);
-    let detach = client.detach_volume_once(detach_request()).await.unwrap();
+    let detach = client
+        .detach_volume_once(detach_request(), AMPLE_TIME)
+        .await
+        .unwrap();
     assert_eq!(detach.outcome(), DetachOutcome::LiveAttachUnsupported);
     assert_eq!(received.lock().unwrap().len(), 2);
 
@@ -443,7 +455,7 @@ async fn each_volume_call_is_sent_once_and_an_invalid_one_is_not_sent() {
         ..attach_request()
     };
     assert_eq!(
-        client.attach_volume_once(invalid).await,
+        client.attach_volume_once(invalid, AMPLE_TIME).await,
         Err(VolumeRequestError::InvalidPath)
     );
     let invalid = DetachVolumeRequest {
@@ -451,20 +463,299 @@ async fn each_volume_call_is_sent_once_and_an_invalid_one_is_not_sent() {
         ..detach_request()
     };
     assert_eq!(
-        client.detach_volume_once(invalid).await,
+        client.detach_volume_once(invalid, AMPLE_TIME).await,
         Err(VolumeRequestError::Missing("attach_operation_id"))
     );
     assert_eq!(*received.lock().unwrap(), one_of_each);
 
     // A worker that answers "unavailable" is not asked a second time.
     let (mut client, received) = client_of(Code::Unavailable).await;
-    let attach = client.attach_volume_once(attach_request()).await.unwrap();
+    let attach = client
+        .attach_volume_once(attach_request(), AMPLE_TIME)
+        .await
+        .unwrap();
     assert_eq!(attach.outcome(), AttachOutcome::AttachOutcomeUnknown);
     assert_eq!(
         attach.failure_reason(),
         Some(AttachFailureReason::AttachOutcomeUnknown)
     );
-    let detach = client.detach_volume_once(detach_request()).await.unwrap();
+    let detach = client
+        .detach_volume_once(detach_request(), AMPLE_TIME)
+        .await
+        .unwrap();
     assert_eq!(detach.outcome(), DetachOutcome::DetachOutcomeUnknown);
     assert_eq!(*received.lock().unwrap(), one_of_each);
+}
+
+/// The time limit of a call that gets no answer.
+const SHORT_TIME: Duration = Duration::from_millis(500);
+/// [`SHORT_TIME`] as a worker is told it: in the unit that tonic picks for it.
+const SHORT_TIME_TOLD: &str = "500000u";
+/// A call that is not over by now does not keep its time limit. It is far
+/// above [`SHORT_TIME`] and far below [`CHANNEL_TIME`].
+const HUNG: Duration = Duration::from_secs(10);
+/// The limits of a channel whose own limits must not end a call.
+const CHANNEL_TIME: Duration = Duration::from_secs(60);
+
+/// A worker that keeps the deadline of each call. With `replies` it answers
+/// an attach and a detach with them; with none it never answers.
+#[derive(Clone, Default)]
+struct TimedWorker {
+    deadlines: Arc<Mutex<Vec<Option<String>>>>,
+    replies: Option<(AttachVolumeResponse, DetachVolumeResponse)>,
+}
+
+impl TimedWorker {
+    fn deadlines(&self) -> Vec<Option<String>> {
+        self.deadlines.lock().unwrap().clone()
+    }
+}
+
+impl tower::Service<http::Request<Body>> for TimedWorker {
+    type Response = http::Response<Body>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        let deadline = request.headers().get("grpc-timeout");
+        let deadline = deadline.map(|value| value.to_str().expect("ASCII").to_owned());
+        self.deadlines.lock().unwrap().push(deadline);
+        let Some((attach, detach)) = &self.replies else {
+            return Box::pin(std::future::pending());
+        };
+        // Any other call gets the empty message.
+        let message = match request.uri().path().rsplit('/').next() {
+            Some("AttachVolume") => attach.encode_to_vec(),
+            Some("DetachVolume") => detach.encode_to_vec(),
+            _ => Vec::new(),
+        };
+        // One message that is not compressed, then the status OK.
+        let length = u32::try_from(message.len()).expect("a short message");
+        let mut frame = vec![0];
+        frame.extend_from_slice(&length.to_be_bytes());
+        frame.extend_from_slice(&message);
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+        let body = http_body_util::Full::new(bytes::Bytes::from(frame))
+            .with_trailers(std::future::ready(Some(Ok(trailers))));
+        let response = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(Body::new(body))
+            .expect("build gRPC response");
+        Box::pin(async move { Ok(response) })
+    }
+}
+
+/// A client of `worker`, on a channel with limits far above each time limit
+/// of these tests.
+async fn client_of_timed(worker: TimedWorker) -> RuntimeClient {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .serve_with_incoming_shutdown(
+                worker,
+                TcpListenerStream::new(listener),
+                std::future::pending(),
+            )
+            .await
+            .expect("serve the timed worker");
+    });
+    let channel = node_api_endpoint(&addr, CHANNEL_TIME, CHANNEL_TIME)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    RuntimeClient::new(channel, addr)
+}
+
+/// An attach reply and a detach reply that each carry cleanup evidence.
+fn replies_with_proof() -> (AttachVolumeResponse, DetachVolumeResponse) {
+    (
+        AttachVolumeResponse {
+            outcome: AttachOutcome::PathNotEmpty.into(),
+            cleanup: proof(true, true),
+        },
+        DetachVolumeResponse {
+            outcome: DetachOutcome::Detached.into(),
+            cleanup: proof(true, false),
+        },
+    )
+}
+
+const ATTACH_UNKNOWN: AttachVolumeResponse = AttachVolumeResponse {
+    outcome: AttachOutcome::AttachOutcomeUnknown as i32,
+    cleanup: None,
+};
+const DETACH_UNKNOWN: DetachVolumeResponse = DetachVolumeResponse {
+    outcome: DetachOutcome::DetachOutcomeUnknown as i32,
+    cleanup: None,
+};
+
+#[tokio::test]
+async fn a_volume_call_with_no_answer_ends_at_its_time_limit() {
+    if !enter_client_process() {
+        return;
+    }
+    let worker = TimedWorker::default();
+    let mut client = client_of_timed(worker.clone()).await;
+
+    let started = Instant::now();
+    let call = client.attach_volume_once(attach_request(), SHORT_TIME);
+    let attach = tokio::time::timeout(HUNG, call).await.expect("it ends");
+    assert!(started.elapsed() >= SHORT_TIME, "{:?}", started.elapsed());
+    // No answer proves nothing: the outcome is unknown, with no evidence.
+    assert_eq!(attach, Ok(ATTACH_UNKNOWN));
+    assert_eq!(worker.deadlines(), [Some(SHORT_TIME_TOLD.to_owned())]);
+
+    let started = Instant::now();
+    let call = client.detach_volume_once(detach_request(), SHORT_TIME);
+    let detach = tokio::time::timeout(HUNG, call).await.expect("it ends");
+    assert!(started.elapsed() >= SHORT_TIME, "{:?}", started.elapsed());
+    assert_eq!(detach, Ok(DETACH_UNKNOWN));
+    // The worker was told the limit of each call, and got each call once.
+    assert_eq!(
+        worker.deadlines(),
+        [
+            Some(SHORT_TIME_TOLD.to_owned()),
+            Some(SHORT_TIME_TOLD.to_owned())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_volume_call_with_a_zero_time_limit_is_not_sent() {
+    if !enter_client_process() {
+        return;
+    }
+    let (mut client, received) = client_of(Code::Unavailable).await;
+    assert_eq!(
+        client
+            .attach_volume_once(attach_request(), Duration::ZERO)
+            .await,
+        Err(VolumeRequestError::ZeroTimeLimit)
+    );
+    assert_eq!(
+        client
+            .detach_volume_once(detach_request(), Duration::ZERO)
+            .await,
+        Err(VolumeRequestError::ZeroTimeLimit)
+    );
+
+    // A request that fails its check gives that error first, with any time.
+    for time_left in [AMPLE_TIME, Duration::ZERO] {
+        let invalid = AttachVolumeRequest {
+            path: "data".into(),
+            ..attach_request()
+        };
+        assert_eq!(
+            client.attach_volume_once(invalid, time_left).await,
+            Err(VolumeRequestError::InvalidPath)
+        );
+        let invalid = DetachVolumeRequest {
+            attach_operation_id: String::new(),
+            ..detach_request()
+        };
+        assert_eq!(
+            client.detach_volume_once(invalid, time_left).await,
+            Err(VolumeRequestError::Missing("attach_operation_id"))
+        );
+    }
+    assert!(received.lock().unwrap().is_empty());
+
+    // The worker is there: the same client sends a call that has time.
+    let attach = client
+        .attach_volume_once(attach_request(), AMPLE_TIME)
+        .await;
+    assert_eq!(attach, Ok(ATTACH_UNKNOWN));
+    assert_eq!(received.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_volume_call_on_a_connection_never_made_ends_at_its_time_limit() {
+    if !enter_client_process() {
+        return;
+    }
+    // No worker is told a deadline here, so only the wait of the client can
+    // end the call.
+    let channel = node_api_endpoint("127.0.0.1:1", CHANNEL_TIME, CHANNEL_TIME)
+        .unwrap()
+        .connect_with_connector_lazy(tower::service_fn(|_: http::Uri| {
+            std::future::pending::<
+                Result<hyper_util::rt::TokioIo<tokio::net::TcpStream>, std::io::Error>,
+            >()
+        }));
+    let mut client = RuntimeClient::new(channel, "127.0.0.1:1");
+
+    let started = Instant::now();
+    let call = client.attach_volume_once(attach_request(), SHORT_TIME);
+    let attach = tokio::time::timeout(HUNG, call).await.expect("it ends");
+    assert!(started.elapsed() >= SHORT_TIME, "{:?}", started.elapsed());
+    assert_eq!(attach, Ok(ATTACH_UNKNOWN));
+
+    let started = Instant::now();
+    let call = client.detach_volume_once(detach_request(), SHORT_TIME);
+    let detach = tokio::time::timeout(HUNG, call).await.expect("it ends");
+    assert!(started.elapsed() >= SHORT_TIME, "{:?}", started.elapsed());
+    assert_eq!(detach, Ok(DETACH_UNKNOWN));
+}
+
+#[tokio::test]
+async fn a_time_limit_above_one_hour_is_told_to_the_worker_as_one_hour() {
+    if !enter_client_process() {
+        return;
+    }
+    let worker = TimedWorker {
+        replies: Some(replies_with_proof()),
+        ..TimedWorker::default()
+    };
+    let mut client = client_of_timed(worker.clone()).await;
+    // One hour, the first time above it, and a time that no deadline header
+    // can carry: uncut, the worker would be told no limit at all.
+    let times = [
+        Duration::from_secs(3600),
+        Duration::from_millis(3_600_001),
+        Duration::MAX,
+    ];
+    for time_left in times {
+        let attach = client.attach_volume_once(attach_request(), time_left);
+        assert_eq!(attach.await, Ok(replies_with_proof().0), "{time_left:?}");
+        let detach = client.detach_volume_once(detach_request(), time_left);
+        assert_eq!(detach.await, Ok(replies_with_proof().1), "{time_left:?}");
+    }
+    // One hour in the unit that tonic picks for it, for each of the six calls.
+    assert_eq!(worker.deadlines(), vec![Some("3600000m".to_owned()); 6]);
+}
+
+#[tokio::test]
+async fn an_answer_inside_the_time_limit_passes_unchanged() {
+    if !enter_client_process() {
+        return;
+    }
+    let (attached, detached) = replies_with_proof();
+    let worker = TimedWorker {
+        replies: Some(replies_with_proof()),
+        ..TimedWorker::default()
+    };
+    let mut client = client_of_timed(worker.clone()).await;
+
+    // The reply is the one of the worker, cleanup evidence included.
+    let attach = client
+        .attach_volume_once(attach_request(), AMPLE_TIME)
+        .await;
+    assert_eq!(attach, Ok(attached));
+    let detach = client
+        .detach_volume_once(detach_request(), AMPLE_TIME)
+        .await;
+    assert_eq!(detach, Ok(detached));
+    // Five seconds in the unit that tonic picks for it.
+    assert_eq!(
+        worker.deadlines(),
+        [Some("5000000u".to_owned()), Some("5000000u".to_owned())]
+    );
 }
