@@ -355,8 +355,11 @@ impl Volume {
     /// Steps until the job is at `stage`.
     pub(super) async fn to(&mut self, stage: Stage) {
         if self.merge().job().is_none() {
-            // Plans the job; dropping the act leaves it planned.
+            // Plans the job with no place at the gate, so that no try is
+            // used up.
+            let held = self.gate.try_enter();
             drop(self.decide());
+            drop(held);
         }
         while self.merge().job().unwrap().0 != stage {
             assert!(self.step().await.is_some(), "{stage:?} is not reached");

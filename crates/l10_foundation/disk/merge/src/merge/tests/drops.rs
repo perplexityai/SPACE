@@ -496,3 +496,45 @@ async fn a_stop_after_a_refused_register_gives_no_more_register() {
 async fn a_failed_write_after_a_refused_register_gives_no_more_register() {
     a_refused_register(Then::WriteFails).await;
 }
+
+#[tokio::test]
+async fn a_try_that_never_answers_is_counted() {
+    for (stage, clears) in [
+        (Stage::Planned, false),
+        (Stage::Built, true),
+        (Stage::Registered, true),
+    ] {
+        let mut v = Volume::new(six());
+        v.to(stage).await;
+        // The process ends while the act runs, at each try the job has.
+        for _ in 0..3 {
+            drop(v.decide().expect("an act"));
+            v.restart().unwrap();
+        }
+        let next = v.decide();
+        if clears {
+            let next = next.expect("the clear");
+            assert!(matches!(next.kind(), ActKind::Clear(_)), "{stage:?}");
+        } else {
+            assert!(next.is_none(), "{stage:?}: one more try");
+            assert_eq!(v.merge().job(), None, "{stage:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stop_during_an_act_costs_one_try_and_a_full_gate_none() {
+    let mut v = Volume::new(six());
+    v.to(Stage::Planned).await;
+    let held = v.gate.try_enter();
+    assert!(matches!(v.decision(), Decision::GateFull));
+    drop(held);
+    drop(v.decide().expect("a build"));
+    v.restart().unwrap();
+    v.world.fail_next(Fault::Fail);
+    let committed = v.step().await;
+    assert!(
+        matches!(committed, Some(Committed::Retry { tries: 2, .. })),
+        "{committed:?}"
+    );
+}

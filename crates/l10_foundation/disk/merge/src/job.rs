@@ -68,7 +68,7 @@ pub(crate) struct Job {
     /// Set before the register call goes out, so a row that may exist is
     /// cleared when the job is dropped.
     pub(crate) register_asked: bool,
-    /// Failed tries of the step the job is at.
+    /// Tries of the step the job is at, written before each act starts.
     pub(crate) tries: u32,
 }
 

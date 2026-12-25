@@ -53,7 +53,8 @@ impl From<&ListLayer> for Layer {
 pub struct Config {
     /// What steers the pick of a run.
     pub pick: Settings,
-    /// A job is dropped when one of its steps failed this many times. The
+    /// A job is dropped when one of its steps had this many tries and none
+    /// succeeded. A try counts from the moment its act is handed out. The
     /// clear of a dropped job has no limit.
     pub max_tries: NonZeroU32,
 }
@@ -442,7 +443,9 @@ impl VolumeMerge {
     }
 
     /// The next act to run, or why there is none now. With no job it picks a
-    /// run from `list` and writes a new job.
+    /// run from `list` and writes a new job. It writes the try into the job
+    /// before it hands out a build, a register or an upload, so an act that
+    /// is never committed counts too.
     ///
     /// After a [`Committed::HeldBack`] it plans no job while `list` has the
     /// same ids in the same order. That memory does not outlive the process:
@@ -486,6 +489,18 @@ impl VolumeMerge {
                 job = dropped;
             }
         }
+        // A try that never answered was the last one the step had.
+        if matches!(
+            job.state,
+            State::Planned | State::Built { .. } | State::Registered { .. }
+        ) && job.tries >= self.config.max_tries.get()
+        {
+            self.give_up(job)?;
+            let Some(dropped) = self.job.clone() else {
+                return Ok(Decision::Dropped);
+            };
+            job = dropped;
+        }
         let mut permit = None;
         let mut gain_list = None;
         let kind = match &job.state {
@@ -502,21 +517,26 @@ impl VolumeMerge {
                 gain_list = request
                     .least_gain
                     .map(|_| list.iter().map(|layer| layer.id).collect());
+                self.start_try(job)?;
                 ActKind::Build(request)
             }
             State::Built { built } => {
                 let call = self.registry_call(&job, fence, built.size);
                 job.register_asked = true;
-                self.store(job)?;
+                self.start_try(job)?;
                 ActKind::Register(call)
             }
-            State::Registered { built } => ActKind::Upload(UploadRequest {
-                volume: self.volume,
-                merged: job.merged,
-                path: self.directory.join(merged_file_name(job.merged)),
-                size: built.size,
-                digest: built.digest.clone(),
-            }),
+            State::Registered { built } => {
+                let request = UploadRequest {
+                    volume: self.volume,
+                    merged: job.merged,
+                    path: self.directory.join(merged_file_name(job.merged)),
+                    size: built.size,
+                    digest: built.digest.clone(),
+                };
+                self.start_try(job)?;
+                ActKind::Upload(request)
+            }
             State::Stored { .. } | State::Offered { .. } => return Ok(Decision::Ready),
             State::Dropping if job.register_asked => ActKind::Clear(self.clear_call(&job, fence)),
             State::Dropping => {
@@ -576,7 +596,7 @@ impl VolumeMerge {
             }
             (State::Planned, Outcome::Build(BuildOutcome::Built { .. })) => {
                 let reason = "the digest is not 64 lower-case hex characters".to_owned();
-                return self.count_try(job, reason);
+                return self.failed_try(job, reason);
             }
             (State::Planned, Outcome::Build(BuildOutcome::Mismatch)) => {
                 self.drop_job()?;
@@ -587,7 +607,7 @@ impl VolumeMerge {
             (State::Planned, Outcome::Build(BuildOutcome::LowGain { mappings })) => {
                 let Some(list) = gain_list else {
                     let reason = "a low gain, and no least gain was asked".to_owned();
-                    return self.count_try(job, reason);
+                    return self.failed_try(job, reason);
                 };
                 self.held_back = Some(list);
                 self.drop_job()?;
@@ -596,7 +616,7 @@ impl VolumeMerge {
             (State::Planned, Outcome::Build(BuildOutcome::Failed { reason }))
             | (State::Built { .. }, Outcome::Register(RegistryOutcome::Unreachable { reason }))
             | (State::Registered { .. }, Outcome::Upload(UploadOutcome::Unreachable { reason })) => {
-                return self.count_try(job, reason);
+                return self.failed_try(job, reason);
             }
             (State::Built { built }, Outcome::Register(RegistryOutcome::Done)) => {
                 State::Registered { built }
@@ -619,7 +639,7 @@ impl VolumeMerge {
             (State::Registered { .. }, Outcome::Upload(UploadOutcome::Stored { .. })) => {
                 let reason =
                     "the key is not 1 to 1,024 bytes without a control character".to_owned();
-                return self.count_try(job, reason);
+                return self.failed_try(job, reason);
             }
             _ => return Ok(Committed::Discarded),
         };
@@ -847,11 +867,16 @@ impl VolumeMerge {
         Ok(Committed::Cleared { refused })
     }
 
-    fn count_try(&mut self, mut job: Job, reason: String) -> Result<Committed, Error> {
+    /// Writes that a try of the job's step starts.
+    fn start_try(&mut self, mut job: Job) -> Result<(), Error> {
         job.tries = job.tries.saturating_add(1);
+        self.store(job)
+    }
+
+    /// The try that [`Self::start_try`] wrote did not succeed.
+    fn failed_try(&mut self, job: Job, reason: String) -> Result<Committed, Error> {
         let tries = job.tries;
         if tries < self.config.max_tries.get() {
-            self.store(job)?;
             return Ok(Committed::Retry { tries, reason });
         }
         self.give_up(job)?;

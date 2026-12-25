@@ -537,6 +537,10 @@ async fn the_result_of_an_act_in_flight_is_thrown_away_after_a_move() {
         v.restart().unwrap();
         if kind == InFlight::DroppedBuild {
             assert_eq!(v.merge().job(), None, "{context}");
+        } else if kind == InFlight::Build {
+            // That was the last try, and it counts with no result.
+            assert!(v.decide().is_none(), "{context}");
+            assert_eq!(v.merge().job(), None, "{context}");
         } else {
             assert_eq!(v.merge().job().unwrap().0, stage, "{context}");
             assert!(v.decide().is_some(), "{context}");

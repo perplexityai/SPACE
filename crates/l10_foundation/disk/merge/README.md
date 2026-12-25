@@ -77,6 +77,7 @@ The caller calls exactly one of `adopted`, `refused` or `not_taken` for each off
 - `adopted`: the job file goes. The merged file is a layer now and stays.
 - `refused`: the caller no longer holds the volume. Both files go, and the control plane is not called.
 - A cut of a layer of the run (`list_cut`), `drop_job`, a helper that finds a difference, an upload that finds the file differs from its size or digest, a refused register, or too many failed tries of one step: the job is dropped. A cut that takes no layer of the run keeps the job. A cut or a drop while the layer is offered is an error.
+- `decide` writes a try into the job before it hands out a build, a register or an upload. So a try that ends the whole process counts too, and a stop of the process while such an act is in flight costs one try. A step that succeeds starts the count again. When a step has had all its tries, `decide` drops the job.
 - A dropped job stays until its act in flight has ended. If the register was ever sent, it also stays until the clear gets an answer. The clear has no limit of tries.
 
 `take_up` opens a volume after a start of the process. It needs the list before the list changes again, and whether the volume moved. If the run is no longer whole in the list, the job of a volume that did not move is dropped. `decide` does the same for a job that is not offered. It also drops a planned job whose run now holds an unproven layer. A job file that cannot be read is an error. `discard` removes it on the caller's word. `discard` does not ask whose job it is: the job of another volume is dropped too, and the volume that the `OtherVolume` error names must take the job up to end it.
@@ -139,7 +140,7 @@ Not here: the three steps on layer files (plan, build and compare) and the code 
 - The register and the clear can be sent again. A register that answers no means that there is no row.
 - A clear is final. The control plane keeps the merged layer's id as cleared, also when it had no row for it, and refuses a register of that id that arrives later.
 - The build replaces what an earlier try left, and it does not go on after the process that started it has stopped.
-- Every act is run or dropped. A dropped act counts as never run.
+- Every act is run or dropped. A build, a register or an upload that is dropped counts as a try.
 - A prepared row can outlive its job: the directory is lost with a boot before the clear was sent, or a discarded job file could not be read. The control plane must be able to remove such a row without this crate.
 
 ## Not done yet
@@ -148,7 +149,6 @@ Not here: the three steps on layer files (plan, build and compare) and the code 
 - The newest layer and a layer that holds a point are never in a run, so no merge lowers the mappings in those.
 - A source read from the node's own file is merged with no proof of its bytes.
 - The job hands the size and the digest of the merged file to the upload and checks neither value itself. It checks only that the digest is 64 lower-case hex characters.
-- A try that ends the whole process before its result is written is not counted, so such a job would be tried without end. This is mended before any merge is switched on.
 - It does not look at points again after the pick: the control plane refuses a register when it must.
 - It does not decide when to run or how long to wait between tries.
 - A discarded job file that could not be read may leave a merged file and a prepared row behind.

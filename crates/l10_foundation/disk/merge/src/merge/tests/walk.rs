@@ -63,6 +63,9 @@ struct Walk {
 impl Walk {
     fn new(seed: u64) -> Self {
         let mut v = Volume::new(Vec::new());
+        // An act that the walk loses is a try, so a step gets one more.
+        v.config.max_tries = 4.try_into().unwrap();
+        v.restart().unwrap();
         let watched = v.merge().watch_status();
         let mut walk = Self {
             v,
