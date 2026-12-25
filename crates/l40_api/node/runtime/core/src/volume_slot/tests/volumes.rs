@@ -1688,10 +1688,18 @@ async fn a_detach_of_a_kept_slot_is_not_written_over_the_hold_of_another() {
         // The command was seen, and no more of it is written.
         assert_eq!(log(&first.calls), lines(&[&COUNTER]), "{name}");
         assert_eq!(first.record("data").highest_counter().unwrap(), 3);
-        // The slot stays kept.
+        // Under a hold of its own sandbox the slot stays kept. Under the
+        // hold of another sandbox it is free: the command names it, and no
+        // disk is in it.
+        let free = holder != SANDBOX;
+        let expected = if free {
+            VolumeAttachOutcome::Attached
+        } else {
+            VolumeAttachOutcome::SlotTaken
+        };
         let disk = backend(&first.calls);
         let outcome = first.attach(&attach(2, "other", 1), disk).await;
-        assert_eq!(outcome, VolumeAttachOutcome::SlotTaken, "{name}");
+        assert_eq!(outcome, expected, "{name}");
 
         // Once the holder's detach is written, the record names no hold:
         // the cleanup is written, and the slot is free.
@@ -1709,10 +1717,76 @@ async fn a_detach_of_a_kept_slot_is_not_written_over_the_hold_of_another() {
             VolumeDetachOutcome::AttachmentNotFound { disk },
             "{name}"
         );
-        let disk = backend(&first.calls);
-        let outcome = first.attach(&attach(3, "other", 1), disk).await;
-        assert_eq!(outcome, VolumeAttachOutcome::Attached, "{name}");
+        if !free {
+            let disk = backend(&first.calls);
+            let outcome = first.attach(&attach(3, "other", 1), disk).await;
+            assert_eq!(outcome, VolumeAttachOutcome::Attached, "{name}");
+        }
     }
+}
+
+#[tokio::test]
+async fn a_detach_frees_the_empty_slot_that_it_names_under_the_hold_of_another_sandbox() {
+    let mut first = volumes(2);
+    keep_slot_1_after_a_late_write(&mut first).await;
+    let mut second = volumes_of("sandbox-2", 2);
+    second.stores = first.stores.clone();
+    let disk = backend(&second.calls);
+    let outcome = second.attach(&attach(2, "data", 0), disk).await;
+    assert_eq!(outcome, VolumeAttachOutcome::Attached);
+    let hold = second.hold("data");
+    let written = second.written("data");
+    let disk = DiskAfter::Unknown;
+    let not_found = VolumeDetachOutcome::AttachmentNotFound { disk };
+
+    // A detach that names another attach than the one that the slot is
+    // kept for frees nothing.
+    let outcome = first.detach(&detach(3, "data", 9)).await;
+    assert_eq!(outcome, not_found);
+    let disk = backend(&first.calls);
+    let outcome = first.attach(&attach(2, "other", 1), disk).await;
+    assert_eq!(outcome, VolumeAttachOutcome::SlotTaken);
+
+    // The slot goes with the answer only: a detach whose counter cannot be
+    // written gets none, and frees nothing.
+    answer(&first.counter_writes, &[Answer::Fails]);
+    let refused = first.try_detach(&detach(4, "data", 1)).await;
+    assert_eq!(refusal(refused), "write");
+    let disk = backend(&first.calls);
+    let outcome = first.attach(&attach(3, "other", 1), disk).await;
+    assert_eq!(outcome, VolumeAttachOutcome::SlotTaken);
+
+    // The detach that names the slot, its path and its attach frees it,
+    // with the same answer, and the record of the other sandbox stays.
+    let outcome = first.detach(&detach(4, "data", 1)).await;
+    assert_eq!(outcome, not_found);
+    assert_eq!(first.written("data"), written);
+    assert_eq!(first.hold("data"), hold);
+    assert_eq!(first.record("data").highest_counter().unwrap(), 4);
+    let disk = backend(&first.calls);
+    let outcome = first.attach(&attach(4, "other", 1), disk).await;
+    assert_eq!(outcome, VolumeAttachOutcome::Attached);
+
+    // A slot with a disk in it stays kept. The sandbox is given a record
+    // that names the hold of another sandbox while its own slot serves the
+    // volume: it does not give the slot up on the word of that record.
+    let mut first = volumes(2);
+    let disk = backend(&first.calls);
+    let outcome = first.attach(&attach(1, "data", 1), disk).await;
+    assert_eq!(outcome, VolumeAttachOutcome::Attached);
+    let own = std::mem::replace(&mut first.stores, second.stores.clone());
+    clear(&first.calls);
+    let outcome = first.detach(&detach(5, "data", 1)).await;
+    let disk = DiskAfter::InUse;
+    assert_eq!(outcome, VolumeDetachOutcome::AttachmentNotFound { disk });
+    assert_eq!(steps(&first.calls), NO_CALLS);
+    // The slot is still the volume's: with the sandbox's own record back,
+    // the detach of its attach takes the disk out.
+    first.stores = own;
+    let outcome = first.detach(&detach(2, "data", 1)).await;
+    assert_eq!(outcome, VolumeDetachOutcome::Detached);
+    assert_eq!(steps(&first.calls)[..1], UNMOUNT);
+    assert_eq!(first.volumes.slot_state(1), SlotState::Empty);
 }
 
 #[tokio::test]
@@ -2817,4 +2891,138 @@ fn a_record_whose_words_are_not_known_holds_nothing_and_says_so() {
     let hold = recorded_hold(&started).unwrap().unwrap();
     assert!(!hold.confirmed);
     assert_eq!(hold.attach_operation_id, "op-1");
+}
+
+#[tokio::test]
+async fn an_attach_under_the_id_of_the_detach_that_the_record_holds_is_refused_at_every_counter() {
+    // The detach: the cleanup under the ID of its attach, or an operation
+    // of its own.
+    for detach_id in ["op-1", "op-2"] {
+        let mut sandbox = volumes(2);
+        let disk = backend(&sandbox.calls);
+        let outcome = sandbox.attach(&attach(1, "data", 1), disk).await;
+        assert_eq!(outcome, VolumeAttachOutcome::Attached);
+        let taken_out = DetachVolume {
+            operation_id: detach_id.to_owned(),
+            ..detach(2, "data", 1)
+        };
+        let outcome = sandbox.detach(&taken_out).await;
+        assert_eq!(outcome, VolumeDetachOutcome::Detached);
+        let kept = sandbox.kept("data");
+        clear(&sandbox.calls);
+
+        // Above the counter of the detach, at it and below it.
+        for (counter, refused) in [(3, "reused"), (2, "reused"), (1, "stale")] {
+            let name = format!("{detach_id} counter {counter}");
+            let again = AttachVolume {
+                operation_id: detach_id.to_owned(),
+                counter,
+                ..attach(1, "data", 1)
+            };
+            let disk = backend(&sandbox.calls);
+            let answer = sandbox.try_attach(&again, disk).await;
+            assert_eq!(refusal(answer), refused, "{name}");
+            // Nothing is done and nothing is written, the counter too.
+            assert_eq!(log(&sandbox.calls), NO_CALLS, "{name}");
+            assert_eq!(sandbox.kept("data"), kept, "{name}");
+            assert_eq!(sandbox.volumes.slot_state(1), SlotState::Empty);
+            assert_eq!(sandbox.mounted_at("/mnt/data"), None, "{name}");
+        }
+
+        // No refusal kept a counter or the slot: the detach again gets its
+        // answer, and another volume takes the slot.
+        let outcome = sandbox.detach(&taken_out).await;
+        assert_eq!(outcome, VolumeDetachOutcome::Detached, "{detach_id}");
+        assert_eq!(log(&sandbox.calls), NO_CALLS, "{detach_id}");
+        let disk = backend(&sandbox.calls);
+        let outcome = sandbox.attach(&attach(1, "other", 1), disk).await;
+        assert_eq!(outcome, VolumeAttachOutcome::Attached, "{detach_id}");
+    }
+}
+
+#[tokio::test]
+async fn a_fresh_cleanup_of_a_predecessor_leaves_a_successor_under_the_same_attach_id() {
+    let mut sandbox = volumes(2);
+    // The predecessor: attach op-1 under counter 1, then its cleanup under
+    // the same operation ID and counter 2, which releases the hold.
+    let first = attach(1, "data", 1);
+    let disk = backend(&sandbox.calls);
+    let a1 = sandbox.try_attach(&first, disk).await;
+    eprintln!("A1 attach op-1 c1: {a1:?}");
+    assert_eq!(a1.unwrap(), VolumeAttachOutcome::Attached);
+    let first_cleanup = DetachVolume {
+        operation_id: first.operation_id.clone(),
+        ..detach(2, "data", 1)
+    };
+    let c1 = sandbox.try_detach(&first_cleanup).await;
+    eprintln!("C1 cleanup op-1 c2: {c1:?}");
+    assert_eq!(c1.unwrap(), VolumeDetachOutcome::Detached);
+    assert_eq!(sandbox.hold("data"), None);
+    assert_eq!(sandbox.volumes.slot_state(1), SlotState::Empty);
+
+    // The successor: the same attach operation ID, a higher counter, the
+    // same volume, slot and path.
+    let second = AttachVolume {
+        counter: 3,
+        ..first.clone()
+    };
+    let disk = backend(&sandbox.calls);
+    let a2 = sandbox.try_attach(&second, disk).await;
+    eprintln!("A2 attach op-1 c3: {a2:?}");
+    if let Err(error) = &a2 {
+        // The reuse is refused by design: the claim does not reproduce.
+        assert!(
+            matches!(error, RecordError::Reused | RecordError::Stale { .. }),
+            "{error}"
+        );
+        assert_eq!(sandbox.mounted_at("/mnt/data"), None);
+        return;
+    }
+    assert_eq!(a2.unwrap(), VolumeAttachOutcome::Attached);
+    let successor = RecordedHold {
+        sandbox_id: SANDBOX.to_owned(),
+        volume_id: "data".to_owned(),
+        slot: 1,
+        path: "/mnt/data".to_owned(),
+        attach_operation_id: "op-1".to_owned(),
+        confirmed: true,
+    };
+    assert_eq!(sandbox.hold("data"), Some(successor.clone()));
+    assert_eq!(
+        sandbox.mounted_at("/mnt/data"),
+        Some((1, "data".to_owned()))
+    );
+
+    // Side check: the exact stale retry of the predecessor's cleanup.
+    let retry = sandbox.try_detach(&first_cleanup).await;
+    eprintln!("C1-retry cleanup op-1 c2: {retry:?}");
+    assert_eq!(refusal(retry), "stale");
+    clear(&sandbox.calls);
+
+    // A fresh cleanup for the predecessor: its operation ID, a counter above
+    // the successor's, the same slot and path, naming attach op-1.
+    let fresh_cleanup = DetachVolume {
+        operation_id: first.operation_id.clone(),
+        ..detach(4, "data", 1)
+    };
+    let c2 = sandbox.try_detach(&fresh_cleanup).await;
+    eprintln!("C2 fresh cleanup op-1 c4: {c2:?}");
+
+    let after = (
+        sandbox.mounted_at("/mnt/data"),
+        sandbox.volumes.slot_state(1),
+        sandbox.hold("data"),
+        steps(&sandbox.calls),
+    );
+    eprintln!("after C2: {after:?}");
+    assert_eq!(
+        after,
+        (
+            Some((1, "data".to_owned())),
+            SlotState::Attached,
+            Some(successor),
+            NO_CALLS,
+        ),
+        "the predecessor's fresh cleanup (answer {c2:?}) changed the successor"
+    );
 }

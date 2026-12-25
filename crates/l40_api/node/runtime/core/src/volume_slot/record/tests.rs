@@ -1250,6 +1250,75 @@ fn each_begin_that_is_not_new_writes_nothing() {
 }
 
 #[test]
+fn an_attach_under_the_id_of_the_written_detach_is_refused_at_every_counter() {
+    let attach = input();
+    let other = json!({"slot": 0, "path": "/mnt/other"});
+    let detach = json!({"attach_operation_id": "mount-1"});
+    // The detach: the cleanup under the ID of its attach, or an operation
+    // of its own, each without an outcome and with one.
+    let rows = [
+        ("mount-1", false),
+        ("mount-1", true),
+        ("unmount-1", false),
+        ("unmount-1", true),
+    ];
+    for (detach_id, finished) in rows {
+        let name = format!("{detach_id} finished={finished}");
+        let store = Memory::default();
+        let mut record = OperationRecord::new(store.clone());
+        let attached = command(41, "mount-1", &attach);
+        record.begin(&attached).unwrap();
+        record
+            .finish("mount-1", ATTACH, &json!("attached"))
+            .unwrap();
+        // The refusal is of the ID of a detach only: under the ID of the
+        // written attach, a counter above it is new as before.
+        let above = command(42, "mount-1", &attach);
+        assert_eq!(record.check(&above).unwrap(), Begin::New, "{name}");
+        let taken_out = Command {
+            step: "detach",
+            ..command(42, detach_id, &detach)
+        };
+        assert_eq!(record.begin(&taken_out).unwrap(), Begin::New, "{name}");
+        if finished {
+            record
+                .finish(detach_id, "detach", &json!("detached"))
+                .unwrap();
+        }
+        let written = (store.bytes().clone(), store.counter());
+        store.order();
+
+        // Above the counter of the detach and at it, with the input of the
+        // attach from before and with other input.
+        for counter in [43, 42] {
+            for input in [&attach, &other] {
+                let again = command(counter, detach_id, input);
+                let checked = record.check(&again).unwrap_err();
+                let begun = record.begin(&again).unwrap_err();
+                assert_eq!(refusal(&checked), "reused", "{name} {counter}");
+                assert_eq!(refusal(&begun), "reused", "{name} {counter}");
+            }
+        }
+        // Below it the attach is stale, as each command is.
+        let below = record.begin(&command(41, detach_id, &attach)).unwrap_err();
+        assert_eq!(refusal(&below), "stale 41 below 42", "{name}");
+        // No refusal wrote, the counter too: the detach is still the
+        // command that the record answers.
+        assert_eq!(store.order(), [], "{name}");
+        assert_eq!((store.bytes().clone(), store.counter()), written, "{name}");
+        let expected = if finished {
+            Begin::Finished(json!("detached"))
+        } else {
+            Begin::Unfinished
+        };
+        assert_eq!(record.begin(&taken_out).unwrap(), expected, "{name}");
+        // An attach under an ID that the record does not hold is new.
+        let next = command(43, "mount-2", &attach);
+        assert_eq!(record.begin(&next).unwrap(), Begin::New, "{name}");
+    }
+}
+
+#[test]
 fn a_check_answers_as_begin_would_and_writes_nothing() {
     let volume = tempfile::tempdir().unwrap();
     let input = input();

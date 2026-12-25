@@ -24,7 +24,9 @@
 //! the command comes again and gets that answer, which is durable then. And
 //! a detach of a kept slot is written only over a record that names no
 //! hold, or the hold of that slot: over the hold of another sandbox, or of
-//! another attach, nothing is written.
+//! another attach, nothing is written. Over the hold of another sandbox
+//! the detach still frees the slot that it names when no disk is in it:
+//! the attach that the slot was kept for holds nothing.
 //!
 //! It makes no file system: the guest mounts the file system whose UUID the
 //! request names, or nothing. Nothing here frees a slot or a disk on a
@@ -109,6 +111,10 @@ pub trait GuestVolumes: Send + Sync {
 /// One command to attach a volume.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AttachVolume {
+    /// A new attach comes with an operation ID of its own. The volume's
+    /// record refuses an attach under the ID of the detach that it holds,
+    /// at every counter. It holds only the volume's latest operation, so
+    /// it cannot refuse an ID from before that one.
     pub operation_id: String,
     /// The volume's command counter when this command was made.
     pub counter: u64,
@@ -238,7 +244,9 @@ pub enum VolumeDetachOutcome {
     /// The slot the command names does not hold the volume under the attach
     /// operation and the path the command names.
     /// Or the sandbox keeps the slot for that attach, and the volume's
-    /// record names the hold of another sandbox or of another attach.
+    /// record names the hold of another sandbox or of another attach. Under
+    /// the hold of another sandbox the slot is free after this answer when
+    /// no disk is in it.
     /// Written only when nothing holds the volume, with
     /// [`DiskAfter::Disconnected`]: with any other `disk` the node wrote no
     /// more than the command's counter.
@@ -806,8 +814,10 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
     /// detach of a volume that nothing holds, or of a slot that is kept for
     /// an attach and has no disk in it, asks nothing of the guest and is
     /// answered in one write. A detach of a kept slot whose volume's record
-    /// names the hold of another sandbox, or of another attach, does
-    /// nothing and writes no more than its counter: the slot stays kept. A
+    /// names the hold of another sandbox, or of another attach, takes no
+    /// step and writes no more than its counter. The slot stays kept, but
+    /// for one case: under the hold of another sandbox the slot that the
+    /// command names is free from then on when no disk is in it. A
     /// detach can be an operation of its own, or a second command of the
     /// operation that attached. After it the record refuses each attach
     /// whose counter is not above the detach's, also the attach it undid.
@@ -852,7 +862,19 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
         // The slot stays kept, and the record stays: of the attach that the
         // command does not name, or of the hold that the record names.
         if !named || !self.record_is_of(slot, record)? {
+            // One kept slot goes all the same: the one that the command
+            // names, with no disk in it, when another sandbox holds the
+            // volume. Its attach holds nothing, and the slot would else
+            // stay kept for as long as the other sandbox holds the volume.
+            // A slot with a disk in it stays kept: only a detach that takes
+            // the disk out frees it.
+            let free = named
+                && self.slots.state(slot) == SlotState::Empty
+                && record_hold(record)?.is_some_and(|hold| hold.sandbox_id != self.sandbox_id);
             record.saw(request.counter)?;
+            if free {
+                self.attached.remove(&slot);
+            }
             return Ok(VolumeDetachOutcome::AttachmentNotFound {
                 disk: self.disk_in(slot),
             });
