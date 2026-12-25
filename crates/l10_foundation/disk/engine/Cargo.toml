@@ -19,6 +19,11 @@ thiserror = { workspace = true }
 uuid = { workspace = true }
 zerocopy = { workspace = true, features = ["derive"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { workspace = true }
+
 [dev-dependencies]
+# The carried upstream tests shuffle and draw ids from a seeded generator.
+rand = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }

@@ -785,6 +785,10 @@ criteria = "safe-to-deploy"
 version = "1.48.0"
 criteria = "safe-to-run"
 
+[[exemptions.io-uring]]
+version = "0.7.17"
+criteria = "safe-to-deploy"
+
 [[exemptions.ipnet]]
 version = "2.12.2"
 criteria = "safe-to-deploy"
