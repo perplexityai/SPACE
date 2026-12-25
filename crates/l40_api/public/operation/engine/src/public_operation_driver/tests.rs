@@ -627,7 +627,7 @@ mod ended_by_the_execution {
     /// The wait for the answer of an execution is a whole interval from the
     /// refusal, however much of the running interval the renewal took. An
     /// interval that is not restarted falls due after the rest of it.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_restarted_interval_falls_due_a_whole_interval_later() {
         let every = Duration::from_millis(400);
         let mut renewals = tokio::time::interval(every);
@@ -636,11 +636,15 @@ mod ended_by_the_execution {
         tokio::time::sleep(every * 3 / 4).await;
 
         RenewalClock::restart(&mut renewals);
-        let restarted = std::time::Instant::now();
+        let restarted = tokio::time::Instant::now();
         RenewalClock::due(&mut renewals).await;
 
         let waited = restarted.elapsed();
-        assert!(waited >= every * 9 / 10, "{waited:?}");
+        // The timer counts whole milliseconds.
+        assert!(
+            waited >= every && waited <= every + Duration::from_millis(1),
+            "{waited:?}"
+        );
     }
 
     /// The commit of the execution ends the claim, so a renewal that runs
@@ -954,42 +958,8 @@ mod ended_by_the_execution {
             OperationExecution::Result(Box::new(executed(OperationState::Failed).await))
         };
 
-        // A renewal runs every 400 ms. The execution ends the operation at
-        // once and answers a result after 600 ms: after the renewal that the
-        // store refuses, and inside the wait that follows it.
-        let config = OperationExecutionConfig {
-            claim_stale_after: Duration::from_millis(1200),
-            ..OperationExecutionConfig::default()
-        };
-        let (claim_token, operation) = claimed(&store, wake, "sbx_result_after_its_end").await?;
-        let execution = {
-            let store = store.clone();
-            let claim_token = claim_token.clone();
-            let operation_id = operation.id;
-            async move {
-                end_and_commit(&store, How::Succeeds, &claim_token, operation_id).await;
-                tokio::time::sleep(Duration::from_millis(600)).await;
-                a_result_that_differs().await
-            }
-        };
-        let ended = execute_and_count(
-            store.clone(),
-            claim_token,
-            config,
-            operation.clone(),
-            OperationExecutor::Dispatcher,
-            RefusedRenewal::LostUnlessEnded,
-            execution,
-        )
-        .await?;
-        // A driver that hands the result on asks the store to record it, is
-        // refused, and counts a stale claim.
-        assert_eq!(ended, (TickReport::default(), ExecutionOutcome::Lost));
-        assert_eq!(state(&store, &operation).await?, OperationState::Succeeded);
-        assert_eq!(end_events(&store, &operation).await?, vec!["completed"]);
-
-        // The same order with no clock: the commit, the renewal that falls
-        // due, its refusal, then the result.
+        // No clock sets the order: the commit, the renewal that falls due,
+        // its refusal, then the result.
         let (claim_token, operation) = claimed(&store, wake, "sbx_result_in_the_wait").await?;
         let (fall_due, due) = tokio::sync::mpsc::unbounded_channel();
         let (asked, mut asks) = tokio::sync::watch::channel(0_usize);
