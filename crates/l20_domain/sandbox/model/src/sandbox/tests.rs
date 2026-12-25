@@ -56,6 +56,16 @@ fn quarantine_reason_codes_round_trip_through_the_wire_vocabulary() {
 }
 
 #[test]
+fn a_volume_seal_failure_is_a_reason_without_automatic_recovery() {
+    let parsed = "volume_seal_failed".parse::<SandboxQuarantineReasonCode>();
+
+    assert_eq!(
+        parsed.map(|reason| (reason.as_str(), reason.automatic_recovery_policy())),
+        Ok(("volume_seal_failed", None))
+    );
+}
+
+#[test]
 fn direct_failure_quarantine_reasons_have_no_automatic_recovery() {
     for reason in [
         SandboxQuarantineReasonCode::PauseFailed,
