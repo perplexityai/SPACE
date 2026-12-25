@@ -2,11 +2,12 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::num::NonZeroUsize;
 
-use super::support::{FENCE, Volume, id, layer, six};
+use super::support::{Call, FENCE, Fault, Volume, id, layer, six};
 use crate::act::Outcome;
+use crate::job::WRITES_LEFT;
 use crate::{
-    ActKind, Committed, Decision, Discarded, Error, HelperGate, JOB_FILE, RegistryOutcome, Stage,
-    Status, TakeUp, UploadOutcome, discard, merged_file_name,
+    ActKind, Committed, Decision, Discarded, Done, Error, HelperGate, JOB_FILE, RegistryOutcome,
+    Stage, Status, TakeUp, UploadOutcome, discard, merged_file_name,
 };
 
 #[tokio::test]
@@ -400,4 +401,86 @@ async fn a_result_that_does_not_fit_the_stage_is_thrown_away() {
     );
     assert_eq!(v.job_file(), before);
     assert!(v.decide().is_some());
+}
+
+/// What happens after the first write of a commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Then {
+    /// The process stops, and a new one takes the volume up.
+    Stops,
+    /// A second write fails, and the same object goes on.
+    WriteFails,
+}
+
+/// Commits `done`, which gives up the job, with one write of it let through.
+/// No step but a clear may come after, and the job must end.
+async fn give_up_with_one_write(v: &mut Volume, done: Done, then: Then, clears: usize) {
+    let calls = v.world.seen().calls.len();
+    WRITES_LEFT.set(Some(1));
+    // A second write would fail here, and the commit with it.
+    drop(v.merge().commit(done));
+    WRITES_LEFT.set(None);
+    if then == Then::Stops {
+        v.restart().unwrap();
+    }
+    assert!(matches!(v.merge().job(), None | Some((Stage::Dropping, _))));
+    // No list, so that no new job is planned once this one ends.
+    v.list.clear();
+    v.drain().await;
+    let after = v.world.seen().calls.split_off(calls);
+    assert!(
+        after.iter().all(|call| matches!(call, Call::Clear { .. })),
+        "{after:?}"
+    );
+    assert_eq!(after.len(), clears, "{after:?}");
+    assert_eq!(v.merge().job(), None);
+    assert!(v.files().is_empty());
+}
+
+async fn the_last_counted_try(then: Then) {
+    for (stage, clears) in [
+        (Stage::Planned, 0),
+        (Stage::Built, 1),
+        (Stage::Registered, 1),
+    ] {
+        let mut v = Volume::new(six());
+        v.to(stage).await;
+        for _ in 1..3 {
+            v.world.fail_next(Fault::Fail);
+            v.step().await;
+        }
+        v.world.fail_next(Fault::Fail);
+        let act = v.decide().unwrap();
+        let done = v.run(act).await;
+        give_up_with_one_write(&mut v, done, then, clears).await;
+    }
+}
+
+async fn a_refused_register(then: Then) {
+    let mut v = Volume::new(six());
+    v.to(Stage::Built).await;
+    v.world.fail_next(Fault::Refuse);
+    let act = v.decide().unwrap();
+    let done = v.run(act).await;
+    give_up_with_one_write(&mut v, done, then, 0).await;
+}
+
+#[tokio::test]
+async fn a_stop_after_the_last_counted_try_gives_no_more_try() {
+    the_last_counted_try(Then::Stops).await;
+}
+
+#[tokio::test]
+async fn a_failed_write_after_the_last_counted_try_gives_no_more_try() {
+    the_last_counted_try(Then::WriteFails).await;
+}
+
+#[tokio::test]
+async fn a_stop_after_a_refused_register_gives_no_more_register() {
+    a_refused_register(Then::Stops).await;
+}
+
+#[tokio::test]
+async fn a_failed_write_after_a_refused_register_gives_no_more_register() {
+    a_refused_register(Then::WriteFails).await;
 }

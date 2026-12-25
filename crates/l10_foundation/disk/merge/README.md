@@ -64,12 +64,14 @@ The caller holds at most one `VolumeMerge` per directory at a time. A second `ta
 ## What the crate relies on
 
 - The register and the clear can be sent again. A register that answers no means that there is no row.
+- A clear is final. The control plane keeps the merged layer's id as cleared, also when it had no row for it, and refuses a register of that id that arrives later.
 - The build replaces what an earlier try left, and it does not go on after the process that started it has stopped.
 - Every act is run or dropped. A dropped act counts as never run.
 - A prepared row can outlive its job: the directory is lost with a boot before the clear was sent, or a discarded job file could not be read. The control plane must be able to remove such a row without this crate.
 
 ## Not done yet
 
+- A try that ends the whole process before its result is written is not counted, so such a job would be tried without end. This is mended before any merge is switched on.
 - There is no real helper, control plane call or upload, and nothing calls the crate.
 - It hands the size and the digest of the merged file to the upload and checks neither value itself. It checks only that the digest is 64 lower-case hex characters.
 - It does not look at points again after the pick: the control plane refuses a register when it must.

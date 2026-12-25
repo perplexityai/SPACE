@@ -148,7 +148,24 @@ pub(crate) fn read(directory: &Path) -> Result<Option<Job>, Error> {
     Ok(Some(job))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many more writes of a job may be made on this thread, if a test
+    /// set a limit. Every write after those fails.
+    pub(crate) static WRITES_LEFT: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn write(directory: &Path, job: &Job) -> Result<(), Error> {
+    #[cfg(test)]
+    match WRITES_LEFT.get() {
+        Some(0) => {
+            return Err(io_error("write the job file")(io::Error::other(
+                "the test lets no more writes through",
+            )));
+        }
+        left => WRITES_LEFT.set(left.map(|left| left - 1)),
+    }
     let bytes = serde_json::to_vec(job).map_err(|error| Error::Io {
         what: "encode the job",
         source: error.into(),
