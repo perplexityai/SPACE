@@ -286,3 +286,25 @@ fn the_waker_is_returned_after_the_result_is_stored() {
     returned.wake();
     assert_eq!((count.calls(), second_count.calls()), (1, 1));
 }
+
+#[test]
+fn a_poll_of_an_unknown_id_is_pending() {
+    let mut store = FutureStore::new();
+    let id = insert(&mut store);
+    for unknown in [0, id + 1, id + (1 << 32), u64::MAX] {
+        let (got, unused) = store.poll(unknown, Waker::noop().clone());
+        assert_eq!(got, Poll::Pending, "id {unknown:#x}");
+        assert!(unused.is_some(), "id {unknown:#x}");
+    }
+    assert_eq!((store.in_flight(), store.strays()), (1, 0));
+}
+
+#[test]
+fn a_completed_request_is_not_given_back() {
+    let mut store = FutureStore::new();
+    let id = insert(&mut store);
+    assert!(store.complete(id, 8, false).is_none());
+    assert!(store.give_back(id).is_none());
+    assert_eq!(poll(&mut store, id), Poll::Ready(8));
+    assert_eq!(store.in_flight(), 0);
+}

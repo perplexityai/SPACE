@@ -13,8 +13,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::task::LocalSet;
 
-use super::{Completion, IoRingHandle, IoRingRequest, NotSentReason, Reply, SendIoError};
+use super::{
+    Completion, IoRingHandle, IoRingRequest, NotSentReason, Refusals, Reply, SendIoError,
+    drop_tasks,
+};
 
 /// The bound of each wait of these tests.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -296,4 +300,61 @@ fn the_handle_is_send_sync_and_clone() {
     // SAFETY: a no-op has no address in it, and the future is never polled.
     let future = unsafe { clone.send_io(Nop::new().build()) };
     send(&future);
+}
+
+#[test]
+fn a_refusal_that_lasts_is_logged_at_few_of_its_submits() {
+    let refusals = Refusals::default();
+    let refused: io::Result<usize> = Err(io::Error::other("refused"));
+    let logged: Vec<u64> = (0..1000).filter_map(|_| refusals.note(&refused)).collect();
+    assert_eq!(logged, [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]);
+    // A submit that the kernel takes starts a new row.
+    assert_eq!(refusals.note(&Ok(0usize)), None);
+    assert_eq!(refusals.note(&refused), Some(1));
+}
+
+#[test]
+fn closures_that_panic_in_the_channel_do_not_end_the_process() {
+    let (handle, request_rx) = channel_handle(4);
+    for keep in 0..2u8 {
+        // SAFETY: a no-op has no address in it.
+        let sent = unsafe {
+            handle.send_io_with(Nop::new().build(), keep, |_| {
+                panic!("the closure of this test panics")
+            })
+        };
+        assert!(sent.is_ok(), "{sent:?}");
+    }
+    let (report, rx) = reporter();
+    // SAFETY: a no-op has no address in it.
+    let sent = unsafe { handle.send_io_with(Nop::new().build(), 2u8, report) };
+    assert!(sent.is_ok(), "{sent:?}");
+    drop(request_rx);
+    assert_eq!(all(&rx), [Got::NotQueued(ENDED.to_owned(), 2)]);
+}
+
+/// Records if it was dropped inside a runtime.
+struct InRuntime(Arc<AtomicBool>);
+
+impl Drop for InRuntime {
+    fn drop(&mut self) {
+        let inside = tokio::runtime::Handle::try_current().is_ok();
+        self.0.store(inside, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn the_tasks_of_a_worker_are_dropped_inside_its_runtime() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("build a runtime");
+    let tasks = LocalSet::new();
+    let inside = Arc::new(AtomicBool::new(false));
+    let probe = InRuntime(inside.clone());
+    tasks.spawn_local(async move {
+        let _probe = probe;
+        std::future::pending::<()>().await;
+    });
+    drop_tasks(&rt, tasks);
+    assert!(inside.load(Ordering::SeqCst));
 }

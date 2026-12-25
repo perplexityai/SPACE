@@ -8,9 +8,11 @@
 use io_uring::opcode::{AsyncCancel, Nop, PollAdd, Read};
 use io_uring::squeue::{Entry, Entry128};
 use io_uring::types::Fd;
+use std::cell::RefCell;
 use std::io::{ErrorKind, Write, pipe};
 use std::os::fd::{AsRawFd, RawFd};
 use std::pin::{Pin, pin};
+use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use tokio::task::{JoinHandle, LocalSet};
@@ -383,4 +385,71 @@ fn handle_completion_outside_a_runtime_is_an_error() {
         panic!("the completion loop waits with no runtime");
     };
     assert!(matches!(ended, Err(Error::NoRuntime(_))), "{ended:?}");
+}
+
+/// The ring is borrowed when the completion loop starts: the loop yields,
+/// and works when the borrow has ended.
+#[test]
+#[expect(
+    clippy::await_holding_refcell_ref,
+    reason = "the test holds the borrow over an await, as a caller could"
+)]
+fn a_borrow_over_the_start_of_the_loop_only_delays_it() {
+    in_runtime(async {
+        let ring: AsyncIoRing = sized(8, 16).build().expect(REFUSED);
+        let same: Rc<RefCell<_>> = ring.ring.clone();
+        let held = same.borrow_mut();
+        let completion = spawn_loop(&ring);
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!completion.is_finished());
+        drop(held);
+        settle(&ring).await;
+        assert!(!completion.is_finished());
+        completion.abort();
+    });
+}
+
+#[test]
+#[expect(
+    clippy::await_holding_refcell_ref,
+    reason = "the test holds the borrow over an await, as a caller could"
+)]
+fn a_borrow_over_the_loop_loses_no_completion() {
+    on_ring(sized::<Entry>(8, 16), |ring| async move {
+        // The loop starts and waits for its descriptor.
+        settle(&ring).await;
+        let futs = [0; 3].map(|_| nop(&ring));
+        submit(&ring);
+        let same: Rc<RefCell<_>> = ring.ring.clone();
+        let held = same.borrow_mut();
+        // Real time, so that the reactor reports the ring to the loop.
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(ring.inflight_req(), 3);
+        drop(held);
+        for fut in futs {
+            assert_eq!(fut.await, 0);
+        }
+        assert_eq!((ring.inflight_req(), ring.stray_completions()), (0, 0));
+    });
+}
+
+#[test]
+fn a_submit_of_the_queue_that_is_interrupted_is_tried_again() {
+    on_ring(sized::<Entry>(8, 16), |ring| async move {
+        let fut = nop(&ring);
+        let mut calls = 0;
+        let submitted = ring.submit_queued_by(|uring| {
+            calls += 1;
+            match calls {
+                1 => Err(std::io::Error::from_raw_os_error(libc::EINTR)),
+                _ => uring.submit(),
+            }
+        });
+        assert_eq!((submitted.ok(), calls), (Some(1), 2));
+        assert_eq!(fut.await, 0);
+    });
 }

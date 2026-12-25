@@ -7,16 +7,19 @@
 //! Each worker will spawn a new thread and create a current_thread tokio runtime.
 //! The request is handled using a mpsc channel.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::io;
 use std::mem::ManuallyDrop;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
+use std::rc::Rc;
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, LocalKey};
+use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::{JoinSet, LocalSet};
 
 use crate::io_ring::error::Error;
@@ -27,27 +30,87 @@ const QUEUE_DEPTH: usize = 4096;
 
 const WORKER_ENDED: &str = "the io ring worker has ended";
 
+/// How long a worker waits before it submits again, after a submit at the
+/// park of its thread left entries in the queue.
+const SUBMIT_AGAIN_AFTER: Duration = Duration::from_millis(10);
+
+/// A closure of this thread that the park hook calls.
+type ParkCall = RefCell<Option<Box<dyn Fn()>>>;
+
 thread_local! {
     /// The submit of the ring of this worker thread, for the park hook of its
     /// runtime: the hook must be `Send`, and the ring is not.
-    static SUBMIT: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    static SUBMIT: ParkCall = const { RefCell::new(None) };
+    /// Runs after `SUBMIT`: wakes the loop of the worker when entries are
+    /// still queued.
+    static AFTER_SUBMIT: ParkCall = const { RefCell::new(None) };
 }
 
 /// The park hook of the worker's runtime: the thread is about to sleep, so
 /// the queued entries go to the kernel now.
 fn submit_on_park() {
-    let _no_thread_local = SUBMIT.try_with(|submit| {
-        let Ok(submit) = submit.try_borrow() else {
+    call_at_park(&SUBMIT);
+    call_at_park(&AFTER_SUBMIT);
+}
+
+fn call_at_park(call: &'static LocalKey<ParkCall>) {
+    let _no_thread_local = call.try_with(|call| {
+        let Ok(call) = call.try_borrow() else {
             return;
         };
-        let Some(submit) = submit.as_ref() else {
+        let Some(call) = call.as_ref() else {
             return;
         };
-        submit();
+        call();
     });
 }
 
+/// Counts the refused submits in a row, and says which of them to log: the
+/// 1st, 2nd, 4th, 8th and so on. So a refusal that lasts writes few lines.
+#[derive(Default)]
+struct Refusals(Cell<u64>);
+
+impl Refusals {
+    /// The number of the refusal in its row, when it is one to log.
+    fn note<T>(&self, submitted: &io::Result<T>) -> Option<u64> {
+        let in_a_row = match submitted {
+            Ok(_) => 0,
+            Err(_) => self.0.get().saturating_add(1),
+        };
+        self.0.set(in_a_row);
+        in_a_row.is_power_of_two().then_some(in_a_row)
+    }
+}
+
+/// The submit of a worker for the park of its thread. An entry that it
+/// cannot give to the kernel stays queued, since there is no other way to
+/// take it back: the loop of the worker makes the thread park again.
+fn park_submit<S: AsyncIoRingSQE>(uring: AsyncIoRing<S>, worker_id: usize) -> Box<dyn Fn()> {
+    let refusals = Refusals::default();
+    Box::new(move || {
+        let submitted = uring.submit_queued();
+        let to_log = refusals.note(&submitted);
+        if let (Err(err), Some(in_a_row)) = (submitted, to_log) {
+            tracing::error!(?err, worker_id, in_a_row, "on_thread_park callback failed");
+        }
+    })
+}
+
+/// Ends [SUBMIT_AGAIN_AFTER] after the park hook found entries still queued.
+/// Until the hook finds some it has no timer, so an idle worker sleeps.
+async fn submit_again_due(left_queued: &Notify) {
+    left_queued.notified().await;
+    tokio::time::sleep(SUBMIT_AGAIN_AFTER).await;
+}
+
 /// What `on_completion` gets: exactly one of the three, exactly once.
+///
+/// While the kernel refuses every submit of the worker, a queued request
+/// gets none of them yet: the worker tries again, and does not end. So a
+/// caller must have its own time limit on a request. Giving up does not free
+/// the memory of the entry: see the safety sections of
+/// [send_io](IoRingHandle::send_io) and
+/// [send_io_with](IoRingHandle::send_io_with).
 #[derive(Debug)]
 pub enum Completion<K> {
     /// The kernel answered. `result` is the result field of the completion:
@@ -174,10 +237,16 @@ impl Drop for Reply {
         if self.call.is_none() {
             return;
         }
-        if self.in_flight {
-            self.finish(Outcome::MayBeInFlight);
+        let outcome = if self.in_flight {
+            Outcome::MayBeInFlight
         } else {
-            self.finish(Outcome::NotQueued(io::Error::other(WORKER_ENDED)));
+            Outcome::NotQueued(io::Error::other(WORKER_ENDED))
+        };
+        // The drop of the channel drops each request in it. A panic that
+        // left this call would unwind that drop, and the panic of a second
+        // closure would then end the process.
+        if catch_unwind(AssertUnwindSafe(|| self.finish(outcome))).is_err() {
+            tracing::error!("a completion closure panicked in the drop of its request");
         }
     }
 }
@@ -199,7 +268,7 @@ struct IoRingWorker<S: AsyncIoRingSQE> {
 ///
 /// It is `Send` and `Sync`: any thread can send through it, and it needs no
 /// runtime of the caller. The worker ends when every clone of the handle is
-/// dropped and no entry is in flight.
+/// dropped and no entry is queued or in flight.
 pub struct IoRingHandle<S: AsyncIoRingSQE = io_uring::squeue::Entry> {
     pub worker_id: usize,
     request_tx: mpsc::Sender<IoRingRequest<S>>,
@@ -225,6 +294,10 @@ impl<S: AsyncIoRingSQE> fmt::Debug for IoRingHandle<S> {
 /// The thread of a worker. Its join gives `Ok(())` when the worker ended with
 /// no entry in flight, and the error of the completion loop when that loop
 /// failed.
+///
+/// While the kernel refuses every submit of the worker and entries are
+/// queued, a join never returns. Do not join without a limit: look at
+/// [is_finished](JoinHandle::is_finished), then drop the join handle.
 pub type WorkerThread = JoinHandle<Result<(), Error>>;
 
 /// Spawn a new thread, create an IoRingWorker and a current_thread tokio runtime.
@@ -288,17 +361,7 @@ fn worker_thread<S: AsyncIoRingSQE>(
             return Err(err);
         }
     };
-    let submit = {
-        let uring = uring.clone();
-        move || {
-            // if submit via uring failed, the entries stay queued, since
-            // there is no easy fallback, currently.
-            if let Err(err) = uring.submit_queued() {
-                tracing::error!(?err, worker_id, "on_thread_park callback failed");
-            }
-        }
-    };
-    SUBMIT.set(Some(Box::new(submit)));
+    SUBMIT.set(Some(park_submit(uring.clone(), worker_id)));
     let worker = IoRingWorker {
         worker_id,
         request_rx,
@@ -308,19 +371,21 @@ fn worker_thread<S: AsyncIoRingSQE>(
     let _spawner_gone = started.send(());
     let local_set = LocalSet::new();
     let ended = local_set.block_on(&rt, worker.run());
-    {
-        // A task that still waits for a completion holds the guard of its
-        // request. The drop of the tasks makes the call of each guard, on
-        // this thread and inside the runtime.
-        let _in_runtime = rt.enter();
-        drop(local_set);
-    }
+    drop_tasks(&rt, local_set);
     drop(SUBMIT.take());
     match &ended {
         Ok(()) => tracing::warn!(worker_id, "io ring worker has exited"),
         Err(err) => tracing::error!(?err, worker_id, "io ring worker has exited"),
     }
     ended
+}
+
+/// Drops the tasks of a worker inside its runtime. A task that still waits
+/// for a completion holds the guard of its request: the drop of the tasks
+/// makes the call of each guard, on this thread.
+fn drop_tasks(rt: &Runtime, tasks: LocalSet) {
+    let _in_runtime = rt.enter();
+    drop(tasks);
 }
 
 /// Puts the entry of one request in the submission queue, and spawns the
@@ -364,16 +429,26 @@ impl<S: AsyncIoRingSQE> IoRingWorker<S> {
         // The tasks that wait for a completion, one for each entry in flight.
         let mut waits = JoinSet::new();
         let mut open = true;
-        loop {
+        // Notified by the park hook while entries are queued. A call during
+        // the wait of `submit_again` wakes nobody.
+        let left_queued = Rc::new(Notify::new());
+        let (uring, notify) = (self.uring.clone(), left_queued.clone());
+        AFTER_SUBMIT.set(Some(Box::new(move || {
+            if uring.has_queued() {
+                notify.notify_one();
+            }
+        })));
+        let mut submit_again = pin!(submit_again_due(&left_queued));
+        let ended = loop {
             if !open && waits.is_empty() {
-                return Ok(());
+                break Ok(());
             }
             tokio::select! {
                 ended = &mut completion => {
                     // The completion loop returns only with an error. The
                     // return drops the receiver and the tasks, so each
                     // request that waits gets its answer from its guard.
-                    return ended;
+                    break ended;
                 }
                 request = self.request_rx.recv(), if open => match request {
                     Some(IoRingRequest::Io { entry, tx }) => {
@@ -381,6 +456,11 @@ impl<S: AsyncIoRingSQE> IoRingWorker<S> {
                     }
                     None => open = false,
                 },
+                () = &mut submit_again => {
+                    // The thread parks after this turn of the loop, and the
+                    // park hook submits.
+                    submit_again.set(submit_again_due(&left_queued));
+                }
                 Some(joined) = waits.join_next() => {
                     if let Err(err) = joined {
                         let worker_id = self.worker_id;
@@ -388,7 +468,10 @@ impl<S: AsyncIoRingSQE> IoRingWorker<S> {
                     }
                 }
             }
-        }
+        };
+        // The closure holds the ring.
+        drop(AFTER_SUBMIT.take());
+        ended
     }
 }
 
@@ -396,6 +479,11 @@ impl<S: AsyncIoRingSQE> IoRingHandle<S> {
     /// Sends `entry` to the worker and waits for its result: the result
     /// field of the completion, as the kernel gave it. Nothing is sent
     /// before the first poll. The future waits while the channel is full.
+    ///
+    /// While the kernel refuses every submit, this future does not resolve.
+    /// A caller with a time limit uses
+    /// [send_io_with](Self::send_io_with): a drop of this future does not
+    /// take the entry back, and it runs at a later submit.
     ///
     /// # Safety
     ///
@@ -426,6 +514,10 @@ impl<S: AsyncIoRingSQE> IoRingHandle<S> {
     /// worker thread. The caller holds no future and needs no runtime. The
     /// call never blocks.
     ///
+    /// While the kernel refuses every submit, `on_completion` is not called
+    /// yet. A caller with a time limit only stops waiting: it does not free
+    /// or use the memory, which comes back in the closure.
+    ///
     /// `Err`: nothing was sent, and every part comes back.
     ///
     /// `on_completion` must return fast and must not block: every other
@@ -433,7 +525,7 @@ impl<S: AsyncIoRingSQE> IoRingHandle<S> {
     /// One case runs it on another thread: the worker thread has ended, and
     /// the request was still in the channel. Then it gets
     /// [Completion::NotQueued] on the thread that drops the channel, with no
-    /// runtime.
+    /// runtime. A panic of the closure is caught and logged there.
     ///
     /// # Safety
     ///

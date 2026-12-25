@@ -473,10 +473,28 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// [send](Self::send) only queues. A thread that sends must call this
     /// before it sleeps: without a submit no future completes.
     pub fn submit_queued(&self) -> io::Result<usize> {
+        self.submit_queued_by(IoUring::submit)
+    }
+
+    /// [submit_queued](Self::submit_queued) with the call that enters the
+    /// kernel given, so that a test can interrupt it.
+    fn submit_queued_by(
+        &self,
+        mut submit: impl FnMut(&IoUring<S>) -> io::Result<usize>,
+    ) -> io::Result<usize> {
         let Ok(ring) = self.ring.try_borrow() else {
             return Err(ring_is_borrowed());
         };
-        retry_on_eintr(|| ring.submit())
+        retry_on_eintr(|| submit(&ring))
+    }
+
+    /// Says if the submission queue holds an entry that the kernel has not
+    /// taken. `true` also while the ring is borrowed: then nothing is known.
+    pub(crate) fn has_queued(&self) -> bool {
+        let Ok(mut ring) = self.ring.try_borrow_mut() else {
+            return true;
+        };
+        !ring.submission().is_empty()
     }
 
     /// Register a buffer into the ring at runtime, returned the corresponding index.

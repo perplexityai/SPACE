@@ -5,25 +5,30 @@
 //! Each wait of a test has the bound `LIMIT`: a completion that is lost, and
 //! a worker that does not end, fail the test.
 
-use io_uring::opcode::{Nop, Read};
+use io_uring::opcode::{Nop, Read, Write as WriteEntry};
 use io_uring::squeue::{Entry, Entry128};
 use io_uring::types::Fd;
 use std::fmt::Debug;
-use std::io::{Write, pipe};
-use std::os::fd::AsRawFd;
+use std::io::{Read as _, Write, pipe};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::pin::{Pin, pin};
+use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SendError, Sender, channel};
 use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
+use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio::task::LocalSet;
+use tokio::task::{JoinSet, LocalSet};
 
-use super::{Flag, Got, LIMIT, all, block_on, got, reporter};
+use super::{Flag, Got, LIMIT, all, block_on, channel_handle, got, reporter};
 use crate::io_ring::error::Error;
-use crate::io_ring::uring::{AsyncIoRingBuilder, AsyncIoRingSQE};
-use crate::io_ring::worker::{Completion, IoRingHandle, IoRingWorker, spawn_io_ring_worker};
+use crate::io_ring::uring::{AsyncIoRing, AsyncIoRingBuilder, AsyncIoRingSQE};
+use crate::io_ring::worker::{
+    Completion, IoRingHandle, IoRingRequest, IoRingWorker, Reply, SUBMIT, drop_tasks, park_submit,
+    push_request, spawn_io_ring_worker, submit_on_park,
+};
 
 const REFUSED: &str = "real_ring: the worker was refused. This test needs a kernel and a \
     sandbox that allow io_uring; it does not skip. The refused call and its errno";
@@ -328,4 +333,436 @@ fn a_worker_that_stops_with_an_entry_in_flight_reports_may_be_in_flight() {
     assert!(matches!(all(&rx).as_slice(), [Got::MayBeInFlight]));
     assert!(!dropped.load(Ordering::SeqCst));
     assert_eq!(Arc::strong_count(&dropped), 2);
+}
+
+/// Starts worker 3 by hand on a thread of its own, as
+/// `spawn_io_ring_worker` does, but with the submit at the park that
+/// `submit` makes. Returns the thread and the descriptor of the ring.
+fn worker_with_submit(
+    request_rx: mpsc::Receiver<IoRingRequest<Entry>>,
+    submit: impl FnOnce(AsyncIoRing) -> Box<dyn Fn()> + Send + 'static,
+) -> (RawFd, JoinHandle<Result<(), Error>>) {
+    let (fd_tx, fd_rx) = channel();
+    let thread = std::thread::spawn(move || {
+        let uring = AsyncIoRingBuilder::<Entry>::new().build().expect(REFUSED);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .on_thread_park(submit_on_park)
+            .build()
+            .expect("build a runtime");
+        SUBMIT.set(Some(submit(uring.clone())));
+        let ring_fd = uring.ring.borrow().as_raw_fd();
+        fd_tx.send(ring_fd).expect("the test waits");
+        let worker = IoRingWorker {
+            worker_id: 3,
+            request_rx,
+            uring,
+        };
+        let ended = LocalSet::new().block_on(&rt, worker.run());
+        drop(SUBMIT.take());
+        ended
+    });
+    (fd_rx.recv_timeout(LIMIT).expect(REFUSED), thread)
+}
+
+/// Puts `from` in the place of the descriptor `to`.
+fn put_fd(from: &impl AsRawFd, to: RawFd) {
+    // SAFETY: the call takes two numbers and no address.
+    assert_eq!(unsafe { libc::dup2(from.as_raw_fd(), to) }, to);
+}
+
+/// The kernel refuses a submit at the park: the descriptor of the ring is
+/// /dev/null for that time. Then the descriptor is good again and nothing
+/// else happens. The request gets its result.
+#[test]
+fn one_refused_submit_at_park_still_gets_an_answer() {
+    let (handle, request_rx) = channel_handle(4);
+    let (ring_fd, thread) = worker_with_submit(request_rx, |uring| park_submit(uring, 3));
+    // SAFETY: a no-op has no address in it.
+    let sent = block_on(unsafe { handle.send_io(Nop::new().build()) });
+    assert!(matches!(sent, Ok(0)), "{sent:?}");
+    let null = std::fs::File::open("/dev/null").expect("open /dev/null");
+    // SAFETY: `ring_fd` is open: the worker holds its ring while the handle
+    // lives.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(ring_fd) };
+    let saved = borrowed.try_clone_to_owned().expect("copy the descriptor");
+
+    put_fd(&null, ring_fd);
+    let (report, rx) = reporter();
+    // SAFETY: a no-op has no address in it.
+    let sent = unsafe { handle.send_io_with(Nop::new().build(), 1u8, report) };
+    assert!(sent.is_ok(), "{sent:?}");
+    let early = rx.recv_timeout(Duration::from_millis(100));
+    put_fd(&saved, ring_fd);
+    assert!(early.is_err(), "the submit was not refused: {early:?}");
+
+    assert_eq!(next_done(&rx), 1);
+    drop(handle);
+    ended_ok(thread);
+}
+
+/// While the kernel refuses every submit, a caller waits its limit and gives
+/// up. The worker keeps the buffer of the request and gives it back in the
+/// closure, after the completion. Nothing writes it after that, and the ring
+/// works on.
+#[test]
+fn a_request_given_up_under_a_lasting_refusal_keeps_its_buffer_to_the_completion() {
+    let (handle, request_rx) = channel_handle(4);
+    let (ring_fd, thread) = worker_with_submit(request_rx, |uring| park_submit(uring, 3));
+    // SAFETY: a no-op has no address in it.
+    let sent = block_on(unsafe { handle.send_io(Nop::new().build()) });
+    assert!(matches!(sent, Ok(0)), "{sent:?}");
+    let null = std::fs::File::open("/dev/null").expect("open /dev/null");
+    // SAFETY: `ring_fd` is open: the worker holds its ring while the handle
+    // lives.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(ring_fd) };
+    let saved = borrowed.try_clone_to_owned().expect("copy the descriptor");
+    put_fd(&null, ring_fd);
+
+    let (mut reader, mut writer) = pipe().expect("make a pipe");
+    let mut byte = vec![0u8; 1];
+    let read = Read::new(Fd(reader.as_raw_fd()), byte.as_mut_ptr(), 1).build();
+    let (caller_tx, caller_rx) = channel();
+    let (back_tx, back_rx) = channel();
+    let report = move |completion: Completion<Vec<u8>>| {
+        // A caller that gave up does not listen: the answer stays here, and
+        // the test looks at the buffer in it.
+        if let Err(SendError(late)) = caller_tx.send(got(completion)) {
+            let _test_gone = back_tx.send(late);
+        }
+    };
+    // SAFETY: the entry names the heap memory of the kept value.
+    let sent = unsafe { handle.send_io_with(read, byte, report) };
+    assert!(sent.is_ok(), "{sent:?}");
+    // The limit of the caller. Then it gives up.
+    let waited = caller_rx.recv_timeout(Duration::from_millis(100));
+    assert!(
+        waited.is_err(),
+        "an answer while each submit fails: {waited:?}"
+    );
+    drop(caller_rx);
+    let early = back_rx.recv_timeout(Duration::from_millis(100));
+    assert!(early.is_err(), "the buffer came back too early: {early:?}");
+
+    // The read can complete as soon as the kernel takes it.
+    writer.write_all(&[7]).expect("write to the pipe");
+    put_fd(&saved, ring_fd);
+    let byte = match back_rx.recv_timeout(LIMIT) {
+        Ok(Got::Done(1, byte)) => byte,
+        other => panic!("not one byte in the limit: {other:?}"),
+    };
+    // A second byte, and then a new request.
+    writer.write_all(&[9]).expect("write to the pipe");
+    drop(writer);
+    let (report, rx) = reporter();
+    // SAFETY: a no-op has no address in it.
+    let sent = unsafe { handle.send_io_with(Nop::new().build(), 2u8, report) };
+    assert!(sent.is_ok(), "{sent:?}");
+    assert_eq!(next_done(&rx), 2);
+    // The buffer is as it came back, and the second byte is still in the pipe.
+    assert_eq!(byte, [7]);
+    let mut left = Vec::new();
+    reader.read_to_end(&mut left).expect("read the pipe");
+    assert_eq!(left, [9]);
+    drop(handle);
+    ended_ok(thread);
+}
+
+/// Makes the kernel refuse each submit of the ring: its descriptor is
+/// /dev/null until the returned copy is put back with `put_fd`.
+fn refuse_submits(ring_fd: RawFd) -> OwnedFd {
+    let null = std::fs::File::open("/dev/null").expect("open /dev/null");
+    // SAFETY: `ring_fd` is open: the worker holds its ring while a handle
+    // lives or an entry is queued.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(ring_fd) };
+    let saved = borrowed.try_clone_to_owned().expect("copy the descriptor");
+    put_fd(&null, ring_fd);
+    saved
+}
+
+/// A write that a caller gave up under a lasting refusal is still made, once
+/// the kernel takes submits again: after a newer write of the same pipe.
+#[test]
+fn a_write_given_up_under_a_lasting_refusal_is_made_later() {
+    let (handle, request_rx) = channel_handle(4);
+    let (ring_fd, thread) = worker_with_submit(request_rx, |uring| park_submit(uring, 3));
+    // SAFETY: a no-op has no address in it.
+    let sent = block_on(unsafe { handle.send_io(Nop::new().build()) });
+    assert!(matches!(sent, Ok(0)), "{sent:?}");
+    let saved = refuse_submits(ring_fd);
+
+    let (mut reader, mut writer) = pipe().expect("make a pipe");
+    let byte = vec![5u8];
+    let write = WriteEntry::new(Fd(writer.as_raw_fd()), byte.as_ptr(), 1).build();
+    let (caller_tx, caller_rx) = channel();
+    let (back_tx, back_rx) = channel();
+    let report = move |completion: Completion<Vec<u8>>| {
+        if let Err(SendError(late)) = caller_tx.send(got(completion)) {
+            let _test_gone = back_tx.send(late);
+        }
+    };
+    // SAFETY: the entry names the heap memory of the kept value.
+    let sent = unsafe { handle.send_io_with(write, byte, report) };
+    assert!(sent.is_ok(), "{sent:?}");
+    // The limit of the caller. Then it gives up.
+    let waited = caller_rx.recv_timeout(Duration::from_millis(100));
+    assert!(
+        waited.is_err(),
+        "an answer while each submit fails: {waited:?}"
+    );
+    drop(caller_rx);
+    let mut fds = libc::pollfd {
+        fd: reader.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `fds` is one `pollfd`, and the call gets the number 1.
+    let ready = unsafe { libc::poll(&mut fds, 1, 0) };
+    assert_eq!(ready, 0, "bytes in the pipe while each submit fails");
+    // A newer write, not through the ring.
+    writer.write_all(&[6]).expect("write to the pipe");
+
+    put_fd(&saved, ring_fd);
+    match back_rx.recv_timeout(LIMIT) {
+        Ok(Got::Done(1, byte)) => assert_eq!(byte, [5]),
+        other => panic!("the old write was not made in the limit: {other:?}"),
+    }
+    let mut both = [0u8; 2];
+    reader.read_exact(&mut both).expect("read the pipe");
+    assert_eq!(both, [6, 5], "the old write lands after the newer one");
+    drop(handle);
+    ended_ok(thread);
+}
+
+/// With each submit refused and each handle dropped, the thread of the worker
+/// does not end. It ends once the kernel takes submits again.
+#[test]
+fn a_worker_with_a_queued_entry_ends_only_after_a_submit_is_taken() {
+    let (handle, request_rx) = channel_handle(4);
+    let (ring_fd, thread) = worker_with_submit(request_rx, |uring| park_submit(uring, 3));
+    // SAFETY: a no-op has no address in it.
+    let sent = block_on(unsafe { handle.send_io(Nop::new().build()) });
+    assert!(matches!(sent, Ok(0)), "{sent:?}");
+    let saved = refuse_submits(ring_fd);
+
+    let (report, rx) = reporter();
+    // SAFETY: a no-op has no address in it.
+    let sent = unsafe { handle.send_io_with(Nop::new().build(), 1u8, report) };
+    assert!(sent.is_ok(), "{sent:?}");
+    drop(handle);
+    // No join here: it would not return.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !thread.is_finished(),
+        "the worker ended while a submit is refused"
+    );
+    let early = rx.try_recv();
+    assert!(
+        early.is_err(),
+        "an answer while each submit fails: {early:?}"
+    );
+
+    put_fd(&saved, ring_fd);
+    assert_eq!(next_done(&rx), 1);
+    ended_ok(thread);
+}
+
+/// The kernel takes fewer entries than the queue holds, and the entry that
+/// it takes does not complete: a read of an empty pipe. The entry behind it
+/// gets its result all the same.
+#[test]
+fn an_entry_that_a_park_leaves_queued_is_submitted_again() {
+    let (handle, request_rx) = channel_handle(4);
+    // Each submit takes one entry of the queue.
+    let (_ring_fd, thread) = worker_with_submit(request_rx, |uring| {
+        Box::new(move || {
+            let ring = uring.ring.borrow();
+            // SAFETY: the call gets no argument: it takes numbers only.
+            let taken = unsafe { ring.submitter().enter::<libc::sigset_t>(1, 0, 0, None) };
+            taken.expect("submit one entry");
+        })
+    });
+    let (reader, mut writer) = pipe().expect("make a pipe");
+    let (tx, rx) = channel();
+    let mut byte = vec![0u8; 1];
+    let read = Read::new(Fd(reader.as_raw_fd()), byte.as_mut_ptr(), 1).build();
+    // The first closure runs on the worker thread, so both requests that it
+    // sends are queued before the thread parks again. By then the worker is
+    // past its start, where events of the new ring can wake it.
+    let again = handle.clone();
+    let send_both = move |_: Completion<()>| {
+        let report = report_to(tx.clone());
+        // SAFETY: the entry names the heap memory of the kept value.
+        let sent = unsafe { again.send_io_with(read, byte, report) };
+        assert!(sent.is_ok(), "{sent:?}");
+        let report = report_to(tx);
+        // SAFETY: a no-op has no address in it.
+        let sent = unsafe { again.send_io_with(Nop::new().build(), Vec::new(), report) };
+        assert!(sent.is_ok(), "{sent:?}");
+    };
+    // SAFETY: a no-op has no address in it.
+    let sent = unsafe { handle.send_io_with(Nop::new().build(), (), send_both) };
+    assert!(sent.is_ok(), "{sent:?}");
+    drop(handle);
+
+    assert_eq!(next_done(&rx), Vec::<u8>::new());
+    assert!(rx.try_recv().is_err(), "the read has no byte yet");
+    writer.write_all(&[7]).expect("write to the pipe");
+    match rx.recv_timeout(LIMIT) {
+        Ok(Got::Done(1, byte)) => assert_eq!(byte, [7]),
+        other => panic!("not one byte in the limit: {other:?}"),
+    }
+    ended_ok(thread);
+}
+
+/// While no submit is made, the worker parks again after its wait and does
+/// not spin. When the queue is empty again, it sleeps with no timer.
+#[test]
+fn a_submit_that_fails_for_long_is_tried_again_without_a_spin() {
+    let (handle, request_rx) = channel_handle(4);
+    let refused = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (refused_there, calls_there) = (refused.clone(), calls.clone());
+    let (_ring_fd, thread) = worker_with_submit(request_rx, |uring| {
+        Box::new(move || {
+            calls_there.fetch_add(1, Ordering::SeqCst);
+            if !refused_there.load(Ordering::SeqCst) {
+                uring.submit_queued().expect("submit the queued entries");
+            }
+        })
+    });
+    let (report, rx) = reporter();
+    // SAFETY: a no-op has no address in it.
+    let sent = unsafe { handle.send_io_with(Nop::new().build(), 1u8, report) };
+    assert!(sent.is_ok(), "{sent:?}");
+    assert_eq!(rx.recv_timeout(Duration::from_millis(300)).ok(), None);
+    let tries = calls.load(Ordering::SeqCst);
+    assert!((4..100).contains(&tries), "{tries} parks in 300 ms");
+
+    refused.store(false, Ordering::SeqCst);
+    assert_eq!(next_done(&rx), 1);
+    std::thread::sleep(Duration::from_millis(100));
+    let settled = calls.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(calls.load(Ordering::SeqCst), settled, "an idle worker woke");
+    drop(handle);
+    ended_ok(thread);
+}
+
+/// Runs `test` in a process of its own, for a test that changes a limit of
+/// the whole process: other tests can run as threads of this one.
+fn in_own_process(name: &str, test: impl FnOnce()) {
+    const CHILD: &str = "IO_RING_CHILD_TEST";
+    let module = module_path!();
+    let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+    let name = format!("{module}::{name}");
+    if std::env::var(CHILD).is_ok_and(|child| child == name) {
+        return test();
+    }
+    let ran = Command::new(std::env::current_exe().expect("this test binary"))
+        .args([name.as_str(), "--exact", "--test-threads=1"])
+        .env(CHILD, &name)
+        .output()
+        .expect("run the test binary");
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert!(
+        ran.status.success() && stdout.contains("1 passed"),
+        "{}\n{stdout}\n{stderr}",
+        ran.status
+    );
+}
+
+/// From now on the process may open no new descriptor.
+fn allow_no_new_fd() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid rlimit for the call to write.
+    let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    assert_eq!(read, 0);
+    limit.rlim_cur = 0;
+    // SAFETY: `limit` is a valid rlimit for the call to read.
+    let set = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    assert_eq!(set, 0);
+}
+
+#[test]
+fn a_completion_loop_that_fails_is_the_error_of_the_worker() {
+    in_own_process(
+        "a_completion_loop_that_fails_is_the_error_of_the_worker",
+        || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build a runtime");
+            let (handle, request_rx) = channel_handle(8);
+            let (report, rx) = reporter();
+            // SAFETY: a no-op has no address in it.
+            let sent = unsafe { handle.send_io_with(Nop::new().build(), 1u8, report) };
+            assert!(sent.is_ok(), "{sent:?}");
+            let uring = AsyncIoRingBuilder::<Entry>::new().build().expect(REFUSED);
+            let worker = IoRingWorker {
+                worker_id: 7,
+                request_rx,
+                uring,
+            };
+            // The loop fails at its first call: the copy of the descriptor.
+            allow_no_new_fd();
+            let tasks = LocalSet::new();
+            let ended = tasks.block_on(&rt, async {
+                tokio::time::timeout(LIMIT, worker.run()).await
+            });
+            assert!(
+                matches!(&ended, Ok(Err(Error::Kernel("dup ring fd", _)))),
+                "{ended:?}"
+            );
+            drop_tasks(&rt, tasks);
+            let answers = all(&rx);
+            assert!(
+                matches!(answers[..], [Got::NotQueued(..) | Got::MayBeInFlight]),
+                "{answers:?}"
+            );
+        },
+    );
+}
+
+#[test]
+fn a_ring_that_is_refused_at_the_start_is_an_error() {
+    in_own_process("a_ring_that_is_refused_at_the_start_is_an_error", || {
+        // A worker first: where every ring is refused, this test must not
+        // pass.
+        let (handle, thread) = worker::<Entry>();
+        drop(handle);
+        ended_ok(thread);
+        allow_no_new_fd();
+        let refused = spawn_io_ring_worker::<Entry>(5).err();
+        assert!(
+            matches!(&refused, Some(Error::Kernel("create io uring", _))),
+            "{refused:?}"
+        );
+    });
+}
+
+#[test]
+fn a_push_that_is_refused_reports_not_queued() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build a runtime");
+    let (report, rx) = reporter();
+    LocalSet::new().block_on(&rt, async {
+        let ring = AsyncIoRingBuilder::<Entry>::new().build().expect(REFUSED);
+        let mut waits = JoinSet::new();
+        let held = ring.ring.borrow_mut();
+        let tx = Reply::new(1u8, report);
+        push_request(&ring, Nop::new().build(), tx, &mut waits);
+        drop(held);
+        let joined = waits.join_next().await.expect("one task");
+        assert!(joined.is_ok(), "{joined:?}");
+        assert_eq!(ring.inflight_req(), 0);
+    });
+    let busy = "the ring is borrowed".to_owned();
+    assert_eq!(all(&rx), [Got::NotQueued(busy, 1u8)]);
 }
