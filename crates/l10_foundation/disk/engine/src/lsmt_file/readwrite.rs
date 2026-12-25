@@ -1994,7 +1994,9 @@ impl VirtualFile for LSMTFile {
     }
 
     /// It does not wait for the writes in flight: a write that returns while this call
-    /// runs is not promised to be on the disk after it.
+    /// runs is not promised to be on the disk after it, and so is one whose future was
+    /// dropped and that runs on. After a failed append to the index file the call is
+    /// refused.
     ///
     /// A failed sync stays failed. When writing out the records that wait, or a sync of
     /// one of the two files, returns an error here, every later `sync`, write and
@@ -2010,6 +2012,9 @@ impl VirtualFile for LSMTFile {
             !self.sync_failed.load(Ordering::Acquire),
             "An earlier sync of this file failed."
         );
+        // Not in the ported source: after a failed append to the index file the file is
+        // to be opened again, as for a write.
+        self.check_index_appends()?;
         self.flush_group_commit()
             .await
             .inspect_err(|_| self.sync_failed.store(true, Ordering::Release))?;

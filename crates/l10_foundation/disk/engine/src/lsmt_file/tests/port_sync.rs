@@ -502,3 +502,30 @@ async fn a_sync_that_is_cut_between_its_two_files_gives_no_ok_and_leaves_the_fil
         assert_stays_failed(&upper).await;
     }
 }
+
+/// After an append to the index file failed, the file is to be opened again: a sync of
+/// this object calls no file.
+#[tokio::test]
+async fn a_sync_after_a_failed_append_is_refused() {
+    let upper = watched(RwLayout::LogStructured, true).await;
+    write_two(&upper.file).await;
+    upper.index.fail_next_write.store(true, Ordering::SeqCst);
+    refused(upper.file.write_at(0, &[1; 4096]).await);
+    upper.calls.take();
+
+    assert_message(
+        &refused(upper.file.sync().await),
+        "an earlier append to the index file failed: no write is taken until the file \
+         is opened again",
+    );
+    assert_eq!(upper.calls.take(), [""; 0]);
+
+    upper
+        .upper
+        .open(vec![])
+        .await
+        .unwrap()
+        .sync()
+        .await
+        .unwrap();
+}
