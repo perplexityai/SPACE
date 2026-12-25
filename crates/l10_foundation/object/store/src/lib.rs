@@ -42,6 +42,7 @@ mod get_bytes_bounded_tests;
 pub mod metrics;
 #[cfg(test)]
 mod put_if_absent_tests;
+mod ranged_get;
 #[cfg(test)]
 mod test_support;
 mod timeouts;
@@ -194,6 +195,12 @@ pub enum ObjectStoreError {
     /// A ranged GET's body stream failed mid-read.
     #[error("range {range} body read failed: {message}")]
     RangeBodyRead { range: String, message: String },
+    /// The object at `key` is no longer the version with entity tag `etag`
+    /// that the read was pinned to: it was overwritten or removed and
+    /// written again. Raised by [`S3ObjectStore::get_range_into`] only; the
+    /// other read paths report the same condition as [`Self::Get`].
+    #[error("object at key {key} changed: it no longer has entity tag {etag}")]
+    ObjectChanged { key: String, etag: String },
     #[error("S3 response missing required field: {0}")]
     MissingField(&'static str),
 }
