@@ -748,6 +748,7 @@ impl NodeCtlLazyClient {
         trigger_state_reconciliation, proto::TriggerStateReconciliationRequest, proto::TriggerStateReconciliationResponse;
         mark_facet_dirty, proto::MarkFacetDirtyRequest, proto::MarkFacetDirtyResponse;
         set_facet_sync_disabled, proto::SetFacetSyncDisabledRequest, proto::SetFacetSyncDisabledResponse;
+        report_volume_capability, proto::ReportVolumeCapabilityRequest, proto::ReportVolumeCapabilityResponse;
     }
 }
 

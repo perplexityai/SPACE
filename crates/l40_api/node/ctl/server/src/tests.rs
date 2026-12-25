@@ -567,7 +567,7 @@ async fn worker_publishing_to(
         // its ticks.
         node_manager: pplx_space_node_mgr_client::lazy_unshared(),
         orphan_inventory,
-        volume_parts: Arc::new(volume_ability_report::UnknownVolumeParts),
+        volume_parts: Arc::new(FixedVolumeParts(Default::default())),
         runtime_provisioning: Arc::default(),
         node_objects: Some(Box::new(RecordingNodeObjects(passes.clone()))),
         publisher,
@@ -1293,4 +1293,38 @@ async fn dirty_node_status_syncs_do_not_put_off_the_inventory_retry() {
         starts.last().is_some_and(|last| *last >= outage_end - cap),
         "sandbox inventory stopped retrying before the outage ended: {starts:?}"
     );
+}
+
+#[tokio::test]
+async fn only_node_api_and_root_may_report_a_volume_capability() {
+    let (tx, _drains) = mpsc::channel(1);
+    let service = NodeCtlService::new(
+        tx.clone(),
+        ClusterReconcileTrigger::new(tx, "node-1"),
+        database::SharedConnection::new(database::Connection::open_in_memory()),
+        None,
+    );
+    let report_from = |uid: u32, gid: u32| {
+        let mut request = Request::new(ReportVolumeCapabilityRequest {
+            serves_s3_volumes: true,
+        });
+        request
+            .extensions_mut()
+            .insert(pplx_space_uds_peer_auth::PeerIdentity::new(uid, gid, None));
+        NodeCtl::report_volume_capability(&service, request)
+    };
+
+    for user in [users::SPACE_SBXMGR, users::SPACE_NODECTL] {
+        let refused = report_from(user.uid, user.primary_group.gid)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+    }
+    report_from(
+        users::SPACE_NODEAPI.uid,
+        users::SPACE_NODEAPI.primary_group.gid,
+    )
+    .await
+    .unwrap();
+    report_from(0, 0).await.unwrap();
 }

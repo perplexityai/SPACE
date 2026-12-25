@@ -27,9 +27,9 @@ use pplx_space_node_api_client::proto::{
     GetControllerStateRequest, GetControllerStateResponse, GetReconciliationStatusRequest,
     GetReconciliationStatusResponse, MarkFacetDirtyRequest, MarkFacetDirtyResponse, NodeCtlStatus,
     NodeRole, NodeSchedulingStatus, PublishedNodeStatus, ReconciliationStatus,
-    RefreshFacetStateRequest, RefreshFacetStateResponse, SetFacetSyncDisabledRequest,
-    SetFacetSyncDisabledResponse, TriggerStateReconciliationRequest,
-    TriggerStateReconciliationResponse,
+    RefreshFacetStateRequest, RefreshFacetStateResponse, ReportVolumeCapabilityRequest,
+    ReportVolumeCapabilityResponse, SetFacetSyncDisabledRequest, SetFacetSyncDisabledResponse,
+    TriggerStateReconciliationRequest, TriggerStateReconciliationResponse,
 };
 use pplx_space_node_ctl_store::database::{self, Connection, SharedConnection, Transaction};
 use pplx_space_node_ctl_store::reconciliation_status;
@@ -237,6 +237,10 @@ const ALLOW_NODE_CTL_MARK_DIRTY: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Service(user_names::SPACE_TMPLMGR),
     UdsPeerPrincipal::Role(LocalRole::Operator),
 ];
+const ALLOW_NODE_CTL_VOLUME_REPORT: &[UdsPeerPrincipal] = &[
+    UdsPeerPrincipal::Root,
+    UdsPeerPrincipal::Service(user_names::SPACE_NODEAPI),
+];
 const ALLOW_NODE_CTL_OPERATOR: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
     UdsPeerPrincipal::Role(LocalRole::Operator),
@@ -367,6 +371,8 @@ struct NodeCtlService {
     peer_authorizer: UdsPeerAuthorizer,
     /// Firewall rule delivery, on only for a worker that enables it.
     firewall_rules: Option<firewall_rules::Wake>,
+    /// Where node-api's volume report is kept for the worker to publish.
+    node_api_volume_report: Arc<volume_ability_report::NodeApiReport>,
 }
 
 impl NodeCtlService {
@@ -382,6 +388,7 @@ impl NodeCtlService {
             db,
             peer_authorizer: peer_authorizer(),
             firewall_rules,
+            node_api_volume_report: Arc::default(),
         }
     }
 }
@@ -785,6 +792,7 @@ pub async fn run(
         }
     };
     let node_manager = pplx_space_node_mgr_client::lazy();
+    let node_api_volume_report = Arc::<volume_ability_report::NodeApiReport>::default();
     let worker = NodeCtlWorker {
         db: db.clone(),
         node_id: node_id.clone(),
@@ -795,7 +803,13 @@ pub async fn run(
         network_pool_status_reader,
         node_manager: node_manager.clone(),
         orphan_inventory: Box::new(orphan_inventory::Observer::default()),
-        volume_parts: Arc::new(volume_ability_report::UnknownVolumeParts),
+        volume_parts: Arc::new(volume_ability_report::NodeProcessVolumeParts {
+            calls: volume_ability_report::LocalVolumeCalls {
+                sandbox_manager: pplx_space_sbx_mgr_client::lazy(),
+                node_manager: node_manager.clone(),
+            },
+            node_api: Arc::clone(&node_api_volume_report),
+        }),
         runtime_provisioning: Arc::default(),
         #[cfg(feature = "kubernetes")]
         node_objects: kubernetes_controller
@@ -842,16 +856,15 @@ pub async fn run(
     };
 
     let (_, health_service) = pplx_space_grpc_server::grpc_health_service();
+    let node_ctl_service = NodeCtlService {
+        node_api_volume_report,
+        ..NodeCtlService::new(tx, cluster_reconcile_trigger, db, firewall_rules.wake())
+    };
     let server = pplx_space_grpc_server::grpc_server_builder()
         .layer(pplx_space_grpc_rate_limiter::conservative_uds_grpc_rate_limiter_layer(SERVICE_NAME))
         .layer(pplx_space_grpc_server::grpc_trace_layer())
         .add_service(health_service)
-        .add_service(NodeCtlServer::new(NodeCtlService::new(
-            tx,
-            cluster_reconcile_trigger,
-            db,
-            firewall_rules.wake(),
-        )))
+        .add_service(NodeCtlServer::new(node_ctl_service))
         .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown);
 
     // Records when the flock is released, for the handoff test.
@@ -1122,6 +1135,20 @@ impl NodeCtl for NodeCtlService {
             reconciliations,
             sync_overrides,
         }))
+    }
+
+    async fn report_volume_capability(
+        &self,
+        request: Request<ReportVolumeCapabilityRequest>,
+    ) -> Result<Response<ReportVolumeCapabilityResponse>, Status> {
+        self.peer_authorizer.authorize_request(
+            &request,
+            "ReportVolumeCapability",
+            ALLOW_NODE_CTL_VOLUME_REPORT,
+        )?;
+        self.node_api_volume_report
+            .record(request.into_inner().serves_s3_volumes);
+        Ok(Response::new(ReportVolumeCapabilityResponse {}))
     }
 
     async fn get_controller_state(

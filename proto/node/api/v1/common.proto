@@ -43,6 +43,9 @@ service NodeCtl {
   rpc TriggerStateReconciliation(TriggerStateReconciliationRequest) returns (TriggerStateReconciliationResponse);
   rpc MarkFacetDirty(MarkFacetDirtyRequest) returns (MarkFacetDirtyResponse);
   rpc SetFacetSyncDisabled(SetFacetSyncDisabledRequest) returns (SetFacetSyncDisabledResponse);
+  // node-api says whether it holds its part of serving an S3-backed volume.
+  // It repeats the report: node-ctl forgets one that stops arriving.
+  rpc ReportVolumeCapability(ReportVolumeCapabilityRequest) returns (ReportVolumeCapabilityResponse);
 }
 
 message GetReconciliationStatusRequest {}
@@ -152,6 +155,12 @@ message SetFacetSyncDisabledRequest {
 }
 
 message SetFacetSyncDisabledResponse {}
+
+message ReportVolumeCapabilityRequest {
+  bool serves_s3_volumes = 1;
+}
+
+message ReportVolumeCapabilityResponse {}
 
 message FacetSyncOverride {
   string facet = 1;

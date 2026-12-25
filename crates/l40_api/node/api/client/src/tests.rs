@@ -237,6 +237,13 @@ impl proto::node_ctl_server::NodeCtl for TestNodeCtl {
         Ok(Response::new(proto::RefreshFacetStateResponse::default()))
     }
 
+    async fn report_volume_capability(
+        &self,
+        _request: Request<proto::ReportVolumeCapabilityRequest>,
+    ) -> Result<Response<proto::ReportVolumeCapabilityResponse>, Status> {
+        Ok(Response::new(proto::ReportVolumeCapabilityResponse {}))
+    }
+
     async fn trigger_state_reconciliation(
         &self,
         _request: Request<proto::TriggerStateReconciliationRequest>,
