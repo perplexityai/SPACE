@@ -511,11 +511,15 @@ async fn another_list_version_is_refused_and_counted_as_one_drop() {
 
 #[tokio::test(start_paused = true)]
 async fn a_panic_in_an_act_frees_the_gate_and_is_counted() {
-    for call in [Call::Build, Call::Register, Call::Upload] {
+    for call in [Call::Build, Call::Register, Call::Upload, Call::Clear] {
         let world = World::new();
         let (bad, good) = (volume(1), volume(2));
-        world.serve(bad, 150);
+        // A clear follows one dropped job, so only the count raises its alarm.
+        world.serve(bad, if call == Call::Clear { 210 } else { 150 });
         world.set(bad, call, Mode::Panic);
+        if call == Call::Clear {
+            world.set(bad, Call::Register, Mode::Fail);
+        }
         world.serve(good, 100);
         let process = world.start();
         pass(5 * MINUTE).await;
@@ -975,11 +979,15 @@ const TWO_HOURS: Duration = Duration::from_secs(7200);
 #[tokio::test(start_paused = true)]
 async fn a_move_ends_the_running_act_at_once() {
     for by_record in [true, false] {
-        for call in [Call::Build, Call::Register, Call::Upload] {
+        for call in [Call::Build, Call::Register, Call::Upload, Call::Clear] {
             let world = World::new();
             let one = volume(1);
             world.serve(one, 220);
             world.set(one, call, Mode::Hang);
+            if call == Call::Clear {
+                // Every try of the register fails, so the job owes a clear.
+                world.set(one, Call::Register, Mode::Fail);
+            }
             let process = world.start();
             world.until(one, call, 1).await;
             let files = world.files(one);
@@ -1005,11 +1013,15 @@ async fn a_move_ends_the_running_act_at_once() {
 // The step failed before the move and would work after it.
 #[tokio::test(start_paused = true)]
 async fn a_move_in_the_record_ends_the_retries() {
-    for call in [Call::Build, Call::Register, Call::Upload] {
+    for call in [Call::Build, Call::Register, Call::Upload, Call::Clear] {
         let world = World::new();
         let one = volume(1);
         world.serve(one, 220);
         world.set(one, call, Mode::Fail);
+        if call == Call::Clear {
+            // Every try of the register fails, so the job owes a clear.
+            world.set(one, Call::Register, Mode::Fail);
+        }
         let process = world.start();
         world.until(one, call, 1).await;
         sleep(SECOND).await;
