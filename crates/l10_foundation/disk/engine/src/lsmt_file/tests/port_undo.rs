@@ -744,10 +744,13 @@ async fn a_torn_last_write_is_undone_to_the_recorded_lengths() {
         assert_eq!(torn_len, w.data_len + 700, "{shape:?}");
         drop(w.file);
 
-        if matches!(shape, Shape::Plain(RwLayout::LogStructured)) {
-            let file = w.upper.open(vec![]).await.unwrap();
-            refused(file.write_at(16384, &pattern(4096, 4)).await);
-        }
+        // Before any undo the torn upper takes the write.
+        opens_and_writes(&w.upper, w.image.clone(), &format!("{shape:?}")).await;
+
+        let w = written(shape).await;
+        w.data.torn.store(700, Ordering::SeqCst);
+        refused(w.file.write_at(16384, &pattern(4096, 4)).await);
+        drop(w.file);
 
         assert!(undo(&w.upper, w.data_len, w.index_len).await.unwrap());
         opens_and_writes(&w.upper, w.image, &format!("{shape:?}")).await;
@@ -762,12 +765,26 @@ async fn a_torn_last_write_is_undone_to_the_recorded_lengths() {
         drop(w.file);
         undo(&w.upper, pair.0, pair.1).await.unwrap();
         assert_eq!(w.upper.data.size().await.unwrap(), torn_len);
-        let file = w.upper.open(vec![]).await.unwrap();
-        assert!(file.read_at(0, SIZE).await.unwrap() == w.image, "{shape:?}");
-        if matches!(shape, Shape::Plain(RwLayout::LogStructured)) {
-            refused(file.write_at(16384, &pattern(4096, 4)).await);
-        }
+        opens_and_writes(&w.upper, w.image, &format!("{shape:?}")).await;
     }
+}
+
+/// The lengths of a torn upper are its real sizes, not the place of its next write, so
+/// an undo after a process that died before its seal wrote a byte takes them.
+#[tokio::test]
+async fn an_undo_takes_the_lengths_of_a_torn_upper_whose_seal_wrote_nothing() {
+    let w = written(LOG).await;
+    w.data.torn.store(700, Ordering::SeqCst);
+    refused(w.file.write_at(16384, &pattern(4096, 4)).await);
+    drop(w.file);
+    let file = w.upper.open(vec![]).await.unwrap();
+    let (data_len, index_len) = file.sync_for_undo(LIMIT).await.unwrap();
+    assert_eq!(data_len, w.data_len + 700);
+    drop(file);
+
+    assert!(!undo(&w.upper, data_len, index_len).await.unwrap());
+    assert_eq!(w.upper.data.size().await.unwrap(), data_len);
+    opens_and_writes(&w.upper, w.image, "after the undo").await;
 }
 
 #[tokio::test]

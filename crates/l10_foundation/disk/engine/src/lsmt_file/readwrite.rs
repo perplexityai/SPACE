@@ -820,7 +820,13 @@ impl LSMTFile {
             RwLayout::HybridLogStructured => {
                 max_mapped_data_end.min(data_file_size).max(HEADER_SIZE)
             }
-            RwLayout::Sparse | RwLayout::LogStructured => data_file_size,
+            RwLayout::Sparse => data_file_size,
+            // Not in the ported source, which takes the size as it is, so a file that a
+            // cut-off write left off a sector takes no write. Nothing is cut and no
+            // record names the gap. The checks of the records keep the real size.
+            RwLayout::LogStructured => data_file_size
+                .checked_next_multiple_of(ALIGNMENT)
+                .context("the data file size does not round up to a sector")?,
         };
         let append_digest = Self::initial_append_digest(&rw_data_file, file_type, data_file_size)
             .await

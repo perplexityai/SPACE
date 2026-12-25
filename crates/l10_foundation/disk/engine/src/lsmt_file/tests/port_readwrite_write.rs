@@ -10,7 +10,7 @@ use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{LSMTFile, LSMTFileType, LayerInfo, RwLayout, create_file_rw};
-use crate::lsmt_file::{open_file_rw, write_sparse_upper};
+use crate::lsmt_file::{open_file_ro, open_file_rw, write_sparse_upper};
 use crate::lsmt_index::format::{DiskSegmentMapping, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{LogIndex, ReadOnlyIndex, Segment, SegmentMapping};
 use async_trait::async_trait;
@@ -524,23 +524,116 @@ async fn a_write_refuses_an_offset_or_a_length_that_is_not_a_multiple_of_512() {
     }
 }
 
-#[tokio::test]
-async fn a_log_write_refuses_a_data_file_whose_length_is_not_a_multiple_of_512() {
+/// An upper with one written block and `tail` bytes after it, as a write that was cut
+/// off leaves them.
+async fn torn(tail: usize) -> Upper {
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
-    // 100 bytes after the header block, as a write that was cut off leaves them.
+    let file = upper.open(vec![]).await.unwrap();
+    file.write_at(0, &pattern(4096, 39)).await.unwrap();
+    drop(file);
     let mut data = fs::OpenOptions::new()
         .append(true)
         .open(upper.data_path())
         .unwrap();
-    data.write_all(&[0x77; 100]).unwrap();
-    drop(data);
+    data.write_all(&vec![0x77; tail]).unwrap();
+    upper
+}
 
-    let file = upper.open(vec![]).await.unwrap();
-    let before = state_of(&upper, &file).await;
-    assert_eq!(before.data.len() as u64, BLOCK + 100);
-    let err = refused(file.write_at(0, &pattern(4096, 40)).await);
-    assert_message(&err, "Underlying RW data file is not aligned");
-    assert!(state_of(&upper, &file).await == before);
+#[tokio::test]
+async fn a_log_write_takes_a_data_file_whose_length_is_not_a_multiple_of_512() {
+    for tail in [1, 511, 513, 4095] {
+        let upper = torn(tail).await;
+        let before = fs::read(upper.data_path()).unwrap();
+        assert_eq!(before.len(), 8192 + tail);
+        let file = upper.open(vec![]).await.unwrap();
+        // The open cuts nothing and adds nothing.
+        assert!(fs::read(upper.data_path()).unwrap() == before, "{tail}");
+        file.write_at(4096, &pattern(4096, 40)).await.unwrap();
+        drop(file);
+
+        let place = before.len().next_multiple_of(512);
+        let data = fs::read(upper.data_path()).unwrap();
+        assert!(data.starts_with(&before), "{tail}");
+        assert!(data[before.len()..place].iter().all(|byte| *byte == 0));
+        assert_eq!(data.len(), place + 4096, "{tail}");
+        let last = records_of(&upper).pop().unwrap();
+        assert_eq!(last.moffset, place as u64 / 512, "{tail}");
+
+        let file = upper.open(vec![]).await.unwrap();
+        let read = file.read_at(0, 8192).await.unwrap();
+        assert!(read[..4096] == pattern(4096, 39), "{tail}");
+        assert!(read[4096..] == pattern(4096, 40), "{tail}");
+    }
+}
+
+#[tokio::test]
+async fn a_torn_log_upper_is_sealed_with_every_block_and_no_digest() {
+    for tail in [1, 511, 513, 4095] {
+        for write in [false, true] {
+            let upper = torn(tail).await;
+            let file = upper.open(vec![]).await.unwrap();
+            let mut image = pattern(4096, 39);
+            image.resize(8192, 0);
+            if write {
+                file.write_at(4096, &pattern(4096, 40)).await.unwrap();
+                image[4096..].copy_from_slice(&pattern(4096, 40));
+            }
+            assert!(file.close_seal().await.unwrap().is_none(), "{tail} {write}");
+            drop(file);
+            let sealed = open_file_ro(upper.data.clone()).await.unwrap();
+            assert!(
+                sealed.read_at(0, 8192).await.unwrap() == image,
+                "{tail} {write}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn open_refuses_a_record_that_ends_in_the_gap_after_a_torn_tail() {
+    for tail in [1usize, 511, 513, 4095] {
+        let upper = torn(tail).await;
+        // The second record ends at the next sector past the end of the file.
+        let sectors = u32::try_from(tail.div_ceil(512)).unwrap();
+        upper.write_records(&[data_mapping(0, 8, 8), data_mapping(8, sectors, 16)]);
+        let size = 8192 + tail;
+        assert_message(
+            &refused(upper.open(vec![]).await),
+            &format!(
+                "the index file has a mapping that ends past the data file: {sectors} \
+                 sectors at sector 16 of a file of {size} bytes"
+            ),
+        );
+    }
+}
+
+/// A file that says it is as large as a size can be.
+struct Endless(Arc<LocalFile>);
+
+#[async_trait]
+impl VirtualFile for Endless {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        self.0.read_at(offset, len).await
+    }
+
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.0.write_at(offset, data).await
+    }
+
+    async fn size(&self) -> Result<u64> {
+        Ok(u64::MAX)
+    }
+}
+
+#[tokio::test]
+async fn open_refuses_a_data_file_size_that_has_no_next_sector() {
+    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    let data = Arc::new(Endless(upper.data.clone()));
+    let opened = LSMTFile::open(data, Some(upper.index.clone()), None, vec![]).await;
+    assert_message(
+        &refused(opened),
+        "the data file size does not round up to a sector",
+    );
 }
 
 #[tokio::test]
