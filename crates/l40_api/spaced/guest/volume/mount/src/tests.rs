@@ -4482,6 +4482,56 @@ fn a_mount_drops_what_a_failed_unmount_saw_at_the_base() {
     assert_eq!(fake.mount_table(), left);
 }
 
+/// A mount that fails before it acts on the mounts leaves what a failed
+/// unmount saw at the base, so the repeat of that unmount is still done beside
+/// a lost mount. A mount call that answers an error has acted.
+#[test]
+fn only_an_act_on_the_mounts_drops_what_a_failed_unmount_saw() {
+    let at_new_path = mount_of(0, FIRST, vec![root_at("/mnt/new")]);
+    let not_done = Err((VolumeFailure::UnmountUnknown, OFF_THE_BUS));
+    for (fault, request, of_the_repeat) in [
+        (Fault::MakeFolder, at_new_path, Ok(())),
+        (Fault::PrivateFolder, write_first(), Ok(())),
+        (Fault::Mount, write_first(), not_done),
+    ] {
+        let (volumes, fake) = guest();
+        assert_eq!(volumes.mount(&write_first()), Ok(()));
+        fake.fault(Fault::DeviceHeld);
+        assert!(volumes.unmount(&unmount_request(0)).is_err());
+        fake.state().faults.clear();
+
+        fake.fault(fault);
+        assert!(volumes.mount(&request).is_err());
+        fake.state().faults.clear();
+        let left = lose_the_disk_of_slot_1(&volumes, &fake);
+
+        assert_eq!(told(&volumes, &unmount_request(0)), of_the_repeat);
+        assert_eq!(fake.mount_table(), left);
+    }
+}
+
+/// The base is mounted already, so the binds are the first act of the mount.
+/// The undo of the failed one takes the base off.
+#[test]
+fn a_failed_bind_on_a_mounted_base_drops_what_a_failed_unmount_saw() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+    fake.fault(Fault::Busy(PathBuf::from(BASE)));
+    assert!(volumes.unmount(&unmount_request(0)).is_err());
+    fake.state().faults.clear();
+
+    fake.fault(Fault::Bind(PathBuf::from(PATH)));
+    assert!(volumes.mount(&write_first()).is_err());
+    fake.state().faults.clear();
+    let left = lose_the_disk_of_slot_1(&volumes, &fake);
+
+    assert_eq!(
+        told(&volumes, &unmount_request(0)),
+        Err((VolumeFailure::UnmountUnknown, OFF_THE_BUS))
+    );
+    assert_eq!(fake.mount_table(), left);
+}
+
 /// What a failed call saw at the base counts only for the same disk. Here
 /// the slot's disk leaves the bus after that call with a mount of it left.
 #[test]

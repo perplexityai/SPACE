@@ -87,7 +87,12 @@ impl VolumeSlots for SpacedHostService {
         request: Request<GetVolumeSlotRequest>,
     ) -> Result<Response<GetVolumeSlotResponse>, Status> {
         self.authorize_bridge_host_peer(&request)?;
-        if !self.inner.slot_questions.admit_by(Instant::now) {
+        // The runtime's clock, which a test can hold still.
+        if !self
+            .inner
+            .slot_questions
+            .admit_by(|| tokio::time::Instant::now().into_std())
+        {
             return Err(Status::resource_exhausted(
                 "guest volume slot question rate limit exceeded",
             ));

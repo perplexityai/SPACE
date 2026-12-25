@@ -571,8 +571,8 @@ pub struct Volumes<S> {
     clock: Arc<dyn Clock>,
     /// For each slot, the claim of an unmount that found the slot's device,
     /// and no other, at the base, and that device. It is kept for the repeat
-    /// of a call that failed later, when its base may be gone. A mount that
-    /// changes the guest drops it.
+    /// of a call that failed later, when its base may be gone. A mount drops
+    /// it before its first act on the mounts.
     at_base: Mutex<BTreeMap<u32, (VolumeClaim, DeviceNumber)>>,
 }
 
@@ -850,7 +850,6 @@ impl<S: VolumeSystem> Volumes<S> {
             )));
         }
         // Every test passed. From here the call changes the guest.
-        self.at_base().remove(&slot);
         let held = self
             .hold_targets(request.places(), targets, slot)
             .map_err(as_found)?;
@@ -858,6 +857,8 @@ impl<S: VolumeSystem> Volumes<S> {
             self.mount_base(&disk, slot).map_err(as_found)?;
         }
 
+        // The binds change the mounts, and so does the undo of a failure.
+        self.at_base().remove(&slot);
         // From here a failure takes every mount of the device off again.
         let Err(error) = self.bind_all(&disk, &base, &held, &mut facts, slot) else {
             return Ok(());
@@ -964,6 +965,8 @@ impl<S: VolumeSystem> Volumes<S> {
             .system
             .private_folder(Path::new(BASES_FOLDER), &slot.to_string())
             .map_err(|error| failed("the base of the slot could not be made", slot, &error))?;
+        // The first act on the mounts, also when the call answers an error.
+        self.at_base().remove(&slot);
         self.system
             .mount(disk, &folder)
             .map_err(|error| failed("the volume could not be mounted", slot, &error))

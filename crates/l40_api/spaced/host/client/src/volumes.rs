@@ -29,8 +29,11 @@ impl SpacedHostClient {
         .await
     }
 
-    /// Mount the volume of a disk slot at the paths of `request`: all of them
-    /// or none. The same request again succeeds and changes nothing.
+    /// Mount the volume of a disk slot at the paths of `request`. Success
+    /// says that every path is mounted, and the same request again succeeds
+    /// and changes nothing. After a failure, do not take the volume as let
+    /// go: look at `undo_complete` of
+    /// [`VolumeMountAftermath::from_status`].
     pub async fn mount_volume(
         &self,
         request: MountVolumeRequest,
