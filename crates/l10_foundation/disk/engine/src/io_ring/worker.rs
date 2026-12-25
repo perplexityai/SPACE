@@ -7,13 +7,17 @@
 //! Each worker will spawn a new thread and create a current_thread tokio runtime.
 //! The request is handled using a mpsc channel.
 
+use io_uring::{opcode, squeue, types};
 use std::cell::{Cell, RefCell};
 use std::fmt;
+use std::fs::File;
 use std::io;
 use std::mem::ManuallyDrop;
+use std::os::fd::AsRawFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::{JoinHandle, LocalKey};
 use std::time::Duration;
@@ -499,6 +503,13 @@ impl<S: AsyncIoRingSQE> IoRingHandle<S> {
     /// `Err(SendIoError::NotQueued)`. After `Err(SendIoError::MayBeInFlight)`,
     /// and after a drop of this future that was polled once, the memory must
     /// never be freed.
+    ///
+    /// Each file that `entry` names by descriptor must stay open, and the same
+    /// file, for the same time: also while a cancel leaves the entry queued.
+    /// The kernel reads the number when it takes the entry, so a number that
+    /// was closed and used again sends a write into another file, with `Ok`.
+    /// Do not change the flags of the file either: `O_APPEND`, set later,
+    /// sends a write to the end of the file, with `Ok`.
     pub async unsafe fn send_io(&self, entry: S) -> Result<i32, SendIoError> {
         let Ok(permit) = self.request_tx.reserve().await else {
             return Err(SendIoError::NotQueued(io::Error::other(WORKER_ENDED)));
@@ -544,6 +555,18 @@ impl<S: AsyncIoRingSQE> IoRingHandle<S> {
     /// Every address in `entry` must point into memory that `keep` owns and
     /// that does not move when `keep` moves (heap memory, a mapping), or
     /// into memory that is never freed.
+    ///
+    /// Each file that `entry` names by descriptor must stay open, and the same
+    /// file, until the closure gets [Completion::Done] or
+    /// [Completion::NotQueued]: also while the caller has stopped waiting and
+    /// the entry is queued. So `keep` must hold the owner of the descriptor.
+    /// The kernel reads the number when it takes the entry, so a number that
+    /// was closed and used again sends a write into another file, with `Done`.
+    /// Do not change the flags of the file either: `O_APPEND`, set later,
+    /// sends a write to the end of the file, with `Done`.
+    ///
+    /// For a plain read or write, [read_at](Self::read_at) and
+    /// [write_at](Self::write_at) do all of this and are safe.
     pub unsafe fn send_io_with<K, F>(
         &self,
         entry: S,
@@ -572,6 +595,70 @@ impl<S: AsyncIoRingSQE> IoRingHandle<S> {
         let tx = Reply::new(keep, on_completion);
         permit.send(IoRingRequest::Io { entry, tx });
         Ok(())
+    }
+}
+
+/// What [read_at](IoRingHandle::read_at) and
+/// [write_at](IoRingHandle::write_at) keep until the end of their request.
+pub type FileAndBuf = (Arc<File>, Vec<u8>);
+
+impl<S: AsyncIoRingSQE + From<squeue::Entry>> IoRingHandle<S> {
+    /// Reads from `file` at `offset` into `buf`, at most `buf.len()` bytes
+    /// and at most `u32::MAX`. The result is the number of bytes read, or a
+    /// negated errno.
+    ///
+    /// The worker owns `file` and `buf` until the closure gets them back, so
+    /// the caller may drop its own clone of the file at once. Everything else
+    /// is as for [send_io_with](Self::send_io_with): after
+    /// [Completion::MayBeInFlight] both are leaked.
+    ///
+    /// The buffer has no alignment that a file opened with `O_DIRECT` can ask
+    /// for.
+    ///
+    /// The worker shares the open file and not a copy of its flags. Nobody may
+    /// change the flags of the file after the hand-over: `O_APPEND`, set
+    /// later, sends a write to the end of the file and still reports success.
+    pub fn read_at<F>(
+        &self,
+        file: Arc<File>,
+        mut buf: Vec<u8>,
+        offset: u64,
+        on_completion: F,
+    ) -> Result<(), NotSent<S, FileAndBuf, F>>
+    where
+        F: FnOnce(Completion<FileAndBuf>) + Send + 'static,
+    {
+        let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        let fd = types::Fd(file.as_raw_fd());
+        let read = opcode::Read::new(fd, buf.as_mut_ptr(), len).offset(offset);
+        // SAFETY: the kept value owns the file, and the buffer, whose heap
+        // memory does not move with the `Vec`. Nothing else can reach either
+        // one of the two through it until the closure gets it.
+        unsafe { self.send_io_with(read.build().into(), (file, buf), on_completion) }
+    }
+
+    /// Writes `buf` to `file` at `offset`, at most `u32::MAX` bytes. The
+    /// result is the number of bytes written, which can be less than
+    /// `buf.len()`, or a negated errno. Ownership and alignment are as for
+    /// [read_at](Self::read_at).
+    ///
+    /// A write that a caller stops waiting for is still made later: see
+    /// [send_io_with](Self::send_io_with).
+    pub fn write_at<F>(
+        &self,
+        file: Arc<File>,
+        buf: Vec<u8>,
+        offset: u64,
+        on_completion: F,
+    ) -> Result<(), NotSent<S, FileAndBuf, F>>
+    where
+        F: FnOnce(Completion<FileAndBuf>) + Send + 'static,
+    {
+        let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        let fd = types::Fd(file.as_raw_fd());
+        let write = opcode::Write::new(fd, buf.as_ptr(), len).offset(offset);
+        // SAFETY: as in `read_at`.
+        unsafe { self.send_io_with(write.build().into(), (file, buf), on_completion) }
     }
 }
 

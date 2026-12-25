@@ -65,6 +65,27 @@ fn ring_is_borrowed() -> io::Error {
     io::Error::new(io::ErrorKind::ResourceBusy, "the ring is borrowed")
 }
 
+const SKIP_SUCCESS_REFUSED: &str =
+    "IOSQE_CQE_SKIP_SUCCESS is refused: a success of the entry would post no completion";
+
+/// Whether `entry` asks the kernel to post no completion when it succeeds.
+/// The request of such an entry would never end.
+fn posts_no_success_completion<S: AsyncIoRingSQE>(entry: &S) -> bool {
+    // `S` can only be `squeue::Entry` or `squeue::Entry128`: `AsyncIoRingSQE`
+    // needs `EntryMarker` of the `io-uring` package, which is sealed there.
+    // Both are `repr(C)`. `Entry` holds only the `io_uring_sqe` of the kernel,
+    // and `Entry128` starts with an `Entry`. That struct is `repr(C)` and
+    // begins with `opcode` and `flags`, one byte each, so `flags` is the byte
+    // at offset 1. The package has no getter for it.
+    let start = std::ptr::from_ref(entry).cast::<u8>();
+    // SAFETY: an entry has at least 64 bytes, so offset 1 is inside `entry`.
+    let second = unsafe { start.add(1) };
+    // SAFETY: `second` points at the initialized `flags` byte of `entry`,
+    // which is borrowed for this call.
+    let flags = unsafe { *second };
+    flags & io_uring::squeue::Flags::SKIP_SUCCESS.bits() != 0
+}
+
 /// Calls `call` until its error is not EINTR.
 fn retry_on_eintr<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     loop {
@@ -590,7 +611,9 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     ///
     /// `Err`: the entry was not queued, and no completion will come for it.
     /// The kind is `ResourceBusy` while a caller holds a
-    /// [borrow](Self::borrow) of the ring.
+    /// [borrow](Self::borrow) of the ring. It is `InvalidInput` for an entry
+    /// with the flag `IOSQE_CQE_SKIP_SUCCESS`, which posts no completion when
+    /// it succeeds.
     ///
     /// An entry that the kernel answers more than once completes at its last
     /// completion; the results before it are dropped. An entry that a caller
@@ -603,8 +626,14 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// moved or freed, until the completion of this entry is seen: the
     /// returned future gives a value. A dropped future, a dropped ring and a
     /// stopped [handle_completion](Self::handle_completion) do not end this
-    /// duty. A call that returns an error asks nothing of the caller.
+    /// duty. The same holds for each file that `entry` names by descriptor:
+    /// it stays open, and the same file, for that time. A call that returns an
+    /// error asks nothing of the caller.
     pub unsafe fn send(&self, entry: S) -> io::Result<RingFuture> {
+        if posts_no_success_completion(&entry) {
+            let refused = io::Error::new(io::ErrorKind::InvalidInput, SKIP_SUCCESS_REFUSED);
+            return Err(refused);
+        }
         let Some(fut) = self.prepare_fut() else {
             return Err(io::Error::other("no user data is left for a new entry"));
         };

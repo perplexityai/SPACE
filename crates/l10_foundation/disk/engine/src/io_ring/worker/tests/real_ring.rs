@@ -6,9 +6,10 @@
 //! a worker that does not end, fail the test.
 
 use io_uring::opcode::{Nop, Read, Write as WriteEntry};
-use io_uring::squeue::{Entry, Entry128};
+use io_uring::squeue::{Entry, Entry128, Flags};
 use io_uring::types::Fd;
 use std::fmt::Debug;
+use std::fs::File;
 use std::io::{Read as _, Write, pipe};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::pin::{Pin, pin};
@@ -26,8 +27,8 @@ use super::{Flag, Got, LIMIT, all, block_on, channel_handle, got, reporter};
 use crate::io_ring::error::Error;
 use crate::io_ring::uring::{AsyncIoRing, AsyncIoRingBuilder, AsyncIoRingSQE};
 use crate::io_ring::worker::{
-    Completion, IoRingHandle, IoRingRequest, IoRingWorker, Reply, SUBMIT, drop_tasks, park_submit,
-    push_request, spawn_io_ring_worker, submit_on_park,
+    Completion, IoRingHandle, IoRingRequest, IoRingWorker, Reply, SUBMIT, SendIoError, drop_tasks,
+    park_submit, push_request, spawn_io_ring_worker, submit_on_park,
 };
 
 const REFUSED: &str = "real_ring: the worker was refused. This test needs a kernel and a \
@@ -765,4 +766,92 @@ fn a_push_that_is_refused_reports_not_queued() {
     });
     let busy = "the ring is borrowed".to_owned();
     assert_eq!(all(&rx), [Got::NotQueued(busy, 1u8)]);
+}
+
+#[test]
+fn an_entry_that_posts_no_completion_on_success_is_refused() {
+    const REFUSAL: &str =
+        "IOSQE_CQE_SKIP_SUCCESS is refused: a success of the entry would post no completion";
+    let (handle, thread) = worker::<Entry>();
+    let (report, rx) = reporter();
+    let nop = Nop::new().build().flags(Flags::SKIP_SUCCESS);
+    // SAFETY: a no-op has no address in it.
+    let sent = unsafe { handle.send_io_with(nop, 1u8, report) };
+    assert!(sent.is_ok(), "{sent:?}");
+    let refused = Got::NotQueued(REFUSAL.to_owned(), 1u8);
+    assert_eq!(rx.recv_timeout(LIMIT), Ok(refused));
+
+    // With another flag beside it, and through `send_io`.
+    let nop = Nop::new().build();
+    let nop = nop.flags(Flags::ASYNC | Flags::SKIP_SUCCESS);
+    // SAFETY: a no-op has no address in it.
+    let sent = block_on(unsafe { handle.send_io(nop) });
+    assert!(
+        matches!(&sent, Err(SendIoError::NotQueued(err)) if err.to_string() == REFUSAL),
+        "{sent:?}"
+    );
+    // Another flag alone is not refused.
+    let nop = Nop::new().build().flags(Flags::ASYNC);
+    // SAFETY: a no-op has no address in it.
+    let sent = block_on(unsafe { handle.send_io(nop) });
+    assert!(matches!(sent, Ok(0)), "{sent:?}");
+    drop(handle);
+    ended_ok(thread);
+
+    let (handle, thread) = worker::<Entry128>();
+    let nop = Entry128::from(Nop::new().build()).flags(Flags::SKIP_SUCCESS);
+    // SAFETY: a no-op has no address in it.
+    let sent = block_on(unsafe { handle.send_io(nop) });
+    assert!(matches!(sent, Err(SendIoError::NotQueued(_))), "{sent:?}");
+    drop(handle);
+    ended_ok(thread);
+}
+
+/// The caller drops its file while the write is queued, and opens another
+/// one, which would get the number of a closed descriptor. The bytes land in
+/// the first file.
+#[test]
+fn a_write_keeps_its_file_when_the_caller_drops_it() {
+    let dir = tempfile::tempdir().expect("make a directory");
+    let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+    let (handle, request_rx) = channel_handle(4);
+    let (ring_fd, thread) = worker_with_submit(request_rx, |uring| park_submit(uring, 3));
+    // SAFETY: a no-op has no address in it.
+    let sent = block_on(unsafe { handle.send_io(Nop::new().build()) });
+    assert!(matches!(sent, Ok(0)), "{sent:?}");
+    let saved = refuse_submits(ring_fd);
+
+    let file = Arc::new(File::create(&first).expect("create the first file"));
+    let (report, rx) = reporter();
+    let sent = handle.write_at(file.clone(), b"data".to_vec(), 0, report);
+    assert!(sent.is_ok(), "{sent:?}");
+    drop(file);
+    let _other = File::create(&second).expect("create the second file");
+    put_fd(&saved, ring_fd);
+    match rx.recv_timeout(LIMIT) {
+        Ok(Got::Done(4, (_, buf))) => assert_eq!(buf, b"data"),
+        other => panic!("not four bytes written in the limit: {other:?}"),
+    }
+    assert_eq!(std::fs::read(&first).expect("read the first file"), b"data");
+    assert_eq!(std::fs::read(&second).expect("read the second file"), b"");
+    drop(handle);
+    ended_ok(thread);
+}
+
+#[test]
+fn a_read_at_an_offset_fills_the_buffer_that_comes_back() {
+    let dir = tempfile::tempdir().expect("make a directory");
+    let path = dir.path().join("file");
+    std::fs::write(&path, b"abcdef").expect("write the file");
+    let (handle, thread) = worker::<Entry128>();
+    let file = Arc::new(File::open(&path).expect("open the file"));
+    let (report, rx) = reporter();
+    let sent = handle.read_at(file, vec![0u8; 3], 2, report);
+    assert!(sent.is_ok(), "{sent:?}");
+    match rx.recv_timeout(LIMIT) {
+        Ok(Got::Done(3, (_, buf))) => assert_eq!(buf, b"cde"),
+        other => panic!("not three bytes read in the limit: {other:?}"),
+    }
+    drop(handle);
+    ended_ok(thread);
 }

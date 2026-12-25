@@ -16,8 +16,7 @@ use tokio::sync::mpsc;
 use tokio::task::LocalSet;
 
 use super::{
-    Completion, IoRingHandle, IoRingRequest, NotSentReason, Refusals, Reply, SendIoError,
-    drop_tasks,
+    Completion, IoRingHandle, IoRingRequest, NotSentReason, Reply, SendIoError, drop_tasks,
 };
 
 /// The bound of each wait of these tests.
@@ -300,17 +299,6 @@ fn the_handle_is_send_sync_and_clone() {
     // SAFETY: a no-op has no address in it, and the future is never polled.
     let future = unsafe { clone.send_io(Nop::new().build()) };
     send(&future);
-}
-
-#[test]
-fn a_refusal_that_lasts_is_logged_at_few_of_its_submits() {
-    let refusals = Refusals::default();
-    let refused: io::Result<usize> = Err(io::Error::other("refused"));
-    let logged: Vec<u64> = (0..1000).filter_map(|_| refusals.note(&refused)).collect();
-    assert_eq!(logged, [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]);
-    // A submit that the kernel takes starts a new row.
-    assert_eq!(refusals.note(&Ok(0usize)), None);
-    assert_eq!(refusals.note(&refused), Some(1));
 }
 
 #[test]
