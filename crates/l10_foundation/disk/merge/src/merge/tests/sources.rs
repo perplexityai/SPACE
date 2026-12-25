@@ -61,6 +61,25 @@ fn low_gain() -> Outcome {
 }
 
 #[tokio::test]
+async fn mappings_that_sum_to_the_most_a_u64_holds_are_merged() {
+    let mut v = Volume::new(six());
+    v.config.pick.start_above = 6;
+    v.config.pick.mappings = Some(MappingsStart {
+        start_above: 1,
+        least_gain_per_cent: 30,
+    });
+    v.restart().unwrap();
+    // The run holds all the mappings of the list.
+    v.list[1].mappings = u64::MAX - 1;
+    v.list[2].mappings = 1;
+    let act = v.decide().expect("a build");
+    let ActKind::Build(request) = act.kind() else {
+        panic!("not a build");
+    };
+    assert_eq!(request.least_gain.unwrap().run_mappings, u64::MAX);
+}
+
+#[tokio::test]
 async fn the_mappings_and_the_digest_reach_the_build_request() {
     let mut list = six();
     for (mappings, layer) in (100..).zip(&mut list) {

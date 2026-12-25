@@ -4,7 +4,7 @@
 
 ## What the caller gives
 
-`ServedLists` says which volumes are served. For each it gives the directory, the list of layers, the fence number, whether the record marks the volume as moved an `epoch`, a number that grows each time the volume is served anew, and an `ended` flag, one for each serving, that the caller sets when the serving ends. Its `changes` channel says when any of that changed. The caller also fills the merge's `Helper`, `Registry`, `Uploader` and `LayerIds`, and hands over one `HelperGate`.
+`ServedLists` says which volumes are served. For each it gives the directory, the list of layers, the fence number, whether the record marks the volume as moved, an `epoch`, a number that grows each time the volume is served anew, and an `ended` flag, one for each serving, that the caller sets when the serving ends. Its `changes` channel says when any of that changed. The caller also fills the merge's `Helper`, `Registry`, `Uploader` and `LayerIds`, and hands over one `HelperGate`.
 
 `with_served` calls back under the lock that guards the volume's list, and the driver takes its own lock inside that call. So a caller may hold its list lock while it calls a method of `Driver`. It takes no other order of the two.
 
@@ -22,7 +22,7 @@ A volume that comes back with a new directory leaves the job file, the merged fi
 
 `Driver::run` takes up each volume, with the moved flag, and then repeats decide, act and commit. Volumes are asked fullest list first. Acts of different volumes run side by side. Run one `run` per `Driver`.
 
-Seals stay with the caller: `ready_merge` gives the offer, and the caller answers `adopted`, `refused` or `not_taken`. `list_cut`, `drop_job` and `moved` pass the merge's calls through.
+Seals stay with the caller: `ready_merge` gives the offer, and the caller answers `adopted`, `refused` or `not_taken`. `list_cut`, `drop_job` and `moved` pass the merge's calls through. So after a move, a `drop_job`, or a `list_cut` that takes a layer of the run, is refused with the merge's `DropAfterMove`.
 
 | Case | Asked again |
 |---|---|

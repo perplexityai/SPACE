@@ -1,16 +1,21 @@
 use std::collections::BTreeMap;
-use std::io;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use std::{fs, io};
 
-use pplx_space_disk_merge::MAX_LAYERS;
+use pplx_space_disk_merge::{
+    BuildOutcome, BuildRequest, Config, Helper, HelperGate, JOB_FILE, MAX_LAYERS,
+};
 use pplx_space_metrics_emit::test_capture::{CounterCaptureGuard, capture_counters_guard};
 use pplx_space_observability::test_capture::ensure_scoped_capture_safe;
+use tokio::time::sleep;
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
 use crate::stand_in::{Call, LIST_VERSION, Mode, Process, World, volume};
-use crate::{ALARM_LAYERS, ALARM_METRIC};
+use crate::{ALARM_LAYERS, ALARM_METRIC, Driver, Error, ServedLists};
 
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -899,5 +904,207 @@ async fn a_serving_given_a_flag_that_is_set_is_not_driven() {
     world.next_epoch_with_the_same_flag(one);
     pass(180 * MINUTE).await;
     assert_eq!(traces(&world, one), before);
+    process.stop().await;
+}
+
+const SECOND: Duration = Duration::from_secs(1);
+const TWO_HOURS: Duration = Duration::from_secs(7200);
+
+// The act must end at the move, long before its own limit of 1 minute or 1
+// hour would end it.
+#[tokio::test(start_paused = true)]
+async fn a_move_ends_the_running_act_at_once() {
+    for by_record in [true, false] {
+        for call in [Call::Build, Call::Register, Call::Upload] {
+            let world = World::new();
+            let one = volume(1);
+            world.serve(one, 220);
+            world.set(one, call, Mode::Hang);
+            let process = world.start();
+            world.until(one, call, 1).await;
+            let files = world.files(one);
+            assert!(world.dropped(one, call).is_empty());
+
+            if by_record {
+                world.mark_moved(one);
+            } else {
+                process.moved(one, 0).unwrap();
+            }
+            sleep(5 * SECOND).await;
+            let ended = world.dropped(one, call).len();
+            assert_eq!(ended, 1, "{call:?}, told by the record: {by_record}");
+
+            sleep(TWO_HOURS).await;
+            assert_eq!(world.times(one, call).len(), 1, "{call:?}");
+            assert_eq!(world.files(one), files, "{call:?}");
+            process.stop().await;
+        }
+    }
+}
+
+// The step failed before the move and would work after it.
+#[tokio::test(start_paused = true)]
+async fn a_move_in_the_record_ends_the_retries() {
+    for call in [Call::Build, Call::Register, Call::Upload] {
+        let world = World::new();
+        let one = volume(1);
+        world.serve(one, 220);
+        world.set(one, call, Mode::Fail);
+        let process = world.start();
+        world.until(one, call, 1).await;
+        sleep(SECOND).await;
+        let files = world.files(one);
+        let uploads = world.times(one, Call::Upload).len();
+
+        world.mark_moved(one);
+        world.set(one, call, Mode::Answer);
+        sleep(TWO_HOURS).await;
+        assert_eq!(world.times(one, call).len(), 1, "{call:?}");
+        assert_eq!(world.times(one, Call::Upload).len(), uploads, "{call:?}");
+        assert_eq!(world.files(one), files, "{call:?}");
+        assert_eq!(process.offer(one, 0), None, "{call:?}");
+        process.stop().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_move_in_the_record_takes_the_offer_back() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 220);
+    let process = world.start();
+    world.until(one, Call::Upload, 1).await;
+    sleep(SECOND).await;
+    assert!(process.offer(one, 0).is_some());
+    let files = world.files(one);
+
+    world.mark_moved(one);
+    sleep(5 * SECOND).await;
+    assert_eq!(process.offer(one, 0), None);
+    assert_eq!(world.files(one), files);
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_run_goes_on_where_the_first_was_dropped() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 100);
+    world.set(one, Call::Build, Mode::Hang);
+    let process = world.start();
+    world.until(one, Call::Build, 1).await;
+    let driver = Arc::clone(&process.driver);
+    process.stop().await;
+
+    world.set(one, Call::Build, Mode::Answer);
+    let again = Arc::clone(&driver);
+    let task = tokio::spawn(async move { again.run().await });
+    sleep(600 * SECOND).await;
+    assert_eq!(world.times(one, Call::Build).len(), 2);
+    assert!(driver.ready_merge(one, 0).unwrap().is_some());
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clear_that_fails_is_asked_again_later_and_later() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 100);
+    world.set(one, Call::Register, Mode::Fail);
+    world.set(one, Call::Clear, Mode::Fail);
+    let process = world.start();
+    sleep(TWO_HOURS).await;
+    let times = world.times(one, Call::Clear);
+    let gaps: Vec<u64> = times
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).as_secs())
+        .collect();
+    assert!(gaps.len() > 3, "{gaps:?}");
+    assert!(gaps.is_sorted(), "{gaps:?}");
+    assert!(gaps[0] >= 60, "{gaps:?}");
+    assert!((900..=901).contains(gaps.last().unwrap()), "{gaps:?}");
+    assert_eq!(world.times(one, Call::Build).len(), 1);
+
+    world.set(one, Call::Register, Mode::Answer);
+    world.set(one, Call::Clear, Mode::Answer);
+    sleep(TWO_HOURS).await;
+    assert!(process.offer(one, 0).is_some());
+    process.stop().await;
+}
+
+/// Its first build leaves a directory in the place of the job file, so no
+/// write of the job goes through.
+struct Breaks {
+    world: Arc<World>,
+    done: AtomicBool,
+}
+
+impl Helper for Breaks {
+    async fn build(&self, request: &BuildRequest) -> BuildOutcome {
+        let outcome = self.world.build(request).await;
+        if !self.done.swap(true, Ordering::Relaxed) {
+            let path = request.directory.join(JOB_FILE);
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("x"), b"x").unwrap();
+        }
+        outcome
+    }
+}
+
+// The write fails first at the commit of the build, then at each decide.
+#[tokio::test(start_paused = true)]
+async fn a_job_file_that_takes_no_write_is_tried_again() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 100);
+    let helper = Breaks {
+        world: Arc::clone(&world),
+        done: AtomicBool::new(false),
+    };
+    let driver = Arc::new(Driver::new(
+        Arc::clone(&world),
+        Arc::new(helper),
+        Arc::clone(&world),
+        Arc::clone(&world),
+        world.clone(),
+        HelperGate::new(NonZeroUsize::MIN),
+        Config::default(),
+    ));
+    let running = Arc::clone(&driver);
+    let task = tokio::spawn(async move { running.run().await });
+    sleep(600 * SECOND).await;
+    assert_eq!(world.times(one, Call::Build).len(), 1);
+    assert!(world.times(one, Call::Register).is_empty());
+
+    let mut directory = None;
+    world.with_served(one, &mut |served| {
+        directory = Some(served.directory.to_owned());
+    });
+    fs::remove_dir_all(directory.unwrap().join(JOB_FILE)).unwrap();
+    sleep(600 * SECOND).await;
+    assert_eq!(world.times(one, Call::Build).len(), 2);
+    assert!(driver.ready_merge(one, 0).unwrap().is_some());
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drop_of_a_moved_volume_is_refused_and_changes_no_file() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 100);
+    world.set(one, Call::Build, Mode::Hang);
+    let process = world.start();
+    world.until(one, Call::Build, 1).await;
+    let files = world.files(one);
+
+    process.moved(one, 0).unwrap();
+    assert!(matches!(
+        process.driver.drop_job(one, 0),
+        Err(Error::Merge(pplx_space_disk_merge::Error::DropAfterMove))
+    ));
+    sleep(TWO_HOURS).await;
+    assert_eq!(world.files(one), files);
+    assert!(world.times(one, Call::Clear).is_empty());
     process.stop().await;
 }

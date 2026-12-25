@@ -540,3 +540,20 @@ async fn a_stop_during_an_act_costs_one_try_and_a_full_gate_none() {
         "{committed:?}"
     );
 }
+
+#[tokio::test]
+async fn the_clear_of_a_given_up_job_counts_its_tries_from_zero() {
+    let mut v = Volume::new(six());
+    v.to(Stage::Registered).await;
+    for _ in 0..2 {
+        v.world.fail_next(Fault::Fail);
+        assert!(matches!(v.step().await, Some(Committed::Retry { .. })));
+    }
+    v.world.fail_next(Fault::Fail);
+    assert!(matches!(v.step().await, Some(Committed::Dropped { .. })));
+    v.world.fail_next(Fault::Fail);
+    assert!(matches!(
+        v.step().await,
+        Some(Committed::Retry { tries: 1, .. })
+    ));
+}
