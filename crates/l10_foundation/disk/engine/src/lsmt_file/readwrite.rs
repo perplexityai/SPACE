@@ -406,6 +406,8 @@ impl LSMTFile {
     // NOTE: the lower_layers order is as following:
     // [top layer, top - 1 layer, ... , bottom layer].
     // Top means the newest (the direct parent of upper) and the bottom means the oldest (base layer).
+    /// Do not write an older file object of the same two files after this call, and have no write of
+    /// it waiting: a write that this file has acknowledged could be lost.
     pub async fn open(
         rw_data_file: Arc<dyn VirtualFile>,
         rw_index_file: Option<Arc<dyn VirtualFile>>,
