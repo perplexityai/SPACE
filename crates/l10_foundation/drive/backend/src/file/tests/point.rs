@@ -3,6 +3,7 @@ use std::io;
 use nix::errno::Errno;
 
 use super::discard::is_not_empty;
+use super::retire::write_record;
 use super::*;
 use crate::file::counter::SAVE_COUNTER_TEMPORARY_NAME;
 use crate::file::point::{CLONE_IN_A_TEST, CloneInATest};
@@ -305,6 +306,34 @@ fn a_drive_that_is_not_there_has_no_point_to_take_put_back_or_list_and_a_drop_pa
         assert!(matches!(answer, Ok(())), "{case}, drop: {answer:?}");
         assert_eq!(host.listing(), before, "{case}: the host changed");
     }
+}
+
+/// What `retire` leaves when it stops after the record: the drive is
+/// retired, and its directory and its points are still there. Only the
+/// record tells the calls that no drive is there.
+#[test]
+fn a_drive_that_retire_left_whole_has_no_point_to_take_put_back_or_list_and_a_drop_passes() {
+    let host = with_point();
+    write_record(&host);
+    let before = host.listing();
+    let answer = take(&host, "save-2");
+    assert!(
+        matches!(answer, Err(DriveError::Missing)),
+        "take: {answer:?}"
+    );
+    let answer = put_back(&host, POINT);
+    assert!(
+        matches!(answer, Err(DriveError::Missing)),
+        "put back: {answer:?}"
+    );
+    let answer = points(&host);
+    assert!(
+        matches!(answer, Err(DriveError::Missing)),
+        "list: {answer:?}"
+    );
+    let answer = drop_point(&host, POINT);
+    assert!(matches!(answer, Ok(())), "drop: {answer:?}");
+    assert_eq!(host.listing(), before, "the host changed");
 }
 
 /// With no root the answer is `Missing`, as that of every call is.
@@ -725,6 +754,56 @@ fn put_point_back_lets_go_of_the_pin_and_the_next_prepare_pins_the_new_file() {
     drive.check().unwrap();
 }
 
+/// A put back that stops part of the way leaves no pin either. Here the
+/// clone fails, after the raise.
+#[test]
+fn a_put_back_whose_clone_fails_after_the_raise_leaves_no_pin() {
+    let host = with_point();
+    let mut drive = host.drive();
+    drive.prepare().unwrap();
+    let mut lock = host.lock();
+    refuse_clones();
+
+    let answer = drive.put_point_back(&mut lock, POINT);
+    assert!(
+        matches!(&answer, Err(error) if is_the_refusal(error)),
+        "{answer:?}"
+    );
+    assert_eq!(counter_of(&host), 2, "the raise did not come first");
+    assert!(
+        matches!(drive.pinned(), Err(DriveError::NotPrepared)),
+        "the handle kept the descriptor from before the put back"
+    );
+}
+
+/// Here the last sync fails, after the rename: the file is the new one and
+/// the counter is raised. The old file has no name, so a descriptor of it
+/// is of no use.
+#[test]
+fn a_put_back_whose_directory_is_not_synced_leaves_no_pin() {
+    let host = with_point();
+    let taken = fs::read(host.file()).unwrap();
+    write_later(&host);
+    let mut drive = host.drive();
+    drive.prepare().unwrap();
+    let old = id_of(&host.file());
+    let mut lock = host.lock();
+
+    FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    let answer = drive.put_point_back(&mut lock, POINT);
+    let was_reached = !FAIL_NEXT_DIRECTORY_SYNC.take();
+    assert!(matches!(&answer, Err(error) if is_io(error)), "{answer:?}");
+    assert!(was_reached, "the put back synced no directory");
+    assert_ne!(id_of(&host.file()), old, "the file is the old one");
+    assert_eq!(fs::read(host.file()).unwrap(), taken);
+    assert_eq!(counter_of(&host), 2);
+    assert_eq!(host.names(), names_with(&[POINT]));
+    assert!(
+        matches!(drive.pinned(), Err(DriveError::NotPrepared)),
+        "the handle kept the descriptor from before the put back"
+    );
+}
+
 #[test]
 fn another_handle_that_pinned_the_old_file_is_told_that_it_was_replaced() {
     let host = with_point();
@@ -781,6 +860,79 @@ fn put_point_back_refuses_a_point_that_is_not_one_regular_file_with_one_name() {
         fs::remove_file(point_file(host, POINT)).unwrap();
         fs::create_dir(point_file(host, POINT)).unwrap();
     });
+}
+
+/// A put back on a drive with one thing wrong, after `prepare`: the answer,
+/// and that nothing on the host changed and the handle kept its pin.
+fn assert_put_back_refused_with_the_pin_kept(
+    case: &str,
+    wrong: impl FnOnce(&Host),
+    want: impl Fn(&DriveError) -> bool,
+) {
+    let host = with_point();
+    let mut drive = host.drive();
+    drive.prepare().unwrap();
+    let pinned = pinned_inode(&drive);
+    let mut lock = host.lock();
+    wrong(&host);
+    let before = host.listing();
+    let answer = drive.put_point_back(&mut lock, POINT);
+    assert!(
+        matches!(&answer, Err(error) if want(error)),
+        "{case}: {answer:?}"
+    );
+    assert_eq!(host.listing(), before, "{case}: the host changed");
+    assert_eq!(pinned_inode(&drive), pinned, "{case}: the pin moved");
+}
+
+#[test]
+fn put_point_back_refuses_a_drives_file_that_is_absent_a_link_or_has_two_names() {
+    assert_put_back_refused_with_the_pin_kept(
+        "no file",
+        |host| fs::remove_file(host.file()).unwrap(),
+        is_missing,
+    );
+    assert_put_back_refused_with_the_pin_kept("a symbolic link", Host::link_file, is_unsafe);
+    assert_put_back_refused_with_the_pin_kept(
+        "a second name",
+        |host| fs::hard_link(host.file(), host.outside("second.img")).unwrap(),
+        is_unsafe,
+    );
+}
+
+#[test]
+fn put_point_back_fails_and_changes_nothing_when_the_counter_is_at_its_last_number() {
+    assert_put_back_refused_with_the_pin_kept(
+        "the last number",
+        |host| fs::write(host.counter(), format!("{}\n", u64::MAX)).unwrap(),
+        is_io,
+    );
+}
+
+/// The pipe has no writer: an open that waits for one would not come back.
+/// The calls run on a thread of their own, so that the test fails then and
+/// does not hang.
+#[test]
+fn take_point_and_put_point_back_do_not_wait_on_a_pipe_at_the_drives_file() {
+    let host = with_point();
+    host.put_fifo_at_file();
+    let before = host.listing();
+    let (answered, answers) = mpsc::channel();
+    let root = host.root.clone();
+    std::thread::spawn(move || {
+        let mut drive = FileDrive::new(&root, DIRECTORY, false).unwrap();
+        let mut lock = drive.lock().unwrap();
+        let taken = drive.take_point(&mut lock, "save-2");
+        let put = drive.put_point_back(&mut lock, POINT);
+        // The test is gone when it did not wait this long.
+        let _ = answered.send((taken, put));
+    });
+    let (taken, put) = answers
+        .recv_timeout(START_BOUND)
+        .expect("a call did not come back from the pipe");
+    assert!(matches!(taken, Err(DriveError::Unsafe)), "take: {taken:?}");
+    assert!(matches!(put, Err(DriveError::Unsafe)), "put back: {put:?}");
+    assert_eq!(host.listing(), before, "the host changed");
 }
 
 #[test]
