@@ -508,3 +508,81 @@ async fn known_limit_an_object_opened_before_the_seal_does_not_see_the_flag() {
     assert_eq!(data.len(), sealed.len());
     assert!(data[BLOCK as usize..][..512] == [9u8; 512]);
 }
+
+/// Writes one block of the byte `block + 1` at each of `blocks`, in that order.
+async fn write_blocks(file: &LSMTFile, blocks: &[u64]) {
+    for &block in blocks {
+        let data = vec![u8::try_from(block).unwrap() + 1; BLOCK as usize];
+        assert_eq!(
+            file.write_at(block * BLOCK, &data).await.unwrap(),
+            data.len()
+        );
+    }
+}
+
+/// The offset, the length and the physical offset of each record, in sectors.
+fn places(records: &[SegmentMapping]) -> Vec<(u64, u32, u64)> {
+    records
+        .iter()
+        .map(|m| (m.offset(), m.length(), m.moffset))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_seal_joins_the_mappings_that_are_adjacent_in_both_places() {
+    let upper = Upper::created(RwLayout::LogStructured, SIZE).await;
+    let file = upper.open(vec![]).await.unwrap();
+    write_blocks(&file, &[0, 1]).await;
+    assert_eq!(upper_mappings(&file).await.len(), 2);
+    file.close_seal().await.unwrap();
+    assert_eq!(places(&sealed_records(&upper).await), [(0, 16, 8)]);
+}
+
+#[tokio::test]
+async fn a_seal_does_not_join_mappings_whose_data_is_not_adjacent() {
+    let upper = Upper::created(RwLayout::LogStructured, SIZE).await;
+    let file = upper.open(vec![]).await.unwrap();
+    write_blocks(&file, &[1, 0, 3, 4]).await;
+    file.close_seal().await.unwrap();
+    assert_eq!(
+        places(&sealed_records(&upper).await),
+        [(0, 8, 16), (8, 8, 8), (24, 16, 24)]
+    );
+}
+
+#[tokio::test]
+async fn a_seal_of_more_records_than_the_limit_writes_nothing() {
+    let upper = Upper::created(RwLayout::LogStructured, SIZE).await;
+    let file = upper.open(vec![]).await.unwrap();
+    write_blocks(&file, &[0, 1, 9, 5]).await;
+    let before = fs::read(upper.data_path()).unwrap();
+
+    // Four mappings, three records after the join.
+    assert_message(
+        &refused(file.seal_at_most(2).await),
+        "the index of the seal has 3 records, more than 2",
+    );
+    assert!(fs::read(upper.data_path()).unwrap() == before);
+    assert_message(&refused(file.write_at(0, &[1u8; 512]).await), SEALED);
+
+    let file = upper.open(vec![]).await.unwrap();
+    file.seal_at_most(3).await.unwrap();
+    assert_eq!(sealed_records(&upper).await.len(), 3);
+}
+
+#[tokio::test]
+async fn a_seal_of_a_file_of_4_tib_has_the_records_of_the_whole_file() {
+    const TIB: u64 = 1 << 40;
+    let upper = Upper::created(RwLayout::LogStructured, 4 * TIB).await;
+    let file = upper.open(vec![]).await.unwrap();
+    for offset in [0, 2 * TIB, 3 * TIB] {
+        assert_eq!(file.write_at(offset, &[1u8; 512]).await.unwrap(), 512);
+    }
+    file.close_seal().await.unwrap();
+    let offsets: Vec<u64> = sealed_records(&upper)
+        .await
+        .iter()
+        .map(SegmentMapping::offset)
+        .collect();
+    assert_eq!(offsets, [0, 2 * TIB / 512, 3 * TIB / 512]);
+}

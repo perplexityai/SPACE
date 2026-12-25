@@ -29,9 +29,10 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use crate::lsmt_file::io::vfile_io::{DirectRead, DirectWrite, FileReader, FileWriter, read_exact};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
+use crate::lsmt_file::types::MAX_SEALED_INDEX_MAPPINGS;
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{
-    ComboIndex, LogIndex, MutableIndex, ReadOnlyIndex, Segment, SegmentMapping,
+    ComboIndex, LogIndex, MutableIndex, ReadOnlyIndex, Segment, SegmentMapping, compress_raw_index,
 };
 
 /// Not in the ported source: the largest `max_io_size`, in bytes. One piece of a write is
@@ -1466,6 +1467,11 @@ impl LSMTFile {
     /// digest of all of it (a log-structured upper that held no data when it was made or
     /// opened), and `None` elsewhere.
     pub async fn close_seal(&self) -> Result<Option<LayerDescriptor>> {
+        self.seal_at_most(MAX_SEALED_INDEX_MAPPINGS).await
+    }
+
+    /// [`Self::close_seal`] for an index of at most `limit` records.
+    pub(super) async fn seal_at_most(&self, limit: u64) -> Result<Option<LayerDescriptor>> {
         ensure!(
             !self.sealed.swap(true, Ordering::SeqCst),
             "File has already been sealed."
@@ -1485,21 +1491,28 @@ impl LSMTFile {
         joined(tokio::spawn(async move {
             let _counted = counted;
             let _exclusive = exclusive;
-            file.write_seal().await
+            file.write_seal(limit).await
         }))
         .await
     }
 
     /// The writes of [`Self::close_seal`], which calls it from a task of its own.
-    async fn write_seal(&self) -> Result<Option<LayerDescriptor>> {
+    async fn write_seal(&self, limit: u64) -> Result<Option<LayerDescriptor>> {
         self.flush_group_commit().await?;
 
         let virtual_size = self.virtual_size.load(Ordering::Acquire);
-        let query = Segment::new(0, (virtual_size.div_ceil(ALIGNMENT)) as u32);
+        let end_blk = virtual_size.div_ceil(ALIGNMENT);
         let mut compact_index = Vec::new();
         {
             let idx = self.index.read().await;
-            idx.upper.lookup(query, &mut compact_index);
+            // Not in the ported source: one query for each 4,294,967,295 sectors.
+            let mut blk = 0;
+            while blk < end_blk {
+                let count = u32::try_from(end_blk - blk).unwrap_or(u32::MAX);
+                idx.upper
+                    .lookup(Segment::new(blk, count), &mut compact_index);
+                blk += u64::from(count);
+            }
         }
         for m in &mut compact_index {
             m.tag = 0;
@@ -1507,6 +1520,9 @@ impl LSMTFile {
                 m.moffset = NO_PHYSICAL_OFFSET;
             }
         }
+        // Not in the ported source: mappings that are adjacent become one record.
+        compress_raw_index(&mut compact_index);
+        ensure_index_fits(compact_index.len(), limit)?;
 
         // Append the sealed index right after committed data. For hybrid uppers
         // that may have preallocated beyond committed writes, use the logical
@@ -1796,6 +1812,15 @@ pub(super) async fn write_layer_tail(
     LSMTFile::absorb_seal_bytes(tracker, trailer_offset, &trailer_buf);
 
     Ok(trailer_offset + 4096)
+}
+
+/// Not in the ported source: refuses an index of more than `limit` records.
+fn ensure_index_fits(count: usize, limit: u64) -> Result<()> {
+    ensure!(
+        u64::try_from(count).is_ok_and(|count| count <= limit),
+        "the index of the seal has {count} records, more than {limit}"
+    );
+    Ok(())
 }
 
 /// Not in the ported source, which does not look at the count of a write of the seal.
