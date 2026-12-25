@@ -156,7 +156,7 @@ impl StandIn {
 
 /// A store wired like production, attempt log lines included, apart from
 /// its time limits, a short retry backoff and the smallest part size.
-fn store_that_logs(timeouts: S3Timeouts) -> S3ObjectStore {
+pub(crate) fn store_that_logs(timeouts: S3Timeouts) -> S3ObjectStore {
     let attempts = AttemptObserver::logging();
     let conf = s3_base_config(timeouts, DEFAULT_POOL_IDLE_TIMEOUT, attempts.clone())
         .retry_config(RetryConfig::standard().with_initial_backoff(Duration::from_millis(10)))

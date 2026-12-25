@@ -1,5 +1,6 @@
-//! What an error and a log line say of a read that the store refused,
-//! against an in-process S3 stand-in, over real HTTP.
+//! What an error and a log line say of a read that the store refused, or
+//! that came back damaged, against an in-process S3 stand-in, over real
+//! HTTP.
 //!
 //! Every credential here is made up. The stand-in writes them into its
 //! answers as a store can, and the tests look for them, in each form that a
@@ -12,13 +13,18 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
+use pplx_space_metrics_emit::test_capture::capture_counters_guard;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 
+use crate::refused_request_tests::store_that_logs;
 use crate::test_support::{Recorder, every_class, serve, store, target};
-use crate::{ObjectCredentials, ObjectStore, ObjectStoreError};
+use crate::{
+    DecodeAdmission, DecodeAdmissionError, DecodeGuard, FinishingWrite, ObjectCredentials,
+    ObjectStore, ObjectStoreError,
+};
 
 pub(crate) const KEY_ID: &str = "MADEUPKEYID7731QXZ4";
 pub(crate) const SECRET: &str = "fake/fake+fake=fake/fake+fake=fake/fake";
@@ -547,6 +553,202 @@ async fn a_request_id_of_another_form_is_not_repeated() {
             for text in outcome.texts() {
                 assert!(!text.contains(request_id), "{name} {read:?}: {text}");
             }
+        }
+    }
+}
+
+/// The object of the damaged reads: 64 bytes of `x`.
+const DATA: [u8; 64] = [b'x'; 64];
+
+/// The checksums of [`DATA`] and of its first 16 bytes, which the SDK
+/// computes from the bytes it reads.
+const COMPUTED: [&str; 4] = [
+    "dbc7ef63",
+    "83e07ea8679f74f0",
+    "00ac78db",
+    "75449766323ae093",
+];
+
+/// A wrong checksum of an answer: the header, its made-up value and the hex
+/// of the bytes that the value decodes to.
+#[derive(Clone, Copy, Debug)]
+struct Wrong {
+    header: &'static str,
+    value: &'static str,
+    hex: &'static str,
+}
+
+/// A stand-in that answers a read of [`DATA`], whole or in part, with
+/// `wrong` as its checksum.
+async fn damaging(wrong: Wrong) -> String {
+    serve(
+        Router::new().fallback(move |headers: HeaderMap| async move {
+            let range = headers
+                .get("range")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("bytes="))
+                .and_then(|span| span.split_once('-'))
+                .map(|(first, last)| {
+                    let first: usize = first.parse().expect("first byte");
+                    let last: usize = last.parse().expect("last byte");
+                    (first, last)
+                });
+            let builder = Response::builder()
+                .header("etag", ETAG)
+                .header(wrong.header, wrong.value);
+            let (builder, body) = match range {
+                Some((first, last)) => (
+                    builder.status(StatusCode::PARTIAL_CONTENT).header(
+                        "content-range",
+                        format!("bytes {first}-{last}/{}", DATA.len()),
+                    ),
+                    DATA[first..=last].to_vec(),
+                ),
+                None => (builder.status(StatusCode::OK), DATA.to_vec()),
+            };
+            builder
+                .body(Body::from(body))
+                .expect("answer of the stand-in")
+        }),
+    )
+    .await
+}
+
+struct Sink;
+
+impl std::io::Write for Sink {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl FinishingWrite for Sink {
+    fn finish(self: Box<Self>) -> std::io::Result<bool> {
+        Ok(false)
+    }
+}
+
+struct Admit;
+
+#[async_trait::async_trait]
+impl DecodeAdmission for Admit {
+    async fn admit(&self, _size: u64) -> Result<Option<DecodeGuard>, DecodeAdmissionError> {
+        Ok(None)
+    }
+}
+
+/// Each way the crate reads the body of an object.
+#[derive(Clone, Copy, Debug)]
+enum Damaged {
+    Bytes,
+    Bounded,
+    Range,
+    File,
+    FileInChunks,
+    Writer,
+}
+
+/// The SDK checks a body against the checksum header of its answer and, on a
+/// mismatch, prints both as hex. The read fails, says that the data is
+/// damaged and repeats neither checksum.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_read_with_a_wrong_checksum_is_refused_as_damaged(
+    #[values(
+        Damaged::Bytes,
+        Damaged::Bounded,
+        Damaged::Range,
+        Damaged::File,
+        Damaged::FileInChunks,
+        Damaged::Writer
+    )]
+    read: Damaged,
+    #[values(
+        Wrong {
+            header: "x-amz-checksum-crc32c",
+            value: "3q2+7w==",
+            hex: "deadbeef",
+        },
+        // 15 bytes, so 30 hex digits.
+        Wrong {
+            header: "x-amz-checksum-crc32c",
+            value: "TUFERVVQS0VZSUQ3NzMx",
+            hex: "4d41444555504b4559494437373331",
+        },
+        Wrong {
+            header: "x-amz-checksum-crc64nvme",
+            value: "ASNFZ4mrze8=",
+            hex: "0123456789abcdef",
+        },
+        Wrong {
+            header: "x-amz-checksum-crc64nvme",
+            value: "TUFERVVQS0VZSUQ3NzMx",
+            hex: "4d41444555504b4559494437373331",
+        }
+    )]
+    wrong: Wrong,
+) {
+    let endpoint = damaging(wrong).await;
+    let mut reads = store_that_logs(every_class(
+        Duration::from_secs(15),
+        Duration::from_secs(30),
+    ));
+    if matches!(read, Damaged::FileInChunks) {
+        reads.download_chunk_size = 16;
+        reads.download_reader_concurrency = 2;
+    }
+    let creds = creds();
+    let at = target(&endpoint);
+    let dir = tempfile::tempdir().expect("directory for the download");
+    let dst = dir.path().join("object");
+
+    let capture = capture_counters_guard();
+    let (result, lines) = logged(async {
+        match read {
+            Damaged::Bytes => reads.get_bytes(&creds, at).await.map(|_| ()),
+            Damaged::Bounded => reads.get_bytes_bounded(&creds, at, 1024).await.map(|_| ()),
+            Damaged::Range => {
+                let mut buf = vec![0; DATA.len()];
+                reads.get_range_into(&creds, at, ETAG, 0, &mut buf).await
+            }
+            Damaged::File | Damaged::FileInChunks => {
+                reads.get_file(&creds, at, &dst).await.map(|_| ())
+            }
+            Damaged::Writer => reads
+                .get_streamed_to_writer(
+                    &creds,
+                    at,
+                    &Admit,
+                    Box::new(|_| Ok(Box::new(Sink) as Box<dyn FinishingWrite>)),
+                )
+                .await
+                .map(|_| ()),
+        }
+    })
+    .await;
+    let counters = capture.finish();
+    let outcome = Outcome {
+        error: result.expect_err("damaged data is refused"),
+        lines,
+    };
+
+    let damaged = "body checksum mismatch: the data read is damaged";
+    let text = outcome.error.to_string();
+    assert!(text.contains(damaged), "{read:?}: {text}");
+    let line = outcome.line("S3 request attempt failed");
+    assert!(line.contains(damaged), "{read:?}: {line}");
+
+    let mut texts = outcome.texts();
+    assert!(!counters.is_empty(), "{read:?}: no metric was counted");
+    texts.extend(counters.iter().flat_map(|counter| counter.tags.clone()));
+    let values = [wrong.value, wrong.hex, "expected body checksum"];
+    for value in values.into_iter().chain(COMPUTED) {
+        for text in &texts {
+            assert!(!text.contains(value), "{read:?}: {value:?} in {text:?}");
         }
     }
 }

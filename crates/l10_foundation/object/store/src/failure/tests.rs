@@ -175,7 +175,7 @@ fn a_cause_of_plain_words_is_kept() {
 
 #[test]
 fn a_cause_that_is_not_plain_words_is_not_shown() {
-    let long_word = "f".repeat(33);
+    let long_word = "g".repeat(33);
     for hidden in [
         "failed to apply endpoint http://made-up:made-up-password@198.51.100.7:9000",
         "no host in //made-up:made-up-password@198.51.100.7",
@@ -194,10 +194,53 @@ fn a_cause_that_is_not_plain_words_is_not_shown() {
             "{hidden:?}"
         );
     }
-    let longest_word = "f".repeat(32);
+    let longest_word = "g".repeat(32);
     assert_eq!(cause_chain(&chain(&[longest_word.as_str()])), longest_word);
     let long_text = "word ".repeat(25);
     assert_eq!(cause_chain(&chain(&[long_text.as_str()])), "(not shown)");
+}
+
+#[test]
+fn hex_digits_of_any_length_are_not_shown() {
+    let long = "4d".repeat(16);
+    for hidden in [
+        "ff",
+        "a1b",
+        "deadbeef",
+        "DEADBEEF",
+        "value 0x1f",
+        "digest (0123456789abcdef)",
+        "id_cafe",
+        long.as_str(),
+    ] {
+        let error = chain(&["streaming error", hidden]);
+        assert_eq!(
+            cause_chain(&error),
+            "streaming error: (not shown)",
+            "{hidden:?}"
+        );
+    }
+    for kept in [
+        "Bad file descriptor (os error 9)",
+        "could not be read",
+        "Connection reset by peer (os error 104)",
+    ] {
+        assert_eq!(cause_chain(&chain(&[kept])), kept);
+    }
+}
+
+#[test]
+fn a_checksum_mismatch_reads_as_damaged_data_with_no_value() {
+    // Decimal digits only, so no other rule of a cause hides them.
+    let error = chain(&[
+        "streaming error",
+        "body checksum mismatch. expected body checksum to be 1234 but it was 5678",
+        "under the mismatch",
+    ]);
+    assert_eq!(
+        cause_chain(&error),
+        "streaming error: body checksum mismatch: the data read is damaged"
+    );
 }
 
 #[test]

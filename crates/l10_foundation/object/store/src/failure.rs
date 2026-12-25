@@ -21,9 +21,13 @@
 //! a call the crate says the cause, as the `Display` texts of the error and
 //! of its sources. Most of these texts are fixed words of the HTTP client or
 //! of the operating system. Some are not: a cause can name the endpoint
-//! that the caller configured, or a checksum that the store sent. So each
-//! text of the chain is shown only when it is short and made of plain
-//! words, and is replaced by a fixed word when it is not.
+//! that the caller configured. So each text of the chain is shown only when
+//! it is short and made of plain words, and is replaced by a fixed word
+//! when it is not. A word of hex digits with a letter in it is not plain.
+//!
+//! The text of the SDK for a body that does not match its checksum prints
+//! both checksums as hex, and the store chose one of them and the bytes of
+//! the other. It reads as a fixed text with no value.
 //!
 //! [`StoreFailure`] is the one place that reads an SDK error into text.
 
@@ -55,6 +59,15 @@ const WORD_MAX_LEN: usize = 32;
 
 /// The characters of a cause that is shown, with ASCII letters and digits.
 const CAUSE_MARKS: &[u8] = b" .,:;()[]'_-/";
+
+/// Words of an error text that are also hex digits.
+const HEX_LIKE_WORDS: [&str; 4] = ["add", "bad", "Bad", "be"];
+
+/// In the text of the SDK for a body that does not match its checksum.
+const CHECKSUM_MISMATCH: &str = "checksum mismatch";
+
+/// Stands for that text, and ends the chain.
+const DAMAGED_BODY: &str = "body checksum mismatch: the data read is damaged";
 
 /// Stands for one text of a cause chain that is not shown.
 const CAUSE_NOT_SHOWN: &str = "(not shown)";
@@ -90,7 +103,8 @@ pub(crate) const NO_ANSWER: &str = "the call failed with no answer";
 ///
 /// For a call that failed with no answer: its cause, as up to 8 short texts
 /// of plain words. A text of the cause with another form, such as one that
-/// holds a URL, reads `(not shown)`.
+/// holds a URL, reads `(not shown)`. A body that does not match its checksum
+/// reads `body checksum mismatch: the data read is damaged`.
 ///
 /// The `Display` text is the one this crate puts into
 /// [`crate::ObjectStoreError`] and into its logs, such as
@@ -246,7 +260,8 @@ fn is_plain_name(text: &str, max_len: usize, marks: &[u8]) -> bool {
 /// connection, a timeout, a body that was cut. At most
 /// [`CAUSE_MAX_LINKS`] texts are read. A text that is not plain (see
 /// [`is_plain_cause`]) reads `(not shown)`; the texts after it are still
-/// read, so the cause at the end of the chain stays.
+/// read, so the cause at the end of the chain stays. A checksum mismatch
+/// reads [`DAMAGED_BODY`], and nothing under it is read.
 pub(crate) fn cause_chain(error: &(dyn std::error::Error + 'static)) -> String {
     let mut text = String::new();
     let mut next = Some(error);
@@ -259,6 +274,10 @@ pub(crate) fn cause_chain(error: &(dyn std::error::Error + 'static)) -> String {
             text.push_str(": ");
         }
         let link = error.to_string();
+        if link.contains(CHECKSUM_MISMATCH) {
+            text.push_str(DAMAGED_BODY);
+            break;
+        }
         if is_plain_cause(&link) {
             text.push_str(&link);
         } else {
@@ -272,9 +291,9 @@ pub(crate) fn cause_chain(error: &(dyn std::error::Error + 'static)) -> String {
 
 /// Whether `link` is a short text of plain words: at most
 /// [`CAUSE_LINK_MAX_LEN`] characters, each an ASCII letter, a digit or one
-/// of [`CAUSE_MARKS`], no `//`, and no word longer than
-/// [`WORD_MAX_LEN`]. A URL, a header, a query, a text with a line
-/// break and a long digest are not plain.
+/// of [`CAUSE_MARKS`], no `//`, no word longer than [`WORD_MAX_LEN`] and no
+/// word of hex digits (see [`is_hex_word`]). A URL, a header, a query, a
+/// text with a line break, a long word and hex digits are not plain.
 fn is_plain_cause(link: &str) -> bool {
     !link.is_empty()
         && link.len() <= CAUSE_LINK_MAX_LEN
@@ -283,6 +302,23 @@ fn is_plain_cause(link: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || CAUSE_MARKS.contains(&byte))
         && !link.contains("//")
         && link.split(' ').all(|word| word.len() <= WORD_MAX_LEN)
+        && !link
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(is_hex_word)
+}
+
+/// Whether `word` is two or more hex digits, with or without `0x`, at least
+/// one of them a letter, and not one of [`HEX_LIKE_WORDS`]. A word of
+/// decimal digits only is kept: the number of an OS error is one.
+fn is_hex_word(word: &str) -> bool {
+    let digits = word
+        .strip_prefix("0x")
+        .or_else(|| word.strip_prefix("0X"))
+        .unwrap_or(word);
+    digits.len() >= 2
+        && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && digits.bytes().any(|byte| byte.is_ascii_alphabetic())
+        && !HEX_LIKE_WORDS.contains(&word)
 }
 
 #[cfg(test)]
