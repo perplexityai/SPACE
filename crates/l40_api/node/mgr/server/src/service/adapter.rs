@@ -52,6 +52,12 @@ impl NodeManager for NodeManagerService {
     ) -> Result<Response<crate::proto::RequestGuestShutdownResponse>, Status> {
         NodeManagerService::request_guest_shutdown(self, request).await
     }
+    async fn get_volume_capabilities(
+        &self,
+        request: Request<crate::proto::GetVolumeCapabilitiesRequest>,
+    ) -> Result<Response<crate::proto::GetVolumeCapabilitiesResponse>, Status> {
+        self.volume_capabilities_rpc(request).await
+    }
     async fn probe_guest_service(
         &self,
         request: Request<crate::proto::ProbeGuestServiceRequest>,
