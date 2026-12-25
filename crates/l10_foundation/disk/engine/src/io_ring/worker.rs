@@ -166,6 +166,9 @@ pub enum NotSentReason {
     /// As many requests as the channel holds wait for the worker. A later
     /// call can succeed.
     QueueFull,
+    /// The offset given to [read_at](IoRingHandle::read_at) or
+    /// [write_at](IoRingHandle::write_at) is above `i64::MAX`.
+    OffsetTooLarge,
 }
 
 /// How a request ended, before `keep` is put with it.
@@ -615,9 +618,14 @@ impl<S: AsyncIoRingSQE + From<squeue::Entry>> IoRingHandle<S> {
     /// The buffer has no alignment that a file opened with `O_DIRECT` can ask
     /// for.
     ///
-    /// The worker shares the open file and not a copy of its flags. Nobody may
-    /// change the flags of the file after the hand-over: `O_APPEND`, set
-    /// later, sends a write to the end of the file and still reports success.
+    /// The worker shares the open file and not a copy of its flags. The file
+    /// must have no `O_APPEND`, from its open or set later, and nobody may
+    /// change its flags after the hand-over: with `O_APPEND` a write goes to
+    /// the end of the file, not to `offset`, and still reports success.
+    ///
+    /// An `offset` above `i64::MAX` sends nothing: every part comes back with
+    /// [NotSentReason::OffsetTooLarge]. The kernel reads `u64::MAX` as "at the
+    /// position of the file".
     pub fn read_at<F>(
         &self,
         file: Arc<File>,
@@ -631,16 +639,30 @@ impl<S: AsyncIoRingSQE + From<squeue::Entry>> IoRingHandle<S> {
         let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
         let fd = types::Fd(file.as_raw_fd());
         let read = opcode::Read::new(fd, buf.as_mut_ptr(), len).offset(offset);
+        let entry = read.build().into();
+        let keep = (file, buf);
+        if i64::try_from(offset).is_err() {
+            let reason = NotSentReason::OffsetTooLarge;
+            return Err(NotSent {
+                reason,
+                entry,
+                keep,
+                on_completion,
+            });
+        }
         // SAFETY: the kept value owns the file, and the buffer, whose heap
         // memory does not move with the `Vec`. Nothing else can reach either
         // one of the two through it until the closure gets it.
-        unsafe { self.send_io_with(read.build().into(), (file, buf), on_completion) }
+        unsafe { self.send_io_with(entry, keep, on_completion) }
     }
 
     /// Writes `buf` to `file` at `offset`, at most `u32::MAX` bytes. The
     /// result is the number of bytes written, which can be less than
     /// `buf.len()`, or a negated errno. Ownership and alignment are as for
     /// [read_at](Self::read_at).
+    ///
+    /// A file with `O_APPEND`, from its open or set later, takes the bytes at
+    /// its end and not at `offset`, and the write still reports success.
     ///
     /// A write that a caller stops waiting for is still made later: see
     /// [send_io_with](Self::send_io_with).
@@ -657,8 +679,19 @@ impl<S: AsyncIoRingSQE + From<squeue::Entry>> IoRingHandle<S> {
         let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
         let fd = types::Fd(file.as_raw_fd());
         let write = opcode::Write::new(fd, buf.as_ptr(), len).offset(offset);
+        let entry = write.build().into();
+        let keep = (file, buf);
+        if i64::try_from(offset).is_err() {
+            let reason = NotSentReason::OffsetTooLarge;
+            return Err(NotSent {
+                reason,
+                entry,
+                keep,
+                on_completion,
+            });
+        }
         // SAFETY: as in `read_at`.
-        unsafe { self.send_io_with(write.build().into(), (file, buf), on_completion) }
+        unsafe { self.send_io_with(entry, keep, on_completion) }
     }
 }
 

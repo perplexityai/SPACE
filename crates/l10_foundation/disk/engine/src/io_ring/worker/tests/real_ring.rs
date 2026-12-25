@@ -855,3 +855,35 @@ fn a_read_at_an_offset_fills_the_buffer_that_comes_back() {
     drop(handle);
     ended_ok(thread);
 }
+
+/// The kernel reads the offset `u64::MAX` as "at the position of the file".
+#[test]
+fn an_offset_above_the_largest_is_refused_by_read_at_and_write_at() {
+    let dir = tempfile::tempdir().expect("make a directory");
+    let path = dir.path().join("file");
+    std::fs::write(&path, b"abcdef").expect("write the file");
+    let (handle, thread) = worker::<Entry>();
+    let file = File::options().read(true).write(true).open(&path);
+    let file = Arc::new(file.expect("open the file"));
+    for offset in [u64::MAX, 1 << 63] {
+        let (report, _rx) = reporter();
+        let sent = handle.write_at(file.clone(), b"xy".to_vec(), offset, report);
+        let back = sent.expect_err("a write at this offset is refused");
+        assert_eq!(format!("{:?}", back.reason), "OffsetTooLarge");
+        assert_eq!(back.keep.1, b"xy");
+
+        let (report, _rx) = reporter();
+        let sent = handle.read_at(file.clone(), vec![0u8; 3], offset, report);
+        let back = sent.expect_err("a read at this offset is refused");
+        assert_eq!(format!("{:?}", back.reason), "OffsetTooLarge");
+    }
+    // The largest offset itself is sent, and the kernel answers it.
+    let (report, rx) = reporter();
+    let sent = handle.read_at(file, vec![0u8; 3], u64::MAX >> 1, report);
+    assert!(sent.is_ok(), "{sent:?}");
+    let answer = rx.recv_timeout(LIMIT);
+    assert!(matches!(answer, Ok(Got::Done(..))), "{answer:?}");
+    assert_eq!(std::fs::read(&path).expect("read the file"), b"abcdef");
+    drop(handle);
+    ended_ok(thread);
+}
