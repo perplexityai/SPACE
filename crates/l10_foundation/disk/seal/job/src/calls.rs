@@ -1,0 +1,168 @@
+//! The calls a holder of the volume's lock makes.
+
+use crate::file::{self, Loaded};
+use crate::queue::{self, Job, Refused};
+use crate::{
+    Decision, Error, InputError, JobDir, LayerId, Left, NewPoint, PointName, Report, SandboxId,
+    Unsent, VolumeInput,
+};
+
+struct Opened {
+    job: Job,
+    report: Report,
+    /// The file on disk no longer says what `job` says.
+    dirty: bool,
+}
+
+fn open(dir: &JobDir, input: &VolumeInput<'_>, now_ms: u64) -> Result<Opened, Error> {
+    input.check()?;
+    let (mut job, unreadable) = match file::load(dir, input.volume, input.bind_counter)? {
+        Loaded::Job(job) => (job, None),
+        Loaded::Unreadable(reason) => (Job::default(), Some(reason)),
+    };
+    let synced = queue::sync(&mut job.queue, input, now_ms)?;
+    let dirty = unreadable.is_some() || synced.changed();
+    let report = Report {
+        unreadable,
+        dropped_layers: synced.dropped_layers.clone(),
+        dropped_points: synced.dropped_points.clone(),
+    };
+    Ok(Opened { job, report, dirty })
+}
+
+fn save(dir: &JobDir, input: &VolumeInput<'_>, job: Job) -> Result<(), Error> {
+    file::store(dir, input.volume, input.bind_counter, job)?;
+    Ok(())
+}
+
+// Every call takes `now_ms`, the caller's wall clock in milliseconds. A layer
+// seen for the first time is stamped with it.
+
+/// Takes in the layers of a new seal and, if given, a checkpoint name with
+/// its sandbox, its order and the layer it points at. When this returns `Ok`,
+/// the file holds both.
+///
+/// A name is sent on its own, after the rows of the layers queued before it.
+/// It may point at the newest layer of the input, at a layer that is not in
+/// the input, or at no layer. A name is waiting for a sandbox and a layer: the
+/// same three with the same order are not queued twice, and giving them again
+/// is accepted even after newer layers. With another order the call fails with
+/// [`InputError::PointChanged`] and nothing is written. The same name of another
+/// sandbox is another name.
+///
+/// [`Error::Full`] means that nothing was written: neither the name nor the new
+/// layers of this call. The next call that writes takes those layers in.
+pub fn note(
+    dir: &JobDir,
+    input: &VolumeInput<'_>,
+    point: Option<NewPoint>,
+    now_ms: u64,
+) -> Result<Report, Error> {
+    let mut opened = open(dir, input, now_ms)?;
+    if let Some(point) = point {
+        opened.dirty |=
+            queue::note(&mut opened.job.queue, input, point).map_err(|refused| match refused {
+                Refused::Full => Error::Full,
+                Refused::NotNewest(layer) => InputError::PointNotNewest { layer }.into(),
+                Refused::Changed(name) => InputError::PointChanged { name }.into(),
+            })?;
+    }
+    if opened.dirty {
+        save(dir, input, opened.job)?;
+    }
+    Ok(opened.report)
+}
+
+/// Records that these checkpoint names are to be removed for these sandboxes,
+/// after the layers of the input are taken in as [`note`] does. When this
+/// returns `Ok`, the file holds all of it.
+///
+/// Every waiting name of that sandbox equal to a given one is taken out,
+/// whatever layer it points at and whatever its order, so it is never sent.
+/// One removal per sandbox and name is queued behind everything already
+/// queued, also when no such name was waiting: the name may have been sent
+/// and the answer lost. A removal already waiting is not queued twice. No
+/// layer's loss, [`list_cut`] or later name takes a removal out.
+///
+/// [`Error::Full`] means that nothing was written. Removals count with the
+/// waiting names against [`MAX_POINTS`](crate::MAX_POINTS) and
+/// [`MAX_POINT_BYTES`](crate::MAX_POINT_BYTES), as the queue would be after the
+/// whole call.
+///
+/// Owed removals live only in the progress file. If it is lost, unreadable or
+/// from another attachment, they are lost with the waiting names. The
+/// [`Report`] says so for an unreadable file only.
+pub fn drop_points(
+    dir: &JobDir,
+    input: &VolumeInput<'_>,
+    names: &[(SandboxId, PointName)],
+    now_ms: u64,
+) -> Result<Report, Error> {
+    let mut opened = open(dir, input, now_ms)?;
+    opened.dirty |=
+        queue::drop_points(&mut opened.job.queue, names).map_err(|queue::Full| Error::Full)?;
+    if opened.dirty {
+        save(dir, input, opened.job)?;
+    }
+    Ok(opened.report)
+}
+
+/// Says the one thing to do now. `now_ms` is the time on the caller's clock,
+/// in milliseconds.
+pub fn decide(dir: &JobDir, input: &VolumeInput<'_>, now_ms: u64) -> Result<Decision, Error> {
+    let opened = open(dir, input, now_ms)?;
+    let step = queue::decide(&opened.job, dir, input, now_ms);
+    if opened.dirty {
+        save(dir, input, opened.job)?;
+    }
+    Ok(Decision {
+        step,
+        report: opened.report,
+    })
+}
+
+/// Lists the rows, names and removals not yet sent. Writes nothing.
+pub fn unsent(dir: &JobDir, input: &VolumeInput<'_>, now_ms: u64) -> Result<Unsent, Error> {
+    let opened = open(dir, input, now_ms)?;
+    let (layers, points, drops) = queue::unsent(&opened.job.queue, input);
+    Ok(Unsent {
+        layers,
+        points,
+        drops,
+        report: opened.report,
+    })
+}
+
+/// Lists the layers not yet uploaded and marked stored, oldest first. Writes
+/// nothing, so a layer the file has not seen yet is reported as first seen at
+/// `now_ms`.
+pub fn left(dir: &JobDir, input: &VolumeInput<'_>, now_ms: u64) -> Result<Left, Error> {
+    let opened = open(dir, input, now_ms)?;
+    Ok(Left {
+        layers: queue::left(&opened.job.queue),
+        report: opened.report,
+    })
+}
+
+/// Forgets layers that were taken out of the volume's layer list, and every
+/// name that points at them. The input must no longer hold those layers.
+pub fn list_cut(
+    dir: &JobDir,
+    input: &VolumeInput<'_>,
+    removed: &[LayerId],
+    now_ms: u64,
+) -> Result<Report, Error> {
+    let mut opened = open(dir, input, now_ms)?;
+    let listed = |id: &&LayerId| input.layers.iter().any(|layer| layer.id == **id);
+    if let Some(&layer) = removed.iter().find(listed) {
+        return Err(InputError::StillListed { layer }.into());
+    }
+    opened.dirty |= queue::list_cut(&mut opened.job.queue, removed);
+    if opened.dirty {
+        save(dir, input, opened.job)?;
+    }
+    Ok(opened.report)
+}
+
+#[cfg(test)]
+mod tests;

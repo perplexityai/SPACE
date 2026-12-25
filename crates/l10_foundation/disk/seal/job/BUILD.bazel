@@ -1,0 +1,59 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/calls.rs",
+        "src/file.rs",
+        "src/lib.rs",
+        "src/queue.rs",
+        "src/types.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/atomic/file:lib": "pplx_space_atomic_file",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_disk_seal_job",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/atomic/file:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:uuid-1.26.1",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/calls.rs",
+        "src/calls/tests.rs",
+        "src/file.rs",
+        "src/file/tests.rs",
+        "src/lib.rs",
+        "src/queue.rs",
+        "src/queue/tests.rs",
+        "src/test_support.rs",
+        "src/types.rs",
+        "src/types/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/atomic/file:lib": "pplx_space_atomic_file",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_disk_seal_job",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/atomic/file:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:uuid-1.26.1",
+    ],
+)
