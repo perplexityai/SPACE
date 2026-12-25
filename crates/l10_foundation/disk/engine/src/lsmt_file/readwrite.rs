@@ -19,7 +19,7 @@ use crate::lsmt_file::error::{Context, FileError, Result, bail, ensure};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use std::cmp::min;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -247,10 +247,49 @@ impl WriteTask {
     }
 }
 
+impl WriteTask {
+    /// Waits until no task is counted and counts one, in one step, so that two callers
+    /// cannot both get past the wait.
+    async fn alone(tasks: &Arc<watch::Sender<usize>>) -> Result<Self> {
+        let mut seen = tasks.subscribe();
+        loop {
+            seen.wait_for(|count| *count == 0)
+                .await
+                .context("wait for the write tasks")?;
+            let claimed = tasks.send_if_modified(|count| {
+                let free = *count == 0;
+                if free {
+                    *count = 1;
+                }
+                free
+            });
+            if claimed {
+                return Ok(Self(Arc::clone(tasks)));
+            }
+        }
+    }
+}
+
 impl Drop for WriteTask {
     fn drop(&mut self) {
         self.0.send_modify(|count| *count -= 1);
     }
+}
+
+/// The uuids whose undo began to change a file and did not reach the `Ok` of its last
+/// `sync`. Nothing takes one out again but that `Ok`. It holds in this process only.
+static UNFINISHED_UNDOS: parking_lot::Mutex<BTreeSet<Uuid>> =
+    parking_lot::Mutex::new(BTreeSet::new());
+
+/// An error where an undo of `uuid` did not end well.
+fn check_undo_mark(uuid: Uuid) -> Result<()> {
+    if !UNFINISHED_UNDOS.lock().contains(&uuid) {
+        return Ok(());
+    }
+    let what =
+        "an earlier undo_unfinished_seal did not end well: its change may not be on the disk";
+    let source = FileError::msg("the earlier call failed, panicked or was cut off").into_cause();
+    Err(UndoSyncError { what, source }).context(format!("the upper is not taken: {what}"))
 }
 
 /// The answer of the task of a write or of a seal. A panic of the task goes on in the
@@ -345,25 +384,28 @@ impl Drop for SyncMark<'_> {
 }
 
 /// A refusal of [`undo_unfinished_seal`] that a second call does not change. Every other
-/// error of it is that of a call on a file. After most of them the call can be made again;
-/// after a failed sync ([`UndoSyncError`]) a second call proves nothing, as the comment on
-/// that function says.
+/// error of it is that of a call on a file, or has [`UndoSyncError`] in its cause chain.
+/// The call can be made again after an error from before its first change. After a later
+/// one it is refused in this process, as the comment on that function says.
 fn undo_refusal(what: impl std::fmt::Display) -> FileError {
     FileError::msg(format!("undo_unfinished_seal refused: {what}"))
 }
 
-/// Not in the ported source: the `sync` at the end of [`undo_unfinished_seal`] failed, so
-/// the change of the call may not be on the disk. A second call proves nothing about that.
+/// Not in the ported source: the change of an [`undo_unfinished_seal`] may not be on the
+/// disk. It is the cause of the error of a call whose last `sync` failed, and of the error
+/// of every later undo and open of that uuid in the same process after a call that did not
+/// end well once it had begun to change the files.
 ///
 /// It is not the top error of the call but its cause, so a caller looks through the cause
 /// chain. An `anyhow` error that was made from the error of the call has it in `chain()`:
 /// `error.chain().find_map(|cause| cause.downcast_ref::<UndoSyncError>())`. Its own
 /// `downcast_ref` does not find it. With the standard library alone, `source()` is followed
-/// in the same way. `source()` of this error is the error of the `sync`: an `io::Error`
-/// for a `LocalFile`.
+/// in the same way. Where the `sync` itself failed, `source()` of this error is the error
+/// of the `sync`: an `io::Error` for a `LocalFile`.
 #[derive(Debug, thiserror::Error)]
-#[error("the sync at the end of undo_unfinished_seal failed: the change may not be on the disk")]
+#[error("{what}")]
 pub struct UndoSyncError {
+    what: &'static str,
     source: Box<dyn std::error::Error + Send + Sync + 'static>,
 }
 
@@ -387,18 +429,21 @@ async fn undo_header(file: &Arc<dyn VirtualFile>, name: &str) -> Result<HeaderTr
 /// file is only read, and no byte that a mapping of it names is changed. It may be `None`,
 /// with `None` for its length, for a sparse upper only.
 ///
-/// Every wait and every check comes before the first change: a call that is refused, or
-/// that is dropped while it waits, leaves both files as they were.
+/// A call first waits for the writes, seals and undos of the uuid that still run; one that
+/// is dropped there changes nothing. The checks and the change then run in a task of their
+/// own, which goes on when the call is dropped. A later undo and a later
+/// [`LSMTFile::open`] of the uuid wait for it, so they wait as long as a call on a file
+/// that hangs. A refused call changes no file.
 ///
-/// Do not drop this call once it can have begun to change the data file, so do not put a
-/// time limit around it. The cut and the zero block can still run after the drop, and files
-/// opened anew do not wait for them. If it was dropped, call it again on the same file
-/// objects and let it end before the upper is opened for write.
+/// Where a call did not end well once it had begun to change the files (a call on a file
+/// failed or panicked, or the runtime was shut down), every later undo and open of the uuid
+/// returns an error with [`UndoSyncError`] in its cause chain until the process ends. The
+/// comment on that type says how a caller finds it. A second call cannot mend a failed
+/// sync: in a new process it can find nothing to change and answer `Ok(false)` while the
+/// change is not on the disk.
 ///
-/// A failed sync is not mended by a second call. That call can find nothing to change and
-/// answer `Ok(false)` while the change of the first one is not on the disk. Do not open the
-/// upper for write on that answer. The error of a failed sync has [`UndoSyncError`] in its
-/// cause chain, not as the top error; the comment on that type says how a caller finds it.
+/// The wait and the mark are in this process only. Copies of an upper have the same uuid,
+/// so a copy waits and shares the mark.
 pub async fn undo_unfinished_seal(
     data_file: Arc<dyn VirtualFile>,
     index_file: Option<Arc<dyn VirtualFile>>,
@@ -413,12 +458,26 @@ pub async fn undo_unfinished_seal(
     let header = undo_header(&data_file, "data").await?;
     // A write or a seal that was dropped still runs in its task, and the last step of a
     // seal can cut the file: it ends before anything here is read.
-    let tasks = write_tasks(parse_uuid_field(&header.uuid).unwrap_or_else(Uuid::nil));
-    tasks
-        .subscribe()
-        .wait_for(|count| *count == 0)
-        .await
-        .context("wait for the write tasks")?;
+    let uuid = parse_uuid_field(&header.uuid).unwrap_or_else(Uuid::nil);
+    let alone = WriteTask::alone(&write_tasks(uuid)).await?;
+    check_undo_mark(uuid)?;
+    // A task of its own, which a dropped caller does not stop, holds the count to its end.
+    joined(tokio::spawn(async move {
+        let _alone = alone;
+        undo_counted(data_file, index_file, data_len, index_len, header, uuid).await
+    }))
+    .await
+}
+
+/// The part of [`undo_unfinished_seal`] from the first look at a size to the end.
+async fn undo_counted(
+    data_file: Arc<dyn VirtualFile>,
+    index_file: Option<Arc<dyn VirtualFile>>,
+    data_len: u64,
+    index_len: Option<u64>,
+    header: HeaderTrailer,
+    uuid: Uuid,
+) -> Result<bool> {
     data_file.wait_for_pool_writes().await;
     if let Some(ref file) = index_file {
         file.wait_for_pool_writes().await;
@@ -510,14 +569,15 @@ pub async fn undo_unfinished_seal(
                  length {data_len}, and no seal of this upper cut it; it is not made longer"
             );
         }
+        UNFINISHED_UNDOS.lock().insert(uuid);
         data_file.truncate(data_len).await?;
         changed = true;
     }
     // A seal that ended within the recorded length left its trailer at the end.
-    if trailer_at_end(&data_file, data_len, data_end)
-        .await?
-        .is_some()
-    {
+    let trailer = trailer_at_end(&data_file, data_len, data_end).await?;
+    // Also before a `sync` with no change: the caller takes its `Ok` as the upper on disk.
+    UNFINISHED_UNDOS.lock().insert(uuid);
+    if trailer.is_some() {
         let zeros = vec![0u8; HEADER_SIZE as usize];
         write_whole(&data_file, data_len - HEADER_SIZE, &zeros).await?;
         changed = true;
@@ -526,8 +586,11 @@ pub async fn undo_unfinished_seal(
         // The message stays that of the failed call; the type is its cause.
         let message = error.to_string();
         let source = error.into_cause();
-        return Err(UndoSyncError { source }).context(message);
+        let what =
+            "the sync at the end of undo_unfinished_seal failed: the change may not be on the disk";
+        return Err(UndoSyncError { what, source }).context(message);
     }
+    UNFINISHED_UNDOS.lock().remove(&uuid);
     Ok(changed)
 }
 
@@ -736,6 +799,17 @@ impl LSMTFile {
             .wait_for(|count| *count == 0)
             .await
             .context("wait for the write tasks")?;
+        let undone = parse_uuid_field(&header.uuid).unwrap_or_else(Uuid::nil);
+        if check_undo_mark(undone).is_err() {
+            // The mark of an undo that still runs is no failure. No undo can begin while
+            // this borrow of the count is held, so a mark that is seen then is of a dead one.
+            let mut seen = write_tasks.subscribe();
+            let _idle = seen
+                .wait_for(|count| *count == 0)
+                .await
+                .context("wait for the write tasks")?;
+            check_undo_mark(undone)?;
+        }
         let data_file_size = rw_data_file.size().await?;
         let rw_layout = Self::rw_layout_from_header(&header)?.ensure_supported()?;
         ensure_whole_sectors(header.virtual_size.get())?;

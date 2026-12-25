@@ -61,4 +61,6 @@ mod port_sync;
 mod port_sys;
 #[cfg(target_os = "linux")]
 mod port_undo;
+#[cfg(target_os = "linux")]
+mod port_undo_dropped;
 pub(crate) mod probe;

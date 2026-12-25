@@ -5,7 +5,9 @@ use super::port_readwrite_write::{LAYOUTS, pattern};
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{FileError, Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::{LSMTFile, RwLayout, UndoSyncError, open_file_ro, undo_unfinished_seal};
+use crate::lsmt_file::{
+    LSMTFile, RwLayout, UndoSyncError, create_file_rw, open_file_ro, undo_unfinished_seal,
+};
 use crate::lsmt_index::format::HeaderTrailer;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -214,7 +216,12 @@ async fn written(shape: Shape) -> Written {
         Shape::Plain(layout) => layout,
         Shape::Preallocated(_) | Shape::Orphans => RwLayout::HybridLogStructured,
     };
-    let upper = Upper::created(layout, MIB).await;
+    // A uuid of its own: the mark of a failed undo stays with the uuid for the whole
+    // process.
+    let upper = Upper::new();
+    let mut info = upper.info(layout, MIB);
+    info.uuid = uuid::Uuid::now_v7();
+    create_file_rw(info).await.unwrap();
     let data = Gate::new(upper.data.clone());
     let mut file = open_gated(&upper, &data).await;
     if let Shape::Preallocated(chunk) = shape {
@@ -805,6 +812,9 @@ async fn an_undo_that_stops_between_two_of_its_steps_is_made_again() {
                 break;
             }
             stopped += 1;
+            let again = undo(&w.upper, w.data_len, w.index_len).await;
+            assert!(undo_sync_error(&refused(again)).is_some());
+            as_in_a_new_process(&w.upper);
             undo(&w.upper, w.data_len, w.index_len).await.unwrap();
             assert_eq!(w.upper.data.size().await.unwrap(), w.data_len);
             opens_and_writes(&w.upper, w.image, &format!("{shape:?} {fail_at}")).await;
@@ -833,6 +843,7 @@ async fn an_undo_after_a_failed_call_is_made_again_and_the_error_is_no_refusal()
                 let text = format!("{error:#}");
                 assert!(text.contains("the call failed"), "{text}");
                 assert!(!text.contains("refused"), "{text}");
+                as_in_a_new_process(&w.upper);
                 undo(&w.upper, w.data_len, w.index_len).await.unwrap();
                 assert_eq!(w.upper.data.size().await.unwrap(), w.data_len);
                 opens_and_writes(&w.upper, w.image, &format!("{shape:?} {fail_at}")).await;
@@ -1052,7 +1063,188 @@ async fn the_undo_sync_error_has_the_io_error_of_the_sync_as_its_source() {
         io::Error::from_raw_os_error(5).to_string()
     );
 
+    let again = undo_unfinished_seal(data.clone(), index.clone(), w.data_len, w.index_len).await;
+    assert!(undo_sync_error(&refused(again)).is_some());
+    as_in_a_new_process(&w.upper);
     // The second call finds nothing to change, which says nothing about the disk.
     let second = undo_unfinished_seal(data, index, w.data_len, w.index_len).await;
     assert!(!second.unwrap());
+}
+
+/// Gives the files of `upper` a new uuid. The mark of an undo is kept under the uuid and in
+/// this process only, so this stands for a new process.
+fn as_in_a_new_process(upper: &Upper) {
+    let data = fs::read(upper.data_path()).unwrap();
+    let head = &data[..size_of::<HeaderTrailer>()];
+    let field = HeaderTrailer::read_from_bytes(head).unwrap().uuid;
+    let new = uuid::Uuid::now_v7().hyphenated().to_string();
+    for path in [upper.data_path(), upper.index_path()] {
+        let Ok(mut bytes) = fs::read(&path) else {
+            continue;
+        };
+        for at in 0..bytes.len().saturating_sub(35) {
+            if bytes[at..at + 36] == field[..36] {
+                bytes[at..at + 36].copy_from_slice(new.as_bytes());
+            }
+        }
+        fs::write(&path, bytes).unwrap();
+    }
+}
+
+/// A sealed log-structured upper, which an undo has to cut.
+async fn sealed() -> Written {
+    let w = written(LOG).await;
+    w.file.close_seal().await.unwrap();
+    w
+}
+
+/// Starts an undo through `data` and drops it while its cut is held.
+async fn drop_in_the_cut(w: &Written, data: &Arc<Gate>) {
+    data.hold(Call::Truncate);
+    let index = Some(w.upper.index.clone() as Arc<dyn VirtualFile>);
+    let mut call = pin!(undo_unfinished_seal(
+        data.clone(),
+        index,
+        w.data_len,
+        w.index_len
+    ));
+    tokio::select! {
+        _ = &mut call => panic!("the undo made no cut"),
+        () = data.reached.notified() => {}
+    }
+}
+
+async fn marked(upper: &Upper, data_len: u64, index_len: Option<u64>) {
+    let again = undo(upper, data_len, index_len).await;
+    assert!(undo_sync_error(&refused(again)).is_some(), "a later undo");
+    let opened = upper.open(vec![]).await;
+    assert!(undo_sync_error(&refused(opened)).is_some(), "a later open");
+}
+
+#[tokio::test]
+async fn a_failed_sync_of_a_dropped_undo_is_seen_by_a_later_undo_and_open() {
+    let w = sealed().await;
+    let data = Gate::new(w.upper.data.clone());
+    data.fail_sync.store(true, Ordering::SeqCst);
+    drop_in_the_cut(&w, &data).await;
+    data.release.notify_one();
+    marked(&w.upper, w.data_len, w.index_len).await;
+}
+
+#[tokio::test]
+async fn two_undos_of_one_upper_run_one_after_the_other() {
+    for same_files in [true, false] {
+        let w = sealed().await;
+        let other = sealed().await;
+        let data = Gate::new(w.upper.data.clone());
+        drop_in_the_cut(&w, &data).await;
+        let second: Arc<dyn VirtualFile> = if same_files {
+            data.clone()
+        } else {
+            w.upper.data.clone()
+        };
+        let index = Some(w.upper.index.clone() as Arc<dyn VirtualFile>);
+        let mut second = pin!(undo_unfinished_seal(second, index, w.data_len, w.index_len));
+        assert!(
+            timeout(SHORT, &mut second).await.is_err(),
+            "the second undo did not wait: {same_files}"
+        );
+        // The undo of another upper is not held up.
+        assert!(
+            undo(&other.upper, other.data_len, other.index_len)
+                .await
+                .unwrap()
+        );
+        data.release.notify_one();
+        assert!(!second.await.unwrap(), "{same_files}");
+        opens_and_writes(&w.upper, w.image, "after two undos").await;
+    }
+}
+
+#[tokio::test]
+async fn only_a_failure_from_the_first_change_on_leaves_the_mark() {
+    let w = sealed().await;
+    drop(w.file);
+    let index = Some(w.upper.index.clone() as Arc<dyn VirtualFile>);
+    refused(undo_unfinished_seal(w.upper.data.clone(), index, w.data_len, None).await);
+    assert!(undo(&w.upper, w.data_len, w.index_len).await.unwrap());
+    opens_and_writes(&w.upper, w.image, "after a refusal and an undo").await;
+
+    let mut marks = Vec::new();
+    for fail_at in 0.. {
+        let w = sealed().await;
+        drop(w.file);
+        let data = Gate::new(w.upper.data.clone());
+        data.io_fail_at.store(fail_at, Ordering::SeqCst);
+        let index = Some(w.upper.index.clone() as Arc<dyn VirtualFile>);
+        let first = undo_unfinished_seal(data, index, w.data_len, w.index_len).await;
+        if first.is_ok() {
+            break;
+        }
+        let again = undo(&w.upper, w.data_len, w.index_len).await;
+        marks.push(again.is_err());
+        if marks.last() == Some(&true) {
+            marked(&w.upper, w.data_len, w.index_len).await;
+        }
+    }
+    // No mark for the calls before the first change, and one for each call from it on.
+    assert!(
+        marks.first() == Some(&false) && marks.last() == Some(&true),
+        "{marks:?}"
+    );
+    assert!(marks.is_sorted(), "{marks:?}");
+}
+
+/// A file whose `truncate` panics.
+struct CutPanics(Arc<LocalFile>);
+
+#[async_trait]
+impl VirtualFile for CutPanics {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        self.0.read_at(offset, len).await
+    }
+
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.0.write_at(offset, data).await
+    }
+
+    async fn size(&self) -> Result<u64> {
+        self.0.size().await
+    }
+
+    async fn truncate(&self, _size: u64) -> Result<()> {
+        panic!("the planned panic of the cut");
+    }
+}
+
+#[tokio::test]
+async fn a_panic_in_an_undo_leaves_the_mark() {
+    let w = sealed().await;
+    let data = Arc::new(CutPanics(w.upper.data.clone()));
+    let index = Some(w.upper.index.clone() as Arc<dyn VirtualFile>);
+    let call = tokio::spawn(undo_unfinished_seal(data, index, w.data_len, w.index_len));
+    assert!(call.await.is_err_and(|error| error.is_panic()));
+    marked(&w.upper, w.data_len, w.index_len).await;
+}
+
+#[test]
+fn a_runtime_that_is_shut_down_in_an_undo_leaves_the_mark() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let first = runtime();
+    let w = first.block_on(async {
+        let w = sealed().await;
+        let data = Gate::new(w.upper.data.clone());
+        drop_in_the_cut(&w, &data).await;
+        w
+    });
+    drop(first);
+    runtime().block_on(async {
+        let later = marked(&w.upper, w.data_len, w.index_len);
+        timeout(LIMIT, later).await.expect("a later call hangs");
+    });
 }
