@@ -13,7 +13,7 @@ use pplx_space_control_plane::controllers::substrate::SubstrateAdapter;
 use pplx_space_sandbox_store::delete::delete_with_dependents;
 use uuid::Uuid;
 
-use super::node_health::{NodeEvictionScope, UnhealthyNodeReason, UnlabeledEvictionBudget};
+use super::node_health::{NodeEvictionScope, UnhealthyNodeReason};
 use super::{
     FINALIZE_AFTER_K8S_MUTATION_TIMEOUT, ReconcileSummary, Reconciler, WarmPoolError,
     cached_warm_pods_by_name, is_conflict_error, is_not_found_error, slot_matches_config,
@@ -333,12 +333,7 @@ impl Reconciler {
 
     /// Evict unclaimed (`warming`/`ready`) slots on cordoned or unhealthy nodes before
     /// probing or refill. Inspects cached `pod.spec.node_name` for `warming` slots only
-    /// when `node_services_ready_affinity` is enabled or unlabeled-node eviction is
-    /// allowed, and the pod reflector is ready. For a config whose policy has
-    /// forward rules, also evicts slots off workers without the forward-rules
-    /// label, up to [`NodeEvictionScope::take_unlabeled_eviction_budget`],
-    /// only once the pod reflector is ready and only while the pass can still
-    /// build slots ([`NodeEvictionScope::pass_refills_blocked`]).
+    /// when `node_services_ready_affinity` is enabled and the pod reflector is ready.
     pub(super) async fn evict_slots_on_unhealthy_nodes(
         &self,
         config: &PoolConfig,
@@ -359,17 +354,10 @@ impl Reconciler {
             return Ok(summary);
         }
 
-        let warm_pods = ((self.pod_config.node_services_ready_affinity
-            || eviction_scope.allow_unlabeled_eviction)
+        let warm_pods = (self.pod_config.node_services_ready_affinity
             && self.pod_cache.ready.is_ready())
         .then(|| cached_warm_pods_by_name(&self.pod_cache.store, config));
 
-        let mut unlabeled_budget =
-            if self.pod_cache.ready.is_ready() && !eviction_scope.pass_refills_blocked() {
-                eviction_scope.take_unlabeled_eviction_budget(&self.pod_config)
-            } else {
-                UnlabeledEvictionBudget::none()
-            };
         for slot in open_slots {
             if self.shutdown_token.is_cancelled() {
                 return Err(WarmPoolError::Shutdown);
@@ -381,33 +369,58 @@ impl Reconciler {
             let Some(node) = slot.k8s_node_name.as_deref().or(cached_node) else {
                 continue;
             };
-            let reason = match eviction_scope.reason(node, &self.pod_config) {
-                Some(reason) => reason,
-                // Configs run concurrently, so the pass's refill markers are
-                // read again before each unlabeled eviction.
-                None if unlabeled_budget.left() > 0
-                    && eviction_scope.is_long_unlabeled(node)
-                    && !eviction_scope.pass_refills_blocked() =>
-                {
-                    UnhealthyNodeReason::ForwardRulesLabelMissing
-                }
-                None => continue,
+            let Some(reason) = eviction_scope.reason(node, &self.pod_config) else {
+                continue;
             };
-            // An unlabeled eviction is charged before the delete, and returned
-            // only when nothing was fenced: once the fence commits the slot
-            // has left open inventory, whatever the delete does next.
-            let unlabeled = reason == UnhealthyNodeReason::ForwardRulesLabelMissing;
-            if unlabeled {
-                unlabeled_budget.spend();
-            }
             if self.delete_slot_pod(&slot).await? {
                 record_unhealthy_slot_eviction(&mut summary, &slot, node, reason);
-            } else if unlabeled {
-                unlabeled_budget.refund();
             }
         }
 
         Ok(summary)
+    }
+
+    /// Up to `most` open slots of `config` on workers that have gone without
+    /// the forward-rules label for [`FORWARD_RULES_LABEL_ABSENCE_WAIT`], for
+    /// the refill to retire. Empty unless the scope allows the retirement, a
+    /// worker has been without the label that long, and a ready worker in the
+    /// config's scope publishes it. A warming slot's node is read from the pod
+    /// cache.
+    ///
+    /// [`FORWARD_RULES_LABEL_ABSENCE_WAIT`]: super::node_health::FORWARD_RULES_LABEL_ABSENCE_WAIT
+    pub(super) async fn unlabeled_retirement_candidates(
+        &self,
+        config: &PoolConfig,
+        scope: NodeEvictionScope<'_>,
+        most: usize,
+    ) -> Result<Vec<RetirementCandidate>, WarmPoolError> {
+        if most == 0
+            || !scope.allow_unlabeled_retirement
+            || !scope.node_health.has_unlabeled_retirement_candidates()
+            || !scope.has_ready_labeled_worker()
+        {
+            return Ok(Vec::new());
+        }
+        let open_slots = self
+            .timed_postgres(
+                "unlabeled-node-open-slots",
+                self.store.open_slots(config.id),
+            )
+            .await?;
+        let warm_pods = cached_warm_pods_by_name(&self.pod_cache.store, config);
+        Ok(open_slots
+            .into_iter()
+            .filter_map(|slot| {
+                let cached_node = warm_pods
+                    .get(&slot.pod_name)
+                    .and_then(|pod| pod.node_name());
+                let node = slot.k8s_node_name.as_deref().or(cached_node)?.to_owned();
+                scope
+                    .is_long_unlabeled(&node)
+                    .then_some(RetirementCandidate { slot, node })
+            })
+            .take(most)
+            .collect())
     }
 
     pub(super) async fn delete_mismatched_open_slots(
@@ -691,6 +704,14 @@ impl Reconciler {
 
         Ok(true)
     }
+}
+
+/// An open slot on a worker without the forward-rules label, and that
+/// worker, picked by the config pass for the refill to retire.
+#[derive(Debug, Clone)]
+pub(super) struct RetirementCandidate {
+    pub(super) slot: PoolSlot,
+    pub(super) node: String,
 }
 
 pub(super) fn record_unhealthy_slot_eviction(

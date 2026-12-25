@@ -24,7 +24,7 @@ use k8s_openapi::api::core::v1::Pod;
 use kube::Api;
 use kube::{Client, Error as KubeError, runtime::reflector::Store};
 use pplx_space_cluster_pool::{
-    PoolConfig, PoolConfigRead, PoolSlot, PoolSlotCounts, WarmPoolStore,
+    PoolConfig, PoolConfigRead, PoolSlot, PoolSlotCounts, PoolSlotState, WarmPoolStore,
 };
 use pplx_space_control_plane::controllers::substrate::environment_placement::pool_pod_environment;
 use pplx_space_control_plane::controllers::substrate::kubernetes::SandboxPodView;
@@ -46,7 +46,10 @@ use uuid::Uuid;
 
 use crate::env_config::EnvConfig;
 
-use self::node_health::{ForwardRulesLabelAbsence, NodeEvictionScope, NodeHealthSnapshot};
+use self::node_health::{
+    ForwardRulesLabelAbsence, MAX_UNLABELED_RETIREMENTS_PER_CONFIG, NodeEvictionScope,
+    NodeHealthSnapshot,
+};
 use self::pass::{AutoscaleOutcome, ConfigStage, PassReport};
 use self::probe::SbxManagerWarmSlotReadyProbe;
 use self::slot_lifecycle::{
@@ -1229,13 +1232,13 @@ impl Reconciler {
         let placement_ref = node_group_placement
             .as_ref()
             .and_then(ResolvedPlacement::placement);
-        // Re-read the build's environment after annotations for NotReady and
-        // unlabeled-node eviction; refill reads again immediately before
-        // creating pods so bindings reported during observation/count I/O are
-        // never missed.
+        // Re-read the build's environment after annotations for NotReady
+        // eviction and unlabeled-node retirement; refill reads again
+        // immediately before creating pods so bindings reported during
+        // observation/count I/O are never missed.
         let scoped_eviction_candidates = node_health
             .has_not_ready_eviction_candidates(&self.pod_config)
-            || node_health.has_unlabeled_eviction_candidates();
+            || node_health.has_unlabeled_retirement_candidates();
         let eviction_environment = if node_group_placement.is_some()
             && self.substrate.environment_placement().refuses()
             && scoped_eviction_candidates
@@ -1250,8 +1253,8 @@ impl Reconciler {
                     template_release_id = %config.template_release_id,
                     %error,
                     "warm pool: the template build's environment could not be read; \
-                     skipping NotReady and unlabeled-node slot eviction for this config \
-                     this tick"
+                     skipping NotReady eviction and unlabeled-node retirement for this \
+                     config this tick"
                 );
             }
             Some(read)
@@ -1260,7 +1263,7 @@ impl Reconciler {
         };
         // `None` when the template's policy could not be read: NotReady
         // eviction then runs as for a policy without forward rules, and
-        // nothing is evicted for a missing forward-rules label.
+        // nothing is retired for a missing forward-rules label.
         let eviction_forward_rules = if node_group_placement.is_some() && scoped_eviction_candidates
         {
             self.eviction_egress_forward_rules(config).await?
@@ -1281,7 +1284,7 @@ impl Reconciler {
             placement: placement_ref,
             required_environment: eviction_required_env.as_ref(),
             egress_forward_rules,
-            allow_unlabeled_eviction: allow_not_ready_eviction && egress_forward_rules,
+            allow_unlabeled_retirement: allow_not_ready_eviction && egress_forward_rules,
         };
         // Evict unclaimed slots on cordoned/unhealthy workers before probing or refill.
         summary += self
@@ -1336,11 +1339,35 @@ impl Reconciler {
             summary.failed_required_operations += 1;
         }
         // Zero when placement failed or the pod cache is cold; budgeted in rotated order later.
-        let wanted = (node_group_placement.is_some() && self.pod_cache.ready.is_ready())
+        let refills = node_group_placement.is_some() && self.pod_cache.ready.is_ready();
+        let wanted = refills
             .then(|| usize::try_from(slots_to_create(config, counts.warming, counts.open())).ok())
             .flatten()
             .unwrap_or(0);
-        if wanted == 0 || obs.reaped_unscheduled_slots > 0 {
+        let retire = if refills && obs.reaped_unscheduled_slots == 0 {
+            let most = retirement_room(config, counts, wanted);
+            match self
+                .unlabeled_retirement_candidates(config, eviction_scope, most)
+                .await
+            {
+                Ok(retire) => retire,
+                Err(err) if err.is_shutdown() => return Err(WarmPoolError::Shutdown),
+                Err(error) => {
+                    tracing::warn!(
+                        config_id = %config.id,
+                        template = %config.template_name,
+                        %error,
+                        "warm pool: could not read open slots on workers without the \
+                         forward-rules label; retiring none this tick"
+                    );
+                    summary.failed_required_operations += 1;
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        if (wanted == 0 && retire.is_empty()) || obs.reaped_unscheduled_slots > 0 {
             emit_slot_gauges(config, counts);
             return Ok((summary, None));
         }
@@ -1349,6 +1376,7 @@ impl Reconciler {
             Some(DeferredConfigRefill {
                 counts_before_create: counts,
                 desired_creates: wanted,
+                retire,
                 placement: placement_ref.cloned(),
                 environment_read_warned,
                 override_now,
@@ -1487,12 +1515,42 @@ fn target_open_slots(config: &PoolConfig) -> i64 {
     }
 }
 
-fn counts_after_create(counts: PoolSlotCounts, created_slots: usize) -> PoolSlotCounts {
+/// How many open slots the refill may retire on top of `wanted` creates and
+/// rebuild in the same pass: at most [`MAX_UNLABELED_RETIREMENTS_PER_CONFIG`],
+/// and only as many as [`slots_to_create`] would create for the open
+/// inventory left after them, so the replacements stay within the config's
+/// refill and warming limits.
+fn retirement_room(config: &PoolConfig, counts: PoolSlotCounts, wanted: usize) -> usize {
+    (1..=MAX_UNLABELED_RETIREMENTS_PER_CONFIG)
+        .rev()
+        .find(|&retired| {
+            let open = counts
+                .open()
+                .saturating_sub(i64::try_from(retired).unwrap_or(i64::MAX));
+            usize::try_from(slots_to_create(config, counts.warming, open))
+                .is_ok_and(|creates| creates >= wanted.saturating_add(retired))
+        })
+        .unwrap_or(0)
+}
+
+/// `counts` after the refill retired `retired` open slots and created
+/// `created_slots` warming ones.
+fn counts_after_create(
+    counts: PoolSlotCounts,
+    retired: &[PoolSlotState],
+    created_slots: usize,
+) -> PoolSlotCounts {
+    let retired_in = |state: PoolSlotState| {
+        i64::try_from(retired.iter().filter(|s| **s == state).count()).unwrap_or(i64::MAX)
+    };
     PoolSlotCounts {
         warming: counts
             .warming
+            .saturating_sub(retired_in(PoolSlotState::Warming))
             .saturating_add(i64::try_from(created_slots).unwrap_or(i64::MAX)),
-        ready: counts.ready,
+        ready: counts
+            .ready
+            .saturating_sub(retired_in(PoolSlotState::Ready)),
     }
 }
 
