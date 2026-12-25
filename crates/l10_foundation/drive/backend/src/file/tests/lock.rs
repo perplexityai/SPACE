@@ -1,6 +1,7 @@
+use std::cell::Cell;
 use std::fs::TryLockError;
 use std::io;
-use std::sync::mpsc;
+use std::sync::{Barrier, mpsc};
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -398,7 +399,17 @@ fn with_a_lock_until_that_met_a_held_lock(
     wait: Duration,
     then: impl FnOnce(Result<DriveLock, DriveError>, Duration),
 ) {
-    let first = host.lock();
+    with_a_lock_until_that_met(host, host.lock(), wait, then);
+}
+
+/// As `with_a_lock_until_that_met_a_held_lock`, with the lock `first`
+/// as the one that is held.
+fn with_a_lock_until_that_met(
+    host: &Host,
+    first: DriveLock,
+    wait: Duration,
+    then: impl FnOnce(Result<DriveLock, DriveError>, Duration),
+) {
     let (answered, answers) = mpsc::channel();
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -464,6 +475,103 @@ fn lock_until_waits_for_the_first_lock_and_takes_it_when_it_is_let_go_in_time() 
     assert!(is_held(&host));
     drop(second);
     assert!(!is_held(&host));
+}
+
+/// A lock that is let go long before the deadline is taken soon after,
+/// and not at the deadline: the call asks again every short while. So a
+/// caller with 30 seconds does not wait them out behind a holder that was
+/// done at once. The bound is wide for a slow host and far under the
+/// deadline.
+#[test]
+fn lock_until_takes_a_lock_that_is_let_go_soon_and_not_at_its_deadline() {
+    let host = Host::empty();
+    let let_go = Cell::new(None);
+    let (answer, _) = answer_of_a_call_that_waited_through(&host, lock_until_far, || {
+        let_go.set(Some(Instant::now()));
+    });
+    let after = let_go
+        .get()
+        .expect("the first lock was not let go")
+        .elapsed();
+    answer.expect("the lock that was let go was not taken");
+    assert!(
+        after < START_BOUND / 6,
+        "taken {after:?} after the first lock was let go"
+    );
+}
+
+/// The lock that `lock_until` gives keeps a second `lock_until` out, as
+/// the lock of `lock` does: the second call gives up at its deadline, with
+/// the text of that error, and the lock is free for it once the first is
+/// dropped.
+#[test]
+fn a_lock_from_lock_until_keeps_a_second_lock_until_out() {
+    let host = Host::empty();
+    let first = lock_until_far(&host.drive()).expect("a free lock was not taken");
+    with_a_lock_until_that_met(&host, first, Duration::from_millis(50), |answer, _| {
+        let error = answer.expect_err("two calls of lock_until hold the lock at one time");
+        assert!(is_timed_out(&error), "{error:?}");
+        let DriveError::Io(cause) = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(
+            cause.to_string(),
+            "another held the drive's lock at the deadline"
+        );
+        assert!(is_held(&host), "the first lock was let go");
+    });
+    assert!(!is_held(&host), "the call that gave up holds the lock");
+    let second = lock_until_far(&host.drive()).expect("the lock that was let go was not taken");
+    assert!(is_held(&host));
+    drop(second);
+    assert!(!is_held(&host));
+}
+
+/// Two calls of `lock_until` that ask at one time for a free lock: one
+/// gets it and the other gives up at its deadline. The test holds the lock
+/// that was given until the other call has its answer, so no sleep of the
+/// test decides the count, and a call that never gives up fails the test
+/// and does not stop it.
+#[test]
+fn two_calls_of_lock_until_at_one_time_get_one_lock() {
+    for round in 0..10 {
+        let host = Host::empty();
+        let start = Barrier::new(2);
+        let (answered, answers) = mpsc::channel();
+        let (given, gave_up) = std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let answered = answered.clone();
+                let (host, start) = (&host, &start);
+                scope.spawn(move || {
+                    let drive = host.drive();
+                    start.wait();
+                    let deadline = Instant::now() + Duration::from_millis(50);
+                    answered.send(drive.lock_until(deadline)).unwrap();
+                });
+            }
+            // The answers stay here, and a lock among them stays held,
+            // until the two calls are back.
+            let mut held = Vec::new();
+            while held.len() < 2 {
+                let Ok(answer) = answers.recv_timeout(START_BOUND) else {
+                    break;
+                };
+                held.push(answer);
+            }
+            let given = held.iter().filter(|answer| answer.is_ok()).count();
+            let gave_up = held
+                .iter()
+                .filter(|answer| matches!(answer, Err(error) if is_timed_out(error)))
+                .count();
+            (given, gave_up)
+        });
+        assert_eq!(
+            (given, gave_up),
+            (1, 1),
+            "round {round}: locks given and calls that gave up"
+        );
+        assert!(!is_held(&host), "round {round}: a lock is held still");
+    }
 }
 
 /// What `lock_until` makes and gives is what `lock` makes and gives: the
