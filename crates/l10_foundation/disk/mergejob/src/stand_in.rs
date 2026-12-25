@@ -4,8 +4,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::num::NonZeroUsize;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Waker};
 use std::time::Duration;
 
 use pplx_space_disk_merge::{
@@ -66,6 +68,15 @@ pub(crate) struct World {
     changes: watch::Sender<u64>,
     next_id: AtomicU64,
     passes: AtomicU64,
+    jump: Mutex<Option<Jump>>,
+}
+
+/// Moves the paused clock on, inside a pass, after the look at one volume.
+struct Jump {
+    volume: Uuid,
+    /// A pass asks for a volume twice: to order it, then to look at it.
+    asked: u8,
+    by: Duration,
 }
 
 pub(crate) type TestDriver = Driver<World, World, World, World>;
@@ -81,6 +92,52 @@ impl Process {
         self.task.abort();
         assert!(self.task.await.unwrap_err().is_cancelled());
     }
+
+    pub(crate) fn offer(&self, volume: Uuid, epoch: u64) -> Option<Uuid> {
+        let offer = self.driver.ready_merge(volume, epoch).unwrap();
+        offer.map(|offer| offer.merged)
+    }
+
+    pub(crate) fn moved(&self, volume: Uuid, epoch: u64) -> Result<(), String> {
+        self.driver
+            .moved(volume, epoch)
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    pub(crate) fn drop_job(&self, volume: Uuid, epoch: u64) -> Result<(), String> {
+        self.driver
+            .drop_job(volume, epoch)
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    pub(crate) fn list_cut(
+        &self,
+        volume: Uuid,
+        epoch: u64,
+        removed: &[Uuid],
+    ) -> Result<(), String> {
+        self.driver
+            .list_cut(volume, epoch, removed)
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    pub(crate) fn adopted(&self, volume: Uuid, epoch: u64, merged: Uuid) -> Result<(), String> {
+        self.driver
+            .adopted(volume, epoch, merged)
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    pub(crate) fn refused(&self, volume: Uuid, epoch: u64, merged: Uuid) -> Result<(), String> {
+        self.driver
+            .refused(volume, epoch, merged)
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    pub(crate) fn not_taken(&self, volume: Uuid, epoch: u64, merged: Uuid) -> Result<(), String> {
+        self.driver
+            .not_taken(volume, epoch, merged)
+            .map_err(|error| format!("{error:?}"))
+    }
 }
 
 pub(crate) fn volume(n: u128) -> Uuid {
@@ -95,6 +152,7 @@ impl World {
             changes: watch::Sender::new(0),
             next_id: AtomicU64::new(1_000),
             passes: AtomicU64::new(0),
+            jump: Mutex::default(),
         })
     }
 
@@ -209,6 +267,37 @@ impl World {
         self.changed();
     }
 
+    /// Call it while the driver waits: its next pass takes this long more
+    /// from the look at `volume` on.
+    pub(crate) fn jump_in_the_next_pass(&self, volume: Uuid, by: Duration) {
+        *self.jump.lock().unwrap() = Some(Jump {
+            volume,
+            asked: 0,
+            by,
+        });
+        self.changed();
+    }
+
+    pub(crate) fn ids(&self, volume: Uuid) -> Vec<Uuid> {
+        self.lists()[&volume].list.iter().map(|l| l.id).collect()
+    }
+
+    fn jump_if_looked(&self, volume: Uuid) {
+        let mut jump = self.jump.lock().unwrap();
+        let Some(armed) = jump.as_mut().filter(|j| j.volume == volume) else {
+            return;
+        };
+        armed.asked += 1;
+        if armed.asked == 2 {
+            // The first poll moves the clock; the rest only yields.
+            let mut advance = pin!(tokio::time::advance(armed.by));
+            let _ = advance
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()));
+            *jump = None;
+        }
+    }
+
     /// How often a driver looked over the served volumes.
     pub(crate) fn passes(&self) -> u64 {
         self.passes.load(Ordering::Relaxed)
@@ -263,7 +352,7 @@ impl World {
             key: Some(offer.key),
         };
         list.splice(first..first + offer.run.len(), [merged]);
-        process.driver.adopted(volume, offer.merged).unwrap();
+        process.adopted(volume, epoch, offer.merged).unwrap();
         drop(lists);
         self.changed();
         true
@@ -348,6 +437,7 @@ impl ServedLists for World {
                 epoch: found.epoch,
             });
         }
+        self.jump_if_looked(volume);
     }
 
     fn changes(&self) -> watch::Receiver<u64> {

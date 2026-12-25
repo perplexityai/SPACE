@@ -92,13 +92,13 @@ impl Alarm {
         layers: usize,
         start_above: usize,
         reason: Reason,
+        now: Instant,
     ) {
         let holds = layers >= ALARM_LAYERS || (self.drops >= ALARM_DROPS && layers > start_above);
         if !holds {
             self.sent = None;
             return;
         }
-        let now = Instant::now();
         let due = self
             .sent
             .is_none_or(|(sent, at)| sent != reason || now.duration_since(at) >= MAX_WAIT);

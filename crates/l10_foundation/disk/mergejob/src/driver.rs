@@ -38,8 +38,12 @@ pub struct Served<'a> {
     pub fence: u64,
     /// The record marks the volume as moved to another holder.
     pub moved: bool,
-    /// Another number each time the volume is served anew. The driver then
-    /// gives up what it held of the volume and takes it up again.
+    /// A number that grows each time the volume is served anew. The driver
+    /// then gives up what it held of the volume and takes it up again.
+    ///
+    /// The caller keeps the number of each serving it started and passes it
+    /// with every call about that serving, so that a late call of an earlier
+    /// one does not act on a later one.
     pub epoch: u64,
 }
 
@@ -61,6 +65,8 @@ pub trait ServedLists: Send + Sync + 'static {
 pub enum Error {
     #[error("volume {volume} is not taken up")]
     NotTakenUp { volume: Uuid },
+    #[error("volume {volume} is at serving {held}, the call was for {given}")]
+    OtherEpoch { volume: Uuid, held: u64, given: u64 },
     #[error(transparent)]
     Merge(#[from] pplx_space_disk_merge::Error),
 }
@@ -129,12 +135,12 @@ struct Volume {
 }
 
 impl Volume {
-    fn new(epoch: u64) -> Self {
+    fn new(epoch: u64, now: Instant) -> Self {
         Self {
             epoch,
             merge: None,
             moved: false,
-            due: Some(Instant::now()),
+            due: Some(now),
             blocked: Blocked::No,
             flight: None,
             take_up_failures: 0,
@@ -292,6 +298,9 @@ pub struct Driver<L, H, R, U> {
     gate: Arc<HelperGate>,
     config: Config,
     volumes: Mutex<HashMap<Uuid, Volume>>,
+    /// The serving of a volume that `moved` named before the driver looked at
+    /// it. Taken after `volumes`, never before it.
+    moved_early: Mutex<HashMap<Uuid, u64>>,
     /// Wakes the task after a call of the caller.
     called: Notify,
 }
@@ -321,6 +330,7 @@ where
             gate,
             config,
             volumes: Mutex::default(),
+            moved_early: Mutex::default(),
             called: Notify::new(),
         }
     }
@@ -336,8 +346,11 @@ where
         }
         loop {
             changes.borrow_and_update();
-            self.pass(&mut acts);
-            let wake = self.wake();
+            // One time for the whole pass: what falls due while it runs is
+            // later than this, so `wake` keeps it.
+            let now = Instant::now();
+            self.pass(&mut acts, now);
+            let wake = self.wake(now);
             tokio::select! {
                 Some(ended) = acts.join_next_with_id() => self.finished(ended),
                 changed = changes.changed() => {
@@ -365,51 +378,82 @@ where
     }
 
     /// The record took the offered layer. The merge has ended.
-    pub fn adopted(&self, volume: Uuid, merged: Uuid) -> Result<(), Error> {
-        self.answer(volume, |found, merge| {
+    ///
+    /// This call and those below take the serving `epoch` of the volume, as
+    /// `ready_merge` does, and are refused for another one than the driver
+    /// holds.
+    pub fn adopted(&self, volume: Uuid, epoch: u64, merged: Uuid) -> Result<(), Error> {
+        self.answer(volume, epoch, |found, merge| {
             merge.adopted(merged)?;
             found.merged();
             Ok(())
         })
     }
 
-    pub fn refused(&self, volume: Uuid, merged: Uuid) -> Result<(), Error> {
-        self.answer(volume, |_, merge| merge.refused(merged).map(drop))
+    pub fn refused(&self, volume: Uuid, epoch: u64, merged: Uuid) -> Result<(), Error> {
+        self.answer(volume, epoch, |_, merge| merge.refused(merged).map(drop))
     }
 
-    pub fn not_taken(&self, volume: Uuid, merged: Uuid) -> Result<(), Error> {
-        self.answer(volume, |_, merge| merge.not_taken(merged).map(drop))
+    pub fn not_taken(&self, volume: Uuid, epoch: u64, merged: Uuid) -> Result<(), Error> {
+        self.answer(volume, epoch, |_, merge| merge.not_taken(merged).map(drop))
     }
 
     /// The layers `removed` left the list of `volume`.
-    pub fn list_cut(&self, volume: Uuid, removed: &[Uuid]) -> Result<(), Error> {
-        self.answer(volume, |_, merge| merge.list_cut(removed).map(drop))
+    pub fn list_cut(&self, volume: Uuid, epoch: u64, removed: &[Uuid]) -> Result<(), Error> {
+        self.answer(volume, epoch, |_, merge| merge.list_cut(removed).map(drop))
     }
 
-    pub fn drop_job(&self, volume: Uuid) -> Result<(), Error> {
-        self.answer(volume, |_, merge| merge.drop_job().map(drop))
+    pub fn drop_job(&self, volume: Uuid, epoch: u64) -> Result<(), Error> {
+        self.answer(volume, epoch, |_, merge| merge.drop_job().map(drop))
     }
 
-    /// The store answered that `volume` moved. That is final.
-    pub fn moved(&self, volume: Uuid) {
-        if let Some(found) = self.state().get_mut(&volume) {
-            found.mark_moved();
+    /// The store answered that `volume` moved. That is final for the serving
+    /// `epoch`. A serving that the driver has not looked at yet is kept in
+    /// mind until it does; one before the serving it holds is refused.
+    pub fn moved(&self, volume: Uuid, epoch: u64) -> Result<(), Error> {
+        let mut state = self.state();
+        match state.get_mut(&volume) {
+            Some(found) if found.epoch == epoch => found.mark_moved(),
+            Some(found) if found.epoch > epoch => {
+                return Err(Error::OtherEpoch {
+                    volume,
+                    held: found.epoch,
+                    given: epoch,
+                });
+            }
+            _ => {
+                let mut early = self.early();
+                let told = early.entry(volume).or_insert(epoch);
+                *told = epoch.max(*told);
+            }
         }
         self.called.notify_one();
+        Ok(())
     }
 
     fn answer(
         &self,
         volume: Uuid,
+        epoch: u64,
         call: impl FnOnce(&mut Alarm, &mut VolumeMerge) -> Result<(), pplx_space_disk_merge::Error>,
     ) -> Result<(), Error> {
         let mut state = self.state();
-        let Some(Volume {
+        let Some(found) = state.get_mut(&volume) else {
+            return Err(Error::NotTakenUp { volume });
+        };
+        if found.epoch != epoch {
+            return Err(Error::OtherEpoch {
+                volume,
+                held: found.epoch,
+                given: epoch,
+            });
+        }
+        let Volume {
             merge: Some(merge),
             alarm,
             due,
             ..
-        }) = state.get_mut(&volume)
+        } = found
         else {
             return Err(Error::NotTakenUp { volume });
         };
@@ -423,9 +467,20 @@ where
         self.volumes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn early(&self) -> MutexGuard<'_, HashMap<Uuid, u64>> {
+        self.moved_early
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Looks at every served volume, the fullest list first.
-    fn pass(&self, acts: &mut JoinSet<Ended>) {
+    fn pass(&self, acts: &mut JoinSet<Ended>, now: Instant) {
+        // Only a note that was there before the list of volumes was asked
+        // for can be of a volume that has left.
+        let noted: Vec<Uuid> = self.early().keys().copied().collect();
         let served = self.lists.volumes();
+        self.early()
+            .retain(|id, _| served.contains(id) || !noted.contains(id));
         self.state().retain(|id, volume| {
             let keep = served.contains(id);
             if !keep {
@@ -436,26 +491,33 @@ where
         let mut order: Vec<(usize, Uuid)> = Vec::with_capacity(served.len());
         for volume in served {
             self.lists
-                .with_served(volume, &mut |now| order.push((now.list.len(), volume)));
+                .with_served(volume, &mut |found| order.push((found.list.len(), volume)));
         }
         order.sort_unstable_by_key(|&(layers, volume)| (Reverse(layers), volume));
         for (_, volume) in order {
             self.lists
-                .with_served(volume, &mut |served| self.look(volume, served, acts));
+                .with_served(volume, &mut |served| self.look(volume, served, now, acts));
         }
     }
 
-    fn look(&self, id: Uuid, served: Served<'_>, acts: &mut JoinSet<Ended>) {
+    fn look(&self, id: Uuid, served: Served<'_>, now: Instant, acts: &mut JoinSet<Ended>) {
         let mut state = self.state();
-        let volume = state.entry(id).or_insert_with(|| Volume::new(served.epoch));
+        let volume = state
+            .entry(id)
+            .or_insert_with(|| Volume::new(served.epoch, now));
         if volume.epoch != served.epoch {
             volume.stop_act();
-            *volume = Volume::new(served.epoch);
+            *volume = Volume::new(served.epoch, now);
         }
-        if served.moved && !volume.moved {
+        let told = {
+            let mut early = self.early();
+            let reached = early.get(&id).is_some_and(|&told| told <= served.epoch);
+            reached.then(|| early.remove(&id)).flatten()
+        };
+        if (served.moved || told == Some(served.epoch)) && !volume.moved {
             volume.mark_moved();
         }
-        if volume.flight.is_none() && volume.due.is_some_and(|due| due <= Instant::now()) {
+        if volume.flight.is_none() && volume.due.is_some_and(|due| due <= now) {
             if volume.merge.is_none() {
                 self.take_up(id, served, volume);
             }
@@ -476,7 +538,7 @@ where
             };
             volume
                 .alarm
-                .check(id, layers, self.config.pick.start_above, reason);
+                .check(id, layers, self.config.pick.start_above, reason, now);
         }
     }
 
@@ -685,8 +747,7 @@ where
 
     /// When to look again if nothing else happens: at the next retry or the
     /// next send of an alarm. With neither, the task only waits to be woken.
-    fn wake(&self) -> Option<Instant> {
-        let now = Instant::now();
+    fn wake(&self, now: Instant) -> Option<Instant> {
         self.state()
             .values()
             .flat_map(|volume| {

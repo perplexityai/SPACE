@@ -6,8 +6,9 @@ use pplx_space_disk_merge::MAX_LAYERS;
 use pplx_space_metrics_emit::test_capture::{CounterCaptureGuard, capture_counters_guard};
 use pplx_space_observability::test_capture::ensure_scoped_capture_safe;
 use tracing_subscriber::fmt::MakeWriter;
+use uuid::Uuid;
 
-use crate::stand_in::{Call, LIST_VERSION, Mode, World, volume};
+use crate::stand_in::{Call, LIST_VERSION, Mode, Process, World, volume};
 use crate::{ALARM_LAYERS, ALARM_METRIC};
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -340,7 +341,7 @@ async fn an_adopted_merge_ends_the_alarm() {
     world.set(one, Call::Build, Mode::Answer);
     pass(30 * MINUTE).await;
     let offer = process.driver.ready_merge(one, 0).unwrap().unwrap();
-    process.driver.not_taken(one, offer.merged).unwrap();
+    process.not_taken(one, 0, offer.merged).unwrap();
     pass(MINUTE).await;
     assert!(world.adopt(&process, one));
     world.seal(one, 70);
@@ -364,7 +365,7 @@ async fn a_drop_that_the_caller_asked_for_is_not_counted() {
     let process = world.start();
     for n in 1..=4 {
         world.until(one, Call::Build, n).await;
-        process.driver.drop_job(one).unwrap();
+        process.drop_job(one, 0).unwrap();
         pass(ACT_PAST).await;
     }
     process.stop().await;
@@ -580,5 +581,138 @@ async fn a_list_at_or_below_64_is_not_asked_without_end() {
     pass(24 * 60 * MINUTE).await;
     assert_eq!(world.times(cut, Call::Build).len(), asked);
     assert!(world.times(short, Call::Build).is_empty());
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_that_falls_due_inside_a_pass_is_still_asked() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Build, Mode::Fail);
+    let process = world.start();
+    world.until(one, Call::Build, 1).await;
+    pass(Duration::from_secs(1)).await;
+    world.jump_in_the_next_pass(one, 2 * MINUTE);
+    pass(60 * MINUTE).await;
+    assert!(world.times(one, Call::Build).len() > 1);
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_alarm_that_falls_due_inside_a_pass_is_still_sent() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, ALARM_LAYERS);
+    // No run to merge: only the alarm has a time to wake for.
+    world.edit(one, |layer| layer.holds_point = true);
+    let process = world.start();
+    pass(Duration::from_secs(1)).await;
+    let capture = capture_counters_guard();
+    world.jump_in_the_next_pass(one, 20 * MINUTE);
+    pass(MINUTE).await;
+    // The jump ended the sleep above too: give the driver its turn.
+    pass(MINUTE).await;
+    assert_eq!(alarms(capture), ["reason:points"]);
+    process.stop().await;
+}
+
+/// A volume served a second time, with a build of that stay in flight.
+async fn second_stay(world: &Arc<World>, one: Uuid) -> Process {
+    world.serve(one, 70);
+    world.set(one, Call::Build, Mode::Hang);
+    let process = world.start();
+    world.until(one, Call::Build, 1).await;
+    world.serve_anew(one);
+    world.until(one, Call::Build, 2).await;
+    process
+}
+
+/// The second stay ends its merge as if nothing was said.
+async fn still_merges(world: &World, process: &Process, one: Uuid) {
+    world.set(one, Call::Build, Mode::Answer);
+    pass(2 * ACT_PAST).await;
+    assert!(world.adopt(process, one));
+}
+
+fn other_epoch(one: Uuid) -> Result<(), String> {
+    Err(format!("OtherEpoch {{ volume: {one}, held: 1, given: 0 }}"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_moved_of_an_earlier_stay_is_refused() {
+    let world = World::new();
+    let one = volume(1);
+    let process = second_stay(&world, one).await;
+    assert_eq!(process.moved(one, 0), other_epoch(one));
+    still_merges(&world, &process, one).await;
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_drop_of_an_earlier_stay_is_refused() {
+    let world = World::new();
+    let one = volume(1);
+    let process = second_stay(&world, one).await;
+    let merged = world.job(one).0;
+    assert_eq!(process.drop_job(one, 0), other_epoch(one));
+    assert_eq!(world.job(one).0, merged);
+    still_merges(&world, &process, one).await;
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_cut_of_an_earlier_stay_is_refused() {
+    let world = World::new();
+    let one = volume(1);
+    let process = second_stay(&world, one).await;
+    let merged = world.job(one).0;
+    assert_eq!(process.list_cut(one, 0, &world.ids(one)), other_epoch(one));
+    assert_eq!(world.job(one).0, merged);
+    still_merges(&world, &process, one).await;
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_seal_answer_of_an_earlier_stay_is_refused() {
+    let world = World::new();
+    let one = volume(1);
+    let process = second_stay(&world, one).await;
+    world.set(one, Call::Build, Mode::Answer);
+    pass(2 * ACT_PAST).await;
+    let merged = process.offer(one, 1).unwrap();
+    assert_eq!(process.refused(one, 0, merged), other_epoch(one));
+    assert_eq!(process.not_taken(one, 0, merged), other_epoch(one));
+    assert_eq!(process.adopted(one, 0, merged), other_epoch(one));
+    assert!(world.adopt(&process, one));
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_moved_told_before_the_look_at_a_new_stay_is_kept() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Build, Mode::Hang);
+    let process = world.start();
+    world.until(one, Call::Build, 1).await;
+    // The driver has not run since: it still holds the first stay.
+    world.serve_anew(one);
+    assert_eq!(process.moved(one, 1), Ok(()));
+    pass(60 * MINUTE).await;
+    assert_eq!(world.times(one, Call::Build).len(), 1);
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_moved_told_before_the_first_look_is_kept() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    // The task of the driver has not run yet.
+    let process = world.start();
+    assert_eq!(process.moved(one, 0), Ok(()));
+    pass(60 * MINUTE).await;
+    assert!(world.times(one, Call::Build).is_empty());
     process.stop().await;
 }
