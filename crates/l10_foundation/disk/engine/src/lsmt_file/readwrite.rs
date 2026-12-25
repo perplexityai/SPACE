@@ -327,6 +327,21 @@ struct PlannedHybridOp {
     needs_index_update: bool,
 }
 
+/// Marks a file as failed when it is dropped while `armed`: a sync of its two files that
+/// returns an error or is dropped leaves the mark.
+struct SyncMark<'a> {
+    failed: &'a AtomicBool,
+    armed: bool,
+}
+
+impl Drop for SyncMark<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.failed.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// Write data to an already prepared sparse upper without rebuilding its index.
 /// The caller excludes concurrent writes; sealing collects the sparse extents.
 /// It looks at no flag of an [`LSMTFile`]: never call it on a file that was sealed or stopped.
@@ -382,6 +397,10 @@ pub struct LsmtState {
     wrote: AtomicBool,
     /// [`Self::stop_writes_if_unwritten`] found the write file empty; `sealed` is set too.
     stopped_unwritten: AtomicBool,
+    /// Set when a sync of this file fails or is dropped; never cleared. `sync` says why.
+    sync_failed: AtomicBool,
+    /// Held over a `sync`, and by `close_seal` while it decides whether it may seal.
+    sync_lock: Mutex<()>,
     pub(super) max_io_size: AtomicUsize,
     /// The order of uuids is similar to [layers][Self::layers]
     pub(super) uuids: Vec<Uuid>,
@@ -626,6 +645,8 @@ impl LSMTFile {
             sealed: AtomicBool::new(false),
             wrote: AtomicBool::new(false),
             stopped_unwritten: AtomicBool::new(false),
+            sync_failed: AtomicBool::new(false),
+            sync_lock: Mutex::new(()),
             max_io_size: AtomicUsize::new(MAX_IO_SIZE),
             uuids,
             file_type,
@@ -745,6 +766,8 @@ impl LSMTFile {
             sealed: AtomicBool::new(false),
             wrote: AtomicBool::new(false),
             stopped_unwritten: AtomicBool::new(false),
+            sync_failed: AtomicBool::new(false),
+            sync_lock: Mutex::new(()),
             max_io_size: AtomicUsize::new(MAX_IO_SIZE),
             uuids: vec![uuid],
             file_type,
@@ -1185,6 +1208,10 @@ impl LSMTFile {
     fn check_write(&self, offset: u64, total_len: usize) -> Result<()> {
         self.ensure_not_stopped()?;
         ensure!(!self.sealed.load(Ordering::Acquire), "File is sealed.");
+        ensure!(
+            !self.sync_failed.load(Ordering::Acquire),
+            "A sync of this file has failed; it takes no write."
+        );
 
         if total_len == 0 {
             return Ok(());
@@ -1229,6 +1256,11 @@ impl LSMTFile {
             let chunk_len = std::cmp::min(remaining_data.len(), max_io_size);
             let chunk = remaining_data.split_to(chunk_len);
             let start_blk = current_offset / ALIGNMENT;
+            // The first piece was looked at when the write was let in.
+            ensure!(
+                current_offset == offset || !self.sync_failed.load(Ordering::Acquire),
+                "A sync of this file has failed; it takes no write."
+            );
 
             if self.file_type == LSMTFileType::HybridReadWrite {
                 // Phase 1 (short index lock): plan fragments and reserve append
@@ -1449,6 +1481,10 @@ impl LSMTFile {
         let range = self.inflight.acquire_write(start_blk, end_blk).await;
         self.ensure_not_stopped()?;
         ensure!(!self.sealed.load(Ordering::Acquire), "File is sealed.");
+        ensure!(
+            !self.sync_failed.load(Ordering::Acquire),
+            "A sync of this file has failed; it takes no write."
+        );
         // After the wait for the range: the write that held it can have failed its append,
         // and a write in place adds no mapping that would be refused.
         self.check_index_appends()?;
@@ -1476,10 +1512,11 @@ impl LSMTFile {
     }
 
     /// Makes the data file of this upper a sealed layer file: the index of the upper and
-    /// a trailer block go after the data. From the first call on, the file takes no write,
-    /// also when the call fails or is dropped; a second call is refused. The call waits
-    /// for every write in flight. It does not sync: until the caller has synced the data
-    /// file, a crash can lose the seal.
+    /// a trailer block go after the data. The call first waits for a `sync` that runs, and
+    /// is refused, with nothing written, when a sync of this file has failed. From there
+    /// on the file takes no write, also when the call fails or is dropped; a second call
+    /// is refused. The call waits for every write in flight. It does not sync: until the
+    /// caller has synced the data file, a crash can lose the seal.
     ///
     /// Gives the digest and the size of the sealed data file where the upper has kept a
     /// digest of all of it (a log-structured upper that held no data when it was made or
@@ -1500,14 +1537,22 @@ impl LSMTFile {
 
     /// [`Self::close_seal`] for an index of at most `limit` records.
     pub(super) async fn seal_at_most(&self, limit: u64) -> Result<Option<LayerDescriptor>> {
-        ensure!(
-            !self.stopped_unwritten.load(Ordering::SeqCst),
-            "the file was stopped while it held nothing: it must not become a layer"
-        );
-        ensure!(
-            !self.sealed.swap(true, Ordering::SeqCst),
-            "File has already been sealed."
-        );
+        // The lock is taken first, so that no await is between the checks and the flag.
+        {
+            let _no_sync = self.sync_lock.lock().await;
+            ensure!(
+                !self.stopped_unwritten.load(Ordering::SeqCst),
+                "the file was stopped while it held nothing: it must not become a layer"
+            );
+            ensure!(
+                !self.sync_failed.load(Ordering::Acquire),
+                "A sync of this file has failed; it cannot be sealed."
+            );
+            ensure!(
+                !self.sealed.swap(true, Ordering::SeqCst),
+                "File has already been sealed."
+            );
+        }
         self.writeback.disable();
         let exclusive = self.inflight.acquire_exclusive().await;
         // Not in the ported source: after a failed append to the index file the file is
@@ -1643,6 +1688,10 @@ impl LSMTFile {
     /// Not in the ported source: what this object refuses and a second object over its
     /// files would not know.
     pub(super) fn ensure_can_be_stacked(&self) -> Result<()> {
+        ensure!(
+            !self.sync_failed.load(Ordering::Acquire),
+            "stack_files: a sync of the write file has failed"
+        );
         ensure!(
             !self.stopped_unwritten.load(Ordering::SeqCst),
             "stack_files: the write file was stopped while it held nothing"
@@ -1946,12 +1995,33 @@ impl VirtualFile for LSMTFile {
 
     /// It does not wait for the writes in flight: a write that returns while this call
     /// runs is not promised to be on the disk after it.
+    ///
+    /// A failed sync stays failed. When writing out the records that wait, or a sync of
+    /// one of the two files, returns an error here, every later `sync`, write and
+    /// `close_seal` of this file is refused; reads go on. The kernel reports a failed
+    /// `fsync` once for an open file and may drop the pages that did not reach the disk,
+    /// so a second `fsync` can succeed though those bytes are gone. A `sync` that is
+    /// dropped after the sync of its first file has started leaves the file failed too,
+    /// also when that sync would have ended well. The mark is in this object only: a
+    /// file that is opened again does not know of it.
     async fn sync(&self) -> Result<()> {
-        self.flush_group_commit().await?;
+        let _one_at_a_time = self.sync_lock.lock().await;
+        ensure!(
+            !self.sync_failed.load(Ordering::Acquire),
+            "An earlier sync of this file failed."
+        );
+        self.flush_group_commit()
+            .await
+            .inspect_err(|_| self.sync_failed.store(true, Ordering::Release))?;
+        let mut mark = SyncMark {
+            failed: &self.sync_failed,
+            armed: true,
+        };
         self.rw_data_file.sync().await?;
         if let Some(ref idx_file) = self.rw_index_file {
             idx_file.sync().await?;
         }
+        mark.armed = false;
         Ok(())
     }
 }

@@ -11,8 +11,11 @@ use crate::lsmt_index::index::{ReadOnlyIndex, SegmentMapping};
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::fs;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use tokio::sync::Notify;
 
 /// The calls of the stand-ins of one test, in the order in which they came.
 #[derive(Clone, Default)]
@@ -35,6 +38,12 @@ struct Listed {
     write_name: &'static str,
     calls: Calls,
     fail_next_sync: AtomicBool,
+    fail_next_write: AtomicBool,
+    hold_next_sync: AtomicBool,
+    hold_next_write: AtomicBool,
+    /// A held call tells `arrived` and waits for `release`.
+    arrived: Notify,
+    release: Notify,
 }
 
 impl Listed {
@@ -58,7 +67,19 @@ impl Listed {
             write_name,
             calls: calls.clone(),
             fail_next_sync: AtomicBool::new(false),
+            fail_next_write: AtomicBool::new(false),
+            hold_next_sync: AtomicBool::new(false),
+            hold_next_write: AtomicBool::new(false),
+            arrived: Notify::new(),
+            release: Notify::new(),
         })
+    }
+
+    async fn hold_here(&self, hold: &AtomicBool) {
+        if hold.swap(false, Ordering::SeqCst) {
+            self.arrived.notify_one();
+            self.release.notified().await;
+        }
     }
 }
 
@@ -74,6 +95,10 @@ impl VirtualFile for Listed {
 
     async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
         self.calls.add(self.write_name);
+        self.hold_here(&self.hold_next_write).await;
+        if self.fail_next_write.swap(false, Ordering::SeqCst) {
+            bail!("the stand-in fails this write");
+        }
         self.inner.write_at(offset, data).await
     }
 
@@ -87,6 +112,7 @@ impl VirtualFile for Listed {
 
     async fn sync(&self) -> Result<()> {
         self.calls.add(self.sync_name);
+        self.hold_here(&self.hold_next_sync).await;
         if self.fail_next_sync.swap(false, Ordering::SeqCst) {
             bail!("the stand-in fails this sync");
         }
@@ -269,5 +295,210 @@ async fn a_sync_of_a_file_on_disk_returns_ok_and_both_files_have_the_bytes() {
         assert_eq!(data[BLOCK as usize..], [0x3cu8; 4096], "{layout:?}");
         let index = fs::read(upper.index_path()).unwrap();
         assert_eq!(index.len() as u64, BLOCK + RECORD, "{layout:?}");
+    }
+}
+
+const EARLIER: &str = "An earlier sync of this file failed.";
+const NO_WRITE: &str = "A sync of this file has failed; it takes no write.";
+const NO_SEAL: &str = "A sync of this file has failed; it cannot be sealed.";
+
+/// One poll of `call` with a waker that does nothing.
+fn poll_once<F: Future + ?Sized>(call: Pin<&mut F>) -> Poll<F::Output> {
+    call.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// The bytes of the data file and of the index file of `upper`.
+fn bytes_of(upper: &Upper) -> (Vec<u8>, Vec<u8>) {
+    (
+        fs::read(upper.data_path()).unwrap(),
+        fs::read(upper.index_path()).unwrap(),
+    )
+}
+
+/// What a file does after a sync of it has failed: no later sync reaches a file, no write
+/// and no seal changes a byte, and a read answers.
+async fn assert_stays_failed(watched: &Watched) {
+    let before = bytes_of(&watched.upper);
+    watched.calls.take();
+
+    assert_message(&refused(watched.file.sync().await), EARLIER);
+    for data in [&[1u8; 4096][..], &[]] {
+        assert_message(&refused(watched.file.write_at(0, data).await), NO_WRITE);
+    }
+    assert_message(&refused(watched.file.close_seal().await), NO_SEAL);
+    assert_eq!(watched.calls.take(), [""; 0]);
+    assert!(bytes_of(&watched.upper) == before, "a file has other bytes");
+    assert_eq!(
+        watched.file.read_at(3 * BLOCK, 4096).await.unwrap(),
+        &[0x5au8; 4096][..]
+    );
+}
+
+#[tokio::test]
+async fn a_file_whose_data_sync_failed_once_stays_failed() {
+    for layout in [RwLayout::LogStructured, RwLayout::HybridLogStructured] {
+        let upper = watched(layout, true).await;
+        write_two(&upper.file).await;
+        upper.data.fail_next_sync.store(true, Ordering::SeqCst);
+        refused(upper.file.sync().await);
+
+        assert_stays_failed(&upper).await;
+    }
+}
+
+#[tokio::test]
+async fn a_file_whose_index_sync_failed_once_stays_failed() {
+    for layout in [RwLayout::LogStructured, RwLayout::HybridLogStructured] {
+        let upper = watched(layout, true).await;
+        write_two(&upper.file).await;
+        upper.index.fail_next_sync.store(true, Ordering::SeqCst);
+        refused(upper.file.sync().await);
+
+        assert_stays_failed(&upper).await;
+    }
+}
+
+#[tokio::test]
+async fn a_file_whose_waiting_records_could_not_be_written_stays_failed() {
+    let upper = watched(RwLayout::LogStructured, true).await;
+    buffer_records(&upper.file, 3 * RECORD as usize);
+    write_two(&upper.file).await;
+    upper.index.fail_next_write.store(true, Ordering::SeqCst);
+    assert_message(
+        &refused(upper.file.sync().await),
+        "the stand-in fails this write",
+    );
+
+    assert_stays_failed(&upper).await;
+}
+
+/// The mark is in the object: a new open of the two files syncs them.
+#[tokio::test]
+async fn a_file_that_is_opened_again_does_not_know_of_the_failed_sync() {
+    let upper = watched(RwLayout::LogStructured, true).await;
+    write_two(&upper.file).await;
+    upper.data.fail_next_sync.store(true, Ordering::SeqCst);
+    refused(upper.file.sync().await);
+    drop(upper.file);
+
+    let file = upper.upper.open(vec![]).await.unwrap();
+    file.sync().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_write_that_waits_for_its_range_while_a_sync_fails_is_refused() {
+    let upper = watched(RwLayout::HybridLogStructured, true).await;
+    write_two(&upper.file).await;
+    upper.data.hold_next_write.store(true, Ordering::SeqCst);
+    // The first write is held in its write in place, with its range taken.
+    let first = [1u8; 4096];
+    let mut running = Box::pin(upper.file.write_at(3 * BLOCK, &first));
+    assert!(poll_once(running.as_mut()).is_pending());
+    // The second passes the check at the entry and waits for that range.
+    let second = [2u8; 4096];
+    let mut waiting = Box::pin(upper.file.write_at(3 * BLOCK, &second));
+    assert!(poll_once(waiting.as_mut()).is_pending());
+
+    upper.data.fail_next_sync.store(true, Ordering::SeqCst);
+    refused(upper.file.sync().await);
+    upper.data.release.notify_one();
+
+    assert_eq!(running.await.unwrap(), first.len());
+    assert_message(&refused(waiting.await), NO_WRITE);
+}
+
+#[tokio::test]
+async fn a_sync_that_starts_while_a_failing_sync_runs_is_an_error() {
+    let upper = watched(RwLayout::LogStructured, true).await;
+    write_two(&upper.file).await;
+    upper.calls.take();
+    upper.data.hold_next_sync.store(true, Ordering::SeqCst);
+    upper.data.fail_next_sync.store(true, Ordering::SeqCst);
+    let mut failing = Box::pin(upper.file.sync());
+    assert!(poll_once(failing.as_mut()).is_pending());
+
+    let mut second = Box::pin(upper.file.sync());
+    assert!(poll_once(second.as_mut()).is_pending());
+    upper.data.release.notify_one();
+
+    refused(failing.await);
+    assert_message(&refused(second.await), EARLIER);
+    assert_eq!(upper.calls.take(), ["sync data"]);
+}
+
+#[tokio::test]
+async fn a_sync_that_starts_while_a_sync_runs_syncs_both_files_again() {
+    let upper = watched(RwLayout::LogStructured, true).await;
+    write_two(&upper.file).await;
+    upper.calls.take();
+    upper.data.hold_next_sync.store(true, Ordering::SeqCst);
+    let mut first = Box::pin(upper.file.sync());
+    assert!(poll_once(first.as_mut()).is_pending());
+
+    let mut second = Box::pin(upper.file.sync());
+    assert!(poll_once(second.as_mut()).is_pending());
+    upper.data.release.notify_one();
+
+    first.await.unwrap();
+    second.await.unwrap();
+    assert_eq!(
+        upper.calls.take(),
+        ["sync data", "sync index", "sync data", "sync index"]
+    );
+}
+
+#[tokio::test]
+async fn a_seal_that_starts_while_a_failing_sync_runs_is_refused() {
+    let upper = watched(RwLayout::LogStructured, true).await;
+    write_two(&upper.file).await;
+    upper.data.hold_next_sync.store(true, Ordering::SeqCst);
+    upper.data.fail_next_sync.store(true, Ordering::SeqCst);
+    let mut failing = Box::pin(upper.file.sync());
+    assert!(poll_once(failing.as_mut()).is_pending());
+    let before = bytes_of(&upper.upper);
+
+    let mut seal = Box::pin(upper.file.close_seal());
+    assert!(poll_once(seal.as_mut()).is_pending());
+    upper.data.release.notify_one();
+
+    refused(failing.await);
+    assert_message(&refused(seal.await), NO_SEAL);
+    assert!(bytes_of(&upper.upper) == before, "a file has other bytes");
+}
+
+#[tokio::test]
+async fn a_dropped_sync_leaves_the_file_failed() {
+    let upper = watched(RwLayout::LogStructured, true).await;
+    write_two(&upper.file).await;
+    upper.data.hold_next_sync.store(true, Ordering::SeqCst);
+    let mut dropped = Box::pin(upper.file.sync());
+    assert!(poll_once(dropped.as_mut()).is_pending());
+    drop(dropped);
+
+    assert_stays_failed(&upper).await;
+}
+
+#[tokio::test]
+async fn a_sync_that_is_cut_between_its_two_files_gives_no_ok_and_leaves_the_file_failed() {
+    for layout in [RwLayout::LogStructured, RwLayout::HybridLogStructured] {
+        let upper = watched(layout, true).await;
+        write_two(&upper.file).await;
+        upper.calls.take();
+        upper.data.hold_next_sync.store(true, Ordering::SeqCst);
+        upper.index.hold_next_sync.store(true, Ordering::SeqCst);
+        let mut cut = Box::pin(upper.file.sync());
+        assert!(poll_once(cut.as_mut()).is_pending());
+        // The sync of the index file waits for the end of that of the data file.
+        assert_eq!(upper.calls.take(), ["sync data"], "{layout:?}");
+
+        upper.data.release.notify_one();
+        tokio::select! {
+            _ = &mut cut => panic!("{layout:?}: an answer before the index sync ended"),
+            () = upper.index.arrived.notified() => {}
+        }
+        assert_eq!(upper.calls.take(), ["sync index"], "{layout:?}");
+        drop(cut);
+
+        assert_stays_failed(&upper).await;
     }
 }

@@ -247,3 +247,22 @@ async fn stack_files_refuses_a_write_file_that_was_stopped() {
         "stack_files: the write file was stopped while it held nothing",
     );
 }
+
+#[tokio::test]
+async fn stack_files_refuses_a_write_file_that_failed_a_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let layer = write_layer(&dir, "layer", MIB, &[(BLOCK, 1)], Uuid::now_v7(), None);
+    let lower = open_file_ro(layer).await.unwrap();
+    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    // `Held` has no sync of its own, which the trait refuses.
+    let data = Held::new(upper.data.clone());
+    let file = LSMTFile::open(data, Some(upper.index.clone()), None, vec![])
+        .await
+        .unwrap();
+    refused(file.sync().await);
+
+    assert_message(
+        &refused(stack_files(&file, &lower, false).await),
+        "stack_files: a sync of the write file has failed",
+    );
+}
