@@ -37,12 +37,15 @@ pub use cached_credentials::CachedDefaultChainCredentials;
 mod content_md5;
 mod copy;
 mod download;
+mod failure;
 #[cfg(test)]
 mod get_bytes_bounded_tests;
 pub mod metrics;
 #[cfg(test)]
 mod put_if_absent_tests;
 mod ranged_get;
+#[cfg(test)]
+mod refused_read_tests;
 #[cfg(test)]
 mod test_support;
 mod timeouts;
@@ -53,6 +56,8 @@ use timeouts::{S3Timeouts, read_secs};
 
 pub use download::FinishingWrite;
 use download::{ReorderWindow, SequentialWriter, open_scratch};
+pub use failure::StoreFailure;
+use failure::shown_error_code;
 pub use upload::{
     StreamingUpload, StreamingUploadError, StreamingUploadOptions, UploadBufferBudget, UploadSource,
 };
@@ -140,6 +145,13 @@ pub enum PutIfAbsent {
 }
 
 /// Errors raised by [`ObjectStore`] implementations.
+///
+/// A [`Self::Get`] for a `GetObject` request that failed and a
+/// [`Self::PermissionDenied`] say of the answer of the store its HTTP
+/// status, its error code and its request id, as [`StoreFailure`] writes
+/// them. They repeat no other text of the answer: not its message, not its
+/// body and not its other headers. A request that failed with no answer
+/// says its cause in the form that [`StoreFailure`] describes.
 #[derive(Debug, thiserror::Error)]
 pub enum ObjectStoreError {
     #[error("local I/O error: {0}")]
@@ -817,14 +829,16 @@ where
         classification.code,
         &http_status,
     );
+    let failure = StoreFailure::of(err);
     warn!(
         operation = operation.as_str(),
         bucket,
         key,
         error_kind = classification.kind.as_str(),
-        error_code = classification.code,
+        error_code = shown_error_code(classification.code),
         http_status,
-        error = %DisplayErrorContext(err),
+        request_id = failure.request_id(),
+        error = %failure,
         "S3 object-store operation failed"
     );
 }
@@ -2449,7 +2463,7 @@ fn classify_get_error(
     if let Some(error) = classify_terminal_s3_error(&err, key) {
         return error;
     }
-    ObjectStoreError::Get(DisplayErrorContext(&err).to_string())
+    ObjectStoreError::Get(StoreFailure::of(&err).to_string())
 }
 
 fn classify_terminal_s3_error<E>(err: &S3SdkError<E>, key: &str) -> Option<ObjectStoreError>
@@ -2465,7 +2479,7 @@ where
         }),
         "AccessDenied" | "InvalidAccessKeyId" | "InvalidClientTokenId" => {
             Some(ObjectStoreError::PermissionDenied {
-                message: DisplayErrorContext(err).to_string(),
+                message: StoreFailure::of(err).to_string(),
             })
         }
         _ => None,
