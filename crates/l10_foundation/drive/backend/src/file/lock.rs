@@ -233,14 +233,15 @@ pub(super) fn lock_before(file: &File, deadline: Instant) -> Result<(), DriveErr
         let last = clock() >= deadline;
         match file.try_lock() {
             Ok(()) => return Ok(()),
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(error)) => return Err(DriveError::Io(error)),
-        }
-        #[cfg(test)]
-        {
-            if let Some(step) = AFTER_A_REFUSED_REQUEST.take() {
-                step();
+            Err(TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                {
+                    if let Some(step) = AFTER_A_REFUSED_REQUEST.take() {
+                        step();
+                    }
+                }
             }
+            Err(TryLockError::Error(error)) => return Err(DriveError::Io(error)),
         }
         if last {
             return Err(DriveError::Io(io::Error::new(

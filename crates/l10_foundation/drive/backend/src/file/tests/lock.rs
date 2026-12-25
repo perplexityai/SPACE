@@ -541,6 +541,28 @@ fn lock_until_asks_again_when_its_deadline_passes_after_a_refused_request() {
     assert!(is_held(&host));
 }
 
+/// At the deadline itself the call gives up: a request made when the clock
+/// reads the deadline is the last one. The test sets the clock to the
+/// deadline and lets the lock go after that request was refused, so a call
+/// that asked once more would take it.
+#[test]
+fn at_the_deadline_itself_the_call_gives_up() {
+    let host = Host::empty();
+    let first = host.lock();
+    let deadline = Instant::now() + Duration::from_secs(3600);
+    TIME_OF_TEST.set(Some(deadline));
+    AFTER_A_REFUSED_REQUEST.set(Some(Box::new(move || drop(first))));
+    let answer = host.drive().lock_until(deadline);
+    TIME_OF_TEST.set(None);
+    assert!(
+        AFTER_A_REFUSED_REQUEST.take().is_none(),
+        "no request found the lock held"
+    );
+    let error = answer.expect_err("it asked once more after its deadline");
+    assert!(is_timed_out(&error), "{error:?}");
+    assert!(!is_held(&host), "the call that gave up holds the lock");
+}
+
 /// An error of the request that does not say "held" is given back at once,
 /// as itself: it is not waited through as if another held the lock. A file
 /// that was opened only as a path takes no lock, and the request for one
