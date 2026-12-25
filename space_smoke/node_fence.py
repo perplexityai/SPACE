@@ -325,6 +325,7 @@ class NodeFenceAssertions:
         self._slots: str | None = None
         self._slots_stripped = False
         self._slots_repair: Compensation | None = None
+        self._forward_rules_cleanup: Compensation | None = None
 
     # --- locate + fence -------------------------------------------------------
 
@@ -495,6 +496,10 @@ class NodeFenceAssertions:
         label pass among them), the API server refuses the removal with a
         conflict and the pair runs again, up to `FORWARD_RULES_REPLAY_ATTEMPTS`
         times. A fence refusal of either apply fails at once.
+
+        Just before its first set, the replay arms a compensation that removes
+        the label from `own`; it is disarmed once the label is read back gone.
+        A label the replay finds standing fails it before anything is armed.
         """
 
         conflicts: list[str] = []
@@ -511,6 +516,12 @@ class NodeFenceAssertions:
                 observed=standing,
                 attempt=attempt,
             )
+            if self._forward_rules_cleanup is None:
+                self._forward_rules_cleanup = self._scope.defer(
+                    f"remove the replayed forward-rules label from {own}",
+                    lambda: self._control.admin_label_node(own, FORWARD_RULES_LABEL, None),
+                    critical=True,
+                )
             set_outcome = self._control.apply_as_json(
                 kubeconfig, forward_rules_manifest(own, present=True), field_manager=FORWARD_RULES_FIELD_MANAGER
             )
@@ -537,6 +548,9 @@ class NodeFenceAssertions:
             ok("removing the forward-rules label (server-side apply)", removal)
             left_label = self._control.node_label(own, FORWARD_RULES_LABEL)
             self._fixture.verify(left_label is None, "the forward-rules label survived its removal apply", observed=left_label)
+            if self._forward_rules_cleanup is not None:
+                self._forward_rules_cleanup.disarm()
+                self._forward_rules_cleanup = None
             self._fixture.record("forward_rules_replay_attempts", attempt)
             return
         self._fixture.verify(
@@ -582,7 +596,6 @@ class NodeFenceAssertions:
         )
         restored = self._control.node_label(own, HOST_CPU_LABEL)
         self._fixture.verify(restored == host_cpu, "the host-cpu label was not restored", before=host_cpu, after=restored)
-        self._replay_forward_rules_label(own, kubeconfig, ok)
         ok(
             "a template-presence label and annotation (server-side apply)",
             self._control.apply_as(kubeconfig, presence_manifest(own, present=True), field_manager="space-node-ctl-fence-smoke"),
@@ -632,6 +645,24 @@ class NodeFenceAssertions:
             self._control.apply_as(kubeconfig, slots_manifest(own, slots), field_manager="space-node-ctl-network-slots", subresource="status"),
         )
         self._fixture.record("owned_writes", steps)
+
+    def expect_forward_rules_label_replay(self) -> None:
+        """node-ctl's forward-rules label set and removal are admitted.
+
+        Runs after the other owned writes and the live reconcile, so a label
+        already on the node or removals that keep meeting a changed Node fail
+        this step without keeping those from running.
+        """
+
+        own, kubeconfig = self._require_identity().node_name, self._require_kubeconfig()
+        steps: list[str] = []
+
+        def ok(label: str, outcome: SaWriteOutcome) -> None:
+            self._fixture.verify(outcome.returncode == 0, f"node-ctl's own write was refused — {label}", output=outcome.output[:600])
+            steps.append(label)
+
+        self._replay_forward_rules_label(own, kubeconfig, ok)
+        self._fixture.record("forward_rules_writes", steps)
 
     # --- convergence ------------------------------------------------------------------
 

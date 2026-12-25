@@ -223,8 +223,9 @@ class ForwardRulesLabelAssertions:
         for node in sorted(self._linked):
             self.link_shim(node, present=False)
         if self._release_lease is not None:
-            release, self._release_lease = self._release_lease, None
-            release()
+            # Cleared only once release() returns, so a failed release is retried by the backstop.
+            self._release_lease()
+            self._release_lease = None
         return stayed
 
     # --- a worker's shim input ------------------------------------------------------
@@ -250,9 +251,15 @@ class ForwardRulesLabelAssertions:
         return workers
 
     def labels(self) -> dict[str, str | None]:
-        """The label's value on every Node, None where it's absent."""
+        """The label's value on every Node, None where it's absent.
 
-        return {node: self._control.node_label(node, LABEL) for node in self._control.kube_node_names()}
+        Every Node read with the label is added to the ones the restore
+        waits on, before any check on the result can raise.
+        """
+
+        labels = {node: self._control.node_label(node, LABEL) for node in self._control.kube_node_names()}
+        self._labeled.update(node for node, value in labels.items() if value is not None)
+        return labels
 
     def expect_no_label(self, why: str) -> None:
         labels = self.labels()

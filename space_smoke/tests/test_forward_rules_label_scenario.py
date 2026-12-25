@@ -299,6 +299,42 @@ class Settings(_ClockedCase):
         self.assertFalse(scope.close())
         self.assertEqual(control.calls, calls_before)
 
+    def test_a_release_that_fails_once_is_retried_by_the_backstop(self) -> None:
+        _, label, scope, control = self._assertions()
+        failures = [RuntimeError("lease update failed")]
+
+        def release() -> None:
+            if failures:
+                raise failures.pop()
+            control.calls.append("release")
+
+        control.acquire_node_ctl_mutation = lambda: release  # type: ignore[method-assign]
+        label.take_settings()
+        label.apply({PUBLISH_ENV: "true"}, workers=(W1,))
+        with self.assertRaisesRegex(RuntimeError, "lease update failed"):
+            label.restore_standing()
+        self.assertNotIn("release", control.calls)
+        self.assertFalse(scope.close())
+        self.assertEqual(control.calls.count("release"), 1)
+
+    def test_a_label_seen_on_another_node_is_waited_on_by_the_restore(self) -> None:
+        for check in ("label_only_on", "no_label_for"):
+            with self.subTest(check):
+                fixture, label, _, control = self._assertions()
+                with self.assertRaises(InvariantViolation):
+                    with label.scoped_settings():
+                        label.take_settings()
+                        label.apply({PUBLISH_ENV: "true", ASSUME_HOOK_ENV: W1}, workers=(W1,))
+                        control.labels[W2] = "true"
+                        control.label_at[W2] = [(control.clock.now + 30, None)]
+                        if check == "label_only_on":
+                            label.expect_label_only_on(W1, since=control.clock.now, within=90, why="hooked")
+                        else:
+                            label.expect_no_label_for(135, since=control.clock.now, why="quiet")
+                after = cast(dict, fixture.records[f"label_after_restore_{W2}"])
+                self.assertIsNone(after["value"])
+                self.assertLess(control.calls.index("label-gone"), control.calls.index("release"))
+
     def test_a_worker_running_other_settings_fails(self) -> None:
         _, label, _, control = self._assertions()
         label.take_settings()

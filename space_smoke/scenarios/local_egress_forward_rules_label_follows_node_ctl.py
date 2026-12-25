@@ -28,8 +28,10 @@ MARKER = "space-smoke-forward-rules-label-ok"
 # sandbox, so cordoning it leaves the rule-free sandbox an unlabeled worker.
 @smoke.scenario(
     "local.egress_forward_rules_label_follows_node_ctl",
-    # Main tier: runs in the hook-enabled Kind shards, on PRs too, and not in
-    # the release lane. It is longer than a routine shard's share.
+    # Main tier: the hook-enabled Kind shards select it, on PRs too. Runs that
+    # select only the routine tier leave it out: the release lane, whose
+    # release binaries would skip it for its test hook anyway, and local runs
+    # that don't ask for the main tier.
     tier="main",
     test_hooks=(
         "SPACE_NODECTL_TEST_EGRESS_FORWARD_RULES_ASSUME_SERVED, which names the one worker whose "

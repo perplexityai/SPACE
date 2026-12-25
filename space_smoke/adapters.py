@@ -6020,13 +6020,6 @@ class KindHarness:
                 nf.host_cpu_manifest(node, snap_labels.get(nf.HOST_CPU_LABEL)),
                 field_manager=nf.HOST_CPU_FIELD_MANAGER,
             )
-        # Keyed on the snapshot: the replay sets the label only on a node
-        # without it, and removes it under node-ctl's field manager, as here.
-        if nf.FORWARD_RULES_LABEL not in snap_labels and nf.FORWARD_RULES_LABEL in (live_meta.get("labels") or {}):  # type: ignore[operator]
-            repairs.append("removing the forward-rules label")
-            self.admin_apply_node(
-                node, nf.forward_rules_manifest(node, present=False), field_manager=nf.FORWARD_RULES_FIELD_MANAGER
-            )
         for key in sorted(set(live_meta.get("labels") or {}) | set(live_meta.get("annotations") or {})):
             if nf.PROBE_KEY_MARKER in key:
                 repairs.append(f"removing probe key {key}")
