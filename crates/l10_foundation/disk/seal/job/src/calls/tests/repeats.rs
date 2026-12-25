@@ -362,6 +362,8 @@ fn a_removal_is_owed_whatever_the_highest_order_is() {
     remove(&dir, &none, 5, "j");
     remove(&dir, &none, 1, "k");
     assert_eq!(owing(&dir, &none).1, ["j/5", "k/1"]);
+    remove(&dir, &none, 3, "k");
+    assert_eq!(owing(&dir, &none).1, ["j/5", "k/3"]);
     // A newer name stays under an older removal.
     assert_eq!(give(&dir, &none, 10, "n", None), "ok");
     remove(&dir, &none, 9, "n");

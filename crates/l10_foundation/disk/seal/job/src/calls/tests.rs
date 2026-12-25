@@ -421,7 +421,7 @@ fn the_same_name_of_another_sandbox_is_queued_and_outlives_the_drop_of_the_first
     other.order = order(2);
     note(&dir, &input, Some(other), NOW).unwrap();
     assert_eq!(unsent(&dir, &input, NOW).unwrap().points.len(), 2);
-    drop_points(&dir, &input, &[removal(1, "n")], NOW).unwrap();
+    drop_points(&dir, &input, &[removal_at(3, 1, "n")], NOW).unwrap();
     let kept = unsent(&dir, &input, NOW).unwrap().points;
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].sandbox, sandbox(2));
