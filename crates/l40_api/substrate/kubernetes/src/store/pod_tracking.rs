@@ -81,6 +81,14 @@ fn is_lease_fenced_lc(lc: &str) -> bool {
     matches!(lc.parse(), Ok(SandboxLifecycle::Restoring))
 }
 
+/// What a pod-absence convergence leaves on a row it cannot revert.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnrevertedRecovery {
+    /// The pod's identity is cleared, for a later recovery to claim.
+    PodCleared,
+    Untouched,
+}
+
 impl K8sStore {
     pub(crate) async fn newest_launch(
         &self,
@@ -482,6 +490,53 @@ impl K8sStore {
         expected_pod_ip: Option<&str>,
         expected_k8s_node_name: Option<&str>,
     ) -> Result<FailedRecoveryPodAbsenceOutcome, SubstrateError> {
+        self.converge_failed_recovery_after_pod_absence(
+            sandbox_id,
+            generation,
+            (expected_pod_uid, expected_pod_ip, expected_k8s_node_name),
+            UnrevertedRecovery::PodCleared,
+        )
+        .await
+    }
+
+    /// Suspends a sandbox whose failed recovery lost its pod, or else writes
+    /// nothing: the data-plane cleanup also clears the pod's identity where it
+    /// cannot suspend, and a kill could then no longer name the launch.
+    pub(crate) async fn suspend_gone_failed_recovery(
+        &self,
+        sandbox_id: SandboxId,
+        row: &ActiveExecutionStatusRow,
+    ) -> Result<bool, SubstrateError> {
+        let pod = (
+            row.pod_uid.as_ref().map(PodUid::as_str),
+            row.pod_ip.as_deref(),
+            row.k8s_node_name.as_deref(),
+        );
+        let outcome = self
+            .converge_failed_recovery_after_pod_absence(
+                sandbox_id,
+                row.generation,
+                pod,
+                UnrevertedRecovery::Untouched,
+            )
+            .await?;
+        Ok(matches!(
+            outcome,
+            FailedRecoveryPodAbsenceOutcome::ConvergedSuspended
+        ))
+    }
+
+    async fn converge_failed_recovery_after_pod_absence(
+        &self,
+        sandbox_id: SandboxId,
+        generation: i64,
+        (expected_pod_uid, expected_pod_ip, expected_k8s_node_name): (
+            Option<&str>,
+            Option<&str>,
+            Option<&str>,
+        ),
+        unreverted: UnrevertedRecovery,
+    ) -> Result<FailedRecoveryPodAbsenceOutcome, SubstrateError> {
         let generation =
             ExecutionGeneration::new(generation).map_err(|error| SubstrateError::Failed {
                 message: format!("invalid failed recovery generation: {error}"),
@@ -518,6 +573,12 @@ impl K8sStore {
         let recovered = self
             .recover_started_after_failed_recovery_in(&mut tx, sandbox_id, generation)
             .await?;
+        if !recovered && unreverted == UnrevertedRecovery::Untouched {
+            tx.rollback()
+                .await
+                .db_context("failed to roll back an unreverted pod-absence transaction")?;
+            return Ok(FailedRecoveryPodAbsenceOutcome::ClaimPreserved);
+        }
         if recovered
             && !self
                 .finish_active_execution_generation_in(

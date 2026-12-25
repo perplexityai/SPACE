@@ -769,16 +769,13 @@ impl SubstrateAdapter for KubernetesSubstrate {
         match self.read_launch_for_kill(sandbox_id).await? {
             super::kill::LaunchPod::Gone => Ok(None),
             // The row may only lack the pod's address, which this path records.
-            super::kill::LaunchPod::Ready => {
-                match self.reachable_runtime_client(sandbox_id).await {
-                    Ok(Some(client)) => Ok(Some(client)),
-                    Ok(None) => Err(super::kill::kill_not_finished("the runtime is still there")),
-                    Err(error) => {
-                        tracing::warn!(%sandbox_id, %error, "a kill could not reach a ready pod");
-                        Err(super::kill::kill_not_finished("the runtime is still there"))
-                    }
-                }
-            }
+            super::kill::LaunchPod::Ready {
+                generation,
+                pod_uid,
+            } => self
+                .ready_launch_client(sandbox_id, generation, pod_uid.as_deref())
+                .await
+                .map(Some),
         }
     }
 

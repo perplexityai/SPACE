@@ -9,6 +9,10 @@
 //! The gone pod's execution is retired by the cleanup data-plane calls use,
 //! which refuses once the execution has moved since it was read.
 //!
+//! That cleanup clears the pod's identity from a failed recovery it cannot
+//! suspend. A kill retires such a launch as any other, so that the row still
+//! names it when the kill is repeated.
+//!
 //! A kill does not settle a suspended sandbox, including one that cleanup has
 //! just suspended. It answers as data-plane calls do.
 //!
@@ -52,7 +56,10 @@ pub(super) enum LaunchPod {
     /// No pod, and the row records that the sandbox no longer runs.
     Gone,
     /// A ready pod, not known to be another launch's: its worker is asked.
-    Ready,
+    Ready {
+        generation: i64,
+        pod_uid: Option<String>,
+    },
 }
 
 pub(super) fn kill_not_finished(why: &str) -> ControllerError {
@@ -121,7 +128,10 @@ impl KubernetesSubstrate {
             }
             // A ready pod's worker may only be slow to answer.
             if pod.is_ready() && !pod.is_terminal() && !pod.is_deleting() {
-                return Ok(LaunchPod::Ready);
+                return Ok(LaunchPod::Ready {
+                    generation: launch.generation,
+                    pod_uid: pod.uid().map(str::to_owned),
+                });
             }
             if let Some(uid) = uid
                 && may_settle
@@ -140,11 +150,18 @@ impl KubernetesSubstrate {
         let Some(uid) = uid else {
             use SandboxLifecycle as L;
             // No create is on its way to record a uid for these.
-            return Err(match launch.lifecycle.parse::<L>() {
-                Ok(L::Created | L::Paused | L::Stopped | L::Quarantined | L::Failed) => {
-                    unassigned_sandbox()
-                }
-                _ => kill_not_finished("the launch's identity is not recorded yet"),
+            let failed_recovery = execution.as_ref().is_some_and(|row| {
+                row.generation == launch.generation
+                    && row.state == ActiveExecutionState::RecoveryFailed
+            });
+            let settled = matches!(
+                launch.lifecycle.parse::<L>(),
+                Ok(L::Created | L::Paused | L::Stopped | L::Quarantined | L::Failed)
+            );
+            return Err(if failed_recovery || settled {
+                unassigned_sandbox()
+            } else {
+                kill_not_finished("the launch's identity is not recorded yet")
             });
         };
         self.refuse_as_recovery_would(sandbox_id, &launch, &uid, execution.as_ref())
@@ -157,7 +174,7 @@ impl KubernetesSubstrate {
             {
                 return Err(changed());
             }
-            self.retire_authoritatively_missing_pod(sandbox_id, &execution, None, true)
+            self.retire_gone_launch(sandbox_id, &execution, &uid)
                 .await
                 .map_err(|error| {
                     tracing::warn!(%sandbox_id, %error, "a kill could not retire a gone launch");
@@ -191,6 +208,62 @@ impl KubernetesSubstrate {
             return Err(changed());
         }
         Ok(LaunchPod::Gone)
+    }
+
+    /// Retires a gone pod's execution as data-plane calls do, keeping the pod's
+    /// identity on the row.
+    async fn retire_gone_launch(
+        &self,
+        sandbox_id: SandboxId,
+        execution: &ActiveExecutionStatusRow,
+        uid: &PodUid,
+    ) -> Result<(), SubstrateError> {
+        if execution.state != ActiveExecutionState::RecoveryFailed {
+            return self
+                .retire_authoritatively_missing_pod(sandbox_id, execution, None, true)
+                .await;
+        }
+        if !self
+            .store
+            .suspend_gone_failed_recovery(sandbox_id, execution)
+            .await?
+        {
+            self.store
+                .forget_missing_pod_tracking_if_unchanged(sandbox_id, execution, Some(uid.as_str()))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The worker of the pod the direct read showed, and of no other: resolving
+    /// may meet a newer launch, which the kill leaves alone.
+    pub(super) async fn ready_launch_client(
+        &self,
+        sandbox_id: SandboxId,
+        generation: i64,
+        pod_uid: Option<&str>,
+    ) -> Result<RuntimeClient, ControllerError> {
+        let still_there = || kill_not_finished("the runtime is still there");
+        let pod = match self.resolve_pod_instance(sandbox_id).await {
+            Ok(Some(pod)) => pod,
+            Ok(None) => return Err(still_there()),
+            Err(error) => {
+                tracing::warn!(%sandbox_id, %error, "a kill could not reach a ready pod");
+                return Err(still_there());
+            }
+        };
+        if pod.sandbox_restoring || pod.unsettled_stopped_upgrade {
+            return Err(still_there());
+        }
+        if pod.generation != generation || pod.pod_uid.as_ref().map(PodUid::as_str) != pod_uid {
+            return Err(kill_not_finished(
+                "the sandbox changed while it was checked",
+            ));
+        }
+        self.kept_worker_client(&pod).await.map_err(|error| {
+            tracing::warn!(%sandbox_id, %error, "a kill could not reach a ready pod");
+            still_there()
+        })
     }
 
     /// Returns what a recovery of this sandbox would refuse or wait on. Only

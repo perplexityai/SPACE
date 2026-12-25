@@ -12,8 +12,8 @@ use tokio::sync::Notify;
 
 use super::*;
 use crate::controllers::substrate::kubernetes::test_fixtures::{
-    KubeReply, KubeRequest, kube_status, scripted_kube_client, scripted_kube_client_async,
-    substrate_with_store_client_proxy_port_and_pods,
+    KubeReply, KubeRequest, kube_status, pod_reply, scripted_kube_client,
+    scripted_kube_client_async, substrate_with_store_client_proxy_port_and_pods,
 };
 use crate::test_support::kubernetes::pod_store_apiserver;
 
@@ -636,6 +636,297 @@ async fn a_kill_keeps_a_disk_that_recovery_could_restore() -> TestResult {
 
     assert_eq!(lifecycle(pool, sandbox_id).await?, "stopped");
     assert_eq!(disk(pool, sandbox_id).await?, Some(artifact));
+    assert_eq!(pod_creates(&log), 0);
+    Ok(())
+}
+
+/// Leaves the newest execution as a recovery that gave up leaves it.
+async fn fail_recovery(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET state = 'recovery_failed' WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// What a failed recovery left behind.
+#[derive(Debug, Clone, Copy)]
+enum FailedRecovery {
+    NothingToRestore,
+    /// A disk, and a snapshot too old to suspend on.
+    DiskOnly,
+    CurrentSnapshot,
+    /// An unplaced row whose snapshot only the failed repair's rule accepts.
+    RepairSnapshot,
+}
+
+/// Where the data-plane cleanup cannot suspend such a sandbox, it clears the
+/// pod's identity and keeps the claim. A kill that did the same could never be
+/// repeated.
+#[rstest::rstest]
+#[case::nothing_to_restore(FailedRecovery::NothingToRestore, "stopped")]
+#[case::disk_only(FailedRecovery::DiskOnly, "stopped")]
+#[case::current_snapshot(FailedRecovery::CurrentSnapshot, "suspended")]
+#[case::repair_snapshot(FailedRecovery::RepairSnapshot, "suspended")]
+#[tokio::test(flavor = "current_thread")]
+async fn a_kill_ends_a_failed_recovery_whose_pod_is_gone(
+    #[case] recovery: FailedRecovery,
+    #[case] left: &str,
+) -> TestResult {
+    let db = pg_test_db_with_max_connections(4).await?;
+    let pool = &db.pool;
+    let (sandbox_id, _) = launched(pool, RouteIdentity::Published).await?;
+    fail_recovery(pool, sandbox_id).await?;
+    let artifact = uuid::Uuid::now_v7();
+    match recovery {
+        FailedRecovery::NothingToRestore => {}
+        FailedRecovery::DiskOnly => {
+            mark_disk(pool, sandbox_id, artifact).await?;
+            snapshot(pool, sandbox_id, artifact, -60).await?;
+        }
+        FailedRecovery::CurrentSnapshot => snapshot(pool, sandbox_id, artifact, 1).await?,
+        FailedRecovery::RepairSnapshot => {
+            sqlx::query(sql!(
+                "UPDATE sandboxes SET placement = 'unplaced', active_node_id = NULL,
+                        target_node_id = NULL, placement_changed_at = NULL
+                  WHERE id = $1"
+            ))
+            .bind(sandbox_id)
+            .execute(pool)
+            .await?;
+            mark_disk(pool, sandbox_id, artifact).await?;
+            snapshot(pool, sandbox_id, artifact, -60).await?;
+        }
+    }
+    let (controller, log) = over_a_cache(pool, Vec::new())?;
+    let (uid, _) = execution(pool, sandbox_id).await?;
+
+    let first = kill(&controller, pool, sandbox_id).await?;
+    let second = kill(&controller, pool, sandbox_id).await?;
+
+    assert_eq!(lifecycle(pool, sandbox_id).await?, left);
+    if left == "stopped" {
+        assert_eq!(first?, second?);
+        assert_eq!(execution(pool, sandbox_id).await?, (uid, false));
+    } else {
+        for answer in [first, second] {
+            let error = answer.expect_err("a suspended sandbox is not settled");
+            assert_eq!(
+                error.to_string(),
+                "sandbox is not assigned to a node-api",
+                "{error}"
+            );
+        }
+    }
+    if matches!(recovery, FailedRecovery::DiskOnly) {
+        assert_eq!(disk(pool, sandbox_id).await?, Some(artifact));
+    }
+    assert_eq!(pod_creates(&log), 0);
+    Ok(())
+}
+
+/// The data-plane cleanup has already cleared the pod here: no retry can show
+/// it gone, and nothing is on the way to record another.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_recovery_with_no_recorded_pod_asks_for_no_retry() -> TestResult {
+    let db = pg_test_db_with_max_connections(4).await?;
+    let pool = &db.pool;
+    let (sandbox_id, _) = launched(pool, RouteIdentity::Published).await?;
+    fail_recovery(pool, sandbox_id).await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET pod_uid = NULL, pod_ip = NULL WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(pool)
+    .await?;
+    let (controller, log) = over_a_cache(pool, Vec::new())?;
+    let before = stored(pool, sandbox_id).await?;
+
+    let error = kill(&controller, pool, sandbox_id)
+        .await?
+        .expect_err("no pod is recorded");
+
+    assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error.to_string(), "sandbox is not assigned to a node-api");
+    assert_eq!(stored(pool, sandbox_id).await?, before);
+    assert_eq!(pod_creates(&log), 0);
+    Ok(())
+}
+
+/// A kill that died after retiring the execution and before the row's stamp.
+#[tokio::test(flavor = "current_thread")]
+async fn a_repeated_kill_finishes_one_cut_off_after_the_retire() -> TestResult {
+    let db = pg_test_db_with_max_connections(4).await?;
+    let pool = &db.pool;
+    let (sandbox_id, _) = launched(pool, RouteIdentity::Published).await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET active = FALSE, state = 'forgotten', pod_ip = NULL
+          WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(pool)
+    .await?;
+    let (controller, log) = over_a_cache(pool, Vec::new())?;
+
+    kill(&controller, pool, sandbox_id).await??;
+
+    assert_eq!(lifecycle(pool, sandbox_id).await?, "stopped");
+    assert_eq!(pod_creates(&log), 0);
+    Ok(())
+}
+
+/// How the apiserver can fail to answer for a pod.
+#[derive(Debug, Clone, Copy)]
+enum NoAnswer {
+    Forbidden,
+    Throttled,
+    Silent,
+}
+
+#[rstest::rstest]
+#[case::forbidden(NoAnswer::Forbidden)]
+#[case::throttled(NoAnswer::Throttled)]
+#[case::timed_out(NoAnswer::Silent)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_read_that_is_not_answered_is_not_absence(#[case] answer: NoAnswer) -> TestResult {
+    let db = pg_test_db_with_max_connections(4).await?;
+    let pool = &db.pool;
+    let (sandbox_id, _) = launched(pool, RouteIdentity::Published).await?;
+    // With no recorded address only the direct read asks for the pod.
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET pod_ip = NULL WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(pool)
+    .await?;
+    let (client, log) = scripted_kube_client_async(move |_: KubeRequest| async move {
+        match answer {
+            NoAnswer::Forbidden => kube_status(StatusCode::FORBIDDEN, "Forbidden"),
+            NoAnswer::Throttled => kube_status(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests"),
+            NoAnswer::Silent => std::future::pending().await,
+        }
+    });
+    let before = stored(pool, sandbox_id).await?;
+
+    let error = kill(&over(pool, client), pool, sandbox_id)
+        .await?
+        .expect_err("absence is not shown");
+
+    assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{error}");
+    assert!(
+        error.to_string().contains("the runtime could not be read"),
+        "{error}"
+    );
+    assert_eq!(stored(pool, sandbox_id).await?, before);
+    assert_eq!(pod_creates(&log), 0);
+    Ok(())
+}
+
+/// What takes the launch over after the direct read showed a ready pod and
+/// before the resolver reads the row.
+#[derive(Debug, Clone, Copy)]
+enum Replaced {
+    Nothing,
+    Pod,
+    Generation,
+}
+
+#[rstest::rstest]
+#[case::nothing(Replaced::Nothing)]
+#[case::another_pod(Replaced::Pod)]
+#[case::another_generation(Replaced::Generation)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_kill_asks_only_the_worker_of_the_pod_it_read(#[case] by: Replaced) -> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let db = pg_test_db_with_max_connections(4).await?;
+    let pool = &db.pool;
+    let (worker, node_id) = start_kubernetes_sim_worker(pool).await?;
+    let sandbox_id = SandboxId::new();
+    seed_sandbox(pool, sandbox_id, "k8s", "started", Placed::OnNode(node_id)).await?;
+    let live = insert_live_execution(pool, sandbox_id, RouteIdentity::Published).await?;
+    let route = live.route_activation_id;
+    insert_kubernetes_resident(worker.state(), sandbox_id, "running", route).await?;
+    // With no recorded address the first lookup reads no pod, so the direct
+    // read is the first one.
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET pod_ip = NULL WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(pool)
+    .await?;
+    let mut shown = live.pod;
+    let status = shown.status.as_mut().ok_or("a pod status")?;
+    status.conditions = Some(vec![PodCondition {
+        type_: "Ready".to_owned(),
+        status: "True".to_owned(),
+        ..Default::default()
+    }]);
+    let mut next = shown.clone();
+    if matches!(by, Replaced::Pod) {
+        next.metadata.uid = Some("a-newer-uid".to_owned());
+    }
+    let (seen, reads) = (pool.clone(), Arc::new(AtomicUsize::new(0)));
+    let (client, log) = scripted_kube_client_async(move |request: KubeRequest| {
+        let (pool, reads) = (seen.clone(), Arc::clone(&reads));
+        let (shown, next) = (shown.clone(), next.clone());
+        async move {
+            if request.method != axum::http::Method::GET || !request.path.contains("/pods/") {
+                return kube_status(StatusCode::NOT_FOUND, "NotFound");
+            }
+            if reads.fetch_add(1, Ordering::SeqCst) > 0 {
+                return pod_reply(&next);
+            }
+            let change = match by {
+                Replaced::Nothing => None,
+                Replaced::Pod => Some(sql!(
+                    "UPDATE sandbox_k8s_executions SET pod_uid = 'a-newer-uid'
+                      WHERE sandbox_id = $1"
+                )),
+                Replaced::Generation => Some(sql!(
+                    "UPDATE sandbox_k8s_executions SET generation = generation + 1
+                      WHERE sandbox_id = $1"
+                )),
+            };
+            if let Some(change) = change {
+                sqlx::query(change)
+                    .bind(sandbox_id)
+                    .execute(&pool)
+                    .await
+                    .expect("the replacement");
+            }
+            pod_reply(&shown)
+        }
+    });
+    let substrate = substrate_with_store_client_proxy_port_and_pods(
+        pool.clone(),
+        client,
+        worker.port(),
+        Vec::new(),
+    );
+    let controller = kubernetes_controller(substrate);
+
+    let killed = kill(&controller, pool, sandbox_id).await?;
+
+    let resident = worker.state().get(&sandbox_id.to_string()).await?;
+    if matches!(by, Replaced::Nothing) {
+        killed?;
+        assert_ne!(resident.status, "running");
+        assert_eq!(lifecycle(pool, sandbox_id).await?, "stopped");
+    } else {
+        let error = killed.expect_err("the launch moved on");
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{error}");
+        assert!(
+            error.to_string().contains("changed while it was checked"),
+            "{error}"
+        );
+        assert_eq!(resident.status, "running");
+        assert_eq!(lifecycle(pool, sandbox_id).await?, "started");
+    }
+    assert!(deletes(&log).is_empty(), "{:?}", deletes(&log));
     assert_eq!(pod_creates(&log), 0);
     Ok(())
 }
