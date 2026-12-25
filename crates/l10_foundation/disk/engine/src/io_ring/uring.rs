@@ -666,7 +666,9 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// Panics if the ring is mutably borrowed when the call gets to its kernel
     /// call, which no code outside this crate can do. The index that the call
     /// took is then free again. A call that the index table refuses does not
-    /// get there, and does not panic.
+    /// get there, and does not panic. A panic in the drop of the caller's own
+    /// `fd` comes after the kernel call: the kernel then holds the file, and the
+    /// index stays in use.
     pub fn register_fd<R>(&self, fd: R) -> Result<u32, Error>
     where
         R: AsFd,
