@@ -172,13 +172,13 @@ fn still_named(dir: &JobDir) -> io::Result<bool> {
     Ok((named.dev(), named.ino()) == (held.dev(), held.ino()))
 }
 
-#[cfg(not(test))]
+/// One function for both builds, so that the tests run the sync that ships.
 fn sync(file: &File) -> io::Result<()> {
-    file.sync_all()
+    file.sync_all()?;
+    #[cfg(test)]
+    crate::test_support::record_sync(file)?;
+    Ok(())
 }
-
-#[cfg(test)]
-use crate::test_support::sync;
 
 fn parse(bytes: &[u8], volume: VolumeId, bind_counter: u64) -> Loaded {
     if bytes.len() > MAX_FILE_BYTES {

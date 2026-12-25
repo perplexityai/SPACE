@@ -114,10 +114,9 @@ thread_local! {
     static SYNCED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Stands in for the sync of what was read, and keeps what was synced.
-pub(crate) fn sync(file: &File) -> io::Result<()> {
+/// Keeps what was synced after a read.
+pub(crate) fn record_sync(file: &File) -> io::Result<()> {
     let inode = file.metadata()?.ino();
-    file.sync_all()?;
     SYNCED.with_borrow_mut(|synced| synced.push(inode));
     Ok(())
 }

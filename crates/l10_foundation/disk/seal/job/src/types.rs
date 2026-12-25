@@ -372,7 +372,10 @@ pub enum Error {
     #[error("too many names and removals are waiting to be sent")]
     Full,
     /// The path the [`JobDir`] was opened with no longer names that directory;
-    /// nothing was read or written.
+    /// nothing was read or written. The path is checked once, at the start of
+    /// a call: the caller keeps the directory in place during a call, else the
+    /// call goes on in the held directory and may answer `Ok`, and
+    /// [`Act::Store`] may carry a path that now names another place.
     #[error("the directory's path no longer names the opened directory")]
     Moved,
 }
