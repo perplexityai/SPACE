@@ -20,9 +20,9 @@ target in the package of another crate that names the library does not build.
   handle has upstream's eleven control commands: `get_features`,
   `update_size`, `add_dev`, `del_dev`, `start_dev`, `stop_dev`,
   `set_params`, `get_params`, `start_user_recovery`, `end_user_recovery`
-  and `get_dev_info`. `add_dev` and
-  `get_dev_info` store the device info that the kernel wrote in the handle
-  when the command completes. `update_size` returns a future that does not
+  and `get_dev_info`. `add_dev` stores
+  the device info that the kernel wrote in the handle when the command
+  completes with 0, and `get_dev_info` when the command completes. `update_size` returns a future that does not
   borrow the handle: the handle keeps the port in an `Arc`, and the future
   has a share of it. A command goes to
   the kernel through a `CtrlPort`: one method that takes the command number,
@@ -87,11 +87,13 @@ Test names are module paths in this crate.
 2. The port owns the memory that the kernel writes, as a heap buffer, until the
    completion. Upstream passes the address of a variable of the call, or of a
    field of the handle, and a call dropped in flight frees it while the kernel
-   can still write.
+   can still write. The handle gets the device info only from a call that sees
+   its command complete (items 3 and 18).
    Test: `ctrl::added_tests::the_port_keeps_the_reply_buffer_of_a_dropped_call_until_the_completion`.
 3. It follows from item 2 that a dropped `add_dev` or `get_dev_info` leaves the
    device info of the handle as it was. After a dropped `add_dev` the handle
-   does not hold the id that the kernel chose.
+   does not hold the id that the kernel chose. A handle of the default builder
+   then has no device id, and its device commands are refused (item 19).
    Tests: `ctrl::added_tests::a_dropped_add_dev_leaves_the_handle_without_the_id_that_the_kernel_chose`
    and `ctrl::added_tests::a_dropped_get_dev_info_leaves_the_device_info_of_the_handle`.
 4. The handle keeps the port in an `Arc`. The future of `update_size` has a
@@ -151,6 +153,68 @@ Test names are module paths in this crate.
     sets another flag bit, `UBLK_F_UPDATE_SIZE`, in the private field
     `ctrl_flags` in place of the call.
     Test: `ctrl::added_tests::every_switch_on_gives_the_user_recovery_flags_and_no_zero_copy_flag`.
+15. A `timeout` of `start_user_recovery` that is too long for the clock to
+    hold, such as `Duration::MAX`, sets no deadline. Upstream adds it to the
+    time of the call, and that addition panics.
+    Tests: `ctrl::added_tests::start_user_recovery_with_the_longest_timeout_retries_until_the_kernel_answers_0`
+    and `ctrl::added_tests::start_user_recovery_with_the_longest_timeout_sends_the_command_and_does_not_panic`.
+16. A completion result of `i32::MIN` is an error with the errno `i32::MAX`.
+    Upstream negates the result with no check, and `i32::MIN` has no negation.
+    Tests: `ctrl::added_tests::a_result_with_no_negation_is_a_refused_request`
+    and `ctrl::added_tests::a_result_of_i32_min_is_an_error_of_the_call_and_no_panic`.
+17. `del_dev` takes an `ENODEV` answer that follows an `EINTR` answer of the
+    same call as success. An `ENODEV` answer to the first command is an error.
+    The driver marks the device as deleted before it waits for the device
+    number to become free. `EINTR` means that a signal interrupted that wait.
+    This is from the driver source; it was not run. The command that `del_dev`
+    sends again waits again or finds no device. If the number became free and
+    another `add_dev` took it between the two commands, the second command
+    deletes that new device. This crate cannot tell. No test covers that case.
+    Tests: `ctrl::added_tests::del_dev_takes_enodev_after_eintr_as_a_device_that_is_deleted`
+    and `ctrl::added_tests::del_dev_fails_with_the_errno_of_any_other_result`.
+18. An `add_dev` that the kernel refuses leaves the handle with the device
+    info that it had, but with the device id `u32::MAX`, which is no id.
+    Upstream's handle keeps what the kernel wrote. A later `add_dev` of the
+    handle asks the kernel to choose the id, also when the builder had set one.
+    An `add_dev` that is not sent leaves the handle unchanged.
+    Tests: `ctrl::added_tests::add_dev_that_the_kernel_refuses_leaves_the_handle_without_a_device_id`,
+    `ctrl::added_tests::an_add_dev_after_a_refused_one_asks_the_kernel_to_choose_the_id`
+    and `ctrl::added_tests::add_dev_that_is_not_sent_leaves_the_device_info`.
+19. A handle with no device id sends no command for a device: `del_dev`,
+    `start_dev`, `stop_dev`, `set_params`, `get_params`, `get_dev_info`,
+    `start_user_recovery`, `end_user_recovery` and `update_size` fail with
+    `CtrlError::NoDevice`.
+    Test: `ctrl::added_tests::a_handle_without_a_device_id_sends_no_device_command`.
+20. `update_size` fails with `CtrlError::NotStarted`, and sends nothing,
+    unless a `start_dev` or `end_user_recovery` of the handle succeeded, and
+    after it no `stop_dev` or `del_dev` of the handle succeeded and no
+    `add_dev` of the handle completed. A handle with no device id fails with
+    `CtrlError::NoDevice` before this check (item 19), as after an `add_dev`
+    that the kernel refused. The check is at the call: a future that was made
+    before `stop_dev` still sends its command.
+    Tests: `ctrl::added_tests::update_size_before_a_start_sends_nothing`,
+    `ctrl::added_tests::update_size_is_sent_after_end_user_recovery`,
+    `ctrl::added_tests::update_size_after_stop_dev_or_del_dev_sends_nothing`,
+    `ctrl::added_tests::update_size_after_a_start_that_the_kernel_refused_sends_nothing`
+    and `ctrl::added_tests::update_size_after_an_add_dev_of_the_handle_sends_nothing`.
+
+## Known behaviour, as upstream
+
+1. `start_dev` and `end_user_recovery` send `std::process::id()`, the id of
+   the process as the process sees it. A driver that compares this number,
+   unchanged, with the id that it stored when the process opened the character
+   device refuses the command unless the caller is in the PID namespace of the
+   host.
+   Tests: `ctrl::added_tests::start_dev_sends_the_process_id_and_retries_on_eintr`
+   and `ctrl::added_tests::end_user_recovery_sends_the_process_id_and_retries_on_eintr`.
+2. Four commands are sent again after an `EINTR` answer, with no limit and no
+   pause: `del_dev`, `start_dev`, `end_user_recovery` and
+   `start_user_recovery`. The deadline and the pause of `start_user_recovery`
+   are for `EBUSY` only.
+   Tests: `ctrl::added_tests::del_dev_sends_the_command_again_while_the_kernel_answers_eintr`,
+   `ctrl::added_tests::start_dev_sends_the_process_id_and_retries_on_eintr`,
+   `ctrl::added_tests::end_user_recovery_sends_the_process_id_and_retries_on_eintr`
+   and `ctrl::added_tests::start_user_recovery_retries_eintr_with_no_pause_and_no_deadline`.
 
 ## Not ported
 

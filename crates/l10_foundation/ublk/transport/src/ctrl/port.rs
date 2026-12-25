@@ -220,7 +220,7 @@ impl CtrlOp {
     pub(super) fn refused(self, res: i32) -> CtrlError {
         CtrlError::Request {
             op: self,
-            source: io::Error::from_raw_os_error(-res),
+            source: io::Error::from_raw_os_error(res.checked_neg().unwrap_or(i32::MAX)),
         }
     }
 }
@@ -261,6 +261,12 @@ pub enum CtrlError {
         #[source]
         source: io::Error,
     },
+    /// The handle has no device id. Nothing was sent.
+    #[error("{op} needs a device id")]
+    NoDevice { op: CtrlOp },
+    /// The handle did not start its device. Nothing was sent.
+    #[error("{op} needs a started device")]
+    NotStarted { op: CtrlOp },
 }
 
 impl CtrlError {
@@ -268,6 +274,7 @@ impl CtrlError {
     pub fn errno(&self) -> Option<i32> {
         match self {
             Self::Submit { source, .. } | Self::Request { source, .. } => source.raw_os_error(),
+            Self::NoDevice { .. } | Self::NotStarted { .. } => None,
         }
     }
 }
