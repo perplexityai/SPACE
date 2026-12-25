@@ -131,6 +131,7 @@ space_rust_test(
         "src/metrics/mod.rs",
         "src/metrics/node_api.rs",
         "src/node_ctl.rs",
+        "src/node_ctl/tests.rs",
         "src/node_info.rs",
         "src/node_info/tests.rs",
         "src/restart_handoff.rs",

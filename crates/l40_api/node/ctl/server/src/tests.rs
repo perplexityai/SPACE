@@ -648,7 +648,7 @@ async fn the_published_status_carries_the_s3_volume_ability() {
     for (parts, serves) in [(every_part, true), (one_part_unknown, false)] {
         worker.volume_parts = Arc::new(FixedVolumeParts(parts));
         let published = worker
-            .node_status_for_publish()
+            .node_status_for_publish(None)
             .await
             .and_then(|status| status.node_ctl)
             .expect("a node-ctl status");
@@ -671,16 +671,15 @@ fn outbound_completions(db: &SharedConnection) -> BTreeMap<String, u64> {
         .collect()
 }
 
-/// The Node reconciles are given the same S3 volume ability the published
-/// status carries.
-#[tokio::test]
-async fn node_object_reconciles_are_given_the_s3_volume_ability() {
+/// The S3 volume ability a timer tick gives the Node reconciles when node-api
+/// answers `node_api` and every other part says yes.
+async fn s3_volume_ability_given_to_node_objects(node_api: Option<bool>) -> bool {
     let dir = tempfile::tempdir().expect("tempdir");
     let (mut worker, tx, _db, passes) = timer_test_worker(dir.path()).await;
     worker.volume_parts = Arc::new(FixedVolumeParts(volume_ability_report::VolumeParts {
         sandbox_manager: Some(true),
         node_manager: Some(true),
-        node_api: Some(true),
+        node_api,
         device_check: Some(true),
     }));
     let shutdown = CancellationToken::new();
@@ -700,10 +699,256 @@ async fn node_object_reconciles_are_given_the_s3_volume_ability() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let given = passes.lock().expect("node-object passes lock")[0].1;
-    assert!(given);
 
     shutdown.cancel();
     task.await.expect("worker task");
+    given
+}
+
+/// The Node reconciles are given the same S3 volume ability the published
+/// status carries.
+#[tokio::test]
+async fn node_object_reconciles_are_given_the_s3_volume_ability() {
+    assert!(s3_volume_ability_given_to_node_objects(Some(true)).await);
+}
+
+/// One part that says no is enough for the Node reconciles to be told no.
+#[tokio::test]
+async fn node_object_reconciles_are_told_when_one_part_says_no() {
+    assert!(!s3_volume_ability_given_to_node_objects(Some(false)).await);
+}
+
+/// The patches a stand-in API server was sent: request line and body.
+#[cfg(feature = "kubernetes")]
+type NodePatches = Arc<Mutex<Vec<(String, String)>>>;
+
+#[cfg(feature = "kubernetes")]
+fn patch_bodies(patches: &NodePatches, field_manager: &str) -> Vec<String> {
+    let manager = format!("fieldManager={field_manager}");
+    patches
+        .lock()
+        .expect("node patches lock")
+        .iter()
+        .filter(|(request, _)| request.contains(&manager))
+        .map(|(_, body)| body.clone())
+        .collect()
+}
+
+/// A stand-in API server holding one Node that never changes. It answers the
+/// Node watch, and accepts and records every patch.
+#[cfg(feature = "kubernetes")]
+async fn serve_one_node(node: String, patches: NodePatches) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the stand-in API server");
+    let address = listener.local_addr().expect("stand-in address");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(answer_node_request(stream, node.clone(), patches.clone()));
+        }
+    });
+    address
+}
+
+#[cfg(feature = "kubernetes")]
+async fn answer_node_request(stream: tokio::net::TcpStream, node: String, patches: NodePatches) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::io::BufReader::new(stream);
+    let mut request = String::new();
+    stream.read_line(&mut request).await.expect("request line");
+    let mut length = 0;
+    loop {
+        let mut header = String::new();
+        stream.read_line(&mut header).await.expect("request header");
+        if header.trim().is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().expect("content length");
+        }
+    }
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).await.expect("request body");
+
+    let watch = request.starts_with("GET /api/v1/nodes?") && request.contains("watch=true");
+    let reply = if watch {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n\
+             {{\"type\":\"ADDED\",\"object\":{node}}}\n"
+        )
+    } else if request.starts_with("PATCH ") {
+        let body = String::from_utf8(body).expect("a UTF-8 patch");
+        patches
+            .lock()
+            .expect("node patches lock")
+            .push((request, body));
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{node}",
+            node.len()
+        )
+    } else {
+        "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned()
+    };
+    stream.write_all(reply.as_bytes()).await.expect("reply");
+    if watch {
+        // Keeps the watch open: there is no further event to send.
+        std::future::pending::<()>().await;
+    }
+}
+
+/// The Kubernetes controller labels no Node that serves no S3 volume, and
+/// removes a label an earlier run left.
+#[cfg(feature = "kubernetes")]
+#[tokio::test]
+async fn kubernetes_node_reconciles_give_no_s3_volume_label_when_told_no() {
+    const NODE: &str = "volume-label-node";
+    let dir = tempfile::tempdir().expect("tempdir");
+    // The controller is built from the environment: run in a process of its own.
+    if !pplx_space_test_env::enter_test_process(&[
+        (
+            "KUBECONFIG",
+            Some(dir.path().join("kubeconfig").as_os_str()),
+        ),
+        ("SPACE_K8S_NODE_NAME", Some(NODE.as_ref())),
+    ]) {
+        return;
+    }
+    let kubeconfig = std::env::var_os("KUBECONFIG").expect("the parent set KUBECONFIG");
+
+    for left_over in ["", r#","space.pplx.net/s3-volumes":"true""#] {
+        // The stale host-CPU label makes every pass that sees the Node patch it.
+        let tags = format!(r#"{{"space.pplx.net/host-cpu":"stale"{left_over}}}"#);
+        let node = format!(
+            r#"{{"apiVersion":"v1","kind":"Node","metadata":{{"name":"{NODE}","labels":{tags}}}}}"#
+        );
+        let patches = NodePatches::default();
+        let address = serve_one_node(node, Arc::clone(&patches)).await;
+        std::fs::write(
+            &kubeconfig,
+            format!(
+                "{{apiVersion: v1, kind: Config, current-context: c, \
+                 clusters: [{{name: c, cluster: {{server: 'http://{address}'}}}}], \
+                 contexts: [{{name: c, context: {{cluster: c, user: c}}}}], \
+                 users: [{{name: c, user: {{}}}}]}}"
+            ),
+        )
+        .expect("write the kubeconfig");
+        let shutdown = CancellationToken::new();
+        let mut controller = kubernetes_controller::Controller::from_env(
+            shutdown.clone(),
+            NodeResourceStatusReader::new(),
+            || Box::pin(async { None }),
+            false,
+        )
+        .await
+        .expect("build the controller")
+        .expect("the node name is set");
+
+        // A pass patches the host-CPU label before the volume label, so that
+        // patch shows the pass had the Node when it reached the volume label.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while patch_bodies(&patches, "space-node-ctl-host-cpu").is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no pass saw the Node"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            controller.reconcile_node_objects(false).await;
+        }
+        shutdown.cancel();
+
+        let volume = patch_bodies(&patches, "space-node-ctl-volumes");
+        assert!(
+            volume
+                .iter()
+                .all(|body| !body.contains("space.pplx.net/s3-volumes")),
+            "the Node was labelled: {volume:?}"
+        );
+        assert_eq!(
+            volume.is_empty(),
+            left_over.is_empty(),
+            "only a left-over label needs a patch: {volume:?}"
+        );
+    }
+}
+
+/// Every part says yes at the first read; node-api's answer is gone at any
+/// later one.
+#[derive(Default)]
+struct ChangingVolumeParts(std::sync::atomic::AtomicUsize);
+
+#[tonic::async_trait]
+impl volume_ability_report::VolumePartSources for ChangingVolumeParts {
+    async fn read(&self) -> volume_ability_report::VolumeParts {
+        let earlier = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        volume_ability_report::VolumeParts {
+            sandbox_manager: Some(true),
+            node_manager: Some(true),
+            node_api: (earlier == 0).then_some(true),
+            device_check: Some(true),
+        }
+    }
+}
+
+/// A cluster that takes every publish and keeps the S3 volume ability of each.
+#[derive(Default)]
+struct PublishedVolumeAbility(std::sync::Mutex<Vec<Option<bool>>>);
+
+#[tonic::async_trait]
+impl OutboundPublisher for PublishedVolumeAbility {
+    fn cluster_configured(&self) -> bool {
+        true
+    }
+
+    async fn publish(
+        &self,
+        _facet: facets::FacetKind,
+        _node_id: &str,
+        _node_role: Option<NodeRole>,
+        _scope: facets::FacetScope,
+        node_status: Option<PublishedNodeStatus>,
+    ) -> Result<ReconcileStats, facets::OutboundError> {
+        let node_ctl = node_status.and_then(|status| status.node_ctl);
+        self.0
+            .lock()
+            .expect("published lock")
+            .push(node_ctl.and_then(|node_ctl| node_ctl.serves_s3_volumes));
+        Ok(ReconcileStats::default())
+    }
+}
+
+/// The Node label and the published status of one pass come from one read of
+/// the volume parts, so an answer that changes during the pass cannot split
+/// them.
+#[tokio::test]
+async fn one_pass_gives_the_node_label_and_the_published_status_the_same_ability() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cluster = Arc::new(PublishedVolumeAbility::default());
+    let (mut worker, _tx, _db, passes) =
+        worker_publishing_to(dir.path(), cluster.clone(), Box::new(NoOrphanInventory)).await;
+    let parts = Arc::new(ChangingVolumeParts::default());
+    worker.volume_parts = parts.clone();
+
+    worker
+        .run_outbound_sync(
+            facets::periodic_outbound_refs(),
+            OutboundPass::Scheduled,
+            CancellationToken::new(),
+        )
+        .await;
+
+    let labelled = passes.lock().expect("node-object passes lock")[0].1;
+    let published = cluster.0.lock().expect("published lock").clone();
+    assert!(!published.is_empty(), "the pass published nothing");
+    assert!(
+        published.iter().all(|serves| *serves == Some(labelled)),
+        "labelled {labelled}, published {published:?}"
+    );
+    assert_eq!(parts.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// One poll-loop tick, through the worker's real loop, publishes the periodic

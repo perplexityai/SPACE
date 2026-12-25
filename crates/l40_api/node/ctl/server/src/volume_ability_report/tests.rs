@@ -33,6 +33,8 @@ enum Reply {
     Says(bool),
     Fails(tonic::Code),
     Hangs,
+    /// Says yes, after this long.
+    Late(Duration),
 }
 
 impl Reply {
@@ -41,6 +43,10 @@ impl Reply {
             Self::Says(bit) => Ok(Response::new(answer(bit))),
             Self::Fails(code) => Err(Status::new(code, "no answer")),
             Self::Hangs => std::future::pending().await,
+            Self::Late(wait) => {
+                tokio::time::sleep(wait).await;
+                Ok(Response::new(answer(true)))
+            }
         }
     }
 }
@@ -151,4 +157,31 @@ async fn node_apis_report_counts_only_while_it_is_recent() {
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(node_api().await, None);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_process_is_waited_for_five_seconds() {
+    assert_eq!(ANSWER_TIMEOUT, Duration::from_secs(5));
+    for (millis, input) in [(4_999, Some(true)), (5_001, None)] {
+        let late = Reply::Late(Duration::from_millis(millis));
+        let calls = FakeCalls {
+            sandbox_manager: late,
+            node_manager: late,
+            device_check: Some(true),
+        };
+        let parts = read(calls, Arc::default()).await;
+        assert_eq!(parts.sandbox_manager, input, "{millis} ms");
+        assert_eq!(parts.node_manager, input, "{millis} ms");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn node_apis_report_is_forgotten_after_sixty_seconds() {
+    assert_eq!(NODE_API_REPORT_LIFETIME, Duration::from_secs(60));
+    let report = NodeApiReport::default();
+    report.record(true);
+    tokio::time::advance(Duration::from_millis(59_999)).await;
+    assert_eq!(report.current(), Some(true));
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert_eq!(report.current(), None);
 }

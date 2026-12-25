@@ -122,6 +122,11 @@ fn every_served_rpc_has_explicit_restart_admission() {
     );
 
     assert_eq!(RestartRpc::ALL.len(), sandbox_methods + host_methods + 2);
+    // node-ctl asks this on every status publication, a restart drain included.
+    assert_eq!(
+        RestartRpc::SandboxGetVolumeCapabilities.admission(),
+        RestartAdmission::ReadOnly,
+    );
 }
 
 #[test]

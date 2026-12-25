@@ -1661,8 +1661,12 @@ impl NodeCtlWorker {
             OutboundPass::Scheduled => carries_template_inventory(&batch),
             OutboundPass::Retry => dirty_template_inventory,
         };
+        // The Node label and the published status must agree within a pass, so
+        // the status reuses what the label was given.
+        let mut label_given = None;
         if reconcile_node_objects && self.node_objects.is_some() {
             let serves_s3_volumes = self.serves_s3_volumes().await;
+            label_given = Some(serves_s3_volumes);
             if let Some(node_objects) = &mut self.node_objects {
                 node_objects.reconcile_node_objects(serves_s3_volumes).await;
             }
@@ -1758,7 +1762,7 @@ impl NodeCtlWorker {
             let node_status = if let Some(node_status) = &node_status_for_batch {
                 node_status.clone()
             } else {
-                let node_status = self.node_status_for_publish().await;
+                let node_status = self.node_status_for_publish(label_given).await;
                 node_status_for_batch = Some(node_status.clone());
                 node_status
             };
@@ -1891,8 +1895,15 @@ impl NodeCtlWorker {
         tx.commit()
     }
 
-    async fn node_status_for_publish(&self) -> Option<PublishedNodeStatus> {
+    async fn node_status_for_publish(
+        &self,
+        label_given: Option<bool>,
+    ) -> Option<PublishedNodeStatus> {
         let scheduling = self.scheduling_status_for_publish().await;
+        let serves_s3_volumes = match label_given {
+            Some(label_given) => label_given,
+            None => self.serves_s3_volumes().await,
+        };
         Some(PublishedNodeStatus {
             scheduling_status: scheduling.status as i32,
             scheduling_reason: scheduling.reason,
@@ -1905,7 +1916,7 @@ impl NodeCtlWorker {
             network_pool_max_slots: scheduling.max_slots,
             node_ctl: Some(self.node_ctl_status_for_publish(
                 twin_metadata_report::read(self.template_manager.clone()).await,
-                self.serves_s3_volumes().await,
+                serves_s3_volumes,
             )),
         })
     }
