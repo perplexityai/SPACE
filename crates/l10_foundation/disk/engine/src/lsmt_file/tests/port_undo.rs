@@ -37,6 +37,7 @@ pub(super) enum Call {
     Truncate,
     Size,
     Sync,
+    Read,
 }
 
 /// A file that can hold one call until it is released, and can fail a call.
@@ -130,6 +131,7 @@ impl Gate {
 impl VirtualFile for Gate {
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
         self.io()?;
+        self.pass(Call::Read).await;
         self.inner.read_at(offset, len).await
     }
 

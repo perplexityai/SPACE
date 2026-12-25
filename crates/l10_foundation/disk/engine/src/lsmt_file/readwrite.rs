@@ -1357,6 +1357,7 @@ impl LSMTFile {
     }
 
     pub async fn data_stat(&self) -> Result<DataStat> {
+        self.ensure_reads_not_moved()?;
         let total = if self.file_type == LSMTFileType::HybridReadWrite {
             self.rw_data_append_offset
                 .load(Ordering::Acquire)
@@ -1372,6 +1373,9 @@ impl LSMTFile {
             .iter()
             .map(|m| m.length() as u64 * (!m.zeroed as u64))
             .sum();
+        // Again after the waits: the count of the data file can hold what the file that
+        // `stack_files` returned has written.
+        self.ensure_reads_not_moved()?;
         Ok(DataStat {
             total_data_size: total,
             valid_data_size: valid_blocks * ALIGNMENT,
@@ -1379,6 +1383,7 @@ impl LSMTFile {
     }
 
     pub async fn seek_data(&self, begin: u64, end: u64, segs: &mut Vec<Segment>) -> Result<usize> {
+        self.ensure_reads_not_moved()?;
         if end <= begin {
             return Ok(0);
         }
@@ -1388,6 +1393,7 @@ impl LSMTFile {
             return Ok(0);
         }
         let mappings = self.lookup_sectors(begin_blk, end_blk).await;
+        self.ensure_reads_not_moved()?;
         for m in mappings {
             if m.zeroed {
                 continue;
@@ -2129,6 +2135,15 @@ impl LSMTFile {
         Ok(())
     }
 
+    /// Not in the ported source: the refusal of a read of a replaced file, which a caller
+    /// can tell from a fault of a file. See `stack_files`.
+    fn ensure_reads_not_moved(&self) -> Result<()> {
+        if self.replaced.load(Ordering::SeqCst) {
+            return Err(FileError::moved());
+        }
+        Ok(())
+    }
+
     /// Not in the ported source: what this object refuses and a second object over its
     /// files would not know.
     pub(super) fn ensure_can_be_stacked(&self) -> Result<()> {
@@ -2218,6 +2233,8 @@ impl LSMTFile {
                         }
                     }
                 };
+                // After the wait for the range, which `stack_files` holds while it runs.
+                self.ensure_reads_not_moved()?;
                 let window = buf
                     .get_mut(buf_pos..buf_pos + step)
                     .context("read step is past the buffer")?;
@@ -2228,6 +2245,9 @@ impl LSMTFile {
                     let idx = self.index.read().await;
                     idx.lookup(query, &mut mappings);
                 }
+                // A read that passes here and is still in flight at the switch gives the
+                // old bytes: the returned file only appends to the data file.
+                self.ensure_reads_not_moved()?;
                 let window = buf
                     .get_mut(buf_pos..buf_pos + step)
                     .context("read step is past the buffer")?;
@@ -2418,6 +2438,7 @@ async fn write_whole(file: &Arc<dyn VirtualFile>, offset: u64, bytes: &[u8]) -> 
 #[async_trait]
 impl VirtualFile for LSMTFile {
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        self.ensure_reads_not_moved()?;
         let virtual_size = self.virtual_size.load(Ordering::Acquire);
         if len == 0 || offset >= virtual_size {
             return Ok(Bytes::new());
@@ -2434,6 +2455,7 @@ impl VirtualFile for LSMTFile {
     }
 
     async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        self.ensure_reads_not_moved()?;
         if dst.is_empty() {
             return Ok(0);
         }

@@ -201,12 +201,13 @@ async fn verify_layer_order(
 /// on as before. The mark is in that object only: it does not stop another open of the
 /// same files.
 ///
-/// `upper_layer` still answers reads, from its index as it was at the call, and with no
-/// lower layers, since it has none: a block that it did not hold reads as zeros. A block
-/// that it held reads, for a log-structured upper, as it was at the call. A hybrid or
-/// sparse upper writes such a block in place, so the read gives what the returned file
-/// wrote there, and while that write runs it can give a mix of old and new bytes. One read
-/// can so give new bytes, old bytes and zeros together. Move reads to the returned file.
+/// Once the call has succeeded, `read_at`, `read_at_into`, `data_stat` and `seek_data` of
+/// `upper_layer` are refused too, with an error of the kind `FileErrorKind::Moved` that has
+/// `MovedError` in its cause chain: make the call again on the returned file. That holds
+/// for every range, also an empty one or one past the end, and for a read that was waiting.
+/// A read of a log-structured upper that began before the switch may still end with the old
+/// bytes. `index`, `mapping_count`, `size` and `took_write` still answer from the old
+/// object, the first two as it was at the call.
 pub async fn stack_files(
     upper_layer: &LSMTFile,
     lower_layers: &LSMTReadOnlyFile,
