@@ -1,10 +1,13 @@
 use std::convert::Infallible;
 use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use pplx_space_node_mgr_protocol::volume_point::VolumePointRequestError;
 use prost::Message;
+use tokio::task::yield_now;
 use tonic::body::Body;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::codegen::{BoxFuture, BoxStream, Context, Poll, Service, http, tokio_stream};
@@ -20,6 +23,8 @@ const VOLUME: &str = "00000000-0000-4000-8000-000000000001";
 const NAME: &str = "f-1m-20260101T000000Z";
 /// Longer than any answer of the fake on this host takes.
 const AMPLE: Duration = Duration::from_secs(30);
+/// How far past its time limit a call may end, on the paused clock.
+const MARGIN: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Call {
@@ -199,8 +204,9 @@ enum Answer {
     Reply(Reply),
     /// Sends nothing.
     Silent,
-    /// Starts the reply and never sends its message.
-    Stalls,
+    /// Starts the reply and never sends its message. The flag is set when the
+    /// node first asks for the message, which is after it starts the reply.
+    Stalls(Arc<AtomicBool>),
 }
 
 /// The method and the `grpc-timeout` of each request the node got, in order.
@@ -236,7 +242,7 @@ impl Service<http::Request<Body>> for FakeNode {
         Box::pin(async move {
             let mut grpc = tonic::server::Grpc::new(ReplyCodec);
             Ok(match answer {
-                Answer::Stalls => grpc.server_streaming(Stall, request).await,
+                Answer::Stalls(started) => grpc.server_streaming(Stall(started), request).await,
                 answer => grpc.unary(Once(answer), request).await,
             })
         })
@@ -257,13 +263,13 @@ impl tonic::server::UnaryService<ListSandboxVolumesRequest> for Once {
             match answer {
                 Answer::Status(code) => Err(Status::new(code, "injected")),
                 Answer::Reply(reply) => Ok(tonic::Response::new(reply)),
-                Answer::Silent | Answer::Stalls => std::future::pending().await,
+                Answer::Silent | Answer::Stalls(_) => std::future::pending().await,
             }
         })
     }
 }
 
-struct Stall;
+struct Stall(Arc<AtomicBool>);
 
 impl tonic::server::ServerStreamingService<ListSandboxVolumesRequest> for Stall {
     type Response = Reply;
@@ -271,10 +277,19 @@ impl tonic::server::ServerStreamingService<ListSandboxVolumesRequest> for Stall 
     type Future = BoxFuture<tonic::Response<Self::ResponseStream>, Status>;
 
     fn call(&mut self, _request: Request<ListSandboxVolumesRequest>) -> Self::Future {
-        Box::pin(async {
-            let never: Self::ResponseStream = Box::pin(tokio_stream::pending());
-            Ok(tonic::Response::new(never))
-        })
+        let never: Self::ResponseStream = Box::pin(NeverSends(self.0.clone()));
+        Box::pin(async { Ok(tonic::Response::new(never)) })
+    }
+}
+
+struct NeverSends(Arc<AtomicBool>);
+
+impl tokio_stream::Stream for NeverSends {
+    type Item = Result<Reply, Status>;
+
+    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.store(true, Ordering::SeqCst);
+        Poll::Pending
     }
 }
 
@@ -474,25 +489,62 @@ fn a_bad_request_and_no_time_left_send_nothing() {
     });
 }
 
-#[test]
-fn a_call_with_no_answer_ends_at_its_time_limit_and_is_sent_once() {
-    run(async {
-        let limit = Duration::from_millis(500);
-        for call in CALLS {
-            for answer in [Answer::Silent, Answer::Stalls] {
-                let (mut client, received) = client_of(answer);
-                let started = Instant::now();
-                let answered =
-                    tokio::time::timeout(AMPLE, send(&mut client, call, true, limit)).await;
-                assert_eq!(answered, Ok(Ok(bare(call, false))));
-                assert!(started.elapsed() >= limit, "{:?}", started.elapsed());
-                let received = received.lock().unwrap();
-                assert_eq!(received.len(), 1);
-                let told = received[0].1.as_deref().map(header_time);
-                assert_eq!(told, Some(limit));
+// Runs the other tasks and reads the sockets. The test task stays runnable, so
+// the paused clock moves only when the test advances it.
+async fn turn() {
+    for _ in 0..100 {
+        yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_with_no_answer_ends_at_its_time_limit_and_is_sent_once() {
+    let limit = Duration::from_millis(500);
+    let tick = Duration::from_millis(1);
+    for call in CALLS {
+        for stalls in [false, true] {
+            let reply_started = Arc::new(AtomicBool::new(false));
+            let answer = if stalls {
+                Answer::Stalls(reply_started.clone())
+            } else {
+                Answer::Silent
+            };
+            let (mut client, received) = client_of(answer);
+            let started = tokio::time::Instant::now();
+            let answered = tokio::spawn(async move { send(&mut client, call, true, limit).await });
+            // Real time, only so that a request that never arrives fails.
+            let real_start = Instant::now();
+            while received.lock().unwrap().is_empty()
+                || (stalls && !reply_started.load(Ordering::SeqCst))
+            {
+                assert!(
+                    !answered.is_finished(),
+                    "{call:?} ended before the node got it"
+                );
+                assert!(
+                    real_start.elapsed() < Duration::from_secs(5),
+                    "{call:?} did not arrive"
+                );
+                yield_now().await;
             }
+            // The client reads the start of a stalled reply before time moves.
+            turn().await;
+            assert_eq!(started.elapsed(), Duration::ZERO);
+
+            tokio::time::advance(limit - tick).await;
+            turn().await;
+            assert!(!answered.is_finished(), "{call:?} {stalls} ended early");
+            tokio::time::advance(tick + MARGIN).await;
+            turn().await;
+            assert!(answered.is_finished(), "{call:?} {stalls} still waits");
+
+            assert_eq!(answered.await.unwrap(), Ok(bare(call, false)));
+            let received = received.lock().unwrap();
+            assert_eq!(received.len(), 1);
+            let told = received[0].1.as_deref().map(header_time);
+            assert_eq!(told, Some(limit));
         }
-    });
+    }
 }
 
 #[test]
