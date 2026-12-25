@@ -147,10 +147,10 @@ Not here: the three steps on layer files (plan, build and compare) and the code 
 
 ## Not done yet
 
-- The helper has no code for the three steps on layer files, and no code starts it. There is no real control plane call or upload, and nothing calls the crate.
+- The helper has no code for the three steps on layer files, and no code starts it. There is no real control plane call or upload. Only `pplx-space-disk-mergejob` calls the crate, and nothing calls that.
 - The newest layer and a layer that holds a point are never in a run, so no merge lowers the mappings in those.
 - A source read from the node's own file is merged with no proof of its bytes.
 - The job hands the size and the digest of the merged file to the upload and checks neither value itself. It checks only that the digest is 64 lower-case hex characters.
 - It does not look at points again after the pick: the control plane refuses a register when it must.
-- It does not decide when to run or how long to wait between tries.
+- It does not decide when to run or how long to wait between tries; `pplx-space-disk-mergejob` does.
 - A discarded job file that could not be read may leave a merged file and a prepared row behind.

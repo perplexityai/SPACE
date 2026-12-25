@@ -1,0 +1,678 @@
+//! The one task: it asks each volume's merge for its next act, runs the acts
+//! side by side and puts their results back.
+
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use pplx_space_disk_merge::{
+    Act, ActKind, BuildOutcome, BuildRequest, ClearRequest, Committed, Config, Decision, Done,
+    Helper, HelperGate, LayerIds, ListLayer, Offer, RegisterOutcome, Registry, RegistryOutcome,
+    RegistryRequest, Stage, TakeUp, UploadOutcome, UploadRequest, Uploader, VolumeMerge,
+};
+use tokio::sync::{Notify, watch};
+use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
+use tokio::time::Instant;
+use uuid::Uuid;
+
+use crate::alarm::{Alarm, Reason};
+
+/// The wait after a failure; it doubles up to [`MAX_WAIT`] where it repeats.
+pub const FIRST_WAIT: Duration = Duration::from_secs(60);
+/// The longest wait of a retry, and the time between two sends of an alarm.
+pub const MAX_WAIT: Duration = Duration::from_secs(15 * 60);
+/// The time a build or an upload has.
+pub const ACT_LIMIT: Duration = Duration::from_secs(60 * 60);
+/// The time a register or a clear has.
+pub const CALL_LIMIT: Duration = Duration::from_secs(60);
+
+/// What the caller serves of one volume now.
+#[derive(Debug, Clone, Copy)]
+pub struct Served<'a> {
+    pub directory: &'a Path,
+    /// The layers, oldest first, as the caller's record has them.
+    pub list: &'a [ListLayer],
+    /// Passed through to the register and the clear.
+    pub fence: u64,
+    /// The record marks the volume as moved to another holder.
+    pub moved: bool,
+}
+
+pub trait ServedLists: Send + Sync + 'static {
+    /// The volumes that are served now.
+    fn volumes(&self) -> Vec<Uuid>;
+
+    /// Calls `f` once with what is served of `volume`, under the lock that
+    /// guards its list. Does not call it for a volume that is not served.
+    fn with_served(&self, volume: Uuid, f: &mut dyn FnMut(Served<'_>));
+
+    /// Changes whenever a volume or anything [`Served`] of one changes, and
+    /// only then: a save that wrote nothing adds no layer and sends nothing.
+    /// The driver ends when the sender is dropped.
+    fn changes(&self) -> watch::Receiver<u64>;
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("volume {volume} is not taken up")]
+    NotTakenUp { volume: Uuid },
+    #[error(transparent)]
+    Merge(#[from] pplx_space_disk_merge::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Build,
+    Register,
+    Upload,
+    Clear,
+}
+
+impl Kind {
+    fn of(act: &Act) -> Self {
+        match act.kind() {
+            ActKind::Build(_) => Self::Build,
+            ActKind::Register(_) => Self::Register,
+            ActKind::Upload(_) => Self::Upload,
+            ActKind::Clear(_) => Self::Clear,
+        }
+    }
+
+    fn limit(self) -> Duration {
+        match self {
+            Self::Build | Self::Upload => ACT_LIMIT,
+            Self::Register | Self::Clear => CALL_LIMIT,
+        }
+    }
+
+    /// The reason of a failure that no answer explains.
+    fn reason(self) -> Reason {
+        match self {
+            Self::Build => Reason::Helper,
+            Self::Register | Self::Upload => Reason::Store,
+            Self::Clear => Reason::ClearWaits,
+        }
+    }
+}
+
+/// Why `decide` had nothing to run at the last look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Blocked {
+    No,
+    NoRun,
+    Unproven,
+    HeldBack,
+    Gate,
+    Offer,
+}
+
+struct Flight {
+    task: Id,
+    handle: AbortHandle,
+}
+
+struct Volume {
+    merge: Option<VolumeMerge>,
+    moved: bool,
+    /// When to ask next. Nothing: at the next change or call.
+    due: Option<Instant>,
+    blocked: Blocked,
+    flight: Option<Flight>,
+    take_up_failures: u32,
+    alarm: Alarm,
+}
+
+impl Volume {
+    fn new() -> Self {
+        Self {
+            merge: None,
+            moved: false,
+            due: Some(Instant::now()),
+            blocked: Blocked::No,
+            flight: None,
+            take_up_failures: 0,
+            alarm: Alarm::default(),
+        }
+    }
+
+    fn stop_act(&mut self) {
+        if let Some(flight) = self.flight.take() {
+            flight.handle.abort();
+        }
+    }
+
+    fn mark_moved(&mut self) {
+        if let Some(merge) = &mut self.merge {
+            merge.moved();
+        }
+        self.moved = true;
+        self.alarm = Alarm::default();
+        self.stop_act();
+    }
+
+    fn after(&mut self, wait: Duration) {
+        self.due = Some(Instant::now() + wait);
+    }
+
+    fn job(&self) -> Option<(Stage, Uuid)> {
+        self.merge.as_ref().and_then(VolumeMerge::job)
+    }
+
+    /// Whether the job that was `before` was dropped since.
+    fn dropped_since(&self, before: Option<(Stage, Uuid)>) -> bool {
+        let Some((stage, merged)) = before else {
+            return false;
+        };
+        stage != Stage::Dropping
+            && self
+                .job()
+                .is_none_or(|now| now == (Stage::Dropping, merged))
+    }
+}
+
+/// The wait after the `n`th failure or drop in a row.
+fn backoff(n: u32) -> Duration {
+    match n.checked_sub(1) {
+        None => Duration::ZERO,
+        Some(doublings) => FIRST_WAIT
+            .saturating_mul(1 << doublings.min(10))
+            .min(MAX_WAIT),
+    }
+}
+
+fn reason_of(error: &pplx_space_disk_merge::Error) -> Reason {
+    match error {
+        pplx_space_disk_merge::Error::SourceDigestForm { .. } => Reason::NoDigest,
+        _ => Reason::Store,
+    }
+}
+
+/// Why `decide` dropped a job that held `pinned`: nothing if the caller's list
+/// no longer holds its run, which is no failure of the merge.
+fn why_dropped(
+    pinned: &[Uuid],
+    merged: Uuid,
+    list: &[ListLayer],
+    known: Option<Reason>,
+) -> Option<Reason> {
+    let mut unproven = false;
+    for id in pinned.iter().filter(|id| **id != merged) {
+        let layer = list.iter().find(|layer| layer.id == *id)?;
+        unproven |= layer.file.is_none() && layer.digest.is_none();
+    }
+    Some(if unproven {
+        Reason::NoDigest
+    } else {
+        known.unwrap_or(Reason::Stops)
+    })
+}
+
+/// The ports of one act, which keeps the reason of the answer if it failed.
+struct Watched<H, R, U> {
+    helper: Arc<H>,
+    registry: Arc<R>,
+    uploader: Arc<U>,
+    failure: Mutex<Option<Reason>>,
+}
+
+impl<H, R, U> Watched<H, R, U> {
+    fn saw(&self, reason: Reason) {
+        *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(reason);
+    }
+}
+
+impl<H: Helper, R: Send + Sync, U: Send + Sync> Helper for Watched<H, R, U> {
+    async fn build(&self, request: &BuildRequest) -> BuildOutcome {
+        let outcome = self.helper.build(request).await;
+        match &outcome {
+            BuildOutcome::Mismatch => self.saw(Reason::Mismatch),
+            BuildOutcome::Failed { .. } => self.saw(Reason::Helper),
+            BuildOutcome::Built { .. } | BuildOutcome::LowGain { .. } => {}
+        }
+        outcome
+    }
+}
+
+impl<H: Send + Sync, R: Registry, U: Send + Sync> Registry for Watched<H, R, U> {
+    async fn register(&self, request: RegistryRequest<'_>) -> RegisterOutcome {
+        let outcome = self.registry.register(request).await;
+        match &outcome {
+            RegisterOutcome::Refused { .. } => self.saw(Reason::Points),
+            RegisterOutcome::Unreachable { .. } | RegisterOutcome::Done { list_version: None } => {
+                self.saw(Reason::Store)
+            }
+            RegisterOutcome::Done { .. } => {}
+        }
+        outcome
+    }
+
+    async fn clear(&self, request: ClearRequest<'_>) -> RegistryOutcome {
+        let outcome = self.registry.clear(request).await;
+        if matches!(outcome, RegistryOutcome::Unreachable { .. }) {
+            self.saw(Reason::ClearWaits);
+        }
+        outcome
+    }
+}
+
+impl<H: Send + Sync, R: Send + Sync, U: Uploader> Uploader for Watched<H, R, U> {
+    async fn upload(&self, request: &UploadRequest) -> UploadOutcome {
+        let outcome = self.uploader.upload(request).await;
+        match &outcome {
+            UploadOutcome::Differs { .. } => self.saw(Reason::Mismatch),
+            UploadOutcome::Unreachable { .. } => self.saw(Reason::Store),
+            UploadOutcome::Stored { .. } => {}
+        }
+        outcome
+    }
+}
+
+/// How one act ended. `done` is nothing when it ran past its limit.
+struct Ended {
+    volume: Uuid,
+    kind: Kind,
+    done: Option<Done>,
+    failure: Option<Reason>,
+}
+
+/// See `README.md`.
+pub struct Driver<L, H, R, U> {
+    lists: Arc<L>,
+    helper: Arc<H>,
+    registry: Arc<R>,
+    uploader: Arc<U>,
+    ids: Arc<dyn LayerIds>,
+    gate: Arc<HelperGate>,
+    config: Config,
+    volumes: Mutex<HashMap<Uuid, Volume>>,
+    /// Wakes the task after a call of the caller.
+    called: Notify,
+}
+
+impl<L, H, R, U> Driver<L, H, R, U>
+where
+    L: ServedLists,
+    H: Helper + 'static,
+    R: Registry + 'static,
+    U: Uploader + 'static,
+{
+    pub fn new(
+        lists: Arc<L>,
+        helper: Arc<H>,
+        registry: Arc<R>,
+        uploader: Arc<U>,
+        ids: Arc<dyn LayerIds>,
+        gate: Arc<HelperGate>,
+        config: Config,
+    ) -> Self {
+        Self {
+            lists,
+            helper,
+            registry,
+            uploader,
+            ids,
+            gate,
+            config,
+            volumes: Mutex::default(),
+            called: Notify::new(),
+        }
+    }
+
+    /// Runs until the sender of [`ServedLists::changes`] is dropped. Dropping
+    /// this future drops the acts in flight.
+    pub async fn run(&self) {
+        let mut changes = self.lists.changes();
+        let mut acts = JoinSet::new();
+        // The acts of an earlier call of this method are gone.
+        for volume in self.state().values_mut() {
+            volume.flight = None;
+        }
+        loop {
+            changes.borrow_and_update();
+            self.pass(&mut acts);
+            let wake = self.wake();
+            tokio::select! {
+                Some(ended) = acts.join_next_with_id() => self.finished(ended),
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    self.rouse();
+                }
+                () = self.called.notified() => {}
+                () = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)),
+                    if wake.is_some() => {}
+            }
+        }
+    }
+
+    /// The merged layer that a seal of `volume` may put in its run's place.
+    pub fn ready_merge(&self, volume: Uuid) -> Result<Option<Offer>, Error> {
+        match self.state().get_mut(&volume).and_then(|v| v.merge.as_mut()) {
+            Some(merge) => Ok(merge.ready_merge()?),
+            None => Ok(None),
+        }
+    }
+
+    /// The record took the offered layer. The merge has ended.
+    pub fn adopted(&self, volume: Uuid, merged: Uuid) -> Result<(), Error> {
+        self.answer(volume, |found, merge| {
+            merge.adopted(merged)?;
+            found.merged();
+            Ok(())
+        })
+    }
+
+    pub fn refused(&self, volume: Uuid, merged: Uuid) -> Result<(), Error> {
+        self.answer(volume, |_, merge| merge.refused(merged).map(drop))
+    }
+
+    pub fn not_taken(&self, volume: Uuid, merged: Uuid) -> Result<(), Error> {
+        self.answer(volume, |_, merge| merge.not_taken(merged).map(drop))
+    }
+
+    /// The layers `removed` left the list of `volume`.
+    pub fn list_cut(&self, volume: Uuid, removed: &[Uuid]) -> Result<(), Error> {
+        self.answer(volume, |_, merge| merge.list_cut(removed).map(drop))
+    }
+
+    pub fn drop_job(&self, volume: Uuid) -> Result<(), Error> {
+        self.answer(volume, |_, merge| merge.drop_job().map(drop))
+    }
+
+    /// The store answered that `volume` moved. That is final.
+    pub fn moved(&self, volume: Uuid) {
+        if let Some(found) = self.state().get_mut(&volume) {
+            found.mark_moved();
+        }
+        self.called.notify_one();
+    }
+
+    fn answer(
+        &self,
+        volume: Uuid,
+        call: impl FnOnce(&mut Alarm, &mut VolumeMerge) -> Result<(), pplx_space_disk_merge::Error>,
+    ) -> Result<(), Error> {
+        let mut state = self.state();
+        let Some(Volume {
+            merge: Some(merge),
+            alarm,
+            due,
+            ..
+        }) = state.get_mut(&volume)
+        else {
+            return Err(Error::NotTakenUp { volume });
+        };
+        call(alarm, merge)?;
+        *due = Some(Instant::now());
+        self.called.notify_one();
+        Ok(())
+    }
+
+    fn state(&self) -> MutexGuard<'_, HashMap<Uuid, Volume>> {
+        self.volumes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Looks at every served volume, the fullest list first.
+    fn pass(&self, acts: &mut JoinSet<Ended>) {
+        let served = self.lists.volumes();
+        self.state().retain(|id, volume| {
+            let keep = served.contains(id);
+            if !keep {
+                volume.stop_act();
+            }
+            keep
+        });
+        let mut order: Vec<(usize, Uuid)> = Vec::with_capacity(served.len());
+        for volume in served {
+            self.lists
+                .with_served(volume, &mut |now| order.push((now.list.len(), volume)));
+        }
+        order.sort_unstable_by_key(|&(layers, volume)| (Reverse(layers), volume));
+        for (_, volume) in order {
+            self.lists
+                .with_served(volume, &mut |served| self.look(volume, served, acts));
+        }
+    }
+
+    fn look(&self, id: Uuid, served: Served<'_>, acts: &mut JoinSet<Ended>) {
+        let mut state = self.state();
+        let volume = state.entry(id).or_insert_with(Volume::new);
+        if served.moved && !volume.moved {
+            volume.mark_moved();
+        }
+        if volume.flight.is_none() && volume.due.is_some_and(|due| due <= Instant::now()) {
+            if volume.merge.is_none() {
+                self.take_up(id, served, volume);
+            }
+            if volume.merge.is_some() {
+                self.decide(id, served, volume, acts);
+            }
+        }
+        if !volume.moved {
+            let layers = served.list.len();
+            let reason = match volume.blocked {
+                Blocked::NoRun if layers >= self.config.pick.size_rule_off_from => Reason::Points,
+                Blocked::Unproven => Reason::NoDigest,
+                blocked => volume.alarm.known().unwrap_or(match blocked {
+                    Blocked::Offer => Reason::Store,
+                    Blocked::Gate => Reason::Helper,
+                    _ => Reason::Stops,
+                }),
+            };
+            volume
+                .alarm
+                .check(id, layers, self.config.pick.start_above, reason);
+        }
+    }
+
+    fn take_up(&self, id: Uuid, served: Served<'_>, volume: &mut Volume) {
+        let taken = VolumeMerge::take_up(
+            id,
+            served.directory.to_owned(),
+            self.config,
+            Arc::clone(&self.gate),
+            Arc::clone(&self.ids),
+            served.list,
+            served.moved || volume.moved,
+        );
+        match taken {
+            Ok((merge, found, _)) => {
+                if matches!(found, TakeUp::Adopted(_)) {
+                    volume.alarm.merged();
+                }
+                volume.moved |= served.moved;
+                volume.merge = Some(merge);
+                volume.take_up_failures = 0;
+            }
+            Err(error) => {
+                tracing::warn!(volume = %id, %error, "a volume's merge was not taken up");
+                volume.alarm.failed(reason_of(&error));
+                volume.take_up_failures = volume.take_up_failures.saturating_add(1);
+                volume.after(backoff(volume.take_up_failures));
+            }
+        }
+    }
+
+    fn decide(&self, id: Uuid, served: Served<'_>, volume: &mut Volume, acts: &mut JoinSet<Ended>) {
+        let before = volume.job();
+        let Some(merge) = &mut volume.merge else {
+            return;
+        };
+        let pinned = merge.pinned_layers();
+        let decision = merge.decide(served.list, served.fence);
+        if volume.dropped_since(before)
+            && let Some((_, merged)) = before
+            && let Some(reason) = why_dropped(&pinned, merged, served.list, volume.alarm.known())
+        {
+            volume.alarm.dropped(reason);
+        }
+        volume.blocked = Blocked::No;
+        let (blocked, wait) = match decision {
+            Ok(Decision::Act(act)) => {
+                self.start(id, act, volume, acts);
+                return;
+            }
+            // The same list gives the same answer: wait for a change.
+            Ok(Decision::NoRun) => (Blocked::NoRun, None),
+            Ok(Decision::Unproven { .. }) => (Blocked::Unproven, None),
+            Ok(Decision::HeldBack) => (Blocked::HeldBack, None),
+            Ok(Decision::Ready) => (Blocked::Offer, None),
+            Ok(Decision::Moved) => (Blocked::No, None),
+            Ok(Decision::GateFull) => (Blocked::Gate, Some(FIRST_WAIT)),
+            // An act that was stopped has not let go yet.
+            Ok(Decision::InFlight) => (Blocked::No, Some(FIRST_WAIT)),
+            Ok(Decision::Dropped) => (Blocked::No, Some(backoff(volume.alarm.drops()))),
+            Err(error) => {
+                tracing::warn!(volume = %id, %error, "a volume's merge could not decide");
+                volume.alarm.failed(reason_of(&error));
+                (Blocked::No, Some(FIRST_WAIT))
+            }
+        };
+        volume.blocked = blocked;
+        volume.due = wait.map(|wait| Instant::now() + wait);
+        if wait == Some(Duration::ZERO) {
+            // Due now: take one more pass.
+            self.called.notify_one();
+        }
+    }
+
+    fn start(&self, id: Uuid, act: Act, volume: &mut Volume, acts: &mut JoinSet<Ended>) {
+        let kind = Kind::of(&act);
+        let ports = Watched {
+            helper: Arc::clone(&self.helper),
+            registry: Arc::clone(&self.registry),
+            uploader: Arc::clone(&self.uploader),
+            failure: Mutex::default(),
+        };
+        let handle = acts.spawn(async move {
+            let done = tokio::time::timeout(kind.limit(), act.run(&ports, &ports, &ports))
+                .await
+                .ok();
+            let failure = *ports.failure.lock().unwrap_or_else(PoisonError::into_inner);
+            Ended {
+                volume: id,
+                kind,
+                done,
+                failure,
+            }
+        });
+        volume.flight = Some(Flight {
+            task: handle.id(),
+            handle,
+        });
+    }
+
+    fn finished(&self, ended: Result<(Id, Ended), JoinError>) {
+        let mut state = self.state();
+        match ended {
+            Ok((task, ended)) => {
+                if let Some(volume) = state.get_mut(&ended.volume)
+                    && volume.flight.as_ref().is_some_and(|f| f.task == task)
+                {
+                    volume.flight = None;
+                    Self::commit(ended, volume);
+                }
+            }
+            // A panic of an act. A stopped act has no flight left.
+            Err(error) => {
+                for (id, volume) in state.iter_mut() {
+                    if volume.flight.as_ref().is_some_and(|f| f.task == error.id()) {
+                        tracing::error!(volume = %id, %error, "an act of a merge ended badly");
+                        volume.flight = None;
+                        volume.alarm.failed(Reason::Helper);
+                        volume.after(FIRST_WAIT);
+                    }
+                }
+            }
+        }
+        // A place at the gate may be free.
+        for volume in state.values_mut() {
+            if volume.blocked == Blocked::Gate {
+                volume.due = Some(Instant::now());
+            }
+        }
+    }
+
+    fn commit(ended: Ended, volume: &mut Volume) {
+        let Ended {
+            volume: id,
+            kind,
+            done,
+            failure,
+        } = ended;
+        let reason = failure.unwrap_or(kind.reason());
+        let before = volume.job();
+        let (Some(merge), Some(done)) = (&mut volume.merge, done) else {
+            tracing::warn!(volume = %id, act = ?kind, "an act of a merge ran past its limit");
+            volume.alarm.failed(reason);
+            volume.after(FIRST_WAIT);
+            return;
+        };
+        let committed = merge.commit(done);
+        if volume.dropped_since(before) && !matches!(committed, Ok((Committed::HeldBack { .. }, _)))
+        {
+            volume.alarm.dropped(reason);
+        }
+        let wait = match committed {
+            Ok((Committed::Advanced, _)) => {
+                volume.alarm.advanced();
+                Duration::ZERO
+            }
+            Ok((Committed::Retry { tries, reason: why }, _)) => {
+                tracing::warn!(volume = %id, act = ?kind, tries, why, "a step of a merge failed");
+                volume.alarm.failed(reason);
+                if kind == Kind::Clear {
+                    backoff(tries)
+                } else {
+                    FIRST_WAIT
+                }
+            }
+            Ok((Committed::Dropped { reason: why }, _)) => {
+                tracing::warn!(volume = %id, act = ?kind, why, "a merge job was dropped");
+                // A clear that is owed runs at once.
+                if volume.job().is_some() {
+                    Duration::ZERO
+                } else {
+                    backoff(volume.alarm.drops())
+                }
+            }
+            Ok((Committed::Cleared { .. }, _)) => backoff(volume.alarm.drops()),
+            Ok((Committed::HeldBack { .. } | Committed::Discarded | Committed::Moved, _)) => {
+                Duration::ZERO
+            }
+            Err(error) => {
+                tracing::warn!(volume = %id, %error, "a result of a merge was not kept");
+                volume.alarm.failed(reason_of(&error));
+                FIRST_WAIT
+            }
+        };
+        volume.after(wait);
+    }
+
+    /// Asks again the volumes that had nothing to run.
+    fn rouse(&self) {
+        for volume in self.state().values_mut() {
+            if volume.blocked != Blocked::No {
+                volume.due = Some(Instant::now());
+            }
+        }
+    }
+
+    /// When to look again if nothing else happens: at the next retry or the
+    /// next send of an alarm. With neither, the task only waits to be woken.
+    fn wake(&self) -> Option<Instant> {
+        let now = Instant::now();
+        self.state()
+            .values()
+            .flat_map(|volume| {
+                let retry = volume.due.filter(|_| volume.flight.is_none());
+                [retry, volume.alarm.again()]
+            })
+            .flatten()
+            .filter(|at| *at > now)
+            .min()
+    }
+}

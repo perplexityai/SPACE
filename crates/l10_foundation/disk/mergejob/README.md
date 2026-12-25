@@ -1,0 +1,56 @@
+# pplx-space-disk-mergejob
+
+`pplx-space-disk-merge` holds the steps of one volume's merge and starts no task or timer. This crate is the one task that runs those steps for many volumes and says when a volume's merge is stuck. Nothing calls it yet.
+
+## What the caller gives
+
+`ServedLists` says which volumes are served. For each it gives the directory, the list of layers, the fence number and whether the record marks the volume as moved. Its `changes` channel says when any of that changed. The caller also fills the merge's `Helper`, `Registry`, `Uploader` and `LayerIds`, and hands over one `HelperGate`.
+
+`with_served` calls back under the lock that guards the volume's list, and the driver takes its own lock inside that call. So a caller may hold its list lock while it calls a method of `Driver`. It takes no other order of the two.
+
+`Helper::build` and `Uploader::upload` must end their work when their future is dropped. The driver drops an act at its time limit, at a volume that moved and at a volume that left.
+
+## What the driver does
+
+`Driver::run` takes up each volume, with the moved flag, and then repeats decide, act and commit. Volumes are asked fullest list first. Acts of different volumes run side by side. Run one `run` per `Driver`.
+
+Seals stay with the caller: `ready_merge` gives the offer, and the caller answers `adopted`, `refused` or `not_taken`. `list_cut`, `drop_job` and `moved` pass the merge's calls through.
+
+| Case | Asked again |
+|---|---|
+| A step succeeded | At once |
+| A step failed or had no answer in time | After 1 minute |
+| A clear failed | After 1 minute, doubled with each failure, at most 15 |
+| A job was dropped | After 1 minute, doubled with each drop in a row, at most 15 |
+| No run, unproven layers, or an offer waits | At the next change |
+| The helper gate is full | When an act ends, or after 1 minute |
+
+A list above 64 layers is never given up.
+
+The task wakes for a change, a call of the caller, the end of an act, a retry that is due or an alarm that holds, and for nothing else. A save that wrote nothing adds no layer and must not send a change, so it wakes nothing: no pick, no job and no file write.
+
+| Act | Time limit |
+|---|---|
+| Build, upload | 1 hour |
+| Register, clear | 1 minute |
+
+## The alarm
+
+One ERROR line and one count of the metric `space_volume_merge_stuck`, when
+
+- the list has 200 layers or more, or
+- 3 jobs in a row were dropped and the list is above 64 layers.
+
+It is sent again every 15 minutes while it holds, and at once when its reason changes. A merge that the record adopted clears the count of drops. The metric is tagged with `reason` only. The line carries the volume, the layer count and the reason.
+
+| Reason | Meaning |
+|---|---|
+| `stops` | Tries ran out with no answer, or no failure is known to this process. |
+| `clear_waits` | The clear of a dropped job gets no answer. |
+| `mismatch` | The merged file differs from the run, or from its size or digest. |
+| `points` | A register was refused, or a list of 200 layers has no run to merge. |
+| `no_digest` | Layers of the run have no file on the node and no digest. |
+| `helper` | The build failed or ran past its limit, or it waits for the gate. |
+| `store` | A call to the record or the store failed, the job or the list could not be used, or an offer is not taken. |
+
+The counts are in memory. After a start of the process the layer count alone raises the alarm, until a failure or a drop is seen again. A volume that moved raises none.
