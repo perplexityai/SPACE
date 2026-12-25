@@ -770,15 +770,34 @@ pub fn node_ctl_lazy() -> NodeCtlLazyClient {
         .clone()
 }
 
+/// Lazily connected node-ctl client over the Unix socket at `socket_path`, for
+/// a caller that must not reach this host's node-ctl, such as a test.
+pub fn node_ctl_lazy_at(socket_path: &std::path::Path) -> NodeCtlLazyClient {
+    let socket_path = socket_path.to_path_buf();
+    NodeCtlLazyClient::new(Box::new(move || {
+        let socket_path = socket_path.clone();
+        Box::pin(async move {
+            connect_node_ctl_channel_at(&socket_path)
+                .await
+                .map(|channel| {
+                    proto::node_ctl_client::NodeCtlClient::new(wrap_grpc_client_channel(channel))
+                })
+        })
+    }))
+}
+
 async fn connect_node_ctl_channel() -> Result<Channel, tonic::transport::Error> {
+    let socket_path = std::path::Path::new(pplx_space_host_layout::paths::NODE_CTL_SOCKET);
+    connect_node_ctl_channel_at(socket_path).await
+}
+
+async fn connect_node_ctl_channel_at(
+    socket_path: &std::path::Path,
+) -> Result<Channel, tonic::transport::Error> {
     let endpoint = configure_node_ctl_endpoint(
         Endpoint::try_from(LOCAL_ENDPOINT_URI).expect("static endpoint URI is valid"),
     );
-    pplx_space_common_grpc::connect_uds_endpoint(
-        std::path::Path::new(pplx_space_host_layout::paths::NODE_CTL_SOCKET),
-        endpoint,
-    )
-    .await
+    pplx_space_common_grpc::connect_uds_endpoint(socket_path, endpoint).await
 }
 
 /// Connect to the node-ctl gRPC service over its node-local Unix socket.

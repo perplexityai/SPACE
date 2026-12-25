@@ -53,9 +53,10 @@ async fn a_failed_report_is_sent_again_until_shutdown() {
     let failed = Arc::new(AtomicUsize::new(0));
     let _log = tracing::subscriber::set_default(FailedReports(Arc::clone(&failed)));
     let shutdown = CancellationToken::new();
-    // The client dials node-ctl's fixed socket, which a test host lacks, so every report fails.
+    // Nothing listens at the test's own socket, so every report fails.
+    let dir = tempfile::tempdir().expect("tempdir");
     let reports = tokio::spawn(report_to_node_ctl(
-        pplx_space_node_api_client::node_ctl_lazy(),
+        pplx_space_node_api_client::node_ctl_lazy_at(&dir.path().join("node-ctl.sock")),
         shutdown.clone(),
     ));
     tokio::time::sleep(REPORT_INTERVAL * 2 + Duration::from_secs(1)).await;
