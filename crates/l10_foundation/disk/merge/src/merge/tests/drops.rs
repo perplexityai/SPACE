@@ -401,3 +401,15 @@ async fn a_result_that_does_not_fit_the_stage_is_thrown_away() {
     assert_eq!(v.job_file(), before);
     assert!(v.decide().is_some());
 }
+
+#[tokio::test]
+async fn a_dropped_job_leaves_no_temporary_file_of_the_helper() {
+    let mut v = Volume::new(six());
+    v.to(Stage::Built).await;
+    let merged = v.merge().job().unwrap().1;
+    // What a helper that was killed in a later try leaves behind.
+    let temporary = format!("{}.tmp", merged_file_name(merged));
+    fs::write(v.directory.path().join(temporary), b"part").unwrap();
+    v.merge().drop_job().unwrap();
+    assert!(v.files().is_empty(), "{:?}", v.files());
+}

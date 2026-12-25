@@ -21,6 +21,12 @@ pub fn merged_file_name(merged: Uuid) -> String {
     format!("merge-{merged}.layer")
 }
 
+/// The name under which the helper builds a merged file before it renames it
+/// to `file`.
+pub fn merged_temporary_name(file: &str) -> String {
+    format!("{file}.tmp")
+}
+
 /// Where a job stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -169,7 +175,7 @@ pub(crate) fn write(directory: &Path, job: &Job) -> Result<(), Error> {
     })
 }
 
-fn remove_if_there(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_if_there(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
@@ -183,6 +189,8 @@ pub(crate) fn remove(directory: &Path) -> Result<(), Error> {
 }
 
 pub(crate) fn remove_merged(directory: &Path, merged: Uuid) -> Result<(), Error> {
-    remove_if_there(&directory.join(merged_file_name(merged)))
+    let file = merged_file_name(merged);
+    remove_if_there(&directory.join(merged_temporary_name(&file)))
+        .and_then(|()| remove_if_there(&directory.join(file)))
         .map_err(io_error("remove the merged file"))
 }

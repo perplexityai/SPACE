@@ -2,7 +2,7 @@
 
 A sandbox disk is a list of layers. Each seal adds one, so the list grows. A merge writes several neighbor layers again as one layer and makes the list shorter.
 
-This crate holds two parts of that: `pick_run`, which picks the layers to merge, and `VolumeMerge`, which carries the merge of one volume through its steps and survives a stop of the process at any point. It starts no thread, timer, runtime or process, and it makes no call itself. The caller gives it the list of layers and fills the traits `Helper`, `Registry`, `Uploader` and `LayerIds`.
+This crate holds three parts of that: `pick_run`, which picks the layers to merge, `VolumeMerge`, which carries the merge of one volume through its steps and survives a stop of the process at any point, and the steps of the helper process around the build (`run_helper`). It starts no thread, timer, runtime or process, and it makes no call over the network. The caller gives it the list of layers and fills the traits `Helper`, `Registry`, `Uploader` and `LayerIds`.
 
 For each layer the caller also gives the mappings in the layer's index and, if the store's row has one, the SHA-256 of the whole layer file as 64 lower-case hex characters. At the plan and at a build request, a digest of another form, a layer with neither a file nor a key, and mappings that sum past a `u64` are errors, and nothing is written. The build request carries both values for each layer of the run.
 
@@ -85,6 +85,55 @@ The caller holds at most one `VolumeMerge` per directory at a time. A second `ta
 
 `commit` answers `Discarded` for a result that it throws away: the job was dropped meanwhile, the act is of another object, or the result does not fit the stage. A merged file of an older object's job is not removed by it. `pinned_layers` names nothing for a dropped job, also while its build still runs; that build then fails or its result is thrown away.
 
+## The helper process
+
+`Helper::build` is to be filled by a caller that starts a process with the subcommand `merge-layers`. This crate holds what the process does around the three steps on layer files (`run_helper`, over the trait `LayerFiles`) and what the starter reads back (`build_outcome`).
+
+### Request and answer
+
+The request is one JSON document of at most 4 MiB, written by `write_request` and read by `read_request`. How it gets to the process is for the code that starts it.
+
+```json
+{"version":1,"directory":"/volumes/a","run":[{"id":"00000000-0000-0000-0000-000000000001","size":4096,"mappings":3,"digest":null,"file":"1.layer","key":null},{"id":"00000000-0000-0000-0000-000000000002","size":4096,"mappings":2,"digest":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","file":null,"key":"layers/2"}],"merged":"00000000-0000-0000-0000-000000000009","file":"merge-00000000-0000-0000-0000-000000000009.layer","under":null,"least_gain":{"run_mappings":5,"per_cent":20}}
+```
+
+A request is refused for another version or an unknown field; a run of fewer than 2 or more than 254 layers; an id that is in the run twice; a merged id that is in the run or equal to `under`; an `under` that is in the run; a `file` that is not the merged file's name, `merge-<merged>.layer`; a source's `file` that is not a plain name of at most 255 bytes; a source's `file` or a `key` that an earlier layer of the run has; a source's `file` that is the merged file's name or its temporary name; a source with neither `file` nor `key`; a digest that is not 64 lower-case hex characters; and a `per_cent` outside 1 to 100. The helper renames onto `file` and removes it, so no other name is taken there. Two layers that read one file would give a wrong merged layer that the compare cannot find, as it reads the same sources.
+
+The answer is one line of JSON, written last:
+
+```json
+{"version":1,"outcome":"built","size":8192,"digest":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+```
+
+The other answers are `{"version":1,"outcome":"mismatch"}`, `{"version":1,"outcome":"low_gain","mappings":5}` and `{"version":1,"outcome":"failed","reason":"..."}`. A reason is at most 512 bytes and holds no control character.
+
+| Exit code | Constant | Answer | What the starter makes of it |
+|---|---|---|---|
+| 0 | `EXIT_BUILT` | `built` | `Built` |
+| 1 | `EXIT_FAILED` | `failed`, or none | `Failed` |
+| 2 | `EXIT_BAD_REQUEST` | `failed` | `Failed` |
+| 10 | `EXIT_MISMATCH` | `mismatch` | `Mismatch` |
+| 11 | `EXIT_LOW_GAIN` | `low_gain` | `LowGain` |
+
+`Built`, `Mismatch` and `LowGain` need both the exit code and the last line that is not empty. All else is `Failed`, also a killed process and an answer of more than 64 KiB. So one wrong exit code alone neither drops a job for good nor makes a file count as built.
+
+### The order of the steps
+
+1. Check the request again. The directory must exist.
+2. Remove the temporary file `<file>.tmp`.
+3. Open each layer of the run, oldest first. A layer that was fetched from the store must have a digest, and the fetched file must have that digest. A file of the node is not hashed.
+4. With `least_gain`: plan. When the plan gains too little, remove a file under the final name and answer `low_gain`. Nothing is built.
+5. Build under the temporary name.
+6. Compare with the run. On a difference, remove the temporary file and a file under the final name, and answer `mismatch`.
+7. Sync the temporary file, then read it once for its size and SHA-256.
+8. Rename it to the final name and sync the directory.
+
+A failure in steps 5 to 8 removes the temporary file. If only the sync of the directory fails, the file is already under its final name; the answer is `failed` and the next try replaces it.
+
+A repeat does every step again. It removes a temporary file that a killed process left, and its rename replaces a file under the final name. A dropped job removes both files.
+
+Not here: the three steps on layer files (plan, build and compare) and the code that starts the process.
+
 ## What the crate relies on
 
 - The register and the clear can be sent again. A register that answers no means that there is no row.
@@ -94,10 +143,10 @@ The caller holds at most one `VolumeMerge` per directory at a time. A second `ta
 
 ## Not done yet
 
-- There is no real helper, control plane call or upload, and nothing calls the crate.
+- The helper has no code for the three steps on layer files, and no code starts it. There is no real control plane call or upload, and nothing calls the crate.
 - The newest layer and a layer that holds a point are never in a run, so no merge lowers the mappings in those.
 - A source read from the node's own file is merged with no proof of its bytes.
-- It hands the size and the digest of the merged file to the upload and checks neither value itself. It checks only that the digest is 64 lower-case hex characters.
+- The job hands the size and the digest of the merged file to the upload and checks neither value itself. It checks only that the digest is 64 lower-case hex characters.
 - It does not look at points again after the pick: the control plane refuses a register when it must.
 - It does not decide when to run or how long to wait between tries.
 - A discarded job file that could not be read may leave a merged file and a prepared row behind.

@@ -4,6 +4,7 @@ space_rust_library(
     name = "lib",
     srcs = [
         "src/act.rs",
+        "src/helper.rs",
         "src/job.rs",
         "src/lib.rs",
         "src/merge.rs",
@@ -17,8 +18,10 @@ space_rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/atomic/file:lib",
+        "@crates//:hex-0.4.3",
         "@crates//:serde-1.0.229",
         "@crates//:serde_json-1.0.157",
+        "@crates//:sha2-0.11.0",
         "@crates//:thiserror-2.0.20",
         "@crates//:tokio-1.53.3",
         "@crates//:uuid-1.26.1",
@@ -31,6 +34,8 @@ space_rust_test(
     timeout = "long",
     srcs = [
         "src/act.rs",
+        "src/helper.rs",
+        "src/helper/tests.rs",
         "src/job.rs",
         "src/lib.rs",
         "src/merge.rs",
@@ -52,8 +57,10 @@ space_rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/atomic/file:lib",
+        "@crates//:hex-0.4.3",
         "@crates//:serde-1.0.229",
         "@crates//:serde_json-1.0.157",
+        "@crates//:sha2-0.11.0",
         "@crates//:tempfile-3.27.0",
         "@crates//:thiserror-2.0.20",
         "@crates//:tokio-1.53.3",
