@@ -73,6 +73,23 @@ impl Vol {
 struct Script {
     modes: HashMap<(Uuid, Call), Mode>,
     calls: Vec<(Uuid, Call, Instant)>,
+    /// When the future of a call that hangs was dropped.
+    dropped: Vec<(Uuid, Call, Instant)>,
+    uploads: Vec<UploadRequest>,
+}
+
+/// Lives as long as the future of a call that hangs.
+struct Hung<'a> {
+    world: &'a World,
+    volume: Uuid,
+    call: Call,
+}
+
+impl Drop for Hung<'_> {
+    fn drop(&mut self) {
+        let at = (self.volume, self.call, Instant::now());
+        self.world.script().dropped.push(at);
+    }
 }
 
 pub(crate) struct World {
@@ -353,6 +370,25 @@ impl World {
             .collect()
     }
 
+    pub(crate) fn dropped(&self, volume: Uuid, call: Call) -> Vec<Instant> {
+        self.script()
+            .dropped
+            .iter()
+            .filter(|(v, c, _)| (*v, *c) == (volume, call))
+            .map(|(_, _, at)| *at)
+            .collect()
+    }
+
+    /// What the store was asked to take from `volume`.
+    pub(crate) fn uploads(&self, volume: Uuid) -> Vec<UploadRequest> {
+        self.script()
+            .uploads
+            .iter()
+            .filter(|request| request.volume == volume)
+            .cloned()
+            .collect()
+    }
+
     /// Waits until the call was made `count` times in all.
     pub(crate) async fn until(&self, volume: Uuid, call: Call, count: usize) {
         for _ in 0..100_000 {
@@ -453,6 +489,11 @@ impl World {
             return Mode::Answer;
         }
         if mode == Mode::Hang {
+            let _hung = Hung {
+                world: self,
+                volume,
+                call,
+            };
             std::future::pending::<()>().await;
         }
         mode
@@ -543,6 +584,7 @@ impl Uploader for World {
             request.path.file_name().unwrap().to_str(),
             Some(merged_file_name(request.merged).as_str())
         );
+        self.script().uploads.push(request.clone());
         match self.call(request.volume, Call::Upload).await {
             Mode::Answer => UploadOutcome::Stored {
                 key: format!("stored/{}", request.merged),

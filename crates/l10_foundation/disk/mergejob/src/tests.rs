@@ -318,6 +318,48 @@ async fn one_stuck_volume_holds_no_other() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_hung_upload_is_dropped_after_an_hour_and_sent_whole_again() {
+    let world = World::new();
+    let [one, two] = [volume(1), volume(2)];
+    world.serve(one, 70);
+    world.set(one, Call::Upload, Mode::Hang);
+    let process = world.start();
+    world.until(one, Call::Upload, 1).await;
+    let sent = world.times(one, Call::Upload)[0];
+    let files = world.files(one);
+
+    // It holds no place at the helper gate.
+    world.serve(two, 100);
+    pass(5 * MINUTE).await;
+    assert!(world.adopt(&process, two));
+
+    pass(54 * MINUTE).await;
+    assert_eq!(world.dropped(one, Call::Upload), Vec::new());
+    world.set(one, Call::Upload, Mode::Answer);
+    pass(MINUTE + Duration::from_secs(30)).await;
+    let dropped = world.dropped(one, Call::Upload);
+    assert_eq!(dropped.len(), 1);
+    assert_eq!((dropped[0] - sent).as_secs(), 60 * 60);
+    // Nothing came of it: no offer, and only the try is counted.
+    assert_eq!(world.files(one), files);
+    assert_eq!(world.job(one).1, 1);
+    assert_eq!(process.offer(one, world.epoch(one)), None);
+    assert_eq!(world.times(one, Call::Upload).len(), 1);
+
+    world.until(one, Call::Upload, 2).await;
+    let again = world.times(one, Call::Upload)[1];
+    assert_eq!((again - dropped[0]).as_secs(), 60);
+    // The same whole file, and no second register before or after it.
+    let uploads = world.uploads(one);
+    assert_eq!(uploads[1], uploads[0]);
+    pass(MINUTE).await;
+    assert_eq!(world.times(one, Call::Build).len(), 1);
+    assert_eq!(world.times(one, Call::Register).len(), 1);
+    assert!(world.adopt(&process, one));
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_volume_that_left_gives_up_its_act() {
     let world = World::new();
     world.serve(volume(1), 220);
