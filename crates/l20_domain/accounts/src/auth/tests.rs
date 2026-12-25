@@ -46,6 +46,44 @@ fn sandbox_owner_classifies_reserved_local_and_platform_users() {
 }
 
 #[test]
+fn only_a_platform_user_sandbox_may_hold_a_volume() {
+    // One index for each kind. No wildcard arm: a new kind breaks this build.
+    fn kind_index(kind: &SandboxOwnerKind) -> usize {
+        match kind {
+            SandboxOwnerKind::TemplateManager => 0,
+            SandboxOwnerKind::Builder => 1,
+            SandboxOwnerKind::Root => 2,
+            SandboxOwnerKind::Deploy => 3,
+            SandboxOwnerKind::Dev => 4,
+            SandboxOwnerKind::Orphaned => 5,
+            SandboxOwnerKind::PlatformUser(_) => 6,
+            SandboxOwnerKind::Local(_) => 7,
+        }
+    }
+    let rows: [(SandboxOwner, bool); 8] = [
+        (TEMPLATE_MANAGER_SANDBOX_OWNER.clone(), false),
+        (BUILDER_SANDBOX_OWNER.clone(), false),
+        (ROOT_SANDBOX_OWNER.clone(), false),
+        (DEPLOY_SANDBOX_OWNER.clone(), false),
+        (DEV_SANDBOX_OWNER.clone(), false),
+        (ORPHANED_SANDBOX_OWNER.clone(), false),
+        (
+            SandboxOwner::parse("user:00000000-0000-0000-0000-000000000020").unwrap(),
+            true,
+        ),
+        (SandboxOwner::parse("someone@local").unwrap(), false),
+    ];
+
+    let mut seen = [false; 8];
+    for (owner, expected) in rows {
+        let kind = owner.kind();
+        seen[kind_index(&kind)] = true;
+        assert_eq!(kind.may_hold_volume(), expected, "owner {owner}");
+    }
+    assert_eq!(seen, [true; 8], "the table must hold one row of each kind");
+}
+
+#[test]
 fn sandbox_owner_kind_exposes_reserved_owner_labels() {
     assert_eq!(
         LOCAL_OPERATOR_SANDBOX_OWNER_KINDS
