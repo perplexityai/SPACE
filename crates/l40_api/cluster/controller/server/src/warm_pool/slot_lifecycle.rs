@@ -940,22 +940,24 @@ impl Reconciler {
             });
         }
         // Retirements take only the room left after every config's creates,
-        // and only while the policy read here still has forward rules.
+        // less the unbound Pods the budget doesn't charge, only while the
+        // policy read here still has forward rules, and none while the
+        // workers' free network slots are unknown.
+        let mut held_back = None;
         for refill in &mut admitted {
             let retire = &refill.deferred.retire;
             if !refill.egress_forward_rules || retire.is_empty() {
                 continue;
             }
+            let held_back = *held_back.get_or_insert_with(|| nh.unbound_non_warm_pool_slots());
             let req = refill.env.filter(|e| e.required).map(|e| e.reference);
-            refill.retirements = nh
-                .reserve_slot_budget(
-                    retire.len(),
-                    &self.pod_config,
-                    refill.deferred.placement.as_ref(),
-                    req.as_ref(),
-                    true,
-                )
-                .0;
+            refill.retirements = nh.reserve_retirement_budget(
+                retire.len(),
+                held_back,
+                &self.pod_config,
+                refill.deferred.placement.as_ref(),
+                req.as_ref(),
+            );
         }
         admitted.retain(|refill| refill.creates + refill.retirements > 0);
         let outcomes = stream::iter(admitted)
@@ -992,8 +994,9 @@ impl Reconciler {
                     if let Some(entry) = results.get_mut(idx)
                         && let (Some(d), Ok(summary)) = (&mut entry.deferred, &mut entry.result)
                     {
-                        if let Some(next) = cs.reconciled_slot_counts {
-                            d.counts_before_create = next;
+                        match cs.reconciled_slot_counts {
+                            Some(next) => d.counts_before_create = next,
+                            None => summary.reconciled_slot_counts = None,
                         }
                         *summary += cs;
                     }
@@ -1114,7 +1117,9 @@ impl Reconciler {
     /// that is no longer open fences nothing and gets no replacement. A
     /// retirement that fails stops the retirements; a slot it fenced is left
     /// for the next pass's refill to replace. The summary's slot counts are
-    /// `d.counts_before_create` after the retirements and creates.
+    /// `d.counts_before_create` after the retirements and creates; after a
+    /// failed retirement they are read again from the store, and are `None`
+    /// when that read fails.
     #[allow(
         clippy::too_many_arguments,
         reason = "the admitted refill's config, environment, forward-rules flag and budgets"
@@ -1135,6 +1140,7 @@ impl Reconciler {
         }
         let mut summary = ReconcileSummary::default();
         let mut retired = Vec::new();
+        let mut retirement_failed = false;
         for candidate in d.retire.iter().take(retirements) {
             match self.delete_slot_pod(&candidate.slot).await {
                 Ok(true) => {
@@ -1157,6 +1163,7 @@ impl Reconciler {
                         "warm pool: failed to retire slot on node without the forward-rules label"
                     );
                     summary.failed_required_operations += 1;
+                    retirement_failed = true;
                     break;
                 }
             }
@@ -1190,13 +1197,42 @@ impl Reconciler {
         if cs.created_slots > 0 || retained_warming_slot.load(Ordering::Relaxed) {
             self.note_warming_slots_created(config.id);
         }
-        summary.reconciled_slot_counts = Some(counts_after_create(
-            d.counts_before_create,
-            &retired,
-            cs.created_slots,
-        ));
+        summary.reconciled_slot_counts = if retirement_failed {
+            self.slot_counts_after_failed_retirement(config).await?
+        } else {
+            Some(counts_after_create(
+                d.counts_before_create,
+                &retired,
+                cs.created_slots,
+            ))
+        };
         summary += cs;
         Ok(summary)
+    }
+
+    /// The config's slot counts read from the store after a retirement
+    /// failed, when whether its fence committed isn't known; `None` when
+    /// the read fails.
+    async fn slot_counts_after_failed_retirement(
+        &self,
+        config: &PoolConfig,
+    ) -> Result<Option<PoolSlotCounts>, WarmPoolError> {
+        match self
+            .timed_postgres("retirement-slot-counts", self.store.slot_counts(config.id))
+            .await
+        {
+            Ok(counts) => Ok(Some(counts)),
+            Err(err) if err.is_shutdown() => Err(WarmPoolError::Shutdown),
+            Err(error) => {
+                tracing::warn!(
+                    config_id = %config.id,
+                    template = %config.template_name,
+                    %error,
+                    "warm pool: failed to read slot counts after a failed retirement; reporting none"
+                );
+                Ok(None)
+            }
+        }
     }
 
     #[cfg(test)]

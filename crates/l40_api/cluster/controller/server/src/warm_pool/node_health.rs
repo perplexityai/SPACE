@@ -24,14 +24,14 @@ use std::time::{Duration, Instant};
 use k8s_openapi::api::core::v1::Node;
 use kube::runtime::reflector::Store;
 use pplx_space_control_plane::controllers::substrate::kubernetes::{
-    SandboxPodView, quantity_as_u64,
+    SandboxPodKey, SandboxPodView, quantity_as_u64,
 };
 use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_sandbox_pod::{
     NODE_SERVICES_NOT_READY_VALUE, NODE_SERVICES_READY_LABEL, NodeGroupPlacement,
-    SANDBOX_NETWORK_SLOTS_RESOURCE, SSD_PLACEMENT_BLOCKED_LABEL, SSD_PLACEMENT_BLOCKED_VALUE,
-    SandboxPodConfigValues, node_group_label, node_publishes_egress_forward_rules,
-    node_publishes_environment,
+    SANDBOX_NETWORK_SLOTS_RESOURCE, SANDBOX_POOL_ROLE_WARM, SSD_PLACEMENT_BLOCKED_LABEL,
+    SSD_PLACEMENT_BLOCKED_VALUE, SandboxPodConfigValues, node_group_label,
+    node_publishes_egress_forward_rules, node_publishes_environment,
 };
 
 /// Maximum `NotReady` share (`0.5`, matching `pplx_space_control_plane`) before warm-pool
@@ -624,15 +624,46 @@ impl NodeHealthSnapshot {
         req: Option<&EnvironmentReference>,
         egress_forward_rules: bool,
     ) -> (usize, Option<u64>) {
+        match self.reserve_within_room(desired, 0, pc, pl, req, egress_forward_rules) {
+            Some((granted, avail)) => (granted, Some(avail)),
+            None => (desired, None),
+        }
+    }
+
+    /// Reserves up to `desired` retirements of a forward-rules config's open
+    /// slots from the labeled workers' free network slots, less `held_back`.
+    /// Grants none when no worker's free network slots are known.
+    pub(super) fn reserve_retirement_budget(
+        &self,
+        desired: usize,
+        held_back: u64,
+        pc: &SandboxPodConfigValues,
+        pl: Option<&NodeGroupPlacement>,
+        req: Option<&EnvironmentReference>,
+    ) -> usize {
+        self.reserve_within_room(desired, held_back, pc, pl, req, true)
+            .map_or(0, |(granted, _)| granted)
+    }
+
+    /// Reserves up to `desired` slots from the free network slots of the
+    /// workers that can schedule the config, less `held_back`, and returns
+    /// the grant with the free slots before it. `None` when no worker's free
+    /// network slots are known.
+    fn reserve_within_room(
+        &self,
+        desired: usize,
+        held_back: u64,
+        pc: &SandboxPodConfigValues,
+        pl: Option<&NodeGroupPlacement>,
+        req: Option<&EnvironmentReference>,
+        egress_forward_rules: bool,
+    ) -> Option<(usize, u64)> {
         let mut state = self.lock_budget();
         if !self.ensure_budget_initialized(&mut state, pc) {
-            return (desired, None);
+            return None;
         }
         let eff = self.effective_pool_pod_config(pc, pl, req, egress_forward_rules);
-        let workers = state
-            .workers
-            .as_mut()
-            .expect("initialized by ensure_budget_initialized");
+        let workers = state.workers.as_mut()?;
         let mut cand: Vec<&mut WorkerSlotHeadroom> = workers
             .iter_mut()
             .filter(|w| node_can_schedule_pool_config(&w.node, &eff, pl, req, egress_forward_rules))
@@ -641,12 +672,34 @@ impl NodeHealthSnapshot {
             .iter()
             .map(|w| w.free_slots)
             .fold(0, u64::saturating_add);
-        let granted = usize::try_from(u64::try_from(desired).unwrap_or(u64::MAX).min(avail))
+        let room = avail.saturating_sub(held_back);
+        let granted = usize::try_from(u64::try_from(desired).unwrap_or(u64::MAX).min(room))
             .unwrap_or(desired);
         for _ in 0..granted {
             subtract_pod_slots(&mut cand, 1);
         }
-        (granted, Some(avail))
+        Some((granted, avail))
+    }
+
+    /// The network slots requested by unbound Pods that the slot budget
+    /// doesn't charge: Pods without a node that are neither terminal nor
+    /// being deleted and aren't warm-pool Pods, from every scope. `0`
+    /// without a pod store.
+    pub(super) fn unbound_non_warm_pool_slots(&self) -> u64 {
+        let Some(pod_store) = self.pod_store.as_ref() else {
+            return 0;
+        };
+        pod_store
+            .state()
+            .iter()
+            .filter(|pod| {
+                pod.node_name().is_none_or(str::is_empty)
+                    && !pod.is_terminal()
+                    && !pod.is_deleting()
+                    && pod.label(SandboxPodKey::PoolRole) != Some(SANDBOX_POOL_ROLE_WARM)
+            })
+            .map(|pod| pod.network_slot_request().max(1))
+            .fold(0, u64::saturating_add)
     }
 
     fn ensure_budget_initialized(
