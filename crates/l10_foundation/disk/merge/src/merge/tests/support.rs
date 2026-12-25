@@ -31,6 +31,8 @@ pub(super) fn layer(n: u128, size: u64, holds_point: bool) -> ListLayer {
         id: id(n),
         size,
         holds_point,
+        mappings: 0,
+        digest: None,
         file: Some(format!("{n}.layer")),
         key: n.is_multiple_of(2).then(|| format!("key-{n}")),
     }
@@ -47,6 +49,7 @@ pub(super) fn config() -> Config {
             start_above: 3,
             size_factor: 4,
             size_rule_off_from: 8,
+            mappings: None,
         },
         max_tries: 3.try_into().unwrap(),
     }
@@ -244,6 +247,8 @@ impl LayerIds for World {
 /// One volume: its directory, its list as the record has it, and its merge.
 pub(super) struct Volume {
     pub(super) volume: Uuid,
+    /// What the next take-up gets.
+    pub(super) config: Config,
     pub(super) directory: TempDir,
     pub(super) list: Vec<ListLayer>,
     pub(super) gate: Arc<HelperGate>,
@@ -269,6 +274,7 @@ impl Volume {
     ) -> Self {
         let mut new = Self {
             volume: id(volume),
+            config: config(),
             directory: tempfile::tempdir().unwrap(),
             list,
             gate,
@@ -285,7 +291,7 @@ impl Volume {
         let (merge, found, status) = VolumeMerge::take_up(
             self.volume,
             self.directory.path().to_owned(),
-            config(),
+            self.config,
             Arc::clone(&self.gate),
             self.world.clone(),
             &self.list,
@@ -358,6 +364,8 @@ impl Volume {
             id: merged,
             size,
             holds_point: false,
+            mappings: 0,
+            digest: Some(digest_of(merged)),
             file: Some(crate::merged_file_name(merged)),
             key: Some(format!("stored/{merged}")),
         };

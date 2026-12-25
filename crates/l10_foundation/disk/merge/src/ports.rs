@@ -12,6 +12,11 @@ pub struct SourceLayer {
     pub id: Uuid,
     /// Bytes of the layer's file.
     pub size: u64,
+    /// Mappings in the layer's index, as the caller read them.
+    pub mappings: u64,
+    /// SHA-256 of the whole layer file as the store's row has it, 64
+    /// lower-case hex characters, if the row has one.
+    pub digest: Option<String>,
     /// Plain name of the file in the volume's directory, if there is one.
     pub file: Option<String>,
     /// Key of the layer in the store, if there is one.
@@ -28,6 +33,18 @@ pub struct BuildRequest {
     pub file: String,
     /// The layer just under the run, if there is one.
     pub under: Option<Uuid>,
+    /// Set when the run is merged for its mappings. The helper then writes no
+    /// file unless [`crate::gains_enough`] says so of the plan.
+    pub least_gain: Option<LeastGain>,
+}
+
+/// What a merged layer must gain to be built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeastGain {
+    /// Sum of the mappings of the run.
+    pub run_mappings: u64,
+    /// How many per cent fewer the merged layer must have.
+    pub per_cent: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +59,9 @@ pub enum BuildOutcome {
     },
     /// The built file differs from the run. The job is dropped for good.
     Mismatch,
+    /// The plan of the merged layer has this many mappings, which gains less
+    /// than was asked. No file was written.
+    LowGain { mappings: u64 },
     /// Any other failure. The step is tried again.
     Failed { reason: String },
 }

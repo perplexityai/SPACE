@@ -13,7 +13,7 @@ use crate::act::{Act, ActKind, ClearCall, Done, HelperGate, Outcome, RegistryCal
 use crate::job::{self, Built, Job, Stage, State, merged_file_name};
 use crate::pick::{Layer, PickError, Settings, pick_run};
 use crate::ports::{
-    BuildOutcome, BuildRequest, LayerIds, RegistryOutcome, SourceLayer, UploadOutcome,
+    BuildOutcome, BuildRequest, LayerIds, LeastGain, RegistryOutcome, SourceLayer, UploadOutcome,
     UploadRequest,
 };
 
@@ -26,6 +26,11 @@ pub struct ListLayer {
     pub size: u64,
     /// A checkpoint names this layer.
     pub holds_point: bool,
+    /// Mappings in the layer's index, as the caller read them.
+    pub mappings: u64,
+    /// SHA-256 of the whole layer file as the store's row has it, 64
+    /// lower-case hex characters, if the row has one.
+    pub digest: Option<String>,
     /// Plain name of the file in the volume's directory, if there is one.
     pub file: Option<String>,
     /// Key of the layer in the store, if there is one.
@@ -38,6 +43,8 @@ impl From<&ListLayer> for Layer {
             id: layer.id,
             size: layer.size,
             holds_point: layer.holds_point,
+            mappings: layer.mappings,
+            unproven: layer.file.is_none() && layer.digest.is_none(),
         }
     }
 }
@@ -78,7 +85,7 @@ pub struct Offer {
 /// What a caller that waits for a merged layer needs to know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    /// No job, or a dropped one, which will not give a layer.
+    /// No job, or a dropped one, or the volume moved: no layer will come.
     NoJob,
     Working(Step),
     /// The merged layer is stored: [`VolumeMerge::ready_merge`] gives it.
@@ -100,6 +107,14 @@ pub enum Decision {
     Act(Act),
     /// There is no job, and the list has no run to merge.
     NoRun,
+    /// There is no job and no run to merge, and the run that the pick would
+    /// take holds these layers, which have no file on the node and no digest
+    /// in the store.
+    Unproven { layers: Vec<Uuid> },
+    /// The run of this list gained too little, so it is not planned again.
+    HeldBack,
+    /// The volume moved to another holder; see [`VolumeMerge::moved`].
+    Moved,
     /// The job waits for a helper of another volume to end.
     GateFull,
     /// The job's act is still in flight.
@@ -138,6 +153,11 @@ pub enum Committed {
     /// The clear of a dropped job is over. `refused` holds the reason if the
     /// control plane said no.
     Cleared { refused: Option<String> },
+    /// The merged layer would gain less than was asked. The job is over, and
+    /// [`VolumeMerge::decide`] plans none while the list stays as it is.
+    HeldBack { mappings: u64 },
+    /// The volume moved: the result was thrown away and no file was changed.
+    Moved,
 }
 
 /// What [`VolumeMerge::take_up`] found.
@@ -170,6 +190,10 @@ pub enum Error {
     Pick(#[from] PickError),
     #[error("the volume already has a merge job")]
     JobExists,
+    #[error("layer {id} has a digest that is not 64 lower-case hex characters")]
+    SourceDigestForm { id: Uuid },
+    #[error("layer {id} has neither a file nor a key")]
+    LayerNowhere { id: Uuid },
     #[error("the job file is broken: {reason}")]
     BrokenJob { reason: String },
     #[error("the job file has version {version}, which is not known")]
@@ -225,6 +249,39 @@ fn position_of(list: &[ListLayer], run: &[Uuid]) -> Option<usize> {
     found.iter().map(|layer| &layer.id).eq(run).then_some(first)
 }
 
+/// Refuses a list with a layer whose bytes cannot be named, or with a digest
+/// or mappings that no record can have.
+fn check_sources(list: &[ListLayer]) -> Result<(), Error> {
+    let mut mappings = 0_u64;
+    for layer in list {
+        mappings = mappings
+            .checked_add(layer.mappings)
+            .ok_or(PickError::MappingsOverflow)?;
+        if layer.digest.as_deref().is_some_and(|d| !job::is_digest(d)) {
+            return Err(Error::SourceDigestForm { id: layer.id });
+        }
+        if layer.file.is_none() && layer.key.is_none() {
+            return Err(Error::LayerNowhere { id: layer.id });
+        }
+    }
+    Ok(())
+}
+
+/// Whether the layers of `run` are neighbors in `list` and each can be merged.
+fn can_merge(list: &[ListLayer], run: &[Uuid]) -> bool {
+    position_of(list, run).is_some_and(|first| {
+        list.iter()
+            .skip(first)
+            .take(run.len())
+            .all(|layer| !Layer::from(layer).unproven)
+    })
+}
+
+/// Whether the store's key has the form that the caller's record takes.
+fn is_key(key: &str) -> bool {
+    (1..=1024).contains(&key.len()) && !key.chars().any(char::is_control)
+}
+
 fn holds(list: &[ListLayer], id: Uuid) -> bool {
     list.iter().any(|layer| layer.id == id)
 }
@@ -245,6 +302,10 @@ pub struct VolumeMerge {
     job: Option<Job>,
     in_flight: Weak<Ticket>,
     status: watch::Sender<Status>,
+    /// The ids of the list whose run gained too little. In memory only.
+    held_back: Option<Vec<Uuid>>,
+    /// Set by [`Self::moved`]. In memory only.
+    moved: bool,
 }
 
 impl VolumeMerge {
@@ -277,6 +338,8 @@ impl VolumeMerge {
             job,
             in_flight: Weak::new(),
             status,
+            held_back: None,
+            moved: false,
         };
         let found = merge.reconcile(list)?;
         let status = merge.status();
@@ -321,6 +384,9 @@ impl VolumeMerge {
     }
 
     pub fn status(&self) -> Status {
+        if self.moved {
+            return Status::NoJob;
+        }
         status_of(self.job.as_ref())
     }
 
@@ -343,14 +409,40 @@ impl VolumeMerge {
         }
     }
 
+    /// The store answered that the volume moved to another holder. That answer
+    /// is final. From here [`Self::decide`], [`Self::commit`] and
+    /// [`Self::ready_merge`] change no file: there is no new job, no act and no
+    /// offer, the result of an act in flight is thrown away, and the status is
+    /// [`Status::NoJob`].
+    ///
+    /// At a seal that the store answers with "moved", call this and not
+    /// [`Self::refused`], which removes the job file and the merged file.
+    ///
+    /// This is kept in memory only: after [`Self::take_up`] the caller calls it
+    /// again for a volume that its record marks.
+    pub fn moved(&mut self) {
+        self.moved = true;
+        self.publish();
+    }
+
     /// The next act to run, or why there is none now. With no job it picks a
     /// run from `list` and writes a new job.
+    ///
+    /// After a [`Committed::HeldBack`] it plans no job while `list` has the
+    /// same ids in the same order. That memory does not outlive the process:
+    /// after a restart the run is planned once more, and a plan copies no
+    /// bytes.
     pub fn decide(&mut self, list: &[ListLayer], fence: u64) -> Result<Decision, Error> {
+        if self.moved {
+            return Ok(Decision::Moved);
+        }
         if self.busy() {
             return Ok(Decision::InFlight);
         }
-        if self.job.is_none() && !self.plan(list)? {
-            return Ok(Decision::NoRun);
+        if self.job.is_none()
+            && let Some(why_not) = self.plan(list)?
+        {
+            return Ok(why_not);
         }
         let Some(mut job) = self.job.clone() else {
             return Ok(Decision::NoRun);
@@ -362,7 +454,15 @@ impl VolumeMerge {
             if holds(list, job.merged) {
                 return Err(Error::MergedNotOffered { merged: job.merged });
             }
-            if position_of(list, &job.run).is_none() {
+            // A planned job has no merged file yet, so its sources must still
+            // be proven.
+            let gone = if job.state == State::Planned {
+                check_sources(list)?;
+                !can_merge(list, &job.run)
+            } else {
+                position_of(list, &job.run).is_none()
+            };
+            if gone {
                 self.drop_job()?;
                 let Some(dropped) = self.job.clone() else {
                     return Ok(Decision::Dropped);
@@ -371,6 +471,7 @@ impl VolumeMerge {
             }
         }
         let mut permit = None;
+        let mut gain_list = None;
         let kind = match &job.state {
             State::Planned => {
                 // A run that is not whole was dropped above.
@@ -381,7 +482,11 @@ impl VolumeMerge {
                 if permit.is_none() {
                     return Ok(Decision::GateFull);
                 }
-                ActKind::Build(self.build_request(&job, list, first))
+                let request = self.build_request(&job, list, first);
+                gain_list = request
+                    .least_gain
+                    .map(|_| list.iter().map(|layer| layer.id).collect());
+                ActKind::Build(request)
             }
             State::Built { built } => {
                 let call = self.registry_call(&job, fence, built.size);
@@ -403,7 +508,10 @@ impl VolumeMerge {
                 return Ok(Decision::Dropped);
             }
         };
-        let ticket = Arc::new(Ticket { _permit: permit });
+        let ticket = Arc::new(Ticket {
+            _permit: permit,
+            gain_list,
+        });
         self.in_flight = Arc::downgrade(&ticket);
         Ok(Decision::Act(Act { kind, ticket }))
     }
@@ -416,11 +524,17 @@ impl VolumeMerge {
     }
 
     fn apply(&mut self, done: Done) -> Result<Committed, Error> {
+        if self.moved {
+            // `done` is dropped here, and with it the act's place at the gate.
+            self.in_flight = Weak::new();
+            return Ok(Committed::Moved);
+        }
         let current = std::ptr::eq(self.in_flight.as_ptr(), Arc::as_ptr(&done.ticket));
         let Some(mut job) = self.job.clone().filter(|_| current) else {
             return Ok(Committed::Discarded);
         };
         let Done { outcome, ticket } = done;
+        let gain_list = ticket.gain_list.clone();
         // The act is over, whatever becomes of its result.
         self.in_flight = Weak::new();
         drop(ticket);
@@ -454,6 +568,15 @@ impl VolumeMerge {
                     reason: "the merged file differs from the run".to_owned(),
                 });
             }
+            (State::Planned, Outcome::Build(BuildOutcome::LowGain { mappings })) => {
+                let Some(list) = gain_list else {
+                    let reason = "a low gain, and no least gain was asked".to_owned();
+                    return self.count_try(job, reason);
+                };
+                self.held_back = Some(list);
+                self.drop_job()?;
+                return Ok(Committed::HeldBack { mappings });
+            }
             (State::Planned, Outcome::Build(BuildOutcome::Failed { reason }))
             | (State::Built { .. }, Outcome::Register(RegistryOutcome::Unreachable { reason }))
             | (State::Registered { .. }, Outcome::Upload(UploadOutcome::Unreachable { reason })) => {
@@ -472,8 +595,15 @@ impl VolumeMerge {
                 self.drop_job()?;
                 return Ok(Committed::Dropped { reason });
             }
-            (State::Registered { built }, Outcome::Upload(UploadOutcome::Stored { key })) => {
+            (State::Registered { built }, Outcome::Upload(UploadOutcome::Stored { key }))
+                if is_key(&key) =>
+            {
                 State::Stored { built, key }
+            }
+            (State::Registered { .. }, Outcome::Upload(UploadOutcome::Stored { .. })) => {
+                let reason =
+                    "the key is not 1 to 1,024 bytes without a control character".to_owned();
+                return self.count_try(job, reason);
             }
             _ => return Ok(Committed::Discarded),
         };
@@ -489,7 +619,7 @@ impl VolumeMerge {
     /// [`Self::refused`] or [`Self::not_taken`] for each offer before any
     /// other change of the list.
     pub fn ready_merge(&mut self) -> Result<Option<Offer>, Error> {
-        let Some(mut job) = self.job.clone() else {
+        let Some(mut job) = self.job.clone().filter(|_| !self.moved) else {
             return Ok(None);
         };
         let (State::Stored { built, key } | State::Offered { built, key }) = job.state.clone()
@@ -574,16 +704,60 @@ impl VolumeMerge {
         self.in_flight.strong_count() > 0
     }
 
-    fn plan(&mut self, list: &[ListLayer]) -> Result<bool, Error> {
-        let layers: Vec<Layer> = list.iter().map(Layer::from).collect();
+    /// Writes a new job for the run of `list`, or says why there is none.
+    fn plan(&mut self, list: &[ListLayer]) -> Result<Option<Decision>, Error> {
+        if let Some(held) = &self.held_back {
+            let same = held.iter().eq(list.iter().map(|layer| &layer.id));
+            if same && list.len() <= self.config.pick.start_above {
+                return Ok(Some(Decision::HeldBack));
+            }
+            self.held_back = None;
+        }
+        check_sources(list)?;
+        let mut layers: Vec<Layer> = list.iter().map(Layer::from).collect();
         let Some(run) = pick_run(&layers, &self.config.pick)? else {
-            return Ok(false);
+            // Would the pick find a run if every layer had its proof?
+            let unproven: Vec<Uuid> = layers
+                .iter()
+                .filter(|layer| layer.unproven)
+                .map(|layer| layer.id)
+                .collect();
+            for layer in &mut layers {
+                layer.unproven = false;
+            }
+            let stopped: Vec<Uuid> = pick_run(&layers, &self.config.pick)?
+                .map(|run| run.ids)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|id| unproven.contains(id))
+                .collect();
+            return Ok(Some(if stopped.is_empty() {
+                Decision::NoRun
+            } else {
+                Decision::Unproven { layers: stopped }
+            }));
         };
         if job::exists(&self.directory)? {
             return Err(Error::JobExists);
         }
         self.store(Job::planned(self.volume, run.ids, self.ids.new_layer_id()))?;
-        Ok(true)
+        Ok(None)
+    }
+
+    /// What a merged layer of this run must gain: nothing is asked of a list
+    /// that is merged for its count.
+    fn least_gain(&self, list: &[ListLayer], first: usize, count: usize) -> Option<LeastGain> {
+        let start = self.config.pick.mappings?;
+        (list.len() <= self.config.pick.start_above).then(|| LeastGain {
+            // Fits: `check_sources` passed the whole list.
+            run_mappings: list
+                .iter()
+                .skip(first)
+                .take(count)
+                .map(|layer| layer.mappings)
+                .sum(),
+            per_cent: start.least_gain_per_cent,
+        })
     }
 
     fn build_request(&self, job: &Job, list: &[ListLayer], first: usize) -> BuildRequest {
@@ -596,6 +770,8 @@ impl VolumeMerge {
                 .map(|layer| SourceLayer {
                     id: layer.id,
                     size: layer.size,
+                    mappings: layer.mappings,
+                    digest: layer.digest.clone(),
                     file: layer.file.clone(),
                     key: layer.key.clone(),
                 })
@@ -606,6 +782,7 @@ impl VolumeMerge {
                 .checked_sub(1)
                 .and_then(|under| list.get(under))
                 .map(|layer| layer.id),
+            least_gain: self.least_gain(list, first, job.run.len()),
         }
     }
 

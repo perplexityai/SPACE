@@ -62,6 +62,8 @@ impl Drop for GatePermit {
 #[derive(Debug)]
 pub(crate) struct Ticket {
     pub(crate) _permit: Option<GatePermit>,
+    /// The ids of the list that a build with a least gain was planned on.
+    pub(crate) gain_list: Option<Vec<Uuid>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
