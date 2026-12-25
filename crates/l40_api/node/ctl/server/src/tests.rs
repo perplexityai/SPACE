@@ -620,6 +620,32 @@ async fn published_node_ctl_status_reports_the_node_status_poll_interval() {
     }
 }
 
+/// A published status carries the answer of the template-manager the worker
+/// holds. This one has no `GetCapabilities`, which reads as `false`; a call to
+/// any other socket finds nothing there and reads as unknown.
+#[tokio::test]
+async fn a_published_status_asks_the_workers_own_template_manager() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let listener = tokio::net::UnixListener::bind(dir.path().join("template-manager.sock"))
+        .expect("bind the template-manager socket");
+    let (_reporter, health) = tonic_health::server::health_reporter();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(health)
+            .serve_with_incoming(UnixListenerStream::new(listener)),
+    );
+    let (worker, _tx, _db, _passes) = timer_test_worker(dir.path()).await;
+
+    let status = worker.node_status_for_publish(Some(false)).await;
+
+    let node_ctl = status.and_then(|status| status.node_ctl);
+    assert_eq!(
+        node_ctl.expect("node-ctl status").reads_twin_metadata,
+        Some(false)
+    );
+    server.abort();
+}
+
 struct FixedVolumeParts(volume_ability_report::VolumeParts);
 
 #[tonic::async_trait]
