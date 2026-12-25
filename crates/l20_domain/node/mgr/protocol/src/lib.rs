@@ -1,8 +1,10 @@
 //! Node-manager wire contract: the generated `space.node.v1` protobuf types
 //! and service stubs; the execution-fence and instance-target domain types
 //! with their proto conversions; `execution_preflight_result` with its limit
-//! and the deprecated execution-authority header constant; and the cache-disk
-//! scheduling effect with the `CacheDiskStatus` methods that derive it.
+//! and the deprecated execution-authority header constant; the cache-disk
+//! scheduling effect with the `CacheDiskStatus` methods that derive it; and
+//! the compare of the node's list of a sandbox's volumes with the control
+//! plane's stamp.
 //!
 //! It is its own crate so code that speaks the contract without dialing
 //! node-manager's socket need not link the client's connection and retry
@@ -27,6 +29,7 @@ pub mod capture_receipt;
 pub mod execution_fence;
 pub mod volume_point;
 pub mod volume_seal;
+pub mod volume_stamp;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheDiskSchedulingEffect {

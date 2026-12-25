@@ -13,9 +13,11 @@
 //! keeps what each slot holds. It makes no file system and waits on no timer.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::future::Future;
 use std::io;
 use std::os::fd::BorrowedFd;
+use std::os::unix::fs::MetadataExt as _;
 
 use pplx_space_drive_backend::{Attachment, DriveBackend, DriveError};
 use pplx_space_firecracker_api::{FcApiClient, FcApiError};
@@ -48,16 +50,61 @@ pub enum DiskAccess {
     Write,
 }
 
+/// Which file a disk is, as the node found it behind the disk's pinned
+/// endpoint. The three values are read together and travel together.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiskFile {
+    /// The device of the file system that holds the file (`st_dev`).
+    pub device: u64,
+    /// The file's inode on that device (`st_ino`).
+    pub inode: u64,
+    /// The file's length in bytes (`st_size`).
+    pub size: u64,
+}
+
+impl DiskFile {
+    // One read of the file's state through the endpoint. No path is opened.
+    // The standard library reads the state of a file it owns, so the
+    // endpoint is copied for the read.
+    fn behind(disk: BorrowedFd<'_>) -> Result<Self, DriveError> {
+        let found = disk
+            .try_clone_to_owned()
+            .and_then(|copy| File::from(copy).metadata())
+            .map_err(DriveError::Io)?;
+        Ok(Self {
+            device: found.dev(),
+            inode: found.ino(),
+            size: found.len(),
+        })
+    }
+}
+
 /// The jail side of the slots of one sandbox.
+///
+/// The jail side has its own way to the disks: `name` is the one name of
+/// the disk's directory under the node's volume root, as the caller of
+/// [`VolumeSlots::attach`] or [`VolumeSlots::restore`] gave it. With `name`
+/// and a [`DiskFile`] the jail side can tell that the file it finds is the
+/// file the node pinned.
 pub trait SlotHost: Send {
     /// Puts the endpoint behind `disk` at `jail_path`, over the placeholder.
-    /// A call that fails leaves the placeholder at the path.
-    fn bind(&mut self, jail_path: &str, disk: BorrowedFd<'_>) -> io::Result<()>;
+    /// `file` is what `disk` is. A call that fails leaves the placeholder
+    /// at the path.
+    fn bind(
+        &mut self,
+        jail_path: &str,
+        name: &str,
+        file: DiskFile,
+        disk: BorrowedFd<'_>,
+    ) -> io::Result<()>;
 
-    /// Shows the placeholder at `jail_path` again. The hypervisor may still
-    /// hold the disk open, and the call does not wait for it. It succeeds
-    /// when the placeholder is already at the path.
-    fn unbind(&mut self, jail_path: &str) -> io::Result<()>;
+    /// Shows the placeholder at `jail_path` again. `name` is the name the
+    /// slot's disk was bound or restored with. `file` is what that disk
+    /// was then; it is `None` for a restored slot whose disk did not open
+    /// again, and the jail side then has only `name` to go by. The
+    /// hypervisor may still hold the disk open, and the call does not wait
+    /// for it. It succeeds when the placeholder is already at the path.
+    fn unbind(&mut self, jail_path: &str, name: &str, file: Option<DiskFile>) -> io::Result<()>;
 }
 
 /// The one hypervisor call a slot needs.
@@ -175,6 +222,11 @@ pub struct FlushError {
 struct Held {
     backend: Box<dyn DriveBackend>,
     confirmed: bool,
+    // What an unbind of the slot names: the name the disk came with, and
+    // the file it was when the slot took it. They are kept, not read again,
+    // so that an unbind names the file that the bind named.
+    name: String,
+    file: Option<DiskFile>,
 }
 
 /// The drive slots of one sandbox and the disks in them.
@@ -196,6 +248,12 @@ fn admit(access: DiskAccess, attachment: &Attachment) -> Result<(), AttachError>
         (DiskAccess::Write, true) => Err(AttachError::ReadOnlyDisk),
         (DiskAccess::Write, false) => Ok(()),
     }
+}
+
+// Opens the disk of a held slot again and says which file it is now.
+fn found_again(backend: &mut dyn DriveBackend) -> Result<DiskFile, DriveError> {
+    backend.prepare()?;
+    DiskFile::behind(backend.pinned()?)
 }
 
 // Dropping a backend does what `release` does, so a failed release leaves
@@ -243,36 +301,49 @@ impl<H: SlotHost, V: SlotHypervisor> VolumeSlots<H, V> {
     /// Takes `slot` as holding the disk behind `backend`, with no call on
     /// the jail or the hypervisor. For a node that started again while the
     /// sandbox ran: the disk is at the slot's path, and what the node kept
-    /// of it in memory is gone. `confirmed` says whether the node knows that
-    /// the hypervisor serves the disk.
+    /// of it in memory is gone. `name` is the one name of the disk's
+    /// directory under the node's volume root. `confirmed` says whether the
+    /// node knows that the hypervisor serves the disk.
     ///
     /// The backend is prepared, so that a flush reaches the disk. A slot
     /// whose backend does not prepare is held all the same, as
     /// [`SlotState::Unconfirmed`]: the disk may be in it, and only a
     /// [`detach`](Self::detach) frees a slot. On an error the slot is as it
     /// was.
+    ///
+    /// The node did not keep which file the bind named. A later unbind
+    /// names the file found here; when the disk did not open again it
+    /// names no file.
     pub fn restore(
         &mut self,
         slot: u8,
+        name: &str,
         mut backend: Box<dyn DriveBackend>,
         confirmed: bool,
     ) -> Result<SlotState, AttachError> {
         self.check_free(slot)?;
-        let prepared = match backend.prepare() {
-            Ok(_) => true,
+        let file = match found_again(backend.as_mut()) {
+            Ok(file) => Some(file),
             Err(error) => {
                 tracing::warn!(slot, %error, "the disk of a held slot did not open again");
-                false
+                None
             }
         };
-        let confirmed = confirmed && prepared;
-        self.held.insert(slot, Held { backend, confirmed });
+        let held = Held {
+            backend,
+            confirmed: confirmed && file.is_some(),
+            name: name.to_owned(),
+            file,
+        };
+        self.held.insert(slot, held);
         Ok(self.state(slot))
     }
 
     /// Puts the disk behind `backend` into `slot`: checks and pins the
     /// endpoint, puts it at the slot's path and makes the hypervisor open
-    /// the path again. The guest is not paused.
+    /// the path again. `name` is the one name of the disk's directory under
+    /// the node's volume root; the caller made `backend` for that
+    /// directory. The guest is not paused.
     ///
     /// On an error for which [`AttachError::slot_unchanged`] holds, the slot
     /// is as it was and `backend` is released. Otherwise, and when the call
@@ -282,10 +353,11 @@ impl<H: SlotHost, V: SlotHypervisor> VolumeSlots<H, V> {
         &mut self,
         slot: u8,
         access: DiskAccess,
+        name: &str,
         mut backend: Box<dyn DriveBackend>,
     ) -> Result<Attachment, AttachError> {
-        let attachment = match self.put_at_path(slot, access, backend.as_mut()) {
-            Ok(attachment) => attachment,
+        let (attachment, file) = match self.put_at_path(slot, access, name, backend.as_mut()) {
+            Ok(put) => put,
             Err(error) => {
                 give_up(backend);
                 return Err(error);
@@ -293,8 +365,13 @@ impl<H: SlotHost, V: SlotHypervisor> VolumeSlots<H, V> {
         };
         // The disk is at the path, so the slot holds it before the first
         // wait: a dropped call must not leave a slot that looks empty.
-        let confirmed = false;
-        self.held.insert(slot, Held { backend, confirmed });
+        let held = Held {
+            backend,
+            confirmed: false,
+            name: name.to_owned(),
+            file: Some(file),
+        };
+        self.held.insert(slot, held);
         let names = slot_names(slot);
         let Err(error) = self.hypervisor.reopen_drive(&names).await else {
             if let Some(held) = self.held.get_mut(&slot) {
@@ -304,7 +381,7 @@ impl<H: SlotHost, V: SlotHypervisor> VolumeSlots<H, V> {
         };
         // The hypervisor may have opened the disk all the same. It is out
         // for certain only once the hypervisor has opened the placeholder.
-        let placeholder_back = self.host.unbind(&names.jail_path).is_ok();
+        let placeholder_back = self.host.unbind(&names.jail_path, name, Some(file)).is_ok();
         if placeholder_back && self.hypervisor.reopen_drive(&names).await.is_ok() {
             if let Some(held) = self.held.remove(&slot) {
                 give_up(held.backend);
@@ -321,16 +398,18 @@ impl<H: SlotHost, V: SlotHypervisor> VolumeSlots<H, V> {
         &mut self,
         slot: u8,
         access: DiskAccess,
+        name: &str,
         backend: &mut dyn DriveBackend,
-    ) -> Result<Attachment, AttachError> {
+    ) -> Result<(Attachment, DiskFile), AttachError> {
         self.check_free(slot)?;
         let attachment = backend.prepare().map_err(AttachError::Backend)?;
         admit(access, &attachment)?;
         let disk = backend.pinned().map_err(AttachError::Backend)?;
+        let file = DiskFile::behind(disk).map_err(AttachError::Backend)?;
         self.host
-            .bind(&slot_names(slot).jail_path, disk)
+            .bind(&slot_names(slot).jail_path, name, file, disk)
             .map_err(AttachError::Bind)?;
-        Ok(attachment)
+        Ok((attachment, file))
     }
 
     /// Takes the disk out of `slot`: puts the placeholder back at the
@@ -346,7 +425,7 @@ impl<H: SlotHost, V: SlotHypervisor> VolumeSlots<H, V> {
         };
         let names = slot_names(slot);
         self.host
-            .unbind(&names.jail_path)
+            .unbind(&names.jail_path, &held.name, held.file)
             .map_err(DetachError::Unbind)?;
         // Until the hypervisor answers, it may serve either file.
         held.confirmed = false;
