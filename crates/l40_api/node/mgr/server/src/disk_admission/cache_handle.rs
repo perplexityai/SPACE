@@ -1,5 +1,6 @@
 //! The cache disk's admission state, refreshed on a timer, and its metrics.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,7 +32,9 @@ impl CacheDiskAdmissionHandle {
     fn new(config: CacheDiskAdmissionConfig) -> Self {
         Self {
             config,
-            monitor: Arc::new(CacheDiskAdmissionMonitor::new()),
+            monitor: Arc::new(CacheDiskAdmissionMonitor::new(PathBuf::from(
+                pplx_space_host_layout::paths::VOLUME_FILE_DIR,
+            ))),
             #[cfg(test)]
             scripted: None,
             #[cfg(test)]

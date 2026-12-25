@@ -105,7 +105,7 @@ fn scheduling_effect_is_the_single_admission_policy_mapping() {
 
 #[test]
 fn cached_evaluation_uses_last_measurement_without_refreshing() {
-    let monitor = CacheDiskAdmissionMonitor::new();
+    let monitor = monitor_over(Path::new("/nonexistent"));
     monitor
         .refresh_with(CacheDiskRefreshKind::Periodic, Instant::now, || {
             Ok(measurement(500, 1_000))
@@ -189,7 +189,7 @@ fn failed_refresh_publication_covers_every_kind_failure_and_previous_state() {
                     Prev::StatvfsOnly => Some(statvfs_only),
                     Prev::WithBtrfs => Some(with_btrfs),
                 };
-                let monitor = CacheDiskAdmissionMonitor::new();
+                let monitor = monitor_over(Path::new("/nonexistent"));
                 if let Some(previous) = previous {
                     monitor
                         .refresh_with(Periodic, || t0, || Ok(previous))
@@ -251,7 +251,7 @@ fn consecutive_failed_periodic_refreshes_close_admission_at_the_ttl() {
         }),
     ];
     for (case, error) in failures {
-        let monitor = CacheDiskAdmissionMonitor::new();
+        let monitor = monitor_over(Path::new("/nonexistent"));
         monitor
             .refresh_with(
                 CacheDiskRefreshKind::Periodic,
@@ -302,7 +302,7 @@ fn consecutive_failed_periodic_refreshes_close_admission_at_the_ttl() {
 
 #[test]
 fn cached_evaluation_without_measurement_is_unavailable() {
-    let monitor = CacheDiskAdmissionMonitor::new();
+    let monitor = monitor_over(Path::new("/nonexistent"));
 
     let decision = monitor.evaluate_cached(config(), 0);
 
@@ -314,7 +314,7 @@ fn cached_evaluation_without_measurement_is_unavailable() {
 fn refresh_serializes_probe_and_publication() {
     use std::sync::{Arc, Barrier, mpsc};
 
-    let monitor = CacheDiskAdmissionMonitor::new();
+    let monitor = monitor_over(Path::new("/nonexistent"));
     let started = Arc::new(Barrier::new(2));
     let (release, wait) = mpsc::channel();
     let (entered, observed) = mpsc::channel();
@@ -520,10 +520,7 @@ fn without_volumes(
 
 /// A monitor that lists `root` for volume files.
 fn monitor_over(root: &Path) -> CacheDiskAdmissionMonitor {
-    CacheDiskAdmissionMonitor {
-        volume_root: root.to_path_buf(),
-        ..CacheDiskAdmissionMonitor::default()
-    }
+    CacheDiskAdmissionMonitor::new(root.to_path_buf())
 }
 
 fn refresh(
@@ -860,4 +857,257 @@ fn a_hanging_first_listing_counts_unknown_and_the_measurement_still_comes() {
 
     finish.send(()).unwrap();
     first.join().unwrap();
+}
+
+/// A layered volume of `size_bytes` whose record names two write files.
+fn layered_volume(root: &Path, name: &str, size_bytes: u64) -> PathBuf {
+    let volume = root.join(name);
+    std::fs::create_dir(&volume).unwrap();
+    write_record(
+        &volume,
+        &format!(
+            r#"{{"version":1,"size_bytes":{size_bytes},"phase":"serving","write":{{"id":"w","data":"d","index":"i"}},"later":[1]}}"#
+        ),
+    );
+    volume
+}
+
+fn write_record(volume: &Path, text: &str) {
+    std::fs::write(volume.join("server.json"), text).unwrap();
+}
+
+/// Writes `len` bytes to `path` and answers what is allocated for them.
+fn written_file(path: &Path, len: usize) -> u64 {
+    let mut file = std::fs::File::create(path).unwrap();
+    file.write_all(&vec![1; len]).unwrap();
+    file.sync_all().unwrap();
+    std::os::unix::fs::MetadataExt::blocks(&file.metadata().unwrap()) * 512
+}
+
+fn counted_layered(files: &Path, layered: &Path) -> (u64, u64) {
+    let monitor = monitor_over(files).with_layered_volume_root(layered.to_path_buf());
+    let node = measurement(500 * GIB, 1024 * GIB);
+    let decision = refresh(&monitor, CacheDiskRefreshKind::Periodic, node);
+    (
+        decision.volume_unwritten_bytes,
+        decision.unreadable_volume_entries,
+    )
+}
+
+#[test]
+fn a_layered_volume_counts_its_bound_less_what_its_write_files_hold() {
+    const KIB: u64 = 1024;
+    let none = tempfile::tempdir().unwrap();
+    let files = none.path().join("files");
+    let root = tempfile::tempdir().unwrap();
+    // 100 GiB may take 106.25 GiB and 20 KiB.
+    let bound = 106 * GIB + GIB / 4 + 20 * KIB;
+    let volume = layered_volume(root.path(), "a", 100 * GIB);
+    // Neither write file is made yet.
+    assert_eq!(counted_layered(&files, root.path()), (bound, 0));
+
+    let data = written_file(&volume.join("d"), 1 << 20);
+    let index = written_file(&volume.join("i"), 8192);
+    assert!(data >= 1 << 20 && index >= 8192);
+    assert_eq!(
+        counted_layered(&files, root.path()),
+        (bound - data - index, 0)
+    );
+
+    // Files past the bound count nothing, not less than the other volumes.
+    let past = layered_volume(root.path(), "b", 4 * KIB);
+    written_file(&past.join("d"), 1 << 20);
+    sparse_volume(none.path(), "plain", GIB);
+    assert_eq!(
+        counted_layered(none.path(), root.path()),
+        (bound - data - index + GIB, 0)
+    );
+}
+
+#[test]
+fn a_layered_volume_that_cannot_be_read_counts_no_less_than_the_largest_one() {
+    let none = tempfile::tempdir().unwrap();
+    let files = none.path().join("files");
+    let largest = 544 * GIB + 20 * 1024;
+    let known = tempfile::tempdir().unwrap();
+    layered_volume(known.path(), "a", 512 * GIB);
+    assert_eq!(counted_layered(&files, known.path()), (largest, 0));
+
+    let record = |size: &str, data: &str| {
+        format!(r#"{{"version":1,{size}"write":{{"data":{data},"index":"i"}}}}"#)
+    };
+    let size = r#""size_bytes":4096,"#;
+    for text in [
+        "not a record".to_string(),
+        record("", r#""d""#),
+        record(r#""size_bytes":0,"#, r#""d""#),
+        record(r#""size_bytes":"4096","#, r#""d""#),
+        record(size, "null"),
+        record(size, r#""""#),
+        record(size, r#""..""#),
+        record(size, r#""../d""#),
+        record(size, r#""/dev/null""#),
+        record(size, r#""sub""#),
+        format!("{}{}", record(size, r#""d""#), " ".repeat((1 << 20) + 1)),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let volume = root.path().join("a");
+        std::fs::create_dir_all(volume.join("sub")).unwrap();
+        write_record(&volume, &text);
+        let start: String = text.chars().take(100).collect();
+        assert_eq!(
+            counted_layered(&files, root.path()),
+            (largest, 1),
+            "{start}"
+        );
+    }
+
+    // The record is no file, and the root itself cannot be listed.
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("a").join("server.json")).unwrap();
+    assert_eq!(counted_layered(&files, root.path()), (largest, 1));
+    let parent = tempfile::tempdir().unwrap();
+    std::fs::write(parent.path().join("layers"), b"x").unwrap();
+    let no_directory = parent.path().join("layers");
+    assert_eq!(counted_layered(&files, &no_directory), (largest, 1));
+}
+
+#[test]
+fn a_layered_volume_is_not_read_through_a_link() {
+    use std::os::unix::fs::symlink;
+    let elsewhere = tempfile::tempdir().unwrap();
+    let good = layered_volume(elsewhere.path(), "good", 4096);
+    written_file(&good.join("d"), 4096);
+
+    type Make = fn(&Path, &Path);
+    let cases: [(&str, Make); 5] = [
+        ("the volume entry", |volume, good| {
+            symlink(good, volume).unwrap();
+        }),
+        ("the record", |volume, good| {
+            std::fs::create_dir(volume).unwrap();
+            symlink(good.join("server.json"), volume.join("server.json")).unwrap();
+        }),
+        ("a write file", |volume, good| {
+            layered_volume(volume.parent().unwrap(), "a", 4096);
+            symlink(good.join("d"), volume.join("d")).unwrap();
+        }),
+        ("a dangling write file", |volume, _| {
+            layered_volume(volume.parent().unwrap(), "a", 4096);
+            symlink("nowhere", volume.join("i")).unwrap();
+        }),
+        ("a record that is a pipe", |volume, _| {
+            std::fs::create_dir(volume).unwrap();
+            let made = std::process::Command::new("mkfifo")
+                .arg(volume.join("server.json"))
+                .status()
+                .unwrap();
+            assert!(made.success());
+        }),
+    ];
+    for (case, make) in cases {
+        let root = tempfile::tempdir().unwrap();
+        make(&root.path().join("a"), &good);
+        // On a thread of its own, so that a listing that waits fails the test.
+        let (send, listed) = std::sync::mpsc::channel();
+        let path = root.path().to_path_buf();
+        std::thread::spawn(move || {
+            send.send(volumes::list_layered_volumes(&path, Default::default()))
+        });
+        let listed = listed.recv_timeout(Duration::from_secs(10)).expect(case);
+        assert_eq!(
+            (listed.unwritten_bytes, listed.unreadable_entries),
+            (544 * GIB + 20 * 1024, 1),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_linked_plain_volume_directory_counts_as_unreadable() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    sparse_volume(elsewhere.path(), "good", GIB);
+    let root = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path().join("good"), root.path().join("a")).unwrap();
+    let listed = volumes::list_volume_files(root.path(), Default::default());
+    assert_eq!(
+        (listed.unwritten_bytes, listed.unreadable_entries),
+        (512 * GIB, 1)
+    );
+}
+
+#[test]
+fn a_volume_that_cannot_be_read_is_named_in_the_log_and_counted() {
+    // The log is read from a process that runs this test alone: a subscriber
+    // set beside other tests can miss a warning that they reach first.
+    const ALONE: &str = "PPLX_ADMISSION_LOG_TEST";
+    if std::env::var_os(ALONE).is_none() {
+        let name = "tests::a_volume_that_cannot_be_read_is_named_in_the_log_and_counted";
+        let alone = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&alone.stderr);
+        assert!(alone.status.success(), "{log}");
+        assert!(log.contains(r#"volume="plain\none""#), "{log}");
+        assert!(log.contains(r#"volume="layered\none""#), "{log}");
+        assert!(!log.contains("record-contents"), "{log}");
+        return;
+    }
+
+    let plain = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(plain.path().join("plain\none").join("disk.img")).unwrap();
+    let layered = tempfile::tempdir().unwrap();
+    let volume = layered.path().join("layered\none");
+    std::fs::create_dir(&volume).unwrap();
+    write_record(&volume, "record-contents");
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::io::stderr)
+        .init();
+
+    // The count, which the gauge reports, takes entries of both roots.
+    assert_eq!(
+        counted_layered(plain.path(), layered.path()),
+        (512 * GIB + 544 * GIB + 20 * 1024, 2)
+    );
+    volumes::list_volume_files(plain.path(), Default::default());
+    volumes::list_layered_volumes(layered.path(), Default::default());
+}
+
+#[test]
+fn a_node_with_no_layered_volume_folder_decides_as_main() {
+    let parent = tempfile::tempdir().unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    // A directory without a record yet, and a stray file.
+    let bare = tempfile::tempdir().unwrap();
+    std::fs::create_dir(bare.path().join("volume-being-made")).unwrap();
+    std::fs::write(bare.path().join("stray"), b"x").unwrap();
+    let absent = parent.path().join("absent");
+    for root in [&absent, empty.path(), bare.path()] {
+        let monitor = Arc::new(monitor_over(&absent).with_layered_volume_root(root.to_path_buf()));
+        // Before the first listing both roots are unknown.
+        monitor
+            .refresh_with(CacheDiskRefreshKind::Periodic, Instant::now, || {
+                Ok(small_disk())
+            })
+            .unwrap();
+        let unknown = monitor.evaluate_cached(config(), 0);
+        assert_eq!(unknown.unreadable_volume_entries, 2);
+        assert_eq!(
+            unknown.volume_unwritten_bytes,
+            512 * GIB + 544 * GIB + 20 * 1024
+        );
+
+        monitor
+            .refresh_first_with(Duration::from_secs(10), volumes::list_volume_files, || {
+                Ok(small_disk())
+            })
+            .unwrap();
+        let decision = monitor.evaluate_cached(config(), 0);
+        let main = evaluate_cache_disk_measurement(config(), small_disk(), 0);
+        assert_eq!(format!("{decision:?}"), format!("{main:?}"), "{root:?}");
+        assert_eq!(admitted(&decision), [true, true, true], "{root:?}");
+    }
 }

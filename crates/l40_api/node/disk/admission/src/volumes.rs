@@ -1,11 +1,13 @@
-//! What the plain volume files on this node may still write.
+//! What the volumes on this node may still write.
 //!
-//! Such a file is sparse: it has the volume's full size as its length from the
-//! start, and `statvfs` sees only the blocks already written.
+//! A plain volume file is sparse: it has the volume's full size as its length
+//! from the start. A layered volume has a data and an index file that grow as
+//! it is written. In both cases `statvfs` sees only the blocks already written.
 
+use std::ffi::OsStr;
 use std::fs;
-use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt as _;
+use std::io::{self, ErrorKind, Read as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
 use pplx_space_drive_backend::file::DISK_FILE_NAME;
@@ -15,12 +17,30 @@ use pplx_space_public_api::limits::MAX_VOLUME_MIB;
 /// can be created with, so that an unknown is never counted as nothing.
 const UNREADABLE_VOLUME_BYTES: u64 = MAX_VOLUME_MIB * 1024 * 1024;
 
-/// What the volume files on the node may still write.
+/// Counted for a layered volume that cannot be read: the bound of the largest
+/// size, so that an unknown is never less than a known one.
+const UNREADABLE_LAYERED_VOLUME_BYTES: u64 = layered_volume_bound(UNREADABLE_VOLUME_BYTES);
+
+/// The record of a served layered volume, in the volume's directory.
+const RECORD_FILE_NAME: &str = "server.json";
+/// A larger record is not read. The code that writes it keeps this limit.
+const MAX_RECORD_BYTES: u64 = 1 << 20;
+
+/// The most that the write data and index files of a layered volume of
+/// `size_bytes` take: 34/32 of the size and 20 KiB. It holds without
+/// preallocation and without a failed write or a crash before indexing.
+pub const fn layered_volume_bound(size_bytes: u64) -> u64 {
+    size_bytes
+        .saturating_add(size_bytes.div_ceil(16))
+        .saturating_add(20 * 1024)
+}
+
+/// What the volumes of one root may still write.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct VolumeFiles {
-    /// Length minus allocated bytes, summed over `root/<volume>/disk.img`.
+    /// Bytes not yet written, summed over the volumes of the root.
     pub(crate) unwritten_bytes: u64,
-    /// Entries that could not be read and count the largest size.
+    /// Entries that could not be read and count the largest amount.
     pub(crate) unreadable_entries: u64,
 }
 
@@ -30,20 +50,120 @@ impl VolumeFiles {
         unwritten_bytes: UNREADABLE_VOLUME_BYTES,
         unreadable_entries: 1,
     };
+
+    /// [`Self::UNKNOWN`] for the layered volumes.
+    pub(crate) const UNKNOWN_LAYERED: Self = Self {
+        unwritten_bytes: UNREADABLE_LAYERED_VOLUME_BYTES,
+        unreadable_entries: 1,
+    };
 }
 
-/// Lists the volume files.
-///
-/// A missing `root` or file is zero. A volume whose file cannot be read, or is
-/// not a regular file, counts [`UNREADABLE_VOLUME_BYTES`]. When `root` itself
-/// cannot be listed the volumes are unknown: the answer is then `previous`,
-/// and at least one unreadable volume.
+/// Lists the volume files, `root/<volume>/disk.img`: each counts its length
+/// minus its allocated bytes. See [`list_root`].
 pub(crate) fn list_volume_files(root: &Path, previous: VolumeFiles) -> VolumeFiles {
+    list_root(root, previous, UNREADABLE_VOLUME_BYTES, plain_unwritten)
+}
+
+/// Lists the layered volumes, `root/<volume>/server.json`: each counts
+/// [`layered_volume_bound`] of its size minus the allocated bytes of its
+/// current write data and index files, never below zero. See [`list_root`].
+pub(crate) fn list_layered_volumes(root: &Path, previous: VolumeFiles) -> VolumeFiles {
+    list_root(
+        root,
+        previous,
+        UNREADABLE_LAYERED_VOLUME_BYTES,
+        layered_unwritten,
+    )
+}
+
+fn plain_unwritten(volume: &Path) -> io::Result<u64> {
+    let file = fs::symlink_metadata(volume.join(DISK_FILE_NAME))?;
+    if !file.is_file() {
+        return Err(invalid("not a regular file"));
+    }
+    Ok(file.len().saturating_sub(allocated_bytes(&file)))
+}
+
+/// Only the fields needed are read; others are left alone.
+fn layered_unwritten(volume: &Path) -> io::Result<u64> {
+    let record = read_record(&volume.join(RECORD_FILE_NAME))?;
+    let size = record
+        .get("size_bytes")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|size| *size > 0)
+        .ok_or_else(|| invalid("the record has no size"))?;
+    let mut written = 0_u64;
+    for field in ["data", "index"] {
+        // One plain name, so that the file is one of this volume.
+        let name = record
+            .get("write")
+            .and_then(|write| write.get(field))
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| Path::new(name).file_name() == Some(OsStr::new(name)))
+            .ok_or_else(|| invalid("the record names no write file"))?;
+        match fs::symlink_metadata(volume.join(name)) {
+            Ok(file) if file.is_file() => {
+                written = written.saturating_add(allocated_bytes(&file));
+            }
+            Ok(_) => return Err(invalid("a write file is not a regular file")),
+            // Not made yet: nothing of it is written.
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(layered_volume_bound(size).saturating_sub(written))
+}
+
+/// Opens without following a link, and without waiting for a writer when the
+/// path is a pipe.
+fn read_record(path: &Path) -> io::Result<serde_json::Value> {
+    let record = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let file = record.metadata()?;
+    if !file.is_file() || file.len() > MAX_RECORD_BYTES {
+        return Err(invalid("the record is no file of a readable size"));
+    }
+    let mut bytes = Vec::new();
+    record.take(MAX_RECORD_BYTES).read_to_end(&mut bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// A linked entry is not followed: others may make entries in a root.
+fn entry_unwritten(
+    entry: &fs::DirEntry,
+    unwritten_of: fn(&Path) -> io::Result<u64>,
+) -> io::Result<u64> {
+    if entry.file_type()?.is_symlink() {
+        return Err(invalid("the volume entry is a link"));
+    }
+    unwritten_of(&entry.path())
+}
+
+fn allocated_bytes(file: &fs::Metadata) -> u64 {
+    file.blocks().saturating_mul(512)
+}
+
+fn invalid(what: &'static str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, what)
+}
+
+/// A missing `root`, file or record is zero. A volume that cannot be read
+/// counts `unreadable_bytes`. When `root` itself cannot be listed the volumes
+/// are unknown: the answer is then `previous`, and at least one unreadable
+/// volume. The root is only read.
+fn list_root(
+    root: &Path,
+    previous: VolumeFiles,
+    unreadable_bytes: u64,
+    unwritten_of: fn(&Path) -> io::Result<u64>,
+) -> VolumeFiles {
     let unlisted = |listed: VolumeFiles| VolumeFiles {
         unwritten_bytes: previous
             .unwritten_bytes
             .max(listed.unwritten_bytes)
-            .max(UNREADABLE_VOLUME_BYTES),
+            .max(unreadable_bytes),
         unreadable_entries: previous
             .unreadable_entries
             .max(listed.unreadable_entries.saturating_add(1)),
@@ -65,19 +185,17 @@ pub(crate) fn list_volume_files(root: &Path, previous: VolumeFiles) -> VolumeFil
                 return unlisted(listed);
             }
         };
-        let unwritten = match fs::symlink_metadata(entry.path().join(DISK_FILE_NAME)) {
-            Ok(file) if file.is_file() => {
-                Some(file.len().saturating_sub(file.blocks().saturating_mul(512)))
-            }
-            Ok(_) => None,
-            // No file yet, or an entry of the root that is no directory.
+        let unwritten = match entry_unwritten(&entry, unwritten_of) {
+            Ok(bytes) => Some(bytes),
+            // Nothing to count yet, or an entry of the root that is no directory.
             Err(error)
                 if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
             {
                 Some(0)
             }
             Err(error) => {
-                tracing::warn!(%error, "cannot read a volume file");
+                // Debug form: others may choose the name.
+                tracing::warn!(volume = ?entry.file_name(), %error, "cannot read a volume");
                 None
             }
         };
@@ -86,7 +204,7 @@ pub(crate) fn list_volume_files(root: &Path, previous: VolumeFiles) -> VolumeFil
         }
         listed.unwritten_bytes = listed
             .unwritten_bytes
-            .saturating_add(unwritten.unwrap_or(UNREADABLE_VOLUME_BYTES));
+            .saturating_add(unwritten.unwrap_or(unreadable_bytes));
     }
     listed
 }

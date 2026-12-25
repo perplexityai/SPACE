@@ -247,6 +247,23 @@ async fn a_volume_being_made_is_held_against_new_work_only() {
 }
 
 #[tokio::test]
+async fn a_layered_attach_holds_all_that_its_write_files_may_take() {
+    let admission = node_with(500, 0).await;
+    // 400 GiB fit in the free space; with the room beside it they take 425 GiB.
+    let volume = admission.reserve_layered_volume_attach(400 * GIB).unwrap();
+    assert_eq!(
+        admission.pending_volume_bytes.load(Ordering::Acquire),
+        425 * GIB + 20 * 1024
+    );
+    drop(volume);
+    // 430 GiB would leave 70 GiB; its bound leaves 43 GiB, under the floor.
+    assert_eq!(
+        outcome(admission.reserve_layered_volume_attach(430 * GIB)),
+        "volume_does_not_fit"
+    );
+}
+
+#[tokio::test]
 async fn a_volume_reservation_grows_on_its_own_counter() {
     let attach = DiskAllocationOperation::VolumeAttach;
     let admission = node_with(500, 0).await;

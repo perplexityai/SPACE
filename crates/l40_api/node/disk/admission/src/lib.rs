@@ -10,6 +10,7 @@ use pplx_space_host_linux::disk::{DiskStatus, statvfs_status};
 mod volumes;
 
 use volumes::VolumeFiles;
+pub use volumes::layered_volume_bound;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -139,11 +140,11 @@ pub struct CacheDiskAdmissionDecision {
     pub measurement: Option<CacheDiskMeasurement>,
     pub effective_available_bytes: u64,
     pub pending_reservation_bytes: u64,
-    /// What the volume files on the node may still write. Only a new sandbox
+    /// What the volumes on the node may still write. Only a new sandbox
     /// and a volume attach are judged with it taken off; state, reason and
     /// `effective_available_bytes` are those of real free space.
     pub volume_unwritten_bytes: u64,
-    /// Volume entries counted at the largest size because they cannot be read.
+    /// Volume entries counted at the largest amount because they cannot be read.
     pub unreadable_volume_entries: u64,
     pub hard_floor_bytes: u64,
     pub stale_measurement: bool,
@@ -250,23 +251,33 @@ pub struct CacheDiskAdmissionMonitor {
     /// delay or age the disk measurement.
     listing_lock: Mutex<()>,
     volume_root: PathBuf,
+    /// `None` until the caller names it: no layered volume is counted.
+    layered_volume_root: Option<PathBuf>,
+    layered_volumes: Mutex<VolumeFiles>,
 }
 
-impl Default for CacheDiskAdmissionMonitor {
-    fn default() -> Self {
+impl CacheDiskAdmissionMonitor {
+    /// Counts the plain volume files under `volume_root`, the folder they are
+    /// made in.
+    pub fn new(volume_root: PathBuf) -> Self {
         Self {
             last_good: Mutex::default(),
             refresh_lock: Mutex::default(),
             volumes: Mutex::new(VolumeFiles::UNKNOWN),
             listing_lock: Mutex::default(),
-            volume_root: PathBuf::from(pplx_space_host_layout::paths::VOLUME_FILE_DIR),
+            volume_root,
+            layered_volume_root: None,
+            layered_volumes: Mutex::default(),
         }
     }
-}
 
-impl CacheDiskAdmissionMonitor {
-    pub fn new() -> Self {
-        Self::default()
+    /// Also counts the layered volumes under `root`, one directory each. It
+    /// must be the root their records are written under.
+    #[must_use]
+    pub fn with_layered_volume_root(mut self, root: PathBuf) -> Self {
+        self.layered_volume_root = Some(root);
+        self.layered_volumes = Mutex::new(VolumeFiles::UNKNOWN_LAYERED);
+        self
     }
 
     pub fn evaluate_cached(
@@ -306,8 +317,16 @@ impl CacheDiskAdmissionMonitor {
         let mut decision =
             evaluate_cache_disk_measurement(config, cached.measurement, pending_reservation_bytes);
         let volumes = *self.volumes.lock().unwrap_or_else(|e| e.into_inner());
-        decision.volume_unwritten_bytes = volumes.unwritten_bytes;
-        decision.unreadable_volume_entries = volumes.unreadable_entries;
+        let layered = *self
+            .layered_volumes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        decision.volume_unwritten_bytes = volumes
+            .unwritten_bytes
+            .saturating_add(layered.unwritten_bytes);
+        decision.unreadable_volume_entries = volumes
+            .unreadable_entries
+            .saturating_add(layered.unreadable_entries);
         decision
     }
 
@@ -343,7 +362,7 @@ impl CacheDiskAdmissionMonitor {
         self.refresh_with(CacheDiskRefreshKind::Periodic, Instant::now, probe)
     }
 
-    /// Lists the volume files again. Blocks for as long as the file system
+    /// Lists the volumes again. Blocks for as long as the file system
     /// takes, and holds nothing the disk probe or a decision needs meanwhile.
     /// Until the first listing ends the volumes count as unreadable.
     pub fn refresh_volume_files(&self) {
@@ -355,6 +374,12 @@ impl CacheDiskAdmissionMonitor {
         let previous = *self.volumes.lock().unwrap_or_else(|e| e.into_inner());
         let listed = list(&self.volume_root, previous);
         *self.volumes.lock().unwrap_or_else(|e| e.into_inner()) = listed;
+        if let Some(root) = &self.layered_volume_root {
+            let layered = &self.layered_volumes;
+            let previous = *layered.lock().unwrap_or_else(|e| e.into_inner());
+            let listed = volumes::list_layered_volumes(root, previous);
+            *layered.lock().unwrap_or_else(|e| e.into_inner()) = listed;
+        }
     }
 
     pub fn refresh(
