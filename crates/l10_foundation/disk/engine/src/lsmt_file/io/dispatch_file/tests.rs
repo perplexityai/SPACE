@@ -107,10 +107,10 @@ async fn test_dispatch_operations_run_on_target_runtime() {
     assert_eq!(&data[..], b"hello");
     let data = file.read_at(6, 8).await.expect("read_at tail");
     assert_eq!(&data[..], b"dispatch");
-    let written = file.write_at(0, b"HELLO").await.expect("write_at");
-    assert_eq!(written, 5);
+    let refused = file.write_at(0, b"HELLO").await.expect_err("write_at");
+    assert_eq!(refused.to_string(), "write_at is not supported");
     let data = file.read_at(0, 5).await.expect("re-read");
-    assert_eq!(&data[..], b"HELLO");
+    assert_eq!(&data[..], b"hello");
 
     // Every operation must have executed on a shared-runtime worker,
     // never on the caller's (test runtime) thread.

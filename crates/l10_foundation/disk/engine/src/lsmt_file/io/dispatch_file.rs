@@ -68,12 +68,21 @@ pub fn build_remote_io_runtime(workers: usize) -> Result<tokio::runtime::Runtime
     }
 }
 
-/// [`VirtualFile`] wrapper that runs every I/O operation on a fixed runtime
-/// via `Handle::spawn` and awaits the result on the caller's runtime.
+/// [`VirtualFile`] wrapper for reads only. It runs `read_at` and `size` of the
+/// inner file on a fixed runtime via `Handle::spawn` and awaits the result on
+/// the caller's runtime.
 ///
-/// Only the operations remote backends actually implement are forwarded;
-/// the remaining `VirtualFile` methods keep their defaults (truncate, sync,
-/// xattr, seek and discard among them are not supported).
+/// Every call that would change the file is refused with an error that names
+/// it, before a task is spawned or the inner file is touched: `write_at`,
+/// `write_bytes_at` and `preallocate` here, `truncate`, `discard`, `fsetxattr`
+/// and `fremovexattr` by the defaults of the trait. The other methods keep
+/// their defaults too.
+///
+/// A read whose future is dropped goes on in the background, and its bytes are
+/// thrown away. The task never has the caller's buffer: `read_at_into` is the
+/// default of the trait, which reads with `read_at` and copies in the caller's
+/// own future. So the buffer is the caller's again as soon as that future is
+/// dropped, and nothing writes into it later.
 pub struct RuntimeDispatchFile {
     inner: Arc<dyn VirtualFile>,
     handle: Handle,
@@ -117,22 +126,17 @@ impl VirtualFile for RuntimeDispatchFile {
     // reads are bounded blocks, so the extra copy is negligible compared to
     // the network round trip.
 
-    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
-        let inner = Arc::clone(&self.inner);
-        let data = data.to_vec();
-        self.dispatch(
-            "write_at",
-            async move { inner.write_at(offset, &data).await },
-        )
-        .await
+    async fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize> {
+        bail!("write_at is not supported")
     }
 
-    async fn write_bytes_at(&self, offset: u64, data: Bytes) -> Result<usize> {
-        let inner = Arc::clone(&self.inner);
-        self.dispatch("write_bytes_at", async move {
-            inner.write_bytes_at(offset, data).await
-        })
-        .await
+    async fn write_bytes_at(&self, _offset: u64, _data: Bytes) -> Result<usize> {
+        bail!("write_bytes_at is not supported")
+    }
+
+    // The default answers `Ok(false)`, which is no refusal.
+    async fn preallocate(&self, _offset: u64, _len: u64) -> Result<bool> {
+        bail!("preallocate is not supported")
     }
 
     async fn size(&self) -> Result<u64> {
