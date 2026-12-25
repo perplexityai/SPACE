@@ -51,4 +51,6 @@ mod port_sealed_index;
 mod port_sync;
 #[cfg(target_os = "linux")]
 mod port_sys;
+#[cfg(target_os = "linux")]
+mod port_undo;
 pub(crate) mod probe;

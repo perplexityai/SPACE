@@ -66,6 +66,8 @@ struct MemFile {
     size: Option<u64>,
     read_error: Option<&'static str>,
     write_error: Option<&'static str>,
+    /// The count that a write returns, when it is not the count of its bytes.
+    written: Option<usize>,
     size_error: Option<&'static str>,
 }
 
@@ -112,7 +114,7 @@ impl VirtualFile for MemFile {
             bytes.resize(end, 0);
         }
         bytes[start..end].copy_from_slice(data);
-        Ok(data.len())
+        Ok(self.written.unwrap_or(data.len()))
     }
 
     async fn size(&self) -> Result<u64> {
@@ -387,6 +389,18 @@ async fn write_header_block_passes_on_the_error_of_the_write() {
         .await
         .unwrap_err();
     assert_message(&err, "the write failed");
+}
+
+#[tokio::test]
+async fn write_header_block_refuses_a_short_write() {
+    let file: Arc<dyn VirtualFile> = Arc::new(MemFile {
+        written: Some(4095),
+        ..MemFile::default()
+    });
+    let err = write_header_block(&file, &header_of(RwLayout::LogStructured))
+        .await
+        .unwrap_err();
+    assert_message(&err, "short write of the header: 4095 of 4096 bytes");
 }
 
 /// A buffered file of the file system gets the block, and `verify_ht` reads the header back.

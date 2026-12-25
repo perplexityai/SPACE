@@ -237,7 +237,13 @@ pub(super) async fn write_header_block(
 ) -> Result<()> {
     let mut header_buf = AlignedBuffer::new(HEADER_SIZE as usize, ALIGNMENT_USIZE)?;
     copy_header_block(header_buf.as_mut(), header);
-    file.write_at(0, header_buf.as_ref()).await?;
+    let written = file.write_at(0, header_buf.as_ref()).await?;
+    // Not in the ported source, which does not look at the count.
+    ensure!(
+        written == header_buf.as_ref().len(),
+        "short write of the header: {written} of {} bytes",
+        header_buf.as_ref().len()
+    );
     Ok(())
 }
 
@@ -387,6 +393,18 @@ pub(super) async fn verify_header(file: &dyn VirtualFile) -> Result<HeaderTraile
     Ok(ht)
 }
 
+/// The trailer that the block `bytes` holds, or an error when it holds none. `bytes` has
+/// at least the size of a [`HeaderTrailer`].
+pub(super) fn parse_trailer(bytes: &[u8]) -> Result<HeaderTrailer> {
+    let (head, _) = bytes.split_at(size_of::<HeaderTrailer>());
+    let ht = HeaderTrailer::read_from_bytes(head).map_err(|_| FileError::msg("Invalid trailer"))?;
+    ensure!(
+        ht.verify_magic() && ht.is_trailer() && ht.is_data_file() && ht.is_sealed(),
+        "trailer magic, trailer type, file type or sealedness doesn't match"
+    );
+    Ok(ht)
+}
+
 pub(super) async fn verify_ht(
     file: &Arc<dyn VirtualFile>,
     is_trailer: bool,
@@ -403,14 +421,7 @@ pub(super) async fn verify_ht(
             read >= size_of::<HeaderTrailer>(),
             "failed to read file trailer."
         );
-        let (head, _) = bytes.split_at(size_of::<HeaderTrailer>());
-        let ht =
-            HeaderTrailer::read_from_bytes(head).map_err(|_| FileError::msg("Invalid trailer"))?;
-        ensure!(
-            ht.verify_magic() && ht.is_trailer() && ht.is_data_file() && ht.is_sealed(),
-            "trailer magic, trailer type, file type or sealedness doesn't match"
-        );
-        Ok(ht)
+        parse_trailer(&bytes)
     }
 }
 
@@ -562,6 +573,15 @@ async fn load_index(
     let read = file.read_at_into(offset, &mut raw_bytes).await?;
     ensure!(read >= size_bytes, "Index file too short");
 
+    mappings_of(&raw_bytes, count, reset_tag)
+}
+
+/// The mappings that the `count` records in `raw_bytes` hold.
+pub(super) fn mappings_of(
+    raw_bytes: &[u8],
+    count: usize,
+    reset_tag: bool,
+) -> Result<Vec<SegmentMapping>> {
     let mut mappings = try_vec_with_capacity::<SegmentMapping>(count, || {
         format!("cannot take memory for {count} index mappings")
     })?;

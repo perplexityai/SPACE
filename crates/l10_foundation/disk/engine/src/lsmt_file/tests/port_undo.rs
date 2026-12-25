@@ -1,0 +1,942 @@
+//! Tests of `sync_for_undo` and `undo_unfinished_seal`, which are not in the source.
+
+use super::port_readwrite_open::{MIB, Upper, assert_message, refused};
+use super::port_readwrite_write::{LAYOUTS, pattern};
+use crate::lsmt_file::backend::local::LocalFile;
+use crate::lsmt_file::error::{Result, bail};
+use crate::lsmt_file::io::virtual_file::VirtualFile;
+use crate::lsmt_file::{LSMTFile, RwLayout, open_file_ro, undo_unfinished_seal};
+use crate::lsmt_index::format::HeaderTrailer;
+use async_trait::async_trait;
+use bytes::Bytes;
+use std::fs;
+use std::mem::size_of;
+use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio::time::timeout;
+use zerocopy::little_endian::U64;
+use zerocopy::{FromBytes, IntoBytes};
+
+const SIZE: usize = MIB as usize;
+const LIMIT: Duration = Duration::from_secs(30);
+const SHORT: Duration = Duration::from_millis(50);
+/// Where a seal of the two written blocks of a hybrid upper ends: the data ends at byte
+/// 12288, the index at 12800, and the trailer block starts at 16384.
+const TAIL_END: u64 = 20480;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Call {
+    Write,
+    Truncate,
+    Size,
+    Sync,
+}
+
+/// A file that can hold one call until it is released, and can fail a call.
+struct Gate {
+    inner: Arc<LocalFile>,
+    held: parking_lot::Mutex<Option<Call>>,
+    reached: Notify,
+    release: Notify,
+    /// The writes and truncates since `fail_from_here`, and the one that fails.
+    calls: AtomicUsize,
+    fail_at: AtomicUsize,
+    /// The next write puts this many of its bytes into the file and returns an error.
+    torn: AtomicUsize,
+    fail_sync: AtomicBool,
+    /// The calls of every kind, and the one that fails.
+    io_calls: AtomicUsize,
+    io_fail_at: AtomicUsize,
+}
+
+impl Gate {
+    fn new(inner: Arc<LocalFile>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            held: parking_lot::Mutex::new(None),
+            reached: Notify::new(),
+            release: Notify::new(),
+            calls: AtomicUsize::new(0),
+            fail_at: AtomicUsize::new(usize::MAX),
+            torn: AtomicUsize::new(usize::MAX),
+            fail_sync: AtomicBool::new(false),
+            io_calls: AtomicUsize::new(0),
+            io_fail_at: AtomicUsize::new(usize::MAX),
+        })
+    }
+
+    fn fail_from_here(&self, fail_at: usize) {
+        self.calls.store(0, Ordering::SeqCst);
+        self.fail_at.store(fail_at, Ordering::SeqCst);
+    }
+
+    fn fails(&self) -> bool {
+        self.calls.fetch_add(1, Ordering::SeqCst) == self.fail_at.load(Ordering::SeqCst)
+    }
+
+    fn hold(&self, call: Call) {
+        *self.held.lock() = Some(call);
+    }
+
+    fn io(&self) -> Result<()> {
+        if self.io_calls.fetch_add(1, Ordering::SeqCst) == self.io_fail_at.load(Ordering::SeqCst) {
+            bail!("the call failed");
+        }
+        Ok(())
+    }
+
+    async fn pass(&self, call: Call) {
+        let held = {
+            let mut held = self.held.lock();
+            let is_held = *held == Some(call);
+            if is_held {
+                *held = None;
+            }
+            is_held
+        };
+        if held {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+    }
+}
+
+#[async_trait]
+impl VirtualFile for Gate {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        self.io()?;
+        self.inner.read_at(offset, len).await
+    }
+
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.pass(Call::Write).await;
+        self.io()?;
+        let torn = self.torn.swap(usize::MAX, Ordering::SeqCst);
+        if torn != usize::MAX {
+            let part = data.get(..torn).unwrap_or_default();
+            self.inner.write_at(offset, part).await?;
+            bail!("the write failed");
+        }
+        if self.fails() {
+            let part = data.get(..data.len() / 2).unwrap_or_default();
+            self.inner.write_at(offset, part).await?;
+            bail!("the write failed");
+        }
+        self.inner.write_at(offset, data).await
+    }
+
+    async fn size(&self) -> Result<u64> {
+        self.pass(Call::Size).await;
+        self.io()?;
+        self.inner.size().await
+    }
+
+    async fn truncate(&self, size: u64) -> Result<()> {
+        self.pass(Call::Truncate).await;
+        self.io()?;
+        if self.fails() {
+            bail!("the truncate failed");
+        }
+        self.inner.truncate(size).await
+    }
+
+    async fn sync(&self) -> Result<()> {
+        self.pass(Call::Sync).await;
+        self.io()?;
+        if self.fail_sync.load(Ordering::SeqCst) {
+            bail!("the sync failed");
+        }
+        self.inner.sync().await
+    }
+
+    async fn preallocate(&self, offset: u64, len: u64) -> Result<bool> {
+        self.inner.preallocate(offset, len).await
+    }
+
+    async fn wait_for_pool_writes(&self) {
+        self.inner.wait_for_pool_writes().await;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    Plain(RwLayout),
+    /// A hybrid upper that preallocates in chunks of this size, which is then the length
+    /// of its data file.
+    Preallocated(u64),
+    /// A hybrid upper opened again, with bytes past its mapped end up to `TAIL_END`.
+    Orphans,
+}
+
+/// The preallocated shapes have a seal that ends above, at and below the recorded length.
+const SHAPES: [Shape; 7] = [
+    Shape::Plain(RwLayout::LogStructured),
+    Shape::Plain(RwLayout::HybridLogStructured),
+    Shape::Plain(RwLayout::Sparse),
+    Shape::Preallocated(16384),
+    Shape::Preallocated(TAIL_END),
+    Shape::Preallocated(65536),
+    Shape::Orphans,
+];
+
+const LOG: Shape = Shape::Plain(RwLayout::LogStructured);
+const PREALLOCATED: Shape = Shape::Preallocated(65536);
+
+/// A write file with two written blocks, and the pair that `sync_for_undo` gave.
+struct Written {
+    upper: Upper,
+    data: Arc<Gate>,
+    file: LSMTFile,
+    data_len: u64,
+    index_len: Option<u64>,
+    image: Vec<u8>,
+}
+
+async fn open_gated(upper: &Upper, data: &Arc<Gate>) -> LSMTFile {
+    LSMTFile::open(data.clone(), Some(upper.index.clone()), None, vec![])
+        .await
+        .unwrap()
+}
+
+async fn put(file: &LSMTFile, image: &mut [u8], at: usize, seed: usize) {
+    let block = pattern(4096, seed);
+    file.write_at(at as u64, &block).await.unwrap();
+    image[at..at + 4096].copy_from_slice(&block);
+}
+
+async fn written(shape: Shape) -> Written {
+    let layout = match shape {
+        Shape::Plain(layout) => layout,
+        Shape::Preallocated(_) | Shape::Orphans => RwLayout::HybridLogStructured,
+    };
+    let upper = Upper::created(layout, MIB).await;
+    let data = Gate::new(upper.data.clone());
+    let mut file = open_gated(&upper, &data).await;
+    if let Shape::Preallocated(chunk) = shape {
+        // The header block is before the chunk.
+        file.set_prealloc_chunk_size(chunk - 4096);
+    }
+    let mut image = vec![0; SIZE];
+    put(&file, &mut image, 0, 1).await;
+    put(&file, &mut image, 8192, 2).await;
+    if matches!(shape, Shape::Orphans) {
+        drop(file);
+        data.truncate(TAIL_END).await.unwrap();
+        file = open_gated(&upper, &data).await;
+    }
+    let (data_len, index_len) = file.sync_for_undo(LIMIT).await.unwrap();
+    assert_eq!(data_len, data.size().await.unwrap());
+    if let Shape::Preallocated(chunk) = shape {
+        assert_eq!(data_len, chunk, "nothing was preallocated");
+    }
+    Written {
+        upper,
+        data,
+        file,
+        data_len,
+        index_len,
+        image,
+    }
+}
+
+async fn undo(upper: &Upper, data_len: u64, index_len: Option<u64>) -> Result<bool> {
+    let index = index_len.map(|_| upper.index.clone() as Arc<dyn VirtualFile>);
+    undo_unfinished_seal(upper.data.clone(), index, data_len, index_len).await
+}
+
+fn both(upper: &Upper) -> (Vec<u8>, Vec<u8>) {
+    let data = fs::read(upper.data_path()).unwrap();
+    (data, fs::read(upper.index_path()).unwrap_or_default())
+}
+
+async fn refused_with_no_change(
+    upper: &Upper,
+    data_len: u64,
+    index_len: Option<u64>,
+    message: &str,
+) {
+    let before = both(upper);
+    assert_message(&refused(undo(upper, data_len, index_len).await), message);
+    assert!(both(upper) == before, "a file was changed: {message}");
+}
+
+/// The upper opens, reads `image`, takes a write, and reads it after a second open.
+async fn opens_and_writes(upper: &Upper, mut image: Vec<u8>, about: &str) {
+    let file = upper.open(vec![]).await.unwrap();
+    assert!(file.read_at(0, SIZE).await.unwrap() == image, "{about}");
+    put(&file, &mut image, 16384, 3).await;
+    file.sync().await.unwrap();
+    drop(file);
+    let file = upper.open(vec![]).await.unwrap();
+    assert!(file.read_at(0, SIZE).await.unwrap() == image, "{about}");
+}
+
+#[tokio::test]
+async fn a_seal_cut_off_at_any_of_its_writes_is_undone() {
+    for shape in SHAPES {
+        let about = format!("{shape:?}");
+        let mut failures = 0;
+        loop {
+            let w = written(shape).await;
+            w.data.fail_from_here(failures);
+            let sealed = w.file.close_seal().await;
+            drop(w.file);
+
+            undo(&w.upper, w.data_len, w.index_len).await.unwrap();
+            assert_eq!(w.upper.data.size().await.unwrap(), w.data_len, "{about}");
+            let bytes = both(&w.upper);
+            assert!(
+                !undo(&w.upper, w.data_len, w.index_len).await.unwrap(),
+                "{about}"
+            );
+            assert!(both(&w.upper) == bytes, "{about}");
+            opens_and_writes(&w.upper, w.image, &about).await;
+
+            if sealed.is_ok() {
+                break;
+            }
+            failures += 1;
+        }
+        // The index, the pad to the trailer and the trailer.
+        assert!(failures >= 3, "{about}: {failures}");
+    }
+}
+
+#[tokio::test]
+async fn a_sealed_file_with_a_damaged_index_is_undone_and_written_again() {
+    for shape in SHAPES {
+        let w = written(shape).await;
+        w.file.close_seal().await.unwrap();
+        drop(w.file);
+        let end = w.upper.data.size().await.unwrap();
+        let trailer = trailer_at(&w.upper, end - 4096).await;
+        w.upper
+            .data
+            .write_at(trailer.index_offset.get(), &[0x5a; 32])
+            .await
+            .unwrap();
+        refused(open_file_ro(w.upper.data.clone()).await);
+
+        assert!(
+            undo(&w.upper, w.data_len, w.index_len).await.unwrap(),
+            "{shape:?}"
+        );
+        assert_eq!(w.upper.data.size().await.unwrap(), w.data_len, "{shape:?}");
+        opens_and_writes(&w.upper, w.image, &format!("{shape:?}")).await;
+    }
+}
+
+#[tokio::test]
+async fn an_undo_where_no_seal_began_changes_nothing() {
+    for shape in SHAPES {
+        let w = written(shape).await;
+        drop(w.file);
+        let bytes = both(&w.upper);
+        assert!(
+            !undo(&w.upper, w.data_len, w.index_len).await.unwrap(),
+            "{shape:?}"
+        );
+        if matches!(shape, Shape::Plain(RwLayout::Sparse)) {
+            assert!(!undo(&w.upper, w.data_len, None).await.unwrap());
+        }
+        assert!(both(&w.upper) == bytes, "{shape:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_undo_keeps_a_last_written_block_that_looks_like_a_trailer() {
+    let w = written(LOG).await;
+    w.file.close_seal().await.unwrap();
+    let end = w.upper.data.size().await.unwrap();
+    let trailer = w.upper.data.read_at(end - 4096, 4096).await.unwrap();
+
+    for layout in LAYOUTS {
+        for seal in [false, true] {
+            let upper = Upper::created(layout, MIB).await;
+            let file = upper.open(vec![]).await.unwrap();
+            // The last block of the image, so that it ends the data file of a sparse
+            // upper too.
+            file.write_at(MIB - 4096, &trailer).await.unwrap();
+            let (data_len, index_len) = file.sync_for_undo(LIMIT).await.unwrap();
+            if seal {
+                file.close_seal().await.unwrap();
+            }
+            drop(file);
+            assert_eq!(undo(&upper, data_len, index_len).await.unwrap(), seal);
+
+            let mut image = vec![0; SIZE];
+            image[SIZE - 4096..].copy_from_slice(&trailer);
+            opens_and_writes(&upper, image, &format!("{layout:?} {seal}")).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_record_that_was_added_after_the_lengths_is_refused_with_no_change() {
+    for (shape, at) in [(LOG, 0usize), (PREALLOCATED, 32768)] {
+        let w = written(shape).await;
+        let index_len = w.index_len.unwrap();
+        let mut image = w.image.clone();
+        put(&w.file, &mut image, at, 9).await;
+        drop(w.file);
+        // The record is in the index file, and its bytes are not in the data file.
+        let data = fs::read(w.upper.data_path()).unwrap();
+        let new = pattern(4096, 9);
+        let place = data
+            .windows(4096)
+            .position(|block| block == &new[..])
+            .unwrap();
+        w.upper
+            .data
+            .write_at(place as u64, &[0; 4096])
+            .await
+            .unwrap();
+
+        let message = format!(
+            "undo_unfinished_seal refused: the index file has {} bytes and not the recorded \
+             {index_len}: it is not as it was when the lengths were recorded",
+            index_len + 16
+        );
+        refused_with_no_change(&w.upper, w.data_len, w.index_len, &message).await;
+    }
+}
+
+/// The shapes of an upper that appends: a log one, and a hybrid one with and without
+/// preallocated space.
+const APPENDED: [Shape; 3] = [
+    LOG,
+    Shape::Plain(RwLayout::HybridLogStructured),
+    PREALLOCATED,
+];
+
+/// The lengths are recorded, one more block is written and synced, and the file is dropped
+/// with no seal, as a process that dies leaves it. The image holds all three blocks.
+async fn died_after_a_synced_write(shape: Shape) -> Written {
+    let mut w = written(shape).await;
+    drop(w.file);
+    w.file = w.upper.open(vec![]).await.unwrap();
+    let (data_len, index_len) = w.file.sync_for_undo(LIMIT).await.unwrap();
+    (w.data_len, w.index_len) = (data_len, index_len);
+    put(&w.file, &mut w.image, 32768, 9).await;
+    w.file.sync().await.unwrap();
+    w
+}
+
+#[tokio::test]
+async fn a_write_synced_after_the_lengths_stays_when_the_undo_is_refused() {
+    for shape in APPENDED {
+        let w = died_after_a_synced_write(shape).await;
+        drop(w.file);
+        let index_len = w.index_len.unwrap();
+        let message = format!(
+            "undo_unfinished_seal refused: the index file has {} bytes and not the recorded \
+             {index_len}: it is not as it was when the lengths were recorded",
+            index_len + 16
+        );
+        refused_with_no_change(&w.upper, w.data_len, w.index_len, &message).await;
+        let file = w.upper.open(vec![]).await.unwrap();
+        assert!(file.read_at(0, SIZE).await.unwrap() == w.image, "{shape:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_index_cut_in_the_middle_of_a_record_is_refused_with_nothing_cut() {
+    for shape in APPENDED {
+        // In the record of the later write, and in the last record before the lengths.
+        for past_recorded in [8i64, -8] {
+            let w = died_after_a_synced_write(shape).await;
+            drop(w.file);
+            let index_len = w.index_len.unwrap();
+            let cut = index_len.checked_add_signed(past_recorded).unwrap();
+            w.upper.index.truncate(cut).await.unwrap();
+            let message = format!(
+                "undo_unfinished_seal refused: the index file has {cut} bytes and not the \
+                 recorded {index_len}: it is not as it was when the lengths were recorded"
+            );
+            refused_with_no_change(&w.upper, w.data_len, w.index_len, &message).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_shorter_log_or_sparse_file_is_not_made_longer() {
+    for shape in [LOG, Shape::Plain(RwLayout::Sparse)] {
+        let w = written(shape).await;
+        w.file.close_seal().await.unwrap();
+        drop(w.file);
+        // The file ends in a trailer of this upper, and a longer length is given for it.
+        let sealed = w.upper.data.size().await.unwrap();
+        assert!(trailer_at(&w.upper, sealed - 4096).await.verify_magic());
+        let recorded = sealed + 4096;
+        let message = not_cut_by_its_seal(sealed, recorded);
+        refused_with_no_change(&w.upper, recorded, w.index_len, &message).await;
+    }
+}
+
+#[tokio::test]
+async fn sync_for_undo_waits_for_a_write_dropped_by_another_open_file() {
+    let w = written(LOG).await;
+    let other = w.upper.open(vec![]).await.unwrap();
+    w.data.hold(Call::Write);
+    let block = pattern(4096, 4);
+    timeout(SHORT, w.file.write_at(16384, &block))
+        .await
+        .unwrap_err();
+    drop(w.file);
+    let mut lengths = pin!(other.sync_for_undo(LIMIT));
+    assert!(
+        timeout(SHORT, &mut lengths).await.is_err(),
+        "it did not wait"
+    );
+    w.data.release.notify_one();
+    let expected = (w.data_len + 4096, w.index_len.map(|len| len + 16));
+    assert_eq!(lengths.await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn an_undo_refuses_a_header_that_no_writer_makes() {
+    let w = written(LOG).await;
+    drop(w.file);
+    let header = trailer_at(&w.upper, 0).await;
+    let mut both_flags = header;
+    both_flags.set_sparse_rw();
+    both_flags.set_hybrid_rw();
+    put_trailer(&w.upper, 0, &both_flags).await;
+    let message = "undo_unfinished_seal refused: invalid RW header: sparse and hybrid flags are \
+                   both set";
+    refused_with_no_change(&w.upper, w.data_len, w.index_len, message).await;
+    let w = written(Shape::Plain(RwLayout::Sparse)).await;
+    drop(w.file);
+    w.upper.set_virtual_size(u64::MAX - 100);
+    let message = "undo_unfinished_seal refused: sparse RW virtual size overflow";
+    refused_with_no_change(&w.upper, w.data_len, w.index_len, message).await;
+}
+
+#[tokio::test]
+async fn a_sparse_upper_without_an_index_file_is_undone() {
+    let upper = Upper::created(RwLayout::Sparse, MIB).await;
+    let data = upper.data.clone() as Arc<dyn VirtualFile>;
+    let open = || LSMTFile::open(data.clone(), None, None, vec![]);
+    let file = open().await.unwrap();
+    let mut image = vec![0; SIZE];
+    put(&file, &mut image, 0, 1).await;
+    let (data_len, index_len) = file.sync_for_undo(LIMIT).await.unwrap();
+    assert_eq!(index_len, None);
+    file.close_seal().await.unwrap();
+    drop(file);
+    let undone = undo_unfinished_seal(data.clone(), None, data_len, None).await;
+    assert!(undone.unwrap());
+    assert_eq!(data.size().await.unwrap(), data_len);
+    let file = open().await.unwrap();
+    assert!(file.read_at(0, SIZE).await.unwrap() == image);
+    put(&file, &mut image, 16384, 3).await;
+    assert!(file.read_at(0, SIZE).await.unwrap() == image);
+}
+
+#[tokio::test]
+async fn known_limit_an_undo_does_not_bring_back_a_block_that_was_written_in_place() {
+    for shape in [Shape::Plain(RwLayout::HybridLogStructured), PREALLOCATED] {
+        let mut w = written(shape).await;
+        put(&w.file, &mut w.image, 0, 9).await;
+        w.data.fail_from_here(1);
+        refused(w.file.close_seal().await);
+        drop(w.file);
+
+        undo(&w.upper, w.data_len, w.index_len).await.unwrap();
+        opens_and_writes(&w.upper, w.image, &format!("{shape:?}")).await;
+    }
+}
+
+#[tokio::test]
+async fn an_undo_refuses_what_it_cannot_check() {
+    let w = written(LOG).await;
+    drop(w.file);
+    let (data_len, index_len) = (w.data_len, w.index_len.unwrap());
+    assert_eq!((data_len, index_len), (12288, 4096 + 32));
+    let upper = &w.upper;
+
+    let longer = |recorded: u64| {
+        format!(
+            "undo_unfinished_seal refused: the index file has {index_len} bytes and not the recorded \
+             {recorded}: it is not as it was when the lengths were recorded"
+        )
+    };
+    // One record shorter and one record longer than the file.
+    for recorded in [index_len - 16, index_len + 16] {
+        refused_with_no_change(upper, data_len, Some(recorded), &longer(recorded)).await;
+    }
+    refused_with_no_change(
+        upper,
+        data_len,
+        Some(index_len - 1),
+        "undo_unfinished_seal refused: the recorded index length 4127 is not a header and whole \
+         records",
+    )
+    .await;
+    refused_with_no_change(
+        upper,
+        data_len - 512,
+        w.index_len,
+        "undo_unfinished_seal refused: the data of the file ends at byte 12288, past the recorded \
+         length 11776",
+    )
+    .await;
+    refused_with_no_change(
+        upper,
+        data_len + 4096,
+        w.index_len,
+        "undo_unfinished_seal refused: the data file has 12288 bytes, less than the recorded length \
+         16384, and no seal of this upper cut it; it is not made longer",
+    )
+    .await;
+    refused_with_no_change(
+        upper,
+        data_len,
+        None,
+        "undo_unfinished_seal refused: missing index file",
+    )
+    .await;
+    assert_message(
+        &refused(undo_unfinished_seal(upper.data.clone(), None, data_len, w.index_len).await),
+        "undo_unfinished_seal refused: an index file and its recorded length go together",
+    );
+    let other = written(LOG).await;
+    let block = other.upper.index.read_at(0, 4096).await.unwrap();
+    let mut header = HeaderTrailer::read_from_bytes(&block[..size_of::<HeaderTrailer>()]).unwrap();
+    header.uuid[0] ^= 1;
+    let mut block = vec![0; 4096];
+    block[..size_of::<HeaderTrailer>()].copy_from_slice(header.as_bytes());
+    other.upper.index.write_at(0, &block).await.unwrap();
+    let before = both(upper);
+    let (data, index) = (upper.data.clone(), other.upper.index.clone());
+    assert_message(
+        &refused(undo_unfinished_seal(data, Some(index), data_len, w.index_len).await),
+        "undo_unfinished_seal refused: the index file is not the one of this data file",
+    );
+    assert!(both(upper) == before);
+
+    // A record that does not read.
+    let records = upper.index.read_at(4096, 16).await.unwrap();
+    upper.index.write_at(4096, &[0; 16]).await.unwrap();
+    refused_with_no_change(
+        upper,
+        data_len,
+        w.index_len,
+        "undo_unfinished_seal refused: the index does not read: the index has a record \
+         of length 0",
+    )
+    .await;
+    upper.index.write_at(4096, &records).await.unwrap();
+
+    // Headers that do not read.
+    for (file, name) in [(&upper.index, "index"), (&upper.data, "data")] {
+        let header = file.read_at(0, 4096).await.unwrap();
+        file.write_at(0, &[0; 4096]).await.unwrap();
+        let message =
+            format!("undo_unfinished_seal refused: the header of the {name} file is not valid");
+        refused_with_no_change(upper, data_len, w.index_len, &message).await;
+        file.write_at(0, &header).await.unwrap();
+    }
+}
+
+async fn trailer_at(upper: &Upper, offset: u64) -> HeaderTrailer {
+    let block = upper.data.read_at(offset, 4096).await.unwrap();
+    HeaderTrailer::read_from_bytes(&block[..size_of::<HeaderTrailer>()]).unwrap()
+}
+
+async fn put_trailer(upper: &Upper, offset: u64, trailer: &HeaderTrailer) {
+    let mut block = vec![0; 4096];
+    block[..size_of::<HeaderTrailer>()].copy_from_slice(trailer.as_bytes());
+    upper.data.write_at(offset, &block).await.unwrap();
+}
+
+fn not_cut_by_its_seal(size: u64, data_len: u64) -> String {
+    format!(
+        "undo_unfinished_seal refused: the data file has {size} bytes, less than the recorded length \
+         {data_len}, and no seal of this upper cut it; it is not made longer"
+    )
+}
+
+#[tokio::test]
+async fn a_shorter_hybrid_file_is_extended_only_for_a_trailer_of_this_upper_that_ends_it() {
+    let w = written(PREALLOCATED).await;
+    w.file.close_seal().await.unwrap();
+    drop(w.file);
+    assert_eq!(w.upper.data.size().await.unwrap(), TAIL_END);
+    let own = trailer_at(&w.upper, TAIL_END - 4096).await;
+    let message = not_cut_by_its_seal(TAIL_END, w.data_len);
+
+    let mut foreign = own;
+    foreign.uuid[0] ^= 1;
+    let mut of_another_size = own;
+    of_another_size.virtual_size = U64::new(2 * MIB);
+    let mut ends_elsewhere = own;
+    ends_elsewhere.index_size = U64::new(1000);
+    for trailer in [foreign, of_another_size, ends_elsewhere] {
+        put_trailer(&w.upper, TAIL_END - 4096, &trailer).await;
+        refused_with_no_change(&w.upper, w.data_len, w.index_len, &message).await;
+    }
+    // A trailer that is written over in part.
+    put_trailer(&w.upper, TAIL_END - 4096, &own).await;
+    w.upper
+        .data
+        .write_at(TAIL_END - 4096, &[0; 8])
+        .await
+        .unwrap();
+    refused_with_no_change(&w.upper, w.data_len, w.index_len, &message).await;
+    // A file that is cut inside its mapped data.
+    w.upper.data.truncate(8192).await.unwrap();
+    let message = not_cut_by_its_seal(8192, w.data_len);
+    refused_with_no_change(&w.upper, w.data_len, w.index_len, &message).await;
+}
+
+#[tokio::test]
+async fn the_trailer_of_an_undone_seal_stays_and_is_refused_after_an_append() {
+    let w = written(PREALLOCATED).await;
+    w.file.close_seal().await.unwrap();
+    drop(w.file);
+    undo(&w.upper, w.data_len, w.index_len).await.unwrap();
+    // The file was made longer again, and the old trailer is still in it.
+    assert!(trailer_at(&w.upper, TAIL_END - 4096).await.verify_magic());
+
+    // With nothing appended since, a cut to the end of the old trailer loses nothing.
+    w.upper.data.truncate(TAIL_END).await.unwrap();
+    assert!(undo(&w.upper, w.data_len, w.index_len).await.unwrap());
+    assert_eq!(w.upper.data.size().await.unwrap(), w.data_len);
+
+    // A seal that fails in part does not cut, and is undone over the old trailer.
+    let data = Gate::new(w.upper.data.clone());
+    let file = open_gated(&w.upper, &data).await;
+    let (data_len, index_len) = file.sync_for_undo(LIMIT).await.unwrap();
+    data.fail_from_here(1);
+    refused(file.close_seal().await);
+    drop(file);
+    undo(&w.upper, data_len, index_len).await.unwrap();
+    opens_and_writes(&w.upper, w.image.clone(), "after the second undo").await;
+
+    // With a block appended since, the old trailer does not explain a shorter file.
+    let (data_len, index_len) = {
+        let file = w.upper.open(vec![]).await.unwrap();
+        file.sync_for_undo(LIMIT).await.unwrap()
+    };
+    put_trailer(
+        &w.upper,
+        TAIL_END - 4096,
+        &trailer_at(&w.upper, TAIL_END - 4096).await,
+    )
+    .await;
+    w.upper.data.truncate(TAIL_END).await.unwrap();
+    let message = not_cut_by_its_seal(TAIL_END, data_len);
+    refused_with_no_change(&w.upper, data_len, index_len, &message).await;
+}
+
+#[tokio::test]
+async fn a_torn_last_write_is_undone_to_the_recorded_lengths() {
+    for shape in [LOG, Shape::Plain(RwLayout::HybridLogStructured)] {
+        let w = written(shape).await;
+        w.data.torn.store(700, Ordering::SeqCst);
+        refused(w.file.write_at(16384, &pattern(4096, 4)).await);
+        // The lengths after the failed write, which are no multiple of 512.
+        let (torn_len, torn_index) = w.file.sync_for_undo(LIMIT).await.unwrap();
+        assert_eq!(torn_len, w.data_len + 700, "{shape:?}");
+        drop(w.file);
+
+        if matches!(shape, Shape::Plain(RwLayout::LogStructured)) {
+            let file = w.upper.open(vec![]).await.unwrap();
+            refused(file.write_at(16384, &pattern(4096, 4)).await);
+        }
+
+        assert!(undo(&w.upper, w.data_len, w.index_len).await.unwrap());
+        opens_and_writes(&w.upper, w.image, &format!("{shape:?}")).await;
+
+        // A recorded length that is itself no multiple of 512 is taken as it is.
+        let w = written(shape).await;
+        w.data.torn.store(700, Ordering::SeqCst);
+        refused(w.file.write_at(16384, &pattern(4096, 4)).await);
+        let pair = w.file.sync_for_undo(LIMIT).await.unwrap();
+        assert_eq!(pair, (torn_len, torn_index));
+        w.file.close_seal().await.unwrap();
+        drop(w.file);
+        undo(&w.upper, pair.0, pair.1).await.unwrap();
+        assert_eq!(w.upper.data.size().await.unwrap(), torn_len);
+        let file = w.upper.open(vec![]).await.unwrap();
+        assert!(file.read_at(0, SIZE).await.unwrap() == w.image, "{shape:?}");
+        if matches!(shape, Shape::Plain(RwLayout::LogStructured)) {
+            refused(file.write_at(16384, &pattern(4096, 4)).await);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_undo_that_stops_between_two_of_its_steps_is_made_again() {
+    let mut stopped = 0;
+    for shape in SHAPES {
+        for fail_at in 0.. {
+            let w = written(shape).await;
+            w.file.close_seal().await.unwrap();
+            drop(w.file);
+            let data = Gate::new(w.upper.data.clone());
+            data.fail_from_here(fail_at);
+            let index = Some(w.upper.index.clone() as Arc<dyn VirtualFile>);
+            let first = undo_unfinished_seal(data, index, w.data_len, w.index_len).await;
+            if first.is_ok() {
+                break;
+            }
+            stopped += 1;
+            undo(&w.upper, w.data_len, w.index_len).await.unwrap();
+            assert_eq!(w.upper.data.size().await.unwrap(), w.data_len);
+            opens_and_writes(&w.upper, w.image, &format!("{shape:?} {fail_at}")).await;
+        }
+    }
+    assert!(stopped >= SHAPES.len(), "{stopped}");
+}
+
+#[tokio::test]
+async fn an_undo_after_a_failed_call_is_made_again_and_the_error_is_no_refusal() {
+    for shape in [LOG, PREALLOCATED] {
+        for of_index in [false, true] {
+            for fail_at in 0.. {
+                let w = written(shape).await;
+                w.file.close_seal().await.unwrap();
+                drop(w.file);
+                let data = Gate::new(w.upper.data.clone());
+                let index = Gate::new(w.upper.index.clone());
+                let gate = if of_index { &index } else { &data };
+                gate.io_fail_at.store(fail_at, Ordering::SeqCst);
+                let first = undo_unfinished_seal(data, Some(index), w.data_len, w.index_len).await;
+                let Err(error) = first else {
+                    assert!(fail_at >= 3, "{shape:?} {of_index}: {fail_at}");
+                    break;
+                };
+                let text = format!("{error:#}");
+                assert!(text.contains("the call failed"), "{text}");
+                assert!(!text.contains("refused"), "{text}");
+                undo(&w.upper, w.data_len, w.index_len).await.unwrap();
+                assert_eq!(w.upper.data.size().await.unwrap(), w.data_len);
+                opens_and_writes(&w.upper, w.image, &format!("{shape:?} {fail_at}")).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_undo_syncs_the_data_file() {
+    let w = written(LOG).await;
+    w.file.close_seal().await.unwrap();
+    drop(w.file);
+    let data = Gate::new(w.upper.data.clone());
+    data.fail_sync.store(true, Ordering::SeqCst);
+    let index = Some(w.upper.index.clone() as Arc<dyn VirtualFile>);
+    let undone = undo_unfinished_seal(data, index, w.data_len, w.index_len).await;
+    assert_message(&refused(undone), "the sync failed");
+}
+
+#[tokio::test]
+async fn an_undo_waits_for_the_cut_of_a_seal_that_was_dropped() {
+    let w = written(PREALLOCATED).await;
+    w.data.hold(Call::Truncate);
+    {
+        let mut seal = pin!(w.file.close_seal());
+        tokio::select! {
+            _ = &mut seal => panic!("the seal ended"),
+            () = w.data.reached.notified() => {}
+        }
+    }
+    // Through other file objects, which know nothing of the calls of the seal.
+    let data = Arc::new(LocalFile::open_rw(w.upper.data_path(), false).unwrap());
+    let index: Arc<dyn VirtualFile> =
+        Arc::new(LocalFile::open_rw(w.upper.index_path(), false).unwrap());
+    let before = both(&w.upper);
+    let dropped = undo_unfinished_seal(data.clone(), Some(index.clone()), w.data_len, w.index_len);
+    assert!(
+        timeout(SHORT, dropped).await.is_err(),
+        "the undo did not wait"
+    );
+    assert!(
+        both(&w.upper) == before,
+        "the undo changed a file while it waited"
+    );
+
+    let mut undone = pin!(undo_unfinished_seal(
+        data,
+        Some(index),
+        w.data_len,
+        w.index_len
+    ));
+    assert!(
+        timeout(SHORT, &mut undone).await.is_err(),
+        "the undo did not wait"
+    );
+    w.data.release.notify_one();
+    assert!(undone.await.unwrap());
+    assert_eq!(w.upper.data.size().await.unwrap(), w.data_len);
+    drop(w.file);
+    opens_and_writes(&w.upper, w.image, "after a dropped seal").await;
+}
+
+#[tokio::test]
+async fn sync_for_undo_waits_for_a_write_that_was_dropped() {
+    let w = written(LOG).await;
+    w.data.hold(Call::Write);
+    let block = pattern(4096, 4);
+    timeout(SHORT, w.file.write_at(16384, &block))
+        .await
+        .unwrap_err();
+    let mut lengths = pin!(w.file.sync_for_undo(LIMIT));
+    assert!(
+        timeout(SHORT, &mut lengths).await.is_err(),
+        "it did not wait"
+    );
+    w.data.release.notify_one();
+    let expected = (w.data_len + 4096, w.index_len.map(|len| len + 16));
+    assert_eq!(lengths.await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn sync_for_undo_reads_the_lengths_while_it_holds_the_writes_back() {
+    let w = written(LOG).await;
+    w.data.hold(Call::Size);
+    let mut lengths = pin!(w.file.sync_for_undo(LIMIT));
+    tokio::select! {
+        _ = &mut lengths => panic!("the call ended"),
+        () = w.data.reached.notified() => {}
+    }
+    let block = pattern(4096, 4);
+    let mut write = pin!(w.file.write_at(16384, &block));
+    assert!(
+        timeout(SHORT, &mut write).await.is_err(),
+        "the write was let in"
+    );
+    w.data.release.notify_one();
+    assert_eq!(lengths.await.unwrap(), (w.data_len, w.index_len));
+    write.await.unwrap();
+}
+
+#[tokio::test]
+async fn sync_for_undo_gives_no_lengths_after_its_time_limit() {
+    let message = "sync_for_undo: the lengths are not known: the time limit of 50ms ended";
+    for held in [Call::Write, Call::Sync] {
+        let w = written(LOG).await;
+        w.data.hold(held);
+        let block = pattern(4096, 4);
+        if held == Call::Write {
+            timeout(SHORT, w.file.write_at(16384, &block))
+                .await
+                .unwrap_err();
+        }
+        assert_message(&refused(w.file.sync_for_undo(SHORT).await), message);
+        w.data.release.notify_one();
+        // The file is not marked: it syncs, writes and answers again.
+        w.file.sync().await.unwrap();
+        w.file.write_at(0, &block).await.unwrap();
+        w.file.sync_for_undo(LIMIT).await.unwrap();
+        w.file.close_seal().await.unwrap();
+        assert_message(
+            &refused(w.file.sync_for_undo(LIMIT).await),
+            "sync_for_undo: the file is sealed",
+        );
+    }
+}

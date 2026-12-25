@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 use tokio::sync::{Mutex, Notify, RwLock, RwLockWriteGuard, watch};
 use uuid::Uuid;
 use zerocopy::little_endian::U64;
@@ -341,6 +342,197 @@ impl Drop for SyncMark<'_> {
             self.failed.store(true, Ordering::Release);
         }
     }
+}
+
+/// A refusal of [`undo_unfinished_seal`] that a second call does not change. Every other
+/// error of it is that of a call on a file, and the call can be made again.
+fn undo_refusal(what: impl std::fmt::Display) -> FileError {
+    FileError::msg(format!("undo_unfinished_seal refused: {what}"))
+}
+
+/// The header block of a file of [`undo_unfinished_seal`], where a failed read and a
+/// block that is no header are told apart.
+async fn undo_header(file: &Arc<dyn VirtualFile>, name: &str) -> Result<HeaderTrailer> {
+    let block = file.read_at(0, HEADER_SIZE as usize).await?;
+    block
+        .get(..size_of::<HeaderTrailer>())
+        .and_then(|bytes| HeaderTrailer::read_from_bytes(bytes).ok())
+        .filter(|header| header.verify_magic() && header.is_header())
+        .ok_or_else(|| undo_refusal(format_args!("the header of the {name} file is not valid")))
+}
+
+/// Takes an unfinished seal, or a finished one, off the files of a write file, so that
+/// [`LSMTFile::open`] takes them again. `data_len` and `index_len` are the pair that
+/// [`LSMTFile::sync_for_undo`] gave before the seal began. The answer is whether the data
+/// file was changed.
+///
+/// The caller makes sure that no write of the file was let in after that call. The index
+/// file is only read, and no byte that a mapping of it names is changed. It may be `None`,
+/// with `None` for its length, for a sparse upper only.
+///
+/// Every wait and every check comes before the first change: a call that is refused, or
+/// that is dropped while it waits, leaves both files as they were.
+pub async fn undo_unfinished_seal(
+    data_file: Arc<dyn VirtualFile>,
+    index_file: Option<Arc<dyn VirtualFile>>,
+    data_len: u64,
+    index_len: Option<u64>,
+) -> Result<bool> {
+    ensure!(
+        index_file.is_some() == index_len.is_some(),
+        "undo_unfinished_seal refused: an index file and its recorded length go together"
+    );
+    data_file.wait_for_pool_writes().await;
+    let header = undo_header(&data_file, "data").await?;
+    // A write or a seal that was dropped still runs in its task, and the last step of a
+    // seal can cut the file: it ends before anything here is read.
+    let tasks = write_tasks(parse_uuid_field(&header.uuid).unwrap_or_else(Uuid::nil));
+    tasks
+        .subscribe()
+        .wait_for(|count| *count == 0)
+        .await
+        .context("wait for the write tasks")?;
+    data_file.wait_for_pool_writes().await;
+    if let Some(ref file) = index_file {
+        file.wait_for_pool_writes().await;
+    }
+    let size = data_file.size().await?;
+    let layout = LSMTFile::rw_layout_from_header(&header)
+        .and_then(RwLayout::ensure_supported)
+        .map_err(|error| undo_refusal(format_args!("{error:#}")))?;
+
+    // No byte below this offset is changed. It comes from the index file alone.
+    let mut data_end = if layout == RwLayout::Sparse {
+        HEADER_SIZE
+            .checked_add(header.virtual_size.get())
+            .ok_or_else(|| undo_refusal("sparse RW virtual size overflow"))?
+    } else {
+        HEADER_SIZE
+    };
+    if let (Some(file), Some(recorded)) = (index_file.as_ref(), index_len) {
+        let record = size_of::<DiskSegmentMapping>() as u64;
+        ensure!(
+            recorded >= HEADER_SIZE && (recorded - HEADER_SIZE).is_multiple_of(record),
+            "undo_unfinished_seal refused: the recorded index length {recorded} is not a header and \
+             whole records"
+        );
+        let index_size = file.size().await?;
+        ensure!(
+            index_size == recorded,
+            "undo_unfinished_seal refused: the index file has {index_size} bytes and not the recorded \
+             {recorded}: it is not as it was when the lengths were recorded"
+        );
+        let index_header = undo_header(file, "index").await?;
+        ensure!(
+            !index_header.is_data_file() && index_header.uuid == header.uuid,
+            "undo_unfinished_seal refused: the index file is not the one of this data file"
+        );
+        let count = (recorded - HEADER_SIZE) / record;
+        if count > 0 {
+            let count = usize::try_from(count).context("index size does not fit usize")?;
+            let size = count
+                .checked_mul(size_of::<DiskSegmentMapping>())
+                .context("index size overflow")?;
+            let records = file.read_at(HEADER_SIZE, size).await?;
+            ensure!(
+                records.len() == size,
+                "undo_unfinished_seal: the index file was not read to its end"
+            );
+            let mappings = mappings_of(&records, count, true).map_err(|error| {
+                undo_refusal(format_args!("the index does not read: {error:#}"))
+            })?;
+            for m in mappings {
+                if m.has_physical_range() {
+                    // An end past every offset saturates, and is then past the recorded length.
+                    let end = m
+                        .moffset
+                        .saturating_add(u64::from(m.length()))
+                        .saturating_mul(ALIGNMENT);
+                    data_end = data_end.max(end);
+                }
+            }
+        }
+    } else {
+        ensure!(
+            layout == RwLayout::Sparse,
+            "undo_unfinished_seal refused: missing index file"
+        );
+    }
+    ensure!(
+        data_end <= data_len,
+        "undo_unfinished_seal refused: the data of the file ends at byte {data_end}, past the \
+         recorded length {data_len}"
+    );
+
+    let mut changed = false;
+    if size != data_len {
+        if size < data_len {
+            // The last step of a seal of a hybrid upper cuts preallocated space off.
+            let cut_by_its_seal = layout == RwLayout::HybridLogStructured
+                && trailer_at_end(&data_file, size, data_end)
+                    .await?
+                    .is_some_and(|trailer| {
+                        trailer.uuid == header.uuid
+                            && trailer.virtual_size.get() == header.virtual_size.get()
+                            && (data_end..=data_len).contains(&trailer.index_offset.get())
+                            && layer_end(&trailer) == Some(size)
+                    });
+            ensure!(
+                cut_by_its_seal,
+                "undo_unfinished_seal refused: the data file has {size} bytes, less than the recorded \
+                 length {data_len}, and no seal of this upper cut it; it is not made longer"
+            );
+        }
+        data_file.truncate(data_len).await?;
+        changed = true;
+    }
+    // A seal that ended within the recorded length left its trailer at the end.
+    if trailer_at_end(&data_file, data_len, data_end)
+        .await?
+        .is_some()
+    {
+        let zeros = vec![0u8; HEADER_SIZE as usize];
+        write_whole(&data_file, data_len - HEADER_SIZE, &zeros).await?;
+        changed = true;
+    }
+    data_file.sync().await?;
+    Ok(changed)
+}
+
+/// The trailer in the last block of the first `len` bytes of `file`, where that block lies
+/// at or past `data_end`. A seal ends at a sector, so no other length ends in one. A read
+/// that fails is an error, not the answer "no trailer".
+async fn trailer_at_end(
+    file: &Arc<dyn VirtualFile>,
+    len: u64,
+    data_end: u64,
+) -> Result<Option<HeaderTrailer>> {
+    let Some(offset) = len
+        .checked_sub(HEADER_SIZE)
+        .filter(|at| *at >= data_end && len.is_multiple_of(ALIGNMENT))
+    else {
+        return Ok(None);
+    };
+    let block = file.read_at(offset, HEADER_SIZE as usize).await?;
+    ensure!(
+        block.len() >= size_of::<HeaderTrailer>(),
+        "undo_unfinished_seal: the last block of the data file was not read"
+    );
+    Ok(parse_trailer(&block).ok())
+}
+
+/// Where a file ends whose last block is `trailer`, as `write_layer_tail` lays it out.
+fn layer_end(trailer: &HeaderTrailer) -> Option<u64> {
+    let records = trailer
+        .index_size
+        .get()
+        .checked_mul(size_of::<DiskSegmentMapping>() as u64)?;
+    trailer
+        .index_offset
+        .get()
+        .checked_add(records)?
+        .checked_next_multiple_of(HEADER_SIZE)?
+        .checked_add(HEADER_SIZE)
 }
 
 /// Write data to an already prepared sparse upper without rebuilding its index.
@@ -1538,6 +1730,59 @@ impl LSMTFile {
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn waits_for_every_range(&self) -> bool {
         self.inflight.state.lock().exclusive_waiters > 0
+    }
+
+    /// Syncs the file and gives the length of its data file and of its index file, for
+    /// [`undo_unfinished_seal`]. `None` stands for the index file that a sparse upper does
+    /// not have. A seal job calls it before [`Self::close_seal`].
+    ///
+    /// The call waits for every write, also one whose caller has dropped it, and holds back
+    /// the writes of this object until it has read both lengths. It does not hold back
+    /// writes after it has answered: the caller lets none in until its seal has ended.
+    ///
+    /// When `limit` ends first the answer is an error and no length is known. A sync that
+    /// had started goes on to its end in its own task, with the writes held back until
+    /// then; only its own failure marks the file. It needs a runtime with a timer.
+    pub async fn sync_for_undo(&self, limit: Duration) -> Result<(u64, Option<u64>)> {
+        let file = Self {
+            state: Arc::clone(&self.state),
+        };
+        let measured = async move {
+            file.write_tasks
+                .subscribe()
+                .wait_for(|count| *count == 0)
+                .await
+                .context("wait for the write tasks")?;
+            let exclusive = file.inflight.acquire_exclusive().await;
+            ensure!(
+                !file.sealed.load(Ordering::Acquire),
+                "sync_for_undo: the file is sealed"
+            );
+            file.rw_data_file.wait_for_pool_writes().await;
+            if let Some(ref index) = file.rw_index_file {
+                index.wait_for_pool_writes().await;
+            }
+            let counted = WriteTask::count(&file.write_tasks);
+            joined(tokio::spawn(async move {
+                let _counted = counted;
+                let _exclusive = exclusive;
+                file.sync().await?;
+                let data_len = file.rw_data_file.size().await?;
+                let index_len = match file.rw_index_file {
+                    Some(ref index) => Some(index.size().await?),
+                    None => None,
+                };
+                Ok((data_len, index_len))
+            }))
+            .await
+        };
+        tokio::time::timeout(limit, measured)
+            .await
+            .unwrap_or_else(|_| {
+                Err(FileError::msg(format!(
+                    "sync_for_undo: the lengths are not known: the time limit of {limit:?} ended"
+                )))
+            })
     }
 
     /// [`Self::close_seal`] for an index of at most `limit` records.
