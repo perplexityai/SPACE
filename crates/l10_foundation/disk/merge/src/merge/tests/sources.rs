@@ -6,12 +6,12 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 
-use super::support::{Call, Fault, Volume, config, digest_of, id, layer, six};
+use super::support::{Call, FENCE, Fault, Volume, config, digest_of, id, layer, six};
 use crate::act::Outcome;
 use crate::{
     Act, ActKind, BuildOutcome, BuildRequest, Committed, Config, Decision, Error, JOB_FILE,
     LeastGain, ListLayer, MappingsStart, PickError, RegisterOutcome, RegistryOutcome, Stage,
-    Status, TakeUp, UploadOutcome,
+    Status, TakeUp, UploadOutcome, discard,
 };
 
 /// Three layers with 60 mappings each and no point: the pick takes 1 and 2.
@@ -629,6 +629,281 @@ async fn a_list_whose_mappings_sum_to_the_largest_u64_gets_a_job() {
     list[1].mappings = 1;
     let mut v = Volume::new(list);
     assert!(v.decide().is_some());
+}
+
+/// Where the job stands when the volume moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum At {
+    NoJob,
+    Planned,
+    Built,
+    RegisterAsked,
+    Registered,
+    Stored,
+    Offered,
+    /// Dropped, with a row to clear.
+    Clearing,
+    /// Dropped with no row, while its build still runs.
+    Waiting,
+}
+
+/// A call of the merge that can write or remove a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verb {
+    Decide,
+    Commit,
+    ReadyMerge,
+    Adopted,
+    AdoptedOther,
+    Refused,
+    NotTaken,
+    ListCut,
+    DropJob,
+    Discard,
+    TakeUp,
+}
+
+/// The list of a moved volume may name the merged file, so each case runs with
+/// the list as it was and with the merged layer in its run's place.
+#[tokio::test]
+async fn no_call_of_a_moved_volume_changes_a_file() {
+    use At::*;
+    use Verb::*;
+    let mut wrong = Vec::new();
+    for at in [
+        NoJob,
+        Planned,
+        Built,
+        RegisterAsked,
+        Registered,
+        Stored,
+        Offered,
+        Clearing,
+        Waiting,
+    ] {
+        for verb in [
+            Decide,
+            Commit,
+            ReadyMerge,
+            Adopted,
+            AdoptedOther,
+            Refused,
+            NotTaken,
+            ListCut,
+            DropJob,
+            Discard,
+            TakeUp,
+        ] {
+            // A result needs an act that was handed out before the move.
+            if verb == Commit && matches!(at, NoJob | Stored | Offered) {
+                continue;
+            }
+            for (by_take_up, named) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                if named && at == NoJob {
+                    continue;
+                }
+                if let Some(what) = after_a_move(at, verb, by_take_up, named).await {
+                    wrong.push(format!(
+                        "{verb:?} at {at:?}, by take_up {by_take_up}, named {named}: {what}"
+                    ));
+                }
+            }
+        }
+    }
+    // A job file that cannot be read stays too.
+    let v = Volume::new(six());
+    fs::write(v.directory.path().join(JOB_FILE), b"no job").unwrap();
+    let before = bytes_of(&v);
+    let dropped = discard(v.directory.path(), true);
+    if !matches!(dropped, Err(Error::DropAfterMove)) || bytes_of(&v) != before {
+        wrong.push(format!("Discard of a broken job file: {dropped:?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Moves the volume and makes the call twice. Says what was wrong, if anything.
+async fn after_a_move(at: At, verb: Verb, by_take_up: bool, named: bool) -> Option<String> {
+    let mut v = Volume::new(six());
+    let mut act = None;
+    match at {
+        At::NoJob => {}
+        At::Planned => v.to(Stage::Planned).await,
+        At::Built => v.to(Stage::Built).await,
+        At::RegisterAsked => {
+            v.to(Stage::Built).await;
+            v.world.fail_next(Fault::Fail);
+            v.step().await;
+        }
+        At::Registered => v.to(Stage::Registered).await,
+        At::Stored => v.to(Stage::Stored).await,
+        At::Offered => {
+            v.to(Stage::Stored).await;
+            v.merge().ready_merge().unwrap().unwrap();
+        }
+        At::Clearing => {
+            v.to(Stage::Registered).await;
+            v.merge().drop_job().unwrap();
+        }
+        At::Waiting => {
+            act = Some(v.decide().unwrap());
+            v.merge().drop_job().unwrap();
+        }
+    }
+    let mut done = None;
+    if verb == Verb::Commit {
+        let act = act.take().or_else(|| v.decide()).unwrap();
+        done = Some(v.run(act).await);
+    }
+    let merged = v.merge().job().map_or(id(999), |job| job.1);
+    let run: Vec<uuid::Uuid> = v.job_file().map_or_else(Vec::new, |job| {
+        serde_json::from_value(job["run"].clone()).unwrap()
+    });
+    if named {
+        v.swap_in(&run, merged);
+    }
+    // Taken before the mark, which is a call that must change nothing too.
+    let job = v.merge().job();
+    let stage = job.map(|job| job.0);
+    let before = bytes_of(&v);
+    if by_take_up {
+        let got = v.restart_moved();
+        if !matches!(got, Ok(TakeUp::Moved)) || bytes_of(&v) != before {
+            return Some(format!("the take-up with the mark answered {got:?}"));
+        }
+    } else {
+        v.merge().moved();
+    }
+    if bytes_of(&v) != before || v.merge().job() != job {
+        return Some("the mark changed a file or the job".to_owned());
+    }
+
+    for _ in 0..2 {
+        let merge = v.merge();
+        let (right, answer) = match verb {
+            Verb::Decide => {
+                let list = v.list.clone();
+                let merge = v.merge();
+                let got = merge.decide(&list, FENCE);
+                let answer = format!("{:?}", v.merge().status());
+                (matches!(got, Ok(Decision::Moved)), answer)
+            }
+            Verb::Commit => {
+                // A result can be given once.
+                let Some(done) = done.take() else { break };
+                let got = merge.commit(done);
+                (
+                    matches!(got, Ok((Committed::Moved, Status::NoJob))),
+                    format!("{got:?}"),
+                )
+            }
+            Verb::ReadyMerge => {
+                let got = merge.ready_merge();
+                (matches!(got, Ok(None)), format!("{got:?}"))
+            }
+            Verb::Adopted | Verb::AdoptedOther => {
+                let same = verb == Verb::Adopted && stage == Some(Stage::Offered);
+                let got = merge.adopted(if verb == Verb::Adopted {
+                    merged
+                } else {
+                    id(999)
+                });
+                let right = if same {
+                    matches!(got, Ok(Status::NoJob))
+                } else {
+                    matches!(got, Err(Error::NotOffered { .. }))
+                };
+                (right, format!("{got:?}"))
+            }
+            Verb::Refused => {
+                let got = merge.refused(merged);
+                (matches!(got, Err(Error::DropAfterMove)), format!("{got:?}"))
+            }
+            Verb::NotTaken => {
+                let got = merge.not_taken(merged);
+                (
+                    matches!(got, Err(Error::NotTakenAfterMove)),
+                    format!("{got:?}"),
+                )
+            }
+            Verb::ListCut => {
+                let got = merge.list_cut(&run);
+                let other = merge.list_cut(&[id(999)]);
+                let right = matches!(other, Ok(Status::NoJob))
+                    && match stage {
+                        Some(_) => matches!(got, Err(Error::DropAfterMove)),
+                        None => matches!(got, Ok(Status::NoJob)),
+                    };
+                (right, format!("{got:?}, of another layer {other:?}"))
+            }
+            Verb::DropJob => {
+                let got = merge.drop_job();
+                (matches!(got, Err(Error::DropAfterMove)), format!("{got:?}"))
+            }
+            Verb::Discard => {
+                let got = discard(v.directory.path(), true);
+                (matches!(got, Err(Error::DropAfterMove)), format!("{got:?}"))
+            }
+            Verb::TakeUp => {
+                let got = v.restart_moved();
+                (matches!(got, Ok(TakeUp::Moved)), format!("{got:?}"))
+            }
+        };
+        if bytes_of(&v) != before {
+            return Some(format!("a file changed, answer {answer}"));
+        }
+        if v.merge().job() != job {
+            return Some(format!("the job changed, answer {answer}"));
+        }
+        if !right {
+            return Some(format!("answer {answer}"));
+        }
+    }
+    None
+}
+
+/// The job file stays when a moved volume's offer is adopted, so a take-up
+/// without the mark still ends the job.
+#[tokio::test]
+async fn an_offer_adopted_after_a_move_ends_at_a_later_take_up() {
+    let mut v = Volume::new(six());
+    v.to(Stage::Stored).await;
+    let offer = v.merge().ready_merge().unwrap().unwrap();
+    v.merge().moved();
+    v.swap_in(&offer.run, offer.merged);
+    for _ in 0..2 {
+        assert_eq!(v.merge().adopted(offer.merged).unwrap(), Status::NoJob);
+    }
+
+    assert_eq!(v.restart().unwrap(), TakeUp::Adopted(offer.merged));
+    assert_eq!(v.merge().job(), None);
+    assert!(v.files().contains(&offer.file));
+}
+
+/// An offer given back although it had landed: the drop of its job must not
+/// take the file that the list names.
+#[tokio::test]
+async fn a_dropped_job_whose_merged_layer_is_listed_keeps_its_file() {
+    for by_cut in [true, false] {
+        let mut v = Volume::new(six());
+        v.to(Stage::Stored).await;
+        let offer = v.merge().ready_merge().unwrap().unwrap();
+        v.swap_in(&offer.run, offer.merged);
+        v.merge().not_taken(offer.merged).unwrap();
+        if by_cut {
+            v.merge().list_cut(&offer.run).unwrap();
+        } else {
+            v.merge().drop_job().unwrap();
+        }
+        let calls = v.world.seen().calls.clone();
+
+        let decision = v.decision();
+
+        assert!(matches!(decision, Decision::Dropped), "{decision:?}");
+        assert_eq!(v.merge().job(), None);
+        assert!(v.files().contains(&offer.file), "by cut {by_cut}");
+        assert_eq!(v.world.seen().calls, calls);
+    }
 }
 
 /// Every file of the volume's directory, with its bytes.

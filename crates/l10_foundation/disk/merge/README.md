@@ -63,13 +63,29 @@ The key that the upload answers must be 1 to 1,024 bytes without a control chara
 
 ### A volume that moved
 
-When the store answers that the volume moved to another holder, the caller calls `moved`. That answer is final. From then on `decide`, `commit` and `ready_merge` change no file, and `status()` is `NoJob`. `decide` answers `Moved`, so it plans no job and hands out no act. `commit` throws away the result of an act that was in flight, frees its place at the gate and answers `Moved`. `ready_merge` gives nothing. The job file and the merged file stay as they are. The waiters of `watch_status` are told once.
+When the store answers that the volume moved to another holder, the caller calls `moved`. That answer is final. The list of the volume may name the merged file, so from then on no call of a `VolumeMerge` removes or rewrites a file, and `status()` is `NoJob`. The job file and the merged file stay as they are. The waiters of `watch_status` are told once.
 
-A detach of a moved volume is refused: `drop_job` answers the error `DropAfterMove` and changes no file and no job. So does a `list_cut` that takes a layer of the run. `refused` and `discard` do not look at the mark.
+| Call after a move | What it does |
+| --- | --- |
+| `decide` | Answers `Moved`: no job and no act. |
+| `commit` | Throws away the result of the act that was in flight, frees its place at the gate and answers `Moved`. |
+| `ready_merge` | Gives nothing. |
+| `adopted` | Answers for the offered layer of the job and writes nothing, so a repeat is answered again, and a later `take_up` without the mark ends the job. For another layer, or with no offer, it is the error `NotOffered`; so is a repeat of an `adopted` made before the move, which left no job. |
+| `refused`, `drop_job` | The error `DropAfterMove`. |
+| `not_taken` | The error `NotTakenAfterMove`. |
+| `list_cut` | A cut of a layer of the run is the error `DropAfterMove`, also with an offered job. Another cut is answered and writes nothing. |
+| `discard` | The error `DropAfterMove`. It has no object, so the caller passes it the mark. |
+| `take_up` | With the mark, answers `TakeUp::Moved`. |
 
-At a seal that the store answers with "moved", the caller calls `moved` and not `refused`, because `refused` removes the job file and the merged file.
+`drop_job` is refused also when there is no job, and a detach takes that error as done. The caller records the move before it changes anything else, and calls `moved`.
 
-The mark is kept in memory only. After a start of the process, the caller tells `take_up` that its record marks the volume. `take_up` then reconciles nothing, changes no file and answers `TakeUp::Moved`, and the object is as after `moved`. The job file is still read, so a broken file or the job of another volume is still an error.
+Nothing here removes the job file, the merged file or a prepared row after a move. The job file and the merged file left on the node are removed by the node's sweep of old volume directories, and a prepared row of an older serving number is removed with the control plane's removal job. Neither is in this crate.
+
+An act that was handed out before still runs, and the mark does not reach its helper. A build is handed out only for a job that has offered nothing.
+
+At a seal that the store answers with "moved", the caller calls `moved` and not `refused`, because `refused` before `moved` removes the job file and the merged file.
+
+The mark is kept in memory only. After a start of the process, the caller tells `take_up` that its record marks the volume. `take_up` then reconciles nothing, changes no file and answers `TakeUp::Moved`, and the object is as after `moved`. `discard` takes the same mark. The job file is still read, so a broken file or the job of another volume is still an error.
 
 `watch_status` gives a handle that wakes a waiter when the status changes. It ends with an error when the `VolumeMerge` is dropped.
 
@@ -80,11 +96,11 @@ The caller calls exactly one of `adopted`, `refused` or `not_taken` for each off
 - `not_taken`: the seal did not take the offer, and the caller still holds the volume. The job does not end. It is stored again.
 - `adopted`: the job file goes. The merged file is a layer now and stays.
 - `refused`: the caller no longer holds the volume. Both files go, and the control plane is not called.
-- A cut of a layer of the run (`list_cut`), `drop_job`, a helper that finds a difference, an upload that finds the file differs from its size or digest, a refused register, or too many failed tries of one step: the job is dropped. A cut that takes no layer of the run keeps the job. A cut or a drop while the layer is offered is an error. So is one after the volume moved.
+- A cut of a layer of the run (`list_cut`), `drop_job`, a helper that finds a difference, an upload that finds the file differs from its size or digest, a refused register, or too many failed tries of one step: the job is dropped. A cut that takes no layer of the run keeps the job. A cut or a drop while the layer is offered is an error. So is a drop, or a cut of the run, after the volume moved.
 - `decide` writes a try into the job before it hands out a build, a register or an upload. So a try that ends the whole process counts too, and a stop of the process while such an act is in flight costs one try. A step that succeeds starts the count again. When a step has had all its tries, `decide` drops the job.
 - A dropped job stays until its act in flight has ended. If the register was ever sent, it also stays until the clear gets an answer. The clear has no limit of tries.
 
-`take_up` opens a volume after a start of the process. It needs the list before the list changes again, and whether the volume moved. If the run is no longer whole in the list, the job of a volume that did not move is dropped. `decide` does the same for a job that is not offered. It also drops a planned job whose run now holds an unproven layer. A job file that cannot be read is an error. `discard` removes it on the caller's word. `discard` does not ask whose job it is: the job of another volume is dropped too, and the volume that the `OtherVolume` error names must take the job up to end it.
+`take_up` opens a volume after a start of the process. It needs the list before the list changes again, and whether the volume moved. If the run is no longer whole in the list, the job of a volume that did not move is dropped. `decide` does the same for a job that is not offered. A dropped job whose merged layer is in the list, after an offer that was given back had landed, is forgotten by `decide` with no clear, and its file stays. It also drops a planned job whose run now holds an unproven layer. A job file that cannot be read is an error. `discard` removes it on the caller's word, unless the caller says that the volume moved. `discard` does not ask whose job it is: the job of another volume is dropped too, and the volume that the `OtherVolume` error names must take the job up to end it.
 
 The caller holds at most one `VolumeMerge` per directory at a time. A second `take_up` in one process makes a new object, which discards the result of an act of the first.
 

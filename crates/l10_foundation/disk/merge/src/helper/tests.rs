@@ -601,21 +601,24 @@ fn a_gain_with_another_sum_than_the_run_is_refused_before_any_file_is_touched() 
     fs::write(case.path(MERGED_TMP), b"left over").unwrap();
     assert_eq!(case.request.run[0].mappings, 50);
     assert_eq!(case.request.run[1].mappings, 50);
-    case.request.least_gain = Some(LeastGain {
-        run_mappings: 1000,
-        per_cent: 10,
-    });
+    // Above the sum of 100, and below it.
+    for run_mappings in [1000, 99] {
+        case.request.least_gain = Some(LeastGain {
+            run_mappings,
+            per_cent: 10,
+        });
 
-    let (code, answer) = case.run();
+        let (code, answer) = case.run();
 
-    let answer = String::from_utf8_lossy(&answer).into_owned();
-    assert_eq!(code, EXIT_BAD_REQUEST, "{answer}");
-    assert!(answer.contains("least_gain.run_mappings:"), "{answer}");
-    assert_eq!(fs::read(case.path(MERGED_TMP)).unwrap(), b"left over");
-    assert_eq!(case.files.builds.get(), 0);
-    let mut wire = Vec::new();
-    write_request(&case.request, &mut wire).unwrap();
-    assert!(refused(&wire).contains("least_gain.run_mappings:"));
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        assert_eq!(code, EXIT_BAD_REQUEST, "{run_mappings}: {answer}");
+        assert!(answer.contains("least_gain.run_mappings:"), "{answer}");
+        assert_eq!(fs::read(case.path(MERGED_TMP)).unwrap(), b"left over");
+        assert_eq!(case.files.builds.get(), 0);
+        let mut wire = Vec::new();
+        write_request(&case.request, &mut wire).unwrap();
+        assert!(refused(&wire).contains("least_gain.run_mappings:"));
+    }
 }
 
 #[test]

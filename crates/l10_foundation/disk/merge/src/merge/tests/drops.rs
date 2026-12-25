@@ -205,7 +205,10 @@ async fn an_offer_with_neither_the_layer_nor_its_run_is_an_error() {
     assert_eq!(v.job_file(), before);
     assert!(v.files().contains(&merged_file_name(merged)));
 
-    assert_eq!(discard(v.directory.path()).unwrap(), Discarded::Dropping);
+    assert_eq!(
+        discard(v.directory.path(), false).unwrap(),
+        Discarded::Dropping
+    );
     assert_eq!(v.restart().unwrap(), TakeUp::Dropped);
     v.drain().await;
     assert_eq!(v.world.clears(), [merged]);
@@ -365,7 +368,10 @@ async fn discard_drops_the_job_of_another_volume_which_alone_can_end_it() {
     let mut v = Volume::new(six());
     v.to(Stage::Built).await;
     v.stop();
-    assert_eq!(discard(v.directory.path()).unwrap(), Discarded::Dropping);
+    assert_eq!(
+        discard(v.directory.path(), false).unwrap(),
+        Discarded::Dropping
+    );
 
     let owner = v.volume;
     v.volume = id(901);

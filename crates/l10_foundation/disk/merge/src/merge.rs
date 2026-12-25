@@ -220,6 +220,8 @@ pub enum Error {
     DropWhileOffered,
     #[error("a drop after the volume moved")]
     DropAfterMove,
+    #[error("a not_taken after the volume moved")]
+    NotTakenAfterMove,
     #[error("layer {merged} is not the offered one")]
     NotOffered { merged: Uuid },
     #[error("the list holds neither the offered layer {merged} nor its whole run")]
@@ -240,7 +242,13 @@ pub enum Error {
 /// It does not ask whose job it is: the job of another volume is dropped too.
 /// The volume that the [`Error::OtherVolume`] of a take-up names must take the
 /// job up to end it.
-pub fn discard(directory: &Path) -> Result<Discarded, Error> {
+///
+/// With `moved`, which says that the caller's record marks the volume as moved,
+/// it is refused with [`Error::DropAfterMove`] and no file changes.
+pub fn discard(directory: &Path, moved: bool) -> Result<Discarded, Error> {
+    if moved {
+        return Err(Error::DropAfterMove);
+    }
     match job::read(directory) {
         Ok(None) => Ok(Discarded::NoJob),
         Ok(Some(mut found)) => {
@@ -446,16 +454,24 @@ impl VolumeMerge {
     }
 
     /// The store answered that the volume moved to another holder. That answer
-    /// is final. From here [`Self::decide`], [`Self::commit`] and
-    /// [`Self::ready_merge`] change no file: there is no new job, no act and no
-    /// offer, the result of an act in flight is thrown away, and the status is
-    /// [`Status::NoJob`].
+    /// is final. The list of the volume may name the merged file, so from here
+    /// no call of this object removes or rewrites a file, and the status is
+    /// [`Status::NoJob`]. There is no new job, no act and no offer, and the
+    /// result of an act in flight is thrown away. [`Self::adopted`] of the
+    /// offered layer is answered. [`Self::refused`], [`Self::drop_job`] and a
+    /// cut of the run are refused with [`Error::DropAfterMove`], and
+    /// [`Self::not_taken`] with [`Error::NotTakenAfterMove`].
+    ///
+    /// An act that was handed out still runs: the mark does not reach its
+    /// helper.
     ///
     /// At a seal that the store answers with "moved", call this and not
-    /// [`Self::refused`], which removes the job file and the merged file.
+    /// [`Self::refused`], which before this call removes the job file and the
+    /// merged file.
     ///
     /// This is kept in memory only: after a start of the process the caller
-    /// passes it to [`Self::take_up`] for a volume that its record marks.
+    /// passes it to [`Self::take_up`] and [`discard`] for a volume that its
+    /// record marks.
     pub fn moved(&mut self) {
         self.moved = true;
         self.publish();
@@ -476,6 +492,15 @@ impl VolumeMerge {
         }
         if self.busy() {
             return Ok(Decision::InFlight);
+        }
+        // An offer given back can have landed: the file is a layer then, so
+        // no drop of its job may remove it.
+        if let Some(job) = &self.job
+            && job.state == State::Dropping
+            && holds(list, job.merged)
+        {
+            self.forget()?;
+            return Ok(Decision::Dropped);
         }
         if self.job.is_none()
             && let Some(why_not) = self.plan(list)?
@@ -715,15 +740,27 @@ impl VolumeMerge {
     }
 
     /// The offered layer is in the list. The job ends and its file stays.
+    ///
+    /// After [`Self::moved`] it answers for the offered layer of the job and
+    /// writes nothing, so the job file stays and a repeat is answered again.
+    /// A repeat of a call made before the move finds no job, as without a
+    /// move, and is the error [`Error::NotOffered`].
     pub fn adopted(&mut self, merged: Uuid) -> Result<Status, Error> {
         self.offered(merged)?;
-        self.forget()?;
+        if !self.moved {
+            self.forget()?;
+        }
         Ok(self.status())
     }
 
     /// The caller no longer holds the volume. The job and the merged file go,
     /// and the control plane is not called.
+    ///
+    /// After [`Self::moved`] it is refused with [`Error::DropAfterMove`].
     pub fn refused(&mut self, merged: Uuid) -> Result<Status, Error> {
+        if self.moved {
+            return Err(Error::DropAfterMove);
+        }
         let mut job = self.offered(merged)?;
         job.state = State::Dropping;
         job.register_asked = false;
@@ -735,7 +772,12 @@ impl VolumeMerge {
     /// The seal did not take the offer, because it failed or was not asked
     /// after all, and the caller still holds the volume. The layer is stored
     /// again.
+    ///
+    /// After [`Self::moved`] it is refused with [`Error::NotTakenAfterMove`].
     pub fn not_taken(&mut self, merged: Uuid) -> Result<Status, Error> {
+        if self.moved {
+            return Err(Error::NotTakenAfterMove);
+        }
         let mut job = self.offered(merged)?;
         let State::Offered { built, key } = job.state else {
             return Err(Error::NotOffered { merged });
@@ -750,7 +792,9 @@ impl VolumeMerge {
     /// refused as [`Self::drop_job`] is.
     pub fn list_cut(&mut self, removed: &[Uuid]) -> Result<Status, Error> {
         match &self.job {
-            Some(job) if matches!(job.state, State::Offered { .. }) => Err(Error::CutWhileOffered),
+            Some(job) if !self.moved && matches!(job.state, State::Offered { .. }) => {
+                Err(Error::CutWhileOffered)
+            }
             Some(job) if job.run.iter().any(|id| removed.contains(id)) => self.drop_job(),
             _ => Ok(self.status()),
         }
