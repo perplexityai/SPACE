@@ -1,10 +1,10 @@
 //! A checkpoint of a VM with empty disk slots is complete only when its
 //! `runtime.json` holds their count: the saved VM state names the slot
 //! drives, and a restore boots the count that file records. A checkpoint
-//! whose count is known and not recorded is deleted. One whose count cannot
-//! be known, on a node that gives the sandbox slots, is refused before the VM
-//! is touched. A VM without slots checkpoints as it did before the count
-//! existed.
+//! whose count is known and not recorded is deleted. One whose record is lost
+//! is refused before the VM is touched when the VM's jail holds slot files, or
+//! cannot be looked at on a node that gives the sandbox slots. A VM without
+//! slots checkpoints as it did before the count existed.
 
 use std::sync::{Arc, Mutex};
 
@@ -41,6 +41,8 @@ struct Case {
     builder: bool,
     /// Take the checkpoint as the schedule does: publish it when it completes.
     scheduled: bool,
+    /// The files in the jail of the sandbox's VM; `None` is no jail.
+    jail: Option<&'static [&'static str]>,
 }
 
 impl Case {
@@ -54,6 +56,7 @@ impl Case {
             runtime_json_writable: true,
             builder: false,
             scheduled: false,
+            jail: None,
         }
     }
 }
@@ -105,6 +108,13 @@ async fn checkpoint(case: Case) -> Outcome {
     };
     if let Some(record) = record {
         std::fs::write(sandbox_dir.join("metadata.json"), record).unwrap();
+    }
+    if let Some(files) = case.jail {
+        let jail = cache_root.path().join("jails").join(&sandbox_id);
+        std::fs::create_dir_all(&jail).unwrap();
+        for file in files {
+            std::fs::write(jail.join(file), b"").unwrap();
+        }
     }
     let snapshot_dir = sandbox_dir.join("snapshots").join(NAME);
     let deleted = Arc::new(Mutex::new(Vec::new()));
@@ -260,6 +270,63 @@ async fn a_checkpoint_without_slots_stays_complete_without_runtime_json() {
     );
 }
 
+/// A VM with slots whose record is lost is not a VM without them, whatever the
+/// node's setting says: the slot files in its jail refuse the checkpoint,
+/// before the row is written and before node-manager is reached.
+#[tokio::test]
+async fn slot_files_in_the_jail_refuse_a_checkpoint_with_a_lost_record() {
+    for state in [SandboxState::Paused, SandboxState::Started] {
+        for record in [Record::Unreadable, Record::Absent] {
+            for jail in [
+                &["slot_0.img", "slot_1.img"] as &'static [&'static str],
+                &["slot_7.img"],
+            ] {
+                let outcome = checkpoint(Case {
+                    state,
+                    jail: Some(jail),
+                    ..Case::paused(record)
+                })
+                .await;
+
+                let error = outcome.result.unwrap_err();
+                assert!(error.contains(&jail.join(", ")), "{state:?}: {error}");
+                assert_eq!(outcome.calls, Vec::<String>::new(), "{state:?}");
+                assert_eq!(outcome.state, SandboxStatus::Unowned(state));
+                assert_eq!(outcome.artifacts, 0, "{state:?}");
+                assert!(
+                    !outcome.snapshot_dir.parent().unwrap().exists(),
+                    "{state:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A jail with no slot file says the VM has no slot: a lost record stops no
+/// checkpoint of it, on a node that gives slots too.
+#[rstest::rstest]
+#[case::the_node_gives_none(0)]
+#[case::the_node_gives_slots(2)]
+#[tokio::test]
+async fn a_lost_record_does_not_stop_a_checkpoint_of_a_jail_without_slots(#[case] setting: u8) {
+    for record in [Record::Unreadable, Record::Absent] {
+        let outcome = checkpoint(Case {
+            setting,
+            jail: Some(&["rootfs.ext4"]),
+            ..Case::paused(record)
+        })
+        .await;
+
+        assert_eq!(outcome.result, Ok(CheckpointCompletion::Complete));
+        let names: Vec<_> = std::fs::read_dir(&outcome.snapshot_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["snapshot.json"]);
+        assert!(outcome.deleted.is_empty(), "{:?}", outcome.deleted);
+    }
+}
+
 /// The refusal comes before the row is written and before node-manager is
 /// reached: a running VM is not paused and no snapshot directory is made.
 #[tokio::test]
@@ -318,8 +385,8 @@ async fn a_record_that_cannot_be_read_does_not_stop_a_checkpoint_where_the_node_
 }
 
 /// Each launch writes the record, so a sandbox without one has lost it, and
-/// the count of a VM with slots is not known. Where the node gives slots its
-/// checkpoint is refused before the row is written and before node-manager is
+/// the count of a VM with slots is not known. Where the node gives slots and
+/// there is no jail to look at, its checkpoint is refused before the row is written and before node-manager is
 /// reached.
 #[tokio::test]
 async fn a_sandbox_without_a_record_is_refused_a_checkpoint_where_the_node_gives_slots() {

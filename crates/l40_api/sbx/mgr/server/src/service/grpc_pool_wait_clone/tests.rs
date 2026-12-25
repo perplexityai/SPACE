@@ -1291,6 +1291,37 @@ async fn a_donor_without_a_record_is_captured_where_the_node_gives_no_slot() {
     assert!(donor.captured(), "{:?}", donor.node.calls());
 }
 
+/// A donor without a record is captured when its jail holds no slot file, on a
+/// node that gives slots too, and is refused by the files when it holds some,
+/// on a node that gives none too.
+#[rstest::rstest]
+#[case::no_slot_file(2, &[], true)]
+#[case::no_slot_file_and_none_given(0, &[], true)]
+#[case::slot_files(0, &["slot_0.img", "slot_1.img"], false)]
+#[tokio::test]
+async fn a_donor_without_a_record_is_judged_by_its_jail(
+    #[case] setting: u8,
+    #[case] files: &'static [&'static str],
+    #[case] captured: bool,
+) {
+    let donor = PausedDonor::new(setting, None);
+    let jail = donor.cache.path().join("jails").join(&donor.donor);
+    std::fs::create_dir_all(&jail).unwrap();
+    for file in files {
+        std::fs::write(jail.join(file), b"").unwrap();
+    }
+
+    let status = donor.clone_from().await;
+
+    assert_eq!(donor.captured(), captured, "{status:?}");
+    if captured {
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    } else {
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+        assert!(status.message().contains(&files.join(", ")), "{status:?}");
+    }
+}
+
 /// The donor's record is read again after its capture. One lost in between
 /// refuses the clone where the node gives slots.
 #[tokio::test]

@@ -617,10 +617,15 @@ an older reader takes the file and drops the count. This is why the rule above
 is for the whole cluster.
 
 A checkpoint of a VM with slots is complete only when its `runtime.json` holds
-the count. When the node's setting gives the sandbox a count above 0 and the
-sandbox's `metadata.json` is missing or cannot be read, a checkpoint, a
-suspend, a clone of a pool donor and a template's base snapshot are refused,
-and no snapshot is saved. A suspend of a running sandbox has by then finished
+the count. When the sandbox's `metadata.json` is missing or cannot be read, a
+checkpoint, a suspend, a clone of a pool donor and a template's base snapshot
+first look for the slot files in the VM's jail, whatever the node's setting.
+Where the jail holds one, they are refused and no snapshot is saved. Where it
+holds none, they go on with a count of 0. Where the jail cannot be looked at,
+also when there is none, they are refused if the node's setting gives the
+sandbox a count above 0, and go on with 0 if not.
+
+Where one is refused, a suspend of a running sandbox has by then finished
 or cancelled a guest update that was waiting; a paused sandbox with one waiting
 is refused for that first, and a resume settles it. A node drain reports such a
 sandbox as one it cannot make durable.
@@ -636,16 +641,16 @@ When the count is known and `runtime.json` cannot be written, the checkpoint
 fails and its directory is removed. With no slots, a checkpoint goes as before.
 
 A suspend, a donor clone and a base snapshot read the record again for the
-count they record, so one lost between the two reads is refused too: a suspend
-before its capture, a clone and a base snapshot after it. The VM is left
-paused. After a refused clone the donor's `snapshot/` directory keeps the
+count they record, so the same holds for one lost between the two reads: a
+refusal then comes to a suspend before its capture, and to a clone and a base
+snapshot after it. The VM is left paused. After a refused clone the donor's `snapshot/` directory keeps the
 captured files, with no new `runtime.json`. A refused base snapshot removes its
 staged files.
 
 One case is not covered: the setting is 0, the VM has slots from an earlier boot
-or restore, and its `metadata.json` is missing or cannot be read. The capture is
-then not refused and takes no count. What a restore of it does is not proven: no
-test restores one.
+or restore, its `metadata.json` is missing or cannot be read, and its jail
+cannot be looked at. The capture is then not refused and takes no count. What a
+restore of it does is not proven: no test restores one.
 
 
 ## Object storage and snapshots

@@ -182,15 +182,54 @@ pub(crate) fn recorded_empty_disk_slots(metadata_path: &Path) -> Result<EmptyDis
 /// cancelled.
 pub(crate) const STOP_AND_START: &str = "a stop ends the VM and what is in its memory is lost, and the next start takes the slot count from this node's setting, so the sandbox can come back with fewer slots than it has now; to go on, delete the sandbox, or, after cancelling any drain of its node, stop and start the sandbox to write the record again";
 
+/// The jail root of the sandbox's Firecracker VM. A test with a cache root of
+/// its own keeps the jails beneath that root.
+fn sandbox_jail_root_in(cache_root: &Path, sandbox_id: &str) -> PathBuf {
+    #[cfg(test)]
+    if cache_root != Path::new(pplx_space_host_layout::paths::SANDBOX_CACHE_DIR) {
+        return cache_root.join("jails").join(sandbox_id);
+    }
+    #[cfg(not(test))]
+    let _ = cache_root;
+    pplx_space_host_layout::paths::jail_root(sandbox_id)
+}
+
+/// The names of the empty disk slot files in the jail at `jail_root`. A jail
+/// that is not there was not looked at: a VM that is gone is no VM without
+/// slots.
+fn empty_disk_slot_files(jail_root: &Path) -> Result<Vec<String>, String> {
+    let present = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("look at {}: {error}", path.display())),
+    };
+    if !present(jail_root)?.is_some_and(|found| found.is_dir()) {
+        return Err(format!("no jail at {}", jail_root.display()));
+    }
+    let mut files = Vec::new();
+    for slot in EmptyDiskSlots::new(EmptyDiskSlots::MAX)
+        .into_iter()
+        .flat_map(EmptyDiskSlots::slots)
+    {
+        let name = slot.file_name();
+        if present(&jail_root.join(&name))?.is_some() {
+            files.push(name);
+        }
+    }
+    Ok(files)
+}
+
 /// The empty disk slots the sandbox has, from `recorded`, the read of its
-/// record. A record that cannot be read is not a count of zero: where this
-/// node gives the sandbox slots, the VM may have them, and the read's error
-/// is returned for the caller to refuse with. Where the node gives the
-/// sandbox none, the count is zero.
+/// record. A record that cannot be read is not a count of zero, so the jail of
+/// the VM is looked at, whatever this node's setting is. Slot files there are
+/// returned, by name, for the caller to refuse with, and with none the count
+/// is zero. A jail that cannot be looked at, or is not there, refuses only
+/// where this node gives the sandbox slots.
 pub(crate) fn empty_disk_slots_of_sandbox(
     recorded: Result<EmptyDiskSlots, String>,
     config: &crate::config::SandboxConfig,
     sandbox: &crate::db::SandboxRow,
+    cache_root: &Path,
 ) -> Result<EmptyDiskSlots, String> {
     recorded.or_else(|error| {
         // An unknown runtime is taken as the one that boots slots.
@@ -200,15 +239,34 @@ pub(crate) fn empty_disk_slots_of_sandbox(
             .map_or(RuntimeKind::Firecracker, |execution| {
                 execution.runtime().kind
             });
-        let setting = config.cold_boot_empty_disk_slots(
-            runtime,
-            &sandbox.user.kind(),
-            EmptyDiskSlots::default(),
-        );
-        if setting.count() > 0 {
-            Err(error)
-        } else {
-            Ok(EmptyDiskSlots::default())
+        // Only a Firecracker guest boots with slots.
+        if runtime != RuntimeKind::Firecracker {
+            return Ok(EmptyDiskSlots::default());
+        }
+        match empty_disk_slot_files(&sandbox_jail_root_in(cache_root, &sandbox.id)) {
+            Ok(files) if files.is_empty() => Ok(EmptyDiskSlots::default()),
+            Ok(files) => Err(format!(
+                "{error}; the jail of its VM holds {}",
+                files.join(", ")
+            )),
+            Err(unseen) => {
+                let setting = config.cold_boot_empty_disk_slots(
+                    runtime,
+                    &sandbox.user.kind(),
+                    EmptyDiskSlots::default(),
+                );
+                if setting.count() > 0 {
+                    Err(format!("{error}; {unseen}"))
+                } else {
+                    tracing::warn!(
+                        sandbox_id = %sandbox.id,
+                        %error,
+                        %unseen,
+                        "the disk slot count is not recorded and the jail was not looked at: taken as none"
+                    );
+                    Ok(EmptyDiskSlots::default())
+                }
+            }
         }
     })
 }
@@ -1075,12 +1133,17 @@ pub async fn do_checkpoint(
 
         // A VM may have slots that its record cannot count, and a checkpoint
         // without their count restores without the drives.
-        let slots_before_the_pause =
-            empty_disk_slots_of_sandbox(recorded_slots, &ctx.config, &sandbox).map_err(|error| {
-                format!(
-                    "checkpoint refused: cannot read the recorded empty disk slots of sandbox {sandbox_id}: {error}; no snapshot was saved; {STOP_AND_START}"
-                )
-            })?;
+        let slots_before_the_pause = empty_disk_slots_of_sandbox(
+            recorded_slots,
+            &ctx.config,
+            &sandbox,
+            &ctx.cache_root,
+        )
+        .map_err(|error| {
+            format!(
+                "checkpoint refused: cannot read the recorded empty disk slots of sandbox {sandbox_id}: {error}; no snapshot was saved; {STOP_AND_START}"
+            )
+        })?;
 
         // Transition to Checkpointing while still holding the lock
         begin_checkpoint_state(&db, sandbox_id)?;

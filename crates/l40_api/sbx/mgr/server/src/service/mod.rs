@@ -1091,10 +1091,11 @@ impl SandboxManagerService {
         Path::new(CACHE_DIR)
     }
 
-    /// Refuses a full capture of `sandbox` where this node gives it empty
-    /// disk slots and its record cannot say how many it has: a snapshot
-    /// without the count restores without those drives. Otherwise gives the
-    /// count. Called before the capture changes anything, and again by the
+    /// Refuses a full capture of `sandbox` where its record cannot say how
+    /// many empty disk slots it has and its VM can have some
+    /// ([`crate::snapshot_scheduler::empty_disk_slots_of_sandbox`]): a
+    /// snapshot without the count restores without those drives. Otherwise
+    /// gives the count. Called before the capture changes anything, and again by the
     /// suspend, donor clone and base snapshot for the count they record.
     fn refuse_capture_without_slot_count(
         &self,
@@ -1108,6 +1109,7 @@ impl SandboxManagerService {
             crate::snapshot_scheduler::recorded_empty_disk_slots(&path),
             &self.config,
             sandbox,
+            self.cache_root(),
         )
         .map_err(|error| {
             Status::failed_precondition(format!(

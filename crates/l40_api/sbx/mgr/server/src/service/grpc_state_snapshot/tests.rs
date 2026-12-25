@@ -301,6 +301,75 @@ async fn template_snapshot_without_a_slot_record_is_refused_before_checkpointing
     }
 }
 
+/// A sandbox without a record gets to the checkpoint of its base snapshot when
+/// its jail holds no slot file, on a node that gives slots too, and is refused
+/// by the files when it holds some, on a node that gives none too.
+#[rstest::rstest]
+#[case::no_slot_file(2, &[], true)]
+#[case::no_slot_file_and_none_given(0, &[], true)]
+#[case::slot_files(0, &["slot_0.img", "slot_1.img"], false)]
+#[tokio::test]
+async fn template_snapshot_without_a_record_is_judged_by_the_jail(
+    #[case] setting: u8,
+    #[case] files: &'static [&'static str],
+    #[case] goes_on: bool,
+) {
+    use crate::service::tests::service_tests::insert_test_sandbox;
+    use pplx_space_accounts::SandboxOwnerKind;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Paused);
+    crate::db::update_user(
+        &conn,
+        &id,
+        SandboxOwnerKind::TemplateManager.reserved_owner().unwrap(),
+    )
+    .unwrap();
+    // The test ends at the checkpoint: it stages nothing and dials no host service.
+    conn.execute_batch("CREATE TEMP TRIGGER refuse_checkpoint BEFORE UPDATE OF state ON sandboxes WHEN NEW.state = 'checkpointing' BEGIN SELECT RAISE(ABORT, 'test checkpoint fence'); END;").unwrap();
+    let cache = scratch.path().join("cache");
+    std::fs::create_dir_all(cache.join(&id)).unwrap();
+    let jail = cache.join("jails").join(&id);
+    std::fs::create_dir_all(&jail).unwrap();
+    for file in files {
+        std::fs::write(jail.join(file), b"").unwrap();
+    }
+    let service = SandboxManagerService::new_with_config(
+        conn,
+        crate::service::SandboxManagerServiceOptions::for_test_in(scratch.path()),
+        crate::config::SandboxConfig {
+            empty_disk_slots: pplx_space_execution_spec::EmptyDiskSlots::new(setting).unwrap(),
+            ..Default::default()
+        },
+    );
+
+    let error = service
+        .create_template_base_snapshot(internal_request(CreateTemplateBaseSnapshotRequest {
+            sandbox_id: id.clone(),
+            vcpu: 1,
+            memory_mib: 128,
+            cache_partition: None,
+        }))
+        .await
+        .unwrap_err();
+
+    if goes_on {
+        assert!(
+            error.message().contains("test checkpoint fence"),
+            "{error:?}"
+        );
+    } else {
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error:?}");
+        assert!(error.message().contains(&files.join(", ")), "{error:?}");
+    }
+    assert_eq!(
+        service.lookup_sandbox(&id).unwrap().state,
+        SandboxStatus::from(SandboxState::Paused)
+    );
+}
+
 /// The record is read again after the capture. One lost in between refuses
 /// the base snapshot and leaves the sandbox paused.
 #[tokio::test]

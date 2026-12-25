@@ -1538,6 +1538,13 @@ async fn idle_suspend_waits_out_a_slow_source_inspection() {
         let row = service.lookup_sandbox(&id).unwrap();
         assert!(row.state.is_unowned(SandboxState::Suspended));
         assert_eq!(uploads(&service, &id).len(), 1);
+        // The upload runs on the worker: the case waits for its end, within
+        // this bound. How it ends is not this case's subject.
+        service
+            .snapshot_upload_worker
+            .wait_for_job(&only_upload(&service, &id).job_id, Duration::from_secs(10))
+            .await
+            .unwrap();
         drain(&service).await;
     })
     .await;
@@ -3802,6 +3809,81 @@ async fn a_suspend_never_records_no_slots_for_a_lost_record(
                     "{outcome:?}"
                 );
             }
+        }
+        drain(&service).await;
+    })
+    .await;
+}
+
+/// A record that is lost before a suspend does not keep a VM whose jail holds
+/// no slot file from being suspended, on a node that gives slots too. Slot
+/// files there refuse the suspend before the capture, on a node that gives
+/// none too.
+#[rstest::rstest]
+#[case::no_slot_file(2, &[], true)]
+#[case::no_slot_file_and_none_given(0, &[], true)]
+#[case::slot_files(0, &["slot_0.img", "slot_1.img"], false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_suspend_with_a_lost_record_looks_at_the_jail(
+    #[case] setting: u8,
+    #[case] files: &'static [&'static str],
+    #[case] suspended: bool,
+) {
+    use super::retired_teardown_tests::{drain, with_cluster_api};
+    use pplx_space_execution_spec::EmptyDiskSlots;
+    use pplx_space_node_mgr_client::proto as node;
+
+    with_cluster_api(BackupControlPlane::default(), async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let fake =
+            capture_node().unary("CaptureVmState", |request: node::CaptureVmStateRequest| {
+                let dir = std::path::PathBuf::from(request.storage.unwrap().directory.unwrap());
+                for file in ["memory", "vmstate", "rootfs.ext4"] {
+                    std::fs::write(dir.join(file), file).unwrap();
+                }
+                Ok(node::CaptureVmStateResponse {})
+            });
+        let (mut service, node, sandbox) =
+            due_capture_service_on(fake, scratch.path(), &volume, SandboxState::Paused);
+        service.config.empty_disk_slots = EmptyDiskSlots::new(setting).unwrap();
+        let id = sandbox.to_string();
+        let sandbox_dir = service.cache_root().join(&id);
+        std::fs::create_dir_all(&sandbox_dir).unwrap();
+        std::fs::write(sandbox_dir.join("metadata.json"), b"{").unwrap();
+        let jail = service.cache_root().join("jails").join(&id);
+        std::fs::create_dir_all(&jail).unwrap();
+        for file in files {
+            std::fs::write(jail.join(file), b"").unwrap();
+        }
+
+        let outcome = Box::pin(service.run_due_auto_lifecycle(&id)).await;
+
+        let snapshot = canonical_suspend_snapshot_dir(&sandbox_dir).join("snapshot.json");
+        if suspended {
+            assert!(outcome.is_ok(), "{outcome:?}");
+            let written: crate::snapshot_upload::SnapshotMeta =
+                serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
+            assert_eq!(
+                written.execution.unwrap().empty_disk_slots(),
+                EmptyDiskSlots::default(),
+                "{outcome:?}"
+            );
+        } else {
+            let refused = format!("{:?}", outcome.unwrap_err());
+            assert!(refused.contains(&files.join(", ")), "{refused}");
+            assert!(
+                !node.calls().iter().any(|call| call == "CaptureVmState"),
+                "{:?}",
+                node.calls()
+            );
+            assert!(!snapshot.exists());
+            let row = service.lookup_sandbox(&id).unwrap();
+            assert!(
+                row.state.is_unowned(SandboxState::Paused),
+                "{:?}",
+                row.state
+            );
         }
         drain(&service).await;
     })
