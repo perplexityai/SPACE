@@ -114,6 +114,13 @@ pub async fn list_unstored_sandbox_volumes_once(
     ))
 }
 
+// The client makes UNIMPLEMENTED itself for a reply in an encoding that it did
+// not offer, and the node may have done the work. Only that status names the
+// encodings that the client takes.
+fn no_such_call(status: &Status) -> bool {
+    status.code() == Code::Unimplemented && !status.metadata().contains_key("grpc-accept-encoding")
+}
+
 // In the four reply rules a node that predates the call has no such call. Every
 // other error, a reply with no outcome this build knows, and an answered reply
 // that cannot be read whole, may hide work that happened. Volumes come only
@@ -131,7 +138,7 @@ fn test_reply(
                 other => other,
             }
         }
-        Err(status) if status.code() == Code::Unimplemented => TestOutcome::Unsupported,
+        Err(status) if no_such_call(&status) => TestOutcome::Unsupported,
         Err(_) => TestOutcome::OutcomeUnknown,
     };
     TestSandboxVolumeSealResponse {
@@ -156,7 +163,7 @@ fn seal_reply(
                 }
             }
         }
-        Err(status) if status.code() == Code::Unimplemented => SealOutcome::Unsupported,
+        Err(status) if no_such_call(&status) => SealOutcome::Unsupported,
         Err(_) => SealOutcome::OutcomeUnknown,
     };
     SealSandboxVolumesResponse {
@@ -182,7 +189,7 @@ fn rows_reply(
                 }
             }
         }
-        Err(status) if status.code() == Code::Unimplemented => RowsOutcome::Unsupported,
+        Err(status) if no_such_call(&status) => RowsOutcome::Unsupported,
         Err(_) => RowsOutcome::OutcomeUnknown,
     };
     ReadSandboxVolumeRowsResponse {
@@ -210,7 +217,7 @@ fn unstored_reply(
                 }
             }
         }
-        Err(status) if status.code() == Code::Unimplemented => UnstoredOutcome::Unsupported,
+        Err(status) if no_such_call(&status) => UnstoredOutcome::Unsupported,
         Err(_) => UnstoredOutcome::OutcomeUnknown,
     };
     ListUnstoredSandboxVolumesResponse {

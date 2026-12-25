@@ -1703,6 +1703,11 @@ enum VolumeSealCode {
   // failed and names the volume. This is a final code, the second one beside
   // VOLUME_SEAL_CODE_NOT_HELD.
   VOLUME_SEAL_CODE_FLUSH_FAILED = 12;
+  // An entry of attaches has a serve_counter that is not the one that the
+  // node's record holds. The node seals nothing, for this volume or for any
+  // other of the call. So a seal that was asked before a suspend and arrives
+  // after the wake does not cut the disk of the new run.
+  VOLUME_SEAL_CODE_SERVE_MISMATCH = 13;
 }
 
 message TestSandboxVolumeSealRequest {
@@ -1772,11 +1777,18 @@ message SealSandboxVolumesRequest {
   optional string artifact_id = 7;
 }
 
-// The attach that holds a volume, as ListSandboxVolumes gave it.
+// The attach that holds a volume, and the serve of the volume. ListSandboxVolumes
+// gives the attach_operation_id and attach_counter of the attach; it does not
+// give serve_counter.
 message SealVolumeAttach {
   string volume_id = 1;
   string attach_operation_id = 2;
   uint64 attach_counter = 3;
+  // The number of the serve of the volume. It goes up at each attach and at
+  // each start or wake; it is not the attach command's number (attach_counter).
+  // A request with 0 or none is invalid. A node whose record holds another
+  // serve answers VOLUME_SEAL_CODE_SERVE_MISMATCH and seals nothing.
+  uint64 serve_counter = 4;
 }
 
 message SealSandboxVolumesResponse {
@@ -1927,6 +1939,8 @@ message UnstoredVolume {
     STATE_NOT_STORED = 2;
   }
   string sandbox_id = 1;
+  // In lower case with hyphens, and once for a sandbox. A list with an entry
+  // that breaks this is unknown as a whole.
   string volume_id = 2;
   State state = 3;
 }

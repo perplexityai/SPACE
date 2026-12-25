@@ -518,14 +518,14 @@ fn an_answer_that_cannot_be_read_whole_is_unknown() {
         for call in CHECKED {
             let full = reply_of(call, 1, &eight, 12);
             expect(call, Answer::Reply(full.clone()), full).await;
-            for (volume_ids, code) in [(&nine, 1), (&twice, 1), (&eight, 0), (&eight, 13)] {
+            for (volume_ids, code) in [(&nine, 1), (&twice, 1), (&eight, 0), (&eight, 14)] {
                 let answer = Answer::Reply(reply_of(call, 1, volume_ids, code));
                 expect(call, answer, bare(call, false)).await;
             }
         }
 
         let call = Call::List;
-        let many = |count: usize| vec![volume(1); count];
+        let many = |count: usize| (0..count).map(volume).collect::<Vec<_>>();
         let full = reply_of(call, 1, &many(MAX_LISTED_UNSTORED_VOLUMES), 2);
         expect(call, Answer::Reply(full.clone()), full).await;
         let over = reply_of(call, 1, &many(MAX_LISTED_UNSTORED_VOLUMES + 1), 2);
@@ -675,6 +675,32 @@ fn a_seal_for_two_points_is_not_sent() {
 }
 
 #[test]
+fn a_seal_with_no_serve_number_is_not_sent() {
+    run(async {
+        let (mut client, received, _) = client_of(Answer::Reply(reply(Call::Seal, 1)));
+        let request = SealSandboxVolumesRequest {
+            sandbox_id: SANDBOX.into(),
+            try_id: "try-1".into(),
+            checkpoint_name: Some("f-1m-20260101T000000Z".into()),
+            execution_fence: Some(Default::default()),
+            attaches: vec![crate::proto::SealVolumeAttach {
+                volume_id: VOLUME.into(),
+                attach_operation_id: "op-attach".into(),
+                attach_counter: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let sent = seal_sandbox_volumes_once(&mut client, request, AMPLE).await;
+        assert_eq!(
+            sent.map_err(|error| error.to_string()),
+            Err("an attach has no serve_counter".to_owned())
+        );
+        assert!(methods(&received).is_empty());
+    });
+}
+
+#[test]
 fn a_seals_artifact_arrives_as_it_was_sent() {
     run(async {
         let (mut client, _, bodies) = client_of(Answer::Reply(reply(Call::Seal, 1)));
@@ -693,5 +719,437 @@ fn a_seals_artifact_arrives_as_it_was_sent() {
         assert_eq!(got.artifact_id.as_deref(), Some(ARTIFACT));
         assert_eq!(got.execution_fence, None);
         assert!(got.attaches.is_empty());
+    });
+}
+
+/// The outer wait of a test, so that no call can hang the set.
+const BOUND: Duration = Duration::from_secs(5);
+
+fn channel_client(address: std::net::SocketAddr) -> NodeManagerGrpcClient {
+    let channel = Channel::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect_lazy();
+    NodeManagerGrpcClient::new(wrap_grpc_client_channel(channel))
+}
+
+fn serve_node<S>(node: S) -> NodeManagerGrpcClient
+where
+    S: Service<http::Request<Body>, Response = http::Response<Body>, Error = Infallible>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    S::Future: Send + 'static,
+{
+    let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = incoming.local_addr().unwrap();
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .serve_with_incoming_shutdown(node, incoming, std::future::pending())
+            .await
+            .expect("serve the fake node");
+    });
+    channel_client(address)
+}
+
+/// A node that marks its reply with an encoding the client never offered.
+#[derive(Clone)]
+struct EncodedReply(FakeNode);
+
+impl Service<http::Request<Body>> for EncodedReply {
+    type Response = http::Response<Body>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        let reply = self.0.call(request);
+        Box::pin(async move {
+            let mut reply = reply.await?;
+            reply
+                .headers_mut()
+                .insert("grpc-encoding", http::HeaderValue::from_static("gzip"));
+            Ok(reply)
+        })
+    }
+}
+
+/// The node did the work and answered, and the client cannot read the
+/// reply: that is a lost reply, "unknown", never "unsupported".
+#[test]
+fn a_seal_whose_reply_has_an_unread_encoding_is_unknown_never_unsupported() {
+    run(async {
+        let mut got = Vec::new();
+        for call in CALLS {
+            let received = Received::default();
+            let node = EncodedReply(FakeNode {
+                answer: Answer::Reply(reply(call, 1)),
+                received: received.clone(),
+                bodies: Bodies::default(),
+            });
+            let mut client = serve_node(node);
+            let sent = tokio::time::timeout(BOUND, send(&mut client, call, true, AMPLE)).await;
+            assert_eq!(methods(&received), [call.method()]);
+            got.push((call, sent.expect("in time")));
+        }
+        let wanted: Vec<_> = CALLS.map(|call| (call, Ok(bare(call, false)))).into();
+        assert_eq!(got, wanted);
+    });
+}
+
+/// The client reads a list of 16384 entries and not one of 16385, by
+/// number, and a list too big to decode is unknown.
+#[test]
+fn the_list_is_read_at_16384_and_not_at_16385_by_number() {
+    run(async {
+        let list = |count: usize, sandbox_id: &str| ListUnstoredSandboxVolumesResponse {
+            node_boot: BOOT.into(),
+            outcome: 1,
+            volumes: (0..count)
+                .map(|index| UnstoredVolume {
+                    sandbox_id: sandbox_id.into(),
+                    volume_id: volume(index),
+                    state: 2,
+                })
+                .collect(),
+            unreadable_records: 0,
+            complete: true,
+        };
+        let full = list(16_384, SANDBOX);
+        assert_eq!(SANDBOX.len(), 36);
+        assert!(full.encoded_len() < 4 * 1024 * 1024);
+        let over = list(16_385, SANDBOX);
+        let huge = list(16_384, &"s".repeat(300));
+        assert!(huge.encoded_len() > 4 * 1024 * 1024);
+
+        for (name, sent, read) in [
+            ("16384", full.clone(), Reply::List(full)),
+            ("16385", over, bare(Call::List, false)),
+            ("over 4 MiB", huge, bare(Call::List, false)),
+        ] {
+            let (mut client, _, _) = client_of(Answer::Reply(Reply::List(sent)));
+            let got = tokio::time::timeout(BOUND, send(&mut client, Call::List, true, AMPLE))
+                .await
+                .expect("in time");
+            assert!(got == Ok(read), "{name} entries were not read as wanted");
+        }
+    });
+}
+
+/// Only "no such call" is "unsupported"; every other refusal is
+/// "unknown", with no volume and no boot.
+#[test]
+fn an_old_node_and_a_node_that_refuses_are_told_apart() {
+    run(async {
+        for call in CALLS {
+            for code in [
+                Code::Unimplemented,
+                Code::PermissionDenied,
+                Code::Unauthenticated,
+                Code::NotFound,
+                Code::FailedPrecondition,
+                Code::Aborted,
+                Code::OutOfRange,
+                Code::DataLoss,
+            ] {
+                let wanted = bare(call, code == Code::Unimplemented);
+                let (mut client, _, _) = client_of(Answer::Status(code));
+                let got = tokio::time::timeout(BOUND, send(&mut client, call, true, AMPLE))
+                    .await
+                    .expect("in time");
+                assert_eq!(got, Ok(wanted), "{call:?} {code:?}");
+            }
+        }
+    });
+}
+
+/// A deadline that ends first is "unknown" with no boot, and the request is sent
+/// at most once.
+#[test]
+fn a_deadline_that_ends_first_is_unknown_and_keeps_no_boot() {
+    run(async {
+        for call in CALLS {
+            for answer in [Answer::Stalls, Answer::Silent] {
+                for time_left in [Duration::from_millis(100), Duration::from_nanos(1)] {
+                    let (mut client, received, _) = client_of(answer.clone());
+                    let got = tokio::time::timeout(BOUND, send(&mut client, call, true, time_left))
+                        .await
+                        .expect("in time");
+                    assert_eq!(got, Ok(bare(call, false)), "{call:?} {time_left:?}");
+                    assert!(methods(&received).len() <= 1);
+                }
+            }
+        }
+    });
+}
+
+/// Sends the same request three times to a node that is unavailable and returns
+/// what the node got.
+macro_rules! three_times {
+    ($send:ident, $request:expr, $type:ty) => {{
+        let (mut client, _, bodies) = client_of(Answer::Status(Code::Unavailable));
+        for _ in 0..3 {
+            let got =
+                tokio::time::timeout(BOUND, $send(&mut client, $request.clone(), AMPLE)).await;
+            got.expect("in time").unwrap();
+        }
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(bodies[0], bodies[1]);
+        assert_eq!(bodies[0], bodies[2]);
+        <$type>::decode(bodies[0].as_slice()).unwrap()
+    }};
+}
+
+/// Each call reaches the node with every field as the caller gave it,
+/// and a repeat after "unknown" is the same bytes.
+#[test]
+fn a_repeat_after_unknown_is_the_same_bytes() {
+    use crate::proto::{ExecutionFence, SealVolumeAttach};
+
+    run(async {
+        let attach = |index: usize| SealVolumeAttach {
+            volume_id: volume(index),
+            attach_operation_id: format!("op-{index}"),
+            attach_counter: u64::MAX,
+            serve_counter: u64::MAX - index as u64,
+        };
+        // Every field is written out, so that a new one stops the build here.
+        let for_checkpoint = SealSandboxVolumesRequest {
+            sandbox_id: SANDBOX.into(),
+            try_id: "try-7".into(),
+            volume_ids: vec![volume(2), volume(1)],
+            checkpoint_name: Some("f-1m-20260101T000000Z".into()),
+            execution_fence: Some(ExecutionFence {
+                execution_id: "execution-1".into(),
+                previous_id: Some("execution-0".into()),
+            }),
+            attaches: vec![attach(2), attach(1)],
+            artifact_id: None,
+        };
+        let for_artifact = SealSandboxVolumesRequest {
+            sandbox_id: SANDBOX.into(),
+            try_id: "try-8".into(),
+            volume_ids: vec![volume(3), volume(1)],
+            checkpoint_name: None,
+            execution_fence: None,
+            attaches: Vec::new(),
+            artifact_id: Some(ARTIFACT.into()),
+        };
+        for request in [for_checkpoint, for_artifact] {
+            let got = three_times!(
+                seal_sandbox_volumes_once,
+                request,
+                SealSandboxVolumesRequest
+            );
+            assert_eq!(got, request);
+        }
+
+        let rows = ReadSandboxVolumeRowsRequest {
+            sandbox_id: SANDBOX.into(),
+            volume_ids: vec![volume(2), volume(1)],
+            level: 2,
+            wait_ms: 1_234,
+        };
+        let got = three_times!(
+            read_sandbox_volume_rows_once,
+            rows,
+            ReadSandboxVolumeRowsRequest
+        );
+        assert_eq!(got, rows);
+
+        let test = TestSandboxVolumeSealRequest {
+            sandbox_id: SANDBOX.into(),
+            flush: true,
+        };
+        let got = three_times!(
+            test_sandbox_volume_seal_once,
+            test,
+            TestSandboxVolumeSealRequest
+        );
+        assert_eq!(got, test);
+
+        let list = ListUnstoredSandboxVolumesRequest {};
+        let got = three_times!(
+            list_unstored_sandbox_volumes_once,
+            list,
+            ListUnstoredSandboxVolumesRequest
+        );
+        assert_eq!(got, list);
+    });
+}
+
+/// The boot of a restarted node reaches the caller as sent, and proves
+/// nothing against the boot the caller holds.
+#[test]
+fn an_answer_of_a_restarted_node_is_read_but_proves_nothing() {
+    run(async {
+        const OTHER_BOOT: &str = "3f2b9c1e-7a4d-4e0b-9c55-0d1a2b3c4d5f";
+        let sandbox = "019d84bd-280d-7331-99c6-b63377f3a3a9";
+        for (boot, proves) in [(BOOT, true), (OTHER_BOOT, false), ("", false)] {
+            let answer = with_boot(reply(Call::Rows, 1), boot);
+            let (mut client, _, _) = client_of(Answer::Reply(answer.clone()));
+            let got = tokio::time::timeout(BOUND, send(&mut client, Call::Rows, true, AMPLE))
+                .await
+                .expect("in time");
+            assert_eq!(got, Ok(answer));
+            let Ok(Reply::Rows(rows)) = got else {
+                panic!("not a rows reply");
+            };
+            assert_eq!(rows.nothing_owed(VOLUME, BOOT), proves, "{boot:?}");
+
+            let answer = Reply::List(ListUnstoredSandboxVolumesResponse {
+                node_boot: boot.into(),
+                outcome: 1,
+                volumes: Vec::new(),
+                unreadable_records: 0,
+                complete: true,
+            });
+            let (mut client, _, _) = client_of(Answer::Reply(answer.clone()));
+            let got = tokio::time::timeout(BOUND, send(&mut client, Call::List, true, AMPLE))
+                .await
+                .expect("in time");
+            assert_eq!(got, Ok(answer));
+            let Ok(Reply::List(list)) = got else {
+                panic!("not a list reply");
+            };
+            assert_eq!(
+                list.nothing_left(sandbox.parse().unwrap(), BOOT),
+                proves,
+                "{boot:?}"
+            );
+        }
+    });
+}
+
+/// A node that replies with these bytes as its message, whatever they are.
+#[derive(Clone)]
+struct RawNode(Vec<u8>);
+
+impl Service<http::Request<Body>> for RawNode {
+    type Response = http::Response<Body>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        let bytes = self.0.clone();
+        Box::pin(async move {
+            let mut grpc = tonic::server::Grpc::new(RawCodec);
+            Ok(grpc.unary(RawReply(bytes), request).await)
+        })
+    }
+}
+
+struct RawReply(Vec<u8>);
+
+impl tonic::server::UnaryService<Vec<u8>> for RawReply {
+    type Response = Vec<u8>;
+    type Future = BoxFuture<tonic::Response<Vec<u8>>, Status>;
+
+    fn call(&mut self, _request: Request<Vec<u8>>) -> Self::Future {
+        let bytes = self.0.clone();
+        Box::pin(async move { Ok(tonic::Response::new(bytes)) })
+    }
+}
+
+struct RawCodec;
+
+impl Codec for RawCodec {
+    type Encode = Vec<u8>;
+    type Decode = Vec<u8>;
+    type Encoder = RawCodec;
+    type Decoder = ReplyCodec;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        RawCodec
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        ReplyCodec
+    }
+}
+
+impl Encoder for RawCodec {
+    type Item = Vec<u8>;
+    type Error = Status;
+
+    fn encode(&mut self, item: Vec<u8>, dst: &mut EncodeBuf<'_>) -> Result<(), Status> {
+        prost::bytes::BufMut::put_slice(dst, &item);
+        Ok(())
+    }
+}
+
+fn encoded_bytes(reply: &Reply) -> Vec<u8> {
+    match reply {
+        Reply::Test(message) => message.encode_to_vec(),
+        Reply::Seal(message) => message.encode_to_vec(),
+        Reply::Rows(message) => message.encode_to_vec(),
+        Reply::List(message) => message.encode_to_vec(),
+    }
+}
+
+fn decodes(call: Call, bytes: &[u8]) -> bool {
+    match call {
+        Call::Test => TestSandboxVolumeSealResponse::decode(bytes).is_ok(),
+        Call::Seal => SealSandboxVolumesResponse::decode(bytes).is_ok(),
+        Call::Rows => ReadSandboxVolumeRowsResponse::decode(bytes).is_ok(),
+        Call::List => ListUnstoredSandboxVolumesResponse::decode(bytes).is_ok(),
+    }
+}
+
+/// A reply of broken bytes, or of no bytes, is "unknown".
+#[test]
+fn a_reply_of_broken_bytes_is_unknown() {
+    run(async {
+        for call in CALLS {
+            let good = encoded_bytes(&reply(call, 1));
+            let cut = good[..good.len() - 1].to_vec();
+            let mut not_utf8 = good.clone();
+            let at = good
+                .windows(VOLUME.len())
+                .position(|window| window == VOLUME.as_bytes())
+                .expect("the volume ID");
+            not_utf8[at] = 0xff;
+            assert!(!decodes(call, &cut), "{call:?}: the cut bytes decode");
+            assert!(!decodes(call, &not_utf8), "{call:?}: 0xFF decodes");
+            for (name, bytes) in [("cut", cut), ("0xFF", not_utf8), ("empty", Vec::new())] {
+                let mut client = serve_node(RawNode(bytes));
+                let got = tokio::time::timeout(BOUND, send(&mut client, call, true, AMPLE))
+                    .await
+                    .expect("in time");
+                assert_eq!(got, Ok(bare(call, false)), "{call:?} {name}");
+            }
+        }
+    });
+}
+
+/// With far more time left than the call needs, a read of rows that
+/// asks for 2 s is told its own limit: the wait and the 5 s margin ("The call
+/// waits at most `wait_ms` and [`ROWS_CALL_MARGIN`]"), not the time left.
+#[test]
+fn a_read_of_rows_with_time_to_spare_is_told_its_wait_and_margin() {
+    run(async {
+        let (mut client, received, _) = client_of(Answer::Status(Code::Unimplemented));
+        let request = ReadSandboxVolumeRowsRequest {
+            sandbox_id: SANDBOX.into(),
+            volume_ids: Vec::new(),
+            level: 1,
+            wait_ms: 2_000,
+        };
+        tokio::time::timeout(
+            BOUND,
+            read_sandbox_volume_rows_once(&mut client, request, Duration::from_secs(60)),
+        )
+        .await
+        .expect("in time")
+        .unwrap();
+        assert_eq!(told(&received), [Some(Duration::from_secs(7))]);
     });
 }

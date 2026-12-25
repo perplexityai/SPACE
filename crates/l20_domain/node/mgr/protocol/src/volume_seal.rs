@@ -62,6 +62,8 @@ pub enum VolumeSealRequestError {
     DuplicateAttach,
     #[error("an attach has no attach_operation_id")]
     MissingAttachOperationId,
+    #[error("an attach has no serve_counter")]
+    MissingServeCounter,
     /// `volume_ids` names volumes and an attach is for another one.
     #[error("an attach is for a volume that volume_ids does not name")]
     AttachNotNamed,
@@ -145,6 +147,9 @@ impl SealSandboxVolumesRequest {
             if attach.attach_operation_id.is_empty() {
                 return Err(VolumeSealRequestError::MissingAttachOperationId);
             }
+            if attach.serve_counter == 0 {
+                return Err(VolumeSealRequestError::MissingServeCounter);
+            }
             if !self.volume_ids.is_empty() && !self.volume_ids.contains(&attach.volume_id) {
                 return Err(VolumeSealRequestError::AttachNotNamed);
             }
@@ -188,7 +193,8 @@ fn boots_match(answered_boot: &str, held_boot: &str) -> bool {
     is_node_boot(answered_boot) && is_node_boot(held_boot) && answered_boot == held_boot
 }
 
-// An answer for some volumes is read whole or not at all.
+// An answer for some volumes is read whole or not at all. Each entry names its
+// volume in the wire's one form, so that no volume has a second spelling.
 fn whole<'a, T>(
     answered: bool,
     volumes: &'a [T],
@@ -199,7 +205,9 @@ fn whole<'a, T>(
         && volumes.len() <= MAX_SEAL_VOLUMES
         && volumes.iter().all(|volume| {
             let (volume_id, code) = key(volume);
-            code != VolumeSealCode::Unspecified && seen.insert(volume_id)
+            code != VolumeSealCode::Unspecified
+                && is_lower_uuid(volume_id)
+                && seen.insert(volume_id)
         });
     readable.then_some(volumes)
 }
@@ -332,14 +340,18 @@ impl ReadSandboxVolumeRowsResponse {
 
 impl ListUnstoredSandboxVolumesResponse {
     /// False when the answer as a whole is unknown: not ANSWERED, more entries
-    /// than the bound, or an entry whose state this build does not know.
+    /// than the bound, an entry whose state this build does not know or whose
+    /// volume ID is not a UUID in lower case with hyphens, or a volume that is
+    /// listed twice for one sandbox.
     pub fn is_known(&self) -> bool {
+        let mut seen = BTreeSet::new();
         self.outcome() == list_unstored_sandbox_volumes_response::Outcome::Answered
             && self.volumes.len() <= MAX_LISTED_UNSTORED_VOLUMES
-            && self
-                .volumes
-                .iter()
-                .all(|volume| volume.state() != unstored_volume::State::Unspecified)
+            && self.volumes.iter().all(|volume| {
+                volume.state() != unstored_volume::State::Unspecified
+                    && is_lower_uuid(&volume.volume_id)
+                    && seen.insert((&volume.sandbox_id, &volume.volume_id))
+            })
     }
 
     /// True only when the answer is known and is of the node's boot that the

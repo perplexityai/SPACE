@@ -16,6 +16,7 @@ fn attach(volume_id: &str) -> SealVolumeAttach {
         volume_id: volume_id.into(),
         attach_operation_id: "op-attach".into(),
         attach_counter: 0,
+        serve_counter: 1,
     }
 }
 
@@ -289,7 +290,7 @@ fn only_a_whole_answer_is_read() {
         nine,
         vec![tested(VOLUME, 1), tested(VOLUME, 1)],
         vec![tested(VOLUME, 1), tested(OTHER, 0)],
-        vec![tested(VOLUME, 1), tested(OTHER, 13)],
+        vec![tested(VOLUME, 1), tested(OTHER, 14)],
     ];
     for volumes in unreadable {
         let answer = test_answer(volumes);
@@ -404,16 +405,16 @@ fn rows_are_done_only_with_ok_and_done() {
 #[test]
 fn only_a_complete_readable_list_proves_that_nothing_is_left() {
     let sandbox: SandboxId = SANDBOX.parse().expect("sandbox id");
-    let entry = |sandbox_id: String, state| UnstoredVolume {
+    let entry = |sandbox_id: String, index, state| UnstoredVolume {
         sandbox_id,
-        volume_id: VOLUME.into(),
+        volume_id: volume(index),
         state,
     };
     let other = SandboxId::new().to_string();
     let clear = ListUnstoredSandboxVolumesResponse {
         node_boot: BOOT.into(),
         outcome: list_unstored_sandbox_volumes_response::Outcome::Answered.into(),
-        volumes: vec![entry(other.clone(), 1), entry(other.clone(), 2)],
+        volumes: vec![entry(other.clone(), 1, 1), entry(other.clone(), 2, 2)],
         unreadable_records: 0,
         complete: true,
     };
@@ -422,11 +423,13 @@ fn only_a_complete_readable_list_proves_that_nothing_is_left() {
     let mut cases = vec![clear.clone(); 8];
     cases[0].complete = false;
     cases[1].unreadable_records = 1;
-    cases[2].volumes.push(entry(SANDBOX.into(), 2));
-    cases[3].volumes.push(entry(other.clone(), 0));
-    cases[4].volumes.push(entry(other.clone(), 3));
-    cases[5].volumes.push(entry(String::new(), 1));
-    cases[6].volumes = vec![entry(other.clone(), 1); MAX_LISTED_UNSTORED_VOLUMES + 1];
+    cases[2].volumes.push(entry(SANDBOX.into(), 1, 2));
+    cases[3].volumes.push(entry(other.clone(), 3, 0));
+    cases[4].volumes.push(entry(other.clone(), 3, 3));
+    cases[5].volumes.push(entry(String::new(), 1, 1));
+    cases[6].volumes = (0..=MAX_LISTED_UNSTORED_VOLUMES)
+        .map(|index| entry(other.clone(), index, 1))
+        .collect();
     cases[7].outcome = 0;
     for (index, answer) in cases.iter().enumerate() {
         assert!(!answer.nothing_left(sandbox, BOOT), "case {index}");
@@ -438,7 +441,9 @@ fn only_a_complete_readable_list_proves_that_nothing_is_left() {
     }
 
     let mut full = clear;
-    full.volumes = vec![entry(other, 1); MAX_LISTED_UNSTORED_VOLUMES];
+    full.volumes = (0..MAX_LISTED_UNSTORED_VOLUMES)
+        .map(|index| entry(other.clone(), index, 1))
+        .collect();
     assert!(full.nothing_left(sandbox, BOOT));
 }
 
@@ -548,4 +553,543 @@ fn a_node_boot_is_a_lower_case_uuid_with_hyphens() {
     ] {
         assert_eq!(is_node_boot(text), is_boot, "{text:?}");
     }
+}
+
+fn clear_list() -> ListUnstoredSandboxVolumesResponse {
+    ListUnstoredSandboxVolumesResponse {
+        node_boot: BOOT.into(),
+        outcome: list_unstored_sandbox_volumes_response::Outcome::Answered.into(),
+        volumes: Vec::new(),
+        unreadable_records: 0,
+        complete: true,
+    }
+}
+
+fn unstored_entry(sandbox_id: &str, volume_id: &str, state: i32) -> UnstoredVolume {
+    UnstoredVolume {
+        sandbox_id: sandbox_id.into(),
+        volume_id: volume_id.into(),
+        state,
+    }
+}
+
+/// No text but the boot the caller holds, in its one form, proves that
+/// nothing is owed or left. The nil UUID has the form.
+#[test]
+fn no_text_but_the_held_boot_proves_nothing_owed() {
+    let sandbox: SandboxId = SANDBOX.parse().expect("sandbox id");
+    let proofs = |answered_boot: &str, held_boot: &str| {
+        let mut rows = rows_answer(VolumeSealCode::Ok, true);
+        rows.node_boot = answered_boot.into();
+        let mut list = clear_list();
+        list.node_boot = answered_boot.into();
+        (
+            rows.nothing_owed(VOLUME, held_boot),
+            list.nothing_left(sandbox, held_boot),
+        )
+    };
+    assert_eq!(proofs(BOOT, BOOT), (true, true));
+
+    let nil = "00000000-0000-0000-0000-000000000000";
+    let malformed = [
+        String::new(),
+        "0".to_owned(),
+        format!("{BOOT}\0"),
+        format!(" {BOOT}"),
+        format!("urn:uuid:{BOOT}"),
+        format!("{{{BOOT}}}"),
+        BOOT.replace('-', "\u{2010}"),
+    ];
+    for text in &malformed {
+        assert_eq!(proofs(text, BOOT), (false, false), "answered {text:?}");
+        assert_eq!(proofs(BOOT, text), (false, false), "held {text:?}");
+        assert_eq!(proofs(text, text), (false, false), "both {text:?}");
+    }
+    for text in [nil, OTHER_BOOT] {
+        assert_eq!(proofs(text, BOOT), (false, false), "answered {text:?}");
+    }
+    assert_eq!(proofs(nil, nil), (true, true), "the nil UUID has the form");
+}
+
+/// An answer with no volume is read, and proves nothing for any
+/// volume.
+#[test]
+fn an_answer_with_no_volume_proves_nothing_owed_for_any_volume() {
+    let mut rows = rows_answer(VolumeSealCode::Ok, true);
+    rows.volumes.clear();
+    assert_eq!(rows.answered(), Some(&[][..]));
+    assert!(rows.same_boot(BOOT));
+    assert!(!rows.nothing_owed(VOLUME, BOOT));
+
+    let mut seal = seal_answer(sealed_volume(VolumeSealCode::Ok));
+    seal.volumes.clear();
+    assert_eq!(seal.answered(), Some(&[][..]));
+    assert!(seal.same_boot(BOOT));
+    assert_eq!(seal.value_to_record(VOLUME), None);
+    assert_eq!(seal.made_layer_size_bytes(VOLUME), None);
+}
+
+/// Only OK proves anything at rows and seal, and a number with no name
+/// is no answer.
+#[test]
+fn every_code_but_ok_owes_and_every_unknown_number_is_no_answer() {
+    for code in (-1..=14).chain([i32::MAX]) {
+        let mut rows = rows_answer(VolumeSealCode::Ok, true);
+        rows.volumes[0].code = code;
+        let mut seal = seal_answer(sealed_volume(VolumeSealCode::Ok));
+        seal.volumes[0].code = code;
+        assert_eq!(rows.nothing_owed(VOLUME, BOOT), code == 1, "{code}");
+        assert_eq!(seal.value_to_record(VOLUME).is_some(), code == 1, "{code}");
+        let known = (1..=13).contains(&code);
+        assert_eq!(rows.answered().is_some(), known, "rows {code}");
+        assert_eq!(seal.answered().is_some(), known, "seal {code}");
+    }
+}
+
+/// A code that the call cannot give is read, and is never a yes.
+#[test]
+fn a_code_of_another_kind_or_call_is_never_a_yes() {
+    let holding = VolumeSealCode::HoldingWrites;
+    let seal = seal_answer(sealed_volume(holding));
+    assert!(seal.answered().is_some());
+    assert_eq!(seal.value_to_record(VOLUME), None);
+    assert_eq!(seal.made_layer_size_bytes(VOLUME), None);
+    assert!(!seal.flush_failed(VOLUME));
+    let rows = rows_answer(holding, true);
+    assert!(rows.answered().is_some());
+    assert!(!rows.nothing_owed(VOLUME, BOOT));
+
+    for code in [
+        VolumeSealCode::FenceMismatch,
+        VolumeSealCode::CheckpointExists,
+    ] {
+        let test = test_answer(vec![tested(VOLUME, code.into())]);
+        assert!(test.answered().is_some(), "{code:?}");
+        assert!(!test.may_seal(VOLUME), "{code:?}");
+        assert!(!test.flush_failed(VOLUME), "{code:?}");
+    }
+}
+
+/// A volume ID that does not have the wire's one form must not let a
+/// second entry for the same volume hide behind the first.
+#[test]
+fn one_volume_in_two_spellings_is_not_a_whole_answer() {
+    let lower = "0000000a-000b-400c-800d-00000000000f";
+    let upper = lower.to_uppercase();
+    let entry = |volume_id: &str, code: VolumeSealCode, done| VolumeRows {
+        volume_id: volume_id.into(),
+        code: code.into(),
+        detail: String::new(),
+        done,
+    };
+    let mut two = rows_answer(VolumeSealCode::Ok, true);
+    two.volumes = vec![
+        entry(lower, VolumeSealCode::Ok, true),
+        entry(&upper, VolumeSealCode::UblkMgrFailed, false),
+    ];
+    let mut empty_id = rows_answer(VolumeSealCode::Ok, true);
+    empty_id.volumes = vec![entry("", VolumeSealCode::Ok, true)];
+
+    // (case, read as a whole answer, proves nothing owed for the volume)
+    let got = [
+        (
+            "two spellings",
+            two.answered().is_some(),
+            two.nothing_owed(lower, BOOT),
+        ),
+        (
+            "an empty volume_id",
+            empty_id.answered().is_some(),
+            empty_id.nothing_owed(lower, BOOT),
+        ),
+    ];
+    assert_eq!(
+        got,
+        [
+            ("two spellings", false, false),
+            ("an empty volume_id", false, false)
+        ]
+    );
+}
+
+/// A list with an entry that no reader can tie to a volume, or with one
+/// volume in two states, is not a known list.
+#[test]
+fn an_unstored_entry_with_no_readable_volume_makes_the_list_unknown() {
+    let other = "019d84bd-280d-7331-99c6-b63377f3a3a9";
+    let known = |volumes| {
+        let mut list = clear_list();
+        list.volumes = volumes;
+        list.is_known()
+    };
+    assert!(known(vec![unstored_entry(other, VOLUME, 1)]));
+    let got = [
+        ("empty volume_id", known(vec![unstored_entry(other, "", 1)])),
+        (
+            "volume_id 'volume'",
+            known(vec![unstored_entry(other, "volume", 1)]),
+        ),
+        (
+            "one volume in two states",
+            known(vec![
+                unstored_entry(other, VOLUME, 1),
+                unstored_entry(other, VOLUME, 2),
+            ]),
+        ),
+    ];
+    assert_eq!(
+        got,
+        [
+            ("empty volume_id", false),
+            ("volume_id 'volume'", false),
+            ("one volume in two states", false)
+        ]
+    );
+}
+
+/// A sandbox's own entry blocks the proof in every spelling of its ID.
+#[test]
+fn an_entry_of_this_sandbox_in_any_spelling_is_left() {
+    let sandbox: SandboxId = SANDBOX.parse().expect("sandbox id");
+    for spelling in [
+        SANDBOX.to_owned(),
+        SANDBOX.to_uppercase(),
+        format!("{{{SANDBOX}}}"),
+        format!("urn:uuid:{SANDBOX}"),
+        SANDBOX.replace('-', ""),
+        format!("{SANDBOX}\n"),
+    ] {
+        let mut list = clear_list();
+        list.volumes = vec![unstored_entry(&spelling, VOLUME, 2)];
+        assert!(!list.nothing_left(sandbox, BOOT), "{spelling:?}");
+    }
+}
+
+/// A point's name is 1 to 208 bytes of a plain name, `try_id` is
+/// counted in bytes, and a seal takes at most one point.
+#[test]
+fn a_name_is_1_to_208_bytes_and_an_artifact_is_never_a_name() {
+    use VolumeSealRequestError as E;
+
+    let named = |name: &str| {
+        let mut request = point_seal();
+        request.checkpoint_name = Some(name.into());
+        request.validate()
+    };
+    for length in [1, 208] {
+        assert_eq!(named(&"n".repeat(length)), Ok(()), "{length}");
+    }
+    for length in [0, 209, 255, 256] {
+        assert_eq!(
+            named(&"n".repeat(length)),
+            Err(E::CheckpointName),
+            "{length}"
+        );
+    }
+    for name in [".", "..", "a/b", "a\0b", "caf\u{e9}"] {
+        assert_eq!(named(name), Err(E::CheckpointName), "{name:?}");
+    }
+
+    let mut long_try = plain_seal();
+    long_try.try_id = "\u{20ac}".repeat(22);
+    assert_eq!(long_try.try_id.len(), 66);
+    assert_eq!(long_try.validate(), Err(E::TryId));
+
+    let mut both_empty = point_seal();
+    both_empty.checkpoint_name = Some(String::new());
+    both_empty.artifact_id = Some(String::new());
+    assert_eq!(both_empty.validate(), Err(E::TwoPoints));
+    assert_eq!(plain_seal().validate(), Ok(()));
+}
+
+/// A read of rows may ask for 30000 ms and not for 30001, by number,
+/// so that a change of the constant is seen.
+#[test]
+fn a_read_of_rows_takes_30000_ms_and_not_30001_by_number() {
+    let mut request = rows_request();
+    request.wait_ms = 30_000;
+    assert_eq!(request.validate(), Ok(()));
+    request.wait_ms = 30_001;
+    assert_eq!(request.validate(), Err(VolumeSealRequestError::Wait));
+}
+
+// Hand-written protobuf: a tag, then a varint or a length and its bytes.
+fn varint(mut value: u64, out: &mut Vec<u8>) {
+    while value >= 0x80 {
+        out.push((value & 0x7f) as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn num_field(field: u64, value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    varint(field << 3, &mut out);
+    varint(value, &mut out);
+    out
+}
+
+fn bytes_field(field: u64, value: impl AsRef<[u8]>) -> Vec<u8> {
+    let mut out = Vec::new();
+    varint((field << 3) | 2, &mut out);
+    varint(value.as_ref().len() as u64, &mut out);
+    out.extend_from_slice(value.as_ref());
+    out
+}
+
+/// Every field of the eight messages sits at the number that the wire
+/// text gives it, a `sandbox_id` that is not UTF-8 does not decode, and 2 is no
+/// outcome of the list.
+#[test]
+fn the_wire_numbers_are_the_ones_of_the_text() {
+    use prost::Message as _;
+
+    let test_request = [bytes_field(1, "s"), num_field(2, 1)].concat();
+    assert_eq!(
+        TestSandboxVolumeSealRequest::decode(test_request.as_slice()).unwrap(),
+        TestSandboxVolumeSealRequest {
+            sandbox_id: "s".into(),
+            flush: true,
+        }
+    );
+
+    let tested_bytes = [bytes_field(1, "v"), num_field(2, 12), bytes_field(3, "d")].concat();
+    let test_response = [num_field(1, 1), bytes_field(2, tested_bytes)].concat();
+    assert_eq!(
+        TestSandboxVolumeSealResponse::decode(test_response.as_slice()).unwrap(),
+        TestSandboxVolumeSealResponse {
+            outcome: 1,
+            volumes: vec![VolumeSealTest {
+                volume_id: "v".into(),
+                code: 12,
+                detail: "d".into(),
+            }],
+        }
+    );
+
+    // A seal with both points: the wire carries it, the check refuses it.
+    let fence = [bytes_field(1, "e"), bytes_field(2, "p")].concat();
+    let attach_bytes = [
+        bytes_field(1, "v"),
+        bytes_field(2, "o"),
+        num_field(3, u64::MAX),
+        num_field(4, 11),
+    ]
+    .concat();
+    let seal_request = [
+        bytes_field(1, "s"),
+        bytes_field(2, "t"),
+        bytes_field(3, "v"),
+        bytes_field(3, "w"),
+        bytes_field(4, "n"),
+        bytes_field(5, fence),
+        bytes_field(6, attach_bytes),
+        bytes_field(7, "a"),
+    ]
+    .concat();
+    assert_eq!(
+        SealSandboxVolumesRequest::decode(seal_request.as_slice()).unwrap(),
+        SealSandboxVolumesRequest {
+            sandbox_id: "s".into(),
+            try_id: "t".into(),
+            volume_ids: vec!["v".into(), "w".into()],
+            checkpoint_name: Some("n".into()),
+            execution_fence: Some(ExecutionFence {
+                execution_id: "e".into(),
+                previous_id: Some("p".into()),
+            }),
+            attaches: vec![SealVolumeAttach {
+                volume_id: "v".into(),
+                attach_operation_id: "o".into(),
+                attach_counter: u64::MAX,
+                serve_counter: 11,
+            }],
+            artifact_id: Some("a".into()),
+        }
+    );
+
+    let sealed_bytes = [
+        bytes_field(1, "v"),
+        num_field(2, 1),
+        bytes_field(3, "d"),
+        bytes_field(4, "l"),
+        num_field(5, 1),
+        num_field(6, 6),
+        num_field(7, 7),
+    ]
+    .concat();
+    let seal_response = [
+        num_field(1, 5),
+        bytes_field(2, sealed_bytes),
+        bytes_field(3, "b"),
+    ]
+    .concat();
+    assert_eq!(
+        SealSandboxVolumesResponse::decode(seal_response.as_slice()).unwrap(),
+        SealSandboxVolumesResponse {
+            outcome: 5,
+            volumes: vec![SealedVolume {
+                volume_id: "v".into(),
+                code: 1,
+                detail: "d".into(),
+                newest_layer_id: Some("l".into()),
+                sealed: true,
+                sealed_size_bytes: Some(6),
+                save_counter: Some(7),
+            }],
+            node_boot: "b".into(),
+        }
+    );
+
+    let rows_request_bytes = [
+        bytes_field(1, "s"),
+        bytes_field(2, "v"),
+        num_field(3, 2),
+        num_field(4, 9),
+    ]
+    .concat();
+    assert_eq!(
+        ReadSandboxVolumeRowsRequest::decode(rows_request_bytes.as_slice()).unwrap(),
+        ReadSandboxVolumeRowsRequest {
+            sandbox_id: "s".into(),
+            volume_ids: vec!["v".into()],
+            level: 2,
+            wait_ms: 9,
+        }
+    );
+
+    let rows_bytes = [
+        bytes_field(1, "v"),
+        num_field(2, 1),
+        bytes_field(3, "d"),
+        num_field(4, 1),
+    ]
+    .concat();
+    let rows_response = [
+        num_field(1, 1),
+        bytes_field(2, rows_bytes),
+        bytes_field(3, "b"),
+    ]
+    .concat();
+    assert_eq!(
+        ReadSandboxVolumeRowsResponse::decode(rows_response.as_slice()).unwrap(),
+        ReadSandboxVolumeRowsResponse {
+            outcome: 1,
+            volumes: vec![VolumeRows {
+                volume_id: "v".into(),
+                code: 1,
+                detail: "d".into(),
+                done: true,
+            }],
+            node_boot: "b".into(),
+        }
+    );
+
+    assert!(
+        crate::proto::ListUnstoredSandboxVolumesRequest {}
+            .encode_to_vec()
+            .is_empty()
+    );
+    let entry_bytes = [bytes_field(1, "s"), bytes_field(2, "v"), num_field(3, 2)].concat();
+    let list_response = [
+        num_field(1, 1),
+        bytes_field(2, entry_bytes),
+        num_field(3, 3),
+        num_field(4, 1),
+        bytes_field(5, "b"),
+    ]
+    .concat();
+    assert_eq!(
+        ListUnstoredSandboxVolumesResponse::decode(list_response.as_slice()).unwrap(),
+        ListUnstoredSandboxVolumesResponse {
+            outcome: 1,
+            volumes: vec![unstored_entry("s", "v", 2)],
+            unreadable_records: 3,
+            complete: true,
+            node_boot: "b".into(),
+        }
+    );
+
+    let not_utf8 = bytes_field(1, [0xff]);
+    TestSandboxVolumeSealRequest::decode(not_utf8.as_slice()).unwrap_err();
+    SealSandboxVolumesRequest::decode(not_utf8.as_slice()).unwrap_err();
+    ReadSandboxVolumeRowsRequest::decode(not_utf8.as_slice()).unwrap_err();
+
+    let two = ListUnstoredSandboxVolumesResponse::decode(num_field(1, 2).as_slice()).unwrap();
+    assert_eq!(
+        two.outcome(),
+        list_unstored_sandbox_volumes_response::Outcome::Unspecified
+    );
+}
+
+/// One volume answered twice, in the same spelling, makes no answer of
+/// a test, a seal or a read of rows.
+#[test]
+fn the_same_volume_twice_is_not_read_whole() {
+    let test = test_answer(vec![tested(VOLUME, 1), tested(VOLUME, 4)]);
+    assert_eq!(test.answered(), None);
+    assert!(!test.may_seal(VOLUME));
+
+    let mut seal = seal_answer(sealed_volume(VolumeSealCode::Ok));
+    seal.volumes
+        .push(sealed_volume(VolumeSealCode::UblkMgrFailed));
+    assert_eq!(seal.answered(), None);
+    assert_eq!(seal.value_to_record(VOLUME), None);
+
+    let mut rows = rows_answer(VolumeSealCode::Ok, true);
+    let again = rows.volumes[0].clone();
+    rows.volumes.push(again);
+    assert_eq!(rows.answered(), None);
+    assert!(!rows.nothing_owed(VOLUME, BOOT));
+}
+
+/// A node that could not read a record proves nothing is left for no
+/// sandbox, also when its list is empty and says complete.
+#[test]
+fn an_unreadable_record_means_something_may_be_left() {
+    let sandbox: SandboxId = SANDBOX.parse().expect("sandbox id");
+    let mut list = clear_list();
+    assert!(list.nothing_left(sandbox, BOOT));
+    for unreadable_records in [1, u32::MAX] {
+        list.unreadable_records = unreadable_records;
+        assert!(list.volumes.is_empty() && list.complete);
+        assert!(!list.nothing_left(sandbox, BOOT), "{unreadable_records}");
+    }
+}
+
+/// Proto3 sends no field for 0, so an absent serve number and 0 are one request.
+#[test]
+fn an_attach_with_no_serve_number_is_a_malformed_request() {
+    let mut request = point_seal();
+    request.attaches = vec![SealVolumeAttach {
+        volume_id: VOLUME.into(),
+        attach_operation_id: "op-attach".into(),
+        attach_counter: 1,
+        ..Default::default()
+    }];
+    assert_eq!(
+        request.validate().map_err(|error| error.to_string()),
+        Err("an attach has no serve_counter".to_owned())
+    );
+}
+
+#[test]
+fn another_serve_is_read_and_proves_nothing() {
+    let code = VolumeSealCode::ServeMismatch;
+    assert_eq!(i32::from(code), 13);
+
+    let test = test_answer(vec![tested(VOLUME, code.into())]);
+    assert!(test.answered().is_some());
+    assert!(!test.may_seal(VOLUME));
+    assert!(!test.flush_failed(VOLUME));
+
+    let seal = seal_answer(sealed_volume(code));
+    assert!(seal.answered().is_some());
+    assert_eq!(seal.value_to_record(VOLUME), None);
+    assert_eq!(seal.made_layer_size_bytes(VOLUME), None);
+    assert!(!seal.flush_failed(VOLUME));
+
+    let rows = rows_answer(code, true);
+    assert!(rows.answered().is_some());
+    assert!(!rows.nothing_owed(VOLUME, BOOT));
 }
