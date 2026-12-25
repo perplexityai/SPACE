@@ -256,6 +256,14 @@ fn record_space_api_route_token_authorization(
     crate::metrics::sandbox::worker::space_api_route_token_authorization(operation, result);
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Answers yes for the two per-sandbox host sockets a resident resume
+    /// dials: the net-gateway's policy confirmation and the spaced-host's
+    /// guest readiness wait.
+    pub(in crate::service) static RESUME_HOST_ANSWERS: ();
+}
+
 impl SandboxManagerService {
     pub(super) fn is_node_ctl_peer(peer: &AuthorizedUdsPeer) -> bool {
         peer.principal() == UdsPeerPrincipal::Service(user_names::SPACE_NODECTL)
@@ -954,12 +962,19 @@ impl SandboxManagerService {
         // Even nonblocking resume must check the current host/guest contract
         // before publishing Started. Paused restores defer their check here.
         let setup = async {
-            let ready = wait_ready_via_spaced_host(
+            let wait = wait_ready_via_spaced_host(
                 &sandbox.id,
                 Duration::from_secs(u64::from(ready_timeout_secs)),
                 "resume",
-            )
-            .await?;
+            );
+            #[cfg(test)]
+            let wait = async {
+                match RESUME_HOST_ANSWERS.try_with(|()| ()) {
+                    Ok(()) => Ok(Default::default()),
+                    Err(_) => wait.await,
+                }
+            };
+            let ready = wait.await?;
             configure_process_env_for_activation(
                 &self.db,
                 &sandbox.id,
@@ -1307,6 +1322,10 @@ impl SandboxManagerService {
         sandbox_id: &str,
         reason: &'static str,
     ) -> Result<(), Status> {
+        #[cfg(test)]
+        if RESUME_HOST_ANSWERS.try_with(|()| ()).is_ok() {
+            return Ok(());
+        }
         let sandbox = self.lookup_sandbox(sandbox_id)?;
         let Some((effective_policy, effective_policy_ref)) =
             self.effective_network_policy_for_wake(&sandbox).await?

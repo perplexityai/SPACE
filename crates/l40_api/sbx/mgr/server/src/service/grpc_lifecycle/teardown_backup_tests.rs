@@ -3733,3 +3733,190 @@ async fn a_suspend_never_records_no_slots_for_a_lost_record(
     })
     .await;
 }
+
+/// The record can go between a suspend's two looks, after the pause. The
+/// refusal then leaves the sandbox paused, whichever road asked, and Resume
+/// takes it back: no node-manager call ends or replaces its VM. The host's
+/// net-gateway and guest are stood in for, so this shows neither.
+#[rstest::rstest]
+#[case::suspend_rpc("rpc")]
+#[case::idle_suspend("idle")]
+#[case::pod_end_suspend("pod_end")]
+#[case::drain("drain")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_suspend_refused_after_the_pause_leaves_a_sandbox_resume_takes_back(
+    #[case] road: &'static str,
+) {
+    use super::pause_resume::GUEST_PREPARATION;
+    use super::retired_teardown_tests::{drain, with_cluster_api};
+    use crate::service::activation_support::internal_request;
+    use crate::service::auth_lookup::RESUME_HOST_ANSWERS;
+    use pplx_space_execution_spec::EmptyDiskSlots;
+    use pplx_space_node_mgr_client::proto as node;
+
+    let guest_flushes: super::pause_resume::GuestPreparation =
+        Arc::new(|_| Box::pin(async { Ok(()) }));
+    let cluster = with_cluster_api(BackupControlPlane::default(), async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let record = Arc::new(std::sync::OnceLock::<std::path::PathBuf>::new());
+        let fences = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let at_pause = (Arc::clone(&record), Arc::clone(&fences));
+        let at_resume = Arc::clone(&fences);
+        let fake = capture_node()
+            .unary("PauseSandbox", move |request: node::PauseSandboxRequest| {
+                // The first look passed and the second has not run yet.
+                std::fs::remove_file(at_pause.0.get().unwrap()).unwrap();
+                at_pause.1.lock().unwrap().push(request.execution_fence);
+                Ok(node::PauseSandboxResponse {})
+            })
+            .unary(
+                "ResumeSandbox",
+                move |request: node::ResumeSandboxRequest| {
+                    at_resume.lock().unwrap().push(request.execution_fence);
+                    Ok(node::ResumeSandboxResponse {})
+                },
+            );
+        let (mut service, node, sandbox) =
+            due_capture_service_on(fake, scratch.path(), &volume, SandboxState::Started);
+        service.config.empty_disk_slots = EmptyDiskSlots::new(2).unwrap();
+        let id = sandbox.to_string();
+        let sandbox_dir = service.cache_root().join(&id);
+        std::fs::create_dir_all(&sandbox_dir).unwrap();
+        let mut metadata = pplx_space_artifact_model::SandboxArtifactMetadata::new(
+            sandbox,
+            pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+                pplx_space_cpu_arch::Arch::X86_64,
+                vec![],
+            ),
+            "seed".parse().unwrap(),
+            None,
+        );
+        metadata.empty_disk_slots = EmptyDiskSlots::new(2).unwrap();
+        std::fs::write(
+            sandbox_dir.join("metadata.json"),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+        record.set(sandbox_dir.join("metadata.json")).unwrap();
+        let suspend = || {
+            service.suspend(internal_request(crate::proto::SuspendRequest {
+                sandbox_id: id.clone(),
+                blocking: true,
+                format: 0,
+            }))
+        };
+        let resume = || {
+            service.resume(internal_request(crate::proto::ResumeRequest {
+                sandbox_id: id.clone(),
+                blocking: true,
+                ready_timeout_secs: Some(1),
+                ..Default::default()
+            }))
+        };
+
+        let refused = match road {
+            "rpc" => Some(suspend().await.unwrap_err()),
+            "idle" => {
+                // The pass records the refusal; the row below is what it left.
+                let _ = Box::pin(service.run_due_auto_lifecycle(&id)).await;
+                None
+            }
+            "pod_end" => {
+                let generation =
+                    pplx_space_sandbox_model::ExecutionGeneration::new(GENERATION).unwrap();
+                crate::db::begin_teardown_suspend_operation(
+                    &service.db.lock().unwrap(),
+                    &id,
+                    generation,
+                )
+                .unwrap();
+                Some(
+                    service
+                        .drive_teardown_suspend(sandbox, generation, SandboxEventTrigger::System)
+                        .await
+                        .unwrap_err(),
+                )
+            }
+            "drain" => Some(service.refuse_first_drain_suspend(&id).await),
+            other => panic!("{other}"),
+        };
+        if let Some(refused) = refused {
+            assert!(
+                refused
+                    .message()
+                    .contains("cannot read the recorded empty disk slots"),
+                "{refused:?}"
+            );
+        }
+        let row = service.lookup_sandbox(&id).unwrap();
+        assert!(
+            row.state.is_unowned(SandboxState::Paused),
+            "{:?}",
+            row.state
+        );
+        assert!(
+            !node.calls().iter().any(|call| call == "CaptureVmState"),
+            "{:?}",
+            node.calls()
+        );
+
+        // A drain seals the node: no road back until it is cancelled.
+        if road == "drain" {
+            let sealed = resume().await.unwrap_err();
+            assert!(
+                sealed
+                    .message()
+                    .contains(crate::activation_seal::ACTIVATIONS_SEALED_MARKER),
+                "{sealed:?}"
+            );
+            service.activation_seal.unseal(&service.db, 1).unwrap();
+        }
+        resume().await.unwrap();
+
+        let row = service.lookup_sandbox(&id).unwrap();
+        assert!(
+            row.state.is_unowned(SandboxState::Started),
+            "{:?}",
+            row.state
+        );
+        let calls = node.calls();
+        assert_eq!(
+            calls,
+            [
+                "PauseSandbox",
+                "SyncGuest",
+                "PrepareSandboxArtifactDir",
+                "ResumeSandbox"
+            ]
+        );
+        {
+            let fences = fences.lock().unwrap();
+            assert_eq!(fences.len(), 2, "{calls:?}");
+            assert_eq!(fences[0], fences[1], "resume must address the paused VM");
+        }
+
+        // The record is still lost: the next suspend stops before the pause.
+        let again = suspend().await.unwrap_err();
+        assert!(
+            again
+                .message()
+                .contains("cannot read the recorded empty disk slots"),
+            "{again:?}"
+        );
+        let row = service.lookup_sandbox(&id).unwrap();
+        assert!(
+            row.state.is_unowned(SandboxState::Started),
+            "{:?}",
+            row.state
+        );
+        assert_eq!(fences.lock().unwrap().len(), 2);
+        drain(&service).await;
+    });
+    GUEST_PREPARATION
+        .scope(
+            guest_flushes,
+            RESUME_HOST_ANSWERS.scope((), Box::pin(cluster)),
+        )
+        .await;
+}
