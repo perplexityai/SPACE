@@ -275,19 +275,19 @@ fn check(request: &BuildRequest) -> Result<(), String> {
         }
     }
     // The pick refuses a list with such a sum, so no caller means it.
-    if request
+    let mappings = request
         .run
         .iter()
         .try_fold(0u64, |sum, layer| sum.checked_add(layer.mappings))
-        .is_none()
-    {
-        return Err("run.mappings: the sum is past a u64".to_owned());
-    }
-    if request
-        .least_gain
-        .is_some_and(|gain| !(1..=100).contains(&gain.per_cent))
-    {
-        return Err("least_gain.per_cent: not from 1 to 100".to_owned());
+        .ok_or("run.mappings: the sum is past a u64")?;
+    if let Some(gain) = request.least_gain {
+        if !(1..=100).contains(&gain.per_cent) {
+            return Err("least_gain.per_cent: not from 1 to 100".to_owned());
+        }
+        // The gain is measured against it, so it has to be that of this run.
+        if gain.run_mappings != mappings {
+            return Err("least_gain.run_mappings: not the sum of the run's mappings".to_owned());
+        }
     }
     Ok(())
 }

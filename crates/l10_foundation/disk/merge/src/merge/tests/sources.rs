@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 
-use super::support::{Call, Volume, config, digest_of, id, layer, six};
+use super::support::{Call, Fault, Volume, config, digest_of, id, layer, six};
 use crate::act::Outcome;
 use crate::{
     Act, ActKind, BuildOutcome, BuildRequest, Committed, Config, Decision, Error, JOB_FILE,
@@ -539,13 +539,13 @@ async fn the_result_of_an_act_in_flight_is_thrown_away_after_a_move() {
         let mut done = v.run(act).await;
         done.outcome = outcome;
         let file = |v: &Volume| fs::read(v.directory.path().join(JOB_FILE)).unwrap();
-        let before = (file(&v), v.files());
+        let before = (file(&v), bytes_of(&v));
         assert_eq!(
             v.merge().commit(done).unwrap(),
             (Committed::Moved, Status::NoJob),
             "{context}"
         );
-        assert_eq!((file(&v), v.files()), before, "{context}");
+        assert_eq!((file(&v), bytes_of(&v)), before, "{context}");
         assert_eq!(v.merge().status(), Status::NoJob, "{context}");
         assert!(!watched.has_changed().unwrap(), "{context}");
         if builds {
@@ -565,6 +565,51 @@ async fn the_result_of_an_act_in_flight_is_thrown_away_after_a_move() {
             assert!(v.decide().is_some(), "{context}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_moved_volume_refuses_a_drop_and_changes_no_file() {
+    for (register_asked, by_take_up) in [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let context = format!("register asked {register_asked}, by take_up {by_take_up}");
+        let mut v = Volume::new(six());
+        v.to(Stage::Built).await;
+        if register_asked {
+            // The call may have made a prepared row.
+            v.world.fail_next(Fault::Fail);
+            v.step().await;
+        }
+        assert_eq!(
+            v.job_file().unwrap()["register_asked"],
+            register_asked,
+            "{context}"
+        );
+        if by_take_up {
+            assert_eq!(v.restart_moved().unwrap(), TakeUp::Moved, "{context}");
+        } else {
+            v.merge().moved();
+        }
+        let job = v.merge().job();
+        let before = bytes_of(&v);
+
+        let dropped = v.merge().drop_job();
+        assert!(matches!(dropped, Err(Error::DropAfterMove)), "{context}");
+        // A cut of the run drops the job, so it is refused too.
+        let cut = v.merge().list_cut(&[id(5), id(6)]);
+        assert!(matches!(cut, Err(Error::DropAfterMove)), "{context}");
+
+        assert_eq!(v.merge().job(), job, "{context}");
+        assert_eq!(bytes_of(&v), before, "{context}");
+    }
+}
+
+#[tokio::test]
+async fn a_list_whose_mappings_sum_to_the_largest_u64_gets_a_job() {
+    let mut list = six();
+    list[0].mappings = u64::MAX - 1;
+    list[1].mappings = 1;
+    let mut v = Volume::new(list);
+    assert!(v.decide().is_some());
 }
 
 /// Every file of the volume's directory, with its bytes.
