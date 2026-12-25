@@ -27,4 +27,4 @@ pplx-space-node-mgr-protocol = { workspace = true }
 prost = { workspace = true }
 pplx-space-execution-common = { workspace = true, features = ["serde"] }
 pplx-space-tokio-runtime = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util"] }

@@ -1,12 +1,15 @@
 use std::convert::Infallible;
 use std::future::Future;
-use std::pin::Pin;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use pplx_space_node_mgr_protocol::volume_point::VolumePointRequestError;
 use prost::Message;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::OwnedReadHalf;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::yield_now;
 use tonic::body::Body;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
@@ -204,9 +207,8 @@ enum Answer {
     Reply(Reply),
     /// Sends nothing.
     Silent,
-    /// Starts the reply and never sends its message. The flag is set when the
-    /// node first asks for the message, which is after it starts the reply.
-    Stalls(Arc<AtomicBool>),
+    /// Starts the reply and never sends its message.
+    Stalls,
 }
 
 /// The method and the `grpc-timeout` of each request the node got, in order.
@@ -242,7 +244,7 @@ impl Service<http::Request<Body>> for FakeNode {
         Box::pin(async move {
             let mut grpc = tonic::server::Grpc::new(ReplyCodec);
             Ok(match answer {
-                Answer::Stalls(started) => grpc.server_streaming(Stall(started), request).await,
+                Answer::Stalls => grpc.server_streaming(Stall, request).await,
                 answer => grpc.unary(Once(answer), request).await,
             })
         })
@@ -263,13 +265,13 @@ impl tonic::server::UnaryService<ListSandboxVolumesRequest> for Once {
             match answer {
                 Answer::Status(code) => Err(Status::new(code, "injected")),
                 Answer::Reply(reply) => Ok(tonic::Response::new(reply)),
-                Answer::Silent | Answer::Stalls(_) => std::future::pending().await,
+                Answer::Silent | Answer::Stalls => std::future::pending().await,
             }
         })
     }
 }
 
-struct Stall(Arc<AtomicBool>);
+struct Stall;
 
 impl tonic::server::ServerStreamingService<ListSandboxVolumesRequest> for Stall {
     type Response = Reply;
@@ -277,19 +279,10 @@ impl tonic::server::ServerStreamingService<ListSandboxVolumesRequest> for Stall 
     type Future = BoxFuture<tonic::Response<Self::ResponseStream>, Status>;
 
     fn call(&mut self, _request: Request<ListSandboxVolumesRequest>) -> Self::Future {
-        let never: Self::ResponseStream = Box::pin(NeverSends(self.0.clone()));
-        Box::pin(async { Ok(tonic::Response::new(never)) })
-    }
-}
-
-struct NeverSends(Arc<AtomicBool>);
-
-impl tokio_stream::Stream for NeverSends {
-    type Item = Result<Reply, Status>;
-
-    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.0.store(true, Ordering::SeqCst);
-        Poll::Pending
+        Box::pin(async {
+            let never: Self::ResponseStream = Box::pin(tokio_stream::pending());
+            Ok(tonic::Response::new(never))
+        })
     }
 }
 
@@ -336,7 +329,7 @@ impl Decoder for ReplyCodec {
     }
 }
 
-fn client_of(answer: Answer) -> (NodeManagerGrpcClient, Received) {
+fn serve(answer: Answer) -> (SocketAddr, Received) {
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let address = incoming.local_addr().unwrap();
     let received = Received::default();
@@ -350,11 +343,19 @@ fn client_of(answer: Answer) -> (NodeManagerGrpcClient, Received) {
             .await
             .expect("serve the fake node");
     });
+    (address, received)
+}
+
+fn client_to(address: SocketAddr) -> NodeManagerGrpcClient {
     let channel = Channel::from_shared(format!("http://{address}"))
         .unwrap()
         .connect_lazy();
-    let client = NodeManagerGrpcClient::new(wrap_grpc_client_channel(channel));
-    (client, received)
+    NodeManagerGrpcClient::new(wrap_grpc_client_channel(channel))
+}
+
+fn client_of(answer: Answer) -> (NodeManagerGrpcClient, Received) {
+    let (address, received) = serve(answer);
+    (client_to(address), received)
 }
 
 fn run(test: impl Future<Output = ()>) {
@@ -489,6 +490,61 @@ fn a_bad_request_and_no_time_left_send_nothing() {
     });
 }
 
+/// The data of the PING that the relay sends behind a reply's headers.
+const PROBE: [u8; 8] = *b"headers?";
+
+/// One HTTP/2 frame: its 9 byte head and its payload.
+async fn read_frame(from: &mut OwnedReadHalf) -> std::io::Result<Vec<u8>> {
+    let mut frame = vec![0; 9];
+    from.read_exact(&mut frame).await?;
+    let length = u32::from_be_bytes([0, frame[0], frame[1], frame[2]]);
+    frame.resize(9 + length as usize, 0);
+    from.read_exact(&mut frame[9..]).await?;
+    Ok(frame)
+}
+
+/// Relays one connection to the node. The flag is set once the client has read
+/// the headers of a reply: it has then answered a PING sent behind them, and it
+/// reads frames in order.
+async fn relay(node: SocketAddr) -> (SocketAddr, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let headers_read = Arc::new(AtomicBool::new(false));
+    let read = headers_read.clone();
+    tokio::spawn(async move {
+        let (client, _) = listener.accept().await.unwrap();
+        let (mut from_client, mut to_client) = client.into_split();
+        let node = TcpStream::connect(node).await.unwrap();
+        let (mut from_node, mut to_node) = node.into_split();
+        let down = async {
+            while let Ok(frame) = read_frame(&mut from_node).await {
+                to_client.write_all(&frame).await.unwrap();
+                // A HEADERS frame that ends its block.
+                if frame[3] == 1 && frame[4] & 4 != 0 {
+                    let head = [0, 0, 8, 6, 0, 0, 0, 0, 0];
+                    let ping = [&head[..], &PROBE].concat();
+                    to_client.write_all(&ping).await.unwrap();
+                }
+            }
+        };
+        let up = async {
+            let mut preface = [0; 24];
+            from_client.read_exact(&mut preface).await.unwrap();
+            to_node.write_all(&preface).await.unwrap();
+            while let Ok(frame) = read_frame(&mut from_client).await {
+                // The answer to the relay's own PING stops here.
+                if frame[3] == 6 && frame[4] == 1 && frame[9..] == PROBE {
+                    read.store(true, Ordering::SeqCst);
+                } else {
+                    to_node.write_all(&frame).await.unwrap();
+                }
+            }
+        };
+        tokio::join!(down, up);
+    });
+    (address, headers_read)
+}
+
 // Runs the other tasks and reads the sockets. The test task stays runnable, so
 // the paused clock moves only when the test advances it.
 async fn turn() {
@@ -503,31 +559,37 @@ async fn a_call_with_no_answer_ends_at_its_time_limit_and_is_sent_once() {
     let tick = Duration::from_millis(1);
     for call in CALLS {
         for stalls in [false, true] {
-            let reply_started = Arc::new(AtomicBool::new(false));
             let answer = if stalls {
-                Answer::Stalls(reply_started.clone())
+                Answer::Stalls
             } else {
                 Answer::Silent
             };
-            let (mut client, received) = client_of(answer);
+            let (node, received) = serve(answer);
+            // Only a stalled reply has headers that the client must read.
+            let (address, headers_read) = if stalls {
+                let (address, headers_read) = relay(node).await;
+                (address, Some(headers_read))
+            } else {
+                (node, None)
+            };
+            let mut client = client_to(address);
             let started = tokio::time::Instant::now();
             let answered = tokio::spawn(async move { send(&mut client, call, true, limit).await });
             // Real time, only so that a request that never arrives fails.
             let real_start = Instant::now();
             while received.lock().unwrap().is_empty()
-                || (stalls && !reply_started.load(Ordering::SeqCst))
+                || headers_read
+                    .as_ref()
+                    .is_some_and(|read| !read.load(Ordering::SeqCst))
             {
-                assert!(
-                    !answered.is_finished(),
-                    "{call:?} ended before the node got it"
-                );
+                assert!(!answered.is_finished(), "{call:?} {stalls} ended too early");
                 assert!(
                     real_start.elapsed() < Duration::from_secs(5),
-                    "{call:?} did not arrive"
+                    "{call:?} {stalls} did not arrive"
                 );
                 yield_now().await;
             }
-            // The client reads the start of a stalled reply before time moves.
+            // What the client has read reaches the call.
             turn().await;
             assert_eq!(started.elapsed(), Duration::ZERO);
 
