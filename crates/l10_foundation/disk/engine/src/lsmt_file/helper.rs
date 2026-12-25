@@ -152,6 +152,26 @@ pub(super) fn parse_uuid_field(field: &[u8]) -> Option<Uuid> {
     Uuid::parse_str(s).ok()
 }
 
+/// The parent id in the header of the write file whose data file is `data_file`,
+/// read before the file is opened. It reads the header block and changes no file.
+///
+/// `None` is an empty field. The only other accepted text is the hyphenated one
+/// that a new file is given, up to the first zero byte.
+pub async fn read_rw_parent_uuid(data_file: &Arc<dyn VirtualFile>) -> Result<Option<Uuid>> {
+    let header = verify_ht(data_file, false, 0).await?;
+    let field = header.parent_uuid;
+    let text = field.split(|b| *b == 0).next().unwrap_or(&field);
+    if text.is_empty() {
+        return Ok(None);
+    }
+    std::str::from_utf8(text)
+        .ok()
+        .filter(|text| text.len() == uuid::fmt::Hyphenated::LENGTH)
+        .and_then(|text| Uuid::try_parse(text).ok())
+        .map(Some)
+        .context("the parent id of the header is not a hyphenated UUID")
+}
+
 fn fill_uuid_field(dst: &mut [u8], uuid: Option<Uuid>) {
     dst.fill(0);
     if let Some(u) = uuid {

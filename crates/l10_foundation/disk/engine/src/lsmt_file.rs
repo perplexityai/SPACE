@@ -11,7 +11,7 @@ mod stack;
 mod sys;
 mod types;
 
-pub use helper::{create_mappings_from_sparse, validate_rw_header_pair_paths};
+pub use helper::{create_mappings_from_sparse, read_rw_parent_uuid, validate_rw_header_pair_paths};
 pub use readonly::LSMTReadOnlyFile;
 pub use readwrite::{LSMTFile, write_sparse_upper};
 pub use stack::{create_file_rw, open_file_rw};

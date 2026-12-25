@@ -875,6 +875,11 @@ impl LSMTFile {
             .context(format!("layer_idx {layer_idx} out of range"))
     }
 
+    /// The count of the mappings of the write file, without those of the lower layers.
+    pub async fn mapping_count(&self) -> usize {
+        self.index.read().await.upper_len()
+    }
+
     pub fn get_lower_files(&self) -> Vec<Arc<dyn VirtualFile>> {
         self.layers.clone()
     }

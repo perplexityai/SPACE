@@ -6,7 +6,7 @@ use crate::lsmt_file::error::Result;
 use crate::lsmt_file::helper::{load_index_and_reset_tags, verify_ht};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::tests::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused};
-use crate::lsmt_file::{LSMTFile, LayerDescriptor, RwLayout, create_file_rw};
+use crate::lsmt_file::{LSMTFile, LayerDescriptor, RwLayout, create_file_rw, read_rw_parent_uuid};
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::SegmentMapping;
 use async_trait::async_trait;
@@ -50,6 +50,8 @@ struct Gate {
     /// The writes to go before the fault, and the fault.
     fault: Mutex<Option<(usize, Fault)>>,
     writes: AtomicUsize,
+    /// The calls of `truncate` and `sync`.
+    other_changes: AtomicUsize,
 }
 
 impl Gate {
@@ -61,6 +63,7 @@ impl Gate {
             release: Notify::new(),
             fault: Mutex::new(None),
             writes: AtomicUsize::new(0),
+            other_changes: AtomicUsize::new(0),
         })
     }
 
@@ -121,7 +124,13 @@ impl VirtualFile for Gate {
     }
 
     async fn truncate(&self, size: u64) -> Result<()> {
+        self.other_changes.fetch_add(1, Ordering::SeqCst);
         self.inner.truncate(size).await
+    }
+
+    async fn sync(&self) -> Result<()> {
+        self.other_changes.fetch_add(1, Ordering::SeqCst);
+        self.inner.sync().await
     }
 
     async fn seek_data(&self, offset: u64) -> Result<Option<u64>> {
@@ -585,4 +594,103 @@ async fn a_seal_of_a_file_of_4_tib_has_the_records_of_the_whole_file() {
         .map(SegmentMapping::offset)
         .collect();
     assert_eq!(offsets, [0, 2 * TIB / 512, 3 * TIB / 512]);
+}
+
+#[tokio::test]
+async fn the_count_of_mappings_is_that_of_the_write_file() {
+    let lower = Upper::created(RwLayout::LogStructured, SIZE).await;
+    let file = lower.open(vec![]).await.unwrap();
+    write_three(&file).await;
+    assert_eq!(file.mapping_count().await, 3);
+    file.close_seal().await.unwrap();
+
+    let upper = Upper::created(RwLayout::LogStructured, SIZE).await;
+    let file = upper.open(vec![lower.data.clone()]).await.unwrap();
+    assert_eq!(file.mapping_count().await, 0);
+    write_blocks(&file, &[0]).await;
+    assert_eq!(file.mapping_count().await, 1);
+}
+
+/// Puts `text` into the field of the parent id of the header in the data file of `upper`.
+fn set_parent_field(upper: &Upper, text: &[u8]) {
+    let mut data = fs::read(upper.data_path()).unwrap();
+    let (head, _) = data.split_at_mut(size_of::<HeaderTrailer>());
+    let mut header = HeaderTrailer::read_from_bytes(head).unwrap();
+    header.parent_uuid.fill(0);
+    let (start, _) = header.parent_uuid.split_at_mut(text.len());
+    start.copy_from_slice(text);
+    head.copy_from_slice(header.as_bytes());
+    fs::write(upper.data_path(), data).unwrap();
+}
+
+#[tokio::test]
+async fn the_parent_id_is_read_from_the_data_file_and_no_file_changes() {
+    for parent in [Some(PARENT), None] {
+        let upper = Upper::new();
+        let mut info = upper.info(RwLayout::LogStructured, SIZE);
+        info.parent_uuid = parent;
+        write_three(&create_file_rw(info).await.unwrap()).await;
+        // A torn record at the end of the index file, which an open would cut.
+        let mut index = fs::read(upper.index_path()).unwrap();
+        index.extend([7u8; 5]);
+        fs::write(upper.index_path(), &index).unwrap();
+        let data = fs::read(upper.data_path()).unwrap();
+
+        let gate = Gate::new(upper.data.clone());
+        let file: Arc<dyn VirtualFile> = gate.clone();
+        assert_eq!(read_rw_parent_uuid(&file).await.unwrap(), parent);
+
+        assert_eq!(gate.writes.load(Ordering::SeqCst), 0);
+        assert_eq!(gate.other_changes.load(Ordering::SeqCst), 0);
+        assert!(fs::read(upper.data_path()).unwrap() == data);
+        assert!(fs::read(upper.index_path()).unwrap() == index);
+    }
+}
+
+#[tokio::test]
+async fn only_a_hyphenated_uuid_is_a_parent_id() {
+    let upper = Upper::created(RwLayout::LogStructured, SIZE).await;
+    let file: Arc<dyn VirtualFile> = upper.data.clone();
+    let hyphenated = PARENT.hyphenated().to_string();
+
+    let uppercase = hyphenated.to_uppercase();
+    let with_rest = [&[0u8][..], b"rest"].concat();
+    for (field, parent) in [
+        (uppercase.as_bytes(), Some(PARENT)),
+        // The text ends at the first zero byte.
+        (with_rest.as_slice(), None),
+    ] {
+        set_parent_field(&upper, field);
+        assert_eq!(read_rw_parent_uuid(&file).await.unwrap(), parent);
+    }
+
+    let simple = PARENT.simple().to_string();
+    let (short, _) = hyphenated.split_at(35);
+    for field in [
+        simple.as_bytes(),
+        short.as_bytes(),
+        b"not a uuid",
+        &[0xff; 36],
+    ] {
+        set_parent_field(&upper, field);
+        assert_message(
+            &refused(read_rw_parent_uuid(&file).await),
+            "the parent id of the header is not a hyphenated UUID",
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_parent_id_of_a_file_with_no_header_is_refused() {
+    let upper = Upper::new();
+    let file: Arc<dyn VirtualFile> = upper.data.clone();
+    assert_message(
+        &refused(read_rw_parent_uuid(&file).await),
+        "failed to read file header.",
+    );
+    fs::write(upper.data_path(), vec![0u8; BLOCK as usize]).unwrap();
+    assert_message(
+        &refused(read_rw_parent_uuid(&file).await),
+        "header magic/type don't match",
+    );
 }
