@@ -226,23 +226,43 @@ pub(super) fn in_attempts<T>(
 
 /// Takes the lock on `file`, or fails with an error of the kind `TimedOut`
 /// when another holds it at `deadline`. The last request comes at the
-/// deadline or after it.
+/// deadline or after it: the clock is read before each request, so time
+/// that passes after a request does not count as that request's time.
 pub(super) fn lock_before(file: &File, deadline: Instant) -> Result<(), DriveError> {
     loop {
+        let last = clock() >= deadline;
         match file.try_lock() {
             Ok(()) => return Ok(()),
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(error)) => return Err(DriveError::Io(error)),
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        #[cfg(test)]
+        {
+            if let Some(step) = AFTER_A_REFUSED_REQUEST.take() {
+                step();
+            }
+        }
+        if last {
             return Err(DriveError::Io(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "another held the drive's lock at the deadline",
             )));
         }
+        let left = deadline.saturating_duration_since(clock());
         thread::sleep(left.min(LOCK_RETRY_INTERVAL));
     }
+}
+
+/// The time that `lock_before` reads its deadline against: the time of
+/// this host, or in a test build the time that the test set on this thread.
+fn clock() -> Instant {
+    #[cfg(test)]
+    {
+        if let Some(time) = TIME_OF_TEST.get() {
+            return time;
+        }
+    }
+    Instant::now()
 }
 
 #[cfg(test)]
@@ -253,6 +273,17 @@ thread_local! {
     /// open. What the host changes after that, the attempt finds by its
     /// look after the wait and in no other way.
     pub(super) static BEFORE_LOCK_WAITS: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+
+    /// Set by a test: what the next request of `lock_before` on this thread
+    /// that finds the lock held runs, once, when it has that answer. A test
+    /// holds the call up there.
+    pub(super) static AFTER_A_REFUSED_REQUEST: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+
+    /// Set by a test: the time that `lock_before` on this thread reads, in
+    /// the place of the time of the host.
+    pub(super) static TIME_OF_TEST: std::cell::Cell<Option<Instant>> =
         const { std::cell::Cell::new(None) };
 }
 

@@ -5,7 +5,9 @@ use std::sync::{Barrier, mpsc};
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::file::lock::{BEFORE_LOCK_WAITS, LOCK_ATTEMPTS, in_attempts};
+use crate::file::lock::{
+    AFTER_A_REFUSED_REQUEST, BEFORE_LOCK_WAITS, LOCK_ATTEMPTS, TIME_OF_TEST, in_attempts,
+};
 
 /// How long after the event that ends its wait a call of `lock_until` can
 /// take to be back: after the lock it waits for is let go, or after its
@@ -512,67 +514,31 @@ fn lock_until_takes_a_lock_that_is_let_go_soon_and_not_at_its_deadline() {
     );
 }
 
-/// The last request comes at the deadline or after it: a lock that is let
-/// go before the deadline is taken, also when that is after the request
-/// before the last one.
-///
-/// In a round, the first lock is held, a second call waits for it, and the
-/// first is dropped a few milliseconds before the deadline of the second.
-/// The round is valid when the drop was over before the deadline, and then
-/// the second call must have the lock. A round in which this thread was too
-/// late says nothing. The deadline moves by a millisecond from round to
-/// round, so the requests of the second call do not stay in one place
-/// before it.
+/// The last request comes at the deadline or after it. A call is held where
+/// it has the answer of a request that found the lock held. There its
+/// deadline passes, on a clock that the test sets, and the lock is let go.
+/// The call asks once more and takes it. No real time decides the result:
+/// by the clock of the host the deadline is an hour away.
 #[test]
-fn lock_until_takes_a_lock_that_is_let_go_just_before_its_deadline() {
-    const VALID_ROUNDS: usize = 20;
-    const MOST_ROUNDS: u64 = 400;
-
+fn lock_until_asks_again_when_its_deadline_passes_after_a_refused_request() {
     let host = Host::empty();
-    let mut valid = 0;
-    for round in 0..MOST_ROUNDS {
-        let first = host.lock();
-        let wait = Duration::from_millis(50 + round % 10);
-        let (opened, opens) = mpsc::channel();
-        let (answer, deadline, let_go_in_time) = std::thread::scope(|scope| {
-            let (told, deadlines) = mpsc::channel();
-            let host = &host;
-            let second = scope.spawn(move || {
-                BEFORE_LOCK_WAITS.set(Some(Box::new(move || opened.send(()).unwrap())));
-                let drive = host.drive();
-                let deadline = Instant::now() + wait;
-                told.send(deadline).unwrap();
-                drive.lock_until(deadline)
-            });
-            let deadline: Instant = deadlines.recv().unwrap();
-            if opens.recv_timeout(START_BOUND).is_err() {
-                drop(first);
-                panic!("the second call did not say that its files are open");
-            }
-            let let_go_at = deadline - Duration::from_millis(3);
-            let sleep_until = let_go_at - Duration::from_millis(2);
-            std::thread::sleep(sleep_until.saturating_duration_since(Instant::now()));
-            while Instant::now() < let_go_at {
-                std::hint::spin_loop();
-            }
-            drop(first);
-            let let_go_in_time = Instant::now() < deadline;
-            (second.join().unwrap(), deadline, let_go_in_time)
-        });
-        if let_go_in_time {
-            if let Err(error) = answer {
-                panic!(
-                    "round {round}, after {valid} valid rounds that passed: the lock was let \
-                     go before the deadline {deadline:?} and the call did not take it: {error:?}"
-                );
-            }
-            valid += 1;
-            if valid == VALID_ROUNDS {
-                return;
-            }
-        }
-    }
-    panic!("only {valid} valid rounds of {VALID_ROUNDS} in {MOST_ROUNDS} rounds");
+    let first = host.lock();
+    let deadline = Instant::now() + Duration::from_secs(3600);
+    AFTER_A_REFUSED_REQUEST.set(Some(Box::new(move || {
+        TIME_OF_TEST.set(Some(deadline));
+        drop(first);
+    })));
+    let answer = host.drive().lock_until(deadline);
+    TIME_OF_TEST.set(None);
+    assert!(
+        AFTER_A_REFUSED_REQUEST.take().is_none(),
+        "no request found the lock held"
+    );
+    assert!(
+        answer.is_ok(),
+        "the lock was let go before a request at the deadline or after it: {answer:?}"
+    );
+    assert!(is_held(&host));
 }
 
 /// An error of the request that does not say "held" is given back at once,
