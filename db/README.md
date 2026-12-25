@@ -609,11 +609,14 @@ node with many bound volumes cheap: that read returns each of their sandboxes.
 The build is one `CREATE INDEX CONCURRENTLY` statement in a
 `-- no-transaction` file, and the migrator does not retry it. It does not
 hold back a write to `volumes`. It waits for every transaction that has
-written `volumes` and is still open, and a wait past the lock timeout of the
-session ends it and leaves an INVALID index. The file names the steps to
-recover. The down drops the index and loses no data, so it goes through at
-any time; after the readers below are deployed it brings their scans of the
-table back.
+written `volumes` and is still open, and after that for every transaction in
+the database whose snapshot is older than its second scan. A wait past the lock
+timeout of the session ends it and leaves an INVALID index. The file names the
+steps to recover. The down drops the index and loses no data. Its
+`DROP INDEX CONCURRENTLY` waits for open transactions too, and one that stops
+can leave the index INVALID (`pg_index.indisvalid` is false): run the down
+statement again. After the readers below are deployed, a drop brings their
+scans of the table back.
 
 Roll out the binding of volumes in this order:
 
@@ -627,15 +630,19 @@ Roll out the binding of volumes in this order:
 A drain controller of a release before step 2 does not look at `volumes`, so
 it does not see a bound volume on a node that it drains. For the same reason
 a rollback of the code is free only while no volume is bound. This read-only
-query counts the bound volumes:
+query counts the volumes that are bound or still name a node:
 
 ```sql
-SELECT COUNT(*) FROM volumes WHERE bind_state <> 'available';
+SELECT COUNT(*) FROM volumes
+ WHERE bind_state <> 'available' OR node_id IS NOT NULL;
 ```
 
-Once that count is nonzero, stop the binding and free the bound volumes before
-a component of step 2 goes back to a release that does not read
-`volumes.node_id`.
+While that count is nonzero, a component of step 2 does not go back to a
+release that does not read `volumes.node_id`. Stop the binding and free the
+bound volumes. A free volume can still name a node, after a move that stopped
+or a release that may have left the write file there. The operator saves that
+file or gives it up on purpose, and releases the node, before the rollback is
+called safe. Clearing `node_id` alone does neither.
 
 ## UUID identifier generation
 

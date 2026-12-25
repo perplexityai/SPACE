@@ -13,12 +13,24 @@
 -- CONCURRENTLY avoids blocking concurrent volume writes during the index
 -- build. That makes this a single-statement `-- no-transaction` migration,
 -- which the migrator does not retry. A failed build can leave an INVALID index
--- behind with no history row. There is no IF NOT EXISTS, so a rerun fails on
--- that index instead of recording it as built. To recover, make sure that no
--- migrator is running and no build of this index is in progress, then run this
--- migration's down statement by hand and rerun
--- `space-db-migrator control-plane up`. Don't run `control-plane down` after a
--- failed up: it would roll back the previous recorded migration.
+-- behind with no history row. There is no IF NOT EXISTS so that a rerun fails
+-- on that index instead of skipping it and recording the migration as applied.
+-- To recover, first make sure that no run of the migrator is going (no
+-- migration Job is active), then look for this version in the migrator's
+-- history table, `_sqlx_migrations` (see db/README.md): `SELECT version FROM
+-- _sqlx_migrations WHERE version = 20261225121454;`. When the row is there,
+-- the migration is applied and these steps end here: do not drop the index.
+-- The migrator skips an applied version, so a drop and a second `up` would
+-- leave the database with no index, and `up` would not say so. When there is
+-- no row, read the migrator's report of INVALID indexes (see db/README.md).
+-- While it shows `in_progress` true for this index, a build may still be
+-- running, as after a killed Job: do not drop the index, wait for the
+-- statement to end, then check again. Then run this migration's down
+-- statement by hand (`DROP INDEX CONCURRENTLY IF EXISTS
+-- public.volumes_latest_operation_id_idx;`), whether the index is INVALID or
+-- valid, and rerun `space-db-migrator control-plane up`. Don't run
+-- `space-db-migrator control-plane down` after a failed up: this migration has
+-- no history row, so `down` would roll back the previous recorded migration.
 -- squawk-ignore require-lock-timeout, require-statement-timeout, prefer-robust-stmts
 CREATE INDEX CONCURRENTLY volumes_latest_operation_id_idx
     ON public.volumes USING btree (latest_operation_id);

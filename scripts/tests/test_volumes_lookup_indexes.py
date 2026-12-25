@@ -256,6 +256,22 @@ class VolumesLatestOperationIdIndexTest(unittest.TestCase):
         self.assertEqual(indexes_of_volumes(conn), indexes_before)
 
 
+class OperationIndexUpFileTest(unittest.TestCase):
+    def test_the_up_is_concurrent_and_refuses_an_index_that_is_there(self) -> None:
+        url = fresh_database(self, before=OP_VERSION)
+        # PostgreSQL refuses a concurrent build inside a transaction, so this
+        # fails if the file builds an index the blocking way.
+        with (
+            psycopg.connect(url) as conn,
+            self.assertRaises(psycopg.errors.ActiveSqlTransaction),
+        ):
+            conn.execute(OP_UP.read_text())
+        # A rerun over an index that a failed build left does not skip it.
+        apply_migrations(url, [OP_UP])
+        with self.assertRaises(psycopg.errors.DuplicateTable):
+            apply_migrations(url, [OP_UP])
+
+
 class VolumesNodeIdIndexTest(unittest.TestCase):
     def setUp(self) -> None:
         self.url = fresh_database(self, before=VERSION)
