@@ -387,6 +387,9 @@ pub trait ObjectStore: Send + Sync {
     /// Reads the entire object body into memory. Prefer
     /// [`Self::get_bytes_bounded`] so an unexpectedly large object cannot grow
     /// the buffer without bound; large blobs belong on [`Self::get_file`].
+    ///
+    /// The bytes count as the object's only after `Ok`: a call that fails
+    /// returns none of them.
     async fn get_bytes(
         &self,
         creds: &ObjectCredentials,
@@ -400,6 +403,9 @@ pub trait ObjectStore: Send + Sync {
     /// The default implementation delegates to [`Self::get_bytes`] and checks
     /// the returned length so in-memory test fakes need not override it;
     /// [`S3ObjectStore`] enforces the cap while streaming the response body.
+    ///
+    /// The bytes count as the object's only after `Ok`: a call that fails
+    /// returns none of them.
     async fn get_bytes_bounded(
         &self,
         creds: &ObjectCredentials,
@@ -428,6 +434,10 @@ pub trait ObjectStore: Send + Sync {
 
     /// Streams the object body to a file at `dst`. Returns the number of
     /// bytes written.
+    ///
+    /// What is at `dst` counts as the object only after `Ok`. After an error,
+    /// or a dropped call, `dst` may be missing, partial, or hold bytes that did
+    /// not pass the checks: do not use it.
     async fn get_file(
         &self,
         creds: &ObjectCredentials,
@@ -441,6 +451,10 @@ pub trait ObjectStore: Send + Sync {
     /// stream safely fall back to the plain download and report
     /// `streamed: false`, leaving the wire bytes at `dst` for the caller's
     /// legacy transform pass. The default implementation never streams.
+    ///
+    /// What is at `dst` counts, as the object or as its transform, only after
+    /// `Ok`. After an error, or a dropped call, `dst` may be missing, partial,
+    /// or hold bytes that did not pass the checks: do not use it.
     async fn get_file_streamed(
         &self,
         creds: &ObjectCredentials,
@@ -459,6 +473,12 @@ pub trait ObjectStore: Send + Sync {
     /// ETag, and falls back to streaming the single GET body directly into the
     /// sink for small objects. `make_sink` receives the object's wire size in
     /// bytes. Returns `(wire_bytes, transformed)`.
+    ///
+    /// The sink sees bytes before the call returns, before the whole body has
+    /// been checked: they count only after `Ok`. After an error, or a dropped
+    /// call, throw away what the sink received, and whatever it passed on must
+    /// not be taken for the object. [`FinishingWrite::finish`] says when the
+    /// sink is told that the body is complete.
     async fn get_streamed_to_writer(
         &self,
         _creds: &ObjectCredentials,
@@ -1161,6 +1181,8 @@ impl ObjectStore for S3ObjectStore {
         }
     }
 
+    /// The bytes count as the object's only after `Ok`: a call that fails
+    /// returns none of them.
     async fn get_bytes(
         &self,
         creds: &ObjectCredentials,
@@ -1187,6 +1209,8 @@ impl ObjectStore for S3ObjectStore {
             .map(|aggregated| aggregated.to_vec())
     }
 
+    /// The bytes count as the object's only after `Ok`: a call that fails
+    /// returns none of them.
     async fn get_bytes_bounded(
         &self,
         creds: &ObjectCredentials,
@@ -1421,6 +1445,9 @@ impl ObjectStore for S3ObjectStore {
         Ok(size)
     }
 
+    /// What is at `dst` counts as the object only after `Ok`. After an error,
+    /// or a dropped call, `dst` may be missing, partial, or hold bytes that did
+    /// not pass the checks: do not use it.
     async fn get_file(
         &self,
         creds: &ObjectCredentials,
@@ -1477,6 +1504,9 @@ impl ObjectStore for S3ObjectStore {
             .await
     }
 
+    /// What is at `dst` counts, as the object or as its transform, only after
+    /// `Ok`. After an error, or a dropped call, `dst` may be missing, partial,
+    /// or hold bytes that did not pass the checks: do not use it.
     async fn get_file_streamed(
         &self,
         creds: &ObjectCredentials,
@@ -1535,6 +1565,11 @@ impl ObjectStore for S3ObjectStore {
         Ok(StreamedGetFile::Fallback { bytes })
     }
 
+    /// The sink sees bytes before the call returns, before the whole body has
+    /// been checked: they count only after `Ok`. After an error, or a dropped
+    /// call, throw away what the sink received, and whatever it passed on must
+    /// not be taken for the object. [`FinishingWrite::finish`] says when the
+    /// sink is told that the body is complete.
     async fn get_streamed_to_writer(
         &self,
         creds: &ObjectCredentials,

@@ -775,3 +775,64 @@ async fn a_damaged_body_is_not_reported_as_a_stall() {
     let kinds: Vec<_> = recorder.failures().iter().map(|f| f.kind).collect();
     assert_eq!(kinds, [S3AttemptFailureKind::Other]);
 }
+
+/// What a sink received, and whether it was told that the body is complete.
+#[derive(Clone, Default)]
+struct Kept {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    finished: Arc<Mutex<bool>>,
+}
+
+impl std::io::Write for Kept {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.bytes
+            .lock()
+            .map_err(|_| std::io::Error::other("bytes"))?
+            .extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl FinishingWrite for Kept {
+    fn finish(self: Box<Self>) -> std::io::Result<bool> {
+        *self
+            .finished
+            .lock()
+            .map_err(|_| std::io::Error::other("finished"))? = true;
+        Ok(false)
+    }
+}
+
+/// A sink has every byte of a damaged body before the read fails, so it is
+/// the call's `Err`, with no `finish`, that says not to use them.
+#[tokio::test]
+async fn a_sink_is_not_finished_for_a_damaged_body() {
+    let endpoint = damaging(Wrong {
+        header: "x-amz-checksum-crc32c",
+        value: "3q2+7w==",
+        hex: "deadbeef",
+    })
+    .await;
+    let recorder = Arc::new(Recorder::default());
+    let timeouts = every_class(Duration::from_secs(15), Duration::from_secs(30));
+    let reads = store(timeouts, Duration::from_secs(5), &recorder);
+    let kept = Kept::default();
+    let sink = kept.clone();
+
+    reads
+        .get_streamed_to_writer(
+            &creds(),
+            target(&endpoint),
+            &Admit,
+            Box::new(move |_| Ok(Box::new(sink) as Box<dyn FinishingWrite>)),
+        )
+        .await
+        .expect_err("damaged data is refused");
+
+    assert_eq!(*kept.bytes.lock().expect("bytes"), DATA);
+    assert!(!*kept.finished.lock().expect("finished"));
+}

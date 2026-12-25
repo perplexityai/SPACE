@@ -116,8 +116,9 @@ impl S3ObjectStore {
     /// the shorter length, and [`ObjectStoreError::Get`], for its
     /// `Content-Range`, when it advertises none. A range that starts past the
     /// end is [`ObjectStoreError::Get`]. The caller knows the object's size
-    /// from `head` and asks only for bytes that exist. After any error `dst`
-    /// holds unspecified bytes.
+    /// from `head` and asks only for bytes that exist. What is in `dst`
+    /// counts only after `Ok`: after any error, or a dropped call, it holds
+    /// unspecified bytes.
     ///
     /// The text of an error names the key and the range that the caller
     /// gave. Of an answer of the store it says the HTTP status, the error
