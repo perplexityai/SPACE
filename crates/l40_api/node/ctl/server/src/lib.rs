@@ -61,6 +61,7 @@ mod outbound_retry;
 pub mod shutdown_events;
 mod twin_metadata_report;
 mod util;
+mod volume_ability_report;
 
 use cluster_reconcile_trigger::{ClusterReconcileTrigger, trigger_request_reason};
 #[cfg(any(test, feature = "test-support"))]
@@ -512,6 +513,8 @@ struct NodeCtlWorker {
     /// whose connection task runs on the test's runtime.
     node_manager: NodeManagerGrpcClient,
     orphan_inventory: Box<dyn OrphanInventoryObserver>,
+    /// What each published status says about S3-backed volumes comes from.
+    volume_parts: Arc<dyn volume_ability_report::VolumePartSources>,
     runtime_provisioning: Arc<facets::Provisioning>,
     /// The Kubernetes node-local controller when this node runs one.
     node_objects: Option<Box<dyn NodeObjectReconciles>>,
@@ -789,6 +792,7 @@ pub async fn run(
         network_pool_status_reader,
         node_manager: node_manager.clone(),
         orphan_inventory: Box::new(orphan_inventory::Observer::default()),
+        volume_parts: Arc::new(volume_ability_report::UnknownVolumeParts),
         runtime_provisioning: Arc::default(),
         #[cfg(feature = "kubernetes")]
         node_objects: kubernetes_controller
@@ -1861,8 +1865,15 @@ impl NodeCtlWorker {
             network_slots_total: scheduling.total,
             network_slots_leased: scheduling.leased,
             network_pool_max_slots: scheduling.max_slots,
-            node_ctl: Some(self.node_ctl_status_for_publish(twin_metadata_report::read().await)),
+            node_ctl: Some(self.node_ctl_status_for_publish(
+                twin_metadata_report::read().await,
+                self.serves_s3_volumes().await,
+            )),
         })
+    }
+
+    async fn serves_s3_volumes(&self) -> bool {
+        volume_ability_report::serves_s3_volumes(self.volume_parts.read().await)
     }
 
     async fn scheduling_status_for_publish(&self) -> SchedulingSnapshot {
@@ -2034,8 +2045,13 @@ impl NodeCtlWorker {
     }
 
     /// `reads_twin_metadata` is this node's template-manager's own report
-    /// ([`twin_metadata_report::read`]), carried in every outcome.
-    fn node_ctl_status_for_publish(&self, reads_twin_metadata: Option<bool>) -> NodeCtlStatus {
+    /// ([`twin_metadata_report::read`]), and `serves_s3_volumes` is
+    /// [`volume_ability_report`]'s answer; both are carried in every outcome.
+    fn node_ctl_status_for_publish(
+        &self,
+        reads_twin_metadata: Option<bool>,
+        serves_s3_volumes: bool,
+    ) -> NodeCtlStatus {
         let reconciliations = match read_reconciliation_statuses(&self.db) {
             Ok(reconciliations) => reconciliations,
             Err(error) => {
@@ -2046,7 +2062,7 @@ impl NodeCtlWorker {
                     reconciliations: Vec::new(),
                     sync_overrides: Vec::new(),
                     reads_twin_metadata,
-                    serves_s3_volumes: None,
+                    serves_s3_volumes: Some(serves_s3_volumes),
                 };
             }
         };
@@ -2060,7 +2076,7 @@ impl NodeCtlWorker {
                     reconciliations: Vec::new(),
                     sync_overrides: Vec::new(),
                     reads_twin_metadata,
-                    serves_s3_volumes: None,
+                    serves_s3_volumes: Some(serves_s3_volumes),
                 };
             }
         };
@@ -2070,7 +2086,7 @@ impl NodeCtlWorker {
             reconciliations,
             sync_overrides,
             reads_twin_metadata,
-            serves_s3_volumes: None,
+            serves_s3_volumes: Some(serves_s3_volumes),
         }
     }
 

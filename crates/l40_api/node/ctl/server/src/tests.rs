@@ -566,6 +566,7 @@ async fn worker_publishing_to(
         // its ticks.
         node_manager: pplx_space_node_mgr_client::lazy_unshared(),
         orphan_inventory,
+        volume_parts: Arc::new(volume_ability_report::UnknownVolumeParts),
         runtime_provisioning: Arc::default(),
         node_objects: Some(Box::new(RecordingNodeObjects(passes.clone()))),
         publisher,
@@ -587,7 +588,7 @@ async fn published_node_ctl_status_reports_the_node_status_poll_interval() {
     init_reconciliation_status(&db.lock().expect("lock node-ctl db"), configured_secs)
         .expect("reseed statuses");
 
-    let status = worker.node_ctl_status_for_publish(Some(true));
+    let status = worker.node_ctl_status_for_publish(Some(true), false);
     assert_eq!(
         pplx_space_node_api_client::node_status_freshness::reported_status_poll_interval(&status),
         Some(Duration::from_secs(configured_secs)),
@@ -597,10 +598,46 @@ async fn published_node_ctl_status_reports_the_node_status_poll_interval() {
     for report in [Some(false), None] {
         assert_eq!(
             worker
-                .node_ctl_status_for_publish(report)
+                .node_ctl_status_for_publish(report, false)
                 .reads_twin_metadata,
             report
         );
+    }
+}
+
+struct FixedVolumeParts(volume_ability_report::VolumeParts);
+
+#[tonic::async_trait]
+impl volume_ability_report::VolumePartSources for FixedVolumeParts {
+    async fn read(&self) -> volume_ability_report::VolumeParts {
+        self.0
+    }
+}
+
+/// The published node-ctl status says the node serves S3-backed volumes only
+/// when what the worker reads says every part does.
+#[tokio::test]
+async fn the_published_status_carries_the_s3_volume_ability() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut worker, _tx, _db, _passes) = timer_test_worker(dir.path()).await;
+    let every_part = volume_ability_report::VolumeParts {
+        sandbox_manager: Some(true),
+        node_manager: Some(true),
+        node_api: Some(true),
+        device_check: Some(true),
+    };
+    let one_part_unknown = volume_ability_report::VolumeParts {
+        device_check: None,
+        ..every_part
+    };
+    for (parts, serves) in [(every_part, true), (one_part_unknown, false)] {
+        worker.volume_parts = Arc::new(FixedVolumeParts(parts));
+        let published = worker
+            .node_status_for_publish()
+            .await
+            .and_then(|status| status.node_ctl)
+            .expect("a node-ctl status");
+        assert_eq!(published.serves_s3_volumes, Some(serves));
     }
 }
 
