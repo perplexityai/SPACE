@@ -456,6 +456,13 @@ impl NodeManager for NodeManagerService {
         NodeManagerService::list_unstored_sandbox_volumes(self, request).await
     }
 
+    async fn empty_sandbox_volume(
+        &self,
+        request: Request<crate::proto::EmptySandboxVolumeRequest>,
+    ) -> Result<Response<crate::proto::EmptySandboxVolumeResponse>, Status> {
+        NodeManagerService::empty_sandbox_volume(self, request).await
+    }
+
     async fn commit_attempt_disk(
         &self,
         request: Request<crate::proto::CommitAttemptDiskRequest>,

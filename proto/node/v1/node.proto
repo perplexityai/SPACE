@@ -175,6 +175,10 @@ service NodeManager {
   // sandbox. It only reads.
   rpc ListUnstoredSandboxVolumes(ListUnstoredSandboxVolumesRequest)
       returns (ListUnstoredSandboxVolumesResponse);
+  // Empty one volume of a stopped sandbox inside a rollback: take its disk
+  // out of its slot and remove the node's record of its attach, its points
+  // and its data on this node.
+  rpc EmptySandboxVolume(EmptySandboxVolumeRequest) returns (EmptySandboxVolumeResponse);
   // Make an attempt's disk clone (see LaunchDiskSource) the sandbox's
   // instance/ by atomically exchanging the two subvolumes. Unlike
   // RestoreInstanceSnapshot it runs while the VM runs, and requires the VM's
@@ -2033,6 +2037,57 @@ message DenyPortRequest {
   NetworkProtocol protocol = 3;
 }
 message DenyPortResponse {}
+
+// ─── Volume empty messages ─────────────────────────────────────────────
+
+message EmptySandboxVolumeRequest {
+  string sandbox_id = 1;
+  // The bare UUID of the volume, not its public ID, in lower case with hyphens.
+  string volume_id = 2;
+  // The id of this emptying, a UUID in lower case with hyphens, the same on a
+  // repeat.
+  string operation_id = 3;
+  // The command counter of the volume for this emptying, 1 or more and at most
+  // the largest signed 64-bit number. The node stores it before it removes
+  // anything. A repeat carries the same operation_id and counter. The node
+  // keeps the attach's counter and operation_id after the emptying, so that a
+  // late, older attach cannot bring the volume back and a repeat is
+  // recognised.
+  uint64 counter = 4;
+  // Must name the sandbox's execution. The sandbox must be stopped.
+  ExecutionFence execution_fence = 5;
+}
+
+message EmptySandboxVolumeResponse {
+  enum Outcome {
+    // Not an outcome. It proves nothing.
+    OUTCOME_UNSPECIFIED = 0;
+    // The disk is out of its slot, and the attach record, every point and all
+    // data of the volume on this node are gone. Also the answer for a volume
+    // that the node does not hold, and for a repeat of a finished emptying.
+    // It speaks of this node only. A record that the node cannot read is a
+    // failure, never this answer.
+    OUTCOME_VOLUME_EMPTIED = 1;
+    // A step ran and failed. With nothing_changed, the node's record holds the
+    // counter from before and nothing was removed. Without it, the counter may
+    // be stored and parts may be gone: the same request again is owed.
+    OUTCOME_EMPTY_FAILED = 2;
+    // Never sent by a node: a client's word for a lost reply.
+    OUTCOME_EMPTY_OUTCOME_UNKNOWN = 3;
+    // This node has no such call. Nothing changed.
+    OUTCOME_EMPTY_UNSUPPORTED = 4;
+    // execution_fence does not name the sandbox's execution. Nothing changed.
+    OUTCOME_EXECUTION_SUPERSEDED = 5;
+    // Nothing changed.
+    OUTCOME_SANDBOX_NOT_STOPPED = 6;
+    // The node's record holds a higher counter, or this counter under another
+    // operation_id: another command came first. Nothing changed.
+    OUTCOME_COUNTER_NOT_HIGHER = 7;
+  }
+  Outcome outcome = 1;
+  // Only with OUTCOME_EMPTY_FAILED. False proves nothing.
+  bool nothing_changed = 2;
+}
 
 // ─── Btrfs delegation messages ─────────────────────────────────────────
 

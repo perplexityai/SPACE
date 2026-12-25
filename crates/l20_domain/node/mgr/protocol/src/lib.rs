@@ -27,6 +27,7 @@ pub mod proto {
 
 pub mod capture_receipt;
 pub mod execution_fence;
+pub mod volume_empty;
 pub mod volume_point;
 pub mod volume_seal;
 pub mod volume_stamp;
