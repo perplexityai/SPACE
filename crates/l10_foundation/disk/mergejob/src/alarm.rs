@@ -23,6 +23,7 @@ pub enum Reason {
     NoDigest,
     Helper,
     Store,
+    OldAct,
 }
 
 impl Reason {
@@ -36,6 +37,7 @@ impl Reason {
             Self::NoDigest => "no_digest",
             Self::Helper => "helper",
             Self::Store => "store",
+            Self::OldAct => "old_act",
         }
     }
 }
@@ -55,6 +57,11 @@ impl Alarm {
     /// Jobs dropped in a row.
     pub(crate) fn drops(&self) -> u32 {
         self.drops
+    }
+
+    /// The reason of the alarm that holds.
+    pub(crate) fn stuck(&self) -> Option<Reason> {
+        self.sent.map(|(reason, _)| reason)
     }
 
     /// When an alarm that holds is sent next.
@@ -92,9 +99,12 @@ impl Alarm {
         layers: usize,
         start_above: usize,
         reason: Reason,
+        held_by_old_act: bool,
         now: Instant,
     ) {
-        let holds = layers >= ALARM_LAYERS || (self.drops >= ALARM_DROPS && layers > start_above);
+        let holds = held_by_old_act
+            || layers >= ALARM_LAYERS
+            || (self.drops >= ALARM_DROPS && layers > start_above);
         if !holds {
             self.sent = None;
             return;

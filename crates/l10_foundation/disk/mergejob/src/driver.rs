@@ -130,6 +130,22 @@ struct Flight {
     handle: AbortHandle,
 }
 
+/// The task of a volume's last act. A stopped act runs on until its task has
+/// really ended, so this outlives its flight and even its serving.
+struct Running {
+    task: AbortHandle,
+    /// When the act's time is over.
+    until: Instant,
+    /// Spawned by an earlier call of `run`, which no join tells this one of.
+    orphan: bool,
+}
+
+impl Running {
+    fn goes_on(&self) -> bool {
+        !self.task.is_finished()
+    }
+}
+
 struct Volume {
     epoch: u64,
     ended: Arc<AtomicBool>,
@@ -316,6 +332,12 @@ pub struct Driver<L, H, R, U> {
     /// The serving of a volume that `moved` named before the driver looked at
     /// it. Taken after `volumes`, never before it.
     moved_early: Mutex<HashMap<Uuid, u64>>,
+    /// Nothing starts for a volume while its task here goes on. Taken after
+    /// `volumes`, never before it.
+    running: Mutex<HashMap<Uuid, Running>>,
+    /// Where the acts run, if a test sets it.
+    #[cfg(test)]
+    pub(crate) acts_on: Mutex<Option<tokio::runtime::Handle>>,
     /// Wakes the task after a call of the caller.
     called: Notify,
 }
@@ -346,6 +368,9 @@ where
             config,
             volumes: Mutex::default(),
             moved_early: Mutex::default(),
+            running: Mutex::default(),
+            #[cfg(test)]
+            acts_on: Mutex::default(),
             called: Notify::new(),
         }
     }
@@ -358,6 +383,9 @@ where
         // The acts of an earlier call of this method are gone.
         for volume in self.state().values_mut() {
             volume.flight = None;
+        }
+        for running in self.running().values_mut() {
+            running.orphan = true;
         }
         loop {
             // A change that came while another wake was taken, or during a
@@ -384,6 +412,11 @@ where
                     if wake.is_some() => {}
             }
         }
+    }
+
+    /// Why the merge of `volume` is stuck, if its alarm held at the last look.
+    pub fn stuck(&self, volume: Uuid) -> Option<Reason> {
+        self.state().get(&volume).and_then(|v| v.alarm.stuck())
     }
 
     /// The merged layer that a seal of `volume` may put in its run's place.
@@ -508,6 +541,10 @@ where
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn running(&self) -> MutexGuard<'_, HashMap<Uuid, Running>> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Looks at every served volume, the fullest list first.
     fn pass(&self, acts: &mut JoinSet<Ended>, now: Instant) {
         // Only a note that was there before the list of volumes was asked
@@ -523,6 +560,7 @@ where
             }
             keep
         });
+        self.running().retain(|_, running| running.goes_on());
         let mut order: Vec<(usize, Uuid)> = Vec::with_capacity(served.len());
         for volume in served {
             self.lists
@@ -558,7 +596,14 @@ where
         if (served.moved || told == Some(served.epoch)) && !volume.moved {
             volume.mark_moved();
         }
-        if volume.flight.is_none() && volume.due.is_some_and(|due| due <= now) {
+        let (busy, late) = self.running().get(&id).map_or((false, false), |running| {
+            let busy = running.goes_on();
+            (
+                busy,
+                busy && volume.flight.is_none() && running.until <= now,
+            )
+        });
+        if !busy && volume.flight.is_none() && volume.due.is_some_and(|due| due <= now) {
             if volume.merge.is_none() {
                 self.take_up(id, served, volume);
             }
@@ -569,6 +614,7 @@ where
         if !volume.moved {
             let layers = served.list.len();
             let reason = match volume.blocked {
+                _ if late => Reason::OldAct,
                 Blocked::NoRun if layers >= self.config.pick.size_rule_off_from => Reason::Points,
                 Blocked::Unproven => Reason::NoDigest,
                 blocked => volume.alarm.known().unwrap_or(match blocked {
@@ -577,9 +623,10 @@ where
                     _ => Reason::Stops,
                 }),
             };
+            let start_above = self.config.pick.start_above;
             volume
                 .alarm
-                .check(id, layers, self.config.pick.start_above, reason, now);
+                .check(id, layers, start_above, reason, late, now);
         }
     }
 
@@ -667,7 +714,8 @@ where
             uploader: Arc::clone(&self.uploader),
             failure: Mutex::default(),
         };
-        let handle = acts.spawn(async move {
+        let until = Instant::now() + kind.limit();
+        let act = async move {
             let done = tokio::time::timeout(kind.limit(), act.run(&ports, &ports, &ports))
                 .await
                 .ok();
@@ -678,11 +726,30 @@ where
                 done,
                 failure,
             }
-        });
+        };
+        let handle = self.spawn(acts, act);
+        let running = Running {
+            task: handle.clone(),
+            until,
+            orphan: false,
+        };
+        self.running().insert(id, running);
         volume.flight = Some(Flight {
             task: handle.id(),
             handle,
         });
+    }
+
+    fn spawn(
+        &self,
+        acts: &mut JoinSet<Ended>,
+        act: impl Future<Output = Ended> + Send + 'static,
+    ) -> AbortHandle {
+        #[cfg(test)]
+        if let Some(runtime) = &*self.acts_on.lock().unwrap() {
+            return acts.spawn_on(act, runtime);
+        }
+        acts.spawn(act)
     }
 
     fn finished(&self, ended: Result<(Id, Ended), JoinError>) {
@@ -819,11 +886,24 @@ where
     /// When to look again if nothing else happens: at the next retry or the
     /// next send of an alarm. With neither, the task only waits to be woken.
     fn wake(&self, now: Instant) -> Option<Instant> {
-        self.state()
-            .values()
-            .flat_map(|volume| {
+        let state = self.state();
+        let running = self.running();
+        state
+            .iter()
+            .flat_map(|(id, volume)| {
                 let retry = volume.due.filter(|_| volume.flight.is_none());
-                [retry, volume.alarm.again()]
+                // A stopped act that goes on: say so when its time is over.
+                let held = running
+                    .get(id)
+                    .filter(|r| r.goes_on() && volume.flight.is_none() && !volume.has_ended())
+                    .map(|r| {
+                        if r.orphan {
+                            now + Duration::from_secs(1)
+                        } else {
+                            r.until
+                        }
+                    });
+                [retry, held, volume.alarm.again()]
             })
             .flatten()
             .filter(|at| *at > now)

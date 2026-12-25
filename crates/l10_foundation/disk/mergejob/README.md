@@ -8,7 +8,7 @@
 
 `with_served` calls back under the lock that guards the volume's list, and the driver takes its own lock inside that call. So a caller may hold its list lock while it calls a method of `Driver`. The driver puts the result of an act back inside that call too, so a serving cannot end between the check of its flag and the write. It takes no other order of the two.
 
-`Helper::build` and `Uploader::upload` must end their work when their future is dropped. The driver drops an act at its time limit, at a volume that moved, at a volume that left and at one that is served anew. A volume served anew is taken up again, and its alarm counts start again.
+`Helper::build` and `Uploader::upload` must end their work when their future is dropped. The driver drops an act at its time limit, at a volume that moved, at a volume that left and at one that is served anew. A volume served anew is taken up again, and its alarm counts start again. A dropped act runs on until its task has really ended. Until then the driver takes up, decides and starts nothing for that volume, also for a next serving of it; other volumes go on.
 
 The driver also drops the act of a serving whose `ended` flag is set. Such a serving that stays in the list is driven no more: no act, no try, no call, no file write and no alarm. The next serving needs a new flag; one that is given a set flag is not driven either.
 
@@ -52,7 +52,8 @@ The driver sets these limits by dropping the act's future; the merge crate has n
 One ERROR line and one count of the metric `space_volume_merge_stuck`, when
 
 - the list has 200 layers or more, or
-- 3 jobs in a row were dropped and the list is above 64 layers. A refused list version counts as a drop, although the job is kept for its next try.
+- 3 jobs in a row were dropped and the list is above 64 layers. A refused list version counts as a drop, although the job is kept for its next try, or
+- an act that the driver dropped has not ended when its time limit, counted from its start, is over.
 
 It is sent again every 15 minutes while it holds, and at once when its reason changes. A merge that the record adopted clears the count of drops. The metric is tagged with `reason` only. The line carries the volume, the layer count and the reason.
 
@@ -66,5 +67,6 @@ It is sent again every 15 minutes while it holds, and at once when its reason ch
 | `no_digest` | The digest of layers of the run is not known. |
 | `helper` | The build failed or ran past its limit, or it waits for the gate. |
 | `store` | A call to the record or the store failed, the job or the list could not be used, or an offer is not taken. |
+| `old_act` | A dropped act has not ended within its time limit, and the volume waits for it. |
 
 The counts are in memory. After a start of the process the layer count alone raises the alarm, until a failure or a drop is seen again. A volume that moved raises none.

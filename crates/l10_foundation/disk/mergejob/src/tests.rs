@@ -16,7 +16,7 @@ use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
 use crate::stand_in::{Call, LIST_VERSION, Mode, Process, World, volume};
-use crate::{ALARM_LAYERS, ALARM_METRIC, Driver, Error, ServedLists};
+use crate::{ALARM_LAYERS, ALARM_METRIC, CALL_LIMIT, Driver, Error, Reason, ServedLists};
 
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -1001,6 +1001,63 @@ async fn a_serving_given_a_flag_that_is_set_is_not_driven() {
     world.next_epoch_with_the_same_flag(one);
     pass(180 * MINUTE).await;
     assert_eq!(traces(&world, one), before);
+    process.stop().await;
+}
+
+// The acts run on a runtime that only this test turns, so a stopped act ends
+// when the test says so.
+#[tokio::test(start_paused = true)]
+async fn nothing_starts_for_a_volume_until_its_stopped_act_has_ended() {
+    // Leaked: a failed assert must not drop a runtime inside this one.
+    let acts: &'static _ = Box::leak(Box::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap(),
+    ));
+    let turn = || {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                acts.block_on(async {
+                    for _ in 0..10 {
+                        tokio::task::yield_now().await;
+                    }
+                });
+            });
+        });
+    };
+    let world = World::new();
+    let (one, two) = (volume(1), volume(2));
+    world.serve(one, 70);
+    world.set(one, Call::Register, Mode::Hang);
+    let process = world.start_with_acts_on(Some(acts.handle().clone()));
+    // The build, then the register that hangs.
+    for _ in 0..2 {
+        pass(SECOND).await;
+        turn();
+    }
+    assert_eq!(world.times(one, Call::Register).len(), 1);
+
+    world.serve_anew(one);
+    world.serve(two, 100);
+    pass(SECOND).await;
+    // The new serving has no job yet; the other volume has.
+    assert!(world.files(one).is_empty());
+    assert!(!world.files(two).is_empty());
+    assert_eq!(process.driver.stuck(one), None);
+
+    pass(CALL_LIMIT).await;
+    assert_eq!(process.driver.stuck(one), Some(Reason::OldAct));
+    assert!(world.files(one).is_empty());
+
+    for _ in 0..2 {
+        turn();
+        pass(SECOND).await;
+    }
+    turn();
+    assert_eq!(world.dropped(one, Call::Register).len(), 1);
+    assert_eq!(world.times(one, Call::Build).len(), 2);
+    assert_eq!(process.driver.stuck(one), None);
     process.stop().await;
 }
 

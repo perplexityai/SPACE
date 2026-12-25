@@ -17,6 +17,7 @@ use pplx_space_disk_merge::{
     UploadRequest, Uploader, merged_file_name,
 };
 use tempfile::TempDir;
+use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -204,6 +205,10 @@ impl World {
     }
 
     pub(crate) fn start(self: &Arc<Self>) -> Process {
+        self.start_with_acts_on(None)
+    }
+
+    pub(crate) fn start_with_acts_on(self: &Arc<Self>, acts: Option<Handle>) -> Process {
         let driver = Arc::new(Driver::new(
             Arc::clone(self),
             Arc::clone(self),
@@ -213,6 +218,7 @@ impl World {
             HelperGate::new(NonZeroUsize::MIN),
             Config::default(),
         ));
+        *driver.acts_on.lock().unwrap() = acts;
         let running = Arc::clone(&driver);
         let task = tokio::spawn(async move { running.run().await });
         Process { driver, task }
