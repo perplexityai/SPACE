@@ -70,7 +70,7 @@ use aws_smithy_types::timeout::TimeoutConfig;
 use tracing::{debug, info, warn};
 
 use crate::failure::{
-    NO_ANSWER, REQUEST_ID_HEADER, cause_chain, shown_error_code, shown_upload_id,
+    CHECKSUM_MISMATCH, NO_ANSWER, REQUEST_ID_HEADER, cause_chain, shown_error_code, shown_upload_id,
 };
 use crate::{S3Operation, StoreFailure, is_s3_rate_limited};
 
@@ -485,14 +485,20 @@ pub(crate) fn classify_attempt_failure<E>(
 
 /// Classifies why reading a response body failed.
 ///
-/// A transport failure carries an `io::Error` in its source chain: hyper
+/// A body that does not match its checksum arrived in full and is damaged:
+/// it is [`S3AttemptFailureKind::Other`], an unreadable body. Neither the
+/// connection nor a stall ended it.
+///
+/// Otherwise, a transport failure carries an `io::Error` in its source chain: hyper
 /// reports a reset, a closed connection, and a body that ends before its
 /// `Content-Length` that way. The other producer on this path is download
 /// stalled-stream protection, whose error type is private to
 /// aws-smithy-runtime, so a body failure without an I/O source is a stall
 /// cut.
 pub(crate) fn classify_body_read_failure(error: &ByteStreamError) -> S3AttemptFailureKind {
-    if has_source::<std::io::Error>(error) {
+    if any_source(error, |error| error.to_string().contains(CHECKSUM_MISMATCH)) {
+        S3AttemptFailureKind::Other
+    } else if has_source::<std::io::Error>(error) {
         S3AttemptFailureKind::Io
     } else {
         S3AttemptFailureKind::StalledStream

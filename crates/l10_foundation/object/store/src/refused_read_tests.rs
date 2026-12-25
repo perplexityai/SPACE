@@ -19,6 +19,7 @@ use pplx_space_metrics_emit::test_capture::capture_counters_guard;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 
+use crate::metrics::S3AttemptFailureKind;
 use crate::refused_request_tests::store_that_logs;
 use crate::test_support::{Recorder, every_class, serve, store, target};
 use crate::{
@@ -751,4 +752,26 @@ async fn a_read_with_a_wrong_checksum_is_refused_as_damaged(
             assert!(!text.contains(value), "{read:?}: {value:?} in {text:?}");
         }
     }
+}
+
+/// A damaged body is not a stalled one: the attempt report says so.
+#[tokio::test]
+async fn a_damaged_body_is_not_reported_as_a_stall() {
+    let endpoint = damaging(Wrong {
+        header: "x-amz-checksum-crc32c",
+        value: "3q2+7w==",
+        hex: "deadbeef",
+    })
+    .await;
+    let recorder = Arc::new(Recorder::default());
+    let timeouts = every_class(Duration::from_secs(15), Duration::from_secs(30));
+    let reads = store(timeouts, Duration::from_secs(5), &recorder);
+
+    reads
+        .get_bytes(&creds(), target(&endpoint))
+        .await
+        .expect_err("damaged data is refused");
+
+    let kinds: Vec<_> = recorder.failures().iter().map(|f| f.kind).collect();
+    assert_eq!(kinds, [S3AttemptFailureKind::Other]);
 }

@@ -64,7 +64,7 @@ const CAUSE_MARKS: &[u8] = b" .,:;()[]'_-/";
 const HEX_LIKE_WORDS: [&str; 4] = ["add", "bad", "Bad", "be"];
 
 /// In the text of the SDK for a body that does not match its checksum.
-const CHECKSUM_MISMATCH: &str = "checksum mismatch";
+pub(crate) const CHECKSUM_MISMATCH: &str = "checksum mismatch";
 
 /// Stands for that text, and ends the chain.
 const DAMAGED_BODY: &str = "body checksum mismatch: the data read is damaged";
