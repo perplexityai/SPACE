@@ -325,3 +325,34 @@ async fn a_cold_start_over_an_unreadable_record_boots_the_setting(#[case] settin
     assert_eq!(booted_slots(&fixture, &error), setting, "{error:?}");
     shut_down(fixture).await;
 }
+
+/// The way out of a lost record is a stop and a start. A draining node refuses
+/// that start until its drain is cancelled.
+#[tokio::test]
+async fn a_start_refused_on_a_draining_node_goes_on_after_the_cancel() {
+    use crate::proto::drain_node_request::{Cancel, Drain, Op};
+    let fixture = fixture(EmptyDiskSlots::new(2).unwrap());
+    let drain_node = async |op| {
+        let request =
+            crate::service::activation_support::internal_request(crate::proto::DrainNodeRequest {
+                generation: 1,
+                op: Some(op),
+            });
+        fixture.service.drain_node(request).await.unwrap();
+    };
+    drain_node(Op::Drain(Drain { evacuate: false })).await;
+
+    let refused = cold_start(&fixture).await;
+
+    assert!(
+        refused.message().contains("refusing the cold activation"),
+        "{refused:?}"
+    );
+    assert!(fixture.asks.launched.lock().unwrap().is_empty());
+
+    drain_node(Op::Cancel(Cancel {})).await;
+    let error = cold_start(&fixture).await;
+
+    assert_eq!(booted_slots(&fixture, &error), 2, "{error:?}");
+    shut_down(fixture).await;
+}

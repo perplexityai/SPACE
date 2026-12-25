@@ -301,6 +301,88 @@ async fn template_snapshot_without_a_slot_record_is_refused_before_checkpointing
     }
 }
 
+/// The record is read again after the capture. One lost in between refuses
+/// the base snapshot and leaves the sandbox paused.
+#[tokio::test]
+async fn a_template_lost_record_during_its_capture_refuses_the_base_snapshot() {
+    use crate::node_manager_transport::fake::FakeNodeManager;
+    use crate::service::tests::service_tests::insert_test_sandbox;
+    use pplx_space_accounts::SandboxOwnerKind;
+    use pplx_space_node_mgr_client::proto::{CaptureVmStateRequest, CaptureVmStateResponse};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Paused);
+    crate::db::update_user(
+        &conn,
+        &id,
+        SandboxOwnerKind::TemplateManager.reserved_owner().unwrap(),
+    )
+    .unwrap();
+    let sandbox_dir = scratch.path().join("cache").join(&id);
+    std::fs::create_dir_all(&sandbox_dir).unwrap();
+    let record = sandbox_dir.join("metadata.json");
+    let metadata = pplx_space_artifact_model::SandboxArtifactMetadata::new(
+        id.parse().unwrap(),
+        pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+            pplx_space_cpu_arch::Arch::X86_64,
+            vec![],
+        ),
+        "seed".parse().unwrap(),
+        None,
+    );
+    std::fs::write(&record, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    let node = FakeNodeManager::default()
+        .unary("CaptureVmState", move |request: CaptureVmStateRequest| {
+            let dir = std::path::PathBuf::from(request.storage.unwrap().directory.unwrap());
+            for file in ["memory", "vmstate"] {
+                std::fs::write(dir.join(file), file).unwrap();
+            }
+            std::fs::remove_file(&record).unwrap();
+            Ok(CaptureVmStateResponse {})
+        })
+        .serve();
+    let service = SandboxManagerService::new_with_config(
+        conn,
+        crate::service::SandboxManagerServiceOptions {
+            node_manager: node.connector(),
+            ..crate::service::SandboxManagerServiceOptions::for_test_in(scratch.path())
+        },
+        crate::config::SandboxConfig {
+            empty_disk_slots: pplx_space_execution_spec::EmptyDiskSlots::new(2).unwrap(),
+            ..Default::default()
+        },
+    );
+
+    let error = service
+        .create_template_base_snapshot(internal_request(CreateTemplateBaseSnapshotRequest {
+            sandbox_id: id.clone(),
+            vcpu: 1,
+            memory_mib: 128,
+            cache_partition: None,
+        }))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error:?}");
+    assert!(
+        error.message().starts_with(&format!(
+            "template base snapshot refused: cannot read the recorded empty disk slots of sandbox {id}: "
+        )),
+        "{error:?}"
+    );
+    assert_eq!(
+        service.lookup_sandbox(&id).unwrap().state,
+        SandboxStatus::from(SandboxState::Paused)
+    );
+    assert!(
+        !sandbox_dir
+            .join("template-snapshot-staging/1vcpu-128mib")
+            .exists()
+    );
+}
+
 fn sandbox_state(conn: &crate::db::Connection, id: &str) -> SandboxStatus {
     crate::db::get_sandbox(conn, id).unwrap().unwrap().state
 }

@@ -3630,3 +3630,106 @@ async fn an_upload_polls_the_transfers_a_concurrent_handoff_staged_before_a_publ
     })
     .await;
 }
+
+/// A suspend reads the record again for the slot count its snapshot records.
+/// One lost since the first look refuses before the capture, where the VM can
+/// stay paused. One lost during the capture changes nothing: the count was read
+/// before it. Neither is a count of zero.
+#[rstest::rstest]
+#[case::before_the_capture("SyncGuest", 2, None)]
+#[case::during_the_capture("CaptureVmState", 2, Some(2))]
+#[case::no_slot_given("SyncGuest", 0, Some(0))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_suspend_never_records_no_slots_for_a_lost_record(
+    #[case] lost_at: &'static str,
+    #[case] setting: u8,
+    #[case] recorded: Option<u8>,
+) {
+    use super::retired_teardown_tests::{drain, with_cluster_api};
+    use pplx_space_execution_spec::EmptyDiskSlots;
+    use pplx_space_node_mgr_client::proto as node;
+
+    with_cluster_api(BackupControlPlane::default(), async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let record = Arc::new(std::sync::OnceLock::<std::path::PathBuf>::new());
+        let lose = {
+            let record = Arc::clone(&record);
+            move |at: &str| {
+                if at == lost_at {
+                    std::fs::remove_file(record.get().unwrap()).unwrap();
+                }
+            }
+        };
+        let lose_at_sync = lose.clone();
+        let fake = capture_node()
+            .unary("SyncGuest", move |_: node::SyncGuestRequest| {
+                lose_at_sync("SyncGuest");
+                Ok(node::SyncGuestResponse {})
+            })
+            .unary(
+                "CaptureVmState",
+                move |request: node::CaptureVmStateRequest| {
+                    let dir = std::path::PathBuf::from(request.storage.unwrap().directory.unwrap());
+                    for file in ["memory", "vmstate", "rootfs.ext4"] {
+                        std::fs::write(dir.join(file), file).unwrap();
+                    }
+                    lose("CaptureVmState");
+                    Ok(node::CaptureVmStateResponse {})
+                },
+            );
+        let (mut service, node, sandbox) =
+            due_capture_service_on(fake, scratch.path(), &volume, SandboxState::Paused);
+        service.config.empty_disk_slots = EmptyDiskSlots::new(setting).unwrap();
+        let id = sandbox.to_string();
+        let sandbox_dir = service.cache_root().join(&id);
+        std::fs::create_dir_all(&sandbox_dir).unwrap();
+        let mut metadata = pplx_space_artifact_model::SandboxArtifactMetadata::new(
+            sandbox,
+            pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+                pplx_space_cpu_arch::Arch::X86_64,
+                vec![],
+            ),
+            "seed".parse().unwrap(),
+            None,
+        );
+        metadata.empty_disk_slots = EmptyDiskSlots::new(2).unwrap();
+        std::fs::write(
+            sandbox_dir.join("metadata.json"),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+        record.set(sandbox_dir.join("metadata.json")).unwrap();
+
+        let outcome = Box::pin(service.run_due_auto_lifecycle(&id)).await;
+
+        let snapshot = canonical_suspend_snapshot_dir(&sandbox_dir).join("snapshot.json");
+        let row = service.lookup_sandbox(&id).unwrap();
+        match recorded {
+            None => {
+                assert!(
+                    !node.calls().iter().any(|call| call == "CaptureVmState"),
+                    "{outcome:?}: {:?}",
+                    node.calls()
+                );
+                assert!(!snapshot.exists(), "{outcome:?}");
+                assert!(
+                    row.state.is_unowned(SandboxState::Paused),
+                    "{:?}",
+                    row.state
+                );
+            }
+            Some(count) => {
+                let written: crate::snapshot_upload::SnapshotMeta =
+                    serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
+                assert_eq!(
+                    written.execution.unwrap().empty_disk_slots(),
+                    EmptyDiskSlots::new(count).unwrap(),
+                    "{outcome:?}"
+                );
+            }
+        }
+        drain(&service).await;
+    })
+    .await;
+}

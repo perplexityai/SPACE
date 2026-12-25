@@ -1093,14 +1093,15 @@ impl SandboxManagerService {
 
     /// Refuses a full capture of `sandbox` where this node gives it empty
     /// disk slots and its record cannot say how many it has: a snapshot
-    /// without the count restores without those drives. To be called before
-    /// the capture changes anything.
+    /// without the count restores without those drives. Otherwise gives the
+    /// count. Called before the capture changes anything, and again by the
+    /// suspend, donor clone and base snapshot for the count they record.
     fn refuse_capture_without_slot_count(
         &self,
         sandbox: &crate::db::SandboxRow,
         refused: &str,
         way_out: &str,
-    ) -> Result<(), Status> {
+    ) -> Result<pplx_space_execution_spec::EmptyDiskSlots, Status> {
         let id = &sandbox.id;
         let path = crate::snapshot_scheduler::sandbox_metadata_path_in(self.cache_root(), id);
         crate::snapshot_scheduler::empty_disk_slots_of_sandbox(
@@ -1110,10 +1111,31 @@ impl SandboxManagerService {
         )
         .map_err(|error| {
             Status::failed_precondition(format!(
-                "{refused} {id}: {error}; no snapshot was taken; {way_out}"
+                "{refused} {id}: {error}; no snapshot was saved; {way_out}"
             ))
-        })?;
-        Ok(())
+        })
+    }
+
+    fn refuse_donor_clone_without_slot_count(
+        &self,
+        donor: &crate::db::SandboxRow,
+    ) -> Result<pplx_space_execution_spec::EmptyDiskSlots, Status> {
+        self.refuse_capture_without_slot_count(
+            donor,
+            "clone refused: cannot read the recorded empty disk slots of pool donor",
+            "delete the pool sandbox",
+        )
+    }
+
+    fn refuse_base_snapshot_without_slot_count(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+    ) -> Result<pplx_space_execution_spec::EmptyDiskSlots, Status> {
+        self.refuse_capture_without_slot_count(
+            sandbox,
+            "template base snapshot refused: cannot read the recorded empty disk slots of sandbox",
+            crate::snapshot_scheduler::STOP_AND_START,
+        )
     }
 
     /// [`Self::refuse_capture_without_slot_count`] for a suspend: the Suspend
@@ -1121,7 +1143,7 @@ impl SandboxManagerService {
     fn refuse_suspend_without_slot_count(
         &self,
         sandbox: &crate::db::SandboxRow,
-    ) -> Result<(), Status> {
+    ) -> Result<pplx_space_execution_spec::EmptyDiskSlots, Status> {
         self.refuse_capture_without_slot_count(
             sandbox,
             "suspend refused: cannot read the recorded empty disk slots of sandbox",

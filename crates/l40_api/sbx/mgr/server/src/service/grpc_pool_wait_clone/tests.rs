@@ -1290,3 +1290,61 @@ async fn a_donor_without_a_record_is_captured_where_the_node_gives_no_slot() {
     assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
     assert!(donor.captured(), "{:?}", donor.node.calls());
 }
+
+/// The donor's record is read again after its capture. One lost in between
+/// refuses the clone where the node gives slots.
+#[tokio::test]
+async fn a_donor_lost_record_during_its_capture_is_not_read_as_no_slots() {
+    use crate::db::test_fixtures::state_write_fixtures::{assert_unchanged, snapshot};
+    use crate::node_manager_transport::fake::FakeNodeManager;
+    use pplx_space_node_mgr_client::proto::{
+        CaptureVmStateRequest, CaptureVmStateResponse, CloneCapabilitiesRequest,
+        CloneCapabilitiesResponse,
+    };
+
+    for (setting, refused) in [(2, true), (0, false)] {
+        let record = serde_json::to_vec(&pplx_space_artifact_model::SandboxArtifactMetadata::new(
+            SandboxId::new(),
+            pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+                pplx_space_cpu_arch::Arch::X86_64,
+                vec![],
+            ),
+            "seed".parse().unwrap(),
+            None,
+        ))
+        .unwrap();
+        let mut donor = PausedDonor::new(setting, Some(&record));
+        let directory = donor.cache.path().join(&donor.donor);
+        let path = directory.join("metadata.json");
+        let node = FakeNodeManager::default()
+            .unary("GetCloneCapabilities", |_: CloneCapabilitiesRequest| {
+                Ok(CloneCapabilitiesResponse::default())
+            })
+            .unary("CaptureVmState", move |_: CaptureVmStateRequest| {
+                std::fs::remove_file(&path).unwrap();
+                Ok(CaptureVmStateResponse {})
+            })
+            .serve();
+        donor.service.node_manager = node.connector();
+        donor.node = node;
+        let before = snapshot(&donor.service.db.lock().unwrap());
+
+        let status = donor.clone_from().await;
+
+        let identity = directory.join("snapshot").join("runtime.json");
+        assert!(donor.captured(), "setting {setting}: {status:?}");
+        assert_eq!(
+            status.message().starts_with(&format!(
+                "clone refused: cannot read the recorded empty disk slots of pool donor {}: ",
+                donor.donor
+            )),
+            refused,
+            "setting {setting}: {status:?}"
+        );
+        assert_eq!(identity.exists(), !refused, "setting {setting}: {status:?}");
+        if refused {
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+            assert_unchanged("lost record", &before, &donor.service.db.lock().unwrap());
+        }
+    }
+}

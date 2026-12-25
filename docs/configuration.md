@@ -618,15 +618,29 @@ is for the whole cluster.
 
 A checkpoint of a VM with slots is complete only when its `runtime.json` holds
 the count. When the node's setting gives the sandbox a count above 0 and the
-sandbox's `metadata.json` is missing or cannot be read, a checkpoint, a suspend,
-a clone of a pool donor and a template's base snapshot are refused, and no
-snapshot is taken. A suspend has by then finished or cancelled a guest update
-that was waiting. A node drain reports such a sandbox as one it cannot make
-durable. Stopping and starting the sandbox writes the record again with the
-node's setting as the count, so the sandbox can come back with fewer slots than
-it had; a pool donor is deleted. When the count is known and `runtime.json`
-cannot be written, the checkpoint fails and its directory is removed. With no
-slots, a checkpoint goes as before.
+sandbox's `metadata.json` is missing or cannot be read, a checkpoint, a
+suspend, a clone of a pool donor and a template's base snapshot are refused,
+and no snapshot is saved. A suspend of a running sandbox has by then finished
+or cancelled a guest update that was waiting; a paused sandbox with one waiting
+is refused for that first, and a resume settles it. A node drain reports such a
+sandbox as one it cannot make durable.
+
+Stopping and starting the sandbox writes the record again with the node's
+setting as the count, so the sandbox can come back with fewer slots than it
+had. A stop ends the VM and what is in its memory is lost. On a draining node,
+undrain the node and let the cancel finish before the stop and the start: a
+drain doesn't move a stopped sandbox, and the node refuses to start one. Or
+delete the sandbox, and its disk with it. A pool donor is deleted.
+
+When the count is known and `runtime.json` cannot be written, the checkpoint
+fails and its directory is removed. With no slots, a checkpoint goes as before.
+
+A suspend, a donor clone and a base snapshot read the record again for the
+count they record, so one lost between the two reads is refused too: a suspend
+before its capture, a clone and a base snapshot after it. The VM is left
+paused. After a refused clone the donor's `snapshot/` directory keeps the
+captured files, with no new `runtime.json`. A refused base snapshot removes its
+staged files.
 
 One case is not covered: the setting is 0, the VM has slots from an earlier boot
 or restore, and its `metadata.json` is missing or cannot be read. The capture is

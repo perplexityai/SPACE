@@ -561,7 +561,7 @@ async fn a_suspend_without_a_record_is_refused_before_the_pause() {
             );
             // What the refusal left done, and what its way out costs.
             for said in [
-                "; no snapshot was taken; ",
+                "; no snapshot was saved; ",
                 "can come back with fewer slots than it has now",
                 "a guest update that was waiting, if any, was finished or cancelled",
             ] {
