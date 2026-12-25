@@ -857,9 +857,49 @@ fn feed_on_release(
     let writer = std::thread::spawn(move || {
         // Both ends of the wait, a drop and the bound, lead to the write.
         let _ = released.recv_timeout(STALL);
-        std::fs::write(pipe, OWNED_TOKEN).expect("write the token into the pipe");
+        // A token is kept for a second under the time the file had when the
+        // read began. The delay gives the file a later time, so that the next
+        // call reads the pipe again.
+        let fed = feed_once_read(&pipe, Duration::from_millis(50));
+        fed.join().expect("the writer of the pipe");
     });
     (release, writer)
+}
+
+/// Writes the test token into `pipe` `delay` after a reader has opened it, so
+/// the read takes `delay` or more, however late it starts.
+fn feed_once_read(pipe: &std::path::Path, delay: Duration) -> std::thread::JoinHandle<()> {
+    let pipe = pipe.to_owned();
+    std::thread::spawn(move || {
+        // Opening a pipe to write waits for its reader.
+        let writer = std::fs::OpenOptions::new().write(true).open(pipe);
+        let mut writer = writer.expect("open the pipe");
+        std::thread::sleep(delay);
+        std::io::Write::write_all(&mut writer, OWNED_TOKEN.as_bytes())
+            .expect("write the token into the pipe");
+    })
+}
+
+/// Runs `call`, whose token read does not end, against the paused clock: it
+/// still runs just before [`SHORT_TIME`] and has ended just after it. The
+/// clock does not move by itself while the read runs, so only this moves it.
+async fn end_at_the_limit<T>(call: impl Future<Output = T>) -> T {
+    let step = Duration::from_millis(5);
+    let real = Instant::now();
+    let mut call = std::pin::pin!(call);
+    let mut poll = async || std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+    assert!(poll().await.is_pending(), "ended before any time passed");
+    tokio::time::advance(SHORT_TIME - step).await;
+    assert!(poll().await.is_pending(), "ended before its limit");
+    tokio::time::advance(step * 2).await;
+    let Poll::Ready(answer) = poll().await else {
+        panic!("still runs after its limit");
+    };
+    // A read on the thread of the runtime would hold the call until the pipe
+    // is written, after [`STALL`].
+    let real = real.elapsed();
+    assert!(real < SLACK, "the call held the thread for {real:?}");
+    answer
 }
 
 #[tokio::test]
@@ -873,36 +913,28 @@ async fn a_volume_call_whose_token_read_stalls_ends_in_time_and_is_never_sent() 
     let settle = Duration::from_millis(200);
 
     let (release, writer) = feed_on_release(&pipe);
-    let started = Instant::now();
-    let call = client.attach_volume_once(attach_request(), SHORT_TIME);
-    let attach = tokio::time::timeout(HUNG, call).await.expect("it ends");
-    let took = started.elapsed();
+    tokio::time::pause();
+    let attach = end_at_the_limit(client.attach_volume_once(attach_request(), SHORT_TIME)).await;
     let at_the_end = requests();
     drop(release);
     writer.join().expect("the writer of the pipe");
+    // A request on its way needs real time to arrive.
+    tokio::time::resume();
     tokio::time::sleep(settle).await;
     let later = requests();
-    assert!(
-        took >= SHORT_TIME && took < SHORT_TIME + SLACK,
-        "attach took {took:?}, requests at the worker: {later}"
-    );
     assert_eq!(attach, Ok(ATTACH_UNKNOWN));
     assert_eq!((at_the_end, later), (0, 0));
 
     let (release, writer) = feed_on_release(&pipe);
-    let started = Instant::now();
-    let call = client.detach_volume_once(detach_request(), SHORT_TIME);
-    let detach = tokio::time::timeout(HUNG, call).await.expect("it ends");
-    let took = started.elapsed();
+    tokio::time::pause();
+    let detach = end_at_the_limit(client.detach_volume_once(detach_request(), SHORT_TIME)).await;
     let at_the_end = requests();
     drop(release);
     writer.join().expect("the writer of the pipe");
+    // A request on its way needs real time to arrive.
+    tokio::time::resume();
     tokio::time::sleep(settle).await;
     let later = requests();
-    assert!(
-        took >= SHORT_TIME && took < SHORT_TIME + SLACK,
-        "detach took {took:?}, requests at the worker: {later}"
-    );
     assert_eq!(detach, Ok(DETACH_UNKNOWN));
     assert_eq!((at_the_end, later), (0, 0));
 }
@@ -949,6 +981,39 @@ async fn a_token_read_inside_the_time_limit_leaves_the_call_its_limit() {
         ]
     );
     assert_eq!(*worker.authorizations.lock().unwrap(), [true, true]);
+
+    // The calls above cannot tell a wait that the read has cut from a wait of
+    // the whole limit. Measure the wait after the read on the paused clock,
+    // which does not move while the read runs, on a connection never made.
+    // The read stays real: the client times it with the standard clock.
+    tokio::time::pause();
+    let mut client = client_never_connected();
+    let limit = Duration::from_secs(10);
+    let delay = Duration::from_millis(100);
+    // The read leaves at most `limit - delay`.
+    let most = limit - delay / 2;
+
+    let writer = feed_once_read(&pipe, delay);
+    let before = tokio::time::Instant::now();
+    let attach = client.attach_volume_once(attach_request(), limit).await;
+    let waited = before.elapsed();
+    assert_eq!(attach, Ok(ATTACH_UNKNOWN));
+    assert!(
+        waited > limit / 2 && waited < most,
+        "attach waited {waited:?} after the read"
+    );
+    writer.join().expect("the writer of the pipe");
+
+    let writer = feed_once_read(&pipe, delay);
+    let before = tokio::time::Instant::now();
+    let detach = client.detach_volume_once(detach_request(), limit).await;
+    let waited = before.elapsed();
+    assert_eq!(detach, Ok(DETACH_UNKNOWN));
+    assert!(
+        waited > limit / 2 && waited < most,
+        "detach waited {waited:?} after the read"
+    );
+    writer.join().expect("the writer of the pipe");
 }
 
 #[tokio::test]

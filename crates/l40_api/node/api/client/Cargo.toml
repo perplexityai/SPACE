@@ -57,6 +57,6 @@ http-body-util = { workspace = true }
 hyper-util = { workspace = true, features = ["tokio"] }
 pplx-space-test-env = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "net", "rt", "sync"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "test-util"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tower = { workspace = true }
