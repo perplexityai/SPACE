@@ -8,7 +8,7 @@ use crate::file::{self, Loaded, TEMPORARY_NAME};
 use crate::queue::Entry;
 use crate::test_support::{
     NOW, fill_with_names, id, inode, input, job_dir, layer, name, order, point_at, sandbox,
-    take_synced,
+    set_rows_in, take_synced,
 };
 use crate::{
     Act, Durability, Error, InputError, JobDir, LayerId, MAX_POINTS, Report, Step, UnsentPoint,
@@ -228,6 +228,71 @@ fn a_dropped_name_given_again_stays_dropped() {
         let report = acknowledge_dropped(&dir, &none, &record, NOW).unwrap();
         assert_eq!(report.dropped_points, [], "cut: {cut}");
     }
+}
+
+#[test]
+fn a_repeated_cut_takes_out_a_name_given_for_the_cut_layer() {
+    let (_temporary, dir) = job_dir();
+    let one = [layer(1)];
+    note(&dir, &input(&one), None, NOW).unwrap();
+    let none = input(&[]);
+    list_cut(&dir, &none, &[id(1)], NOW).unwrap();
+    // The crate cannot tell that the layer was cut, so it takes the name.
+    assert_eq!(give(&dir, &none, 1, "k", Some(1)), "ok");
+    assert_eq!(owing(&dir, &none).0, ["k/1"]);
+    let report = list_cut(&dir, &none, &[id(1)], NOW).unwrap();
+    let taken = [UnsentPoint {
+        sandbox: sandbox(1),
+        name: name("k"),
+        order: order(1),
+        layer: Some(id(1)),
+    }];
+    assert_eq!(report.dropped_points, taken);
+    assert_eq!(owing(&dir, &none).0, [] as [String; 0]);
+}
+
+#[test]
+fn an_older_list_undoes_a_newer_one() {
+    let (_temporary, dir) = job_dir();
+    let two = [layer(1), layer(2)];
+    let one = [layer(1)];
+    assert_eq!(give(&dir, &input(&two), 1, "k", Some(2)), "ok");
+    // A call that only reads reports the loss and leaves the file as it was.
+    let read = unsent(&dir, &input(&one), NOW).unwrap().report;
+    assert_eq!(read.dropped_layers, [id(2)]);
+    assert_eq!(owing(&dir, &input(&two)).0, ["k/1"]);
+    let report = note(&dir, &input(&one), None, NOW).unwrap();
+    assert_eq!(report.dropped_layers, [id(2)]);
+    let lost = [UnsentPoint {
+        sandbox: sandbox(1),
+        name: name("k"),
+        order: order(1),
+        layer: Some(id(2)),
+    }];
+    assert_eq!(report.dropped_points, lost);
+    // The newer list again: the layer is new to the file and the name is gone.
+    let again = left(&dir, &input(&two), NOW + 10).unwrap();
+    assert_eq!(again.layers[1].since_ms, NOW + 10);
+    assert_eq!(owing(&dir, &input(&two)).0, [] as [String; 0]);
+
+    // The other way round: a list from before a cut brings the layer back.
+    let (_temporary, dir) = job_dir();
+    assert_eq!(give(&dir, &input(&two), 1, "k", Some(2)), "ok");
+    list_cut(&dir, &input(&one), &[id(2)], NOW).unwrap();
+    set_rows_in(&dir, &input(&one), &[id(1)]);
+    answered(&dir, &input(&one));
+    let asked = decide(&dir, &input(&two), NOW).unwrap();
+    assert!(
+        matches!(asked.step, Step::Act(Act::Commit { layer, .. }) if layer == id(2)),
+        "{:?}",
+        asked.step
+    );
+    assert_eq!(asked.report.dropped_points, lost);
+    assert_eq!(owing(&dir, &input(&two)).0, [] as [String; 0]);
+    // The current list takes it out again.
+    let report = note(&dir, &input(&one), None, NOW).unwrap();
+    assert_eq!(report.dropped_layers, [id(2)]);
+    assert_eq!(report.dropped_points, lost);
 }
 
 #[test]

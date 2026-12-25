@@ -14,9 +14,10 @@
 //! Every call here is safe to repeat with the layers the caller has now, after
 //! a crash or an error as well. While the progress file lasts, a repeat never
 //! brings back a name that was removed or dropped. It never removes a newer
-//! point, given the receiver's rule for removals below. In
-//! [`Durability::Durable`] mode, what a call that returns `Ok` took from the
-//! file or wrote to it is synced to disk.
+//! point, given the receiver's rule for removals below, except a name given for
+//! a layer after [`list_cut`] took that layer out; the repeat takes it out and
+//! reports it. In [`Durability::Durable`] mode, what a call that returns `Ok`
+//! took from the file or wrote to it is synced to disk.
 //!
 //! A name forgotten before it was sent, because its layer went, is kept in the
 //! file and named in every [`Report`] until [`acknowledge_dropped`] is told of

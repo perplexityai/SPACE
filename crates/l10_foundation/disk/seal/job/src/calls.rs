@@ -47,8 +47,9 @@ fn save(dir: &JobDir, input: &VolumeInput<'_>, job: Job) -> Result<(), Error> {
 ///
 /// A name is sent on its own, after the rows of the layers queued before it.
 /// It may point at the newest layer of the input, at a layer that is not in
-/// the input, or at no layer. A new point needs an order higher than every one
-/// the volume has given before, see [`PointOrder`](crate::PointOrder).
+/// the input, but not one that [`list_cut`] took out, or at no layer. A new
+/// point needs an order higher than every one the volume has given before, see
+/// [`PointOrder`](crate::PointOrder).
 ///
 /// A name is waiting for a sandbox and a layer: the same three with the same
 /// order are not queued twice, and giving them again is accepted even after
@@ -168,7 +169,7 @@ pub fn left(dir: &JobDir, input: &VolumeInput<'_>, now_ms: u64) -> Result<Left, 
 /// Forgets layers that were taken out of the volume's layer list, and every
 /// name that points at them. The input must no longer hold those layers. The
 /// report names each name taken out, until [`acknowledge_dropped`] is told of
-/// it.
+/// it. No name may be given for a layer once it was cut.
 pub fn list_cut(
     dir: &JobDir,
     input: &VolumeInput<'_>,
