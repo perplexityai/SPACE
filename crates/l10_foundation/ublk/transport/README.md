@@ -188,7 +188,7 @@ are upstream's crates at the version of this workspace;
 `pplx-space-test-env` is not upstream's, it is for the one test that needs a
 user that is not root. This crate uses no other dependency of upstream.
 
-`src/lib.rs`, `src/ctrl/port.rs`, `src/ctrl/scripted_port.rs`, the three
+`src/lib.rs`, `src/ctrl/port.rs`, `src/ctrl/scripted_port.rs`, the four
 files named `added_tests.rs` and `tests/capability.rs` are not from
 upstream. The drop of a capability of 32 or more, which is in the second
 word of each set, is tested in `tests/capability.rs` with `CAP_WAKE_ALARM`
