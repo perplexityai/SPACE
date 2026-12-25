@@ -10698,6 +10698,10 @@ console.log(JSON.stringify({
         """Point `FORWARD_RULES_SMOKE_SHIM_LINK` on the worker at the installed shim, or remove it."""
 
         self._require_isolated_kind("smoke shim link")
+        ownership = self._node_ctl_lease_ownership
+        if ownership is None:
+            raise SmokeConfigurationError("refusing a smoke shim link change without the caller's live mutation Lease")
+        self._renew_lease(ownership, "a smoke shim link change")
         command = (
             ("ln", "-sfn", FORWARD_RULES_INSTALLED_SHIM, FORWARD_RULES_SMOKE_SHIM_LINK)
             if present

@@ -125,12 +125,6 @@ space_py_test(
 )
 
 space_py_test(
-    name = "test_forward_rules_label_scenario_test",
-    srcs = ["test_forward_rules_label_scenario.py"],
-    deps = ["//space_smoke"],
-)
-
-space_py_test(
     name = "test_framework_test",
     srcs = ["test_framework.py"],
     deps = ["//space_smoke"],

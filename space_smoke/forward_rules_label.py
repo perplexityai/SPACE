@@ -253,13 +253,24 @@ class ForwardRulesLabelAssertions:
     def labels(self) -> dict[str, str | None]:
         """The label's value on every Node, None where it's absent.
 
-        Every Node read with the label is added to the ones the restore
-        waits on, before any check on the result can raise.
+        Each Node read with the label is added to the ones the restore
+        waits on as soon as it is read.
         """
 
-        labels = {node: self._control.node_label(node, LABEL) for node in self._control.kube_node_names()}
-        self._labeled.update(node for node, value in labels.items() if value is not None)
+        labels: dict[str, str | None] = {}
+        for node in self._control.kube_node_names():
+            value = self._control.node_label(node, LABEL)
+            labels[node] = value
+            if value is not None:
+                self._labeled.add(node)
         return labels
+
+    def _wait_toward(self, deadline: float) -> None:
+        """Wait one poll, or until `deadline` if that is sooner; no wait once it has passed."""
+
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            self._fixture.wait(min(POLL_SECONDS, remaining))
 
     def expect_no_label(self, why: str) -> None:
         labels = self.labels()
@@ -290,7 +301,7 @@ class ForwardRulesLabelAssertions:
             if time.monotonic() >= deadline:
                 self._fixture.record(_record_name("no_label_checks", why), checks)
                 return
-            self._fixture.wait(min(POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+            self._wait_toward(deadline)
 
     def expect_label_only_on(self, node_name: str, *, since: float, within: float, why: str) -> None:
         """The label appears on `node_name` within `within` s of `since`, and nowhere else meanwhile."""
@@ -319,7 +330,7 @@ class ForwardRulesLabelAssertions:
                     labels=labels,
                     failure_evidence=lambda: self._evidence([node_name]),
                 )
-            self._fixture.wait(min(POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+            self._wait_toward(deadline)
 
     def expect_label_gone(self, node_name: str, *, since: float, within: float, why: str) -> None:
         """The label leaves `node_name` within `within` s of `since`."""
@@ -339,7 +350,7 @@ class ForwardRulesLabelAssertions:
                     value=value,
                     failure_evidence=lambda: self._evidence([node_name]),
                 )
-            self._fixture.wait(min(POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+            self._wait_toward(deadline)
 
     def _await_label_gone(self, node_name: str, *, since: float, within: float) -> bool:
         """Wait up to `within` s of `since` for the label to leave `node_name`; record the outcome, never raise."""
@@ -353,7 +364,7 @@ class ForwardRulesLabelAssertions:
                     {"value": value, "seconds": round(time.monotonic() - since, 1)},
                 )
                 return value is None
-            self._fixture.wait(min(POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+            self._wait_toward(deadline)
 
     def expect_written_by_node_ctl(self, node_name: str) -> None:
         """Only node-ctl's field manager owns the label on that Node."""
