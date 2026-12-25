@@ -3,7 +3,7 @@
 
 use std::fs::{self, File, Permissions};
 use std::os::unix::fs::PermissionsExt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Instant;
 
@@ -61,7 +61,8 @@ fn a_missing_path_is_tried_through_the_whole_schedule() {
     let path = dir.path().join("node");
     let start = Instant::now();
     let error = wait_for_path(&path, [3, 20], [2, 3]).unwrap_err();
-    assert!(start.elapsed() >= Duration::from_millis(2 * 3 + 3 * 20));
+    // Five tries, and the pause of each but the last.
+    assert!(start.elapsed() >= Duration::from_millis(2 * 3 + 2 * 20));
     assert!(
         matches!(&error, WaitForDevError::NotAccessible { path: at } if *at == path),
         "{error:?}"
@@ -72,6 +73,38 @@ fn a_missing_path_is_tried_through_the_whole_schedule() {
             "ublk device did not become accessible at {}",
             path.display()
         )
+    );
+}
+
+#[test]
+fn no_pause_follows_the_last_try() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node");
+    let start = Instant::now();
+    wait_for_path(&path, [2000], [1]).unwrap_err();
+    assert!(start.elapsed() < Duration::from_millis(1000));
+}
+
+#[test]
+fn the_block_node_of_a_device_is_named_by_its_id() {
+    for (dev_id, path) in [
+        (0, "/dev/ublkb0"),
+        (7, "/dev/ublkb7"),
+        (u32::MAX, "/dev/ublkb4294967295"),
+    ] {
+        assert_eq!(block_node(dev_id), Path::new(path));
+    }
+}
+
+/// No host has a device with the id `u32::MAX`, so the wait goes on. The
+/// thread is left to end with the test process.
+#[test]
+fn the_wait_for_a_device_that_does_not_exist_does_not_end_at_once() {
+    let (ended, wait_for_end) = mpsc::channel();
+    thread::spawn(move || ended.send(wait_for_ublk_dev(u32::MAX).is_ok()));
+    assert_eq!(
+        wait_for_end.recv_timeout(Duration::from_millis(300)),
+        Err(mpsc::RecvTimeoutError::Timeout)
     );
 }
 

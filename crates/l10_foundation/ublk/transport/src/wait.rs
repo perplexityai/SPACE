@@ -31,9 +31,12 @@ const RETRY_TIMES: [i32; 4] = [5, 10, 10, 24];
 /// mere existence check therefore races non-root consumers such as
 /// Firecracker's snapshot memory backend.
 pub fn wait_for_ublk_dev(dev_id: u32) -> Result<(), WaitForDevError> {
-    let p = format!("/dev/ublkb{}", dev_id);
-    let p = Path::new(&p);
-    wait_for_path(p, INTERVAL_MS, RETRY_TIMES)
+    wait_for_path(&block_node(dev_id), INTERVAL_MS, RETRY_TIMES)
+}
+
+/// The path of the block node of the device `dev_id`.
+fn block_node(dev_id: u32) -> PathBuf {
+    PathBuf::from(format!("/dev/ublkb{dev_id}"))
 }
 
 fn wait_for_path<const N: usize>(
@@ -42,8 +45,12 @@ fn wait_for_path<const N: usize>(
     retry_times: [i32; N],
 ) -> Result<(), WaitForDevError> {
     let mut warned_permission = false;
+    // Each pause is before the next try, so none follows the last one.
+    let mut pause = Duration::ZERO;
     for (interval, retry) in interval_ms.into_iter().zip(retry_times) {
         for _ in 0..retry {
+            std::thread::sleep(pause);
+            pause = Duration::from_millis(interval);
             match std::fs::File::open(p) {
                 Ok(_) => return Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -63,7 +70,6 @@ fn wait_for_path<const N: usize>(
                     });
                 }
             }
-            std::thread::sleep(Duration::from_millis(interval));
         }
     }
     Err(WaitForDevError::NotAccessible {

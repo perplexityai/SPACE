@@ -15,12 +15,15 @@ target in the package of another crate that names the library does not build.
   upstream's own definitions, a `u32` and a `u64`. `pplx-space-ublk-uapi` has
   both names too, the feature bit as a `u32`; a test compares each pair.
 - `UVMUblkCtrlBuilder` and `UVMUblkCtrl`: the control handle of a device.
-  The builder holds the number of queues, the depth of a queue, the size of
+  The builder holds a name, the number of queues, the depth of a queue, the size of
   an I/O buffer, the device flags, the device id and an owner tag. The
   handle has upstream's eleven control commands: `get_features`,
   `update_size`, `add_dev`, `del_dev`, `start_dev`, `stop_dev`,
   `set_params`, `get_params`, `start_user_recovery`, `end_user_recovery`
-  and `get_dev_info`. `add_dev` stores
+  and `get_dev_info`. It also has the public fields `name` and `dev_info`, and
+  `get_cdev_path`, the path of the character device. A `CtrlError` names its
+  command with a `CtrlOp`. `Payload` is the sealed trait of the memory of a
+  command. `add_dev` stores
   the device info that the kernel wrote in the handle when the command
   completes with 0, and `get_dev_info` when the command completes. `update_size` returns a future that does not
   borrow the handle: the handle keeps the port in an `Arc`, and the future
@@ -56,8 +59,9 @@ tests that upstream keeps inside `ctrl.rs`, `linux_cap` and `ublk_caps.rs` are
 in `src/ctrl/tests.rs`, `src/linux_cap/tests.rs` and `src/ublk_caps/tests.rs`.
 
 Compare each ported file with its source at the pin. Run this from this
-directory; it needs `git`, `curl`, `sed` and network access, ignores whitespace
-and prints the insertions and deletions per file:
+directory; it needs `bash`, `git`, `curl`, `sed`, `grep`, `sort`, `mktemp`,
+`rm` and network access, ignores whitespace and prints the insertions and
+deletions per file:
 
     re='^// Ported from AgentENV ([^ ]+)( L([0-9]+)-([0-9]+))? at ([0-9a-f]{40})$'; t=$(mktemp)
     for f in $(grep -rlE "$re" src | sort); do
@@ -127,7 +131,10 @@ Test names are module paths in this crate.
 10. `wait_for_ublk_dev` calls a private `wait_for_path`, which holds upstream's
     loop and takes the path and the schedule as arguments. The schedule is in
     the constants `INTERVAL_MS` and `RETRY_TIMES`, with upstream's values.
-    Test: `wait::added_tests::the_default_schedule_is_upstreams`.
+    A private `block_node` makes the path `/dev/ublkbN` from the id.
+    Tests: `wait::added_tests::the_default_schedule_is_upstreams`,
+    `wait::added_tests::the_block_node_of_a_device_is_named_by_its_id` and
+    `wait::added_tests::the_wait_for_a_device_that_does_not_exist_does_not_end_at_once`.
 11. `linux_cap` takes the mask word with `get_mut`, not by index, and converts
     the capability number with `try_from`, not with `as`.
     Tests: `linux_cap::added_tests::masks_hold_each_capability_once_in_the_word_it_belongs_to`
@@ -206,6 +213,11 @@ Test names are module paths in this crate.
     `linux_cap::added_tests::a_set_value_that_is_no_64_bit_hex_number_is_an_error`
     and the case `the_query_on_a_thread_that_dropped_the_capability_is_false`
     of `tests/capability.rs`.
+22. The wait does not pause after its last try; upstream does. The longest
+    wait of the default schedule is 29 050 ms of pauses, not 30 050 ms: the
+    pauses are 5 of 10 ms, 10 of 100 ms, 10 of 500 ms and 24 of 1000 ms, less
+    the last one.
+    Test: `wait::added_tests::no_pause_follows_the_last_try`.
 
 ## Known behaviour, as upstream
 
@@ -235,7 +247,6 @@ out of these files:
   here (difference 14).
 - The startup recorder: it records the reads of a start for prefetch, and this
   crate has no read path.
-- Hot swap of the image: this crate has no target that holds an image.
 - Module loading (`modprobe`, also through `sudo`), and the functions that ask
   whether the module is there: loading a kernel module is a task of the host's
   operator, not of a library. Opening `/dev/ublk-control` is not here either,
@@ -245,7 +256,9 @@ out of these files:
   has none.
 
 `delete_dev`, which stops and deletes a device by id, is not here: it needs a
-handle on the real control device.
+handle on the real control device. Of what upstream's `lib.rs` re-exports, the
+device, the queue, the I/O buffers and the target are not carried either; they
+are for later changes.
 
 ## Dependencies and new files
 
