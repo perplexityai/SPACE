@@ -165,6 +165,7 @@ pub struct VolumeMount {
     places: Vec<VolumeMountPlace>,
     filesystem: uuid::Uuid,
     claim: VolumeClaim,
+    time_left: Option<Duration>,
 }
 
 impl VolumeMount {
@@ -186,6 +187,12 @@ impl VolumeMount {
     /// The volume and counter value the caller names for the slot.
     pub fn claim(&self) -> &VolumeClaim {
         &self.claim
+    }
+
+    /// How long the mount may wait for its turn, never zero. `None` is a
+    /// caller that set no limit.
+    pub fn time_left(&self) -> Option<Duration> {
+        self.time_left
     }
 }
 
@@ -235,11 +242,16 @@ pub fn validate_mount_volume(request: MountVolumeRequest) -> Result<VolumeMount,
             )
         })?;
     let claim = validate_volume_claim(request.volume_id, request.counter)?;
+    let time_left = validate_optional_duration("time_left", request.time_left).map_err(|_| {
+        VolumeFailure::TimeLeftInvalid
+            .status("the time left of a volume mount must be a duration greater than 0")
+    })?;
     Ok(VolumeMount {
         slot: request.slot,
         places,
         filesystem,
         claim,
+        time_left,
     })
 }
 

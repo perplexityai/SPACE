@@ -1,6 +1,8 @@
 syntax = "proto3";
 package space.spaced.volumes.v1;
 
+import "google/protobuf/duration.proto";
+
 // Payloads for mounting the block device of a disk slot at a guest path, for
 // unmounting it, and for checking a mount path before a disk is there. Hops
 // forward them unchanged to the guest service.
@@ -64,6 +66,16 @@ message MountVolumeRequest {
   // refused with `volume-paths-mismatch`, and nothing is mounted or taken
   // off.
   repeated VolumeMountEntry entries = 8;
+  // How long the call may wait for its turn, counted by the guest's own
+  // clock from the start of its work on the call. A mount waits for the call
+  // in progress of its slot, for the host's answer about the slot, and for
+  // the call that changes the guest at that time. A mount whose time ends
+  // before it has its turn fails with `volume-deadline-exceeded`: it mounted
+  // nothing and changed nothing. A mount that has its turn runs to its end,
+  // also past this time, and answers what it did. Without the field the
+  // waits have no limit. A time that is zero or negative is refused with
+  // `volume-time-left-invalid`.
+  optional google.protobuf.Duration time_left = 9;
 }
 message MountVolumeResponse {}
 

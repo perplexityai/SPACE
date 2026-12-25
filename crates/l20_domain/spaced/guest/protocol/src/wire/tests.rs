@@ -182,6 +182,11 @@ fn volume_failures_keep_their_wire_reason_and_code() {
             "volume-counter-invalid",
             Code::InvalidArgument,
         ),
+        (
+            TimeLeftInvalid,
+            "volume-time-left-invalid",
+            Code::InvalidArgument,
+        ),
         (SlotUnconfirmed, "volume-slot-unconfirmed", Code::Aborted),
         (
             SlotMismatch,
@@ -228,6 +233,11 @@ fn volume_failures_keep_their_wire_reason_and_code() {
             FilesystemMismatch,
             "volume-filesystem-mismatch",
             Code::FailedPrecondition,
+        ),
+        (
+            DeadlineExceeded,
+            "volume-deadline-exceeded",
+            Code::DeadlineExceeded,
         ),
         (MountFailed, "volume-mount-failed", Code::Internal),
         (UnmountBusy, "volume-unmount-busy", Code::FailedPrecondition),
@@ -300,6 +310,10 @@ fn volume_calls_keep_their_wire_form() {
                 access: VolumeAccess::Read as i32,
             },
         ],
+        time_left: Some(prost_types::Duration {
+            seconds: 30,
+            nanos: 5,
+        }),
     };
     assert_eq!(
         mount.encode_to_vec(),
@@ -308,6 +322,7 @@ fn volume_calls_keep_their_wire_form() {
             0x42, 9, 0x0a, 2, b'/', b'd', 0x12, 1, b's', 0x18,
             2, // entry: path, subpath, access
             0x42, 6, 0x0a, 2, b'/', b'e', 0x18, 1, // entry: path, access
+            0x4a, 4, 0x08, 30, 0x10, 5, // time left: seconds, nanoseconds
         ]
     );
     let unmount = UnmountVolumeRequest {
@@ -412,6 +427,7 @@ fn a_request_in_the_single_path_form_reads_as_one_with_no_entry() {
             volume_id: "v".to_string(),
             counter: 3,
             entries: Vec::new(),
+            time_left: None,
         }
     );
 

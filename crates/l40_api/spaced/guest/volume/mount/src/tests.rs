@@ -790,6 +790,21 @@ fn mount_at_counter(
         volume_id: VOLUME_ID.to_owned(),
         counter,
         entries,
+        time_left: None,
+    })
+    .unwrap()
+}
+
+/// The root of a volume at one path, for a caller that lets the mount wait
+/// that long for its turn.
+fn mount_within(time: Duration, slot: u32, uuid: &str, path: &str) -> VolumeMount {
+    validate_mount_volume(MountVolumeRequest {
+        slot,
+        filesystem_uuid: uuid.to_owned(),
+        volume_id: VOLUME_ID.to_owned(),
+        counter: 1,
+        entries: vec![root_at(path)],
+        time_left: Some(time.try_into().unwrap()),
     })
     .unwrap()
 }
@@ -2281,6 +2296,168 @@ fn a_call_of_another_slot_does_not_wait_for_an_answer_of_the_host() {
 
         assert_eq!(fake.mount_table().len(), mounts_at_the_end, "{row}");
     }
+}
+
+/// A time that ends inside a test, for a mount that must not get its turn.
+const SHORT: Duration = Duration::from_millis(50);
+
+/// A time that ends inside a test, for a mount that first has part of its
+/// way to go inside it: to its question to the host, or to its mount call.
+/// That part is a few instructions. A thread that the machine stops there
+/// for longer than this time fails its test.
+const LONGER: Duration = Duration::from_secs(1);
+
+/// A mount whose caller gave it a time does not wait past that time, at
+/// neither lock. Here a mount of slot 0 is held inside its mount call, where
+/// it holds its slot and the guest. A second mount with a short time comes
+/// then: one of slot 0, which waits for the slot, and one of slot 1, which
+/// has its slot, asks the host and waits for the guest. Each ends while the
+/// first is still held, with nothing read and nothing changed, and holds no
+/// lock after it. The first mount ends as if it had been alone.
+#[test]
+fn a_mount_whose_time_ends_before_its_turn_mounts_nothing_and_holds_nothing() {
+    for (row, time, slot, uuid, asks) in [
+        ("at the lock of its slot", SHORT, 0, FIRST, vec![0]),
+        ("at the lock of the guest", LONGER, 1, SECOND, vec![0, 1]),
+    ] {
+        let (volumes, fake) = guest();
+        fake.hold_mount_calls();
+        let late = mount_within(time, slot, uuid, "/mnt/late");
+
+        std::thread::scope(|scope| {
+            let mount = scope.spawn(|| volumes.mount(&three_places()));
+            let mount_held = fake.a_mount_call_is_held();
+            let before = (fake.reads(), fake.changes());
+            let second = scope.spawn(|| volumes.mount(&late));
+            let ended = came_true(Duration::from_secs(10), || second.is_finished());
+            let first_inside = fake.mount_calls_inside();
+            let after = (fake.reads(), fake.changes());
+            let asked = fake.state().asks.clone();
+            // No read here may panic: the first mount is let go only below.
+            let slots_held = volumes
+                .volumes
+                .slots
+                .held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            fake.let_mount_calls_go();
+            let answer = second.join().ok();
+
+            assert!(mount_held, "the mount did not reach its mount call, {row}");
+            assert!(ended, "the second mount waited past its time {row}");
+            assert_eq!(first_inside, 1, "the first mount is still held, {row}");
+            let refused = answer
+                .expect("the second mount ended")
+                .expect_err("a mount whose time ended before its turn");
+            assert_eq!(refused.failure(), VolumeFailure::DeadlineExceeded, "{row}");
+            assert_eq!(refused.aftermath(), NOT_KNOWN, "{row}");
+            assert_eq!(after, before, "the second mount read or changed, {row}");
+            assert_eq!(asked, asks, "{row}");
+            assert_eq!(slots_held, BTreeSet::from([0]), "the first alone, {row}");
+            assert_eq!(mount.join().ok(), Some(Ok(())), "the mount in progress");
+        });
+
+        assert_eq!(fake.mount_table(), three_places_table(), "{row}");
+    }
+}
+
+/// A mount with a time waits for its turn as a mount without one does, and
+/// mounts when its turn comes inside the time. The time here is the longest
+/// that the wire carries. No clock can add it to now, so it is a time that
+/// never ends, and not an error.
+#[test]
+fn a_mount_whose_turn_comes_inside_its_time_waits_and_mounts() {
+    let (volumes, fake) = guest();
+    fake.hold_mount_calls();
+    let longest = Duration::from_secs(i64::MAX.unsigned_abs());
+    let second = mount_within(longest, 1, SECOND, "/mnt/two");
+
+    std::thread::scope(|scope| {
+        let mount = scope.spawn(|| volumes.mount(&three_places()));
+        let mount_held = fake.a_mount_call_is_held();
+        let reads = fake.reads();
+        let other = scope.spawn(|| volumes.mount(&second));
+        let other_asked = came_true(Duration::from_secs(10), || fake.state().asks == [0, 1]);
+        // The mount is held, so a read of the guest can only be the second
+        // mount's, and an end of it can only be one that gave up.
+        let did_not_wait = came_true(MUST_NOT_COME, || {
+            other.is_finished() || fake.reads() != reads
+        });
+        fake.let_mount_calls_go();
+
+        assert!(mount_held, "the mount did not reach its mount call");
+        assert!(other_asked, "the second mount did not ask the host");
+        assert!(!did_not_wait, "the second mount did not wait for its turn");
+        assert_eq!(mount.join().ok(), Some(Ok(())), "the mount in progress");
+        assert_eq!(other.join().ok(), Some(Ok(())), "the mount after it");
+    });
+
+    let mut table = three_places_table().to_vec();
+    table.push(entry_of("/run/space-volumes/1", 32, "/", false));
+    table.push(entry_of("/mnt/two", 32, "/", false));
+    assert_eq!(fake.mount_table(), table);
+}
+
+/// The time of a mount runs while the host is asked. Here the host answers
+/// after the time has ended. Both locks are free then, and the mount still
+/// starts nothing: it reads nothing of the guest and changes nothing.
+#[test]
+fn a_mount_whose_host_answers_after_its_time_mounts_nothing() {
+    let (volumes, fake) = guest();
+    let slow = SlowHost::new(&fake, 0);
+    let request = mount_within(LONGER, 0, FIRST, PATH);
+
+    std::thread::scope(|scope| {
+        let mount = scope.spawn(|| volumes.volumes.mount(&request, &slow));
+        let asked = came_true(Duration::from_secs(10), || {
+            slow.asked.load(Ordering::SeqCst)
+        });
+        // The call read its clock before it asked, so its time ends no
+        // later than this long after the question.
+        let asked_at = Instant::now();
+        let time_ended = came_true(Duration::from_secs(10), || asked_at.elapsed() > LONGER);
+        slow.answer();
+        let answer = mount.join().ok();
+
+        assert!(asked, "the mount did not ask the host in ten seconds");
+        assert!(time_ended, "the time of the mount did not end");
+        let refused = answer
+            .expect("the mount ended")
+            .expect_err("a mount whose host answered after its time");
+        assert_eq!(refused.failure(), VolumeFailure::DeadlineExceeded);
+        assert_eq!(refused.aftermath(), NOT_KNOWN);
+    });
+
+    assert_eq!(fake.state().asks, [0]);
+    assert_eq!(fake.reads(), 0);
+    assert_eq!(fake.changes(), NO_CHANGE);
+}
+
+/// A mount that has its turn is not cut at the end of its time: a mount
+/// that stopped half way would leave what an unmount has to find. Here the
+/// mount is held inside its mount call until its time has ended. It then
+/// runs to its end and answers that the volume is mounted.
+#[test]
+fn a_mount_that_has_its_turn_runs_to_its_end_past_its_time() {
+    let (volumes, fake) = guest();
+    fake.hold_mount_calls();
+    let request = mount_within(LONGER, 0, FIRST, PATH);
+
+    std::thread::scope(|scope| {
+        let mount = scope.spawn(|| volumes.mount(&request));
+        let mount_held = fake.a_mount_call_is_held();
+        // The call read its clock before its mount call.
+        let held_at = Instant::now();
+        let time_ended = came_true(Duration::from_secs(10), || held_at.elapsed() > LONGER);
+        fake.let_mount_calls_go();
+
+        assert!(mount_held, "the mount did not reach its mount call");
+        assert!(time_ended, "the time of the mount did not end");
+        assert_eq!(mount.join().ok(), Some(Ok(())), "the mount past its time");
+    });
+
+    assert_eq!(fake.mount_table(), [entry(BASE, "/"), entry(PATH, "/")]);
 }
 
 /// A slot keeps its lock only while a call of it runs, also when the call

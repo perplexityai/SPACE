@@ -38,6 +38,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use pplx_space_spaced_guest_protocol::{
     VolumeAccess, VolumeClaim, VolumeFailure, VolumeMount, VolumeMountAftermath, VolumeMountCheck,
@@ -381,43 +382,84 @@ pub trait SlotHost: Send + Sync {
     fn slot(&self, slot: u32) -> Result<Option<SlotContent>, NoAnswer>;
 }
 
-/// One lock for each slot that has a call in progress. A slot with no call
-/// takes no room, so a caller cannot grow the guest with slot numbers.
+/// How long a mount may wait for its turn, from the moment the guest took
+/// the call.
+#[derive(Clone, Copy)]
+struct WaitLimit {
+    from: Instant,
+    time: Duration,
+}
+
+impl WaitLimit {
+    /// What is left of the time: zero when it has ended.
+    fn left(self) -> Duration {
+        self.time.saturating_sub(self.from.elapsed())
+    }
+}
+
+/// One lock for each key that has a call in progress: a slot by its number,
+/// and the guest as a whole by `()`. A key with no call takes no room, so a
+/// caller cannot grow the guest with slot numbers.
 #[derive(Default)]
-struct SlotLocks {
-    held: Mutex<BTreeSet<u32>>,
+struct Locks<K> {
+    held: Mutex<BTreeSet<K>>,
     freed: Condvar,
 }
 
-impl SlotLocks {
-    /// Waits for the call in progress of the slot, then holds the slot until
+impl<K: Copy + Ord> Locks<K> {
+    /// Waits for the call in progress of the key, then holds the key until
     /// the answer is dropped.
-    fn hold(&self, slot: u32) -> SlotLock<'_> {
+    fn hold(&self, key: K) -> Lock<'_, K> {
         // The set guards no other data, so a panic of another call leaves
         // nothing to distrust.
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        while !held.insert(slot) {
+        while !held.insert(key) {
             held = self
                 .freed
                 .wait(held)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        SlotLock { locks: self, slot }
+        Lock { locks: self, key }
+    }
+
+    /// As [`Self::hold`], for a call that may wait only as long as `limit`
+    /// says. `None` is a call whose time ended first: it holds nothing. A
+    /// call whose time has ended does not take a key that is free either, so
+    /// it starts nothing late.
+    fn hold_within(&self, key: K, limit: Option<WaitLimit>) -> Option<Lock<'_, K>> {
+        let Some(limit) = limit else {
+            return Some(self.hold(key));
+        };
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let left = limit.left();
+            if left.is_zero() {
+                return None;
+            }
+            if held.insert(key) {
+                return Some(Lock { locks: self, key });
+            }
+            held = self
+                .freed
+                .wait_timeout(held, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
     }
 }
 
-struct SlotLock<'a> {
-    locks: &'a SlotLocks,
-    slot: u32,
+struct Lock<'a, K: Ord> {
+    locks: &'a Locks<K>,
+    key: K,
 }
 
-impl Drop for SlotLock<'_> {
+impl<K: Ord> Drop for Lock<'_, K> {
     fn drop(&mut self) {
         self.locks
             .held
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.slot);
+            .remove(&self.key);
         self.locks.freed.notify_all();
     }
 }
@@ -478,8 +520,8 @@ enum Target<Folder> {
 /// a time, and one call of a slot asks the host at a time.
 pub struct Volumes<S> {
     system: S,
-    slots: SlotLocks,
-    serial: Mutex<()>,
+    slots: Locks<u32>,
+    serial: Locks<()>,
     /// The claim of the last unmount of each slot that was answered "done".
     /// It is read and written under the lock of the slot. An unmount is done
     /// only for a slot that has a disk, so the notes are no more than the
@@ -491,8 +533,8 @@ impl<S: VolumeSystem> Volumes<S> {
     pub fn new(system: S) -> Self {
         Self {
             system,
-            slots: SlotLocks::default(),
-            serial: Mutex::new(()),
+            slots: Locks::default(),
+            serial: Locks::default(),
             unmounted: Mutex::new(BTreeMap::new()),
         }
     }
@@ -508,7 +550,7 @@ impl<S: VolumeSystem> Volumes<S> {
         for_writing(request.places())?;
         // A check waits for a mount in progress, so it never answers for a
         // path between the making of its directory and the bind.
-        let _serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
+        let _serial = self.serial.hold(());
         let unread = |message: &'static str| {
             move |error: io::Error| {
                 tracing::warn!(%error, "{message}");
@@ -575,6 +617,15 @@ impl<S: VolumeSystem> Volumes<S> {
     /// guest answered "done" is refused the same way, also when the host
     /// says that the volume may be mounted: a mount after that unmount needs
     /// a new counter value.
+    ///
+    /// A request can say how long the call may wait for its turn. The time
+    /// runs from the start of the call, through the wait for the call in
+    /// progress of the slot, the answer of the host and the wait for the
+    /// call that changes the guest. A call whose time ends before it has
+    /// its turn fails with [`VolumeFailure::DeadlineExceeded`], and has
+    /// read nothing of the guest and changed nothing. A call that has its
+    /// turn is not cut: it runs to its end, also past that time, and
+    /// answers what it did, so a mount that ends late is still a success.
     pub fn mount(&self, request: &VolumeMount, host: &dyn SlotHost) -> Result<(), MountError> {
         let unknown = |error| MountError {
             error,
@@ -584,10 +635,23 @@ impl<S: VolumeSystem> Volumes<S> {
             },
         };
         for_writing(request.places()).map_err(unknown)?;
+        let limit = request.time_left().map(|time| WaitLimit {
+            from: Instant::now(),
+            time,
+        });
+        let out_of_time = || {
+            unknown(VolumeError::new(
+                VolumeFailure::DeadlineExceeded,
+                "the time of the mount ended before its turn; it mounted nothing",
+            ))
+        };
         let slot = request.slot();
         // Held to the end of the call: a newer call of the slot asks the host
         // only after this one is done.
-        let _slot = self.slots.hold(slot);
+        let _slot = self
+            .slots
+            .hold_within(slot, limit)
+            .ok_or_else(out_of_time)?;
         if taken(slot, request.claim(), host).map_err(unknown)? == SlotState::Leaving {
             return Err(unknown(VolumeError::new(
                 VolumeFailure::SlotLeaving,
@@ -600,9 +664,9 @@ impl<S: VolumeSystem> Volumes<S> {
                 UNMOUNTED_AT_THIS_COUNTER,
             )));
         }
-        // The lock guards no data, so a panic of another call leaves nothing
-        // to distrust.
-        let _serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
+        // From here the call has its turn and its time limit ends: a mount
+        // that was cut half way would leave what an unmount has to find.
+        let _serial = self.serial.hold_within((), limit).ok_or_else(out_of_time)?;
         let base = base_path(slot);
 
         let mounts = self
@@ -1096,7 +1160,7 @@ impl<S: VolumeSystem> Volumes<S> {
         let _slot = self.slots.hold(slot);
         // Taken in each state of the volume.
         taken(slot, request.claim(), host)?;
-        let _serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
+        let _serial = self.serial.hold(());
         let (disk, of_slots, _) = self.disk(slot, VolumeFailure::UnmountFailed)?;
         self.release(&disk, slot, Some(&of_slots))?;
         self.unmounted().insert(slot, request.claim().clone());

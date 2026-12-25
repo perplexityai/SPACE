@@ -130,6 +130,7 @@ fn mount_of(entries: Vec<VolumeMountEntry>) -> MountVolumeRequest {
         volume_id: VOLUME_ID.to_string(),
         counter: COUNTER,
         entries,
+        time_left: None,
     }
 }
 
@@ -560,6 +561,44 @@ fn the_longest_volume_id_and_the_largest_counter_pass() {
     .unwrap();
     assert_eq!(mount.claim().volume_id(), longest);
     assert_eq!(mount.claim().counter(), u64::MAX);
+}
+
+/// The time a mount may wait is the caller's to set or to leave out. A time
+/// that is given is one that can run: each positive duration passes as it
+/// is, up to the longest the wire carries, and a time that is zero, negative
+/// or no duration is refused with its own reason before the guest is asked.
+#[test]
+fn a_mount_carries_the_time_it_may_wait_and_a_time_that_cannot_run_is_refused() {
+    let time_left = |seconds, nanos| MountVolumeRequest {
+        time_left: Some(prost_types::Duration { seconds, nanos }),
+        ..mount_request()
+    };
+
+    let no_limit = validate_mount_volume(mount_request()).unwrap();
+    assert_eq!(no_limit.time_left(), None);
+    for (seconds, nanos, time) in [
+        (0, 1, Duration::from_nanos(1)),
+        (1, 500_000_000, Duration::from_millis(1500)),
+        (
+            i64::MAX,
+            999_999_999,
+            Duration::new(i64::MAX.unsigned_abs(), 999_999_999),
+        ),
+    ] {
+        let mount = validate_mount_volume(time_left(seconds, nanos)).unwrap();
+        assert_eq!(mount.time_left(), Some(time));
+    }
+
+    for (name, seconds, nanos) in [
+        ("zero", 0, 0),
+        ("negative seconds", -1, 0),
+        ("negative nanoseconds", 1, -1),
+        ("a second of nanoseconds", 1, 1_000_000_000),
+    ] {
+        let (failure, status) = mount_refusal(time_left(seconds, nanos));
+        assert_eq!(failure, Some(VolumeFailure::TimeLeftInvalid), "{name}");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{name}");
+    }
 }
 
 /// Each row has one bad path or subpath. The check refuses it with the

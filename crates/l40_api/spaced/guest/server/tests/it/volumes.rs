@@ -481,6 +481,7 @@ fn mount_request(path: &str, access: VolumeAccess) -> MountVolumeRequest {
             subpath: None,
             access: access as i32,
         }],
+        time_left: None,
     }
 }
 
@@ -807,6 +808,49 @@ async fn a_caller_that_goes_away_does_not_stop_a_mount_half_way() {
         .expect("the same mount again");
     assert_eq!(system.calls("mount"), 1);
     assert_eq!(system.calls("unmount"), 0);
+    guest.stop().await;
+}
+
+/// A mount says how long it may wait for its turn, and the guest answers
+/// when that time ends. Here a mount is held inside the system, so it holds
+/// its slot, and a second mount of the slot comes with a short time. It is
+/// answered while the first is still held: with the reason that says it
+/// mounted nothing, and with no word on what the slot's device shows, which
+/// it did not read. The first mount ends as if it had been alone.
+#[tokio::test]
+async fn a_mount_whose_time_ends_before_its_turn_is_answered_and_mounts_nothing() {
+    let system = FakeSystem::default();
+    system.hold_calls_of("mount");
+    let guest = Guest::start(Some(GuestVolumes::new(system.clone()))).await;
+
+    let mut client = guest.volumes();
+    let first = tokio::spawn(async move {
+        client
+            .mount(mount_request("/data", VolumeAccess::Write))
+            .await
+    });
+    let first_is_held = came_true(|| system.a_call_is_held()).await;
+    let late = refusal(guest.volumes().mount(MountVolumeRequest {
+        time_left: Some(duration_from_millis(50)),
+        ..mount_request("/late", VolumeAccess::Write)
+    }))
+    .await;
+    let asked_meanwhile = guest.asked_slots();
+    system.release_calls();
+    let first = first.await.expect("the first mount call ended");
+
+    assert!(first_is_held, "the first mount is not in its mount call");
+    let status = late.expect("a mount whose time ended while the first was held");
+    assert_eq!(
+        VolumeFailure::from_status(&status),
+        Some(VolumeFailure::DeadlineExceeded)
+    );
+    assert_eq!(status.code(), Code::DeadlineExceeded);
+    assert_eq!(VolumeMountAftermath::from_status(&status), NOT_KNOWN);
+    assert_eq!(asked_meanwhile, [0], "the first mount alone asked the host");
+    first.expect("the first mount answers");
+    assert_eq!(system.calls("mount"), 1, "the first mount alone");
+    assert_eq!(system.mounts().len(), 2, "the first mount alone");
     guest.stop().await;
 }
 
