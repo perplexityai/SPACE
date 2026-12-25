@@ -1,7 +1,9 @@
 //! The test, the seal and the read of rows of a sandbox's volumes, and the list
 //! of what a node has not sealed or stored. Each call is sent once and waits no
 //! longer than the caller says, nor than its own limit. A caller that gets no
-//! clear answer is told that the outcome is unknown.
+//! clear answer is told that the outcome is unknown. A reply names the boot of
+//! the node that answered, except UNSUPPORTED: a node without the method cannot
+//! name one.
 
 use std::time::Duration;
 

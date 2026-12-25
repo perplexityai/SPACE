@@ -1093,3 +1093,55 @@ fn another_serve_is_read_and_proves_nothing() {
     assert!(rows.answered().is_some());
     assert!(!rows.nothing_owed(VOLUME, BOOT));
 }
+
+/// An attach names a volume, so a call takes no more of them than volumes, also
+/// when `volume_ids` is empty and names none.
+#[test]
+fn a_seal_takes_no_more_attaches_than_volumes() {
+    let seal_with = |count: usize| SealSandboxVolumesRequest {
+        volume_ids: Vec::new(),
+        attaches: (0..count).map(|index| attach(&volume(index))).collect(),
+        ..point_seal()
+    };
+    assert_eq!(seal_with(8).validate(), Ok(()));
+    assert_eq!(
+        seal_with(9).validate(),
+        Err(VolumeSealRequestError::VolumeCount)
+    );
+}
+
+#[test]
+fn a_volume_listed_under_two_spellings_of_its_sandbox_is_unknown() {
+    let mut list = clear_list();
+    list.volumes = vec![
+        unstored_entry(SANDBOX, VOLUME, 1),
+        unstored_entry(&SANDBOX.to_uppercase(), VOLUME, 2),
+    ];
+    assert!(!list.is_known());
+}
+
+/// A node and a client of different builds read a code by its number.
+#[test]
+fn each_seal_code_keeps_its_number() {
+    let codes = [
+        "UNSPECIFIED",
+        "OK",
+        "LAYER_LIMIT",
+        "SEAL_TIMEOUT",
+        "UBLK_MGR_FAILED",
+        "NOT_HELD",
+        "FENCE_MISMATCH",
+        "SANDBOX_NOT_PAUSED",
+        "CHECKPOINT_EXISTS",
+        "POINT_FAILED",
+        "POINTS_UNSUPPORTED",
+        "HOLDING_WRITES",
+        "FLUSH_FAILED",
+        "SERVE_MISMATCH",
+    ];
+    for (number, code) in (0..).zip(codes) {
+        let name = format!("VOLUME_SEAL_CODE_{code}");
+        let read = VolumeSealCode::from_str_name(&name).map(|code| code as i32);
+        assert_eq!(read, Some(number), "{name}");
+    }
+}

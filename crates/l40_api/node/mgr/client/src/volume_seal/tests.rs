@@ -577,49 +577,69 @@ fn the_node_is_told_the_calls_limit_or_the_time_left_when_that_is_less() {
     });
 }
 
-#[test]
-fn a_call_with_no_answer_ends_at_the_time_left_and_is_sent_once() {
-    run(async {
-        let limit = Duration::from_millis(500);
-        for call in CALLS {
-            for answer in [Answer::Silent, Answer::Stalls] {
-                let (mut client, received, _) = client_of(answer);
-                let started = Instant::now();
-                let answered =
-                    tokio::time::timeout(AMPLE, send(&mut client, call, true, limit)).await;
-                assert_eq!(answered, Ok(Ok(bare(call, false))));
-                assert!(started.elapsed() >= limit, "{:?}", started.elapsed());
-                assert_eq!(told(&received), [Some(limit)]);
-            }
-        }
-    });
+/// The step of the clock of a runtime's timers.
+const TICK: Duration = Duration::from_millis(1);
+
+/// Stops the paused clock from moving by itself while a blocking task runs, so
+/// that only `advance` moves it. Dropping the sender ends the task.
+fn hold_clock() -> std::sync::mpsc::Sender<()> {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || held.recv());
+    release
 }
 
-// Each call's own limit, waited out side by side: the caller has far longer, so
-// only the limit can end the call. The test takes as long as the longest.
-#[test]
-fn a_call_with_no_answer_ends_at_its_own_limit() {
-    async fn ends_at_its_limit(call: Call) {
-        let (mut client, received, _) = client_of(Answer::Silent);
-        let started = Instant::now();
-        let answered = tokio::time::timeout(
-            call.limit() + Duration::from_secs(10),
-            send(&mut client, call, true, AMPLE),
-        )
-        .await;
-        assert_eq!(answered, Ok(Ok(bare(call, false))), "{call:?}");
-        assert!(started.elapsed() >= call.limit(), "{call:?}");
-        assert_eq!(told(&received), [Some(call.limit())], "{call:?}");
+/// Runs the other tasks and their sockets, with the clock where it is, until
+/// `done`.
+async fn until(failure: &str, mut done: impl FnMut() -> bool) {
+    let guard = Instant::now();
+    while !done() {
+        assert!(guard.elapsed() < BOUND, "{failure}");
+        tokio::task::yield_now().await;
     }
+}
 
-    run(async {
-        tokio::join!(
-            ends_at_its_limit(Call::Test),
-            ends_at_its_limit(Call::Seal),
-            ends_at_its_limit(Call::Rows),
-            ends_at_its_limit(Call::List),
-        );
-    });
+/// Sends the call to a node that never finishes its reply. The call still runs
+/// just before `end`, has ended just after it as unknown, and was sent once
+/// with `end` as its time.
+async fn ends_at(call: Call, answer: Answer, time_left: Duration, end: Duration) {
+    let _held = hold_clock();
+    let (mut client, received, _) = client_of(answer);
+    let started = tokio::time::Instant::now();
+    let sent = tokio::spawn(async move { send(&mut client, call, true, time_left).await });
+    until("the node got no request", || {
+        !received.lock().unwrap().is_empty()
+    })
+    .await;
+
+    tokio::time::advance(end - TICK).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    let at = started.elapsed();
+    assert!(!sent.is_finished(), "{call:?}: ended by {at:?}");
+
+    tokio::time::advance(TICK * 2).await;
+    until("the call did not end at its time", || sent.is_finished()).await;
+    assert_eq!(sent.await.unwrap(), Ok(bare(call, false)), "{call:?}");
+    assert_eq!(told(&received), [Some(end)], "{call:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_with_no_answer_ends_at_the_time_left_and_is_sent_once() {
+    let time_left = Duration::from_millis(500);
+    for call in CALLS {
+        for answer in [Answer::Silent, Answer::Stalls] {
+            ends_at(call, answer, time_left, time_left).await;
+        }
+    }
+}
+
+// The caller has far longer, so only the call's own limit can end it.
+#[tokio::test(start_paused = true)]
+async fn a_call_with_no_answer_ends_at_its_own_limit() {
+    for call in CALLS {
+        ends_at(call, Answer::Silent, AMPLE, call.limit()).await;
+    }
 }
 
 #[test]
@@ -868,22 +888,26 @@ fn an_old_node_and_a_node_that_refuses_are_told_apart() {
 
 /// A deadline that ends first is "unknown" with no boot, and the request is sent
 /// at most once.
-#[test]
-fn a_deadline_that_ends_first_is_unknown_and_keeps_no_boot() {
-    run(async {
-        for call in CALLS {
-            for answer in [Answer::Stalls, Answer::Silent] {
-                for time_left in [Duration::from_millis(100), Duration::from_nanos(1)] {
-                    let (mut client, received, _) = client_of(answer.clone());
-                    let got = tokio::time::timeout(BOUND, send(&mut client, call, true, time_left))
-                        .await
-                        .expect("in time");
-                    assert_eq!(got, Ok(bare(call, false)), "{call:?} {time_left:?}");
-                    assert!(methods(&received).len() <= 1);
-                }
-            }
+#[tokio::test(start_paused = true)]
+async fn a_deadline_that_ends_first_is_unknown_and_keeps_no_boot() {
+    for call in CALLS {
+        for answer in [Answer::Stalls, Answer::Silent] {
+            let time_left = Duration::from_millis(100);
+            ends_at(call, answer.clone(), time_left, time_left).await;
+
+            // Too short for the node to be sure to get the request.
+            let _held = hold_clock();
+            let (mut client, received, _) = client_of(answer);
+            let sent = tokio::spawn(async move {
+                send(&mut client, call, true, Duration::from_nanos(1)).await
+            });
+            tokio::task::yield_now().await;
+            tokio::time::advance(TICK * 2).await;
+            until("the call did not end", || sent.is_finished()).await;
+            assert_eq!(sent.await.unwrap(), Ok(bare(call, false)), "{call:?}");
+            assert!(methods(&received).len() <= 1);
         }
-    });
+    }
 }
 
 /// Sends the same request three times to a node that is unavailable and returns

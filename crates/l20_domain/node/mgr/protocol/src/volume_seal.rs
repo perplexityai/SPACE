@@ -40,7 +40,7 @@ pub enum VolumeSealRequestError {
     VolumeId,
     #[error("try_id takes 1 to 64 bytes")]
     TryId,
-    #[error("a call takes at most 8 volume IDs")]
+    #[error("a call takes at most 8 volume IDs or attaches")]
     VolumeCount,
     #[error("a volume_id is given twice")]
     DuplicateVolume,
@@ -137,6 +137,9 @@ impl SealSandboxVolumesRequest {
                     return Err(VolumeSealRequestError::UnexpectedAttach);
                 }
             }
+        }
+        if self.attaches.len() > MAX_SEAL_VOLUMES {
+            return Err(VolumeSealRequestError::VolumeCount);
         }
         let mut seen = BTreeSet::new();
         for attach in &self.attaches {
@@ -338,11 +341,18 @@ impl ReadSandboxVolumeRowsResponse {
     }
 }
 
+// One text for each sandbox, so that two spellings of one ID are one sandbox. A
+// text that is no ID stands for itself.
+fn sandbox_key(text: &str) -> String {
+    text.parse::<SandboxId>()
+        .map_or_else(|_| text.to_owned(), |id| id.to_string())
+}
+
 impl ListUnstoredSandboxVolumesResponse {
     /// False when the answer as a whole is unknown: not ANSWERED, more entries
     /// than the bound, an entry whose state this build does not know or whose
     /// volume ID is not a UUID in lower case with hyphens, or a volume that is
-    /// listed twice for one sandbox.
+    /// listed twice for one sandbox, in one spelling of its ID or in two.
     pub fn is_known(&self) -> bool {
         let mut seen = BTreeSet::new();
         self.outcome() == list_unstored_sandbox_volumes_response::Outcome::Answered
@@ -350,7 +360,7 @@ impl ListUnstoredSandboxVolumesResponse {
             && self.volumes.iter().all(|volume| {
                 volume.state() != unstored_volume::State::Unspecified
                     && is_lower_uuid(&volume.volume_id)
-                    && seen.insert((&volume.sandbox_id, &volume.volume_id))
+                    && seen.insert((sandbox_key(&volume.sandbox_id), &volume.volume_id))
             })
     }
 

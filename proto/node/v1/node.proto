@@ -1766,7 +1766,8 @@ message SealSandboxVolumesRequest {
   // nor attaches.
   optional string checkpoint_name = 4;
   ExecutionFence execution_fence = 5;
-  // The attaches that hold the volumes, at most one entry for a volume.
+  // The attaches that hold the volumes, at most one entry for a volume and at
+  // most 8 entries, also when volume_ids is empty.
   repeated SealVolumeAttach attaches = 6;
   // The artifact that the seal is for: 36 bytes, a UUID in lower case with
   // hyphens. At most one of checkpoint_name and artifact_id; a call with both
@@ -1818,7 +1819,8 @@ message SealSandboxVolumesResponse {
   // The boot of the node that answered: the kernel's boot id, 36 bytes, a UUID
   // in lower case with hyphens. Compared for equality only. Empty, or any other
   // form, proves nothing. A node fills it in every answer that it sends itself,
-  // also in one with no volume.
+  // also in one with no volume, except OUTCOME_UNSUPPORTED: a node without the
+  // method cannot name its boot.
   string node_boot = 3;
 }
 
@@ -1882,7 +1884,8 @@ message ReadSandboxVolumeRowsResponse {
   // The boot of the node that answered: the kernel's boot id, 36 bytes, a UUID
   // in lower case with hyphens. Compared for equality only. Empty, or any other
   // form, proves nothing. A node fills it in every answer that it sends itself,
-  // also in one with no volume.
+  // also in one with no volume, except OUTCOME_UNSUPPORTED: a node without the
+  // method cannot name its boot.
   string node_boot = 3;
 }
 
@@ -1922,7 +1925,8 @@ message ListUnstoredSandboxVolumesResponse {
   // The boot of the node that answered: the kernel's boot id, 36 bytes, a UUID
   // in lower case with hyphens. Compared for equality only. Empty, or any other
   // form, proves nothing. A node fills it in every answer that it sends itself,
-  // also in one with no volume.
+  // also in one with no volume, except OUTCOME_UNSUPPORTED: a node without the
+  // method cannot name its boot.
   string node_boot = 5;
 }
 
