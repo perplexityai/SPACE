@@ -13,9 +13,11 @@ space_rust_library(
     srcs = [
         "src/io_ring.rs",
         "src/io_ring/error.rs",
+        "src/io_ring/future_store.rs",
         "src/io_ring/id_allocator.rs",
         "src/io_ring/sparse_table.rs",
         "src/io_ring/uring.rs",
+        "src/io_ring/worker.rs",
         "src/lib.rs",
         "src/lsmt_file.rs",
         "src/lsmt_file/aligned_buffer.rs",
@@ -47,22 +49,32 @@ space_rust_library(
         "@crates//:uuid-1.26.1",
         "@crates//:zerocopy-0.8.57",
     ] + select({
-        "@platforms//os:linux": ["@crates//:io-uring-0.7.17"],
+        "@platforms//os:linux": [
+            "@crates//:io-uring-0.7.17",
+            "@crates//:tokio-1.53.3",
+            "@crates//:tracing-0.1.44",
+        ],
         "//conditions:default": [],
     }),
 )
 
-# The tests of `io_ring::uring::tests::real_ring` ask the kernel for a real
-# io_uring. The ordinary and the privileged target run the same libtest binary:
-# `unit_test` skips these tests, and `privileged_unit_test` runs only them. The
-# wrapper's inventory check compares these substrings to the nextest group.
-_PRIVILEGED_FILTERS = ["io_ring::uring::tests::real_ring::"]
+# The tests of `io_ring::uring::tests::real_ring` and of
+# `io_ring::worker::tests::real_ring` ask the kernel for a real io_uring. The
+# ordinary and the privileged target run the same libtest binary: `unit_test`
+# skips these tests, and `privileged_unit_test` runs only them. The wrapper's
+# inventory check compares these substrings to the nextest group.
+_PRIVILEGED_FILTERS = [
+    "io_ring::uring::tests::real_ring::",
+    "io_ring::worker::tests::real_ring::",
+]
 
 space_rust_test(
     name = "unit_test",
     srcs = [
         "src/io_ring.rs",
         "src/io_ring/error.rs",
+        "src/io_ring/future_store.rs",
+        "src/io_ring/future_store/tests.rs",
         "src/io_ring/id_allocator.rs",
         "src/io_ring/id_allocator/tests.rs",
         "src/io_ring/id_allocator/tests/carried.rs",
@@ -72,6 +84,12 @@ space_rust_test(
         "src/io_ring/uring.rs",
         "src/io_ring/uring/tests.rs",
         "src/io_ring/uring/tests/real_ring.rs",
+        "src/io_ring/uring/tests/real_ring/send.rs",
+        "src/io_ring/uring/tests/ring_future.rs",
+        "src/io_ring/uring/tests/send_entry.rs",
+        "src/io_ring/worker.rs",
+        "src/io_ring/worker/tests.rs",
+        "src/io_ring/worker/tests/real_ring.rs",
         "src/lib.rs",
         "src/lsmt_file.rs",
         "src/lsmt_file/aligned_buffer.rs",
@@ -128,7 +146,10 @@ space_rust_test(
         "@crates//:uuid-1.26.1",
         "@crates//:zerocopy-0.8.57",
     ] + select({
-        "@platforms//os:linux": ["@crates//:io-uring-0.7.17"],
+        "@platforms//os:linux": [
+            "@crates//:io-uring-0.7.17",
+            "@crates//:tracing-0.1.44",
+        ],
         "//conditions:default": [],
     }),
 )

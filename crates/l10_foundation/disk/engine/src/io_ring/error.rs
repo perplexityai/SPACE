@@ -20,6 +20,12 @@ pub enum Error {
     /// The kernel refused the call that the text names.
     #[error("{0}")]
     Kernel(&'static str, #[source] io::Error),
+    /// The call needs a tokio runtime on its thread, and there is none.
+    #[error("{0}")]
+    NoRuntime(&'static str),
+    /// The worker thread ended before it reported that its ring was made.
+    #[error("{0}")]
+    WorkerEnded(&'static str),
 }
 
 impl Error {
