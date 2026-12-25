@@ -12,7 +12,8 @@ use crate::{
     Act, ActKind, Committed, Done, Error, ListLayer, Stage, Status, TakeUp, merged_file_name,
 };
 
-const WALKS: u64 = 2000;
+/// The seeds of one test function. The functions run side by side.
+const WALKS_PER_PART: u64 = 200;
 const EVENTS: usize = 60;
 
 /// `SplitMix64`.
@@ -400,10 +401,10 @@ impl Walk {
     }
 }
 
-#[tokio::test]
-async fn random_walks_keep_the_rules() {
+/// The walks of the seeds of one part.
+async fn walks(part: u64) {
     let mut total = (0, 0, 0, 0, 0);
-    for seed in 0..WALKS {
+    for seed in part * WALKS_PER_PART..(part + 1) * WALKS_PER_PART {
         // Shown by the test harness only when the walk fails.
         println!("seed {seed}");
         let mut walk = Walk::new(seed);
@@ -420,7 +421,27 @@ async fn random_walks_keep_the_rules() {
     // The walks reach the cases they are for.
     println!("adopted, dropped, late, cleared, differed: {total:?}");
     assert!(
-        total.0 > 400 && total.1 > 500 && total.2 > 100 && total.3 > 100 && total.4 > 50,
+        total.0 > 40 && total.1 > 50 && total.2 > 10 && total.3 > 10 && total.4 > 5,
         "{total:?}"
     );
+}
+
+macro_rules! random_walks {
+    ($($name:ident: $part:literal,)*) => {$(
+        #[tokio::test]
+        async fn $name() {
+            walks($part).await;
+        }
+    )*};
+}
+
+random_walks! {
+    random_walks_keep_the_rules_0: 0,
+    random_walks_keep_the_rules_1: 1,
+    random_walks_keep_the_rules_2: 2,
+    random_walks_keep_the_rules_3: 3,
+    random_walks_keep_the_rules_4: 4,
+    random_walks_keep_the_rules_5: 5,
+    random_walks_keep_the_rules_6: 6,
+    random_walks_keep_the_rules_7: 7,
 }

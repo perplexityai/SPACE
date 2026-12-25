@@ -586,9 +586,9 @@ impl VolumeMerge {
                 State::Registered { built }
             }
             (State::Built { .. }, Outcome::Register(RegistryOutcome::Refused { reason })) => {
+                // There is no row, so the job goes with no clear.
                 job.register_asked = false;
-                self.store(job)?;
-                self.drop_job()?;
+                self.give_up(job)?;
                 return Ok(Committed::Dropped { reason });
             }
             (State::Registered { .. }, Outcome::Upload(UploadOutcome::Differs { reason })) => {
@@ -685,19 +685,27 @@ impl VolumeMerge {
     /// Drops the job, at a detach or when the volume failed. If a row may
     /// exist, the steps must go on until its clear is done.
     pub fn drop_job(&mut self) -> Result<Status, Error> {
-        let Some(mut job) = self.job.clone() else {
+        let Some(job) = self.job.clone() else {
             return Ok(Status::NoJob);
         };
         if matches!(job.state, State::Offered { .. }) {
             return Err(Error::DropWhileOffered);
         }
-        if job.state != State::Dropping {
-            job.state = State::Dropping;
-            job.tries = 0;
-            self.store(job)?;
+        if job.state == State::Dropping {
+            self.settle()?;
+        } else {
+            self.give_up(job)?;
         }
-        self.settle()?;
         Ok(self.status())
+    }
+
+    /// Writes the job as dropped, in one write with what the caller changed in
+    /// it, so that no stop leaves a part of that. Then ends it if it can.
+    fn give_up(&mut self, mut job: Job) -> Result<(), Error> {
+        job.state = State::Dropping;
+        job.tries = 0;
+        self.store(job)?;
+        self.settle()
     }
 
     fn busy(&self) -> bool {
@@ -826,11 +834,11 @@ impl VolumeMerge {
     fn count_try(&mut self, mut job: Job, reason: String) -> Result<Committed, Error> {
         job.tries = job.tries.saturating_add(1);
         let tries = job.tries;
-        self.store(job)?;
         if tries < self.config.max_tries.get() {
+            self.store(job)?;
             return Ok(Committed::Retry { tries, reason });
         }
-        self.drop_job()?;
+        self.give_up(job)?;
         Ok(Committed::Dropped { reason })
     }
 

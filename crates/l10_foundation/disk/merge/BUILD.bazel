@@ -30,8 +30,6 @@ space_rust_library(
 
 space_rust_test(
     name = "unit_test",
-    # The random walks take about half a minute, and much longer under load.
-    timeout = "long",
     srcs = [
         "src/act.rs",
         "src/helper.rs",

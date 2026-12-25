@@ -137,6 +137,7 @@ Not here: the three steps on layer files (plan, build and compare) and the code 
 ## What the crate relies on
 
 - The register and the clear can be sent again. A register that answers no means that there is no row.
+- A clear is final. The control plane keeps the merged layer's id as cleared, also when it had no row for it, and refuses a register of that id that arrives later.
 - The build replaces what an earlier try left, and it does not go on after the process that started it has stopped.
 - Every act is run or dropped. A dropped act counts as never run.
 - A prepared row can outlive its job: the directory is lost with a boot before the clear was sent, or a discarded job file could not be read. The control plane must be able to remove such a row without this crate.
@@ -147,6 +148,7 @@ Not here: the three steps on layer files (plan, build and compare) and the code 
 - The newest layer and a layer that holds a point are never in a run, so no merge lowers the mappings in those.
 - A source read from the node's own file is merged with no proof of its bytes.
 - The job hands the size and the digest of the merged file to the upload and checks neither value itself. It checks only that the digest is 64 lower-case hex characters.
+- A try that ends the whole process before its result is written is not counted, so such a job would be tried without end. This is mended before any merge is switched on.
 - It does not look at points again after the pick: the control plane refuses a register when it must.
 - It does not decide when to run or how long to wait between tries.
 - A discarded job file that could not be read may leave a merged file and a prepared row behind.
