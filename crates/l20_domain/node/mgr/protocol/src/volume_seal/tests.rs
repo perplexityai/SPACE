@@ -290,7 +290,7 @@ fn only_a_whole_answer_is_read() {
         nine,
         vec![tested(VOLUME, 1), tested(VOLUME, 1)],
         vec![tested(VOLUME, 1), tested(OTHER, 0)],
-        vec![tested(VOLUME, 1), tested(OTHER, 14)],
+        vec![tested(VOLUME, 1), tested(OTHER, 15)],
     ];
     for volumes in unreadable {
         let answer = test_answer(volumes);
@@ -320,7 +320,7 @@ fn only_a_whole_answer_is_read() {
 
 #[test]
 fn only_ok_lets_a_volume_be_sealed() {
-    for code in 0..=13 {
+    for code in 0..=14 {
         let answer = test_answer(vec![tested(VOLUME, code)]);
         assert_eq!(answer.may_seal(VOLUME), code == 1, "{code}");
         assert!(!answer.may_seal(OTHER));
@@ -365,7 +365,7 @@ fn only_its_own_code_says_that_a_flush_failed() {
     let failed = seal_answer(sealed_volume(VolumeSealCode::FlushFailed));
     assert!(failed.flush_failed(VOLUME));
     assert!(!failed.flush_failed(OTHER));
-    for code in (0..=13).filter(|&code| code != i32::from(VolumeSealCode::FlushFailed)) {
+    for code in (0..=14).filter(|&code| code != i32::from(VolumeSealCode::FlushFailed)) {
         let mut answer = failed.clone();
         answer.volumes[0].code = code;
         assert!(!answer.flush_failed(VOLUME), "{code}");
@@ -383,7 +383,7 @@ fn only_its_own_code_says_that_a_tests_flush_failed() {
     let failed = test_answer(vec![tested(VOLUME, flush_failed)]);
     assert!(failed.flush_failed(VOLUME));
     assert!(!failed.flush_failed(OTHER));
-    for code in (0..=13).filter(|&code| code != flush_failed) {
+    for code in (0..=14).filter(|&code| code != flush_failed) {
         let answer = test_answer(vec![tested(VOLUME, code)]);
         assert!(!answer.flush_failed(VOLUME), "{code}");
     }
@@ -633,14 +633,14 @@ fn an_answer_with_no_volume_proves_nothing_owed_for_any_volume() {
 /// is no answer.
 #[test]
 fn every_code_but_ok_owes_and_every_unknown_number_is_no_answer() {
-    for code in (-1..=14).chain([i32::MAX]) {
+    for code in (-1..=15).chain([i32::MAX]) {
         let mut rows = rows_answer(VolumeSealCode::Ok, true);
         rows.volumes[0].code = code;
         let mut seal = seal_answer(sealed_volume(VolumeSealCode::Ok));
         seal.volumes[0].code = code;
         assert_eq!(rows.nothing_owed(VOLUME, BOOT), code == 1, "{code}");
         assert_eq!(seal.value_to_record(VOLUME).is_some(), code == 1, "{code}");
-        let known = (1..=13).contains(&code);
+        let known = (1..=14).contains(&code);
         assert_eq!(rows.answered().is_some(), known, "rows {code}");
         assert_eq!(seal.answered().is_some(), known, "seal {code}");
     }
@@ -1138,10 +1138,67 @@ fn each_seal_code_keeps_its_number() {
         "HOLDING_WRITES",
         "FLUSH_FAILED",
         "SERVE_MISMATCH",
+        "UNDONE",
     ];
     for (number, code) in (0..).zip(codes) {
         let name = format!("VOLUME_SEAL_CODE_{code}");
         let read = VolumeSealCode::from_str_name(&name).map(|code| code as i32);
         assert_eq!(read, Some(number), "{name}");
     }
+}
+
+fn undone_volume(volume_id: &str) -> SealedVolume {
+    SealedVolume {
+        volume_id: volume_id.into(),
+        sealed: false,
+        sealed_size_bytes: None,
+        ..sealed_volume(VolumeSealCode::Undone)
+    }
+}
+
+#[test]
+fn an_undone_seal_is_no_seal_and_lets_the_guest_go_on() {
+    assert_eq!(i32::from(VolumeSealCode::Undone), 14);
+
+    let mut answer = seal_answer(undone_volume(VOLUME));
+    answer.volumes.push(SealedVolume {
+        volume_id: OTHER.into(),
+        ..sealed_volume(VolumeSealCode::Ok)
+    });
+    assert!(answer.seal_undone(VOLUME));
+    assert_eq!(answer.value_to_record(VOLUME), None);
+    assert_eq!(answer.made_layer_size_bytes(VOLUME), None);
+    assert!(!answer.flush_failed(VOLUME));
+    // The other volume of the call keeps its own answer.
+    assert!(!answer.seal_undone(OTHER));
+    assert!(answer.value_to_record(OTHER).is_some());
+
+    let code = VolumeSealCode::Undone;
+    assert!(!test_answer(vec![tested(VOLUME, code.into())]).may_seal(VOLUME));
+    assert!(!rows_answer(code, true).nothing_owed(VOLUME, BOOT));
+}
+
+#[test]
+fn only_a_whole_undone_answer_says_that_the_guest_may_go_on() {
+    let undone = seal_answer(undone_volume(VOLUME));
+    assert!(undone.seal_undone(VOLUME));
+    assert!(!undone.seal_undone(OTHER));
+
+    // A failed volume, and every other code.
+    for code in (0..=15).filter(|&code| code != i32::from(VolumeSealCode::Undone)) {
+        let mut answer = undone.clone();
+        answer.volumes[0].code = code;
+        assert!(!answer.seal_undone(VOLUME), "{code}");
+    }
+    for outcome in [0, 2, 3, 4, 5, 99] {
+        let mut answer = undone.clone();
+        answer.outcome = outcome;
+        assert!(!answer.seal_undone(VOLUME), "{outcome}");
+    }
+    let mut sealed = undone.clone();
+    sealed.volumes[0].sealed = true;
+    assert!(!sealed.seal_undone(VOLUME));
+    let mut sized = undone.clone();
+    sized.volumes[0].sealed_size_bytes = Some(0);
+    assert!(!sized.seal_undone(VOLUME));
 }

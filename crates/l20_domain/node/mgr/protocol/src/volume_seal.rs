@@ -303,6 +303,17 @@ impl SealSandboxVolumesResponse {
             .and_then(|volume| volume.sealed_size_bytes)
     }
 
+    /// True only when the answer proves that the seal of this volume was taken
+    /// back: there is no seal to record and the guest may go on. It speaks of
+    /// this volume only.
+    pub fn seal_undone(&self, volume_id: &str) -> bool {
+        self.volume(volume_id).is_some_and(|volume| {
+            volume.code() == VolumeSealCode::Undone
+                && !volume.sealed
+                && volume.sealed_size_bytes.is_none()
+        })
+    }
+
     /// True only when the answer says that this volume's flush failed.
     pub fn flush_failed(&self, volume_id: &str) -> bool {
         self.volume(volume_id)
