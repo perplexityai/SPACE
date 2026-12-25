@@ -119,11 +119,13 @@ async fn drop_later_keys(pool: &PgPool) -> Result<(), sqlx::Error> {
              FOR later IN
                  SELECT i.indexrelid::REGCLASS::NAME
                    FROM pg_index i
-                   JOIN pg_attribute a
-                     ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey::INT2[])
                   WHERE i.indrelid = 'volumes'::REGCLASS
                     AND i.indexrelid <> 'volumes_id_bound_sandbox_id_key'::REGCLASS
-                    AND a.attname IN ('bound_sandbox_id', 'latest_operation_id')
+                    AND EXISTS (SELECT 1
+                                  FROM pg_attribute a
+                                 WHERE a.attrelid = i.indrelid
+                                   AND a.attnum = ANY (i.indkey::INT2[])
+                                   AND a.attname IN ('bound_sandbox_id', 'latest_operation_id'))
              LOOP
                  EXECUTE format('DROP INDEX %I', later);
              END LOOP;
@@ -133,6 +135,27 @@ async fn drop_later_keys(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await
     .map(|_| ())
+}
+
+/// One index can have both columns that [`drop_later_keys`] looks for. It is
+/// dropped once.
+#[tokio::test]
+async fn a_later_index_on_both_columns_is_dropped_once() -> TestResult {
+    let db = pg_test_db().await?;
+    sqlx::query(sql!(
+        "CREATE INDEX later_volumes_two_columns_idx
+             ON volumes (bound_sandbox_id, latest_operation_id)"
+    ))
+    .execute(&db.pool)
+    .await?;
+    drop_later_keys(&db.pool).await?;
+    let gone: bool = sqlx::query_scalar(sql!(
+        "SELECT to_regclass('later_volumes_two_columns_idx') IS NULL"
+    ))
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(gone, "the helper left the index");
+    Ok(())
 }
 
 /// Remove every table, other than `volume_mounts`, that has a foreign key to
