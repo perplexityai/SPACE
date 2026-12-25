@@ -5463,6 +5463,7 @@ dependencies = [
 name = "pplx-space-artifact-model"
 version = "0.8.3"
 dependencies = [
+ "pplx-space-accounts",
  "pplx-space-byte-size",
  "pplx-space-content-digest",
  "pplx-space-cpu-arch",
