@@ -408,8 +408,8 @@ struct SystemClock;
 
 impl Clock for SystemClock {}
 
-/// How long a mount may wait for its turn, from the moment the guest took
-/// the call.
+/// How long a check, a mount or an unmount may wait for its turn, from the
+/// moment the guest took the call.
 #[derive(Clone, Copy)]
 struct WaitLimit<'a> {
     clock: &'a dyn Clock,

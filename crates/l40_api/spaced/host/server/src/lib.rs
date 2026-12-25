@@ -25,6 +25,7 @@ use pplx_space_spaced_guest_protocol::proto::bridge_guest::meta_client::MetaClie
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::networking_client::NetworkingClient as BridgeGuestNetworkingClient;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_client::ProcessClient as BridgeGuestProcessClient;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::ssh_client::SshClient as BridgeGuestSshClient;
+use pplx_space_spaced_guest_protocol::proto::bridge_guest::volumes_client::VolumesClient as BridgeGuestVolumesClient;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
     ConfigureGuestRequest as BridgeGuestConfigureGuestRequest,
     ConfigureProcessEnvRequest as BridgeGuestConfigureProcessEnvRequest,
@@ -70,6 +71,7 @@ use proto::process_server::{Process, ProcessServer};
 use proto::ssh_server::Ssh;
 #[cfg(target_os = "linux")]
 use proto::ssh_server::SshServer;
+use proto::volumes_server::{Volumes, VolumesServer};
 use proto::{
     CloseStdinRequest, CloseStdinResponse, ConfigureGuestRequest, ConfigureGuestResponse,
     ConfigureProcessEnvRequest, ConfigureProcessEnvResponse, ConnectProcessRequest,
@@ -107,6 +109,7 @@ mod process;
 mod protocol;
 mod run;
 mod ssh_grant;
+mod volumes;
 
 pub use pplx_space_execution_spec::guest_image::QualifiedGuestAgent;
 pub use run::{RunSpacedHostError, SERVICE_NAME, SpacedHostBootType, SpacedHostRunConfig, run};
@@ -269,6 +272,8 @@ struct SpacedHostServiceInner {
         LazyClient<OperationClient<BridgeGuestProcessClient<tonic::transport::Channel>>>,
     bridge_guest_networking_client:
         LazyClient<OperationClient<BridgeGuestNetworkingClient<tonic::transport::Channel>>>,
+    bridge_guest_volumes_client:
+        LazyClient<OperationClient<BridgeGuestVolumesClient<tonic::transport::Channel>>>,
     host_control_client: LazyClient<HostControlClient<tonic::transport::Channel>>,
     bridge_retry_policy: RetryPolicy,
     /// Payload budgets of the process and filesystem services, shared by

@@ -19,6 +19,7 @@ space_rust_library(
         "src/run.rs",
         "src/ssh_grant.rs",
         "src/update.rs",
+        "src/volumes.rs",
     ],
     aliases = {
         "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
@@ -113,6 +114,8 @@ space_rust_test(
         "src/ssh_grant.rs",
         "src/update.rs",
         "src/update/tests.rs",
+        "src/volumes.rs",
+        "src/volumes/tests.rs",
     ],
     aliases = {
         "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
@@ -190,6 +193,7 @@ space_rust_test(
         "tests/it/filesystem.rs",
         "tests/it/meta.rs",
         "tests/it/process.rs",
+        "tests/it/volumes.rs",
         "tests/support/bridge_host.rs",
         "tests/support/duration.rs",
         "tests/support/fixture.rs",

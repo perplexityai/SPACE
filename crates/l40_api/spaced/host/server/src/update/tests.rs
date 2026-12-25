@@ -593,6 +593,9 @@ async fn maintenance_wait_keeps_the_caller_deadline_across_customer_routes() {
         "Process/Start",
         "Filesystem/Write",
         "Networking/OpenLoopbackBridge",
+        "Volumes/CheckMount",
+        "Volumes/Mount",
+        "Volumes/Unmount",
     ] {
         let directory = tempfile::tempdir().unwrap();
         let host = SpacedHostService::new_with_config(

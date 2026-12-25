@@ -7,6 +7,9 @@ use pplx_space_spaced_guest_protocol::proto::bridge_guest::meta_server::{Meta, M
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_server::{
     Process, ProcessServer,
 };
+use pplx_space_spaced_guest_protocol::proto::bridge_guest::volumes_server::{
+    Volumes, VolumesServer,
+};
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
     CloseStdinRequest, CloseStdinResponse, ConfigureProcessEnvRequest, ConfigureProcessEnvResponse,
     ConnectProcessRequest, CreateWatcherRequest, CreateWatcherResponse, DisableFileChangesRequest,
@@ -22,6 +25,10 @@ use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
     StartRequest, StatRequest, WaitReadyRequest, WaitReadyResponse, WatchRequest,
     WriteBatchRequest, WriteBatchResponse, WriteRequest, WriteResponse,
 };
+use pplx_space_spaced_guest_protocol::proto::volumes::{
+    CheckVolumeMountRequest, CheckVolumeMountResponse, MountVolumeRequest, MountVolumeResponse,
+    UnmountVolumeRequest, UnmountVolumeResponse, VolumeOwner,
+};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -30,6 +37,20 @@ use std::sync::{
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
+
+/// The owner the fake guest names in the answer to a check.
+pub(crate) const MOCK_VOLUME_OWNER: VolumeOwner = VolumeOwner {
+    uid: 1234,
+    gid: 5678,
+};
+
+/// A volume call the fake guest took, with the request as it arrived.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum VolumeCall {
+    Check(CheckVolumeMountRequest),
+    Mount(MountVolumeRequest),
+    Unmount(UnmountVolumeRequest),
+}
 
 #[derive(Clone)]
 pub(crate) struct MockBridgeGuest {
@@ -48,6 +69,12 @@ pub(crate) struct MockBridgeGuest {
     pub(crate) flush_calls: Arc<AtomicUsize>,
     pub(crate) env_reply_failure: Option<(Arc<AtomicUsize>, tonic::Code)>,
     pub(crate) lost_reply_calls: Option<Arc<AtomicUsize>>,
+    /// How often the host asked whether this guest is ready.
+    pub(crate) wait_ready_calls: Arc<AtomicUsize>,
+    /// Every volume call taken, in order.
+    pub(crate) volume_calls: Arc<std::sync::Mutex<Vec<VolumeCall>>>,
+    /// The answer to a volume call, instead of success.
+    pub(crate) volume_failure: Option<Status>,
 }
 
 impl Default for MockBridgeGuest {
@@ -67,6 +94,9 @@ impl Default for MockBridgeGuest {
             flush_calls: Arc::default(),
             lost_reply_calls: None,
             env_reply_failure: None,
+            wait_ready_calls: Arc::default(),
+            volume_calls: Arc::default(),
+            volume_failure: None,
         }
     }
 }
@@ -78,6 +108,17 @@ impl MockBridgeGuest {
             return Err(Status::unavailable("reply lost after effect"));
         }
         Ok(())
+    }
+
+    fn record_volume_call(&self, call: VolumeCall) {
+        self.volume_calls.lock().expect("volume calls").push(call);
+    }
+
+    fn volume_answer<T>(&self, response: T) -> Result<Response<T>, Status> {
+        match &self.volume_failure {
+            Some(failure) => Err(failure.clone()),
+            None => Ok(Response::new(response)),
+        }
     }
 
     fn record_interactive_process_control_call(&self) {
@@ -562,6 +603,7 @@ impl Meta for MockBridgeGuest {
         &self,
         _request: Request<WaitReadyRequest>,
     ) -> Result<Response<WaitReadyResponse>, Status> {
+        self.wait_ready_calls.fetch_add(1, Ordering::SeqCst);
         if self.wait_ready_not_ready_mark {
             return Err(pplx_space_common_grpc::RetryableNotReady
                 .mark(Status::unavailable("guest marked itself not ready")));
@@ -645,6 +687,35 @@ impl Meta for MockBridgeGuest {
     }
 }
 
+#[tonic::async_trait]
+impl Volumes for MockBridgeGuest {
+    async fn check_mount(
+        &self,
+        request: Request<CheckVolumeMountRequest>,
+    ) -> Result<Response<CheckVolumeMountResponse>, Status> {
+        self.record_volume_call(VolumeCall::Check(request.into_inner()));
+        self.volume_answer(CheckVolumeMountResponse {
+            owner: Some(MOCK_VOLUME_OWNER),
+        })
+    }
+
+    async fn mount(
+        &self,
+        request: Request<MountVolumeRequest>,
+    ) -> Result<Response<MountVolumeResponse>, Status> {
+        self.record_volume_call(VolumeCall::Mount(request.into_inner()));
+        self.volume_answer(MountVolumeResponse {})
+    }
+
+    async fn unmount(
+        &self,
+        request: Request<UnmountVolumeRequest>,
+    ) -> Result<Response<UnmountVolumeResponse>, Status> {
+        self.record_volume_call(VolumeCall::Unmount(request.into_inner()));
+        self.volume_answer(UnmountVolumeResponse {})
+    }
+}
+
 pub(crate) async fn start_mock_bridge_guest(
     socket_path: std::path::PathBuf,
 ) -> tokio::task::JoinHandle<()> {
@@ -660,7 +731,8 @@ pub(crate) async fn start_mock_bridge_guest_with_service(
         let _ = tonic::transport::Server::builder()
             .add_service(MetaServer::new(service.clone()))
             .add_service(FilesystemServer::new(service.clone()))
-            .add_service(ProcessServer::new(service))
+            .add_service(ProcessServer::new(service.clone()))
+            .add_service(VolumesServer::new(service))
             .serve_with_incoming(UnixListenerStream::new(listener))
             .await;
     })

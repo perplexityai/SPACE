@@ -68,6 +68,25 @@ fn lifecycle_qualification_agrees_with_the_guest_operation_allowlist() {
     }
 }
 
+/// A guest's own word is cut to this list, so an image that is not on it
+/// never gets a volume call.
+#[test]
+fn only_a_linux_image_is_qualified_to_mount_volumes() {
+    use pplx_space_execution_spec::guest_image::QualifiedGuestAgent;
+    use pplx_space_spaced_guest_protocol::proto::platform::GuestOperation;
+    for (agent, qualified) in [
+        (QualifiedGuestAgent::Absent, false),
+        (QualifiedGuestAgent::LinuxV1, true),
+        (QualifiedGuestAgent::WindowsV1, false),
+    ] {
+        assert_eq!(
+            allowed_guest_operations(agent).contains(&GuestOperation::VolumeMount),
+            qualified,
+            "{agent:?}"
+        );
+    }
+}
+
 /// A guest in a dormant snapshot asks a newer host what a volume slot holds,
 /// so the name it asks under cannot move.
 #[test]

@@ -18,3 +18,5 @@ mod filesystem;
 mod meta;
 #[path = "it/process.rs"]
 mod process;
+#[path = "it/volumes.rs"]
+mod volumes;
