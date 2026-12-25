@@ -1244,6 +1244,98 @@ fn a_repeated_drop_does_not_take_the_point_that_another_take_made_under_the_name
     assert_eq!(names(&host), names_with(&[]));
 }
 
+/// `OtherPoint` says that the caller's point is gone. After a drop whose
+/// sync failed, the answer is durable only if the directory is synced.
+#[test]
+fn a_drop_that_answers_other_point_after_a_failed_sync_syncs_the_directory() {
+    let host = Host::with_drive();
+    clone_by_copy();
+    let first = take_identity(&host, POINT);
+    let mut lock = host.lock();
+    FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    host.drive()
+        .drop_point(&mut lock, POINT, &first)
+        .unwrap_err();
+    FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    host.drive().take_point(&mut lock, POINT).unwrap_err();
+    FAIL_NEXT_DIRECTORY_SYNC.set(false);
+    let drive = host.drive();
+    let mut answer = Ok(());
+    let synced = synced_by(|| answer = drive.drop_point(&mut lock, POINT, &first));
+    assert!(
+        matches!(answer, Err(DriveError::OtherPoint)),
+        "drop: {answer:?}"
+    );
+    assert_eq!(synced, [id_of(&host.directory())]);
+}
+
+/// A sync that fails is the answer in the place of `OtherPoint`.
+#[test]
+fn a_drop_of_another_identity_whose_sync_fails_answers_that_failure() {
+    let host = with_point();
+    let before = host.listing();
+    let mut lock = host.lock();
+    FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    let answer = host.drive().drop_point(&mut lock, POINT, PLANTED);
+    let was_reached = !FAIL_NEXT_DIRECTORY_SYNC.take();
+    assert!(matches!(&answer, Err(error) if is_io(error)), "{answer:?}");
+    assert!(was_reached, "the drop synced no directory");
+    assert_eq!(host.listing(), before, "the host changed");
+}
+
+/// The name and the identity are refused from their own bytes: with the
+/// lock of another drive, which every call that reaches the drive refuses,
+/// the answer is that of the name.
+#[test]
+fn a_name_that_no_point_has_is_refused_before_the_lock_is_looked_at() {
+    let host = with_point();
+    let beside = FileDrive::new(&host.root, "drive-b", false).unwrap();
+    let mut lock = beside.lock().unwrap();
+    let before = host.listing();
+    let too_long = "a".repeat(213);
+    for (name, length) in [(too_long.as_str(), Some(213)), ("a/b", None)] {
+        let is_the_names = |error: &DriveError| match length {
+            Some(length) => matches!(error, DriveError::PointNameTooLong(n) if *n == length),
+            None => matches!(error, DriveError::Unsafe),
+        };
+        let answer = host.drive().take_point(&mut lock, name);
+        assert!(
+            matches!(&answer, Err(error) if is_the_names(error)),
+            "take {name:?}: {answer:?}"
+        );
+        let answer = host.drive().put_point_back(&mut lock, name, PLANTED);
+        assert!(
+            matches!(&answer, Err(error) if is_the_names(error)),
+            "put back {name:?}: {answer:?}"
+        );
+        let answer = host.drive().drop_point(&mut lock, name, PLANTED);
+        assert!(
+            matches!(&answer, Err(error) if is_the_names(error)),
+            "drop {name:?}: {answer:?}"
+        );
+    }
+    assert_eq!(host.listing(), before, "the host changed");
+}
+
+/// An identity is 32 hexadecimal digits. A file name with anything else in
+/// its place is not the name of a point.
+#[test]
+fn a_file_name_with_an_identity_of_another_form_is_not_on_the_list() {
+    let host = Host::with_drive();
+    let not_identities = [
+        "0".repeat(31),
+        "0".repeat(33),
+        "g".repeat(32),
+        String::new(),
+    ];
+    for identity in not_identities {
+        let file_name = format!("point-{POINT}~{identity}.img");
+        fs::write(host.directory().join(&file_name), b"not a point").unwrap();
+        assert_eq!(listed(&host), [], "{file_name}");
+        fs::remove_file(host.directory().join(&file_name)).unwrap();
+    }
+}
+
 #[test]
 fn a_drop_and_a_put_back_with_an_empty_identity_are_refused_and_change_nothing() {
     let host = with_point();

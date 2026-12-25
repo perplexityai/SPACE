@@ -290,7 +290,11 @@ impl FileDrive {
     /// durable. The drive's file, its counter and its other points are not
     /// touched. A name whose point has another identity is refused with
     /// [`DriveError::OtherPoint`], and that point stays: the one that the
-    /// caller means is not there.
+    /// caller means is not there. The directory is synced before that
+    /// answer, since a drop before this one can have removed the caller's
+    /// point and stopped before its sync. So the answer says that the
+    /// removal is durable, and a sync that fails is the answer in its
+    /// place.
     ///
     /// A caller drops an identity that it got from
     /// [`FileDrive::points`], not from its own records, only as
@@ -312,8 +316,8 @@ impl FileDrive {
     /// [`DriveError::Missing`]
     /// when the root is absent, with [`DriveError::PointNameTooLong`] when
     /// `name` is too long, and with [`DriveError::Io`] when `lock` is
-    /// not this drive's or a directory is at the point's file name, which
-    /// stays.
+    /// not this drive's, a sync of the directory fails or a directory is
+    /// at the point's file name, which stays.
     pub fn drop_point(
         &self,
         lock: &mut DriveLock,
@@ -328,10 +332,14 @@ impl FileDrive {
             }
             directory => directory?,
         };
-        if holds_point(&directory, name, identity)? {
+        let held = holds_point(&directory, name, identity);
+        if matches!(held, Ok(true)) {
             remove_name(&directory, &point_file_name(name, identity))?;
         }
-        sync_directory(&directory).map_err(DriveError::Io)
+        if matches!(held, Ok(_) | Err(DriveError::OtherPoint)) {
+            sync_directory(&directory).map_err(DriveError::Io)?;
+        }
+        held.map(drop)
     }
 
     /// Lists the drive's points, each with its identity, in the order of
