@@ -22,8 +22,11 @@
 //! copy into the caller's buffer run in the future the caller polls, and
 //! dropping that future drops the request. The HTTP client under the call
 //! does spawn: a task of its own drives each connection, and the client
-//! keeps that task and the connection for later requests. Callers run as
-//! many ranges at a time as they want by polling several calls together.
+//! keeps that task and the connection for later requests. A call polled on a
+//! second runtime can reuse such a connection, and while the first runtime
+//! does not run its task, that try waits until the attempt timeout ends it.
+//! Callers run as many ranges at a time as they want by polling several calls
+//! together.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -93,7 +96,8 @@ impl S3ObjectStore {
     /// `If-Match`; if the object has changed since, the call fails with
     /// [`ObjectStoreError::ObjectChanged`] and is not tried again. An `etag`
     /// that names no single version, the empty string or `*`, is refused
-    /// with [`ObjectStoreError::Get`] before any request.
+    /// with [`ObjectStoreError::Get`] before any request, also when `dst` is
+    /// empty.
     ///
     /// `Ok` means that every byte of `dst` was read from that version at
     /// that offset, by what the answer itself says. An answer is taken only
@@ -105,12 +109,15 @@ impl S3ObjectStore {
     /// another range is [`ObjectStoreError::Get`]. None of these is tried
     /// again.
     ///
-    /// An empty `dst` returns at once and sends no request. A range that
-    /// reaches past the end of the object is an error
-    /// ([`ObjectStoreError::RangeLengthMismatch`], or
-    /// [`ObjectStoreError::Get`] when it starts past the end): the caller
-    /// knows the object's size from `head` and asks only for bytes that
-    /// exist. After any error `dst` holds unspecified bytes.
+    /// Otherwise an empty `dst` returns at once and sends no request.
+    ///
+    /// A range that reaches past the end of the object is an error:
+    /// [`ObjectStoreError::RangeLengthMismatch`] when the answer advertises
+    /// the shorter length, and [`ObjectStoreError::Get`], for its
+    /// `Content-Range`, when it advertises none. A range that starts past the
+    /// end is [`ObjectStoreError::Get`]. The caller knows the object's size
+    /// from `head` and asks only for bytes that exist. After any error `dst`
+    /// holds unspecified bytes.
     ///
     /// A response body that fails mid-read is fetched again, up to three
     /// tries in all with a short pause between them, like one chunk of a
@@ -134,6 +141,14 @@ impl S3ObjectStore {
         offset: u64,
         dst: &mut [u8],
     ) -> Result<(), ObjectStoreError> {
+        // `If-Match: *` matches every version, and a request with an empty
+        // tag is not pinned to one.
+        if matches!(etag.trim(), "" | "*") {
+            return Err(ObjectStoreError::Get(format!(
+                "a ranged read of {} needs the entity tag of one version, not {etag:?}",
+                target.key,
+            )));
+        }
         if dst.is_empty() {
             return Ok(());
         }
@@ -144,14 +159,6 @@ impl S3ObjectStore {
                 target.key,
             )));
         };
-        // `If-Match: *` matches every version, and a request with an empty
-        // tag is not pinned to one.
-        if matches!(etag.trim(), "" | "*") {
-            return Err(ObjectStoreError::Get(format!(
-                "a ranged read of {} needs the entity tag of one version, not {etag:?}",
-                target.key,
-            )));
-        }
         let range = format!("bytes={offset}-{end}");
         let attempt_target = AttemptTarget {
             bucket: Some(target.bucket.to_string()),

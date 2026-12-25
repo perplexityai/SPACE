@@ -23,8 +23,17 @@ const ETAG: &str = "\"synthetic-etag\"";
 /// The entity tag of a version that the stand-in does not hold.
 const ANOTHER_ETAG: &str = "\"another-synthetic-etag\"";
 
-/// The grace of stalled-stream protection in most fixtures.
+/// The grace of stalled-stream protection in a fixture that gives none. It is
+/// long, so that a loaded test machine that delays a body does not have it cut
+/// as stalled.
+const LONG_GRACE: Duration = Duration::from_secs(60);
+
+/// The grace for a test that wants a stalled body cut.
 const SHORT_GRACE: Duration = Duration::from_millis(100);
+
+/// The grace for a test that wants one body cut and a later one read whole:
+/// long enough that a later body that is a second or two late is not cut too.
+const ONE_CUT_GRACE: Duration = Duration::from_secs(4);
 const KEY: &str = "snapshots/synthetic/memory.bin";
 
 /// Not a multiple of any chunk or page size.
@@ -362,7 +371,7 @@ async fn fixture_with(
     timeouts: S3Timeouts,
     together: Option<usize>,
 ) -> Fixture {
-    fixture_with_grace(replies, timeouts, together, SHORT_GRACE).await
+    fixture_with_grace(replies, timeouts, together, LONG_GRACE).await
 }
 
 /// [`fixture_with`] with the grace of stalled-stream protection given.
@@ -389,9 +398,7 @@ async fn fixture_with_grace(
     let endpoint = serve(router).await;
     let recorder = Arc::new(Recorder::default());
     // The SDK cuts a body that gave no byte for its fixed one-second window
-    // and for the grace period after it. A short grace keeps the stalled
-    // cases short. It can also cut a body that pauses for about a second, so
-    // a test whose body pauses on purpose passes a grace far above its pause.
+    // and for the grace period after it.
     let store = store(timeouts, stall_grace, &recorder);
     Fixture {
         store,
@@ -499,17 +506,16 @@ async fn the_largest_offset_itself_is_a_request() {
 }
 
 #[rstest::rstest]
-#[case::truncated(Reply::Truncate, S3AttemptFailureKind::Io, Duration::from_secs(60))]
-#[case::stalled(Reply::Stall, S3AttemptFailureKind::StalledStream, SHORT_GRACE)]
+#[case::truncated(Reply::Truncate, S3AttemptFailureKind::Io, LONG_GRACE)]
+#[case::stalled(Reply::Stall, S3AttemptFailureKind::StalledStream, ONE_CUT_GRACE)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_body_that_fails_once_is_read_again_from_the_start(
     #[case] fault: Reply,
     #[case] kind: S3AttemptFailureKind,
     #[case] stall_grace: Duration,
 ) {
-    // Only the stalled case needs the short grace. The truncated case takes
-    // a minute, so that a loaded test machine that delays the body of the
-    // second try does not have it cut as stalled.
+    // The stalled case needs its first body cut and its second body read
+    // whole, under one grace.
     let timeouts = S3Timeouts::resolve(|_| None);
     let fixture = fixture_with_grace([fault], timeouts, None, stall_grace).await;
     let (offset, len) = (300_001, 256 * 1024);
@@ -570,18 +576,29 @@ async fn a_body_that_fails_twice_is_read_on_the_third_try() {
     let recoveries = fixture.recorder.recoveries();
     assert_eq!(recoveries.len(), 1);
     assert_eq!(recoveries[0].1.attempts, 3);
+    // The recovery reports the time of the whole call: both failed tries and
+    // both pauses.
+    let failed: Duration = fixture.recorder.failures().iter().map(|f| f.elapsed).sum();
+    let recovery = recoveries[0].1.elapsed;
+    assert!(
+        recovery >= failed + Duration::from_millis(600),
+        "{recovery:?} after failed tries of {failed:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_failed_bodies_end_the_read() {
     let fixture = fixture([Reply::Truncate; 4]).await;
     let (offset, len) = (4096, 8192);
+    let started_at = Instant::now();
 
     let (result, _) = fixture.read_new(offset, len).await;
 
+    let elapsed = started_at.elapsed();
     match result {
-        Err(ObjectStoreError::RangeBodyRead { range, .. }) => {
+        Err(ObjectStoreError::RangeBodyRead { range, message }) => {
             assert_eq!(Some(range), seen(offset, len).range);
+            assert!(!message.is_empty(), "the error gives no reason");
         }
         other => panic!("{other:?}"),
     }
@@ -593,13 +610,21 @@ async fn three_failed_bodies_end_the_read() {
         fixture.saw()
     );
     assert!(fixture.recorder.recoveries().is_empty());
+    // Each failed try reports its own time, so their sum leaves room for the
+    // two pauses.
+    let failed: Duration = fixture.recorder.failures().iter().map(|f| f.elapsed).sum();
+    assert!(
+        failed + Duration::from_millis(600) <= elapsed,
+        "failed tries of {failed:?} in a call of {elapsed:?}"
+    );
 }
 
 /// The longest a call takes against a store whose bodies stop: three tries,
 /// each cut by stalled-stream protection, and the two pauses between them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_stalled_bodies_end_the_read_in_bounded_time() {
-    let fixture = fixture([Reply::Stall; 3]).await;
+    let timeouts = S3Timeouts::resolve(|_| None);
+    let fixture = fixture_with_grace([Reply::Stall; 3], timeouts, None, SHORT_GRACE).await;
     let started_at = Instant::now();
 
     let (result, _) = fixture.read_new(0, 64 * 1024).await;
@@ -854,6 +879,23 @@ async fn a_tag_that_names_no_version_sends_no_request(#[case] etag: &str) {
     assert_eq!(dst, [UNREAD; 64], "{etag:?}");
 }
 
+#[rstest::rstest]
+#[case::empty("")]
+#[case::every_version("*")]
+#[case::every_version_in_spaces(" * ")]
+#[tokio::test]
+async fn a_tag_that_names_no_version_is_refused_for_an_empty_buffer(#[case] etag: &str) {
+    let fixture = fixture([]).await;
+
+    let result = fixture.read_pinned(etag, 0, &mut []).await;
+
+    assert!(
+        matches!(result, Err(ObjectStoreError::Get(_))),
+        "{etag:?}: {result:?}"
+    );
+    assert!(fixture.stand_in.seen().is_empty(), "{etag:?}");
+}
+
 /// No reply is scripted here: the stand-in itself compares the tag of the
 /// request with the tag of its object.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -986,13 +1028,7 @@ async fn a_dropped_read_leaves_the_store_usable_and_reports_nothing() {
     // The stall limit is far away. With a short one, a loaded machine can cut
     // the read that follows the drop, which adds a request and a report. The
     // dropped read needs no limit: it is not polled after its reply stalls.
-    let fixture = fixture_with_grace(
-        [Reply::Stall],
-        S3Timeouts::resolve(|_| None),
-        None,
-        Duration::from_secs(60),
-    )
-    .await;
+    let fixture = fixture([Reply::Stall]).await;
     let mut dst = vec![UNREAD; 32 * 1024];
 
     {
@@ -1112,18 +1148,17 @@ async fn a_read_dropped_before_the_response_headers_leaves_the_store_usable() {
 /// arriving is read to its end though it takes longer than both of them.
 /// The timeouts are seconds long so that the headers of a loaded test
 /// machine arrive inside one try; the body takes longer than the whole
-/// operation may. Its pieces come half a second apart, and the grace of
+/// operation may. Its pieces come 0.7 s apart, and the grace of
 /// stalled-stream protection is a minute, so a loaded test machine that
 /// delays a piece by seconds does not have the body cut as stalled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_body_outlives_the_request_timeouts() {
-    let attempt = Duration::from_secs(2);
-    let operation = Duration::from_secs(4);
-    let fixture = fixture_with_grace(
-        [Reply::SlowBody(10, Duration::from_millis(500))],
+    let attempt = Duration::from_secs(5);
+    let operation = Duration::from_secs(6);
+    let fixture = fixture_with(
+        [Reply::SlowBody(10, Duration::from_millis(700))],
         every_class(attempt, operation),
         None,
-        Duration::from_secs(60),
     )
     .await;
     let started_at = Instant::now();
