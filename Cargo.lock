@@ -6834,6 +6834,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-disk-record"
+version = "0.8.3"
+dependencies = [
+ "nix 0.31.3",
+ "pplx-space-atomic-file",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-domain-name"
 version = "0.8.3"
 dependencies = [
