@@ -191,10 +191,14 @@ pub enum VolumeFailure {
     /// The unmount failed for another reason, or the guest could not tell
     /// whether the device is free. A mount of the device may remain.
     UnmountFailed,
+    /// A disk that left the bus is still mounted, and the guest cannot tell
+    /// whether that mount shows the volume of the unmount. Whether the
+    /// volume is unmounted is not known; the unmount is not noted as done.
+    UnmountUnknown,
 }
 
 impl VolumeFailure {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::EntriesInvalid,
         Self::EntriesUnsupported,
         Self::AccessInvalid,
@@ -221,6 +225,7 @@ impl VolumeFailure {
         Self::MountFailed,
         Self::UnmountBusy,
         Self::UnmountFailed,
+        Self::UnmountUnknown,
     ];
 
     /// The stable reason on the wire.
@@ -252,6 +257,7 @@ impl VolumeFailure {
             Self::MountFailed => "volume-mount-failed",
             Self::UnmountBusy => "volume-unmount-busy",
             Self::UnmountFailed => "volume-unmount-failed",
+            Self::UnmountUnknown => "volume-unmount-unknown",
         }
     }
 
@@ -259,7 +265,8 @@ impl VolumeFailure {
     /// refuses the request is FAILED_PRECONDITION, and a failed system call is
     /// INTERNAL. A call the host did not confirm is ABORTED: it is the one
     /// answer that asks for the same call again. A mount whose time ended
-    /// before its turn is DEADLINE_EXCEEDED.
+    /// before its turn is DEADLINE_EXCEEDED. An unmount the guest cannot
+    /// judge is UNKNOWN.
     pub fn code(self) -> Code {
         match self {
             Self::EntriesInvalid
@@ -287,6 +294,7 @@ impl VolumeFailure {
             | Self::UnmountBusy => Code::FailedPrecondition,
             Self::DeadlineExceeded => Code::DeadlineExceeded,
             Self::MountFailed | Self::UnmountFailed => Code::Internal,
+            Self::UnmountUnknown => Code::Unknown,
         }
     }
 

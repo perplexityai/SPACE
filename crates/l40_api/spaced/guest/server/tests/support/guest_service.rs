@@ -90,6 +90,10 @@ pub(crate) type HostVolumeSlots =
 /// A slot that holds this volume is asked about and never answered.
 pub(crate) const NEVER_ANSWERED: &str = "volume-never-answered";
 
+/// A slot that holds this volume cannot be asked about the first two times,
+/// as while the server behind the host restarts.
+pub(crate) const AWAY_TWICE: &str = "volume-host-away-twice";
+
 struct MockVolumeSlots {
     slots: HostVolumeSlots,
     calls: BridgeHostCalls,
@@ -103,10 +107,21 @@ impl VolumeSlots for MockVolumeSlots {
     ) -> Result<Response<GetVolumeSlotResponse>, Status> {
         let request = request.into_inner();
         let content = self.slots.lock().unwrap().get(&request.slot).cloned();
-        self.calls
-            .lock()
-            .unwrap()
-            .push(BridgeHostCall::VolumeSlot(request));
+        let asked = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(BridgeHostCall::VolumeSlot(request));
+            calls
+                .iter()
+                .filter(|call| matches!(call, BridgeHostCall::VolumeSlot(_)))
+                .count()
+        };
+        if asked <= 2
+            && content
+                .as_ref()
+                .is_some_and(|content| content.volume_id == AWAY_TWICE)
+        {
+            return Err(Status::unavailable("the server is restarting"));
+        }
         if content
             .as_ref()
             .is_some_and(|content| content.volume_id == NEVER_ANSWERED)

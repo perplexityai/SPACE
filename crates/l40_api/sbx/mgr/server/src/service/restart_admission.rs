@@ -287,6 +287,7 @@ restart_rpcs! {
     HostRequestShutdown => ("/space.spaced.host.control.v1.HostControl/RequestShutdown", ReadOnly),
     HostGetNetworkPolicy => ("/space.spaced.host.control.v1.HostControl/GetNetworkPolicy", ReadOnlyWithNarrowStateWrites),
     HostIssueGatewayIntermediateCertificate => ("/space.spaced.host.control.v1.HostControl/IssueGatewayIntermediateCertificate", StateWriter),
+    HostVolumeSlotsGet => ("/space.spaced.host.control.v1.VolumeSlots/Get", ReadOnly),
 }
 
 pub fn handoff_cancellable_response_stream_name(path: &str) -> Option<&'static str> {

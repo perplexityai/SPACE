@@ -10,7 +10,9 @@ use pplx_space_spaced_guest_protocol::proto::volumes::{
 use pplx_space_spaced_protocol::proto::bridge_host::{
     ActivityState, SetActivityStateRequest as BridgeHostSetActivityStateRequest,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tonic::{Code, Status};
 
 #[tokio::test]
@@ -117,46 +119,59 @@ async fn a_slot_question_from_outside_the_expected_runtime_is_not_passed_on() {
     fixture.stop().await;
 }
 
+/// How many of each burst is over its limit depends on how fast they arrive,
+/// so only that some are is asserted. The exact bounds have tests with given
+/// instants.
 #[tokio::test]
 async fn slot_questions_have_a_rate_limit_of_their_own() {
     let fixture = BridgeHostFixture::start().await;
-    let mut signals = connect_bridge_host(fixture.bridge_host_socket_path.clone()).await;
-    let mut client =
-        connect_bridge_host_volume_slots(fixture.bridge_host_socket_path.clone()).await;
-    let signal = || BridgeHostSetActivityStateRequest {
-        state: ActivityState::Idle.into(),
-    };
-    for _ in 0..5 {
-        signals
-            .set_activity_state(signal())
-            .await
-            .expect("a signal in its limit");
-    }
-    let refused_signal = signals
-        .set_activity_state(signal())
-        .await
-        .expect_err("the signals of this second are used up");
-    assert_eq!(refused_signal.code(), Code::ResourceExhausted);
+    let signals = connect_bridge_host(fixture.bridge_host_socket_path.clone()).await;
+    let client = connect_bridge_host_volume_slots(fixture.bridge_host_socket_path.clone()).await;
 
-    for slot in 0..32 {
-        client
-            .get(GetVolumeSlotRequest { slot })
-            .await
-            .expect("a question in its limit passes while signals are refused");
+    let mut burst = JoinSet::new();
+    for _ in 0..64 {
+        let mut signals = signals.clone();
+        burst.spawn(async move {
+            let idle = BridgeHostSetActivityStateRequest {
+                state: ActivityState::Idle.into(),
+            };
+            signals.set_activity_state(idle).await.map(drop)
+        });
     }
-    let refused = client
-        .get(GetVolumeSlotRequest { slot: 32 })
-        .await
-        .expect_err("the questions of this second are used up");
+    assert_some_refused(burst.join_all().await, "guest signal rate limit exceeded");
 
-    assert_eq!(refused.code(), Code::ResourceExhausted);
+    client
+        .clone()
+        .get(GetVolumeSlotRequest { slot: 0 })
+        .await
+        .expect("a question passes while signals are refused");
+
+    let mut burst = JoinSet::new();
+    for slot in 1..129 {
+        let mut client = client.clone();
+        burst.spawn(async move { client.get(GetVolumeSlotRequest { slot }).await.map(drop) });
+    }
+    let answers = burst.join_all().await;
+    let taken = answers.iter().filter(|answer| answer.is_ok()).count();
+    assert_some_refused(answers, "guest volume slot question rate limit exceeded");
     assert_eq!(
-        fixture.slots.asked(),
-        (0..32).collect::<Vec<u32>>(),
+        fixture.slots.asked().len(),
+        1 + taken,
         "a refused question does not reach host control"
     );
 
     fixture.stop().await;
+}
+
+fn assert_some_refused(answers: Vec<Result<(), Status>>, message: &str) {
+    let mut refused = answers.into_iter().filter_map(Result::err).peekable();
+    assert!(refused.peek().is_some(), "none was refused: {message}");
+    for status in refused {
+        assert_eq!(
+            (status.code(), status.message()),
+            (Code::ResourceExhausted, message)
+        );
+    }
 }
 
 #[tokio::test]
@@ -174,14 +189,21 @@ async fn a_slot_question_ends_with_its_caller_or_at_its_time_limit() {
     fixture.slots.wait_for_a_dropped_question().await;
 
     // A caller that waits: this host answers at its own time limit, which is
-    // under the ten seconds a guest waits.
+    // under the ten seconds a guest waits. The clock stops once host control
+    // holds the question, so the limit passes with no wait.
     let mut waiting = client.clone();
+    let mut held = client.clone();
     let asked_at = Instant::now();
-    let error = waiting
-        .get(GetVolumeSlotRequest { slot: 1 })
+    let asked = tokio::spawn(async move { held.get(GetVolumeSlotRequest { slot: 1 }).await });
+    fixture.slots.wait_for_questions(2).await;
+    tokio::time::pause();
+    let error = tokio::time::timeout(Duration::from_secs(10), asked)
         .await
+        .expect("this host answers at its time limit")
+        .expect("the question did not panic")
         .expect_err("host control never answers");
     let waited = asked_at.elapsed();
+    tokio::time::resume();
     assert_eq!(error.code(), Code::DeadlineExceeded);
     assert!(
         (Duration::from_secs(5)..Duration::from_secs(10)).contains(&waited),

@@ -4360,14 +4360,17 @@ fn an_unmount_is_not_done_while_a_mount_of_a_disk_off_the_bus_stays() {
         (
             "the mount is at a path alone",
             &[(PATH, "vdb")][..],
-            OFF_THE_BUS,
+            (VolumeFailure::UnmountUnknown, OFF_THE_BUS),
         ),
         // The call takes the next disk's mount off the base, so the repeat
         // finds the disk that left there.
         (
             "the next disk covers it at the base of the slot",
             &[(BASE, "vdb"), (BASE, "vdc")][..],
-            "the base of the slot shows another device",
+            (
+                VolumeFailure::UnmountFailed,
+                "the base of the slot shows another device",
+            ),
         ),
     ];
 
@@ -4379,12 +4382,13 @@ fn an_unmount_is_not_done_while_a_mount_of_a_disk_off_the_bus_stays() {
         let left = [fake.mount_table().remove(0)];
         fake.state().disks.retain(|disk| disk.name != "vdb");
 
-        for (call, told) in [("the call", OFF_THE_BUS), ("its repeat", of_the_repeat)] {
+        let of_the_call = (VolumeFailure::UnmountUnknown, OFF_THE_BUS);
+        for (call, told) in [("the call", of_the_call), ("its repeat", of_the_repeat)] {
             assert_eq!(
                 volumes
                     .unmount(&unmount_request(0))
                     .map_err(|error| (error.failure(), error.message())),
-                Err((VolumeFailure::UnmountFailed, told)),
+                Err(told),
                 "{name}: {call}"
             );
             assert_eq!(fake.mount_table(), left, "{name}: {call}");
@@ -4473,7 +4477,7 @@ fn a_mount_drops_what_a_failed_unmount_saw_at_the_base() {
         volumes
             .unmount(&unmount_request(0))
             .map_err(|error| (error.failure(), error.message())),
-        Err((VolumeFailure::UnmountFailed, OFF_THE_BUS))
+        Err((VolumeFailure::UnmountUnknown, OFF_THE_BUS))
     );
     assert_eq!(fake.mount_table(), left);
 }
@@ -4496,7 +4500,7 @@ fn a_repeat_of_a_failed_unmount_is_not_done_for_another_disk_at_the_slot() {
         volumes
             .unmount(&unmount_request(0))
             .map_err(|error| (error.failure(), error.message())),
-        Err((VolumeFailure::UnmountFailed, OFF_THE_BUS))
+        Err((VolumeFailure::UnmountUnknown, OFF_THE_BUS))
     );
     assert_eq!(fake.mount_table(), left);
 }
@@ -4751,7 +4755,7 @@ fn a_pci_address_past_the_highest_value_of_a_part_gives_no_disk() {
 }
 
 const REFUSED_BESIDE_A_LEFT_MOUNT: Result<(), (VolumeFailure, &str)> =
-    Err((VolumeFailure::UnmountFailed, OFF_THE_BUS));
+    Err((VolumeFailure::UnmountUnknown, OFF_THE_BUS));
 
 /// The volume of slot 1 is mounted, then its disk leaves the bus. Gives the
 /// two rows that stay.
@@ -4792,6 +4796,25 @@ fn a_new_claim_after_a_done_unmount_is_not_done_with_no_base() {
     })
     .unwrap();
     assert_eq!(told(&volumes, &newer), REFUSED_BESIDE_A_LEFT_MOUNT);
+    assert_eq!(fake.mount_table(), left);
+}
+
+/// Only the guest agent starts again, so it keeps no note of the unmount it
+/// did. A lost mount does not say whose volume it shows, so the repeat is
+/// told that this is not known.
+#[test]
+fn a_repeat_after_the_agent_restarted_is_not_known_beside_a_lost_mount() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+    let left = lose_the_disk_of_slot_1(&volumes, &fake);
+    assert_eq!(told(&volumes, &unmount_request(0)), Ok(()));
+
+    let restarted = Asked::new(fake.clone());
+    let (failure, message) = told(&restarted, &unmount_request(0)).unwrap_err();
+    assert_eq!(
+        (failure.as_str(), message),
+        ("volume-unmount-unknown", OFF_THE_BUS)
+    );
     assert_eq!(fake.mount_table(), left);
 }
 

@@ -1247,8 +1247,9 @@ impl<S: VolumeSystem> Volumes<S> {
     /// show the slot's device, and no other device, is not "all off" while
     /// the table shows a virtio disk that the bus does not give now: that
     /// mount can show the volume of the call. The call takes off the mounts
-    /// of the slot's device as above, then fails and notes nothing. Nothing
-    /// in this crate takes the other mount off. The repeat of a call that
+    /// of the slot's device as above, then notes nothing and answers
+    /// [`VolumeFailure::UnmountUnknown`]. Nothing in this crate takes the
+    /// other mount off. The repeat of a call that
     /// ended "all off" still succeeds: the guest noted its claim. So does
     /// the repeat of a call that found the slot's device alone at the base
     /// and then failed, while the bus gives the slot that device: the guest
@@ -1323,7 +1324,7 @@ impl<S: VolumeSystem> Volumes<S> {
             .map_err(|error| unread_at_unmount(slot, &error))?;
         if off_the_bus(&mounts, device, on_bus) {
             tracing::warn!(slot, "{OFF_THE_BUS}; the unmount is not done");
-            return Err(VolumeError::new(VolumeFailure::UnmountFailed, OFF_THE_BUS));
+            return Err(VolumeError::new(VolumeFailure::UnmountUnknown, OFF_THE_BUS));
         }
         Ok(())
     }

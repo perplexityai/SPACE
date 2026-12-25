@@ -30,8 +30,9 @@ use uuid::Uuid;
 
 use crate::guest_meta::duration_from_millis;
 use crate::guest_service::{
-    BridgeHostCall, HostVolumeSlots, NEVER_ANSWERED, connect_uds, create_guest_service_with,
-    create_ready_guest_service_with, start_mock_bridge_host, start_mock_bridge_host_with_slots,
+    AWAY_TWICE, BridgeHostCall, HostVolumeSlots, NEVER_ANSWERED, connect_uds,
+    create_guest_service_with, create_ready_guest_service_with, start_mock_bridge_host,
+    start_mock_bridge_host_with_slots,
 };
 
 const FILESYSTEM: &str = "6f1f3c52-7d0b-4a8e-9a55-0d6f5a0c1b2e";
@@ -986,6 +987,28 @@ async fn a_question_cut_at_the_time_of_the_call_drops_its_connection() {
         guest.host_connections.load(Ordering::SeqCst),
         connections + 1
     );
+    guest.stop().await;
+}
+
+/// The server behind the host is away for a moment when it restarts. The
+/// guest asks again inside the time of its call, and the mount goes through.
+#[tokio::test]
+async fn a_host_that_is_away_for_a_moment_is_asked_again() {
+    let system = FakeSystem::default();
+    let guest = Guest::start(Some(GuestVolumes::new(system))).await;
+    guest.host_holds(0, Some(slot_content(AWAY_TWICE, 1)));
+
+    guest
+        .volumes()
+        .mount(MountVolumeRequest {
+            volume_id: AWAY_TWICE.into(),
+            time_left: Some(duration_from_millis(9_000)),
+            ..mount_request("/data", VolumeAccess::Write)
+        })
+        .await
+        .expect("a mount asked again");
+
+    assert_eq!(guest.asked_slots(), [0, 0, 0]);
     guest.stop().await;
 }
 

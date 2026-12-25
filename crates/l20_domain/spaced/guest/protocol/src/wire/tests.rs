@@ -242,6 +242,7 @@ fn volume_failures_keep_their_wire_reason_and_code() {
         (MountFailed, "volume-mount-failed", Code::Internal),
         (UnmountBusy, "volume-unmount-busy", Code::FailedPrecondition),
         (UnmountFailed, "volume-unmount-failed", Code::Internal),
+        (UnmountUnknown, "volume-unmount-unknown", Code::Unknown),
     ];
     assert_eq!(expected.map(|(failure, _, _)| failure), VolumeFailure::ALL);
 
