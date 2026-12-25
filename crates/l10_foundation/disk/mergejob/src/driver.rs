@@ -360,7 +360,12 @@ where
             volume.flight = None;
         }
         loop {
-            changes.borrow_and_update();
+            // A change that came while another wake was taken, or during a
+            // pass, is not seen yet: marking it seen must not lose it.
+            let missed = changes.borrow_and_update().has_changed();
+            if missed {
+                self.rouse();
+            }
             // One time for the whole pass: what falls due while it runs is
             // later than this, so `wake` keeps it.
             let now = Instant::now();

@@ -303,6 +303,25 @@ async fn saves_that_wrote_nothing_do_not_wake_the_driver() {
     process.stop().await;
 }
 
+// Which of the two wakes the task takes first is left to chance, so it is
+// tried many times.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_comes_with_a_call_is_not_lost() {
+    for round in 0..64 {
+        let world = World::new();
+        let one = volume(1);
+        world.serve(one, 64);
+        let process = world.start();
+        pass(MINUTE).await;
+        // A call for a volume that is not served only wakes the task.
+        process.moved(volume(2), 0).unwrap();
+        world.seal(one, 1);
+        pass(MINUTE).await;
+        process.stop().await;
+        assert!(!world.times(one, Call::Build).is_empty(), "round {round}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn one_stuck_volume_holds_no_other() {
     let world = World::new();
