@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use pplx_space_spaced_guest_protocol::{
@@ -379,30 +379,49 @@ pub struct NoAnswer;
 /// The host of the guest, asked what a slot holds.
 pub trait SlotHost: Send + Sync {
     /// What the slot holds now. `Ok(None)` is a slot that holds no volume.
-    fn slot(&self, slot: u32) -> Result<Option<SlotContent>, NoAnswer>;
+    /// `left` is what is left of the time of the call: the host is not
+    /// waited for longer than that. `None` is a call with no time.
+    fn slot(&self, slot: u32, left: Option<Duration>) -> Result<Option<SlotContent>, NoAnswer>;
 }
+
+/// The clock that the time of a call is counted on.
+trait Clock: Send + Sync {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    /// Told how long a call is about to wait at a lock, at most.
+    fn waits(&self, _left: Duration) {}
+}
+
+struct SystemClock;
+
+impl Clock for SystemClock {}
 
 /// How long a mount may wait for its turn, from the moment the guest took
 /// the call.
 #[derive(Clone, Copy)]
-struct WaitLimit {
+struct WaitLimit<'a> {
+    clock: &'a dyn Clock,
     from: Instant,
     time: Duration,
 }
 
-impl WaitLimit {
+impl<'a> WaitLimit<'a> {
     /// The limit of a call that starts now. `None` is a caller that set no
     /// time: its call waits with no limit.
-    fn from_now(time: Option<Duration>) -> Option<Self> {
+    fn from_now(clock: &'a dyn Clock, time: Option<Duration>) -> Option<Self> {
         time.map(|time| Self {
-            from: Instant::now(),
+            clock,
+            from: clock.now(),
             time,
         })
     }
 
     /// What is left of the time: zero when it has ended.
     fn left(self) -> Duration {
-        self.time.saturating_sub(self.from.elapsed())
+        let elapsed = self.clock.now().saturating_duration_since(self.from);
+        self.time.saturating_sub(elapsed)
     }
 }
 
@@ -435,7 +454,7 @@ impl<K: Copy + Ord> Locks<K> {
     /// says. `None` is a call whose time ended first: it holds nothing. A
     /// call whose time has ended does not take a key that is free either, so
     /// it starts nothing late.
-    fn hold_within(&self, key: K, limit: Option<WaitLimit>) -> Option<Lock<'_, K>> {
+    fn hold_within(&self, key: K, limit: Option<WaitLimit<'_>>) -> Option<Lock<'_, K>> {
         let Some(limit) = limit else {
             return Some(self.hold(key));
         };
@@ -448,6 +467,7 @@ impl<K: Copy + Ord> Locks<K> {
             if held.insert(key) {
                 return Some(Lock { locks: self, key });
             }
+            limit.clock.waits(left);
             held = self
                 .freed
                 .wait_timeout(held, left)
@@ -476,8 +496,13 @@ impl<K: Ord> Drop for Lock<'_, K> {
 /// Asks the host what the slot holds. The call is taken only when that is the
 /// volume and the counter value the call names. The answer is the state of
 /// that volume; an unmount is taken in each state, a mount is not.
-fn taken(slot: u32, claim: &VolumeClaim, host: &dyn SlotHost) -> Result<SlotState, VolumeError> {
-    match host.slot(slot) {
+fn taken(
+    slot: u32,
+    claim: &VolumeClaim,
+    host: &dyn SlotHost,
+    left: Option<Duration>,
+) -> Result<SlotState, VolumeError> {
+    match host.slot(slot, left) {
         Ok(Some(content))
             if content.volume_id == claim.volume_id() && content.counter == claim.counter() =>
         {
@@ -536,6 +561,7 @@ pub struct Volumes<S> {
     /// only for a slot that has a disk, so the notes are no more than the
     /// disks.
     unmounted: Mutex<BTreeMap<u32, VolumeClaim>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl<S: VolumeSystem> Volumes<S> {
@@ -545,6 +571,7 @@ impl<S: VolumeSystem> Volumes<S> {
             slots: Locks::default(),
             serial: Locks::default(),
             unmounted: Mutex::new(BTreeMap::new()),
+            clock: Arc::new(SystemClock),
         }
     }
 
@@ -561,8 +588,19 @@ impl<S: VolumeSystem> Volumes<S> {
     /// with [`VolumeFailure::DeadlineExceeded`] and has read nothing of the
     /// guest. A check that has its turn is not cut.
     pub fn check(&self, request: &VolumeMountCheck) -> Result<(), VolumeError> {
+        self.check_at_turn(request, || Ok(()))
+    }
+
+    /// [`Self::check`], with `first` run when the check has its turn and
+    /// before it reads the guest. A check whose time ends before its turn
+    /// does not run it.
+    pub fn check_at_turn<E: From<VolumeError>>(
+        &self,
+        request: &VolumeMountCheck,
+        first: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
         for_writing(request.places())?;
-        let limit = WaitLimit::from_now(request.time_left());
+        let limit = WaitLimit::from_now(self.clock.as_ref(), request.time_left());
         // A check waits for a mount in progress, so it never answers for a
         // path between the making of its directory and the bind.
         let _serial = self.serial.hold_within((), limit).ok_or_else(|| {
@@ -571,6 +609,12 @@ impl<S: VolumeSystem> Volumes<S> {
                 "the time of the check ended before its turn; it read nothing",
             )
         })?;
+        first()?;
+        Ok(self.read_places(request)?)
+    }
+
+    /// What a check reads of the guest, in its turn.
+    fn read_places(&self, request: &VolumeMountCheck) -> Result<(), VolumeError> {
         let unread = |message: &'static str| {
             move |error: io::Error| {
                 tracing::warn!(%error, "{message}");
@@ -641,7 +685,8 @@ impl<S: VolumeSystem> Volumes<S> {
     /// A request can say how long the call may wait for its turn. The time
     /// runs from the start of the call, through the wait for the call in
     /// progress of the slot, the answer of the host and the wait for the
-    /// call that changes the guest. A call whose time ends before it has
+    /// call that changes the guest. The host is not waited for past that
+    /// time. A call whose time ends before it has
     /// its turn fails with [`VolumeFailure::DeadlineExceeded`], and has
     /// read nothing of the guest and changed nothing. A call that has its
     /// turn is not cut: it runs to its end, also past that time, and
@@ -655,7 +700,7 @@ impl<S: VolumeSystem> Volumes<S> {
             },
         };
         for_writing(request.places()).map_err(unknown)?;
-        let limit = WaitLimit::from_now(request.time_left());
+        let limit = WaitLimit::from_now(self.clock.as_ref(), request.time_left());
         let out_of_time = || {
             unknown(VolumeError::new(
                 VolumeFailure::DeadlineExceeded,
@@ -669,7 +714,12 @@ impl<S: VolumeSystem> Volumes<S> {
             .slots
             .hold_within(slot, limit)
             .ok_or_else(out_of_time)?;
-        if taken(slot, request.claim(), host).map_err(unknown)? == SlotState::Leaving {
+        let answer = taken(slot, request.claim(), host, limit.map(WaitLimit::left));
+        // The host was asked for no longer than the time of the call.
+        if answer.is_err() && limit.is_some_and(|limit| limit.left().is_zero()) {
+            return Err(out_of_time());
+        }
+        if answer.map_err(unknown)? == SlotState::Leaving {
             return Err(unknown(VolumeError::new(
                 VolumeFailure::SlotLeaving,
                 "the volume is leaving the slot",
@@ -1180,7 +1230,7 @@ impl<S: VolumeSystem> Volumes<S> {
     /// guest and taken nothing off. An unmount that has its turn is not cut:
     /// it runs to its end, also past that time, and answers what it did.
     pub fn unmount(&self, request: &VolumeUnmount, host: &dyn SlotHost) -> Result<(), VolumeError> {
-        let limit = WaitLimit::from_now(request.time_left());
+        let limit = WaitLimit::from_now(self.clock.as_ref(), request.time_left());
         let out_of_time = || {
             VolumeError::new(
                 VolumeFailure::DeadlineExceeded,
@@ -1193,7 +1243,12 @@ impl<S: VolumeSystem> Volumes<S> {
             .hold_within(slot, limit)
             .ok_or_else(out_of_time)?;
         // Taken in each state of the volume.
-        taken(slot, request.claim(), host)?;
+        let answer = taken(slot, request.claim(), host, limit.map(WaitLimit::left));
+        // The host was asked for no longer than the time of the call.
+        if answer.is_err() && limit.is_some_and(|limit| limit.left().is_zero()) {
+            return Err(out_of_time());
+        }
+        answer?;
         let _serial = self.serial.hold_within((), limit).ok_or_else(out_of_time)?;
         let (disk, of_slots, _) = self.disk(slot, VolumeFailure::UnmountFailed)?;
         self.release(&disk, slot, Some(&of_slots))?;

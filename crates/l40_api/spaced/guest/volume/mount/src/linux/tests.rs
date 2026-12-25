@@ -1365,7 +1365,11 @@ impl VolumeSystem for GuestWithATableFile {
 struct HoldsTheVolume;
 
 impl SlotHost for HoldsTheVolume {
-    fn slot(&self, _slot: u32) -> Result<Option<SlotContent>, NoAnswer> {
+    fn slot(
+        &self,
+        _slot: u32,
+        _: Option<std::time::Duration>,
+    ) -> Result<Option<SlotContent>, NoAnswer> {
         Ok(Some(SlotContent {
             volume_id: "volume-a".to_owned(),
             counter: 1,

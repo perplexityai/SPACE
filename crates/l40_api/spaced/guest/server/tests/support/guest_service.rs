@@ -84,6 +84,9 @@ impl Meta for MockBridgeHost {
 pub(crate) type HostVolumeSlots =
     std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u32, VolumeSlotContent>>>;
 
+/// A slot that holds this volume is asked about and never answered.
+pub(crate) const NEVER_ANSWERED: &str = "volume-never-answered";
+
 struct MockVolumeSlots {
     slots: HostVolumeSlots,
     calls: BridgeHostCalls,
@@ -101,6 +104,12 @@ impl VolumeSlots for MockVolumeSlots {
             .lock()
             .unwrap()
             .push(BridgeHostCall::VolumeSlot(request));
+        if content
+            .as_ref()
+            .is_some_and(|content| content.volume_id == NEVER_ANSWERED)
+        {
+            std::future::pending::<()>().await;
+        }
         Ok(Response::new(GetVolumeSlotResponse { content }))
     }
 }

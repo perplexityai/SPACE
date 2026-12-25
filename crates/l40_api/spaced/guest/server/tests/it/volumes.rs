@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::guest_meta::duration_from_millis;
 use crate::guest_service::{
-    BridgeHostCall, HostVolumeSlots, connect_uds, create_guest_service_with,
+    BridgeHostCall, HostVolumeSlots, NEVER_ANSWERED, connect_uds, create_guest_service_with,
     create_ready_guest_service_with, start_mock_bridge_host, start_mock_bridge_host_with_slots,
 };
 
@@ -904,6 +904,85 @@ async fn a_check_and_an_unmount_whose_time_ends_before_their_turn_are_answered()
     assert_eq!(calls_meanwhile, calls, "a call of the check or the unmount");
     mount.expect("the mount answers");
     assert_eq!(system.mounts().len(), 2, "the mount alone");
+    guest.stop().await;
+}
+
+/// The time of a call also bounds its question to the host. A host that never
+/// answers is waited for that long and no longer, and the call gives back the
+/// lock of its slot, so the next call of the slot goes on.
+#[tokio::test]
+async fn a_host_that_never_answers_is_not_waited_for_past_the_time_of_the_call() {
+    let system = FakeSystem::default();
+    let guest = Guest::start(Some(GuestVolumes::new(system.clone()))).await;
+    let time_left = Some(duration_from_millis(200));
+
+    guest.host_holds(0, Some(slot_content(NEVER_ANSWERED, 1)));
+    let mount = refusal(guest.volumes().mount(MountVolumeRequest {
+        time_left,
+        ..mount_request("/data", VolumeAccess::Write)
+    }))
+    .await;
+    let unmount = refusal(guest.volumes().unmount(UnmountVolumeRequest {
+        time_left,
+        ..unmount_request()
+    }))
+    .await;
+    for (call, late) in [("mount", mount), ("unmount", unmount)] {
+        let status = late.expect(call);
+        assert_eq!(
+            VolumeFailure::from_status(&status),
+            Some(VolumeFailure::DeadlineExceeded),
+            "{call}"
+        );
+    }
+    assert_eq!(guest.asked_slots(), [0, 0]);
+    assert_eq!(system.all_calls(), 0);
+
+    guest.host_holds(0, Some(slot_content(VOLUME_ID, 1)));
+    guest
+        .volumes()
+        .mount(mount_request("/data", VolumeAccess::Write))
+        .await
+        .expect("the next mount of the slot");
+    guest.stop().await;
+}
+
+/// A check reads the accounts of the guest in its turn too: one whose time
+/// ends before that says so, also in a guest that has no default user.
+#[tokio::test]
+async fn a_check_out_of_time_has_not_looked_up_the_default_user() {
+    let system = FakeSystem::default();
+    system.hold_calls_of("mount");
+    let volumes = GuestVolumes::new(system.clone());
+    let guest = Guest::start_with(|config| {
+        config.volumes = Some(volumes);
+        config.default_operation_user =
+            pplx_space_guest_process::GuestUserName::parse("__space_missing_user__")
+                .expect("a valid user name");
+    })
+    .await;
+
+    let mut client = guest.volumes();
+    let mount = tokio::spawn(async move {
+        client
+            .mount(mount_request("/data", VolumeAccess::Write))
+            .await
+    });
+    let mount_is_held = came_true(|| system.a_call_is_held()).await;
+    let check = refusal(guest.volumes().check_mount(CheckVolumeMountRequest {
+        time_left: Some(duration_from_millis(50)),
+        ..check_request("/late")
+    }))
+    .await;
+    system.release_calls();
+    let mount = mount.await.expect("the mount call ended");
+
+    assert!(mount_is_held, "the mount is not in its mount call");
+    assert_eq!(
+        VolumeFailure::from_status(&check.expect("the check")),
+        Some(VolumeFailure::DeadlineExceeded)
+    );
+    mount.expect("the mount answers");
     guest.stop().await;
 }
 

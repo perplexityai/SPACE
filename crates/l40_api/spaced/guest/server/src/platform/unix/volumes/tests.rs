@@ -10,8 +10,12 @@ use super::*;
 struct NoMounts;
 
 impl Mounts for NoMounts {
-    fn check(&self, _: &VolumeMountCheck) -> Result<(), VolumeError> {
-        Ok(())
+    fn check(
+        &self,
+        _: &VolumeMountCheck,
+        first: &mut dyn FnMut() -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        first()
     }
 
     fn mount(&self, _: &VolumeMount, _: &dyn SlotHost) -> Result<(), MountError> {

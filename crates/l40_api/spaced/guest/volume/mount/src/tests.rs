@@ -142,6 +142,8 @@ struct State {
     host_says: HashMap<u32, HostSays>,
     /// The slots the host was asked about, in order.
     asks: Vec<u32>,
+    /// The time the host was given with each question.
+    asked_for: Vec<Option<Duration>>,
 }
 
 impl State {
@@ -395,9 +397,10 @@ impl Fake {
 }
 
 impl SlotHost for Fake {
-    fn slot(&self, slot: u32) -> HostSays {
+    fn slot(&self, slot: u32, left: Option<Duration>) -> HostSays {
         let mut state = self.state();
         state.asks.push(slot);
+        state.asked_for.push(left);
         state
             .host_says
             .get(&slot)
@@ -2195,7 +2198,7 @@ impl<'a> SlowHost<'a> {
 }
 
 impl SlotHost for SlowHost<'_> {
-    fn slot(&self, slot: u32) -> Result<Option<SlotContent>, NoAnswer> {
+    fn slot(&self, slot: u32, left: Option<Duration>) -> Result<Option<SlotContent>, NoAnswer> {
         if slot == self.slow_slot {
             self.asked.store(true, Ordering::SeqCst);
             let mut let_go = self.let_go.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2206,7 +2209,7 @@ impl SlotHost for SlowHost<'_> {
                     .unwrap_or_else(PoisonError::into_inner);
             }
         }
-        self.fake.slot(slot)
+        self.fake.slot(slot, left)
     }
 }
 
@@ -2325,14 +2328,52 @@ fn a_call_of_another_slot_does_not_wait_for_an_answer_of_the_host() {
     }
 }
 
-/// A time that ends inside a test, for a mount that must not get its turn.
+/// The time each call of these tests has. It runs on a clock that stands
+/// still until the test moves it, so no thread has to be quick. It is short,
+/// since a call that waits at a lock looks at the clock again only after it.
 const SHORT: Duration = Duration::from_millis(50);
 
-/// A time that ends inside a test, for a mount that first has part of its
-/// way to go inside it: to its question to the host, or to its mount call.
-/// That part is a few instructions. A thread that the machine stops there
-/// for longer than this time fails its test.
-const LONGER: Duration = Duration::from_secs(1);
+/// A clock that moves only when the test moves it, and that keeps how long
+/// each wait at a lock was to be.
+struct ManualClock {
+    start: Instant,
+    moved: Mutex<Duration>,
+    waits: Mutex<Vec<Duration>>,
+}
+
+impl ManualClock {
+    /// Gives these volumes a clock that stands still.
+    fn of<S: VolumeSystem>(volumes: &mut Volumes<S>) -> Arc<Self> {
+        let clock = Arc::new(Self {
+            start: Instant::now(),
+            moved: Mutex::new(Duration::ZERO),
+            waits: Mutex::new(Vec::new()),
+        });
+        volumes.clock = clock.clone();
+        clock
+    }
+
+    fn move_on(&self, by: Duration) {
+        *self.moved.lock().unwrap_or_else(PoisonError::into_inner) += by;
+    }
+
+    /// How long the first wait at a lock was to be, once there is one.
+    fn first_wait(&self) -> Option<Duration> {
+        let waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
+        waits.first().copied()
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> Instant {
+        self.start + *self.moved.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn waits(&self, left: Duration) {
+        let mut waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
+        waits.push(left);
+    }
+}
 
 /// A mount whose caller gave it a time does not wait past that time, at
 /// neither lock. Here a mount of slot 0 is held inside its mount call, where
@@ -2343,19 +2384,22 @@ const LONGER: Duration = Duration::from_secs(1);
 /// lock after it. The first mount ends as if it had been alone.
 #[test]
 fn a_mount_whose_time_ends_before_its_turn_mounts_nothing_and_holds_nothing() {
-    for (row, time, slot, uuid, asks) in [
-        ("at the lock of its slot", SHORT, 0, FIRST, vec![0]),
-        ("at the lock of the guest", LONGER, 1, SECOND, vec![0, 1]),
+    for (row, slot, uuid, asks) in [
+        ("at the lock of its slot", 0, FIRST, vec![0]),
+        ("at the lock of the guest", 1, SECOND, vec![0, 1]),
     ] {
-        let (volumes, fake) = guest();
+        let (mut volumes, fake) = guest();
+        let clock = ManualClock::of(&mut volumes.volumes);
         fake.hold_mount_calls();
-        let late = mount_within(time, slot, uuid, "/mnt/late");
+        let late = mount_within(SHORT, slot, uuid, "/mnt/late");
 
         std::thread::scope(|scope| {
             let mount = scope.spawn(|| volumes.mount(&three_places()));
             let mount_held = fake.a_mount_call_is_held();
             let before = (fake.reads(), fake.changes());
             let second = scope.spawn(|| volumes.mount(&late));
+            let waited = came_true(Duration::from_secs(10), || clock.first_wait().is_some());
+            clock.move_on(SHORT);
             let ended = came_true(Duration::from_secs(10), || second.is_finished());
             let first_inside = fake.mount_calls_inside();
             let after = (fake.reads(), fake.changes());
@@ -2372,6 +2416,8 @@ fn a_mount_whose_time_ends_before_its_turn_mounts_nothing_and_holds_nothing() {
             let answer = second.join().ok();
 
             assert!(mount_held, "the mount did not reach its mount call, {row}");
+            assert!(waited, "the second mount did not wait at a lock, {row}");
+            assert_eq!(clock.first_wait(), Some(SHORT), "{row}");
             assert!(ended, "the second mount waited past its time {row}");
             assert_eq!(first_inside, 1, "the first mount is still held, {row}");
             let refused = answer
@@ -2431,24 +2477,21 @@ fn a_mount_whose_turn_comes_inside_its_time_waits_and_mounts() {
 /// starts nothing: it reads nothing of the guest and changes nothing.
 #[test]
 fn a_mount_whose_host_answers_after_its_time_mounts_nothing() {
-    let (volumes, fake) = guest();
+    let (mut volumes, fake) = guest();
+    let clock = ManualClock::of(&mut volumes.volumes);
     let slow = SlowHost::new(&fake, 0);
-    let request = mount_within(LONGER, 0, FIRST, PATH);
+    let request = mount_within(SHORT, 0, FIRST, PATH);
 
     std::thread::scope(|scope| {
         let mount = scope.spawn(|| volumes.volumes.mount(&request, &slow));
         let asked = came_true(Duration::from_secs(10), || {
             slow.asked.load(Ordering::SeqCst)
         });
-        // The call read its clock before it asked, so its time ends no
-        // later than this long after the question.
-        let asked_at = Instant::now();
-        let time_ended = came_true(Duration::from_secs(10), || asked_at.elapsed() > LONGER);
+        clock.move_on(SHORT);
         slow.answer();
         let answer = mount.join().ok();
 
         assert!(asked, "the mount did not ask the host in ten seconds");
-        assert!(time_ended, "the time of the mount did not end");
         let refused = answer
             .expect("the mount ended")
             .expect_err("a mount whose host answered after its time");
@@ -2459,6 +2502,8 @@ fn a_mount_whose_host_answers_after_its_time_mounts_nothing() {
     assert_eq!(fake.state().asks, [0]);
     assert_eq!(fake.reads(), 0);
     assert_eq!(fake.changes(), NO_CHANGE);
+    // The host is given what was left of the time: all of it, here.
+    assert_eq!(fake.state().asked_for.last(), Some(&Some(SHORT)));
 }
 
 /// A mount that has its turn is not cut at the end of its time: a mount
@@ -2467,20 +2512,18 @@ fn a_mount_whose_host_answers_after_its_time_mounts_nothing() {
 /// runs to its end and answers that the volume is mounted.
 #[test]
 fn a_mount_that_has_its_turn_runs_to_its_end_past_its_time() {
-    let (volumes, fake) = guest();
+    let (mut volumes, fake) = guest();
+    let clock = ManualClock::of(&mut volumes.volumes);
     fake.hold_mount_calls();
-    let request = mount_within(LONGER, 0, FIRST, PATH);
+    let request = mount_within(SHORT, 0, FIRST, PATH);
 
     std::thread::scope(|scope| {
         let mount = scope.spawn(|| volumes.mount(&request));
         let mount_held = fake.a_mount_call_is_held();
-        // The call read its clock before its mount call.
-        let held_at = Instant::now();
-        let time_ended = came_true(Duration::from_secs(10), || held_at.elapsed() > LONGER);
+        clock.move_on(SHORT);
         fake.let_mount_calls_go();
 
         assert!(mount_held, "the mount did not reach its mount call");
-        assert!(time_ended, "the time of the mount did not end");
         assert_eq!(mount.join().ok(), Some(Ok(())), "the mount past its time");
     });
 
@@ -2494,7 +2537,8 @@ fn a_mount_that_has_its_turn_runs_to_its_end_past_its_time() {
 /// time has its turn and answers as a check without one.
 #[test]
 fn a_check_whose_time_ends_before_its_turn_reads_nothing() {
-    let (volumes, fake) = guest();
+    let (mut volumes, fake) = guest();
+    let clock = ManualClock::of(&mut volumes.volumes);
     fake.hold_mount_calls();
     let late = check_within(SHORT, "/mnt/late");
 
@@ -2503,6 +2547,8 @@ fn a_check_whose_time_ends_before_its_turn_reads_nothing() {
         let mount_held = fake.a_mount_call_is_held();
         let before = (fake.reads(), fake.changes());
         let check = scope.spawn(|| volumes.check(&late).map_err(|error| error.failure()));
+        let waited = came_true(Duration::from_secs(10), || clock.first_wait().is_some());
+        clock.move_on(SHORT);
         let ended = came_true(Duration::from_secs(10), || check.is_finished());
         let mount_inside = fake.mount_calls_inside();
         let after = (fake.reads(), fake.changes());
@@ -2510,6 +2556,8 @@ fn a_check_whose_time_ends_before_its_turn_reads_nothing() {
         let answer = check.join().ok();
 
         assert!(mount_held, "the mount did not reach its mount call");
+        assert!(waited, "the check did not wait for its turn");
+        assert_eq!(clock.first_wait(), Some(SHORT));
         assert!(ended, "the check waited past its time");
         assert_eq!(mount_inside, 1, "the mount is still held");
         assert_eq!(answer, Some(Err(VolumeFailure::DeadlineExceeded)));
@@ -2518,7 +2566,7 @@ fn a_check_whose_time_ends_before_its_turn_reads_nothing() {
     });
 
     let reads = fake.reads();
-    let in_time = check_within(LONGER, "/mnt/late");
+    let in_time = check_within(SHORT, "/mnt/late");
     assert_eq!(
         volumes.check(&in_time).map_err(|error| error.failure()),
         Ok(())
@@ -2536,21 +2584,24 @@ fn a_check_whose_time_ends_before_its_turn_reads_nothing() {
 /// nothing taken off, and holds no lock after it.
 #[test]
 fn an_unmount_whose_time_ends_before_its_turn_takes_nothing_off_and_holds_nothing() {
-    for (row, time, slot, asks) in [
-        ("at the lock of its slot", SHORT, 0, vec![1, 0]),
-        ("at the lock of the guest", LONGER, 1, vec![1, 0, 1]),
+    for (row, slot, asks) in [
+        ("at the lock of its slot", 0, vec![1, 0]),
+        ("at the lock of the guest", 1, vec![1, 0, 1]),
     ] {
-        let (volumes, fake) = guest();
+        let (mut volumes, fake) = guest();
+        let clock = ManualClock::of(&mut volumes.volumes);
         let second = mount_of(1, SECOND, vec![root_at("/mnt/two")]);
         assert_eq!(volumes.mount(&second), Ok(()));
         fake.hold_mount_calls();
-        let late = unmount_within(time, slot);
+        let late = unmount_within(SHORT, slot);
 
         std::thread::scope(|scope| {
             let mount = scope.spawn(|| volumes.mount(&three_places()));
             let mount_held = fake.a_mount_call_is_held();
             let before = (fake.reads(), fake.changes());
             let unmount = scope.spawn(|| volumes.unmount(&late).map_err(|error| error.failure()));
+            let waited = came_true(Duration::from_secs(10), || clock.first_wait().is_some());
+            clock.move_on(SHORT);
             let ended = came_true(Duration::from_secs(10), || unmount.is_finished());
             let mount_inside = fake.mount_calls_inside();
             let after = (fake.reads(), fake.changes());
@@ -2567,6 +2618,8 @@ fn an_unmount_whose_time_ends_before_its_turn_takes_nothing_off_and_holds_nothin
             let answer = unmount.join().ok();
 
             assert!(mount_held, "the mount did not reach its mount call, {row}");
+            assert!(waited, "the unmount did not wait at a lock, {row}");
+            assert_eq!(clock.first_wait(), Some(SHORT), "{row}");
             assert!(ended, "the unmount waited past its time {row}");
             assert_eq!(mount_inside, 1, "the mount is still held, {row}");
             assert_eq!(answer, Some(Err(VolumeFailure::DeadlineExceeded)), "{row}");
@@ -2591,11 +2644,12 @@ fn an_unmount_whose_time_ends_before_its_turn_takes_nothing_off_and_holds_nothin
 /// nothing off.
 #[test]
 fn an_unmount_whose_host_answers_after_its_time_takes_nothing_off() {
-    let (volumes, fake) = guest();
+    let (mut volumes, fake) = guest();
+    let clock = ManualClock::of(&mut volumes.volumes);
     assert_eq!(volumes.mount(&three_places()), Ok(()));
     let before = (fake.reads(), fake.changes());
     let slow = SlowHost::new(&fake, 0);
-    let request = unmount_within(LONGER, 0);
+    let request = unmount_within(SHORT, 0);
 
     std::thread::scope(|scope| {
         let unmount = scope.spawn(|| {
@@ -2605,20 +2659,18 @@ fn an_unmount_whose_host_answers_after_its_time_takes_nothing_off() {
         let asked = came_true(Duration::from_secs(10), || {
             slow.asked.load(Ordering::SeqCst)
         });
-        // The call read its clock before it asked, so its time ends no
-        // later than this long after the question.
-        let asked_at = Instant::now();
-        let time_ended = came_true(Duration::from_secs(10), || asked_at.elapsed() > LONGER);
+        clock.move_on(SHORT);
         slow.answer();
         let answer = unmount.join().ok();
 
         assert!(asked, "the unmount did not ask the host in ten seconds");
-        assert!(time_ended, "the time of the unmount did not end");
         assert_eq!(answer, Some(Err(VolumeFailure::DeadlineExceeded)));
     });
 
     assert_eq!((fake.reads(), fake.changes()), before);
     assert_eq!(fake.mount_table(), three_places_table());
+    // The host is given what was left of the time: all of it, here.
+    assert_eq!(fake.state().asked_for.last(), Some(&Some(SHORT)));
 }
 
 /// An unmount that has its turn is not cut at the end of its time: one that
@@ -2627,21 +2679,19 @@ fn an_unmount_whose_host_answers_after_its_time_takes_nothing_off() {
 /// It then runs to its end and answers that every mount is off.
 #[test]
 fn an_unmount_that_has_its_turn_runs_to_its_end_past_its_time() {
-    let (volumes, fake) = guest();
+    let (mut volumes, fake) = guest();
+    let clock = ManualClock::of(&mut volumes.volumes);
     assert_eq!(volumes.mount(&three_places()), Ok(()));
     fake.hold_unmount_calls();
-    let request = unmount_within(LONGER, 0);
+    let request = unmount_within(SHORT, 0);
 
     std::thread::scope(|scope| {
         let unmount = scope.spawn(|| volumes.unmount(&request));
         let unmount_held = fake.an_unmount_call_is_held();
-        // The call read its clock before its unmount call.
-        let held_at = Instant::now();
-        let time_ended = came_true(Duration::from_secs(10), || held_at.elapsed() > LONGER);
+        clock.move_on(SHORT);
         fake.let_unmount_calls_go();
 
         assert!(unmount_held, "the unmount did not reach its unmount call");
-        assert!(time_ended, "the time of the unmount did not end");
         assert_eq!(
             unmount.join().ok(),
             Some(Ok(())),
@@ -3914,8 +3964,8 @@ struct HostBeforeTheBusChanges<'a> {
 }
 
 impl SlotHost for HostBeforeTheBusChanges<'_> {
-    fn slot(&self, slot: u32) -> HostSays {
-        let answer = self.fake.slot(slot);
+    fn slot(&self, slot: u32, left: Option<Duration>) -> HostSays {
+        let answer = self.fake.slot(slot, left);
         match self.bus {
             Bus::Stays => {}
             Bus::ChangesPlaces => change_places(self.fake),
