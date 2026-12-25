@@ -252,7 +252,9 @@ impl Volumes {
         disk: Box<FakeBackend>,
     ) -> Result<VolumeAttachOutcome, RecordError> {
         let mut record = self.record(&request.volume_id);
-        self.volumes.attach_volume(request, disk, &mut record).await
+        self.volumes
+            .attach_volume(request, &request.volume_id, disk, &mut record)
+            .await
     }
 
     async fn attach(
@@ -303,7 +305,7 @@ impl Volumes {
         for volume in names {
             if let Some(hold) = self.hold(&volume) {
                 let disk = backend(&self.calls);
-                self.volumes.restore(&hold, disk).unwrap();
+                self.volumes.restore(&hold, &hold.volume_id, disk).unwrap();
             }
         }
     }
@@ -1582,7 +1584,10 @@ async fn a_slot_is_free_again_only_when_an_answer_that_holds_nothing_is_written(
         ..hold
     };
     let disk = backend(&sandbox.calls);
-    let refused = sandbox.volumes.restore(&other, disk).unwrap_err();
+    let refused = sandbox
+        .volumes
+        .restore(&other, &other.volume_id, disk)
+        .unwrap_err();
     assert!(matches!(
         refused,
         RestoreError::Slot(AttachError::SlotTaken(1))
@@ -2175,7 +2180,7 @@ async fn a_node_that_started_again_holds_what_each_record_says_and_frees_no_slot
 
         // The node asked nothing of the guest, the jail or the hypervisor.
         let held = started != SlotState::Empty;
-        let prepared: &[&str] = if held { &["prepare"] } else { &[] };
+        let prepared: &[&str] = if held { &["prepare", "pinned"] } else { &[] };
         assert_eq!(log(&sandbox.calls), lines(&[prepared]), "{before:?}");
         assert_eq!(sandbox.volumes.slot_state(1), started, "{before:?}");
         assert_eq!(
@@ -2290,7 +2295,10 @@ async fn a_record_that_the_sandbox_cannot_take_changes_nothing() {
     // The record of another sandbox.
     let mut other = volumes_of("sandbox-2", 2);
     let disk = backend(&other.calls);
-    let refused = other.volumes.restore(&hold, disk).unwrap_err();
+    let refused = other
+        .volumes
+        .restore(&hold, &hold.volume_id, disk)
+        .unwrap_err();
     assert!(matches!(refused, RestoreError::OtherSandbox), "{refused:?}");
     assert_eq!(other.volumes.slot_state(1), SlotState::Empty);
     assert_eq!(log(&other.calls), NO_CALLS);
@@ -2303,14 +2311,20 @@ async fn a_record_that_the_sandbox_cannot_take_changes_nothing() {
         ..hold.clone()
     };
     let disk = backend(&sandbox.calls);
-    let refused = sandbox.volumes.restore(&second, disk).unwrap_err();
+    let refused = sandbox
+        .volumes
+        .restore(&second, &second.volume_id, disk)
+        .unwrap_err();
     assert!(
         matches!(refused, RestoreError::Slot(AttachError::SlotTaken(1))),
         "{refused:?}"
     );
     let beyond = RecordedHold { slot: 2, ..hold };
     let disk = backend(&sandbox.calls);
-    let refused = sandbox.volumes.restore(&beyond, disk).unwrap_err();
+    let refused = sandbox
+        .volumes
+        .restore(&beyond, &beyond.volume_id, disk)
+        .unwrap_err();
     assert!(
         matches!(refused, RestoreError::Slot(AttachError::SlotOutOfRange(2))),
         "{refused:?}"
@@ -2333,7 +2347,10 @@ async fn a_disk_that_cannot_be_opened_again_is_held_and_not_confirmed() {
     let mut started = volumes(2);
     let mut disk = backend(&started.calls);
     disk.fault = BackendFault::Prepare;
-    let state = started.volumes.restore(&hold, disk).unwrap();
+    let state = started
+        .volumes
+        .restore(&hold, &hold.volume_id, disk)
+        .unwrap();
 
     assert_eq!(state, SlotState::Unconfirmed);
     assert_eq!(started.volumes.slot_state(1), SlotState::Unconfirmed);
@@ -2520,7 +2537,10 @@ async fn a_detach_before_the_sandbox_took_its_holds_again_keeps_the_record() {
     // With the hold taken, a detach takes the disk out.
     let hold = before.unwrap();
     let disk = backend(&started.calls);
-    started.volumes.restore(&hold, disk).unwrap();
+    started
+        .volumes
+        .restore(&hold, &hold.volume_id, disk)
+        .unwrap();
     let outcome = started.detach(&detach(3, "data", 1)).await;
     assert_eq!(outcome, VolumeDetachOutcome::Detached);
     assert_eq!(started.hold("data"), None);
@@ -2626,7 +2646,7 @@ async fn locked_attach(
     let store = RecordFile::lock_async(directory).await.unwrap();
     let mut record = OperationRecord::new(store);
     volumes
-        .attach_volume(request, disk, &mut record)
+        .attach_volume(request, &request.volume_id, disk, &mut record)
         .await
         .unwrap()
 }
@@ -2710,7 +2730,7 @@ fn raced_attach(
         let mut record = OperationRecord::new(store);
         sandbox
             .volumes
-            .attach_volume(request, disk, &mut record)
+            .attach_volume(request, &request.volume_id, disk, &mut record)
             .await
     });
     Raced {
@@ -3025,4 +3045,33 @@ async fn a_fresh_cleanup_of_a_predecessor_leaves_a_successor_under_the_same_atta
         ),
         "the predecessor's fresh cleanup (answer {c2:?}) changed the successor"
     );
+}
+
+#[tokio::test]
+async fn the_name_given_with_a_disk_is_the_name_the_jail_side_gets() {
+    // The name is not the volume's ID: the caller that made the disk says
+    // where it lies.
+    let mut sandbox = volumes(2);
+    let disk = backend(&sandbox.calls);
+    let mut record = sandbox.record("data");
+    let outcome = sandbox
+        .volumes
+        .attach_volume(&attach(1, "data", 1), "directory-9", disk, &mut record)
+        .await
+        .unwrap();
+    assert_eq!(outcome, VolumeAttachOutcome::Attached);
+    let names =
+        |named: Vec<Named>| -> Vec<String> { named.into_iter().map(|(_, name, _)| name).collect() };
+    assert_eq!(names(bind_names(&sandbox.calls)), ["directory-9"]);
+    let hold = sandbox.hold("data").unwrap();
+
+    // A node that started again is told the name with the disk again.
+    let mut started = volumes(2);
+    started.stores = std::mem::take(&mut sandbox.stores);
+    let disk = backend(&started.calls);
+    started.volumes.restore(&hold, "directory-9", disk).unwrap();
+    let outcome = started.detach(&detach(2, "data", 1)).await;
+    assert_eq!(outcome, VolumeDetachOutcome::Detached);
+    assert_eq!(names(unbind_names(&started.calls)), ["directory-9"]);
+    assert_eq!(names(bind_names(&started.calls)), Vec::<String>::new());
 }
