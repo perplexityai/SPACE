@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::io;
 
 use nix::errno::Errno;
@@ -1155,21 +1156,47 @@ fn a_put_back_that_cannot_remove_the_temporary_name_answers_the_failure_of_its_s
     assert!(matches!(drive.pinned(), Err(DriveError::NotPrepared)));
 }
 
+/// Whether a run of the btrfs tests without their directory is a failure:
+/// in CI, where the test dependencies are required, and where a lane sets a
+/// policy on privilege that is not empty and not `0`.
+fn the_directory_is_required(ci: bool, deps: bool, privilege: Option<&OsStr>) -> bool {
+    let privilege = privilege.is_some_and(|value| !value.is_empty() && value != "0");
+    ci || deps || privilege
+}
+
+#[test]
+fn an_absent_btrfs_directory_is_a_failure_where_a_lane_requires_it() {
+    let with = |value: &str| the_directory_is_required(false, false, Some(OsStr::new(value)));
+    assert!(!the_directory_is_required(false, false, None));
+    assert!(the_directory_is_required(true, false, None));
+    assert!(the_directory_is_required(false, true, None));
+    assert!(with("1"));
+    assert!(with("unprivileged"));
+    assert!(!with(""));
+    assert!(!with("0"));
+}
+
 /// The calls with the clone of the OS, on a file system that clones.
 /// They need the directory that the variable names, and CI gives it.
 #[cfg(target_os = "linux")]
 mod cloning {
+    use pplx_space_test_env::REQUIRE_TEST_PRIVILEGE;
     use rustix::fs::{IFlags, ioctl_getflags, ioctl_setflags};
 
     use super::*;
 
     /// A root on the file system that clones, with nothing in it. `None`
-    /// where the variable is not set, outside CI.
+    /// where the variable is not set and nothing requires it. Where a lane
+    /// requires privilege, an absent directory is a failure, not a skip.
     fn host_that_clones() -> Option<Host> {
         let Some(root) = std::env::var_os("SPACE_NOCOW_TEST_BTRFS_DIR") else {
+            let required = the_directory_is_required(
+                std::env::var_os("CI").is_some(),
+                std::env::var_os("SPACE_CI_REQUIRE_TEST_DEPS").is_some(),
+                std::env::var_os(REQUIRE_TEST_PRIVILEGE).as_deref(),
+            );
             assert!(
-                std::env::var_os("CI").is_none()
-                    && std::env::var_os("SPACE_CI_REQUIRE_TEST_DEPS").is_none(),
+                !required,
                 "CI must provide the disposable NoCoW btrfs fixture"
             );
             eprintln!("not opted in: set SPACE_NOCOW_TEST_BTRFS_DIR to a btrfs directory");
