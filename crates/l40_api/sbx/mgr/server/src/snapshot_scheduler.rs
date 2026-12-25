@@ -176,6 +176,11 @@ pub(crate) fn recorded_empty_disk_slots(metadata_path: &Path) -> Result<EmptyDis
         .map_err(|error| format!("parse {}: {error}", metadata_path.display()))
 }
 
+/// The way out of a capture that is refused because a sandbox's slots cannot
+/// be counted. The start reads no count from a lost record, so it gives the
+/// node's setting.
+pub(crate) const STOP_AND_START: &str = "a start takes the slot count from this node's setting, so the sandbox can come back with fewer slots than it has now; to go on, stop and start the sandbox to write the record again";
+
 /// The empty disk slots the sandbox has, from `recorded`, the read of its
 /// record. A record that cannot be read is not a count of zero: where this
 /// node gives the sandbox slots, the VM may have them, and the read's error
@@ -1072,7 +1077,7 @@ pub async fn do_checkpoint(
         let slots_before_the_pause =
             empty_disk_slots_of_sandbox(recorded_slots, &ctx.config, &sandbox).map_err(|error| {
                 format!(
-                    "checkpoint refused: cannot read the recorded empty disk slots of sandbox {sandbox_id}: {error}; nothing was changed; stop and start the sandbox to write the record again"
+                    "checkpoint refused: cannot read the recorded empty disk slots of sandbox {sandbox_id}: {error}; no snapshot was taken; {STOP_AND_START}"
                 )
             })?;
 

@@ -6398,3 +6398,52 @@ fn valid_orphan_coverage() -> pplx_space_node_mgr_client::proto::OrphanInventory
         root_forward_chain: S::Absent.into(),
     }
 }
+
+/// The drain asks what the Suspend RPC would refuse. A sandbox whose slots
+/// cannot be counted is reported as refused, not as work for the drain.
+#[tokio::test]
+async fn a_drain_reports_a_suspend_that_a_lost_record_refuses() {
+    use SandboxState as S;
+    let scratch = tempfile::tempdir().unwrap();
+    let conn = crate::db::test_conn();
+    let lost = [S::Started, S::Paused].map(|state| insert_in_status(&conn, state.into()));
+    let recorded = insert_in_status(&conn, S::Started.into());
+    let directory = scratch.path().join("cache").join(&recorded);
+    std::fs::create_dir_all(&directory).unwrap();
+    let record = pplx_space_artifact_model::SandboxArtifactMetadata::new(
+        recorded.parse().unwrap(),
+        pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+            pplx_space_cpu_arch::Arch::X86_64,
+            vec![],
+        ),
+        "seed".parse().unwrap(),
+        None,
+    );
+    std::fs::write(
+        directory.join("metadata.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    let service = SandboxManagerService::new_with_config(
+        conn,
+        crate::service::SandboxManagerServiceOptions::for_test_in(scratch.path()),
+        crate::config::SandboxConfig {
+            empty_disk_slots: pplx_space_execution_spec::EmptyDiskSlots::new(2).unwrap(),
+            ..Default::default()
+        },
+    );
+
+    let report = preview_then_drain(&service, DrainScans::default()).await;
+
+    assert_eq!(report.pending.len(), 3);
+    for entry in &report.pending {
+        let refused = entry.reason.contains(
+            "the node refuses its suspend: can't be made durable: suspend refused: \
+             cannot read the recorded empty disk slots of sandbox",
+        );
+        assert_eq!(refused, lost.contains(&entry.sandbox_id), "{entry:?}");
+        if refused {
+            assert_eq!(entry.wait(), WireWait::External, "{entry:?}");
+        }
+    }
+}

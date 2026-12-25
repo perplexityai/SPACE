@@ -1110,10 +1110,23 @@ impl SandboxManagerService {
         )
         .map_err(|error| {
             Status::failed_precondition(format!(
-                "{refused} {id}: {error}; nothing was changed; {way_out}"
+                "{refused} {id}: {error}; no snapshot was taken; {way_out}"
             ))
         })?;
         Ok(())
+    }
+
+    /// [`Self::refuse_capture_without_slot_count`] for a suspend: the Suspend
+    /// RPC refuses with it, and the node drain asks it what the RPC would say.
+    fn refuse_suspend_without_slot_count(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+    ) -> Result<(), Status> {
+        self.refuse_capture_without_slot_count(
+            sandbox,
+            "suspend refused: cannot read the recorded empty disk slots of sandbox",
+            crate::snapshot_scheduler::STOP_AND_START,
+        )
     }
 
     pub(crate) fn db_conn(&self) -> Result<crate::db::ConnectionGuard<'_>, Status> {

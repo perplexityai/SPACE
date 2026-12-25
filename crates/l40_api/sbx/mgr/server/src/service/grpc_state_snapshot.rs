@@ -1961,7 +1961,7 @@ impl SandboxManagerService {
             self.refuse_capture_without_slot_count(
                 &sandbox,
                 "template base snapshot refused: cannot read the recorded empty disk slots of sandbox",
-                "stop and start the sandbox to write the record again",
+                crate::snapshot_scheduler::STOP_AND_START,
             )?;
             sandbox
                 .state

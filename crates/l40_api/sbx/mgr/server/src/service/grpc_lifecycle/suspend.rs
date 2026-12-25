@@ -405,11 +405,15 @@ impl SandboxManagerService {
         if sandbox.state.is_unowned(SandboxState::Started)
             || sandbox.state.is_unowned(SandboxState::Paused)
         {
-            self.refuse_capture_without_slot_count(
-                &sandbox,
-                "suspend refused: cannot read the recorded empty disk slots of sandbox",
-                "stop and start the sandbox to write the record again",
-            )?;
+            // The guest update above was settled before this look, so the
+            // refusal says so.
+            self.refuse_suspend_without_slot_count(&sandbox)
+                .map_err(|refused| {
+                    Status::failed_precondition(format!(
+                        "{}; a guest update that was waiting, if any, was finished or cancelled before this refusal",
+                        refused.message()
+                    ))
+                })?;
         }
         let local_artifact_id = LocalArtifactId::new();
         // Stamp encryption on every event this suspend emits: it selects the

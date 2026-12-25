@@ -559,6 +559,14 @@ async fn a_suspend_without_a_record_is_refused_before_the_pause() {
                 ),
                 "{case}: {status:?}"
             );
+            // What the refusal left done, and what its way out costs.
+            for said in [
+                "; no snapshot was taken; ",
+                "can come back with fewer slots than it has now",
+                "a guest update that was waiting, if any, was finished or cancelled",
+            ] {
+                assert!(status.message().contains(said), "{case}: {status:?}");
+            }
             assert_unchanged(&case, &before, &suspend.service.db_conn().unwrap());
             assert_eq!(suspend.node.calls(), Vec::<String>::new(), "{case}");
             assert_eq!(suspend.files(), files, "{case}");
