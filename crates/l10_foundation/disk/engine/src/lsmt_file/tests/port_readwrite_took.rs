@@ -124,3 +124,17 @@ async fn a_write_that_fails_in_the_file_counts_also_on_the_stacked_file() {
     let stacked = stack_files(&file, &lower, false).await.unwrap();
     assert!(stacked.took_write());
 }
+
+/// Data that no record names, as a write leaves that is cut off before its record.
+#[tokio::test]
+async fn data_past_the_header_block_counts_as_a_write_with_no_record() {
+    for layout in [RwLayout::LogStructured, RwLayout::HybridLogStructured] {
+        let upper = Upper::created(layout, MIB).await;
+        upper.data.truncate(2 * BLOCK).await.unwrap();
+        let file = upper.open(vec![]).await.unwrap();
+        assert_eq!(data_len(&upper), 2 * BLOCK, "{layout:?}");
+        let index = std::fs::metadata(upper.index_path()).unwrap();
+        assert_eq!(index.len(), BLOCK, "{layout:?}");
+        assert!(file.took_write(), "{layout:?}");
+    }
+}

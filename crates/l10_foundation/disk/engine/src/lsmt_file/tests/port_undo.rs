@@ -20,7 +20,7 @@ use std::mem::size_of;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
 use tokio::time::timeout;
 use zerocopy::little_endian::U64;
@@ -1480,4 +1480,129 @@ async fn an_undo_refuses_an_index_file_that_says_it_is_a_data_file() {
         "undo_unfinished_seal refused: the index file is not the one of this data file",
     )
     .await;
+}
+
+/// What two undos of one upper share.
+#[derive(Default)]
+struct Pair {
+    /// The undos that have read the header of their data file.
+    read: AtomicUsize,
+    /// The undos that are between their first call after the wait and their last.
+    at_work: AtomicUsize,
+    both_at_work: AtomicBool,
+}
+
+/// A file in memory of one of two undos that change nothing.
+struct Racer {
+    bytes: Arc<[u8]>,
+    pair: Arc<Pair>,
+    /// For the data file, the turns that its undo waits after both have read the header.
+    /// `None` for the index file.
+    held_back: Option<u32>,
+}
+
+#[async_trait]
+impl VirtualFile for Racer {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        let start = usize::try_from(offset).unwrap();
+        let block = Bytes::copy_from_slice(&self.bytes[start..start + len]);
+        if let Some(turns) = self.held_back {
+            // It blocks its thread, so that neither undo has to be woken to go on.
+            self.pair.read.fetch_add(1, Ordering::SeqCst);
+            let since = Instant::now();
+            let mut spins = 0_u32;
+            while self.pair.read.load(Ordering::SeqCst) < 2 {
+                std::hint::spin_loop();
+                spins = spins.wrapping_add(1);
+                if spins.is_multiple_of(1024) {
+                    assert!(since.elapsed() < LIMIT, "the other undo did not come");
+                    std::thread::yield_now();
+                }
+            }
+            for _ in 0..turns {
+                std::hint::spin_loop();
+            }
+        }
+        Ok(block)
+    }
+
+    async fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize> {
+        bail!("an undo with nothing to undo wrote");
+    }
+
+    async fn size(&self) -> Result<u64> {
+        Ok(self.bytes.len() as u64)
+    }
+
+    /// The first call of an undo on a file once it has its turn.
+    async fn wait_for_pool_writes(&self) {
+        if self.held_back.is_none() {
+            return;
+        }
+        if self.pair.at_work.fetch_add(1, Ordering::SeqCst) != 0 {
+            self.pair.both_at_work.store(true, Ordering::SeqCst);
+        }
+        let since = Instant::now();
+        while since.elapsed() < Duration::from_micros(50) {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The last call of an undo, on the data file alone.
+    async fn sync(&self) -> Result<()> {
+        self.pair.at_work.fetch_sub(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// In some rounds both undos see no write task at the same time. Only one of them may
+/// count its own; the other has to wait again. A round in which they miss each other
+/// passes, so this test can miss a fault there, and does not fail without one.
+#[test]
+fn two_undos_that_ask_at_the_same_time_are_never_both_at_work() {
+    const ROUNDS: u32 = 4000;
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+    let upper = Upper::new();
+    let mut info = upper.info(RwLayout::LogStructured, MIB);
+    info.uuid = uuid::Uuid::now_v7();
+    drop(runtime().block_on(create_file_rw(info)).unwrap());
+    let data: Arc<[u8]> = fs::read(upper.data_path()).unwrap().into();
+    let index: Arc<[u8]> = fs::read(upper.index_path()).unwrap().into();
+    let (data_len, index_len) = (data.len() as u64, index.len() as u64);
+    for round in 0..ROUNDS {
+        let pair = Arc::new(Pair::default());
+        // One side, in turn, is held back a little longer, so that the two meet.
+        let calls = [0, 1].map(|side| {
+            let turns = if side == round % 2 {
+                (round / 2) % 256
+            } else {
+                0
+            };
+            let file = |bytes: &Arc<[u8]>, held_back| {
+                Arc::new(Racer {
+                    bytes: Arc::clone(bytes),
+                    pair: Arc::clone(&pair),
+                    held_back,
+                })
+            };
+            let data = file(&data, Some(turns));
+            let index = file(&index, None);
+            std::thread::spawn(move || {
+                runtime().block_on(async {
+                    let call = undo_unfinished_seal(data, Some(index), data_len, Some(index_len));
+                    timeout(LIMIT, call).await.unwrap()
+                })
+            })
+        });
+        let answers = calls.map(|call| call.join().unwrap());
+        assert!(!pair.both_at_work.load(Ordering::SeqCst), "round {round}");
+        for answer in answers {
+            assert!(!answer.unwrap(), "round {round}");
+        }
+    }
 }
